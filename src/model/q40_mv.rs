@@ -77,8 +77,8 @@ pub fn ggml_warps(k: i64, n: i64) -> i32 {
     if blocks < per_iter {
         return generic;
     }
-    let iters = blocks.div_ceil(per_iter);
-    let wide = blocks.div_ceil(2 * per_iter);
+    let iters = (blocks + per_iter - 1) / per_iter;
+    let wide = (blocks + 2 * per_iter - 1) / (2 * per_iter);
     if (2 * wide - iters) * 8 <= 2 * wide {
         2 * generic
     } else {
