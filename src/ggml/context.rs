@@ -569,6 +569,15 @@ impl Context {
         }
     }
 
+    /// Bytes of this context's own compute allocator (0 before one, and for a shared one:
+    /// dropping the graph frees none of that buffer).
+    pub fn own_allocator_size(&self) -> usize {
+        match &*self.allocator.borrow() {
+            Some(Alloc::Own(a)) => a.buffer_size(),
+            _ => 0,
+        }
+    }
+
     /// Whether this context's graph was allocated from `allocator`
     /// ([`Self::alloc_graph_shared`]).
     pub fn shares(&self, allocator: &SharedAllocator) -> bool {
@@ -1662,6 +1671,12 @@ impl KeptGraph {
     /// Bytes its compute allocator reserves.
     pub fn allocator_size(&self) -> usize {
         self.ctx.allocator_size()
+    }
+
+    /// Bytes dropping the graph frees: its own compute allocator's, none of a shared one's
+    /// ([`Context::own_allocator_size`]).
+    pub fn own_allocator_size(&self) -> usize {
+        self.ctx.own_allocator_size()
     }
 }
 

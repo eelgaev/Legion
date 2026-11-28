@@ -224,6 +224,23 @@ impl Stage {
         })
     }
 
+    /// Bytes of the kept graphs' compute buffers: each graph's own, and each lane holding one
+    /// once (its graphs overlap in it, #836).
+    fn kept_bytes(&self) -> usize {
+        let graphs = || self.decode.iter().chain(&self.mixed);
+        let own: usize = graphs().map(|(_, g)| g.own_allocator_size()).sum();
+        own + self.lanes_used_bytes()
+    }
+
+    /// Bytes of the lanes holding a kept graph, each once.
+    fn lanes_used_bytes(&self) -> usize {
+        let graphs = || self.decode.iter().chain(&self.mixed);
+        (self.lanes.iter())
+            .filter(|a| graphs().any(|(_, g)| g.shares(a)))
+            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size())
+            .sum()
+    }
+
     fn forget_graphs(&mut self) {
         self.decode.clear();
         self.mixed.clear();
@@ -434,8 +451,10 @@ pub const LENT_SCRATCH: usize = 512 << 20;
 /// [`lent_scratch`]).
 fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before: usize) -> bool {
     let held = ctx.allocator_size();
+    // What dropping the kept graphs frees: their own buffers, not a shared one (a lane, #836)
+    // that each graph in it would count again.
     let kept = (stage.decode.iter().chain(&stage.mixed))
-        .map(|(_, g)| g.allocator_size())
+        .map(|(_, g)| g.own_allocator_size())
         .sum();
     let scratch = if lent && held <= before {
         LENT_SCRATCH
