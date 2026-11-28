@@ -5,6 +5,7 @@ pub mod counters;
 pub mod cuda_arch;
 pub mod gpu;
 pub mod host_core;
+pub mod mem_limit;
 pub mod numa;
 pub mod numa_bind;
 pub mod per_device;
