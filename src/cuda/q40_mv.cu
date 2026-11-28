@@ -1,7 +1,7 @@
 // Q4_0 matvecs of 1-8 columns on weights repacked for the prompt op (#1161), with the bits of
 // ggml-cuda's quantize_q8_1 + mul_mat_vec_q pair on the weight as loaded. Kernel bodies only:
 // the host side, the shapes and the CPU reference are in src/model/q40_mv.rs, which launches
-// the kernels from `legion_q40_mv_kernels` with cudaLaunchKernel.
+// the kernels from `legion_q40_mv_kernels` with cudaLaunchKernelExC.
 //
 // The repacked weight (the prompt op's, src/cuda/q40_mm.cu): 32-row units u (rows 32 u ..
 // 32 u + 31), each the k / 128 stages of 4 K blocks in order, a stage 2304 bytes:
@@ -25,7 +25,11 @@
 // G pairs 64 G), their 4 scales as one 8-byte load, and the column's 4 activation ints once for
 // the 4 rows. Each product is ggml's own vec_dot_q4_0_q8_1_impl on the same ints and scales, so
 // every output has ggml's bits. U: steps whose weight loads a thread issues before it
-// multiplies them (a quarter of ggml's threads, so more loads in flight each).
+// multiplies them (a quarter of ggml's threads, so more loads in flight each); PF: steps ahead
+// whose weights it sends towards L2 with each load (ggml's prefetch, 2 of its iterations);
+// MB: CTAs an SM the registers must allow. Fewer than 8 / NW values of g a CTA where the
+// reduction buffer would pass 48 KB. Under a programmatic dependent launch the first steps'
+// weights go towards L2 before griddepcontrol.wait.
 //
 // - `quantize`: x as Q8_1 blocks, ggml's quantize_q8_1 (quantize.cu, MIT) value for value: one
 //   thread per value, a warp per 32-value block, amax and sum by ggml's warp reductions,
@@ -59,7 +63,7 @@ constexpr int QUANTIZE_THREADS = 256;  // ggml's CUDA_QUANTIZE_BLOCK_SIZE
 constexpr int RP_UNIT          = 32;    // rows a unit
 constexpr int RP_CHUNK         = 2304;  // bytes a unit's stage
 constexpr int RP_CHUNK16       = RP_CHUNK / 16;
-constexpr int VARIANTS         = 4;
+constexpr int VARIANTS         = 5;
 
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -76,21 +80,29 @@ __host__ __device__ constexpr int red_bytes(int N, int NW, int G) {
     return G * (NW > 1 ? NW - 1 : 1) * N * 4 * 32 * 4;
 }
 
-// Values of g a CTA of variant v takes at N columns and NW warps: v 0, 1: 256 threads
-// (8 / NW); v 2: 512 (16 / NW, at most 8); v 3: 1024 (32 / NW, at most 8); fewer where the
+// Values of g a CTA takes at N columns and NW warps: 8 / NW (256 threads), fewer where the
 // reduction buffer would pass 48 KB.
-__host__ __device__ constexpr int mv_groups(int N, int NW, int v) {
-    int g = v <= 1 ? 8 / NW : v == 2 ? 16 / NW : 32 / NW;
-    g     = g > 8 ? 8 : g < 1 ? 1 : g;
+__host__ __device__ constexpr int mv_groups(int N, int NW) {
+    int g = 8 / NW;
     while (g > 1 && red_bytes(N, NW, g) > 48 * 1024) {
         g /= 2;
     }
     return g;
 }
 
-// Steps of weight loads in flight a thread for variant v.
+// Variant v: U, steps of weight loads in flight a thread (v 3: 1, else 2); PF, steps ahead of
+// the one it loads that a thread sends towards L2 (v 0: none, v 1: 2, the next loop trip's,
+// v 2 and 4: 4, v 3: 2, ggml's distance); MB, CTAs an SM the registers must allow (v 4: 2).
 __host__ __device__ constexpr int mv_depth(int v) {
-    return v == 0 ? 2 : 1;
+    return v == 3 ? 1 : 2;
+}
+
+__host__ __device__ constexpr int mv_ahead(int v) {
+    return v == 0 ? 0 : v == 1 || v == 3 ? 2 : 4;
+}
+
+__host__ __device__ constexpr int mv_min_blocks(int v) {
+    return v == 4 ? 2 : 1;
 }
 
 // ggml's quantize_q8_1 for one value per thread: grid (ceil(k / 256), n).
@@ -129,8 +141,8 @@ __device__ __forceinline__ float q40_half(const uint32_t w, const int hi) {
 }
 
 // Rows 8 j + g (j = 0..3) of unit blockIdx.x / (8 / G) for N columns (see the file comment).
-template <int N, int NW, int U, int G>
-__global__ void __launch_bounds__(G * NW * WARP_SIZE) mv(const legion_q40_mv p) {
+template <int N, int NW, int U, int G, int PF, int MB>
+__global__ void __launch_bounds__(G * NW * WARP_SIZE, MB) mv(const legion_q40_mv p) {
     constexpr int BPI = 16 * NW;     // ggml's blocks_per_iter
     constexpr int CPU = 8 / G;       // CTAs a unit
     static_assert(8 % G == 0 && G * NW * WARP_SIZE <= 1024, "a CTA is G groups of ggml's warps");
@@ -148,10 +160,11 @@ __global__ void __launch_bounds__(G * NW * WARP_SIZE) mv(const legion_q40_mv p) 
     const block_q8_1 * y = (const block_q8_1 *) p.xq;
 
     // Under a programmatic dependent launch: the first steps' weights (no kernel's output) on
-    // their way to L2 while the kernel ahead (the quantization) ends.
+    // their way to L2 while the kernel ahead (the quantization) ends: 2, or the PF the loop
+    // below does not send ahead itself.
     if (p.pdl) {
 #pragma unroll
-        for (int s = 0; s < 2; s++) {
+        for (int s = 0; s < (PF > 0 ? PF : 2); s++) {
             const int kbx = t / 2 + s * BPI;
             if (kbx < nb) {
                 const uint4 * ch = wu + (int64_t) (kbx >> 2) * RP_CHUNK16;
@@ -186,6 +199,14 @@ __global__ void __launch_bounds__(G * NW * WARP_SIZE) mv(const legion_q40_mv p) 
                 a[s]  = __ldg(ch + o);
                 b[s]  = __ldg(ch + o + 1);
                 sc[s] = __ldg((const uint2 *) ch + 256 + (kbx & 3) * 8 + g);
+                const int kpf = kbx + PF * BPI;
+                if (PF > 0 && kpf < nb) {
+                    const uint4 * cp = wu + (int64_t) (kpf >> 2) * RP_CHUNK16;
+                    prefetch_l2(cp + ((kpf & 3) * 8 + g) * 4 + 2 * h);
+                    if (h == 0) {
+                        prefetch_l2((const uint2 *) cp + 256 + (kpf & 3) * 8 + g);
+                    }
+                }
             }
         }
 #pragma unroll
@@ -250,16 +271,18 @@ __global__ void __launch_bounds__(G * NW * WARP_SIZE) mv(const legion_q40_mv p) 
 
 // The kernels: the quantization, then variant v of mv for N columns and NW warps at
 // 1 + ((N - 1) * 3 + log2(NW) - 1) * VARIANTS + v; legion_q40_mv_groups holds each one's G.
-#define LEGION_Q40_MV_V(N, NW, V) \
-    reinterpret_cast<const void *>(&mv<N, NW, mv_depth(V), mv_groups(N, NW, V)>)
-#define LEGION_Q40_MV_NW(N, NW) \
-    LEGION_Q40_MV_V(N, NW, 0), LEGION_Q40_MV_V(N, NW, 1), LEGION_Q40_MV_V(N, NW, 2), LEGION_Q40_MV_V(N, NW, 3)
+#define LEGION_Q40_MV_V(N, NW, V)                                                              \
+    reinterpret_cast<const void *>(                                                            \
+        &mv<N, NW, mv_depth(V), mv_groups(N, NW), mv_ahead(V), mv_min_blocks(V)>)
+#define LEGION_Q40_MV_NW(N, NW)                                                                \
+    LEGION_Q40_MV_V(N, NW, 0), LEGION_Q40_MV_V(N, NW, 1), LEGION_Q40_MV_V(N, NW, 2),          \
+        LEGION_Q40_MV_V(N, NW, 3), LEGION_Q40_MV_V(N, NW, 4)
 #define LEGION_Q40_MV_N(N) LEGION_Q40_MV_NW(N, 2), LEGION_Q40_MV_NW(N, 4), LEGION_Q40_MV_NW(N, 8)
-#define LEGION_Q40_MV_GV(N, NW) \
-    mv_groups(N, NW, 0), mv_groups(N, NW, 1), mv_groups(N, NW, 2), mv_groups(N, NW, 3)
+#define LEGION_Q40_MV_GV(N, NW)                                                                \
+    mv_groups(N, NW), mv_groups(N, NW), mv_groups(N, NW), mv_groups(N, NW), mv_groups(N, NW)
 #define LEGION_Q40_MV_GN(N) LEGION_Q40_MV_GV(N, 2), LEGION_Q40_MV_GV(N, 4), LEGION_Q40_MV_GV(N, 8)
 
-static_assert(VARIANTS == 4, "the tables below list 4 variants");
+static_assert(VARIANTS == 5, "the tables below list 5 variants");
 
 extern "C" const void * const legion_q40_mv_kernels[1 + 8 * 3 * VARIANTS] = {
     reinterpret_cast<const void *>(&quantize),

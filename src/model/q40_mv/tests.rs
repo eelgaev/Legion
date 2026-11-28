@@ -306,9 +306,10 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
 fn cuda_q40_mv_time() {
     const CALLS: usize = 16;
     let Some(mut gpu) = gb10() else { return };
-    // ggml, then (variant, pdl).
-    let runs: Vec<(i32, bool)> = (0..VARIANTS)
-        .map(|v| (v, false))
+    // ggml, then (variant, pdl): variant 0 plain, every variant as a programmatic dependent
+    // launch.
+    let runs: Vec<(i32, bool)> = [(0, false)]
+        .into_iter()
         .chain((0..VARIANTS).map(|v| (v, true)))
         .collect();
     let name = |r: &(i32, bool)| format!("v{}{}", r.0, if r.1 { "p" } else { "" });
@@ -318,8 +319,8 @@ fn cuda_q40_mv_time() {
     let mut all = vec![0f64; cases + 1];
     for (si, (k, rows)) in GEMMA.into_iter().chain(MTP).enumerate() {
         let bytes = (k * rows) as usize / QK * BLOCK_BYTES;
-        // At least 96 MB of weights (the GB10's L2 is 24 MB).
-        let copies = (96usize << 20).div_ceil(bytes).clamp(1, 32);
+        // At least 96 MB of weights (the GB10's L2 is 24 MB), or one copy a call.
+        let copies = (96usize << 20).div_ceil(bytes).clamp(1, CALLS);
         let wb = q4_0_matrix(k as usize, rows as usize, 11);
         let rp = repack_ref(&wb, k as usize, rows as usize);
         let mut line = Vec::new();

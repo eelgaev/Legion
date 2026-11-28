@@ -115,9 +115,10 @@ fn q8_1_bytes(k: i64, n: i64) -> usize {
     (k as usize / QK) * Q8_1_BYTES * n as usize
 }
 
-/// Variants of the matvec ([`mul_mat_repacked`]): CTAs of 256 threads with 2 steps of weight
-/// loads in flight a thread (0) or 1 (1), CTAs of 512 threads (2) or 1024 (3) with 1 step.
-pub const VARIANTS: i32 = 4;
+/// Variants of the matvec ([`mul_mat_repacked`]), CTAs of 256 threads: 2 steps of weight loads
+/// in flight a thread (0); that and the weights 2 (1) or 4 (2) steps ahead sent towards L2; 1
+/// step and 2 ahead, as ggml (3); 2 steps, 4 ahead and registers for 2 CTAs an SM (4).
+pub const VARIANTS: i32 = 5;
 
 /// `w @ x` (F32 `[rows, n]`) for a repacked `w` and an `x` that [`fits`] takes: `x` quantized
 /// as ggml's `quantize_q8_1`, then the matvec with ggml's warps ([`ggml_warps`]) as variant
