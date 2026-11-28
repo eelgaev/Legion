@@ -115,26 +115,42 @@ fn q8_1_bytes(k: i64, n: i64) -> usize {
     (k as usize / QK) * Q8_1_BYTES * n as usize
 }
 
+/// Variants of the matvec ([`mul_mat_repacked`]): CTAs of 256 threads with 2 steps of weight
+/// loads in flight a thread (0) or 1 (1), CTAs of 512 threads (2) or 1024 (3) with 1 step.
+pub const VARIANTS: i32 = 4;
+
 /// `w @ x` (F32 `[rows, n]`) for a repacked `w` and an `x` that [`fits`] takes: `x` quantized
-/// as ggml's `quantize_q8_1`, then the matvec with ggml's warps ([`ggml_warps`]; `deep`: 4
-/// steps of weight loads in flight a thread, else 2).
+/// as ggml's `quantize_q8_1`, then the matvec with ggml's warps ([`ggml_warps`]) as variant
+/// `variant` ([`VARIANTS`]); `pdl`: both kernels as programmatic dependent launches (the matvec
+/// starts its first weights towards L2 before it waits for the quantization).
 pub fn mul_mat_repacked<'a>(
     ctx: &'a Context,
     w: Tensor<'a>,
     x: Tensor<'a>,
-    deep: bool,
+    variant: i32,
+    pdl: bool,
 ) -> Tensor<'a> {
     assert!(fits(w, x), "q40_mv: w {:?}, x {:?}", w.ne(), x.ne());
+    assert!(
+        (0..VARIANTS).contains(&variant),
+        "q40_mv: variant {variant}"
+    );
     let [k, n, _, _] = x.ne();
     let floats = q8_1_bytes(k, n).div_ceil(4) as i64;
-    let xq = ctx.external(&QUANTIZE, types::F32, [floats, 1, 1, 1], &[x]);
+    let xq = ctx.external_with(
+        &QUANTIZE,
+        types::F32,
+        [floats, 1, 1, 1],
+        &[x],
+        &[i32::from(pdl)],
+    );
     let nw = ggml_warps(k, n);
     ctx.external_with(
         &MV,
         types::F32,
         [w.ne()[1], n, 1, 1],
         &[w, xq],
-        &[nw, i32::from(deep)],
+        &[nw, variant, i32::from(pdl)],
     )
 }
 
@@ -252,6 +268,7 @@ mod cuda {
         dst: *mut f32,
         dst_ld: i64,
         n: i32,
+        pdl: i32,
     }
 
     /// `dim3`.
@@ -262,42 +279,75 @@ mod cuda {
         z: u32,
     }
 
-    /// Kernels of the table: the quantization, then `mv<N, NW, U>`.
-    const KERNELS: usize = 1 + 8 * 3 * 2;
+    /// `cudaLaunchAttribute`: the id, padding to 8 bytes, a 64-byte value union.
+    #[repr(C, align(8))]
+    struct LaunchAttribute {
+        id: i32,
+        pad: [u8; 4],
+        val: [u32; 16],
+    }
+
+    /// `cudaLaunchConfig_t`.
+    #[repr(C)]
+    struct LaunchConfig {
+        grid: Dim3,
+        block: Dim3,
+        dynamic_smem: usize,
+        stream: *mut c_void,
+        attrs: *mut LaunchAttribute,
+        num_attrs: u32,
+    }
+
+    /// `cudaLaunchAttributeProgrammaticStreamSerialization`.
+    const ATTR_PROGRAMMATIC_STREAM_SERIALIZATION: i32 = 6;
+
+    /// Kernels of the table: the quantization, then the matvec's.
+    const KERNELS: usize = 1 + 8 * 3 * VARIANTS as usize;
 
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization, then
-        /// `mv<N, NW, U>` at `1 + ((N - 1) * 3 + log2(NW) - 1) * 2 + (U == 2)`.
+        /// variant `v` of the matvec for `N` columns and `NW` warps at
+        /// `1 + ((N - 1) * 3 + log2(NW) - 1) * VARIANTS + v`.
         static legion_q40_mv_kernels: [*const c_void; KERNELS];
-        fn cudaLaunchKernel(
+        /// Each matvec's values of g a CTA (its CTA: that many groups of `NW` warps).
+        static legion_q40_mv_groups: [i32; KERNELS];
+        fn cudaLaunchKernelExC(
+            config: *const LaunchConfig,
             func: *const c_void,
-            grid: Dim3,
-            block: Dim3,
             args: *mut *mut c_void,
-            shared: usize,
-            stream: *mut c_void,
         ) -> i32;
     }
 
     fn launch(
         kernel: usize,
         grid: Dim3,
+        threads: u32,
         p: &mut Params,
         stream: *mut c_void,
     ) -> Result<(), String> {
         let mut args = [(p as *mut Params).cast::<c_void>()];
-        let block = Dim3 { x: 256, y: 1, z: 1 };
+        let mut attr = LaunchAttribute {
+            id: ATTR_PROGRAMMATIC_STREAM_SERIALIZATION,
+            pad: [0; 4],
+            val: [0; 16],
+        };
+        attr.val[0] = 1;
+        let config = LaunchConfig {
+            grid,
+            block: Dim3 {
+                x: threads,
+                y: 1,
+                z: 1,
+            },
+            dynamic_smem: 0,
+            stream,
+            attrs: &mut attr,
+            num_attrs: u32::from(p.pdl != 0),
+        };
         // SAFETY: a kernel of the table taking `legion_q40_mv` by value, from the launch's copy
         // of `p`; its pointers are device memory of the stream's device (the node's).
         match unsafe {
-            cudaLaunchKernel(
-                legion_q40_mv_kernels[kernel],
-                grid,
-                block,
-                args.as_mut_ptr(),
-                0,
-                stream,
-            )
+            cudaLaunchKernelExC(&config, legion_q40_mv_kernels[kernel], args.as_mut_ptr())
         } {
             0 => Ok(()),
             e => Err(format!("q40_mv: CUDA error {e}")),
@@ -326,13 +376,14 @@ mod cuda {
                 dst: std::ptr::null_mut(),
                 dst_ld: 0,
                 n: n as i32,
+                pdl: crate::ggml::external_params(dst)[0],
             };
             let grid = Dim3 {
                 x: (k as u64).div_ceil(256) as u32,
                 y: n as u32,
                 z: 1,
             };
-            launch(0, grid, &mut p, stream)
+            launch(0, grid, 256, &mut p, stream)
         }
     }
 
@@ -345,7 +396,7 @@ mod cuda {
                 return Err("q40_mv: blocks short".into());
             }
             let params = crate::ggml::external_params(dst);
-            let (nw, deep) = (params[0], params[1] != 0);
+            let (nw, variant, pdl) = (params[0], params[1], params[2]);
             let lnw = match nw {
                 2 => 1,
                 4 => 2,
@@ -355,7 +406,15 @@ mod cuda {
             if !(1..=MAX_COLS).contains(&n) {
                 return Err(format!("q40_mv: {n} columns"));
             }
-            let kernel = 1 + ((n as usize - 1) * 3 + lnw - 1) * 2 + usize::from(!deep);
+            if !(0..VARIANTS).contains(&variant) {
+                return Err(format!("q40_mv: variant {variant}"));
+            }
+            let kernel =
+                1 + ((n as usize - 1) * 3 + lnw - 1) * VARIANTS as usize + variant as usize;
+            let groups = legion_q40_mv_groups[kernel];
+            if !matches!(groups, 1 | 2 | 4 | 8) {
+                return Err(format!("q40_mv: kernel {kernel}: {groups} groups"));
+            }
             let mut p = Params {
                 w: w.data as *const c_void,
                 rows: rows as i32,
@@ -366,14 +425,16 @@ mod cuda {
                 dst: dst.data as *mut f32,
                 dst_ld: rows,
                 n: n as i32,
+                pdl,
             };
-            // A unit's 8 values of g over CTAs of 8 / NW of them.
+            // A unit's 8 values of g over CTAs of `groups` of them.
             let grid = Dim3 {
-                x: (rows as u64 / UNIT as u64 * nw as u64) as u32,
+                x: (rows as u64 / UNIT as u64 * (8 / groups) as u64) as u32,
                 y: 1,
                 z: 1,
             };
-            launch(kernel, grid, &mut p, stream)
+            let threads = (groups * nw * 32) as u32;
+            launch(kernel, grid, threads, &mut p, stream)
         }
     }
 }

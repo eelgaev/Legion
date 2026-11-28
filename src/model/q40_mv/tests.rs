@@ -177,7 +177,7 @@ fn cpu_mul_mat_is_the_dequantized_product() {
             .new_tensor(types::Q4_0, &[k as i64, rows as i64])
             .as_input();
         let xt = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
-        let y = mul_mat_repacked(&ctx, w, xt, true).as_output();
+        let y = mul_mat_repacked(&ctx, w, xt, 0, false).as_output();
         let mut graph = ctx.new_graph(16);
         graph.expand(y);
         let mut backend = Backend::cpu().unwrap();
@@ -232,12 +232,16 @@ fn gb10() -> Option<Backend> {
 }
 
 /// On a GB10 the op on the repacked weight gives ggml-cuda's MMVQ product on the weight as
-/// loaded bit for bit, at Gemma 4 31B's and its MTP drafter's shapes and 1-8 columns, with and
-/// 4 and 2 steps of loads in flight.
+/// loaded bit for bit, at Gemma 4 31B's and its MTP drafter's shapes and 1-8 columns, in every
+/// variant as a programmatic dependent launch and in variant 0 as a plain one.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_q40_mv_is_ggml_bit_for_bit() {
+    let runs: Vec<(i32, bool)> = (0..VARIANTS)
+        .map(|v| (v, true))
+        .chain([(0, false)])
+        .collect();
     let Some(mut gpu) = gb10() else { return };
     let mut checked = 0;
     let mut moved = 0;
@@ -252,7 +256,10 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
         for n in 1..=MAX_COLS {
             let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
             let ggml = ctx.mul_mat(w, x).as_output();
-            let ours = [true, false].map(|deep| mul_mat_repacked(&ctx, wr, x, deep).as_output());
+            let ours: Vec<_> = runs
+                .iter()
+                .map(|&(v, pdl)| mul_mat_repacked(&ctx, wr, x, v, pdl).as_output())
+                .collect();
             graph.expand(ggml);
             ours.iter().for_each(|&o| graph.expand(o));
             cases.push((n, x, ggml, ours));
@@ -267,7 +274,7 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
         gpu.compute(&graph).unwrap();
         for (n, _, ggml, ours) in cases {
             let want = ggml.bytes();
-            for (o, depth) in ours.iter().zip(["4 steps", "2 steps"]) {
+            for (o, (v, pdl)) in ours.iter().zip(&runs) {
                 let diff = o
                     .bytes()
                     .chunks(4)
@@ -275,7 +282,9 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
                     .filter(|(a, b)| a != b)
                     .count();
                 if diff > 0 {
-                    println!("{k}x{rows}, {n} columns, {depth}: {diff} values differ");
+                    println!(
+                        "{k}x{rows}, {n} columns, variant {v}, pdl {pdl}: {diff} values differ"
+                    );
                     moved += 1;
                 }
                 checked += 1;
@@ -287,25 +296,35 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
 }
 
 /// The time per call of ggml's MMVQ (quantization + matvec) on the weight as loaded and of the
-/// op (4 and 2 steps of loads in flight) on the repacked weight, at Gemma 4 31B's shapes and 1-8
-/// columns: 16 calls a graph on two inputs in turn, over enough copies of the weight that they
-/// do not stay in L2 (as in a decode step), the best of 3 runs after a first.
+/// op's variants (plain and programmatic dependent launches) on the repacked weight, at Gemma 4
+/// 31B's and its MTP drafter's shapes and 1-8 columns: 16 calls a graph on two inputs in turn,
+/// over enough copies of the weight that they do not stay in L2 (as in a decode step), the best
+/// of 5 runs after a first.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_q40_mv_time() {
     const CALLS: usize = 16;
     let Some(mut gpu) = gb10() else { return };
-    let mut total = [0f64; 3];
-    for (k, rows) in GEMMA {
+    // ggml, then (variant, pdl).
+    let runs: Vec<(i32, bool)> = (0..VARIANTS)
+        .map(|v| (v, false))
+        .chain((0..VARIANTS).map(|v| (v, true)))
+        .collect();
+    let name = |r: &(i32, bool)| format!("v{}{}", r.0, if r.1 { "p" } else { "" });
+    let cases = 1 + runs.len();
+    // Sums over the Gemma shapes and over all shapes: each run, and the best run of each cell.
+    let mut gemma = vec![0f64; cases + 1];
+    let mut all = vec![0f64; cases + 1];
+    for (si, (k, rows)) in GEMMA.into_iter().chain(MTP).enumerate() {
         let bytes = (k * rows) as usize / QK * BLOCK_BYTES;
         // At least 96 MB of weights (the GB10's L2 is 24 MB).
-        let copies = (96usize << 20).div_ceil(bytes).clamp(1, 8);
+        let copies = (96usize << 20).div_ceil(bytes).clamp(1, 32);
         let wb = q4_0_matrix(k as usize, rows as usize, 11);
         let rp = repack_ref(&wb, k as usize, rows as usize);
         let mut line = Vec::new();
         for n in 1..=MAX_COLS {
-            let mut ms = [0f64; 3];
+            let mut ms = vec![0f64; cases];
             for (v, ms) in ms.iter_mut().enumerate() {
                 let ctx = Context::new(256, 256);
                 let ws: Vec<_> = (0..copies)
@@ -316,10 +335,11 @@ fn cuda_q40_mv_time() {
                 let mut last = None;
                 for c in 0..CALLS {
                     let (w, x) = (ws[c % copies], xs[c % 2]);
-                    let y = match v {
-                        0 => ctx.mul_mat(w, x),
-                        1 => mul_mat_repacked(&ctx, w, x, true),
-                        _ => mul_mat_repacked(&ctx, w, x, false),
+                    let y = if v == 0 {
+                        ctx.mul_mat(w, x)
+                    } else {
+                        let (var, pdl) = runs[v - 1];
+                        mul_mat_repacked(&ctx, w, x, var, pdl)
                     };
                     graph.expand(y);
                     last = Some(y);
@@ -335,34 +355,46 @@ fn cuda_q40_mv_time() {
                 }
                 gpu.compute(&graph).unwrap();
                 let mut best = f64::MAX;
-                for _ in 0..3 {
+                for _ in 0..5 {
                     let t0 = std::time::Instant::now();
                     gpu.compute(&graph).unwrap();
                     best = best.min(t0.elapsed().as_secs_f64() * 1e3 / CALLS as f64);
                 }
                 *ms = best;
             }
-            for (t, m) in total.iter_mut().zip(ms) {
-                *t += m;
+            let fastest = ms[1..].iter().copied().fold(f64::MAX, f64::min);
+            for (i, m) in ms.iter().copied().chain([fastest]).enumerate() {
+                all[i] += m;
+                if si < GEMMA.len() {
+                    gemma[i] += m;
+                }
             }
             let gbs = bytes as f64 / ms[0] / 1e6;
+            let ours: Vec<String> = runs
+                .iter()
+                .zip(&ms[1..])
+                .map(|(r, m)| format!("{} {m:.4} ({:.3}x)", name(r), ms[0] / m))
+                .collect();
             line.push(format!(
-                "n{n} ggml {:.3} ({gbs:.0} GB/s), u4 {:.3} ({:.3}x), u2 {:.3} ({:.3}x)",
+                "n{n} ggml {:.4} ({gbs:.0} GB/s), {}",
                 ms[0],
-                ms[1],
-                ms[0] / ms[1],
-                ms[2],
-                ms[0] / ms[2]
+                ours.join(", ")
             ));
         }
-        println!("{k}x{rows} ms: {}", line.join("; "));
+        println!("{k}x{rows} ms:\n  {}", line.join("\n  "));
     }
-    println!(
-        "all shapes and columns, ms: ggml {:.3}, u4 {:.3} ({:.3}x), u2 {:.3} ({:.3}x)",
-        total[0],
-        total[1],
-        total[0] / total[1],
-        total[2],
-        total[0] / total[2]
-    );
+    for (label, t) in [("Gemma shapes", &gemma), ("all shapes", &all)] {
+        let ours: Vec<String> = runs
+            .iter()
+            .zip(&t[1..cases])
+            .map(|(r, m)| format!("{} {m:.3} ({:.3}x)", name(r), t[0] / m))
+            .collect();
+        println!(
+            "{label}, columns 1-8, ms: ggml {:.3}, {}, best of each cell {:.3} ({:.3}x)",
+            t[0],
+            ours.join(", "),
+            t[cases],
+            t[0] / t[cases]
+        );
+    }
 }
