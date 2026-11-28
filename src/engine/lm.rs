@@ -1822,6 +1822,8 @@ pub enum LoadError {
 }
 
 pub struct LmEngine {
+    /// Build full ordering keys only for `--deterministic` waves.
+    deterministic_waves: bool,
     info: ModelInfo,
     tokenizer: Arc<Tokenizer>,
     /// `--mmproj`: what turns a request's images into tokens and rows.
@@ -1871,6 +1873,7 @@ impl Drop for LmEngine {
 
 /// A tokenized request waiting for the worker.
 struct Job {
+    wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
@@ -6462,6 +6465,7 @@ impl LmEngine {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         Ok(Self {
+            deterministic_waves: cfg.residency.deterministic && cfg.deterministic_gather.is_some(),
             info: ModelInfo {
                 id,
                 owned_by: "legion".into(),
@@ -6660,6 +6664,9 @@ impl LmEngine {
             Some(v) if !images.is_empty() => Some(v.encode(&prompt, images, || self.idle())?),
             _ => None,
         };
+        let wave_key = self
+            .deterministic_waves
+            .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
         let tools = match req.prompt {
             Prompt::Chat { tools, .. } => tools,
             Prompt::Text(_) => Vec::new(),
@@ -6670,6 +6677,7 @@ impl LmEngine {
             .then(|| self.compile_strict_tools(&tools))
             .flatten();
         Ok(Prepared {
+            wave_key,
             grammar,
             tool_grammar,
             prompt,
@@ -6711,6 +6719,7 @@ impl LmEngine {
                 Refused::Failed(EngineError::Internal("the engine is shutting down".into()))
             })?
             .send(Job {
+                wave_key: p.wave_key,
                 grammar: p.grammar,
                 tool_grammar: p.tool_grammar,
                 prompt: p.prompt,
@@ -6738,6 +6747,7 @@ impl LmEngine {
 
 /// A request [`LmEngine::prepare`] checked and tokenized, not yet queued.
 pub struct Prepared {
+    wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
@@ -7177,12 +7187,17 @@ impl Worker {
                     for job in &held[first..] {
                         self.prefetch_first(&job.prompt);
                     }
-                    waves::order(&mut held, |j| waves::WaveKey {
-                        prompt: j.media.as_ref().map_or(&j.prompt, |(_, key)| key),
-                        max_tokens: j.max_tokens,
-                        min_tokens: j.min_tokens,
-                        ignore_eos: j.ignore_eos,
-                    });
+                    waves::order(
+                        &mut held,
+                        |j| waves::WaveKey {
+                            prompt: j.media.as_ref().map_or(&j.prompt, |(_, key)| key),
+                            max_tokens: j.max_tokens,
+                            min_tokens: j.min_tokens,
+                            ignore_eos: j.ignore_eos,
+                            request: j.wave_key.as_deref(),
+                        },
+                        |j| j.wave_key.as_ref().and(j.sched.share_key),
+                    );
                     for job in held.drain(..) {
                         queue(&mut waiting, job);
                     }
