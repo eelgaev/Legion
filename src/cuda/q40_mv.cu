@@ -24,8 +24,8 @@
 // its 2 words of the 4 rows as two 16-byte loads (a lane pair 64 contiguous bytes, the CTA's
 // G pairs 64 G), their 4 scales as one 8-byte load, and the column's 4 activation ints once for
 // the 4 rows. Each product is ggml's own vec_dot_q4_0_q8_1_impl on the same ints and scales, so
-// every output has ggml's bits. PF: ggml's L2 prefetch of the weight 2 steps ahead (its DGX
-// Spark build has it).
+// every output has ggml's bits. U: steps whose weight loads a thread issues before it
+// multiplies them (a quarter of ggml's threads, so more loads in flight each).
 //
 // - `quantize`: x as Q8_1 blocks, ggml's quantize_q8_1 (quantize.cu, MIT) value for value: one
 //   thread per value, a warp per 32-value block, amax and sum by ggml's warp reductions,
@@ -95,7 +95,7 @@ __device__ __forceinline__ float q40_half(const uint32_t w, const int hi) {
 }
 
 // Rows 8 j + g (j = 0..3) of unit blockIdx.x / (8 / G) for N columns (see the file comment).
-template <int N, int NW, bool PF>
+template <int N, int NW, int U>
 __global__ void __launch_bounds__(MV_THREADS) mv(const legion_q40_mv p) {
     constexpr int G   = 8 / NW;      // values of g a CTA
     constexpr int BPI = 16 * NW;     // ggml's blocks_per_iter
@@ -123,33 +123,43 @@ __global__ void __launch_bounds__(MV_THREADS) mv(const legion_q40_mv p) {
         }
     }
 
-    for (int kbx = t / 2; kbx < nb; kbx += BPI) {
-        const int st = kbx >> 2;
-        const int bl = kbx & 3;
-        const uint4 * ch = wu + (int64_t) st * RP_CHUNK16;
-        if constexpr (PF) {
-            const int kpf = kbx + 2 * BPI;
-            if (kpf < nb) {
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(wu + (int64_t) (kpf >> 2) * RP_CHUNK16 + ((kpf & 3) * 8 + g) * 4 + 2 * h));
+    // U steps' weights loaded first (all in flight at once), then multiplied in step order.
+    for (int kb0 = t / 2; kb0 < nb; kb0 += U * BPI) {
+        uint4 a[U], b[U];
+        uint2 sc[U];
+#pragma unroll
+        for (int s = 0; s < U; s++) {
+            const int kbx = kb0 + s * BPI;
+            if (kbx < nb) {
+                const uint4 * ch = wu + (int64_t) (kbx >> 2) * RP_CHUNK16;
+                const int     o  = ((kbx & 3) * 8 + g) * 4 + 2 * h;
+                a[s]  = __ldg(ch + o);
+                b[s]  = __ldg(ch + o + 1);
+                sc[s] = __ldg((const uint2 *) ch + 256 + (kbx & 3) * 8 + g);
             }
         }
-        const uint4 a  = ch[(bl * 8 + g) * 4 + 2 * h];
-        const uint4 b  = ch[(bl * 8 + g) * 4 + 2 * h + 1];
-        const uint2 sc = ((const uint2 *) ch)[256 + bl * 8 + g];
-        const int   va[4] = { (int) a.x, (int) a.y, (int) a.z, (int) a.w };
-        const int   vb[4] = { (int) b.x, (int) b.y, (int) b.z, (int) b.w };
-        const float d4[4] = { q40_half(sc.x, 0), q40_half(sc.x, 1), q40_half(sc.y, 0), q40_half(sc.y, 1) };
 #pragma unroll
-        for (int c = 0; c < N; c++) {
-            const block_q8_1 * yb = y + (int64_t) c * nb + kbx;
-            const int * qs = (const int *) yb->qs;
-            // vec_dot_q4_0_q8_1's u for iqs 2 h: ints 2 h, 2 h + 4, 2 h + 1, 2 h + 5.
-            const int uu[4] = { qs[2 * h], qs[2 * h + QI4_0], qs[2 * h + 1], qs[2 * h + 1 + QI4_0] };
-            const half2 ds = yb->ds;
+        for (int s = 0; s < U; s++) {
+            const int kbx = kb0 + s * BPI;
+            if (kbx >= nb) {
+                break;
+            }
+            const int   va[4] = { (int) a[s].x, (int) a[s].y, (int) a[s].z, (int) a[s].w };
+            const int   vb[4] = { (int) b[s].x, (int) b[s].y, (int) b[s].z, (int) b[s].w };
+            const float d4[4] = { q40_half(sc[s].x, 0), q40_half(sc[s].x, 1), q40_half(sc[s].y, 0),
+                                  q40_half(sc[s].y, 1) };
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const int v[2] = { va[j], vb[j] };
-                acc[c][j] += vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, uu, d4[j], ds);
+            for (int c = 0; c < N; c++) {
+                const block_q8_1 * yb = y + (int64_t) c * nb + kbx;
+                const int * qs = (const int *) yb->qs;
+                // vec_dot_q4_0_q8_1's u for iqs 2 h: ints 2 h, 2 h + 4, 2 h + 1, 2 h + 5.
+                const int uu[4] = { qs[2 * h], qs[2 * h + QI4_0], qs[2 * h + 1], qs[2 * h + 1 + QI4_0] };
+                const half2 ds = yb->ds;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int v[2] = { va[j], vb[j] };
+                    acc[c][j] += vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, uu, d4[j], ds);
+                }
             }
         }
     }
@@ -187,9 +197,9 @@ __global__ void __launch_bounds__(MV_THREADS) mv(const legion_q40_mv p) {
 
 }  // namespace
 
-// The kernels: the quantization, then mv<N, NW, PF> at 1 + ((n - 1) * 3 + log2(NW) - 1) * 2 + !PF.
+// The kernels: the quantization, then mv<N, NW, U> at 1 + ((n - 1) * 3 + log2(NW) - 1) * 2 + (U == 2).
 #define LEGION_Q40_MV_NW(N, NW) \
-    reinterpret_cast<const void *>(&mv<N, NW, true>), reinterpret_cast<const void *>(&mv<N, NW, false>)
+    reinterpret_cast<const void *>(&mv<N, NW, 4>), reinterpret_cast<const void *>(&mv<N, NW, 2>)
 #define LEGION_Q40_MV_N(N) LEGION_Q40_MV_NW(N, 2), LEGION_Q40_MV_NW(N, 4), LEGION_Q40_MV_NW(N, 8)
 
 extern "C" const void * const legion_q40_mv_kernels[1 + 8 * 3 * 2] = {

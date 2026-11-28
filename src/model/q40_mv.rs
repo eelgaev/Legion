@@ -116,13 +116,13 @@ fn q8_1_bytes(k: i64, n: i64) -> usize {
 }
 
 /// `w @ x` (F32 `[rows, n]`) for a repacked `w` and an `x` that [`fits`] takes: `x` quantized
-/// as ggml's `quantize_q8_1`, then the matvec with ggml's warps ([`ggml_warps`]; `pf`: ggml's
-/// L2 prefetch two steps ahead).
+/// as ggml's `quantize_q8_1`, then the matvec with ggml's warps ([`ggml_warps`]; `deep`: 4
+/// steps of weight loads in flight a thread, else 2).
 pub fn mul_mat_repacked<'a>(
     ctx: &'a Context,
     w: Tensor<'a>,
     x: Tensor<'a>,
-    pf: bool,
+    deep: bool,
 ) -> Tensor<'a> {
     assert!(fits(w, x), "q40_mv: w {:?}, x {:?}", w.ne(), x.ne());
     let [k, n, _, _] = x.ne();
@@ -134,7 +134,7 @@ pub fn mul_mat_repacked<'a>(
         types::F32,
         [w.ne()[1], n, 1, 1],
         &[w, xq],
-        &[nw, i32::from(pf)],
+        &[nw, i32::from(deep)],
     )
 }
 
@@ -262,12 +262,12 @@ mod cuda {
         z: u32,
     }
 
-    /// Kernels of the table: the quantization, then `mv<N, NW, PF>`.
+    /// Kernels of the table: the quantization, then `mv<N, NW, U>`.
     const KERNELS: usize = 1 + 8 * 3 * 2;
 
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization, then
-        /// `mv<N, NW, PF>` at `1 + ((N - 1) * 3 + log2(NW) - 1) * 2 + !PF`.
+        /// `mv<N, NW, U>` at `1 + ((N - 1) * 3 + log2(NW) - 1) * 2 + (U == 2)`.
         static legion_q40_mv_kernels: [*const c_void; KERNELS];
         fn cudaLaunchKernel(
             func: *const c_void,
@@ -345,7 +345,7 @@ mod cuda {
                 return Err("q40_mv: blocks short".into());
             }
             let params = crate::ggml::external_params(dst);
-            let (nw, pf) = (params[0], params[1] != 0);
+            let (nw, deep) = (params[0], params[1] != 0);
             let lnw = match nw {
                 2 => 1,
                 4 => 2,
@@ -355,7 +355,7 @@ mod cuda {
             if !(1..=MAX_COLS).contains(&n) {
                 return Err(format!("q40_mv: {n} columns"));
             }
-            let kernel = 1 + ((n as usize - 1) * 3 + lnw - 1) * 2 + usize::from(!pf);
+            let kernel = 1 + ((n as usize - 1) * 3 + lnw - 1) * 2 + usize::from(!deep);
             let mut p = Params {
                 w: w.data as *const c_void,
                 rows: rows as i32,

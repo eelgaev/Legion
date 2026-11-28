@@ -233,7 +233,7 @@ fn gb10() -> Option<Backend> {
 
 /// On a GB10 the op on the repacked weight gives ggml-cuda's MMVQ product on the weight as
 /// loaded bit for bit, at Gemma 4 31B's and its MTP drafter's shapes and 1-8 columns, with and
-/// without the prefetch.
+/// 4 and 2 steps of loads in flight.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -252,7 +252,7 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
         for n in 1..=MAX_COLS {
             let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
             let ggml = ctx.mul_mat(w, x).as_output();
-            let ours = [true, false].map(|pf| mul_mat_repacked(&ctx, wr, x, pf).as_output());
+            let ours = [true, false].map(|deep| mul_mat_repacked(&ctx, wr, x, deep).as_output());
             graph.expand(ggml);
             ours.iter().for_each(|&o| graph.expand(o));
             cases.push((n, x, ggml, ours));
@@ -267,7 +267,7 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
         gpu.compute(&graph).unwrap();
         for (n, _, ggml, ours) in cases {
             let want = ggml.bytes();
-            for (o, pf) in ours.iter().zip(["prefetch", "no prefetch"]) {
+            for (o, depth) in ours.iter().zip(["4 steps", "2 steps"]) {
                 let diff = o
                     .bytes()
                     .chunks(4)
@@ -275,7 +275,7 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
                     .filter(|(a, b)| a != b)
                     .count();
                 if diff > 0 {
-                    println!("{k}x{rows}, {n} columns, {pf}: {diff} values differ");
+                    println!("{k}x{rows}, {n} columns, {depth}: {diff} values differ");
                     moved += 1;
                 }
                 checked += 1;
@@ -287,7 +287,7 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
 }
 
 /// The time per call of ggml's MMVQ (quantization + matvec) on the weight as loaded and of the
-/// op (with and without the prefetch) on the repacked weight, at Gemma 4 31B's shapes and 1-8
+/// op (4 and 2 steps of loads in flight) on the repacked weight, at Gemma 4 31B's shapes and 1-8
 /// columns: 16 calls a graph on two inputs in turn, over enough copies of the weight that they
 /// do not stay in L2 (as in a decode step), the best of 3 runs after a first.
 #[cfg(feature = "cuda")]
@@ -347,7 +347,7 @@ fn cuda_q40_mv_time() {
             }
             let gbs = bytes as f64 / ms[0] / 1e6;
             line.push(format!(
-                "n{n} ggml {:.3} ({gbs:.0} GB/s), pf {:.3} ({:.3}x), no pf {:.3} ({:.3}x)",
+                "n{n} ggml {:.3} ({gbs:.0} GB/s), u4 {:.3} ({:.3}x), u2 {:.3} ({:.3}x)",
                 ms[0],
                 ms[1],
                 ms[0] / ms[1],
@@ -358,7 +358,7 @@ fn cuda_q40_mv_time() {
         println!("{k}x{rows} ms: {}", line.join("; "));
     }
     println!(
-        "all shapes and columns, ms: ggml {:.3}, pf {:.3} ({:.3}x), no pf {:.3} ({:.3}x)",
+        "all shapes and columns, ms: ggml {:.3}, u4 {:.3} ({:.3}x), u2 {:.3} ({:.3}x)",
         total[0],
         total[1],
         total[0] / total[1],
