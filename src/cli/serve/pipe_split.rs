@@ -28,10 +28,13 @@ const PROMPTS: &[&str] = &[
     "Describe a walk through a forest in autumn, with attention to sounds and smells.",
 ];
 
-/// Why `cfg` does not measure a split (none when it does).
+const NEEDS_GROUPS: &str = "needs --pipeline-groups 2 or more";
+
+/// Why `cfg` does not measure a split (none when it does). Without `--pipeline-groups` only the
+/// loaded engine knows whether it runs groups ([`LmEngine::pipeline_groups`]).
 pub(super) fn skip_reason(cfg: &LmConfig) -> Option<&'static str> {
-    if cfg.pipeline_groups < 2 {
-        Some("needs --pipeline-groups 2 or more")
+    if cfg.pipeline_groups < 2 && !cfg.pipeline_groups_auto {
+        Some(NEEDS_GROUPS)
     } else if !drafts_with_mtp_head(&cfg.spec) {
         Some("needs the MTP head (--spec mtp)")
     } else if !cfg.layer_split.is_empty() {
@@ -111,8 +114,13 @@ pub(super) async fn load(cfg: LmConfig) -> anyhow::Result<LmEngine> {
         return load_once(cfg).await;
     }
     let engine = load_once(cfg.clone()).await?;
+    let groups = engine.pipeline_groups();
+    if groups < 2 {
+        tracing::warn!("--pipeline-mtp-split: {NEEDS_GROUPS}; the layer split stays as it is");
+        return Ok(engine);
+    }
     // Enough sequences that every group forms.
-    let seqs = (cfg.pipeline_groups * cfg.pipeline_min_group.max(1)).min(cfg.max_seqs);
+    let seqs = (groups * cfg.pipeline_min_group.max(1)).min(cfg.max_seqs);
     let started = Instant::now();
     let mut hint = None;
     for _ in 0..TRIES {

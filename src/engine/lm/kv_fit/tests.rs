@@ -116,6 +116,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         faults: Default::default(),
         pair: None,
         load_report: Default::default(),
+        pipeline_groups: 0,
         split_probe: None,
         _tier_plan: None,
     }

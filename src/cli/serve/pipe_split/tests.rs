@@ -21,6 +21,9 @@ fn measures_only_groups_with_the_mtp_head_and_no_given_split() {
     let mut cfg = mtp_groups();
     cfg.pipeline_groups = 0;
     assert!(skip_reason(&cfg).unwrap().contains("--pipeline-groups"));
+    // Left out: the loaded engine decides.
+    cfg.pipeline_groups_auto = true;
+    assert_eq!(skip_reason(&cfg), None);
     let mut cfg = mtp_groups();
     cfg.spec.kind = SpecKind::None;
     assert!(skip_reason(&cfg).unwrap().contains("MTP"));

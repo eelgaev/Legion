@@ -2412,6 +2412,9 @@ pub struct LmConfig {
     /// runs another's ([`crate::model::core::Executor::pipe_round`]; #415). 0 or 1: off (whole
     /// steps). Prompts being read run as whole steps: the groups drain first.
     pub pipeline_groups: usize,
+    /// With [`Self::pipeline_groups`] 0: the default groups where they are measured to pay
+    /// ([`pipe::default_groups`]; `legion serve` without `--pipeline-groups`). False: 0 is off.
+    pub pipeline_groups_auto: bool,
     /// Fewest decoding sequences per group in flight ([`Self::pipeline_groups`]); fewer
     /// sequences make fewer groups. Default [`DEFAULT_PIPELINE_MIN_GROUP`]; 1 lets four
     /// sequences run as four groups over four stages (#752).
@@ -2917,6 +2920,7 @@ impl LmConfig {
             ngram: Default::default(),
             split_batches: false,
             pipeline_groups: 0,
+            pipeline_groups_auto: false,
             pipeline_min_group: DEFAULT_PIPELINE_MIN_GROUP,
             pipeline_mtp_split: false,
             split_last_extra: 0.0,
@@ -3034,6 +3038,8 @@ pub struct LmEngine {
     /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
     pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
+    /// Decoding groups in flight, the default resolved ([`Self::pipeline_groups`]).
+    pipeline_groups: usize,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
     /// The loaded control vector, as requests see it ([`steering`]).
@@ -8315,7 +8321,28 @@ impl LmEngine {
                 cfg.pipeline_groups
             }
         } else if layout.stages.len() > 1 && cfg.tp <= 1 && !layout.glm_par {
-            cfg.pipeline_groups
+            let auto = pipe::default_groups(pipe::GroupsSetup {
+                asked: cfg.pipeline_groups,
+                auto: cfg.pipeline_groups_auto,
+                flash_next: exec.model().hp.arch.name() == "qwen4exp"
+                    && crate::model::qwen4::is_flash_next(&exec.model().hp),
+                mtp: drafts_with_mtp_head(&cfg.spec),
+                volta: (stage_cuda(&layout).into_iter())
+                    .all(|d| crate::hw::per_device::cc(d) == Some((7, 0))),
+                cache: mode == ExpertMode::Cache,
+                pair_tp: cfg.pair_tp,
+                stages: layout.stages.len(),
+                slo: cfg.slo.is_on(),
+                on_demand: cfg.kv_admission == KvAdmission::OnDemand,
+            });
+            if auto != cfg.pipeline_groups {
+                tracing::info!(
+                    groups = auto,
+                    "decoding groups in flight over the 4 V100 stages by default \
+                     (--pipeline-groups 1 turns them off)"
+                );
+            }
+            auto
         } else {
             0
         };
@@ -10264,6 +10291,7 @@ impl LmEngine {
             faults,
             pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
+            pipeline_groups,
             split_probe,
             control_vector,
             conv_tier: conv_handle,
@@ -10307,6 +10335,12 @@ impl LmEngine {
     #[cfg(test)]
     pub(crate) fn recent_prompts(&self) -> Option<&RecentPrompts> {
         self.recent.as_deref()
+    }
+
+    /// The decoding groups the engine runs: [`LmConfig::pipeline_groups`], or the default that
+    /// [`LmConfig::pipeline_groups_auto`] chose. Below 2: whole steps.
+    pub fn pipeline_groups(&self) -> usize {
+        self.pipeline_groups
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -11498,8 +11532,10 @@ impl Worker {
             self.verify_warming_changed();
             // `on-demand`, and replies without a limit: room for the decoding sequences' next
             // step, victims preempted.
-            if self.on_demand() || decoding.iter().any(|s| s.open_ended) {
-                if let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting) {
+            if self.on_demand() || decoding.iter().chain(pipe.seqs()).any(|s| s.open_ended) {
+                if let Err(e) =
+                    self.make_room(&mut pipe, &mut decoding, &mut prefilling, &mut waiting)
+                {
                     self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
                 }
             } else {

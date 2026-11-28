@@ -13,6 +13,16 @@ use crate::spec::{SpecConfig, SpecKind};
 const CTX: usize = 256;
 
 fn load(dir: &std::path::Path, spec: SpecConfig, kv_tokens: usize) -> LmEngine {
+    load_groups(dir, spec, kv_tokens, 0)
+}
+
+/// With `groups` above 1: two stages and that many decoding groups in flight.
+fn load_groups(
+    dir: &std::path::Path,
+    spec: SpecConfig,
+    kv_tokens: usize,
+    groups: usize,
+) -> LmEngine {
     let path = dir.join("tiny.gguf");
     let cfg = TinyConfig {
         seed: 7,
@@ -28,6 +38,8 @@ fn load(dir: &std::path::Path, spec: SpecConfig, kv_tokens: usize) -> LmEngine {
         use_ref: true,
         spec,
         kv_cache_tokens: Some(kv_tokens),
+        layer_split: if groups > 1 { vec![1] } else { vec![] },
+        pipeline_groups: groups,
         ..LmConfig::new(path, DeviceChoice::Cpu)
     })
     .unwrap()
@@ -134,5 +146,34 @@ async fn replies_with_a_limit_keep_their_reservation() {
     assert!(replies[0].1.completion_tokens > 200);
     for (_, usage) in &replies[1..] {
         assert_eq!(usage.completion_tokens, 200);
+    }
+}
+
+/// With decoding groups in flight a reply without a limit grows too, instead of reserving the
+/// whole context: in a pool of two contexts all four run at once, and where it runs short the
+/// groups drain, one is preempted, and every reply ends with the text it has alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_grow_in_groups_in_flight() {
+    for spec in [SpecConfig::default(), mtp()] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut alone = Vec::new();
+        {
+            let e = load_groups(dir.path(), spec.clone(), 8 * CTX, 2);
+            for p in PROMPTS {
+                alone.push(run(&e, p, REST_OF_CONTEXT).await.0);
+            }
+            let all = PROMPTS.map(|p| run(&e, p, REST_OF_CONTEXT));
+            for ((text, _), alone) in futures::future::join_all(all).await.iter().zip(&alone) {
+                assert_eq!(text, alone);
+            }
+            assert_eq!(e.stats().preemptions, 0);
+        }
+        let e = load_groups(dir.path(), spec, 2 * CTX, 2);
+        let all = PROMPTS.map(|p| run(&e, p, REST_OF_CONTEXT));
+        let together = futures::future::join_all(all).await;
+        assert!(e.stats().preemptions > 0, "they ran one after another");
+        for ((text, _), alone) in together.iter().zip(&alone) {
+            assert_eq!(text, alone);
+        }
     }
 }

@@ -59,6 +59,10 @@ impl<'t> Pipe<'t> {
         self.groups.iter().flat_map(|g| g.seqs.iter())
     }
 
+    pub(super) fn seqs_mut(&mut self) -> impl Iterator<Item = &mut Seq<'t>> {
+        self.groups.iter_mut().flat_map(|g| g.seqs.iter_mut())
+    }
+
     /// Every sequence of the groups, which are gone (after a failure).
     pub(super) fn take_all(&mut self) -> Vec<Seq<'t>> {
         self.ready.clear();
@@ -105,6 +109,44 @@ impl<'t> Pipe<'t> {
 /// one-sequence step). Three sequences with MTP gained (95 vs 79: three groups instead of
 /// whole steps).
 pub const DEFAULT_MIN_GROUP: usize = 2;
+
+/// What [`default_groups`] looks at.
+pub(super) struct GroupsSetup {
+    /// `--pipeline-groups` as given (0 when not).
+    pub asked: usize,
+    /// Whether it was left out (`legion serve`), so a default may apply.
+    pub auto: bool,
+    /// The model is Qwen3.8-Flash-Next (not a smaller `qwen4exp`).
+    pub flash_next: bool,
+    /// It drafts with its MTP head (`--spec mtp`).
+    pub mtp: bool,
+    /// Every stage's GPU is a V100.
+    pub volta: bool,
+    /// The routed experts live in the expert cache (`--experts cache`).
+    pub cache: bool,
+    /// `--pair-tp` is on (groups' steps do not pair the GPUs).
+    pub pair_tp: bool,
+    /// Layer-split stages (GPUs).
+    pub stages: usize,
+    /// `--itl-target` / `--ttft-target` are on (they need whole steps).
+    pub slo: bool,
+    /// `--kv-admission on-demand` (groups fall back to `reserve`).
+    pub on_demand: bool,
+}
+
+/// The groups in flight to run: `asked` when `--pipeline-groups` is given (or the default does
+/// not apply), else 4 for Qwen3.8-Flash-Next with MTP over 4 V100 stages with the expert cache
+/// (#814): on an AC922 with the record command, deterministic decode at 4 users 93 -> 134
+/// tok/s and at 16 users 142 -> 250, one user the same (groups need 2 sequences each, so up to
+/// three users run whole steps). Not where the user asked for something groups do not run with.
+pub(super) fn default_groups(s: GroupsSetup) -> usize {
+    let measured = s.flash_next && s.mtp && s.volta && s.cache && s.stages == 4;
+    if s.asked == 0 && s.auto && measured && !s.slo && !s.on_demand && !s.pair_tp {
+        4
+    } else {
+        s.asked
+    }
+}
 
 /// Groups `n` decoding sequences run as with `--pipeline-groups n_groups` and
 /// `--pipeline-min-group min_group`: as many as asked, each at least `min_group` sequences
@@ -247,7 +289,7 @@ impl Worker {
 
     /// Lets every group's step in flight finish, then gives their sequences back to
     /// `decoding` in slots `0..`.
-    fn pipe_drain<'t>(
+    pub(super) fn pipe_drain<'t>(
         &mut self,
         pipe: &mut Pipe<'t>,
         decoding: &mut Vec<Seq<'t>>,

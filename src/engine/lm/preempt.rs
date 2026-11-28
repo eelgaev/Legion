@@ -29,7 +29,8 @@
 //! [`REST_OF_CONTEXT`](crate::engine::REST_OF_CONTEXT), #1529) grows under `reserve` too: its
 //! admission reserves [`OPEN_ENDED_RESERVE`] tokens past the prompt, not the whole context, and
 //! once its reply has used them its blocks grow as under `on-demand`. When the pool runs short,
-//! only such requests are preempted; one with a limit keeps its whole reservation.
+//! only such requests are preempted; one with a limit keeps its whole reservation. With decoding
+//! groups in flight (`--pipeline-groups`) the groups are drained first, then a victim leaves.
 //!
 //! Recompute, not swap: the prompt steps that rebuild the cache are the engine's fastest path,
 //! and they need no host copy of the blocks or the states. A victim's greedy output is the
@@ -40,6 +41,7 @@
 use std::cmp::Reverse;
 use std::time::Instant;
 
+use super::pipe::Pipe;
 use super::stream::Outbox;
 use super::{FinishReason, Job, KV_BLOCK, Placement, Pool, Seq, Worker, kv_fit};
 use crate::engine::queue::{SchedulingPolicy, Ticket, WaitQueue};
@@ -168,10 +170,10 @@ impl Worker {
         self.kv_admission == KvAdmission::OnDemand
     }
 
-    /// Whether a sequence can take blocks past its reservation: not with decoding groups in
-    /// flight or KV slots ([`resolve`]), where every request reserves its whole length.
+    /// Whether a sequence can take blocks past its reservation: not with KV slots ([`resolve`]),
+    /// where every request reserves its whole length.
     pub(super) fn can_grow(&self) -> bool {
-        self.pipeline_groups <= 1 && self.exec.kv_slot_blocks() == 0
+        self.exec.kv_slot_blocks() == 0
     }
 
     /// The blocks admission reserves for a prompt of `len` tokens whose whole length needs
@@ -200,30 +202,26 @@ impl Worker {
     /// `on-demand`, or with replies without a limit, before admission (see the module docs): tops up the decoding sequences'
     /// reservations for their next step, preempting victims into `waiting` while the pool is
     /// short. Decoding sequences hold state slots `0..` in order (whole steps).
+    ///
+    /// Sequences in groups in flight (`pipe`) grow there. Only when the pool is too short for
+    /// that are the groups drained into `decoding`, which a victim can leave; they form again
+    /// at a later step.
     pub(super) fn make_room<'t>(
         &mut self,
+        pipe: &mut Pipe<'t>,
         decoding: &mut Vec<Seq<'t>>,
         prefilling: &mut Vec<Seq<'t>>,
         waiting: &mut WaitQueue<Waiting<'t>>,
     ) -> Result<(), String> {
+        if pipe.is_active() {
+            let want = pipe.seqs().map(|s| self.top_up(s)).sum();
+            if !self.free_cached(want) {
+                self.pipe_drain(pipe, decoding)?;
+            }
+        }
         loop {
-            let want: usize = decoding.iter().map(|s| self.top_up(s)).sum();
-            if want <= self.unreserved() {
-                break;
-            }
-            let short = want - self.unreserved();
-            if let Some(radix) = &mut self.radix {
-                radix.evict(&mut self.pool, short as u32);
-            }
-            while want > self.unreserved() && self.evict_warm() {}
-            // A finished chat's saved state holds its partly filled last block, as in
-            // `Worker::place`.
-            if want > self.unreserved() {
-                for b in self.saved.drop_tails(None) {
-                    self.pool.decref(b);
-                }
-            }
-            if want <= self.unreserved() {
+            let want = decoding.iter().map(|s| self.top_up(s)).sum();
+            if self.free_cached(want) {
                 break;
             }
             let policy = self.scheduling;
@@ -255,14 +253,36 @@ impl Worker {
                     .map_err(|e| e.to_string())?;
             }
         }
-        for seq in decoding.iter_mut() {
+        for seq in decoding.iter_mut().chain(pipe.seqs_mut()) {
             let add = self.top_up(seq).min(self.unreserved());
             seq.reserved += add;
             self.reserved += add;
         }
         let all = self.on_demand();
-        self.kv_keep = decoding.iter().filter(|s| all || s.open_ended).count();
+        let growing = (decoding.iter().chain(pipe.seqs())).filter(|s| all || s.open_ended);
+        self.kv_keep = growing.count();
         Ok(())
+    }
+
+    /// Whether `want` blocks are unreserved, after what finished chats left in the cache made
+    /// room for them as far as needed.
+    fn free_cached(&mut self, want: usize) -> bool {
+        let short = want.saturating_sub(self.unreserved());
+        if short == 0 {
+            return true;
+        }
+        if let Some(radix) = &mut self.radix {
+            radix.evict(&mut self.pool, short as u32);
+        }
+        while want > self.unreserved() && self.evict_warm() {}
+        // A finished chat's saved state holds its partly filled last block, as in
+        // `Worker::place`.
+        if want > self.unreserved() {
+            for b in self.saved.drop_tails(None) {
+                self.pool.decref(b);
+            }
+        }
+        want <= self.unreserved()
     }
 
     /// Takes `seq` out of the batch: frees its cache, ring and slot and requeues it with what
