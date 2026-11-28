@@ -36,8 +36,32 @@ fn tokenizer(special: &[&str], plain: &[&str], pre: &str) -> Tokenizer {
     Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap()
 }
 
+/// A Qwen3.5 vocabulary's control tokens (Fara1.5's): `<think>`/`</think>`, and both
+/// `<|im_end|>` and `<|endoftext|>`.
+fn qwen() -> Tokenizer {
+    tokenizer(
+        &[
+            "<|endoftext|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+        ],
+        &["Ċ", "a", "answer"],
+        "qwen2",
+    )
+}
+
 fn id(tok: &Tokenizer, t: &str) -> u32 {
     tok.token_id(t).unwrap_or_else(|| panic!("no token {t:?}"))
+}
+
+/// The `--stop-on-reasoning-close` markers of `tok`'s format.
+fn marks(tok: &Tokenizer) -> (u32, u32) {
+    (ChatFormat::detect(tok).with_reasoning_stop(true))
+        .reasoning_stop()
+        .unwrap()
 }
 
 /// The tokens of `reply` a sequence keeps before it ends, and whether it ended.
@@ -55,7 +79,7 @@ fn run(stop: &mut ReasoningStop, reply: &[u32]) -> (Vec<u32>, bool) {
 
 #[test]
 fn off_by_default_and_on_for_think_tags() {
-    let tok = shipped("ggml-vocab-qwen35.gguf");
+    let tok = qwen();
     let format = ChatFormat::detect(&tok);
     assert_eq!(format.reasoning_stop(), None);
     assert_eq!(
@@ -69,9 +93,9 @@ fn off_by_default_and_on_for_think_tags() {
 }
 
 #[test]
-fn endoftext_already_ends_a_qwen35_reply() {
+fn endoftext_already_ends_a_qwen_reply() {
     // Fara1.5 ends a reply with `</think><|endoftext|>`: the second one is a stop token anyway.
-    let tok = shipped("ggml-vocab-qwen35.gguf");
+    let tok = qwen();
     let stops = ChatFormat::detect(&tok).stop_tokens(&tok);
     assert!(stops.contains(&id(&tok, "<|endoftext|>")));
     assert!(stops.contains(&id(&tok, "<|im_end|>")));
@@ -80,19 +104,16 @@ fn endoftext_already_ends_a_qwen35_reply() {
 
 #[test]
 fn thinking_on_ends_on_the_second_close() {
-    let tok = shipped("ggml-vocab-qwen35.gguf");
-    let marks = (ChatFormat::detect(&tok).with_reasoning_stop(true))
-        .reasoning_stop()
-        .unwrap();
+    let tok = qwen();
     let close = id(&tok, "</think>");
-    let hello = tok.encode_with("Hello! How can I help?", false, false);
+    let hello = vec![id(&tok, "answer"), id(&tok, "Ċ")];
     let mut reply = hello.clone();
     reply.push(close);
     reply.extend(&hello);
     reply.push(close);
     reply.extend(&hello);
     // The prompt opened `<think>\n`.
-    let mut stop = ReasoningStop::new(marks, true);
+    let mut stop = ReasoningStop::new(marks(&tok), true);
     let (kept, ended) = run(&mut stop, &reply);
     assert!(ended);
     let mut want = hello.clone();
@@ -103,55 +124,37 @@ fn thinking_on_ends_on_the_second_close() {
 
 #[test]
 fn thinking_off_ends_on_any_close() {
-    let tok = shipped("ggml-vocab-qwen35.gguf");
-    let marks = (ChatFormat::detect(&tok).with_reasoning_stop(true))
-        .reasoning_stop()
-        .unwrap();
+    let tok = qwen();
     let close = id(&tok, "</think>");
-    let hello = tok.encode_with("Hello!", false, false);
+    let hello = vec![id(&tok, "answer"), id(&tok, "Ċ")];
     let mut reply = hello.clone();
     reply.push(close);
     reply.extend(&hello);
     // The template closed an empty think block.
-    let mut stop = ReasoningStop::new(marks, false);
+    let mut stop = ReasoningStop::new(marks(&tok), false);
     assert_eq!(run(&mut stop, &reply), (hello, true));
 }
 
 #[test]
 fn reasoning_the_model_opens_closes_without_ending() {
-    let tok = shipped("ggml-vocab-qwen35.gguf");
-    let marks = (ChatFormat::detect(&tok).with_reasoning_stop(true))
-        .reasoning_stop()
-        .unwrap();
-    let (open, close) = marks;
-    let a = tok.encode_with("a", false, false);
+    let tok = qwen();
+    let (open, close) = marks(&tok);
+    let a = id(&tok, "a");
     // Thinking in content, twice (interleaved thinking after a tool call), then a stray close.
-    let mut reply = vec![open];
-    reply.extend(&a);
-    reply.push(close);
-    reply.extend(&a);
-    reply.push(open);
-    reply.extend(&a);
-    reply.push(close);
-    reply.extend(&a);
-    let natural = reply.clone();
-    reply.push(close);
-    reply.extend(&a);
-    let mut stop = ReasoningStop::new(marks, false);
-    assert_eq!(run(&mut stop, &reply), (natural, true));
+    let natural = vec![open, a, close, a, open, a, close, a];
+    let mut reply = natural.clone();
+    reply.extend([close, a]);
+    let mut stop = ReasoningStop::new((open, close), false);
+    assert_eq!(run(&mut stop, &reply), (natural.clone(), true));
     // A reply with no stray close keeps every token.
-    let mut stop = ReasoningStop::new(marks, false);
-    let (kept, ended) = run(&mut stop, &reply[..reply.len() - 1 - a.len()]);
-    assert!(!ended);
-    assert_eq!(kept.len(), reply.len() - 1 - a.len());
+    let mut stop = ReasoningStop::new((open, close), false);
+    assert_eq!(run(&mut stop, &natural), (natural.clone(), false));
 }
 
 #[test]
 fn gemma4_follows_its_channel() {
     let tok = shipped("ggml-vocab-gemma-4.gguf");
-    let marks = (ChatFormat::detect(&tok).with_reasoning_stop(true))
-        .reasoning_stop()
-        .unwrap();
+    let marks = marks(&tok);
     assert_eq!(marks, (id(&tok, "<|channel>"), id(&tok, "<channel|>")));
     let (open, close) = marks;
     let thought = tok.encode_with("thought", false, false);
