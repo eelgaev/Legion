@@ -18,7 +18,7 @@ const COLS: [i64; 13] = [9, 10, 11, 12, 13, 14, 15, 16, 32, 64, 128, 256, 511];
 
 #[test]
 fn fits_shapes() {
-    let ctx = Context::new(16, 16);
+    let ctx = Context::new(32, 0);
     let w = ctx.new_tensor(types::Q4_0, &[512, 256]);
     let x = |k: i64, n: i64| ctx.new_tensor(types::F32, &[k, n]);
     assert!(fits(w, x(512, 9), 48));
