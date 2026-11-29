@@ -161,6 +161,10 @@ struct legion_paged_attn {
     int32_t * oq;
     float * od;
     int32_t oq_npad;
+    // > 0 (the warp-pair kernel, F16 caches, sm_90+, #1161): at each key tile it prefetches the
+    // tile this many tiles on into L2 (sm80/paged_attn_pair.cuh's l2_ahead). The same bits
+    // either way. Picked on the Rust side (paged::d512_ahead_for); every other kernel ignores it.
+    int32_t ahead;
 };
 
 enum { LEGION_KV_F16 = 0, LEGION_KV_Q8_0 = 1, LEGION_KV_Q4_0 = 2 };

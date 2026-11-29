@@ -45,3 +45,9 @@ fn four_tokens_a_cta_keep_the_bits() {
 fn the_default_pick_keeps_the_bits() {
     same_bits("auto");
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_l2_prefetch_ahead_keeps_the_bits() {
+    same_bits("pair2a2");
+}

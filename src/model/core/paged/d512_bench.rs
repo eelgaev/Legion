@@ -13,12 +13,27 @@ use crate::model::core::KvPool;
 
 /// The kernel choices: `main` (`paged_prefill_mma`), `auto` ([`d512_pair_tokens`]' pick), `pair`
 /// / `pair2` / `pair1` (the pair kernel at 4 / 2 / 1 tokens a CTA for every group, #1161), `split`
-/// (over the key blocks).
-pub const KERNELS: [&str; 6] = ["main", "auto", "pair", "pair2", "pair1", "split"];
+/// (over the key blocks); a pair choice with `a<n>` on it (`pair2a4`, `autoa0`) prefetches its
+/// keys `n` tiles ahead into L2 (0: not; [`set_d512_ahead_here`], #1161).
+pub const KERNELS: [&str; 11] = [
+    "main", "auto", "pair", "pair2", "pair1", "pair2a1", "pair2a2", "pair2a4", "pair2a8", "autoa0",
+    "split",
+];
+
+/// `kernel`'s name without its prefetch distance (`pair2a4`: `pair2`), and the distance in key
+/// tiles if it names one.
+pub fn ahead(kernel: &str) -> (&str, Option<i32>) {
+    match kernel.rfind('a') {
+        Some(i) if i > 0 && kernel[i + 1..].parse::<i32>().is_ok() => {
+            (&kernel[..i], kernel[i + 1..].parse().ok())
+        }
+        _ => (kernel, None),
+    }
+}
 
 /// `kernel`'s [`set_d512_pair_here`] mode, `None` for `split` or a name not in [`KERNELS`].
 pub fn mode(kernel: &str) -> Option<i32> {
-    match kernel {
+    match ahead(kernel).0 {
         "main" => Some(0),
         "auto" => Some(-1),
         "pair" => Some(4),
@@ -30,7 +45,7 @@ pub fn mode(kernel: &str) -> Option<i32> {
 
 /// Whether `kernel` runs `g` on the pair kernel on a GPU of `sms` SMs.
 pub fn on_pair(g: &Group, kernel: &str, sms: usize) -> bool {
-    match kernel {
+    match ahead(kernel).0 {
         "auto" => d512_pair_tokens(g.n_tok, g.n_past.len(), g.heads.2, sms) > 0,
         "pair" | "pair2" | "pair1" => true,
         _ => false,
@@ -58,8 +73,10 @@ pub fn run(
         _ => mode(kernel).unwrap_or_else(|| panic!("no kernel {kernel}; one of {KERNELS:?}")),
     };
     set_d512_pair_here(Some(mode));
+    set_d512_ahead_here(ahead(kernel).1);
     let out = op(backend, kv, g, scratch, reps, rounds);
     set_d512_pair_here(None);
+    set_d512_ahead_here(None);
     out
 }
 

@@ -54,6 +54,36 @@ template <int D, int P = 4> struct Shape {
 __device__ __forceinline__ void pair_sync(int id) {
     asm volatile("bar.sync %0, 64;\n" ::"r"(id) : "memory");
 }
+
+// Key tile i's K and V rows of kv head kvh (an F16 cache), keys before k_end, into L2: one bulk
+// prefetch of a row's D halves per thread (p.ahead, #1161). sm_90+ only; it reads and writes
+// nothing, so the bits do not change.
+template <int D>
+__device__ __forceinline__ void l2_ahead(const legion_paged_attn & p, const Walk & wk, int i, int kvh, int k_end, int nt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (i >= wk.i1) {
+        return;
+    }
+    const int k0 = wk.block(i) * BLK;
+    const char * kb = wk.cells(p.k, p.k_stage, i, p.k_cell);
+    const char * vb = wk.cells(p.v, p.v_stage, i, p.v_cell);
+    const int64_t e0 = head_at<D, false>(p, kvh);
+    for (int x = threadIdx.x; x < 2 * BLK; x += nt) {
+        const int r = x % BLK;
+        if (k0 + r < k_end) {
+            const char * a = (x < BLK ? kb : vb) + ((int64_t) r * p.kv_row + e0) * (int64_t) sizeof(half);
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a), "r"(D * (int) sizeof(half)) : "memory");
+        }
+    }
+#else
+    (void) p;
+    (void) wk;
+    (void) i;
+    (void) kvh;
+    (void) k_end;
+    (void) nt;
+#endif
+}
 #endif
 
 template <int D, int G, int P>
@@ -194,6 +224,15 @@ __global__ void __launch_bounds__(Shape<D, P>::NW * 32, 1) paged_prefill_pair(co
         issue(j);
     }
     prefetch_walk(p, wk, NW * 32);
+    // L2 prefetch p.ahead key tiles ahead of the one being read (F16 caches, 2 tokens a CTA):
+    // tiles 1 to ahead - 1 now, tile wi + ahead at tile wi's first chunk. Off by default (it
+    // costs ~20%), but with this branch in the loop ptxas schedules the 2-token kernel ~7% faster
+    // on a GB10 (CUDA 13.0, sm_121) than without it, so it stays. 4 tokens a CTA ran ~2.5%
+    // slower with it, so 1 and 4 tokens a CTA leave it out at compile time.
+    const int ahead = P == 2 && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 ? p.ahead : 0;
+    for (int a = 1; a < ahead; a++) {
+        l2_ahead<D>(p, wk, wk.i0 + a, kvh, k_end, NW * 32);
+    }
     int j = 0;
     for (int wi = wk.i0; wi < wk.i1; wi++) {
         const int k0 = wk.block(wi) * BLK;
@@ -208,6 +247,9 @@ __global__ void __launch_bounds__(Shape<D, P>::NW * 32, 1) paged_prefill_pair(co
             asm volatile("cp.async.wait_group %0;\n" ::"n"(NS - 2));
             __syncthreads();
             issue(j + NS - 1);
+            if (part == 0 && ahead > 0) {
+                l2_ahead<D>(p, wk, wi + ahead, kvh, k_end, NW * 32);
+            }
             if (!active) {
                 continue;
             }

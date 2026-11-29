@@ -307,6 +307,34 @@ fn d512_prefetch_for(d512_pair: i32, n_seqs: usize) -> i32 {
     i32::from(on)
 }
 
+thread_local! {
+    /// The calling thread's L2 prefetch distance ([`set_d512_ahead_here`]).
+    static AHEAD_HERE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The warp-pair kernel's L2 prefetch distance in key tiles for the calling thread's launches
+/// (benches), for every group it runs on an F16 cache (0: none); `None` follows the default
+/// again ([`d512_ahead_for`]).
+pub fn set_d512_ahead_here(tiles: Option<i32>) {
+    AHEAD_HERE.with(|c| c.set(tiles));
+}
+
+/// The default L2 prefetch distance of the warp-pair kernel, in key tiles ([`d512_ahead_for`]).
+#[cfg(feature = "cuda")]
+const D512_AHEAD: i32 = 0;
+
+/// The launch's `ahead` (#1161): where the group runs on the warp-pair kernel (`d512_pair` > 0;
+/// the kernel uses it at 2 tokens a CTA only) over an F16 cache, the key tile this many tiles on
+/// goes into L2 at each tile
+/// ([`set_d512_ahead_here`], else [`D512_AHEAD`]). The same bits either way.
+#[cfg(feature = "cuda")]
+fn d512_ahead_for(d512_pair: i32, f16: bool) -> i32 {
+    if d512_pair == 0 || !f16 {
+        return 0;
+    }
+    AHEAD_HERE.with(|c| c.get()).unwrap_or(D512_AHEAD).max(0)
+}
+
 /// The wide-grid kernel's choice for the calling thread's launches (benches): `Some(0)`
 /// `paged_prefill_mma`, `Some(1)` the pair kernel and `Some(2)` the quad kernel for every group
 /// they cover (`Some(3)` the quad kernel without its page prefetch), `Some(-1)`
@@ -1236,6 +1264,9 @@ struct LaunchParams {
     od: *mut f32,
     /// Its padded columns ([`crate::model::q40_mm::n_padded`]).
     oq_npad: i32,
+    /// > 0: the warp-pair kernel prefetches the key tile this many tiles on into L2 at each tile
+    /// ([`d512_ahead_for`]).
+    ahead: i32,
 }
 
 /// The kernels' code for a cache type (`LEGION_KV_*` in paged_attn.cu), if they read it.
@@ -1593,6 +1624,7 @@ unsafe fn cuda_paged_attn_launches(
         oq: std::ptr::null_mut(),
         od: std::ptr::null_mut(),
         oq_npad: 0,
+        ahead: 0,
     };
     if let Some(buf) = o.quant {
         // The blocks (32 bytes a block of 32 values), then the scales (4 bytes a block).
@@ -1638,6 +1670,7 @@ unsafe fn cuda_paged_attn_launches(
         p.max_split,
     );
     p.prefetch = d512_prefetch_for(p.d512_pair, o.n_seqs);
+    p.ahead = d512_ahead_for(p.d512_pair, k_type == 0 && v_type == 0);
     // Under the fixed split, verify_grid > 0 runs the runs on the quad kernel (the same bits as
     // paged_prefill_mma's split), so the pick is made as for the unsplit group.
     p.verify_grid = verify_grid_for(

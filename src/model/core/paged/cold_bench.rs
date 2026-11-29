@@ -127,7 +127,10 @@ fn flush_nodes<'a>(
 /// The kernels a cold run takes at heads of `d` ([`pick`]).
 pub fn kernels(d: usize) -> &'static [&'static str] {
     if d == 512 {
-        &["main", "mma", "auto", "pair", "pair2", "pair1"]
+        &[
+            "main", "mma", "auto", "pair", "pair2", "pair1", "pair2a1", "pair2a2", "pair2a4",
+            "pair2a8", "autoa0",
+        ]
     } else {
         &["main", "mma", "auto", "pair", "quad", "quad0"]
     }
@@ -138,6 +141,7 @@ pub fn kernels(d: usize) -> &'static [&'static str] {
 pub fn pick(d: usize, kernel: &str) {
     if kernel.is_empty() {
         set_d512_pair_here(None);
+        super::set_d512_ahead_here(None);
         set_qm_prefill_here(None);
         grid_bench::set_here("");
         return;
@@ -149,6 +153,7 @@ pub fn pick(d: usize, kernel: &str) {
     );
     if d == 512 {
         set_d512_pair_here(Some(super::d512_bench::mode(kernel).unwrap_or(0)));
+        super::set_d512_ahead_here(super::d512_bench::ahead(kernel).1);
     } else if kernel == "mma" {
         grid_bench::set_here("main");
         set_qm_prefill_here(Some(false));
