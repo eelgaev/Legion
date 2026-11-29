@@ -8,7 +8,7 @@ use crate::model::core::mmq_preq::tests::noise;
 
 /// Gemma 4 31B's matmul weights, `[k, rows]`: FFN gate / up, FFN down, the local attention's
 /// q and out, k / v, the global attention's q and out, its k.
-const GEMMA: [(i64, i64); 8] = [
+pub(crate) const GEMMA: [(i64, i64); 8] = [
     (5376, 21504),
     (21504, 5376),
     (5376, 8192),
@@ -21,7 +21,7 @@ const GEMMA: [(i64, i64); 8] = [
 
 /// Its MTP drafter's: attention q (local, global), out (local, global), FFN gate / up, FFN down,
 /// the post- and pre-projections.
-const MTP: [(i64, i64); 7] = [
+pub(crate) const MTP: [(i64, i64); 7] = [
     (1024, 8192),
     (1024, 16384),
     (8192, 1024),
@@ -32,7 +32,7 @@ const MTP: [(i64, i64); 7] = [
 ];
 
 /// A Q4_0 matrix of `rows` rows of `k` values: random nibbles, scales in [0.002, 0.012).
-fn q4_0_matrix(k: usize, rows: usize, seed: u64) -> Vec<u8> {
+pub(crate) fn q4_0_matrix(k: usize, rows: usize, seed: u64) -> Vec<u8> {
     let blocks = k * rows / QK;
     let qs = noise(blocks * 16, seed);
     let ds = noise(blocks, seed + 1);
@@ -49,7 +49,7 @@ fn q4_0_matrix(k: usize, rows: usize, seed: u64) -> Vec<u8> {
 }
 
 /// Inputs over several magnitudes, an all-zero column and one of tiny values.
-fn input(k: usize, n: usize, seed: u64) -> Vec<f32> {
+pub(crate) fn input(k: usize, n: usize, seed: u64) -> Vec<f32> {
     let mut x: Vec<f32> = noise(k * n, seed)
         .iter()
         .enumerate()
@@ -79,6 +79,20 @@ fn ggml_warps_at_gemma_shapes() {
     for n in 5..=8 {
         assert_eq!(ggml_warps(21504, n), 2);
         assert_eq!(ggml_warps(5376, n), 2);
+    }
+}
+
+/// One step in flight only where a thread has at most one: the k = 1024 MTP shapes.
+#[test]
+fn variant_for_gemma_shapes() {
+    for (k, _) in GEMMA {
+        for n in 1..=MAX_COLS {
+            assert_eq!(variant_for(k, n), 0, "k {k}, {n} columns");
+        }
+    }
+    for n in 1..=MAX_COLS {
+        assert_eq!(variant_for(1024, n), 1, "{n} columns");
+        assert_eq!(variant_for(10752, n), 0, "{n} columns");
     }
 }
 
@@ -177,7 +191,7 @@ fn cpu_mul_mat_is_the_dequantized_product() {
             .new_tensor(types::Q4_0, &[k as i64, rows as i64])
             .as_input();
         let xt = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
-        let y = mul_mat_repacked(&ctx, w, xt, 0, false).as_output();
+        let y = mul_mat_repacked_as(&ctx, w, xt, 0, false).as_output();
         let mut graph = ctx.new_graph(16);
         graph.expand(y);
         let mut backend = Backend::cpu().unwrap();
@@ -216,7 +230,7 @@ fn cpu_mul_mat_is_the_dequantized_product() {
 /// A GPU of compute capability 12.x (ggml's GB10 MMVQ table, whose warps the op copies), else
 /// `None` (the check is skipped).
 #[cfg(feature = "cuda")]
-fn gb10() -> Option<Backend> {
+pub(crate) fn gb10() -> Option<Backend> {
     use crate::ggml::{DeviceKind, device_by_kind};
     if crate::hw::per_device::sms_if_cc12(0) == 0 {
         println!("no compute capability 12.x GPU: skipped");
@@ -258,7 +272,7 @@ fn cuda_q40_mv_is_ggml_bit_for_bit() {
             let ggml = ctx.mul_mat(w, x).as_output();
             let ours: Vec<_> = runs
                 .iter()
-                .map(|&(v, pdl)| mul_mat_repacked(&ctx, wr, x, v, pdl).as_output())
+                .map(|&(v, pdl)| mul_mat_repacked_as(&ctx, wr, x, v, pdl).as_output())
                 .collect();
             graph.expand(ggml);
             ours.iter().for_each(|&o| graph.expand(o));
@@ -314,7 +328,8 @@ fn cuda_q40_mv_time() {
         .collect();
     let name = |r: &(i32, bool)| format!("v{}{}", r.0, if r.1 { "p" } else { "" });
     let cases = 1 + runs.len();
-    // Sums over the Gemma shapes and over all shapes: each run, and the best run of each cell.
+    // Sums over the Gemma shapes and over all shapes: each run, and the variant `variant_for`
+    // picks (as a programmatic dependent launch) in each cell.
     let mut gemma = vec![0f64; cases + 1];
     let mut all = vec![0f64; cases + 1];
     for (si, (k, rows)) in GEMMA.into_iter().chain(MTP).enumerate() {
@@ -340,7 +355,7 @@ fn cuda_q40_mv_time() {
                         ctx.mul_mat(w, x)
                     } else {
                         let (var, pdl) = runs[v - 1];
-                        mul_mat_repacked(&ctx, w, x, var, pdl)
+                        mul_mat_repacked_as(&ctx, w, x, var, pdl)
                     };
                     graph.expand(y);
                     last = Some(y);
@@ -363,8 +378,8 @@ fn cuda_q40_mv_time() {
                 }
                 *ms = best;
             }
-            let fastest = ms[1..].iter().copied().fold(f64::MAX, f64::min);
-            for (i, m) in ms.iter().copied().chain([fastest]).enumerate() {
+            let picked = ms[2 + variant_for(k, n) as usize];
+            for (i, m) in ms.iter().copied().chain([picked]).enumerate() {
                 all[i] += m;
                 if si < GEMMA.len() {
                     gemma[i] += m;
@@ -391,7 +406,7 @@ fn cuda_q40_mv_time() {
             .map(|(r, m)| format!("{} {m:.3} ({:.3}x)", name(r), t[0] / m))
             .collect();
         println!(
-            "{label}, columns 1-8, ms: ggml {:.3}, {}, best of each cell {:.3} ({:.3}x)",
+            "{label}, columns 1-8, ms: ggml {:.3}, {}, picked {:.3} ({:.3}x)",
             t[0],
             ours.join(", "),
             t[cases],

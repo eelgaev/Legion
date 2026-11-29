@@ -138,12 +138,7 @@ __global__ void __launch_bounds__(QUANT_THREADS) quantize(const legion_q8_mmq p)
     }
 }
 
-// mul_mat_q's first K block of CTA `b` of `grid` (kbc, moved back to its K iteration).
-__device__ __forceinline__ int kstart(const int b, const int grid, const int64_t total, const int bpt, const int bpi) {
-    int kbc = int64_t(b) * total / grid;
-    kbc -= (kbc % bpt) % bpi;
-    return kbc;
-}
+#include "mmq_fixup.cuh"
 
 // Pieces of a split tile the fixup loads at once, per value group (`fixup_add`).
 constexpr int FIX_PIECES = 8;
@@ -382,107 +377,6 @@ __global__ void mm(const legion_q8_mmq p) {
     }
 }
 
-// The fixup of split tiles as a launch of its own after `mm<J, fallback, true, false>` or
-// `fast` without the count (#858): ggml's mul_mat_q_stream_k_fixup (mmq.cuh, MIT) for a dense
-// matmul. Grid (CTAs of the matmul, 128 / 32), 32 x 4 threads: the CTA b holding a tile's end
-// (its K range starts inside the tile and reaches the tile's end) adds the partial sums of the
-// CTAs before it, nearest first, for 32 rows of the tile and its J columns:
-// dst = last + (((0 + P[b - 1]) + P[b - 2]) + ...), ggml's order, so ggml's bits. Where a tile
-// is split over many CTAs the add-up runs on 4 CTAs per tile at once instead of on the one
-// that counts last.
-template <int J>
-__global__ void __launch_bounds__(128) split_fixup(const legion_q8_mmq p) {
-    constexpr int I   = 128;
-    constexpr int NW  = 4;
-    constexpr int BPI = 8;  // Q8_0 blocks per K iteration (MMQ_ITER_K / QK8_0)
-    float sum[J / NW] = {0.0f};
-    const int i = blockIdx.y * 32 + threadIdx.x;
-    const int grid = gridDim.x;
-    const int bpt = p.k / 32;
-    const int64_t total = (int64_t) p.ntiles * bpt;
-    const int b0 = blockIdx.x;
-    const int kbc0      = kstart(b0,     grid, total, bpt, BPI);
-    const int kbc0_stop = kstart(b0 + 1, grid, total, bpt, BPI);
-    if (kbc0 == kbc0_stop || kbc0 % bpt == 0 || (kbc0 / bpt == kbc0_stop / bpt && kbc0_stop % bpt != 0)) {
-        return;  // no data, the tile's start, or not the tile's end
-    }
-    // ggml walks back one CTA at a time (CTA bidx: no K blocks, skip it; else add its partial
-    // sum; stop after the CTA holding the tile's start), each step a K-range division and an
-    // L2 read the next step waits for. Here (#858) the 32 lanes of a warp find the next 32
-    // CTAs' ranges at once, a ballot picks the CTAs the walk adds (with data, up to the first
-    // that holds the tile's start), and up to FB of their partial sums are read at once before
-    // they are added, nearest first: ggml's order, so ggml's sums.
-    constexpr int FB = J / NW <= 4 ? 8 : J / NW <= 10 ? 4 : J / NW <= 16 ? 2 : 1;
-    const int lane = threadIdx.x;
-    const int tile0 = kbc0 / bpt;
-    bool any = false;
-    for (int base = b0 - 1; base >= 0; base -= 32) {
-        const int b = base - lane;
-        int kbc = 0, kbc_stop = 0;
-        if (b >= 0) {
-            kbc      = kstart(b,     grid, total, bpt, BPI);
-            kbc_stop = kstart(b + 1, grid, total, bpt, BPI);
-        }
-        const bool data  = b >= 0 && kbc != kbc_stop;
-        const bool start = data && (kbc % bpt == 0 || kbc / bpt < tile0);
-        const unsigned int has   = __ballot_sync(0xFFFFFFFF, data);
-        const unsigned int stops = __ballot_sync(0xFFFFFFFF, start);
-        // The lanes up to the first that holds the tile's start (all 32 if none does).
-        const unsigned int upto = stops ? ((stops & (0u - stops)) << 1) - 1u : 0xFFFFFFFFu;
-        unsigned int take = has & upto;
-        any = any || take != 0;
-        while (take) {
-            int c[FB];
-#pragma unroll
-            for (int u = 0; u < FB; u++) {
-                c[u] = take ? base - (__ffs(take) - 1) : -1;
-                take &= take - 1;
-            }
-            float val[FB][J / NW];
-#pragma unroll
-            for (int u = 0; u < FB; u++) {
-#pragma unroll
-                for (int j0 = 0; j0 < J; j0 += NW) {
-                    val[u][j0 / NW] = c[u] >= 0
-                        ? __ldcg(p.part + (int64_t) c[u] * (J * I) + (j0 + threadIdx.y) * I + i)
-                        : 0.0f;
-                }
-            }
-#pragma unroll
-            for (int u = 0; u < FB; u++) {
-                if (c[u] < 0) {
-                    break;
-                }
-#pragma unroll
-                for (int j0 = 0; j0 < J; j0 += NW) {
-                    sum[j0 / NW] += val[u][j0 / NW];
-                }
-            }
-        }
-        if (stops) {
-            break;
-        }
-    }
-    if (!any) {
-        return;
-    }
-    const int ntx = (p.n + J - 1) / J;
-    const int t = kbc0 / bpt, jt = t % ntx, it = t / ntx;
-    float * dst = p.dst + (int64_t) jt * J * p.rows + it * I;
-    if (i > p.rows - it * I - 1) {
-        return;
-    }
-    const int j_max = p.n - jt * J - 1;
-#pragma unroll
-    for (int j0 = 0; j0 < J; j0 += NW) {
-        const int j = j0 + threadIdx.y;
-        if (j > j_max) {
-            return;
-        }
-        dst[(int64_t) j * p.rows + i] += sum[j0 / NW];
-    }
-}
-
 #include "sm80/q8_mmq_fast.cuh"
 
 }  // namespace
@@ -515,22 +409,22 @@ __global__ void __launch_bounds__(128) split_fixup(const legion_q8_mmq p) {
     reinterpret_cast<const void *>(&mm<128, true, split, count>)
 
 #define LEGION_Q8_FIXUP_KERNELS                                     \
-    reinterpret_cast<const void *>(&split_fixup<8>),                      \
-    reinterpret_cast<const void *>(&split_fixup<16>),                     \
-    reinterpret_cast<const void *>(&split_fixup<24>),                     \
-    reinterpret_cast<const void *>(&split_fixup<32>),                     \
-    reinterpret_cast<const void *>(&split_fixup<40>),                     \
-    reinterpret_cast<const void *>(&split_fixup<48>),                     \
-    reinterpret_cast<const void *>(&split_fixup<56>),                     \
-    reinterpret_cast<const void *>(&split_fixup<64>),                     \
-    reinterpret_cast<const void *>(&split_fixup<72>),                     \
-    reinterpret_cast<const void *>(&split_fixup<80>),                     \
-    reinterpret_cast<const void *>(&split_fixup<88>),                     \
-    reinterpret_cast<const void *>(&split_fixup<96>),                     \
-    reinterpret_cast<const void *>(&split_fixup<104>),                    \
-    reinterpret_cast<const void *>(&split_fixup<112>),                    \
-    reinterpret_cast<const void *>(&split_fixup<120>),                    \
-    reinterpret_cast<const void *>(&split_fixup<128>)
+    reinterpret_cast<const void *>(&split_fixup<8, legion_q8_mmq>),                      \
+    reinterpret_cast<const void *>(&split_fixup<16, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<24, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<32, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<40, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<48, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<56, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<64, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<72, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<80, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<88, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<96, legion_q8_mmq>),                     \
+    reinterpret_cast<const void *>(&split_fixup<104, legion_q8_mmq>),                    \
+    reinterpret_cast<const void *>(&split_fixup<112, legion_q8_mmq>),                    \
+    reinterpret_cast<const void *>(&split_fixup<120, legion_q8_mmq>),                    \
+    reinterpret_cast<const void *>(&split_fixup<128, legion_q8_mmq>)
 
 // ... then the 21 split-tile kernels without the count (43-63: ggml's mul_mat_q, the pieces
 // left for `split_fixup`), then `split_fixup<J>` for J = 8, 16, ..., 128 (64 + J / 8 - 1).

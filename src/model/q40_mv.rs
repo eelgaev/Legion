@@ -21,7 +21,7 @@ use std::os::raw::c_void;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 static QUANTIZE: ExternalOp = ExternalOp {
     name: "q40_mv_quantize",
@@ -115,16 +115,36 @@ fn q8_1_bytes(k: i64, n: i64) -> usize {
     (k as usize / QK) * Q8_1_BYTES * n as usize
 }
 
-/// Variants of the matvec ([`mul_mat_repacked`]), CTAs of 256 threads: 2 steps of weight loads
-/// in flight a thread (0); that and the weights 2 (1) or 4 (2) steps ahead sent towards L2; 1
-/// step and 2 ahead, as ggml (3); 2 steps, 4 ahead and registers for 2 CTAs an SM (4).
-pub const VARIANTS: i32 = 5;
+/// Variants of the matvec ([`mul_mat_repacked_as`]), CTAs of 256 threads, each sending the
+/// weights 2 of its steps ahead towards L2 (ggml's prefetch distance): 2 steps of weight loads
+/// in flight a thread (0), or 1, as ggml (1).
+pub const VARIANTS: i32 = 2;
+
+/// The variant [`mul_mat_repacked`] runs for `k` values a row and `n` columns: 1 step in
+/// flight (1) where a thread has at most one step (the K blocks at most ggml's blocks per
+/// iteration, 16 a warp: the k = 1024 MTP shapes), else 2 (0). On a GB10 the 2-step kernel is
+/// 1.03-1.05x ggml's MMVQ over the Gemma 4 31B shapes at 1-8 columns, and the 1-step kernel
+/// 0.91-1.03x against its 0.75-0.97x at k = 1024 and 3+ columns.
+pub fn variant_for(k: i64, n: i64) -> i32 {
+    if k / QK as i64 <= 16 * i64::from(ggml_warps(k, n)) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `w @ x` (F32 `[rows, n]`) for a repacked `w` and an `x` that [`fits`] takes, as a pair of
+/// programmatic dependent launches in the variant for the shape ([`variant_for`]).
+pub fn mul_mat_repacked<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    let [k, n, _, _] = x.ne();
+    mul_mat_repacked_as(ctx, w, x, variant_for(k, n), true)
+}
 
 /// `w @ x` (F32 `[rows, n]`) for a repacked `w` and an `x` that [`fits`] takes: `x` quantized
 /// as ggml's `quantize_q8_1`, then the matvec with ggml's warps ([`ggml_warps`]) as variant
 /// `variant` ([`VARIANTS`]); `pdl`: both kernels as programmatic dependent launches (the matvec
 /// starts its first weights towards L2 before it waits for the quantization).
-pub fn mul_mat_repacked<'a>(
+pub fn mul_mat_repacked_as<'a>(
     ctx: &'a Context,
     w: Tensor<'a>,
     x: Tensor<'a>,
