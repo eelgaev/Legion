@@ -1430,11 +1430,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// an integrated GPU (a DGX Spark's GB10), the load measures a full prompt chunk at the
     /// end of the context and allocates buffers that big, writing each once, so the first
     /// long prompt after a start does not free and grow its buffers chunk by chunk (each
-    /// growth waits for the GPU: up to ~1 s per chunk). On one GPU the three kept prompt
-    /// graphs share two such buffers (a new graph never goes into the running one's), else
-    /// each kept graph gets one. Holds that memory from load (logged as "prompt compute
-    /// buffers reserved"). Without it each kept prompt graph grows a buffer of its own
-    /// (three instead of two). Use to compare against the old behaviour.
+    /// growth waits for the GPU: up to ~1 s per chunk). Each kept prompt graph gets one; with
+    /// `--deterministic` (every graph planned afresh) on one GPU the three kept prompt graphs
+    /// share two such buffers instead (a new graph never goes into the running one's): the
+    /// same bits, one buffer less. Holds that memory from load (logged as "prompt compute
+    /// buffers reserved"). The same plans in bigger buffers, so the same bits. Use to save
+    /// the memory or to compare against the old behaviour.
     #[arg(long, help_heading = HEADING)]
     no_prompt_buffer_reserve: bool,
     /// Log one line per prompt step of 1,024 tokens or more (#836): its host phases (graph

@@ -8,7 +8,7 @@
 //! kept buffers outgrew the budget, ate the reserve and the GPU ran out of memory. A stage
 //! now drops its oldest kept mixed graphs once their buffers pass the budget.
 
-use super::{Executor, KeptGraph};
+use super::{Executor, KeptGraph, Stage};
 use crate::model::core::GroupShape;
 
 #[cfg(test)]
@@ -30,8 +30,11 @@ pub(super) fn evictions(mixed: &[usize], decode: usize, keep_newest: bool, budge
 
 /// Bytes of the kept graphs' own compute buffers: what dropping each frees (none for one in a
 /// buffer the stage's prompt graphs share, #836, which counts once beside them).
-fn buffers(list: &[(Vec<GroupShape>, KeptGraph)]) -> impl Iterator<Item = usize> + '_ {
-    list.iter().map(|(_, k)| k.own_allocator_size())
+fn buffers<'a>(
+    st: &'a Stage,
+    list: &'a [(Vec<GroupShape>, KeptGraph)],
+) -> impl Iterator<Item = usize> + 'a {
+    list.iter().map(move |(_, k)| st.graph_bytes(k))
 }
 
 impl Executor {
@@ -60,9 +63,9 @@ impl Executor {
         if st.backend.is_meta() {
             return;
         }
-        let sizes: Vec<usize> = buffers(&st.mixed).collect();
+        let sizes: Vec<usize> = buffers(st, &st.mixed).collect();
         // The shared buffers in use stay whichever graphs go: with the decode graphs' part.
-        let decode = buffers(&st.decode).sum::<usize>() + st.lanes_used_bytes();
+        let decode = buffers(st, &st.decode).sum::<usize>() + st.lanes_used_bytes();
         let n = evictions(&sizes, decode, mixed, budget);
         if n > 0 {
             st.mixed.drain(..n);

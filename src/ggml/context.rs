@@ -569,15 +569,6 @@ impl Context {
         }
     }
 
-    /// Bytes of this context's own compute allocator (0 before one, and for a shared one:
-    /// dropping the graph frees none of that buffer).
-    pub fn own_allocator_size(&self) -> usize {
-        match &*self.allocator.borrow() {
-            Some(Alloc::Own(a)) => a.buffer_size(),
-            _ => 0,
-        }
-    }
-
     /// Whether this context's graph was allocated from `allocator`
     /// ([`Self::alloc_graph_shared`]).
     pub fn shares(&self, allocator: &SharedAllocator) -> bool {
@@ -1672,12 +1663,6 @@ impl KeptGraph {
     pub fn allocator_size(&self) -> usize {
         self.ctx.allocator_size()
     }
-
-    /// Bytes dropping the graph frees: its own compute allocator's, none of a shared one's
-    /// ([`Context::own_allocator_size`]).
-    pub fn own_allocator_size(&self) -> usize {
-        self.ctx.own_allocator_size()
-    }
 }
 
 /// Plans and holds the memory for a graph's intermediate tensors. Its buffer grows to the
@@ -2042,6 +2027,11 @@ static FRESH_PLANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// turns it on; off by default, where the plans (and so the bits) stay as they were.
 pub fn set_fresh_plans(on: bool) {
     FRESH_PLANS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether compute allocators made now plan every graph afresh ([`set_fresh_plans`]).
+pub fn fresh_plans() -> bool {
+    FRESH_PLANS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // SAFETY: owned exclusively; moved between contexts, never shared.

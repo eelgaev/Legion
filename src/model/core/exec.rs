@@ -78,8 +78,10 @@ pub use prompt_ahead::PromptNext;
 pub use prompt_ahead::set_enabled as set_prompt_build_ahead;
 pub use prompt_stats::set_logging as set_prompt_step_stats;
 pub use ready_buffers::enabled as prompt_buffer_reserve;
+pub use ready_buffers::kept_as_reserved as prompt_graphs_as_reserved;
 pub use ready_buffers::prompt_buffers;
 pub use ready_buffers::set_enabled as set_prompt_buffer_reserve;
+pub use ready_buffers::sharing as prompt_buffers_sharing;
 pub use remote::{Remote, from_wire, from_wire_with};
 pub use tp_lead::TpLead;
 pub use tp_media::MediaTable;
@@ -224,11 +226,21 @@ impl Stage {
         })
     }
 
+    /// Bytes kept graph `g`'s compute buffer counts for: its allocator's, none for a graph in a
+    /// lane (the lane counts once beside the graphs, [`Self::lanes_used_bytes`], #836).
+    fn graph_bytes(&self, g: &KeptGraph) -> usize {
+        if self.lane_of(g).is_some() {
+            0
+        } else {
+            g.allocator_size()
+        }
+    }
+
     /// Bytes of the kept graphs' compute buffers: each graph's own, and each lane holding one
     /// once (its graphs overlap in it, #836).
     fn kept_bytes(&self) -> usize {
         let graphs = || self.decode.iter().chain(&self.mixed);
-        let own: usize = graphs().map(|(_, g)| g.own_allocator_size()).sum();
+        let own: usize = graphs().map(|(_, g)| self.graph_bytes(g)).sum();
         own + self.lanes_used_bytes()
     }
 
@@ -451,10 +463,9 @@ pub const LENT_SCRATCH: usize = 512 << 20;
 /// [`lent_scratch`]).
 fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before: usize) -> bool {
     let held = ctx.allocator_size();
-    // What dropping the kept graphs frees: their own buffers, not a shared one (a lane, #836)
-    // that each graph in it would count again.
+    // What dropping the kept graphs frees: not a lane (#836), whose graphs share its buffer.
     let kept = (stage.decode.iter().chain(&stage.mixed))
-        .map(|(_, g)| g.own_allocator_size())
+        .map(|(_, g)| stage.graph_bytes(g))
         .sum();
     let scratch = if lent && held <= before {
         LENT_SCRATCH
@@ -1458,8 +1469,15 @@ impl Executor {
         self.prompt_kept
     }
 
+    /// Whether the kept prompt graphs share the buffers [`Self::reserve_prompt_buffers`]
+    /// reserved (#836, [`ready_buffers`]).
+    pub fn prompt_buffers_shared(&self) -> bool {
+        self.stages.iter().any(|s| !s.lanes.is_empty())
+    }
+
     /// Allocates now, on each stage that keeps its prompt graphs' buffers with headroom (an
-    /// integrated GPU's), one compute buffer per kept mixed graph, as big as a prompt step of
+    /// integrated GPU's), one compute buffer per kept mixed graph (with fresh plans on one
+    /// stage at most two, which the kept prompt graphs then share, #836), as big as a prompt step of
     /// `tokens` tokens after `n_past` needs ([`Self::measure_prompt_step`]), and writes each
     /// once ([`ready_buffers`]). Per stage: the buffers reserved and the bytes measured
     /// (`(0, 0)` where none is wanted). A buffer that does not fit is skipped with a warning.
@@ -1473,11 +1491,13 @@ impl Executor {
         // Not where a byte budget bounds the kept graphs (`set_compute_budget`): bigger
         // buffers would count against it.
         let budgeted = |s: usize| self.compute_budget.get(s).is_some_and(|&b| b > 0);
+        // Shared by the kept prompt graphs only where every graph is planned afresh (#836).
+        let sharing = ready_buffers::sharing(self.stages.len() == 1, crate::ggml::fresh_plans());
         let wanted: Vec<usize> = (self.stages.iter().enumerate())
             .map(|(s, st)| {
                 let kind = st.backend.device().kind();
                 let meta = st.backend.is_meta();
-                let n = ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept);
+                let n = ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept, sharing);
                 if budgeted(s) { 0 } else { n }
             })
             .collect();
@@ -1491,7 +1511,6 @@ impl Executor {
         crate::ggml::set_plan_report(false);
         let sizes = sizes?;
         let mut out = Vec::with_capacity(self.stages.len());
-        let one = self.stages.len() == 1;
         for (s, st) in self.stages.iter_mut().enumerate() {
             let bytes = sizes.get(s).copied().unwrap_or(0);
             let buft = st.backend.buffer_type();
@@ -1517,7 +1536,7 @@ impl Executor {
             }
             out.push((st.ready.len(), if wanted[s] > 0 { bytes } else { 0 }));
             // Shared by the kept prompt graphs, each planned afresh (#836).
-            if ready_buffers::shared(one, st.ready.len()) {
+            if ready_buffers::shared(sharing, st.ready.len()) {
                 st.lanes = (st.ready.drain(..))
                     .map(|a| std::sync::Arc::new(std::sync::Mutex::new(a.with_fresh_plans(true))))
                     .collect();
