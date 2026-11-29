@@ -249,6 +249,140 @@ fn geglu_case(
     )
 }
 
+/// Which graph [`geglu_run`] builds: ggml's fused GeGLU, the repacked one (with or without
+/// programmatic dependent launches), or both, in either order.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug)]
+enum GegluGraph {
+    Ggml,
+    Both { pdl: bool, ours_first: bool },
+}
+
+/// ggml's fused GeGLU and the repacked one at `k` x `rows` (as [`geglu_case`]) in the graph
+/// `graph` builds; `None` for the one it leaves out.
+#[cfg(feature = "cuda")]
+fn geglu_run(
+    gpu: &mut Backend,
+    k: i64,
+    rows: i64,
+    graph_kind: GegluGraph,
+) -> (Vec<u32>, Option<Vec<u32>>) {
+    use crate::model::q40_mv;
+    let wg = q4_0_matrix(k as usize, rows as usize, 3 * k as u64 + 1);
+    let wu = q4_0_matrix(k as usize, rows as usize, 5 * rows as u64 + 2);
+    let ctx = Context::new(64, 64);
+    let [g, u, gr, ur] = [0; 4].map(|_| ctx.new_tensor(types::Q4_0, &[k, rows]).as_input());
+    let x = ctx.new_tensor(types::F32, &[k, 1]).as_input();
+    let fused = || {
+        ctx.geglu_split(ctx.mul_mat(g, x), ctx.mul_mat(u, x))
+            .as_output()
+    };
+    let repacked = |pdl: bool| {
+        let v = q40_mv::variant_for(k, 1);
+        ctx.geglu_split(
+            q40_mv::mul_mat_repacked_as(&ctx, gr, x, v, pdl),
+            q40_mv::mul_mat_repacked_as(&ctx, ur, x, v, pdl),
+        )
+        .as_output()
+    };
+    let mut graph = ctx.new_graph(64);
+    let (ggml, ours) = match graph_kind {
+        GegluGraph::Ggml => (fused(), None),
+        GegluGraph::Both {
+            pdl,
+            ours_first: false,
+        } => {
+            let a = fused();
+            (a, Some(repacked(pdl)))
+        }
+        GegluGraph::Both {
+            pdl,
+            ours_first: true,
+        } => {
+            let b = repacked(pdl);
+            (fused(), Some(b))
+        }
+    };
+    if let (
+        Some(o),
+        GegluGraph::Both {
+            ours_first: true, ..
+        },
+    ) = (ours, graph_kind)
+    {
+        graph.expand(o);
+    }
+    graph.expand(ggml);
+    if let Some(o) = ours {
+        graph.expand(o);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+        .unwrap();
+    g.set_bytes(&wg);
+    u.set_bytes(&wu);
+    gr.set_bytes(&repack_ref(&wg, k as usize, rows as usize));
+    ur.set_bytes(&repack_ref(&wu, k as usize, rows as usize));
+    x.set_f32(&input(k as usize, 1, k as u64 + 9));
+    gpu.compute(&graph).unwrap();
+    let f = |t: Tensor| -> Vec<u32> {
+        t.bytes()
+            .chunks(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+    (f(ggml), ours.map(f))
+}
+
+/// Diagnosis of the fused GeGLU check: per graph kind, 3 runs a shape, the values of ggml's
+/// fused GeGLU and of the repacked one that differ from ggml's fused GeGLU run alone (its first
+/// run).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_geglu_fused_alongside() {
+    let Some((mut gpu, _)) = gb10() else { return };
+    let kinds = [
+        GegluGraph::Ggml,
+        GegluGraph::Both {
+            pdl: false,
+            ours_first: false,
+        },
+        GegluGraph::Both {
+            pdl: true,
+            ours_first: false,
+        },
+        GegluGraph::Both {
+            pdl: false,
+            ours_first: true,
+        },
+        GegluGraph::Both {
+            pdl: true,
+            ours_first: true,
+        },
+    ];
+    let mut totals = vec![[0usize; 2]; kinds.len()];
+    for (k, rows) in GEMMA.into_iter().chain(MTP) {
+        let (reference, _) = geglu_run(&mut gpu, k, rows, GegluGraph::Ggml);
+        let count = |v: &[u32]| v.iter().zip(&reference).filter(|(a, b)| a != b).count();
+        let mut line = format!("{k}x{rows}:");
+        for (ki, &kind) in kinds.iter().enumerate() {
+            let mut c = [0usize; 2];
+            for _ in 0..3 {
+                let (ggml, ours) = geglu_run(&mut gpu, k, rows, kind);
+                c[0] += count(&ggml);
+                c[1] += ours.as_deref().map_or(0, count);
+            }
+            totals[ki][0] += c[0];
+            totals[ki][1] += c[1];
+            line += &format!(" [{ki}] ggml {} ours {}", c[0], c[1]);
+        }
+        println!("{line}");
+    }
+    for (kind, t) in kinds.iter().zip(&totals) {
+        println!("{kind:?}: ggml fused {} values differ, ours {}", t[0], t[1]);
+    }
+}
+
 /// On a GB10 ggml's `geglu_split(gate @ x, up @ x)` at one column (which ggml-cuda fuses into
 /// one MMVQ launch) is the repacked matvec's gate and up products through ggml's GeGLU, bit
 /// for bit, at Gemma 4 31B's and its MTP drafter's shapes: three times as the model's graph
