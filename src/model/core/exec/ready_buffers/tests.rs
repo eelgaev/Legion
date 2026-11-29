@@ -117,3 +117,97 @@ fn an_empty_measurement_reserves_nothing() {
 fn on_by_default() {
     assert!(super::enabled());
 }
+
+/// On an executor (the tiny Gemma 4 on the CPU) whose prompt graphs share two lanes (#836):
+/// once a stage leaves its lanes, as after one failed to grow, no kept graph holds either lane
+/// (their memory is freed), the stage keeps as many prompt graphs as the KV fit charged shared
+/// buffers for (two), each in a buffer of its own, never one beside a lane; the tokens are the
+/// ones without lanes.
+#[test]
+fn leaving_the_lanes_keeps_no_more_buffers_than_charged() {
+    use crate::ggml::{Backend, ComputeAllocator, SharedAllocator};
+    use crate::model::core::{Attention, Executor, Group, Logits, Model, Placement, SeqInput};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::gemma4::tiny::write(&path, 3).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let lens = [40, 25, 20, 15, 10];
+    let run = |lanes: bool| -> (Vec<u32>, Vec<usize>) {
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(2);
+        let host = Backend::cpu().unwrap().buffer_type();
+        let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
+            Placement::Host => host,
+            Placement::Device => b.buffer_type(),
+        })
+        .unwrap();
+        m.set_cell_gather(true);
+        let mut exec = Executor::new(m, b, 8, 2, 0).unwrap();
+        exec.set_attention(Attention::Gather);
+        let held: Vec<SharedAllocator> = if lanes {
+            let buft = exec.stages[0].backend.buffer_type();
+            (0..PROMPT_BUFFERS)
+                .map(|_| {
+                    std::sync::Arc::new(std::sync::Mutex::new(
+                        ComputeAllocator::new(buft).with_fresh_plans(true),
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        exec.stages[0].lanes = held.clone();
+        let blocks: Vec<u32> = (0..8).collect();
+        let prompt: Vec<u32> = (0..120).map(|i| (i * 7 + 3) % 50).collect();
+        let (mut out, mut kept) = (Vec::new(), Vec::new());
+        let mut n_past = 0;
+        for (i, len) in lens.into_iter().enumerate() {
+            if lanes && i == 2 {
+                // Both lanes hold a kept graph: leave them.
+                let st = &exec.stages[0];
+                assert!(
+                    held.iter()
+                        .all(|a| st.mixed.iter().any(|(_, g)| g.shares(a)))
+                );
+                let st = &mut exec.stages[0];
+                super::super::leave_lanes(&mut st.lanes, &mut st.mixed);
+                exec.keep_as_charged();
+                assert!(exec.stages[0].lanes.is_empty());
+                assert!(exec.stages[0].mixed.is_empty());
+                assert!(held.iter().all(|a| std::sync::Arc::strong_count(a) == 1));
+                assert_eq!(exec.prompt_graphs(), PROMPT_BUFFERS);
+            }
+            let toks = &prompt[n_past..n_past + len];
+            let r = exec
+                .step(&[Group {
+                    slot: 0,
+                    verify: false,
+                    seqs: vec![SeqInput {
+                        tokens: toks,
+                        n_past,
+                        blocks: &blocks,
+                        ring: 0,
+                        logits: Logits::Greedy,
+                        media: None,
+                    }],
+                }])
+                .unwrap();
+            out.push(r.argmax[0]);
+            let st = &exec.stages[0];
+            if lanes && i >= 2 {
+                assert!(
+                    (st.mixed.iter()).all(|(_, g)| held.iter().all(|a| !g.shares(a))),
+                    "a graph in a lane left"
+                );
+            }
+            kept.push(st.mixed.len());
+            n_past += len;
+        }
+        (out, kept)
+    };
+    let (plain, kept_plain) = run(false);
+    let (left, kept_left) = run(true);
+    assert_eq!(plain, left);
+    assert_eq!(kept_plain, [1, 2, 3, 3, 3]);
+    assert_eq!(kept_left, [1, 2, 1, 2, 2]);
+}

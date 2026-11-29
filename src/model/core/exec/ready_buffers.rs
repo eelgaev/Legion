@@ -116,7 +116,8 @@ pub fn prompt_buffers(kept: usize, sharing: bool) -> usize {
 /// or, where the fit charged shared buffers (`charged_shared`) but they were not formed
 /// (`formed` false: too little memory for two, or none reserved), no more than the buffers it
 /// charged ([`prompt_buffers`]), each then a graph's own. So the graphs never hold more
-/// buffers than the fit left room for.
+/// buffers than the fit left room for. The same once a stage leaves its shared buffers after
+/// one failed to grow (`leave_lanes` in the executor).
 pub fn kept_as_reserved(kept: usize, charged_shared: bool, formed: bool) -> usize {
     if charged_shared && !formed {
         prompt_buffers(kept, true)

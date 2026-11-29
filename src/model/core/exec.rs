@@ -430,6 +430,17 @@ fn drop_lane(kept: &mut Vec<Kept>, lane: &SharedAllocator) {
     kept.retain(|(_, g)| !g.shares(lane));
 }
 
+/// After a lane failed to grow (#836): a stage's prompt graphs stop sharing. Its `lanes` go
+/// with the kept `mixed` graphs in them (a lane's memory is freed once no graph holds it, the
+/// running one's after it ran), and each prompt graph from now on takes a buffer of its own, no
+/// more of them than the KV fit charged ([`Executor::keep_as_charged`]). Not one beside the
+/// lanes, which would hold a buffer more than the fit left room for.
+fn leave_lanes(lanes: &mut Vec<SharedAllocator>, mixed: &mut Vec<Kept>) {
+    for a in std::mem::take(lanes) {
+        drop_lane(mixed, &a);
+    }
+}
+
 fn kept_in<'k>(
     decode: &'k [Kept],
     mixed: &'k [Kept],
@@ -1467,6 +1478,18 @@ impl Executor {
     /// See [`Self::set_prompt_graphs`].
     pub fn prompt_graphs(&self) -> usize {
         self.prompt_kept
+    }
+
+    /// After a stage left its lanes ([`leave_lanes`], #836): as many kept prompt graphs
+    /// as the KV fit charged shared buffers for, each in a buffer of its own
+    /// ([`ready_buffers::kept_as_reserved`]), as at a load whose lanes did not form. Fresh
+    /// plans, so the same bits; the graphs kept go on as kept.
+    fn keep_as_charged(&mut self) {
+        let n = ready_buffers::kept_as_reserved(self.prompt_kept, true, false);
+        self.prompt_kept = n;
+        if !self.cache_lent {
+            self.mixed_kept = n;
+        }
     }
 
     /// Whether the kept prompt graphs share the buffers [`Self::reserve_prompt_buffers`]
@@ -4193,6 +4216,8 @@ impl Executor {
         // there is unified memory, once more in a buffer that spills into host memory.
         let mut retry = true;
         let mut spilled = false;
+        // A lane failed to grow and the stage left its lanes (#836).
+        let mut lanes_left = false;
         let size = graph_size(shape.len());
         let (ctx, parts) = loop {
             let ctx = Context::new(size, size);
@@ -4344,15 +4369,18 @@ impl Executor {
                                     drop_lane(&mut stage.mixed, &a);
                                 }
                             }
-                            // A failed plan may have freed the lane's buffer: its graphs go, and
-                            // this one is built in a buffer of its own as without lanes.
+                            // A failed plan may have freed the lane's buffer: the stage leaves its
+                            // lanes (their graphs go with them), and this graph is built in a
+                            // buffer of its own as without lanes, not kept beside the other lane.
                             Err(GgmlError::Alloc { .. }) => {
-                                drop_lane(&mut stage.mixed, &a);
+                                // By field: `opts` holds the stage's other parts.
+                                leave_lanes(&mut stage.lanes, &mut stage.mixed);
+                                lanes_left = true;
                                 tracing::debug!(
                                     stage = s,
                                     lane = l,
-                                    "out of memory in a shared prompt compute buffer: built in \
-                                     a buffer of its own"
+                                    "out of memory in a shared prompt compute buffer: the \
+                                     shared buffers dropped, built in a buffer of its own"
                                 );
                                 lane = None;
                                 allocator =
@@ -4400,6 +4428,9 @@ impl Executor {
         let kind = shape_diff::step_kind(shape, verify_kept::is_verify(shape));
         crate::ggml::stage_graph::stats::note_build(kind, s, || note.unwrap_or_default());
         Self::count_bytes(&mut self.weight_addrs, &self.model, &mut kept);
+        if lanes_left {
+            self.keep_as_charged();
+        }
         let kept = (shape.to_vec(), kept);
         let stage = &mut self.stages[s];
         if decode {
