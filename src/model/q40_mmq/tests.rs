@@ -205,15 +205,18 @@ fn cuda_geglu_one_column_is_ggml_fused_bit_for_bit() {
         let ggml = ctx
             .geglu_split(ctx.mul_mat(g, x), ctx.mul_mat(u, x))
             .as_output();
-        let ours = ctx
-            .geglu_split(
-                q40_mv::mul_mat_repacked(&ctx, gr, x),
-                q40_mv::mul_mat_repacked(&ctx, ur, x),
-            )
-            .as_output();
+        // The same products as outputs, which keeps ggml from fusing them, for the diagnosis.
+        let (gm, um) = (ctx.mul_mat(g, x).as_output(), ctx.mul_mat(u, x).as_output());
+        let unfused = ctx.geglu_split(gm, um).as_output();
+        let (go, uo) = (
+            q40_mv::mul_mat_repacked(&ctx, gr, x).as_output(),
+            q40_mv::mul_mat_repacked(&ctx, ur, x).as_output(),
+        );
+        let ours = ctx.geglu_split(go, uo).as_output();
         let mut graph = ctx.new_graph(64);
-        graph.expand(ggml);
-        graph.expand(ours);
+        for t in [ggml, unfused, ours] {
+            graph.expand(t);
+        }
         ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
             .unwrap();
         g.set_bytes(&wg);
@@ -222,12 +225,35 @@ fn cuda_geglu_one_column_is_ggml_fused_bit_for_bit() {
         ur.set_bytes(&repack_ref(&wu, k as usize, rows as usize));
         x.set_f32(&input(k as usize, 1, k as u64 + 9));
         gpu.compute(&graph).unwrap();
-        let diff = ours
-            .bytes()
-            .chunks(4)
-            .zip(ggml.bytes().chunks(4))
-            .filter(|(a, b)| a != b)
-            .count();
+        let f = |t: Tensor| -> Vec<u32> {
+            t.bytes()
+                .chunks(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect()
+        };
+        let (want, got, unf) = (f(ggml), f(ours), f(unfused));
+        let (gm, um, go, uo) = (f(gm), f(um), f(go), f(uo));
+        let fl = f32::from_bits;
+        let mut diff = 0;
+        for i in 0..want.len() {
+            if want[i] != got[i] {
+                diff += 1;
+                println!(
+                    "{k}x{rows} row {i}: ours {:e} ({:#010x}), ggml fused {:e} ({:#010x}), \
+                     unfused {:e} ({:#010x}); gate {:e} {}, up {:e} {}",
+                    fl(got[i]),
+                    got[i],
+                    fl(want[i]),
+                    want[i],
+                    fl(unf[i]),
+                    unf[i],
+                    fl(gm[i]),
+                    if gm[i] == go[i] { "same" } else { "DIFFERS" },
+                    fl(um[i]),
+                    if um[i] == uo[i] { "same" } else { "DIFFERS" },
+                );
+            }
+        }
         if diff > 0 {
             println!("{k}x{rows}: {diff} values differ");
         }
