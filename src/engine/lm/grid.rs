@@ -33,6 +33,22 @@ pub(crate) fn fold_min(legion_router: bool) -> usize {
     if legion_router { FOLD_MIN_TOKENS } else { 0 }
 }
 
+/// Why the fold is off where the model's MoE routers can sit on more than one rank: this
+/// rank's miss (`own`, [`crate::model::core::Model::legion_router_miss`]), else the first other
+/// rank's (`peers`, by rank, as their hellos said); `None` (fold on) only where every rank's
+/// routers take Legion's kernel. Rank 1 of a model split by layers holds routers rank 0 never
+/// sees, so rank 0's own yes is not enough.
+pub(crate) fn router_miss(
+    own: Option<String>,
+    peers: &[(usize, Option<String>)],
+) -> Option<String> {
+    own.or_else(|| {
+        peers
+            .iter()
+            .find_map(|(rank, why)| why.as_ref().map(|w| format!("rank {rank}: {w}")))
+    })
+}
+
 /// The tokens a prompt chunk of `len` tokens (as the step's room, the prompt's end and its save
 /// points left it) takes on a grid of `grid` tokens: `len` up to the grid (the last part of the
 /// prompt, or a step no bigger than the grid), else the most whole grid cells it holds.

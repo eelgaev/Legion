@@ -1,4 +1,4 @@
-use super::{FOLD_MIN_TOKENS, fold_min, grid_take, grid_take_folded};
+use super::{FOLD_MIN_TOKENS, fold_min, grid_take, grid_take_folded, router_miss};
 
 /// The chunk ends of a `prompt`-token prompt in steps of `step` tokens on `grid`, folding last
 /// parts of `fold` tokens or more.
@@ -135,5 +135,56 @@ fn the_fold_needs_the_router_kernel() {
     assert_eq!(
         ends_folded(12309, 12288, 4096, fold_min(true)),
         [12288, 12309]
+    );
+}
+
+/// Over machines the fold needs every rank's routers on Legion's kernel (#1183): rank 1 of a
+/// split by layers holds routers rank 0 never sees, so its hello's miss turns the fold off.
+#[test]
+fn every_rank_must_take_the_router_kernel() {
+    let fold = |own: Option<&str>, peers: &[(usize, Option<&str>)]| {
+        let peers: Vec<_> = peers
+            .iter()
+            .map(|&(r, w)| (r, w.map(String::from)))
+            .collect();
+        let miss = router_miss(own.map(String::from), &peers);
+        (fold_min(miss.is_none()), miss)
+    };
+    // One machine: its own answer.
+    assert_eq!(fold(None, &[]), (FOLD_MIN_TOKENS, None));
+    assert_eq!(
+        fold(Some("--legion-router is off"), &[]),
+        (0, Some("--legion-router is off".into()))
+    );
+    // A split whose rank 1 qualifies too: the fold.
+    assert_eq!(fold(None, &[(1, None)]), (FOLD_MIN_TOKENS, None));
+    // Rank 0's routers qualify, rank 1's do not: no fold, rank 1's reason.
+    assert_eq!(
+        fold(None, &[(1, Some("layer 40: the router has no BF16 copy"))]),
+        (
+            0,
+            Some("rank 1: layer 40: the router has no BF16 copy".into())
+        )
+    );
+    assert_eq!(
+        fold(None, &[(1, Some("--legion-router is off"))]),
+        (0, Some("rank 1: --legion-router is off".into()))
+    );
+    // Rank 0's own miss comes first.
+    assert_eq!(
+        fold(
+            Some("no MoE routers"),
+            &[(1, Some("--legion-router is off"))]
+        ),
+        (0, Some("no MoE routers".into()))
+    );
+    // Tensor parallelism: the first rank that misses.
+    assert_eq!(
+        fold(None, &[(1, None), (2, Some("x")), (3, Some("y"))]),
+        (0, Some("rank 2: x".into()))
+    );
+    assert_eq!(
+        fold(None, &[(1, None), (2, None), (3, None)]),
+        (FOLD_MIN_TOKENS, None)
     );
 }
