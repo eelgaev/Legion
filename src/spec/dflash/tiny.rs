@@ -13,6 +13,7 @@ use crate::ggml::{ffi, types};
 use crate::gguf::{GgufError, GgufWriter, Value};
 
 use super::Dflash2;
+use super::Yarn;
 
 /// The tiny target's vocabulary.
 pub const TARGET_VOCAB: usize = 259;
@@ -42,6 +43,9 @@ pub struct TinyDraft {
     pub target_layers: Vec<usize>,
     pub mask_token: u32,
     pub rope_base: f32,
+    /// YaRN-scaled rotary embeddings (Kimi-K3's DSpark drafters); its `attn_factor` must be
+    /// 1, as a config without mscales gives.
+    pub yarn: Option<Yarn>,
     /// Sliding-window attention over the context.
     pub sliding_window: Option<usize>,
     pub embedding_scale: f32,
@@ -79,6 +83,7 @@ impl Default for TinyDraft {
             target_layers: vec![1, 3],
             mask_token: 256,
             rope_base: 10_000.0,
+            yarn: None,
             sliding_window: None,
             embedding_scale: 1.0,
             shared_kv: false,
@@ -290,6 +295,22 @@ pub fn write_gguf_with(
     ] {
         w.set(&format!("dflash.{k}"), &v)?;
     }
+    if let Some(y) = c.yarn {
+        w.set("dflash.rope.scaling.type", &Value::String("yarn".into()))?;
+        w.set("dflash.rope.scaling.factor", &Value::F32(y.factor))?;
+        w.set(
+            "dflash.rope.scaling.original_context_length",
+            &u32v(y.orig_ctx),
+        )?;
+        w.set(
+            "dflash.rope.scaling.yarn_beta_fast",
+            &Value::F32(y.beta_fast),
+        )?;
+        w.set(
+            "dflash.rope.scaling.yarn_beta_slow",
+            &Value::F32(y.beta_slow),
+        )?;
+    }
     // The file stores the layers whose inputs are read: output of layer i = input of i + 1.
     w.set(
         "dflash.target_layers",
@@ -481,6 +502,17 @@ fn write_hf_with(
             "target_layer_ids": c.target_layers,
         },
     });
+    if let Some(y) = c.yarn {
+        // As Kimi-K3's drafters spell it (no mscales: YaRN's own magnitude scale).
+        config["rope_parameters"] = serde_json::json!({
+            "rope_type": "yarn",
+            "rope_theta": c.rope_base,
+            "factor": y.factor,
+            "original_max_position_embeddings": y.orig_ctx,
+            "beta_fast": y.beta_fast,
+            "beta_slow": y.beta_slow,
+        });
+    }
     if let Some(w) = c.sliding_window {
         config["dflash_config"]["use_swa"] = true.into();
         config["dflash_config"]["swa_window_size"] = w.into();

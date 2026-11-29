@@ -323,8 +323,10 @@ class Model:
         p /= p.sum(axis=-1, keepdims=True)
         return sum(p[:, i: i + 1] * v for i, v in enumerate(vals))
 
-    def forward(self, ids):
-        """Logits `[n, vocab]` of every position."""
+    def forward(self, ids, captured=None):
+        """Logits `[n, vocab]` of every position. With a dict `captured`, its keys (layers)
+        get each layer's hidden state, what the decoder layer returns (`prefix_sum`, the
+        reference's `hidden_states[il + 1]`), `[n, hidden]`."""
         hidden = self.embed[np.asarray(ids)]
         prefix, blocks = hidden, []
         for il in range(self.n_layer):
@@ -340,6 +342,8 @@ class Model:
             hn = rms(h, self.w(lp + "post_attention_layernorm.weight"), self.eps)
             f = self.mlp(lp + "mlp.", hn) if il < self.n_dense else self.moe(il, hn)
             prefix = prefix + f
+            if captured is not None and il in captured:
+                captured[il] = prefix
         h = self.mix(prefix, blocks, "output_attn_res")
         h = rms(h, self.w("norm.weight"), self.eps)
         return h @ self.lm_head.T

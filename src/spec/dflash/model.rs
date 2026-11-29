@@ -387,29 +387,29 @@ fn host_f32(t: Tensor<'_>) -> Vec<f32> {
     floats(t.ty(), &t.bytes(), t.elements())
 }
 
-fn rope<'a>(
-    ctx: &'a Context,
-    a: Tensor<'a>,
-    pos: Tensor<'a>,
-    n_rot: usize,
-    base: f32,
-) -> Tensor<'a> {
-    // SAFETY: valid tensors of one context; no frequency factors, no YaRN.
+/// NeoX RoPE of `a` at `pos` with `c`'s rotary settings (YaRN-scaled if `c.yarn`).
+fn rope<'a>(ctx: &'a Context, a: Tensor<'a>, pos: Tensor<'a>, c: &Config) -> Tensor<'a> {
+    // Plain RoPE passes what it always did: no context length, no extrapolation mix.
+    let (n_ctx_orig, (freq_scale, ext_factor, attn_factor, beta_fast, beta_slow)) = match c.yarn {
+        Some(y) => (y.orig_ctx as i32, y.ggml()),
+        None => (0, (1.0, 0.0, 1.0, 0.0, 0.0)),
+    };
+    // SAFETY: valid tensors of one context; no frequency factors.
     ctx.wrap(unsafe {
         ffi::ggml_rope_ext(
             ctx.raw(),
             a.raw(),
             pos.raw(),
             std::ptr::null_mut(),
-            n_rot as i32,
+            c.n_rot as i32,
             ROPE_NEOX,
-            0,
-            base,
-            1.0,
-            0.0,
-            1.0,
-            0.0,
-            0.0,
+            n_ctx_orig,
+            c.rope_base,
+            freq_scale,
+            ext_factor,
+            attn_factor,
+            beta_fast,
+            beta_slow,
         )
     })
 }
@@ -861,7 +861,7 @@ impl Model {
             ctx.rms_norm(k, c.rms_eps),
             self.lw(il, "attn_k_norm.weight"),
         );
-        rope(ctx, k, pos, c.n_rot, c.rope_base)
+        rope(ctx, k, pos, c)
     }
 
     /// K and V of the rows `x` (`[n_embd, n]`, after the layer's input norm for the noise
@@ -1205,7 +1205,7 @@ impl Model {
                 ctx.rms_norm(q, c.rms_eps),
                 self.lw(il, "attn_q_norm.weight"),
             );
-            let q_all = rope(&ctx, q, pos, c.n_rot, c.rope_base);
+            let q_all = rope(&ctx, q, pos, c);
             let mut out = None;
             // Several sequences: each one's attention output is copied into its columns of one
             // tensor (a chain of concats copied everything before it again, ~0.9 ms a step at 16

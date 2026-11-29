@@ -150,12 +150,41 @@ pub(super) fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
     x.iter().zip(w).map(|(v, w)| v * s * w).collect()
 }
 
-/// NeoX RoPE of one head.
-fn rope(x: &mut [f32], pos: usize, n_rot: usize, base: f32) {
+/// NeoX RoPE of one head, with `c`'s YaRN scaling as Hugging Face's
+/// `_compute_yarn_parameters` gives it (`truncate`, no mscales).
+fn rope(x: &mut [f32], pos: usize, c: &TinyDraft) {
+    let (n_rot, base) = (c.head_dim, c.rope_base);
     let half = n_rot / 2;
-    for i in 0..half {
-        let theta = pos as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
-        let (s, c) = theta.sin_cos();
+    let (inv, scale): (Vec<f64>, f64) = match c.yarn {
+        None => (
+            (0..half)
+                .map(|i| f64::from(base).powf(-2.0 * i as f64 / n_rot as f64))
+                .collect(),
+            1.0,
+        ),
+        Some(y) => {
+            let (dim, base, factor) = (n_rot as f64, f64::from(base), f64::from(y.factor));
+            let corr = |rot: f32| {
+                dim * (y.orig_ctx as f64 / (f64::from(rot) * 2.0 * std::f64::consts::PI)).ln()
+                    / (2.0 * base.ln())
+            };
+            let low = corr(y.beta_fast).floor().max(0.0);
+            let high = corr(y.beta_slow).ceil().min(dim - 1.0);
+            let high = if high == low { high + 0.001 } else { high };
+            let inv = (0..half)
+                .map(|i| {
+                    let pos_freq = base.powf(2.0 * i as f64 / dim);
+                    let ramp = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+                    let extra = 1.0 - ramp;
+                    extra / pos_freq + (1.0 - extra) / (factor * pos_freq)
+                })
+                .collect();
+            (inv, 0.1 * factor.ln() + 1.0)
+        }
+    };
+    for (i, f) in inv.iter().enumerate() {
+        let theta = pos as f64 * f;
+        let (s, c) = ((theta.sin() * scale) as f32, (theta.cos() * scale) as f32);
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * c - b * s;
         x[i + half] = a * s + b * c;
@@ -224,7 +253,7 @@ impl Reference {
         let mut ks = Vec::new();
         for h in k.chunks(c.head_dim) {
             let mut h = rms(h, self.t(il, "attn_k_norm.weight"));
-            rope(&mut h, pos, c.head_dim, c.rope_base);
+            rope(&mut h, pos, c);
             ks.push(h.into_iter().map(f16).collect());
         }
         let vs = v
@@ -292,7 +321,7 @@ impl Reference {
                 let mut o = vec![0f32; nh * d];
                 for hd in 0..nh {
                     let mut qh = rms(&q[hd * d..(hd + 1) * d], self.t(il, "attn_q_norm.weight"));
-                    rope(&mut qh, anchor + j, c.head_dim, c.rope_base);
+                    rope(&mut qh, anchor + j, c);
                     let kvh = hd / (nh / nkv);
                     let mut keys: Vec<(&[f32], &[f32])> = Vec::new();
                     for (p, (ks, vs)) in &ctx_kv {
@@ -552,6 +581,124 @@ fn shared_kv_embedding_scale_and_sliding_window() {
         .map(|i| max_diff(&r.probs(&wide[i]), &out.probs[i]))
         .fold(0.0, f32::max);
     assert!(diff > 3e-3, "diff {diff}");
+}
+
+#[test]
+fn yarn_rotary_scaling_matches_the_reference() {
+    let fx = Fixture::new();
+    // A short original context, so that the ramp falls inside the 8 frequency pairs and the
+    // context positions run past it (Kimi-K3's DSpark drafters: factor 16 over 65,536).
+    let c = TinyDraft {
+        markov_rank: None,
+        yarn: Some(Yarn {
+            factor: 16.0,
+            orig_ctx: 64,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            attn_factor: 1.0,
+        }),
+        ..TinyDraft::default()
+    };
+    let path = fx.gguf("d.gguf", &c);
+    let out = check_against_reference(&fx, &c, &path, 64, 21, 0..21, 2e-3);
+    // The Hugging Face spelling loads the same network.
+    let hf = fx.root.join("hf");
+    tiny::write_hf(&hf, &c, HfDtype::F32).unwrap();
+    let cfg = Config::from_hf(
+        &serde_json::from_slice(&std::fs::read(hf.join("config.json")).unwrap()).unwrap(),
+        Flavor::Dflash,
+    )
+    .unwrap();
+    assert_eq!(cfg.yarn, c.yarn);
+    let tokens = tokens_to(13);
+    let (mut a, mut b) = (fx.load(&path, sampling(64)), fx.load(&hf, sampling(64)));
+    assert_eq!(
+        step(&mut a, 1, &tokens, 0, 12, 7, 0),
+        step(&mut b, 1, &tokens, 0, 12, 7, 0)
+    );
+    // And it matters: plain RoPE gives other distributions.
+    let plain = TinyDraft {
+        yarn: None,
+        ..c.clone()
+    };
+    let r = Reference::new(&fx, &plain, |x| x);
+    let mut block = vec![c.mask_token; c.block_size];
+    block[0] = tokens_to(22)[21];
+    let other = r.logits(&ctx_rows(0..21, 0), &block, 21, 1);
+    let diff: f32 = (0..other.len())
+        .map(|i| max_diff(&r.probs(&other[i]), &out.probs[i]))
+        .fold(0.0, f32::max);
+    assert!(diff > 3e-3, "diff {diff}");
+}
+
+#[test]
+fn yarn_configs_are_read_as_the_reference_reads_them() {
+    let base = serde_json::json!({
+        "architectures": ["DSparkDraftModel"],
+        "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "intermediate_size": 96, "head_dim": 16,
+        "max_position_embeddings": 1_048_576,
+        "dflash_config": {"target_layer_ids": [1, 3], "mask_token_id": 5},
+        "block_size": 7, "markov_rank": 16, "markov_head_type": "vanilla",
+    });
+    let cfg = |rope: serde_json::Value| {
+        let mut v = base.clone();
+        v["rope_parameters"] = rope;
+        Config::from_hf(&v, Flavor::Dspark)
+    };
+    // Kimi-K3-DSpark (RadixArk): YaRN's own magnitude scale only.
+    let c = cfg(serde_json::json!({
+        "factor": 16.0, "original_max_position_embeddings": 65536,
+        "rope_theta": 10000.0, "rope_type": "yarn",
+    }))
+    .unwrap();
+    let y = c.yarn.unwrap();
+    assert_eq!(
+        (
+            y.factor,
+            y.orig_ctx,
+            y.beta_fast,
+            y.beta_slow,
+            y.attn_factor
+        ),
+        (16.0, 65536, 32.0, 1.0, 1.0)
+    );
+    assert_eq!(y.ggml(), (1.0 / 16.0, 1.0, 1.0, 32.0, 1.0));
+    // Equal mscales cancel YaRN's scale (Inferact's spelling, DeepSeek-V3's rule).
+    let y = cfg(serde_json::json!({
+        "rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 32768,
+        "rope_theta": 50000.0, "beta_fast": 32, "beta_slow": 1,
+        "mscale": 1.0, "mscale_all_dim": 1.0,
+    }))
+    .unwrap()
+    .yarn
+    .unwrap();
+    let own = 1.0 + 0.1 * 32f32.ln();
+    assert!((y.attn_factor * own - 1.0).abs() < 1e-6);
+    // The pretrained length sets the factor, as in the reference.
+    let y = cfg(serde_json::json!({
+        "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 65536,
+    }))
+    .unwrap()
+    .yarn
+    .unwrap();
+    assert_eq!(y.factor, 16.0);
+    // Plain RoPE stays plain; other scalings are refused.
+    assert_eq!(
+        cfg(serde_json::json!({"rope_theta": 1e6})).unwrap().yarn,
+        None
+    );
+    assert!(matches!(
+        cfg(serde_json::json!({"rope_type": "longrope", "factor": 4.0})),
+        Err(ConfigError::Unsupported(_))
+    ));
+    // Kimi-K3-DSpark (Inferact) is an MLA drafter: not this network.
+    let mut v = base.clone();
+    v["architectures"] = serde_json::json!(["K3DSparkModel"]);
+    assert!(matches!(
+        Config::from_hf(&v, Flavor::Dspark),
+        Err(ConfigError::Unsupported(_))
+    ));
 }
 
 #[test]

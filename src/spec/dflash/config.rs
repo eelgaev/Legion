@@ -26,6 +26,8 @@ pub struct Config {
     pub rope_base: f32,
     /// Rotary dimensions per head (`head_dim` unless the rotation is partial).
     pub n_rot: usize,
+    /// YaRN-scaled rotary embeddings (`rope_type: yarn`); `None` for plain RoPE.
+    pub yarn: Option<Yarn>,
     /// The trained block size: the noise block is the last token plus up to `block_size - 1`
     /// mask tokens.
     pub block_size: usize,
@@ -56,6 +58,100 @@ pub struct Config {
     pub sample_from_anchor: bool,
     /// DFlash 2: the convolutions and the candidate selector ([`super::v2`]).
     pub v2: Option<Dflash2>,
+}
+
+/// YaRN's rotary scaling, as Hugging Face's `_compute_yarn_parameters` reads it (Kimi-K3's
+/// DSpark drafters): the low frequencies interpolated by `factor`, the high ones kept, a ramp
+/// between the dimensions that turn `beta_fast` and `beta_slow` times over `orig_ctx`
+/// positions, and cos/sin scaled by YaRN's magnitude scale `1 + 0.1 ln(factor)` times
+/// `attn_factor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Yarn {
+    pub factor: f32,
+    pub orig_ctx: usize,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    /// The reference's attention factor over YaRN's own magnitude scale (ggml's `attn_factor`,
+    /// as ggml applies that scale itself): 1 unless the config sets `attention_factor` or
+    /// both mscales.
+    pub attn_factor: f32,
+}
+
+impl Yarn {
+    /// The reference's `get_mscale`: `0.1 · m · ln(s) + 1` above a scale of 1.
+    fn mscale(scale: f64, m: f64) -> f64 {
+        if scale <= 1.0 {
+            1.0
+        } else {
+            0.1 * m * scale.ln() + 1.0
+        }
+    }
+
+    /// From a `rope_parameters` / `rope_scaling` object with `rope_type` (or `type`) `yarn`,
+    /// `max_pos` the config's `max_position_embeddings`; `None` for any other type.
+    pub fn from_hf(rope: &Json, max_pos: Option<u64>) -> Result<Option<Self>, ConfigError> {
+        let ty = rope
+            .get("rope_type")
+            .or_else(|| rope.get("type"))
+            .and_then(Json::as_str);
+        match ty {
+            None | Some("default") => return Ok(None),
+            Some("yarn") => {}
+            Some(t) => return unsupported(format!("rotary scaling `{t}` (only `yarn`)")),
+        }
+        let f = |k: &str| rope.get(k).and_then(Json::as_f64);
+        let Some(mut factor) = f("factor") else {
+            return invalid("YaRN rotary scaling without a `factor`");
+        };
+        // As the reference: with the pretrained length given, the ratio of the two lengths is
+        // the factor (DeepSeek-V3's configs; Kimi-K3's drafters' agree with their `factor`).
+        let orig = rope
+            .get("original_max_position_embeddings")
+            .and_then(Json::as_u64);
+        if let (Some(o), Some(m)) = (orig, max_pos)
+            && o > 0
+        {
+            factor = m as f64 / o as f64;
+        }
+        let Some(orig_ctx) = orig.or(max_pos) else {
+            return invalid("YaRN rotary scaling without an original context length");
+        };
+        if factor <= 0.0 || orig_ctx == 0 {
+            return invalid(format!("YaRN factor {factor} over {orig_ctx} positions"));
+        }
+        if rope.get("truncate").and_then(Json::as_bool) == Some(false) {
+            return unsupported("YaRN with `truncate: false`");
+        }
+        // cos and sin scaled by the attention factor: given, or from the mscales, else YaRN's
+        // own (the 1 here).
+        let own = Self::mscale(factor, 1.0);
+        let attention = match (f("attention_factor"), f("mscale"), f("mscale_all_dim")) {
+            (Some(a), _, _) => a / own,
+            (None, Some(m), Some(all)) if m != 0.0 && all != 0.0 => {
+                Self::mscale(factor, m) / Self::mscale(factor, all) / own
+            }
+            _ => 1.0,
+        };
+        Ok(Some(Self {
+            factor: factor as f32,
+            orig_ctx: orig_ctx as usize,
+            beta_fast: f("beta_fast").unwrap_or(32.0) as f32,
+            beta_slow: f("beta_slow").unwrap_or(1.0) as f32,
+            attn_factor: attention as f32,
+        }))
+    }
+
+    /// ggml's `ggml_rope_ext` arguments `(freq_scale, ext_factor, attn_factor, beta_fast,
+    /// beta_slow)`.
+    pub fn ggml(&self) -> (f32, f32, f32, f32, f32) {
+        (
+            1.0 / self.factor,
+            1.0,
+            self.attn_factor,
+            self.beta_fast,
+            self.beta_slow,
+        )
+    }
 }
 
 /// Which family of checkpoints a [`Config`] is read for.
@@ -162,6 +258,30 @@ impl Config {
         {
             return unsupported(format!("hidden activation `{act}` (only silu)"));
         }
+        // llama.cpp's YaRN keys (`rope.scaling.*`); the factor is given, and so is ggml's
+        // `attn_factor` if anything but 1.
+        let scaling = g.get("dflash.rope.scaling.type").and_then(|v| match v {
+            crate::gguf::Value::String(s) => Some(s),
+            _ => None,
+        });
+        let yarn = match scaling.as_deref() {
+            None | Some("none") => None,
+            Some("yarn") => {
+                let factor = f("rope.scaling.factor").unwrap_or(0.0) as f32;
+                let orig_ctx = u("rope.scaling.original_context_length").unwrap_or(0) as usize;
+                if factor <= 0.0 || orig_ctx == 0 {
+                    return invalid("YaRN rotary scaling without its factor or context length");
+                }
+                Some(Yarn {
+                    factor,
+                    orig_ctx,
+                    beta_fast: f("rope.scaling.yarn_beta_fast").unwrap_or(32.0) as f32,
+                    beta_slow: f("rope.scaling.yarn_beta_slow").unwrap_or(1.0) as f32,
+                    attn_factor: f("rope.scaling.attn_factor").unwrap_or(1.0) as f32,
+                })
+            }
+            Some(t) => return unsupported(format!("rotary scaling `{t}` (only `yarn`)")),
+        };
         let n_embd = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
         let head_dim = u("attention.key_length")
@@ -220,6 +340,7 @@ impl Config {
             n_rot: u("rope.dimension_count")
                 .map(|v| v as usize)
                 .unwrap_or(head_dim),
+            yarn,
             block_size: u("block_size")
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_BLOCK_SIZE),
@@ -260,6 +381,12 @@ impl Config {
             ],
         };
         let archs = c.get("architectures").and_then(Json::as_array);
+        if archs.is_some_and(|a| a.iter().any(|a| a.as_str() == Some("K3DSparkModel"))) {
+            return unsupported(
+                "`K3DSparkModel` drafts with MLA attention layers of its own; only the GQA \
+                 (Qwen3-style) DSpark network is implemented, as in RadixArk/Kimi-K3-DSpark",
+            );
+        }
         if let Some(archs) = archs
             && !archs
                 .iter()
@@ -333,6 +460,7 @@ impl Config {
             .unwrap_or(10_000.0) as f32;
         let n_rot =
             (head_dim as f64 * float(rope.get("partial_rotary_factor")).unwrap_or(1.0)) as usize;
+        let yarn = Yarn::from_hf(rope, num("max_position_embeddings"))?;
         let target_layers = dflash
             .get("target_layer_ids")
             .or_else(|| c.get("target_layer_ids"))
@@ -410,6 +538,7 @@ impl Config {
             rms_eps: float(c.get("rms_norm_eps")).unwrap_or(1e-6) as f32,
             rope_base,
             n_rot,
+            yarn,
             block_size: dflash
                 .get("block_size")
                 .and_then(Json::as_u64)
