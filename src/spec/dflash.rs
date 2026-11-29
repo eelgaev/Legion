@@ -96,7 +96,7 @@ use crate::spec::{
     DeviceHidden, Draft, DraftRequest, ModelDrafter, ModelDrafterFactory, SeqId, TargetInfo,
 };
 
-pub use config::{Config, ConfigError, Dflash2, Flavor};
+pub use config::{Config, ConfigError, Dflash2, Flavor, Yarn};
 use model::{BlockSeq, Feats, INGEST_CHUNK, Model, Rows};
 use weights::{Source, load_from_gguf};
 
@@ -1065,7 +1065,19 @@ impl DflashDrafter {
                 row.iter_mut().zip(&bias).for_each(|(l, b)| *l += b);
                 if self.opts.min_confidence > 0.0 {
                     let h = &rows.hidden.as_ref().expect("asked for")[i * n_embd..(i + 1) * n_embd];
-                    if self.model.confidence(h, &w1_row) < self.opts.min_confidence {
+                    let c = self.model.confidence(h, &w1_row);
+                    // For checks against an outside reference (with the blocks
+                    // [`crate::spec::dspark`] logs).
+                    tracing::trace!(
+                        target: "legion::spec::dspark",
+                        seq = r.seq,
+                        len = r.tokens.len(),
+                        pos = i,
+                        prev,
+                        confidence = c,
+                        "dspark confidence"
+                    );
+                    if c < self.opts.min_confidence {
                         break;
                     }
                 }

@@ -96,7 +96,25 @@ impl ModelDrafter for DsparkDrafter {
     }
 
     fn step(&mut self, batch: &mut [DraftRequest<'_>]) -> Result<(), String> {
-        self.0.step(batch)
+        self.0.step(batch)?;
+        // Each block's drafts after the sequence's first `len` tokens, and the tokens from the
+        // step's first position on (so the sequence can be put together again), for comparing
+        // a drafter with an outside reference of its draft pass
+        // (`RUST_LOG=legion::spec::dspark=trace`).
+        if tracing::enabled!(tracing::Level::TRACE) {
+            for r in batch.iter() {
+                tracing::trace!(
+                    seq = r.seq,
+                    start = r.start,
+                    tail = ?&r.tokens[r.start.min(r.tokens.len())..],
+                    len = r.tokens.len(),
+                    max = r.max,
+                    drafts = ?r.out.tokens,
+                    "dspark block"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn release(&mut self, seq: SeqId) {

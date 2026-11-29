@@ -20,11 +20,16 @@
 //!   weights renormalized and scaled; the routed experts work in a narrower latent space
 //!   (down-projected, the experts, an RMS norm, up-projected), two shared experts on the
 //!   input. SITU (`beta · tanh(g / beta) · sigmoid(g) · lbeta · tanh(u / lbeta)`) everywhere.
+//! - **Drafting**: speculative verify steps keep the KDA layers' inputs and replay the kept
+//!   tokens ([`Arch::spec_replay`], GLM-5.3-Flash's ops), and a layer's hidden state for an
+//!   external drafter (DSpark, DFlash) is what its decoder layer returns: the running sum of the
+//!   sublayer outputs since the last block (`prefix_sum`, the reference's `hidden_states[i + 1]`).
 //!
 //! Every computation is a Legion op: [`ops`], GLM's [`glm_ops`], Inkling-2's sigmoid gate and
 //! expert products and the NVFP4 matmuls ([`nvfp4_mm`]). ggml holds the tensors and views.
-//! Not yet: the vision tower, the MTP head, speculative verify steps, pipeline stages and
-//! tensor parallelism, host-resident (streamed) experts.
+//!
+//! Not yet: the vision tower, the MTP head, pipeline stages and tensor parallelism,
+//! host-resident (streamed) experts.
 
 pub mod ops;
 
@@ -35,7 +40,8 @@ use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
-    Arch, ArchRef, AttnInputs, Group, Hparams, KV_BLOCK, Model, ModelError, Pass, Recurrent, cols,
+    Arch, ArchRef, AttnInputs, Group, Hparams, KV_BLOCK, Model, ModelError, Pass, Recurrent,
+    Replay, cols,
 };
 use crate::model::glm5next::ops as glm_ops;
 use crate::model::inkling2::ops as ink_ops;
@@ -242,12 +248,12 @@ impl Arch for KimiParams {
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         // The attention residuals' blocks would have to cross a pipeline stage: one stage only.
-        if !capture.is_empty() || layers != (0..m.hp.n_layer) {
+        if layers != (0..m.hp.n_layer) {
             return Err(ModelError::Unsupported(format!(
-                "Kimi-K3 over layers {layers:?} with captures {capture:?} (one stage, no captures)"
+                "Kimi-K3 over layers {layers:?} (one stage only)"
             )));
         }
-        Ok((m.kimi_layers(pass, x)?, Vec::new()))
+        m.kimi_layers(pass, x, capture)
     }
 
     /// The layers end in the head's mix, normed, at the output rows.
@@ -265,9 +271,42 @@ impl Arch for KimiParams {
         Ok(Some((logits, glm_ops::argmax_wide(ctx, logits))))
     }
 
-    /// Verify steps would need the KDA layers' replay: not yet.
-    fn external_drafters(&self) -> bool {
-        false
+    /// The kept tokens through the same convs and scan as a decode step's, from the verify
+    /// step's stored inputs (GLM-5.3-Flash's commit, one GPU).
+    fn spec_replay<'a>(
+        &self,
+        m: &'a Model,
+        ctx: &'a Context,
+        il: usize,
+        r: Replay<'a>,
+    ) -> Result<Vec<Tensor<'a>>, ModelError> {
+        if r.shard.is_some() {
+            return Err(ModelError::Unsupported(
+                "Kimi-K3's KDA commits on a parallel step's GPU".into(),
+            ));
+        }
+        let (d, c) = (self.kda_head, r.x[0].ne()[0]);
+        let h = c / d;
+        let n = r.x[0].ne()[2];
+        let conv_w = |s: &str| m.lw(il, &format!("ssm_conv1d_{s}.weight"));
+        let y = glm_ops::kda_conv3(
+            ctx,
+            r.x,
+            [conv_w("q")?, conv_w("k")?, conv_w("v")?],
+            r.conv,
+            r.keep,
+        );
+        let part = |j: usize| {
+            let nb1 = d as usize * 4;
+            let nb2 = c as usize * 4;
+            ctx.view_3d(y, [d, h, r.keep * n], [nb1, nb2], j * y.nb()[2])
+        };
+        let (q, k, v) = (part(0), part(1), part(2));
+        let gnb = r.g.nb();
+        let g = ctx.view_4d(r.g, [d, h, r.keep, n], [d as usize * 4, gnb[1], gnb[2]], 0);
+        Ok(vec![glm_ops::kda_scan(
+            ctx, q, k, v, g, r.beta, r.ssm, r.keep,
+        )])
     }
 }
 
@@ -288,8 +327,15 @@ impl Model {
     }
 
     /// The layers over the embeddings `x` (`[n_embd, 1, n]`): the head's input, normed, at the
-    /// output rows.
-    fn kimi_layers<'a>(&'a self, pass: &Pass<'a>, x: Tensor<'a>) -> Result<Tensor<'a>, ModelError> {
+    /// output rows, and the hidden states of the layers in `capture` (each layer's output
+    /// `prefix_sum`, F32 `[n_embd, n]`, every row).
+    #[allow(clippy::type_complexity)]
+    fn kimi_layers<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        x: Tensor<'a>,
+        capture: &[usize],
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let p = self.kimi();
         let hp = &self.hp;
@@ -297,6 +343,7 @@ impl Model {
         let n = pass.n;
         let mut prefix = ctx.reshape_2d(x, hp.n_embd, n);
         let mut blocks: Option<Tensor<'a>> = None;
+        let mut captured = Vec::with_capacity(capture.len());
         for il in 0..hp.n_layer {
             // The attention's input: the mix over the blocks and the running sum, once there
             // are blocks.
@@ -337,18 +384,17 @@ impl Model {
             tap.tap("ffn_out", il, f);
             prefix = glm_ops::add(ctx, s, f);
             tap.tap("l_out", il, prefix);
+            if capture.contains(&il) {
+                captured.push((il, prefix));
+            }
         }
         let h = ops::res_mix(ctx, self.w("output_res_score.weight")?, prefix, blocks, eps);
         let h = match pass.out_rows {
             Some(rows) => glm_ops::get_cols(ctx, h, rows),
             None => h,
         };
-        Ok(glm_ops::rms_norm(
-            ctx,
-            h,
-            Some(self.w("output_norm.weight")?),
-            eps,
-        ))
+        let out = glm_ops::rms_norm(ctx, h, Some(self.w("output_norm.weight")?), eps);
+        Ok((out, captured))
     }
 
     /// A SITU MLP: the dense one (`suffix` "") or the shared experts' ("_shexp").
@@ -456,7 +502,8 @@ impl Model {
     }
 
     /// A KDA layer over the normed input `x` (`[n_embd, n]`), as GLM-5.3-Flash's
-    /// (`glm_kda_on`) with a full-rank output gate and no verify steps.
+    /// (`glm_kda_on`) with a full-rank output gate. A verify group stores its inputs for the
+    /// commit ([`Arch::spec_replay`]) and leaves the states.
     fn kimi_kda<'a>(
         &'a self,
         pass: &Pass<'a>,
@@ -487,23 +534,35 @@ impl Model {
         let (wq, wk, wv) = (conv_w("q")?, conv_w("k")?, conv_w("v")?);
         let mut outs = Vec::new();
         for (off, sh) in pass.groups() {
-            if sh.verify {
-                return Err(ModelError::Unsupported(
-                    "speculative verify steps of Kimi-K3".into(),
-                ));
-            }
             let (nt, ns) = (sh.n_tok as i64, sh.n_seqs as i64);
             let ng = nt * ns;
+            let store = if sh.verify {
+                let spec = pass.spec.ok_or_else(|| {
+                    ModelError::Unsupported("a verify step without replay buffers".into())
+                })?;
+                Some(spec.kda_views(ctx, il, sh.slot, nt, ns))
+            } else {
+                None
+            };
             let state = pass.rec.conv_slots(ctx, il, sh.slot, sh.n_seqs);
-            let conv = |t: Tensor<'a>, w: Tensor<'a>, ch: i64| {
-                let y = glm_ops::kda_conv(ctx, cols(ctx, t, off, ng), w, state, ch, nt);
+            let conv = |t: Tensor<'a>, w: Tensor<'a>, ch: i64, i: usize| {
+                let x = cols(ctx, t, off, ng);
+                let y = match store {
+                    Some(st) => glm_ops::kda_conv_verify(ctx, x, w, state, ch, nt, st[i]),
+                    None => glm_ops::kda_conv(ctx, x, w, state, ch, nt),
+                };
                 ctx.reshape_3d(y, d, h, ng)
             };
-            let (qc, kc, vc) = (conv(q, wq, 0), conv(k, wk, c), conv(v, wv, 2 * c));
+            let (qc, kc, vc) = (conv(q, wq, 0, 0), conv(k, wk, c, 1), conv(v, wv, 2 * c, 2));
             let gg = ctx.reshape_3d(cols(ctx, g, off, ng), d, h, ng);
             let bg = cols(ctx, beta, off, ng);
             let ssm = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
-            outs.push(glm_ops::kda_scan(ctx, qc, kc, vc, gg, bg, ssm, nt));
+            outs.push(match store {
+                Some(st) => {
+                    glm_ops::kda_scan_verify(ctx, qc, kc, vc, gg, bg, ssm, nt, [st[3], st[4]])
+                }
+                None => glm_ops::kda_scan(ctx, qc, kc, vc, gg, bg, ssm, nt),
+            });
         }
         let o = glm_ops::join_cols(ctx, &outs);
         let o = ctx.reshape_2d(o, d, h * pass.n);

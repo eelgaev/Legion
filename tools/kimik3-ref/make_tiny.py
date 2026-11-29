@@ -11,7 +11,9 @@ MLP, then MLA, KDA and MLA with the latent MoE (8 experts, top 4, two shared), a
 residual blocks of 2 layers. The tokenizer files (`tiktoken.model`, `tokenizer_config.json`)
 are copied from --tokenizer, a Kimi-K3 snapshot (any of the tiny ones).
 
-    make_tiny.py --tokenizer DIR --out DIR [--seed N]
+    make_tiny.py --tokenizer DIR --out DIR [--seed N] [--hidden E] [--layers N]
+
+--hidden and --layers widen and deepen it (KDA and MLA layers in turn), for a drafter's tests.
 """
 
 import argparse
@@ -92,11 +94,18 @@ def main():
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=1223)
+    # A drafter's tests want a target with more layers and a hidden size the CUDA kernels take
+    # (DSpark: 256 and 6 layers); the default stays the four-layer, 64-wide checkpoint.
+    ap.add_argument("--hidden", type=int, default=64)
+    ap.add_argument("--layers", type=int, default=4)
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
 
-    e, vocab = 64, 163840
-    n_layer, kda_layers, mla_layers = 4, [1, 3], [2, 4]
+    e, vocab = a.hidden, 163840
+    # KDA and MLA layers in turn (1-based, as `linear_attn_config` counts them).
+    n_layer = a.layers
+    kda_layers = list(range(1, n_layer + 1, 2))
+    mla_layers = list(range(2, n_layer + 1, 2))
     kda_h, kda_d = 2, 128
     c = kda_h * kda_d
     n_head, q_lora, kv_lora, nope, rot, vd = 2, 64, 512, 128, 64, 128
