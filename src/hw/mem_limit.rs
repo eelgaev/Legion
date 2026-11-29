@@ -70,7 +70,7 @@ pub fn cgroup_from(groups: &str, mounts: &str) -> Option<Bound> {
     let v2 = groups
         .lines()
         .find_map(|l| l.strip_prefix("0::"))
-        .and_then(|path| Some((mount_of(mounts, "cgroup2", None)?, path)))
+        .and_then(|path| Some((mount_of(mounts, "cgroup2", None, path)?, path)))
         .and_then(|((root, at), path)| walk(&leaf(&root, &at, path), &at, V2));
     v2.or_else(|| {
         let path = groups.lines().find_map(|l| {
@@ -78,7 +78,7 @@ pub fn cgroup_from(groups: &str, mounts: &str) -> Option<Bound> {
             let (_, ctrls, path) = (f.next()?, f.next()?, f.next()?);
             ctrls.split(',').any(|c| c == "memory").then_some(path)
         })?;
-        let (root, at) = mount_of(mounts, "cgroup", Some("memory"))?;
+        let (root, at) = mount_of(mounts, "cgroup", Some("memory"), path)?;
         walk(&leaf(&root, &at, path), &at, V1)
     })
 }
@@ -107,20 +107,38 @@ const V1: Files = Files {
 /// cgroup v1 writes "no limit" as the largest page-aligned `i64`; past this is none.
 const NO_LIMIT: u64 = 1 << 62;
 
-/// `(root, mount point)` of the mount of `fstype` (with super option `option`, if given).
-fn mount_of(mounts: &str, fstype: &str, option: Option<&str>) -> Option<(String, PathBuf)> {
-    mounts.lines().find_map(|l| {
-        // id parent major:minor root mount-point options [optional...] - fstype source super
-        let (pre, post) = l.split_once(" - ")?;
-        let mut post = post.split_whitespace();
-        let (ty, _, sup) = (post.next()?, post.next()?, post.next().unwrap_or(""));
-        if ty != fstype || option.is_some_and(|o| !sup.split(',').any(|s| s == o)) {
-            return None;
-        }
-        let mut pre = pre.split_whitespace().skip(3);
-        let (root, at) = (pre.next()?, pre.next()?);
-        Some((unescape(root), PathBuf::from(unescape(at))))
-    })
+/// `(root, mount point)` of the mount of `fstype` (with super option `option`, if given) to
+/// read cgroup `path` under: of the mounts whose root is `path` or one of its ancestors, the
+/// one with the shortest root (it shows the most of `path`'s ancestors to [`walk`]; the first
+/// such mount on a tie), so a bind mount of an unrelated subtree listed before the full
+/// hierarchy does not hide `path`. With none, the first mount of `fstype`: a cgroup
+/// namespace's mount root need not be a prefix of the path it shows.
+fn mount_of(
+    mounts: &str,
+    fstype: &str,
+    option: Option<&str>,
+    path: &str,
+) -> Option<(String, PathBuf)> {
+    let all: Vec<(String, PathBuf)> = mounts
+        .lines()
+        .filter_map(|l| {
+            // id parent major:minor root mount-point options [optional...] - fstype source super
+            let (pre, post) = l.split_once(" - ")?;
+            let mut post = post.split_whitespace();
+            let (ty, _, sup) = (post.next()?, post.next()?, post.next().unwrap_or(""));
+            if ty != fstype || option.is_some_and(|o| !sup.split(',').any(|s| s == o)) {
+                return None;
+            }
+            let mut pre = pre.split_whitespace().skip(3);
+            let (root, at) = (pre.next()?, pre.next()?);
+            Some((unescape(root), PathBuf::from(unescape(at))))
+        })
+        .collect();
+    all.iter()
+        .filter(|(root, _)| Path::new(path).starts_with(root))
+        .min_by_key(|(root, _)| Path::new(root).components().count())
+        .or(all.first())
+        .cloned()
 }
 
 /// mountinfo's octal escapes (`\040` a space).

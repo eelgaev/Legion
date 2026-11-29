@@ -151,6 +151,79 @@ fn a_container_reads_its_own_cgroup_at_the_mount_point() {
 }
 
 #[test]
+fn the_cgroup2_mount_that_holds_the_process_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    // The full hierarchy: a slice of 24 GiB over the process's scope of 40 GiB.
+    let full = dir.path().join("full");
+    group(&full, "", &[("memory.stat", stat(0, 0))]);
+    group(
+        &full,
+        "app.slice",
+        &[
+            ("memory.max", format!("{}\n", 24 * GIB)),
+            ("memory.current", format!("{}\n", 4 * GIB)),
+        ],
+    );
+    group(
+        &full,
+        "app.slice/run.scope",
+        &[
+            ("memory.max", format!("{}\n", 40 * GIB)),
+            ("memory.current", format!("{}\n", 2 * GIB)),
+        ],
+    );
+    // An unrelated subtree bind-mounted elsewhere, with a limit of its own.
+    let other = dir.path().join("other");
+    group(
+        &other,
+        "",
+        &[
+            ("memory.max", format!("{}\n", 2 * GIB)),
+            ("memory.current", "0\n".into()),
+        ],
+    );
+    // The process's own scope bind-mounted too: it shows the scope, not the slice above it.
+    let scope = dir.path().join("scope");
+    group(
+        &scope,
+        "",
+        &[
+            ("memory.max", format!("{}\n", 40 * GIB)),
+            ("memory.current", format!("{}\n", 2 * GIB)),
+        ],
+    );
+    let line = |id: u32, root: &str, at: &Path| {
+        format!(
+            "{id} 27 0:31 {root} {} rw - cgroup2 cgroup2 rw\n",
+            at.display()
+        )
+    };
+    let groups = "0::/app.slice/run.scope\n";
+    // The unrelated bind mount first, the full hierarchy later: the full one, up to the slice.
+    let mounts = line(40, "/other", &other) + &line(36, "/", &full);
+    let b = cgroup_from(groups, &mounts).unwrap();
+    assert_eq!((b.limit, b.headroom), (24 * GIB, 20 * GIB));
+    // With the scope's own bind mount listed first too: the full hierarchy still (it shows
+    // the slice's limit, the scope's mount does not).
+    let mounts = line(40, "/other", &other)
+        + &line(41, "/app.slice/run.scope", &scope)
+        + &line(36, "/", &full);
+    let b = cgroup_from(groups, &mounts).unwrap();
+    assert_eq!(b.limit, 24 * GIB);
+    // Only the scope's mount holds the process: the scope's limit.
+    let mounts = line(40, "/other", &other) + &line(41, "/app.slice/run.scope", &scope);
+    let b = cgroup_from(groups, &mounts).unwrap();
+    assert_eq!((b.limit, b.headroom), (40 * GIB, 38 * GIB));
+    // A root that only shares a prefix of the name is not an ancestor ("/app" of
+    // "/app.slice").
+    let mounts = line(40, "/app", &other) + &line(36, "/", &full);
+    assert_eq!(cgroup_from(groups, &mounts).unwrap().limit, 24 * GIB);
+    // No mount holds the path (a cgroup namespace): the first one's mount point, as before.
+    let b = cgroup_from("0::/elsewhere\n", &line(40, "/other", &other)).unwrap();
+    assert_eq!(b.limit, 2 * GIB);
+}
+
+#[test]
 fn cgroup_v1_is_read_when_v2_has_no_memory_controller() {
     let dir = tempfile::tempdir().unwrap();
     let (unified, memory) = (dir.path().join("unified"), dir.path().join("memory"));
