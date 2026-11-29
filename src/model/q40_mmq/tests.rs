@@ -186,80 +186,122 @@ fn cuda_q40_mmq_is_ggml_bit_for_bit() {
     assert_eq!(moved, 0, "the op differs from ggml's MMQ");
 }
 
+/// One GeGLU case at `k` x `rows`: ggml's fused `geglu_split(gate @ x, up @ x)` and the same
+/// GeGLU on the repacked matvecs, as raw bits; with `split`, the four products are graph outputs
+/// too (which keeps ggml from fusing a second copy) and come back with ggml's unfused GeGLU.
+#[cfg(feature = "cuda")]
+#[allow(clippy::type_complexity)]
+fn geglu_case(
+    gpu: &mut Backend,
+    k: i64,
+    rows: i64,
+    split: bool,
+) -> (Vec<u32>, Vec<u32>, Option<[Vec<u32>; 5]>) {
+    use crate::model::q40_mv;
+    let wg = q4_0_matrix(k as usize, rows as usize, 3 * k as u64 + 1);
+    let wu = q4_0_matrix(k as usize, rows as usize, 5 * rows as u64 + 2);
+    let ctx = Context::new(64, 64);
+    let [g, u, gr, ur] = [0; 4].map(|_| ctx.new_tensor(types::Q4_0, &[k, rows]).as_input());
+    let x = ctx.new_tensor(types::F32, &[k, 1]).as_input();
+    let ggml = ctx
+        .geglu_split(ctx.mul_mat(g, x), ctx.mul_mat(u, x))
+        .as_output();
+    let (go, uo) = (
+        q40_mv::mul_mat_repacked(&ctx, gr, x),
+        q40_mv::mul_mat_repacked(&ctx, ur, x),
+    );
+    let mut parts = None;
+    if split {
+        let (gm, um) = (ctx.mul_mat(g, x).as_output(), ctx.mul_mat(u, x).as_output());
+        parts = Some((
+            ctx.geglu_split(gm, um).as_output(),
+            gm,
+            um,
+            go.as_output(),
+            uo.as_output(),
+        ));
+    }
+    let ours = ctx.geglu_split(go, uo).as_output();
+    let mut graph = ctx.new_graph(64);
+    graph.expand(ggml);
+    if let Some((unf, ..)) = parts {
+        graph.expand(unf);
+    }
+    graph.expand(ours);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+        .unwrap();
+    g.set_bytes(&wg);
+    u.set_bytes(&wu);
+    gr.set_bytes(&repack_ref(&wg, k as usize, rows as usize));
+    ur.set_bytes(&repack_ref(&wu, k as usize, rows as usize));
+    x.set_f32(&input(k as usize, 1, k as u64 + 9));
+    gpu.compute(&graph).unwrap();
+    let f = |t: Tensor| -> Vec<u32> {
+        t.bytes()
+            .chunks(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+    (
+        f(ggml),
+        f(ours),
+        parts.map(|(unf, gm, um, go, uo)| [f(unf), f(gm), f(um), f(go), f(uo)]),
+    )
+}
+
 /// On a GB10 ggml's `geglu_split(gate @ x, up @ x)` at one column (which ggml-cuda fuses into
 /// one MMVQ launch) is the repacked matvec's gate and up products through ggml's GeGLU, bit
-/// for bit, at Gemma 4 31B's and its MTP drafter's shapes.
+/// for bit, at Gemma 4 31B's and its MTP drafter's shapes: three times as the model's graph
+/// has it, once with the products as outputs (and the rows that differ printed with ggml's
+/// unfused GeGLU and both products).
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_geglu_one_column_is_ggml_fused_bit_for_bit() {
-    use crate::model::q40_mv;
     let Some((mut gpu, _)) = gb10() else { return };
+    let fl = f32::from_bits;
     let mut moved = 0;
     for (k, rows) in GEMMA.into_iter().chain(MTP) {
-        let wg = q4_0_matrix(k as usize, rows as usize, 3 * k as u64 + 1);
-        let wu = q4_0_matrix(k as usize, rows as usize, 5 * rows as u64 + 2);
-        let ctx = Context::new(64, 64);
-        let [g, u, gr, ur] = [0; 4].map(|_| ctx.new_tensor(types::Q4_0, &[k, rows]).as_input());
-        let x = ctx.new_tensor(types::F32, &[k, 1]).as_input();
-        let ggml = ctx
-            .geglu_split(ctx.mul_mat(g, x), ctx.mul_mat(u, x))
-            .as_output();
-        // The same products as outputs, which keeps ggml from fusing them, for the diagnosis.
-        let (gm, um) = (ctx.mul_mat(g, x).as_output(), ctx.mul_mat(u, x).as_output());
-        let unfused = ctx.geglu_split(gm, um).as_output();
-        let (go, uo) = (
-            q40_mv::mul_mat_repacked(&ctx, gr, x).as_output(),
-            q40_mv::mul_mat_repacked(&ctx, ur, x).as_output(),
-        );
-        let ours = ctx.geglu_split(go, uo).as_output();
-        let mut graph = ctx.new_graph(64);
-        for t in [ggml, unfused, ours] {
-            graph.expand(t);
-        }
-        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
-            .unwrap();
-        g.set_bytes(&wg);
-        u.set_bytes(&wu);
-        gr.set_bytes(&repack_ref(&wg, k as usize, rows as usize));
-        ur.set_bytes(&repack_ref(&wu, k as usize, rows as usize));
-        x.set_f32(&input(k as usize, 1, k as u64 + 9));
-        gpu.compute(&graph).unwrap();
-        let f = |t: Tensor| -> Vec<u32> {
-            t.bytes()
-                .chunks(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .collect()
-        };
-        let (want, got, unf) = (f(ggml), f(ours), f(unfused));
-        let (gm, um, go, uo) = (f(gm), f(um), f(go), f(uo));
-        let fl = f32::from_bits;
-        let mut diff = 0;
-        for i in 0..want.len() {
-            if want[i] != got[i] {
+        for run in 0..4 {
+            let split = run == 3;
+            let (want, got, parts) = geglu_case(&mut gpu, k, rows, split);
+            let mut diff = 0;
+            for i in (0..want.len()).filter(|&i| want[i] != got[i]) {
                 diff += 1;
-                println!(
-                    "{k}x{rows} row {i}: ours {:e} ({:#010x}), ggml fused {:e} ({:#010x}), \
-                     unfused {:e} ({:#010x}); gate {:e} {}, up {:e} {}",
+                print!(
+                    "{k}x{rows} run {run} row {i}: ours {:e} ({:#010x}), ggml fused {:e} ({:#010x})",
                     fl(got[i]),
                     got[i],
                     fl(want[i]),
-                    want[i],
-                    fl(unf[i]),
-                    unf[i],
-                    fl(gm[i]),
-                    if gm[i] == go[i] { "same" } else { "DIFFERS" },
-                    fl(um[i]),
-                    if um[i] == uo[i] { "same" } else { "DIFFERS" },
+                    want[i]
+                );
+                if let Some([unf, gm, um, go, uo]) = &parts {
+                    let same = |a: &[u32], b: &[u32]| if a[i] == b[i] { "same" } else { "DIFFERS" };
+                    print!(
+                        ", unfused {:e} ({:#010x}); gate {:e} {}, up {:e} {}",
+                        fl(unf[i]),
+                        unf[i],
+                        fl(gm[i]),
+                        same(gm, go),
+                        fl(um[i]),
+                        same(um, uo)
+                    );
+                }
+                println!();
+            }
+            if diff > 0 {
+                println!(
+                    "{k}x{rows} run {run}{}: {diff} values differ",
+                    if split { " (split)" } else { "" }
                 );
             }
+            moved += diff;
         }
-        if diff > 0 {
-            println!("{k}x{rows}: {diff} values differ");
-        }
-        moved += diff;
     }
-    println!("{} shapes, {moved} values differ", GEMMA.len() + MTP.len());
+    println!(
+        "{} shapes x 4 runs, {moved} values differ",
+        GEMMA.len() + MTP.len()
+    );
     assert_eq!(moved, 0, "the repacked GeGLU differs from ggml's fused one");
 }
 
