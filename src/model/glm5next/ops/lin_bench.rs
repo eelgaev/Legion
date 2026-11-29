@@ -1046,6 +1046,10 @@ pub fn moe_ms(
     use crate::model::moe_ffn::{ExpertRefs, PairOut, glm_kernels, moe_ffn};
     const LAYERS: usize = 16;
     const N_USED: usize = 8;
+    assert!(
+        n_expert >= N_USED,
+        "--moe-experts must be at least {N_USED}, got {n_expert}"
+    );
     let (e, f) = (4096i64, 2048i64);
     let gu_sb = crate::ggml::row_size(types::IQ2_XXS, 256);
     let d_sb = crate::ggml::row_size(down, 256);

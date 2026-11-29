@@ -88,8 +88,8 @@ pub struct LinBenchArgs {
     /// Tokens per decode step for `--moe` (1-16), comma separated.
     #[arg(long, value_delimiter = ',', default_values_t = [1usize, 3, 12])]
     moe_tokens: Vec<usize>,
-    /// Experts per layer for `--moe` (~7 MB each).
-    #[arg(long, default_value_t = 288)]
+    /// Experts per layer for `--moe` (~7 MB each, at least 8: each token picks 8).
+    #[arg(long, default_value_t = 288, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(8..))]
     moe_experts: usize,
 }
 
