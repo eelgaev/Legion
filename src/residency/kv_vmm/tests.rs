@@ -96,3 +96,19 @@ fn a_block_across_two_pieces_keeps_both() {
     // An empty piece holds nothing.
     assert!(held_pieces(&[(0, 0)], row, block, &[0]).is_empty());
 }
+
+#[test]
+fn an_alias_starts_inside_a_mapped_piece() {
+    // A 70 MiB K cache at 4 MiB in 32 MiB pieces: 4..36, 36..68, 68..74 MiB.
+    let k = pieces(4 * MIB, 70 * MIB, 2 * MIB, 32 * MIB);
+    // A K-only layer's V over all of K, a compact layer's V a few bytes into K, one in its
+    // last piece.
+    assert!(starts_mapped(k.iter().copied(), 4 * MIB));
+    assert!(starts_mapped(k.iter().copied(), 4 * MIB + 384));
+    assert!(starts_mapped(k.iter().copied(), 73 * MIB));
+    // The next tensor (whole granules after K's end) and one before K map their own.
+    assert!(!starts_mapped(k.iter().copied(), 74 * MIB));
+    assert!(!starts_mapped(k.iter().copied(), 0));
+    // Nothing mapped yet.
+    assert!(!starts_mapped(std::iter::empty(), 0));
+}

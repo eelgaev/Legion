@@ -6,7 +6,7 @@
 //! allocations of its own, which can be unmapped without touching the rest.
 
 use super::*;
-use crate::residency::kv_vmm::{KV_VMM_CHUNK, pieces};
+use crate::residency::kv_vmm::{KV_VMM_CHUNK, pieces, starts_mapped};
 
 struct VmmType {
     device: usize,
@@ -678,6 +678,11 @@ unsafe extern "C" fn vmm_init_tensor(
     let ty = vmm_type(unsafe { (*buffer).buft });
     let b = vmm_buffer(buffer);
     let off = (data - b.va) as usize;
+    // An alias placed over a tensor of this buffer (`Tensor::place_in`): that tensor's pieces
+    // back it, mapping them again fails.
+    if starts_mapped(b.maps.iter().map(|p| (p.off, p.n)), off) {
+        return ffi::ggml_status_GGML_STATUS_SUCCESS;
+    }
     let bytes = round_up(nbytes, ty.gran);
     let done = pieces(off, bytes, ty.gran, KV_VMM_CHUNK)
         .into_iter()

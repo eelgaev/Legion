@@ -69,3 +69,13 @@ pub fn pieces(off: usize, bytes: usize, gran: usize, chunk: usize) -> Vec<(usize
         .map(|at| (off + at, chunk.min(bytes - at)))
         .collect()
 }
+
+/// Whether a tensor placed at `off` starts inside one of the `mapped` pieces `(offset, bytes)`
+/// (an empty one included): an alias over another tensor's memory (a K-only layer's V over its
+/// K, a compact layer's V inside its K), which maps nothing of its own. Tensors ggml places
+/// share no granule ([`pieces`]), so no other tensor starts inside a piece.
+pub fn starts_mapped(mapped: impl IntoIterator<Item = (usize, usize)>, off: usize) -> bool {
+    mapped
+        .into_iter()
+        .any(|(at, n)| at == off || (at..at + n).contains(&off))
+}
