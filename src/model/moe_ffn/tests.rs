@@ -680,6 +680,83 @@ fn glm_iq2s_dec_selectors_and_layout() {
     }
 }
 
+/// The GLM decoders' F16 scale products (#1144, `glm_iq2_halves` and `GlmIq3xxs::frag` in
+/// `moe_gemm_glm.cuh`) round the values the shared kernels' F32 products round: for every
+/// finite F16 scale d0, scale nibble s and codebook value v (IQ2: 8, 25, 43; IQ3_XXS: any grid
+/// byte below 64), the F32 `d0 (0.5 + s) / 4 * v` (IQ3_XXS: `/ 2`) is exactly d0 * m, m = (2 s +
+/// 1) v / 8 (/ 4), each m and every FMA step that builds it from the half 1024 + 2 s + 1 is exact
+/// in F16, and the constants are those halves. One correctly rounded F16 multiply of d0 by m
+/// then gives the F32 path's F16 bits. A host model of the device expressions.
+#[test]
+fn glm_f16_scale_products_exact() {
+    let h = |b: u16| -> f64 {
+        let sign = if b & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let (e, m) = (((b >> 10) & 0x1F) as i32, (b & 0x3FF) as f64);
+        sign * if e == 0 {
+            m * 2f64.powi(-24)
+        } else {
+            (1024.0 + m) * 2f64.powi(e - 25)
+        }
+    };
+    let finite: Vec<u16> = (0..=u16::MAX).filter(|b| b & 0x7C00 != 0x7C00).collect();
+    let exact: std::collections::HashSet<u64> = finite.iter().map(|&b| h(b).to_bits()).collect();
+    let is_f16 = |x: f64| exact.contains(&x.to_bits()) || x == 0.0;
+    // glm_iq2_halves' and GlmIq3xxs::frag's constants
+    for (bits, v) in [
+        (0x3C00, 1.0),
+        (0x4240, 3.125),
+        (0x4560, 5.375),
+        (0xE400, -1024.0),
+        (0xEA40, -3200.0),
+        (0xED60, -5504.0),
+        (0x3400, 0.25),
+        (0xDC00, -256.0),
+    ] {
+        assert_eq!(h(bits), v, "{bits:#x}");
+    }
+    for s in 0..16u32 {
+        let n = (2 * s + 1) as f64;
+        // the half 1024 + n (bits 0x6400 + n), and the exact FMA results
+        assert_eq!(h(0x6400 + 2 * s as u16 + 1), 1024.0 + n);
+        for (k, c) in [(1.0, -1024.0), (3.125, -3200.0), (5.375, -5504.0)] {
+            assert_eq!((1024.0 + n) * k + c, n * k);
+            assert!(is_f16(n * k), "IQ2 m {}", n * k);
+        }
+        let q = (1024.0 + n) * 0.25 - 256.0;
+        assert!(
+            q == n / 4.0 && is_f16(q) && is_f16(q * -1024.0),
+            "IQ3 n / 4 at s {s}"
+        );
+        for w in 0..64u16 {
+            let wf = w as f64;
+            assert_eq!(h(0x6400 + w), 1024.0 + wf);
+            assert_eq!((1024.0 + wf) * q + q * -1024.0, n * wf / 4.0);
+            assert!(is_f16(n * wf / 4.0), "IQ3 m at s {s} byte {w}");
+        }
+        for &b in &finite {
+            let d0 = h(b);
+            let df = d0 as f32;
+            let dd = df * (0.5 + s as f32) * 0.25;
+            for v in [8.0f32, 25.0, 43.0] {
+                assert_eq!(
+                    (dd * v) as f64,
+                    d0 * (n * v as f64 / 8.0),
+                    "IQ2 {b:#x} s {s} v {v}"
+                );
+            }
+            let dd = df * (0.5 + s as f32) * 0.5;
+            for w in 0..64u16 {
+                let wf = w as f32;
+                assert_eq!(
+                    (dd * wf) as f64,
+                    d0 * (n * wf as f64 / 4.0),
+                    "IQ3 {b:#x} s {s} byte {w}"
+                );
+            }
+        }
+    }
+}
+
 /// Per-pair outputs kept in F16 / BF16 (`--moe-pair-out`): the same sums with each pair's
 /// output rounded once, so within a few roundings of 16 bits of the F32 path's error.
 #[cfg(feature = "cuda")]

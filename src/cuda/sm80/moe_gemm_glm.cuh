@@ -13,7 +13,8 @@
 // of the codebooks' 8, 25 and 43, dd the scale of its group of 8) and round it to F16 once. The
 // sign multiplies an exact product and F16 rounding is symmetric, so the value's bits are the
 // F16 rounding of dd * v with the sign bit set by the sign. Here each k16 step (two groups of 8,
-// one scale) rounds its three products once; a byte permute picks two of them per half2 by the
+// one scale) rounds its three products once (as exact F16 multiplies, glm_iq2_halves); a byte
+// permute picks two of them per half2 by the
 // values' 2-bit codes, and an XOR sets the sign bits. A lane (g, tg) needs values 2 tg, 2 tg + 1
 // of each group, so shared-memory tables give, per codebook entry and tg, the byte permute's
 // selector, and (IQ2_XXS, 7-bit sign indices with a parity bit) per sign index and tg, the XOR
@@ -41,6 +42,31 @@ __device__ __forceinline__ uint32_t prmt_sel(uint32_t a, uint32_t b, uint32_t s)
     return r;
 }
 
+// F16 pair products, rounded once (no contraction).
+__device__ __forceinline__ uint32_t hmul2_rn(uint32_t a, uint32_t b) {
+    uint32_t r;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+__device__ __forceinline__ uint32_t hfma2_rn(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t r;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+// The F16 halves of the IQ2 codebook values 8, 25 and 43 at scale nibble s (#1144): lo = {h0, h1},
+// the low half of h2 = h2. Piece<T_IQ2_XXS> / <T_IQ2_S> round dd * v to F16 with dd = d0 (0.5 + s)
+// / 4 in F32, where every product is exact (d0's 11 significant bits, 2 s + 1's 5, v's 6), so a
+// value is the F16 rounding of d0 * m, m = (2 s + 1) v / 8. Each m is exact in F16 (at most 31 x
+// 43 / 8), and one F16 multiply rounds the exact d0 * m once: the same bits, without the F32
+// converts. m comes from the half 1024 + n (n = 2 s + 1, its bits 0x6400 + n) by one exact FMA
+// each: (1024 + n) k - 1024 k = n k for k = 1, 25 / 8, 43 / 8. d2 is d0's bits in both halves.
+__device__ __forceinline__ void glm_iq2_halves(uint32_t d2, uint32_t s, uint32_t & lo, uint32_t & h2) {
+    const uint32_t x = (2 * s + 1) * 0x10001u + 0x64006400u;
+    lo = hmul2_rn(d2, hfma2_rn(x, 0x42403C00u /* 25/8, 1 */, 0xEA40E400u /* -3200, -1024 */));
+    h2 = hmul2_rn(d2, hfma2_rn(x, 0x45604560u /* 43/8 */, 0xED60ED60u /* -5504 */));
+}
+
 // IQ2_XXS: 66 bytes per 256 values: d, then per sub-block of 32 the grid indices (4 bytes) and
 // a word of four 7-bit sign indices and the scale (top 4 bits). A lane addresses the tables from
 // its own tg's column: entry e of the selectors at byte 8 e, of the sign masks at 16 e.
@@ -64,13 +90,10 @@ struct GlmIq2xxs {
                                 uint32_t (*bq)[2]) {
         const unsigned char * sgm = t + 4 * tg;
         const unsigned char * sel = t + 128 * 4 * 4 + 2 * tg;
-        const float d0 = __half2float(__ushort_as_half(*(const uint16_t *) (slot + sh)));
+        const uint32_t d2 = *(const uint16_t *) (slot + sh) * 0x10001u;
         const uint32_t qx = ld_u32_even(slot, sh + 2 + 8 * ib), qy = ld_u32_even(slot, sh + 6 + 8 * ib);
-        const float dd = d0 * (0.5f + (qy >> 28)) * 0.25f;
-        const uint32_t h0 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(0)));
-        const uint32_t h1 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(1)));
-        const uint32_t h2 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(2)));
-        const uint32_t lo = h0 | (h1 << 16);
+        uint32_t lo, h2;
+        glm_iq2_halves(d2, qy >> 28, lo, h2);
 #pragma unroll
         for (int gr = 0; gr < 4; gr++) {
             const uint32_t s = *(const uint16_t *) (sel + 8 * __byte_perm(qx, 0, 0x4440 + gr));
@@ -95,18 +118,15 @@ struct GlmIq2s {
     __device__ static void frag(const unsigned char * t, const unsigned char * slot, int sh, int ib, int tg,
                                 uint32_t (*bq)[2]) {
         const unsigned char * sel = t + 2 * tg;  // entry e at byte 8 e
-        const float d0 = __half2float(__ushort_as_half(*(const uint16_t *) (slot + sh)));
+        const uint32_t d2 = *(const uint16_t *) (slot + sh) * 0x10001u;
         const uint32_t ql = ld_u32_even(slot, sh + 2 + 4 * ib);
         const uint32_t sg = ld_u32_even(slot, sh + 34 + 4 * ib) >> (2 * tg);
         const uint32_t qh = slot[sh + 66 + ib];
         const uint32_t sc = slot[sh + 74 + ib];
 #pragma unroll
         for (int s = 0; s < 2; s++) {
-            const float dd = d0 * (0.5f + ((sc >> (4 * s)) & 0xf)) * 0.25f;
-            const uint32_t h0 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(0)));
-            const uint32_t h1 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(1)));
-            const uint32_t h2 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(2)));
-            const uint32_t lo = h0 | (h1 << 16);
+            uint32_t lo, h2;
+            glm_iq2_halves(d2, (sc >> (4 * s)) & 0xf, lo, h2);
 #pragma unroll
             for (int q = 0; q < 2; q++) {
                 const int gr = 2 * s + q;
@@ -145,19 +165,25 @@ struct GlmIq3xxs {
                                 uint32_t (*bq)[2]) {
         const unsigned char * sgm = t + 4 * tg;
         const uint32_t * grd = (const uint32_t *) (t + 128 * 4 * 4);
-        const float d0 = __half2float(__ushort_as_half(*(const uint16_t *) (slot + sh)));
+        const uint32_t d2 = *(const uint16_t *) (slot + sh) * 0x10001u;
         const uint32_t aux = ld_u32_even(slot, sh + 66 + 4 * ib);
-        const float dd = d0 * (0.5f + (aux >> 28)) * 0.5f;
-        // entries 2 gr + tg / 2: bytes tg / 2 and 2 + tg / 2 of each grid-index word
+        // dd * byte = d0 * (2 s + 1) byte / 4 (#1144, see glm_iq2_halves): (2 s + 1) / 4 and
+        // -256 (2 s + 1) from the half 1024 + 2 s + 1, then m = (2 s + 1) byte / 4 (at most 31 x
+        // 62 / 4, exact) from the half 1024 + byte by one exact FMA, and one F16 multiply by d0
+        const uint32_t xn = (2 * (aux >> 28) + 1) * 0x10001u + 0x64006400u;
+        const uint32_t nq = hfma2_rn(xn, 0x34003400u /* 1/4 */, 0xDC00DC00u /* -256 */);
+        const uint32_t nc = hmul2_rn(nq, 0xE400E400u /* -1024 */);
+        // entries 2 gr + tg / 2: bytes tg / 2 and 2 + tg / 2 of each grid-index word; the
+        // values' bytes 2 (tg % 2) and + 1 of the entry as the low bytes of 1024 + byte
         const uint32_t q0 = ld_u32_even(slot, sh + 2 + 8 * ib), q1 = ld_u32_even(slot, sh + 6 + 8 * ib);
-        const int bs = 16 * (tg & 1);
+        const uint32_t bsel = 0x4140u + 0x202u * (tg & 1);
 #pragma unroll
         for (int gr = 0; gr < 4; gr++) {
             const uint32_t qw = gr < 2 ? q0 : q1;
-            const uint32_t w = grd[(qw >> (16 * (gr & 1) + 8 * (tg >> 1))) & 0xFF] >> bs;
+            const uint32_t w = grd[(qw >> (16 * (gr & 1) + 8 * (tg >> 1))) & 0xFF];
             const uint32_t m = *(const uint32_t *) (sgm + ((gr == 0 ? aux << 4 : aux >> (7 * gr - 4)) & 0x7F0u));
-            const __half2 h = __floats2half2_rn(dd * (float) (w & 0xFF), dd * (float) ((w >> 8) & 0xFF));
-            bq[gr / 2][gr % 2] = *(const uint32_t *) &h ^ m;
+            const uint32_t h = hmul2_rn(d2, hfma2_rn(prmt_sel(w, 0x64646464u, bsel), nq, nc));
+            bq[gr / 2][gr % 2] = h ^ m;
         }
     }
 };
@@ -206,18 +232,15 @@ struct GlmIq2sDec {
     __device__ static void frag(const unsigned char * t, const unsigned char * slot, int sh, int ib, int tg,
                                 uint32_t (*bq)[2]) {
         const unsigned char * cb = glm_copy(t);
-        const float d0 = __half2float(__ushort_as_half(*(const uint16_t *) (slot + sh)));
+        const uint32_t d2 = *(const uint16_t *) (slot + sh) * 0x10001u;
         const uint32_t ql = ld_u32_even(slot, sh + 2 + 4 * ib);
         const uint32_t sg = ld_u32_even(slot, sh + 34 + 4 * ib) >> (2 * tg);
         const uint32_t qh = slot[sh + 66 + ib];
         const uint32_t sc = slot[sh + 74 + ib];
 #pragma unroll
         for (int s = 0; s < 2; s++) {
-            const float dd = d0 * (0.5f + ((sc >> (4 * s)) & 0xf)) * 0.25f;
-            const uint32_t h0 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(0)));
-            const uint32_t h1 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(1)));
-            const uint32_t h2 = __half_as_ushort(__float2half_rn(dd * (float) iq2_value(2)));
-            const uint32_t lo = h0 | (h1 << 16);
+            uint32_t lo, h2;
+            glm_iq2_halves(d2, (sc >> (4 * s)) & 0xf, lo, h2);
 #pragma unroll
             for (int q = 0; q < 2; q++) {
                 const int gr = 2 * s + q;
