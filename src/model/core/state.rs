@@ -180,6 +180,12 @@ impl std::fmt::Debug for SplitTier {
 /// `KvPool::split_tier`): a multiple of 16.
 const SPLIT_TIER_VIEWS: usize = 256;
 
+/// The empty tensors a split tier of `caches` tensors gets for [`SPLIT_TIER_VIEWS`] views per
+/// cache, `shared` of them (K-only, read as K and as V) counting as two.
+fn split_tier_pad(caches: usize, shared: usize) -> usize {
+    (caches + shared) * (SPLIT_TIER_VIEWS / 16) - caches
+}
+
 /// Scratch rows of the indexer cache (see [`KvPool`]).
 pub const QSA_SCRATCH: usize = 256;
 
@@ -371,10 +377,18 @@ impl KvPool {
         }
         // Nothing to allocate (every cache tiered): 0 bytes, no buffer.
         ctx.alloc_tensors(buft)?;
+        // Tiered K-only caches: in a meta buffer, read as K and as V (no alias).
+        let shared = layers
+            .iter()
+            .filter(|&&il| k_only[il] && !ring_layers[il])
+            .count();
         let (tiers, arena) = match tier {
             Some(KvTier {
                 split: Some(split), ..
-            }) => (vec![Self::split_tier(split, &host_tensors, cells)?], None),
+            }) => (
+                vec![Self::split_tier(split, &host_tensors, cells, shared)?],
+                None,
+            ),
             Some(t) => Self::host_tier(t, host_blocks, &host_tensors)?,
             None => (Vec::new(), None),
         };
@@ -383,7 +397,7 @@ impl KvPool {
                 split: Some(_),
                 alias: Some(alias),
                 ..
-            }) => Some(Self::split_tier(alias, &host_tensors, cells)?),
+            }) => Some(Self::split_tier(alias, &host_tensors, cells, shared)?),
             _ => None,
         };
         // The compact layers' V aliases (in their own context: allocating `ctx` or a tier's
@@ -445,10 +459,13 @@ impl KvPool {
         let views = Context::new(n.max(1), 0);
         for il in (0..k_only.len()).filter(|&il| k_only[il]) {
             let base = find(&format!("cache_k-{il}")).expect("a K-only layer's cache");
-            assert!(
-                !base.is_meta(),
-                "layer {il}: a K-only cache over a meta buffer (tensor parallelism)"
-            );
+            if base.is_meta() {
+                // Tensor parallelism: a meta buffer's tensors have no address of their own to
+                // place an alias at (see the compact layers below). Code listing V gets K
+                // itself instead ([`Self::tensor`]); the tier has room for its views
+                // ([`Self::split_tier`]).
+                continue;
+            }
             let v = views
                 .new_tensor(base.ty(), &base.shape())
                 .named(&format!("cache_v-{il}"));
@@ -908,11 +925,23 @@ impl KvPool {
     }
 
     fn tensor(&self, kind: &str, il: usize) -> Tensor<'_> {
-        let name = format!("cache_{kind}-{il}");
-        self.ctx
-            .tensor(&name)
-            .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
-            .or_else(|| self.views.tensor(&name))
+        let find = |kind: &str| {
+            let name = format!("cache_{kind}-{il}");
+            self.ctx
+                .tensor(&name)
+                .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+                .or_else(|| self.views.tensor(&name))
+        };
+        find(kind)
+            // A K-only layer's V without an alias (over a meta buffer, see
+            // `Self::compact_views`): K itself, which nothing reads or writes as V.
+            .or_else(|| {
+                if kind == "v" && self.k_only.get(il) == Some(&true) {
+                    find("k")
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| panic!("layer {il} has no KV cache"))
     }
 
@@ -922,13 +951,15 @@ impl KvPool {
     /// The meta buffer keeps the per-device copies of a graph's views of its tensors in a pool
     /// sized by its tensor count (16 views per tensor). Sequence slots view each cache once per
     /// sequence (and permute those views), so four sequences overflow it: empty tensors after
-    /// the caches raise it to [`SPLIT_TIER_VIEWS`] views per cache.
+    /// the caches raise it to [`SPLIT_TIER_VIEWS`] views per cache. `shared` of them (K-only
+    /// caches, read as K and as V) are viewed twice as often: room for one more cache each.
     fn split_tier(
         split: SplitTier,
         caches: &[CacheTensor],
         cells: i64,
+        shared: usize,
     ) -> Result<Context, GgmlError> {
-        let pad = caches.len() * (SPLIT_TIER_VIEWS / 16 - 1);
+        let pad = split_tier_pad(caches.len(), shared);
         let ctx = Context::new(caches.len().max(1) + pad, 0);
         for (name, ty, row, extra) in caches {
             ctx.new_tensor(*ty, &[*row, cells + extra]).named(name);

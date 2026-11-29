@@ -1338,6 +1338,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// greedy output past 8 sequences. Off by default.
     #[arg(long, help_heading = HEADING)]
     glm_decode_mv: bool,
+    /// GLM-5.3-Flash: keep only the MLA latent in the KV cache. The MLA op reads one latent row
+    /// per cell as both keys and values, so the V cache it also gets by default is never used:
+    /// 1 KiB per cell and MLA layer (the NextN layer's too), 352 MiB per GPU over 32768 cells,
+    /// 1.4 GiB over 131072. The freed memory goes to the KV pool or the expert cache, and with
+    /// --glm-pair-balance the cache's contents steer which GPU runs which pair, so greedy output
+    /// can change with it. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    glm_latent_kv: bool,
     /// GLM-5.3-Flash, CUDA: the plain dense-weight kernels instead of the GB10-tuned ones (the
     /// default on integrated GPUs such as the GB10, on V100s and on Ampere GPUs (compute
     /// capability 8.0 to 8.7); other GPUs run the plain ones): a Q6_K decode GEMV staging its
@@ -1833,6 +1841,7 @@ impl SwitchArgs {
             glm_expert_mv: self.glm_expert_mv.then_some(true),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
+            glm_latent_kv: self.glm_latent_kv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {
                 Some(false)
             } else {

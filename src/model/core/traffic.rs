@@ -35,10 +35,10 @@ impl KvRates {
             sparse_keys: hp.arch.sparse_keys().filter(|&(_, kpool)| kpool > 0),
             ..Default::default()
         };
-        // The pool keys are F16.
-        let key = hp.arch.index_dim().max(0) as u64 * 2;
+        // The scored pool keys, F16.
+        let key = hp.arch.pool_key_dim().max(0) as u64 * 2;
         for il in layers.filter(|&il| il < hp.n_layer && hp.is_attention(il)) {
-            let b = hp.kv_cell_bytes(hp.kv_source(il), types) as u64;
+            let b = hp.kv_read_bytes(hp.kv_source(il), types) as u64;
             if hp.arch.indexed(il) && r.sparse_keys.is_some() {
                 r.sparse += b;
                 r.pool_key += key;

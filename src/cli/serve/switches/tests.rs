@@ -223,6 +223,7 @@ fn flags_set_their_switches() {
         "--glm-verify-mv-max-tokens",
         "8",
         "--glm-decode-mv",
+        "--glm-latent-kv",
         "--glm-linear-plain",
         "--stage-graphs",
         "--no-stage-graph-split",
@@ -428,6 +429,7 @@ fn flags_set_their_switches() {
             glm_expert_mv: Some(true),
             glm_verify_mv_tokens: Some(8),
             glm_decode_mv: Some(true),
+            glm_latent_kv: Some(true),
             glm_gb10_linear: Some(false),
             // conflicts with --glm-linear-plain (below)
             glm_mla_tc: None,
@@ -558,6 +560,12 @@ fn expert_mv_ptx_side_needs_the_ptx_kernels() {
     );
     let argv = ["legion", "serve", "--expert-mv-ptx-side"];
     assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn glm_latent_kv_is_opt_in() {
+    assert_eq!(switches(&[]).glm_latent_kv, None);
+    assert_eq!(switches(&["--glm-latent-kv"]).glm_latent_kv, Some(true));
 }
 
 #[test]

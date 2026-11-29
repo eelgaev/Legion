@@ -293,6 +293,17 @@ impl Hparams {
         self.arch.kv_has_v(self, il)
     }
 
+    /// Bytes per cell attention layer `il` reads of its own cache, K and V in `types`:
+    /// [`Self::kv_cell_bytes`], K only if its attention reads no V ([`Arch::kv_reads_v`]).
+    pub fn kv_read_bytes(&self, il: usize, types: KvTypes) -> usize {
+        let (d, n_kv) = self.kv_dims(il);
+        if self.compact_kv(il) == 0 && !self.arch.kv_reads_v(self, il) {
+            types.k.bytes(d as usize, (d * n_kv) as usize)
+        } else {
+            self.kv_cell_bytes(il, types)
+        }
+    }
+
     /// Bytes per cell of attention layer `il`'s own cache, K and V in `types`: a compact
     /// cache's granules ([`Arch::compact_kv`]) in the V type, K only without a V
     /// ([`Arch::kv_has_v`]).

@@ -252,6 +252,7 @@ fn tiny_params() -> crate::model::glm5next::Glm5Params {
         clamp_shexp: vec![0.0; 4],
         norm_eps: 1e-6,
         nextn: 0,
+        latent_kv: false,
     }
 }
 

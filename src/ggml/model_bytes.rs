@@ -6,7 +6,8 @@
 //! Per graph, each weight a node reads counts once, by what the node reads of it:
 //! - a whole weight, or the rows of a view of one (a draft head over part of the vocabulary):
 //!   its bytes;
-//! - `get_rows` of a weight (an embedding table): the rows looked up;
+//! - `get_rows` of a weight (an embedding table), or an external op doing the same: the rows
+//!   looked up;
 //! - an expert stack (`mul_mat_id`, or an external op taking a 3-D weight with routing ids):
 //!   recorded as an [`ExpertRead`], whose bytes depend on the routing of the step: at most
 //!   `min(pairs, n_expert)` experts ([`GraphBytes::upper`]).
@@ -373,6 +374,22 @@ unsafe fn ids_of(node: *const ffi::ggml_tensor) -> Option<*const ffi::ggml_tenso
     }
 }
 
+/// External ops that look rows of their first source up by the I32 ids of their second, as
+/// `get_rows` does: GLM-5.3-Flash's embedding (each row copied into every stream).
+const ROW_LOOKUPS: &[&str] = &["glm_embed"];
+
+/// Whether `node` reads only the rows of its `src[0]` that `src[1]` lists: `get_rows`, or one
+/// of the [`ROW_LOOKUPS`].
+///
+/// # Safety
+/// `node` must be a valid tensor.
+unsafe fn is_row_lookup(node: *const ffi::ggml_tensor) -> bool {
+    unsafe {
+        (*node).op == ffi::ggml_op_GGML_OP_GET_ROWS
+            || super::external::op_of(node).is_some_and(|op| ROW_LOOKUPS.contains(&op.name))
+    }
+}
+
 /// Counts the model bytes of `graph`: `is_weight` says whether a leaf tensor (a view's root) is
 /// a weight.
 ///
@@ -402,6 +419,7 @@ pub unsafe fn count(
             ) {
                 continue;
             }
+            let lookup = is_row_lookup(node);
             for (j, &src) in (*node).src.iter().enumerate() {
                 if src.is_null() {
                     continue;
@@ -410,7 +428,7 @@ pub unsafe fn count(
                 if !is_weight(r) {
                     continue;
                 }
-                let stack = (*src).ne[2] > 1 && (*node).op != ffi::ggml_op_GGML_OP_GET_ROWS;
+                let stack = (*src).ne[2] > 1 && !lookup;
                 if stack && let Some(ids) = ids_of(node) {
                     // An expert stack: what is read depends on the routing.
                     if stacks.insert((r as usize, view_offs(src))) {
@@ -422,7 +440,7 @@ pub unsafe fn count(
                     }
                     continue;
                 }
-                let bytes = if (*node).op == ffi::ggml_op_GGML_OP_GET_ROWS && j == 0 {
+                let bytes = if lookup && j == 0 {
                     // The rows looked up, each a row of the table.
                     let rows = (*node).src[1];
                     if rows.is_null() {
@@ -433,7 +451,7 @@ pub unsafe fn count(
                     ffi::ggml_nbytes(src) as u64
                 };
                 // Lookups of one table add up; whole reads of one tensor count once.
-                let key = if (*node).op == ffi::ggml_op_GGML_OP_GET_ROWS && j == 0 {
+                let key = if lookup && j == 0 {
                     (node as usize, 0, bytes)
                 } else {
                     (r as usize, view_offs(src), bytes)

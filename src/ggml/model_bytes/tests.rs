@@ -105,6 +105,33 @@ fn non_weights_count_nothing() {
     assert_eq!(got, GraphBytes::default());
 }
 
+/// GLM-5.3-Flash's embedding (an external op) reads the rows it looks up, as `get_rows` does,
+/// not the whole table: repeated ids count each lookup, a full read of another weight its
+/// bytes.
+#[test]
+fn external_row_lookups_count_their_rows() {
+    let weights = Context::new(4, 0);
+    let emb = weights.new_tensor(types::F16, &[64, 50]);
+    let out = weights.new_tensor(types::F16, &[64, 50]);
+    let ws = [emb.raw() as usize, out.raw() as usize];
+    let ctx = Context::new(16, 32);
+    let one = ctx.new_tensor(types::I32, &[1]);
+    let three = ctx.new_tensor(types::I32, &[3]);
+    let x = ctx.new_tensor(types::F32, &[64, 2]);
+    let a = crate::model::glm5next::ops::embed(&ctx, emb, one, 4);
+    let b = crate::model::glm5next::ops::embed(&ctx, emb, three, 4);
+    let logits = ctx.mul_mat(out, x);
+    let mut g = ctx.new_graph(32);
+    for t in [a, b, logits] {
+        g.expand(t);
+    }
+    let is_weight = |t: *const ffi::ggml_tensor| ws.contains(&(t as usize));
+    let got = unsafe { count(g.raw(), &is_weight) };
+    // 1 + 3 rows of 64 F16 values, and the output weight whole.
+    assert_eq!(got.dense, 4 * 64 * 2 + 50 * 64 * 2);
+    assert!(got.experts.is_empty());
+}
+
 /// More choices than experts: at most every expert once.
 #[test]
 fn expert_reads_cap_at_the_stack() {

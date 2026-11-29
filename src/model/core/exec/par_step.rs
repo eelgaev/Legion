@@ -448,6 +448,13 @@ impl Executor {
             if let Some(kept) = self.stages[s].kept(&shape) {
                 phase.add(kept.model_bytes(), 0.0);
             }
+            // The KV its attention reads (#391): every GPU reads the whole latent and indexer
+            // keys for its heads, so the step's bytes are every GPU's summed.
+            let kv = &self.stages[s].kv;
+            let tier = (kv.hbm_blocks() < kv.n_blocks()).then_some(kv.hbm_blocks());
+            let (dev, host) = self.kv_rates[s].step(groups, table.is_some(), tier);
+            phase.kv += dev;
+            phase.kv_host += host;
         }
         phase.seconds = secs;
         phase.steps = 1;

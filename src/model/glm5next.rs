@@ -99,6 +99,8 @@ pub struct Glm5Params {
     pub norm_eps: f32,
     /// MTP layers after the `n_layer` decoder layers.
     pub nextn: usize,
+    /// The MLA layers' caches hold the latent only, no V ([`set_latent_kv`], read at load).
+    pub latent_kv: bool,
 }
 
 static EXPERT_MV_DEVICE: AtomicBool = AtomicBool::new(false);
@@ -180,6 +182,20 @@ pub(crate) fn mv_pass(groups: impl IntoIterator<Item = (bool, usize)>, decode: b
         any = true;
     }
     verify || (decode && any)
+}
+
+/// [`set_latent_kv`]'s value.
+static LATENT_KV: AtomicBool = AtomicBool::new(false);
+
+/// Whether models loaded from now on keep their MLA layers' latent cache only
+/// (`legion serve --glm-latent-kv`, off by default; #1144). The MLA op reads one latent row
+/// per cell as both its keys and its values, so the V cache every attention layer gets by
+/// default is never read or written: 1 KiB per cell and MLA layer (target and NextN), 352 MiB
+/// per GPU over 32768 cells with GLM-5.3-Flash's 11. The freed VRAM goes to the expert cache,
+/// whose contents steer `--glm-pair-balance`'s assignments, so greedy output can change with
+/// it on.
+pub fn set_latent_kv(on: bool) {
+    LATENT_KV.store(on, Ordering::Relaxed);
 }
 
 /// [`mv_tokens`] for a pass of groups `shape`, with the matvec's own limit and the verify limit
@@ -363,6 +379,16 @@ fn per_layer_f(g: &GgufFile, key: &str, n: usize) -> Result<Vec<f64>, ModelError
         .ok_or_else(|| ModelError::Metadata(key.into()))
 }
 
+/// The decoder layers of a GGUF's `n_all` blocks, `nextn` of them MTP layers after the
+/// decoder's: at least one, or a metadata error (never a wrapped count).
+fn target_layers(n_all: usize, nextn: usize) -> Result<usize, ModelError> {
+    n_all.checked_sub(nextn).filter(|&n| n > 0).ok_or_else(|| {
+        ModelError::Metadata(format!(
+            "glm5-next.nextn_predict_layers ({nextn} of {n_all} blocks)"
+        ))
+    })
+}
+
 pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     let arch = "glm5-next";
     let key = |k: &str| format!("{arch}.{k}");
@@ -381,7 +407,7 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
 
     let n_all = u("block_count")? as usize;
     let nextn = g.get_u64(&key("nextn_predict_layers")).unwrap_or(0) as usize;
-    let n_layer = n_all - nextn;
+    let n_layer = target_layers(n_all, nextn)?;
     let kv_heads = per_layer_f(g, &key("attention.head_count_kv"), n_all)?;
     // The MTP (NextN) layers too: theirs is a DSA layer as well.
     let mla: Vec<bool> = kv_heads.iter().map(|&h| h > 0.0).collect();
@@ -448,6 +474,7 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
             .collect(),
         norm_eps: f("attention.layer_norm_epsilon").unwrap_or(rms_eps),
         nextn,
+        latent_kv: LATENT_KV.load(Ordering::Relaxed),
     };
     if params.kpool < 2 || !params.top_k.is_multiple_of(params.kpool) {
         return unsupported(format!(
@@ -512,6 +539,17 @@ impl Arch for Glm5Params {
         (hp.head_dim, 1)
     }
 
+    /// One latent row per cell, the MLA op's keys and values both: with [`set_latent_kv`] no
+    /// V cache (target and NextN layers).
+    fn kv_has_v(&self, _hp: &Hparams, _il: usize) -> bool {
+        !self.latent_kv
+    }
+
+    /// Never V, allocated or not: the MLA op reads the latent (K) only.
+    fn kv_reads_v(&self, _hp: &Hparams, _il: usize) -> bool {
+        false
+    }
+
     fn residual_streams(&self) -> i64 {
         self.hc
     }
@@ -556,6 +594,12 @@ impl Arch for Glm5Params {
 
     fn index_dim(&self) -> i64 {
         self.index_row() / 2
+    }
+
+    /// The scored part of a cache row: the pooled key, `idx_dim` values (not the raw key and
+    /// gate before it).
+    fn pool_key_dim(&self) -> i64 {
+        self.idx_dim
     }
 
     fn indexed(&self, il: usize) -> bool {

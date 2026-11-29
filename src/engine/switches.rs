@@ -506,6 +506,9 @@ pub struct Switches {
     /// GLM-5.3-Flash: plain decode steps over tiered experts take the verify limit too
     /// ([`crate::model::glm5next::set_decode_mv`]; off by default).
     pub glm_decode_mv: Option<bool>,
+    /// GLM-5.3-Flash: the MLA layers' caches keep the latent only, no V
+    /// ([`crate::model::glm5next::set_latent_kv`]; off by default).
+    pub glm_latent_kv: Option<bool>,
     /// GLM-5.3-Flash: the GB10-tuned linear kernels
     /// ([`crate::model::glm5next::ops::set_gb10_linear`]; `None`: the engine's choice, on for
     /// integrated GPUs, V100s and Ampere GPUs).
@@ -901,6 +904,7 @@ impl Switches {
             glm5next::set_verify_mv_tokens(n);
         }
         set(self.glm_decode_mv, glm5next::set_decode_mv);
+        set(self.glm_latent_kv, glm5next::set_latent_kv);
         set(self.glm_gb10_linear, glm5next::ops::set_gb10_linear);
         set(self.glm_mla_tc, glm5next::ops::set_mla_tc);
         set(self.glm_expert_q8, glm5next::ops::set_expert_q8);

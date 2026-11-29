@@ -130,6 +130,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         true
     }
 
+    /// Whether attention layer `il`'s attention reads a V of its cache (K and V both), for the
+    /// KV traffic counts ([`crate::model::core::traffic::KvRates`]): a model whose attention
+    /// reads one row as both (MLA) reads K only, even with a V allocated.
+    fn kv_reads_v(&self, hp: &Hparams, il: usize) -> bool {
+        self.kv_has_v(hp, il)
+    }
+
     /// Whether attention layer `il` attends over the last [`Self::swa_window`] positions only
     /// (its cache can be a ring, [`crate::model::core::KvRing`]).
     fn sliding_layer(&self, _hp: &Hparams, _il: usize) -> bool {
@@ -247,6 +254,12 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// Width of a sparse-attention layer's cached indexer keys, 0 without.
     fn index_dim(&self) -> i64 {
         0
+    }
+
+    /// Width of the indexer key a sparse-attention layer scores per pool (F16 values), for the
+    /// KV traffic counts: [`Self::index_dim`] unless the cache row holds more than that key.
+    fn pool_key_dim(&self) -> i64 {
+        self.index_dim()
     }
 
     /// Whether attention layer `il` caches indexer keys (a sparse-attention layer).

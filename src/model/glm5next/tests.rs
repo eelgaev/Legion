@@ -64,6 +64,7 @@ fn mtp_hooks_take_the_nextn_layer_as_a_dsa_layer() {
         clamp_shexp: vec![0.0; 4],
         norm_eps: 1e-6,
         nextn: 1,
+        latent_kv: false,
     };
     assert!(p.mtp() && p.mtp_sparse());
     assert_eq!(p.mtp_streams(), 1);
@@ -205,4 +206,117 @@ fn draft_ids_add_the_number_tokens_past_the_first_rows() {
     // 0 or the whole head: every row.
     assert_eq!(draft_ids(0, 10, piece), None);
     assert_eq!(draft_ids(10, 10, piece), None);
+}
+
+/// A tiny GLM's hyperparameters: KDA, MLA, KDA, MLA (no NextN layer), the MLA caches with or
+/// without a V (`latent_kv`, `--glm-latent-kv`).
+fn tiny_hp(latent_kv: bool) -> Hparams {
+    let p = Glm5Params {
+        mla: vec![false, true, false, true],
+        n_dense: 1,
+        n_ff: 8,
+        q_lora: 4,
+        kv_lora: 8,
+        head_mla: 4,
+        kda_head: 4,
+        kda_lower: -5.0,
+        idx_heads: 2,
+        idx_dim: 4,
+        top_k: 4,
+        kpool: 2,
+        hc: 4,
+        hc_iters: 3,
+        hc_eps: 1e-6,
+        weights_norm: true,
+        weights_scale: 1.0,
+        clamp_exp: vec![0.0; 4],
+        clamp_shexp: vec![0.0; 4],
+        norm_eps: 1e-6,
+        nextn: 0,
+        latent_kv,
+    };
+    Hparams {
+        n_layer: 4,
+        n_embd: 16,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 8,
+        n_rot: 0,
+        rope_sections: [0; 4],
+        rope_freq_base: 1e4,
+        n_ctx_train: 4096,
+        rms_eps: 1e-6,
+        moe: true,
+        n_expert: 4,
+        n_expert_used: 2,
+        full_attention_interval: 1,
+        ssm_d_conv: 4,
+        ssm_d_state: 4,
+        ssm_n_group: 2,
+        ssm_dt_rank: 2,
+        ssm_d_inner: 8,
+        n_vocab: 16,
+        arch: ArchRef::new(p),
+    }
+}
+
+/// `--glm-latent-kv`: the MLA layers' caches keep the latent only, their V an alias of its
+/// memory (the NextN layer's too); by default they keep the unused V as before.
+#[test]
+fn latent_kv_drops_the_mla_layers_v() {
+    use crate::model::core::KvTypes;
+    let f16 = KvTypes::default();
+    let latent = f16.k.bytes(8, 8);
+    let backend = crate::ggml::Backend::cpu().unwrap();
+    let mut block = Vec::new();
+    for on in [false, true] {
+        let hp = tiny_hp(on);
+        for il in [1, 3, hp.n_layer] {
+            assert_eq!(hp.kv_has_v(il), !on, "layer {il}");
+        }
+        let want = if on { latent } else { 2 * latent };
+        assert_eq!(hp.kv_cell_bytes(1, f16), want);
+        let kv = KvPool::new(&hp, backend.buffer_type(), 2).unwrap();
+        for il in [1, 3] {
+            let (k, v) = kv.pools(il);
+            // SAFETY: allocated tensors; only their addresses are read.
+            let same = unsafe { (*k.raw()).data == (*v.raw()).data };
+            assert_eq!(same, on, "layer {il}");
+            assert_eq!(k.nbytes(), v.nbytes(), "layer {il}");
+        }
+        assert_eq!(kv.bytes_per_block(), KvPool::block_bytes(&hp));
+        block.push(kv.bytes_per_block());
+    }
+    // Two MLA layers' V gone, the indexer caches kept.
+    assert_eq!(
+        block[0] - block[1],
+        2 * latent * crate::model::core::KV_BLOCK
+    );
+}
+
+/// The KV traffic a GLM step reads: the latent once per selected cell (never a V, allocated or
+/// not) and the pooled indexer key (`idx_dim` F16 values, not the whole cache row) per pool.
+#[test]
+fn kv_rates_count_the_latent_and_the_pooled_key() {
+    use crate::model::core::KvTypes;
+    use crate::model::core::traffic::KvRates;
+    let f16 = KvTypes::default();
+    for on in [false, true] {
+        let hp = tiny_hp(on);
+        let r = KvRates::new(&hp, 0..hp.n_layer, f16);
+        assert_eq!(r.sparse, 2 * f16.k.bytes(8, 8) as u64, "latent_kv {on}");
+        assert_eq!(r.pool_key, 2 * 4 * 2, "latent_kv {on}");
+        assert_eq!((r.full, r.sliding), (0, 0));
+        assert_eq!(r.sparse_keys, Some((4, 2)));
+    }
+}
+
+/// The decoder layers: the blocks less the NextN ones, at least one; malformed counts are a
+/// metadata error, not a wrapped or zero count.
+#[test]
+fn target_layers_reject_nextn_without_decoder_layers() {
+    assert_eq!(target_layers(79, 1).unwrap(), 78);
+    assert_eq!(target_layers(12, 0).unwrap(), 12);
+    assert!(matches!(target_layers(1, 1), Err(ModelError::Metadata(_))));
+    assert!(matches!(target_layers(1, 2), Err(ModelError::Metadata(_))));
 }
