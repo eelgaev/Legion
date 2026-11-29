@@ -45,7 +45,7 @@ fn use_variant(i: usize) {
 #[cfg(feature = "cuda")]
 fn repack_weight(w: Tensor<'_>) {
     // SAFETY: an allocated Q4_0 weight on the current GPU, its bytes set.
-    unsafe { cuda::repack(&*w.raw()) }.expect("repack");
+    unsafe { cuda::repack(&*w.raw(), false) }.expect("repack");
 }
 
 /// Drops `w`'s repacked copy.
@@ -1293,4 +1293,97 @@ fn cuda_q40_mm_ffn_time_at_4096_rows() {
         tops(3, ms[5]),
         ms[3] / ms[5]
     );
+}
+
+/// The step sizes of the in-place check: the matvec's, the MMQ's, prompt steps on both the op
+/// and (where ggml splits tiles) the MMQ.
+#[cfg(feature = "cuda")]
+const IN_PLACE_N: [i64; 18] = [
+    1, 2, 3, 4, 5, 6, 8, 9, 16, 37, 128, 511, 512, 700, 1000, 2048, 3000, 4096,
+];
+
+/// On a GB10 a weight repacked in place ([`cuda::repack`] `in_place`, its own buffer as a
+/// model's weights are) gives at every step size through [`mul_mat_repacked`] (the matvec, the
+/// op, the MMQ) ggml-cuda's product on the same weight as loaded bit for bit, at Gemma 4 31B's
+/// shapes; and a graph with ggml's `mul_mat` of it fails to run ([`guard_graph`]).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_repacked_in_place_is_ggml_bit_for_bit() {
+    let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((mut gpu, _)) = gb10() else { return };
+    let (mut checked, mut moved) = (0, 0);
+    let mut paths = std::collections::BTreeMap::<&str, usize>::new();
+    for (k, rows) in GEMMA {
+        let wb = q4_0_matrix(k as usize, rows as usize, (k * 3 + rows) as u64);
+        let weights = Context::new(4, 4);
+        let w = weights.new_tensor(types::Q4_0, &[k, rows]);
+        let wl = weights.new_tensor(types::Q4_0, &[k, rows]);
+        weights.alloc_tensors(gpu.buffer_type()).unwrap();
+        w.set_bytes(&wb);
+        wl.set_bytes(&wb);
+        // SAFETY: an allocated Q4_0 weight on the current GPU, its bytes set; read by the
+        // repacked readers only.
+        let b = unsafe { cuda::repack(&*w.raw(), true) }.expect("repack in place");
+        assert_eq!(b, wb.len());
+        assert!(is_repacked(w) && !is_repacked(wl));
+        assert_ne!(w.bytes(), wb, "the bytes are repacked");
+
+        let ctx = Context::new(256, 256);
+        let mut graph = ctx.new_graph(512);
+        let mut cases = Vec::new();
+        for n in IN_PLACE_N {
+            let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+            let ggml = ctx.mul_mat(wl, x).as_output();
+            let ours = mul_mat_repacked(&ctx, w, x).expect("a reader").as_output();
+            let path = if n <= crate::model::q40_mv::MAX_COLS {
+                "q40_mv"
+            } else if takes(w, x) {
+                "q40_mm"
+            } else {
+                "q40_mmq"
+            };
+            *paths.entry(path).or_default() += 1;
+            graph.expand(ggml);
+            graph.expand(ours);
+            cases.push((n, x, ggml, ours, path));
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        for &(n, x, ..) in &cases {
+            x.set_f32(&input(k as usize, n as usize, (n * 5 + k) as u64));
+        }
+        gpu.compute(&graph).unwrap();
+        for (n, _, ggml, ours, path) in cases {
+            let (want, got) = (ggml.bytes(), ours.bytes());
+            let diff = got
+                .chunks(4)
+                .zip(want.chunks(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            if diff > 0 {
+                println!("{k}x{rows}, {n} columns ({path}): {diff} values differ");
+            }
+            moved += diff;
+            checked += 1;
+        }
+        // ggml's mul_mat of the weight repacked in place: refused before it runs.
+        let bad = Context::new(16, 16);
+        let xb = bad.new_tensor(types::F32, &[k, 1]).as_input();
+        let yb = bad.mul_mat(w, xb).as_output();
+        let mut g2 = bad.new_graph(16);
+        g2.expand(yb);
+        bad.alloc_graph(&g2, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        xb.set_f32(&vec![1.0; k as usize]);
+        let err = gpu
+            .compute(&g2)
+            .expect_err("ggml reading the repacked weight");
+        assert!(err.to_string().contains("--q40-repack"), "{err}");
+        forget_weight(w);
+        assert!(!is_repacked(w));
+    }
+    println!("{checked} cases {paths:?}, {moved} values differ");
+    assert_eq!(paths.len(), 3, "every reader run");
+    assert_eq!(moved, 0, "the repacked readers differ from ggml");
 }

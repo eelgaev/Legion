@@ -28,10 +28,14 @@
 //! once ([`quant_run`]). A GeGLU FFN's gate and up matmuls run as one kernel whose epilogue
 //! writes the GeGLU's quantization for the down matmul ([`mul_mat_geglu_q`]), the bytes of the
 //! two matmuls' F32 outputs through [`quantize_geglu`]. With `legion serve --q40-repack` the
-//! load makes a copy of each weight the op takes ([`repack_weights`]) in which a tile's 32-row
-//! units are one contiguous 2304-byte chunk a K step (the same quants and scales, moved), and
-//! the op and the pair read those: one 16-byte copy per 16 bytes, no strided rows, the same
-//! bits. Every other reader keeps the weight as loaded. The CPU implementation is a reference for the tests: the same sums
+//! load repacks each layer weight the op takes in place ([`repack_weights`]): a tile's 32-row
+//! units become one contiguous 2304-byte chunk a K step (the same quants and scales, moved, the
+//! same bytes in all), and the op and the pair read those: one 16-byte copy per 16 bytes, no
+//! strided rows, the same bits. The weight's other readers then run on the repacked bytes too
+//! ([`mul_mat_repacked`]: [`crate::model::q40_mv`] at 1-8 columns, [`crate::model::q40_mmq`]
+//! where the op does not take the step, both ggml's bits), so the model keeps one copy; a graph
+//! with any other reader of such a weight fails to run ([`guard_graph`]). The CPU
+//! implementation is a reference for the tests: the same sums
 //! (scalar `mul_add`), not necessarily the GPU's bits (the GPU's division and reciprocal of the
 //! quantization are fast-math ones).
 
@@ -136,34 +140,102 @@ pub fn set_q40_mm(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
-/// Whether the load makes repacked copies of the op's weights ([`repack_weights`]).
+/// Whether the load repacks the op's weights ([`repack_weights`]).
 static REPACK: AtomicBool = AtomicBool::new(false);
 
-/// Whether the load makes repacked copies of the weights the op reads ([`repack_weights`];
-/// `false`, the default; `true`: `legion serve --q40-repack`).
+/// Whether the load repacks the weights the op reads in place ([`repack_weights`]; `false`,
+/// the default; `true`: `legion serve --q40-repack`).
 pub fn set_q40_repack(on: bool) {
     REPACK.store(on, Ordering::Relaxed);
 }
 
-/// Whether [`repack_weights`] copies `w`: on (with the op), a weight the op takes for prompt
-/// steps on its GPU ([`takes`] but for ggml's tiling, which depends on the step).
+/// Whether [`repack_weights`] repacks `w`: on (with the op), a weight the op takes for prompt
+/// steps on its GPU ([`takes`] but for ggml's tiling, which depends on the step), with rows
+/// packed back to back (the repacked bytes take the rows' place) and every other reader on
+/// [`mul_mat_repacked`] at every step: [`crate::model::q40_mv::fits`] at a column,
+/// [`crate::model::q40_mmq::fits`] at its fewest.
 pub fn repackable(w: Tensor<'_>) -> bool {
     if !(REPACK.load(Ordering::Relaxed) && ON.load(Ordering::Relaxed) && cfg!(feature = "cuda")) {
         return false;
     }
     // SAFETY: a valid tensor's data pointer (null before allocation).
     let data = unsafe { (*w.raw()).data } as usize;
-    sms_for(w) > 0
+    let [k, rows, _, _] = w.ne();
+    let sms = sms_for(w) as i64;
+    sms > 0
         && !w.is_host()
         && !w.is_meta()
         && data != 0
         && data.is_multiple_of(16)
-        && fits((w.ty(), w.ne(), w.nb()), f32_shape([w.ne()[0], MIN_TOKENS]))
+        && fits((w.ty(), w.ne(), w.nb()), f32_shape([k, MIN_TOKENS]))
+        && w.nb()[1] == (k / QK) as usize * BLOCK_BYTES
+        && crate::model::q40_mv::fits_shape(k, rows)
+        && crate::model::q40_mmq::fits_shape(k, rows, sms)
 }
 
-/// Makes a repacked copy of each weight of `weights` [`repackable`] takes, on its GPU, the
-/// copies done when it returns: the op reads them from then on (the same values in another
-/// order, so the same output; every other reader keeps the weight). The copies and their bytes.
+/// Whether `w` (as the graph holds it: its data, `k`, rows and row stride) is a weight
+/// [`repack_weights`] repacked in place, whose only readers are [`mul_mat_repacked`], the op
+/// and the GeGLU pair.
+pub fn is_repacked(w: Tensor<'_>) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        // SAFETY: a valid tensor.
+        cuda::in_place(unsafe { &*w.raw() })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = w;
+        false
+    }
+}
+
+/// `w @ x` (F32 `[rows, n]`) for a weight [`is_repacked`] holds and an F32 `x` (`[k, n]`), on
+/// the repacked bytes with ggml-cuda's bits for the weight as loaded: [`crate::model::q40_mv`]
+/// at 1-8 columns, the op where it [`takes`] the step (ggml's grid a CTA a tile), else
+/// [`crate::model::q40_mmq`] (ggml's stream-k MMQ). `x` is made contiguous where the readers
+/// need it; `None` where none of them takes the shape.
+pub fn mul_mat_repacked<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Option<Tensor<'a>> {
+    use crate::model::{q40_mmq, q40_mv};
+    if x.ty() != types::F32 || x.ne()[2] != 1 || x.ne()[3] != 1 {
+        return None;
+    }
+    let n = x.ne()[1];
+    let sms = sms_for(w) as i64;
+    if n <= q40_mv::MAX_COLS {
+        let x = if x.is_contiguous() { x } else { ctx.cont(x) };
+        return q40_mv::fits(w, x).then(|| q40_mv::mul_mat_repacked(ctx, w, x));
+    }
+    if takes(w, x) {
+        return Some(mul_mat(ctx, w, x));
+    }
+    if q40_mmq::fits(w, x, sms) {
+        return Some(q40_mmq::mul_mat_repacked(ctx, w, x, sms));
+    }
+    let x = ctx.cont(x);
+    q40_mmq::fits(w, x, sms).then(|| q40_mmq::mul_mat_repacked(ctx, w, x, sms))
+}
+
+/// Checks a graph about to run while weights are repacked in place: every node reading one
+/// ([`is_repacked`]'s, or a view of its bytes) is an external op of the repacked readers.
+///
+/// # Safety
+/// `g` is a valid graph.
+pub unsafe fn guard_graph(g: *mut ffi::ggml_cgraph) -> Result<(), String> {
+    #[cfg(feature = "cuda")]
+    {
+        // SAFETY: the caller's.
+        unsafe { cuda::guard_graph(g) }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = g;
+        Ok(())
+    }
+}
+
+/// Repacks each weight of `weights` [`repackable`] takes in place, on its GPU, done when it
+/// returns: from then on its readers are [`mul_mat_repacked`], the op and the GeGLU pair (the
+/// same values in another order, so the same output). The weights and their bytes.
 pub fn repack_weights<'a>(
     weights: impl IntoIterator<Item = Tensor<'a>>,
 ) -> Result<(usize, usize), String> {
@@ -172,8 +244,9 @@ pub fn repack_weights<'a>(
     for w in weights.into_iter().filter(|&w| repackable(w)) {
         #[cfg(feature = "cuda")]
         {
-            // SAFETY: an allocated Q4_0 weight in its GPU's memory, loaded.
-            let b = unsafe { cuda::repack_on(w.cuda_device(), &*w.raw()) }?;
+            // SAFETY: an allocated Q4_0 weight in its GPU's memory, loaded; the callers move
+            // all its readers to the repacked ones.
+            let b = unsafe { cuda::repack_on(w.cuda_device(), &*w.raw(), true) }?;
             if b > 0 {
                 count += 1;
                 bytes += b;
@@ -806,29 +879,104 @@ pub(crate) mod cuda {
         rows: i32,
     }
 
-    /// A weight's repacked copy ([`repack`]): its device pointer and device, and the weight's
-    /// shape and row stride it was made from.
+    /// A weight's repacked bytes ([`repack`]): their device pointer (the weight's own where
+    /// `in_place`) and device, and the weight's shape and row stride they were made from.
     #[derive(Clone, Copy)]
     struct Repacked {
         ptr: usize,
         dev: c_int,
         shape: (i64, i64, usize),
+        in_place: bool,
     }
 
-    /// The repacked copies by the weight's data pointer. A copy lives as long as the process
+    /// The repacked weights by the weight's data pointer. A copy lives as long as the process
     /// (the weights do) unless [`forget`] drops it (the tests').
     static REPACKED: Mutex<Option<HashMap<usize, Repacked>>> = Mutex::new(None);
+
+    /// Whether any weight is repacked in place: graphs are checked ([`guard_graph`]).
+    static ANY_IN_PLACE: AtomicBool = AtomicBool::new(false);
+
+    /// The byte ranges (start, end) of the weights repacked in place, sorted.
+    static IN_PLACE_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
     /// `t`'s shape as the copies key it: `k`, rows and the row stride.
     fn shape_of(t: &ffi::ggml_tensor) -> (i64, i64, usize) {
         (t.ne[0], t.ne[1], t.nb[1])
     }
 
-    /// The repacked copy of the weight `t` on `dev`, if [`repack`] made one of its shape.
-    fn repacked_of(t: &ffi::ggml_tensor, dev: c_int) -> Option<*const c_void> {
+    /// The repacked bytes of the weight `t` on `dev`, if [`repack`] made them for its shape, and
+    /// whether they are the weight's own (in place).
+    fn repacked_of(t: &ffi::ggml_tensor, dev: c_int) -> Option<(*const c_void, bool)> {
         let map = REPACKED.lock().unwrap();
         let r = map.as_ref()?.get(&(t.data as usize))?;
-        (r.dev == dev && r.shape == shape_of(t)).then_some(r.ptr as *const c_void)
+        (r.dev == dev && r.shape == shape_of(t)).then_some((r.ptr as *const c_void, r.in_place))
+    }
+
+    /// Whether the weight `t` is repacked in place for its shape ([`super::is_repacked`]).
+    pub(super) fn in_place(t: &ffi::ggml_tensor) -> bool {
+        if !ANY_IN_PLACE.load(Ordering::Relaxed) {
+            return false;
+        }
+        let map = REPACKED.lock().unwrap();
+        map.as_ref()
+            .and_then(|m| m.get(&(t.data as usize)))
+            .is_some_and(|r| r.in_place && r.shape == shape_of(t))
+    }
+
+    /// Whether `p` points into a weight repacked in place.
+    fn in_place_at(ranges: &[(usize, usize)], p: usize) -> bool {
+        let i = ranges.partition_point(|&(start, _)| start <= p);
+        i > 0 && p < ranges[i - 1].1
+    }
+
+    /// [`super::guard_graph`].
+    ///
+    /// # Safety
+    /// `g` is a valid graph.
+    pub(super) unsafe fn guard_graph(g: *mut ffi::ggml_cgraph) -> Result<(), String> {
+        if !ANY_IN_PLACE.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let ranges = IN_PLACE_RANGES.lock().unwrap();
+        let (lo, hi) = (ranges[0].0, ranges[ranges.len() - 1].1);
+        // SAFETY: the caller's: the graph's nodes and their sources are valid tensors.
+        unsafe {
+            let n = ffi::ggml_graph_n_nodes(g);
+            for i in 0..n {
+                let node = ffi::ggml_graph_node(g, i);
+                let readers_ok = crate::ggml::op_of(node).is_some_and(|op| {
+                    matches!(op.name, "q40_mm" | "q40_geglu" | "q40_mmq" | "q40_mv")
+                });
+                if readers_ok
+                    || matches!(
+                        (*node).op,
+                        ffi::ggml_op_GGML_OP_VIEW
+                            | ffi::ggml_op_GGML_OP_RESHAPE
+                            | ffi::ggml_op_GGML_OP_PERMUTE
+                            | ffi::ggml_op_GGML_OP_TRANSPOSE
+                            | ffi::ggml_op_GGML_OP_NONE
+                    )
+                {
+                    continue;
+                }
+                for &src in &(*node).src {
+                    if src.is_null() {
+                        continue;
+                    }
+                    let p = (*src).data as usize;
+                    if (lo..hi).contains(&p) && in_place_at(&ranges, p) {
+                        let name = std::ffi::CStr::from_ptr((*src).name.as_ptr());
+                        let op = std::ffi::CStr::from_ptr(ffi::ggml_op_desc(node));
+                        return Err(format!(
+                            "--q40-repack: {} reads the repacked weight {} as loaded",
+                            op.to_string_lossy(),
+                            name.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Bytes of the repacked copy of a Q4_0 weight of `k` x `rows`.
@@ -836,16 +984,19 @@ pub(crate) mod cuda {
         (k / QK) as usize * rows as usize * BLOCK_BYTES
     }
 
-    /// Makes the repacked copy of the Q4_0 weight `t` (in the current device's memory, a shape
-    /// [`fits`] takes) on the current device: a new allocation the kernel fills from the
-    /// weight's bytes, waited for. Its bytes, or 0 where `t` has one already.
+    /// Repacks the Q4_0 weight `t` (in the current device's memory, a shape [`fits`] takes) on
+    /// the current device, waited for: into a new allocation the kernel fills from the weight's
+    /// bytes (a copy), or `in_place` (rows back to back): the rows copied to a staging buffer
+    /// the kernel writes back over them, the buffer then freed. Its bytes, or 0 where `t` is
+    /// repacked already.
     ///
     /// # Safety
-    /// `t` is an allocated Q4_0 tensor in the current device's memory, its bytes final.
-    pub(super) unsafe fn repack(t: &ffi::ggml_tensor) -> Result<usize, String> {
+    /// `t` is an allocated Q4_0 tensor in the current device's memory, its bytes final; for
+    /// `in_place`, nothing reads its bytes as rows from then on.
+    pub(super) unsafe fn repack(t: &ffi::ggml_tensor, in_place: bool) -> Result<usize, String> {
         let mut dev: c_int = 0;
-        // SAFETY: plain runtime calls; the kernel reads `t`'s rows (the caller's) and writes
-        // the new allocation of its size.
+        // SAFETY: plain runtime calls; the kernel reads `t`'s rows (the caller's), or the
+        // staging copy of them, and writes the new allocation of its size or `t`'s bytes.
         unsafe {
             if cudaGetDevice(&mut dev) != 0 {
                 cudaGetLastError();
@@ -856,13 +1007,28 @@ pub(crate) mod cuda {
             }
             let (k, rows, nb1) = shape_of(t);
             let bytes = repacked_bytes(k, rows);
-            let mut out = std::ptr::null_mut();
-            if cudaMalloc(&mut out, bytes) != 0 {
+            if in_place && nb1 * rows as usize != bytes {
+                return Err("q40_mm repack: rows not back to back".into());
+            }
+            let mut buf = std::ptr::null_mut();
+            if cudaMalloc(&mut buf, bytes) != 0 {
                 cudaGetLastError();
                 return Err(format!("q40_mm repack: cudaMalloc of {bytes} bytes"));
             }
+            // In place: the rows to the staging buffer, the kernel from there over them.
+            let (src, out) = if in_place {
+                const DEVICE_TO_DEVICE: c_int = 3;
+                if cudaMemcpy(buf, t.data, bytes, DEVICE_TO_DEVICE) != 0 {
+                    cudaGetLastError();
+                    cudaFree(buf);
+                    return Err("q40_mm repack: staging copy".into());
+                }
+                (buf as *const c_void, t.data)
+            } else {
+                (t.data as *const c_void, buf)
+            };
             let mut a = RepackParams {
-                w: t.data as *const c_void,
+                w: src,
                 out,
                 w_nb1: nb1 as i64,
                 k: k as i32,
@@ -887,19 +1053,34 @@ pub(crate) mod cuda {
                 0 => Ok(()),
                 e => Err(format!("q40_mm repack: CUDA error {e}")),
             });
+            if in_place {
+                // The staging buffer: its copy is done (synchronized above or failed).
+                cudaFree(buf);
+            }
             if let Err(e) = done {
                 cudaGetLastError();
-                cudaFree(out);
+                if !in_place {
+                    cudaFree(buf);
+                }
+                // In place the weight's bytes are neither rows nor repacked now.
                 return Err(e);
             }
             let r = Repacked {
                 ptr: out as usize,
                 dev,
                 shape: (k, rows, nb1),
+                in_place,
             };
             let mut map = REPACKED.lock().unwrap();
             map.get_or_insert_with(HashMap::new)
                 .insert(t.data as usize, r);
+            if in_place {
+                let mut ranges = IN_PLACE_RANGES.lock().unwrap();
+                let at = t.data as usize;
+                let i = ranges.partition_point(|&(start, _)| start < at);
+                ranges.insert(i, (at, at + bytes));
+                ANY_IN_PLACE.store(true, Ordering::Relaxed);
+            }
             Ok(bytes)
         }
     }
@@ -911,6 +1092,7 @@ pub(crate) mod cuda {
     pub(super) unsafe fn repack_on(
         dev: Option<usize>,
         t: &ffi::ggml_tensor,
+        in_place: bool,
     ) -> Result<usize, String> {
         // SAFETY: plain runtime calls; the caller's for `repack`.
         unsafe {
@@ -924,7 +1106,7 @@ pub(crate) mod cuda {
                 cudaGetLastError();
                 return Err(format!("q40_mm repack: device {to}"));
             }
-            let r = repack(t);
+            let r = repack(t, in_place);
             if to != was {
                 cudaSetDevice(was);
             }
@@ -932,7 +1114,8 @@ pub(crate) mod cuda {
         }
     }
 
-    /// Drops `t`'s repacked copy (the tests': the next tensor at its address is another).
+    /// Drops `t`'s repacked copy, or its entry where it is repacked in place (the tests': the
+    /// next tensor at its address is another).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn forget(t: &ffi::ggml_tensor) {
         let r = REPACKED
@@ -940,6 +1123,12 @@ pub(crate) mod cuda {
             .unwrap()
             .as_mut()
             .and_then(|m| m.remove(&(t.data as usize)));
+        if let Some(r) = r.filter(|r| r.in_place) {
+            let mut ranges = IN_PLACE_RANGES.lock().unwrap();
+            ranges.retain(|&(start, _)| start != r.ptr);
+            ANY_IN_PLACE.store(!ranges.is_empty(), Ordering::Relaxed);
+            return;
+        }
         if let Some(r) = r {
             // SAFETY: a copy `repack` allocated, no kernel left reading it (the caller's: the
             // tests run their graphs to the end first).
@@ -979,6 +1168,7 @@ pub(crate) mod cuda {
         fn cudaGetDevice(device: *mut c_int) -> c_int;
         fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int) -> c_int;
         fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+        fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
         fn cudaGetLastError() -> c_int;
     }
 
@@ -1176,15 +1366,20 @@ pub(crate) mod cuda {
             // A `mul_mat_q` node: its input holds the blocks (layout 1) already.
             let pre = x.type_ == types::I8;
             let quant = !pre && quant_in(crate::ggml::current_cuda_graph(), dst);
-            // The op's matmul on the weight's repacked copy where it has one.
+            // The op's matmul on the weight's repacked bytes where it has them (on them only
+            // where they are in place).
             let rp = repacked_of(w, dev);
             let v = match variant() {
                 0 if rp.is_some() => repacked_variant(),
+                v if rp.is_some_and(|(_, own)| own) && kernel(v).repacked == 0 => {
+                    repacked_variant()
+                }
                 v => v,
             };
             let kern = kernel(v);
             let wp = if kern.repacked != 0 {
                 rp.ok_or_else(|| format!("q40_mm: matmul {v} reads repacked weights"))?
+                    .0
             } else {
                 w.data as *const c_void
             };
@@ -1397,8 +1592,13 @@ pub(crate) mod cuda {
             let (ntx, nty) = ((n + TILE - 1) / TILE, rows / hr);
             let n_pad = ntx * TILE;
             let (xb, ob) = (xq.data as usize, dst.data as usize);
-            // On the weights' repacked copies where both have one.
-            let rp = repacked_of(gate, dev).zip(repacked_of(up, dev));
+            // On the weights' repacked bytes where both have them (where one is repacked in
+            // place, both must be).
+            let (g, u) = (repacked_of(gate, dev), repacked_of(up, dev));
+            if g.is_some_and(|r| r.1) != u.is_some_and(|r| r.1) {
+                return Err("q40_geglu: one weight repacked in place, one not".into());
+            }
+            let rp = g.zip(u).map(|(g, u)| (g.0, u.0));
             let (wg, wu) = rp.unwrap_or((gate.data as *const c_void, up.data as *const c_void));
             let mut a = Params {
                 w: wg,

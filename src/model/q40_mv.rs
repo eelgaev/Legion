@@ -101,13 +101,18 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && x2 == 1
         && x3 == 1
         && xk == k
-        && k > 0
+        && fits_shape(k, rows)
+        && (1..=MAX_COLS).contains(&n)
+}
+
+/// [`fits`]'s condition on the weight's `k` and rows.
+pub fn fits_shape(k: i64, rows: i64) -> bool {
+    k > 0
         && k <= i32::MAX as i64
         && (k as usize).is_multiple_of(STAGE)
         && rows > 0
         && rows <= i32::MAX as i64
         && (rows as usize).is_multiple_of(UNIT)
-        && (1..=MAX_COLS).contains(&n)
 }
 
 /// Bytes of `n` columns of `k` values as Q8_1 blocks.

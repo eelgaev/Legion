@@ -24,7 +24,9 @@ fn fits_shapes() {
     assert!(fits(w, x(512, 9), 48));
     assert!(fits(w, x(512, 511), 48));
     assert!(!fits(w, x(512, 8), 48));
-    assert!(!fits(w, x(512, 512), 48));
+    // Prompt steps too (where a weight repacked in place has no other reader).
+    assert!(fits(w, x(512, 512), 48));
+    assert!(fits(w, x(512, 4096), 48));
     assert!(!fits(w, x(512, 9), 0));
     assert!(!fits(w, x(512, 9), MAX_CTAS + 1));
     // Rows not of whole tiles, K not of whole iterations, other types.
@@ -34,9 +36,15 @@ fn fits_shapes() {
     assert!(!fits(odd_k, x(384, 9), 48));
     let q8 = ctx.new_tensor(types::Q8_0, &[512, 256]);
     assert!(!fits(q8, x(512, 9), 48));
-    // Gemma 4 31B's widest input fits the scratch at 511 columns.
+    // Gemma 4 31B's widest input fits the scratch at 511 and 4096 columns.
     let down = ctx.new_tensor(types::Q4_0, &[21504, 5376]);
     assert!(fits(down, x(21504, 511), 48));
+    assert!(fits(down, x(21504, 4096), 48));
+    assert!(fits_shape(21504, 5376, 48) && !fits_shape(21504, 5376 + 32, 48));
+    // Outputs of 2^31 values or more.
+    let wide = ctx.new_tensor(types::Q4_0, &[256, 1 << 20]);
+    assert!(fits(wide, x(256, 2047), 48));
+    assert!(!fits(wide, x(256, 2048), 48));
 }
 
 /// The table indices: the split kernels at `J / 8`, a CTA a tile 16 further, the fixups 32

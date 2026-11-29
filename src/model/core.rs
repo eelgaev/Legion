@@ -2438,14 +2438,16 @@ impl Model {
         self.router_copies();
     }
 
-    /// Makes the repacked copies of the Q4_0 weights the prompt op reads
-    /// ([`crate::model::q40_mm::repack_weights`], `--q40-repack`), MTP head's included: the
-    /// loader calls it before the caches are sized to the memory left. The copies and bytes.
+    /// Repacks the layers' Q4_0 weights the prompt op reads in place
+    /// ([`crate::model::q40_mm::repack_weights`], `--q40-repack`): the loader calls it before
+    /// the caches are sized. Only `blk.*` weights, whose matmuls all run through
+    /// [`linear::Linear`] (which reads them repacked); the MTP head's, the embeddings and the
+    /// head keep their rows. The weights and bytes.
     pub fn prepare_q40_repack(&self) -> Result<(usize, usize), String> {
         crate::model::q40_mm::repack_weights(
             self.weights
                 .tensors()
-                .chain(self.mtp.iter().flat_map(|m| m.tensors())),
+                .filter(|t| t.name().starts_with("blk.")),
         )
     }
 

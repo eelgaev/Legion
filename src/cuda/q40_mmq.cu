@@ -1,4 +1,5 @@
-// Q4_0 matmuls of 9-511 columns (verify steps, small prompt steps) on weights repacked for the
+// Q4_0 matmuls of 9+ columns (verify steps, small prompt steps, prompt steps the prompt op
+// leaves to ggml's stream-k grid) on weights repacked for the
 // prompt op (#1161), with the bits of ggml-cuda's MMQ on the weight as loaded. Kernel bodies
 // only: the host side, the shapes and the CPU reference are in src/model/q40_mmq.rs, which
 // launches the kernels from `legion_q40_mmq_kernels` with cudaLaunchKernel.

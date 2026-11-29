@@ -405,7 +405,7 @@ pub struct Switches {
     /// Q4_0 prompt matmuls on a GB10 on Legion's op with MMQ's bits
     /// ([`crate::model::q40_mm::set_q40_mm`]).
     pub q40_mm: Option<bool>,
-    /// That op on repacked copies of its weights made at load
+    /// The layers' Q4_0 weights repacked in place at load, read so at every step
     /// ([`crate::model::q40_mm::set_q40_repack`]).
     pub q40_repack: Option<bool>,
     /// qwen4exp's mixer up matmul and gated mix as one op ([`crate::model::qwen4::set_up_mix`]).

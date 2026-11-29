@@ -1085,10 +1085,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml runs every tile on one CTA). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q40_mm_ggml: bool,
-    /// Those Q4_0 prompt matmuls on copies of their weights repacked at load into one
-    /// contiguous block per tile and step (the same values, so the same output): faster prompt
-    /// steps for a second copy of those weights in GPU memory (about the Q4_0 weights' size,
-    /// taken from the KV pool and rings), and a few seconds of load.
+    /// The layers' Q4_0 weights repacked in place at load into one contiguous block per tile
+    /// and step (the same values in the same bytes, no extra memory), and every matmul of them
+    /// on Legion's readers of that layout with ggml's bits at every step size (decode, verify,
+    /// prompt): faster prompt steps, the same output, about a second of load.
     #[arg(long, help_heading = HEADING)]
     q40_repack: bool,
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10; no effect elsewhere): run

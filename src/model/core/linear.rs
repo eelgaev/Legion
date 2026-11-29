@@ -424,6 +424,17 @@ impl Linear {
                 _ => crate::model::fp8::mul_mat(ctx, w, x, scale),
             });
         }
+        if crate::model::q40_mm::is_repacked(w) {
+            // A Q4_0 weight repacked in place at load (--q40-repack): every step on readers of
+            // the repacked bytes with ggml's bits (#1161).
+            let res = crate::model::q40_mm::mul_mat_repacked(ctx, w, x).ok_or_else(|| {
+                ModelError::Unsupported(format!("--q40-repack: {name} times {:?} columns", x.ne()))
+            })?;
+            return Ok(match scale {
+                Some(s) => ctx.mul(res, s),
+                None => res,
+            });
+        }
         let n: i64 = x.ne()[1..].iter().product();
         if self.w4a16(name, w, scale, n) && w.ne()[2] == 1 {
             // The scale folded into the kernels' epilogue too.

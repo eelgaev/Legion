@@ -2,7 +2,8 @@
 //! on a Q4_0 weight in the prompt op's repacked layout ([`super::q40_mv::repack_ref`]), with the
 //! bits ggml-cuda's MMQ gives on the weight as loaded (#1161): the reader between the repacked
 //! matvec ([`super::q40_mv`], 1-8 columns) and the prompt op, so the repacked bytes can be a
-//! weight's only device copy.
+//! weight's only device copy. For such a weight it also runs the prompt steps the prompt op
+//! does not take (where ggml's grid splits tiles, [`super::q40_mm::ggml_tiles`]).
 //!
 //! On a GB10 ggml-cuda runs these matmuls as MMQ: `quantize_mmq_q8_1` (DS4 layout for Q4_0),
 //! `mul_mat_q` on its stream-k grid (Ampere's Q4_0 config: 128-row tiles, 8 K blocks an
@@ -38,7 +39,8 @@ static Q40_MMQ: ExternalOp = ExternalOp {
 /// Fewest columns the op takes: ggml-cuda runs up to 8 on MMVQ.
 pub const MIN_TOKENS: i64 = 9;
 
-/// Most columns the op takes: from 512 the prompt op takes over.
+/// Most columns of the verify and small prompt steps (from 512 the prompt op takes over where
+/// ggml's grid runs a CTA a tile; the op takes larger steps too, for weights repacked in place).
 pub const MAX_TOKENS: i64 = 511;
 
 /// Rows per MMQ tile (`I` of ggml's Q4_0 config).
@@ -50,8 +52,12 @@ pub const ITER_K: i64 = 256;
 /// Most SMs a plan is for (ggml's grid is one CTA per SM where it splits tiles).
 pub const MAX_CTAS: i64 = 256;
 
-/// Most bytes of quantized input (Gemma 4 31B's FFN down at 511 columns: 12.4 MB).
-pub const MAX_QUANT_BYTES: usize = 16 << 20;
+/// Most bytes of quantized input (Gemma 4 31B's FFN down at 511 columns: 12.4 MB, at 4096
+/// columns 99 MB): the scratch grows to a node's need, from 16 MiB.
+pub const MAX_QUANT_BYTES: usize = 256 << 20;
+
+/// The quantized input's scratch at first use.
+const MIN_QUANT_BYTES: usize = 16 << 20;
 
 /// Values of a Q4_0 block.
 const QK: i64 = 32;
@@ -107,8 +113,8 @@ pub fn fixup_kernel(p: &Plan) -> usize {
 }
 
 /// Whether the op computes `w @ x` planned for `sms` SMs: a repacked Q4_0 `w` (`[k, rows]`,
-/// contiguous, `rows` a multiple of [`TILE_ROWS`], `k` of [`ITER_K`]) and an F32 `x` of
-/// `[k, n]` with contiguous values, `n` [`MIN_TOKENS`] to [`MAX_TOKENS`], within the scratch.
+/// contiguous, [`fits_shape`]) and an F32 `x` of `[k, n]` with contiguous values, `n` from
+/// [`MIN_TOKENS`] (`rows * n` below 2^31), within the scratch.
 pub fn fits(w: Tensor<'_>, x: Tensor<'_>, sms: i64) -> bool {
     let [k, rows, w2, w3] = w.ne();
     let [xk, n, x2, x3] = x.ne();
@@ -122,19 +128,27 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>, sms: i64) -> bool {
         && x2 == 1
         && x3 == 1
         && xk == k
-        && k > 0
-        && k % ITER_K == 0
-        && k < 1 << 30
-        && rows > 0
-        && rows % TILE_ROWS == 0
-        && rows * MAX_TOKENS < 1 << 31
-        && (MIN_TOKENS..=MAX_TOKENS).contains(&n)
-        && (1..=MAX_CTAS).contains(&sms);
+        && fits_shape(k, rows, sms)
+        && n >= MIN_TOKENS
+        && n < 1 << 24
+        && rows * n < 1 << 31;
     if !shapes {
         return false;
     }
     let p = plan(rows, k, n, sms);
     p.tiles() * p.bpt < 1 << 30 && quant_bytes(k, n, p.j) <= MAX_QUANT_BYTES
+}
+
+/// [`fits`]'s condition on the weight's `k` and rows and the SMs: `rows` a multiple of
+/// [`TILE_ROWS`], `k` of [`ITER_K`], at most [`MAX_CTAS`] SMs.
+pub fn fits_shape(k: i64, rows: i64, sms: i64) -> bool {
+    k > 0
+        && k % ITER_K == 0
+        && k < 1 << 30
+        && rows > 0
+        && rows % TILE_ROWS == 0
+        && rows < 1 << 24
+        && (1..=MAX_CTAS).contains(&sms)
 }
 
 /// `w @ x` (F32 `[rows, n]`) for a repacked `w` and an `x` that [`fits`] takes, on ggml's grid
@@ -297,26 +311,33 @@ mod cuda {
     #[derive(Clone, Copy)]
     struct Scratch {
         yq: usize,
+        yq_bytes: usize,
         part: usize,
         part_bytes: usize,
     }
 
-    /// The scratch of each (device, stream), allocated on first use at the most any node takes
-    /// ([`MAX_QUANT_BYTES`], partial sums for the SMs' CTAs of the widest tile) and kept: graphs
-    /// captured with these pointers replay them. Ops on one stream run one after the other, so
-    /// they share it as ggml's MMQ shares its pool.
+    /// The scratch of each (device, stream), allocated on first use (at least
+    /// [`MIN_QUANT_BYTES`] of quantized input, partial sums for the SMs' CTAs of the widest
+    /// tile), made anew where a node needs more, and kept: graphs captured with these pointers
+    /// replay them. Ops on one stream run one after the other, so they share it as ggml's MMQ
+    /// shares its pool.
     static SCRATCH: Mutex<Option<HashMap<(c_int, usize), Scratch>>> = Mutex::new(None);
 
-    fn scratch(dev: c_int, stream: *mut c_void, sms: i64) -> Result<Scratch, String> {
+    fn scratch(dev: c_int, stream: *mut c_void, sms: i64, quant: usize) -> Result<Scratch, String> {
         let mut map = SCRATCH.lock().unwrap();
         let map = map.get_or_insert_with(HashMap::new);
-        if let Some(s) = map.get(&(dev, stream as usize))
+        let had = map.get(&(dev, stream as usize)).copied();
+        if let Some(s) = had
             && s.part_bytes >= part_bytes(sms, 128)
+            && s.yq_bytes >= quant
         {
-            return Ok(*s);
+            return Ok(s);
         }
         let part_bytes = part_bytes(sms.max(48), 128);
-        let sizes = [MAX_QUANT_BYTES, part_bytes];
+        let yq_bytes = quant
+            .max(MIN_QUANT_BYTES)
+            .max(had.map_or(0, |s| s.yq_bytes));
+        let sizes = [yq_bytes, part_bytes];
         let mut ptrs = [0usize; 2];
         for (p, &bytes) in ptrs.iter_mut().zip(&sizes) {
             let mut q = std::ptr::null_mut();
@@ -331,6 +352,7 @@ mod cuda {
         // A smaller scratch of an earlier node stays allocated (graphs may hold it).
         let s = Scratch {
             yq: ptrs[0],
+            yq_bytes,
             part: ptrs[1],
             part_bytes,
         };
@@ -400,7 +422,7 @@ mod cuda {
             if cudaGetDevice(&mut dev) != 0 || !(0..DEVICES as c_int).contains(&dev) {
                 return Err("q40_mmq: no current device".into());
             }
-            let s = scratch(dev, stream, sms)?;
+            let s = scratch(dev, stream, sms, quant_bytes(x.ne[0], x.ne[1], p.j))?;
             if p.split() && part_bytes(p.ctas, p.j) > s.part_bytes {
                 return Err("q40_mmq: more CTAs than the scratch holds".into());
             }

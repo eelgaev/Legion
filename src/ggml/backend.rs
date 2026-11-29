@@ -770,6 +770,9 @@ unsafe fn run_graph(
     kept: Option<super::stage_graph::kept_words::KeptRun<'_>>,
 ) -> Result<(), GgmlError> {
     let mut late = late;
+    // Weights repacked in place (--q40-repack): no node reads them as loaded.
+    // SAFETY: the caller's graph.
+    unsafe { crate::model::q40_mm::guard_graph(g) }.map_err(GgmlError::External)?;
     if let Some(k) = &kept {
         super::input_audit::on_run(k.serial);
     }
