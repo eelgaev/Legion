@@ -320,8 +320,10 @@ fn geglu_run(
         .unwrap();
     g.set_bytes(&wg);
     u.set_bytes(&wu);
-    gr.set_bytes(&repack_ref(&wg, k as usize, rows as usize));
-    ur.set_bytes(&repack_ref(&wu, k as usize, rows as usize));
+    if ours.is_some() {
+        gr.set_bytes(&repack_ref(&wg, k as usize, rows as usize));
+        ur.set_bytes(&repack_ref(&wu, k as usize, rows as usize));
+    }
     x.set_f32(&input(k as usize, 1, k as u64 + 9));
     gpu.compute(&graph).unwrap();
     let f = |t: Tensor| -> Vec<u32> {
