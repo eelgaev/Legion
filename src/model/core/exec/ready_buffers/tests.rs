@@ -118,6 +118,25 @@ fn on_by_default() {
     assert!(super::enabled());
 }
 
+/// The charged cap (#836, after the lanes are left or a lend drops them) lowers the count kept
+/// after a lend's restore, not the lend's own.
+#[test]
+fn charged_cap_spares_a_lent_count() {
+    use super::super::kept_as_charged;
+    // Not lent: both counts drop to the charged buffers.
+    let (mut prompt, mut mixed) = (3, 3);
+    kept_as_charged(&mut prompt, &mut mixed, false);
+    assert_eq!((prompt, mixed), (PROMPT_BUFFERS, PROMPT_BUFFERS));
+    // Lent: the lend's own count stays, the count after the restore drops.
+    let (mut prompt, mut mixed) = (3, 1);
+    kept_as_charged(&mut prompt, &mut mixed, true);
+    assert_eq!((prompt, mixed), (PROMPT_BUFFERS, 1));
+    // Already within the charge: unchanged.
+    let (mut prompt, mut mixed) = (1, 1);
+    kept_as_charged(&mut prompt, &mut mixed, false);
+    assert_eq!((prompt, mixed), (1, 1));
+}
+
 /// On an executor (the tiny Gemma 4 on the CPU) whose prompt graphs share two lanes (#836):
 /// once a stage leaves its lanes, as after one failed to grow, no kept graph holds either lane
 /// (their memory is freed), the stage keeps as many prompt graphs as the KV fit charged shared
@@ -169,9 +188,17 @@ fn leaving_the_lanes_keeps_no_more_buffers_than_charged() {
                     held.iter()
                         .all(|a| st.mixed.iter().any(|(_, g)| g.shares(a)))
                 );
+                // As `build_kept` leaves them: the cap comes with the leave, before the build
+                // that left them could fail.
                 let st = &mut exec.stages[0];
-                super::super::leave_lanes(&mut st.lanes, &mut st.mixed);
-                exec.keep_as_charged();
+                super::super::leave_lanes(
+                    &mut st.lanes,
+                    &mut st.mixed,
+                    &mut exec.prompt_kept,
+                    &mut exec.mixed_kept,
+                    exec.cache_lent,
+                );
+                assert_eq!(exec.mixed_kept, PROMPT_BUFFERS);
                 assert!(exec.stages[0].lanes.is_empty());
                 assert!(exec.stages[0].mixed.is_empty());
                 assert!(held.iter().all(|a| std::sync::Arc::strong_count(a) == 1));

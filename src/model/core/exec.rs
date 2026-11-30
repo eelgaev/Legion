@@ -433,11 +433,28 @@ fn drop_lane(kept: &mut Vec<Kept>, lane: &SharedAllocator) {
 /// After a lane failed to grow (#836): a stage's prompt graphs stop sharing. Its `lanes` go
 /// with the kept `mixed` graphs in them (a lane's memory is freed once no graph holds it, the
 /// running one's after it ran), and each prompt graph from now on takes a buffer of its own, no
-/// more of them than the KV fit charged ([`Executor::keep_as_charged`]). Not one beside the
-/// lanes, which would hold a buffer more than the fit left room for.
-fn leave_lanes(lanes: &mut Vec<SharedAllocator>, mixed: &mut Vec<Kept>) {
+/// more of them than the KV fit charged ([`kept_as_charged`] on the executor's `prompt_kept`,
+/// `mixed_kept` and `lent`, at once, so the cap holds even when the build that left the lanes
+/// fails). Not one beside the lanes, which would hold a buffer more than the fit left room for.
+fn leave_lanes(
+    lanes: &mut Vec<SharedAllocator>,
+    mixed: &mut Vec<Kept>,
+    prompt_kept: &mut usize,
+    mixed_kept: &mut usize,
+    lent: bool,
+) {
     for a in std::mem::take(lanes) {
         drop_lane(mixed, &a);
+    }
+    kept_as_charged(prompt_kept, mixed_kept, lent);
+}
+
+/// [`Executor::keep_as_charged`] on its fields (`lent`: the expert cache is lent).
+fn kept_as_charged(prompt_kept: &mut usize, mixed_kept: &mut usize, lent: bool) {
+    let n = ready_buffers::kept_as_reserved(*prompt_kept, true, false);
+    *prompt_kept = n;
+    if !lent {
+        *mixed_kept = n;
     }
 }
 
@@ -1480,16 +1497,13 @@ impl Executor {
         self.prompt_kept
     }
 
-    /// After a stage left its lanes ([`leave_lanes`], #836): as many kept prompt graphs
-    /// as the KV fit charged shared buffers for, each in a buffer of its own
-    /// ([`ready_buffers::kept_as_reserved`]), as at a load whose lanes did not form. Fresh
-    /// plans, so the same bits; the graphs kept go on as kept.
+    /// After a stage left its lanes ([`leave_lanes`], #836) or a lend dropped them
+    /// ([`Self::lend_experts`]): as many kept prompt graphs as the KV fit charged shared
+    /// buffers for, each in a buffer of its own ([`ready_buffers::kept_as_reserved`]), as at
+    /// a load whose lanes did not form. Fresh plans, so the same bits; the graphs kept go on
+    /// as kept.
     fn keep_as_charged(&mut self) {
-        let n = ready_buffers::kept_as_reserved(self.prompt_kept, true, false);
-        self.prompt_kept = n;
-        if !self.cache_lent {
-            self.mixed_kept = n;
-        }
+        kept_as_charged(&mut self.prompt_kept, &mut self.mixed_kept, self.cache_lent);
     }
 
     /// Whether the kept prompt graphs share the buffers [`Self::reserve_prompt_buffers`]
@@ -4216,8 +4230,6 @@ impl Executor {
         // there is unified memory, once more in a buffer that spills into host memory.
         let mut retry = true;
         let mut spilled = false;
-        // A lane failed to grow and the stage left its lanes (#836).
-        let mut lanes_left = false;
         let size = graph_size(shape.len());
         let (ctx, parts) = loop {
             let ctx = Context::new(size, size);
@@ -4373,9 +4385,15 @@ impl Executor {
                             // lanes (their graphs go with them), and this graph is built in a
                             // buffer of its own as without lanes, not kept beside the other lane.
                             Err(GgmlError::Alloc { .. }) => {
-                                // By field: `opts` holds the stage's other parts.
-                                leave_lanes(&mut stage.lanes, &mut stage.mixed);
-                                lanes_left = true;
+                                // By field: `opts` holds the stage's other parts. The kept
+                                // count drops now, before an error below can return.
+                                leave_lanes(
+                                    &mut stage.lanes,
+                                    &mut stage.mixed,
+                                    &mut self.prompt_kept,
+                                    &mut self.mixed_kept,
+                                    lent,
+                                );
                                 tracing::debug!(
                                     stage = s,
                                     lane = l,
@@ -4428,9 +4446,6 @@ impl Executor {
         let kind = shape_diff::step_kind(shape, verify_kept::is_verify(shape));
         crate::ggml::stage_graph::stats::note_build(kind, s, || note.unwrap_or_default());
         Self::count_bytes(&mut self.weight_addrs, &self.model, &mut kept);
-        if lanes_left {
-            self.keep_as_charged();
-        }
         let kept = (shape.to_vec(), kept);
         let stage = &mut self.stages[s];
         if decode {
@@ -4706,9 +4721,14 @@ impl Executor {
         }
         self.keep_spares();
         self.drop_mixed();
-        // The shared prompt buffers too (#836): the lend wants their memory.
+        // The shared prompt buffers too (#836): the lend wants their memory. Graphs kept after
+        // the restore take buffers of their own, no more than the KV fit charged.
+        let shared = self.prompt_buffers_shared();
         for s in &mut self.stages {
             s.lanes.clear();
+        }
+        if shared {
+            self.keep_as_charged();
         }
         // A long prompt's steps share one graph shape but the last: one compute buffer per
         // stage, not one per shape kept.
