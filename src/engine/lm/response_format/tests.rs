@@ -99,6 +99,7 @@ fn engine(arch: Option<&str>) -> LmEngine {
         deterministic_waves: false,
         vision: None,
         info: ModelInfo::default(),
+        conv_tier: None,
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer).for_arch(arch),
         effort_switch: super::super::think_budget::Switch::None,
         undeclared_tool_calls: false,

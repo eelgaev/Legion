@@ -649,9 +649,28 @@ impl Backend {
     /// host memory, for the copy to be asynchronous at all) that nothing writes until the
     /// backend is synchronized; `len` fits in `t`.
     pub(crate) unsafe fn set_async(&mut self, t: Tensor<'_>, src: *const u8, len: usize) {
+        // SAFETY: the caller's contract, and a zero offset is inside `t` (`len` fits).
+        unsafe { self.set_async_at(t, src, 0, len) };
+    }
+
+    /// Queues a copy of `len` bytes from host memory at `src` into `t` starting `offset` bytes
+    /// in, on this backend's stream (the cold tier's hydrate writes runs of consecutive blocks,
+    /// which are contiguous in a pool tensor but arrive as separate blobs, #459.15).
+    ///
+    /// # Safety
+    /// [`Self::queues_copies_of`] holds for `t`; `src` points to `len` readable bytes (pinned
+    /// host memory, for the copy to be asynchronous at all) that nothing writes until the
+    /// backend is synchronized; `offset + len` fits in `t`.
+    pub(crate) unsafe fn set_async_at(
+        &mut self,
+        t: Tensor<'_>,
+        src: *const u8,
+        offset: usize,
+        len: usize,
+    ) {
         // SAFETY: the caller's contract; ggml asserts the range.
         unsafe {
-            ffi::ggml_backend_tensor_set_async(self.raw.as_ptr(), t.raw(), src.cast(), 0, len)
+            ffi::ggml_backend_tensor_set_async(self.raw.as_ptr(), t.raw(), src.cast(), offset, len)
         }
     }
 

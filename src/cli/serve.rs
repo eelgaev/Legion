@@ -1527,6 +1527,52 @@ struct EngineArgs {
     kv_slot_stage_rows: usize,
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
     /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
+    /// Conversation cold tier: keep content-addressed KV blocks and recurrent-state
+    /// checkpoints under this directory (docs/conv-tier.md), so a restart or an
+    /// eviction resumes from a disk read instead of a prefill storm. Unset: the tier is off.
+    #[arg(long, value_name = "DIR")]
+    conv_disk: Option<std::path::PathBuf>,
+    /// The tier's global size cap across every model, GiB (`--conv-disk`'s ledger, LRU-trimmed).
+    #[arg(long, value_name = "GIB", default_value_t = 100.0)]
+    conv_disk_gib: f64,
+    /// Drop tier entries untouched for this many minutes; 0: keep until the cap trims.
+    #[arg(long, value_name = "MIN", default_value_t = 0)]
+    conv_disk_ttl_min: u64,
+    /// Index the cold tier at load but never hydrate from it (dump-only, for A/B bisection).
+    #[arg(long)]
+    conv_disk_no_restore: bool,
+    /// Conversation cold tier, hydrate: read and hash blobs with this many workers. One thread
+    /// hashes a full-window conversation in ~46 s on the engine thread; the pool takes that
+    /// wall to a few seconds without changing any verdict (§366).
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    conv_disk_verify_threads: usize,
+    /// Conversation cold tier, dump: keep one spaced prompt checkpoint every N save points, plus
+    /// the last four and every turn end. 32 states per full-window conversation become 10; a
+    /// revive walks back to the deepest kept boundary, so the price is at most one stride of
+    /// re-prefill on the thinned tail, never a wrong answer (0: keep every point, §368 C6).
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    conv_disk_state_stride: usize,
+    /// Conversation cold tier, hydrate (D1): upload at most this many verified blocks per
+    /// placement attempt; the rest of a full-window hydration streams across steps while the
+    /// decode windows keep running (0: upload the whole plan in one attempt, pre-D1 shape).
+    #[arg(long, value_name = "N", default_value_t = 256)]
+    conv_disk_hydrate_budget: usize,
+    /// Conversation cold tier, hydrate (D1): at most this many conversations hydrating at
+    /// once; each parks two verified windows (~1.2 GiB) of host RAM while waiting.
+    #[arg(long, value_name = "N", default_value_t = 4)]
+    conv_disk_hydrate_tasks: usize,
+    /// Conversation cold tier (oMLX parity): the writer queue's byte ceiling - dumps past
+    /// it step aside (acked back, re-queued by a later completion or eviction) instead of
+    /// growing host RAM without bound when the disk falls behind. 0: no ceiling.
+    #[arg(long, value_name = "G", default_value_t = 64.0)]
+    conv_disk_pending_gib: f64,
+    /// Conversation cold tier, hydrate (C1, AC922): keep this many MiB of state sidecars that
+    /// have already verified on this boot, so the next revive of the same chain skips the disk
+    /// read and the ~0.85 s hash for one memcpy. Per-process: the first verification of every
+    /// (chain, key) still runs, so the integrity gate keeps its verdicts. 0 (default): off,
+    /// the reads are exactly as today. One state is ~113 MiB on this model: 2048 caches ~18.
+    #[arg(long, value_name = "MIB", default_value_t = 0)]
+    conv_state_cache_mib: u64,
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -2231,6 +2277,19 @@ pub async fn run(
             let prefill_chunk = e.prefill_chunk.unwrap_or_else(|| {
                 legion::engine::lm::default_prefill_chunk(device, integrated, max_batch_tokens)
             });
+            let conv_disk = e.conv_disk.as_deref().and_then(|d| {
+                legion::engine::lm::conv_tier::boot(
+                    d,
+                    e.conv_disk_gib,
+                    e.conv_disk_ttl_min,
+                    !e.conv_disk_no_restore,
+                    e.conv_disk_verify_threads,
+                    e.conv_disk_state_stride,
+                    e.conv_disk_pending_gib,
+                    e.conv_state_cache_mib,
+                )
+                .map(|(c, _)| c)
+            });
             let cfg = LmConfig {
                 model_path,
                 mmproj: e.model.mmproj.clone(),
@@ -2252,6 +2311,9 @@ pub async fn run(
                 kv_stage_tokens: e.kv_stage_tokens,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
+                conv_disk,
+                conv_hydrate_budget: e.conv_disk_hydrate_budget,
+                conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,

@@ -316,8 +316,39 @@ impl PinnedIo {
         fill: impl FnOnce(&mut [u8]),
     ) {
         assert_eq!(len, t.nbytes(), "tensor `{}` size", t.name());
-        // SAFETY: reading the data pointer of a live tensor (a view's includes its offset).
-        let dev = unsafe { (*t.raw()).data } as u64;
+        self.write_at_with(backend, t, 0, len, fill);
+    }
+
+    /// Sets `len` bytes of input `t` starting `offset` bytes in to what `fill` writes, through
+    /// pinned memory as one queued copy when possible: [`Self::write_with`]'s range form, for a
+    /// tensor that holds more than this transfer (a KV pool tensor holds every block, and the
+    /// cold tier's hydrate fills a run of consecutive blocks with one copy, #459.15).
+    fn write_at_with(
+        &mut self,
+        backend: &mut Backend,
+        t: Tensor<'_>,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= t.nbytes()),
+            "tensor `{}`: range {offset}+{len} out of bounds",
+            t.name()
+        );
+        // An empty write sets nothing, so it claims nothing: a default `PinnedIo` has no ring
+        // at all, and `claim` answering `Some` for zero bytes would have `bytes_mut` panic on
+        // the missing buffer. The bounds check above still runs, so an empty range past the end
+        // of the tensor is the error it has always been.
+        if len == 0 {
+            return;
+        }
+        // SAFETY: reading the data pointer of a live tensor (a view's includes its offset), and
+        // the range was just shown to lie inside it.
+        // `wrapping_add`: a meta tensor's `data` is a placeholder no allocation backs, so an
+        // `add` past it would be UB arithmetic even though this value only feeds address
+        // comparisons here (the synchronous fallback below never uses it).
+        let dev = unsafe { (*t.raw()).data.cast::<u8>().wrapping_add(offset) } as u64;
         // A write over one still held goes after it (`pack`).
         let over = self
             .pack
@@ -336,9 +367,10 @@ impl PinnedIo {
                     // Copied at `flush`, with the other held writes.
                     held.push(dev, at, len);
                 } else {
-                    // SAFETY: `queues_copies_of(t)` held (claim); the range stays untouched
-                    // until `finish` or the next `begin` synchronizes the backend (`pending`).
-                    unsafe { backend.set_async(t, src, len) };
+                    // SAFETY: `queues_copies_of(t)` held (claim), and the range fits (the assert
+                    // above); the range stays untouched until `finish` or the next `begin`
+                    // synchronizes the backend (`pending`).
+                    unsafe { backend.set_async_at(t, src, offset, len) };
                 }
                 self.pending = true;
             }
@@ -354,7 +386,7 @@ impl PinnedIo {
                     backend.synchronize();
                     self.pending = false;
                 }
-                t.set_bytes(&v);
+                t.set_bytes_at(offset, &v);
             }
         }
     }
@@ -378,6 +410,29 @@ impl PinnedIo {
     /// Sets input `t` to `bytes` (see [`Self::write_with`]).
     pub fn write_bytes(&mut self, backend: &mut Backend, t: Tensor<'_>, bytes: &[u8]) {
         self.write_with(backend, t, bytes.len(), |dst| dst.copy_from_slice(bytes));
+    }
+
+    /// Sets `Σ len` bytes of input `t` starting `offset` bytes in to `parts` one after another,
+    /// as ONE queued copy when the tensor queues copies (`pack` aside: the pieces land in one
+    /// pinned range, so the device sees a single contiguous transfer). The cold tier's hydrate of
+    /// a run of consecutive KV blocks needs exactly this: the blocks are contiguous in the pool
+    /// tensor and arrive as separate blobs (#459.15 - one synchronize per write is 15-25 µs, and
+    /// a full-window revival's ~98 writes per block is the whole 12 s of it).
+    pub fn write_bytes_parts_at(
+        &mut self,
+        backend: &mut Backend,
+        t: Tensor<'_>,
+        offset: usize,
+        parts: &[&[u8]],
+    ) {
+        let len = parts.iter().map(|p| p.len()).sum();
+        self.write_at_with(backend, t, offset, len, |dst| {
+            let mut at = 0;
+            for p in parts {
+                dst[at..at + p.len()].copy_from_slice(p);
+                at += p.len();
+            }
+        });
     }
 
     /// Sets F32 input `t` to `parts` one after another (see [`Self::write_with`]), gathered
