@@ -255,6 +255,67 @@ fn attn_case() {
     close(&got, &want, 1e-5);
 }
 
+/// Table entries outside the cache (negative or too large) and positions past the table's
+/// width are skipped, never read. One token a sequence: token 0 (row `[0, 99]`, at 70) and
+/// token 2 (the same row, at 200) see cells 0..64 only, token 1 (row `[-1, -1]`) nothing.
+fn attn_bounds_case() {
+    let (d, dv) = (8usize, 4usize);
+    let block = crate::model::core::KV_BLOCK;
+    let cells = 2 * block;
+    let cache: Vec<f32> = noise(d * cells, 11)
+        .iter()
+        .map(|&x| f16_to_f32(f32_to_f16(x)))
+        .collect();
+    let tables: Vec<i32> = vec![0, 99, -1, -1, 0, 99];
+    let pos: Vec<i32> = vec![70, 70, 200];
+    let n = pos.len();
+    let q = noise(d * n, 12);
+    let scale = 0.5f32;
+    let got = run(
+        &[
+            (&[d as i64, 1, n as i64], Data::F32(q.clone())),
+            (&[d as i64, cells as i64], Data::F16(cache.clone())),
+            (&[2, n as i64], Data::I32(tables)),
+            (&[n as i64], Data::I32(pos)),
+        ],
+        |ctx, t| {
+            attn(
+                ctx,
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                1,
+                dv as i64,
+                scale,
+                block as i64,
+                &[],
+            )
+        },
+    );
+    let mut want = vec![0f32; dv * n];
+    for t in [0, 2] {
+        let qr = &q[t * d..][..d];
+        let sc: Vec<f32> = (0..block)
+            .map(|c| {
+                qr.iter()
+                    .zip(&cache[c * d..][..d])
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+                    * scale
+            })
+            .collect();
+        let m = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = sc.iter().map(|x| (x - m).exp()).sum();
+        for (c, x) in sc.iter().enumerate() {
+            for i in 0..dv {
+                want[t * dv + i] += (x - m).exp() / sum * cache[c * d + i];
+            }
+        }
+    }
+    close(&got, &want, 1e-5);
+}
+
 #[test]
 fn situ_matches_its_formula() {
     situ_case();
@@ -268,6 +329,11 @@ fn res_mix_softmaxes_over_blocks_and_prefix() {
 #[test]
 fn attn_is_causal_over_the_block_table() {
     attn_case();
+}
+
+#[test]
+fn attn_skips_cells_the_table_does_not_map() {
+    attn_bounds_case();
 }
 
 #[cfg(feature = "cuda")]
@@ -284,4 +350,5 @@ fn cuda_ops_match_their_formulas() {
     on_gpu(situ_case);
     on_gpu(res_case);
     on_gpu(attn_case);
+    on_gpu(attn_bounds_case);
 }

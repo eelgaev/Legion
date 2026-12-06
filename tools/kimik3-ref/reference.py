@@ -192,6 +192,9 @@ class Model:
             else "model."
         self.p = p
         lm = p[: -len("model.")] + "lm_head.weight"
+        tied = t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False))
+        if not ckpt.has(lm) and not tied:
+            raise SystemExit(f"no {lm} and tie_word_embeddings is not true")
         self.lm_head = ckpt.f(lm) if ckpt.has(lm) else ckpt.f(p + "embed_tokens.weight")
         self.embed = ckpt.f(p + "embed_tokens.weight")
         self.cache = {}
@@ -263,6 +266,8 @@ class Model:
         v = conv("v_conv1d", self.lin(pre + "v_proj", x)).reshape(n, h, d)
         z = self.lin(pre + "f_b_proj", self.lin(pre + "f_a_proj", x)).reshape(n, h, d)
         a = np.exp(self.w(pre + "A_log").reshape(-1))
+        if d == h:
+            raise SystemExit(f"{pre}A_log: per head or per channel is ambiguous with {h} heads of {d}")
         a = a.reshape(1, 1, d) if a.size == d else np.repeat(a, d).reshape(1, h, d)
         dt = self.w(pre + "dt_bias").reshape(1, h, d)
         g = self.lower * sigmoid(a * (z + dt))  # log-decay per channel, in (lower, 0)

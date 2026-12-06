@@ -158,7 +158,8 @@ constexpr int ATTN_PER     = 8;  // values per thread: dv up to 1024
 // cache (source 1, F16 [d, cells]), block table (source 2, I32 [width, n_seqs]), positions
 // (source 3, I32 [n]); params n_tok, scale, block, dv. Token t of sequence t / n_tok at
 // position p reads the keys of positions 0..=p (rows of d values) and their first dv values.
-// Online softmax over chunks of keys.
+// Positions past the table's width and table entries outside the cache are skipped, never read
+// (no key left: zeros). Online softmax over chunks of keys.
 __global__ void attn_kernel(const A a) {
     __shared__ float   qs[ATTN_MAX_D];
     __shared__ float   sc[ATTN_CHUNK];
@@ -177,6 +178,7 @@ __global__ void attn_kernel(const A a) {
     }
     const int32_t * table = (const int32_t *) (src(a, 2) + s * a.src_nb[2][1]);
     const int64_t   nb1   = a.src_nb[1][1];
+    const int64_t   width = a.src_ne[2][0], n_cells = a.src_ne[1][1];
     const int       lane = threadIdx.x % 32, warp = threadIdx.x / 32, nw = blockDim.x / 32;
     float           acc[ATTN_PER];
     for (int i = 0; i < ATTN_PER; i++) {
@@ -187,11 +189,19 @@ __global__ void attn_kernel(const A a) {
     for (int64_t j0 = 0; j0 <= p; j0 += ATTN_CHUNK) {
         const int nk = (int) min((int64_t) ATTN_CHUNK, p + 1 - j0);
         for (int k = threadIdx.x; k < nk; k += blockDim.x) {
-            const int64_t pos = j0 + k;
-            cells[k]          = (int64_t) table[pos / block] * block + pos % block;
+            const int64_t pos  = j0 + k;
+            const int64_t page = pos / block < width ? (int64_t) table[pos / block] : -1;
+            const int64_t c    = page * block + pos % block;
+            cells[k]           = page >= 0 && c < n_cells ? c : -1;
         }
         __syncthreads();
         for (int k = warp; k < nk; k += nw) {
+            if (cells[k] < 0) {
+                if (lane == 0) {
+                    sc[k] = -INFINITY;
+                }
+                continue;
+            }
             const __half * row = (const __half *) (src(a, 1) + cells[k] * nb1);
             float          dot = 0.f;
             for (int64_t i = lane; i < d; i += 32) {
@@ -209,12 +219,15 @@ __global__ void attn_kernel(const A a) {
         for (int k = 0; k < nk; k++) {
             cm = fmaxf(cm, sc[k]);
         }
-        const float corr = expf(m - cm);
+        const float corr = cm == -INFINITY ? 1.f : expf(m - cm);
         l *= corr;
         for (int i = 0; i < ATTN_PER; i++) {
             acc[i] *= corr;
         }
         for (int k = 0; k < nk; k++) {
+            if (cells[k] < 0) {
+                continue;
+            }
             const float    w   = expf(sc[k] - cm);
             const __half * row = (const __half *) (src(a, 1) + cells[k] * nb1);
             l += w;
@@ -232,7 +245,7 @@ __global__ void attn_kernel(const A a) {
     for (int i = 0; i < ATTN_PER; i++) {
         const int64_t c = threadIdx.x + (int64_t) i * blockDim.x;
         if (c < dv) {
-            o[c] = acc[i] / l;
+            o[c] = l > 0.f ? acc[i] / l : 0.f;
         }
     }
 }

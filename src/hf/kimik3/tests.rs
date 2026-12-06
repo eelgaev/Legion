@@ -104,6 +104,40 @@ fn bpe_parts_split_at_the_last_merge() {
     assert_eq!(bpe_parts(&ranks, b"ab", 3), [(0, 1), (1, 2)]);
 }
 
+/// A KDA layer `l.*` of `n_head` heads of `head` with the decay `A_log = ln(logs)`, converted
+/// as `blk.0.*`.
+fn kda_layer(head: usize, n_head: usize, conv: usize, logs: &[f32]) -> Result<Builder, String> {
+    let c = head * n_head;
+    let dir = tempfile::tempdir().unwrap();
+    let a = |t: &str| format!("l.{t}");
+    let mut ts: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for p in ["q", "k", "v", "b", "f_a", "f_b", "g"] {
+        ts.push((
+            a(&format!("{p}_proj.weight")),
+            "BF16",
+            vec![2, 2],
+            bf16s(4, 0.0),
+        ));
+    }
+    for x in ["q", "k", "v"] {
+        ts.push((
+            a(&format!("{x}_conv1d.weight")),
+            "BF16",
+            vec![c, 1, conv],
+            bf16s(c * conv, 0.0),
+        ));
+    }
+    let logs: Vec<f32> = logs.iter().map(|v| v.ln()).collect();
+    ts.push((a("A_log"), "F32", vec![logs.len()], f32s(&logs)));
+    ts.push((a("dt_bias"), "F32", vec![c], f32s(&vec![0.5; c])));
+    ts.push((a("o_norm.weight"), "BF16", vec![head], bf16s(head, 1.0)));
+    write_checkpoint(dir.path(), &ts);
+    let mut b = Builder::new(Arc::new(Checkpoint::open(dir.path()).unwrap()));
+    let d = |t: &str| format!("blk.0.{t}");
+    kda(&mut b, &a, &d, head as u64, n_head as u64, conv as u64)?;
+    Ok(b)
+}
+
 /// The KDA decay: one value per channel of a head (shared by the heads), or one per head.
 #[test]
 fn kda_decay_is_per_channel() {
@@ -115,36 +149,12 @@ fn kda_decay_is_per_channel() {
         // per head: each repeated d times
         (n_head, vec![0f32, 0., 1., 1., 2., 2.]),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let a = |t: &str| format!("l.{t}");
-        let mut ts: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
-        for p in ["q", "k", "v", "b", "f_a", "f_b", "g"] {
-            ts.push((
-                a(&format!("{p}_proj.weight")),
-                "BF16",
-                vec![2, 2],
-                bf16s(4, 0.0),
-            ));
-        }
-        for x in ["q", "k", "v"] {
-            ts.push((
-                a(&format!("{x}_conv1d.weight")),
-                "BF16",
-                vec![c, 1, conv],
-                bf16s(c * conv, 0.0),
-            ));
-        }
-        let logs: Vec<f32> = (0..n).map(|i| (i as f32).ln()).collect();
-        ts.push((a("A_log"), "F32", vec![n], f32s(&logs)));
-        ts.push((a("dt_bias"), "F32", vec![c], f32s(&vec![0.5; c])));
-        ts.push((a("o_norm.weight"), "BF16", vec![head], bf16s(head, 1.0)));
-        write_checkpoint(dir.path(), &ts);
-        let mut b = Builder::new(Arc::new(Checkpoint::open(dir.path()).unwrap()));
-        let d = |t: &str| format!("blk.0.{t}");
-        kda(&mut b, &a, &d, head as u64, n_head as u64, conv as u64).unwrap();
+        let logs: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let b = kda_layer(head, n_head, conv, &logs).unwrap();
         let got = as_f32(&computed(&b, "blk.0.ssm_a"));
         // exp(A_log) is the index: ssm_a = -index.
         let want: Vec<f32> = want.iter().map(|&i| -i).collect();
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
         for (g, w) in got.iter().zip(&want) {
             assert!(
                 (g - w).abs() < 1e-5 * w.abs().max(1.0),
@@ -156,6 +166,42 @@ fn kda_decay_is_per_channel() {
             [conv as u64, 1, c as u64]
         );
     }
+}
+
+/// As many heads as channels a head: the decay's layout is ambiguous, refused rather than
+/// guessed (per-head values `[1, 2]` would otherwise come out per channel as `[1, 2, 1, 2]`).
+#[test]
+fn kda_decay_with_equal_dims_is_refused() {
+    let Err(err) = kda_layer(2, 2, 4, &[1.0, 2.0]) else {
+        panic!("accepted")
+    };
+    assert!(err.contains("ambiguous"), "{err}");
+}
+
+/// Plain experts must each be `[rows, k]`: two of `[1, 64]` and `[3, 64]` add up to the bytes
+/// of two `[2, 64]` but are refused.
+#[test]
+fn plain_experts_check_each_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts = vec![
+        (
+            "e.0.w1.weight".to_string(),
+            "BF16",
+            vec![1, 64],
+            bf16s(64, 0.0),
+        ),
+        (
+            "e.1.w1.weight".to_string(),
+            "BF16",
+            vec![3, 64],
+            bf16s(192, 0.0),
+        ),
+    ];
+    write_checkpoint(dir.path(), &ts);
+    let mut b = Builder::new(Arc::new(Checkpoint::open(dir.path()).unwrap()));
+    let srcs = ["e.0.w1".to_string(), "e.1.w1".to_string()];
+    let err = experts(&mut b, "blk.0.ffn_gate_exps.weight", &srcs, [64, 2, 2]).unwrap_err();
+    assert!(err.contains("e.0.w1.weight"), "{err}");
 }
 
 /// `attn_k_b`: per head, kv_b's nope rows transposed, the shared key passed through by an
@@ -227,8 +273,9 @@ fn mla_absorbs_kv_b() {
         [e as u64, lora as u64]
     );
     assert_eq!(
+        // `[e, rot]` with the trailing 1 of rot trimmed, as GGUF readers see it.
         shape_of(&b, "blk.0.attn_k_rot.weight"),
-        [e as u64, rot as u64]
+        [e as u64]
     );
 }
 
@@ -277,6 +324,55 @@ fn chat_template_matches_encoding_k3() {
         let got = tpl.render(None, &messages, &tools, true, &kwargs).unwrap();
         assert_eq!(got, want, "thinking {thinking}");
     }
+}
+
+/// Tool results given out of call order are rendered in it, indexed and named by their calls
+/// (`normalize_xtml_tool_result_messages`); a run with an unknown id stays as given.
+#[test]
+fn chat_template_orders_tool_results_by_call() {
+    use crate::engine::{Message, Role, ToolCall};
+    let tpl = crate::chat_template::ChatTemplate::new(CHAT_TEMPLATE, "[BOS]", "[EOS]").unwrap();
+    let msg = |role, content: &str| Message {
+        role: Some(role),
+        content: content.into(),
+        ..Default::default()
+    };
+    let call = |id: &str, name: &str| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: "{}".into(),
+    };
+    let result = |id: &str, content: &str| Message {
+        tool_call_id: Some(id.into()),
+        ..msg(Role::Tool, content)
+    };
+    let render = |results: Vec<Message>| {
+        let mut messages = vec![
+            msg(Role::User, "Go"),
+            Message {
+                tool_calls: vec![call("a1", "alpha"), call("b2", "beta")],
+                ..msg(Role::Assistant, "")
+            },
+        ];
+        messages.extend(results);
+        let mut kwargs = serde_json::Map::new();
+        kwargs.insert("enable_thinking".into(), json!(false));
+        let got = tpl.render(None, &messages, &[], false, &kwargs).unwrap();
+        got[got.find("<|close|>tools").unwrap()..].to_string()
+    };
+    let tool = |name: &str, index: u32, content: &str| {
+        format!(
+            "<|open|>message role=\"tool\" tool=\"{name}\" index=\"{index}\"<|sep|>{content}<|close|>message<|sep|><|end_of_msg|>"
+        )
+    };
+    let in_order = format!("{}{}", tool("alpha", 1, "A"), tool("beta", 2, "B"));
+    assert!(render(vec![result("b2", "B"), result("a1", "A")]).ends_with(&in_order));
+    assert!(render(vec![result("a1", "A"), result("b2", "B")]).ends_with(&in_order));
+    // An id that names no call: as given, numbered in that order (the unknown one named by
+    // its position).
+    let as_given = format!("{}{}", tool("beta", 1, "B"), tool("beta", 2, "X"));
+    let got = render(vec![result("b2", "B"), result("zz", "X")]);
+    assert!(got.ends_with(&as_given), "{got}");
 }
 
 const THINKING_ON: &str = r#"<|open|>message role="system" type="tool-declare"<|sep|># Tools

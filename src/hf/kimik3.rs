@@ -99,6 +99,13 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
     let moe_ff = num_u(tc, "moe_intermediate_size")?;
     let n_dense = num_u(tc, "first_k_dense_replace")?;
     let n_shared = num_u(tc, "num_shared_experts").unwrap_or(0);
+    let n_used = num_u(tc, "num_experts_per_token")?;
+    if n_dense < n_layer && (n_used == 0 || n_used > n_expert) {
+        return Err(format!(
+            "config.json: {n_used} experts per token of {n_expert} (`num_experts_per_token`, \
+             `num_experts`) with MoE layers"
+        ));
+    }
     let vocab_size = num_u(tc, "vocab_size")?;
 
     b.set("general.architecture", Value::String(ARCH.into()))?;
@@ -134,16 +141,18 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
     b.set(&k("kda.head_count"), u(n_kda_head))?;
     b.set(&k("kda.gate_lower_bound"), f(lower))?;
     b.set(&k("expert_count"), u(n_expert))?;
-    b.set(
-        &k("expert_used_count"),
-        u(num_u(tc, "num_experts_per_token")?),
-    )?;
+    b.set(&k("expert_used_count"), u(n_used))?;
     b.set(&k("expert_shared_count"), u(n_shared))?;
     b.set(&k("expert_latent_length"), u(latent))?;
     b.set(&k("leading_dense_block_count"), u(n_dense))?;
     b.set(
         &k("expert_weights_norm"),
-        Value::Bool(tc.get("moe_renormalize").and_then(Json::as_bool) == Some(true)),
+        // KimiLinearConfig's default: renormalized.
+        Value::Bool(
+            tc.get("moe_renormalize")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+        ),
     )?;
     b.set(
         &k("expert_weights_scale"),
@@ -153,7 +162,9 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
         &k("attn_res.block_size"),
         u(num_u(tc, "attn_res_block_size")?),
     )?;
-    b.set(&k("situ.beta"), f(num_f(tc, "activation_situ_beta")?))?;
+    // `beta or 1.0`, as `_get_situ_activation_params`: unset or zero is 1.
+    let beta = num_f(tc, "activation_situ_beta").unwrap_or(0.0);
+    b.set(&k("situ.beta"), f(if beta == 0.0 { 1.0 } else { beta }))?;
     b.set(
         &k("situ.lbeta"),
         f(num_f(tc, "activation_situ_linear_beta")?),
@@ -161,7 +172,7 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
     b.set(&k("vocab_size"), u(vocab_size))?;
 
     let dir = b.ckpt.dir().to_path_buf();
-    vocab(b, &dir, config, vocab_size)?;
+    vocab(b, &dir, vocab_size)?;
 
     // Tensors: `language_model.` in front of the multimodal checkpoint's text model.
     let pre = if b.has("language_model.model.embed_tokens.weight") {
@@ -172,10 +183,19 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
     let g = |t: &str| format!("{pre}model.{t}");
     b.direct("token_embd.weight", &g("embed_tokens.weight"), None)?;
     let head = format!("{pre}lm_head.weight");
+    // Untied unless the config says tied (the reference's default).
+    let tied = [tc, config]
+        .iter()
+        .find_map(|c| c.get("tie_word_embeddings").and_then(Json::as_bool))
+        .unwrap_or(false);
     if b.has(&head) {
         b.direct("output.weight", &head, None)?;
-    } else {
+    } else if tied {
         b.direct("output.weight", &g("embed_tokens.weight"), None)?;
+    } else {
+        return Err(format!(
+            "no `{head}` and `tie_word_embeddings` is not true: the output head is missing"
+        ));
     }
     f32_tensor(b, "output_norm.weight", &g("norm.weight"), None)?;
     score(
@@ -366,6 +386,14 @@ fn kda(
     // per head: per channel either way.
     let (_, t) = b.source(&a("A_log"))?;
     let n = t.numel() as u64;
+    // With as many heads as channels a head, the count does not say which, and the checkpoint
+    // carries nothing else that does.
+    if head == n_head {
+        return Err(format!(
+            "`{}`: {n} values, per head or per channel is ambiguous with {n_head} heads of {head}",
+            a("A_log")
+        ));
+    }
     let per_channel = if n == head {
         true
     } else if n == n_head {
@@ -534,7 +562,15 @@ fn experts(b: &mut Builder, name: &str, srcs: &[String], shape: [u64; 3]) -> Res
     }
     let (_, t) = b.source(&plain[0])?;
     match t.dtype {
-        Dtype::BF16 | Dtype::F16 | Dtype::F32 => b.stack(name, &plain, vec![k, rows, n]),
+        Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+            for src in &plain {
+                let (_, t) = b.source(src)?;
+                if t.shape != [rows as usize, k as usize] {
+                    return Err(format!("`{src}`: shape {:?}, want [{rows}, {k}]", t.shape));
+                }
+            }
+            b.stack(name, &plain, vec![k, rows, n])
+        }
         _ => Err(format!(
             "`{}`: experts of dtype {} are not supported",
             plain[0],
@@ -688,10 +724,15 @@ fn mxfp4_experts(
     for src in srcs {
         let (_, w) = b.source(&format!("{src}.weight_packed"))?;
         let (_, sc) = b.source(&format!("{src}.weight_scale"))?;
-        if w.data_range.len() != rows * k / 2 || sc.shape != [rows, k / 32] {
+        if w.data_range.len() != rows * k / 2
+            || !matches!(sc.dtype, Dtype::U8 | Dtype::F8E8M0)
+            || sc.shape != [rows, k / 32]
+        {
             return Err(format!(
-                "`{src}`: MXFP4 weight {:?} / scales {:?} for {rows} x {k}",
-                w.shape, sc.shape
+                "`{src}`: MXFP4 weight {:?} / scales {} {:?} for {rows} x {k}",
+                w.shape,
+                sc.dtype.name(),
+                sc.shape
             ));
         }
         let s = b
@@ -787,12 +828,7 @@ fn bpe_parts(ranks: &HashMap<&[u8], u32>, token: &[u8], max: u32) -> Vec<(usize,
 
 /// The tokens of `tiktoken.model` (base64 token, rank per line) and the reserved specials as
 /// GPT-2 byte-level BPE metadata, the template after `encoding_k3.py`.
-fn vocab(
-    b: &mut Builder,
-    dir: &std::path::Path,
-    config: &Json,
-    vocab_size: u64,
-) -> Result<(), String> {
+fn vocab(b: &mut Builder, dir: &std::path::Path, vocab_size: u64) -> Result<(), String> {
     let path = dir.join("tiktoken.model");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
     let mut base: Vec<(Vec<u8>, u32)> = Vec::new();
@@ -843,18 +879,14 @@ fn vocab(
         )));
     }
 
-    // The specials: names from tokenizer_config.json's added tokens, else reserved.
-    let tc: Option<Json> = std::fs::read_to_string(dir.join("tokenizer_config.json"))
-        .ok()
-        .map(|t| serde_json::from_str(&t))
-        .transpose()
-        .map_err(|e| format!("tokenizer_config.json: {e}"))?;
+    // The specials: names from tokenizer_config.json's added tokens, else reserved. The chat
+    // template's markers must be among them.
+    let path = dir.join("tokenizer_config.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let tc: Json =
+        serde_json::from_str(&text).map_err(|e| format!("tokenizer_config.json: {e}"))?;
     let mut named: HashMap<u64, String> = HashMap::new();
-    if let Some(added) = tc
-        .as_ref()
-        .and_then(|t| t.get("added_tokens_decoder"))
-        .and_then(Json::as_object)
-    {
+    if let Some(added) = tc.get("added_tokens_decoder").and_then(Json::as_object) {
         for (id, v) in added {
             let (Ok(id), Some(content)) =
                 (id.parse::<u64>(), v.get("content").and_then(Json::as_str))
@@ -893,7 +925,7 @@ fn vocab(
     b.set("tokenizer.ggml.token_type", Value::Array(kinds))?;
     b.set("tokenizer.ggml.merges", Value::Array(merges))?;
     let special = |key: &str| -> Option<u64> {
-        let content = match tc.as_ref()?.get(key)? {
+        let content = match tc.get(key)? {
             Json::String(s) => s.clone(),
             Json::Object(o) => o.get("content")?.as_str()?.to_string(),
             _ => return None,
@@ -912,14 +944,19 @@ fn vocab(
     }
     b.set("tokenizer.ggml.add_bos_token", Value::Bool(false))?;
     b.set("tokenizer.ggml.add_eos_token", Value::Bool(false))?;
-    // `<|end_of_msg|>` (config.json's eos_token_id) ends every message, the reply's too.
-    let eot = ids
-        .get("<|end_of_msg|>")
-        .copied()
-        .or_else(|| config.get("eos_token_id").and_then(Json::as_u64));
-    if let Some(eot) = eot {
-        b.set("tokenizer.ggml.eot_token_id", Value::U32(eot as u32))?;
+    for marker in CHAT_MARKERS {
+        if !ids.contains_key(marker) {
+            return Err(format!(
+                "tokenizer_config.json: no `{marker}` in `added_tokens_decoder` within vocab_size \
+                 {vocab_size} (the chat template's markers)"
+            ));
+        }
     }
+    // `<|end_of_msg|>` (config.json's eos_token_id) ends every message, the reply's too.
+    b.set(
+        "tokenizer.ggml.eot_token_id",
+        Value::U32(ids["<|end_of_msg|>"] as u32),
+    )?;
     b.set(
         "tokenizer.chat_template",
         Value::String(CHAT_TEMPLATE.into()),
@@ -927,9 +964,14 @@ fn vocab(
     Ok(())
 }
 
+/// The control tokens [`CHAT_TEMPLATE`] writes.
+const CHAT_MARKERS: [&str; 4] = ["<|open|>", "<|sep|>", "<|close|>", "<|end_of_msg|>"];
+
 /// `encoding_k3.py`'s `build_chat_segments` for text messages: user, system, assistant (with
 /// its thinking channel when thinking is on, and its tool calls), tool results, the tool
-/// declaration. `thinking` (or `enable_thinking`) turns the channel off when false.
+/// declaration. `thinking` (or `enable_thinking`) turns the channel off when false. A run of
+/// tool results whose every `tool_call_id` names one of the last assistant's calls is put in
+/// the calls' order first, each named after its call (`normalize_xtml_tool_result_messages`).
 pub(super) const CHAT_TEMPLATE: &str = r#"{%- set thinking = thinking if thinking is defined else (enable_thinking if enable_thinking is defined else true) -%}
 {%- macro attr(key, value) -%}{{ ' ' ~ key ~ '="' ~ (value | string | replace('&', '&amp;') | replace('"', '&quot;')) ~ '"' }}{%- endmacro -%}
 {%- macro content(c) -%}
@@ -943,11 +985,29 @@ Here are the available tools, described in JSONSchema.
 {{ tools | tojson(sort_keys=true, separators=(',', ':')) }}
 ```<|close|>message<|sep|><|end_of_msg|>
 {%- endif -%}
-{%- set ns = namespace(index=0, calls=none, name=none) -%}
+{%- set ns = namespace(index=0, calls=none, name=none, sorted=false) -%}
 {%- for m in messages -%}
 {%- if m.role == 'user' or m.role == 'system' -%}
 <|open|>message{{ attr('role', m.role) }}{% if m.name %}{{ attr('name', m.name) }}{% endif %}<|sep|>{{ content(m.content) }}<|close|>message<|sep|><|end_of_msg|>
 {%- elif m.role == 'tool' -%}
+{%- if loop.first or loop.previtem.role != 'tool' -%}
+{%- set run = namespace(items=[], ok=true if ns.calls else false) -%}
+{%- for r in messages[loop.index0:] -%}
+{%- if r.role != 'tool' -%}{%- break -%}{%- endif -%}
+{%- set f = namespace(at=0) -%}
+{%- for c in ns.calls or [] -%}{%- if f.at == 0 and r.tool_call_id and c.id == r.tool_call_id -%}{%- set f.at = loop.index -%}{%- endif -%}{%- endfor -%}
+{%- if f.at == 0 -%}{%- set run.ok = false -%}{%- endif -%}
+{%- set run.items = run.items + [[f.at, r]] -%}
+{%- endfor -%}
+{%- set ns.sorted = run.ok -%}
+{%- if run.ok -%}
+{%- for c in ns.calls -%}{%- set p = loop.index -%}{%- for it in run.items -%}{%- if it[0] == p -%}
+{%- set ns.index = ns.index + 1 -%}
+<|open|>message{{ attr('role', 'tool') }}{{ attr('tool', (c.function or c).name) }}{{ attr('index', ns.index) }}<|sep|>{{ content(it[1].content) }}<|close|>message<|sep|><|end_of_msg|>
+{%- endif -%}{%- endfor -%}{%- endfor -%}
+{%- endif -%}
+{%- endif -%}
+{%- if not ns.sorted -%}
 {%- set ns.index = ns.index + 1 -%}
 {%- set ns.name = m.tool or m.name -%}
 {%- if not ns.name and ns.calls -%}
@@ -955,6 +1015,7 @@ Here are the available tools, described in JSONSchema.
 {%- if not ns.name and ns.index <= ns.calls | length -%}{%- set ns.name = (ns.calls[ns.index - 1].function or ns.calls[ns.index - 1]).name -%}{%- endif -%}
 {%- endif -%}
 <|open|>message{{ attr('role', 'tool') }}{{ attr('tool', ns.name) }}{{ attr('index', ns.index) }}<|sep|>{{ content(m.content) }}<|close|>message<|sep|><|end_of_msg|>
+{%- endif -%}
 {%- elif m.role == 'assistant' -%}
 {%- set ns.calls = m.tool_calls -%}
 {%- set ns.index = 0 -%}

@@ -74,10 +74,16 @@ pub fn res_mix<'a>(
     blocks: Option<Tensor<'a>>,
     eps: f32,
 ) -> Tensor<'a> {
-    let prefix = contiguous(prefix);
+    let (w, prefix) = (contiguous(w), contiguous(prefix));
     let [e, n, ..] = prefix.ne();
+    assert!(
+        w.ty() == types::F32 && prefix.ty() == types::F32,
+        "kimi_res_mix: F32 in"
+    );
+    assert_eq!(w.elements() as i64, e, "kimi_res_mix: score width");
     let mut args = vec![w, prefix];
     if let Some(b) = blocks {
+        assert_eq!(b.ty(), types::F32, "kimi_res_mix: F32 blocks");
         assert_eq!(&b.ne()[..2], &[e, n], "kimi_res_mix: block shapes");
         assert!(b.ne()[2] < MIX_MAX, "kimi_res_mix: too many blocks");
         args.push(contiguous(b));
@@ -96,6 +102,11 @@ pub fn res_mix<'a>(
 pub fn res_push<'a>(ctx: &'a Context, blocks: Option<Tensor<'a>>, x: Tensor<'a>) -> Tensor<'a> {
     let x = contiguous(x);
     let [e, n, ..] = x.ne();
+    assert_eq!(x.ty(), types::F32, "kimi_res_push: F32 in");
+    if let Some(b) = blocks {
+        assert_eq!(b.ty(), types::F32, "kimi_res_push: F32 blocks");
+        assert_eq!(&b.ne()[..2], &[e, n], "kimi_res_push: block shapes");
+    }
     let k = blocks.map_or(0, |b| b.ne()[2]);
     let mut args = vec![x];
     args.extend(blocks.map(contiguous));
@@ -107,7 +118,9 @@ pub fn res_push<'a>(ctx: &'a Context, blocks: Option<Tensor<'a>>, x: Tensor<'a>)
 /// `[width, n_seqs]` (each sequence's KV blocks of `block` cells), `pos` I32 `[n]` (each
 /// token's position). Token `t` of sequence `t / n_tok` at position `p` attends over the cells
 /// of positions `0..=p`: softmax of `scale · q·row`, then the rows' first `dv` values summed.
-/// `after` are cache writes to run first. F32 `[dv, n_head, n]`.
+/// Positions past the table's width and table entries outside the cache are skipped, never
+/// read (a token with none left gets zeros). `after` are cache writes to run first. F32
+/// `[dv, n_head, n]`.
 #[allow(clippy::too_many_arguments)]
 pub fn attn<'a>(
     ctx: &'a Context,
@@ -126,8 +139,18 @@ pub fn attn<'a>(
     assert_eq!(cache.ty(), types::F16, "kimi_attn: F16 cache");
     assert_eq!(cache.ne()[0], d, "kimi_attn: cache width");
     assert!(d <= ATTN_MAX_D && dv <= d, "kimi_attn: widths");
-    assert_eq!(pos.ne()[0], n, "kimi_attn: positions");
+    assert!(
+        q.ty() == types::F32 && table.ty() == types::I32 && pos.ty() == types::I32,
+        "kimi_attn: types"
+    );
+    assert!(block > 0 && n_tok > 0, "kimi_attn: block, n_tok");
+    assert_eq!(pos.elements() as i64, n, "kimi_attn: positions");
+    assert!(pos.is_contiguous(), "kimi_attn: contiguous positions");
     assert_eq!(n % n_tok, 0, "kimi_attn: whole sequences");
+    assert!(
+        table.ne()[1] >= n / n_tok,
+        "kimi_attn: a table row per sequence"
+    );
     let mut args = vec![q, cache, table, pos];
     args.extend_from_slice(after);
     ctx.external_with(
@@ -173,9 +196,19 @@ unsafe fn all_f32(t: &ffi::ggml_tensor) -> &[f32] {
     unsafe { f32s(t, 0, n) }
 }
 
-/// The destination's data as F32.
-unsafe fn out_f32<'a>(dst: *const ffi::ggml_tensor, n: usize) -> &'a mut [f32] {
-    unsafe { std::slice::from_raw_parts_mut((*dst).data as *mut f32, n) }
+/// The destination's F32 values `rows.start · unit .. rows.end · unit`: one worker's own part
+/// (workers' `rows` never overlap, so neither do their slices).
+unsafe fn out_part<'a>(
+    dst: *const ffi::ggml_tensor,
+    rows: &std::ops::Range<usize>,
+    unit: usize,
+) -> &'a mut [f32] {
+    unsafe {
+        std::slice::from_raw_parts_mut(
+            ((*dst).data as *mut f32).add(rows.start * unit),
+            rows.len() * unit,
+        )
+    }
 }
 
 fn sigm(x: f32) -> f32 {
@@ -192,9 +225,10 @@ unsafe fn cpu_situ(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (g, u) = (all_f32(&*dst.src[0]), all_f32(&*dst.src[1]));
         let p = external_params(dst);
         let (beta, lbeta) = (f32_param(p[0]), f32_param(p[1]));
-        let out = out_f32(dst, g.len());
-        for i in part(g.len(), ith, nth) {
-            out[i] = situ_one(g[i], u[i], beta, lbeta);
+        let rows = part(g.len(), ith, nth);
+        let out = out_part(dst, &rows, 1);
+        for (o, i) in out.iter_mut().zip(rows) {
+            *o = situ_one(g[i], u[i], beta, lbeta);
         }
     }
 }
@@ -207,8 +241,9 @@ unsafe fn cpu_res_mix(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let eps = f32_param(external_params(dst)[0]);
         let (e, n) = (dst.ne[0] as usize, dst.ne[1] as usize);
         let k = blocks.map_or(0, |b| b.ne[2] as usize);
-        let out = out_f32(dst, e * n);
-        for t in part(n, ith, nth) {
+        let rows = part(n, ith, nth);
+        let out = out_part(dst, &rows, e);
+        for (o, t) in out.chunks_exact_mut(e).zip(rows) {
             let mut vals: Vec<&[f32]> = (0..k)
                 .map(|b| {
                     let b0 = blocks.unwrap();
@@ -228,7 +263,6 @@ unsafe fn cpu_res_mix(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let m = score.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let ex: Vec<f32> = score.iter().map(|s| (s - m).exp()).collect();
             let sum: f32 = ex.iter().sum();
-            let o = &mut out[t * e..][..e];
             o.fill(0.0);
             for (x, p) in vals.iter().zip(&ex) {
                 let p = p / sum;
@@ -245,8 +279,9 @@ unsafe fn cpu_res_push(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let x = &*dst.src[0];
         let blocks = (!dst.src[1].is_null()).then(|| &*dst.src[1]);
         let (e, n, k) = (dst.ne[0] as usize, dst.ne[1] as usize, dst.ne[2] as usize);
-        let out = out_f32(dst, e * n * k);
-        for r in part(n * k, ith, nth) {
+        let rows = part(n * k, ith, nth);
+        let out = out_part(dst, &rows, e);
+        for (o, r) in out.chunks_exact_mut(e).zip(rows) {
             let (t, b) = (r % n, r / n);
             let src = if b == k - 1 {
                 f32s(x, t * x.nb[1], e)
@@ -254,7 +289,7 @@ unsafe fn cpu_res_push(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let s = blocks.unwrap();
                 f32s(s, t * s.nb[1] + b * s.nb[2], e)
             };
-            out[r * e..][..e].copy_from_slice(src);
+            o.copy_from_slice(src);
         }
     }
 }
@@ -267,32 +302,49 @@ unsafe fn cpu_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             (p[0] as usize, f32_param(p[1]), p[2] as usize, p[3] as usize);
         let d = q.ne[0] as usize;
         let (h, n) = (dst.ne[1] as usize, dst.ne[2] as usize);
-        let out = out_f32(dst, dv * h * n);
-        let row = |c: usize| -> Vec<f32> {
-            let r = (cache.data as *const u8).add(c * cache.nb[1]) as *const ffi::ggml_fp16_t;
-            (0..d).map(|i| ffi::ggml_fp16_to_fp32(*r.add(i))).collect()
+        let (width, n_cells) = (table.ne[0] as usize, cache.ne[1] as usize);
+        let row = |c: usize| -> *const ffi::ggml_fp16_t {
+            (cache.data as *const u8).add(c * cache.nb[1]) as *const ffi::ggml_fp16_t
         };
-        for idx in part(n * h, ith, nth) {
+        let rows = part(n * h, ith, nth);
+        let out = out_part(dst, &rows, dv);
+        for (o, idx) in out.chunks_exact_mut(dv).zip(rows) {
             let (t, hd) = (idx / h, idx % h);
             let s = t / n_tok;
-            let at = *(pos.data as *const i32).add(t) as usize;
+            let at = *(pos.data as *const i32).add(t);
             let tab = (table.data as *const u8).add(s * table.nb[1]) as *const i32;
             let qr = f32s(q, hd * q.nb[1] + t * q.nb[2], d);
-            let rows: Vec<Vec<f32>> = (0..=at)
-                .map(|j| row(*tab.add(j / block) as usize * block + j % block))
+            // The cells of positions 0..=at the table maps into the cache.
+            let cells: Vec<usize> = (0..(at + 1).max(0) as usize)
+                .filter(|j| j / block < width)
+                .filter_map(|j| {
+                    let page = *tab.add(j / block);
+                    let c = usize::try_from(page).ok()? * block + j % block;
+                    (c < n_cells).then_some(c)
+                })
                 .collect();
-            let sc: Vec<f32> = rows
+            let sc: Vec<f32> = cells
                 .iter()
-                .map(|r| qr.iter().zip(r).map(|(a, b)| a * b).sum::<f32>() * scale)
+                .map(|&c| {
+                    let r = row(c);
+                    (0..d)
+                        .map(|i| qr[i] * ffi::ggml_fp16_to_fp32(*r.add(i)))
+                        .sum::<f32>()
+                        * scale
+                })
                 .collect();
             let m = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let ex: Vec<f32> = sc.iter().map(|s| (s - m).exp()).collect();
             let sum: f32 = ex.iter().sum();
-            let o = &mut out[idx * dv..][..dv];
             o.fill(0.0);
-            for (r, w) in rows.iter().zip(&ex) {
-                for (o, v) in o.iter_mut().zip(r) {
-                    *o += w * v;
+            if cells.is_empty() {
+                continue;
+            }
+            // The rows read again for the sum (no converted copy of the span kept).
+            for (&c, w) in cells.iter().zip(&ex) {
+                let r = row(c);
+                for (i, o) in o.iter_mut().enumerate() {
+                    *o += w * ffi::ggml_fp16_to_fp32(*r.add(i));
                 }
             }
             for o in o.iter_mut() {

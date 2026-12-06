@@ -35,7 +35,8 @@ use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
-    Arch, ArchRef, AttnInputs, Group, Hparams, KV_BLOCK, Model, ModelError, Pass, Recurrent, cols,
+    Arch, ArchRef, Attention, AttnInputs, Group, Hparams, KV_BLOCK, Model, ModelError, Pass,
+    Recurrent, cols,
 };
 use crate::model::glm5next::ops as glm_ops;
 use crate::model::inkling2::ops as ink_ops;
@@ -142,7 +143,11 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
         weights_norm: flag("expert_weights_norm", true),
         weights_scale: f("expert_weights_scale").unwrap_or(1.0),
         res_block,
-        situ_beta: f("situ.beta")?,
+        // `beta or 1.0`, as the reference: zero is 1.
+        situ_beta: match f("situ.beta")? {
+            0.0 => 1.0,
+            b => b,
+        },
         situ_lbeta: f("situ.lbeta")?,
     };
     if params.kv_lora + params.k_rot > ops::ATTN_MAX_D {
@@ -150,6 +155,14 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
             "an MLA cache row of {} values",
             params.kv_lora + params.k_rot
         ));
+    }
+    let n_expert = u("expert_count")? as i64;
+    let n_expert_used = u("expert_used_count")? as i64;
+    if params.n_dense < n_layer && !(1..=n_expert).contains(&n_expert_used) {
+        return Err(ModelError::Layout(format!(
+            "kimi-k3: {n_expert_used} experts per token of {n_expert} (`{}`)",
+            key("expert_used_count")
+        )));
     }
     Ok(Hparams {
         n_layer,
@@ -164,8 +177,8 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
         n_ctx_train: u("context_length")? as i32,
         rms_eps: f("attention.layer_norm_rms_epsilon")?,
         moe: true,
-        n_expert: u("expert_count")? as i64,
-        n_expert_used: u("expert_used_count")? as i64,
+        n_expert,
+        n_expert_used,
         // Unused: `mla` says which layers are which.
         full_attention_interval: 1,
         ssm_d_conv: 4,
@@ -210,13 +223,14 @@ impl Arch for KimiParams {
         Recurrent::Kda
     }
 
-    /// The attention op reads the rows in place through the block tables.
-    fn paged(&self, _m: &Model, _kv: &KvPool) -> bool {
-        true
+    /// The attention op reads the rows in place through the block tables; an explicit
+    /// `--attention gather` builds gather inputs, which [`Model::kimi_mla`] refuses.
+    fn paged(&self, m: &Model, _kv: &KvPool) -> bool {
+        m.attention_mode() != Attention::Gather
     }
 
-    fn paged_for(&self, _m: &Model, _kv: &KvPool, _groups: &[Group<'_>]) -> bool {
-        true
+    fn paged_for(&self, m: &Model, kv: &KvPool, _groups: &[Group<'_>]) -> bool {
+        self.paged(m, kv)
     }
 
     fn embed_tokens<'a>(
@@ -390,7 +404,13 @@ impl Model {
         let k = hp.n_expert_used;
         let ids = glm_ops::router_ids(ctx, logits, bias, k);
         tap.tap("ffn_moe_topk", il, ids);
-        let w = glm_ops::router_w(ctx, logits, ids, p.weights_norm && k > 1, p.weights_scale);
+        // Kimi's denominator: the sum plus 1e-20, not GLM's clamp at 2^-14.
+        let norm = if p.weights_norm && k > 1 {
+            glm_ops::RouterNorm::SumPlusTiny
+        } else {
+            glm_ops::RouterNorm::Off
+        };
+        let w = glm_ops::router_w_norm(ctx, logits, ids, norm, p.weights_scale);
         tap.tap("ffn_moe_weights", il, w);
         let xl = self.kimi_mm(ctx, il, "ffn_latent_down.weight", x)?;
         let xl = ctx.reshape_3d(xl, p.latent, 1, n);
@@ -570,7 +590,8 @@ impl Model {
         for (gi, (off, sh)) in pass.groups().enumerate() {
             let AttnInputs::Paged { table, .. } = pass.attn[gi] else {
                 return Err(ModelError::Unsupported(
-                    "Kimi-K3's MLA on the gather path".into(),
+                    "Kimi-K3's MLA on the gather path (--attention gather; use auto or paged)"
+                        .into(),
                 ));
             };
             let ng = sh.tokens() as i64;
