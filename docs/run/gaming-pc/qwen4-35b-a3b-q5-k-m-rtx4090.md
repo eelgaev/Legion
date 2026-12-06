@@ -19,8 +19,13 @@ legion serve \
   --model Qwen4-35B-A3B-Q5_K_M.gguf \
   --device cuda \
   --max-seqs 4 \
-  --ctx-size 40960
+  --ctx-size 65536 \
+  --spec mtp
 ```
+
+The README row (2026-12-06, this command): three single-user chats with thinking off decode at 144-152 tok/s;
+one 8K prompt prefills at 5,803 tok/s and one 32K prompt at 6,591 tok/s (time to the first token). Raw runs:
+`r1-readme-mtp` in the bench folder of this page's measurements.
 
 Add `--spec mtp` to draft with the model's own multi-token-prediction layer (it is in the same file).
 
