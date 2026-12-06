@@ -81,6 +81,15 @@ impl Model {
         let n: i64 = shape.iter().map(|g| g.tokens() as i64).sum();
         let n_out: i64 = shape.iter().map(|g| g.out_rows() as i64).sum();
         let mut inputs = self.new_inputs(ctx, shape, false);
+        // A sparse head's per-group inputs (`Arch::mtp_sparse`); not the target's other
+        // extras (the per-layer embedding rows are the target's alone).
+        if hp.arch.mtp_sparse() {
+            inputs.group = shape
+                .iter()
+                .enumerate()
+                .map(|(i, g)| hp.arch.group_inputs(ctx, g, i))
+                .collect();
+        }
         let h = ctx
             .new_tensor(types::F32, &[e * hc, n])
             .named("mtp_h")
@@ -124,7 +133,7 @@ impl Model {
             attn: inputs.attn.clone(),
             out_rows: inputs.out_rows,
             ple: None,
-            group: Vec::new(),
+            group: inputs.group.clone(),
             seq_ids: None,
             n,
             exclusive: false,

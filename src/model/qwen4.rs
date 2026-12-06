@@ -247,6 +247,9 @@ pub struct QsaParams {
     pub kpool: usize,
     /// Per layer: its compress ratio, 0 for dense attention.
     pub ratios: Vec<u32>,
+    /// The MTP head's layer index (`block_count` minus the MTP layers): the head attends
+    /// sparsely when its ratio is above 0 (Qwen4-35B-A3B's; Flash-Next's head file has 0).
+    pub head: usize,
 }
 
 impl QsaParams {
@@ -385,6 +388,9 @@ fn parse_params(g: &GgufFile, arch: &str) -> Result<Qwen4Params, ModelError> {
                 top_k: u("attention.indexer.top_k")? as usize,
                 kpool: kpool as usize,
                 ratios,
+                head: (u("block_count")?)
+                    .saturating_sub(g.get_u64(&key("nextn_predict_layers")).unwrap_or(0))
+                    as usize,
             };
             if q.n_head == 0 || q.head_dim == 0 || q.top_k == 0 {
                 return Err(missing("attention.indexer.*"));
@@ -2550,6 +2556,12 @@ impl Qwen4Params {
 impl Arch for Qwen4Params {
     fn name(&self) -> &'static str {
         "qwen4exp"
+    }
+
+    /// The head's layer is a sparse-attention layer (its ratio above 0): its passes take the
+    /// per-group inputs as the target's sparse layers do.
+    fn mtp_sparse(&self) -> bool {
+        self.qsa.as_ref().is_some_and(|q| q.layer(q.head))
     }
 
     fn default_spec_k(&self) -> Option<usize> {
