@@ -33,6 +33,7 @@ fn ple_params(conv_kernel: i64, ngram: usize) -> PleParams {
         vocab_sizes: Vec::new(),
         blocks: None,
         fp8_scale: None,
+        table_type: None,
     }
 }
 

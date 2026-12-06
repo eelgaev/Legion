@@ -3443,10 +3443,15 @@ fn open_ngram_table(
     if !model.hp.arch.ngram_table() {
         return Ok(None);
     }
-    let Some(file) = Model::ngram_table_info(gguf) else {
+    let Some(parts) = Model::ngram_table_info(gguf) else {
+        if crate::model::qwen4::ngram_table_gathered(gguf) {
+            return Err(LoadError::Device(
+                "n-gram table: its ranges do not make whole rows of the table".into(),
+            ));
+        }
         return Ok(None);
     };
-    open_lookup_table(model, vec![file], layout, topo, opts, "n-gram table").map(Some)
+    open_lookup_table(model, parts, layout, topo, opts, "n-gram table").map(Some)
 }
 
 /// Opens the lookup table over `parts` ([`crate::residency::lookup_table::LookupTable::open_parts`])
@@ -4396,6 +4401,13 @@ impl LmEngine {
         if let Some((_, names)) = &engram {
             skip.extend(names.iter().cloned());
         }
+        // A safetensors n-gram table spread over several files: read in place through its
+        // lookup table (on the CPU too), never gathered into memory as a weight.
+        let ngram_gathered =
+            hp_file.arch.ngram_table() && crate::model::qwen4::ngram_table_gathered(&gguf);
+        if ngram_gathered {
+            skip.push(crate::model::qwen4::NGRAM_TABLE.to_string());
+        }
         // GLM's parallel steps: the GPUs' shards and mirrors load with the weights, in place
         // of the tensors they split.
         let glm_plan = if layout.glm_par {
@@ -4546,7 +4558,7 @@ impl LmEngine {
                 crate::model::glm5next::par::step_tokens(cfg.glm_prompt_step),
             )?;
         }
-        let ngram = if device.is_some() {
+        let ngram = if device.is_some() || ngram_gathered {
             open_ngram_table(&mut model, &gguf, &layout, topo.as_ref(), &cfg.ngram)?
         } else {
             None

@@ -287,19 +287,28 @@ pub(super) fn gpt2(
     }
 
     if template.is_none() {
-        template = match std::fs::read_to_string(dir.join("chat_template.jinja")) {
-            Ok(s) => Some(s),
-            Err(_) => read_json(&dir.join("chat_template.json"))?.and_then(|j| {
-                j.get("chat_template")
-                    .and_then(Json::as_str)
-                    .map(str::to_string)
-            }),
-        };
+        template = template_file(dir)?;
     }
     if let Some(t) = template {
         b.set("tokenizer.chat_template", Value::String(t))?;
     }
     Ok(())
+}
+
+/// `dir`'s chat template file: `chat_template.jinja`, else `chat_template.json`'s, else (as for
+/// [`tokenizer_json`], a Qwen4 checkpoint) `tokenizer-compat/chat_template.jinja`.
+fn template_file(dir: &Path) -> Result<Option<String>, String> {
+    if let Ok(s) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+        return Ok(Some(s));
+    }
+    let json = read_json(&dir.join("chat_template.json"))?.and_then(|j| {
+        j.get("chat_template")
+            .and_then(Json::as_str)
+            .map(str::to_string)
+    });
+    Ok(json.or_else(|| {
+        std::fs::read_to_string(dir.join("tokenizer-compat").join("chat_template.jinja")).ok()
+    }))
 }
 
 /// The converter's `_parse_normalizer`.
