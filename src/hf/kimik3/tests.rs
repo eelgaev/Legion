@@ -104,6 +104,39 @@ fn bpe_parts_split_at_the_last_merge() {
     assert_eq!(bpe_parts(&ranks, b"ab", 3), [(0, 1), (1, 2)]);
 }
 
+/// The vocab of a two-rank tiktoken (`a`, `b`) and 260 rows with the chat markers at
+/// `marker_ids`: ids 2..258 are the control tokens, 258 and 259 unused padding.
+fn vocab_with_markers(marker_ids: [u64; 4]) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    write_checkpoint(dir.path(), &[]);
+    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
+    let added: serde_json::Map<String, serde_json::Value> = CHAT_MARKERS
+        .iter()
+        .zip(marker_ids)
+        .map(|(m, id)| (id.to_string(), json!({"content": m})))
+        .collect();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"added_tokens_decoder": added}).to_string(),
+    )
+    .unwrap();
+    let mut b = Builder::new(Arc::new(Checkpoint::open(dir.path()).unwrap()));
+    vocab(&mut b, dir.path(), 260)
+}
+
+/// The chat markers must be control tokens: one in the unused padding range is refused.
+#[test]
+fn chat_markers_must_be_control_tokens() {
+    vocab_with_markers([2, 3, 4, 5]).unwrap();
+    let Err(err) = vocab_with_markers([2, 3, 4, 259]) else {
+        panic!("accepted")
+    };
+    assert!(
+        err.contains("<|end_of_msg|>") && err.contains("259"),
+        "{err}"
+    );
+}
+
 /// A KDA layer `l.*` of `n_head` heads of `head` with the decay `A_log = ln(logs)`, converted
 /// as `blk.0.*`.
 fn kda_layer(head: usize, n_head: usize, conv: usize, logs: &[f32]) -> Result<Builder, String> {

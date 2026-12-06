@@ -336,6 +336,34 @@ fn attn_skips_cells_the_table_does_not_map() {
     attn_bounds_case();
 }
 
+/// The attention of one token at `pos` over a one-cell cache holding 2 (table `[0]`, `block`
+/// cells a page, d = dv = 1, zero query).
+fn attn_one_cell(pos: i32, block: i64) -> Vec<f32> {
+    run(
+        &[
+            (&[1, 1, 1], Data::F32(vec![0.0])),
+            (&[1, 1], Data::F16(vec![2.0])),
+            (&[1, 1], Data::I32(vec![0])),
+            (&[1], Data::I32(vec![pos])),
+        ],
+        |ctx, t| attn(ctx, t[0], t[1], t[2], t[3], 1, 1, 1.0, block, &[]),
+    )
+}
+
+/// `i32::MAX` as a position still sees the cells its table maps; a negative one sees none.
+#[test]
+fn attn_bounds_extreme_positions() {
+    assert_eq!(attn_one_cell(i32::MAX, 1), [2.0]);
+    assert_eq!(attn_one_cell(-1, 1), [0.0]);
+}
+
+/// The block size goes to the op as an i32: a larger one is refused, not wrapped negative.
+#[test]
+#[should_panic(expected = "kimi_attn: block, n_tok")]
+fn attn_refuses_a_block_past_i32() {
+    attn_one_cell(1, i32::MAX as i64 + 1);
+}
+
 #[cfg(feature = "cuda")]
 fn on_gpu(f: fn()) {
     ON_GPU.set(true);

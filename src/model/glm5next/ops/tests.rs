@@ -208,7 +208,8 @@ fn router_w_norm_modes_on_tiny_weights() {
     );
     let floor = 6.103_515_6e-5f32;
     close(&w(RouterNorm::Clamped), &[a / floor, b / floor], 1e-6);
-    close(&w(RouterNorm::Off), &[a, b], 1e-6);
+    // The weights are ~1e-7: a tolerance below them, so zeros fail.
+    close(&w(RouterNorm::Off), &[a, b], 1e-9);
 }
 
 #[test]

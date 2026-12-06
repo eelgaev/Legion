@@ -192,7 +192,9 @@ class Model:
             else "model."
         self.p = p
         lm = p[: -len("model.")] + "lm_head.weight"
-        tied = t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False))
+        # The first boolean of text_config then config, as the converter reads it.
+        tied = next((c["tie_word_embeddings"] for c in (t, cfg)
+                     if isinstance(c.get("tie_word_embeddings"), bool)), False)
         if not ckpt.has(lm) and not tied:
             raise SystemExit(f"no {lm} and tie_word_embeddings is not true")
         self.lm_head = ckpt.f(lm) if ckpt.has(lm) else ckpt.f(p + "embed_tokens.weight")

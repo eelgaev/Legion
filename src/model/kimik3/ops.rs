@@ -143,7 +143,11 @@ pub fn attn<'a>(
         q.ty() == types::F32 && table.ty() == types::I32 && pos.ty() == types::I32,
         "kimi_attn: types"
     );
-    assert!(block > 0 && n_tok > 0, "kimi_attn: block, n_tok");
+    // Both go to the op as i32 params.
+    assert!(
+        (1..=i32::MAX as i64).contains(&block) && (1..=i32::MAX as i64).contains(&n_tok),
+        "kimi_attn: block, n_tok"
+    );
     assert_eq!(pos.elements() as i64, n, "kimi_attn: positions");
     assert!(pos.is_contiguous(), "kimi_attn: contiguous positions");
     assert_eq!(n % n_tok, 0, "kimi_attn: whole sequences");
@@ -314,9 +318,10 @@ unsafe fn cpu_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let at = *(pos.data as *const i32).add(t);
             let tab = (table.data as *const u8).add(s * table.nb[1]) as *const i32;
             let qr = f32s(q, hd * q.nb[1] + t * q.nb[2], d);
-            // The cells of positions 0..=at the table maps into the cache.
-            let cells: Vec<usize> = (0..(at + 1).max(0) as usize)
-                .filter(|j| j / block < width)
+            // The cells of positions 0..=at the table maps into the cache (positions past the
+            // table's width have none).
+            let end = (at as i64 + 1).clamp(0, (width * block) as i64) as usize;
+            let cells: Vec<usize> = (0..end)
                 .filter_map(|j| {
                     let page = *tab.add(j / block);
                     let c = usize::try_from(page).ok()? * block + j % block;

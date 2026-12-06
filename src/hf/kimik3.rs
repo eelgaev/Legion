@@ -944,12 +944,23 @@ fn vocab(b: &mut Builder, dir: &std::path::Path, vocab_size: u64) -> Result<(), 
     }
     b.set("tokenizer.ggml.add_bos_token", Value::Bool(false))?;
     b.set("tokenizer.ggml.add_eos_token", Value::Bool(false))?;
+    // Only ids n_base..n_base + N_RESERVED are control tokens the prompt tokenizer matches.
     for marker in CHAT_MARKERS {
-        if !ids.contains_key(marker) {
-            return Err(format!(
-                "tokenizer_config.json: no `{marker}` in `added_tokens_decoder` within vocab_size \
-                 {vocab_size} (the chat template's markers)"
-            ));
+        match ids.get(marker) {
+            None => {
+                return Err(format!(
+                    "tokenizer_config.json: no `{marker}` in `added_tokens_decoder` within \
+                     vocab_size {vocab_size} (the chat template's markers)"
+                ));
+            }
+            Some(&id) if id >= n_base + N_RESERVED => {
+                return Err(format!(
+                    "tokenizer_config.json: `{marker}` is id {id}, past the control tokens \
+                     {n_base}..{}",
+                    n_base + N_RESERVED
+                ));
+            }
+            Some(_) => {}
         }
     }
     // `<|end_of_msg|>` (config.json's eos_token_id) ends every message, the reply's too.
