@@ -178,7 +178,12 @@ impl ChatFormat {
             extra_stop_tokens,
             not_stop: Vec::new(),
             strict_tools,
-            shown: Vec::new(),
+            // Some files mark the tags control tokens (Qwen4-35B-A3B's GGUF, where Flash-Next's
+            // has them user-defined): the parsers still have to see them.
+            shown: ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+                .into_iter()
+                .filter_map(|t| tok.token_id(t))
+                .collect(),
             framed: false,
             stray_close: think.as_ref().map(Marks::open_close),
             think,

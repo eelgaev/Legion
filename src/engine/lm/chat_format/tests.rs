@@ -69,7 +69,7 @@ fn check_parsers(format: &ChatFormat, reasoning: &str, call: &str) {
 #[test]
 fn qwen_and_nemotron_keep_think_and_coder_parsers() {
     // Qwen3.5/3.6 and Qwen4 use the Qwen pre-tokenizers, Nemotron-H uses pixtral.
-    for pre in ["qwen35", "qwen2", "pixtral"] {
+    for pre in ["qwen35", "qwen4", "qwen2", "pixtral"] {
         let tok = tokenizer(&["<think>", "</think>", "<tool_call>", "</tool_call>"], pre);
         let format = ChatFormat::detect(&tok);
         for (prompt, inside) in [
@@ -342,5 +342,21 @@ fn muse_markup_is_shown_and_parsed_on_every_reply() {
     assert_eq!((thought.as_str(), answer.as_str()), ("plan", "answer"));
     // Without all of the markup, the other formats.
     let tok = tokenizer(&muse::MARKUP[..3], "llama4");
+    assert!(ChatFormat::detect(&tok).shown().is_empty());
+}
+
+/// The Qwen format prints its tags even where the vocabulary marks them control tokens
+/// (Qwen4-35B-A3B's GGUF): its parsers split on them.
+#[test]
+fn qwen_tags_are_shown() {
+    let tags = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+    let tok = tokenizer(
+        &["a", "<think>", "</think>", "<tool_call>", "</tool_call>"],
+        "qwen4",
+    );
+    let format = ChatFormat::detect(&tok);
+    let want: Vec<u32> = tags.iter().map(|t| tok.token_id(t).unwrap()).collect();
+    assert_eq!(format.shown(), want);
+    let tok = tokenizer(&["a", "b"], "qwen4");
     assert!(ChatFormat::detect(&tok).shown().is_empty());
 }
