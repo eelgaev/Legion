@@ -146,6 +146,9 @@ pub struct PleParams {
     /// The table holds FP8 E4M3 bytes (an `I8` tensor) with this per-tensor scale, as a
     /// ModelOpt checkpoint ships it; `None` for ggml types.
     pub fp8_scale: Option<f32>,
+    /// The table tensor's type, for a table the weights leave out
+    /// ([`ngram_table_gathered`]); `None` without the tensor.
+    pub table_type: Option<crate::ggml::ffi::ggml_type>,
 }
 
 /// Metadata keys of a table read from a safetensors checkpoint ([`crate::hf`]), which stores
@@ -170,6 +173,17 @@ impl PleBlocks {
         let (b, i) = (r / self.rows, r % self.rows);
         self.position[b as usize] as u64 * self.rows + i
     }
+}
+
+/// The per-layer n-gram table's tensor.
+pub const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
+/// Whether `g`'s n-gram table is a gather of ranges over several files (a safetensors
+/// checkpoint's shards spread over its files, [`crate::hf`]): the weights leave it out (they
+/// would read it into memory), and only [`Model::ngram_table_info`]'s parts read it, in place.
+pub fn ngram_table_gathered(g: &GgufFile) -> bool {
+    g.tensor(NGRAM_TABLE).is_some()
+        && matches!(g.recipe(NGRAM_TABLE), Some(crate::gguf::Recipe::Gather(_)))
 }
 
 /// One table row of `ty` (`dim` elements, `src` its bytes) as f32: E4M3 codes times
@@ -339,6 +353,7 @@ fn parse_params(g: &GgufFile, arch: &str) -> Result<Qwen4Params, ModelError> {
                             as f32,
                     ),
                 },
+                table_type: g.tensor(NGRAM_TABLE).map(|t| t.ggml_type),
             };
             if ngram < 2
                 || n_heads == 0
@@ -1773,20 +1788,42 @@ impl Model {
         Ok(true)
     }
 
-    /// Where the per-layer n-gram table is in the model file (`(tensor, type, row elements)`),
-    /// for [`Self::set_ngram_table`]; `None` for models without one.
+    /// Where the per-layer n-gram table is in the model's files, for [`Self::set_ngram_table`]:
+    /// one range of one file, or (a safetensors checkpoint whose shards are spread over several
+    /// files, [`ngram_table_gathered`]) the ranges of its gather, in order; `None` for models
+    /// without one.
     pub fn ngram_table_info(
         gguf: &crate::gguf::GgufFile,
-    ) -> Option<crate::residency::lookup_table::TableFile> {
-        let t = gguf.tensor("per_layer_token_embd.weight")?;
-        let path = gguf.shard_paths().nth(t.file_index)?.to_path_buf();
+    ) -> Option<Vec<crate::residency::lookup_table::TableFile>> {
+        use crate::residency::lookup_table::TableFile;
+        let t = gguf.tensor(NGRAM_TABLE)?;
         let (dim, n_rows) = (*t.shape.first()?, *t.shape.get(1)?);
-        Some(crate::residency::lookup_table::TableFile {
-            path,
-            offset: t.offset,
-            n_rows,
-            row_bytes: crate::ggml::row_size(t.ggml_type, dim as usize),
-        })
+        let row_bytes = crate::ggml::row_size(t.ggml_type, dim as usize);
+        let path = |file: usize| Some(gguf.shard_paths().nth(file)?.to_path_buf());
+        match gguf.recipe(NGRAM_TABLE) {
+            None => Some(vec![TableFile {
+                path: path(t.file_index)?,
+                offset: t.offset,
+                n_rows,
+                row_bytes,
+            }]),
+            Some(crate::gguf::Recipe::Gather(ranges)) => {
+                let parts = ranges
+                    .iter()
+                    .map(|r| {
+                        (row_bytes > 0 && r.len.is_multiple_of(row_bytes as u64)).then_some(())?;
+                        Some(TableFile {
+                            path: path(r.file)?,
+                            offset: r.offset,
+                            n_rows: r.len / row_bytes as u64,
+                            row_bytes,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (parts.iter().map(|p| p.n_rows).sum::<u64>() == n_rows).then_some(parts)
+            }
+            Some(crate::gguf::Recipe::Computed(_)) => None,
+        }
     }
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
@@ -1988,14 +2025,18 @@ impl Model {
         let ple = params(&self.hp)
             .and_then(|p| p.ple.as_ref())
             .expect("per-layer embedding");
-        let table = self
-            .weights
-            .get("per_layer_token_embd.weight")
-            .expect("per_layer_token_embd.weight");
-        let ty = table.ty();
+        // A table the weights left out ([`ngram_table_gathered`]) is read through the store.
+        let table = self.weights.get(NGRAM_TABLE);
+        let (ty, n_rows) = match (table, &self.ngram) {
+            (Some(t), _) => (t.ty(), t.ne()[1] as usize),
+            (None, Some(store)) => (
+                ple.table_type.expect("the n-gram table's type"),
+                store.n_rows() as usize,
+            ),
+            (None, None) => panic!("{NGRAM_TABLE}: neither loaded nor read through a store"),
+        };
         let dim = ple.head_dim as usize;
         let row_bytes = crate::ggml::row_size(ty, dim);
-        let n_rows = table.ne()[1] as usize;
         assert!(
             rows.iter().all(|&r| (r as usize) < n_rows),
             "n-gram row outside the {n_rows}-row table"
@@ -2014,7 +2055,7 @@ impl Model {
             }
             None => (
                 table
-                    .host_bytes()
+                    .and_then(|t| t.host_bytes())
                     .expect("per_layer_token_embd.weight must be in host memory"),
                 rows.iter().map(|&r| r as usize).collect(),
             ),
