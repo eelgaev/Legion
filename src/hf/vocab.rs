@@ -37,9 +37,18 @@ fn read_json(path: &Path) -> Result<Option<Json>, String> {
     }
 }
 
+/// `dir`'s `tokenizer.json`: Qwen4 checkpoints ship their own tokenizer code at the top and the
+/// `tokenizer.json` (same vocabulary) in `tokenizer-compat/`, so that one is read when the top has none.
+fn tokenizer_json(dir: &Path) -> Result<Option<Json>, String> {
+    match read_json(&dir.join("tokenizer.json"))? {
+        Some(t) => Ok(Some(t)),
+        None => read_json(&dir.join("tokenizer-compat").join("tokenizer.json")),
+    }
+}
+
 /// The id of the added token `content` in `dir`'s `tokenizer.json`.
 pub(super) fn added_token_id(dir: &Path, content: &str) -> Result<Option<u64>, String> {
-    let Some(tok) = read_json(&dir.join("tokenizer.json"))? else {
+    let Some(tok) = tokenizer_json(dir)? else {
         return Ok(None);
     };
     Ok(tok
@@ -68,7 +77,7 @@ pub(super) fn gpt2(
     vocab_size: u64,
     pre: &str,
 ) -> Result<(), String> {
-    let tok = read_json(&dir.join("tokenizer.json"))?
+    let tok = tokenizer_json(dir)?
         .ok_or("no tokenizer.json (only tokenizer.json vocabularies are supported)")?;
     let model = tok.get("model").ok_or("tokenizer.json: no `model`")?;
     if model.get("type").and_then(Json::as_str) != Some("BPE") {
