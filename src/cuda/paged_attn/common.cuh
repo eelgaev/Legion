@@ -118,9 +118,10 @@ struct legion_paged_attn {
     // is paged::wmma_split_plan on the Rust side).
     int32_t vsplit_chunk;
     // Heads of 512 at 8 query heads a kv head, not compact, on sm_80+ without a split (Gemma 4's
-    // global layers, #1181): 1 runs the group on paged_prefill_pair (sm80/paged_attn_pair.cuh,
-    // each column's output over a warp pair) instead of paged_prefill_mma; the same bits. Picked
-    // on the Rust side (paged::d512_pair) for small groups.
+    // global layers, #1181): 1, 2 or 4 runs the group on paged_prefill_pair (sm80/paged_attn_pair.cuh,
+    // each column's output over a warp pair) with that many tokens a CTA (#1161) instead of
+    // paged_prefill_mma; the same bits. Picked on the Rust side (paged::d512_pair_tokens) for small
+    // groups.
     int32_t d512_pair;
     // Heads of 256 at 6 query heads a kv head, not compact, on sm_80+ without a split (Qwen3.8-27B's
     // attention layers, #689): 1 runs the group on paged_prefill_grid (sm80/paged_attn_grid.cuh,
@@ -144,6 +145,13 @@ struct legion_paged_attn {
     // n_past[seq] + q_off + t. Only paged_prefill_mma and paged_prefill_qm read it; 0 for every
     // other launch.
     int32_t q_off;
+    // > 0 with max_split > 1 (sm_80+, --paged-verify-split-keys, #1133): a 2-16-token group's
+    // split over the key blocks at fixed places, every this many blocks from block 0, instead of
+    // max_split even runs of each tile's blocks. A row whose visible keys lie in one such run is
+    // written as without a split; a row's other runs go to scratch slot run (key block / this)
+    // and paged_fixed_combine merges them in run order. Which kernel computes a run, and the
+    // other sequences of the batch, do not change a row's bits (sm80/paged_attn.cuh).
+    int32_t split_fixed;
     // Non-null (a prompt group whose output feeds a Q4_0 prompt matmul, Gemma 4 QAT's o-proj,
     // src/model/q40_mm.rs): paged_prefill_qm and paged_prefill_mma's plain (one-launch, no
     // pieces, no split) writes put the output's q40_mm quantization here instead of dst, column
@@ -1041,6 +1049,15 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
     } else if (fa::available()) {
         // A split scratch (--paged-verify-split): small groups split over the key blocks.
         if (p.max_split > 1 && !p.piece_blk && !p.ml && !p.span) {
+            // The fixed split (--paged-verify-split-keys, #1133): on the quad kernel where
+            // p.verify_grid picks a wide-grid kernel, else on paged_prefill_mma; the same bits.
+            if constexpr (D == 256 && G == 6 && !C) {
+                if (p.split_fixed > 0 && p.verify_grid > 0) {
+                    if (const int rc = fa_grid::launch_split<D, G>(p, st); rc >= 0) {
+                        return rc;
+                    }
+                }
+            }
             return fa::launch_split<D, G, C>(p, st);
         }
         // Image spans (#1217): paged_prefill_mma reads them, the variants below do not.

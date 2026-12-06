@@ -47,6 +47,7 @@ mod pipe;
 pub mod pipe_split;
 mod plan;
 mod preempt;
+mod reasoning_stop;
 pub mod report;
 mod response_format;
 mod slo;
@@ -1251,6 +1252,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
+    /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
+    /// reasoning is open ([`reasoning_stop`]).
+    pub stop_on_reasoning_close: bool,
     /// `--deterministic`'s admission in waves ([`waves`]): an idle engine gathers requests
     /// until none arrived for this long, admits them in a fixed order, and holds later ones
     /// until it is idle again. `None`: admit requests as they arrive.
@@ -1719,6 +1723,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
+            stop_on_reasoning_close: false,
             deterministic_gather: None,
             admit_gather: None,
             prefix_capture_cut: false,
@@ -1822,6 +1827,8 @@ pub enum LoadError {
 }
 
 pub struct LmEngine {
+    /// Build full ordering keys only for `--deterministic` waves.
+    deterministic_waves: bool,
     info: ModelInfo,
     tokenizer: Arc<Tokenizer>,
     /// `--mmproj`: what turns a request's images into tokens and rows.
@@ -1871,6 +1878,7 @@ impl Drop for LmEngine {
 
 /// A tokenized request waiting for the worker.
 struct Job {
+    wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
@@ -6092,6 +6100,9 @@ impl LmEngine {
             );
         }
 
+        // The other ranks' answers to "do all your main-pass MoE routers take Legion's kernel"
+        // (their hello, by rank): the grid's fold below needs every rank's yes (#1183).
+        let mut peer_router_miss: Vec<(usize, Option<String>)> = Vec::new();
         // Over two machines (#562): rank 1 runs its layers for rank 0 from here on; rank 0
         // connects to it, and both keep the smaller KV pool.
         if let Some(share) = &layout.node {
@@ -6117,7 +6128,13 @@ impl LmEngine {
                 .map_err(|e| LoadError::Device(format!("--node-peer {peer}: {e}")))?;
             let mut remote = crate::model::core::Remote::new(link);
             let theirs = match remote.call(crate::node::hello(hp.n_layer, share.split, n_blocks)) {
-                Ok(crate::node::Reply::Hello { n_blocks }) => n_blocks as usize,
+                Ok(crate::node::Reply::Hello {
+                    n_blocks,
+                    router_miss,
+                }) => {
+                    peer_router_miss.push((1, router_miss));
+                    n_blocks as usize
+                }
                 Ok(r) => {
                     return Err(LoadError::Device(format!(
                         "node rank 1 answered hello with {r:?}"
@@ -6162,7 +6179,8 @@ impl LmEngine {
                     drafter,
                 ));
             }
-            let (blocks, presized) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
             hbm_blocks = hbm_blocks.min(blocks);
@@ -6367,10 +6385,32 @@ impl LmEngine {
             _ => None,
         };
         exec.set_tier_passes(tier_step.is_some());
+        // The grid's fold (#1183) only where every MoE router's prompt-step logits come from
+        // Legion's kernel (`--legion-router`): the cuBLAS ones depend on the step's size. Over
+        // machines, the other ranks' routers too (their hellos said).
+        let router_miss = (cfg.prompt_grid > 0)
+            .then(|| grid::router_miss(exec.model().legion_router_miss(), &peer_router_miss))
+            .flatten();
+        let prompt_grid_fold = grid::fold_min(cfg.prompt_grid > 0 && router_miss.is_none());
+        if prompt_grid_fold > 0 {
+            tracing::info!(
+                grid = cfg.prompt_grid,
+                fold = prompt_grid_fold,
+                "prompt steps: a prompt's last part of `fold` tokens or more past the grid's \
+                 cells runs in their step (Legion's router kernel on every main-pass MoE layer)"
+            );
+        } else if let Some(why) = router_miss.filter(|_| crate::model::core::legion_router_on()) {
+            tracing::info!(
+                grid = cfg.prompt_grid,
+                "prompt steps: a prompt's last part past the grid's cells runs alone: {why}"
+            );
+        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
-            chat_format: chat_format.clone(),
+            chat_format: chat_format
+                .clone()
+                .with_reasoning_stop(cfg.stop_on_reasoning_close),
             stop_tokens,
             masks: MaskPool::new(cfg.grammar_threads),
             pool: if slot_blocks > 0 {
@@ -6444,6 +6484,7 @@ impl LmEngine {
             prefill_chunk: cfg.prefill_chunk.max(1),
             prefill_even: cfg.prefill_even,
             prompt_grid: cfg.prompt_grid,
+            prompt_grid_fold,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
@@ -6505,6 +6546,7 @@ impl LmEngine {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         Ok(Self {
+            deterministic_waves: cfg.residency.deterministic && cfg.deterministic_gather.is_some(),
             info: ModelInfo {
                 id,
                 owned_by: "legion".into(),
@@ -6703,6 +6745,9 @@ impl LmEngine {
             Some(v) if !images.is_empty() => Some(v.encode(&prompt, images, || self.idle())?),
             _ => None,
         };
+        let wave_key = self
+            .deterministic_waves
+            .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
         let tools = match req.prompt {
             Prompt::Chat { tools, .. } => tools,
             Prompt::Text(_) => Vec::new(),
@@ -6713,6 +6758,7 @@ impl LmEngine {
             .then(|| self.compile_strict_tools(&tools))
             .flatten();
         Ok(Prepared {
+            wave_key,
             grammar,
             tool_grammar,
             prompt,
@@ -6754,6 +6800,7 @@ impl LmEngine {
                 Refused::Failed(EngineError::Internal("the engine is shutting down".into()))
             })?
             .send(Job {
+                wave_key: p.wave_key,
                 grammar: p.grammar,
                 tool_grammar: p.tool_grammar,
                 prompt: p.prompt,
@@ -6781,6 +6828,7 @@ impl LmEngine {
 
 /// A request [`LmEngine::prepare`] checked and tokenized, not yet queued.
 pub struct Prepared {
+    wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
@@ -6898,6 +6946,9 @@ struct Worker {
     prefill_even: bool,
     /// [`LmConfig::prompt_grid`].
     prompt_grid: usize,
+    /// On [`Self::prompt_grid`]: a prompt's last part of at least this many tokens past the
+    /// whole cells runs in their step ([`grid::fold_min`]; 0: never).
+    prompt_grid_fold: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -7220,12 +7271,17 @@ impl Worker {
                     for job in &held[first..] {
                         self.prefetch_first(&job.prompt);
                     }
-                    waves::order(&mut held, |j| waves::WaveKey {
-                        prompt: j.media.as_ref().map_or(&j.prompt, |(_, key)| key),
-                        max_tokens: j.max_tokens,
-                        min_tokens: j.min_tokens,
-                        ignore_eos: j.ignore_eos,
-                    });
+                    waves::order(
+                        &mut held,
+                        |j| waves::WaveKey {
+                            prompt: j.media.as_ref().map_or(&j.prompt, |(_, key)| key),
+                            max_tokens: j.max_tokens,
+                            min_tokens: j.min_tokens,
+                            ignore_eos: j.ignore_eos,
+                            request: j.wave_key.as_deref(),
+                        },
+                        |j| j.wave_key.as_ref().and(j.sched.share_key),
+                    );
                     for job in held.drain(..) {
                         queue(&mut waiting, job);
                     }
@@ -8581,7 +8637,8 @@ impl Worker {
                 } else {
                     self.prompt_grid
                 };
-                let tokens = grid::grid_take(tokens, grid);
+                let at_end = end + tokens == s.prompt.len();
+                let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: if end + tokens == s.prompt.len() {
@@ -8938,11 +8995,15 @@ impl Worker {
             };
             let end = self.save_cut(seq, (seq.n_past + take).min(seq.prompt.len()));
             // `--prompt-step-grid`: whole cells of the grid, the part past them alone, so the
-            // chunk ends are those of grid-sized steps (even steps choose their own sizes).
+            // chunk ends are those of grid-sized steps (even steps choose their own sizes); a
+            // long enough last part of the prompt joins the cells' step where every MoE router
+            // runs on Legion's kernel ([`grid::fold_min`]).
             let end = if self.prefill_even || tier_pass {
                 end
             } else {
-                seq.n_past + grid::grid_take(end - seq.n_past, self.prompt_grid)
+                let at_end = end == seq.prompt.len();
+                let (grid, fold) = (self.prompt_grid, self.prompt_grid_fold);
+                seq.n_past + grid::grid_take_folded(end - seq.n_past, grid, fold, at_end)
             };
             // An image whose tokens see each other runs in one step (#1217): a step stops at
             // its start, the next takes it whole, past the room when it is longer (up to the
@@ -9964,6 +10025,9 @@ struct Active<'t> {
     first: Option<Instant>,
     /// The request's thinking budget, when it sent one ([`think_budget`]).
     budget: Option<think_budget::ThinkBudget<'t>>,
+    /// `--stop-on-reasoning-close` for a chat reply in a format with reasoning
+    /// ([`reasoning_stop`]).
+    reasoning_stop: Option<reasoning_stop::ReasoningStop>,
 }
 
 impl<'t> Active<'t> {
@@ -10015,6 +10079,11 @@ impl<'t> Active<'t> {
                     job.start.reasoning == Some(true),
                 )
             });
+        // A chat reply that splits reasoning, not under a response format.
+        let reasoning_stop = (chat_format.reasoning_stop())
+            .filter(|_| job.grammar.is_none())
+            .zip(job.start.reasoning)
+            .map(|(marks, inside)| reasoning_stop::ReasoningStop::new(marks, inside));
         Self {
             sampler: Sampler::new(&job.sampling),
             constraint,
@@ -10036,6 +10105,7 @@ impl<'t> Active<'t> {
             queue_ms: job.queued_at.elapsed().as_secs_f64() * 1e3,
             first: None,
             budget,
+            reasoning_stop,
         }
     }
 
@@ -10183,6 +10253,16 @@ impl<'t> Active<'t> {
             self.end(outbox, FinishReason::Stop, true);
             return None;
         }
+        // `--stop-on-reasoning-close`: a close with no reasoning open ends the reply as an
+        // end-of-turn token does (not a thinking budget's own close, nor below `min_tokens`).
+        if !self.ignore_eos
+            && forced.is_none()
+            && self.generated >= self.min_tokens
+            && self.reasoning_stop.as_ref().is_some_and(|r| r.ends(token))
+        {
+            self.end(outbox, FinishReason::Stop, true);
+            return None;
+        }
         if !picked {
             self.sampler.accept(token);
         }
@@ -10190,6 +10270,9 @@ impl<'t> Active<'t> {
         self.first_token.get_or_insert_with(Instant::now);
         if let Some(b) = &mut self.budget {
             b.accept(token);
+        }
+        if let Some(r) = &mut self.reasoning_stop {
+            r.accept(token);
         }
 
         // Stop strings are not checked until `min_tokens` tokens exist.

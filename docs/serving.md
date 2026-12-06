@@ -87,11 +87,12 @@ Supported devices: `cpu` or `cuda`.
 | `--spec-pad-longest` | - | `off` | Speculative decoding: a verify step pads its sequences only to the step's longest draft instead of `1 + --spec-k` (`--spec-fixed`, `--deterministic`) or `1 +` the depth policy's depth. When every draft stopped early (`--spec-p-min`) the step runs fewer rows of attention, DeltaNet, dense matmuls and the output head; each row count is a verify graph of its own (`--verify-kept-graphs`). |
 | `--spec-p-floor` | - | `0.5` | Model engine, drafters other than `mtp`: the adaptive depth is the largest one whose last draft is still accepted with at least this probability, in (0, 1). |
 | `--default-max-tokens` | - | `4096` | `max_tokens` for OpenAI chat requests that set none. |
+| `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |
 | `--max-request-mb` | - | `64` | Refuse request bodies larger than this many megabytes. |
-| `--shutdown-timeout-secs` | - | `30` | On SIGINT/SIGTERM, wait this many seconds for in-flight requests. |
+| `--shutdown-timeout-secs` | - | `30` | On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses still streaming cleanly and exit. |
 | `--served-model-name` | - | - | Name to serve the model under; replaces the engine id in `/v1/models`. |
 | `--sampling-defaults` | `LEGION_SAMPLING_DEFAULTS` | `model` | Defaults for the sampling parameters a request leaves out (see [Sampling defaults](#sampling-defaults)): `model` = the model's own, then OpenAI's; `openai` = OpenAI's (temperature 1, top_p 1, no top-k / min-p, no penalties). |
 | `--default-temperature`, `--default-top-p`, `--default-top-k`, `--default-min-p`, `--default-presence-penalty`, `--default-frequency-penalty`, `--default-repetition-penalty` | - | - | The operator's default for that parameter, over the model's (requests that set it still win). |
@@ -439,16 +440,22 @@ through the same tiles). What does change the output:
 | `--glm-pair-balance`: which GPU of a pair computes an uncached expert follows the cache's contents, and so does the order of the routed sum. The contents follow the cache's size (the auto size follows a few MB of free VRAM), the requests served before, and when a swap's copy or a refill after a long prompt is seen finished. | off | `--deterministic` (each step waits for the copies and the refill, #1165) plus a fixed `--expert-cache-gib`, and the same requests served before. Maya-S v2 on 4x V100: the same bytes in two runs at C=1/4 and at depth 1536/4096; C=1 at depth 1536 -7.5%, at 4096 -2%, depth 0 unchanged. |
 | `--glm-cross-balance`: as `--glm-pair-balance`, over all four GPUs. | off | as `--glm-pair-balance` (not measured) |
 | `--glm-pair-split`: which experts are computed in two halves (added in the exchange) follows the cache's contents. | off | as `--glm-pair-balance` (not measured) |
-| `--qsa-topk-ggml`: ggml's `top_k` picks between scores tied exactly at the threshold in the order its threads arrive. | off | off |
+| `--qsa-topk-ggml`: ggml's radix `top_k` picks between scores tied exactly at the threshold in the order its threads arrive. | off | refused (the gather path, e.g. with `--attention gather` or a KV cache in host memory, still picks with ggml's `top_k`) |
+| A positive `--spec-draft-temperature`: the stochastic drafts of all requests draw from one RNG. | `0` | refused |
+| `--itl-target` / `--ttft-target`: measured times and deadlines move prompt cuts and the order. | off | refused |
 
-`--deterministic` sets the first four, refuses `--expert-mv-vram` 1 and 2, and with the GLM
-pair balance or split makes each step wait for the expert cache's copies. Its waves: an
-idle server gathers requests until none has arrived for `--deterministic-gather-ms` (200 ms),
-orders them by prompt tokens and limits (equal requests in arrival order) and admits them
-together; a request that arrives while a wave runs waits until the wave is done. So a client
-that sends its requests together (a batch, the bench det client's C=16) gets the same steps,
-and the same bytes, every run, and one that keeps C requests in flight gets waves of C. The
-first request of a wave waits the window, and a wave's free slots stay idle until it ends.
+`--deterministic` sets the first four and refuses the settings above that it cannot make
+repeatable. With the GLM pair balance or split it makes each step wait for the expert cache's
+copies. Its waves: an idle server gathers requests until none has arrived for
+`--deterministic-gather-ms` (200 ms), orders them by prompt tokens and limits, then by the rest
+of the request (sampling settings and seed, logprobs, stop strings, response format and tools,
+the resolved reasoning settings, priority; fair-share groups by their members, not their
+hashes), equal requests in arrival order, and admits them together; a request that arrives
+while a wave runs waits until the wave is done. So a client that sends its requests together
+(a batch, the bench det client's C=16) gets the same steps, and the same bytes, every run, and
+one that keeps C requests in flight gets waves of C. The bytes hold for the same waves and the
+same settings only: a request batched with other requests takes other steps. The first request
+of a wave waits the window, and a wave's free slots stay idle until it ends.
 Measured on one GB10 (Qwen3.8-Flash-Next UD-Q4_K_XL + Q8_0 MTP, `--deterministic
 --spec-gate-cost-model off`, bench det client): C=1, C=4 and C=16 rounds and the three chats give
 the same texts in every round and after a server restart; with `--deterministic-gather-ms 0`

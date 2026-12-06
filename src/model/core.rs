@@ -101,7 +101,9 @@ mod spec;
 pub(crate) mod stable_fusions;
 pub mod stage_ops;
 pub use stable_fusions::set_stable_fusions;
+pub(crate) mod legion_router;
 pub mod route_rec;
+pub use legion_router::{on as legion_router_on, set_legion_router};
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
 pub(crate) mod router_mv;
@@ -2437,6 +2439,57 @@ impl Model {
         self.router_copies();
     }
 
+    /// Whether every MoE router of the main pass ([`Hparams::n_layer`]) gets its logits in steps
+    /// of [`legion_router::MIN_TOKENS`] or more tokens from Legion's kernel (`--legion-router`,
+    /// #1183), as the MoE graph builder picks it: a fused router, a plain router weight with a
+    /// BF16 copy, and that copy taken by the kernel ([`legion_router::takes_weight`]). False
+    /// for a model without MoE routers. Their logits are then the same bits in a step of any
+    /// size, which lets `--prompt-step-grid` fold a prompt's long last part into the step
+    /// before it. An MTP head's router is left out: its logits only make the drafts, and the
+    /// verify step checks every draft against the main pass.
+    pub fn routers_on_legion_kernel(&self) -> bool {
+        self.legion_router_miss().is_none()
+    }
+
+    /// Why [`Self::routers_on_legion_kernel`] is false (the first router that misses the
+    /// kernel and why); `None` where it is true.
+    pub fn legion_router_miss(&self) -> Option<String> {
+        if !legion_router::on() {
+            return Some("--legion-router is off".into());
+        }
+        if self.hp.n_expert > fused::ROUTER_MAX_EXPERTS {
+            return Some(format!(
+                "{} experts, the fused router takes up to {}",
+                self.hp.n_expert,
+                fused::ROUTER_MAX_EXPERTS
+            ));
+        }
+        let layers: Vec<usize> = self
+            .weights
+            .tensors()
+            .filter_map(|t| {
+                let name = t.name();
+                let il = name
+                    .strip_prefix("blk.")?
+                    .strip_suffix(router_bf16::ROUTER)?;
+                il.parse().ok()
+            })
+            .filter(|&il| il < self.hp.n_layer)
+            .collect();
+        if layers.is_empty() {
+            return Some("no MoE routers".into());
+        }
+        layers.into_iter().find_map(|il| {
+            let Some(w) = self.plain_weight(il, "ffn_gate_inp.weight") else {
+                return Some(format!("layer {il}: the router is not a plain weight"));
+            };
+            let Some(b) = self.router_bf16(il, w) else {
+                return Some(format!("layer {il}: the router has no BF16 copy"));
+            };
+            legion_router::weight_miss(b).map(|why| format!("layer {il}: {why}"))
+        })
+    }
+
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
     fn router_copies(&self) -> Option<&router_bf16::RouterBf16> {
         if !router_bf16::on() || !router_mv::device_supported() {
@@ -3325,6 +3378,11 @@ impl Model {
                             [n.max(wmma) as i64, 1, 1, 1]
                         } else if wmma > 0 {
                             [wmma as i64, 1, 1, 1]
+                        } else if let Some(ne) =
+                            paged::fixed_split_shape(d, hp.n_head, g.n_tok, g.n_seqs, g.table)
+                        {
+                            // A verify step split over the keys at fixed places (sm_80+).
+                            ne
                         } else {
                             paged::scratch_shape(d, hp.n_head, min_kv, g.n_tok, g.n_seqs)
                         };
@@ -5340,7 +5398,17 @@ impl Model {
                     .filter(|&b| dense_mv::takes_wide(b, h))
                 {
                     Some(b) => (dense_mv::mul_mat_wide(ctx, b, h), None),
-                    None => (self.lmm_q(ctx, il, "ffn_gate_inp.weight", h, hq)?, None),
+                    // Steps of 17+ tokens, which ggml-cuda runs on cuBLAS: Legion's kernel
+                    // with `--legion-router` (#1183, opt-in: other bits).
+                    None => match self
+                        .plain_weight(il, "ffn_gate_inp.weight")
+                        .filter(|_| router)
+                        .and_then(|w| self.router_bf16(il, w))
+                        .filter(|&b| legion_router::takes(b, h))
+                    {
+                        Some(b) => (legion_router::mul_mat(ctx, b, h), None),
+                        None => (self.lmm_q(ctx, il, "ffn_gate_inp.weight", h, hq)?, None),
+                    },
                 },
             },
         };

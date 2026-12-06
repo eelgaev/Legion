@@ -14,7 +14,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -73,6 +73,82 @@ fn verify_split(n_tok: usize) -> bool {
     true
 }
 
+/// The fixed split's run in key blocks, 0 off ([`set_verify_split_keys`]).
+static VERIFY_SPLIT_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether graphs built from now on run the attention of groups of 2 to
+/// [`VERIFY_SPLIT_TOKENS`] tokens per sequence (speculative verify steps) on sm_80+ GPUs split
+/// over the keys at fixed places: every `keys` keys from position 0 (a multiple of 64; 0 off;
+/// `legion serve --paged-verify-split-keys`, #1133). A verify step of one sequence is a few
+/// CTAs, each walking the whole context; split, a 64K context fills the GPU. Each run's (max,
+/// sum, unnormalized output) is computed by the group's kernel (the quad kernel where
+/// [`verify_grid_kind`] picks a wide-grid kernel, else `paged_prefill_mma`, the same bits) and
+/// the runs are merged in order. A row whose visible keys lie in one run (contexts under `keys`)
+/// gets the default's bits; a longer one other bits, but the same whatever the batch, since its
+/// runs depend on its position only. Not for pools with a host tier; ignored on sm_70 / sm_75.
+pub fn set_verify_split_keys(keys: usize) {
+    VERIFY_SPLIT_BLOCKS.store(keys / KV_BLOCK, Ordering::Relaxed);
+}
+
+/// [`set_verify_split_keys`] for the calling thread's graphs and launches only (benches and
+/// tests); `None` follows the process's switch again.
+pub fn set_verify_split_keys_here(keys: Option<usize>) {
+    SPLIT_KEYS_HERE.with(|c| c.set(keys));
+}
+
+/// The fixed split's run in key blocks for a group of `n_tok` tokens per sequence on the
+/// current device ([`set_verify_split_keys`]); `None` where it does not apply.
+fn fixed_split_blocks(n_tok: usize) -> Option<usize> {
+    let f = SPLIT_KEYS_HERE.with(|c| c.get()).map_or_else(
+        || VERIFY_SPLIT_BLOCKS.load(Ordering::Relaxed),
+        |k| k / KV_BLOCK,
+    );
+    (f > 0 && (2..=VERIFY_SPLIT_TOKENS).contains(&n_tok) && quant_ok()).then_some(f)
+}
+
+/// The scratch of a group under the fixed split ([`set_verify_split_keys`]) over a table of
+/// `table_width` blocks a sequence; `None` where it does not apply ([`fixed_runs_shape`]).
+pub fn fixed_split_shape(
+    d: i64,
+    n_head: i64,
+    n_tok: usize,
+    n_seqs: usize,
+    table_width: usize,
+) -> Option<[i64; 4]> {
+    let f = fixed_split_blocks(n_tok)?;
+    Some(fixed_runs_shape(f, d, n_head, n_tok, n_seqs, table_width))
+}
+
+/// The most blocks a CUDA launch takes on its grid's z axis: the fixed split's launches put
+/// `n_seqs × runs` there.
+const MAX_GRID_Z: usize = 65_535;
+
+/// Whether `n_seqs` sequences of `runs` runs each fit one fixed-split launch's grid
+/// ([`MAX_GRID_Z`]); groups that do not run unsplit (the default's bits).
+fn fixed_runs_fit(runs: usize, n_seqs: usize) -> bool {
+    runs.saturating_mul(n_seqs) <= MAX_GRID_Z
+}
+
+/// The scratch for runs of `f` key blocks over a table of `table_width` blocks a sequence:
+/// `[d + 2, runs, n_head, n_tok × n_seqs]`, a slot per run of the table, or the placeholder
+/// (no split, the default's bits) where the table is one run or the runs of all sequences do
+/// not fit one launch's grid ([`fixed_runs_fit`]).
+fn fixed_runs_shape(
+    f: usize,
+    d: i64,
+    n_head: i64,
+    n_tok: usize,
+    n_seqs: usize,
+    table_width: usize,
+) -> [i64; 4] {
+    match table_width.div_ceil(f.max(1)) {
+        runs @ 2.. if fixed_runs_fit(runs, n_seqs) => {
+            [d + 2, runs as i64, n_head, (n_tok * n_seqs) as i64]
+        }
+        _ => [1, 1, 1, 1],
+    }
+}
+
 /// Whether small groups with heads of 512 at 8 query heads a kv head take the warp-pair kernel
 /// ([`set_d512_pair`]).
 static D512_PAIR: AtomicBool = AtomicBool::new(false);
@@ -95,8 +171,9 @@ pub fn set_d512_pair(on: bool) {
 }
 
 /// [`set_d512_pair`] for the calling thread's launches (benches): `Some(0)` `paged_prefill_mma`,
-/// `Some(1)` the pair kernel for every group it covers, `Some(-1)` [`d512_pair`]'s pick; `None`
-/// follows [`set_d512_pair`] again.
+/// `Some(n)` the pair kernel with `n` tokens a CTA (1, 2 or 4; any other positive `n` 4) for
+/// every group it covers, `Some(-1)` [`d512_pair_tokens`]'s pick; `None` follows
+/// [`set_d512_pair`] again.
 pub fn set_d512_pair_here(mode: Option<i32>) {
     PAIR_HERE.with(|c| c.set(mode));
 }
@@ -109,9 +186,30 @@ pub fn d512_pair(n_tok: usize, n_seqs: usize, n_head_kv: usize, sms: usize) -> b
     n_tok >= 2 && sms > 0 && n_tok.div_ceil(4) * n_head_kv * n_seqs <= sms
 }
 
-/// The launch's `d512_pair` ([`set_d512_pair`]): 0 unless the group has heads of 512 at 8 query
-/// heads a kv head in a cache that is not compact, more than one token per sequence and no
-/// split over the key blocks.
+/// The warp-pair kernel's tokens a CTA for a group ([`d512_pair`]'s arguments), 0 where the group
+/// does not take it (#1161). A CTA has a warp pair per token (a token's 8 query heads), so at 4
+/// tokens a CTA a verify step of one sequence is only `ceil(n_tok / 4) × n_head_kv` CTAs, each
+/// walking the whole context: 8 on a GB10's 48 SMs at 8 tokens and Gemma 4 31B's 4 kv heads.
+/// Two tokens a CTA where that grid still fits one wave, else 4: on a GB10 at one sequence a call
+/// of 2-16 tokens runs 11-14% faster at 8K-64K keys (3.66 -> 3.22 ms at 8 tokens and 64K),
+/// even at 2 tokens, where both grids are 4 CTAs; at 4 sequences of 2-4 tokens both take the
+/// same time. One token a CTA is no faster than 4 at 4-8 tokens (the calls read the cache at
+/// about the same rate) and loses past one wave, so the pick never takes it. A pair's work
+/// depends only on its token's columns, so every choice gives the same bits.
+pub fn d512_pair_tokens(n_tok: usize, n_seqs: usize, n_head_kv: usize, sms: usize) -> usize {
+    if !d512_pair(n_tok, n_seqs, n_head_kv, sms) {
+        return 0;
+    }
+    if n_tok.div_ceil(2) * n_head_kv * n_seqs <= sms {
+        2
+    } else {
+        4
+    }
+}
+
+/// The launch's `d512_pair` ([`set_d512_pair`]), the pair kernel's tokens a CTA (1, 2 or 4): 0
+/// unless the group has heads of 512 at 8 query heads a kv head in a cache that is not compact,
+/// more than one token per sequence and no split over the key blocks.
 #[cfg(feature = "cuda")]
 fn d512_pair_for(
     d: usize,
@@ -132,9 +230,11 @@ fn d512_pair_for(
     {
         -1 => {
             let sms = crate::hw::per_device::current().map_or(0, crate::hw::per_device::sm_count);
-            i32::from(d512_pair(n_tok, n_seqs, n_head_kv, sms.max(0) as usize))
+            d512_pair_tokens(n_tok, n_seqs, n_head_kv, sms.max(0) as usize) as i32
         }
-        m => i32::from(m > 0),
+        m if m <= 0 => 0,
+        m @ (1 | 2) => m,
+        _ => 4,
     }
 }
 
@@ -181,6 +281,8 @@ thread_local! {
     static GRID_HERE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     /// The calling thread's warp-pair prefetch ([`set_d512_prefetch_here`]).
     static PF_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The calling thread's fixed split, in keys ([`set_verify_split_keys_here`]).
+    static SPLIT_KEYS_HERE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the warp-pair kernel prefetches its keys' pages in the calling thread's launches
@@ -190,7 +292,7 @@ pub fn set_d512_prefetch_here(on: Option<bool>) {
 }
 
 /// The launch's `prefetch` (#689 r20): 1 where the group runs on the warp-pair kernel
-/// (`d512_pair` 1) and [`set_d512_prefetch_here`] says so, else by default with at most
+/// (`d512_pair` > 0) and [`set_d512_prefetch_here`] says so, else by default with at most
 /// [`D512_PREFETCH_SEQS`] sequences. On a GB10 a cold call of Gemma 4 31B's global attention at
 /// one sequence runs 8-10% faster with it from 32K keys on, while 4 sequences' pages at once
 /// run up to 8% slower.
@@ -1108,8 +1210,9 @@ struct LaunchParams {
     /// With `split`: every row of a 2-16-token group split over the key blocks, the weights of
     /// this many blocks at a time ([`wmma_split_plan`]); 0: the last token's rows only.
     vsplit_chunk: i32,
-    /// Heads of 512 at 8 query heads a kv head on sm_80+: 1 runs the group on the warp-pair
-    /// prefill kernel ([`d512_pair_for`]); 0: `paged_prefill_mma`.
+    /// Heads of 512 at 8 query heads a kv head on sm_80+: 1, 2 or 4 runs the group on the
+    /// warp-pair prefill kernel with that many tokens a CTA ([`d512_pair_for`]); 0:
+    /// `paged_prefill_mma`.
     d512_pair: i32,
     /// Heads of 256 at 6 query heads a kv head on sm_80+: 1 runs the group on the pair kernel, 2 on
     /// the quad kernel ([`verify_grid_for`]); 0: `paged_prefill_mma`.
@@ -1122,6 +1225,9 @@ struct LaunchParams {
     /// Tokens of the step before this launch's first (a later part of a group in two
     /// launches, [`attention_parts`]); 0 for every other launch.
     q_off: i32,
+    /// With `max_split > 1`: the fixed split's run in key blocks ([`set_verify_split_keys`]);
+    /// 0: `max_split` even runs of each tile's blocks.
+    split_fixed: i32,
     /// Non-null ([`attention_quant`]): the output's [`crate::model::q40_mm`] quantization, its
     /// blocks, written in place of `dst` by the launches that count in
     /// `legion_paged_attn_oq_launches`.
@@ -1483,6 +1589,7 @@ unsafe fn cuda_paged_attn_launches(
         prefetch: 0,
         span: o.span.unwrap_or(std::ptr::null()),
         q_off: 0,
+        split_fixed: 0,
         oq: std::ptr::null_mut(),
         od: std::ptr::null_mut(),
         oq_npad: 0,
@@ -1506,6 +1613,21 @@ unsafe fn cuda_paged_attn_launches(
     if o.n_tok > 1 && o.scratch_len < (o.d + 2) * o.max_split * o.n_head * o.n_tok * o.n_seqs {
         p.max_split = 1;
     }
+    // The fixed split (--paged-verify-split-keys): its scratch has a slot per run of the
+    // table's blocks (fixed_split_shape). A ring table's positions run past its entries, so a
+    // sliding-window layer's group runs unsplit (the default's bits).
+    if p.max_split > 1
+        && let Some(f) = fixed_split_blocks(o.n_tok)
+    {
+        if o.ring == 0
+            && o.table_width.div_ceil(f) == p.max_split as usize
+            && fixed_runs_fit(p.max_split as usize, o.n_seqs)
+        {
+            p.split_fixed = f as i32;
+        } else {
+            p.max_split = 1;
+        }
+    }
     p.d512_pair = d512_pair_for(
         o.d,
         o.n_head,
@@ -1516,6 +1638,8 @@ unsafe fn cuda_paged_attn_launches(
         p.max_split,
     );
     p.prefetch = d512_prefetch_for(p.d512_pair, o.n_seqs);
+    // Under the fixed split, verify_grid > 0 runs the runs on the quad kernel (the same bits as
+    // paged_prefill_mma's split), so the pick is made as for the unsplit group.
     p.verify_grid = verify_grid_for(
         o.d,
         o.n_head,
@@ -1523,7 +1647,7 @@ unsafe fn cuda_paged_attn_launches(
         o.n_tok,
         o.n_seqs,
         o.compact,
-        p.max_split,
+        if p.split_fixed > 0 { 1 } else { p.max_split },
     );
     // A prefill group's last rows split over the key blocks, in runs of as many sequences as
     // the scratch holds (the kernel takes it on sm_70 / sm_75's WMMA path only, and not for
@@ -1742,6 +1866,8 @@ mod d512_tests;
 #[cfg(all(test, feature = "cuda"))]
 mod ffma_tests;
 #[cfg(test)]
+mod fixed_split_tests;
+#[cfg(test)]
 mod granule_tests;
 pub mod grid_bench;
 #[cfg(test)]
@@ -1751,6 +1877,8 @@ pub mod hopper;
 mod m884_tests;
 #[cfg(test)]
 mod oq_tests;
+#[cfg(all(test, feature = "cuda"))]
+mod pair_tests;
 #[cfg(test)]
 mod parts_tests;
 pub mod qm_bench;
