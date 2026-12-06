@@ -212,9 +212,12 @@ impl Model {
             let mut graph = pass.graph.into_inner();
             // The attention inputs the pass does not read, allocated all the same: the step
             // fills them (as a dependency node's sources: the mask grows with the context).
-            let mut attn: Vec<_> = inputs.attn.iter().flat_map(|a| a.list()).collect();
-            attn.extend(inputs.group.iter().flatten());
-            graph.expand_unread(&attn);
+            if sparse {
+                inputs.expand_unread_into(&mut graph);
+            } else {
+                let attn: Vec<_> = inputs.attn.iter().flat_map(|a| a.list()).collect();
+                graph.expand_unread(&attn);
+            }
             return Ok((
                 graph,
                 MtpGraph {
@@ -254,10 +257,11 @@ impl Model {
         let res = self.hc_combine(ctx, res, ffn, inject.expect("inject"), gpu);
 
         let mut graph = pass.graph.into_inner();
-        // A sparse head's per-group inputs the pass does not read (the pool bias where every
-        // pool is picked), allocated all the same: the step fills them all.
-        let group: Vec<_> = inputs.group.iter().flatten().copied().collect();
-        graph.expand_unread(&group);
+        // A sparse head's inputs the pass does not read (the pool bias where every pool is
+        // picked, the paged path's lengths), allocated all the same: the step fills them all.
+        if sparse {
+            inputs.expand_unread_into(&mut graph);
+        }
         let flat = ctx.reshape_2d(res, e * hc, n);
         let h_out = flat.as_output();
         let (x, _) = self.hc_mix(
