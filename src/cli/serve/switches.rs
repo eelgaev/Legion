@@ -390,6 +390,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// at once (#689). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mvf_ab: bool,
+    /// Keep one token's small BF16 matvecs (up to 16 MiB of weights: hyper-connection mixers,
+    /// shared experts, small projections) and a shared expert's gate + up + SwiGLU on ggml's
+    /// mul_mat_vec_f. By default (CUDA, compute capability 9.0+, stage graphs on) Legion's
+    /// kernel computes each row as mul_mat_vec_f does (the same bits) with several rows a CTA,
+    /// all weight loads of a thread in flight and, on a GB10, the weights loading while the
+    /// kernel ahead still runs (#1242). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_mvf_one: bool,
     /// Run a MoE layer's expert selection as two CUDA launches, the top-k and then the
     /// weights. By default (CUDA, routers outside the one-op router above and without
     /// `--nvfp4-once`'s routing plan or `--decode-fuse`) one launch picks the experts and makes
@@ -1692,6 +1700,7 @@ impl SwitchArgs {
             },
             router_mv: self.no_router_mv.then_some(false),
             mvf_ab: self.no_mvf_ab.then_some(false),
+            mvf_one: self.no_mvf_one.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),

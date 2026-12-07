@@ -444,6 +444,9 @@ impl Linear {
             // BF16 weights in steps of 17-48 tokens: cuBLAS's wmma order, by default only where
             // that is cuBLAS's bits (#836).
             crate::model::dense_mv::mul_mat_wide_chain(ctx, w, x)
+        } else if super::mvf_bf16::takes_one(&[w], x) {
+            // Small BF16 weights at one token: ggml's mul_mat_vec_f bits, read faster (#1242).
+            super::mvf_bf16::mul_mat_one(ctx, &[w], x)[0]
         } else if let Some((w16, x16)) = f16_joined(ctx, w, x) {
             // An F16 `x` an op wrote: ggml's cuBLAS GEMM without its conversions (#774).
             let res = ctx.mul_mat(w16, x16);

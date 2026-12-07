@@ -92,7 +92,7 @@ pub use q_small_m::set_q_small_m;
 pub(crate) mod mtp;
 pub mod mtp_moe;
 pub mod mvf_bf16;
-pub use mvf_bf16::set_mvf_ab;
+pub use mvf_bf16::{set_mvf_ab, set_mvf_one};
 pub mod pad_rows;
 pub(crate) mod paged;
 pub mod pair;
@@ -5906,6 +5906,11 @@ impl Model {
             Some(ws) if dense_mv::takes_small(&ws, h) => {
                 let r = dense_mv::mul_mat(ctx, &ws, h);
                 ctx.swiglu_split(r[0], r[1])
+            }
+            // One token of BF16 gate and up: ggml's fused matvecs + SwiGLU bits from Legion's
+            // kernel (#1242).
+            Some(ws) if mvf_bf16::takes_one_glu(ws[0], ws[1], h) => {
+                mvf_bf16::swiglu_one(ctx, ws[0], ws[1], h)
             }
             Some(ws)
                 if q8_group::part(self.hp.arch.name(), q8_group::PART_SHEXP)

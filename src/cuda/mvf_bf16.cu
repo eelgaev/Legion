@@ -13,6 +13,8 @@
 // for it would take its SMs' slots.
 
 #include "device_cache.cuh"
+#include "launch_pdl.cuh"
+#include "ggml-cuda/unary.cuh"
 
 #include <cstdint>
 
@@ -31,6 +33,10 @@ struct legion_mvf_bf16 {
     int64_t dst_ld;
     int32_t k, n_tok;
     int32_t rows_per_cta;  // 2 or 4: mvf_bf16_rows_kernel; else one row a CTA (the same bits)
+    // One token (#1242): 1 runs mvf_bf16_one_kernel (rows_per_cta 0 picks its rows a CTA, else
+    // 1, 2, 4 or 8), 2 the same with w[0] the gate and w[1] the up projection of a SwiGLU (as
+    // many rows each), writing up * silu(gate) per row: ggml's fused mul_mat_vec_f + GLU.
+    int32_t one;
 };
 
 int legion_mvf_bf16_launch(const legion_mvf_bf16 * p, void * stream);
@@ -263,6 +269,198 @@ __global__ void __launch_bounds__(256) mvf_bf16_rows_kernel(const legion_mvf_bf1
     }
 }
 
+// One token (#1242): the small BF16 matvecs of a decode step (Qwen4-35B-A3B's hyper-connection
+// mixers, 256 x 8192 and 8192 x 256, and shared expert, 2 x 512 x 2048 and 2048 x 512), which
+// ggml's mul_mat_vec_f reads at 175-200 GB/s on a GB10 (one CTA a row: a CTA of the mixers' up
+// projection reads 512 bytes, one load a thread; the down projection's threads wait for each
+// of their 16 loads in turn). Each row is still computed as mul_mat_vec_f computes it (ggml's
+// block size for the row length, thread t summing pairs t, t + bs, ... with one FMA per value,
+// the warp sums, then the CTA's warp sums with zeros past the last warp, all with
+// warp_reduce_sum), so every output has its bits. What differs: RPC rows a CTA, every weight
+// word of a thread (PRE a row) loaded before its first FMA through the read-only path, and a
+// programmatic dependent launch on compute capability 12.x (launch_pdl): the CTAs load their
+// weights while the kernel ahead (which writes x) still runs, wait for it, then read x. Rows
+// longer than 2 * PRE * bs values load the rest in a loop. GLU: rows r of w[0] (gate) and w[1]
+// (up) in the same CTA, writing up * silu(gate) as ggml's fused mul_mat_vec_f does.
+__device__ __forceinline__ void mvf_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void mvf_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+template <int PRE, int RPC, bool GLU>
+__global__ void __launch_bounds__(256) mvf_bf16_one_kernel(const legion_mvf_bf16 p, const int total) {
+    constexpr int NR = GLU ? 2 * RPC : RPC;  // weight rows a CTA reads
+    const int tid = threadIdx.x;
+    const int bs = blockDim.x;
+    const int ncols2 = p.k / 2;
+
+    const uint32_t * xb[NR];
+    bool live[NR];
+#pragma unroll
+    for (int r = 0; r < NR; r++) {
+        int row = blockIdx.x * RPC + (GLU ? r % RPC : r);
+        live[r] = row < total;
+        int wi = 0;
+        if constexpr (GLU) {
+            wi = r / RPC;
+        } else {
+            while (wi + 1 < p.n_w && row >= p.rows[wi]) {
+                row -= p.rows[wi];
+                wi++;
+            }
+        }
+        xb[r] = (const uint32_t *) (p.w[wi] + (int64_t) (live[r] ? row : 0) * p.w_ld[wi]);
+    }
+
+    uint32_t pre[NR][PRE];
+#pragma unroll
+    for (int i = 0; i < PRE; i++) {
+        const int col2 = tid + i * bs;
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            pre[r][i] = col2 < ncols2 && live[r] ? __ldg(xb[r] + col2) : 0u;
+        }
+    }
+
+    mvf_pdl_wait();
+
+    const float2 * y2 = (const float2 *) p.x;
+    __shared__ float buf[NR * 32];
+    if (bs > 32) {
+        for (int i = tid; i < NR * 32; i += bs) {
+            buf[i] = 0.0f;
+        }
+    }
+
+    float sumf[NR];
+#pragma unroll
+    for (int r = 0; r < NR; r++) {
+        sumf[r] = 0.0f;
+    }
+#pragma unroll
+    for (int i = 0; i < PRE; i++) {
+        const int col2 = tid + i * bs;
+        if (col2 < ncols2) {
+            const float2 tmpy = y2[col2];
+#pragma unroll
+            for (int r = 0; r < NR; r++) {
+                const float2 tmpx = mvf_widen(pre[r][i]);
+                ggml_cuda_mad(sumf[r], tmpx.x, tmpy.x);
+                ggml_cuda_mad(sumf[r], tmpx.y, tmpy.y);
+            }
+        }
+    }
+    for (int col2 = tid + PRE * bs; col2 < ncols2; col2 += bs) {
+        const float2 tmpy = y2[col2];
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const float2 tmpx = mvf_widen(live[r] ? __ldg(xb[r] + col2) : 0u);
+            ggml_cuda_mad(sumf[r], tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf[r], tmpx.y, tmpy.y);
+        }
+    }
+    // As mul_mat_vec_f: its dependents may launch once its sums are done.
+    mvf_pdl_trigger();
+
+#pragma unroll
+    for (int r = 0; r < NR; r++) {
+        sumf[r] = warp_reduce_sum<32>(sumf[r]);
+    }
+    // Output row q's value from its weight rows' sums s (GLU: s[0] the gate's, s[1] the up's;
+    // up * silu(gate)).
+    auto out = [&](const int q, const float * s) {
+        float v = s[GLU ? 1 : 0];
+        if constexpr (GLU) {
+            v *= ggml_cuda_op_silu_single(s[0]);
+        }
+        p.dst[blockIdx.x * RPC + q] = v;
+    };
+    if (bs == 32) {
+        if (tid == 0) {
+#pragma unroll
+            for (int q = 0; q < RPC; q++) {
+                if (live[q]) {
+                    const float s[2] = {sumf[q], sumf[GLU ? q + RPC : q]};
+                    out(q, s);
+                }
+            }
+        }
+        return;
+    }
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    __syncthreads();
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            buf[r * 32 + warp] = sumf[r];
+        }
+    }
+    __syncthreads();
+    const int nwarps = bs / 32;
+    for (int q = warp; q < RPC; q += nwarps) {
+        float s[2];
+        s[0] = warp_reduce_sum<32>(buf[q * 32 + lane]);
+        s[1] = GLU ? warp_reduce_sum<32>(buf[(q + RPC) * 32 + lane]) : s[0];
+        if (lane == 0 && blockIdx.x * RPC + q < total) {
+            out(q, s);
+        }
+    }
+}
+
+// Weight words a thread loads ahead per row: the fewest powers of two covering ggml's
+// iterations, at most 16.
+int mvf_one_pre(int64_t niter) {
+    return niter <= 1 ? 1 : niter <= 2 ? 2 : niter <= 4 ? 4 : niter <= 8 ? 8 : 16;
+}
+
+// Rows a CTA when the caller leaves it to the launch (rows_per_cta 0): about 8 weight words in
+// flight a thread (PRE * RPC), but no fewer than 128 CTAs while halving can keep that.
+int mvf_one_rpc(int pre, int64_t total) {
+    int rpc = pre >= 8 ? 1 : 8 / pre;
+    while (rpc > 1 && (total + rpc - 1) / rpc < 128) {
+        rpc /= 2;
+    }
+    return rpc;
+}
+
+template <int PRE, bool GLU>
+void mvf_one_rpc_go(const legion_mvf_bf16 * p, int total, int bs, int rpc, cudaStream_t s) {
+    switch (rpc) {
+        case 1: launch_pdl(mvf_bf16_one_kernel<PRE, 1, GLU>, dim3(total), bs, 0, s, *p, total); break;
+        case 2: launch_pdl(mvf_bf16_one_kernel<PRE, 2, GLU>, dim3((total + 1) / 2), bs, 0, s, *p, total); break;
+        case 4: launch_pdl(mvf_bf16_one_kernel<PRE, 4, GLU>, dim3((total + 3) / 4), bs, 0, s, *p, total); break;
+        default: launch_pdl(mvf_bf16_one_kernel<PRE, 8, GLU>, dim3((total + 7) / 8), bs, 0, s, *p, total); break;
+    }
+}
+
+template <bool GLU>
+void mvf_one_go(const legion_mvf_bf16 * p, int total, int bs, int64_t niter, cudaStream_t s) {
+    const int pre = mvf_one_pre(niter);
+    int rpc = p->rows_per_cta;
+    if (rpc != 1 && rpc != 2 && rpc != 4 && rpc != 8) {
+        rpc = mvf_one_rpc(pre, total);
+    }
+    // At most 32 weight words a thread in flight (64 with a GLU's two rows).
+    while (rpc > 1 && pre * rpc > 32) {
+        rpc /= 2;
+    }
+    switch (pre) {
+        case 1: mvf_one_rpc_go<1, GLU>(p, total, bs, rpc, s); break;
+        case 2: mvf_one_rpc_go<2, GLU>(p, total, bs, rpc, s); break;
+        case 4: mvf_one_rpc_go<4, GLU>(p, total, bs, rpc, s); break;
+        case 8: mvf_one_rpc_go<8, GLU>(p, total, bs, rpc, s); break;
+        default: mvf_one_rpc_go<16, GLU>(p, total, bs, rpc, s); break;
+    }
+}
+
 template <int NT>
 void mvf_go(const legion_mvf_bf16 * p, int total, int bs, cudaStream_t s) {
     switch (p->rows_per_cta) {
@@ -290,7 +488,14 @@ int legion_mvf_bf16_launch(const legion_mvf_bf16 * p, void * stream) {
         }
         total += p->rows[i];
     }
-    if (total > p->dst_ld || total > 0x7fffffff) {
+    if (p->one == 2) {
+        // A SwiGLU's gate and up: one output row per row pair.
+        if (p->n_w != 2 || p->rows[0] != p->rows[1] || p->n_tok != 1) {
+            return -1;
+        }
+        total = p->rows[0];
+    }
+    if (total > p->dst_ld || total > 0x7fffffff || (p->one != 0 && p->n_tok != 1)) {
         return -1;
     }
     // ggml_cuda_mul_mat_vec_f's block size (warp size 32, at most 256): the fewest iterations
@@ -306,6 +511,14 @@ int legion_mvf_bf16_launch(const legion_mvf_bf16 * p, void * stream) {
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const int t = (int) total;
+    if (p->one == 1) {
+        mvf_one_go<false>(p, t, (int) bs, niter_best, s);
+        return (int) cudaGetLastError();
+    }
+    if (p->one == 2) {
+        mvf_one_go<true>(p, t, (int) bs, niter_best, s);
+        return (int) cudaGetLastError();
+    }
     switch (p->n_tok) {
         case 1: mvf_go<1>(p, t, (int) bs, s); break;
         case 2: mvf_go<2>(p, t, (int) bs, s); break;

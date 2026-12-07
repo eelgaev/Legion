@@ -63,6 +63,10 @@ pub(crate) const PURE: &[&str] = &[
     "router_mv_ids",
     // A DeltaNet layer's BF16 alpha and beta of 1-8 tokens in one launch (#689).
     "mvf_bf16",
+    // One token's small BF16 matvecs and a shared expert's gate + up + SwiGLU (#1242): one
+    // kernel each, its shape from the node.
+    "mvf_bf16_one",
+    "mvf_bf16_glu",
     // The z projection's first rows read into L2 after the qkv projection (#689): one kernel
     // over the node's weight pointer and parameters, writing nothing. Left out, it would cut
     // a verify step's capture at every DeltaNet layer.

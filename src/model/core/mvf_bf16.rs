@@ -33,6 +33,28 @@ static MVF_BF16: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+/// One token's BF16 matvecs (#1242, [`mul_mat_one`]): the same arithmetic per row, from a
+/// kernel that reads small weights faster than ggml's.
+static MVF_BF16_ONE: ExternalOp = ExternalOp {
+    name: "mvf_bf16_one",
+    cpu: cpu_mvf_bf16,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_mvf_bf16_one),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// One token's SwiGLU of two BF16 matvecs (#1242, [`swiglu_one`]): ggml's fused
+/// `mul_mat_vec_f` + GLU.
+static MVF_BF16_GLU: ExternalOp = ExternalOp {
+    name: "mvf_bf16_glu",
+    cpu: cpu_mvf_bf16_glu,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_mvf_bf16_glu),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 /// Most tokens the op takes: ggml-cuda's `mul_mat_vec_f` range for BF16 weights.
 pub const MAX_TOKENS: i64 = 8;
 
@@ -135,6 +157,145 @@ pub fn mul_mat<'a>(ctx: &'a Context, ws: &[Tensor<'a>], x: Tensor<'a>) -> Vec<Te
         .collect()
 }
 
+/// Most weight bytes a one-token op reads ([`takes_one`]): the small matvecs of a decode step
+/// (hyper-connection mixers, shared experts, small projections). Larger weights (the LM head,
+/// the DeltaNet and attention projections) stay on ggml's `mul_mat_vec_f`, which reads them at
+/// 220-233 GB/s of a GB10's ~233 already.
+pub const ONE_MAX_BYTES: usize = 16 << 20;
+
+/// Whether graphs built from now on may take the one-token ops ([`set_mvf_one`]).
+static ONE: AtomicBool = AtomicBool::new(true);
+
+/// Rows a CTA of the one-token kernel: 0 lets the launch pick (bench sweeps, [`set_one_rpc`]).
+static ONE_RPC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Whether graphs built from now on run one token's small BF16 matvecs, and a shared expert's
+/// gate and up with their SwiGLU, as Legion's ops ([`mul_mat_one`], [`swiglu_one`], #1242): on
+/// by default; `legion serve --no-mvf-one` keeps ggml's `mul_mat_vec_f` (for comparisons).
+pub fn set_mvf_one(on: bool) {
+    ONE.store(on, Ordering::Relaxed);
+}
+
+/// Rows a CTA of the one-token kernel from now on: 1, 2, 4 or 8, anything else the launch's
+/// own pick (for the bench's sweeps; every choice gives the same bits).
+#[doc(hidden)]
+pub fn set_one_rpc(rpc: i32) {
+    ONE_RPC.store(rpc, Ordering::Relaxed);
+}
+
+/// Whether `w @ x` for every weight of `ws` takes one [`mul_mat_one`] op: switched on, a CUDA
+/// build with stage graphs on (an op outside a capture would split ggml's CUDA graph), a GPU
+/// that runs it ([`device_supported`]), every weight in that GPU's memory, at most
+/// [`ONE_MAX_BYTES`] of them, and [`fits_one`].
+pub fn takes_one(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
+    ONE.load(Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && crate::ggml::stage_graph::enabled()
+        && ws.iter().all(|w| !w.is_host() && !w.is_meta())
+        && fits_one(ws, x)
+        && ws.iter().map(|w| w.nbytes()).sum::<usize>() <= ONE_MAX_BYTES
+        && device_supported()
+}
+
+/// Whether one token's `w @ x` for every weight of `ws` (1 to [`MAX_WEIGHTS`]) is what
+/// ggml-cuda computes with `mul_mat_vec_f` and [`mul_mat_one`] takes it: BF16 matrices
+/// (`[k, m]`, any `m`: one token of a 2-D BF16 weight always runs `mul_mat_vec_f`, rows
+/// contiguous and 4-byte aligned, `k` even) and an F32 `x` (`[k, 1]`, contiguous).
+pub fn fits_one(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
+    let [xk, n, x2, x3] = x.ne();
+    (1..=MAX_WEIGHTS).contains(&ws.len())
+        && x.ty() == types::F32
+        && n == 1
+        && x2 == 1
+        && x3 == 1
+        && xk % 2 == 0
+        && xk > 0
+        && xk <= i32::MAX as i64
+        && x.nb()[0] == 4
+        && ws.iter().all(|&w| {
+            let [k, m, w2, w3] = w.ne();
+            let wnb = w.nb();
+            w.ty() == types::BF16
+                && k == xk
+                && w2 == 1
+                && w3 == 1
+                && m <= i32::MAX as i64
+                && wnb[0] == 2
+                && wnb[1..].iter().all(|b| b % 4 == 0)
+        })
+}
+
+/// Whether one token's `swiglu_split(gate @ x, up @ x)` takes one [`swiglu_one`] op:
+/// [`takes_one`] of both, the same shape.
+pub fn takes_one_glu(gate: Tensor<'_>, up: Tensor<'_>, x: Tensor<'_>) -> bool {
+    gate.ne() == up.ne() && takes_one(&[gate, up], x)
+}
+
+/// One token's `w @ x` for each weight of `ws` ([`fits_one`]) from one op: F32 `[m_i, 1]`
+/// views of its `[sum m_i, 1]` result, each row with ggml's `mul_mat_vec_f` bits.
+pub fn mul_mat_one<'a>(ctx: &'a Context, ws: &[Tensor<'a>], x: Tensor<'a>) -> Vec<Tensor<'a>> {
+    assert!(fits_one(ws, x), "mvf_bf16_one: shapes");
+    let total: i64 = ws.iter().map(|w| w.ne()[1]).sum();
+    let mut args = vec![x];
+    args.extend_from_slice(ws);
+    let node = ctx.external(&MVF_BF16_ONE, types::F32, [total, 1, 1, 1], &args);
+    if let [_] = ws {
+        return vec![node];
+    }
+    let mut off = 0;
+    ws.iter()
+        .map(|w| {
+            let m = w.ne()[1];
+            let v = ctx.view_2d(node, [m, 1], total as usize * 4, off);
+            off += m as usize * 4;
+            v
+        })
+        .collect()
+}
+
+/// One token's `swiglu_split(gate @ x, up @ x)` (F32 `[m, 1]`) from one op
+/// ([`takes_one_glu`]'s shapes): ggml's fused `mul_mat_vec_f` + SwiGLU bits, `up · silu(gate)`
+/// per row, which ggml's separate SwiGLU gives too.
+pub fn swiglu_one<'a>(
+    ctx: &'a Context,
+    gate: Tensor<'a>,
+    up: Tensor<'a>,
+    x: Tensor<'a>,
+) -> Tensor<'a> {
+    assert!(
+        gate.ne() == up.ne() && fits_one(&[gate, up], x),
+        "mvf_bf16_glu: shapes"
+    );
+    ctx.external(
+        &MVF_BF16_GLU,
+        types::F32,
+        [gate.ne()[1], 1, 1, 1],
+        &[x, gate, up],
+    )
+}
+
+unsafe fn cpu_mvf_bf16_glu(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `swiglu_one`, host tensors laid out as `fits_one` checks.
+    unsafe {
+        let x = &*dst.src[0];
+        let (g, u) = (&*dst.src[1], &*dst.src[2]);
+        let k = x.ne[0] as usize;
+        let xs = x.data as *const f32;
+        let dot = |w: &ffi::ggml_tensor, r: usize| {
+            let row = (w.data as *const u8).add(r * w.nb[1]) as *const u16;
+            let mut s = 0f32;
+            for c in 0..k {
+                s += f32::from_bits(u32::from(*row.add(c)) << 16) * *xs.add(c);
+            }
+            s
+        };
+        for r in (ith..g.ne[1] as usize).step_by(nth) {
+            let gs = dot(g, r);
+            *(dst.data as *mut f32).add(r) = dot(u, r) * (gs / (1.0 + (-gs).exp()));
+        }
+    }
+}
+
 /// The weights of a node made by [`mul_mat`].
 fn weights(dst: &ffi::ggml_tensor) -> usize {
     dst.src[1..]
@@ -185,6 +346,7 @@ struct Params {
     k: i32,
     n_tok: i32,
     rows_per_cta: i32,
+    one: i32,
 }
 
 /// Output rows a CTA computes: 4 (#689 round 7: each CTA reads the activations from L2 once for
@@ -217,8 +379,39 @@ unsafe fn cuda_mvf_bf16(
     dst: &ffi::ggml_tensor,
     stream: *mut std::os::raw::c_void,
 ) -> Result<(), String> {
-    // SAFETY: a node made by `mul_mat` (sources: x, then the weights), device tensors of the
-    // stream's device.
+    // SAFETY: the caller's.
+    unsafe { cuda_launch(dst, stream, 0) }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_mvf_bf16_one(
+    dst: &ffi::ggml_tensor,
+    stream: *mut std::os::raw::c_void,
+) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe { cuda_launch(dst, stream, 1) }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_mvf_bf16_glu(
+    dst: &ffi::ggml_tensor,
+    stream: *mut std::os::raw::c_void,
+) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe { cuda_launch(dst, stream, 2) }
+}
+
+/// Launches a node of [`mul_mat`] (`one` 0), [`mul_mat_one`] (1) or [`swiglu_one`] (2).
+///
+/// # Safety
+/// `dst` is such a node (sources: x, then the weights), its tensors in the stream's device.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_launch(
+    dst: &ffi::ggml_tensor,
+    stream: *mut std::os::raw::c_void,
+    one: i32,
+) -> Result<(), String> {
+    // SAFETY: the caller's.
     unsafe {
         let x = &*dst.src[0];
         let nw = weights(dst);
@@ -233,7 +426,12 @@ unsafe fn cuda_mvf_bf16(
             dst_ld: (dst.nb[1] / 4) as i64,
             k: x.ne[0] as i32,
             n_tok: x.ne[1] as i32,
-            rows_per_cta: rows_per_cta(),
+            rows_per_cta: if one == 0 {
+                rows_per_cta()
+            } else {
+                ONE_RPC.load(Ordering::Relaxed)
+            },
+            one,
         };
         for i in 0..nw {
             let w = &*dst.src[1 + i];

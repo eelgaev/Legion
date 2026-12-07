@@ -84,7 +84,7 @@ use crate::model::core::pad_rows;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
-    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope,
+    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, mvf_bf16, norm_rope,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -1062,6 +1062,10 @@ impl Model {
             }
             // Steps of 9-255 tokens of Q8_0 on a GB10: ggml's MMQ bits, no fixup launch (#836).
             None if q8_mmq::takes(w("down")?, xn) => q8_mmq::mul_mat(ctx, w("down")?, xn),
+            // One token of BF16 mixers: ggml's mul_mat_vec_f bits, read faster (#1242).
+            None if mvf_bf16::takes_one(&[w("down")?], xn) => {
+                mvf_bf16::mul_mat_one(ctx, &[w("down")?], xn)[0]
+            }
             None => ctx.mul_mat(w("down")?, xn),
         };
         let lo = hc_chain::lo_act(ctx, lo, 1.0 / hc.n as f32, hc_chain::on_gpu(w("up")?));
@@ -1072,6 +1076,8 @@ impl Model {
         }
         let gate = if q8_mmq::takes(w("up")?, lo) {
             q8_mmq::mul_mat(ctx, w("up")?, lo)
+        } else if mvf_bf16::takes_one(&[w("up")?], lo) {
+            mvf_bf16::mul_mat_one(ctx, &[w("up")?], lo)[0]
         } else {
             ctx.mul_mat(w("up")?, lo)
         };

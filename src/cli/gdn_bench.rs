@@ -58,6 +58,82 @@ pub struct GdnBenchArgs {
     /// Row lengths of --ab, comma separated.
     #[arg(long, value_delimiter = ',', default_values_t = [5120])]
     ab_k: Vec<usize>,
+    /// One token's BF16 matvecs (#1242): ggml's mul_mat_vec_f against Legion's one-token
+    /// kernel (`--no-mvf-one` off) at the launch's rows a CTA and at each of --one-rpcs, for
+    /// bits and time per layer in captured stage graphs (--one-shapes).
+    #[arg(long, conflicts_with_all = ["commit", "replay", "prompt", "ab"])]
+    one: bool,
+    /// Shapes of --one, `KxM` (a `[K, M]` weight: M rows of K values), `KxM:glu` (a SwiGLU's
+    /// gate and up of that shape each) or `KxM:router` (the router op against the kernel),
+    /// comma separated. Default: Qwen4-35B-A3B's hyper-connection mixers, shared expert,
+    /// attention k, router and 16 MiB projections, then Qwen3.8-Flash-Next's indexer and router.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values = [
+            "8192x256", "256x8192", "2048x512:glu", "512x2048", "2048x512", "2048x256:router",
+            "4096x2048", "2048x4096", "2048x8192", "2560x512", "2560x128", "2560x512:router"
+        ]
+    )]
+    one_shapes: Vec<legion::model::core::mvf_bf16::bench::OneShape>,
+    /// Rows a CTA to sweep with --one (1, 2, 4 or 8), comma separated.
+    #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 4, 8])]
+    one_rpcs: Vec<i32>,
+    /// MiB of weights a --one graph reads (its layer count: at least 8).
+    #[arg(long, default_value_t = 256)]
+    one_mib: usize,
+}
+
+#[cfg(feature = "cuda")]
+fn run_one(gpu: &mut legion::ggml::Backend, args: &GdnBenchArgs) -> anyhow::Result<()> {
+    use legion::model::core::mvf_bf16::bench;
+    let rows = bench::run_one(
+        gpu,
+        &args.one_shapes,
+        &args.one_rpcs,
+        args.one_mib << 20,
+        args.rounds,
+    )
+    .map_err(anyhow::Error::msg)?;
+    println!(
+        "{:<18} {:<10} {:>9} {:>8} {:>7} {:>7} {:>8}",
+        "shape", "kernel", "µs/layer", "GB/s", "vs ref", "differ", "outputs"
+    );
+    let (mut reference, mut differ) = (0.0, 0);
+    for r in &rows {
+        let s = r.shape;
+        let name = format!(
+            "{}x{}{}",
+            s.k,
+            s.m,
+            if s.glu {
+                ":glu"
+            } else if s.router {
+                ":router"
+            } else {
+                ""
+            }
+        );
+        if r.variant == "ggml" || (s.router && r.variant == "one") {
+            reference = r.secs;
+        }
+        differ += r.differ;
+        println!(
+            "{:<18} {:<10} {:>9.2} {:>8.1} {:>7.3} {:>7} {:>8}",
+            name,
+            r.variant,
+            r.secs * 1e6,
+            r.bytes as f64 / r.secs / 1e9,
+            r.secs / reference,
+            r.differ,
+            r.outputs
+        );
+    }
+    let t = legion::ggml::stage_graph::stats::totals();
+    println!("stage graphs: {} runs, {} captures", t.runs, t.captures);
+    anyhow::ensure!(differ == 0, "{differ} values differ from ggml's bits");
+    println!("all bits equal to ggml's mul_mat_vec_f");
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -101,7 +177,15 @@ pub fn run(args: GdnBenchArgs) -> anyhow::Result<()> {
     use legion::model::core::gdn_bench::{
         self as bench, Config, PROMPT_KERNELS, REPLAY_VARIANTS, VARIANTS,
     };
+    if args.one && std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_none() {
+        // SAFETY: before CUDA starts, as in `legion serve` (stage graphs capture ggml's
+        // segments themselves); nothing else reads the environment.
+        unsafe { std::env::set_var("GGML_CUDA_DISABLE_GRAPHS", "1") };
+    }
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
+    if args.one {
+        return run_one(&mut gpu, &args);
+    }
     if args.ab {
         return run_ab(&mut gpu, &args);
     }
