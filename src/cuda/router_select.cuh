@@ -123,4 +123,159 @@ __device__ __forceinline__ void topk_weights_warp(const float * l, int n_expert,
     }
 }
 
+// topk_weights_warp for non-NaN logits with PER per lane (n_expert <= 32 * PER, PER 8 or 16), in
+// fewer cycles a round (#1265): each lane sorts its logits once (a bitonic network over 64-bit
+// keys: the logit's order-preserving bits, -0 as +0 so that the two tie as in the comparisons
+// above, then the id's complement, so a larger key is a larger logit or a tie with a lower id),
+// and each of the k rounds takes the heads' best with two warp reductions (redux.sync: the
+// largest logit, then the lowest id holding it) instead of a scan and a 5-step butterfly; the
+// winning lane pops its head. The same ids, and the same picked logits (a +0 for a -0, which
+// leaves e^(l - m) unchanged) into the same weight arithmetic: the same bits. Compute
+// capability 8.0+ (redux.sync).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+template <int PER, bool CG>
+__device__ __forceinline__ void topk_weights_warp_sorted(const float * l, int n_expert, int k, int32_t * ids,
+                                                         float * w, int lane) {
+    static_assert(PER == 8 || PER == 16, "PER");
+    uint64_t c[PER];
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        const int e = lane + 32 * i;
+        // Padding: key 0, below every logit's (-inf's is 0x007fffff), and the highest ids.
+        uint32_t key = 0;
+        if (e < n_expert) {
+            uint32_t u = __float_as_uint(logit<CG>(l, e));
+            u          = (u & 0x7fffffffu) == 0 ? 0u : u;
+            key        = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            // A NaN (never picked above while other logits remain) last, with the padding.
+            key        = (u & 0x7fffffffu) > 0x7f800000u ? 0u : key;
+        }
+        c[i] = ((uint64_t) key << 32) | (uint32_t) ~e;
+    }
+    // Descending.
+#pragma unroll
+    for (int kk = 2; kk <= PER; kk <<= 1) {
+#pragma unroll
+        for (int j = kk >> 1; j > 0; j >>= 1) {
+#pragma unroll
+            for (int i = 0; i < PER; i++) {
+                const int p = i ^ j;
+                if (p > i) {
+                    const uint64_t a = c[i], b = c[p];
+                    const bool     sw = (i & kk) == 0 ? a < b : a > b;
+                    c[i]              = sw ? b : a;
+                    c[p]              = sw ? a : b;
+                }
+            }
+        }
+    }
+    float pick = -INFINITY;
+    for (int r = 0; r < k; r++) {
+        const uint32_t hk = (uint32_t) (c[0] >> 32);
+        const uint32_t m  = __reduce_max_sync(0xffffffffu, hk);
+        const uint32_t ne = __reduce_max_sync(0xffffffffu, hk == m ? (uint32_t) c[0] : 0u);
+        const int      e  = (int) ~ne;
+        if (lane == 0) {
+            ids[r] = e;
+        }
+        if (lane == r) {
+            pick = __uint_as_float((m & 0x80000000u) ? (m & 0x7fffffffu) : ~m);
+        }
+        if ((e & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < PER - 1; i++) {
+                c[i] = c[i + 1];
+            }
+            c[PER - 1] = 0;
+        }
+    }
+    if (k > 32) {
+        __syncwarp();
+        if (lane == 0) {
+            weights_token<CG>(l, ids, k, w);
+        }
+        return;
+    }
+    const float m = __shfl_sync(0xffffffffu, pick, 0);
+    const float x = expf(pick - m);
+    float       sum = 0.0f;
+    for (int j = 0; j < k; j++) {
+        sum += __shfl_sync(0xffffffffu, x, j);
+    }
+    if (lane < k) {
+        w[lane] = x / sum;
+    }
+}
+
+// The same with 32-bit keys and no sort (half the registers): each round takes the lane's
+// largest key, the warp's largest of those (redux.sync), then the lowest id holding it (the
+// lane's lowest slot with that key, redux.sync), and the winner zeroes that slot.
+template <int PER, bool CG>
+__device__ __forceinline__ void topk_weights_warp_keys(const float * l, int n_expert, int k, int32_t * ids,
+                                                       float * w, int lane) {
+    static_assert(PER == 8 || PER == 16, "PER");
+    uint32_t c[PER];
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        const int e = lane + 32 * i;
+        uint32_t key = 0;
+        if (e < n_expert) {
+            uint32_t u = __float_as_uint(logit<CG>(l, e));
+            u          = (u & 0x7fffffffu) == 0 ? 0u : u;
+            key        = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            key        = (u & 0x7fffffffu) > 0x7f800000u ? 0u : key;
+        }
+        c[i] = key;
+    }
+    float pick = -INFINITY;
+    for (int r = 0; r < k; r++) {
+        uint32_t t[PER / 2];
+#pragma unroll
+        for (int i = 0; i < PER / 2; i++) {
+            t[i] = max(c[2 * i], c[2 * i + 1]);
+        }
+#pragma unroll
+        for (int s = PER / 4; s >= 1; s /= 2) {
+#pragma unroll
+            for (int i = 0; i < s; i++) {
+                t[i] = max(t[2 * i], t[2 * i + 1]);
+            }
+        }
+        const uint32_t m = __reduce_max_sync(0xffffffffu, t[0]);
+        uint32_t       slot = PER;
+#pragma unroll
+        for (int i = PER - 1; i >= 0; i--) {
+            slot = c[i] == m ? i : slot;
+        }
+        const uint32_t e = __reduce_min_sync(0xffffffffu, slot < PER ? lane + 32 * slot : 0xffffffffu);
+        if (lane == 0) {
+            ids[r] = (int32_t) e;
+        }
+        if (lane == r) {
+            pick = __uint_as_float((m & 0x80000000u) ? (m & 0x7fffffffu) : ~m);
+        }
+#pragma unroll
+        for (int i = 0; i < PER; i++) {
+            c[i] = e == (uint32_t) (lane + 32 * i) ? 0u : c[i];
+        }
+    }
+    if (k > 32) {
+        __syncwarp();
+        if (lane == 0) {
+            weights_token<CG>(l, ids, k, w);
+        }
+        return;
+    }
+    const float m = __shfl_sync(0xffffffffu, pick, 0);
+    const float x = expf(pick - m);
+    float       sum = 0.0f;
+    for (int j = 0; j < k; j++) {
+        sum += __shfl_sync(0xffffffffu, x, j);
+    }
+    if (lane < k) {
+        w[lane] = x / sum;
+    }
+}
+#endif
+
 }  // namespace router_select

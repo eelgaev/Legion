@@ -30,6 +30,8 @@ struct legion_router_mv {
     // Nonzero: w holds the F32 weights' values as BF16 (all exact there), each widened back to
     // its F32 bits as it is loaded: the same products and sums from half the bytes (#836).
     int32_t wb;
+    int32_t tune;  // development variants (#1265)
+    int32_t rows;  // rows per CTA: 1, 2 or 4
 };
 
 int legion_router_mv_launch(const legion_router_mv * p, void * stream);
@@ -62,14 +64,28 @@ __device__ __forceinline__ void pdl_wait() {
 #endif
 }
 
-// One CTA per expert row; blockDim.x is ggml's block size for k_embd (32-256, see the launcher).
-// WB: the row's values are BF16 (p.wb), a pair per 32-bit word, widened to the F32 pair.
-template <int NT, bool WB>
-__global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
-    const int row   = blockIdx.x;
-    const int tid   = threadIdx.x;
-    const int bs    = blockDim.x;
-    const int ncols2 = p.k_embd / 2;
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+// Development variants (#1265, p.tune bits): bits 0-1 the selection (0 as before, 1 sorted, 2
+// keys), 4 new completion count, 8 early trigger, 16 no selection (diagnostic), 32 no count or
+// selection (diagnostic), 64 at most 40 registers (6 CTAs of 256 threads an SM).
+constexpr int T_SYNC = 4, T_EARLY = 8, T_NOSEL = 16, T_NOSYNC = 32, T_MB6 = 64;
+
+// R expert rows per CTA, each by a group of bs threads (blockDim.x = R * bs, bs ggml's block size
+// for k_embd: 32-256, see the launcher). WB: the row's values are BF16 (p.wb), a pair per 32-bit
+// word, widened to the F32 pair.
+template <int NT, bool WB, int R, int SEL, int MB>
+__global__ void __launch_bounds__(256 * R, MB / R) router_mv_kernel(legion_router_mv p) {
+    const int bs    = blockDim.x / R;
+    const int g     = threadIdx.x / bs;
+    const int tid   = threadIdx.x - g * bs;
+    const int row   = blockIdx.x * R + g;
+    const bool live = row < p.n_expert;
+    const int ncols2 = live ? p.k_embd / 2 : 0;
     const float2 * xf = (const float2 *) (p.w + (int64_t) row * p.w_ld);
     const uint32_t * xb = (const uint32_t *) ((const uint16_t *) p.w + (int64_t) row * p.w_ld);
     // The row's values col2 * 2 and col2 * 2 + 1.
@@ -84,8 +100,9 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
     const float2 * y2 = (const float2 *) p.x;
     const int64_t y_ld2 = p.x_ld / 2;
 
-    __shared__ float buf_iw[32];
+    __shared__ float buf[R][32];
     __shared__ bool last;
+    float * buf_iw = buf[g];
 
     // The weights do not depend on the kernel ahead: their first chunks in flight before it ends.
     float2 pre[PRE];
@@ -127,6 +144,9 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
             ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
         }
     }
+    if (p.tune & T_EARLY) {
+        pdl_trigger();
+    }
 
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
@@ -141,47 +161,121 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
             __syncthreads();
         }
     }
-    if (tid < NT) {
-        p.logits[(int64_t) tid * p.n_expert + row] = sumf[tid];
+    if (p.tune & T_NOSYNC) {
+        if (tid < NT && live) {
+            p.logits[(int64_t) tid * p.n_expert + row] = sumf[tid];
+        }
+        return;
     }
-
-    // The last CTA to get here selects: all rows' logits are written and visible by then.
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-        last = atomicAdd(&router_mv_done[p.slot], 1u) == gridDim.x - 1;
+    if (p.tune & T_SYNC) {
+        // Each row's thread 0 (holding its NT sums) writes and fences them; one barrier orders
+        // them before thread 0's count (none for one row a CTA: thread 0 wrote them all).
+        if (tid == 0 && live) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                p.logits[(int64_t) j * p.n_expert + row] = sumf[j];
+            }
+            __threadfence();
+        }
+        if (R > 1) {
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            last = atomicAdd(&router_mv_done[p.slot], 1u) == gridDim.x - 1;
+        }
+    } else {
+        if (tid < NT && live) {
+            p.logits[(int64_t) tid * p.n_expert + row] = sumf[tid];
+        }
+        // The last CTA to get here selects: all rows' logits are written and visible by then.
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            last = atomicAdd(&router_mv_done[p.slot], 1u) == gridDim.x - 1;
+        }
     }
     __syncthreads();
     if (!last) {
         return;
     }
-    if (tid == 0) {
+    if (threadIdx.x == 0) {
         router_mv_done[p.slot] = 0;
     }
     __threadfence();
-    const int lane = tid % 32;
-    for (int t = tid / 32; t < p.n_tok; t += bs / 32) {
+    if (p.tune & T_NOSEL) {
+        return;
+    }
+    const int lane = threadIdx.x % 32;
+    for (int t = threadIdx.x / 32; t < p.n_tok; t += blockDim.x / 32) {
         const float * l = p.logits + (int64_t) t * p.n_expert;
         int32_t * ids = p.ids + (int64_t) t * p.k;
-        router_select::topk_weights_warp<true>(l, p.n_expert, p.k, ids, p.wts + (int64_t) t * p.k, lane);
+        float * wts = p.wts + (int64_t) t * p.k;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (SEL == 1) {
+            if (p.n_expert <= 256) {
+                router_select::topk_weights_warp_sorted<8, true>(l, p.n_expert, p.k, ids, wts, lane);
+            } else {
+                router_select::topk_weights_warp_sorted<16, true>(l, p.n_expert, p.k, ids, wts, lane);
+            }
+            continue;
+        }
+        if constexpr (SEL == 2) {
+            if (p.n_expert <= 256) {
+                router_select::topk_weights_warp_keys<8, true>(l, p.n_expert, p.k, ids, wts, lane);
+            } else {
+                router_select::topk_weights_warp_keys<16, true>(l, p.n_expert, p.k, ids, wts, lane);
+            }
+            continue;
+        }
+#endif
+        router_select::topk_weights_warp<true>(l, p.n_expert, p.k, ids, wts, lane);
     }
 }
 
 // The kernel for the launch's token count.
-template <bool WB>
-int launch_tokens(const legion_router_mv * p, dim3 grid, int bs, cudaStream_t s) {
+template <bool WB, int R, int SEL, int MB>
+int launch_tokens(const legion_router_mv * p, int bs, cudaStream_t s) {
+    const dim3 grid((p->n_expert + R - 1) / R);
     switch (p->n_tok) {
         case 1:
-            launch_pdl(router_mv_kernel<1, WB>, grid, bs, 0, s, *p);
+            launch_pdl(router_mv_kernel<1, WB, R, SEL, MB>, grid, bs * R, 0, s, *p);
             break;
         case 2:
-            launch_pdl(router_mv_kernel<2, WB>, grid, bs, 0, s, *p);
+            launch_pdl(router_mv_kernel<2, WB, R, SEL, MB>, grid, bs * R, 0, s, *p);
             break;
         default:
-            launch_pdl(router_mv_kernel<3, WB>, grid, bs, 0, s, *p);
+            launch_pdl(router_mv_kernel<3, WB, R, SEL, MB>, grid, bs * R, 0, s, *p);
             break;
     }
     return (int) cudaGetLastError();
+}
+
+template <bool WB, int R, int SEL>
+int launch_mb(const legion_router_mv * p, int bs, cudaStream_t s) {
+    if (p->tune & T_MB6) {
+        return launch_tokens<WB, R, SEL, 6>(p, bs, s);
+    }
+    return launch_tokens<WB, R, SEL, R>(p, bs, s);
+}
+
+template <bool WB, int R>
+int launch_sel(const legion_router_mv * p, int bs, cudaStream_t s) {
+    switch (p->tune & 3) {
+        case 1:
+            return launch_mb<WB, R, 1>(p, bs, s);
+        case 2:
+            return launch_mb<WB, R, 2>(p, bs, s);
+        default:
+            return launch_mb<WB, R, 0>(p, bs, s);
+    }
+}
+
+template <bool WB>
+int launch_rows(const legion_router_mv * p, int bs, cudaStream_t s) {
+    if (p->rows == 2) {
+        return launch_sel<WB, 2>(p, bs, s);
+    }
+    return launch_sel<WB, 1>(p, bs, s);
 }
 
 }  // namespace
@@ -214,9 +308,8 @@ int legion_router_mv_launch(const legion_router_mv * p, void * stream) {
         }
     }
     const cudaStream_t s = (cudaStream_t) stream;
-    const dim3 grid(p->n_expert);
     if (p->wb != 0) {
-        return launch_tokens<true>(p, grid, (int) bs, s);
+        return launch_rows<true>(p, (int) bs, s);
     }
-    return launch_tokens<false>(p, grid, (int) bs, s);
+    return launch_rows<false>(p, (int) bs, s);
 }

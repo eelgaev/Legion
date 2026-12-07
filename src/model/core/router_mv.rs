@@ -19,8 +19,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
+#[doc(hidden)]
+pub mod bench;
 #[cfg(test)]
 mod tests;
+
+/// Development variants of the kernel (#1265): `tune` bits and rows per CTA, read at each launch.
+static TUNE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static ROWS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+#[doc(hidden)]
+pub fn set_tune(tune: i32, rows: i32) {
+    TUNE.store(tune, Ordering::Relaxed);
+    ROWS.store(rows, Ordering::Relaxed);
+}
 
 // Three nodes where ggml's matmul and the two router ops were, of their types, shapes and
 // sources (plus the matmul's for the last), so the graph allocator lays out the step's memory
@@ -299,6 +311,8 @@ struct RouterMv {
     n_tok: i32,
     slot: i32,
     wb: i32,
+    tune: i32,
+    rows: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -332,6 +346,8 @@ unsafe fn cuda_router_mv(
             n_tok: x.ne[1] as i32,
             slot: crate::ggml::external_params(dst)[0],
             wb: i32::from(wb),
+            tune: TUNE.load(Ordering::Relaxed),
+            rows: ROWS.load(Ordering::Relaxed),
         };
         match legion_router_mv_launch(&p, stream) {
             0 => Ok(()),
