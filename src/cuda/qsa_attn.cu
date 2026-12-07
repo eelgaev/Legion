@@ -2069,17 +2069,20 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
     }
 }
 
-// ---- qsa_scores_dec (see the declaration). A CTA: 8 warps x 16 pools for tokens t0..t0+tpc-1
+// ---- qsa_scores_dec (see the declaration). A warp: chunks of 16 pools for tokens t0..t0+tpc-1
 // of the step (#1251: an MTP verify step's 4-5 tokens read each listed key once, not once per
-// token); a lane: dims 4l..4l+3 of each of its warp's keys, in two groups of 8 pools (ggml's vec
+// token); a lane: dims 4l..4l+3 of each of its chunk's keys, in two groups of 8 pools (ggml's vec
 // kernel's 8 keys a warp). Each token's sums are ggml's, in the same tree: the same bits for any
-// tpc and any number of groups.
+// tpc, any number of groups and any order of the chunks.
 //
 // At depth the op is a DRAM read of scattered 256-byte keys (each pool's in its last member's row
-// of the indexer cache, every 4th 512-byte row), so it wants many loads in flight (#1257): a
-// warp's cells and biases come in one coalesced load (a lane each), then all 16 keys are loaded
-// (raw F16, evict-first: read once a step) before any is used. In the model at 524K that took a
-// call from ~220 to ~173 us (#1251's kernel: 8 keys a warp, each behind its own cell load).
+// of the indexer cache, every 4th 512-byte row), so it wants many loads in flight (#1257: a chunk's
+// cells and biases in one coalesced load, a lane each, then all 16 keys, raw F16 and evict-first,
+// before any is used). The warps are persistent (#1264), one CTA an SM: a warp takes every
+// (gridDim.x * SD_W)-th chunk, and loads the next chunk's keys (and the cells of the one after)
+// before it sums this one's, so its loads stay in flight across chunks instead of each CTA
+// waiting for a cell load, then its keys, then exiting. In the model at 524K (131K pools) a call
+// went from ~174 to ~163 us; in isolation (qsa-bench) both are ~153 us.
 
 constexpr int SD_W = 8, SD_K = 8, SD_G = 2;  // warps a CTA, pools a group, groups a warp
 // Pools from which a CTA takes every token (tpc 0): on a GB10 one token a CTA is as fast up to
@@ -2135,80 +2138,138 @@ __device__ __forceinline__ float sd_score8(const float4 (&kf)[SD_K], const char 
     return score;
 }
 
-__global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_scores_dec p, int tpc) {
-    constexpr int NP = SD_K * SD_G;  // pools a warp
-    static_assert(NP <= 32, "a lane holds one pool's cell");
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int t0 = blockIdx.y * tpc, t1 = min(t0 + tpc, p.ng);
-    const int j0 = (blockIdx.x * SD_W + warp) * NP;
-    if (j0 >= p.n_pool) {
-        return;
-    }
-    const int jn = min(j0 + NP, p.n_pool);
-    int32_t cell = 0;
-    float bias = 0.0f;
-    if (lane < NP && j0 + lane < jn) {
-        cell = p.cells[j0 + lane];
-        bias = p.bias[j0 + lane];
-    }
-    // The warp's pools any of its tokens sees (bit k: pool j0 + k); the others are never read.
+// Pools of chunk [j0, jn) the tokens t0..t1-1 see (bit k: pool j0 + k), -inf written to the
+// others (ggml's (score + -inf) + bias, -inf for every finite score). Past the end: none.
+__device__ __forceinline__ unsigned sd_need(const legion_qsa_scores_dec & p, int t0, int t1, int j0, int jn, int lane) {
+    constexpr int NP = SD_K * SD_G;
     unsigned need = 0;
     for (int t = t0; t < t1; t++) {
         const int32_t * v = p.vis + 2 * t;
         const int first = max(v[0], j0), end = min(v[1], jn);
         float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
-        // Pools the token does not see: ggml's (score + -inf) + bias, -inf for every finite score.
-        for (int k = lane; k < NP; k += 32) {
-            const int j = j0 + k;
+        if (lane < NP) {
+            const int j = j0 + lane;
             if (j < jn && (j < first || j >= end)) {
                 out[j] = -INFINITY;
             }
         }
         if (first < end) {
-            const int n = end - first;
-            need |= (n >= 32 ? 0xffffffffu : (1u << n) - 1) << (first - j0);
+            need |= ((1u << (end - first)) - 1) << (first - j0);
         }
     }
-    if (need == 0) {
+    return need;
+}
+
+// A chunk's cell and bias (lane k < 16: pool ch * 16 + k), cell 0 and bias 0 past the end.
+__device__ __forceinline__ void sd_cell(const legion_qsa_scores_dec & p, int ch, int lane, int32_t & cell,
+                                        float & bias) {
+    constexpr int NP = SD_K * SD_G;
+    const int j = ch * NP + lane;
+    cell = 0;
+    bias = 0.0f;
+    if (lane < NP && j < p.n_pool) {
+        cell = p.cells[j];
+        bias = p.bias[j];
+    }
+}
+
+// A chunk's 16 raw keys (lane k < 16 holding pool k's cell). A pool no token sees (bit k of
+// `need` clear, and every pool past the end) reads cell 0's key instead, one L2 line for all of
+// them, and is not summed: loads behind a per-pool branch made ptxas fail to allocate registers
+// once they sat in the warp's loop.
+__device__ __forceinline__ void sd_load(const legion_qsa_scores_dec & p, uint2 (&kr)[SD_K * SD_G], int32_t cell,
+                                        unsigned need, int lane) {
+    const int32_t mine = need >> lane & 1 ? cell : 0;
+#pragma unroll
+    for (int k = 0; k < SD_K * SD_G; k++) {
+        const int32_t c = __shfl_sync(0xffffffff, mine, k, 32);
+        kr[k] = __ldcs((const uint2 *) ((const char *) p.keys + (int64_t) c * p.k_nb1 + lane * 8));
+    }
+}
+
+// A warp's place in its chunks.
+struct SdWarp {
+    int c, step, t0, t1;
+    int32_t cell_next;  // the next chunk's cells
+    float bias, bias_next;
+    unsigned need;  // this chunk's pools any token sees
+};
+
+// This chunk's scores from kr after the next chunk's keys are loaded into kn (and the cells of
+// the one after); false past the last chunk.
+__device__ __forceinline__ bool sd_step(const legion_qsa_scores_dec & p, SdWarp & s, const uint2 (&kr)[SD_K * SD_G],
+                                        uint2 (&kn)[SD_K * SD_G], int lane) {
+    constexpr int NP = SD_K * SD_G;
+    const int cn = s.c + s.step;
+    int32_t cell_after;
+    float bias_after;
+    sd_cell(p, cn + s.step, lane, cell_after, bias_after);
+    const int jn0 = cn * NP;
+    const unsigned need_next = sd_need(p, s.t0, s.t1, jn0, min(jn0 + NP, p.n_pool), lane);
+    sd_load(p, kn, s.cell_next, need_next, lane);
+    if (s.need != 0) {
+        const int j0 = s.c * NP, jn = min(j0 + NP, p.n_pool);
+        const int kl = (lane >> 2) & 7;
+        for (int t = s.t0; t < s.t1; t++) {
+            const int32_t * v = p.vis + 2 * t;
+            const int first = max(v[0], j0), end = min(v[1], jn);
+            const char * q = (const char *) p.q + (int64_t) t * p.q_nb2;
+            const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
+            float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+#pragma unroll
+            for (int g = 0; g < SD_G; g++) {
+                const float b = __shfl_sync(0xffffffff, s.bias, g * SD_K + kl, 32);
+                const int g0 = j0 + g * SD_K;
+                if (max(first, g0) >= min(end, g0 + SD_K)) {
+                    continue;
+                }
+                float4 kf[SD_K];
+#pragma unroll
+                for (int k = 0; k < SD_K; k++) {
+                    // A pool no token sees sums zeros, as before (its score is never written).
+                    const uint2 raw = s.need >> (g * SD_K + k) & 1 ? kr[g * SD_K + k] : make_uint2(0, 0);
+                    const float2 a = __half22float2(*(const half2 *) &raw.x);
+                    const float2 c = __half22float2(*(const half2 *) &raw.y);
+                    kf[k] = make_float4(a.x, a.y, c.x, c.y);
+                }
+                const float score = sd_score8(kf, q, p.q_nb1, w, lane);
+                const int j = g0 + kl;
+                if ((lane & 3) == 0 && j >= first && j < end) {
+                    out[j] = (score + 0.0f) + b;
+                }
+            }
+        }
+    }
+    s.c = cn;
+    s.need = need_next;
+    s.bias = s.bias_next;
+    s.cell_next = cell_after;
+    s.bias_next = bias_after;
+    return cn * NP < p.n_pool;
+}
+
+__global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_scores_dec p, int tpc) {
+    constexpr int NP = SD_K * SD_G;
+    static_assert(NP <= 32, "a lane holds one pool's cell");
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    SdWarp s;
+    s.t0 = blockIdx.y * tpc;
+    s.t1 = min(s.t0 + tpc, p.ng);
+    s.step = gridDim.x * SD_W;
+    s.c = blockIdx.x * SD_W + warp;
+    if (s.c * NP >= p.n_pool) {
         return;
     }
-    uint2 kr[NP];
-#pragma unroll
-    for (int k = 0; k < NP; k++) {
-        const int32_t c = __shfl_sync(0xffffffff, cell, k, 32);
-        kr[k] = make_uint2(0, 0);
-        if (need >> k & 1) {
-            const uint2 * at = (const uint2 *) ((const char *) p.keys + (int64_t) c * p.k_nb1 + lane * 8);
-            kr[k] = __ldcs(at);
-        }
-    }
-    const int kl = (lane >> 2) & 7;
-    for (int t = t0; t < t1; t++) {
-        const int32_t * v = p.vis + 2 * t;
-        const int first = max(v[0], j0), end = min(v[1], jn);
-        const char * q = (const char *) p.q + (int64_t) t * p.q_nb2;
-        const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
-        float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
-#pragma unroll
-        for (int g = 0; g < SD_G; g++) {
-            const float b = __shfl_sync(0xffffffff, bias, g * SD_K + kl, 32);
-            const int g0 = j0 + g * SD_K;
-            if (max(first, g0) >= min(end, g0 + SD_K)) {
-                continue;
-            }
-            float4 kf[SD_K];
-#pragma unroll
-            for (int k = 0; k < SD_K; k++) {
-                const uint2 raw = kr[g * SD_K + k];
-                const float2 a = __half22float2(*(const half2 *) &raw.x), c = __half22float2(*(const half2 *) &raw.y);
-                kf[k] = make_float4(a.x, a.y, c.x, c.y);
-            }
-            const float score = sd_score8(kf, q, p.q_nb1, w, lane);
-            const int j = g0 + kl;
-            if ((lane & 3) == 0 && j >= first && j < end) {
-                out[j] = (score + 0.0f) + b;
-            }
-        }
+    int32_t cell;
+    sd_cell(p, s.c, lane, cell, s.bias);
+    sd_cell(p, s.c + s.step, lane, s.cell_next, s.bias_next);
+    const int j0 = s.c * NP;
+    s.need = sd_need(p, s.t0, s.t1, j0, min(j0 + NP, p.n_pool), lane);
+    // Two key buffers, alternating, so the chunk being summed and the next one's loads never share
+    // registers.
+    uint2 ka[NP], kb[NP];
+    sd_load(p, ka, cell, s.need, lane);
+    while (sd_step(p, s, ka, kb, lane) && sd_step(p, s, kb, ka, lane)) {
     }
 }
 
@@ -2323,7 +2384,10 @@ int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream)
     }
     const int per = SD_W * SD_K * SD_G;
     const int tpc = p->tpc > 0 ? min(p->tpc, p->ng) : p->n_pool >= SD_TPC_POOLS ? p->ng : 1;
-    const dim3 grid((p->n_pool + per - 1) / per, (p->ng + tpc - 1) / tpc);
+    const int rows = (p->ng + tpc - 1) / tpc;
+    // Persistent warps (#1264): one CTA an SM (the kernel's registers allow no more) over the
+    // token rows, fewer when there are fewer chunks.
+    const dim3 grid(min((p->n_pool + per - 1) / per, max(1, device_sms() / rows)), rows);
     qsa_scores_dec_kernel<<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p, tpc);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
