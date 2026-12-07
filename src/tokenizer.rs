@@ -708,6 +708,11 @@ impl Tokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// Whether the detokenizer hides `id` by default (a control or unknown token).
+    pub(crate) fn hides(&self, id: u32) -> bool {
+        self.hidden(id)
+    }
+
     fn hidden(&self, id: u32) -> bool {
         matches!(
             self.token_kind(id),

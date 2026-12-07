@@ -287,7 +287,12 @@ pub(super) fn gpt2(
     }
 
     if template.is_none() {
-        template = template_file(dir)?;
+        // Only Qwen4-35B-A3B's layout (`qwen4_moe`) puts its template in `tokenizer-compat/`.
+        let compat = matches!(
+            config.get("model_type").and_then(Json::as_str),
+            Some("qwen4_moe" | "qwen4_moe_text")
+        );
+        template = template_file(dir, compat)?;
     }
     if let Some(t) = template {
         b.set("tokenizer.chat_template", Value::String(t))?;
@@ -295,9 +300,10 @@ pub(super) fn gpt2(
     Ok(())
 }
 
-/// `dir`'s chat template file: `chat_template.jinja`, else `chat_template.json`'s, else (as for
-/// [`tokenizer_json`], a Qwen4 checkpoint) `tokenizer-compat/chat_template.jinja`.
-fn template_file(dir: &Path) -> Result<Option<String>, String> {
+/// `dir`'s chat template file: `chat_template.jinja`, else `chat_template.json`'s, else, with
+/// `compat` (a Qwen4-35B-A3B checkpoint, laid out as for [`tokenizer_json`]),
+/// `tokenizer-compat/chat_template.jinja`.
+fn template_file(dir: &Path, compat: bool) -> Result<Option<String>, String> {
     if let Ok(s) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
         return Ok(Some(s));
     }
@@ -307,7 +313,12 @@ fn template_file(dir: &Path) -> Result<Option<String>, String> {
             .map(str::to_string)
     });
     Ok(json.or_else(|| {
-        std::fs::read_to_string(dir.join("tokenizer-compat").join("chat_template.jinja")).ok()
+        compat
+            .then(|| {
+                std::fs::read_to_string(dir.join("tokenizer-compat").join("chat_template.jinja"))
+                    .ok()
+            })
+            .flatten()
     }))
 }
 
