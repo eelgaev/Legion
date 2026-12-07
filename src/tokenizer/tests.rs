@@ -187,3 +187,12 @@ fn kimi_pre_tokens() {
     assert_eq!(split("abc中文def"), ["abc", "中文", "def"]);
     assert_eq!(split("CamelCase"), ["Camel", "Case"]);
 }
+
+/// Qwen4's pre-tokenizer is Qwen3.5's regex with llama.cpp's `ignore_merges` (an in-vocabulary
+/// pre-token is one token, whatever its merges would make).
+#[test]
+fn qwen4_pre_tokenizer() {
+    assert_eq!(pre_regex("qwen4"), Some((RE_QWEN35, true)));
+    assert_eq!(pre_regex("qwen35"), Some((RE_QWEN35, false)));
+    assert!(pre_splits("qwen4").is_empty());
+}
