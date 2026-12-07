@@ -1974,10 +1974,39 @@ __global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
 constexpr int SX_T = 64, SX_P = 64, SX_DC = 32;  // tokens, pools, dims per chunk
 constexpr int SX_H = 4, SX_D = 128;
 
+// 16 bytes of an F16 key row (src, or zeros when null) to 4 half2 of a padded ks row (4-byte
+// aligned, so 4 copies of 4 bytes), by cp.async as one commit group. sm_80+ only.
+__device__ __forceinline__ void scores_keys_async(half2 * dst, const char * src, const void * any) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const bool ok = src != nullptr;
+    const char * s = ok ? src : (const char *) any;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const uint32_t d = (uint32_t) __cvta_generic_to_shared(dst + k);
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(d), "l"(s + 4 * k), "r"(ok ? 4 : 0));
+    }
+    cp_async_commit();
+#endif
+}
+
+// Two CTAs an SM on sm_80+ (128 registers a thread): without the hint the build made code with
+// the same 128 registers that ran ~20% slower on the GB10 (#1268). Volta keeps its own budget.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define SX_BOUNDS __launch_bounds__(256)
+#else
+#define SX_BOUNDS __launch_bounds__(256, 2)
+#endif
+
 template <bool F16C>
-__global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores_exact p) {
+__global__ void SX_BOUNDS qsa_scores_exact_kernel(legion_qsa_scores_exact p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool KDB = F16C;  // keys double-buffered by cp.async
+#else
+    constexpr bool KDB = false;
+#endif
     __shared__ float2 qs[SX_T][SX_H][SX_DC / 2];     // 32 KB
-    __shared__ half2 ks[SX_P][SX_DC / 2 + 1];        // padded: pool rows in distinct banks
+    // padded: pool rows in distinct banks; KDB: two halves, one loading
+    __shared__ half2 ks[KDB ? 2 : 1][SX_P][SX_DC / 2 + 1];
     const int t0 = blockIdx.y * SX_T, j0 = blockIdx.x * SX_P;
     const int tid = threadIdx.x, pg = tid % 16, tg = tid / 16;
 
@@ -2008,7 +2037,22 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
         }
     }
     if (any) {
+        // F16C (#1268): thread tid copies dims 8 (tid % 4) .. + 7 of every chunk of pool row tid / 4,
+        // so it looks the row's cell up once. On sm_80+ the next chunk's keys go to the other half
+        // of ks by cp.async while this chunk's products run; the in-place read was a cell -> key
+        // chain per chunk, slower than the F32 copy past ~200K pools. Same values, same products.
+        const char * krow = nullptr;
+        if constexpr (F16C) {
+            const int r = tid / 4;
+            if (j0 + r < p.n_pool) {
+                krow = (const char *) p.keys + (int64_t) __ldg(p.cells + j0 + r) * p.k_nb + (tid % 4) * 8 * sizeof(__half);
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            scores_keys_async(&ks[0][r][(tid % 4) * 4], krow, p.keys);
+#endif
+        }
         for (int c0 = 0; c0 < SX_D; c0 += SX_DC) {
+            const int kb = KDB ? (c0 / SX_DC) & 1 : 0;
             __syncthreads();
             // Queries: 64 tokens x 4 heads x 32 dims as float4s; tokens past ng are zero.
             for (int i = tid; i < SX_T * SX_H * (SX_DC / 4); i += 256) {
@@ -2022,23 +2066,34 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
                 qs[t][h][2 * c4 + 1] = make_float2(v.z, v.w);
             }
             // Keys rounded to F16 as ggml's tile kernel stages them; pools past n_pool are zero.
-            for (int i = tid; i < SX_P * (SX_DC / 4); i += 256) {
-                const int c4 = i % (SX_DC / 4), r = i / (SX_DC / 4);
-                if constexpr (F16C) {
-                    uint2 raw = make_uint2(0u, 0u);
-                    if (j0 + r < p.n_pool) {
-                        raw = *(const uint2 *) ((const char *) p.keys + (int64_t) p.cells[j0 + r] * p.k_nb +
-                                                (c0 + 4 * c4) * sizeof(__half));
-                    }
-                    ks[r][2 * c4]     = *(const half2 *) &raw.x;
-                    ks[r][2 * c4 + 1] = *(const half2 *) &raw.y;
+            if constexpr (F16C) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                if (c0 + SX_DC < SX_D) {
+                    scores_keys_async(&ks[kb ^ 1][tid / 4][(tid % 4) * 4], krow ? krow + (c0 + SX_DC) * sizeof(__half) : nullptr, p.keys);
+                    cp_async_wait<1>();
                 } else {
+                    cp_async_wait<0>();
+                }
+#else
+                uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+                if (krow != nullptr) {
+                    raw = *(const uint4 *) (krow + c0 * sizeof(__half));
+                }
+                half2 * kd = &ks[0][tid / 4][(tid % 4) * 4];
+                kd[0] = *(const half2 *) &raw.x;
+                kd[1] = *(const half2 *) &raw.y;
+                kd[2] = *(const half2 *) &raw.z;
+                kd[3] = *(const half2 *) &raw.w;
+#endif
+            } else {
+                for (int i = tid; i < SX_P * (SX_DC / 4); i += 256) {
+                    const int c4 = i % (SX_DC / 4), r = i / (SX_DC / 4);
                     float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     if (j0 + r < p.n_pool) {
                         v = *(const float4 *) ((const char *) p.keys + (int64_t) (j0 + r) * p.k_nb + (c0 + 4 * c4) * sizeof(float));
                     }
-                    ks[r][2 * c4]     = __floats2half2_rn(v.x, v.y);
-                    ks[r][2 * c4 + 1] = __floats2half2_rn(v.z, v.w);
+                    ks[0][r][2 * c4]     = __floats2half2_rn(v.x, v.y);
+                    ks[0][r][2 * c4 + 1] = __floats2half2_rn(v.z, v.w);
                 }
             }
             __syncthreads();
@@ -2047,7 +2102,7 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
                 float2 kv[4];
 #pragma unroll
                 for (int j = 0; j < 4; j++) {
-                    kv[j] = __half22float2(ks[pg + 16 * j][c]);
+                    kv[j] = __half22float2(ks[kb][pg + 16 * j][c]);
                 }
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
