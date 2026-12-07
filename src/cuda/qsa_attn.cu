@@ -1996,14 +1996,16 @@ __device__ __forceinline__ void scores_keys_async(half2 * dst, const char * src,
 #else
 #define SX_BOUNDS __launch_bounds__(256, 2)
 #endif
+// sm_80+ double-buffers the F16 keys with cp.async (#1268); older targets load them in place.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define SX_KDB_ARCH true
+#else
+#define SX_KDB_ARCH false
+#endif
 
 template <bool F16C>
 __global__ void SX_BOUNDS qsa_scores_exact_kernel(legion_qsa_scores_exact p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr bool KDB = F16C;  // keys double-buffered by cp.async
-#else
-    constexpr bool KDB = false;
-#endif
+    constexpr bool KDB = F16C && SX_KDB_ARCH;  // keys double-buffered by cp.async
     __shared__ float2 qs[SX_T][SX_H][SX_DC / 2];     // 32 KB
     // padded: pool rows in distinct banks; KDB: two halves, one loading
     __shared__ half2 ks[KDB ? 2 : 1][SX_P][SX_DC / 2 + 1];
