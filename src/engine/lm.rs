@@ -10029,9 +10029,15 @@ impl<'t> Active<'t> {
             logprobs: job.sampling.logprobs,
             // The markup only goes where a parser takes it out again.
             shown: match job.grammar {
-                None => chat_format.shown().to_vec(),
+                None => chat_format.shown_for(
+                    job.start.reasoning.is_some(),
+                    !job.tools.is_empty() || chat_format.framed(),
+                ),
                 Some(_) => Vec::new(),
             },
+            think_tags: chat_format
+                .think_tags()
+                .filter(|_| job.grammar.is_none() && job.start.reasoning.is_some()),
             out: job.out.clone(),
         };
         let (text, live) = outbox.text(tokenizer, id, spec);

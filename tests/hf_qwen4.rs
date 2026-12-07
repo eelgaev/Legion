@@ -1427,10 +1427,18 @@ fn gpu_logits(g: &GgufFile, prompts: &[Vec<u32>]) -> Vec<Vec<f32>> {
         .unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let t = std::time::Instant::now();
-    let mut model = Model::load(g, |info| match Model::placement(&info.name, false) {
-        Placement::Host => host,
-        Placement::Device => backend.buffer_type(),
-    })
+    // The table is left out of the weights, as the engine does, so its rows come from the store.
+    let skip = [NGRAM_TABLE.to_string()];
+    let mut load = legion::load_io::Options::with_threads(8);
+    load.skip = &skip;
+    let mut model = Model::load_with(
+        g,
+        |info| match Model::placement(&info.name, false) {
+            Placement::Host => host,
+            Placement::Device => backend.buffer_type(),
+        },
+        &load,
+    )
     .unwrap();
     let opts = TableOptions {
         io: TableIo::Direct,
