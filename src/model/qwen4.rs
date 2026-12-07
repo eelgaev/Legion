@@ -2091,6 +2091,20 @@ impl Model {
     }
 }
 
+/// `w` times `h` as the indexer's projections take it: ggml's matmuls; from the F16 copy of
+/// `h` the mixer wrote, where it did (#774), or the BF16 cast of `h` the step's projections
+/// share, where there is one (#1176: a BF16 all-gather of `h`, so the widened `h` need not be
+/// written for these).
+fn qsa_mm<'a>(ctx: &'a Context, w: Tensor<'a>, h: Tensor<'a>) -> Tensor<'a> {
+    match crate::model::core::f16_joined(ctx, w, h) {
+        Some((w16, h16)) => ctx.mul_mat(w16, h16),
+        None => match crate::model::core::bf16_cast_joined(ctx, w, h) {
+            Some(hb) => ctx.mul_mat(w, hb),
+            None => ctx.mul_mat(w, h),
+        },
+    }
+}
+
 /// Adds to `rows` the n-gram table rows of `tokens`, which follow `before` in a sequence (its
 /// tokens so far; empty at its start).
 fn ngram_rows_after(ple: &PleParams, before: &[u32], tokens: &[u32], rows: &mut Vec<i32>) {
@@ -2146,17 +2160,26 @@ impl Model {
         };
         let (ctx, n) = (pass.ctx, pass.n);
         let d = q.head_dim;
-        // ggml's matmuls; from the F16 copy of `h` the mixer wrote, where it did (#774), or the
-        // BF16 cast of `h` the step's projections share, where there is one (#1176: a BF16
-        // all-gather of `h`, so the widened `h` need not be written for these).
-        let mm = |w: Tensor<'a>| match crate::model::core::f16_joined(ctx, w, h) {
-            Some((w16, h16)) => ctx.mul_mat(w16, h16),
-            None => match crate::model::core::bf16_cast_joined(ctx, w, h) {
-                Some(hb) => ctx.mul_mat(w, hb),
-                None => ctx.mul_mat(w, h),
-            },
-        };
-        let k_raw = mm(self.lw(il, "indexer.k_proj.weight")?);
+        self.qsa_raw_keys(pass, il, h)?;
+        let qi = qsa_mm(ctx, self.lw(il, "indexer.q_proj.weight")?, h);
+        let qi = ctx.reshape_3d(qi, d, q.n_head, n);
+        let w = self.lw(il, "indexer.q_norm.weight")?;
+        Ok(Some(self.norm_rope(ctx, qi, w, pass.pos)))
+    }
+
+    /// For sparse-attention layer `il`: caches this step's raw indexer keys of `h`'s tokens
+    /// (with a zero pool-key slot, as llama.cpp writes them), [`Self::qsa_prepare`] without
+    /// the query.
+    fn qsa_raw_keys<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<(), ModelError> {
+        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+        let (ctx, n) = (pass.ctx, pass.n);
+        let d = q.head_dim;
+        let k_raw = qsa_mm(ctx, self.lw(il, "indexer.k_proj.weight")?, h);
         let direct = pass
             .kv
             .direct_idx(il)
@@ -2171,11 +2194,24 @@ impl Model {
             pass.kv
                 .idx_write(ctx, &mut pass.graph.borrow_mut(), il, rows, pass.cells);
         }
+        Ok(())
+    }
 
-        let qi = mm(self.lw(il, "indexer.q_proj.weight")?);
-        let qi = ctx.reshape_3d(qi, d, q.n_head, n);
-        let w = self.lw(il, "indexer.q_norm.weight")?;
-        Ok(Some(self.norm_rope(ctx, qi, w, pass.pos)))
+    /// A take-in pass of the sparse MTP head's layer `il` (no output rows, so no attention):
+    /// what its attention would leave in the indexer cache, its rows' raw keys
+    /// ([`Self::qsa_raw_keys`]) and the pool keys of the pools it completes
+    /// ([`Self::qsa_pool_keys`], every group), for later draft passes to score and pool.
+    fn qsa_take_in<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<(), ModelError> {
+        self.qsa_raw_keys(pass, il, h)?;
+        for gi in 0..pass.group.len() {
+            self.qsa_pool_keys(pass, il, gi)?;
+        }
+        Ok(())
     }
 
     /// Group `gi`'s pool keys in sparse-attention layer `il`: those of the pools this step
