@@ -41,17 +41,15 @@ const fn v(name: &'static str, tune: i32, rows: i32, check: bool) -> Variant {
 /// The op's variants; the first is the reference for ids and weights.
 pub const VARIANTS: &[Variant] = &[
     v("old", 0, 1, true),
-    v("old.mb6", 64, 1, true),
-    v("keys", 2, 1, true),
-    v("keys.mb6", 2 | 64, 1, true),
-    v("sort.mb6", 1 | 64, 1, true),
     v("keys.sync.mb6", 2 | 4 | 64, 1, true),
-    v("keys.sync.mb6.r2", 2 | 4 | 64, 2, true),
-    v("keys.sync.r2", 2 | 4, 2, true),
     v("keys.sync.mb6.early", 2 | 4 | 8 | 64, 1, true),
-    v("diag.nosel.mb6", 4 | 16 | 64, 1, false),
+    v("ballot.sync.mb6.early", 3 | 4 | 8 | 64, 1, true),
+    v("keys.acqrel.mb6.early", 2 | 128 | 8 | 64, 1, true),
+    v("ballot.acqrel.mb6.early", 3 | 128 | 8 | 64, 1, true),
+    v("ballot.acqrel.mb6", 3 | 128 | 64, 1, true),
+    v("diag.nosel.sync.mb6", 4 | 16 | 64, 1, false),
+    v("diag.nosel.acqrel.mb6", 128 | 16 | 64, 1, false),
     v("diag.nosync.mb6", 32 | 64, 1, false),
-    v("diag.nosync", 32, 1, false),
 ];
 
 /// One variant (or `ggml`) at one shape.
@@ -148,7 +146,7 @@ pub fn run(
     let mut out = Vec::new();
     for &sh in shapes {
         let (k, ne, top) = (sh.k as i64, sh.n_expert as i64, sh.top);
-        let wctx = Context::new(2 * layers + 2, 0);
+        let wctx = Context::new(3 * layers + 2, 0);
         let ws: Vec<(Tensor<'_>, Tensor<'_>)> = (0..layers)
             .map(|_| {
                 (
@@ -157,10 +155,21 @@ pub fn run(
                 )
             })
             .collect();
+        // The routers' values as F32: ggml's reference for 2-3 tokens, where its BF16 matvec
+        // sums otherwise than its F32 one (the op computes the F32 one from the BF16 copy).
+        let wf: Vec<Tensor<'_>> = (0..layers)
+            .map(|_| wctx.new_tensor(types::F32, &[k, ne]))
+            .collect();
         wctx.alloc_tensors(gpu.buffer_type())
             .map_err(|e| e.to_string())?;
         for (l, (w, w2)) in ws.iter().enumerate() {
-            w.set_bytes(&bf16_bytes(&router_weight(sh.k, sh.n_expert, l)));
+            let rw = bf16_bytes(&router_weight(sh.k, sh.n_expert, l));
+            w.set_bytes(&rw);
+            let rf: Vec<f32> = rw
+                .chunks(2)
+                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+                .collect();
+            wf[l].set_f32(&rf);
             let v: Vec<f32> = noise(sh.k * 512, 2 + 2 * l as u64);
             w2.set_bytes(&bf16_bytes(&v.iter().map(|v| v * 0.04).collect::<Vec<_>>()));
         }
@@ -185,7 +194,8 @@ pub fn run(
                 let mut outs: Outs<'_> = Vec::new();
                 for (l, &(w, w2)) in ws.iter().enumerate() {
                     let sel = if vi == 0 {
-                        (ctx.mul_mat(w, x), None)
+                        // One token: ggml's BF16 matvec has the F32 one's bits (and is timed).
+                        (ctx.mul_mat(if nt == 0 { w } else { wf[l] }, x), None)
                     } else {
                         let (lg, ids, wts) = super::router_mv(ctx, w, x, top as i64, l);
                         (lg, Some((ids.as_output(), wts.as_output())))

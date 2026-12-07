@@ -73,7 +73,20 @@ __device__ __forceinline__ void pdl_trigger() {
 // Development variants (#1265, p.tune bits): bits 0-1 the selection (0 as before, 1 sorted, 2
 // keys), 4 new completion count, 8 early trigger, 16 no selection (diagnostic), 32 no count or
 // selection (diagnostic), 64 at most 40 registers (6 CTAs of 256 threads an SM).
-constexpr int T_SYNC = 4, T_EARLY = 8, T_NOSEL = 16, T_NOSYNC = 32, T_MB6 = 64;
+constexpr int T_SYNC = 4, T_EARLY = 8, T_NOSEL = 16, T_NOSYNC = 32, T_MB6 = 64, T_ACQREL = 128;
+
+// atom.add.acq_rel.gpu: the count releases this thread's writes and acquires the others'.
+__device__ __forceinline__ unsigned int count_acq_rel(unsigned int * a) {
+    unsigned int old;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;\n" : "=r"(old) : "l"(a) : "memory");
+#else
+    __threadfence();
+    old = atomicAdd(a, 1u);
+    __threadfence();
+#endif
+    return old;
+}
 
 // R expert rows per CTA, each by a group of bs threads (blockDim.x = R * bs, bs ggml's block size
 // for k_embd: 32-256, see the launcher). WB: the row's values are BF16 (p.wb), a pair per 32-bit
@@ -167,7 +180,17 @@ __global__ void __launch_bounds__(256 * R, MB / R) router_mv_kernel(legion_route
         }
         return;
     }
-    if (p.tune & T_SYNC) {
+    if ((p.tune & T_ACQREL) && R == 1) {
+        // Thread 0 holds the row's NT sums: it writes them and counts with release and acquire
+        // semantics (no separate fences); the barrier below passes the acquire on to the CTA.
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                p.logits[(int64_t) j * p.n_expert + row] = sumf[j];
+            }
+            last = count_acq_rel(&router_mv_done[p.slot]) == gridDim.x - 1;
+        }
+    } else if (p.tune & T_SYNC) {
         // Each row's thread 0 (holding its NT sums) writes and fences them; one barrier orders
         // them before thread 0's count (none for one row a CTA: thread 0 wrote them all).
         if (tid == 0 && live) {
@@ -201,7 +224,9 @@ __global__ void __launch_bounds__(256 * R, MB / R) router_mv_kernel(legion_route
     if (threadIdx.x == 0) {
         router_mv_done[p.slot] = 0;
     }
-    __threadfence();
+    if (!(p.tune & T_ACQREL) || R != 1) {
+        __threadfence();
+    }
     if (p.tune & T_NOSEL) {
         return;
     }
@@ -219,11 +244,11 @@ __global__ void __launch_bounds__(256 * R, MB / R) router_mv_kernel(legion_route
             }
             continue;
         }
-        if constexpr (SEL == 2) {
+        if constexpr (SEL == 2 || SEL == 3) {
             if (p.n_expert <= 256) {
-                router_select::topk_weights_warp_keys<8, true>(l, p.n_expert, p.k, ids, wts, lane);
+                router_select::topk_weights_warp_keys<8, true, SEL == 3>(l, p.n_expert, p.k, ids, wts, lane);
             } else {
-                router_select::topk_weights_warp_keys<16, true>(l, p.n_expert, p.k, ids, wts, lane);
+                router_select::topk_weights_warp_keys<16, true, SEL == 3>(l, p.n_expert, p.k, ids, wts, lane);
             }
             continue;
         }
@@ -265,6 +290,8 @@ int launch_sel(const legion_router_mv * p, int bs, cudaStream_t s) {
             return launch_mb<WB, R, 1>(p, bs, s);
         case 2:
             return launch_mb<WB, R, 2>(p, bs, s);
+        case 3:
+            return launch_mb<WB, R, 3>(p, bs, s);
         default:
             return launch_mb<WB, R, 0>(p, bs, s);
     }

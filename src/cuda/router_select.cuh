@@ -210,7 +210,9 @@ __device__ __forceinline__ void topk_weights_warp_sorted(const float * l, int n_
 // The same with 32-bit keys and no sort (half the registers): each round takes the lane's
 // largest key, the warp's largest of those (redux.sync), then the lowest id holding it (the
 // lane's lowest slot with that key, redux.sync), and the winner zeroes that slot.
-template <int PER, bool CG>
+// BALLOT: the round's winning lane, when one lane alone holds the largest key (a ballot), writes
+// the id itself and the second reduction runs only on ties.
+template <int PER, bool CG, bool BALLOT = false>
 __device__ __forceinline__ void topk_weights_warp_keys(const float * l, int n_expert, int k, int32_t * ids,
                                                        float * w, int lane) {
     static_assert(PER == 8 || PER == 16, "PER");
@@ -247,9 +249,28 @@ __device__ __forceinline__ void topk_weights_warp_keys(const float * l, int n_ex
         for (int i = PER - 1; i >= 0; i--) {
             slot = c[i] == m ? i : slot;
         }
-        const uint32_t e = __reduce_min_sync(0xffffffffu, slot < PER ? lane + 32 * slot : 0xffffffffu);
-        if (lane == 0) {
-            ids[r] = (int32_t) e;
+        uint32_t e;
+        if constexpr (BALLOT) {
+            const uint32_t holders = __ballot_sync(0xffffffffu, t[0] == m);
+            if (__popc(holders) == 1) {
+                // Only the holder needs the id: it writes it and pops below.
+                e = lane + 32 * slot;
+                if (t[0] == m) {
+                    ids[r] = (int32_t) e;
+                } else {
+                    e = 0xffffffffu;
+                }
+            } else {
+                e = __reduce_min_sync(0xffffffffu, slot < PER ? lane + 32 * slot : 0xffffffffu);
+                if (lane == 0) {
+                    ids[r] = (int32_t) e;
+                }
+            }
+        } else {
+            e = __reduce_min_sync(0xffffffffu, slot < PER ? lane + 32 * slot : 0xffffffffu);
+            if (lane == 0) {
+                ids[r] = (int32_t) e;
+            }
         }
         if (lane == r) {
             pick = __uint_as_float((m & 0x80000000u) ? (m & 0x7fffffffu) : ~m);

@@ -25,8 +25,21 @@ pub mod bench;
 mod tests;
 
 /// Development variants of the kernel (#1265): `tune` bits and rows per CTA, read at each launch.
-static TUNE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static TUNE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static ROWS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+fn tune() -> i32 {
+    let t = TUNE.load(Ordering::Relaxed);
+    if t >= 0 {
+        return t;
+    }
+    let t = std::env::var("LEGION_ROUTER_TUNE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    TUNE.store(t, Ordering::Relaxed);
+    t
+}
 
 #[doc(hidden)]
 pub fn set_tune(tune: i32, rows: i32) {
@@ -346,7 +359,7 @@ unsafe fn cuda_router_mv(
             n_tok: x.ne[1] as i32,
             slot: crate::ggml::external_params(dst)[0],
             wb: i32::from(wb),
-            tune: TUNE.load(Ordering::Relaxed),
+            tune: tune(),
             rows: ROWS.load(Ordering::Relaxed),
         };
         match legion_router_mv_launch(&p, stream) {
