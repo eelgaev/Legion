@@ -23,8 +23,15 @@ pub(super) struct ChatFormat {
     /// Qwen3-Coder format, which strict tools constrain; `None`: strict is not enforced.
     strict_tools: Option<(u32, u32)>,
     /// Control tokens the detokenizer prints so the parsers can read them (Inkling-2's and
-    /// Muse Glimmer's message markup); empty for the other formats.
+    /// Muse Glimmer's message markup); empty for the other formats ([`Self::shown_for`]).
     shown: Vec<u32>,
+    /// The `<think>` and `</think>` tokens, printed only for a reply with a reasoning parser
+    /// and only where they open or close its reasoning ([`Self::think_tags`]); some files mark
+    /// them control tokens (Qwen4-35B-A3B's GGUF, where Flash-Next's has them user-defined).
+    think_tags: Option<(u32, u32)>,
+    /// The `<tool_call>` and `</tool_call>` tokens present, printed only for a reply with a
+    /// tool parser ([`Self::shown_for`]).
+    tool_tags: Vec<u32>,
     /// Every reply is framed in markup the tool parser takes out, so it runs without tools
     /// too (Inkling-2, Muse Glimmer).
     framed: bool,
@@ -81,6 +88,8 @@ impl ChatFormat {
                 not_stop: Vec::new(),
                 strict_tools: None,
                 shown,
+                think_tags: None,
+                tool_tags: Vec::new(),
                 framed: true,
                 qwen_think: false,
                 think: Marks::tags(tok, inkling::THINKING, inkling::END, inkling::END),
@@ -102,6 +111,8 @@ impl ChatFormat {
                 not_stop: tok.token_id(muse::EOM).into_iter().collect(),
                 strict_tools: None,
                 shown,
+                think_tags: None,
+                tool_tags: Vec::new(),
                 framed: true,
                 qwen_think: false,
                 think: Marks::messages(tok, muse::START, muse::MESSAGE, "to=self", muse::EOM),
@@ -178,9 +189,11 @@ impl ChatFormat {
             extra_stop_tokens,
             not_stop: Vec::new(),
             strict_tools,
-            // Some files mark the tags control tokens (Qwen4-35B-A3B's GGUF, where Flash-Next's
-            // has them user-defined): the parsers still have to see them.
-            shown: ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+            shown: Vec::new(),
+            think_tags: (reasoning.0 == "<think>")
+                .then(|| tok.token_id("<think>").zip(tok.token_id("</think>")))
+                .flatten(),
+            tool_tags: ["<tool_call>", "</tool_call>"]
                 .into_iter()
                 .filter_map(|t| tok.token_id(t))
                 .collect(),
@@ -229,9 +242,26 @@ impl ChatFormat {
         self.qwen_think && prompt.trim_end().ends_with(self.reasoning.1)
     }
 
-    /// Control tokens the detokenizer must print for this format's parsers.
-    pub(super) fn shown(&self) -> &[u32] {
-        &self.shown
+    /// Control tokens the detokenizer prints for a reply with a reasoning parser (`reasoning`)
+    /// and a tool parser (`tools`): the format's markup, the `<think>` tags for the reasoning
+    /// parser (only where they open or close the reasoning, [`Self::think_tags`]) and the
+    /// `<tool_call>` tags for the tool parser. Tags of a parser that does not run stay hidden.
+    pub(super) fn shown_for(&self, reasoning: bool, tools: bool) -> Vec<u32> {
+        let mut shown = self.shown.clone();
+        if reasoning && let Some((open, close)) = self.think_tags {
+            shown.extend([open, close]);
+        }
+        if tools {
+            shown.extend_from_slice(&self.tool_tags);
+        }
+        shown
+    }
+
+    /// The `<think>` and `</think>` tokens, when this format has them: a reply with a reasoning
+    /// parser prints a control-token one only where it opens or closes the reasoning, so a
+    /// stray one stays hidden as before ([`super::stream::TextSpec::think_tags`]).
+    pub(super) fn think_tags(&self) -> Option<(u32, u32)> {
+        self.think_tags
     }
 
     /// Whether the tool parser runs on every reply, tools or not (it also takes out the

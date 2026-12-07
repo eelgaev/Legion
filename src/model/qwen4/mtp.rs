@@ -209,6 +209,11 @@ impl Model {
             // No row gives an output (a prompt's take-in before its last piece): the head is
             // one layer, so its K/V rows are all the pass leaves behind.
             self.write_kv(&pass, il, x)?;
+            // A sparse head's indexer cache too, as its attention would write it: the rows'
+            // raw keys and the keys of the pools they complete, which later drafts score.
+            if sparse {
+                self.qsa_take_in(&pass, il, x)?;
+            }
             let mut graph = pass.graph.into_inner();
             // The attention inputs the pass does not read, allocated all the same: the step
             // fills them (as a dependency node's sources: the mask grows with the context).
