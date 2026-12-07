@@ -126,19 +126,33 @@ pub fn topk_ms(
     (ms, differ)
 }
 
+/// One layout of [`scores_dec`] in [`scores_dec_ms`]: tokens a CTA takes (0: the launcher's
+/// pick), best ms per call, entries whose bits differ from ggml's chain, from the CPU rule, and
+/// from the one-token-a-CTA layout (#1245's kernel).
+#[cfg(feature = "cuda")]
+pub struct ScoresDecRun {
+    pub tpc: i32,
+    pub ms: f64,
+    pub differ_chain: usize,
+    pub differ_cpu: usize,
+    pub differ_tpc1: usize,
+}
+
 /// [`scores_dec`] against ggml's chain on `backend` for a decode step of `ng` tokens over
-/// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245): F16 keys in an indexer-cache
-/// layout (raw and pooled halves, each pool's key in its last member's row, 64-row blocks in a
-/// scrambled order), token `t` seeing all but its last `t * 7` pools. Returns the best ms per
-/// call of the chain and of the op over `reps` calls, the entries where the op's bits differ
-/// from the chain's, and where they differ from the CPU rule ([`score_dec_row`]).
+/// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245, #1251): F16 keys in an
+/// indexer-cache layout (raw and pooled halves, each pool's key in its last member's row, 64-row
+/// blocks in a scrambled order), token `t` seeing pools `t * 13 .. n_pool - t * 7` (every token
+/// another range, as an MTP verify step's tokens or a batch's sequences). Each of `tpcs` (tokens
+/// a CTA; the first should be 1) is run over `reps` calls. Returns the chain's best ms per call
+/// and the op's runs.
 #[cfg(feature = "cuda")]
 pub fn scores_dec_ms(
     backend: &mut Backend,
     n_pool: usize,
     ng: usize,
     reps: usize,
-) -> (f64, f64, usize, usize) {
+    tpcs: &[i32],
+) -> (f64, Vec<ScoresDecRun>) {
     use crate::ggml::ComputeAllocator;
     let (d, nh) = (128usize, 4usize);
     let blocks = (4 * n_pool).div_ceil(64) + 1;
@@ -154,7 +168,12 @@ pub fn scores_dec_ms(
     let q = noise(d * nh * ng, 22);
     let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
     let vis: Vec<i32> = (0..ng)
-        .flat_map(|t| [0, n_pool.saturating_sub(t * 7) as i32])
+        .flat_map(|t| {
+            [
+                (t * 13).min(n_pool) as i32,
+                n_pool.saturating_sub(t * 7) as i32,
+            ]
+        })
         .collect();
     let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
     let run = |backend: &mut Backend, fused: bool| -> (f64, Vec<f32>) {
@@ -204,15 +223,15 @@ pub fn scores_dec_ms(
         (ms, got)
     };
     let (chain_ms, chain) = run(backend, false);
-    let (op_ms, op) = run(backend, true);
-    let differ = chain
-        .iter()
-        .zip(&op)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    let differ = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count()
+    };
     // The CPU rule from the same F16 keys.
     let mut keyf = vec![0f32; d];
-    let mut cpu_differ = 0;
+    let mut cpu = vec![0f32; ng * n_pool];
     for t in 0..ng {
         let (first, end) = (vis[2 * t] as usize, vis[2 * t + 1] as usize);
         for j in 0..n_pool {
@@ -232,10 +251,26 @@ pub fn scores_dec_ms(
                 );
                 (s + 0.0) + bias[j]
             };
-            cpu_differ += (want.to_bits() != op[t * n_pool + j].to_bits()) as usize;
+            cpu[t * n_pool + j] = want;
         }
     }
-    (chain_ms, op_ms, differ, cpu_differ)
+    let mut runs = Vec::new();
+    let mut first: Option<Vec<f32>> = None;
+    for &tpc in tpcs {
+        set_scores_dec_tpc(tpc);
+        let (ms, op) = run(backend, true);
+        set_scores_dec_tpc(0);
+        let differ_tpc1 = first.as_deref().map_or(0, |f| differ(f, &op));
+        runs.push(ScoresDecRun {
+            tpc,
+            ms,
+            differ_chain: differ(&chain, &op),
+            differ_cpu: differ(&cpu, &op),
+            differ_tpc1,
+        });
+        first.get_or_insert(op);
+    }
+    (chain_ms, runs)
 }
 
 pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
