@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
+#[doc(hidden)]
+pub mod bench;
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +65,20 @@ pub const SLOTS: usize = 1024;
 
 /// Whether graphs built from now on may take the op ([`set_router_mv`]).
 static ON: AtomicBool = AtomicBool::new(true);
+
+/// Whether launches from now on signal their dependents once the sums are done
+/// ([`set_router_mv_early`]).
+static EARLY: AtomicBool = AtomicBool::new(true);
+
+/// Whether the op's kernel lets the kernels behind it launch once its sums are done
+/// (`griddepcontrol.launch_dependents`, as ggml's `mul_mat_vec_f` does; they still wait for the
+/// whole grid) and fences only the logits' writers before its completion count (#1242): on by
+/// default; `legion serve --no-router-mv-early` keeps the kernel before (dependents launch when
+/// it ends, every thread fences). The same outputs either way. Read at each launch, so a
+/// captured graph keeps the setting it was captured with.
+pub fn set_router_mv_early(on: bool) {
+    EARLY.store(on, Ordering::Relaxed);
+}
 
 /// Whether graphs built from now on run MoE routers of 1-3 tokens as one op ([`router_mv`]):
 /// on by default; `legion serve --no-router-mv` keeps ggml's matmul and the two selection ops
@@ -299,6 +315,7 @@ struct RouterMv {
     n_tok: i32,
     slot: i32,
     wb: i32,
+    early: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -332,6 +349,7 @@ unsafe fn cuda_router_mv(
             n_tok: x.ne[1] as i32,
             slot: crate::ggml::external_params(dst)[0],
             wb: i32::from(wb),
+            early: i32::from(EARLY.load(Ordering::Relaxed)),
         };
         match legion_router_mv_launch(&p, stream) {
             0 => Ok(()),

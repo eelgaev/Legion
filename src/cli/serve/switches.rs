@@ -383,6 +383,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// rows load while the kernel ahead still runs (#836). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_mv: bool,
+    /// Keep the one-op MoE router's kernel as before #1242: the kernels behind it launch when it
+    /// ends and every thread fences its logits. By default it lets them launch once its sums are
+    /// done (as ggml's mul_mat_vec_f does; they still wait for it to end) while its last CTA picks
+    /// the experts, and only the logits' writers fence: the same outputs. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_router_mv_early: bool,
     /// Keep a DeltaNet layer's BF16 alpha and beta gate projections in steps of 8 tokens (a
     /// one-user verify step) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
     /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does: the
@@ -1691,6 +1697,7 @@ impl SwitchArgs {
                 self.dense_mv_wide_chain.then_some(true)
             },
             router_mv: self.no_router_mv.then_some(false),
+            router_mv_early: self.no_router_mv_early.then_some(false),
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),

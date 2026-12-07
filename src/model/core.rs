@@ -106,7 +106,7 @@ pub mod route_rec;
 pub use legion_router::{on as legion_router_on, set_legion_router};
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
-pub(crate) mod router_mv;
+pub mod router_mv;
 pub use router_mv::set_router_mv;
 pub(crate) mod mmvq_glu;
 pub use mmvq_glu::set_mmvq_glu;

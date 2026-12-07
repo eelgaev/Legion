@@ -58,6 +58,55 @@ pub struct GdnBenchArgs {
     /// Row lengths of --ab, comma separated.
     #[arg(long, value_delimiter = ',', default_values_t = [5120])]
     ab_k: Vec<usize>,
+    /// The one-op MoE router of one token (#1242): ggml's matmul of its BF16 weight (logits
+    /// only) against the op's kernel as before #1242 and as now (`--no-router-mv-early`), each
+    /// followed by a BF16 [k, 512] matvec as in a decode step, for bits and time per layer in
+    /// captured stage graphs (--layers layers): Qwen4-35B-A3B's 256 experts of 2048 (top 8) and
+    /// Qwen3.8-Flash-Next's 512 of 2560 (top 10).
+    #[arg(long, conflicts_with_all = ["commit", "replay", "prompt", "ab"])]
+    router: bool,
+}
+
+#[cfg(feature = "cuda")]
+fn run_router(gpu: &mut legion::ggml::Backend, args: &GdnBenchArgs) -> anyhow::Result<()> {
+    use legion::model::core::router_mv::bench::{self, Shape};
+    let shapes = [
+        Shape {
+            k: 2048,
+            n_expert: 256,
+            top: 8,
+        },
+        Shape {
+            k: 2560,
+            n_expert: 512,
+            top: 10,
+        },
+    ];
+    let rows = bench::run(gpu, &shapes, args.layers, args.rounds).map_err(anyhow::Error::msg)?;
+    println!(
+        "{:<16} {:<6} {:>9} {:>9} {:>7}",
+        "experts x k", "kernel", "µs/layer", "vs ggml", "differ"
+    );
+    let (mut reference, mut differ) = (0.0, 0);
+    for r in &rows {
+        if r.variant == "ggml" {
+            reference = r.secs;
+        }
+        differ += r.differ;
+        println!(
+            "{:<16} {:<6} {:>9.2} {:>+9.2} {:>7}",
+            format!("{}x{}", r.shape.n_expert, r.shape.k),
+            r.variant,
+            r.secs * 1e6,
+            (r.secs - reference) * 1e6,
+            r.differ
+        );
+    }
+    let t = legion::ggml::stage_graph::stats::totals();
+    println!("stage graphs: {} runs, {} captures", t.runs, t.captures);
+    anyhow::ensure!(differ == 0, "{differ} values differ");
+    println!("logits equal to ggml's mul_mat_vec_f bits, ids and weights equal in both kernels");
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -101,7 +150,15 @@ pub fn run(args: GdnBenchArgs) -> anyhow::Result<()> {
     use legion::model::core::gdn_bench::{
         self as bench, Config, PROMPT_KERNELS, REPLAY_VARIANTS, VARIANTS,
     };
+    if args.router && std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_none() {
+        // SAFETY: before CUDA starts, as in `legion serve` (stage graphs capture ggml's
+        // segments themselves); nothing else reads the environment.
+        unsafe { std::env::set_var("GGML_CUDA_DISABLE_GRAPHS", "1") };
+    }
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
+    if args.router {
+        return run_router(&mut gpu, &args);
+    }
     if args.ab {
         return run_ab(&mut gpu, &args);
     }

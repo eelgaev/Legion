@@ -146,6 +146,9 @@ pub struct Switches {
     pub dense_mv_wide_chain: Option<bool>,
     /// MoE routers of 1-3 tokens as one op ([`crate::model::core::set_router_mv`]).
     pub router_mv: Option<bool>,
+    /// The router op's kernel signalling its dependents once its sums are done
+    /// ([`crate::model::core::router_mv::set_router_mv_early`]).
+    pub router_mv_early: Option<bool>,
     /// A DeltaNet layer's BF16 alpha and beta matmuls of 1-8 tokens as one op
     /// ([`crate::model::core::set_mvf_ab`]).
     pub mvf_ab: Option<bool>,
@@ -683,6 +686,7 @@ impl Switches {
             crate::model::dense_mv::set_wide_chain,
         );
         set(self.router_mv, core::set_router_mv);
+        set(self.router_mv_early, core::router_mv::set_router_mv_early);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);

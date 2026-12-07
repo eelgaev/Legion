@@ -30,6 +30,11 @@ struct legion_router_mv {
     // Nonzero: w holds the F32 weights' values as BF16 (all exact there), each widened back to
     // its F32 bits as it is loaded: the same products and sums from half the bytes (#836).
     int32_t wb;
+    // Nonzero (the default, #1242): the kernel's dependents may launch once its sums are done
+    // (griddepcontrol.launch_dependents, as ggml's mul_mat_vec_f signals), and only the threads
+    // that wrote logits fence them before the completion count. Zero: the kernel before #1242
+    // (dependents launch when it ends, every thread fences), for comparisons. The same outputs.
+    int32_t early;
 };
 
 int legion_router_mv_launch(const legion_router_mv * p, void * stream);
@@ -59,6 +64,12 @@ constexpr int MAX_TOK = 3;
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 }
 
@@ -127,6 +138,12 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
             ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
         }
     }
+    if (p.early) {
+        // The sums are done: the kernels behind may launch now and set up (and load what does
+        // not depend on this kernel) while the CTAs reduce and the last one selects; they still
+        // wait for the whole grid in griddepcontrol.wait.
+        pdl_trigger();
+    }
 
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
@@ -143,10 +160,17 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
     }
     if (tid < NT) {
         p.logits[(int64_t) tid * p.n_expert + row] = sumf[tid];
+        if (p.early) {
+            // Only the writers fence their logits before the count (as CUDA's threadfence
+            // reduction sample does); the barrier orders them before thread 0's atomic.
+            __threadfence();
+        }
     }
 
     // The last CTA to get here selects: all rows' logits are written and visible by then.
-    __threadfence();
+    if (!p.early) {
+        __threadfence();
+    }
     __syncthreads();
     if (tid == 0) {
         last = atomicAdd(&router_mv_done[p.slot], 1u) == gridDim.x - 1;
