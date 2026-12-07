@@ -23,7 +23,7 @@ pub enum GgufCommand {
         full: bool,
         /// For a safetensors checkpoint directory: its embedded MTP head as `--spec mtp`
         /// opens it, instead of the model.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "chat_template")]
         mtp: bool,
         /// Print `tokenizer.chat_template` verbatim and nothing else.
         #[arg(long, conflicts_with_all = ["json", "tensors", "full"])]
