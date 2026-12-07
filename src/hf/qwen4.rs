@@ -604,6 +604,11 @@ fn fused_experts(
 ) -> Result<(), String> {
     let (gu, down) = (s("mlp.experts.gate_up_proj"), s("mlp.experts.down_proj"));
     let (e, f, n) = (n_expert as usize, ff as usize, n_embd as usize);
+    if e == 0 || f == 0 || n == 0 {
+        return Err(format!(
+            "`{gu}`: fused experts need non-zero dimensions, got {e} experts of {f} x {n}"
+        ));
+    }
     for (src, want) in [(&gu, [e, 2 * f, n]), (&down, [e, n, f])] {
         let (_, t) = b.source(src)?;
         if t.shape != want || !matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
