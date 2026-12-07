@@ -32,6 +32,10 @@ pub(super) struct ChatFormat {
     /// The `<tool_call>` and `</tool_call>` tokens present, printed only for a reply with a
     /// tool parser ([`Self::shown_for`]).
     tool_tags: Vec<u32>,
+    /// Whether [`Self::think_tags`] and the tool tags print at all: only for the architectures
+    /// whose files mark them control tokens and need them read ([`TAG_ARCHS`],
+    /// [`Self::for_arch`]); every other model's replies stay as before.
+    show_tags: bool,
     /// Every reply is framed in markup the tool parser takes out, so it runs without tools
     /// too (Inkling-2, Muse Glimmer).
     framed: bool,
@@ -54,6 +58,11 @@ pub(super) struct ChatFormat {
 /// The architectures (`general.architecture`) whose replies after a closed think block have
 /// their content's leading whitespace trimmed: the Qwen ones.
 const QWEN_ARCHS: [&str; 3] = ["qwen35", "qwen35moe", "qwen4exp"];
+
+/// The architectures whose `<think>` and `<tool_call>` tags print for their parsers even where
+/// the vocabulary marks them control tokens: qwen4exp (Qwen4-35B-A3B's GGUF and safetensors;
+/// Flash-Next's vocabulary has them user-defined, so its replies do not change).
+const TAG_ARCHS: [&str; 1] = ["qwen4exp"];
 
 #[derive(Clone, Copy)]
 enum PromptReasoning {
@@ -90,6 +99,7 @@ impl ChatFormat {
                 shown,
                 think_tags: None,
                 tool_tags: Vec::new(),
+                show_tags: false,
                 framed: true,
                 qwen_think: false,
                 think: Marks::tags(tok, inkling::THINKING, inkling::END, inkling::END),
@@ -113,6 +123,7 @@ impl ChatFormat {
                 shown,
                 think_tags: None,
                 tool_tags: Vec::new(),
+                show_tags: false,
                 framed: true,
                 qwen_think: false,
                 think: Marks::messages(tok, muse::START, muse::MESSAGE, "to=self", muse::EOM),
@@ -201,6 +212,7 @@ impl ChatFormat {
             stray_close: think.as_ref().map(Marks::open_close),
             think,
             qwen_think: false,
+            show_tags: false,
             stop_on_close: false,
         }
     }
@@ -231,6 +243,7 @@ impl ChatFormat {
             && self.reasoning.0 == "<think>"
             && matches!(self.prompt_reasoning, PromptReasoning::FromPrompt)
             && !self.framed;
+        self.show_tags = arch.is_some_and(|a| TAG_ARCHS.contains(&a));
         self
     }
 
@@ -248,10 +261,10 @@ impl ChatFormat {
     /// `<tool_call>` tags for the tool parser. Tags of a parser that does not run stay hidden.
     pub(super) fn shown_for(&self, reasoning: bool, tools: bool) -> Vec<u32> {
         let mut shown = self.shown.clone();
-        if reasoning && let Some((open, close)) = self.think_tags {
+        if reasoning && let Some((open, close)) = self.think_tags() {
             shown.extend([open, close]);
         }
-        if tools {
+        if tools && self.show_tags {
             shown.extend_from_slice(&self.tool_tags);
         }
         shown
@@ -261,7 +274,7 @@ impl ChatFormat {
     /// parser prints a control-token one only where it opens or closes the reasoning, so a
     /// stray one stays hidden as before ([`super::stream::TextSpec::think_tags`]).
     pub(super) fn think_tags(&self) -> Option<(u32, u32)> {
-        self.think_tags
+        self.think_tags.filter(|_| self.show_tags)
     }
 
     /// Whether the tool parser runs on every reply, tools or not (it also takes out the

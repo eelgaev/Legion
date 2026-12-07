@@ -433,9 +433,10 @@ fn trimmed_content_drops_only_its_leading_whitespace() {
 }
 
 /// A reply's `<think>`/`</think>` (control tokens, ids 0 and 1, when `control`) and `a`, `b`
-/// (ids 2 and 3) through a text state whose reasoning parser starts inside: the reasoning
-/// and the content it streams.
-fn think_reply(control: bool, ids: &[u32]) -> (String, String) {
+/// (ids 2 and 3) through a text state whose reasoning parser starts inside, its tags shown as
+/// the engine shows them for a model of architecture `arch`: the reasoning and the content it
+/// streams.
+fn think_reply(control: bool, arch: &str, ids: &[u32]) -> (String, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vocab.gguf");
     let tokens = ["<think>", "</think>", "a", "b"];
@@ -458,6 +459,7 @@ fn think_reply(control: bool, ids: &[u32]) -> (String, String) {
     }
     w.write(&path).unwrap();
     let tok = Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap();
+    let format = super::super::chat_format::ChatFormat::detect(&tok).for_arch(Some(arch));
     let (out, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let spec = TextSpec {
         grammar: false,
@@ -466,8 +468,8 @@ fn think_reply(control: bool, ids: &[u32]) -> (String, String) {
         tools: None,
         stop: StopMatcher::new(Vec::new()),
         logprobs: None,
-        shown: vec![0, 1],
-        think_tags: Some((0, 1)),
+        shown: format.shown_for(true, false),
+        think_tags: format.think_tags(),
         out,
     };
     let mut text = TextState::new(&tok, spec);
@@ -487,15 +489,36 @@ fn think_reply(control: bool, ids: &[u32]) -> (String, String) {
     (r, t)
 }
 
-/// A control-token `</think>` shows where it closes the reasoning; a stray `<think>` inside
-/// it or `</think>` after it stays hidden, as the detokenizer hides control tokens. Tags the
-/// vocabulary does not mark control always print, as before.
+/// qwen4exp: a control-token `</think>` shows where it closes the reasoning; a stray `<think>`
+/// inside it or `</think>` after it stays hidden, as the detokenizer hides control tokens.
+/// Tags the vocabulary does not mark control always print, as before.
 #[test]
 fn stray_control_think_tags_stay_hidden() {
     let ids = [2, 0, 3, 1, 2, 1, 3];
-    assert_eq!(think_reply(true, &ids), ("ab".into(), "ab".into()));
     assert_eq!(
-        think_reply(false, &ids),
+        think_reply(true, "qwen4exp", &ids),
+        ("ab".into(), "ab".into())
+    );
+    assert_eq!(
+        think_reply(false, "qwen4exp", &ids),
+        ("a<think>b".into(), "a</think>b".into())
+    );
+}
+
+/// Every other architecture (a Qwen3.5 file with control-token tags here) keeps the split it
+/// had: the control tags stay hidden, so the reasoning never closes.
+#[test]
+fn other_archs_keep_control_think_tags_hidden() {
+    let ids = [2, 0, 3, 1, 2, 1, 3];
+    for arch in ["qwen35", "qwen35moe", "gemma4", "glm5next"] {
+        assert_eq!(
+            think_reply(true, arch, &ids),
+            ("abab".into(), "".into()),
+            "{arch}"
+        );
+    }
+    assert_eq!(
+        think_reply(false, "qwen35", &ids),
         ("a<think>b".into(), "a</think>b".into())
     );
 }

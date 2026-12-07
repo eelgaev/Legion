@@ -354,16 +354,30 @@ fn qwen_tags_are_shown_for_their_parsers() {
         &["a", "<think>", "</think>", "<tool_call>", "</tool_call>"],
         "qwen4",
     );
-    let format = ChatFormat::detect(&tok);
+    let format = ChatFormat::detect(&tok).for_arch(Some("qwen4exp"));
     assert!(format.shown_for(false, false).is_empty());
     assert_eq!(format.shown_for(true, false), [1, 2]);
     assert_eq!(format.shown_for(false, true), [3, 4]);
     assert_eq!(format.shown_for(true, true), [1, 2, 3, 4]);
     assert_eq!(format.think_tags(), Some((1, 2)));
     let tok = tokenizer(&["a", "b"], "qwen4");
-    let format = ChatFormat::detect(&tok);
+    let format = ChatFormat::detect(&tok).for_arch(Some("qwen4exp"));
     assert!(format.shown_for(true, true).is_empty());
     assert_eq!(format.think_tags(), None);
+}
+
+/// Other architectures never print the tags: their replies stay as before.
+#[test]
+fn qwen_tags_stay_hidden_for_other_archs() {
+    let tok = tokenizer(
+        &["a", "<think>", "</think>", "<tool_call>", "</tool_call>"],
+        "qwen35",
+    );
+    for arch in [None, Some("qwen35"), Some("qwen35moe"), Some("glm5next")] {
+        let format = ChatFormat::detect(&tok).for_arch(arch);
+        assert!(format.shown_for(true, true).is_empty(), "{arch:?}");
+        assert_eq!(format.think_tags(), None, "{arch:?}");
+    }
 }
 
 /// Gemma 4's reasoning is its channel: no `<think>` tags are shown for it.
@@ -380,7 +394,7 @@ fn gemma_has_no_think_tags() {
         ],
         "qwen2",
     );
-    let format = ChatFormat::detect(&tok);
+    let format = ChatFormat::detect(&tok).for_arch(Some("qwen4exp"));
     assert_eq!(format.think_tags(), None);
     assert!(format.shown_for(true, false).is_empty());
 }
