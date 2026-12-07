@@ -566,7 +566,9 @@ fn moe(
         vec![n_embd, n_expert],
         |x| x,
     )?;
-    if b.has(&s("mlp.experts.gate_up_proj")) {
+    // The per-expert layout wins when it is there, so a checkpoint that also carries fused
+    // copies loads as it did before; the fused one is used only when it is the only one.
+    if b.has(&s("mlp.experts.gate_up_proj")) && !b.has(&s("mlp.experts.0.gate_proj.weight")) {
         fused_experts(b, s, d, n_embd, n_expert, ff)?;
     } else {
         per_expert(b, s, d, n_embd, n_expert, ff)?;
@@ -609,7 +611,10 @@ fn fused_experts(
             "`{gu}`: fused experts need non-zero dimensions, got {e} experts of {f} x {n}"
         ));
     }
-    for (src, want) in [(&gu, [e, 2 * f, n]), (&down, [e, n, f])] {
+    let f2 = f
+        .checked_mul(2)
+        .ok_or_else(|| format!("`{gu}`: expert size {f} is too large"))?;
+    for (src, want) in [(&gu, [e, f2, n]), (&down, [e, n, f])] {
         let (_, t) = b.source(src)?;
         if t.shape != want || !matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
             return Err(format!(
