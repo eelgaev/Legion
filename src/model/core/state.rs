@@ -40,6 +40,9 @@ pub struct KvRing {
     pub blocks: usize,
     /// Rings (sequences at once).
     pub sets: usize,
+    /// The sliding-window layers' attention reads the rings in place (`--swa-ring-in-place`,
+    /// [`Self::in_place_span`], [`KvPool::ring_span`]) instead of gathering each window.
+    pub in_place: bool,
 }
 
 impl KvRing {
@@ -49,6 +52,7 @@ impl KvRing {
         Self {
             blocks: (window + step).div_ceil(KV_BLOCK) + 1,
             sets: sets.max(1),
+            in_place: false,
         }
     }
 
@@ -67,13 +71,18 @@ impl KvRing {
         self.blocks * KV_BLOCK
     }
 
-    /// These rings with blocks added until a ring's positions are whole attention spans
-    /// ([`ATTN_KV_PAD`]): `--swa-ring-in-place` reads a whole ring as the keys' span, and the
-    /// flash attention kernels want whole 256-key tiles.
+    /// These rings read in place (`--swa-ring-in-place`): the sliding-window layers of gather
+    /// attention over cells read every cell of each sequence's ring where it is
+    /// ([`KvPool::ring_span`]) instead of gathering its window in position order. No gathered
+    /// copy, but flash attention sums the keys in ring order, so outputs move by rounding.
+    /// Blocks are added until a ring's positions are whole attention spans ([`ATTN_KV_PAD`]):
+    /// a whole ring is the keys' span, and the flash attention kernels want whole 256-key
+    /// tiles.
     pub fn in_place_span(self) -> Self {
         let per = ATTN_KV_PAD as usize / KV_BLOCK;
         Self {
             blocks: self.blocks.next_multiple_of(per),
+            in_place: true,
             ..self
         }
     }
@@ -141,9 +150,6 @@ pub struct KvPool {
     /// Blocks per sequence slot when each sequence's blocks are one contiguous range (see
     /// [`Self::slot_span`]); 0 otherwise.
     slot_blocks: usize,
-    /// The sliding-window layers read their rings in place (`--swa-ring-in-place`,
-    /// [`Self::ring_span`]) instead of gathering their windows' cells.
-    ring_in_place: bool,
     /// Per layer index: the rotated key dimensions of a compact cache (#551), 0 for a plain one.
     /// A compact layer's `cache_k` holds per cell and kv head one granule of `head_dim + r`
     /// values, `[K rotated (r) | V not rotated | V rotated (r)]`, in the V type, and one pad
@@ -291,7 +297,7 @@ impl KvPool {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
         let tier = tier.filter(|t| host_blocks > 0 || t.alias.is_some());
-        let ctx = Context::new(6 * layers.len().max(1), 0);
+        let ctx = Context::new((3 + 2 * SPLIT_TIER_VIEWS / 16) * layers.len().max(1), 0);
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
@@ -356,11 +362,12 @@ impl KvPool {
                     }
                 }
             }
-            if ring_layers[il] {
+            if ring_layers[il] && ring.is_some_and(|r| r.in_place) {
                 // Rings read in place (`Self::ring_span`) view each ring tensor twice per run
                 // of sequences in consecutive rings (the view and its permute), every graph:
-                // room for 48 more views per layer in a meta buffer's pool (no memory).
-                for i in 0..3 {
+                // a meta buffer's pool of 16 views per tensor raised to [`SPLIT_TIER_VIEWS`]
+                // per ring tensor, as sequence slots' (no memory).
+                for i in 0..2 * (SPLIT_TIER_VIEWS / 16 - 1) {
                     ctx.new_tensor(types::I8, &[0])
                         .named(&format!("ring_view_room-{il}-{i}"));
                 }
@@ -446,7 +453,6 @@ impl KvPool {
             host: buft.is_host(),
             idx_dim,
             slot_blocks: 0,
-            ring_in_place: false,
             compact,
             k_only,
             views,
@@ -529,18 +535,9 @@ impl KvPool {
         self.slot_blocks = n;
     }
 
-    /// Whether the sliding-window layers read their rings in place (see
-    /// [`Self::set_ring_in_place`]).
+    /// Whether the sliding-window layers read their rings in place ([`KvRing::in_place_span`]).
     pub fn ring_in_place(&self) -> bool {
-        self.ring_in_place && self.ring.is_some()
-    }
-
-    /// Makes the sliding-window layers of gather attention over cells read their rings in
-    /// place ([`Self::ring_span`]), every position of a ring in ring order, instead of
-    /// gathering each window in position order: no gathered copy, but flash attention sums the
-    /// keys in another order, so the outputs move by rounding (`--swa-ring-in-place`).
-    pub fn set_ring_in_place(&mut self, on: bool) {
-        self.ring_in_place = on;
+        self.ring.is_some_and(|r| r.in_place)
     }
 
     /// Rings `first..first + n` ([`KvRing`]) of the ring layer `il` reads, in place: K and V

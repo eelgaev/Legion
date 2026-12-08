@@ -37,7 +37,7 @@ impl Model {
                 && !sh.rings.is_empty()
                 && pass.kv.is_ring(il)
             {
-                // Rings read in place (`KvPool::set_ring_in_place`): flash attention over
+                // Rings read in place (`KvRing::in_place_span`): flash attention over
                 // every cell of each sequence's ring, the window by the mask; one call per run
                 // of sequences in consecutive rings.
                 let m = ctx.cast(m, crate::ggml::types::F16);

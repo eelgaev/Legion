@@ -813,7 +813,6 @@ fn long_chunks_two_rings(
             Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 32, 3, 0, ring, Default::default())
                 .unwrap();
         exec.set_attention(Attention::Gather);
-        exec.set_ring_in_place(in_place);
         exec.capture_hidden(vec![n_layer - 1]);
         let mut tokens = Vec::new();
         let mut hidden = Vec::new();

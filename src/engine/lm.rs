@@ -1497,7 +1497,7 @@ pub struct LmConfig {
     /// tests of that path on one device.
     pub cell_gather: bool,
     /// The sliding-window layers' attention reads each sequence's ring in place instead of
-    /// gathering its window (`--swa-ring-in-place`, [`KvPool::set_ring_in_place`]): gather
+    /// gathering its window (`--swa-ring-in-place`, [`KvRing::in_place_span`]): gather
     /// attention over cells (tensor parallelism) with an F16 cache only. Outputs move by
     /// rounding (the keys are summed in ring order).
     pub swa_ring_in_place: bool,
@@ -5400,7 +5400,6 @@ impl LmEngine {
         } else {
             cfg.attention
         });
-        exec.set_ring_in_place(ring_in_place);
         // Verify steps write up to k positions past the context.
         exec.set_max_seq_tokens(cfg.ctx_size + spec_k);
         // The expert cache's work after a target step runs beside the next draft pass, and

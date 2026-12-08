@@ -121,6 +121,7 @@ fn in_place_rings_are_whole_spans() {
     let p = r.in_place_span();
     assert_eq!((p.positions(), p.sets), (1792, 4));
     assert!(p.holds(1024, 512));
+    assert!(p.in_place && !r.in_place);
     assert_eq!(p.in_place_span(), p);
 }
 
@@ -130,7 +131,11 @@ fn in_place_rings_are_whole_spans() {
 #[test]
 fn ring_mask_opens_the_cells_of_the_window() {
     use crate::model::core::ring_mask_row;
-    let ring = KvRing { blocks: 2, sets: 1 };
+    let ring = KvRing {
+        blocks: 2,
+        sets: 1,
+        in_place: true,
+    };
     let n = ring.positions();
     for (last, lo, hi) in [
         (2, 0, 3),

@@ -647,7 +647,7 @@ pub struct GroupShape {
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
-    /// Gather attention over cells with rings read in place ([`KvPool::set_ring_in_place`]):
+    /// Gather attention over cells with rings read in place ([`KvRing::in_place_span`]):
     /// each sequence's ring, whose positions the sliding-window layers read where they are.
     /// Empty otherwise.
     pub(crate) rings: Vec<u32>,
@@ -789,7 +789,7 @@ pub(crate) fn with_kv(
     if let Some(r) = kv.ring() {
         for (sh, g) in shape.iter_mut().zip(groups) {
             sh.ring = r.blocks;
-            if kv.ring_in_place() && sh.table == 0 {
+            if r.in_place && sh.table == 0 {
                 sh.rings = g.seqs.iter().map(|s| s.ring as u32).collect();
             }
         }
@@ -1265,6 +1265,7 @@ impl<'a> Inputs<'a> {
             let ring = KvRing {
                 blocks: sh.ring,
                 sets: 1,
+                in_place: false,
             };
             for s in &g.seqs {
                 for (i, &t) in s.tokens.iter().enumerate() {
@@ -1334,6 +1335,7 @@ impl<'a> Inputs<'a> {
                         let r = KvRing {
                             blocks: sh.ring,
                             sets: 1,
+                            in_place: false,
                         };
                         let t: Vec<i32> = (g.seqs.iter())
                             .flat_map(|s| (0..sh.ring).map(move |i| r.block(s.ring, i) as i32))
@@ -1451,6 +1453,7 @@ impl<'a> Inputs<'a> {
                 let r = KvRing {
                     blocks: sh.ring,
                     sets: 1,
+                    in_place: false,
                 };
                 let n_swa = sm.ne()[0] as usize;
                 let per_seq = rt.ne()[0] as usize / sh.n_seqs;
