@@ -2331,7 +2331,7 @@ fn fit_tp_slots(
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let n_dev = layout.tp_devices.len().max(1);
     if hbm_slot == 0 && lend == 0 && !(spilled && matches!(tier, TpTier::Auto(_))) {
-        return Err(LoadError::Device(format!(
+        return Err(LoadError::NoRoom(format!(
             "--kv-slots: no room for {ROUND} blocks of KV cache per sequence on the GPUs next to \
              {:.1} GiB of compute buffers per GPU; lower --max-seqs",
             gib(compute)
@@ -2340,7 +2340,7 @@ fn fit_tp_slots(
     if host > 0 {
         match &tier {
             TpTier::Off => {
-                return Err(LoadError::Device(format!(
+                return Err(LoadError::NoRoom(format!(
                     "--kv-slots: {n_seqs} slots of {} tokens need {:.1} GiB of KV cache per GPU, \
                      the GPUs have room for {:.1} GiB, and there is no host tier \
                      (--kv-host-tokens 0 or --kv-cache-tokens without it); lower --ctx-size or \
