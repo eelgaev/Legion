@@ -21,7 +21,7 @@
 //!
 //! On by default where packing runs; `--no-qsa-pool-gen` keeps the host's tables.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::ggml::Tensor;
 
@@ -29,10 +29,17 @@ use crate::ggml::Tensor;
 mod tests;
 
 static ON: AtomicBool = AtomicBool::new(true);
+static HOST_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Turns the device-built pool tables on or off (`--no-qsa-pool-gen`; on by default).
 pub fn set_pool_gen(on: bool) {
     ON.store(on, Ordering::Relaxed);
+}
+
+/// How many device builds fell back to the host's tables since start (a failed kernel launch);
+/// the bench checks it so host tables are never reported as device-built.
+pub fn host_fallbacks() -> usize {
+    HOST_FALLBACKS.load(Ordering::Relaxed)
 }
 
 /// Whether [`super::PinnedIo::write_pools`] builds the tables on the device.
@@ -201,7 +208,7 @@ mod cuda {
     use std::ffi::c_void;
     use std::sync::Once;
 
-    use super::{Gen, THREADS};
+    use super::{Gen, HOST_FALLBACKS, THREADS};
 
     /// `PoolArgs` of `src/cuda/input_pack.cu`.
     #[repr(C)]
@@ -286,6 +293,7 @@ mod cuda {
         }
         // SAFETY: no arguments.
         unsafe { cudaGetLastError() };
+        HOST_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         WARN.call_once(|| {
             tracing::warn!(
                 error = e,

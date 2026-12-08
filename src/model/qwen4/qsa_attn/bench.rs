@@ -322,6 +322,8 @@ pub fn pool_tables_ms(
     };
     let mut best = [f64::INFINITY; 2];
     let mut built = false;
+    // A failed kernel launch falls back to host tables inside the build: count those too.
+    let fallbacks = pools::host_fallbacks();
     for _ in 0..reps.max(2) {
         for (k, gen_) in [false, true].into_iter().enumerate() {
             let (ms, b) = pass(&mut io, backend, gen_);
@@ -335,6 +337,11 @@ pub fn pool_tables_ms(
     bias.set_f32(&vec![-7.0; n_pool]);
     let (_, last) = pass(&mut io, backend, true);
     assert!(built && last, "the device did not build the pool tables");
+    assert_eq!(
+        pools::host_fallbacks(),
+        fallbacks,
+        "the pool table kernel failed to launch: host tables, not device-built"
+    );
     let (c, i, b) = pools::host(&seqs, kpool, block, n_pool, sentinel, pad);
     let got_b = bias.to_f32();
     let differ = (cells.to_i32().iter().zip(&c))
