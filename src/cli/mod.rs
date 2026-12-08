@@ -33,6 +33,7 @@ mod nvfp4_mvq_bench;
 mod nvfp4_once_bench;
 mod paged_qm_bench;
 mod paged_split_bench;
+mod q40_wmma_bench;
 mod q4k_head_bench;
 mod q4k_mv_bench;
 mod q8_group_check;
@@ -147,6 +148,9 @@ enum Command {
     /// Check and time the 2-8-column quantized matmul op against ggml's MMVQ (development).
     #[command(hide = true)]
     QSmallMBench(q_small_m_bench::QSmallMBenchArgs),
+    /// Time the Q4_0 tensor-core matmul op against ggml's MMVQ/MMQ at 1-64 columns (development).
+    #[command(hide = true)]
+    Q40WmmaBench(q40_wmma_bench::Q40WmmaBenchArgs),
     /// Check and time the one-column Q8_0 draft LM head op against ggml's mmvq (development).
     #[command(hide = true)]
     Q8HeadBench(q8_head_bench::Q8HeadBenchArgs),
@@ -283,6 +287,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::DenseMvBench(args) => dense_mv_bench::run(args),
         Command::Q8MvBench(args) => q8_mv_bench::run(args),
         Command::QSmallMBench(args) => q_small_m_bench::run(args),
+        Command::Q40WmmaBench(args) => q40_wmma_bench::run(args),
         Command::Q8HeadBench(args) => q8_head_bench::run(args),
         Command::HcMixBench(args) => hc_mix_bench::run(args),
         Command::HcDownBench(args) => hc_down_bench::run(args),
