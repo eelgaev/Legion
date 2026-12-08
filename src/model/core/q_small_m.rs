@@ -61,7 +61,7 @@ static MV: ExternalOp = ExternalOp {
 };
 
 /// The weight types the op takes, in the kernel table's order (`src/cuda/q_small_m.cu`).
-pub const TYPES: [ffi::ggml_type; 7] = [
+pub const TYPES: [ffi::ggml_type; 8] = [
     types::Q4_K,
     types::Q5_K,
     types::Q6_K,
@@ -69,6 +69,7 @@ pub const TYPES: [ffi::ggml_type; 7] = [
     types::Q8_0,
     types::IQ4_NL,
     types::Q3_K,
+    types::Q4_0,
 ];
 
 /// Fewest columns the op takes: one column stays on ggml's MMVQ.
@@ -81,6 +82,23 @@ pub const MAX_COLS: i64 = 8;
 /// warp, `-R` the kernel `mv_cta` (ggml's own CTA layout) with `R` rows a CTA.
 pub const VARIANTS: [i32; 5] = [1, 2, 4, -4, -8];
 
+/// Q4_0's own variant (#1359, kernel `mv40`): 8 lanes a row, 4 rows a warp, each lane's 8
+/// blocks of a step read as nine 16-byte loads; 2 to [`Q40_MAX_COLS`] columns.
+pub const Q40_WIDE: i32 = 16;
+
+/// Most columns of [`Q40_WIDE`] (ggml's 4 warps a row up to 4 columns).
+pub const Q40_MAX_COLS: i64 = 4;
+
+/// The variants the op has for a weight of type `ty` at `n` columns: [`VARIANTS`], and
+/// [`Q40_WIDE`] for Q4_0 up to [`Q40_MAX_COLS`].
+pub fn variants_for(ty: ffi::ggml_type, n: i64) -> Vec<i32> {
+    let mut v = VARIANTS.to_vec();
+    if ty == types::Q4_0 && n <= Q40_MAX_COLS {
+        v.push(Q40_WIDE);
+    }
+    v
+}
+
 /// Bytes of a Q8_1 block: the half2 (d, sum), 32 int8.
 const Q8_1_BYTES: usize = 36;
 
@@ -92,6 +110,7 @@ const QK8_1: usize = 32;
 const NW: i64 = 4;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static Q40: AtomicBool = AtomicBool::new(false);
 static WIDE: AtomicBool = AtomicBool::new(false);
 
 /// The variant ([`VARIANTS`]) of graphs built from now on, 0 for the default choice
@@ -102,6 +121,12 @@ static FORCED_R: AtomicI32 = AtomicI32::new(0);
 /// --q-small-m`; off by default, ggml's kernels).
 pub fn set_q_small_m(on: bool) {
     ON.store(on, Ordering::Relaxed);
+}
+
+/// Sets whether graphs built from now on run Q4_0 matmuls of 2-4 columns on a V100 on the op's
+/// Q4_0 kernel ([`Q40_WIDE`]; `legion serve --q40-mv`), whatever [`set_q_small_m`] says.
+pub fn set_q40(on: bool) {
+    Q40.store(on, Ordering::Relaxed);
 }
 
 /// Sets whether graphs built from now on also run steps of up to [`MAX_COLS`] columns that
@@ -120,7 +145,7 @@ pub fn force_variant(r: Option<i32>) -> bool {
             FORCED_R.store(0, Ordering::Relaxed);
             true
         }
-        Some(r) if VARIANTS.contains(&r) => {
+        Some(r) if VARIANTS.contains(&r) || r == Q40_WIDE => {
             FORCED_R.store(r, Ordering::Relaxed);
             true
         }
@@ -156,6 +181,7 @@ pub fn variant(ty: ffi::ggml_type, n: i64) -> i32 {
             4 | 5 => -4,
             _ => 4,
         },
+        0 if ty == types::Q4_0 && n <= Q40_MAX_COLS => Q40_WIDE,
         0 if n >= 8 => 2,
         0 => -4,
         r => r,
@@ -176,8 +202,12 @@ pub fn max_cols(ty: ffi::ggml_type) -> i64 {
 /// weight in the memory of a compute capability 7.0 GPU (not host memory, not split), and a
 /// column count up to [`max_cols`].
 pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
-    ON.load(Ordering::Relaxed)
-        && cfg!(feature = "cuda")
+    let on = if w.ty() == types::Q4_0 {
+        (Q40.load(Ordering::Relaxed) && q40_fits(w, x.ne()[1])) || ON.load(Ordering::Relaxed)
+    } else {
+        ON.load(Ordering::Relaxed)
+    };
+    on && cfg!(feature = "cuda")
         && fits(w, x)
         && x.ne()[1] <= max_cols(w.ty())
         && !w.is_host()
@@ -212,6 +242,19 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && (MIN_COLS..=MAX_COLS).contains(&n)
 }
 
+/// Whether [`Q40_WIDE`] takes a Q4_0 `w` at `n` columns: 2 to [`Q40_MAX_COLS`], `k` a multiple
+/// of 256 (whole 8-block groups), rows and data 16-byte aligned.
+pub fn q40_fits(w: Tensor<'_>, n: i64) -> bool {
+    // SAFETY: a valid tensor's data pointer (null before allocation: not taken).
+    let data = unsafe { (*w.raw()).data } as usize;
+    w.ty() == types::Q4_0
+        && (MIN_COLS..=Q40_MAX_COLS).contains(&n)
+        && w.ne()[0] % 256 == 0
+        && w.nb()[1].is_multiple_of(16)
+        && data != 0
+        && data.is_multiple_of(16)
+}
+
 /// Bytes of `n` columns of `k` values as Q8_1 blocks.
 fn q8_1_bytes(k: i64, n: i64) -> usize {
     (k as usize / QK8_1) * Q8_1_BYTES * n as usize
@@ -225,7 +268,10 @@ pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a>
     let floats = q8_1_bytes(k, n).div_ceil(4) as i64;
     let xq = ctx.external(&QUANTIZE, types::F32, [floats, 1, 1, 1], &[x]);
     // The variant, fixed in the node at build time (a launch reads nothing that changes).
-    let r = variant(w.ty(), n);
+    let mut r = variant(w.ty(), n);
+    if r == Q40_WIDE && !q40_fits(w, n) {
+        r = -4;
+    }
     ctx.external_with(&MV, types::F32, [w.ne()[1], n, 1, 1], &[w, xq], &[r])
 }
 
@@ -329,7 +375,7 @@ mod cuda {
     }
 
     /// Kernels of the table: the quantization, then the matvecs.
-    const KERNELS: usize = 1 + TYPES.len() * 7 * VARIANTS.len();
+    const KERNELS: usize = 1 + TYPES.len() * 7 * VARIANTS.len() + 3;
 
     /// ggml's warps a CTA for `n` columns (`calc_nwarps`, the kernels' `ggml_warps`).
     fn ggml_warps(n: i64) -> u32 {
@@ -378,6 +424,10 @@ mod cuda {
 
     /// The table index of the matvec for `ty`, `n` columns and variant `r`.
     pub(super) fn kernel_index(ty: ffi::ggml_type, n: i64, r: i32) -> Option<usize> {
+        if r == Q40_WIDE {
+            return (ty == types::Q4_0 && (MIN_COLS..=Q40_MAX_COLS).contains(&n))
+                .then(|| 1 + TYPES.len() * 7 * VARIANTS.len() + (n - 2) as usize);
+        }
         let t = type_index(ty)?;
         let ri = VARIANTS.iter().position(|&v| v == r)?;
         (MIN_COLS..=MAX_COLS)
@@ -443,8 +493,18 @@ mod cuda {
                 dst_ld: rows,
                 n: n as i32,
             };
-            // `mv`: NW warps of r rows; `mv_cta`: ggml's G warps over -r rows.
-            let (per_cta, block) = if r > 0 {
+            // `mv40`: NW warps of 4 rows; `mv`: NW warps of r rows; `mv_cta`: ggml's G warps
+            // over -r rows.
+            let (per_cta, block) = if r == Q40_WIDE {
+                (
+                    NW * 4,
+                    Dim3 {
+                        x: NW as u32 * 32,
+                        y: 1,
+                        z: 1,
+                    },
+                )
+            } else if r > 0 {
                 (
                     NW * i64::from(r),
                     Dim3 {

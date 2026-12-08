@@ -6,7 +6,7 @@
 //! both. Used by the hidden `legion q-small-m-bench` subcommand (a build tree's binary on the GPU
 //! box).
 
-use super::{MAX_COLS, MIN_COLS, VARIANTS, force_variant, ggml_mmvq_max, mul_mat};
+use super::{MAX_COLS, MIN_COLS, force_variant, ggml_mmvq_max, mul_mat, variants_for};
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, ffi, types};
 
 /// What [`run`] and [`check`] measure.
@@ -146,7 +146,11 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             for &cols in &cfg.cols {
                 // Variant 0 ggml, then the op in each variant.
                 let rs: Vec<i32> = std::iter::once(0)
-                    .chain(VARIANTS.iter().copied().filter(|_| op_cols(cols)))
+                    .chain(
+                        variants_for(ty, cols as i64)
+                            .into_iter()
+                            .filter(|_| op_cols(cols)),
+                    )
                     .collect();
                 let ctxs: Vec<Context> = rs
                     .iter()
@@ -224,15 +228,19 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
         for &(k, rows) in &cfg.shapes {
             check_shape(ty, k, rows)?;
             for &cols in cfg.cols.iter().filter(|&&c| op_cols(c)) {
+                // The weight allocated first: the Q4_0 kernel checks its address.
+                let wctx = Context::new(2, 0);
+                let w = wctx.new_tensor(ty, &[k as i64, rows as i64]);
+                wctx.alloc_tensors(gpu.buffer_type())
+                    .map_err(|e| e.to_string())?;
                 let ctx = Context::new(64, 64);
                 let x = ctx
                     .new_tensor(types::F32, &[k as i64, cols as i64])
                     .as_input();
-                let w = ctx.new_tensor(ty, &[k as i64, rows as i64]).as_input();
                 let reference = ctx.mul_mat(w, x).as_output();
                 let mut graph = ctx.new_graph(64);
                 graph.expand(reference);
-                let ops: Vec<Tensor<'_>> = VARIANTS
+                let ops: Vec<Tensor<'_>> = variants_for(ty, cols as i64)
                     .iter()
                     .map(|&r| {
                         force_variant(Some(r));

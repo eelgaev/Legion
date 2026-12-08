@@ -239,6 +239,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// can differ from the default.
     #[arg(long, help_heading = HEADING)]
     q_small_m_wide: bool,
+    /// Compute capability 7.0 GPUs (V100; no effect elsewhere): run Q4_0 matmuls of 2-4 tokens
+    /// (MTP verify steps of Gemma 4 QAT GGUFs) on Legion's Q4_0 matvec (16-byte weight loads,
+    /// 8 lanes a row) instead of ggml's mul_mat (quantize + mmvq). Same bits as ggml. Weights
+    /// split over a --tp meta device keep ggml's kernels (use --tp-per-gpu).
+    #[arg(long, help_heading = HEADING)]
+    q40_mv: bool,
     /// Compute capability 7.x GPUs (V100; no effect elsewhere), MTP draft passes of one
     /// sequence with a Q8_0 draft LM head: keep the head on ggml's mul_mat (quantize + mmvq)
     /// instead of Legion's one-column Q8_0 matvec op (the default there: ggml's bits, the head
@@ -1662,6 +1668,7 @@ impl SwitchArgs {
             q8_mv: self.draft_head_q8_mv.then_some(true),
             q_small_m: self.q_small_m.then_some(true),
             q_small_m_wide: self.q_small_m_wide.then_some(true),
+            q40_mv: self.q40_mv.then_some(true),
             q8_head: self.no_draft_head_mv.then_some(false),
             q8_head_pick: self.no_draft_head_pick.then_some(false),
             q8_row_mv: self.no_q8_group_row_mv.then_some(false),

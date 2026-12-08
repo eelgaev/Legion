@@ -12,7 +12,7 @@ use legion::model::core::q_small_m::{
 
 #[derive(Args)]
 pub struct QSmallMBenchArgs {
-    /// Weight types (q4_K, q5_K, q6_K, iq4_xs, q8_0, iq4_nl, q3_K), comma separated; default:
+    /// Weight types (q4_K, q5_K, q6_K, iq4_xs, q8_0, iq4_nl, q3_K, q4_0), comma separated; default:
     /// the dense 27B UD-Q4_K_XL's main four.
     #[arg(long, value_delimiter = ',')]
     types: Vec<String>,
@@ -106,6 +106,7 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
             "ggml".to_string()
         } else {
             match r.r {
+                legion::model::core::q_small_m::Q40_WIDE => "op q40".to_string(),
                 r if r > 0 => format!("op r{r}"),
                 r => format!("op c{}", -r),
             }

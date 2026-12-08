@@ -50,7 +50,7 @@ fn fits_takes_the_types_at_2_to_8_columns() {
     }
     // Another weight type, a 3D weight, a strided input, a non-F32 input.
     assert!(!fits(
-        ctx.new_tensor(types::Q4_0, &[5120, 64]),
+        ctx.new_tensor(ffi::ggml_type_GGML_TYPE_Q4_1, &[5120, 64]),
         col(5120, 4)
     ));
     assert!(!fits(ctx.new_tensor(types::F32, &[5120, 64]), col(5120, 4)));
@@ -88,6 +88,13 @@ fn variant_choice() {
         assert!(force_variant(Some(r)));
         assert_eq!(variant(types::Q4_K, 5), r);
     }
+    // Q4_0: its own kernel up to 4 columns, ggml's CTA layout over 4 rows above.
+    assert!(force_variant(None));
+    assert_eq!(variant(types::Q4_0, 2), Q40_WIDE);
+    assert_eq!(variant(types::Q4_0, 4), Q40_WIDE);
+    assert_eq!(variant(types::Q4_0, 5), -4);
+    assert!(force_variant(Some(Q40_WIDE)));
+    assert_eq!(variant(types::Q4_0, 3), Q40_WIDE);
     assert!(!force_variant(Some(3)));
     assert!(!force_variant(Some(8)));
     assert!(force_variant(None));
@@ -177,5 +184,26 @@ fn cpu_mul_mat_is_the_dequantized_product() {
             }
         }
         assert!(worst < 1e-5, "{} rel {worst:e}", crate::ggml::type_name(ty));
+    }
+}
+
+/// Q4_0's own kernel is a variant of Q4_0 at 2-4 columns only, and sits after the table's
+/// per-type kernels.
+#[test]
+fn q40_wide_variant_bounds() {
+    assert!(variants_for(types::Q4_0, 4).contains(&Q40_WIDE));
+    assert!(!variants_for(types::Q4_0, 5).contains(&Q40_WIDE));
+    assert!(!variants_for(types::Q4_K, 2).contains(&Q40_WIDE));
+    // Not allocated: no data pointer, so not taken.
+    let ctx = Context::new(4, 0);
+    let w = ctx.new_tensor(types::Q4_0, &[5376, 64]);
+    assert!(!q40_fits(w, 4));
+    #[cfg(feature = "cuda")]
+    {
+        let base = 1 + TYPES.len() * 7 * VARIANTS.len();
+        assert_eq!(cuda::kernel_index(types::Q4_0, 2, Q40_WIDE), Some(base));
+        assert_eq!(cuda::kernel_index(types::Q4_0, 4, Q40_WIDE), Some(base + 2));
+        assert_eq!(cuda::kernel_index(types::Q4_0, 5, Q40_WIDE), None);
+        assert_eq!(cuda::kernel_index(types::Q4_K, 2, Q40_WIDE), None);
     }
 }
