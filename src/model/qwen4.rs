@@ -2288,6 +2288,9 @@ impl Model {
         let (d, kpool) = (q.head_dim, q.kpool as i64);
         let n_pool = sh.n_pool as i64;
         let pooled = self.qsa_pool_keys(pass, il, gi)?;
+        // Only prompt groups may take the tensor-core scores (--qsa-scores-mma); decode and
+        // verify steps keep the exact ones.
+        let prompt = sh.n_tok > 1 && !sh.verify;
         let keys = || ctx.reshape_3d(ctx.get_rows(pooled, inp.pool_cells), d, 1, n_pool);
         // The exact scores read the F16 pool keys in place where they can (#1248).
         let exact_keys = || {
@@ -2313,7 +2316,7 @@ impl Model {
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, ng);
             let (k, c) = exact_keys();
-            let score = qsa_attn::scores_exact(ctx, qg, k, c, w, vis, inp.pool_bias);
+            let score = qsa_attn::scores_exact(ctx, qg, k, c, w, vis, inp.pool_bias, prompt);
             let n_top = n_pool.min(q.top_k as i64 / kpool);
             return Ok((score, qsa_attn::top_k(ctx, score, n_top)));
         }
@@ -2346,7 +2349,7 @@ impl Model {
         } else if own_top && qsa_attn::scores_exact_fit(q.n_head, d, ng) {
             // ggml's CUDA scores, mask and bias, bit for bit, in one op.
             let (k, c) = exact_keys();
-            qsa_attn::scores_exact(ctx, qg, k, c, w, inp.pool_vis, inp.pool_bias)
+            qsa_attn::scores_exact(ctx, qg, k, c, w, inp.pool_vis, inp.pool_bias, prompt)
         } else if own_top
             && crate::model::cluster_select::on_cuda()
             && qsa_attn::scores_dec_fit(q.n_head, d, ng, pooled)
@@ -2514,6 +2517,8 @@ impl Model {
         };
         let (qnb, es) = (iq.nb(), pass.pos.element_size());
         let ng = chunks.iter().map(|c| c.0 + c.1).max().unwrap_or(0) as i64;
+        // As in qsa_top: the tensor-core scores for prompt groups only.
+        let prompt = sh.n_tok > 1 && !sh.verify;
         // The first chunk's select makes the group's rows, each later one writes its rows over
         // them in place (no concat: the rows are written once).
         let mut rows: Option<Tensor<'a>> = None;
@@ -2526,7 +2531,7 @@ impl Model {
                 1.0 / (d as f32).sqrt(),
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, m);
-            let score = qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias);
+            let score = qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
             let top = qsa_attn::top_k(ctx, score, n_top);
             let tail = crate::model::core::cols(ctx, inp.tail_idxs, a, m);
             let pos = ctx.view_2d(pass.pos, [m, 1], m as usize * es, first * es);

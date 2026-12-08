@@ -1005,7 +1005,7 @@ fn scores_exact_case(
     let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
     let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
     let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
-    let op = scores_exact(&ctx, q, keys, None, w, vis, bias).as_output();
+    let op = scores_exact(&ctx, q, keys, None, w, vis, bias, false).as_output();
     let mask = pool_mask(&ctx, vis, n_pool);
     let reference = ctx
         .add(ctx.lightning_indexer(q, keys, w, mask), bias)
@@ -1055,8 +1055,8 @@ fn scores_exact_cells_match_f32_copy() {
     let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
     let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
     let copy = ctx.reshape_3d(ctx.get_rows(pooled, cells), d, 1, n_pool);
-    let a = scores_exact(&ctx, q, copy, None, w, vis, bias).as_output();
-    let b = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias).as_output();
+    let a = scores_exact(&ctx, q, copy, None, w, vis, bias, false).as_output();
+    let b = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false).as_output();
     let mut g = ctx.new_graph(32);
     g.expand(a);
     g.expand(b);
@@ -1478,4 +1478,27 @@ fn cpu_scores_dec_reads_cells_and_masks() {
             assert_eq!(got[t * n_pool as usize + j], want, "token {t} pool {j}");
         }
     }
+}
+
+/// `--qsa-scores-mma` asks for the tensor-core scores only for prompt groups with keys read
+/// through the cells: decode and verify steps (`prompt` false) keep the exact kernel (#1238).
+#[test]
+fn scores_exact_mma_only_for_prompts() {
+    let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 8i64, 70i64, 300i64);
+    let ctx = Context::new(32, 32);
+    let idx = ctx.new_tensor(types::F16, &[2 * d, rows]);
+    let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]);
+    let cells = ctx.new_tensor(types::I32, &[n_pool]);
+    let w = ctx.new_tensor(types::F32, &[nh, ng]);
+    let vis = ctx.new_tensor(types::I32, &[2, ng]);
+    let bias = ctx.new_tensor(types::F32, &[n_pool]);
+    // SAFETY: nodes of this live context.
+    let mma = |t: Tensor<'_>| unsafe { crate::ggml::external_params(&*t.raw())[1] };
+    set_scores_mma(true);
+    let decode = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false);
+    let prompt = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    set_scores_mma(false);
+    let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    assert_eq!((mma(decode), mma(prompt), mma(off)), (0, 1, 0));
 }

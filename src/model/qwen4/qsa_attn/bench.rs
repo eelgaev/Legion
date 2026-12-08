@@ -126,6 +126,19 @@ pub fn topk_ms(
     (ms, differ)
 }
 
+/// A multiplier coprime to `blocks` (from 7919 up): block b of a benched sequence sits in cache
+/// block (b * mult) % blocks, a permutation for every pool count.
+#[cfg(feature = "cuda")]
+fn block_mult(blocks: usize) -> usize {
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    (7919..).find(|&m| gcd(m, blocks) == 1).unwrap()
+}
+
 /// [`scores_dec`] against ggml's chain on `backend` for a decode step of `ng` tokens over
 /// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245): F16 keys in an indexer-cache
 /// layout (raw and pooled halves, each pool's key in its last member's row, 64-row blocks in a
@@ -143,15 +156,8 @@ pub fn scores_dec_ms(
     let (d, nh) = (128usize, 4usize);
     let blocks = (4 * n_pool).div_ceil(64) + 1;
     let rows = blocks * 64;
-    // Block b of the sequence sits in cache block (b * mult) % blocks, with mult coprime to
-    // `blocks` (from 7919 up) so the map stays a permutation for every pool count.
-    let gcd = |mut a: usize, mut b: usize| {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    };
-    let mult = (7919..).find(|&m| gcd(m, blocks) == 1).unwrap();
+    // Block b of the sequence sits in cache block (b * mult) % blocks.
+    let mult = block_mult(blocks);
     let cells: Vec<i32> = (0..n_pool)
         .map(|j| {
             let p = 4 * j + 3;
@@ -301,10 +307,11 @@ pub fn scores_prompt_ms(
     let (d, nh) = (128usize, 4usize);
     let blocks = (4 * n_pool).div_ceil(64) + 1;
     let rows = blocks * 64;
+    let mult = block_mult(blocks);
     let cells: Vec<i32> = (0..n_pool)
         .map(|j| {
             let p = 4 * j + 3;
-            (((p / 64) * 7919) % blocks * 64 + p % 64) as i32
+            (((p / 64) * mult) % blocks * 64 + p % 64) as i32
         })
         .collect();
     let cache = f16_bytes(&noise(2 * d * rows, 31));
@@ -324,19 +331,32 @@ pub fn scores_prompt_ms(
     }
     let run = |backend: &mut Backend, way: Way| -> (f64, Vec<f32>) {
         let ctx = Context::new(16, 16);
+        // Filled once, read by every timed run: outputs too, so no node is placed over them.
         let idx = ctx
             .new_tensor(types::F16, &[2 * d as i64, rows as i64])
-            .as_input();
+            .as_input()
+            .as_output();
         let pooled = ctx.view_2d(idx, [d as i64, rows as i64], idx.nb()[1], d * 2);
         let qt = ctx
             .new_tensor(types::F32, &[d as i64, nh as i64, ng as i64])
-            .as_input();
-        let ct = ctx.new_tensor(types::I32, &[n_pool as i64]).as_input();
+            .as_input()
+            .as_output();
+        let ct = ctx
+            .new_tensor(types::I32, &[n_pool as i64])
+            .as_input()
+            .as_output();
         let wt = ctx
             .new_tensor(types::F32, &[nh as i64, ng as i64])
-            .as_input();
-        let vt = ctx.new_tensor(types::I32, &[2, ng as i64]).as_input();
-        let bt = ctx.new_tensor(types::F32, &[n_pool as i64]).as_input();
+            .as_input()
+            .as_output();
+        let vt = ctx
+            .new_tensor(types::I32, &[2, ng as i64])
+            .as_input()
+            .as_output();
+        let bt = ctx
+            .new_tensor(types::F32, &[n_pool as i64])
+            .as_input()
+            .as_output();
         let copy = || ctx.reshape_3d(ctx.get_rows(pooled, ct), d as i64, 1, n_pool as i64);
         set_scores_mma(way == Way::Mma);
         let out = match way {
@@ -344,8 +364,8 @@ pub fn scores_prompt_ms(
                 let mask = pool_mask(&ctx, vt, n_pool as i64);
                 ctx.add(ctx.lightning_indexer(qt, copy(), wt, mask), bt)
             }
-            Way::Copy => scores_exact(&ctx, qt, copy(), None, wt, vt, bt),
-            Way::InPlace | Way::Mma => scores_exact(&ctx, qt, pooled, Some(ct), wt, vt, bt),
+            Way::Copy => scores_exact(&ctx, qt, copy(), None, wt, vt, bt, true),
+            Way::InPlace | Way::Mma => scores_exact(&ctx, qt, pooled, Some(ct), wt, vt, bt, true),
         }
         .as_output();
         set_scores_mma(false);

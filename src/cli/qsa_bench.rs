@@ -87,6 +87,10 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if !args.scores_prompt.is_empty() {
+        anyhow::ensure!(
+            args.tokens > 0,
+            "--scores-prompt needs --tokens of at least 1"
+        );
         let mut differ = 0;
         for &n in &args.scores_prompt {
             anyhow::ensure!(n >= 512, "--scores-prompt {n}: at least 512 pools");
