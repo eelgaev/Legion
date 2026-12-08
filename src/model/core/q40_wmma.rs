@@ -143,7 +143,7 @@ pub fn col_tiles(n: i64) -> i64 {
 }
 
 /// Whether the op computes `w @ x`: `w` a Q4_0 matrix (`[k, rows]`, rows `nb[1]` bytes apart, a
-/// multiple of 4), `k` a multiple of [`K_GROUP`], `rows` of [`ROW_TILE`], `x` a contiguous F32
+/// multiple of 8), `k` a multiple of [`K_GROUP`], `rows` of [`ROW_TILE`], `x` a contiguous F32
 /// `[k, n]` with `n` of [`MIN_COLS`] to [`MAX_COLS`].
 pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     let [k, rows, w2, w3] = w.ne();
@@ -164,7 +164,7 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && rows % ROW_TILE == 0
         && w.nb()[0] == crate::ggml::row_size(types::Q4_0, 32)
         && w.nb()[1] >= crate::ggml::row_size(types::Q4_0, k as usize)
-        && w.nb()[1] % 4 == 0
+        && w.nb()[1] % 8 == 0
         && (MIN_COLS..=MAX_COLS).contains(&n)
 }
 
@@ -314,7 +314,11 @@ mod cuda {
             shared: usize,
             stream: *mut c_void,
         ) -> i32;
+        fn cudaFuncSetAttribute(func: *const c_void, attr: i32, value: i32) -> i32;
     }
+
+    /// `cudaFuncAttributePreferredSharedMemoryCarveout`.
+    const CARVEOUT: i32 = 9;
 
     fn launch(
         kernel: usize,
@@ -324,6 +328,12 @@ mod cuda {
         stream: *mut c_void,
     ) -> Result<(), String> {
         let mut args = [(p as *mut Params).cast::<c_void>()];
+        if (1..=3).contains(&kernel) {
+            // The matmul: all of the SM's memory as shared memory, so two CTAs fit (a hint;
+            // ignored on failure).
+            // SAFETY: a kernel of the table.
+            unsafe { cudaFuncSetAttribute(legion_q40_wmma_kernels[kernel], CARVEOUT, 100) };
+        }
         // SAFETY: a kernel of the table taking `Params` by value, from the launch's copy of
         // `p`; its pointers are device memory of the stream's device (the node's).
         match unsafe {

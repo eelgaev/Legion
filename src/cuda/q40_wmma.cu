@@ -88,8 +88,10 @@ __device__ __forceinline__ void put_block(__half * t, __half d, const uint32_t q
 }
 
 template <int NT>
-__global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
+__global__ void __launch_bounds__(WARPS * 32, 2) mm(Params p) {
     __shared__ __align__(32) __half smem[WARPS * TILE];
+    // Each warp's group as read: 16 rows of 72 bytes (9 8-byte words each).
+    __shared__ __align__(16) uint2 raw[WARPS][16 * 9];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int rt = warp & 1, slice = warp >> 1;
     const int row0 = blockIdx.x * ROWS + rt * 16;
@@ -99,9 +101,17 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
     const int groups = (int)((long long)(blockIdx.y + 1) * all / p.splits);
     __half * tile = smem + warp * TILE;
 
-    // This lane's row and blocks.
+    // The loads: word i = lane + 32 m (m < 5, i < 144) is row i / 9, word i % 9 of the group,
+    // so a load instruction reads few rows' consecutive words.
+    const uint8_t * lsrc[5];
+#pragma unroll
+    for (int m = 0; m < 5; ++m) {
+        const int i = min(lane + 32 * m, 16 * 9 - 1);
+        lsrc[m] = p.w + (long long)(row0 + i / 9) * p.w_ld + (i % 9) * 8;
+    }
+    // This lane's row and blocks when dequantizing.
     const int lr = lane >> 1, lh = lane & 1;
-    const uint8_t * wrow = p.w + (long long)(row0 + lr) * p.w_ld + lh * 36;
+    const uint32_t * mine = reinterpret_cast<const uint32_t *>(&raw[warp][0]) + lr * 18 + lh * 9;
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NT];
 #pragma unroll
@@ -109,28 +119,34 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
         wmma::fill_fragment(acc[t], 0.0f);
     }
 
-    uint32_t nw[9];
+    uint2 nw[5];
     int g = gbeg + slice;
     if (g < groups) {
-        const uint32_t * src = reinterpret_cast<const uint32_t *>(wrow + (long long)g * 72);
 #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            nw[i] = __ldg(src + i);
+        for (int m = 0; m < 5; ++m) {
+            nw[m] = __ldg(reinterpret_cast<const uint2 *>(lsrc[m] + (long long)g * 72));
         }
     }
     for (; g < groups; g += SLICES) {
+        __syncwarp();
+#pragma unroll
+        for (int m = 0; m < 5; ++m) {
+            if (lane + 32 * m < 16 * 9) {
+                raw[warp][lane + 32 * m] = nw[m];
+            }
+        }
+        if (g + SLICES < groups) {
+#pragma unroll
+            for (int m = 0; m < 5; ++m) {
+                nw[m] = __ldg(
+                    reinterpret_cast<const uint2 *>(lsrc[m] + (long long)(g + SLICES) * 72));
+            }
+        }
+        __syncwarp();
         uint32_t w[9];
 #pragma unroll
         for (int i = 0; i < 9; ++i) {
-            w[i] = nw[i];
-        }
-        if (g + SLICES < groups) {
-            const uint32_t * src =
-                reinterpret_cast<const uint32_t *>(wrow + (long long)(g + SLICES) * 72);
-#pragma unroll
-            for (int i = 0; i < 9; ++i) {
-                nw[i] = __ldg(src + i);
-            }
+            w[i] = mine[i];
         }
         // Block 0: d at bytes 0-1, qs at 2-17; block 1: d at 18-19, qs at 20-35.
         uint32_t q0[4], q1[4];
@@ -140,7 +156,6 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
             q1[i] = w[5 + i];
         }
         const uint16_t d0b = w[0] & 0xFFFF, d1b = w[4] >> 16;
-        __syncwarp();
         put_block(tile + lr * LDT + lh * 64, *reinterpret_cast<const __half *>(&d0b), q0);
         put_block(tile + lr * LDT + lh * 64 + 32, *reinterpret_cast<const __half *>(&d1b), q1);
         __syncwarp();
