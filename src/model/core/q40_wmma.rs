@@ -104,7 +104,7 @@ pub fn splits(k: i64, rows: i64) -> i64 {
     match FORCED_SPLITS.load(Ordering::Relaxed) {
         0 => {
             let ctas = (rows / ROW_TILE).max(1);
-            let by_grid = TARGET_CTAS.div_ceil(ctas);
+            let by_grid = (TARGET_CTAS + ctas - 1) / ctas;
             let by_k = (k / K_GROUP / 8).max(1);
             by_grid.min(by_k).clamp(1, MAX_SPLITS)
         }
