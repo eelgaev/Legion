@@ -53,6 +53,10 @@ pub(crate) fn on() -> bool {
 /// take-in shapes at 4 sequences, #858), with some room.
 pub(crate) const RECENT: usize = 32;
 
+/// Kept graph computes back that count as active for [`co_init`] even before the last one: a
+/// few decode steps (verify, take-in, draft passes).
+const ACTIVE: u64 = 16;
+
 /// What re-initializing a kept graph takes, without the graph itself.
 struct Entry {
     graph: NonNull<ffi::ggml_cgraph>,
@@ -125,6 +129,13 @@ pub(crate) struct State {
     recs: HashMap<u64, Vec<(usize, u64)>>,
     /// The kept graphs computed last (serials, distinct, newest last).
     recent: VecDeque<u64>,
+    /// Kept graph computes so far, and per graph the count at its last compute.
+    computes: u64,
+    last: HashMap<u64, u64>,
+    /// [`Self::computes`] at the last [`co_init`]: only graphs computed since then are
+    /// initialized together at the next one (a prompt's chunks do not drag the decode graphs
+    /// along, nor a decode step the prompt graphs).
+    co_at: u64,
     next: u64,
 }
 
@@ -174,6 +185,8 @@ impl State {
                         })
                         .switch = true;
                 }
+                self.computes += 1;
+                self.last.insert(serial, self.computes);
                 if self.recent.back() != Some(&serial) {
                     self.recent.retain(|&s| s != serial);
                     self.recent.push_back(serial);
@@ -194,7 +207,16 @@ impl State {
     /// Forgets kept graph `serial` (dropped).
     fn forget(&mut self, serial: u64) {
         self.recs.remove(&serial);
+        self.last.remove(&serial);
         self.recent.retain(|&s| s != serial);
+    }
+
+    /// Whether kept graph `serial` is initialized with the next one made ready: computed since
+    /// compute `since` (the last [`co_init`]) or within the last [`ACTIVE`] computes.
+    fn active(&self, serial: u64, since: u64) -> bool {
+        self.last
+            .get(&serial)
+            .is_some_and(|&at| at > since || at + ACTIVE > self.computes)
     }
 }
 
@@ -211,8 +233,10 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
     state.init(kept.serial(), kept.resident_buffers());
     let guard = reg();
     let recent: Vec<u64> = state.recent.iter().copied().collect();
+    let since = state.co_at;
+    state.co_at = state.computes;
     for serial in recent {
-        if serial == kept.serial() || state.valid(serial) {
+        if serial == kept.serial() || state.valid(serial) || !state.active(serial, since) {
             continue;
         }
         let Some(e) = guard.as_ref().and_then(|m| m.get(&serial)) else {

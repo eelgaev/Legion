@@ -102,3 +102,16 @@ fn recent_keeps_the_last_distinct_graphs() {
     s.forget(5);
     assert!(!s.recent.contains(&5));
 }
+
+#[test]
+fn active_graphs_are_those_computed_since_the_last_co_init_or_lately() {
+    let mut s = State::default();
+    s.computed(Some((VERIFY, used(VERIFY))));
+    // Many computes of the prompt graph since.
+    for _ in 0..ACTIVE {
+        s.computed(Some((TAKE_IN, used(TAKE_IN))));
+    }
+    assert!(!s.active(VERIFY, s.last[&VERIFY]));
+    assert!(s.active(TAKE_IN, s.computes));
+    assert!(s.active(VERIFY, s.last[&VERIFY] - 1));
+}
