@@ -2196,7 +2196,8 @@ fn fit_tp_cache(
     }
     .map_err(tp_fit_error)?;
     if fitted.ctx < asked {
-        // Never lowered silently: say what the asked context needs and what fits.
+        // Never lowered silently: say what the asked context needs and what fits. No room, so
+        // a GPU vision tower on the first GPU can move to the CPU and retry (#1217).
         let n_dev = layout.tp_devices.len().max(1);
         let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
         let kv = per * (asked + spec_k).div_ceil(KV_BLOCK) / n_dev;
@@ -2205,7 +2206,7 @@ fn fit_tp_cache(
         } else {
             format!("a {asked}-token context")
         };
-        return Err(LoadError::Device(format!(
+        return Err(LoadError::NoRoom(format!(
             "{what} does not fit on {n_dev} GPUs: per GPU it needs {:.1} GiB of KV cache and \
              {:.1} GiB of compute buffers (and a {:.1} GiB margin), next to {:.1} GiB free. \
              The largest context that fits is {}. Options: --ctx-size {} (or less); {}more \
