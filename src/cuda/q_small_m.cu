@@ -45,6 +45,7 @@
 #include "ggml-cuda/vecdotq.cuh"
 
 #include <cstdint>
+#include <utility>
 
 extern "C" {
 struct legion_q_small_m {
@@ -295,25 +296,55 @@ __global__ void __launch_bounds__(ggml_warps(N) * WARP_SIZE) mv_cta(const legion
 }
 
 
-// Q4_0 with 16-byte weight loads (`mv40<N>`, #1359), N = 2-4 columns (ggml's G = 4 warps, so
+// Q4_0 with wide weight loads (`mv40<N, GB>`, #1359), N = 2-4 columns (ggml's G = 4 warps, so
 // 128 virtual threads a row; virtual thread t takes half t % 2 of blocks t / 2, t / 2 + 64, ...).
 // ggml's MMVQ reads a Q4_0 block (18 bytes, 2-byte aligned) with five 2-byte loads a virtual
-// thread. Here 8 lanes share a row, 4 rows a warp: lane g of a row owns the 16 virtual threads
-// 16 g .. 16 g + 15, i.e. blocks 8 g .. 8 g + 7 of every 64-block step, 144 contiguous
-// 16-byte-aligned bytes (rows 16-byte aligned, k a multiple of 256), read as nine 16-byte loads
-// and cut into ggml's ints in registers (get_int_b2's value). Each virtual thread's sum gets
-// ggml's vec_dot_q4_0_q8_1_impl of its blocks in ggml's order; then the 128 sums of a row go
-// through shared memory, lane l of ggml's warp 0 (here a row's lane g holds l = 4 g .. 4 g + 3)
-// adds warps 1-3's in ggml's order, and ggml's xor butterfly (16, 8, 4 across the row's lanes,
-// 2, 1 within a lane; a + b == b + a) gives ggml's output bits.
-constexpr int Q40_LANES = 8;                    // lanes a row
-constexpr int Q40_RPW   = WARP_SIZE / Q40_LANES; // rows a warp
-constexpr int Q40_GB    = 8;                    // blocks a lane a step
-constexpr int Q40_STEP  = 64;                   // ggml's blocks_per_iter (vdr 2, qi 4, 4 warps)
+// thread. Here L = 64 / GB lanes share a row, 32 / L rows a warp: lane g of a row owns the 2 GB
+// virtual threads 2 GB g .. 2 GB g + 2 GB - 1, i.e. blocks GB g .. GB g + GB - 1 of every
+// 64-block step, 18 GB contiguous bytes (aligned to 2 GB bytes: rows 16-byte aligned, k a
+// multiple of 256), read as nine loads of 2 GB bytes and cut into ggml's ints in registers
+// (get_int_b2's value). Each virtual thread's sum gets ggml's vec_dot_q4_0_q8_1_impl of its
+// blocks in ggml's order; then the 128 sums of a row go through shared memory, lane l of ggml's
+// warp 0 (here a row's lane g holds l = GB / 2 g .. GB / 2 g + GB / 2 - 1) adds warps 1-3's in
+// ggml's order, and ggml's xor butterfly (16 .. GB / 2 across the row's lanes, the rest within
+// a lane; a + b == b + a) gives ggml's output bits.
+constexpr int Q40_STEP = 64;  // ggml's blocks_per_iter (vdr 2, qi 4, 4 warps)
 
-// The int at byte `o` (even) of the 36 words `w`: get_int_b2's little-endian value.
-template <int O>
-static __device__ __forceinline__ int q40_int(const int (&w)[36]) {
+template <int GB> struct q40_load;
+template <> struct q40_load<8> {
+    static __device__ __forceinline__ void run(const char * p, int (&w)[36]) {
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            const int4 v = __ldg((const int4 *) p + i);
+            w[4 * i + 0] = v.x;
+            w[4 * i + 1] = v.y;
+            w[4 * i + 2] = v.z;
+            w[4 * i + 3] = v.w;
+        }
+    }
+};
+template <> struct q40_load<4> {
+    static __device__ __forceinline__ void run(const char * p, int (&w)[18]) {
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            const int2 v = __ldg((const int2 *) p + i);
+            w[2 * i + 0] = v.x;
+            w[2 * i + 1] = v.y;
+        }
+    }
+};
+template <> struct q40_load<2> {
+    static __device__ __forceinline__ void run(const char * p, int (&w)[9]) {
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            w[i] = __ldg((const int *) p + i);
+        }
+    }
+};
+
+// The int at byte `O` (even) of the words `w`: get_int_b2's little-endian value.
+template <int O, int W>
+static __device__ __forceinline__ int q40_int(const int (&w)[W]) {
     if constexpr (O % 4 == 0) {
         return w[O / 4];
     } else {
@@ -321,16 +352,16 @@ static __device__ __forceinline__ int q40_int(const int (&w)[36]) {
     }
 }
 
-template <int O>
-static __device__ __forceinline__ float q40_scale(const int (&w)[36]) {
+template <int O, int W>
+static __device__ __forceinline__ float q40_scale(const int (&w)[W]) {
     const unsigned word = (unsigned) w[O / 4];
     const unsigned short bits = (unsigned short) (O % 4 == 0 ? (word & 0xffff) : (word >> 16));
     return __half2float(__ushort_as_half(bits));
 }
 
-template <int B, int N>
+template <int B, int N, int W, int S>
 static __device__ __forceinline__ void q40_block(
-        const int (&w)[36], const block_q8_1 * __restrict__ y, int ys, int kbx, float (&acc)[N][16]) {
+        const int (&w)[W], const block_q8_1 * __restrict__ y, int ys, int kbx, float (&acc)[N][S]) {
     constexpr int O = 18 * B;
     const float d4 = q40_scale<O>(w);
     int v0[2], v1[2];
@@ -358,82 +389,86 @@ static __device__ __forceinline__ void q40_block(
     }
 }
 
-template <int N>
+template <int N, int GB, int W, int S, int... Bs>
+static __device__ __forceinline__ void q40_blocks(
+        const int (&w)[W], const block_q8_1 * __restrict__ y, int ys, int b0, float (&acc)[N][S],
+        std::integer_sequence<int, Bs...>) {
+    (q40_block<Bs, N>(w, y, ys, b0 + Bs, acc), ...);
+}
+
+template <int N, int GB>
 __global__ void __launch_bounds__(NW * WARP_SIZE) mv40(const legion_q_small_m p) {
 #ifdef LEGION_QSM_BODY
+    constexpr int L   = Q40_STEP / GB;       // lanes a row
+    constexpr int RPW = WARP_SIZE / L;       // rows a warp
+    constexpr int W   = 9 * GB / 2;          // weight words a lane a step
+    constexpr int S   = 2 * GB;              // virtual threads a lane
+    constexpr int H   = GB / 2;              // ggml warp-0 lanes a lane
     const int lane = threadIdx.x % WARP_SIZE;
     const int warp = threadIdx.x / WARP_SIZE;
-    const int rr   = lane / Q40_LANES;
-    const int g    = lane % Q40_LANES;
-    const int row_raw = (blockIdx.x * NW + warp) * Q40_RPW + rr;
+    const int rr   = lane / L;
+    const int g    = lane % L;
+    const int row_raw = (blockIdx.x * NW + warp) * RPW + rr;
     const int row  = min(row_raw, p.rows - 1);
     const int nb   = p.k / QK4_0;
     const int ys   = p.k / QK8_1;
     const char * wrow = (const char *) p.w + (int64_t) row * p.w_ld;
     const block_q8_1 * y = (const block_q8_1 *) p.xq;
 
-    float acc[N][16];
+    float acc[N][S];
 #pragma unroll
     for (int j = 0; j < N; ++j) {
 #pragma unroll
-        for (int t = 0; t < 16; ++t) {
+        for (int t = 0; t < S; ++t) {
             acc[j][t] = 0.0f;
         }
     }
 
-    for (int b0 = g * Q40_GB; b0 < nb; b0 += Q40_STEP) {
-        int w[36];
-        const int4 * src = (const int4 *) (wrow + (int64_t) b0 * 18);
-#pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            const int4 v = __ldg(src + i);
-            w[4 * i + 0] = v.x;
-            w[4 * i + 1] = v.y;
-            w[4 * i + 2] = v.z;
-            w[4 * i + 3] = v.w;
-        }
-        q40_block<0, N>(w, y, ys, b0 + 0, acc);
-        q40_block<1, N>(w, y, ys, b0 + 1, acc);
-        q40_block<2, N>(w, y, ys, b0 + 2, acc);
-        q40_block<3, N>(w, y, ys, b0 + 3, acc);
-        q40_block<4, N>(w, y, ys, b0 + 4, acc);
-        q40_block<5, N>(w, y, ys, b0 + 5, acc);
-        q40_block<6, N>(w, y, ys, b0 + 6, acc);
-        q40_block<7, N>(w, y, ys, b0 + 7, acc);
+    for (int b0 = g * GB; b0 < nb; b0 += Q40_STEP) {
+        int w[W];
+        q40_load<GB>::run(wrow + (int64_t) b0 * 18, w);
+        q40_blocks<N, GB>(w, y, ys, b0, acc, std::make_integer_sequence<int, GB>{});
     }
 
-    __shared__ float4 red[NW][Q40_RPW][32];  // a row's 128 sums, one column at a time
-    float4 * my = red[warp][rr];
+    __shared__ float red[NW][4][128];  // a row's 128 sums, one column at a time
+    float * my = red[warp][rr];
 #pragma unroll
     for (int j = 0; j < N; ++j) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            my[4 * g + q] = make_float4(acc[j][4 * q + 0], acc[j][4 * q + 1], acc[j][4 * q + 2], acc[j][4 * q + 3]);
+        for (int t = 0; t < S; ++t) {
+            my[S * g + t] = acc[j][t];
         }
         __syncwarp();
-        // lane l = 4 g + i of ggml's warp 0: its own sum, then warps 1, 2, 3's.
-        const float4 a = my[g], b = my[8 + g], c = my[16 + g], d = my[24 + g];
+        // lane l = H g + i of ggml's warp 0: its own sum, then warps 1, 2, 3's.
+        float v[H];
+#pragma unroll
+        for (int i = 0; i < H; ++i) {
+            const int l = H * g + i;
+            v[i] = ((my[l] + my[32 + l]) + my[64 + l]) + my[96 + l];
+        }
         __syncwarp();
-        float v[4] = {
-            ((a.x + b.x) + c.x) + d.x,
-            ((a.y + b.y) + c.y) + d.y,
-            ((a.z + b.z) + c.z) + d.z,
-            ((a.w + b.w) + c.w) + d.w,
-        };
-        // xor 16, 8, 4: lanes g ^ 4, g ^ 2, g ^ 1 of the row.
+        // xor 16 .. H across the row's lanes (lane xor o / H), then H / 2 .. 1 within the lane.
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
+        for (int o = 16; o >= H && o > 0; o >>= 1) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                v[i] += __shfl_xor_sync(0xffffffff, v[i], off, WARP_SIZE);
+            for (int i = 0; i < H; ++i) {
+                v[i] += __shfl_xor_sync(0xffffffff, v[i], o / H, WARP_SIZE);
             }
         }
-        // xor 2, then xor 1, within the lane.
-        const float s0 = v[0] + v[2];
-        const float s1 = v[1] + v[3];
-        const float s  = s0 + s1;
+#pragma unroll
+        for (int o = H / 2; o > 0; o >>= 1) {
+            float t[H];
+#pragma unroll
+            for (int i = 0; i < H; ++i) {
+                t[i] = v[i] + v[i ^ o];
+            }
+#pragma unroll
+            for (int i = 0; i < H; ++i) {
+                v[i] = t[i];
+            }
+        }
         if (g == 0 && row_raw < p.rows) {
-            p.dst[j * p.dst_ld + row_raw] = s;
+            p.dst[j * p.dst_ld + row_raw] = v[0];
         }
     }
 #else
@@ -447,7 +482,7 @@ __global__ void __launch_bounds__(NW * WARP_SIZE) mv40(const legion_q_small_m p)
 // the quantization, then for each type (Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, IQ4_NL, Q3_K: the
 // Rust side's TYPES) and each N = 2-8 five matvecs (the Rust side's VARIANTS): `mv` with R = 1,
 // 2, 4 rows a warp, `mv_cta` with R = 4, 8 rows a CTA, at 1 + (type * 7 + N - 2) * 5 + variant
-// (Q4_0 last); then Q4_0's `mv40` for N = 2, 3, 4.
+// (Q4_0 last); then Q4_0's `mv40` for N = 2, 3, 4, each with GB = 8, 4, 2 blocks a lane.
 #define LEGION_QSM_N(T, N)                                 \
     reinterpret_cast<const void *>(&mv<T, N, 1>),          \
     reinterpret_cast<const void *>(&mv<T, N, 2>),          \
@@ -458,7 +493,7 @@ __global__ void __launch_bounds__(NW * WARP_SIZE) mv40(const legion_q_small_m p)
     LEGION_QSM_N(T, 2), LEGION_QSM_N(T, 3), LEGION_QSM_N(T, 4), LEGION_QSM_N(T, 5), \
     LEGION_QSM_N(T, 6), LEGION_QSM_N(T, 7), LEGION_QSM_N(T, 8)
 
-extern "C" const void * const legion_q_small_m_kernels[1 + 8 * 7 * 5 + 3] = {
+extern "C" const void * const legion_q_small_m_kernels[1 + 8 * 7 * 5 + 9] = {
     reinterpret_cast<const void *>(&quantize),
     LEGION_QSM_T(GGML_TYPE_Q4_K),
     LEGION_QSM_T(GGML_TYPE_Q5_K),
@@ -468,7 +503,13 @@ extern "C" const void * const legion_q_small_m_kernels[1 + 8 * 7 * 5 + 3] = {
     LEGION_QSM_T(GGML_TYPE_IQ4_NL),
     LEGION_QSM_T(GGML_TYPE_Q3_K),
     LEGION_QSM_T(GGML_TYPE_Q4_0),
-    reinterpret_cast<const void *>(&mv40<2>),
-    reinterpret_cast<const void *>(&mv40<3>),
-    reinterpret_cast<const void *>(&mv40<4>),
+    reinterpret_cast<const void *>(&mv40<2, 8>),
+    reinterpret_cast<const void *>(&mv40<2, 4>),
+    reinterpret_cast<const void *>(&mv40<2, 2>),
+    reinterpret_cast<const void *>(&mv40<3, 8>),
+    reinterpret_cast<const void *>(&mv40<3, 4>),
+    reinterpret_cast<const void *>(&mv40<3, 2>),
+    reinterpret_cast<const void *>(&mv40<4, 8>),
+    reinterpret_cast<const void *>(&mv40<4, 4>),
+    reinterpret_cast<const void *>(&mv40<4, 2>),
 };

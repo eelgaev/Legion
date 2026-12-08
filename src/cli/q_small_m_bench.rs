@@ -106,7 +106,7 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
             "ggml".to_string()
         } else {
             match r.r {
-                legion::model::core::q_small_m::Q40_WIDE => "op q40".to_string(),
+                r if r >= 16 => format!("op q40-{}", [8, 4, 2][(r - 16) as usize]),
                 r if r > 0 => format!("op r{r}"),
                 r => format!("op c{}", -r),
             }

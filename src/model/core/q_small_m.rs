@@ -82,8 +82,15 @@ pub const MAX_COLS: i64 = 8;
 /// warp, `-R` the kernel `mv_cta` (ggml's own CTA layout) with `R` rows a CTA.
 pub const VARIANTS: [i32; 5] = [1, 2, 4, -4, -8];
 
-/// Q4_0's own variant (#1359, kernel `mv40`): 8 lanes a row, 4 rows a warp, each lane's 8
-/// blocks of a step read as nine 16-byte loads; 2 to [`Q40_MAX_COLS`] columns.
+/// Q4_0's own variants (#1359, kernel `mv40`), 2 to [`Q40_MAX_COLS`] columns: `16 + i` gives
+/// each lane [`Q40_BLOCKS`]`[i]` blocks of every 64-block step (64 / that lanes a row), read as
+/// nine loads of 2, 1 or 1/2 that many 4-byte words. [`Q40_WIDE`] is the first.
+pub const Q40_VARIANTS: [i32; 3] = [16, 17, 18];
+
+/// Blocks a lane of each of [`Q40_VARIANTS`].
+pub const Q40_BLOCKS: [i64; 3] = [8, 4, 2];
+
+/// The default Q4_0 variant.
 pub const Q40_WIDE: i32 = 16;
 
 /// Most columns of [`Q40_WIDE`] (ggml's 4 warps a row up to 4 columns).
@@ -94,7 +101,7 @@ pub const Q40_MAX_COLS: i64 = 4;
 pub fn variants_for(ty: ffi::ggml_type, n: i64) -> Vec<i32> {
     let mut v = VARIANTS.to_vec();
     if ty == types::Q4_0 && n <= Q40_MAX_COLS {
-        v.push(Q40_WIDE);
+        v.extend(Q40_VARIANTS);
     }
     v
 }
@@ -145,7 +152,7 @@ pub fn force_variant(r: Option<i32>) -> bool {
             FORCED_R.store(0, Ordering::Relaxed);
             true
         }
-        Some(r) if VARIANTS.contains(&r) || r == Q40_WIDE => {
+        Some(r) if VARIANTS.contains(&r) || Q40_VARIANTS.contains(&r) => {
             FORCED_R.store(r, Ordering::Relaxed);
             true
         }
@@ -182,6 +189,7 @@ pub fn variant(ty: ffi::ggml_type, n: i64) -> i32 {
             _ => 4,
         },
         0 if ty == types::Q4_0 && n <= Q40_MAX_COLS => Q40_WIDE,
+        r if ty != types::Q4_0 && Q40_VARIANTS.contains(&r) => -4,
         0 if n >= 8 => 2,
         0 => -4,
         r => r,
@@ -269,7 +277,7 @@ pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a>
     let xq = ctx.external(&QUANTIZE, types::F32, [floats, 1, 1, 1], &[x]);
     // The variant, fixed in the node at build time (a launch reads nothing that changes).
     let mut r = variant(w.ty(), n);
-    if r == Q40_WIDE && !q40_fits(w, n) {
+    if Q40_VARIANTS.contains(&r) && !q40_fits(w, n) {
         r = -4;
     }
     ctx.external_with(&MV, types::F32, [w.ne()[1], n, 1, 1], &[w, xq], &[r])
@@ -375,7 +383,7 @@ mod cuda {
     }
 
     /// Kernels of the table: the quantization, then the matvecs.
-    const KERNELS: usize = 1 + TYPES.len() * 7 * VARIANTS.len() + 3;
+    const KERNELS: usize = 1 + TYPES.len() * 7 * VARIANTS.len() + 3 * Q40_VARIANTS.len();
 
     /// ggml's warps a CTA for `n` columns (`calc_nwarps`, the kernels' `ggml_warps`).
     fn ggml_warps(n: i64) -> u32 {
@@ -424,9 +432,10 @@ mod cuda {
 
     /// The table index of the matvec for `ty`, `n` columns and variant `r`.
     pub(super) fn kernel_index(ty: ffi::ggml_type, n: i64, r: i32) -> Option<usize> {
-        if r == Q40_WIDE {
-            return (ty == types::Q4_0 && (MIN_COLS..=Q40_MAX_COLS).contains(&n))
-                .then(|| 1 + TYPES.len() * 7 * VARIANTS.len() + (n - 2) as usize);
+        if let Some(vi) = Q40_VARIANTS.iter().position(|&v| v == r) {
+            return (ty == types::Q4_0 && (MIN_COLS..=Q40_MAX_COLS).contains(&n)).then(|| {
+                1 + TYPES.len() * 7 * VARIANTS.len() + (n - 2) as usize * Q40_VARIANTS.len() + vi
+            });
         }
         let t = type_index(ty)?;
         let ri = VARIANTS.iter().position(|&v| v == r)?;
@@ -495,9 +504,11 @@ mod cuda {
             };
             // `mv40`: NW warps of 4 rows; `mv`: NW warps of r rows; `mv_cta`: ggml's G warps
             // over -r rows.
-            let (per_cta, block) = if r == Q40_WIDE {
+            let q40 = Q40_VARIANTS.iter().position(|&v| v == r);
+            let (per_cta, block) = if let Some(vi) = q40 {
                 (
-                    NW * 4,
+                    // 32 / (64 / GB) rows a warp.
+                    NW * Q40_BLOCKS[vi] / 2,
                     Dim3 {
                         x: NW as u32 * 32,
                         y: 1,

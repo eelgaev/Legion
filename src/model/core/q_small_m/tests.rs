@@ -202,7 +202,8 @@ fn q40_wide_variant_bounds() {
     {
         let base = 1 + TYPES.len() * 7 * VARIANTS.len();
         assert_eq!(cuda::kernel_index(types::Q4_0, 2, Q40_WIDE), Some(base));
-        assert_eq!(cuda::kernel_index(types::Q4_0, 4, Q40_WIDE), Some(base + 2));
+        assert_eq!(cuda::kernel_index(types::Q4_0, 2, 18), Some(base + 2));
+        assert_eq!(cuda::kernel_index(types::Q4_0, 4, Q40_WIDE), Some(base + 6));
         assert_eq!(cuda::kernel_index(types::Q4_0, 5, Q40_WIDE), None);
         assert_eq!(cuda::kernel_index(types::Q4_K, 2, Q40_WIDE), None);
     }
