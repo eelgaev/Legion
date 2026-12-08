@@ -78,8 +78,9 @@ static FORCED_SPLITS: AtomicI64 = AtomicI64::new(0);
 /// Most K splits.
 pub const MAX_SPLITS: i64 = 8;
 
-/// CTAs a matmul's grid should reach (two per SM on a V100's 80, two waves).
-const TARGET_CTAS: i64 = 320;
+/// CTAs a matmul's grid should reach (two per SM on a V100's 80, four waves: each warp has
+/// only two groups in flight, so short splits on many CTAs read faster).
+const TARGET_CTAS: i64 = 640;
 
 /// Forces the K splits (1 to [`MAX_SPLITS`]; `None` the default choice). False for another value.
 #[doc(hidden)]
@@ -98,14 +99,14 @@ pub fn force_splits(s: Option<i64>) -> bool {
 }
 
 /// The K splits for a `[k, rows]` weight: the forced ones, else enough that the grid reaches
-/// [`TARGET_CTAS`] CTAs, each split keeping at least 8 groups (2 a K slice). Depends on the
+/// [`TARGET_CTAS`] CTAs, each split keeping at least 4 groups. Depends on the
 /// shape only, so a column's outputs do not depend on the step's other columns.
 pub fn splits(k: i64, rows: i64) -> i64 {
     match FORCED_SPLITS.load(Ordering::Relaxed) {
         0 => {
             let ctas = (rows / ROW_TILE).max(1);
             let by_grid = (TARGET_CTAS + ctas - 1) / ctas;
-            let by_k = (k / K_GROUP / 8).max(1);
+            let by_k = (k / K_GROUP / 4).max(1);
             by_grid.min(by_k).clamp(1, MAX_SPLITS)
         }
         s => s.min(k / K_GROUP).max(1),
