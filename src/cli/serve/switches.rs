@@ -890,6 +890,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// LEGION_QSA_SCORES_TC=1.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_tc: bool,
+    /// qwen4exp prompt steps on compute capability 8.0+ (GB10, Hopper, Ampere, Ada; Volta keeps
+    /// the exact kernel): the sparse-attention indexer's pool scores on the tensor cores
+    /// (mma.m16n8k16, queries split into F16 high and low parts, keys the cache's F16), about
+    /// 2.2x faster than the exact kernel at depth on a GB10 (+4% prefill at 225K on
+    /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    qsa_scores_mma: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the
     /// mma.m16n8k16 kernel, which has none, and say so once): the hi and lo m8n8k4 products
     /// accumulate in chains across K steps (adapted from Strata-AC922), 17% faster at 32K. Opt-in:
@@ -1449,12 +1456,14 @@ pub(in crate::cli) struct SwitchArgs {
     no_prompt_build_ahead: bool,
     /// Do not allocate the kept prompt graphs' compute buffers at load (#836). By default, on
     /// an integrated GPU (a DGX Spark's GB10), the load measures a full prompt chunk at the
-    /// end of the context and allocates one buffer that big for each kept prompt graph,
-    /// writing it once, so the first long prompt after a start does not free and grow its
-    /// buffers chunk by chunk (each growth waits for the GPU: up to ~1 s per chunk). Holds
-    /// that memory from load (logged as "prompt compute buffers reserved"). The same plans
-    /// in bigger buffers, so the same bits. Use to save the memory or to compare against
-    /// the old behaviour.
+    /// end of the context and allocates buffers that big, writing each once, so the first
+    /// long prompt after a start does not free and grow its buffers chunk by chunk (each
+    /// growth waits for the GPU: up to ~1 s per chunk). Each kept prompt graph gets one; with
+    /// `--deterministic` (every graph planned afresh) on one GPU the three kept prompt graphs
+    /// share two such buffers instead (a new graph never goes into the running one's): the
+    /// same bits, one buffer less. Holds that memory from load (logged as "prompt compute
+    /// buffers reserved"). The same plans in bigger buffers, so the same bits. Use to save
+    /// the memory or to compare against the old behaviour.
     #[arg(long, help_heading = HEADING)]
     no_prompt_buffer_reserve: bool,
     /// Log one line per prompt step of 1,024 tokens or more (#836): its host phases (graph
@@ -1760,6 +1769,7 @@ impl SwitchArgs {
             expert_peer_share: self.expert_peer_share,
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
+            qsa_scores_mma: self.qsa_scores_mma.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),
