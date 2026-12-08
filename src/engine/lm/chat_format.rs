@@ -116,7 +116,7 @@ impl ChatFormat {
         if let (Some(shown), Some(end)) = (markup, tok.token_id(kimi::END_OF_MSG)) {
             return Self {
                 reasoning: (kimi::THINK_OPEN, kimi::THINK_CLOSE),
-                prompt_reasoning: PromptReasoning::FromPrompt,
+                prompt_reasoning: PromptReasoning::OpenAtEnd,
                 tools: |tools, call_undeclared| Box::new(KimiParser::new(tools, call_undeclared)),
                 extra_stop_tokens: vec![end],
                 not_stop: Vec::new(),
