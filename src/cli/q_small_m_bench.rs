@@ -16,7 +16,7 @@ pub struct QSmallMBenchArgs {
     /// the dense 27B UD-Q4_K_XL's main four.
     #[arg(long, value_delimiter = ',')]
     types: Vec<String>,
-    /// Weight shapes as KxROWS (K a multiple of 512), comma separated; default: the dense 27B's
+    /// Weight shapes as KxROWS (K a multiple of 256), comma separated; default: the dense 27B's
     /// FFN gate/up and down, attention out, DeltaNet qkv and gate.
     #[arg(long, value_delimiter = ',')]
     shapes: Vec<String>,

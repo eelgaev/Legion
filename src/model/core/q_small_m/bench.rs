@@ -114,8 +114,8 @@ fn check_shape(ty: ffi::ggml_type, k: usize, rows: usize) -> Result<(), String> 
             crate::ggml::type_name(ty)
         ));
     }
-    if k == 0 || !k.is_multiple_of(512) || rows == 0 {
-        return Err(format!("k {k}, rows {rows}: k a multiple of 512"));
+    if k == 0 || !k.is_multiple_of(256) || rows == 0 {
+        return Err(format!("k {k}, rows {rows}: k a multiple of 256"));
     }
     Ok(())
 }
