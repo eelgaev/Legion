@@ -649,6 +649,23 @@ fn deterministic_flag() {
 }
 
 #[test]
+fn qsa_scores_mma_default() {
+    // #1259: on unless --deterministic; either flag overrides that.
+    let mma = |argv: &[&str]| serve_args(argv).engine.served_switches().qsa_scores_mma;
+    assert_eq!(mma(&[]), Some(true));
+    assert_eq!(mma(&["--deterministic"]), Some(false));
+    assert_eq!(mma(&["--no-qsa-scores-mma"]), Some(false));
+    assert_eq!(mma(&["--qsa-scores-mma"]), Some(true));
+    assert_eq!(mma(&["--deterministic", "--qsa-scores-mma"]), Some(true));
+    assert_eq!(
+        mma(&["--deterministic", "--no-qsa-scores-mma"]),
+        Some(false)
+    );
+    let both = ["legion", "serve", "--qsa-scores-mma", "--no-qsa-scores-mma"];
+    assert!(Cli::try_parse_from(both).is_err());
+}
+
+#[test]
 fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
     use clap::{CommandFactory, FromArgMatches};
 

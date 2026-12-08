@@ -812,6 +812,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-expert-peer-fetch",
         "--qsa-scores-tc",
         "--qsa-scores-mma",
+        "--no-qsa-scores-mma",
         "--qsa-attn-chain",
         "--qsa-always-score",
         "--hc-mix-ggml",
