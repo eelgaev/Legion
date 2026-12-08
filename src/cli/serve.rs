@@ -1397,6 +1397,14 @@ struct EngineArgs {
     /// --deterministic).
     #[arg(long, conflicts_with = "swa_full")]
     swa_ring: bool,
+    /// Model engine, Gemma 4 with --tp 2 or more and an F16 cache: the sliding-window layers'
+    /// attention reads each sequence's ring of keys where it is, every position of it, instead
+    /// of first copying its window out in position order. Saves that copy each step (Gemma 4
+    /// 31B on two V100s: about 6% of a decode step) but flash attention then sums the keys in
+    /// another order, so outputs move by rounding (greedy text can differ from the default),
+    /// and the rings grow to whole 256-position spans. Off (default): the copy, as before.
+    #[arg(long, conflicts_with = "swa_full")]
+    swa_ring_in_place: bool,
     /// Model engine, Gemma 4: global layers without a value projection (31B) keep only the
     /// keys' RoPE-rotated dimensions in the KV cache: their other key dimensions are the
     /// values times the key norm's weight, which attention applies to the queries instead.
@@ -2323,6 +2331,7 @@ pub async fn run(
                 },
                 ring_gather: false,
                 cell_gather: false,
+                swa_ring_in_place: e.swa_ring_in_place,
                 grammar_threads: e.grammar_threads,
                 pipeline_micro: e.pipeline_micro,
                 pipeline_prompt: e.pipeline_prompt,

@@ -1496,6 +1496,11 @@ pub struct LmConfig {
     /// Gather attention by cells, as tensor parallelism does (always under `tp > 1`): for
     /// tests of that path on one device.
     pub cell_gather: bool,
+    /// The sliding-window layers' attention reads each sequence's ring in place instead of
+    /// gathering its window (`--swa-ring-in-place`, [`KvPool::set_ring_in_place`]): gather
+    /// attention over cells (tensor parallelism) with an F16 cache only. Outputs move by
+    /// rounding (the keys are summed in ring order).
+    pub swa_ring_in_place: bool,
     /// Kernel and load switches ([`crate::engine::switches`]); default: none set.
     pub switches: crate::engine::switches::Switches,
     /// Threads that find grammar-constrained sequences' next token masks while the forward
@@ -1799,6 +1804,7 @@ impl LmConfig {
             gemma4_compact_global_kv: false,
             ring_gather: false,
             cell_gather: false,
+            swa_ring_in_place: false,
             cache_types: Default::default(),
             switches: Default::default(),
             grammar_threads: GRAMMAR_THREADS,
@@ -3053,6 +3059,27 @@ pub(crate) fn use_rings(hp: &crate::model::core::Hparams, cfg: &LmConfig, paged:
         && (paged || hp.arch.always_paged() || cfg.ring_gather || !cfg.cache_types.is_f16())
         && !cfg.swa_full
         && prefixes_kept
+}
+
+/// Whether the sliding-window layers read their rings in place (`--swa-ring-in-place`): asked
+/// for, with rings (`rings_on`), gather attention over cells (tensor parallelism) and an F16
+/// cache. Asked for elsewhere, one line says why it is off.
+pub(crate) fn ring_in_place(cfg: &LmConfig, rings_on: bool) -> bool {
+    if !cfg.swa_ring_in_place {
+        return false;
+    }
+    let why = if !rings_on {
+        "no sliding-window rings"
+    } else if cfg.tp < 2 && !cfg.cell_gather {
+        "only tensor parallelism (--tp 2 or more) gathers the rings' cells"
+    } else if !cfg.cache_types.is_f16() {
+        "the cache is not F16"
+    } else {
+        tracing::info!("sliding-window layers read their rings in place (--swa-ring-in-place)");
+        return true;
+    };
+    tracing::warn!("--swa-ring-in-place is off: {why}");
+    false
 }
 
 /// The CUDA indices of the layout's GPUs: its stages', or under tensor parallelism the meta
@@ -4899,9 +4926,13 @@ impl LmEngine {
             device.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::IntegratedGpu),
         );
         let rings_on = use_rings(&hp, &cfg, paged);
+        let ring_in_place = ring_in_place(&cfg, rings_on);
         let ring_for = |step: usize| {
-            rings_on
-                .then(|| KvRing::for_window(window, ring_hold(step, spec_k, image_step), max_seqs))
+            rings_on.then(|| {
+                let r = KvRing::for_window(window, ring_hold(step, spec_k, image_step), max_seqs);
+                // Read in place, a whole ring is the keys' span: whole tiles of keys.
+                if ring_in_place { r.in_place_span() } else { r }
+            })
         };
         let mut ring = ring_for(ring_step);
         if rings_on && image_step > ring_hold(ring_step, spec_k, 0) {
@@ -5369,6 +5400,7 @@ impl LmEngine {
         } else {
             cfg.attention
         });
+        exec.set_ring_in_place(ring_in_place);
         // Verify steps write up to k positions past the context.
         exec.set_max_seq_tokens(cfg.ctx_size + spec_k);
         // The expert cache's work after a target step runs beside the next draft pass, and

@@ -762,6 +762,8 @@ pub struct Executor {
     gather_budget: usize,
     /// See [`Self::set_kv_slot_blocks`]; 0 without.
     kv_slot_blocks: usize,
+    /// See [`Self::set_ring_in_place`].
+    ring_in_place: bool,
     /// See [`Self::set_kv_slot_host_budget`].
     kv_slot_host_budget: Option<usize>,
     /// See [`Self::set_kv_slot_lend`].
@@ -1065,6 +1067,7 @@ impl Executor {
             commit_pending: false,
             gather_budget: 0,
             kv_slot_blocks: 0,
+            ring_in_place: false,
             kv_slot_host_budget: None,
             kv_slot_lend: 0,
             kv_slot_lend_keep: 0,
@@ -1371,6 +1374,7 @@ impl Executor {
             s.kv = KvPool::new_ring(hp, buft, 1, &[], None, types)?;
             s.kv = KvPool::new_tiered(hp, buft, n_blocks, &attn, ring, types, tier)?;
             s.kv.set_slot_blocks(self.kv_slot_blocks);
+            s.kv.set_ring_in_place(self.ring_in_place);
         }
         self.mtp_decode.clear();
         self.mtp_mixed.clear();
@@ -2242,6 +2246,16 @@ impl Executor {
     /// measurements (whose sequences all read the first slot).
     pub fn set_kv_slot_blocks(&mut self, n: usize) {
         self.kv_slot_blocks = n;
+    }
+
+    /// The sliding-window layers of gather attention over cells read their rings in place
+    /// ([`KvPool::set_ring_in_place`], `--swa-ring-in-place`), now and after every
+    /// [`Self::resize_kv`]. Outputs move by rounding.
+    pub fn set_ring_in_place(&mut self, on: bool) {
+        self.ring_in_place = on;
+        for s in &mut self.stages {
+            s.kv.set_ring_in_place(on);
+        }
     }
 
     /// Prompt steps of at least `rows` query rows per sequence copy each sequence slot's span

@@ -63,6 +63,7 @@ pub(crate) fn diff(a: &[GroupShape], b: &[GroupShape]) -> Vec<String> {
             format!("{:?}", x.kv_slots),
             format!("{:?}", y.kv_slots),
         );
+        f("rings", format!("{:?}", x.rings), format!("{:?}", y.rings));
         f("par", x.par.to_string(), y.par.to_string());
         f("pair", x.pair.to_string(), y.pair.to_string());
         f(

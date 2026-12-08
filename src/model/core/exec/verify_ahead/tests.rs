@@ -38,6 +38,7 @@ fn shape(n_pool: usize, n_new: usize) -> GroupShape {
         n_new,
         pick_all: false,
         kv_slots: Vec::new(),
+        rings: Vec::new(),
         par: false,
         pair: false,
         head_half: 0,

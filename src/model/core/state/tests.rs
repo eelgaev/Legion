@@ -112,3 +112,38 @@ fn clear_slot_zeroes_that_slot_only() {
         assert_eq!(new[*off + *n..], old[*off + *n..]);
     }
 }
+
+/// `--swa-ring-in-place` rings are whole 256-position spans, still holding what they held.
+#[test]
+fn in_place_rings_are_whole_spans() {
+    let r = KvRing::for_window(1024, 512, 4);
+    assert_eq!(r.positions(), 1600);
+    let p = r.in_place_span();
+    assert_eq!((p.positions(), p.sets), (1792, 4));
+    assert!(p.holds(1024, 512));
+    assert_eq!(p.in_place_span(), p);
+}
+
+/// The ring-order mask (`ring_mask_row`) opens exactly the cells that hold the positions
+/// `lo..hi` ([`KvRing::cell`]): before the ring is full (cells not written yet stay masked),
+/// across its wrap, and with a step's later tokens (past `hi`) already written.
+#[test]
+fn ring_mask_opens_the_cells_of_the_window() {
+    use crate::model::core::ring_mask_row;
+    let ring = KvRing { blocks: 2, sets: 1 };
+    let n = ring.positions();
+    for (last, lo, hi) in [
+        (2, 0, 3),
+        (127, 0, 128),
+        (130, 40, 131),
+        (300, 250, 297),
+        (1000, 900, 1000),
+    ] {
+        let mut row = vec![f32::NEG_INFINITY; n];
+        ring_mask_row(&mut row, last, lo, hi);
+        let open: Vec<usize> = (0..n).filter(|&c| row[c] == 0.0).collect();
+        let mut want: Vec<usize> = (lo..hi).map(|x| ring.cell(0, x)).collect();
+        want.sort_unstable();
+        assert_eq!(open, want, "last {last}, keys {lo}..{hi}");
+    }
+}

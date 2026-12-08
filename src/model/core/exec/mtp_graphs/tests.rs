@@ -17,6 +17,7 @@ fn shape(n_tok: usize) -> Vec<GroupShape> {
         n_new: 0,
         pick_all: false,
         kv_slots: Vec::new(),
+        rings: Vec::new(),
         par: false,
         pair: false,
         head_half: 0,

@@ -719,14 +719,82 @@ fn meta_executor_readies_alternating_graphs() {
     ignore = "ggml's CPU flash attention (F16) rounds a near tie the other way on aarch64, see #906"
 )]
 fn windowed_gather_spans_long_chunks_and_two_rings() {
-    use crate::ggml::Backend;
-    use crate::model::core::{Attention, Executor, Group, Logits, SeqInput};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.gguf");
     tiny::write(&path, 3).unwrap();
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let run = |windowed: bool| long_chunks_two_rings(&gguf, windowed, false);
+    let (whole, hw) = run(false);
+    let (windowed, hn) = run(true);
+    assert_eq!(whole, windowed);
+    assert_eq!(hw.len(), hn.len());
+    let diff = hw
+        .iter()
+        .zip(&hn)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    let scale = hw.iter().map(|a| a.abs()).fold(0.0, f32::max);
+    // Flash attention sums a window that starts elsewhere in its tiles than the whole span
+    // does, so the residuals differ by rounding: measured 0.014 of 4.09 on x86 and 0.043 on
+    // aarch64 (other CPU kernels and tiling); aligning the window start to the span's tiles
+    // makes both match. A lost key changes the tokens (asserted above) and moves a residual by
+    // about its whole scale; the bound sits well under that.
+    assert!(
+        diff <= 3e-2 * scale.max(1.0),
+        "max |diff| {diff} of {scale}"
+    );
+}
+
+/// `--swa-ring-in-place`: the sliding layers read every cell of each sequence's ring where it
+/// is (one flash attention per run of consecutive rings: the two-sequence group reads rings 1
+/// and 2 in one call) instead of gathering their windows. The same steps as
+/// [`windowed_gather_spans_long_chunks_and_two_rings`], against the ring gather: the keys are
+/// summed in ring order, so the residuals differ by rounding only; a key lost or let in by the
+/// ring-order mask moves a residual by about its whole scale.
+#[test]
+fn ring_in_place_matches_ring_gather() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    tiny::write(&path, 3).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let (gathered, hg) = long_chunks_two_rings(&gguf, true, false);
+    let (in_place, hi) = long_chunks_two_rings(&gguf, true, true);
+    assert_eq!(hg.len(), hi.len());
+    let diff = hg
+        .iter()
+        .zip(&hi)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    let scale = hg.iter().map(|a| a.abs()).fold(0.0, f32::max);
+    assert!(
+        diff <= 3e-2 * scale.max(1.0),
+        "max |diff| {diff} of {scale}"
+    );
+    // Near ties may round the other way (CPU kernels differ by target), never most tokens.
+    let same = gathered
+        .iter()
+        .zip(&in_place)
+        .filter(|(a, b)| a == b)
+        .count();
+    assert!(
+        same * 10 >= gathered.len() * 9,
+        "{same} of {} tokens agree",
+        gathered.len()
+    );
+}
+
+/// The steps of [`windowed_gather_spans_long_chunks_and_two_rings`] over cell-gather attention:
+/// the whole span (`windowed` false), the windows through rings, or the rings read in place
+/// (`in_place`). Every scored row's token and the last layer's residuals.
+fn long_chunks_two_rings(
+    gguf: &crate::gguf::GgufFile,
+    windowed: bool,
+    in_place: bool,
+) -> (Vec<u32>, Vec<f32>) {
+    use crate::ggml::Backend;
+    use crate::model::core::{Attention, Executor, Group, Logits, SeqInput};
     let blocks: Vec<Vec<u32>> = vec![(0..16).collect(), (16..24).collect(), (24..32).collect()];
-    let run = |windowed: bool| -> (Vec<u32>, Vec<f32>) {
+    {
         let mut b = Backend::cpu().unwrap();
         b.set_threads(2);
         let host = Backend::cpu().unwrap().buffer_type();
@@ -737,11 +805,15 @@ fn windowed_gather_spans_long_chunks_and_two_rings() {
         .unwrap();
         m.set_cell_gather(true);
         let n_layer = m.hp.n_layer;
-        let ring = windowed.then(|| crate::model::core::state::KvRing::for_window(8, 256, 3));
+        let ring = windowed.then(|| {
+            let r = crate::model::core::state::KvRing::for_window(8, 256, 3);
+            if in_place { r.in_place_span() } else { r }
+        });
         let mut exec =
             Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 32, 3, 0, ring, Default::default())
                 .unwrap();
         exec.set_attention(Attention::Gather);
+        exec.set_ring_in_place(in_place);
         exec.capture_hidden(vec![n_layer - 1]);
         let mut tokens = Vec::new();
         let mut hidden = Vec::new();
@@ -827,26 +899,7 @@ fn windowed_gather_spans_long_chunks_and_two_rings() {
             }
         }
         (tokens, hidden)
-    };
-    let (whole, hw) = run(false);
-    let (windowed, hn) = run(true);
-    assert_eq!(whole, windowed);
-    assert_eq!(hw.len(), hn.len());
-    let diff = hw
-        .iter()
-        .zip(&hn)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max);
-    let scale = hw.iter().map(|a| a.abs()).fold(0.0, f32::max);
-    // Flash attention sums a window that starts elsewhere in its tiles than the whole span
-    // does, so the residuals differ by rounding: measured 0.014 of 4.09 on x86 and 0.043 on
-    // aarch64 (other CPU kernels and tiling); aligning the window start to the span's tiles
-    // makes both match. A lost key changes the tokens (asserted above) and moves a residual by
-    // about its whole scale; the bound sits well under that.
-    assert!(
-        diff <= 3e-2 * scale.max(1.0),
-        "max |diff| {diff} of {scale}"
-    );
+    }
 }
 
 /// On a meta backend a kept graph is initialized again only where another graph's compute

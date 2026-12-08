@@ -33,6 +33,39 @@ impl Model {
                 off as usize * qnb[2],
             );
             let q = ctx.reshape_4d(q, [d, n_head, nt, ns]);
+            if let AttnInputs::Gather { swa: Some(m), .. } = pass.attn[gi]
+                && !sh.rings.is_empty()
+                && pass.kv.is_ring(il)
+            {
+                // Rings read in place (`KvPool::set_ring_in_place`): flash attention over
+                // every cell of each sequence's ring, the window by the mask; one call per run
+                // of sequences in consecutive rings.
+                let m = ctx.cast(m, crate::ggml::types::F16);
+                let (qnb, mnb) = (q.nb(), m.nb());
+                let p = m.ne()[0];
+                let mut si = 0;
+                while si < sh.rings.len() {
+                    let r0 = sh.rings[si] as usize;
+                    let len = (sh.rings[si..].iter().enumerate())
+                        .take_while(|&(j, &r)| r as usize == r0 + j)
+                        .count();
+                    let (k, v) = pass.kv.ring_span(ctx, il, r0, len);
+                    let n = len as i64;
+                    let qs =
+                        ctx.view_4d(q, [d, n_head, nt, n], [qnb[1], qnb[2], qnb[3]], si * qnb[3]);
+                    let ms = ctx.view_4d(m, [p, nt, 1, n], [mnb[1], mnb[2], mnb[3]], si * mnb[3]);
+                    let o = ctx.flash_attn_ext(
+                        ctx.permute(qs, [0, 2, 1, 3]),
+                        ctx.permute(k, [0, 2, 1, 3]),
+                        ctx.permute(v, [0, 2, 1, 3]),
+                        ms,
+                        scale,
+                    );
+                    outs.push(ctx.reshape_2d(o, d * n_head, nt * n));
+                    si += len;
+                }
+                continue;
+            }
             // The mask, the keys' entries, and the keys per sequence.
             let (mask, blocks, n_kv) = match pass.attn[gi] {
                 // A ring layer gathers its positions through the rings, with its own mask:

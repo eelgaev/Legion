@@ -647,6 +647,10 @@ pub struct GroupShape {
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
+    /// Gather attention over cells with rings read in place ([`KvPool::set_ring_in_place`]):
+    /// each sequence's ring, whose positions the sliding-window layers read where they are.
+    /// Empty otherwise.
+    pub(crate) rings: Vec<u32>,
     /// A step of GLM's parallel decode ([`crate::model::glm5next::par`]): every stage's graph
     /// runs every layer, its own share of the work. Kept apart from the pipeline's graphs.
     pub(crate) par: bool,
@@ -711,6 +715,7 @@ impl GroupShape {
             n_new,
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
             kv_slots: Vec::new(),
+            rings: Vec::new(),
             par: false,
             pair: false,
             head_half: 0,
@@ -782,8 +787,11 @@ pub(crate) fn with_kv(
     kv: &KvPool,
 ) -> Vec<GroupShape> {
     if let Some(r) = kv.ring() {
-        for g in shape.iter_mut() {
-            g.ring = r.blocks;
+        for (sh, g) in shape.iter_mut().zip(groups) {
+            sh.ring = r.blocks;
+            if kv.ring_in_place() && sh.table == 0 {
+                sh.rings = g.seqs.iter().map(|s| s.ring as u32).collect();
+            }
         }
     }
     let per = kv.slot_blocks() as u32;
@@ -1420,7 +1428,23 @@ impl<'a> Inputs<'a> {
             if !slots {
                 sink.i32(gather, &blk);
             }
-            if let (Some(rt), Some(sm)) = (ring, swa_mask) {
+            if let (Some(sm), false) = (swa_mask, sh.rings.is_empty()) {
+                // Rings read in place: the sliding layers' mask over every cell of each
+                // sequence's ring, in ring order; no entries to list (the placeholder).
+                let p = sm.ne()[0] as usize;
+                let mut sm_rows = vec![f32::NEG_INFINITY; p * sh.n_tok * sh.n_seqs];
+                let end = |p: usize| if self.exclusive { p.max(1) } else { p + 1 };
+                for (si, s) in g.seqs.iter().enumerate() {
+                    let last = s.n_past + sh.n_tok - 1;
+                    for q in 0..sh.n_tok {
+                        let at = s.n_past + q;
+                        let row = &mut sm_rows[(si * sh.n_tok + q) * p..][..p];
+                        let lo = (at + 1).saturating_sub(self.swa);
+                        ring_mask_row(row, last, lo, end(swa_limit(s, at)));
+                    }
+                }
+                sink.f32(sm, &sm_rows);
+            } else if let (Some(rt), Some(sm)) = (ring, swa_mask) {
                 // The sliding layers' keys through each sequence's ring: the same blocks as the
                 // gather (one entry per block), or per cell the last `n_swa` positions of the
                 // sequence's span (`swa_span`).
@@ -1594,6 +1618,25 @@ pub(crate) fn sum_norm_on_of(v: Option<&str>) -> bool {
 pub(crate) fn cols<'a>(ctx: &'a Context, t: Tensor<'a>, off: i64, n: i64) -> Tensor<'a> {
     let nb1 = t.nb()[1];
     ctx.view_2d(t, [t.ne()[0], n], nb1, off as usize * nb1)
+}
+
+/// One query's mask over a ring read in place (`--swa-ring-in-place`): `row` holds a cell per
+/// ring position, in ring order, all masked (`-inf`) on entry; the keys at positions `lo..hi`
+/// open (0). Cell `c` holds the last position up to `last` (the step's last token) that maps
+/// to it, `c` mod the ring's positions, or none yet: older positions are overwritten, newer
+/// ones not written yet.
+pub(crate) fn ring_mask_row(row: &mut [f32], last: usize, lo: usize, hi: usize) {
+    let n = row.len();
+    for (c, x) in row.iter_mut().enumerate() {
+        let back = (last % n + n - c) % n;
+        if back > last {
+            continue;
+        }
+        let pos = last - back;
+        if lo <= pos && pos < hi {
+            *x = 0.0;
+        }
+    }
 }
 
 /// Keys a sliding-window layer gathers per sequence when it reads cells through its ring:
@@ -3416,12 +3459,19 @@ impl Model {
                             (g.n_kv / KV_BLOCK * g.n_seqs) as i64
                         };
                         // The sliding layers read their window only when they gather cells.
-                        let n_swa = if self.cell_gather {
+                        // Rings read in place: every position of a ring, none listed (a
+                        // placeholder).
+                        let in_place = !g.rings.is_empty();
+                        let n_swa = if in_place {
+                            g.ring * KV_BLOCK
+                        } else if self.cell_gather {
                             swa_span(g.n_kv, g.n_tok, window)
                         } else {
                             g.n_kv
                         };
-                        let ring_entries = if self.cell_gather {
+                        let ring_entries = if in_place {
+                            1
+                        } else if self.cell_gather {
                             (n_swa * g.n_seqs) as i64
                         } else {
                             blocks
