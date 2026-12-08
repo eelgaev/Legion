@@ -1958,6 +1958,7 @@ fn fit_tp_cache(
     native: bool,
     tier: TpTier,
     head_pool: usize,
+    vision_scratch: usize,
 ) -> Result<(usize, usize), LoadError> {
     if head_pool > 0 {
         tracing::info!(
@@ -1966,7 +1967,9 @@ fn fit_tp_cache(
              buffers on each GPU"
         );
     }
-    let margin = tp_margin(sched.max_batch) + head_pool;
+    // The GPU tower's largest image (#1217) runs on the first GPU beside the steps: its scratch
+    // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower).
+    let margin = tp_margin(sched.max_batch) + head_pool + vision_scratch;
     let spec_k = sched.spec_k;
     let err = |what: String| {
         move |e: crate::model::core::ModelError| {
@@ -4771,8 +4774,10 @@ impl LmEngine {
         // free of the pool (every expert in VRAM, `tower_kv_reserve`), of the cache or of the
         // kept step graphs (host experts). Elsewhere after the pool (`tower_before_kv`).
         let vision_arch = gguf.architecture().unwrap_or_default();
-        // The tower runs on the first stage's GPU (#1195), the CPU without one.
-        let vision_dev = layout.stages.first().and_then(|(d, _)| *d);
+        // The tower runs on the first stage's GPU (#1195), the CPU without one. Local tensor
+        // parallelism's one stage is the meta device: the tower takes its first GPU (#1217).
+        let vision_dev = (layout.tp_devices.first().copied())
+            .or_else(|| layout.stages.first().and_then(|(d, _)| *d));
         let vision_gpu = vision_dev.and_then(cuda_index).filter(|_| !cfg.vision_cpu);
         let vision_early = tower_before_kv(vision_dev.map(|d| d.kind()));
         // Under tensor parallelism only rank 0 loads it (#1195 stage D).
@@ -5476,7 +5481,15 @@ impl LmEngine {
                         tp_tier_nodes = nodes.clone();
                     }
                     let (device, host) = fit_tp_cache(
-                        &mut exec, &layout, &mut cfg, sched, mtp, native_ctx, tier, head_pool,
+                        &mut exec,
+                        &layout,
+                        &mut cfg,
+                        sched,
+                        mtp,
+                        native_ctx,
+                        tier,
+                        head_pool,
+                        early_scratch,
                     )?;
                     host_tokens = host * KV_BLOCK;
                     device
