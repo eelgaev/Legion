@@ -175,11 +175,19 @@ pub fn scores_dec_ms(
     let (d, nh) = (128usize, 4usize);
     let blocks = (4 * n_pool).div_ceil(64) + 1;
     let rows = blocks * 64;
-    // Block b of the sequence sits in cache block (b * 7919) % blocks (7919 is prime).
+    // Block b of the sequence sits in cache block (b * mult) % blocks, with mult coprime to
+    // `blocks` (from 7919 up) so the map stays a permutation for every pool count.
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let mult = (7919..).find(|&m| gcd(m, blocks) == 1).unwrap();
     let cells: Vec<i32> = (0..n_pool)
         .map(|j| {
             let p = 4 * j + 3;
-            (((p / 64) * 7919) % blocks * 64 + p % 64) as i32
+            (((p / 64) * mult) % blocks * 64 + p % 64) as i32
         })
         .collect();
     let cache = f16_bytes(&noise(2 * d * rows, 21));
@@ -193,7 +201,8 @@ pub fn scores_dec_ms(
         let ctx = Context::new(16, 16);
         let idx = ctx
             .new_tensor(types::F16, &[2 * d as i64, rows as i64])
-            .as_input();
+            .as_input()
+            .as_output();
         let pooled = ctx.view_2d(idx, [d as i64, rows as i64], idx.nb()[1], d * 2);
         let qt = ctx
             .new_tensor(types::F32, &[d as i64, nh as i64, ng as i64])
@@ -223,9 +232,8 @@ pub fn scores_dec_ms(
         vt.set_i32(&vis);
         bt.set_f32(&bias);
         backend.compute(&graph).unwrap();
-        // The first call's output: the cache is an input seen only through a view, so ggml-alloc
-        // may hand its memory to the chain's intermediates once it is read (the model's cache is
-        // a buffer of its own); the timed calls then read whatever they left there.
+        // The cache is marked an output too, so ggml-alloc keeps it intact (as the model's own
+        // buffer is) and every timed call reads the same keys.
         let got = out.to_f32();
         let mut ms = f64::INFINITY;
         for _ in 0..reps.max(1) {
@@ -235,8 +243,13 @@ pub fn scores_dec_ms(
         }
         (ms, got)
     };
-    let (chain_ms, chain) = run(backend, false);
-    let (op_ms, op) = run(backend, true);
+    // Two rounds in alternating order (chain, op, op, chain) so neither variant always runs
+    // on the state the other left (clocks, temperature, caches); best of both rounds.
+    let (c1, chain) = run(backend, false);
+    let (o1, op) = run(backend, true);
+    let (o2, _) = run(backend, true);
+    let (c2, _) = run(backend, false);
+    let (chain_ms, op_ms) = (c1.min(c2), o1.min(o2));
     let differ = chain
         .iter()
         .zip(&op)
