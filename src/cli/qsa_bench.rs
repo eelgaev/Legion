@@ -116,7 +116,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 if r.mma_ran {
                     ""
                 } else {
-                    " (exact kernel: no sm_80+)"
+                    " (MMA unavailable; exact kernel used)"
                 },
                 r.copy_differ,
                 r.in_place_differ,
