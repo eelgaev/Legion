@@ -102,7 +102,9 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                     layout,
                     &[1, 0, ng as i32],
                 );
-                // Bytes the op reads: each listed key once (256), its cell and bias, and writes.
+                // Effective bandwidth over the unique bytes: each listed key once (256), its cell
+                // and bias, and the writes. Layouts that take fewer tokens a CTA load a key once per
+                // CTA that sees it, so their real traffic is higher than this counts.
                 let gbs = |ms: f64| (n * (256 + 8 + 4 * ng)) as f64 / ms * 1e-6;
                 let mut line = format!(
                     "decode scores ({layout:?}): {n} pools x {ng} tokens: ggml chain {chain:.4} ms"
@@ -113,7 +115,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                         t => format!("{t} tok/CTA"),
                     };
                     line += &format!(
-                        ", {name} {:.4} ms {:.0} GB/s ({}/{}/{} differ: chain/CPU/1 tok)",
+                        ", {name} {:.4} ms {:.0} GB/s unique ({}/{}/{} differ: chain/CPU/1 tok)",
                         r.ms,
                         gbs(r.ms),
                         r.differ_chain,
