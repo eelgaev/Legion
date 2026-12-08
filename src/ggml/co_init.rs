@@ -18,10 +18,11 @@
 //!
 //! Here [`State`] follows the containers exactly (an id per buffer's current container, and
 //! whether a rebuild ran since its last initialization), so a graph whose tensors are still
-//! filed is run as it is. When one is not, it is initialized again together with the backend's
-//! last [`RECENT`] kept graphs still alive (through the [`Registration`] each kept graph holds):
-//! all in the same container, so the step's graphs then alternate with no initialization at all
-//! until a new graph is built or a plain graph runs.
+//! filed is run as it is. When one is not, it is initialized again (in the buffers that switched)
+//! together with those of the backend's last [`RECENT`] kept graphs still alive (through the
+//! [`Registration`] each kept graph holds) that ran since the last such initialization or
+//! lately ([`ACTIVE`]): all in the same container, so the step's graphs then alternate with no
+//! initialization at all until a new graph is built or a plain graph runs.
 //!
 //! Only the host's bookkeeping changes: the same graphs run with the same tensors and memory,
 //! so outputs are the same. Off by default.
@@ -136,6 +137,8 @@ pub(crate) struct State {
     /// initialized together at the next one (a prompt's chunks do not drag the decode graphs
     /// along, nor a decode step the prompt graphs).
     co_at: u64,
+    /// The kept graphs initialized here before.
+    known: std::collections::HashSet<u64>,
     next: u64,
 }
 
@@ -224,6 +227,7 @@ impl State {
     fn forget(&mut self, serial: u64) {
         self.recs.remove(&serial);
         self.last.remove(&serial);
+        self.known.remove(&serial);
         self.recent.retain(|&s| s != serial);
     }
 
@@ -236,9 +240,10 @@ impl State {
     }
 }
 
-/// Initializes `kept` again, whole, and with it every recent kept graph of the backend whose
-/// tensors that dropped, each with a new graph id (the meta backend rebuilds its subgraphs).
-/// Returns how many tensors were initialized.
+/// Initializes `kept` again where its tensors are gone ([`State::stale`], and where its nodes
+/// read those), and with it every active recent kept graph of the backend ([`State::active`])
+/// whose tensors that dropped, each with a new graph id (the meta backend rebuilds its
+/// subgraphs). Returns how many tensors were initialized.
 ///
 /// # Safety
 /// `kept` and the backend's other kept graphs are not running (the backend is idle: `&mut`).
@@ -247,7 +252,15 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
     let (mut n, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
     // SAFETY: a live kept graph, not running (the caller's).
     unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
+    let known = !state.known.insert(kept.serial());
     state.init(kept.serial(), &redone);
+    // A graph built just now (a prompt's chunks, new shapes), or graphs dropped again soon after
+    // the last co-initialization: no steady alternation to keep, so only this one is
+    // initialized, as by default (the others' per-device tensors would move again, and
+    // ggml-cuda capture their CUDA graphs anew).
+    if !known || state.computes < state.co_at + ACTIVE {
+        return Ok(n);
+    }
     let guard = reg();
     let recent: Vec<u64> = state.recent.iter().copied().collect();
     let since = state.co_at;
