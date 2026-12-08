@@ -156,8 +156,9 @@ pub struct ScoresDecRun {
 /// indexer-cache layout (raw and pooled halves, each pool's key in its last member's row, 64-row
 /// blocks in a scrambled order), token `t` seeing pools `t * 13 .. n_pool - t * 7` (every token
 /// another range, as an MTP verify step's tokens or a batch's sequences). Each of `tpcs` (tokens
-/// a CTA; the first should be 1) is run over `reps` calls. Returns the chain's best ms per call
-/// and the op's runs.
+/// a CTA; the first should be 1) is run over `reps` calls, in rounds that put the chain and each
+/// layout in every position once (round r runs them rotated by r), so clock ramp or heat favours
+/// none; each one's time is its best call. Returns the chain's best ms per call and the op's runs.
 #[cfg(feature = "cuda")]
 pub fn scores_dec_ms(
     backend: &mut Backend,
@@ -190,7 +191,7 @@ pub fn scores_dec_ms(
         })
         .collect();
     let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
-    let run = |backend: &mut Backend, fused: bool| -> (f64, Vec<f32>) {
+    let run = |backend: &mut Backend, fused: bool, reps: usize| -> (f64, Vec<f32>) {
         let ctx = Context::new(16, 16);
         let idx = ctx
             .new_tensor(types::F16, &[2 * d as i64, rows as i64])
@@ -236,7 +237,28 @@ pub fn scores_dec_ms(
         }
         (ms, got)
     };
-    let (chain_ms, chain) = run(backend, false);
+    // None: ggml's chain; Some(tpc): the op with that layout. The bits compared below are each
+    // one's first output.
+    let ways: Vec<Option<i32>> = std::iter::once(None)
+        .chain(tpcs.iter().map(|&t| Some(t)))
+        .collect();
+    let n = ways.len();
+    let mut best = vec![f64::INFINITY; n];
+    let mut outs: Vec<Option<Vec<f32>>> = vec![None; n];
+    for r in 0..n {
+        for k in 0..n {
+            let v = (r + k) % n;
+            if let Some(tpc) = ways[v] {
+                set_scores_dec_tpc(tpc);
+            }
+            let (ms, got) = run(backend, ways[v].is_some(), reps.max(1).div_ceil(n));
+            set_scores_dec_tpc(0);
+            best[v] = best[v].min(ms);
+            outs[v].get_or_insert(got);
+        }
+    }
+    let mut outs = outs.into_iter().map(Option::unwrap);
+    let (chain_ms, chain) = (best[0], outs.next().unwrap());
     let differ = |a: &[f32], b: &[f32]| {
         a.iter()
             .zip(b)
@@ -270,10 +292,7 @@ pub fn scores_dec_ms(
     }
     let mut runs = Vec::new();
     let mut first: Option<Vec<f32>> = None;
-    for &tpc in tpcs {
-        set_scores_dec_tpc(tpc);
-        let (ms, op) = run(backend, true);
-        set_scores_dec_tpc(0);
+    for ((&tpc, op), &ms) in tpcs.iter().zip(outs).zip(&best[1..]) {
         let differ_tpc1 = first.as_deref().map_or(0, |f| differ(f, &op));
         runs.push(ScoresDecRun {
             tpc,
