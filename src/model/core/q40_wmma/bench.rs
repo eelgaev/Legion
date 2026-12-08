@@ -5,7 +5,7 @@
 //! of the same Q4_0 weights. Used by the hidden `legion q40-wmma-bench` subcommand (a build
 //! tree's binary on the GPU box).
 
-use super::{MAX_COLS, MIN_COLS, fits, mul_mat};
+use super::{MAX_COLS, MIN_COLS, fits, force_splits, mul_mat, splits};
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 
 /// What [`run`] and [`accuracy`] measure.
@@ -44,13 +44,14 @@ impl Default for Config {
     }
 }
 
-/// One weight at one step on ggml's `mul_mat` (`op` false) or the op.
+/// One weight at one step on ggml's `mul_mat` (`op` false) or the op with `splits` K splits.
 #[derive(Clone, Debug)]
 pub struct Row {
     pub k: usize,
     pub rows: usize,
     pub cols: usize,
     pub op: bool,
+    pub splits: i64,
     /// Best mean time per copy of the weight over the rounds (seconds).
     pub secs: f64,
     /// Weight bytes.
@@ -135,9 +136,15 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             w.set_bytes(&weights(k, rows, 3 + i as u64));
         }
         for &cols in &cfg.cols {
-            let ops: Vec<bool> = std::iter::once(false)
-                .chain(op_cols(cols).then_some(true))
-                .collect();
+            // ggml, then the op without K splits, then with the default splits if more.
+            let auto = splits(k as i64, rows as i64);
+            let mut ops: Vec<(bool, i64)> = vec![(false, 0)];
+            if op_cols(cols) {
+                ops.push((true, 1));
+                if auto > 1 {
+                    ops.push((true, auto));
+                }
+            }
             let ctxs: Vec<Context> = ops
                 .iter()
                 .map(|_| Context::new(16 * copies + 16, 8 * copies + 16))
@@ -145,8 +152,12 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             let graphs: Vec<_> = ops
                 .iter()
                 .zip(&ctxs)
-                .map(|(&op, ctx)| build(ctx, op, &ws, k, cols))
+                .map(|(&(op, s), ctx)| {
+                    force_splits(op.then_some(s));
+                    build(ctx, op, &ws, k, cols)
+                })
                 .collect();
+            force_splits(None);
             let xs = noise(k * cols, 5 + cols as u64);
             for (ctx, (x, graph)) in ctxs.iter().zip(&graphs) {
                 ctx.alloc_graph(graph, ComputeAllocator::new(gpu.buffer_type()))
@@ -165,12 +176,13 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                     }
                 }
             }
-            for (vi, &op) in ops.iter().enumerate() {
+            for (vi, &(op, splits)) in ops.iter().enumerate() {
                 out.push(Row {
                     k,
                     rows,
                     cols,
                     op,
+                    splits,
                     secs: best[vi],
                     bytes: bytes as f64,
                 });

@@ -18,7 +18,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -44,6 +44,15 @@ static MM: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+static JOIN: ExternalOp = ExternalOp {
+    name: "q40_wmma_join",
+    cpu: cpu_join,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_join),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 /// Fewest columns the op takes.
 pub const MIN_COLS: i64 = 1;
 
@@ -61,6 +70,47 @@ pub const K_GROUP: i64 = 128;
 pub const MIN_ON_COLS: i64 = 9;
 
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// The K splits of graphs built from now on, 0 for the default choice ([`splits`]): for the
+/// bench.
+static FORCED_SPLITS: AtomicI64 = AtomicI64::new(0);
+
+/// Most K splits.
+pub const MAX_SPLITS: i64 = 8;
+
+/// CTAs a matmul's grid should reach (two per SM on a V100's 80, two waves).
+const TARGET_CTAS: i64 = 320;
+
+/// Forces the K splits (1 to [`MAX_SPLITS`]; `None` the default choice). False for another value.
+#[doc(hidden)]
+pub fn force_splits(s: Option<i64>) -> bool {
+    match s {
+        None => {
+            FORCED_SPLITS.store(0, Ordering::Relaxed);
+            true
+        }
+        Some(s) if (1..=MAX_SPLITS).contains(&s) => {
+            FORCED_SPLITS.store(s, Ordering::Relaxed);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+/// The K splits for a `[k, rows]` weight: the forced ones, else enough that the grid reaches
+/// [`TARGET_CTAS`] CTAs, each split keeping at least 8 groups (2 a K slice). Depends on the
+/// shape only, so a column's outputs do not depend on the step's other columns.
+pub fn splits(k: i64, rows: i64) -> i64 {
+    match FORCED_SPLITS.load(Ordering::Relaxed) {
+        0 => {
+            let ctas = (rows / ROW_TILE).max(1);
+            let by_grid = TARGET_CTAS.div_ceil(ctas);
+            let by_k = (k / K_GROUP / 8).max(1);
+            by_grid.min(by_k).clamp(1, MAX_SPLITS)
+        }
+        s => s.min(k / K_GROUP).max(1),
+    }
+}
 
 /// Sets whether graphs built from now on run the matmuls the op takes on it (`legion serve
 /// --q40-wmma`; off by default, ggml's kernels).
@@ -123,8 +173,14 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
 pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
     assert!(fits(w, x), "q40_wmma: w {:?}, x {:?}", w.ne(), x.ne());
     let [k, n, _, _] = x.ne();
+    let rows = w.ne()[1];
     let xh = ctx.external(&TO_F16, types::F16, [k, 16 * col_tiles(n), 1, 1], &[x]);
-    ctx.external_with(&MM, types::F32, [w.ne()[1], n, 1, 1], &[w, xh], &[n as i32])
+    let s = splits(k, rows);
+    let parts = ctx.external_with(&MM, types::F32, [rows, n, s, 1], &[w, xh], &[s as i32]);
+    if s == 1 {
+        return parts;
+    }
+    ctx.external(&JOIN, types::F32, [rows, n, 1, 1], &[parts])
 }
 
 /// `v` rounded to F16 and back.
@@ -175,6 +231,11 @@ unsafe fn cpu_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (w, xh) = (&*dst.src[0], &*dst.src[1]);
         let (k, rows) = (w.ne[0] as usize, w.ne[1] as usize);
         let n = dst.ne[1] as usize;
+        // Every sum in split 0, the other splits zero (the join adds them).
+        if ith == 0 {
+            let all = (dst.ne[0] * dst.ne[1] * dst.ne[2]) as usize;
+            std::slice::from_raw_parts_mut(dst.data as *mut f32, all)[rows * n..].fill(0.0);
+        }
         let xs: Vec<f32> = std::slice::from_raw_parts(xh.data as *const u16, k * n)
             .iter()
             .map(|&h| ffi::ggml_fp16_to_fp32(h))
@@ -196,6 +257,23 @@ unsafe fn cpu_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
+unsafe fn cpu_join(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `mul_mat`: host partials `[rows, n, splits]`, contiguous.
+    unsafe {
+        let p = &*dst.src[0];
+        let (rows, n, s) = (p.ne[0] as usize, p.ne[1] as usize, p.ne[2] as usize);
+        let src = std::slice::from_raw_parts(p.data as *const f32, rows * n * s);
+        let out = dst.data as *mut f32;
+        for i in (ith..rows * n).step_by(nth) {
+            let mut v = src[i];
+            for y in 1..s {
+                v += src[y * rows * n + i];
+            }
+            *out.add(i) = v;
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 mod cuda {
     use super::*;
@@ -213,6 +291,8 @@ mod cuda {
         dst: *mut f32,
         dst_ld: i64,
         n: i32,
+        splits: i32,
+        split_ld: i64,
     }
 
     /// `dim3`.
@@ -224,8 +304,8 @@ mod cuda {
     }
 
     unsafe extern "C" {
-        /// The F16 conversion, then the matmul with 1, 2, 4 column tiles.
-        static legion_q40_wmma_kernels: [*const c_void; 4];
+        /// The F16 conversion, the matmul with 1, 2, 4 column tiles, the splits' join.
+        static legion_q40_wmma_kernels: [*const c_void; 5];
         fn cudaLaunchKernel(
             func: *const c_void,
             grid: Dim3,
@@ -277,6 +357,8 @@ mod cuda {
                 dst: std::ptr::null_mut(),
                 dst_ld: 0,
                 n: n as i32,
+                splits: 1,
+                split_ld: 0,
             };
             let grid = Dim3 {
                 x: (k as u64).div_ceil(256) as u32,
@@ -312,13 +394,43 @@ mod cuda {
                 dst: dst.data as *mut f32,
                 dst_ld: (dst.nb[1] / 4) as i64,
                 n: n as i32,
+                splits: dst.ne[2] as i32,
+                split_ld: (dst.nb[2] / 4) as i64,
             };
             let grid = Dim3 {
                 x: (rows / ROW_TILE) as u32,
-                y: 1,
+                y: dst.ne[2] as u32,
                 z: 1,
             };
             launch(kernel, grid, Dim3 { x: 256, y: 1, z: 1 }, &mut p, stream)
+        }
+    }
+
+    pub(super) unsafe fn join(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+        // SAFETY: a node made by `mul_mat`: contiguous device partials, `dst` `[rows, n]`.
+        unsafe {
+            let parts = &*dst.src[0];
+            let (rows, n) = (parts.ne[0], parts.ne[1]);
+            let mut p = Params {
+                w: std::ptr::null(),
+                w_ld: 0,
+                rows: rows as i32,
+                k: 0,
+                x: std::ptr::null(),
+                x_ld: 0,
+                xh: dst.data,
+                dst: parts.data as *mut f32,
+                dst_ld: (parts.nb[1] / 4) as i64,
+                n: n as i32,
+                splits: parts.ne[2] as i32,
+                split_ld: (parts.nb[2] / 4) as i64,
+            };
+            let grid = Dim3 {
+                x: ((rows * n) as u64).div_ceil(256) as u32,
+                y: 1,
+                z: 1,
+            };
+            launch(4, grid, Dim3 { x: 256, y: 1, z: 1 }, &mut p, stream)
         }
     }
 }
@@ -327,6 +439,12 @@ mod cuda {
 unsafe fn cuda_to_f16(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: as `cuda::to_f16`.
     unsafe { cuda::to_f16(dst, stream) }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_join(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: as `cuda::join`.
+    unsafe { cuda::join(dst, stream) }
 }
 
 #[cfg(feature = "cuda")]

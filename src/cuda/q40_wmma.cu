@@ -15,6 +15,8 @@
 //   F32 sums: the tensor cores only ever sum 32 products from zero (Volta's HMMA truncates its
 //   accumulation, so long K chains drift), and the sums over K are plain F32 adds in block order.
 //   At the end the 4 slices' sums of each output are added in slice order through shared memory.
+//   Weights of few rows split K over `splits` CTAs too (grid.y; split y the groups y G / splits
+//   up to (y + 1) G / splits), each writing its sums apart, and `join` adds them in split order.
 //   A column's outputs depend on its own values only, not on how many columns ride along.
 
 #include <cuda_fp16.h>
@@ -36,6 +38,8 @@ struct Params {
     float * dst;        // F32 columns, dst_ld floats apart
     long long dst_ld;
     int n;              // columns
+    int splits;         // K splits (grid.y); split y's sums at dst + y split_ld
+    long long split_ld;
 };
 
 constexpr int WARPS = 8;
@@ -89,7 +93,10 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int rt = warp & 1, slice = warp >> 1;
     const int row0 = blockIdx.x * ROWS + rt * 16;
-    const int groups = p.k / GROUP;
+    const int all = p.k / GROUP;
+    // This CTA's groups: split blockIdx.y of p.splits.
+    const int gbeg = (int)((long long)blockIdx.y * all / p.splits);
+    const int groups = (int)((long long)(blockIdx.y + 1) * all / p.splits);
     __half * tile = smem + warp * TILE;
 
     // This lane's row and blocks.
@@ -103,7 +110,7 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
     }
 
     uint32_t nw[9];
-    int g = slice;
+    int g = gbeg + slice;
     if (g < groups) {
         const uint32_t * src = reinterpret_cast<const uint32_t *>(wrow + (long long)g * 72);
 #pragma unroll
@@ -184,17 +191,34 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
         for (int sl = 0; sl < SLICES; ++sl) {
             s += red[(sl * 2 + tr) * PER + j * 16 + rr];
         }
-        p.dst[(long long)j * p.dst_ld + blockIdx.x * ROWS + r] = s;
+        p.dst[blockIdx.y * p.split_ld + (long long)j * p.dst_ld + blockIdx.x * ROWS + r] = s;
     }
+}
+
+// The K splits' sums added in split order: thread per output of `rows` x `n`.
+__global__ void join(Params p) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)p.rows * p.n) {
+        return;
+    }
+    const long long j = i / p.rows, r = i % p.rows;
+    const float * src = p.dst + j * p.dst_ld + r;
+    float s = src[0];
+    for (int y = 1; y < p.splits; ++y) {
+        s += src[y * p.split_ld];
+    }
+    reinterpret_cast<float *>(p.xh)[j * p.rows + r] = s;
 }
 
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel:
-// the F16 conversion, then `mm` with NT = 1, 2, 4 column tiles (16, 32, 64 columns).
-extern "C" const void * const legion_q40_wmma_kernels[4] = {
+// the F16 conversion, then `mm` with NT = 1, 2, 4 column tiles (16, 32, 64 columns), then the
+// splits' join (its output at `xh`).
+extern "C" const void * const legion_q40_wmma_kernels[5] = {
     reinterpret_cast<const void *>(&x_to_f16),
     reinterpret_cast<const void *>(&mm<1>),
     reinterpret_cast<const void *>(&mm<2>),
     reinterpret_cast<const void *>(&mm<4>),
+    reinterpret_cast<const void *>(&join),
 };

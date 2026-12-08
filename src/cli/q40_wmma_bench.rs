@@ -80,7 +80,11 @@ pub fn run(args: Q40WmmaBenchArgs) -> anyhow::Result<()> {
             r.k,
             r.rows,
             r.cols,
-            if r.op { "op" } else { "ggml" },
+            if r.op {
+                format!("op/{}", r.splits)
+            } else {
+                "ggml".to_string()
+            },
             r.secs * 1e6,
             r.bytes / r.secs / 1e9,
             flops / r.secs / 1e12,
