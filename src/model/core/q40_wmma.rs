@@ -18,6 +18,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -54,6 +55,33 @@ pub const ROW_TILE: i64 = 32;
 
 /// Values a group of 4 Q4_0 blocks (the kernel's `GROUP`): `k` must be a multiple.
 pub const K_GROUP: i64 = 128;
+
+/// Fewest columns `legion serve --q40-wmma` runs on the op: up to 8 ggml runs MMVQ, which the
+/// op does not beat (`legion q40-wmma-bench`).
+pub const MIN_ON_COLS: i64 = 9;
+
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether graphs built from now on run the matmuls the op takes on it (`legion serve
+/// --q40-wmma`; off by default, ggml's kernels).
+pub fn set_q40_wmma(on: bool) {
+    ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether graphs built now run `w @ x` on the op: switched on, a CUDA build, [`fits`], at
+/// least [`MIN_ON_COLS`] columns, a weight in the memory of a compute capability 7.0 GPU (not
+/// host memory, not split over a meta device).
+pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    ON.load(Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && fits(w, x)
+        && x.ne()[1] >= MIN_ON_COLS
+        && !w.is_host()
+        && !w.is_meta()
+        && w.cuda_device()
+            .and_then(crate::hw::per_device::compute_capability)
+            == Some(70)
+}
 
 /// The 16-column tiles of `n` columns: 1, 2 or 4 (the kernel table's templates).
 pub fn col_tiles(n: i64) -> i64 {

@@ -239,6 +239,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// can differ from the default.
     #[arg(long, help_heading = HEADING)]
     q_small_m_wide: bool,
+    /// Compute capability 7.0 GPUs (V100; no effect elsewhere): run Q4_0 matmuls of 9-64 tokens
+    /// (several users' decode and MTP verify steps of a Gemma 4 QAT GGUF) on Legion's
+    /// tensor-core op (Q4_0 tiles dequantized to F16, wmma, F32 sums per 32-value block) instead
+    /// of ggml's MMQ. Weights in one GPU's memory only: not under plain --tp (ggml's split
+    /// device), but with --tp-per-gpu. Changes outputs (F16 activations instead of Q8_1), so
+    /// greedy text can differ from the default.
+    #[arg(long, help_heading = HEADING)]
+    q40_wmma: bool,
     /// Compute capability 7.x GPUs (V100; no effect elsewhere), MTP draft passes of one
     /// sequence with a Q8_0 draft LM head: keep the head on ggml's mul_mat (quantize + mmvq)
     /// instead of Legion's one-column Q8_0 matvec op (the default there: ggml's bits, the head
@@ -1662,6 +1670,7 @@ impl SwitchArgs {
             q8_mv: self.draft_head_q8_mv.then_some(true),
             q_small_m: self.q_small_m.then_some(true),
             q_small_m_wide: self.q_small_m_wide.then_some(true),
+            q40_wmma: self.q40_wmma.then_some(true),
             q8_head: self.no_draft_head_mv.then_some(false),
             q8_head_pick: self.no_draft_head_pick.then_some(false),
             q8_row_mv: self.no_q8_group_row_mv.then_some(false),

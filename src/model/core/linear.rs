@@ -458,6 +458,10 @@ impl Linear {
             // Q8_0 weights in verify steps of 9-255 tokens: ggml's MMQ bits without its
             // stream-k fixup launch (#836).
             crate::model::q8_mmq::mul_mat(ctx, w, x)
+        } else if crate::model::core::q40_wmma::takes(w, x) {
+            // Q4_0 weights in steps of 9-64 tokens on a V100: F16 tensor cores instead of
+            // ggml's MMQ, opt-in (--q40-wmma, other sums, #1362).
+            crate::model::core::q40_wmma::mul_mat(ctx, w, x)
         } else if crate::model::core::q_small_m::takes(w, x) {
             // GGUF-quantized weights in steps of 2-8 tokens on a V100: ggml's quantize + MMVQ
             // bits, opt-in (--q-small-m, #1210).
