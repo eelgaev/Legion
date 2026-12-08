@@ -1364,3 +1364,17 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
     });
     assert!(!vision_cpu_retry(&net));
 }
+
+#[test]
+fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
+    let e = tp_fit_error(fit::FitError::NoRoom {
+        ctx: 512,
+        compute: 3 << 20,
+    });
+    match e {
+        LoadError::NoRoom(m) => assert!(m.contains("512 tokens") && m.contains("3 MiB")),
+        other => panic!("expected NoRoom, got {other}"),
+    }
+    let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
+    assert!(matches!(e, LoadError::Device(m) if m == "x"));
+}

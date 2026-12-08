@@ -1066,6 +1066,18 @@ pub(crate) fn tower_kv_reserve(
     }
 }
 
+/// A local tensor-parallel KV fit's error: no room is [`LoadError::NoRoom`], so a GPU vision
+/// tower on the first GPU can move to the CPU and the load retry ([`vision_cpu_retry`]).
+pub(crate) fn tp_fit_error(e: fit::FitError<LoadError>) -> LoadError {
+    match e {
+        fit::FitError::Measure(e) => e,
+        fit::FitError::NoRoom { ctx, compute } => LoadError::NoRoom(format!(
+            "no room for a KV cache of {ctx} tokens next to {} MiB of compute buffers per GPU",
+            compute >> 20
+        )),
+    }
+}
+
 /// Whether [`LmEngine::load`] may load `cfg` a second time with the vision tower on the CPU
 /// after the KV fit's [`LoadError::NoRoom`]: a tower that would run on the GPU (`--mmproj`, or
 /// an HF checkpoint's own), one CUDA process (no tensor-parallel ranks over GPUs or machines,
@@ -2182,13 +2194,7 @@ fn fit_tp_cache(
             measure,
         ),
     }
-    .map_err(|e| match e {
-        fit::FitError::Measure(e) => e,
-        fit::FitError::NoRoom { ctx, compute } => LoadError::Device(format!(
-            "no room for a KV cache of {ctx} tokens next to {} MiB of compute buffers per GPU",
-            compute >> 20
-        )),
-    })?;
+    .map_err(tp_fit_error)?;
     if fitted.ctx < asked {
         // Never lowered silently: say what the asked context needs and what fits.
         let n_dev = layout.tp_devices.len().max(1);
