@@ -126,6 +126,19 @@ pub fn topk_ms(
     (ms, differ)
 }
 
+/// A multiplier coprime to `blocks` (from 7919 up): block b of a benched sequence sits in cache
+/// block (b * mult) % blocks, a permutation for every pool count.
+#[cfg(feature = "cuda")]
+fn block_mult(blocks: usize) -> usize {
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    (7919..).find(|&m| gcd(m, blocks) == 1).unwrap()
+}
+
 /// Where [`scores_dec_ms`] keeps the pool keys.
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,8 +169,10 @@ pub struct ScoresDecRun {
 /// `layout`, token `t` seeing pools `t * 13 .. n_pool - t * 7` (every token another range, as an
 /// MTP verify step's tokens or a batch's sequences). As in the model, `layers` caches of their
 /// own (a buffer outside the graph's memory) are read one op each in one graph, so the keys come
-/// from DRAM and not from L2; the time is the graph's best over `reps` divided by `layers`.
-/// Each of `tpcs` (tokens a CTA; the first should be 1) is timed. Returns the chain's best ms per call
+/// from DRAM and not from L2; a call's time is the graph's divided by `layers`. The chain and
+/// each of `tpcs` (tokens a CTA; the first should be 1) are run over `reps` graphs, in rounds
+/// that put each of them in every position once (round r runs them rotated by r), so clock ramp
+/// or heat favours none; each one's time is its best graph. Returns the chain's best ms per call
 /// and the op's runs.
 #[cfg(feature = "cuda")]
 pub fn scores_dec_ms(
@@ -178,12 +193,13 @@ pub fn scores_dec_ms(
         DecLayout::Compact => (n_pool, d, 0),
         _ => (blocks * 64, 2 * d, d),
     };
+    let mult = block_mult(blocks);
     let cells: Vec<i32> = (0..n_pool)
         .map(|j| {
             let p = 4 * j + 3;
             match layout {
-                // Block b of the sequence sits in cache block (b * 7919) % blocks (7919 is prime).
-                DecLayout::Scrambled => (((p / 64) * 7919) % blocks * 64 + p % 64) as i32,
+                // Block b of the sequence sits in cache block (b * mult) % blocks.
+                DecLayout::Scrambled => (((p / 64) * mult) % blocks * 64 + p % 64) as i32,
                 DecLayout::Seq => p as i32,
                 DecLayout::Compact => j as i32,
             }
@@ -222,7 +238,7 @@ pub fn scores_dec_ms(
     wt.set_f32(&w);
     vt.set_i32(&vis);
     bt.set_f32(&bias);
-    let run = |backend: &mut Backend, fused: bool| -> (f64, Vec<f32>) {
+    let run = |backend: &mut Backend, fused: bool, reps: usize| -> (f64, Vec<f32>) {
         let ctx = Context::new(16 * layers, 16 * layers);
         let outs: Vec<_> = idx
             .iter()
@@ -264,7 +280,28 @@ pub fn scores_dec_ms(
         }
         (ms / layers as f64, got)
     };
-    let (chain_ms, chain) = run(backend, false);
+    // None: ggml's chain; Some(tpc): the op with that layout. The bits compared below are each
+    // one's first output.
+    let ways: Vec<Option<i32>> = std::iter::once(None)
+        .chain(tpcs.iter().map(|&t| Some(t)))
+        .collect();
+    let n = ways.len();
+    let mut best = vec![f64::INFINITY; n];
+    let mut outs: Vec<Option<Vec<f32>>> = vec![None; n];
+    for r in 0..n {
+        for k in 0..n {
+            let v = (r + k) % n;
+            if let Some(tpc) = ways[v] {
+                set_scores_dec_tpc(tpc);
+            }
+            let (ms, got) = run(backend, ways[v].is_some(), reps.max(1).div_ceil(n));
+            set_scores_dec_tpc(0);
+            best[v] = best[v].min(ms);
+            outs[v].get_or_insert(got);
+        }
+    }
+    let mut outs = outs.into_iter().map(Option::unwrap);
+    let (chain_ms, chain) = (best[0], outs.next().unwrap());
     let differ = |a: &[f32], b: &[f32]| {
         a.iter()
             .zip(b)
@@ -298,10 +335,7 @@ pub fn scores_dec_ms(
     }
     let mut out = Vec::new();
     let mut first: Option<Vec<f32>> = None;
-    for &tpc in tpcs {
-        set_scores_dec_tpc(tpc);
-        let (ms, op) = run(backend, true);
-        set_scores_dec_tpc(0);
+    for ((&tpc, op), &ms) in tpcs.iter().zip(outs).zip(&best[1..]) {
         let differ_first = first.as_deref().map_or(0, |f| differ(f, &op));
         out.push(ScoresDecRun {
             tpc,
@@ -313,6 +347,218 @@ pub fn scores_dec_ms(
         first.get_or_insert(op);
     }
     (chain_ms, out)
+}
+
+/// [`scores_prompt_ms`]'s result: ms per call of each way to a prompt chunk's indexer scores and
+/// how their outputs compare.
+#[cfg(feature = "cuda")]
+pub struct ScoresPrompt {
+    /// ggml's chain: get_rows (F32 copy of every listed key), pool mask, lightning indexer, add.
+    pub chain_ms: f64,
+    /// [`scores_exact`] on the F32 copy (before #1248).
+    pub copy_ms: f64,
+    /// [`scores_exact`] reading the F16 keys through the cells (#1248).
+    pub in_place_ms: f64,
+    /// [`scores_exact`] with [`set_scores_mma`] (#1238).
+    pub mma_ms: f64,
+    /// Entries where the F32-copy op differs from the chain, the in-place op from the F32-copy
+    /// op, and the CPU op (in place) from the CUDA one (`None`: not checked, too big).
+    pub copy_differ: usize,
+    pub in_place_differ: usize,
+    pub cpu_differ: Option<usize>,
+    /// Whether the device ran the tensor-core kernel.
+    pub mma_ran: bool,
+    /// Tensor-core scores against the exact ones over the visible entries: the largest
+    /// |difference| over the row's largest |score|, the mean of that, entries with other bits.
+    pub mma_max_rel: f64,
+    pub mma_mean_rel: f64,
+    pub mma_differ: usize,
+    /// Each row's top `n_top` (the CPU rule) from both: the share of picks in common, mean and
+    /// smallest over the rows, and the rows with the same set.
+    pub overlap_mean: f64,
+    pub overlap_min: f64,
+    pub rows_same: usize,
+}
+
+/// A prompt chunk's indexer scores (`legion qsa-bench --scores-prompt`, #1238 / #1248): `ng`
+/// tokens over `n_pool` listed pools, F16 keys in an indexer-cache layout (as
+/// [`scores_dec_ms`]), a causal chunk's visibility (every pool before the chunk, then one more
+/// pool every 4 tokens). Times ggml's chain, [`scores_exact`] on an F32 copy, in place, and on
+/// the tensor cores; checks the bits of the exact ones and measures the tensor-core shift (score
+/// error and the top `n_top` picks of each row).
+#[cfg(feature = "cuda")]
+pub fn scores_prompt_ms(
+    backend: &mut Backend,
+    n_pool: usize,
+    ng: usize,
+    n_top: usize,
+    reps: usize,
+    cpu_check: bool,
+) -> ScoresPrompt {
+    use crate::ggml::ComputeAllocator;
+    let (d, nh) = (128usize, 4usize);
+    let blocks = (4 * n_pool).div_ceil(64) + 1;
+    let rows = blocks * 64;
+    let mult = block_mult(blocks);
+    let cells: Vec<i32> = (0..n_pool)
+        .map(|j| {
+            let p = 4 * j + 3;
+            (((p / 64) * mult) % blocks * 64 + p % 64) as i32
+        })
+        .collect();
+    let cache = f16_bytes(&noise(2 * d * rows, 31));
+    let q: Vec<f32> = noise(d * nh * ng, 32).iter().map(|x| 3.0 * x).collect();
+    let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
+    let before = n_pool.saturating_sub(ng / 4);
+    let vis: Vec<i32> = (0..ng)
+        .flat_map(|t| [0, (before + t / 4 + 1).min(n_pool) as i32])
+        .collect();
+    let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Way {
+        Chain,
+        Copy,
+        InPlace,
+        Mma,
+    }
+    let run = |backend: &mut Backend, way: Way| -> (f64, Vec<f32>) {
+        let ctx = Context::new(16, 16);
+        // Filled once, read by every timed run: outputs too, so no node is placed over them.
+        let idx = ctx
+            .new_tensor(types::F16, &[2 * d as i64, rows as i64])
+            .as_input()
+            .as_output();
+        let pooled = ctx.view_2d(idx, [d as i64, rows as i64], idx.nb()[1], d * 2);
+        let qt = ctx
+            .new_tensor(types::F32, &[d as i64, nh as i64, ng as i64])
+            .as_input()
+            .as_output();
+        let ct = ctx
+            .new_tensor(types::I32, &[n_pool as i64])
+            .as_input()
+            .as_output();
+        let wt = ctx
+            .new_tensor(types::F32, &[nh as i64, ng as i64])
+            .as_input()
+            .as_output();
+        let vt = ctx
+            .new_tensor(types::I32, &[2, ng as i64])
+            .as_input()
+            .as_output();
+        let bt = ctx
+            .new_tensor(types::F32, &[n_pool as i64])
+            .as_input()
+            .as_output();
+        let copy = || ctx.reshape_3d(ctx.get_rows(pooled, ct), d as i64, 1, n_pool as i64);
+        set_scores_mma(way == Way::Mma);
+        let out = match way {
+            Way::Chain => {
+                let mask = pool_mask(&ctx, vt, n_pool as i64);
+                ctx.add(ctx.lightning_indexer(qt, copy(), wt, mask), bt)
+            }
+            Way::Copy => scores_exact(&ctx, qt, copy(), None, wt, vt, bt, true),
+            Way::InPlace | Way::Mma => scores_exact(&ctx, qt, pooled, Some(ct), wt, vt, bt, true),
+        }
+        .as_output();
+        set_scores_mma(false);
+        let mut graph = ctx.new_graph(16);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+            .unwrap();
+        idx.set_bytes(&cache);
+        qt.set_f32(&q);
+        ct.set_i32(&cells);
+        wt.set_f32(&w);
+        vt.set_i32(&vis);
+        bt.set_f32(&bias);
+        backend.compute(&graph).unwrap();
+        // The first call's output (see scores_dec_ms: the cache is only seen through a view).
+        let got = out.to_f32();
+        let mut ms = f64::INFINITY;
+        for _ in 0..reps.max(1) {
+            let t0 = std::time::Instant::now();
+            backend.compute(&graph).unwrap();
+            ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        (ms, got)
+    };
+    let differ = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let (chain_ms, chain) = run(backend, Way::Chain);
+    let (copy_ms, copy) = run(backend, Way::Copy);
+    let (in_place_ms, in_place) = run(backend, Way::InPlace);
+    let (mma_ms, mma) = run(backend, Way::Mma);
+    let cpu_differ = cpu_check.then(|| {
+        let mut cpu = Backend::cpu().unwrap();
+        cpu.set_threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
+        let (_, cpu_out) = run(&mut cpu, Way::InPlace);
+        differ(&cpu_out, &in_place)
+    });
+    // The tensor-core shift, row by row.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = ng.div_ceil(threads);
+    let k = n_top.min(n_pool);
+    let stats: Vec<(f64, f64, usize, usize, f64, f64, usize)> = std::thread::scope(|sc| {
+        let jobs: Vec<_> = (0..ng)
+            .step_by(per)
+            .map(|r0| {
+                let (exact, mma) = (&in_place, &mma);
+                sc.spawn(move || {
+                    let (mut max_rel, mut sum_rel, mut n, mut bad) = (0f64, 0f64, 0usize, 0usize);
+                    let (mut ov_sum, mut ov_min, mut same) = (0f64, 1f64, 0usize);
+                    let (mut a, mut b) = (vec![0i32; k], vec![0i32; k]);
+                    for r in r0..(r0 + per).min(ng) {
+                        let (x, y) = (&exact[r * n_pool..][..n_pool], &mma[r * n_pool..][..n_pool]);
+                        let top = x
+                            .iter()
+                            .filter(|v| v.is_finite())
+                            .fold(0f64, |m, v| m.max(v.abs() as f64));
+                        for (u, v) in x.iter().zip(y) {
+                            bad += (u.to_bits() != v.to_bits()) as usize;
+                            if u.is_finite() && top > 0.0 {
+                                let e = (*u as f64 - *v as f64).abs() / top;
+                                max_rel = max_rel.max(e);
+                                sum_rel += e;
+                                n += 1;
+                            }
+                        }
+                        top_k_row(x, &mut a);
+                        top_k_row(y, &mut b);
+                        a.sort_unstable();
+                        b.sort_unstable();
+                        let common = a.iter().filter(|i| b.binary_search(i).is_ok()).count();
+                        let ov = common as f64 / k as f64;
+                        ov_sum += ov;
+                        ov_min = ov_min.min(ov);
+                        same += (common == k) as usize;
+                    }
+                    (max_rel, sum_rel, n, bad, ov_sum, ov_min, same)
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+    });
+    let n_rel: usize = stats.iter().map(|s| s.2).sum();
+    ScoresPrompt {
+        chain_ms,
+        copy_ms,
+        in_place_ms,
+        mma_ms,
+        copy_differ: differ(&copy, &chain),
+        in_place_differ: differ(&in_place, &copy),
+        cpu_differ,
+        mma_ran: super::scores_mma_ok(0),
+        mma_max_rel: stats.iter().map(|s| s.0).fold(0.0, f64::max),
+        mma_mean_rel: stats.iter().map(|s| s.1).sum::<f64>() / n_rel.max(1) as f64,
+        mma_differ: stats.iter().map(|s| s.3).sum(),
+        overlap_mean: stats.iter().map(|s| s.4).sum::<f64>() / ng.max(1) as f64,
+        overlap_min: stats.iter().map(|s| s.5).fold(1.0, f64::min),
+        rows_same: stats.iter().map(|s| s.6).sum(),
+    }
 }
 
 pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
