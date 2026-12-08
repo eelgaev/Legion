@@ -17,7 +17,10 @@
 //! it. A block drafter ([`DepthModel::block`]) drafts any depth in one pass: its term is `D(b)`.
 //!
 //! Rows never measured are interpolated between measured neighbours, or held at the nearest
-//! measured value (optimistic above the largest: the policy goes there and measures it). Every
+//! measured value (optimistic above the largest: the policy goes there and measures it). A row
+//! count measured only once (its first step built its graph) is scaled by what the counts
+//! measured again cost against their first steps, so the depths passed on the way up stay worth
+//! a second look. Every
 //! [`PROBE_EVERY`]th choice tries a depth next to the best one, so neighbours get measured and
 //! drifting costs (a growing context) are followed. A new choice must beat the current one by
 //! [`HYSTERESIS`], so noise does not flip depths (and the verify graph's shape) every step, and
@@ -165,6 +168,8 @@ pub fn context_bucket(span: usize) -> usize {
 struct Mean {
     ms: f64,
     n: u32,
+    /// The first sample.
+    first: f64,
 }
 
 impl Mean {
@@ -173,11 +178,33 @@ impl Mean {
     /// at most [`SPIKE`] times the mean.
     fn add(&mut self, ms: f64) {
         self.ms = match self.n {
-            0 => ms,
+            0 => {
+                self.first = ms;
+                ms
+            }
             1 => self.ms.min(ms),
             _ => self.ms + EWMA * (ms.min(SPIKE * self.ms) - self.ms),
         };
         self.n = self.n.saturating_add(1);
+    }
+}
+
+/// What the shapes measured more than once (in `m`) now cost against their first samples, at
+/// most 1: a shape measured once is predicted at its first sample times this (#1252). A first
+/// sample builds the shape's graph, so on its own it overprices the shape, and the policy then
+/// never goes back to measure it again: the depths the policy climbed through on its first
+/// steps (8K context on a GB10: 46-51 ms verify steps first timed at 62-64 ms) looked dearer
+/// than the deep one it went on to measure many times, and it stayed at 7 drafts a step for
+/// half a reply, at a fifth less speed than 2 or 3 drafts. 1 until a shape has two samples.
+fn first_sample_scale(m: &[Mean]) -> f64 {
+    let (ms, first) = m
+        .iter()
+        .filter(|v| v.n > 1 && v.first > 0.0)
+        .fold((0.0, 0.0), |(a, b), v| (a + v.ms, b + v.first));
+    if first > 0.0 {
+        (ms / first).min(1.0)
+    } else {
+        1.0
     }
 }
 
@@ -389,16 +416,20 @@ impl DepthModel {
 }
 
 /// The average at `x`, or else interpolated between measured neighbours, or else the nearest
-/// measured value.
+/// measured value. A value measured once is scaled by [`first_sample_scale`].
 fn predict(m: &[Mean], x: usize) -> Option<f64> {
+    let scale = first_sample_scale(m);
+    let value = |v: &Mean| if v.n == 1 { v.ms * scale } else { v.ms };
     if let Some(v) = m.get(x).filter(|v| v.n > 0) {
-        return Some(v.ms);
+        return Some(value(v));
     }
     let below = (0..x.min(m.len()))
         .rev()
         .find(|&i| m[i].n > 0)
-        .map(|i| (i, m[i].ms));
-    let above = (x + 1..m.len()).find(|&i| m[i].n > 0).map(|i| (i, m[i].ms));
+        .map(|i| (i, value(&m[i])));
+    let above = (x + 1..m.len())
+        .find(|&i| m[i].n > 0)
+        .map(|i| (i, value(&m[i])));
     match (below, above) {
         (Some((i, a)), Some((j, b))) => Some(a + (b - a) * (x - i) as f64 / (j - i) as f64),
         (Some((_, a)), None) => Some(a),

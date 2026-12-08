@@ -373,3 +373,44 @@ fn a_long_context_does_not_price_short_steps() {
     m.set_context(5000);
     assert_eq!(m.step_ms(4), Some(34.0));
 }
+
+/// #1252: verify steps first timed on the climb (their graphs built then: 62-78 ms) and
+/// measured again only at the deep end (8 rows, 67 ms): measured on a GB10 at 8K context,
+/// Qwen3.8-Flash-Next with its MTP head. The once-measured depths are priced at what the
+/// measured-again ones cost against their first steps, so the policy comes back down instead
+/// of staying at 7 drafts (where 3 gave a fifth more tokens per second).
+#[test]
+fn depths_timed_once_on_the_climb_are_not_priced_at_their_graph_builds() {
+    let gains = geo(0.7, 8);
+    let mut m = DepthModel::new(false);
+    for (rows, ms) in [
+        (3, 62.0),
+        (4, 64.2),
+        (5, 69.6),
+        (6, 70.8),
+        (7, 76.0),
+        (8, 77.9),
+        (9, 102.3),
+    ] {
+        m.record_step(rows, ms);
+    }
+    m.record_passes(1, 7, 12.5);
+    // Nothing measured twice: the first samples as they are.
+    assert_eq!(m.step_ms(4), Some(64.2));
+    assert_eq!(first_sample_scale(&m.buckets[0].step), 1.0);
+    m.record_step(8, 66.7);
+    m.record_step(8, 63.1);
+    let scale = first_sample_scale(&m.buckets[0].step);
+    let want = 64.2 * m.step_ms(8).unwrap() / 77.9;
+    assert!((m.step_ms(4).unwrap() - want).abs() < 1e-9, "{scale}");
+    // The shape measured again keeps its own mean.
+    assert!((m.step_ms(8).unwrap() - 66.7 * (1.0 - EWMA) - EWMA * 63.1).abs() < 1e-9);
+    // From 7 drafts, the next choice goes shallower.
+    m.current = Some(7);
+    assert!(m.choose(&gains, 8) < 7);
+    // Without the scale it would have stayed.
+    let raw = |rows: usize| [62.0, 64.2, 69.6, 70.8, 76.0, 66.7 * 0.8 + 63.1 * 0.2][rows - 3];
+    let pass = 12.5 / 7.0;
+    let score = |k: usize| gains[0][k] as f64 / (raw(k + 1) + pass * k as f64);
+    assert!((2..7).all(|k| score(k) <= score(7) * HYSTERESIS));
+}
