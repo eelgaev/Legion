@@ -1069,13 +1069,13 @@ pub(crate) fn tower_kv_reserve(
 /// Whether [`LmEngine::load`] may load `cfg` a second time with the vision tower on the CPU
 /// after the KV fit's [`LoadError::NoRoom`]: a tower that would run on the GPU (`--mmproj`, or
 /// an HF checkpoint's own), one CUDA process (no tensor-parallel ranks over GPUs or machines,
-/// no node split).
+/// no node split). Local tensor parallelism (`--tp N` on the meta device) is one process: its
+/// tower takes the first GPU (#1217), and the retry puts it back on the CPU.
 pub(crate) fn vision_cpu_retry(cfg: &LmConfig) -> bool {
     matches!(cfg.device, DeviceChoice::Cuda)
         && !cfg.vision_cpu
         && (cfg.mmproj.is_some() || (!cfg.no_mmproj && cfg.model_path.is_dir()))
         && cfg.node.is_none()
-        && cfg.tp <= 1
         && !cfg.tp_per_gpu
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
