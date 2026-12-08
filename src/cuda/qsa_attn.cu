@@ -2407,15 +2407,8 @@ bool scores_mma_on(int dev) {
 // qsa_scores_mma_kernel's grid: token tiles x splits of the pool tiles. A split re-stages its
 // tokens' queries; more splits even out the waves. Picks the splits (1-16, at most the pool
 // tiles) with the fewest waves of CTAs per split, i.e. the least time if every CTA's work is
-// 1 / splits of its tokens' row. LEGION_DEBUG_QSA_SCORES_MMA_SPLIT=n forces n.
+// 1 / splits of its tokens' row.
 int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
-    static const int forced = [] {
-        const char * e = getenv("LEGION_DEBUG_QSA_SCORES_MMA_SPLIT");
-        return e ? atoi(e) : 0;
-    }();
-    if (forced > 0) {
-        return min(forced, max(pool_tiles, 1));
-    }
     static std::atomic<int> slots_of[64];  // per device: CTAs resident at once, +1
     int slots = dev >= 0 && dev < 64 ? slots_of[dev].load(std::memory_order_acquire) - 1 : -1;
     if (slots < 0) {

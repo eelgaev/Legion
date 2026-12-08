@@ -293,10 +293,11 @@ pub fn scores_keys_in_place(pooled: Tensor<'_>) -> bool {
 /// per thread. Shapes as [`scores`], `bias` F32 `[n_pool]`. With `cells` (I32 `[n_pool]`, #1248)
 /// `keys` is F16 `[128, rows]` ([`scores_keys_in_place`]) and pool j's key is row `cells[j]`,
 /// read in place: the same bits as ggml's F32 `get_rows` copy (the kernel rounds that copy back
-/// to the same F16 values), without the copy. With `cells` and [`set_scores_mma`] on, CUDA
-/// devices of compute capability 8.0+ take the products on the tensor cores instead (#1238):
-/// FP32-level (queries split into F16 high and low parts), not ggml's bits; the CPU op stays
-/// exact.
+/// to the same F16 values), without the copy. With `cells`, `prompt` (a prompt group's tokens,
+/// not a decode or verify step's) and [`set_scores_mma`] on, CUDA devices of compute
+/// capability 8.0+ take the products on the tensor cores instead (#1238): FP32-level (queries
+/// split into F16 high and low parts), not ggml's bits; the CPU op stays exact.
+#[allow(clippy::too_many_arguments)]
 pub fn scores_exact<'a>(
     ctx: &'a Context,
     q: Tensor<'a>,
@@ -305,12 +306,13 @@ pub fn scores_exact<'a>(
     w: Tensor<'a>,
     vis: Tensor<'a>,
     bias: Tensor<'a>,
+    prompt: bool,
 ) -> Tensor<'a> {
     let n_pool = cells.map_or(keys.ne()[2], |c| c.ne()[0]);
     let ng = q.ne()[2];
     let mut args = vec![q, keys, w, vis, bias];
     args.extend(cells);
-    let mma = cells.is_some() && SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed);
+    let mma = prompt && cells.is_some() && SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed);
     ctx.external_with(
         &SCORES_EXACT,
         types::F32,
