@@ -115,3 +115,18 @@ fn active_graphs_are_those_computed_since_the_last_co_init_or_lately() {
     assert!(s.active(TAKE_IN, s.computes));
     assert!(s.active(VERIFY, s.last[&VERIFY] - 1));
 }
+
+#[test]
+fn only_the_buffers_whose_container_switched_are_stale() {
+    let mut s = State::default();
+    s.init(VERIFY, resident(VERIFY));
+    assert_eq!(s.stale(VERIFY, resident(VERIFY)), Vec::<usize>::new());
+    assert_eq!(s.stale(DRAFT, resident(DRAFT)), resident(DRAFT).to_vec());
+    s.computed(Some((DRAFT, used(DRAFT))));
+    s.init(DRAFT, resident(DRAFT));
+    // The pool switched under the head's initialization; the target's own buffer did not.
+    assert_eq!(s.stale(VERIFY, resident(VERIFY)), vec![POOL]);
+    s.init(VERIFY, &[POOL]);
+    assert!(s.valid(VERIFY));
+    assert!(s.valid(DRAFT));
+}

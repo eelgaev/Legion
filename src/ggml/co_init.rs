@@ -148,11 +148,12 @@ impl State {
         })
     }
 
-    /// Kept graph `serial` was initialized again over `resident` (all of them).
-    pub(crate) fn init(&mut self, serial: u64, resident: &[usize]) {
-        let mut rec = Vec::with_capacity(resident.len());
-        for &b in resident {
-            let next = &mut self.next;
+    /// Kept graph `serial` was initialized again in `buffers`, whole (every resident buffer the
+    /// first time).
+    pub(crate) fn init(&mut self, serial: u64, buffers: &[usize]) {
+        let next = &mut self.next;
+        let rec = self.recs.entry(serial).or_default();
+        for &b in buffers {
             let m = self.bufs.entry(b).or_insert_with(|| {
                 *next += 1;
                 Buf {
@@ -165,9 +166,24 @@ impl State {
                 m.container = *next;
                 m.switch = false;
             }
-            rec.push((b, m.container));
+            match rec.iter_mut().find(|(rb, _)| *rb == b) {
+                Some(e) => e.1 = m.container,
+                None => rec.push((b, m.container)),
+            }
         }
-        self.recs.insert(serial, rec);
+    }
+
+    /// Of kept graph `serial`'s `resident` buffers, those whose tensors of it are gone (all of
+    /// them if it was never initialized here).
+    pub(crate) fn stale(&self, serial: u64, resident: &[usize]) -> Vec<usize> {
+        let Some(rec) = self.recs.get(&serial) else {
+            return resident.to_vec();
+        };
+        let kept = |b: usize| {
+            rec.iter()
+                .any(|&(rb, c)| rb == b && self.bufs.get(&b).is_some_and(|m| m.container == c))
+        };
+        resident.iter().copied().filter(|&b| !kept(b)).collect()
     }
 
     /// A compute ran: kept graph `(serial, used buffers)`, which rebuilds over its buffers, or
@@ -227,10 +243,11 @@ impl State {
 /// # Safety
 /// `kept` and the backend's other kept graphs are not running (the backend is idle: `&mut`).
 pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usize, GgmlError> {
-    let mut n = kept.reinit_where(|_| true)?;
+    let stale = state.stale(kept.serial(), kept.resident_buffers());
+    let (mut n, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
     // SAFETY: a live kept graph, not running (the caller's).
     unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
-    state.init(kept.serial(), kept.resident_buffers());
+    state.init(kept.serial(), &redone);
     let guard = reg();
     let recent: Vec<u64> = state.recent.iter().copied().collect();
     let since = state.co_at;
@@ -243,12 +260,16 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
             state.forget(serial);
             continue;
         };
+        let stale = state.stale(serial, &e.resident);
         // SAFETY: a registered kept graph is alive (its registration is dropped first) and,
         // computed on this idle backend, not running.
-        n += unsafe { KeptGraph::reinit_raw(e.graph, &e.tensors, &e.resident, |_| true)? };
+        let (m, redone) = unsafe {
+            KeptGraph::reinit_raw(e.graph, &e.tensors, &e.resident, |b| stale.contains(&b))?
+        };
+        n += m;
         // SAFETY: as above.
         unsafe { super::graph_uid::set_uid(e.graph.as_ptr(), super::graph_uid::next_uid()) };
-        state.init(serial, &e.resident);
+        state.init(serial, &redone);
     }
     Ok(n)
 }

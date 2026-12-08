@@ -1576,10 +1576,21 @@ impl KeptGraph {
     pub fn reinit_where(&self, stale: impl Fn(usize) -> bool) -> Result<usize, GgmlError> {
         // SAFETY: the graph and its tensors live as long as `self` (its context).
         unsafe { Self::reinit_raw(self.graph, &self.tensors, &self.resident, stale) }
+            .map(|(n, _)| n)
+    }
+
+    /// [`Self::reinit_where`], also returning the buffers it initialized again whole.
+    pub(crate) fn reinit_where_buffers(
+        &self,
+        stale: impl Fn(usize) -> bool,
+    ) -> Result<(usize, Vec<usize>), GgmlError> {
+        // SAFETY: as in `reinit_where`.
+        unsafe { Self::reinit_raw(self.graph, &self.tensors, &self.resident, stale) }
     }
 
     /// [`Self::reinit_where`] of a kept graph by its parts (`--meta-co-init`'s registry,
-    /// [`co_init`]).
+    /// [`super::co_init`]). Returns how many tensors it initialized and the buffers it
+    /// initialized again whole.
     ///
     /// # Safety
     /// `graph` is a live kept graph whose kept tensors are `tensors` and resident buffers
@@ -1589,7 +1600,7 @@ impl KeptGraph {
         tensors: &[NonNull<ffi::ggml_tensor>],
         resident: &[usize],
         stale: impl Fn(usize) -> bool,
-    ) -> Result<usize, GgmlError> {
+    ) -> Result<(usize, Vec<usize>), GgmlError> {
         let g = graph.as_ptr();
         // SAFETY: the graph and its tensors are live (the caller's); every node
         // and src pointer ggml returns is a tensor of that graph, null-checked where it may be
@@ -1670,7 +1681,7 @@ impl KeptGraph {
                     init(node)?;
                 }
             }
-            Ok(count.get())
+            Ok((count.get(), redo.into_iter().collect()))
         }
     }
 
