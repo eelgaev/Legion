@@ -133,19 +133,19 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
         wmma::fill_fragment(acc[t], 0.0f);
     }
 
-    // The loads of group g into registers.
-    auto load = [&](int g, uint2 (&nw)[5], uint4 (&nx)[NT]) {
+    uint2 nw[5];
+    uint4 nx[NT];
+    if (gbeg < gend) {
 #pragma unroll
         for (int m = 0; m < 5; ++m) {
-            nw[m] = __ldg(reinterpret_cast<const uint2 *>(lsrc[m] + (long long)g * 72));
+            nw[m] = __ldg(reinterpret_cast<const uint2 *>(lsrc[m] + (long long)gbeg * 72));
         }
 #pragma unroll
         for (int m = 0; m < NT; ++m) {
-            nx[m] = __ldg(xsrc[m] + g * (GROUP / 8));
+            nx[m] = __ldg(xsrc[m] + gbeg * (GROUP / 8));
         }
-    };
-    // Group g from its registers, which then load group g + 2 (two groups in flight).
-    auto step = [&](int g, uint2 (&nw)[5], uint4 (&nx)[NT]) {
+    }
+    for (int g = gbeg; g < gend; ++g) {
         __syncthreads();
 #pragma unroll
         for (int m = 0; m < 5; ++m) {
@@ -158,8 +158,15 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
             const int i = threadIdx.x + WARPS * 32 * m;
             *reinterpret_cast<uint4 *>(xs + (i / 16) * LDT + (i % 16) * 8) = nx[m];
         }
-        if (g + 2 < gend) {
-            load(g + 2, nw, nx);
+        if (g + 1 < gend) {
+#pragma unroll
+            for (int m = 0; m < 5; ++m) {
+                nw[m] = __ldg(reinterpret_cast<const uint2 *>(lsrc[m] + (long long)(g + 1) * 72));
+            }
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                nx[m] = __ldg(xsrc[m] + (g + 1) * (GROUP / 8));
+            }
         }
         __syncthreads();
         uint32_t w[9];
@@ -201,20 +208,6 @@ __global__ void __launch_bounds__(WARPS * 32) mm(Params p) {
             }
         }
         __syncwarp();
-    };
-    uint2 wa[5], wb[5];
-    uint4 xa[NT], xb[NT];
-    if (gbeg < gend) {
-        load(gbeg, wa, xa);
-    }
-    if (gbeg + 1 < gend) {
-        load(gbeg + 1, wb, xb);
-    }
-    for (int g = gbeg; g < gend; g += 2) {
-        step(g, wa, xa);
-        if (g + 1 < gend) {
-            step(g + 1, wb, xb);
-        }
     }
 
     // Each warp's [16 rows][16 NT columns] as F32, column-major (ld 16), in its tile's space.

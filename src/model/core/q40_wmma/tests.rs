@@ -62,14 +62,13 @@ fn f16_dequant_is_ggml_rounded_once() {
 #[test]
 fn splits_fill_the_grid_by_shape_only() {
     // Gemma 4 31B per GPU of two: FFN gate/up, FFN down, attention q, out, k/v.
-    assert_eq!(splits(5376, 10752), 8);
+    assert_eq!(splits(5376, 10752), 4);
     assert_eq!(splits(10752, 5376), 8);
-    assert_eq!(splits(5376, 4096), 8);
-    assert_eq!(splits(4096, 5376), 8);
-    assert_eq!(splits(5376, 2048), 8);
-    // Many rows need fewer; short K keeps 4 groups a split.
-    assert_eq!(splits(5376, 43008), 2);
-    assert_eq!(splits(512, 128), 1);
+    assert_eq!(splits(5376, 4096), 5);
+    assert_eq!(splits(4096, 5376), 4);
+    assert_eq!(splits(5376, 2048), 5);
+    // Short K keeps 8 groups a split.
+    assert_eq!(splits(1024, 128), 1);
     assert!(force_splits(Some(4)));
     assert_eq!(splits(5376, 10752), 4);
     assert!(!force_splits(Some(MAX_SPLITS + 1)));
