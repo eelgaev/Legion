@@ -60,7 +60,7 @@ pub const MIN_COLS: i64 = 1;
 pub const MAX_COLS: i64 = 64;
 
 /// Weight rows a CTA (the kernel's `ROWS`): rows must be a multiple.
-pub const ROW_TILE: i64 = 32;
+pub const ROW_TILE: i64 = 128;
 
 /// Values a group of 4 Q4_0 blocks (the kernel's `GROUP`): `k` must be a multiple.
 pub const K_GROUP: i64 = 128;
@@ -314,11 +314,13 @@ mod cuda {
             shared: usize,
             stream: *mut c_void,
         ) -> i32;
+        /// The matmuls' dynamic shared memory bytes, for 1, 2, 4 column tiles.
+        static legion_q40_wmma_smem: [i32; 3];
         fn cudaFuncSetAttribute(func: *const c_void, attr: i32, value: i32) -> i32;
     }
 
-    /// `cudaFuncAttributePreferredSharedMemoryCarveout`.
-    const CARVEOUT: i32 = 9;
+    /// `cudaFuncAttributeMaxDynamicSharedMemorySize`.
+    const MAX_DYNAMIC_SMEM: i32 = 8;
 
     fn launch(
         kernel: usize,
@@ -328,11 +330,21 @@ mod cuda {
         stream: *mut c_void,
     ) -> Result<(), String> {
         let mut args = [(p as *mut Params).cast::<c_void>()];
+        let mut shared = 0;
         if (1..=3).contains(&kernel) {
-            // The matmul: all of the SM's memory as shared memory, so two CTAs fit (a hint;
-            // ignored on failure).
-            // SAFETY: a kernel of the table.
-            unsafe { cudaFuncSetAttribute(legion_q40_wmma_kernels[kernel], CARVEOUT, 100) };
+            // The matmul: more dynamic shared memory than the default 48 KiB with 4 tiles.
+            // SAFETY: a kernel of the table and its own size.
+            unsafe {
+                shared = legion_q40_wmma_smem[kernel - 1];
+                match cudaFuncSetAttribute(
+                    legion_q40_wmma_kernels[kernel],
+                    MAX_DYNAMIC_SMEM,
+                    shared,
+                ) {
+                    0 => {}
+                    e => return Err(format!("q40_wmma: shared memory attribute: CUDA error {e}")),
+                }
+            }
         }
         // SAFETY: a kernel of the table taking `Params` by value, from the launch's copy of
         // `p`; its pointers are device memory of the stream's device (the node's).
@@ -342,7 +354,7 @@ mod cuda {
                 grid,
                 block,
                 args.as_mut_ptr(),
-                0,
+                shared as usize,
                 stream,
             )
         } {

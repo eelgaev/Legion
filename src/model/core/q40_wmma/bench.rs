@@ -108,7 +108,7 @@ fn check_shape(k: usize, rows: usize) -> Result<(), String> {
     let x = ctx.new_tensor(types::F32, &[k as i64, 1]);
     if !fits(w, x) {
         return Err(format!(
-            "k {k}, rows {rows}: k a multiple of 128, rows of 32"
+            "k {k}, rows {rows}: k a multiple of 128, rows of 128"
         ));
     }
     Ok(())

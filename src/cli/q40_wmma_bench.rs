@@ -8,7 +8,7 @@ use legion::model::core::q40_wmma::bench::{self, Config};
 
 #[derive(Args)]
 pub struct Q40WmmaBenchArgs {
-    /// Weight shapes as KxROWS (K a multiple of 128, ROWS of 32), comma separated; default:
+    /// Weight shapes as KxROWS (K a multiple of 128, ROWS of 128), comma separated; default:
     /// Gemma 4 31B's matmuls per GPU of two, then its whole FFN.
     #[arg(long, value_delimiter = ',')]
     shapes: Vec<String>,

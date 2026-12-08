@@ -26,13 +26,13 @@ fn fits_takes_q4_0_whole_tiles() {
     }
     assert!(!fits(w, col(5376, 65)));
     assert!(!fits(w, col(4096, 8)));
-    // K not a multiple of 128, rows not of 32, another type, a 3D weight.
+    // K not a multiple of 128, rows not of 128, another type, a 3D weight.
     assert!(!fits(
         ctx.new_tensor(types::Q4_0, &[5440, 64]),
         col(5440, 8)
     ));
     assert!(!fits(
-        ctx.new_tensor(types::Q4_0, &[5376, 48]),
+        ctx.new_tensor(types::Q4_0, &[5376, 96]),
         col(5376, 8)
     ));
     assert!(!fits(
@@ -62,13 +62,13 @@ fn f16_dequant_is_ggml_rounded_once() {
 #[test]
 fn splits_fill_the_grid_by_shape_only() {
     // Gemma 4 31B per GPU of two: FFN gate/up, FFN down, attention q, out, k/v.
-    assert_eq!(splits(5376, 10752), 1);
-    assert_eq!(splits(10752, 5376), 2);
-    assert_eq!(splits(5376, 4096), 3);
-    assert_eq!(splits(4096, 5376), 2);
+    assert_eq!(splits(5376, 10752), 4);
+    assert_eq!(splits(10752, 5376), 8);
+    assert_eq!(splits(5376, 4096), 5);
+    assert_eq!(splits(4096, 5376), 4);
     assert_eq!(splits(5376, 2048), 5);
     // Short K keeps 8 groups a split.
-    assert_eq!(splits(1024, 32), 1);
+    assert_eq!(splits(1024, 128), 1);
     assert!(force_splits(Some(4)));
     assert_eq!(splits(5376, 10752), 4);
     assert!(!force_splits(Some(MAX_SPLITS + 1)));
