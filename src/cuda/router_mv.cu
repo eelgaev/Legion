@@ -8,6 +8,13 @@
 // instead of three. On the GB10 the kernel is a
 // programmatic dependent launch: each CTA loads the first chunks of its weight row before it
 // waits for the kernel ahead (which writes x).
+//
+// The selection tail (#1265, ~2.4-2.7 us a layer less on a GB10): the kernel fits 40 registers,
+// so 6 CTAs of 256 threads share an SM and Qwen4-35B-A3B's 256 rows run in one wave instead of
+// two; each CTA's thread 0, which holds the row's sums, writes them and counts with one
+// acquire-release atomic instead of every thread fencing; the kernels behind may launch once
+// the sums are done (they still wait for this one to end); and the last CTA selects with warp
+// reductions (router_select.cuh, topk_weights_warp_keys) on compute capability 8.0+.
 
 #include "device_cache.cuh"
 #include "launch_pdl.cuh"
@@ -62,10 +69,37 @@ __device__ __forceinline__ void pdl_wait() {
 #endif
 }
 
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+// The completion count: releases this thread's writes (the CTA's logits) and acquires the other
+// CTAs' (atom.acq_rel.gpu), with no separate fences; the old count.
+__device__ __forceinline__ unsigned int count_acq_rel(unsigned int * a) {
+    unsigned int old;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;\n" : "=r"(old) : "l"(a) : "memory");
+#else
+    __threadfence();
+    old = atomicAdd(a, 1u);
+    __threadfence();
+#endif
+    return old;
+}
+
 // One CTA per expert row; blockDim.x is ggml's block size for k_embd (32-256, see the launcher).
-// WB: the row's values are BF16 (p.wb), a pair per 32-bit word, widened to the F32 pair.
+// WB: the row's values are BF16 (p.wb), a pair per 32-bit word, widened to the F32 pair. At most
+// 40 registers: 6 CTAs an SM (1536 threads; Turing's 1024 hold 4).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+constexpr int MIN_CTAS = 4;
+#else
+constexpr int MIN_CTAS = 6;
+#endif
+
 template <int NT, bool WB>
-__global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
+__global__ void __launch_bounds__(256, MIN_CTAS) router_mv_kernel(legion_router_mv p) {
     const int row   = blockIdx.x;
     const int tid   = threadIdx.x;
     const int bs    = blockDim.x;
@@ -127,6 +161,10 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
             ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
         }
     }
+    // The sums are done: the kernels behind may launch now and set up while the CTAs reduce and
+    // the last one selects; they still wait for this kernel to end in griddepcontrol.wait (as
+    // ggml's mul_mat_vec_f signals before its reduction).
+    pdl_trigger();
 
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
@@ -141,29 +179,38 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
             __syncthreads();
         }
     }
-    if (tid < NT) {
-        p.logits[(int64_t) tid * p.n_expert + row] = sumf[tid];
-    }
-
-    // The last CTA to get here selects: all rows' logits are written and visible by then.
-    __threadfence();
-    __syncthreads();
+    // Thread 0 holds the row's NT sums (warp 0's second reduction, or every lane's with one warp):
+    // it writes them and counts. The last CTA to count selects: every row's logits are visible to
+    // its thread 0 by then (acquire), and to the CTA's other threads through the barrier.
     if (tid == 0) {
-        last = atomicAdd(&router_mv_done[p.slot], 1u) == gridDim.x - 1;
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            p.logits[(int64_t) j * p.n_expert + row] = sumf[j];
+        }
+        last = count_acq_rel(&router_mv_done[p.slot]) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) {
         return;
     }
     if (tid == 0) {
+        // For the next launch on the slot (after this kernel ends).
         router_mv_done[p.slot] = 0;
     }
-    __threadfence();
     const int lane = tid % 32;
     for (int t = tid / 32; t < p.n_tok; t += bs / 32) {
         const float * l = p.logits + (int64_t) t * p.n_expert;
         int32_t * ids = p.ids + (int64_t) t * p.k;
-        router_select::topk_weights_warp<true>(l, p.n_expert, p.k, ids, p.wts + (int64_t) t * p.k, lane);
+        float * wts = p.wts + (int64_t) t * p.k;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if (p.n_expert <= 256) {
+            router_select::topk_weights_warp_keys<8, true>(l, p.n_expert, p.k, ids, wts, lane);
+        } else {
+            router_select::topk_weights_warp_keys<16, true>(l, p.n_expert, p.k, ids, wts, lane);
+        }
+#else
+        router_select::topk_weights_warp<true>(l, p.n_expert, p.k, ids, wts, lane);
+#endif
     }
 }
 

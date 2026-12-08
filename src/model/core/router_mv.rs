@@ -7,9 +7,10 @@
 //! The op's kernel (`src/cuda/router_mv.cu`) does its arithmetic in its order (one CTA per row,
 //! ggml's block size, an FMA per value, warp then block sums) and the selection with the
 //! fused router's own device code (`src/cuda/router_select.cuh`), so every output has the bits
-//! of the three launches it replaces. The last CTA of the grid to finish selects. On a GB10 the
-//! kernel is a programmatic dependent launch: its weight rows start loading while the kernel
-//! ahead still runs.
+//! of the three launches it replaces. The last CTA of the grid to finish selects (with warp
+//! reductions on compute capability 8.0+, #1265). On a GB10 the kernel is a programmatic
+//! dependent launch: its weight rows start loading while the kernel ahead still runs, and the
+//! kernels behind it may launch once its sums are done.
 //!
 //! On by default where it applies (CUDA, compute capability 9.0+); `legion serve
 //! --no-router-mv` keeps the three launches. The CPU implementation is the reference (F32 sums
@@ -19,6 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
+#[doc(hidden)]
+pub mod bench;
 #[cfg(test)]
 mod tests;
 
