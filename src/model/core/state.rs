@@ -291,7 +291,7 @@ impl KvPool {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
         let tier = tier.filter(|t| host_blocks > 0 || t.alias.is_some());
-        let ctx = Context::new(3 * layers.len().max(1), 0);
+        let ctx = Context::new(6 * layers.len().max(1), 0);
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
@@ -354,6 +354,15 @@ impl KvPool {
                         ctx.new_tensor(types::I8, &[0])
                             .named(&format!("view_room-{il}"));
                     }
+                }
+            }
+            if ring_layers[il] {
+                // Rings read in place (`Self::ring_span`) view each ring tensor twice per run
+                // of sequences in consecutive rings (the view and its permute), every graph:
+                // room for 48 more views per layer in a meta buffer's pool (no memory).
+                for i in 0..3 {
+                    ctx.new_tensor(types::I8, &[0])
+                        .named(&format!("ring_view_room-{il}-{i}"));
                 }
             }
             if hp.arch.indexed(il) {
