@@ -632,12 +632,16 @@ fn tap_block(il: usize, n_layer: usize) -> Option<usize> {
     (il + 1 < n_layer).then_some(il + 1)
 }
 
-/// Whether `--tp-overlap` may run a step's split layers in two micro-batches with these
-/// draft-model `taps` requested: only without any, as the micro-batched layers do not hand
-/// their block inputs out. The taps are the step's captures, set at load from the same
-/// config on every rank, so every rank makes the same choice (#1373).
-fn micro_with_taps(taps: &[usize]) -> bool {
-    taps.is_empty()
+/// Whether `--tp-overlap` may run a step's split layers in two micro-batches with this
+/// rank's draft-model `taps` requested, `draft_taps` telling whether any rank's steps capture
+/// them ([`crate::tp_net::micro::draft_taps`]): only when neither does, as the micro-batched
+/// layers do not hand their block inputs out (#1373). Without `--tp-draft-split` only rank 0
+/// holds the draft model and requests taps, so its own `taps` alone would split the
+/// followers' steps but not rank 0's and the ranks' exchanges would differ; `draft_taps`
+/// comes from the config every rank shares, so every rank makes the same choice. Steps of
+/// servers without a block drafter (MTP's capture, plain steps) keep the micro-batches.
+fn micro_with_taps(taps: &[usize], draft_taps: bool) -> bool {
+    taps.is_empty() && !draft_taps
 }
 
 /// The per-layer embedding's conv history at a prompt group's captures
@@ -1585,7 +1589,8 @@ impl Model {
                 res = ctx.reshape_3d(flat, e, hc.n, m);
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
-                if micro_with_taps(taps) {
+                let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
+                if micro_with_taps(taps, draft_taps) {
                     micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
                 }
             }
