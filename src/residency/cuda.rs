@@ -1466,14 +1466,21 @@ impl Slots {
     }
 
     /// Gives the range VRAM slots again after [`unback`] (their contents undefined, but the
-    /// zeroed pad of [`Self::with_cut`]).
-    pub fn reback(&self) -> Result<(), String> {
+    /// zeroed pad of [`Self::with_cut`]). For the log: `(map_ms, pad_ms, aliased)`, whether the
+    /// tail was taken back without mapping it ([`TieredBuffer::tail_alias`]).
+    pub fn reback(&self) -> Result<(f64, f64, bool), String> {
         // SAFETY: reading the fields of the live tiered buffer.
-        let unmapped = unsafe { (*self.0).hole || (*self.0).tail_hole };
+        let (unmapped, alias) =
+            unsafe { ((*self.0).hole || (*self.0).tail_hole, (*self.0).tail_alias) };
+        let t = std::time::Instant::now();
         match self.1 {
             Some(parts) => reback_shared(self.0, parts, self.2)?,
             None => reback_buffer(self.0, self.2)?,
         }
+        let map_ms = t.elapsed().as_secs_f64() * 1e3;
+        // SAFETY: as above.
+        let aliased = alias != 0 && unsafe { (*self.0).tail == alias };
+        let t = std::time::Instant::now();
         let (at, n) = self.3;
         if unmapped && n > 0 {
             // SAFETY: `n` bytes of the range the reback just mapped (before its cut), in a slot
@@ -1483,7 +1490,7 @@ impl Slots {
                 rt(cudaMemset(va as *mut c_void, 0, n), "cudaMemset(cut pad)")?;
             }
         }
-        Ok(())
+        Ok((map_ms, t.elapsed().as_secs_f64() * 1e3, aliased))
     }
 }
 

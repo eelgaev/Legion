@@ -6122,11 +6122,18 @@ fn refill_device(
     let t0 = std::time::Instant::now();
     let mut copier: Option<super::cuda::Copier> = None;
     let (mut map_ms, mut map_max_ms) = (0f64, 0f64);
+    // Of `map_ms`: the driver calls, the cut pads' zeroing, and tails taken back as mapped.
+    let (mut parts_ms, mut pad_ms, mut aliased) = (0f64, 0f64, 0usize);
     let tails = work.iter().filter(|(_, (tail, _))| *tail).count();
     let tail = |w: &(bool, SlotWork)| w.0;
     let mut done = refill_gated(work, stop, gate, tail, |(_, (slots, copies))| {
         let t = std::time::Instant::now();
-        slots.iter().try_for_each(|s| s.reback())?;
+        for s in &slots {
+            let (m, p, a) = s.reback()?;
+            parts_ms += m;
+            pad_ms += p;
+            aliased += usize::from(a);
+        }
         let ms = t.elapsed().as_secs_f64() * 1e3;
         map_ms += ms;
         map_max_ms = map_max_ms.max(ms);
@@ -6156,6 +6163,9 @@ fn refill_device(
         ms = ms(t0.elapsed()),
         map_ms,
         map_max_ms,
+        parts_ms,
+        pad_ms,
+        aliased,
         copy_wait_ms = ms(t0.elapsed() - t_queued),
         "expert cache refill thread"
     );
