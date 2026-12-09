@@ -72,7 +72,7 @@ pub(crate) mod mmq_preq;
 pub use mmq_preq::set_mmq_preq;
 pub(crate) mod norm_rope;
 pub mod nvfp4_once;
-pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once};
+pub use nvfp4_once::{set_kquant_mv1, set_nvfp4_mv1, set_nvfp4_once};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
 pub(crate) mod head_split;

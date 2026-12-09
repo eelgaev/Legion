@@ -278,6 +278,145 @@ fn one_token_kernels_follow_the_hybrids_in_the_table() {
 }
 
 #[test]
+fn fits_one_takes_single_tokens_of_short_kquant_rows() {
+    let ctx = Context::new(64, 0);
+    let x = |k, n_x, n| ctx.new_tensor(types::F32, &[k, n_x, n]);
+    let ids = |used, n| ctx.new_tensor(types::I32, &[used, n]);
+    // Qwen4-35B-A3B's Q5_K_M GGUF experts (#1241 round 2): gate and up Q5_K or Q6_K, down Q6_K;
+    // past 8 K steps (Q4_K / Q5_K 4096 values, Q6_K 2048) the kernel does not fit.
+    for (ty, longest) in [
+        (types::Q5_K, 4096),
+        (types::Q4_K, 4096),
+        (types::Q6_K, 2048),
+    ] {
+        let gate = ctx.new_tensor(ty, &[2048, 512, 256]);
+        let down = ctx.new_tensor(ty, &[512, 2048, 256]);
+        let edge = ctx.new_tensor(ty, &[longest, 512, 256]);
+        let long = ctx.new_tensor(ty, &[longest + 256, 512, 256]);
+        assert!(fits_one(gate, x(2048, 1, 1), ids(8, 1)));
+        assert!(fits_one(down, x(512, 8, 1), ids(8, 1)));
+        assert!(fits_one(edge, x(longest, 1, 1), ids(8, 1)));
+        assert!(!fits_one(long, x(longest + 256, 1, 1), ids(8, 1)));
+        // More tokens, and never the 2-8 token ops.
+        assert!(!fits_one(gate, x(2048, 1, 2), ids(8, 2)));
+        assert!(!fits_shape(gate, x(2048, 1, 4), ids(8, 4)));
+        // On no GPU (the default until the engine sets one) nothing is used, opted in or not.
+        assert!(!usable(gate, None, x(2048, 1, 1), ids(8, 1)));
+        set_kquant_mv1(true);
+        assert!(!usable(gate, None, x(2048, 1, 1), ids(8, 1)));
+        set_kquant_mv1(false);
+    }
+    // Other GGUF types stay on ggml.
+    let q8 = ctx.new_tensor(types::Q8_0, &[2048, 512, 256]);
+    assert!(!fits_one(q8, x(2048, 1, 1), ids(8, 1)));
+    assert!(KQ_TYPES.iter().all(|&t| is_kquant(t)));
+    assert!(!is_kquant(types::NVFP4) && !is_kquant(types::Q8_0));
+}
+
+#[test]
+fn kquant_steps_follow_ggml_superblocks_per_warp_step() {
+    assert_eq!(kquant_steps(types::Q5_K, 2048), 4);
+    assert_eq!(kquant_steps(types::Q4_K, 512), 1);
+    assert_eq!(kquant_steps(types::Q5_K, 768), 2);
+    assert_eq!(kquant_steps(types::Q6_K, 2048), 8);
+    assert_eq!(kquant_steps(types::Q6_K, 512), 2);
+}
+
+#[test]
+fn kquant_kernels_follow_the_one_token_kernels_in_the_table() {
+    let first = 1 + 12 * TILES.len() + 32 + 18 + 30;
+    let mut seen = Vec::new();
+    for ty in KQ_TYPES {
+        for glu in [false, true] {
+            for steps in 1..=KQ_MAX_STEPS as usize {
+                seen.push(kquant_kernel(ty, glu, steps));
+            }
+        }
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, (first..first + 48).collect::<Vec<_>>());
+    // Q5_K, Q4_K, Q6_K; per type the matmul before the SwiGLU, 1-8 steps each.
+    assert_eq!(kquant_kernel(types::Q5_K, false, 1), first);
+    assert_eq!(kquant_kernel(types::Q5_K, true, 4), first + 11);
+    assert_eq!(kquant_kernel(types::Q4_K, false, 3), first + 18);
+    assert_eq!(kquant_kernel(types::Q6_K, false, 2), first + 33);
+    assert_eq!(kquant_kernel(types::Q6_K, true, 8), first + 47);
+}
+
+#[test]
+fn kquant_op_runs_on_gpus_of_four_warp_mmvq() {
+    use crate::hw::per_device::test_cc;
+    for cc in [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)] {
+        assert!(kquant_gpu(Some(cc)), "{cc:?}");
+    }
+    // Volta and Turing: ggml's table runs 2 warps there, another order.
+    for cc in [(7, 0), (7, 5), (6, 1)] {
+        assert!(!kquant_gpu(Some(cc)), "{cc:?}");
+    }
+    assert!(!kquant_gpu(None));
+    // The mixed box: every GPU but the V100; the engine's answer for an unknown device.
+    let picks: Vec<bool> = (0..6)
+        .map(|d| kquant_gpu_for_by(Some(d), false, test_cc))
+        .collect();
+    assert_eq!(picks, [true, true, false, true, true, false]);
+    assert!(kquant_gpu_for_by(None, true, test_cc));
+    assert!(!kquant_gpu_for_by(None, false, test_cc));
+}
+
+/// The K-quant op on the CPU is the dequantized product too, and its SwiGLU op the SwiGLU of
+/// the dequantized products.
+#[test]
+fn cpu_op_is_the_dequantized_kquant_product() {
+    let (k, rows, n_expert, n_used) = (512usize, 32usize, 4usize, 2usize);
+    for ty in KQ_TYPES {
+        let row_bytes = crate::ggml::row_size(ty, k);
+        let wq = [3, 4].map(|seed| kquant_bytes(ty, row_bytes * rows * n_expert, seed));
+        let xs = noise(k, 5);
+        let ids = [2i32, 0];
+        let mut be = Backend::cpu().unwrap();
+        let wctx = Context::new(2, 0);
+        let shape = [k as i64, rows as i64, n_expert as i64];
+        let w = [wctx.new_tensor(ty, &shape), wctx.new_tensor(ty, &shape)];
+        wctx.alloc_tensors(be.buffer_type()).unwrap();
+        w[0].set_bytes(&wq[0]);
+        w[1].set_bytes(&wq[1]);
+        let ctx = Context::new(8, 16);
+        let x = ctx.new_tensor(types::F32, &[k as i64, 1, 1]);
+        let it = ctx.new_tensor(types::I32, &[n_used as i64, 1]);
+        ctx.alloc_tensors(be.buffer_type()).unwrap();
+        x.set_f32(&xs);
+        it.set_i32(&ids);
+        let mm = mul_mat_id(&ctx, w[0], x, it, None);
+        let glu = swiglu_id(&ctx, (w[1], None), (w[0], None), x, it);
+        let mut g = ctx.new_graph(16);
+        g.expand(mm);
+        g.expand(glu);
+        ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
+            .unwrap();
+        be.compute(&g).unwrap();
+        let (got, got_glu) = (mm.to_f32(), glu.to_f32());
+        let dot = |i: usize, e: usize, r: usize| {
+            let at = (e * rows + r) * row_bytes;
+            let wr = crate::ggml::dequantize(ty, &wq[i][at..at + row_bytes], k);
+            wr.iter().zip(&xs).map(|(a, b)| a * b).sum::<f32>()
+        };
+        for (j, &e) in ids.iter().enumerate() {
+            for r in 0..rows {
+                let (u, gv) = (dot(0, e as usize, r), dot(1, e as usize, r));
+                assert_eq!(got[j * rows + r].to_bits(), u.to_bits(), "j {j} r {r}");
+                let want = u * (gv / (1.0 + (-gv).exp()));
+                assert_eq!(
+                    got_glu[j * rows + r].to_bits(),
+                    want.to_bits(),
+                    "glu j {j} r {r}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn routing_picks_distinct_experts_per_token_from_the_pool() {
     let ids = routing(10, 6, 512, 16, 7);
     assert_eq!(ids.len(), 60);

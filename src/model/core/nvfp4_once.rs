@@ -30,6 +30,17 @@
 //! The ops' `mv1` kernel gives each (slot, rows) item one warp (half a warp for rows of at most
 //! 8 blocks) that loads every K step of its rows before the first dot, the same sums in the
 //! same order ([`fits_one`]).
+//!
+//! And one-token steps of Q5_K, Q4_K and Q6_K expert stacks in GPU memory (a GGUF's, #1241
+//! round 2; opt-in, `legion serve --kquant-mv1`, [`set_kquant_mv1`]): ggml's 1-token MMVQ (`mul_mat_vec_q<Q6_K, 1>` with ids) runs 4 warps a
+//! CTA, a K step of a warp covering 2 Q4_K / Q5_K superblocks or 1 Q6_K one, so a 512-wide Q6_K
+//! row (a Q5_K_M GGUF's down rows) keeps 2 of 4 warps busy and a 2048-wide row fills one CTA
+//! for one row. The `mv1k` kernel gives each (slot, row) item one warp that keeps a partial sum
+//! per ggml warp, the same sums in the same order for rows of up to [`KQ_MAX_STEPS`] K steps
+//! ([`kquant_steps`]). Not faster on a GB10 (1.04-1.09x ggml's time per layer for
+//! Qwen4-35B-A3B's shapes, decode flat in the server: ggml's 4 warps a row and its L2 prefetch
+//! keep a row's loads in flight as well as one warp's registers do, and the K-quant decode is
+//! spread over 4 warps there), so off by default; kept for other GPUs (RTX 4090) to measure.
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -93,6 +104,53 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// One-token steps: 0 by row length ([`one_by_default`]), 1 always, 2 never.
 static ONE: AtomicU8 = AtomicU8::new(0);
 static GPU: AtomicBool = AtomicBool::new(false);
+/// One-token K-quant steps on the op (#1241 round 2, opt-in): every fitting row on
+/// [`kquant_gpu`]'s GPUs.
+static KQ: AtomicBool = AtomicBool::new(false);
+/// The engine's GPU takes the K-quant op ([`kquant_gpu`]).
+static GPU_K: AtomicBool = AtomicBool::new(false);
+
+/// K steps of a lane the K-quant one-token kernel takes at most ([`kquant_steps`]): rows of up
+/// to 16 Q4_K / Q5_K superblocks (4096 values) or 8 Q6_K ones (2048).
+pub const KQ_MAX_STEPS: i64 = 8;
+
+/// Values per K-quant superblock.
+const QK_K: i64 = 256;
+
+/// The K-quant types the one-token kernel takes, in its table's order.
+pub const KQ_TYPES: [ffi::ggml_type; 3] = [types::Q5_K, types::Q4_K, types::Q6_K];
+
+/// Whether the ops take weights of type `ty` as K-quants (one token only): Q5_K, Q4_K or Q6_K.
+pub fn is_kquant(ty: ffi::ggml_type) -> bool {
+    KQ_TYPES.contains(&ty)
+}
+
+/// K steps of a lane of the K-quant one-token kernel over a row of `k` values of type `ty`:
+/// ggml's MMVQ gives a warp 2 Q4_K / Q5_K superblocks per K step (16 lanes each) and 1 Q6_K
+/// superblock (32 lanes), and the kernel's warp walks the row's superblocks at the same lane
+/// positions.
+pub fn kquant_steps(ty: ffi::ggml_type, k: i64) -> i64 {
+    let per_step = if ty == types::Q6_K { 1 } else { 2 };
+    ((k / QK_K).max(0) as u64).div_ceil(per_step) as i64
+}
+
+/// Values and bytes of a block of the weights' type `ty`: NVFP4's, or a K-quant's superblock.
+fn block_of(ty: ffi::ggml_type) -> Option<(i64, usize)> {
+    match ty {
+        t if t == types::NVFP4 => Some((QK, BLOCK_BYTES)),
+        t if t == types::Q5_K => Some((QK_K, 176)),
+        t if t == types::Q4_K => Some((QK_K, 144)),
+        t if t == types::Q6_K => Some((QK_K, 210)),
+        _ => None,
+    }
+}
+
+/// Whether graphs built from now on take the K-quant one-token op for every row it fits on any
+/// GPU of compute capability 8.0+ (`legion serve --kquant-mv1`, #1241) or ggml's MMVQ (the
+/// default).
+pub fn set_kquant_mv1(on: bool) {
+    KQ.store(on, Ordering::Relaxed);
+}
 
 /// Whether graphs built from now on take the ops for every one-token step they fit (`legion
 /// serve --nvfp4-mv1`, #1241) or none (`--no-nvfp4-mv1`, ggml's MMVQ); by default those of
@@ -131,6 +189,7 @@ pub fn one_by_default(k: i64) -> bool {
 /// default ([`set_nvfp4_mv1`]).
 pub fn set_gpu(cc: Option<(i32, i32)>) {
     GPU.store(gpu_takes(cc), Ordering::Relaxed);
+    GPU_K.store(kquant_gpu(cc), Ordering::Relaxed);
 }
 
 /// Whether compute capability `cc` (major, minor) takes the ops ([`set_gpu`]).
@@ -167,12 +226,47 @@ fn gpu_ok(w: Tensor<'_>) -> bool {
 /// [`fits_shape`]'s steps of 2-8 tokens, `--nvfp4-mv1` for [`fits_one`]'s one token, on a GPU
 /// that takes them.
 fn takes(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
+    if is_kquant(w.ty()) {
+        return kquant_takes(w, x, ids);
+    }
     let many = ON.load(Ordering::Relaxed) && fits_shape(w, x, ids);
     let one = match ONE.load(Ordering::Relaxed) {
         0 => one_by_default(w.ne()[0]),
         mode => mode == 1,
     } && fits_one(w, x, ids);
     (many || one) && gpu_ok(w)
+}
+
+/// [`takes`] for a K-quant stack (#1241 round 2): one token ([`fits_one`]) with `--kquant-mv1`,
+/// on a GPU of [`kquant_gpu`].
+fn kquant_takes(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
+    KQ.load(Ordering::Relaxed)
+        && fits_one(w, x, ids)
+        && cfg!(feature = "cuda")
+        && kquant_gpu_for_by(
+            w.cuda_device(),
+            GPU_K.load(Ordering::Relaxed),
+            crate::hw::per_device::cc,
+        )
+}
+
+/// Whether the GPU of device `dev` takes the K-quant one-token op ([`kquant_gpu`]); the
+/// engine's answer `engine` where `dev` is unknown.
+fn kquant_gpu_for_by(
+    dev: Option<usize>,
+    engine: bool,
+    cc_of: impl FnOnce(usize) -> Option<(i32, i32)>,
+) -> bool {
+    crate::hw::per_device::pick_by(dev, engine, kquant_gpu, cc_of)
+}
+
+/// Whether compute capability `cc` takes the K-quant one-token op (`--kquant-mv1`): 8.0 and up,
+/// where ggml's 1-token K-quant MMVQ runs 4 warps a CTA (its generic and GB10 tables), the
+/// layout the kernel reproduces. Not Volta or Turing (2 warps, another order). Only the GB10's
+/// bits were checked (`legion nvfp4-once-bench --type q5_k --toks 1`); an RTX 4090 or 30xx
+/// wants that run before anyone relies on them.
+pub fn kquant_gpu(cc: Option<(i32, i32)>) -> bool {
+    cc.is_some_and(|(major, _)| major >= 8)
 }
 
 /// Whether a router of `n_used` experts for `n` tokens of the layer with the weight `w` (on the
@@ -249,17 +343,24 @@ pub fn scale_fits(w: Tensor<'_>, scale: Option<Tensor<'_>>) -> bool {
 /// (`[k, n_used, n]`), I32 ids `[n_used, n]`, [`MIN_TOKENS`] <= n <= [`MAX_TOKENS`], and the
 /// pairs and the activations' blocks within [`MAX_PAIRS`] and [`SCRATCH_BLOCKS`].
 pub fn fits_shape(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
-    fits_tokens(w, x, ids, MIN_TOKENS..=MAX_TOKENS)
+    w.ty() == types::NVFP4 && fits_tokens(w, x, ids, MIN_TOKENS..=MAX_TOKENS)
 }
 
 /// Whether the one-token kernel (#1241) can compute `mul_mat_id(w, x, ids)` with ggml's 1-token
 /// MMVQ bits: [`fits_shape`]'s checks for a step of one token, with rows of at most
-/// [`ONE_MAX_BLOCKS`] blocks.
+/// [`ONE_MAX_BLOCKS`] blocks; or the same for a K-quant stack ([`is_kquant`], #1241 round 2)
+/// with rows of at most [`KQ_MAX_STEPS`] K steps ([`kquant_steps`]).
 pub fn fits_one(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
-    w.ne()[0] <= ONE_MAX_BLOCKS * QK && fits_tokens(w, x, ids, 1..=1)
+    let k = w.ne()[0];
+    let short = if is_kquant(w.ty()) {
+        kquant_steps(w.ty(), k) <= KQ_MAX_STEPS
+    } else {
+        k <= ONE_MAX_BLOCKS * QK
+    };
+    short && fits_tokens(w, x, ids, 1..=1)
 }
 
-/// [`fits_shape`]'s checks for steps of `tokens`.
+/// [`fits_shape`]'s checks for steps of `tokens`, for any type of [`block_of`].
 fn fits_tokens(
     w: Tensor<'_>,
     x: Tensor<'_>,
@@ -270,9 +371,11 @@ fn fits_tokens(
     let [xk, n_x, n, x3] = x.ne();
     let [n_used, n_ids, i2, i3] = ids.ne();
     let (wnb, xnb, inb) = (w.nb(), x.nb(), ids.nb());
-    w.ty() == types::NVFP4
-        && k > 0
-        && k % QK == 0
+    let Some((qk, block_bytes)) = block_of(w.ty()) else {
+        return false;
+    };
+    k > 0
+        && k % qk == 0
         && k <= i32::MAX as i64
         && xk == k
         && rows > 0
@@ -296,10 +399,10 @@ fn fits_tokens(
         && xnb[2].is_multiple_of(4)
         && inb[0] == 4
         && inb[1].is_multiple_of(4)
-        && wnb[0] == BLOCK_BYTES
-        && wnb[1].is_multiple_of(BLOCK_BYTES)
-        && wnb[2].is_multiple_of(BLOCK_BYTES)
-        && wnb[1] / BLOCK_BYTES * rows as usize <= i32::MAX as usize
+        && wnb[0] == block_bytes
+        && wnb[1].is_multiple_of(block_bytes)
+        && wnb[2].is_multiple_of(block_bytes)
+        && wnb[1] / block_bytes * rows as usize <= i32::MAX as usize
         && !w.is_host()
         && !w.is_meta()
 }
@@ -703,6 +806,23 @@ impl One {
     }
 }
 
+/// The K-quant one-token kernel (the kernels' `mv1k`, #1241 round 2) in
+/// `legion_nvfp4_once_kernels` for weights of type `ty` (one of [`KQ_TYPES`]), the op (`glu`)
+/// and rows of `steps` K steps ([`kquant_steps`], at most [`KQ_MAX_STEPS`]): after the [`One`]
+/// ones, per type of [`KQ_TYPES`] and op the kernels of 1-8 K steps.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn kquant_kernel(ty: ffi::ggml_type, glu: bool, steps: usize) -> usize {
+    let t = KQ_TYPES.iter().position(|&k| k == ty).unwrap_or(0);
+    let steps = steps.clamp(1, KQ_MAX_STEPS as usize);
+    1 + 12 * TILES.len()
+        + 2 * 4 * WARP_USERS.len()
+        + 2 * HYBRID_UMAX.len() * HYBRID_OCC.len()
+        + 2 * ONE_ROWS.len() * 5
+        + KQ_MAX_STEPS as usize * (2 * t + usize::from(glu))
+        + steps
+        - 1
+}
+
 /// The [`One`] kernels every launch takes from now on, the SwiGLU op's and the down matmul's
 /// (0: the default; else 1 + rows index + 3 * half).
 static FORCED_ONE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -737,6 +857,8 @@ struct Operands {
     /// The ids are a router's that wrote the routing plan for this stack's experts.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     planned: bool,
+    /// The weights' type: NVFP4, or a K-quant of [`KQ_TYPES`] (one token).
+    ty: ffi::ggml_type,
     w: *const u8,
     wg: *const u8,
     w_nb: [usize; 4],
@@ -781,6 +903,7 @@ impl Operands {
             Self {
                 glu,
                 planned,
+                ty: w.type_,
                 w: w.data as *const u8,
                 wg,
                 w_nb: w.nb,
@@ -808,7 +931,7 @@ impl Operands {
 unsafe fn cpu_nvfp4_once(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `mul_mat_id` or `swiglu_id`, all tensors in host memory.
     let o = unsafe { Operands::of(dst) };
-    let row_bytes = crate::ggml::row_size(types::NVFP4, o.k);
+    let row_bytes = crate::ggml::row_size(o.ty, o.k);
     for pair in (ith..o.n_used * o.n_tok).step_by(nth) {
         let (t, j) = (pair / o.n_used, pair % o.n_used);
         // SAFETY: in-bounds reads of ids, x, the scales and the expert's rows; writes to dst's
@@ -828,7 +951,7 @@ unsafe fn cpu_nvfp4_once(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let dot = |w: *const u8, s: *const u8, r: usize| {
                 let row =
                     std::slice::from_raw_parts(w.add(e * o.w_nb[2] + r * o.w_nb[1]), row_bytes);
-                let w = crate::ggml::dequantize(types::NVFP4, row, o.k);
+                let w = crate::ggml::dequantize(o.ty, row, o.k);
                 let v: f32 = w.iter().zip(x).map(|(a, b)| a * b).sum();
                 scale(s).map_or(v, |s| v * s)
             };
@@ -884,14 +1007,15 @@ pub(super) fn plan_ptr() -> Result<*mut c_void, String> {
 unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: a node made by `mul_mat_id` or `swiglu_id`.
     let o = unsafe { Operands::of(dst) };
+    let (qk, block_bytes) = block_of(o.ty).ok_or("nvfp4_once: weights of another type")?;
     let mut p = Params {
         x: o.x as *const f32,
         x_nb1: (o.x_nb[1] / 4) as i64,
         x_nb2: (o.x_nb[2] / 4) as i64,
         n_x: o.n_x as i32,
         w: o.w as *const c_void,
-        w_nb1: (o.w_nb[1] / BLOCK_BYTES) as i64,
-        w_nb2: (o.w_nb[2] / BLOCK_BYTES) as i64,
+        w_nb1: (o.w_nb[1] / block_bytes) as i64,
+        w_nb2: (o.w_nb[2] / block_bytes) as i64,
         ids: o.ids as *const i32,
         ids_nb1: (o.ids_nb1 / 4) as i64,
         dst: o.dst as *mut f32,
@@ -920,7 +1044,19 @@ unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         };
         let threads = launch::Dim3 { x: 256, y: 1, z: 1 };
         launch::launch(0, quantize, threads, &mut p, stream)?;
-        let blocks = o.k / QK as usize;
+        let blocks = o.k / qk as usize;
+        if is_kquant(o.ty) {
+            // K-quants (#1241 round 2): a warp per (slot, row).
+            let items = o.rows * o.n_used;
+            let grid = launch::Dim3 {
+                x: items.div_ceil(WARPS as usize).max(1) as u32,
+                y: 1,
+                z: 1,
+            };
+            let steps = kquant_steps(o.ty, o.k as i64) as usize;
+            let kernel = kquant_kernel(o.ty, o.glu, steps);
+            return launch::launch(kernel, grid, block, &mut p, stream);
+        }
         let one = one(o.glu);
         let items = o.rows / one.item_rows(blocks) * o.n_used;
         let grid = launch::Dim3 {
@@ -1018,12 +1154,13 @@ mod launch {
     const ATTR_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
 
     /// Kernels of the table: the quantization, the tiles' matvecs, the warp-item matvecs, the
-    /// hybrid warp matvecs, the one-token matvecs.
+    /// hybrid warp matvecs, the one-token matvecs, the K-quant one-token matvecs.
     const KERNELS: usize = 1
         + 4 * 3 * super::TILES.len()
         + 2 * super::WARP_USERS.len() * 4
         + 2 * super::HYBRID_UMAX.len() * super::HYBRID_OCC.len()
-        + 2 * super::ONE_ROWS.len() * 5;
+        + 2 * super::ONE_ROWS.len() * 5
+        + 2 * super::KQ_TYPES.len() * super::KQ_MAX_STEPS as usize;
 
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization,

@@ -46,6 +46,28 @@ pub struct Nvfp4OnceBenchArgs {
     /// top-k kernel writes, #836).
     #[arg(long)]
     no_router: bool,
+    /// The experts' type: nvfp4, or q5_k / q4_k / q6_k (a GGUF's; one-token steps only, with
+    /// --toks 1; GGUF experts have no per-expert scales, so pass --no-scale for the served graph).
+    /// --down-type gives the down projection another one (a Q5_K_M GGUF's Q6_K).
+    #[arg(long = "type", default_value = "nvfp4", value_parser = ["nvfp4", "q5_k", "q4_k", "q6_k"])]
+    ty: String,
+    /// The down projection's type when it differs from --type (K-quants only).
+    #[arg(long, value_parser = ["q5_k", "q4_k", "q6_k"])]
+    down_type: Option<String>,
+    /// Only the down projection on Legion's op; gate, up and the SwiGLU stay on ggml.
+    #[arg(long)]
+    down_only: bool,
+}
+
+/// The ggml type of a `--type` / `--down-type` name.
+fn type_of(name: &str) -> legion::ggml::ffi::ggml_type {
+    use legion::ggml::types;
+    match name {
+        "q5_k" => types::Q5_K,
+        "q4_k" => types::Q4_K,
+        "q6_k" => types::Q6_K,
+        _ => types::NVFP4,
+    }
 }
 
 pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
@@ -60,6 +82,9 @@ pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
         scale: !args.no_scale,
         input_once: args.input_once,
         router: !args.no_router,
+        ty: type_of(&args.ty),
+        down_ty: args.down_type.as_deref().map(type_of),
+        down_only: args.down_only,
         ..Config::default()
     };
     if !args.toks.is_empty() {

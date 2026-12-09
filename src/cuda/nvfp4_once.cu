@@ -41,6 +41,9 @@
 // - `mv1<MATS, RPW, KS, HALF>` (#1241): one token, ggml's mul_mat_vec_q<GGML_TYPE_NVFP4, 1>
 //   with ids: a warp (or with HALF a half warp, for rows of at most 8 blocks) per (slot, RPW
 //   rows) item, every K step's weights loaded before the first dot, the sums in ggml's order.
+// - `mv1k<TYPE, MATS, KS>` (#1241): the same for one token of a Q4_K, Q5_K or Q6_K expert
+//   stack (a GGUF's), ggml's mul_mat_vec_q<TYPE, 1> with ids, a warp per (slot, row) item; `w`,
+//   `wg` and their strides are then in that type's superblocks.
 // - The epilogue: times the expert's scale when there is one (ggml's `mul` after mul_mat_id,
 //   one rounding, as ggml-cuda's MMVQ fusion does it), and for MATS 2 ggml's
 //   silu(gate) * up (unary.cuh's ggml_cuda_op_silu_single, then the product), the bits of
@@ -64,7 +67,7 @@ struct legion_nvfp4_once {
     int64_t         x_nb2;    // floats between x's tokens
     int32_t         n_x;      // 1 (one input per token) or n_used (one per pair)
     const void *    w;        // NVFP4 [n_expert][rows][k / 64] (MATS 2: the up matmul's)
-    int64_t         w_nb1;    // blocks between rows
+    int64_t         w_nb1;    // blocks between rows (mv1k: superblocks)
     int64_t         w_nb2;    // blocks between experts
     const int32_t * ids;      // I32 [n_tok][n_used]
     int64_t         ids_nb1;  // ints between tokens
@@ -815,6 +818,227 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, min_ctas(MATS * RPW * KS)) mv1
     pdl_launch_dependents();
 }
 
+// One lane's weights of one K step of a Q4_K, Q5_K or Q6_K row, as ggml's vec_dot_q4_K_q8_1 /
+// vec_dot_q5_K_q8_1 / vec_dot_q6_K_q8_1 (vecdotq.cuh, MIT) read them for its iqs. Q4_K / Q5_K:
+// two ints of low nibbles, for Q5_K two of high bits (already shifted by bq8_offset), the two
+// 6-bit scales and mins of its sub-blocks (ggml's `aux`, built the same way: sc[0], sc[1],
+// m[0], m[1] in byte order) and the superblock's d and dmin. Q6_K: one int of low nibbles, one
+// of high bits (shifted by vh_shift), the two 8-bit scales (scales[0] and scales[4] of ggml's
+// pointer) and d (in dm.x).
+struct kq_lane {
+    int      vl[2];
+    int      vh[2];
+    uint32_t aux;
+    half2    dm;
+};
+
+template <ggml_type TYPE>
+__device__ __forceinline__ kq_lane kq_load(const void * vbq, const int kbx, const int iqs) {
+    static_assert(TYPE == GGML_TYPE_Q4_K || TYPE == GGML_TYPE_Q5_K || TYPE == GGML_TYPE_Q6_K,
+                  "Q4_K, Q5_K or Q6_K");
+    kq_lane w;
+    if constexpr (TYPE == GGML_TYPE_Q6_K) {
+        const block_q6_K * b = (const block_q6_K *) vbq + kbx;
+        const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+        const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+        w.vl[0] = get_int_b2(b->ql, iqs);
+        w.vh[0] = get_int_b2(b->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+        w.vl[1] = 0;
+        w.vh[1] = 0;
+        w.aux = (uint32_t) (uint8_t) b->scales[scale_offset] |
+                ((uint32_t) (uint8_t) b->scales[scale_offset + 4] << 8);
+        w.dm = __halves2half2(b->d, b->d);
+        return w;
+    } else {
+        const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));  // QR4_K == QR5_K == 2
+        const uint8_t * qs;
+        const uint8_t * scales_b;
+        if constexpr (TYPE == GGML_TYPE_Q5_K) {
+            const block_q5_K * b = (const block_q5_K *) vbq + kbx;
+            qs = b->qs;
+            scales_b = b->scales;
+            w.dm = b->dm;
+            const int * qh = (const int *) (b->qh + 4 * ((iqs/2)%4));
+            w.vh[0] = qh[0] >> bq8_offset;
+            w.vh[1] = qh[4] >> bq8_offset;
+        } else {
+            const block_q4_K * b = (const block_q4_K *) vbq + kbx;
+            qs = b->qs;
+            scales_b = b->scales;
+            w.dm = b->dm;
+            w.vh[0] = 0;
+            w.vh[1] = 0;
+        }
+        const int * q = (const int *) (qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+        w.vl[0] = q[0];
+        w.vl[1] = q[4];
+
+        const uint16_t * scales = (const uint16_t *) scales_b;
+        const int j  = bq8_offset/2;
+        const int jm = j & 1;
+        const uint32_t s0 = scales[jm + 0];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+        const uint32_t a0 = (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi)) & 0xffff;
+        const uint32_t a1 = (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi)) & 0xffff;
+        w.aux = a0 | (a1 << 16);
+        return w;
+    }
+}
+
+// ggml's vec_dot_q{4,5,6}_K_q8_1 of the lane's loaded weights `w` with the Q8_1 blocks
+// `bq8_1` of its superblock: the same activation reads, then ggml's own arithmetic (its
+// _impl_vmmq / _impl_mmvq).
+template <ggml_type TYPE>
+__device__ __forceinline__ float kq_dot(const kq_lane & w, const block_q8_1 * bq8_1, const int iqs) {
+    if constexpr (TYPE == GGML_TYPE_Q6_K) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+        int   u[QR6_K];
+        float d8[QR6_K];
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            u[i]  = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1);
+            d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
+        }
+        int8_t sc[5] = {0, 0, 0, 0, 0};
+        sc[0] = (int8_t) (w.aux & 0xff);
+        sc[4] = (int8_t) ((w.aux >> 8) & 0xff);
+        const float d = __low2float(w.dm);
+        return vec_dot_q6_K_q8_1_impl_mmvq(w.vl[0], w.vh[0], u, sc, d, d8);
+    } else {
+        const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));
+        int   u[4];
+        float d8[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
+            d8[i] = __low2float(bq8i->ds);
+            const int * q8 = (const int *) bq8i->qs + ((iqs/2)%4);
+            u[2*i+0] = q8[0];
+            u[2*i+1] = q8[4];
+        }
+        const uint8_t sc[2] = {(uint8_t) (w.aux & 0xff), (uint8_t) ((w.aux >> 8) & 0xff)};
+        const uint8_t m[2]  = {(uint8_t) ((w.aux >> 16) & 0xff), (uint8_t) (w.aux >> 24)};
+        if constexpr (TYPE == GGML_TYPE_Q5_K) {
+            return vec_dot_q5_K_q8_1_impl_vmmq(w.vl, w.vh, u, sc, m, w.dm, d8);
+        } else {
+            return vec_dot_q4_K_q8_1_impl_vmmq(w.vl, u, sc, m, w.dm, d8);
+        }
+    }
+}
+
+// One token of a Q4_K / Q5_K / Q6_K expert stack (#1241 round 2): ggml's
+// mul_mat_vec_q<TYPE, 1> with ids, on one warp per (slot, row) item. ggml runs a token's
+// K-quant expert rows on CTAs of 4 warps (the generic and GB10 tables; not the Turing one's
+// 2): thread t = 32 w + l takes superblock t / (qi / vdr) + 4 * SPW * it (SPW superblocks a warp
+// per K step: 2 for Q4_K / Q5_K, whose lanes split a superblock 16 ways, 1 for Q6_K's 32), at
+// iqs vdr * (t % (qi / vdr)); each thread adds its products over it, the warps' sums are added
+// in warp order, then warp_reduce_sum. Here lane l takes the same iqs and walks the row's
+// superblocks of that lane position in K steps s = 0 .. KS - 1 (Q4_K / Q5_K: superblock
+// l / 16 + 2 s, Q6_K: s), which ggml gives to warp s % 4 at iteration s / 4: the lane keeps one
+// partial sum per ggml warp, adds each product to its warp's in iteration order, then adds the
+// partials in warp order, so each output is ggml's sum (the zeros of idle warps and lanes add
+// nothing, as in mv1). Rows of fewer than 4 K steps are ggml's small_k case (4 rows a CTA, with
+// as many busy warps as K steps); the sums are the same.
+template <ggml_type TYPE, int MATS, int KS>
+__global__ void __launch_bounds__(NW * WARP_SIZE, min_ctas(MATS * KS * 2)) mv1k(const legion_nvfp4_once p) {
+    constexpr int qk  = QK_K;
+    constexpr int qi  = TYPE == GGML_TYPE_Q6_K ? QI6_K : TYPE == GGML_TYPE_Q5_K ? QI5_K : QI4_K;
+    constexpr int vdr = TYPE == GGML_TYPE_Q6_K ? VDR_Q6_K_Q8_1_MMVQ
+                      : TYPE == GGML_TYPE_Q5_K ? VDR_Q5_K_Q8_1_MMVQ : VDR_Q4_K_Q8_1_MMVQ;
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int spw = vdr * warp_size / qi;  // superblocks a warp takes per K step
+    static_assert(TYPE == GGML_TYPE_Q6_K ? (vdr == 1 && qi == 32) : (vdr == 2 && qi == 32),
+                  "the loads below are ggml's K-quant MMVQ layout");
+    constexpr int NP = KS < 4 ? KS : 4;  // ggml warps with work
+    constexpr size_t bs = TYPE == GGML_TYPE_Q6_K ? sizeof(block_q6_K)
+                        : TYPE == GGML_TYPE_Q5_K ? sizeof(block_q5_K) : sizeof(block_q4_K);
+
+    const int lane = threadIdx.x;
+    const int blocks_per_row_x = p.k / qk;
+    const int kb_lane = lane / (qi/vdr);
+    const int kqs     = vdr * (lane % (qi/vdr));
+    const int item = blockIdx.x * NW + threadIdx.y;
+
+    pdl_wait();
+    const int j = item / p.rows;
+    const int e = item < p.n_used * p.rows ? p.ids[j] : -1;
+    if (e < 0 || e >= p.n_expert) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int row = item - j * p.rows;
+
+    const char * vx[MATS];
+    vx[0] = (const char *) p.w + ((int64_t) e * p.w_nb2 + (int64_t) row * p.w_nb1) * bs;
+    if constexpr (MATS == 2) {
+        vx[1] = (const char *) p.wg + ((int64_t) e * p.w_nb2 + (int64_t) row * p.w_nb1) * bs;
+    }
+
+    // Every weight word of the item first.
+    kq_lane w[KS][MATS];
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+        const int kbx = kb_lane + ks * spw;
+#pragma unroll
+        for (int m = 0; m < MATS; ++m) {
+            if (kbx < blocks_per_row_x) {
+                w[ks][m] = kq_load<TYPE>(vx[m], kbx, kqs);
+            }
+        }
+    }
+
+    const block_q8_1 * y = scratch_q8 + (int64_t) (p.n_x == 1 ? 0 : j) * (p.k / QK8_1);
+
+    float part[MATS][NP];
+#pragma unroll
+    for (int m = 0; m < MATS; ++m) {
+#pragma unroll
+        for (int w4 = 0; w4 < NP; ++w4) {
+            part[m][w4] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+        const int kbx = kb_lane + ks * spw;
+        if (kbx >= blocks_per_row_x) {
+            continue;
+        }
+        const block_q8_1 * bq8 = y + kbx * (qk/QK8_1);
+#pragma unroll
+        for (int m = 0; m < MATS; ++m) {
+            part[m][ks % NP] += kq_dot<TYPE>(w[ks][m], bq8, kqs);
+        }
+    }
+
+    float tmp[MATS];
+#pragma unroll
+    for (int m = 0; m < MATS; ++m) {
+        tmp[m] = part[m][0];
+#pragma unroll
+        for (int w4 = 1; w4 < NP; ++w4) {
+            tmp[m] += part[m][w4];
+        }
+        tmp[m] = warp_reduce_sum<warp_size>(tmp[m]);
+    }
+    if (lane == 0) {
+        float result = tmp[0];
+        if (p.s_w) {
+            result *= p.s_w[e];
+        }
+        if constexpr (MATS == 2) {
+            float gate_value = tmp[1];
+            if (p.s_g) {
+                gate_value *= p.s_g[e];
+            }
+            result = ggml_cuda_op_silu_single(gate_value) * result;
+        }
+        p.dst[(int64_t) j * p.dst_nb1 + row] = result;
+    }
+    pdl_launch_dependents();
+}
+
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), in the order of
@@ -869,7 +1093,19 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, min_ctas(MATS * RPW * KS)) mv1
     LEGION_NVFP4_ONCE_ONE_RPW(MATS, 2),                                \
     LEGION_NVFP4_ONCE_ONE_RPW(MATS, 4)
 
-extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 2 * 2 + 2 * 3 * 3 + 2 * 3 * 5] = {
+// Then the one-token K-quant matvecs (`mv1k`): Q5_K, Q4_K, then Q6_K, for the matmul and the
+// SwiGLU pair, 1-8 K steps of a lane.
+#define LEGION_NVFP4_ONCE_ONE_K(TYPE, MATS)                            \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 1>),              \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 2>),              \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 3>),              \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 4>),              \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 5>),              \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 6>),              \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 7>),              \
+    reinterpret_cast<const void *>(&mv1k<TYPE, MATS, 8>)
+
+extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 2 * 2 + 2 * 3 * 3 + 2 * 3 * 5 + 3 * 2 * 8] = {
     reinterpret_cast<const void *>(&quantize),
     LEGION_NVFP4_ONCE_TILE(1),
     LEGION_NVFP4_ONCE_TILE(2),
@@ -881,6 +1117,12 @@ extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 
     LEGION_NVFP4_ONCE_HYBRID(2),
     LEGION_NVFP4_ONCE_ONE(1),
     LEGION_NVFP4_ONCE_ONE(2),
+    LEGION_NVFP4_ONCE_ONE_K(GGML_TYPE_Q5_K, 1),
+    LEGION_NVFP4_ONCE_ONE_K(GGML_TYPE_Q5_K, 2),
+    LEGION_NVFP4_ONCE_ONE_K(GGML_TYPE_Q4_K, 1),
+    LEGION_NVFP4_ONCE_ONE_K(GGML_TYPE_Q4_K, 2),
+    LEGION_NVFP4_ONCE_ONE_K(GGML_TYPE_Q6_K, 1),
+    LEGION_NVFP4_ONCE_ONE_K(GGML_TYPE_Q6_K, 2),
 };
 
 int legion_nvfp4_once_plan(void ** ptr) {

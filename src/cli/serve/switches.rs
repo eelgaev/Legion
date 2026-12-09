@@ -1055,6 +1055,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// either way). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_nvfp4_mv1: bool,
+    /// Q4_K / Q5_K / Q6_K expert FFNs of one token (decode steps, a GGUF's experts in GPU
+    /// memory): Legion's one-token kernel instead of ggml's MMVQ for every expert row it fits (up
+    /// to 4096 values, Q6_K 2048), on any GPU of compute capability 8.0 or newer: gate and up and
+    /// the SwiGLU in one op, then the down matmul, a warp per expert row with all of its weight
+    /// loads in flight at once. MMVQ's bits (checked on a GB10; another GPU wants a `legion
+    /// nvfp4-once-bench --type q5_k --toks 1` run first). Off by default: on a GB10 no faster
+    /// than ggml for Qwen4-35B-A3B's experts (an RTX 4090 may differ).
+    #[arg(long, help_heading = HEADING)]
+    kquant_mv1: bool,
     /// The default since #1133 round 2; accepted for older command lines (see --no-nvfp4-mvq).
     #[arg(long, hide = true, conflicts_with = "no_nvfp4_mvq")]
     nvfp4_mvq: bool,
@@ -1821,6 +1830,7 @@ impl SwitchArgs {
             } else {
                 self.nvfp4_mv1.then_some(true)
             },
+            kquant_mv1: self.kquant_mv1.then_some(true),
             nvfp4_mvq: if self.no_nvfp4_mvq {
                 Some(false)
             } else {

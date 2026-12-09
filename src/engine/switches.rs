@@ -394,6 +394,10 @@ pub struct Switches {
     /// row length (`true`) or none (`false`); unset: the rows that fill the kernel's warps
     /// (#1241, [`crate::model::core::set_nvfp4_mv1`]).
     pub nvfp4_mv1: Option<bool>,
+    /// Q4_K / Q5_K / Q6_K expert matmuls of one token on Legion's kernel with ggml's MMVQ bits, for
+    /// every row it fits on any GPU of compute capability 8.0+ (`true`); unset or `false`:
+    /// ggml's MMVQ (#1241, [`crate::model::core::set_kquant_mv1`]).
+    pub kquant_mv1: Option<bool>,
     /// NVFP4 dense matmuls of 5-8 tokens on Legion's tensor-core op with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_mvq`]).
     pub nvfp4_mvq: Option<bool>,
@@ -882,6 +886,7 @@ impl Switches {
         set(self.mmq_ids, core::set_mmq_ids);
         set(self.nvfp4_once, core::set_nvfp4_once);
         set(self.nvfp4_mv1, core::set_nvfp4_mv1);
+        set(self.kquant_mv1, core::set_kquant_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
         set(self.q8_mmq, crate::model::q8_mmq::set_q8_mmq);
         set(self.q8_mmq_stream, |on| {

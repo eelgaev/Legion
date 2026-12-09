@@ -47,6 +47,13 @@ pub struct Config {
     /// graphs, as served; the ops' graph with the routing plan written by the top-k kernel,
     /// #836), instead of set as an input.
     pub router: bool,
+    /// The experts' type: NVFP4, or Q5_K / Q4_K / Q6_K (a GGUF's; one token only, #1241 round 2).
+    pub ty: ffi::ggml_type,
+    /// The down projection's type when it differs from `ty` (K-quants: a Q5_K_M GGUF's Q6_K).
+    pub down_ty: Option<ffi::ggml_type>,
+    /// The ops' graph with only the down projection on [`mul_mat_id`], gate, up and the
+    /// SwiGLU on ggml as in the other graph.
+    pub down_only: bool,
 }
 
 impl Default for Config {
@@ -64,6 +71,9 @@ impl Default for Config {
             scale: true,
             input_once: false,
             router: true,
+            ty: types::NVFP4,
+            down_ty: None,
+            down_only: false,
         }
     }
 }
@@ -124,8 +134,9 @@ fn placed_over(graph: &Graph<'_>, t: Tensor<'_>) -> Vec<String> {
 
 /// The F64 host reference of one token's FFN through one expert (layer 0's weights): the first
 /// `rows` outputs of `sd[e] * down_e(silu(sg[e] * gate_e(x)) * su[e] * up_e(x))`, the weights
-/// dequantized by ggml's own NVFP4 decoder.
+/// (gate, up and down of the types `ty`) dequantized by ggml's own decoder.
 fn host_reference(
+    ty: [ffi::ggml_type; 3],
     w: &[Vec<u8>; 3],
     s: &[Vec<f32>; 3],
     (k, m): (usize, usize),
@@ -134,9 +145,9 @@ fn host_reference(
     rows: usize,
 ) -> Vec<f64> {
     let row = |i: usize, r: usize, n: usize, n_rows: usize| {
-        let bytes = n / 64 * 36;
+        let bytes = crate::ggml::row_size(ty[i], n);
         let off = (e * n_rows + r) * bytes;
-        crate::ggml::dequantize(types::NVFP4, &w[i][off..off + bytes], n)
+        crate::ggml::dequantize(ty[i], &w[i][off..off + bytes], n)
     };
     let dot = |a: &[f32], b: &[f64]| a.iter().zip(b).map(|(&a, &b)| a as f64 * b).sum::<f64>();
     let x: Vec<f64> = x.iter().map(|&v| v as f64).collect();
@@ -186,6 +197,33 @@ pub(crate) fn nvfp4_bytes(bytes: usize, seed: u64) -> Vec<u8> {
         }
         for _ in 0..4 {
             out.extend(rng.next().to_le_bytes());
+        }
+    }
+    out.truncate(bytes);
+    out
+}
+
+/// Random Q4_K, Q5_K or Q6_K superblocks (`ty`'s): d (and Q4_K / Q5_K's dmin) positive F16 of
+/// moderate size (about 2^-11, dmin 2^-12), the scales and mins, high bits and codes uniform.
+pub(crate) fn kquant_bytes(ty: ffi::ggml_type, bytes: usize, seed: u64) -> Vec<u8> {
+    let block = crate::ggml::row_size(ty, 256);
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut out = Vec::with_capacity(bytes + block);
+    while out.len() < bytes {
+        let start = out.len();
+        while out.len() < start + block {
+            out.extend(rng.next().to_le_bytes());
+        }
+        out.truncate(start + block);
+        let r = rng.next();
+        let d = (4u16 << 10) | (r & 0x3ff) as u16;
+        let dmin = (3u16 << 10) | ((r >> 10) & 0x3ff) as u16;
+        if ty == types::Q6_K {
+            // ql, qh, the int8 scales, then d.
+            out[start + block - 2..start + block].copy_from_slice(&d.to_le_bytes());
+        } else {
+            out[start..start + 2].copy_from_slice(&d.to_le_bytes());
+            out[start + 2..start + 4].copy_from_slice(&dmin.to_le_bytes());
         }
     }
     out.truncate(bytes);
@@ -247,7 +285,7 @@ fn expert<'a>(
 #[allow(clippy::type_complexity)]
 fn build<'a>(
     ctx: &'a Context,
-    (once, scale, router): (bool, bool, bool),
+    (once, scale, router, down_only): (bool, bool, bool, bool),
     w: &[[Tensor<'a>; 6]],
     k: usize,
     n_used: usize,
@@ -277,7 +315,12 @@ fn build<'a>(
             } else {
                 route
             };
-            let y = if once {
+            let y = if once && down_only {
+                let up = expert(ctx, scale, wu, su, x, id);
+                let gate = expert(ctx, scale, wg, sg, x, id);
+                let act = ctx.mul(ctx.silu(gate), up);
+                mul_mat_id(ctx, wd, act, id, scale.then_some(sd))
+            } else if once {
                 let s = |t: Tensor<'a>| scale.then_some(t);
                 let act = swiglu_id(ctx, (wg, s(sg)), (wu, s(su)), x, id);
                 mul_mat_id(ctx, wd, act, id, s(sd))
@@ -376,11 +419,14 @@ const fn one(rows: u32, half: bool) -> One {
 
 /// The variants of steps of `n_tok` tokens: ggml, the ops at their defaults, then at one token
 /// on [`BENCH_ONES`], else in the 2-row tiles, on [`BENCH_FAMILIES`] and on [`BENCH_PAIRS`]:
-/// each name with its forced choices.
-fn variants(n_tok: usize) -> Vec<(String, Forced)> {
+/// each name with its forced choices. K-quant experts (`kquant`, one token): ggml and the op.
+fn variants(n_tok: usize, kquant: bool) -> Vec<(String, Forced)> {
     let def = Forced::default();
     if n_tok == 1 {
         let mut v = vec![("ggml".to_string(), def), ("once def".to_string(), def)];
+        if kquant {
+            return v;
+        }
         v.extend(BENCH_ONES.iter().map(|&(g, d)| {
             let f = Forced {
                 one: (Some(g), Some(d)),
@@ -437,22 +483,34 @@ fn force(f: Option<Forced>) {
 
 /// The variants' names of steps of `n_tok` tokens, ggml first, the ops' defaults second.
 pub fn variant_names(n_tok: usize) -> Vec<String> {
-    variants(n_tok).into_iter().map(|v| v.0).collect()
+    variants(n_tok, false).into_iter().map(|v| v.0).collect()
 }
 
 /// ggml and every tile at every step size and pool of `cfg` on `gpu`; the variants take turns
 /// within a round, the best round counts. The tile choice is back at its default afterwards.
 pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
-    let (k, m, n_expert) = (cfg.k, cfg.m, cfg.n_expert);
-    let blocks = |k: usize, m: usize| k / 64 * 36 * m;
+    let (k, m, n_expert, ty) = (cfg.k, cfg.m, cfg.n_expert, cfg.ty);
+    let kquant = super::is_kquant(ty);
+    if kquant && cfg.toks.iter().any(|&t| t != 1) {
+        return Err(format!(
+            "{} experts: one-token steps only (--toks 1)",
+            crate::ggml::type_name(ty)
+        ));
+    }
+    let down_ty = cfg.down_ty.unwrap_or(ty);
+    if super::is_kquant(down_ty) != kquant {
+        return Err("--down-type: K-quant experts only".to_string());
+    }
+    let tys = [ty, ty, down_ty];
+    let blocks = |t: ffi::ggml_type, k: usize, m: usize| crate::ggml::row_size(t, k) * m;
     let weights_ctx = Context::new(8 * cfg.layers, 0);
     let shape = |a: usize, b: usize| [a as i64, b as i64, n_expert as i64];
     let w: Vec<[Tensor<'_>; 6]> = (0..cfg.layers)
         .map(|_| {
             [
-                weights_ctx.new_tensor(types::NVFP4, &shape(k, m)),
-                weights_ctx.new_tensor(types::NVFP4, &shape(k, m)),
-                weights_ctx.new_tensor(types::NVFP4, &shape(m, k)),
+                weights_ctx.new_tensor(ty, &shape(k, m)),
+                weights_ctx.new_tensor(ty, &shape(k, m)),
+                weights_ctx.new_tensor(down_ty, &shape(m, k)),
                 weights_ctx.new_tensor(types::F32, &[n_expert as i64]),
                 weights_ctx.new_tensor(types::F32, &[n_expert as i64]),
                 weights_ctx.new_tensor(types::F32, &[n_expert as i64]),
@@ -468,7 +526,13 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     for (l, lw) in w.iter().enumerate() {
         for i in 0..3 {
             let (a, b) = if i < 2 { (k, m) } else { (m, k) };
-            let bytes = nvfp4_bytes(blocks(a, b) * n_expert, (3 + 8 * l + i) as u64);
+            let seed = (3 + 8 * l + i) as u64;
+            let size = blocks(tys[i], a, b) * n_expert;
+            let bytes = if kquant {
+                kquant_bytes(tys[i], size, seed)
+            } else {
+                nvfp4_bytes(size, seed)
+            };
             lw[i].set_bytes(&bytes);
             let mut rng = Rng(17 + (8 * l + i) as u64);
             let v: Vec<f32> = (0..n_expert)
@@ -483,8 +547,8 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     }
     let mut rows = Vec::new();
     for &n_tok in &cfg.toks {
-        let names = variant_names(n_tok);
-        let forced = variants(n_tok);
+        let forced = variants(n_tok, kquant);
+        let names: Vec<String> = forced.iter().map(|v| v.0.clone()).collect();
         for &pool in &cfg.pools {
             let sets: Vec<Vec<Vec<i32>>> = (0..cfg.sets as u64)
                 .map(|i| {
@@ -505,7 +569,7 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                 .into_iter()
                 .zip(&ctxs)
                 .map(|(once, ctx)| {
-                    let modes = (once, cfg.scale, cfg.router);
+                    let modes = (once, cfg.scale, cfg.router, cfg.down_only);
                     build(ctx, modes, &w, k, cfg.n_used, n_tok)
                 })
                 .collect();
@@ -546,7 +610,7 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             } else {
                 [ones(), ones(), ones()]
             };
-            let want = host_reference(&w0, &scales, (k, m), e0, &xs[..k], REF_ROWS);
+            let want = host_reference(tys, &w0, &scales, (k, m), e0, &xs[..k], REF_ROWS);
             let mut ref_err = vec![f64::NAN; names.len()];
             let mut warm_ref_err = None;
             // A warm-up run of each variant, then the rounds. The check: every routing of the
