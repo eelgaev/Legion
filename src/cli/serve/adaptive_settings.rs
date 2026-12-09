@@ -20,8 +20,10 @@ pub(super) struct AdaptiveSettings {
     /// (ungated: 98 -> 93). Try `off` with MTP at 8 or more parallel users on an integrated GPU: one GB10
     /// decoded Qwen3.8-Flash-Next +27% at 8 and +37% at 16 users (4x V100: no gain). Also with
     /// DFlash 2 at 8 or more users on an integrated GPU: one GB10 decoded 16 users of
-    /// Qwen3.8-27B NVFP4 at 229 tok/s instead of 125. Greedy text where drafting changes
-    /// moves, as with any depth change.
+    /// Qwen3.8-27B NVFP4 at 229 tok/s instead of 125; so a block drafter (without
+    /// --spec-fixed) on one integrated GPU defaults to `off` (Qwen4-35B-A3B NVFP4 with its
+    /// DFlash 2 drafter on a GB10: 8 users 167 -> 199, 16 users 243 -> 288). Greedy text
+    /// where drafting changes moves, as with any depth change.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_gate_cost_model: Option<bool>,

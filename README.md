@@ -219,7 +219,7 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | Legion | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | none ²³ | 37-38 | 112.5 | 263.8 | 4,288 | 4,422 | 3,994 |
 | vLLM 0.35.0rc1 ²⁴ | NVFP4 | none | 40-41 | 120.3 | 283.1 | 4,606 | 4,859 | 5,324 |
 | Legion | NVFP4 | MTP ²⁵ | 55-63 | — | — | — | — | — |
-| Legion | NVFP4 | DFlash 2 ²⁷ | **58-103** | 128.4 | 243.2 | 4,234 | 4,430 | 4,031 |
+| Legion | NVFP4 | DFlash 2 ²⁷ | **61-113** | **139.2** | 287.6 | 4,231 | 4,424 | 4,042 |
 | vLLM 0.35.0rc1 ²⁴ | NVFP4 | MTP n=2 | 54-66 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 |
 
 Long context on the same DGX Spark, one request each, no drafting ²⁶:
@@ -320,12 +320,12 @@ Prompts of 130,984, 261,985, 524,003 and about 1,039,500 tokens (vLLM's run: 130
 copy of the text). Both engines answered with the passphrase at every length.
 
 ²⁷ [RadixArk's DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (5 layers, blocks of 8),
-`--spec dflash` with the default adaptive depth (see the run command), 2026-12-09, this section's client. Mean accepted
-length 3.3 at 1 user (up to 7 drafts), 2.0 at 4 users; at 16 users the depth policy mostly stops drafting but the
-drafter still takes in every token, 8% under the row without drafting. Greedy text differs from that row after 200-250
-characters (the verify steps round differently) and is the same with the adaptive depth, `--deterministic` and
-`--deterministic --spec-k 3`. With `--deterministic --spec-k 3`: 60 / 83 / 72 tok/s, 132.2 at 4 users, 286.1 at 16.
-vLLM cannot run this drafter for this model yet.
+`--spec dflash` with the default adaptive depth (see the run command), 2026-12-09, this section's client. On one GB10
+the drafter scores its drafts with a 4-bit copy of the BF16 output head and keeps drafting past 8 users where the
+depth policy finds it pays (#1373). Mean accepted length 3.3 at 1 user (up to 7 drafts), 2.0-2.1 at 4 and 16 users.
+Greedy text differs from the row without drafting after 200-250 characters (the verify steps round differently) and is
+the same with the adaptive depth, `--deterministic` and `--deterministic --spec-k 3`. vLLM cannot run this drafter for
+this model yet.
 
 Measured 2026-10-20 to 2026-12-09. Each new speed record is added here.
 

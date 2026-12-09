@@ -86,10 +86,12 @@ splits the reasoning and returns the tool call. 4 and 16 users with drafting wer
 tokens: 54.3 / 65.8 / 60.4 on the chats, 132.1 total at 4 users, 310.7 at 16; prefill 4,771 / 4,161 / 4,685 (mean
 accepted length about 2.0).
 
-DFlash 2 (2026-12-09, the adaptive depth): 57.8 / 102.8 / 75.3 tok/s on the same chats, 128.4 total at 4 users, 243.2
-at 16; prefill 4,234 / 4,430 / 4,031 (the drafter takes in the prompt as it runs). Mean accepted length 3.3 on the
-chats (up to 7 drafts a step), 2.0 at 4 users; at 16 users the depth policy mostly stops drafting, but every token is
-still taken in, so 16 users run 8% under no drafting. The chats' text is the same with the adaptive depth,
+DFlash 2 (2026-12-09, the adaptive depth, #1373): 60.6 / 112.6 / 84.9 tok/s on the same chats, 139.2 total at 4
+users, 198.6 at 8, 287.6 at 16; prefill 4,231 / 4,424 / 4,042 (the drafter takes in the prompt as it runs). On one GB10
+the drafter scores with a 4-bit copy of the BF16 output head, keeps drafting past 8 users where the depth policy finds
+it pays, and holds its take-ins back while nothing is drafted. Mean accepted length 3.3 on the chats (up to 7 drafts a
+step), 2.0-2.1 at 4 to 16 users. Before #1373: 57.8 / 102.8 / 75.3, 128.4 at 4 users, 243.2 at 16. The chats' text is
+the same with the adaptive depth (before and after #1373),
 `--deterministic` (k 7: 58.6 / 104.8 / 76.5, 108.9 at 4 users, 273.1 at 16) and `--deterministic --spec-k 3`
 (59.7 / 83.2 / 71.5, 132.2, 286.1), and differs from the text without drafting after 200-250 characters. The drafter
 reads the next layer's block input after layers 19, 23, 27, 31 and 35 (vLLM's `block_input` tap); vLLM itself refuses

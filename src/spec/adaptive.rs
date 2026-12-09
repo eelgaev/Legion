@@ -184,6 +184,7 @@ impl Default for SpecConfig {
             draft_weights: Default::default(),
             draft_lm_head: Default::default(),
             draft_batched_attn: false,
+            draft_take_in_always: false,
             mtp_ngram: 0,
             mtp_ngram_k: 0,
         }

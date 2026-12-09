@@ -43,8 +43,9 @@ pub(super) struct DraftSettings {
     /// GLM-5.3-Flash Maya-S's Q6_K head at --spec-draft-vocab 65536: 212 -> 145 MiB, ~0.7 ms
     /// less a step on a GB10 but lower acceptance on some chats).
     /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) when the
-    /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), else `model`
-    /// (always `model` for DFlash). Drafts only: every token is verified by the target. Unchanged
+    /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), and for a DFlash
+    /// drafter borrowing such a head on one integrated GPU (Qwen4-35B-A3B NVFP4 with its DFlash 2
+    /// drafter on a GB10: chats +6-13%), else `model`. Drafts only: every token is verified by the target. Unchanged
     /// greedy output requires identical target logits and token selection at every committed position;
     /// changed acceptance can change target step shapes. Exact stochastic acceptance preserves
     /// the target distribution, not the plain decoder's seeded sample path. Ignored for a
@@ -59,6 +60,14 @@ pub(super) struct DraftSettings {
     /// under --deterministic the text) can move. One sequence drafts as without it.
     #[arg(long)]
     pub spec_draft_batched_attn: bool,
+    /// DFlash 2: take in every step's rows at once, also when no sequence drafts. By default a
+    /// round in which the depth policy drafts nothing (many users, or `--spec-max-batch`)
+    /// holds the decoding sequences' rows on the host, and the next round that drafts (or the
+    /// 64th held row) takes them in first, in one graph: an idle drafter costs nothing per
+    /// step. The same positions reach the drafter either way; only rounding of its cache can
+    /// differ, so drafts (never the verified tokens' rule) may move slightly.
+    #[arg(long)]
+    pub spec_draft_take_in_always: bool,
 }
 
 fn temperature(value: &str) -> Result<f32, String> {

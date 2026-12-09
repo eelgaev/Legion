@@ -627,6 +627,20 @@ pub(crate) fn default_mtp_window(arch: &str, mtp: bool, integrated: bool) -> usi
     }
 }
 
+/// Whether `--spec-max-batch` leaves a block drafter's depth (DFlash 2, `block`, not
+/// `--spec-fixed`) to its cost model where `--spec-gate-cost-model` is not given: on one
+/// integrated GPU (`single`: no tensor parallelism, no second stage or machine, #1373). There
+/// a verify step's rows cost little next to the weights it reads, so a few drafts still pay at
+/// 16 users; the depth policy drafts nothing where they do not.
+pub(crate) fn default_block_ungated(
+    block: bool,
+    fixed: bool,
+    integrated: bool,
+    single: bool,
+) -> bool {
+    block && !fixed && integrated && single
+}
+
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
 /// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
 pub(crate) fn draft_vocab_unused(
@@ -4858,17 +4872,44 @@ impl LmEngine {
             max_seqs: max_seqs + prefill_slots,
             use_ref: cfg.use_ref,
         };
+        // One GPU of one machine: no tensor parallelism, no second stage or node.
+        let one_gpu = cfg.tp <= 1
+            && cfg.tp_pair.is_none()
+            && tp_start.is_none()
+            && layout.node.is_none()
+            && layout.stages.len() == 1;
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,
             None => {
                 let share = tp_node::draft_share(&cfg, tp_start.as_ref());
-                Drafting::new(&cfg.spec, &target, dflash_vocab, share).map_err(LoadError::Device)?
+                // A DFlash drafter scores with a 4-bit copy of a 16-bit head on one integrated
+                // GPU unless `--spec-draft-lm-head model` (#1373).
+                let auto_q4 = integrated && one_gpu;
+                Drafting::new(&cfg.spec, &target, dflash_vocab, share, auto_q4)
+                    .map_err(LoadError::Device)?
             }
         };
         // A block drafter drafts its whole block in one pass: up to all of it without `--spec-k`
         // (the depth policy picks less where verify rows cost).
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
+        }
+        // `--spec-gate-cost-model` not given: a block drafter's cost model, not the gate,
+        // decides its depth at many users on one integrated GPU (#1373).
+        if !cfg.spec.gate_cost_model_given
+            && default_block_ungated(
+                drafting.block_drafts().is_some(),
+                cfg.spec.fixed,
+                integrated,
+                one_gpu,
+            )
+        {
+            cfg.spec.gate_cost_model = false;
+            tracing::info!(
+                max_batch = cfg.spec.max_batch,
+                "the block drafter drafts past --spec-max-batch where the depth policy finds \
+                 it pays, on this integrated GPU (--spec-gate-cost-model on: gated as elsewhere)"
+            );
         }
         let spec_k = if drafting.is_on() {
             cfg.spec.verify_k()
@@ -6321,7 +6362,10 @@ impl LmEngine {
         let block = drafting.block_drafts().is_some();
         let depth =
             ((matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed).then(|| {
-                if block {
+                let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
+                if block && holds {
+                    crate::spec::depth::DepthModel::block_holding()
+                } else if block {
                     crate::spec::depth::DepthModel::block()
                 } else {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
@@ -6538,6 +6582,8 @@ impl LmEngine {
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
+            // A block drafter's new sequences start from its recent chains (#1373).
+            seq_prior: (block && depth.is_some()).then(Default::default),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
             drafting,
@@ -7044,6 +7090,11 @@ struct Worker {
     /// MTP drafting without `--spec-fixed`: the depth policy's measured costs
     /// ([`crate::spec::depth`]).
     depth: Option<crate::spec::depth::DepthModel>,
+    /// A block drafter's (DFlash 2) chains of every sequence, the estimates a new sequence
+    /// starts from (#1373): the fixed prior (a 0.7 acceptance per position) had 16 new users
+    /// draft 7 deep for their first ~30 steps where the drafter's recent sequences settled at 4,
+    /// each of those verify steps ~8% dearer for nothing.
+    seq_prior: Option<crate::spec::adaptive::AdaptiveState>,
     /// The depth the drafts in flight were made for: verify steps take `1 +` this many rows per
     /// sequence (with `depth`; otherwise `1 + spec_k`).
     mtp_k: usize,
@@ -7593,7 +7644,7 @@ impl Worker {
             ring,
             kv_slot,
             draft_cap: 0,
-            adaptive: Default::default(),
+            adaptive: self.seq_prior.clone().unwrap_or_default(),
             ngram: (self.spec_config.mtp_ngram > 0 && matches!(self.drafting, Drafting::Mtp(_)))
                 .then(|| crate::spec::mtp_ngram::MtpNgram::new(self.spec_config.mtp_ngram)),
             draft_ngram: None,
@@ -8730,7 +8781,10 @@ impl Worker {
         self.exec.set_hidden_from(from);
         // A decode or verify step: a drafter that gathers its take-in on the device reads the
         // captured rows where the step left them, not a copy of all of them on the host (#1181).
+        // A plain decode step's rows go to the host for a drafter that holds take-ins back
+        // (#1373): most likely the depth policy drafts nothing after it either.
         let on_device = match &self.drafting {
+            Drafting::Model(d) if d.holds_take_ins() && !plan.verify => None,
             Drafting::Model(d) if plan.chunks.is_empty() => d.reads_device_rows(),
             _ => None,
         };
@@ -9254,6 +9308,9 @@ impl Worker {
                     seq.adaptive.record(drafts.tokens.len(), o.accepted);
                     seq.adaptive
                         .record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
+                    if let Some(p) = &mut self.seq_prior {
+                        p.record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
+                    }
                 }
                 if let Some(d) = &mut self.depth {
                     d.record_drafts(&drafts.confidence, o.accepted);
@@ -9721,8 +9778,12 @@ impl Worker {
                             ran?;
                             let ms = t.elapsed().as_secs_f64() * 1e3;
                             tracing::debug!(ms, seqs = batch.len(), "model drafts");
-                            // A block drafter's pass, timed without a prompt's take-in.
-                            if let (Some(depth), true) = (&mut self.depth, chunks.is_empty()) {
+                            // A block drafter's pass, timed without a prompt's take-in. One that
+                            // holds take-ins back runs no pass in a round that drafts nothing.
+                            let passed = !d.holds_take_ins() || batch.iter().any(|r| r.max > 0);
+                            if let (Some(depth), true) =
+                                (&mut self.depth, chunks.is_empty() && passed)
+                            {
                                 depth.set_context(draft_span);
                                 depth.record_passes(batch.len(), 1, ms);
                             }

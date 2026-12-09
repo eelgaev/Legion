@@ -42,6 +42,16 @@ fn qwen4exp_windows_the_mtp_head_on_integrated_gpus() {
 }
 
 #[test]
+fn block_drafters_draft_ungated_on_one_integrated_gpu() {
+    assert!(default_block_ungated(true, false, true, true));
+    // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
+    assert!(!default_block_ungated(false, false, true, true));
+    assert!(!default_block_ungated(true, true, true, true));
+    assert!(!default_block_ungated(true, false, false, true));
+    assert!(!default_block_ungated(true, false, true, false));
+}
+
+#[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
     assert!(draft_head_q8(T::Q8_0, "qwen4exp", false, false));
