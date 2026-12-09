@@ -606,10 +606,11 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     nvfp4_expert_rows_bf16: bool,
     /// CUDA, `--nvfp4-a4 experts` on compute capability 12.x (GB10, RTX 50), prompt steps with
-    /// more than 32 pairs per expert: the routed experts' W4A4 GEMMs (fused gate/up and down)
-    /// keep each 64-pair token tile's activations in shared memory and walk all of its expert's
-    /// row tiles over them (one persistent CTA per SM, weights streamed by bulk tensor copies),
-    /// so each pair's activation row is read once instead of once per row tile. The same sums in
+    /// more than 32 pairs per expert: the routed experts' W4A4 down GEMM keeps each 64-pair
+    /// token tile's activations in shared memory and walks all of its expert's row tiles over
+    /// them (one persistent CTA per SM, weights streamed by bulk tensor copies), so each pair's
+    /// activation row is read once instead of once per row tile; with
+    /// --nvfp4-expert-rows-bf16 its rows leave as 16-byte stores. The same sums in
     /// the same order: output does not change. Experts that do not fit it (k not a multiple of
     /// 256, unaligned rows, activations over the shared memory) keep the default kernel.
     #[arg(long, help_heading = HEADING)]

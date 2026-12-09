@@ -1653,9 +1653,10 @@ pub const STAT_4: i32 = 0x804;
 
 static EXPERT_STATIONARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `legion serve --nvfp4-a4-expert-stationary` (#1375; off by default): grouped W4A4 GEMMs that
-/// take the 64-token two-CTA tile ([`TWO_CTAS_4`], prompt steps of more than 32 pairs per
-/// expert) run as [`STAT_4`] instead where it fits: each CTA keeps one token tile's
+/// `legion serve --nvfp4-a4-expert-stationary` (#1375; off by default): plain grouped W4A4 GEMMs
+/// (the routed experts' down projection, not the fused gate/up) that take the 64-token two-CTA
+/// tile ([`TWO_CTAS_4`], prompt steps of more than 32 pairs per expert) run as [`STAT_4`]
+/// instead where it fits: each CTA keeps one token tile's
 /// activations in shared memory and walks all of its expert's row tiles over them, so every
 /// pair's activation row is read once instead of once per row tile. The same sums in the same
 /// order, so the same bits.
@@ -2553,8 +2554,13 @@ mod cuda {
         p.n_used = n_used as i32;
         p.n_x = n_x as i32;
         p.pw = pw;
-        if nt == TWO_CTAS_4 && EXPERT_STATIONARY.load(std::sync::atomic::Ordering::Relaxed) {
-            // The same 64-token tiles, activation-stationary, where they fit.
+        if nt == TWO_CTAS_4
+            && w2.is_none()
+            && EXPERT_STATIONARY.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // The same 64-token tiles, activation-stationary, where they fit. Not the fused
+            // gate/up GEMM: at k 2048 its token tile leaves room for only two 9 KiB weight stages,
+            // and it ran 15% slower than the two-CTA tile on the GB10 (#1375).
             // SAFETY: parameters checked above; the node's stream.
             match unsafe { legion_nvfp4_a4_gemm_launch(&p, STAT_4, stream) } {
                 0 => return Ok(()),
