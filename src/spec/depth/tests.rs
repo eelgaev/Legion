@@ -369,13 +369,13 @@ fn a_shape_is_priced_at_the_drafts_the_head_makes() {
     steady(&mut m, 7, 70.0);
     assert_eq!(m.verify_ms(1, 6), Some(70.0));
     fill(&mut m, 60.0, 2.0, 30);
-    let (slope, mean) = m.buckets[0].fill[7].fit().expect("fitted");
+    let (slope, base) = m.buckets[0].fill[7].fit().expect("fitted");
     assert!((slope - 2.0).abs() < 1e-6, "{slope}");
     let step = m.step_ms(7).unwrap();
     // Nothing known of the head yet: every draft made.
     assert!((m.length.expected(6) - 6.0).abs() < 1e-9);
     let full = m.verify_ms(1, 6).unwrap();
-    assert!((full - (step + 2.0 * (6.0 - mean))).abs() < 1e-9, "{full}");
+    assert!((full - (step + 2.0 * (6.0 - base))).abs() < 1e-9, "{full}");
     // The head stops after 2 drafts (its confidence floor), whatever is accepted.
     for i in 0..60 {
         m.record_drafts(6, 2, &[], i % 3);
@@ -384,7 +384,7 @@ fn a_shape_is_priced_at_the_drafts_the_head_makes() {
     assert!((two - 2.0).abs() < 0.05, "{two}");
     let padded = m.verify_ms(1, 6).unwrap();
     assert!(
-        (padded - (step + 2.0 * (two - mean))).abs() < 1e-9,
+        (padded - (step + 2.0 * (two - base))).abs() < 1e-9,
         "{padded}"
     );
     assert!(padded < step && padded < full, "{padded} {step} {full}");
@@ -398,6 +398,55 @@ fn a_shape_is_priced_at_the_drafts_the_head_makes() {
         b.record(4, 4);
     }
     assert!((b.expected(4) - 4.0).abs() < 1e-9);
+}
+
+/// The step average is moved along the fit from the drafts behind that average (weighted as
+/// the average weighs its steps), not from the fit's own slower mean: after 100 steps with 1
+/// draft and 12 with 6, a shape costing `60 + 2 x drafted` is priced on that line.
+#[test]
+fn a_shape_is_moved_from_the_drafts_behind_its_step_average() {
+    let mut m = DepthModel::new(true);
+    // A graph build at 3 drafts, replaced by a cheaper second step at 1 draft.
+    m.record_step(7, 90.0);
+    m.record_fill(7, 3, 90.0);
+    for i in 0..112 {
+        let drafted = if i < 100 { 1 } else { 6 };
+        let ms = 60.0 + 2.0 * drafted as f64;
+        m.record_step(7, ms);
+        m.record_fill(7, drafted, ms);
+    }
+    let (slope, base) = m.buckets[0].fill[7].fit().expect("fitted");
+    assert!((slope - 2.0).abs() < 1e-6, "{slope}");
+    let step = m.step_ms(7).unwrap();
+    assert!((step - (60.0 + 2.0 * base)).abs() < 1e-9, "{step} {base}");
+    // Every draft made: the full shape's cost (moved from the fit's own mean drafts, about
+    // 2.2, it would be priced near 78.9).
+    let full = m.verify_ms(1, 6).unwrap();
+    assert!((full - 72.0).abs() < 1e-6, "{full}");
+    // The head stops after 2 drafts: the padded shape's cost.
+    for _ in 0..60 {
+        m.record_drafts(6, 2, &[], 2);
+    }
+    let two = m.length.expected(6);
+    let padded = m.verify_ms(1, 6).unwrap();
+    assert!((padded - (60.0 + 2.0 * two)).abs() < 1e-6, "{padded} {two}");
+}
+
+/// A bucket's step time is moved only by that bucket's fit: a long context timed twice (no fit
+/// yet) keeps its own time rather than the short context's correction, and a bucket with
+/// nothing borrows another's time and fit together.
+#[test]
+fn a_shape_is_priced_from_one_bucket() {
+    let mut m = DepthModel::new(true);
+    m.set_context(500);
+    fill(&mut m, 60.0, 2.0, 30);
+    let short = m.verify_ms(1, 6).unwrap();
+    assert_ne!(short, m.step_ms(7).unwrap());
+    m.set_context(13000);
+    steady(&mut m, 7, 200.0);
+    assert_eq!(m.verify_ms(1, 6), Some(200.0));
+    m.set_context(5000);
+    assert_eq!(m.verify_ms(1, 6), Some(short));
 }
 
 #[test]

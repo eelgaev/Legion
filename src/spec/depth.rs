@@ -185,6 +185,9 @@ struct Fill {
     y: f64,
     xx: f64,
     xy: f64,
+    /// The drafted rows behind the shape's step average ([`Mean`]), weighted as that average
+    /// weighs its steps: the point of the fit the step average stands at.
+    base: Option<f64>,
 }
 
 impl Fill {
@@ -210,9 +213,10 @@ impl Fill {
         Some(((self.xy / self.w - mx * my) / var).max(0.0))
     }
 
-    /// The slope ([`Self::slope`]) and the mean drafted rows of the steps it was fitted on.
+    /// The slope ([`Self::slope`]) and the drafted rows the step average stands at
+    /// ([`Self::base`]).
     fn fit(&self) -> Option<(f64, f64)> {
-        Some((self.slope()?, self.x / self.w))
+        Some((self.slope()?, self.base?))
     }
 }
 
@@ -335,19 +339,31 @@ impl DepthModel {
     /// The verify step of `rows` rows just given to [`Self::record_step`] carried `drafted`
     /// drafts (the other rows past each sequence's first padded its shape). Steps the step
     /// average does not trust (a shape's first two, which may build its graph, and spikes past
-    /// [`SPIKE`] times its mean) are left out.
+    /// [`SPIKE`] times its mean) are left out of the fit. The drafts behind the step average
+    /// ([`Fill::base`]) follow every step as [`Mean::add`] weighs it.
     pub fn record_fill(&mut self, rows: usize, drafted: usize, ms: f64) {
-        let costs = &mut self.buckets[self.active];
-        let Some(mean) = costs.step.get(rows).filter(|m| m.n > 2) else {
-            return;
-        };
-        if !ms.is_finite() || ms > SPIKE * mean.ms {
+        if !ms.is_finite() {
             return;
         }
+        let costs = &mut self.buckets[self.active];
+        let Some(mean) = costs.step.get(rows).copied().filter(|m| m.n > 0) else {
+            return;
+        };
         if costs.fill.len() <= rows {
             costs.fill.resize(rows + 1, Fill::default());
         }
-        costs.fill[rows].add(drafted as f64, ms);
+        let fill = &mut costs.fill[rows];
+        let x = drafted as f64;
+        fill.base = Some(match (mean.n, fill.base) {
+            (1, _) | (_, None) => x,
+            // The second step replaced the first one's time only if it was not higher.
+            (2, Some(_)) if ms <= mean.ms => x,
+            (2, Some(base)) => base,
+            (_, Some(base)) => base + EWMA * (x - base),
+        });
+        if mean.n > 2 && ms <= SPIKE * mean.ms {
+            fill.add(x, ms);
+        }
     }
 
     /// What a drafted row costs more than a padding row in a verify step of `rows` rows, in
@@ -379,14 +395,19 @@ impl DepthModel {
     /// steps carried to the drafts the head is expected to make under a cap of `k`. A depth
     /// whose drafts the head cuts short is priced with the padding it leaves, not with the
     /// fill its shape had when it was last chosen (#1366: a deep shape timed while padded
-    /// looked cheap next to what the gain estimate expected it to carry).
+    /// looked cheap next to what the gain estimate expected it to carry). The step time and
+    /// its fit come from the same context bucket: a bucket without a fit keeps its step time.
     pub fn verify_ms(&self, b: usize, k: usize) -> Option<f64> {
         let rows = b * (1 + k);
-        let step = self.step_ms(rows)?;
-        let fit = self.nearest(|c| c.fill.get(rows).and_then(Fill::fit));
+        let (step, fit) = self.nearest(|c| {
+            Some((
+                predict(&c.step, rows)?,
+                c.fill.get(rows).and_then(Fill::fit),
+            ))
+        })?;
         Some(match fit {
-            Some((slope, mean)) if k > 0 => {
-                (step + slope * (b as f64 * self.length.expected(k) - mean)).max(0.5 * step)
+            Some((slope, base)) if k > 0 => {
+                (step + slope * (b as f64 * self.length.expected(k) - base)).max(0.5 * step)
             }
             _ => step,
         })
