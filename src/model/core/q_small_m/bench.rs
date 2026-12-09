@@ -310,7 +310,8 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
 /// F64 reference (the dequantized weight times the F32 input, on the weight's distinct rows),
 /// and the op against ggml; each as the largest absolute difference and that over the largest
 /// reference magnitude of its column. `m_differing`: the op's outputs whose bits differ from the
-/// same column's in an earlier step of another width (must be 0).
+/// same column's in an earlier step of another width (must be 0). `bits`: an FNV-1a hash of all
+/// the op's output bits (to compare two builds of the kernel).
 #[derive(Clone, Debug)]
 pub struct HmmaCheck {
     pub ty: ffi::ggml_type,
@@ -326,6 +327,7 @@ pub struct HmmaCheck {
     pub vs_ggml_abs: f64,
     pub vs_ggml_rel: f64,
     pub m_differing: usize,
+    pub bits: u64,
 }
 
 /// The input of column `j` of [`check_hmma`]: the same whatever the step's width; column 0 has
@@ -439,6 +441,9 @@ pub fn check_hmma(gpu: &mut Backend, cfg: &Config) -> Result<Vec<HmmaCheck>, Str
                             None => seen[v][j] = Some(bits),
                         }
                     }
+                    let bits = y.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, f| {
+                        (h ^ u64::from(f.to_bits())).wrapping_mul(0x0100_0000_01b3)
+                    });
                     out.push(HmmaCheck {
                         ty,
                         k,
@@ -452,6 +457,7 @@ pub fn check_hmma(gpu: &mut Backend, cfg: &Config) -> Result<Vec<HmmaCheck>, Str
                         vs_ggml_abs: vs_abs,
                         vs_ggml_rel: vs_rel,
                         m_differing,
+                        bits,
                     });
                 }
             }

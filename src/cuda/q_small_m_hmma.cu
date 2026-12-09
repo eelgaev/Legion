@@ -16,8 +16,10 @@
 //   header, the 128 bytes of 4-bit values, Q5_K's 32 high-bit bytes) and decodes each 32-bit
 //   word of a 64-value chunk c (4 bytes: values l..l+3 of sub-block 2c in the low nibbles, of
 //   2c+1 in the high ones) into two A fragments, the four values of each in the order
-//   (0, 2, 1, 3) (the bytes an and-mask picks), as 1024 + q halves (magic 0x6400), minus 1024,
-//   times the sub-block's scale, minus its min (FP16: ggml's dequantized value, rounded to FP16).
+//   (0, 2, 1, 3) (the bytes an and-mask picks): low nibbles as 1024 + q halves (magic 0x6400),
+//   high nibbles left in place as 64 + q (magic 0x5400, no shift), one LOP3 each; minus the
+//   bias (exact), times the sub-block's scale, minus its min in one HFMA2 (FP16: ggml's
+//   dequantized value, rounded to FP16).
 //   The B fragments are the prep's halves in the same order: 16 bytes per word and column, the
 //   4 values of sub-block 2c then those of 2c + 1.
 // - A K step is one 32-value sub-block: 8 mma from a zero fragment, chained in the tensor core
@@ -148,10 +150,18 @@ __device__ __forceinline__ half2 u2h(uint32_t u) {
     return *reinterpret_cast<half2 *>(&u);
 }
 
-// Two 1024 + q halves (magic 0x6400 in the exponent) to q s - m.
-__device__ __forceinline__ uint32_t deq(uint32_t magic, half2 s, half2 nm) {
-    const half2 q = __hsub2(u2h(magic), __float2half2_rn(1024.0f));
-    return h2u(__hfma2(q, s, nm));
+// Two 4-bit values q as halves 1024 + q (magic 0x6400, nibble in bits 0-3) or 64 + q (magic
+// 0x5400, nibble in bits 4-7), minus that bias (exact), times s, plus nm (one rounding): q s - m.
+__device__ __forceinline__ uint32_t deq(uint32_t magic, uint32_t bias, half2 s, half2 nm) {
+    return h2u(__hfma2(__hsub2(u2h(magic), u2h(bias)), s, nm));
+}
+
+// (w & M) | m in one LOP3: m in a register the compiler cannot fold (an immediate there makes
+// it two LOP3s, a LOP3 taking one immediate).
+template <uint32_t M> __device__ __forceinline__ uint32_t and_or(uint32_t w, uint32_t m) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(w), "n"(M), "r"(m));
+    return d;
 }
 
 // Byte i of a word.
@@ -199,10 +209,11 @@ __global__ void __launch_bounds__(NW * 32) mv(const legion_q_small_m_hmma p) {
     // A block of the group's 32 rows, V 16-byte pieces a row, is loaded by the warp's lanes in
     // turn (piece f = lane + 32 j: row f / V, piece f % V; coalesced, streaming), kept in
     // registers for a block ahead, then put in the warp's shared memory, where each row's
-    // thread reads its own.
+    // thread reads its own. The KS > 1 partial sums reuse that memory at the end.
     constexpr int V = ty::bytes / 16;
-    __shared__ uint4 smem[NW][32 * V];
-    uint4 * sw = smem[warp];
+    constexpr int SM_STAGE = NW * 32 * V * 16, SM_PART = KS > 1 ? NW * NT * 8 * 32 * 4 : 0;
+    __shared__ __align__(16) unsigned char smem_raw[SM_STAGE > SM_PART ? SM_STAGE : SM_PART];
+    uint4 * sw = (uint4 *) smem_raw + warp * 32 * V;
     uint32_t off[V];
 #pragma unroll
     for (int j = 0; j < V; ++j) {
@@ -213,13 +224,15 @@ __global__ void __launch_bounds__(NW * 32) mv(const legion_q_small_m_hmma p) {
     const int mine = (8 * q + ar) * V;  // this thread's row in the shared block
     const half * xh = (const half *) p.xq;
     const uint4 * xc[NT];
-    bool xok[NT];
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
         const int col = 8 * nt + ar;
-        xok[nt] = col < p.n;
         xc[nt] = (const uint4 *) (xh + (int64_t) min(col, p.n - 1) * p.k);
     }
+
+    // The two magics in registers (see and_or).
+    uint32_t mag64 = 0x64006400u, mag54 = 0x54005400u;
+    asm volatile("" : "+r"(mag64), "+r"(mag54));
 
     float acc[NT][8];
 #pragma unroll
@@ -251,6 +264,12 @@ __global__ void __launch_bounds__(NW * 32) mv(const legion_q_small_m_hmma p) {
                 pre[j] = __ldcs((const uint4 *) (wbase + off[j] + (int64_t) (b + KS) * ty::bytes));
             }
         }
+        // This block's activations: word u of chunk c of column tile nt at xb[nt][8 c + u].
+        const uint4 * xb[NT];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            xb[nt] = xc[nt] + (int64_t) b * 32;
+        }
         const uint4 hdr = sw[mine];
         uint4 hb[2];
         if (ty::high) {
@@ -258,9 +277,10 @@ __global__ void __launch_bounds__(NW * 32) mv(const legion_q_small_m_hmma p) {
             hb[1] = sw[mine + 2];
         }
         const float2 dm = __half22float2(u2h(hdr.x));
-        // CC chunks at a time: 2 CC independent chains in flight (their sums are still added
-        // in chunk order, so CC never changes the bits).
-        constexpr int CC = NT == 1 ? 4 : 2;
+        // CC chunks at a time: 2 CC independent chains a tile in flight (their sums are still
+        // added in chunk order, so CC never changes the bits). Two tiles take one chunk at a
+        // time, which keeps them within the register file (the decoded fragments serve both).
+        constexpr int CC = NT == 1 ? 4 : 1;
 #pragma unroll
         for (int c0 = 0; c0 < 4; c0 += CC) {
             // Scales and mins of sub-blocks 2c (lo) and 2c + 1 (hi), as FP16 pairs.
@@ -294,26 +314,30 @@ __global__ void __launch_bounds__(NW * 32) mv(const legion_q_small_m_hmma p) {
                         uint4 bx[NT];
 #pragma unroll
                         for (int nt = 0; nt < NT; ++nt) {
-                            bx[nt] = xok[nt] ? __ldg(xc[nt] + (int64_t) b * 32 + 8 * c + u)
-                                             : make_uint4(0, 0, 0, 0);
+                            // Columns past n read column n - 1: B column j only ever meets
+                            // D column j, which is not stored.
+                            bx[nt] = __ldg(xb[nt] + 8 * c + u);
                         }
-                        const uint32_t w = word_of(qw[cc], u);
-                        uint32_t a0 = (w & 0x000f000fu) | 0x64006400u;
-                        uint32_t a1 = ((w >> 8) & 0x000f000fu) | 0x64006400u;
-                        uint32_t a2 = ((w >> 4) & 0x000f000fu) | 0x64006400u;
-                        uint32_t a3 = ((w >> 12) & 0x000f000fu) | 0x64006400u;
+                        // Low nibbles of bytes 0, 2 (a0) and 1, 3 (a1) under 0x6400; high
+                        // nibbles of bytes 0, 2 (a2) and 1, 3 (a3) where they are, under 0x5400.
+                        const uint32_t w = word_of(qw[cc], u), w8 = w >> 8;
+                        uint32_t a0 = and_or<0x000f000fu>(w, mag64);
+                        uint32_t a1 = and_or<0x000f000fu>(w8, mag64);
+                        uint32_t a2 = and_or<0x00f000f0u>(w, mag54);
+                        uint32_t a3 = and_or<0x00f000f0u>(w8, mag54);
                         if (ty::high) {
+                            // Q5_K's fifth bit: 16 in either form (bit 4, resp. bit 8).
                             const uint32_t qh = word_of(hb[u >> 2], u);
                             const uint32_t hl = qh >> (2 * c), hh = qh >> (2 * c + 1);
                             a0 |= (hl << 4) & 0x00100010u;
                             a1 |= (hl >> 4) & 0x00100010u;
-                            a2 |= (hh << 4) & 0x00100010u;
-                            a3 |= (hh >> 4) & 0x00100010u;
+                            a2 |= (hh << 8) & 0x01000100u;
+                            a3 |= hh & 0x01000100u;
                         }
-                        a0 = deq(a0, s2[cc][0], m2[cc][0]);
-                        a1 = deq(a1, s2[cc][0], m2[cc][0]);
-                        a2 = deq(a2, s2[cc][1], m2[cc][1]);
-                        a3 = deq(a3, s2[cc][1], m2[cc][1]);
+                        a0 = deq(a0, 0x64006400u, s2[cc][0], m2[cc][0]);
+                        a1 = deq(a1, 0x64006400u, s2[cc][0], m2[cc][0]);
+                        a2 = deq(a2, 0x54005400u, s2[cc][1], m2[cc][1]);
+                        a3 = deq(a3, 0x54005400u, s2[cc][1], m2[cc][1]);
 #pragma unroll
                         for (int nt = 0; nt < NT; ++nt) {
                             if (u == 0) {
@@ -342,8 +366,10 @@ __global__ void __launch_bounds__(NW * 32) mv(const legion_q_small_m_hmma p) {
     }
 
     if (KS > 1) {
-        // Warps 1 .. KS - 1 of a group through shared memory into its first, in warp order.
-        __shared__ float part[NW][NT][8][32];
+        // Warps 1 .. KS - 1 of a group through shared memory (the staging area, once every
+        // warp is done with it) into its first, in warp order.
+        float (*part)[NT][8][32] = (float (*)[NT][8][32]) smem_raw;
+        __syncthreads();
         if (kpart > 0) {
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {

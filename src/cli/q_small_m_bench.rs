@@ -76,7 +76,7 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
     if args.check && args.hmma {
         let checks = bench::check_hmma(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;
         println!(
-            "{:<7} {:>6} {:>6} {:>5} {:>3} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>6}",
+            "{:<7} {:>6} {:>6} {:>5} {:>3} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>6} {:>16}",
             "type",
             "k",
             "rows",
@@ -88,11 +88,12 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
             "ggml rel",
             "op-ggml",
             "op-g rel",
-            "M diff"
+            "M diff",
+            "bits"
         );
         for c in &checks {
             println!(
-                "{:<7} {:>6} {:>6} {:>5} {:>3} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>6}",
+                "{:<7} {:>6} {:>6} {:>5} {:>3} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>6} {:016x}",
                 bench::type_label(c.ty),
                 c.k,
                 c.rows,
@@ -104,7 +105,8 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
                 c.ggml_rel,
                 c.vs_ggml_abs,
                 c.vs_ggml_rel,
-                c.m_differing
+                c.m_differing,
+                c.bits
             );
         }
         let bad = checks.iter().filter(|c| c.m_differing > 0).count();
