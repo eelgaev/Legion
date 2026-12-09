@@ -4380,6 +4380,14 @@ impl ExpertResidency {
                 // Kept staging stays, parked by the refill thread before the slots map its
                 // buffers' memory again.
                 let kept = dev.kept && dev.staging.is_some() && !leaving[d];
+                // The staging goes: the slot tails that still map its memory let it go first.
+                if !kept {
+                    for l in self.layers.iter().flatten().filter(|l| l.dev == d) {
+                        for k in 0..3 {
+                            super::cuda::drop_tail_alias(l.tensor(k))?;
+                        }
+                    }
+                }
                 let staged: Vec<Context> = self
                     .layers
                     .iter_mut()
@@ -5931,6 +5939,10 @@ impl LendWork<'_> {
                 // Kept staging too small for this lend: it goes, with its ranges.
                 for (_, _, l) in layers.iter_mut() {
                     l.ranges.clear();
+                    // The slot tails that still map it let its memory go with it.
+                    for k in 0..3 {
+                        super::cuda::drop_tail_alias(l.tensor(k))?;
+                    }
                 }
                 drop(parked.take());
                 let pooled: std::collections::HashSet<u64> =

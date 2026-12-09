@@ -1193,6 +1193,11 @@ struct TieredBuffer {
     hole: bool,
     /// The slot part from `split` on is not mapped: its tail was lent out ([`unback_tail`]).
     tail_hole: bool,
+    /// While `tail_hole`: the kept staging's allocation still mapped at the tail's place
+    /// ([`unback_tail`] of a shared tail), which nothing reads until [`Slots::reback`] takes it
+    /// as the tail again without mapping it (0: the tail is unmapped). Re-mapping a V100's
+    /// slot tails after each short lend cost ~9 ms a layer in driver calls.
+    tail_alias: CUmemGenericAllocationHandle,
     /// The slot part's last bytes that the last [`Slots::reback`] left unmapped
     /// ([`Slots::with_cut`]: whole granules, inside the tail): while the slot part is mapped,
     /// `tail` ends that much before it.
@@ -1225,6 +1230,9 @@ impl TieredBuffer {
                 if mapped > 0 {
                     cuMemUnmap(self.va, mapped);
                 }
+                if self.tail_alias != 0 && !self.hole {
+                    cuMemUnmap(self.va + self.split as u64, self.tail_bytes());
+                }
                 if self.host_bytes > 0 {
                     cuMemUnmap(self.va + self.vram_bytes as u64, self.host_bytes);
                 }
@@ -1238,6 +1246,28 @@ impl TieredBuffer {
             if self.tail != 0 && !self.shared_tail {
                 cuMemRelease(self.tail);
             }
+        }
+    }
+
+    /// Unmaps the tail's alias ([`Self::tail_alias`]), if any: the tail part is a plain hole
+    /// again, as [`unback_tail`] leaves it without one.
+    ///
+    /// # Safety
+    /// The buffer's device must be current; nothing reads the tail's slots.
+    unsafe fn drop_alias(&mut self) -> Result<(), String> {
+        if self.tail_alias == 0 {
+            return Ok(());
+        }
+        let (d, n) = (self.device, self.tail_bytes());
+        self.tail_alias = 0;
+        // SAFETY: the alias the tail part maps (see above).
+        unsafe {
+            cu(
+                timed("cuMemUnmap", d, n, || {
+                    cuMemUnmap(self.va + self.split as u64, n)
+                }),
+                "cuMemUnmap(VRAM slot tail alias)",
+            )
         }
     }
 
@@ -1375,6 +1405,7 @@ pub fn unback(t: Tensor<'_>) -> Result<usize, String> {
             return Ok(0);
         }
         use_device(b.device)?;
+        b.drop_alias()?;
         let d = b.device;
         let n: usize = parts.iter().map(|p| p.1).sum();
         cu(
@@ -1484,6 +1515,14 @@ fn reback_shared(b: *mut TieredBuffer, (vram, tail): (u64, u64), cut: usize) -> 
             return Err("the slots' kept tail does not fit the cut".into());
         }
         use_device(b.device)?;
+        // The kept tail still mapped where it belongs (`tail_alias`): taken back as it is.
+        if b.tail_alias != 0 && b.tail_alias == tail && !b.hole && cut == b.cut {
+            b.tail = std::mem::take(&mut b.tail_alias);
+            b.shared_tail = true;
+            b.tail_hole = false;
+            return Ok(());
+        }
+        b.drop_alias()?;
         let d = b.device;
         let a = access(CU_MEM_LOCATION_TYPE_DEVICE, d as i32);
         // One part of the slot part: `h` mapped again, or new memory.
@@ -1550,6 +1589,7 @@ fn reback_buffer(b: *mut TieredBuffer, cut: usize) -> Result<(), String> {
             return Ok(());
         }
         use_device(b.device)?;
+        b.drop_alias()?;
         // The same allocations as before the lend: a tail can be lent alone again.
         let tail_at = b.va + b.split as u64;
         let tail_n = b.vram_bytes - b.split - cut;
@@ -2051,6 +2091,7 @@ fn tiered_buffer(
         host_bytes,
         hole: false,
         tail_hole: false,
+        tail_alias: 0,
         cut: 0,
         gran: at.gran,
         shared_head: false,
@@ -2750,6 +2791,7 @@ pub fn unback_keep(t: Tensor<'_>) -> Result<Option<DeviceMem>, String> {
             return Ok(None);
         }
         use_device(b.device)?;
+        b.drop_alias()?;
         let d = b.device;
         let n: usize = parts.iter().map(|p| p.1).sum();
         cu(
@@ -2776,6 +2818,23 @@ pub fn unback_keep(t: Tensor<'_>) -> Result<Option<DeviceMem>, String> {
     }
 }
 
+/// Unmaps the kept staging's allocation that the tiered tensor `t`'s lent tail still maps
+/// ([`unback_tail`]), if any: before that staging goes, so its memory is free with it.
+pub fn drop_tail_alias(t: Tensor<'_>) -> Result<(), String> {
+    let Some(b) = tiered_of(t) else {
+        return Ok(());
+    };
+    // SAFETY: the tensor's own tiered buffer; nothing reads its lent tail's slots.
+    unsafe {
+        let b = &mut *b;
+        if b.tail_alias == 0 {
+            return Ok(());
+        }
+        use_device(b.device)?;
+        b.drop_alias()
+    }
+}
+
 /// [`unback_keep`] of the slots' tail only ([`tiered`]'s `keep`): the slots before
 /// [`tiered_split`] stay. `None` if there is no tail or it is lent already.
 pub fn unback_tail(t: Tensor<'_>) -> Result<Option<DeviceMem>, String> {
@@ -2785,6 +2844,14 @@ pub fn unback_tail(t: Tensor<'_>) -> Result<Option<DeviceMem>, String> {
     unsafe {
         let b = &mut *b;
         if b.hole || b.tail_hole || b.tail == 0 {
+            return Ok(None);
+        }
+        // A kept staging buffer's allocation: that buffer still holds it. It stays mapped here
+        // too (`tail_alias`), unread until the restore takes it back without a driver call.
+        if b.shared_tail {
+            b.tail_alias = std::mem::take(&mut b.tail);
+            b.shared_tail = false;
+            b.tail_hole = true;
             return Ok(None);
         }
         use_device(b.device)?;
@@ -2911,6 +2978,7 @@ pub fn staged(
         host_bytes: 0,
         hole: false,
         tail_hole: false,
+        tail_alias: 0,
         cut: 0,
         gran: ARENA_ALIGN,
         shared_head: false,
@@ -3056,6 +3124,7 @@ pub fn staged_packed(
         host_bytes: mem.size,
         hole: head.is_none(),
         tail_hole: false,
+        tail_alias: 0,
         cut: 0,
         gran: ARENA_ALIGN,
         shared_head: false,
@@ -3188,6 +3257,7 @@ pub fn staged_range(
         host_bytes: mem.size,
         hole: head == 0,
         tail_hole: false,
+        tail_alias: 0,
         cut: 0,
         gran: ARENA_ALIGN,
         shared_head: false,
@@ -3412,6 +3482,7 @@ pub fn staged_over_hole(
         host_bytes: mem.size,
         hole: true,
         tail_hole: false,
+        tail_alias: 0,
         cut: 0,
         gran: ARENA_ALIGN,
         shared_head: false,
