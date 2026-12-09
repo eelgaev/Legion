@@ -15,10 +15,10 @@
 //! 7 rows drafts deep, a MoE whose verify step grows with every row (more experts) drafts
 //! shallow, and a jump in `V` (another matmul kernel past some row count) stops the depth below
 //! it. A block drafter ([`DepthModel::block`]) drafts any depth in one pass: its term is `D(b)`.
-//! Its `V` past the deepest depth measured at a batch size grows by the slope of the measured
-//! ones rather than staying flat ([`DepthModel::verify_ms`], #1373), and its steps are charged
-//! without their graph building ([`DepthModel::charged_ms`]): it sits at one depth whose graph
-//! is kept, so only the probes build graphs, and their building was charged to their depth.
+//! Its `V` at a depth from 1 is a line through every depth's average at that batch size
+//! ([`DepthModel::verify_ms`], #1373), and its steps are charged without their graph building
+//! ([`DepthModel::charged_ms`]): it sits at one depth, so only the probes build graphs, and
+//! a probe's single noisy sample, building included, held it one step too deep.
 //!
 //! Rows never measured are interpolated between measured neighbours, or held at the nearest
 //! measured value (optimistic above the largest: the policy goes there and measures it). Every
@@ -156,44 +156,49 @@ impl Fill {
     }
 }
 
-/// Most samples one depth's average counts for in the slope of a block drafter's verify
-/// costs ([`Costs::verify_above`]): the depth the policy sits at has hundreds, its neighbours
-/// the probes', and the slope should follow all of them.
-const SLOPE_WEIGHT: u32 = 8;
+/// Most samples one depth's average counts for in a block drafter's verify line
+/// ([`Costs::verify_line`]): the depth the policy sits at has hundreds, its neighbours the
+/// probes', and the line should follow all of them.
+const LINE_WEIGHT: u32 = 8;
 
 impl Costs {
-    /// A block drafter's verify step of `b` sequences at a depth `k` deeper than any measured
-    /// at `b` sequences (#1373): the deepest measured depth's average plus, per depth beyond
-    /// it, the slope of the weighted least squares line through the averages of every depth
-    /// from 1 measured (rows `b (1 + j)`), at least 0. `None` at or below the deepest measured
-    /// depth (its own average, or interpolated) and below two depths measured.
+    /// A block drafter's verify step of `b` sequences at depth `k` (#1373): the weighted least
+    /// squares line through the averages of every depth from 1 measured at `b` sequences
+    /// (rows `b (1 + j)`), at `k`; its slope at least 0. `None` below two depths measured.
     ///
-    /// Held at the deepest measured cost instead, every deeper depth looked free: a block
-    /// drafter's gain grows with every depth, so the policy climbed one depth a step to the cap
-    /// before any was measured twice (GB10, 35B-A3B at 16 users: depth 7 for the first round of
-    /// requests, ~265 tok/s, where depth 2 made ~305).
-    fn verify_above(&self, b: usize, k: usize) -> Option<f64> {
+    /// The depth a block drafter sits at runs the same verify graph every step, while each
+    /// neighbour is measured once in 16 steps (a probe), whose shape (its sequences' pool
+    /// counts) is often new: its average carries more noise and some graph building, and one
+    /// neighbour read dearer than the depth past it (GB10, 35B-A3B at 16 users: 4 rows a
+    /// sequence 96 ms, 5 rows 95) kept the depth one step deeper than a fixed depth found
+    /// faster. The line follows every depth's average and none alone; it also prices depths
+    /// not measured yet above the ones that are, so the policy does not climb to the cap on
+    /// the strength of the depths it has not seen.
+    fn verify_line(&self, b: usize, k: usize) -> Option<f64> {
+        if b == 0 {
+            return None;
+        }
         let (mut w, mut x, mut y, mut xx, mut xy) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        let (mut depths, mut deepest) = (0, (0, 0.0));
+        let mut depths = 0;
         for j in 1..=crate::spec::adaptive::MAX_GAIN_DEPTH {
-            let Some(m) = self.step.get(b * (1 + j)).filter(|m| b > 0 && m.n > 0) else {
+            let Some(m) = self.step.get(b * (1 + j)).filter(|m| m.n > 0) else {
                 continue;
             };
-            let (wj, xj) = (f64::from(m.n.min(SLOPE_WEIGHT)), j as f64);
+            let (wj, xj) = (f64::from(m.n.min(LINE_WEIGHT)), j as f64);
             w += wj;
             x += wj * xj;
             y += wj * m.ms;
             xx += wj * xj * xj;
             xy += wj * xj * m.ms;
             depths += 1;
-            deepest = (j, m.ms);
         }
-        if depths < 2 || k <= deepest.0 {
+        if depths < 2 {
             return None;
         }
         let (mx, my) = (x / w, y / w);
-        let slope = ((xy / w - mx * my) / (xx / w - mx * mx)).max(0.0);
-        Some(deepest.1 + slope * (k - deepest.0) as f64)
+        let var = xx / w - mx * mx;
+        let slope = ((xy / w - mx * my) / var).max(0.0);
+        Some(my + slope * (k as f64 - mx))
     }
 }
 
@@ -350,16 +355,14 @@ impl DepthModel {
     }
 
     /// A block drafter's predicted verify step of `b` sequences at depth `k` from 1 (#1373):
-    /// as [`Self::step_ms`], but past every depth measured at `b` by
-    /// [`Costs::verify_above`]. `None` for other drafters and at depth 0 (a plain decode step).
+    /// [`Costs::verify_line`] in the active bucket, or the nearest one that has it. `None` for
+    /// other drafters, at depth 0 (a plain decode step, measured as itself) and before two
+    /// depths are measured ([`Self::step_ms`] then).
     pub fn verify_ms(&self, b: usize, k: usize) -> Option<f64> {
         if !self.block || k == 0 {
             return None;
         }
-        self.nearest(|c| {
-            c.verify_above(b, k)
-                .or_else(|| predict(&c.step, b * (1 + k)))
-        })
+        self.nearest(|c| c.verify_line(b, k))
     }
 
     /// What the depth policy charges for a target step that took `ms`, of which `prepare_ms`
