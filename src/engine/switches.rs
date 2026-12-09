@@ -346,9 +346,12 @@ pub struct Switches {
     /// qwen4exp's small-step hyper-connection mixer op on BF16 mixer weights
     /// ([`crate::model::qwen4::hc::set_mix_bf16`]).
     pub hc_mix_bf16: Option<bool>,
-    /// qwen4exp's one-token Q8_0 mixer matvecs on Legion's ops
+    /// qwen4exp's 1-8 token Q8_0 mixer matvecs on Legion's ops
     /// ([`crate::model::qwen4::hc_mv1::set_hc_mv1`]).
     pub hc_mv1: Option<bool>,
+    /// qwen4exp's small-step hyper-connection mixer op on a Q8_0 inject matrix
+    /// ([`crate::model::qwen4::hc::set_inject_q8`]).
+    pub hc_mix_q8_inject: Option<bool>,
     /// Which mixer weights the V100 Q8_0 kernels read into L2 ahead of their reader
     /// ([`crate::model::qwen4::hc::set_mix_l2_prefetch`]).
     pub hc_l2_prefetch: Option<crate::model::qwen4::hc::L2Prefetch>,
@@ -861,6 +864,7 @@ impl Switches {
         set(self.hc_mix, qwen4::hc::set_mix_op);
         set(self.hc_mix_bf16, qwen4::hc::set_mix_bf16);
         set(self.hc_mv1, qwen4::hc_mv1::set_hc_mv1);
+        set(self.hc_mix_q8_inject, qwen4::hc::set_inject_q8);
         if let Some(m) = self.hc_l2_prefetch {
             qwen4::hc::set_mix_l2_prefetch(m);
         }

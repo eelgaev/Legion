@@ -1699,6 +1699,26 @@ pub struct ComputeAllocator {
     shadow: Option<Shadow>,
     /// The buffer type it was made for (`buft` before any padding).
     base: BufferType,
+    /// The leaves of the graph [`Self::plan`] last planned ([`leaf_needs`]).
+    last_leaves: std::cell::RefCell<Vec<(bool, usize)>>,
+}
+
+/// For each leaf of `graph`, in order: whether the graph allocator gives it memory (no data,
+/// not a view) and its bytes.
+///
+/// # Safety
+/// `graph` is a live graph.
+unsafe fn leaf_needs(graph: *const ffi::ggml_cgraph) -> Vec<(bool, usize)> {
+    // SAFETY: the caller's; the leaves are live tensors, read only.
+    unsafe {
+        super::graph_uid::leafs(graph)
+            .iter()
+            .map(|&t| {
+                let needs = (*t).data.is_null() && (*t).view_src.is_null();
+                (needs, ffi::ggml_nbytes(t))
+            })
+            .collect()
+    }
 }
 
 /// A second graph allocator, over address space only ([`super::unbacked`]), that plans a
@@ -2058,6 +2078,7 @@ impl ComputeAllocator {
             failed: std::cell::Cell::new(false),
             shadow: None,
             base: buft,
+            last_leaves: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -2272,13 +2293,28 @@ impl ComputeAllocator {
     /// the failed plan and frees the buffer it could not grow, and a graph fitting that plan
     /// would get memory in no buffer.
     fn plan(&self, raw: *mut ffi::ggml_cgraph, fresh: bool) -> bool {
-        let fresh = fresh || self.failed.get();
+        // SAFETY: a live graph, not allocated yet.
+        let leaves = unsafe { leaf_needs(raw) };
+        // ggml reuses the previous plan for a graph of as many nodes and leaves whose nodes fit
+        // it, without looking at the leaves: a leaf that needs memory where the previous graph's
+        // leaf at that index had none (a weight) or less would get a slot that does not exist
+        // (a crash in ggml_gallocr_alloc_graph, #1228) or overlap another tensor. Plan afresh.
+        let stale = {
+            let last = self.last_leaves.borrow();
+            last.len() == leaves.len()
+                && last
+                    .iter()
+                    .zip(&leaves)
+                    .any(|(&(had, was), &(needs, size))| needs && (!had || size > was))
+        };
+        let fresh = fresh || self.failed.get() || stale;
         // SAFETY: a live allocator and graph; reserving plans the graph and grows the buffer
         // if needed, and the allocation then finds the plan valid for this graph.
         let ok = unsafe {
             (!fresh || ffi::ggml_gallocr_reserve(self.raw.as_ptr(), raw))
                 && ffi::ggml_gallocr_alloc_graph(self.raw.as_ptr(), raw)
         };
+        *self.last_leaves.borrow_mut() = if ok { leaves } else { Vec::new() };
         self.failed.set(!ok);
         if !ok {
             self.moved.set(true);
@@ -2338,6 +2374,7 @@ impl ComputeAllocator {
             failed: std::cell::Cell::new(false),
             shadow: None,
             base: buft,
+            last_leaves: std::cell::RefCell::new(Vec::new()),
         }
     }
 

@@ -1058,19 +1058,28 @@ impl Model {
             let (xn, inj) = hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps);
             (xn, Some(inj))
         } else {
-            // On a GPU one Legion op, ggml's bits (#836).
-            let xn = if hc_chain::rms_mul_fits(x, w("norm")?, hc_chain::on_gpu(w("norm")?)) {
-                hc_chain::rms_mul(ctx, x, w("norm")?, hp.rms_eps)
+            // 1-8 tokens on a GB10, Q8_0 mixer weights: Legion's matvecs, ggml's bits (#1228).
+            let mv1 = self.hc_mv1_weight(prefix, inject, e * hc.n, n)?;
+            let on_gpu = hc_chain::on_gpu(w("norm")?);
+            // On a GPU one Legion op, ggml's bits (#836); for those matvecs it also writes the
+            // normed streams' Q8_1 blocks they read (no quantize launch of their own).
+            let xn = if mv1.is_some() && hc_chain::rms_mul_q8_fits(x, w("norm")?, on_gpu) {
+                hc_chain::rms_mul_q8(ctx, x, w("norm")?, hp.rms_eps)
             } else {
-                ctx.mul(
-                    ctx.rms_norm(x, hp.rms_eps),
-                    ctx.reshape_2d(w("norm")?, e, hc.n),
-                )
+                let xn = if hc_chain::rms_mul_fits(x, w("norm")?, on_gpu) {
+                    hc_chain::rms_mul(ctx, x, w("norm")?, hp.rms_eps)
+                } else {
+                    ctx.mul(
+                        ctx.rms_norm(x, hp.rms_eps),
+                        ctx.reshape_2d(w("norm")?, e, hc.n),
+                    )
+                };
+                ctx.reshape_2d(xn, e * hc.n, n)
             };
-            let xn = ctx.reshape_2d(xn, e * hc.n, n);
-            // One token on a GB10, Q8_0 mixer weights: Legion's matvecs, ggml's bits (#1228).
-            if let Some(r) = self.hc_mix_mv1(ctx, xn, prefix, inject, fused)? {
-                return Ok(r);
+            if let Some(wd) = mv1
+                && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn, true)
+            {
+                return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
             // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
             // matmul of the weight they were split from, each part's rows with its own bits.
@@ -1092,25 +1101,22 @@ impl Model {
         Ok((self.hc_mix_tail(ctx, xn, None, prefix, fused, n)?, inject))
     }
 
-    /// The mixer after its norm at a one-token step on a GB10 with Q8_0 weights, on
-    /// [`hc_mv1`]'s ops (#1228): the down projection with the gate's activation (and a GGUF's
-    /// merged inject rows) as one matvec, then the up projection and the gated mix as one where
-    /// they fit. `(mixed, inject)` as [`Self::hc_mix`]; `None`: the step or weights do not fit.
-    fn hc_mix_mv1<'a>(
+    /// The weight [`Self::hc_mix_mv1`] reads for the mixer `prefix` at a step of `n` tokens of
+    /// `k` normed values each, if it takes the step (#1228): [`hc_mv1`]'s ops on (a GB10, 1 to
+    /// [`hc_mv1::MAX_TOKENS`] tokens), the Q8_0 down weight, or with `inject` the merged
+    /// `hc_*_down_inject` weight a GGUF stored (down rows first), in shapes the ops take.
+    fn hc_mv1_weight<'a>(
         &'a self,
-        ctx: &'a Context,
-        xn: Tensor<'a>,
         prefix: &str,
         inject: bool,
-        fused: bool,
-    ) -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
-        if !hc_mv1::enabled() || xn.ne()[1] != 1 {
+        k: i64,
+        n: i64,
+    ) -> Result<Option<Tensor<'a>>, ModelError> {
+        if !hc_mv1::enabled() || !(1..=hc_mv1::MAX_TOKENS).contains(&n) {
             return Ok(None);
         }
-        let hc = self.qwen4().hc.n;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
-        let (down, up) = (w("down")?, w("up")?);
-        let rank = down.ne()[1];
+        let down = w("down")?;
         let wd = if inject {
             match self.merged_weight(&[down, w("inject")?]) {
                 Some(j) => j,
@@ -1119,20 +1125,39 @@ impl Model {
         } else {
             down
         };
-        if !hc_mv1::down_fits(wd, rank, xn, true) {
-            return Ok(None);
-        }
+        Ok(hc_mv1::down_fits_shape(wd, down.ne()[1], k, n, true).then_some(wd))
+    }
+
+    /// The mixer after its norm at a step of 1 to [`hc_mv1::MAX_TOKENS`] tokens on a GB10 with
+    /// Q8_0 weights, on [`hc_mv1`]'s ops (#1228): the down projection by `wd`
+    /// ([`Self::hc_mv1_weight`]) with the gate's activation (and a GGUF's merged inject rows) as
+    /// one matvec, then the up projection and the gated mix as one where they fit. `(mixed,
+    /// inject)` as [`Self::hc_mix`].
+    fn hc_mix_mv1<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        wd: Tensor<'a>,
+        prefix: &str,
+        inject: bool,
+        fused: bool,
+    ) -> Result<(Tensor<'a>, Option<Tensor<'a>>), ModelError> {
+        let hc = self.qwen4().hc.n;
+        let n = xn.ne()[1];
+        let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
+        let up = w("up")?;
+        let rank = w("down")?.ne()[1];
         let scale = 1.0 / hc as f32;
         let r = hc_mv1::down(ctx, wd, xn, rank, scale);
         let (rows, nb1) = (wd.ne()[1], r.nb()[1]);
-        let lo = ctx.view_2d(r, [rank, 1], nb1, 0);
-        let inj = inject.then(|| ctx.view_2d(r, [rows - rank, 1], nb1, rank as usize * 4));
+        let lo = ctx.view_2d(r, [rank, n], nb1, 0);
+        let inj = inject.then(|| ctx.view_2d(r, [rows - rank, n], nb1, rank as usize * 4));
         let mixed = if fused && hc_mv1::up_mix_fits(up, lo, xn, hc) {
             hc_mv1::up_mix(ctx, up, lo, xn, hc, scale)
         } else {
-            self.hc_mix_up(ctx, xn, lo, prefix, fused, 1)?
+            self.hc_mix_up(ctx, xn, lo, prefix, fused, n)?
         };
-        Ok(Some((mixed, inj)))
+        Ok((mixed, inj))
     }
 
     /// The mixer after its norm: from the normed streams `xn` (`[n_embd · hc, n]`), the
