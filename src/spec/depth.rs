@@ -24,6 +24,12 @@
 //! the depth climbs one step per choice (it drops at once): a brief run of accepted drafts does
 //! not buy a deep, expensive step.
 //!
+//! A shape's first step includes building its graph (on a GB10, 62-78 ms against 46-70 ms
+//! steady, #1366). A depth whose shape has been timed only once is chosen once more before the
+//! policy moves on (climbs, drops or probes), so every depth it compares is priced from a
+//! steady step: otherwise the climb's build timings stick to the shallow shapes, and the depth
+//! it climbed to, the only one timed again, looks cheapest.
+//!
 //! Step and pass costs grow with the context (attention reads every cached key): they are
 //! kept per context bucket ([`DepthModel::set_context`]: under 4K positions, then doubling),
 //! so a long prompt's steps do not make every depth look dear to the short chats after it
@@ -196,6 +202,9 @@ pub struct DepthModel {
     active: usize,
     /// The last depth chosen by throughput (not a probe).
     current: Option<usize>,
+    /// The depth chosen last and the verify shape (rows) it was chosen for: if that shape's
+    /// only timing is the step just taken (which built its graph), it is chosen once more.
+    retime: Option<(usize, usize)>,
     choices: usize,
     calibration: Calibration,
 }
@@ -208,6 +217,7 @@ impl DepthModel {
             buckets: vec![Costs::default()],
             active: 0,
             current: None,
+            retime: None,
             choices: 0,
             calibration: Calibration::default(),
         }
@@ -354,10 +364,20 @@ impl DepthModel {
         if gains.is_empty() || k_max == 0 {
             return 0;
         }
+        let b = gains.len();
+        // The last depth's shape timed once (its graph build): once more, then compare.
+        if let Some((k, rows)) = self.retime.take()
+            && k <= k_max
+            && rows == b * (1 + k)
+            && self.timed_once(rows)
+        {
+            return k;
+        }
         let Some(cur) = self.current.map(|c| c.min(k_max)) else {
             // Nothing measured yet: a moderate depth, measured from the next step on.
             let k = FIRST_DEPTH.min(k_max);
             self.current = Some(k);
+            self.retime = Some((k, b * (1 + k)));
             return k;
         };
         let score = |k: usize| self.throughput(gains, k).unwrap_or(0.0);
@@ -375,16 +395,27 @@ impl DepthModel {
         };
         self.current = Some(best);
         self.choices += 1;
-        if self.choices.is_multiple_of(PROBE_EVERY) {
+        let k = if self.choices.is_multiple_of(PROBE_EVERY) {
             // A neighbour, alternating up and down, so both sides stay measured.
             let up = (self.choices / PROBE_EVERY) % 2 == 1;
-            return match (up, best) {
-                (true, b) if b < k_max => b + 1,
-                (_, b) if b > 0 => b - 1,
-                (_, b) => b + 1,
-            };
-        }
-        best
+            match (up, best) {
+                (true, d) if d < k_max => d + 1,
+                (_, d) if d > 0 => d - 1,
+                (_, d) => d + 1,
+            }
+        } else {
+            best
+        };
+        self.retime = Some((k, b * (1 + k)));
+        k
+    }
+
+    /// Whether a target step of `rows` rows has been timed exactly once in the active bucket.
+    fn timed_once(&self, rows: usize) -> bool {
+        self.buckets[self.active]
+            .step
+            .get(rows)
+            .is_some_and(|m| m.n == 1)
     }
 }
 

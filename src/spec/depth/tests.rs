@@ -6,6 +6,13 @@ fn geo(a: f32, k_max: usize) -> Vec<Vec<f32>> {
     vec![(0..=k_max).map(|k| geometric_gain(a, k)).collect()]
 }
 
+/// A shape timed twice at `ms` (past its graph-building first step, which the policy times
+/// again before it moves on).
+fn steady(m: &mut DepthModel, rows: usize, ms: f64) {
+    m.record_step(rows, ms);
+    m.record_step(rows, ms);
+}
+
 #[test]
 fn unmeasured_rows_are_interpolated_or_held() {
     let mut m = DepthModel::new(false);
@@ -43,7 +50,7 @@ fn first_choice_is_moderate_then_follows_costs() {
     assert_eq!(m.choose(&geo(0.8, 0), 0), 0);
     // A flat verify step and cheap passes: as deep as allowed, one step up per choice.
     for r in 1..=9 {
-        m.record_step(r, 80.0);
+        steady(&mut m, r, 80.0);
     }
     m.record_passes(1, 1, 1.0);
     let climb: Vec<usize> = (0..8).map(|_| m.choose(&geo(0.9, 8), 8)).collect();
@@ -52,10 +59,37 @@ fn first_choice_is_moderate_then_follows_costs() {
     let mut m = DepthModel::new(false);
     m.choose(&geo(0.5, 4), 4);
     for r in 1..=5 {
-        m.record_step(r, 10.0 * r as f64);
+        steady(&mut m, r, 10.0 * r as f64);
     }
     m.record_passes(1, 1, 1.0);
     assert_eq!(m.choose(&geo(0.5, 4), 4), 0);
+}
+
+/// A fresh server (#1366, GB10 timings at 8K): each shape's first step builds its graph, so a
+/// depth timed once is chosen once more before the policy moves on, and the climb compares
+/// steady costs instead of build timings.
+#[test]
+fn a_shape_timed_once_is_timed_again_before_moving_on() {
+    let gains = geo(0.8, 8);
+    let mut m = DepthModel::new(false);
+    let mut picks = vec![m.choose(&gains, 8)];
+    m.record_step(3, 62.0);
+    picks.push(m.choose(&gains, 8));
+    m.record_step(3, 46.6);
+    m.record_passes(1, 1, 0.3);
+    picks.push(m.choose(&gains, 8));
+    m.record_step(4, 64.2);
+    picks.push(m.choose(&gains, 8));
+    m.record_step(4, 51.2);
+    picks.push(m.choose(&gains, 8));
+    assert_eq!(picks, [2, 2, 3, 3, 4]);
+    assert_eq!(m.step_ms(3), Some(46.6));
+    assert_eq!(m.step_ms(4), Some(51.2));
+    // Only once: a shape the next step did not time again (another shape ran) is not held.
+    m.record_step(5, 70.0);
+    let next = m.choose(&gains, 8);
+    assert_eq!(next, 4);
+    assert_ne!(m.choose(&gains, 8), 4, "held twice");
 }
 
 #[test]
@@ -73,7 +107,7 @@ fn a_head_that_takes_in_pays_a_pass_at_depth_zero() {
 fn a_block_drafter_pays_one_pass_at_every_depth() {
     let mut m = DepthModel::block();
     for r in 1..=8 {
-        m.record_step(r, 80.0 + r as f64);
+        steady(&mut m, r, 80.0 + r as f64);
     }
     m.record_passes(1, 1, 12.0);
     for k in 0..=7 {
@@ -84,7 +118,7 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
     // A flat verify step: as deep as allowed, where a head paying per draft stays shallower.
     let mut per_pass = DepthModel::new(true);
     for r in 1..=8 {
-        per_pass.record_step(r, 80.0 + r as f64);
+        steady(&mut per_pass, r, 80.0 + r as f64);
     }
     per_pass.record_passes(1, 1, 12.0);
     let settle = |m: &mut DepthModel| (0..12).map(|_| m.choose(&geo(0.8, 7), 7)).last();
@@ -109,7 +143,7 @@ fn probes_alternate_around_the_best_depth() {
     let mut m = DepthModel::new(false);
     m.choose(&geo(0.9, 8), 8);
     for r in 1..=9 {
-        m.record_step(r, 50.0);
+        steady(&mut m, r, 50.0);
     }
     m.record_passes(1, 1, 5.0);
     // Climbs while a step up gains more than HYSTERESIS (G(k) / (50 + 5 k) at 0.8: 5 gives
@@ -132,7 +166,7 @@ fn small_differences_keep_the_current_depth() {
     let gains = geo(0.75, 6);
     let mut m = DepthModel::new(false);
     m.choose(&gains, 6);
-    m.record_step(3, 20.0);
+    steady(&mut m, 3, 20.0);
     m.record_passes(1, 1, 2.0);
     // Flat at 20 ms: the policy goes deep first, up to where a step gains less than
     // HYSTERESIS (G(k) / (20 + 2 k) at 0.75: 4 gives 0.1090, 5 0.1095).
@@ -346,7 +380,7 @@ fn a_long_context_does_not_price_short_steps() {
     m.choose(&geo(0.8, 3), 3);
     // Short: a verify row costs little.
     for r in 1..=4 {
-        m.record_step(r, 30.0 + r as f64);
+        steady(&mut m, r, 30.0 + r as f64);
     }
     m.record_passes(1, 1, 1.4);
     let picks: Vec<usize> = (0..4).map(|_| m.choose(&geo(0.8, 3), 3)).collect();
