@@ -893,8 +893,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// qwen4exp prompt steps on compute capability 8.0+ (GB10, Hopper, Ampere, Ada; Volta keeps
     /// the exact kernel): the sparse-attention indexer's pool scores on the tensor cores
     /// (mma.m16n8k16, queries split into F16 high and low parts, keys the cache's F16), about
-    /// 2.2x faster than the exact kernel at depth on a GB10 (+4% prefill at 225K on
-    /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
+    /// 1.4x faster than the exact kernel at depth on a GB10. FP32-level, not ggml's bits: the
+    /// pools picked can shift, so opt-in.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_mma: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the

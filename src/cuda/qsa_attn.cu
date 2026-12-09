@@ -193,7 +193,9 @@ int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream);
 // tile of tokens and pools per CTA, 4 x 4 per thread), and no mask or bias pass of its own.
 // With `cells` (#1248) the keys are the indexer cache's F16 rows, pool j's at keys + cells[j] *
 // k_nb, read in place: the same bits as ggml's F32 copy of them (rounding an F16 value's F32
-// copy to F16 gives it back), without the copy.
+// copy to F16 gives it back), without the copy. On sm_80+ the in-place case runs
+// qsa_scores_res_kernel (#1237): the same sums in the same order, queries resident in shared
+// memory across pool tiles.
 //
 // `mma` (#1238, `legion serve --qsa-scores-mma`, F16 cells only, sm_80+ with code for it):
 // qsa_scores_mma_kernel instead, the products on mma.m16n8k16 (each query row scaled by a power
@@ -2629,10 +2631,10 @@ bool scores_mma_on(int dev) {
     return s == 1;
 }
 
+int scores_splits(int slots, int token_tiles, int pool_tiles);
+
 // qsa_scores_mma_kernel's grid: token tiles x splits of the pool tiles. A split re-stages its
-// tokens' queries; more splits even out the waves. Picks the splits (1-16, at most the pool
-// tiles) with the fewest waves of CTAs per split, i.e. the least time if every CTA's work is
-// 1 / splits of its tokens' row.
+// tokens' queries; more splits even out the waves (scores_splits).
 int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
     static std::atomic<int> slots_of[64];  // per device: CTAs resident at once, +1
     int slots = dev >= 0 && dev < 64 ? slots_of[dev].load(std::memory_order_acquire) - 1 : -1;
@@ -2646,6 +2648,13 @@ int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
             slots_of[dev].store(slots + 1, std::memory_order_release);
         }
     }
+    return scores_splits(slots, token_tiles, pool_tiles);
+}
+
+// The splits of the pool tiles (1-16, at most the pool tiles) with the fewest waves of `slots`
+// resident CTAs per split, i.e. the least time if every CTA's work is 1 / splits of its tokens'
+// row.
+int scores_splits(int slots, int token_tiles, int pool_tiles) {
     int best = 1;
     double best_cost = 1e30;
     for (int s = 1; s <= min(16, max(pool_tiles, 1)); s++) {
@@ -2657,6 +2666,289 @@ int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
         }
     }
     return best;
+}
+
+// ---- qsa_scores_res_kernel (#1237): qsa_scores_exact_kernel<true>'s products and sums, in the
+// same order for every output (each head an FMA chain over the dims in order, then the heads in
+// order, mask, bias), so the same bits, with the queries resident: the old kernel re-read its 64
+// tokens' 128 KB of queries for every 64-pool tile through a synced, unpipelined staging loop.
+// Here a CTA stages its 32 tokens' queries (all 4 heads, all 128 dims, F32, 64 KB) once by
+// cp.async, then goes over pool tiles of 128 (every
+// gridDim.x-th tile of those its tokens can see, as qsa_scores_mma_kernel). A tile's F16 keys
+// come 16 dims at a time through the cells, loaded into registers a stage ahead and stored to
+// shared memory as F32 (exact), double buffered: one barrier a stage, no widening in the inner
+// loop. 8 warps: warp w takes tokens 4w .. 4w + 3, lane l pools l + 32 j (j < 4), all 4 heads;
+// a 4-dim step is 4 float4 key loads, 16 broadcast float4 query loads and 256 FMAs. sm_80+ only
+// (cp.async; 85 KB of shared memory, one CTA an SM). On a GB10 6-9% faster than the old kernel
+// at 8K-131K pools (~15.5 of ~31 TFLOP/s FP32; an FFMA probe with the same 16 x 4 register
+// outer product also tops out at ~15, and 8 x 8 shapes of it did not help here).
+
+constexpr int SR_T = 32, SR_P = 128, SR_DC = 16;  // tokens, pools a tile, dims a key stage
+constexpr int SR_KR = SR_DC / 4 + 1;  // float4s a staged key row: 8 rows' 16-byte slots in distinct banks
+constexpr int SR_STAGES = SX_D / SR_DC;  // key stages a tile
+
+struct ScoresResSmem {
+    float4 q[SR_T][SX_H][SX_D / 4];
+    float4 k[2][SR_P][SR_KR];
+    float w[SR_T][SX_H];
+    int first[SR_T], end[SR_T];
+    int lo, hi;  // pools any of the CTA's tokens can see: [lo, hi)
+};
+
+__global__ void __launch_bounds__(256, 1) qsa_scores_res_kernel(legion_qsa_scores_exact p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    ScoresResSmem & S = *reinterpret_cast<ScoresResSmem *>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int t0 = blockIdx.y * SR_T;
+
+    // Queries by cp.async (tokens past ng are zeros), waited for before the first products.
+#pragma unroll
+    for (int k = 0; k < SR_T * SX_H * (SX_D / 4) / 256; k++) {
+        const int i = tid + 256 * k;
+        const int c4 = i % (SX_D / 4), h = i / (SX_D / 4) % SX_H, tt = i / (SX_D / 4 * SX_H), t = t0 + tt;
+        const char * src = (const char *) p.q;
+        if (t < p.ng) {
+            src += (int64_t) t * p.q_nb2 + h * p.q_nb1 + c4 * 16;
+        }
+        cp_async16(&S.q[tt][h][c4], src, t < p.ng);
+    }
+    cp_async_commit();
+    // Tokens: visible pools, weights, and the CTA's union of visible pools.
+    if (warp == 0) {
+        const int t = t0 + lane;
+        int f = 0, e = 0;
+        if (t < p.ng) {
+            f = p.vis[2 * t];
+            e = p.vis[2 * t + 1];
+            const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                S.w[lane][h] = w[h];
+            }
+        } else {
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                S.w[lane][h] = 0.0f;
+            }
+        }
+        S.first[lane] = f;
+        S.end[lane] = e;
+        int lo = f < e ? max(f, 0) : INT_MAX, hi = f < e ? min(e, p.n_pool) : 0;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+        if (lane == 0) {
+            S.lo = lo;
+            S.hi = hi;
+        }
+    }
+    __syncthreads();
+
+    const int n_tiles = (p.n_pool + SR_P - 1) / SR_P;
+    const int vlo = S.lo < S.hi ? S.lo / SR_P : 0, vhi = S.lo < S.hi ? (S.hi + SR_P - 1) / SR_P : 0;
+    const int step = gridDim.x, bx = blockIdx.x;
+
+    // This CTA's tiles no token of it sees: the old kernel's products of nothing (0 for every
+    // head), (score + -inf) + bias.
+    for (int ti = bx; ti < n_tiles; ti += step) {
+        if (ti >= vlo && ti < vhi) {
+            continue;
+        }
+        for (int i = tid; i < SR_T * SR_P; i += 256) {
+            const int tt = i / SR_P, j = ti * SR_P + i % SR_P, t = t0 + tt;
+            if (t < p.ng && j < p.n_pool) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < SX_H; h++) {
+                    score = fmaf(fmaxf(0.0f, 0.0f), S.w[tt][h], score);
+                }
+                float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+                out[j] = (score + -INFINITY) + p.bias[j];
+            }
+        }
+    }
+
+    // The visible tiles this CTA takes, SR_STAGES key stages each. Thread tid stages dims
+    // 8 (tid & 1) .. + 7 of a stage of pool row tid / 2, its cell looked up once a tile.
+    const int v0 = vlo + ((bx - vlo % step) % step + step) % step;
+    const int nv = v0 < vhi ? (vhi - v0 + step - 1) / step : 0;
+    const int n_it = nv * SR_STAGES;
+    const int kr = tid >> 1, kc = (tid & 1) * 8;
+    // The cell of the row's next tile is read a tile ahead (a cell -> key chain stalled every
+    // warp at each tile's first stage).
+    auto cell_of = [&](int tile) {
+        const int j = (v0 + tile * step) * SR_P + kr;
+        return tile < nv && j < p.n_pool ? __ldg(p.cells + j) : -1;
+    };
+    int cell_next = cell_of(0);
+    const char * krow = nullptr;
+    auto load = [&](int it) {
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (it % SR_STAGES == 0) {
+            krow = cell_next >= 0 ? (const char *) p.keys + (int64_t) cell_next * p.k_nb + kc * sizeof(__half) : nullptr;
+            cell_next = cell_of(it / SR_STAGES + 1);
+        }
+        if (krow != nullptr) {
+            v = *(const uint4 *) (krow + (it % SR_STAGES) * SR_DC * sizeof(__half));
+        }
+        return v;
+    };
+    auto store = [&](int st, uint4 v) {
+        const float2 a = __half22float2(*(const half2 *) &v.x), b = __half22float2(*(const half2 *) &v.y);
+        const float2 c = __half22float2(*(const half2 *) &v.z), d = __half22float2(*(const half2 *) &v.w);
+        S.k[st][kr][kc / 4]     = make_float4(a.x, a.y, b.x, b.y);
+        S.k[st][kr][kc / 4 + 1] = make_float4(c.x, c.y, d.x, d.y);
+    };
+    uint4 kreg = make_uint4(0u, 0u, 0u, 0u);
+    if (n_it > 0) {
+        store(0, load(0));
+        if (n_it > 1) {
+            kreg = load(1);
+        }
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    float acc[4][4][SX_H], bias[4];
+    for (int it = 0, st = 0; it < n_it; it++, st ^= 1) {
+        const int sg = it % SR_STAGES;
+        if (sg == 0) {
+            // The tile's pool biases, read now for its last stage.
+            const int ti = v0 + (it / SR_STAGES) * step;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int jj = ti * SR_P + lane + 32 * j;
+                bias[j] = jj < p.n_pool ? p.bias[jj] : 0.0f;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+#pragma unroll
+                    for (int h = 0; h < SX_H; h++) {
+                        acc[i][j][h] = 0.0f;
+                    }
+                }
+            }
+        }
+        // The next stage to the other buffer (its readers passed the last barrier), the one
+        // after it to registers.
+        if (it + 1 < n_it) {
+            store(st ^ 1, kreg);
+            if (it + 2 < n_it) {
+                kreg = load(it + 2);
+            }
+        }
+        // A dim at a time over all 64 sums (64 independent FMAs), dims in order for each.
+#pragma unroll
+        for (int d4 = 0; d4 < SR_DC / 4; d4++) {
+            float4 kv[4], qv[4][SX_H];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                kv[j] = S.k[st][lane + 32 * j][d4];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+#pragma unroll
+                for (int h = 0; h < SX_H; h++) {
+                    qv[i][h] = S.q[warp * 4 + i][h][sg * (SR_DC / 4) + d4];
+                }
+            }
+#define SR_DIM(e)                                                                \
+    _Pragma("unroll") for (int i = 0; i < 4; i++) {                              \
+        _Pragma("unroll") for (int h = 0; h < SX_H; h++) {                       \
+            _Pragma("unroll") for (int j = 0; j < 4; j++) {                      \
+                acc[i][j][h] = fmaf(kv[j].e, qv[i][h].e, acc[i][j][h]);          \
+            }                                                                    \
+        }                                                                        \
+    }
+            SR_DIM(x)
+            SR_DIM(y)
+            SR_DIM(z)
+            SR_DIM(w)
+#undef SR_DIM
+        }
+        if (sg == SR_STAGES - 1) {
+            const int ti = v0 + (it / SR_STAGES) * step;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int tt = warp * 4 + i, t = t0 + tt;
+                if (t >= p.ng) {
+                    continue;
+                }
+                const int first = S.first[tt], end = S.end[tt];
+                float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int jj = ti * SR_P + lane + 32 * j;
+                    if (jj >= p.n_pool) {
+                        continue;
+                    }
+                    float score = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < SX_H; h++) {
+                        score = fmaf(fmaxf(acc[i][j][h], 0.0f), S.w[tt][h], score);
+                    }
+                    const float m = jj >= first && jj < end ? 0.0f : -INFINITY;
+                    out[jj] = (score + m) + bias[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    __trap();
+#endif
+}
+
+// Whether device `dev` takes qsa_scores_res_kernel for the exact scores of F16 keys in place:
+// compute capability 8.0 or newer and sm_80+ code for the kernel in the binary. Sets its shared
+// memory limit. Decided once per device.
+bool scores_res_on(int dev) {
+    static std::atomic<int> state[64];  // per device: 0 unknown, 1 yes, 2 no
+    if (dev < 0 || dev >= 64) {
+        return false;
+    }
+    int s = state[dev].load(std::memory_order_acquire);
+    if (s == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        int cur = -1;
+        const bool moved = cudaGetDevice(&cur) == cudaSuccess && cur != dev &&
+                           cudaSetDevice(dev) == cudaSuccess;
+        cudaFuncAttributes a{};
+        bool ok = major >= 8 && cudaFuncGetAttributes(&a, qsa_scores_res_kernel) == cudaSuccess &&
+                  a.binaryVersion >= 80 && a.ptxVersion >= 80;
+        ok = ok && cudaFuncSetAttribute(qsa_scores_res_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        (int) sizeof(ScoresResSmem)) == cudaSuccess;
+        if (moved) {
+            cudaSetDevice(cur);
+        }
+        (void) cudaGetLastError();
+        s = ok ? 1 : 2;
+        state[dev].store(s, std::memory_order_release);
+    }
+    return s == 1;
+}
+
+// qsa_scores_res_kernel's splits of the pool tiles (scores_splits over its resident CTAs).
+int scores_res_splits(int dev, int token_tiles, int pool_tiles) {
+    static std::atomic<int> slots_of[64];  // per device: CTAs resident at once, +1
+    int slots = dev >= 0 && dev < 64 ? slots_of[dev].load(std::memory_order_acquire) - 1 : -1;
+    if (slots < 0) {
+        int sms = 1, per = 1;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, qsa_scores_res_kernel, 256, sizeof(ScoresResSmem));
+        (void) cudaGetLastError();
+        slots = max(sms * max(per, 1), 1);
+        if (dev >= 0 && dev < 64) {
+            slots_of[dev].store(slots + 1, std::memory_order_release);
+        }
+    }
+    return scores_splits(slots, token_tiles, pool_tiles);
 }
 
 // ---- qsa_scores_dec (see the declaration). A CTA: 8 warps x 16 pools for tokens t0..t0+tpc-1
@@ -2913,6 +3205,14 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
         const int token_tiles = (p->ng + SM_T - 1) / SM_T, pool_tiles = (p->n_pool + SM_P - 1) / SM_P;
         const dim3 grid(scores_mma_splits(dev, token_tiles, pool_tiles), token_tiles);
         qsa_scores_mma_kernel<<<grid, 256, sizeof(ScoresMmaSmem), (cudaStream_t) stream>>>(*p);
+        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    }
+    (void) cudaGetLastError();
+    if (p->cells != nullptr && (dev >= 0 || cudaGetDevice(&dev) == cudaSuccess) && scores_res_on(dev) &&
+        (p->ng + SR_T - 1) / SR_T <= 65535) {
+        const int token_tiles = (p->ng + SR_T - 1) / SR_T, pool_tiles = (p->n_pool + SR_P - 1) / SR_P;
+        const dim3 grid(scores_res_splits(dev, token_tiles, pool_tiles), token_tiles);
+        qsa_scores_res_kernel<<<grid, 256, sizeof(ScoresResSmem), (cudaStream_t) stream>>>(*p);
         return cudaGetLastError() == cudaSuccess ? 0 : 2;
     }
     (void) cudaGetLastError();

@@ -303,7 +303,9 @@ pub fn scores_keys_in_place(pooled: Tensor<'_>) -> bool {
 /// per thread. Shapes as [`scores`], `bias` F32 `[n_pool]`. With `cells` (I32 `[n_pool]`, #1248)
 /// `keys` is F16 `[128, rows]` ([`scores_keys_in_place`]) and pool j's key is row `cells[j]`,
 /// read in place: the same bits as ggml's F32 `get_rows` copy (the kernel rounds that copy back
-/// to the same F16 values), without the copy. With `cells`, `prompt` (a prompt group's tokens,
+/// to the same F16 values), without the copy; on CUDA devices of compute capability 8.0+ that
+/// kernel keeps a CTA's queries in shared memory across its pool tiles (#1237, the same sums in
+/// the same order, so the same bits). With `cells`, `prompt` (a prompt group's tokens,
 /// not a decode or verify step's) and [`set_scores_mma`] on, CUDA devices of compute
 /// capability 8.0+ take the products on the tensor cores instead (#1238): FP32-level (queries
 /// split into F16 high and low parts), not ggml's bits; the CPU op stays exact.
