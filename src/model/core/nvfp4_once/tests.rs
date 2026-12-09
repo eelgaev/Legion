@@ -245,7 +245,8 @@ fn one_token_kernels_follow_the_hybrids_in_the_table() {
     let mut seen = Vec::new();
     for glu in [false, true] {
         for rows in ONE_ROWS {
-            for blocks in [8, 16, 32, 40, 63] {
+            // 1-16 blocks share one K step (8 is checked below), so 16 stands for them.
+            for blocks in [16, 32, 40, 63] {
                 seen.push(One { rows, half: false }.kernel(glu, blocks));
             }
             seen.push(One { rows, half: true }.kernel(glu, 8));
@@ -255,6 +256,8 @@ fn one_token_kernels_follow_the_hybrids_in_the_table() {
     assert_eq!(seen, (first..first + 30).collect::<Vec<_>>());
     // K steps of 16 blocks: 32 blocks two, 40 three; half warps only for rows of <= 8 blocks.
     let o = |rows, half| One { rows, half };
+    assert_eq!(o(1, false).kernel(false, 8), first);
+    assert_eq!(o(1, false).kernel(false, 16), first);
     assert_eq!(o(1, false).kernel(false, 32), first + 1);
     assert_eq!(o(1, false).kernel(false, 40), first + 2);
     assert_eq!(o(1, true).kernel(false, 8), first + 4);
@@ -275,6 +278,29 @@ fn one_token_kernels_follow_the_hybrids_in_the_table() {
     assert_eq!(one(true), default_one(true));
     assert_eq!(one(false), default_one(false));
     assert_eq!(o(2, true).name(), "1 r2 half");
+    assert_eq!(o(2, true).launched(8), o(2, true));
+    assert_eq!(o(2, true).launched(10), o(2, false));
+    assert_eq!(o(2, false).launched(8), o(2, false));
+}
+
+#[test]
+fn one_token_bench_names_the_kernels_launched() {
+    use super::bench::variant_names;
+    // Flash-Next's 40- and 10-block rows run whole warps only.
+    let fnext = variant_names(1, 2560, 640);
+    assert!(fnext.iter().all(|n| !n.contains("half")), "{fnext:?}");
+    // Qwen4-35B-A3B's 8-block down rows take half warps, its 32-block gate/up rows not.
+    let q4 = variant_names(1, 2048, 512);
+    assert!(q4.contains(&"1 r1/1 r1 half".to_string()), "{q4:?}");
+    assert!(q4.iter().all(|n| !n.contains("half/")), "{q4:?}");
+    // Each launched pair once, ggml and the defaults first.
+    for names in [fnext, q4, variant_names(1, 256, 256)] {
+        let mut d = names.clone();
+        d.sort_unstable();
+        d.dedup();
+        assert_eq!(d.len(), names.len(), "{names:?}");
+        assert_eq!(names[..2], ["ggml", "once def"]);
+    }
 }
 
 #[test]

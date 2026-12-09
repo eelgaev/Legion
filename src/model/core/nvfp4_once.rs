@@ -697,6 +697,15 @@ impl One {
         self.rows as usize * if self.half && blocks <= 8 { 2 } else { 1 }
     }
 
+    /// The kernel it launches on rows of `blocks` blocks: half warps only where they have at
+    /// most 8 blocks, so the bench labels what ran.
+    pub fn launched(self, blocks: usize) -> One {
+        One {
+            half: self.half && blocks <= 8,
+            ..self
+        }
+    }
+
     /// Short name for the bench: `1 r2 half`.
     pub fn name(self) -> String {
         format!("1 r{}{}", self.rows, if self.half { " half" } else { "" })

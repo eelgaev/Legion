@@ -11,8 +11,8 @@
 //! on the GPU box).
 
 use super::{
-    Family, Hybrid, One, TILES, Warp, force_family, force_iters, force_matmul_family, force_one,
-    force_own_plan, force_tile, mul_mat_id, swiglu_id,
+    Family, Hybrid, One, QK, TILES, Warp, force_family, force_iters, force_matmul_family,
+    force_one, force_own_plan, force_tile, mul_mat_id, swiglu_id,
 };
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, ffi, types};
 
@@ -376,18 +376,27 @@ const fn one(rows: u32, half: bool) -> One {
 
 /// The variants of steps of `n_tok` tokens: ggml, the ops at their defaults, then at one token
 /// on [`BENCH_ONES`], else in the 2-row tiles, on [`BENCH_FAMILIES`] and on [`BENCH_PAIRS`]:
-/// each name with its forced choices.
-fn variants(n_tok: usize) -> Vec<(String, Forced)> {
+/// each name with its forced choices. The one-token names are the kernels launched on rows of
+/// `k` (SwiGLU) and `m` (down) wide (half warps only on rows of at most 8 blocks), each pair once.
+fn variants(n_tok: usize, k: usize, m: usize) -> Vec<(String, Forced)> {
     let def = Forced::default();
     if n_tok == 1 {
+        let (glu_blocks, down_blocks) = (k / QK as usize, m / QK as usize);
         let mut v = vec![("ggml".to_string(), def), ("once def".to_string(), def)];
-        v.extend(BENCH_ONES.iter().map(|&(g, d)| {
+        for &(g, d) in &BENCH_ONES {
             let f = Forced {
                 one: (Some(g), Some(d)),
                 ..def
             };
-            (format!("{}/{}", g.name(), d.name()), f)
-        }));
+            let name = format!(
+                "{}/{}",
+                g.launched(glu_blocks).name(),
+                d.launched(down_blocks).name()
+            );
+            if v.iter().all(|(n, _)| *n != name) {
+                v.push((name, f));
+            }
+        }
         return v;
     }
     let mut v = vec![
@@ -435,9 +444,10 @@ fn force(f: Option<Forced>) {
     force_one(f.one.0, f.one.1);
 }
 
-/// The variants' names of steps of `n_tok` tokens, ggml first, the ops' defaults second.
-pub fn variant_names(n_tok: usize) -> Vec<String> {
-    variants(n_tok).into_iter().map(|v| v.0).collect()
+/// The variants' names of steps of `n_tok` tokens on a model `k` wide with experts `m` wide,
+/// ggml first, the ops' defaults second.
+pub fn variant_names(n_tok: usize, k: usize, m: usize) -> Vec<String> {
+    variants(n_tok, k, m).into_iter().map(|v| v.0).collect()
 }
 
 /// ggml and every tile at every step size and pool of `cfg` on `gpu`; the variants take turns
@@ -483,8 +493,8 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     }
     let mut rows = Vec::new();
     for &n_tok in &cfg.toks {
-        let names = variant_names(n_tok);
-        let forced = variants(n_tok);
+        let names = variant_names(n_tok, k, m);
+        let forced = variants(n_tok, k, m);
         for &pool in &cfg.pools {
             let sets: Vec<Vec<Vec<i32>>> = (0..cfg.sets as u64)
                 .map(|i| {
