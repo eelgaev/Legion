@@ -108,6 +108,49 @@ fn a_holding_block_drafter_pays_no_pass_at_depth_zero() {
     }
 }
 
+/// #1373: a block drafter's verify cost is a line through every depth's average at its batch
+/// size, so one depth's average read dearer than the depth past it (16 sequences on the GB10:
+/// 4 rows each 96 ms, 5 rows 95) does not hold the depth past it.
+#[test]
+fn a_block_drafters_verify_cost_is_a_line_over_depths() {
+    let (mut block, mut mtp) = (DepthModel::block_holding(), DepthModel::new(true));
+    for m in [&mut block, &mut mtp] {
+        for (rows, ms, n) in [(16, 60.0, 20), (48, 80.0, 8), (64, 97.0, 1), (80, 94.0, 40)] {
+            (0..n).for_each(|_| m.record_step(rows, ms));
+        }
+        (0..8).for_each(|_| m.record_step(128, 103.0));
+    }
+    // Per shape for an MTP head, as before.
+    assert_eq!(mtp.verify_ms(16, 3), None);
+    assert_eq!(mtp.step_ms(64), Some(97.0));
+    // The line: depth 2 (8 samples), 3 (1), 4 (8 of 40 count), 7 (8).
+    let v: Vec<f64> = (1..=7).map(|k| block.verify_ms(16, k).unwrap()).collect();
+    assert!(v.windows(2).all(|p| p[1] >= p[0]), "{v:?}");
+    assert!(v[2] < 94.0 && v[3] > v[2], "{v:?}");
+    // Depth 0 is the plain decode step itself.
+    assert_eq!(block.verify_ms(16, 0), None);
+    block.record_passes(16, 1, 11.0);
+    let t0 = block.throughput(&vec![vec![1.0; 8]; 16], 0).unwrap();
+    assert!((t0 - 16.0 / 60.0).abs() < 1e-9, "{t0}");
+    // Below two depths measured at the batch size: the shape's own average.
+    assert_eq!(block.verify_ms(7, 2), None);
+    block.record_step(21, 50.0);
+    assert_eq!(block.verify_ms(7, 2), None);
+    block.record_step(35, 58.0);
+    // Two depths: their line, above them too (a depth not measured yet is not free).
+    assert!((block.verify_ms(7, 3).unwrap() - 54.0).abs() < 1e-9);
+    assert!((block.verify_ms(7, 6).unwrap() - 66.0).abs() < 1e-9);
+}
+
+/// #1373: a block drafter's step is charged without the time it built its graph; an MTP
+/// head's whole.
+#[test]
+fn a_block_drafter_is_not_charged_for_graph_building() {
+    assert_eq!(DepthModel::block().charged_ms(97.0, 2.0), 95.0);
+    assert_eq!(DepthModel::block_holding().charged_ms(1.0, 2.0), 0.0);
+    assert_eq!(DepthModel::new(true).charged_ms(97.0, 2.0), 97.0);
+}
+
 #[test]
 fn a_batch_adds_its_sequences_gains() {
     let mut m = DepthModel::new(false);

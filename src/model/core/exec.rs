@@ -3325,6 +3325,14 @@ impl Executor {
         self.step_laps.take()
     }
 
+    /// Milliseconds the last step spent building and planning its graph, where it ran as one
+    /// round of one stage and its laps were not taken ([`Self::take_step_laps`]); else 0.
+    pub fn last_prepare_ms(&self) -> f64 {
+        self.step_laps
+            .as_ref()
+            .map_or(0.0, |l| l.prepare.as_secs_f64() * 1e3)
+    }
+
     /// [`Self::step`] on this machine.
     fn step_here(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         debug_assert!(self.pipe.is_empty(), "a whole step with groups in flight");
