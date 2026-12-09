@@ -458,10 +458,14 @@ pub struct SpecConfig {
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
-    /// DFlash 2: take in every step's rows at once, also in rounds where no sequence drafts
-    /// (`--spec-draft-take-in-always`; by default those are held for the next round that
-    /// drafts, #1373).
-    pub draft_take_in_always: bool,
+    /// DFlash 2: hold a round's take-ins back while no sequence drafts, for the next round that
+    /// drafts (`--spec-draft-hold-take-ins`, #1373); `None`: the engine's default (on for
+    /// qwen4exp targets only).
+    pub draft_hold_take_ins: Option<bool>,
+    /// A block drafter's new sequences start their depth estimates from the drafter's recent
+    /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
+    /// default (on for qwen4exp targets only).
+    pub draft_shared_prior: Option<bool>,
     /// MTP: draft the continuation of an earlier occurrence of the sequence's last this many
     /// tokens or more, instead of the head's drafts, where that pays ([`mtp_ngram`],
     /// `--spec-mtp-ngram`; 0: off).
@@ -496,7 +500,8 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_weights", &self.draft_weights)
             .field("draft_lm_head", &self.draft_lm_head)
             .field("draft_batched_attn", &self.draft_batched_attn)
-            .field("draft_take_in_always", &self.draft_take_in_always)
+            .field("draft_hold_take_ins", &self.draft_hold_take_ins)
+            .field("draft_shared_prior", &self.draft_shared_prior)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)
             .finish()

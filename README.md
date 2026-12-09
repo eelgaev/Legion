@@ -334,10 +334,10 @@ drafts accepted). Legion 2026-12-09 (one server without drafting, the mean of tw
 ²⁸ [RadixArk's DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (5 layers, blocks of 8),
 `--spec dflash` with the default adaptive depth (see the run command), 2026-12-09, this section's client. On one GB10
 the drafter scores its drafts with a 4-bit copy of the BF16 output head and keeps drafting past 8 users where the
-depth policy finds it pays (#1373). Mean accepted length 3.3 at 1 user (up to 7 drafts), 2.0-2.1 at 4 and 16 users.
-Greedy text differs from the row without drafting after 200-250 characters (the verify steps round differently) and is
-the same with the adaptive depth, `--deterministic` and `--deterministic --spec-k 3`. vLLM cannot run this drafter for
-this model yet.
+depth policy finds it pays (#1373, qwen4exp targets' defaults). Mean accepted length 3.3 at 1 user (up to 7 drafts),
+2.0-2.1 at 4 and 16 users. Greedy text differs from the row without drafting after 200-250 characters (the verify
+steps round differently) and is the same with the adaptive depth, and (measured before #1373) `--deterministic` and
+`--deterministic --spec-k 3`. vLLM cannot run this drafter for this model yet.
 
 Measured 2026-10-20 to 2026-12-09. Each new speed record is added here.
 

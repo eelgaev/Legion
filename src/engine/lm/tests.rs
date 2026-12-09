@@ -56,12 +56,15 @@ fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
 
 #[test]
 fn block_drafters_draft_ungated_on_one_integrated_gpu() {
-    assert!(default_block_ungated(true, false, true, true));
+    assert!(default_block_ungated("qwen4exp", true, false, true, true));
     // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
-    assert!(!default_block_ungated(false, false, true, true));
-    assert!(!default_block_ungated(true, true, true, true));
-    assert!(!default_block_ungated(true, false, false, true));
-    assert!(!default_block_ungated(true, false, true, false));
+    assert!(!default_block_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, true, false));
+    // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
+    assert!(!default_block_ungated("gemma4", true, false, true, true));
+    assert!(!default_block_ungated("qwen35", true, false, true, true));
 }
 
 #[test]

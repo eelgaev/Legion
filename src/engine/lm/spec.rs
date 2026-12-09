@@ -70,7 +70,7 @@ impl Drafting {
                 lm_head: cfg.draft_lm_head,
                 auto_q4_head,
                 batched_attn: cfg.draft_batched_attn,
-                hold_take_ins: !cfg.draft_take_in_always,
+                hold_take_ins: cfg.draft_hold_take_ins.unwrap_or(false),
                 tp,
                 ..Default::default()
             };

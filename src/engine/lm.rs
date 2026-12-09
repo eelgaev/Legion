@@ -644,17 +644,19 @@ pub(crate) fn default_mtp_ungated(
 }
 
 /// Whether `--spec-max-batch` leaves a block drafter's depth (DFlash 2, `block`, not
-/// `--spec-fixed`) to its cost model where `--spec-gate-cost-model` is not given: on one
-/// integrated GPU (`single`: no tensor parallelism, no second stage or machine, #1373). There
-/// a verify step's rows cost little next to the weights it reads, so a few drafts still pay at
-/// 16 users; the depth policy drafts nothing where they do not.
+/// `--spec-fixed`) to its cost model where `--spec-gate-cost-model` is not given: for a
+/// qwen4exp target on one integrated GPU (`single`: no tensor parallelism, no second stage or
+/// machine, #1373). There a verify step's rows cost little next to the weights it reads, so a
+/// few drafts still pay at 16 users; the depth policy drafts nothing where they do not. Other
+/// targets' existing DFlash commands stay gated (`--spec-gate-cost-model off` ungates them).
 pub(crate) fn default_block_ungated(
+    arch: &str,
     block: bool,
     fixed: bool,
     integrated: bool,
     single: bool,
 ) -> bool {
-    block && !fixed && integrated && single
+    block && !fixed && integrated && single && arch == "qwen4exp"
 }
 
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
@@ -4917,13 +4919,19 @@ impl LmEngine {
             && tp_start.is_none()
             && layout.node.is_none()
             && layout.stages.len() == 1;
+        // #1373's DFlash defaults (held take-ins, a 4-bit head, ungated, a shared depth prior)
+        // apply to qwen4exp targets only, whose DFlash drafting is new with it; other targets'
+        // DFlash commands keep their output unless the flags ask for them.
+        let qwen4exp = hp.arch.name() == "qwen4exp";
+        cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp);
+        cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,
             None => {
                 let share = tp_node::draft_share(&cfg, tp_start.as_ref());
-                // A DFlash drafter scores with a 4-bit copy of a 16-bit head on one integrated
-                // GPU unless `--spec-draft-lm-head model` (#1373).
-                let auto_q4 = integrated && one_gpu;
+                // A qwen4exp target's DFlash drafter scores with a 4-bit copy of a 16-bit head
+                // on one integrated GPU unless `--spec-draft-lm-head model` (#1373).
+                let auto_q4 = qwen4exp && integrated && one_gpu;
                 Drafting::new(&cfg.spec, &target, dflash_vocab, share, auto_q4)
                     .map_err(LoadError::Device)?
             }
@@ -4933,10 +4941,11 @@ impl LmEngine {
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
         }
-        // `--spec-gate-cost-model` not given: a block drafter's cost model, not the gate,
-        // decides its depth at many users on one integrated GPU (#1373).
+        // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
+        // not the gate, decides its depth at many users on one integrated GPU (#1373).
         if !cfg.spec.gate_cost_model_given
             && default_block_ungated(
+                hp.arch.name(),
                 drafting.block_drafts().is_some(),
                 cfg.spec.fixed,
                 integrated,
@@ -6621,8 +6630,10 @@ impl LmEngine {
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
-            // A block drafter's new sequences start from its recent chains (#1373).
-            seq_prior: (block && depth.is_some()).then(Default::default),
+            // A block drafter's new sequences start from its recent chains (#1373,
+            // `--spec-draft-shared-prior`).
+            seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
+                .then(Default::default),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
             drafting,

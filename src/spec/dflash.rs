@@ -151,8 +151,9 @@ pub struct DflashOptions {
     pub batched_attn: bool,
     /// DFlash 2: a round in which no sequence drafts holds its decoding sequences' take-ins
     /// back, and the round that drafts next (or the [`HOLD_ROWS`]th held row) takes them in
-    /// first ([`DflashDrafter::hold`], #1373). The engine sets it unless
-    /// `--spec-draft-take-in-always`.
+    /// first ([`DflashDrafter::hold`], #1373). The engine sets it for a qwen4exp target unless
+    /// `--spec-draft-hold-take-ins off`, and for other targets with `--spec-draft-hold-take-ins
+    /// on`.
     pub hold_take_ins: bool,
     /// Tensor parallelism over machines: this rank's share of the drafter's FFN
     /// (`--tp-draft-split`); `None`: all of it.
