@@ -337,4 +337,5 @@ llama-server -m Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf --port 8090 --jinja \
   --spec-type draft-mtp --spec-draft-n-max 3
 ```
 
-Without drafting: the same without the last line. The MTP layer is in the same file, so there is no `-md`.
+Without drafting: the same without the last line, and without the `\` that ends the line before it. The MTP layer
+is in the same file, so there is no `-md`.

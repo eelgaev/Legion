@@ -310,7 +310,7 @@ greedy chats of 384 tokens, 4 and 16 users the total over two rounds of 256-toke
 tokens (mean accepted length about 2.0).
 
 ²⁵ The checkpoint's own MTP head, `--spec mtp` with its default adaptive draft depth (see the run command): mean
-accepted length 2.3 at 1 user and 2.0 at 4 users. At 16 users the depth policy stops drafting (more than 8 sequences
+accepted length 2.3 at 1 user and 2.0 at 4 users. At 16 users the depth policy stops drafting (8 or more sequences
 decoding), so that cell is the speed without drafting; prefill costs 1-4% with the head loaded (its prompt take-in).
 Greedy text differs from the row without drafting, and from run to run, since the depth follows measured step times.
 With `--deterministic --spec-k 3` instead (fixed depth, text repeats): 55-63, 130.7, 269.5, 3,752, 4,275, 3,971

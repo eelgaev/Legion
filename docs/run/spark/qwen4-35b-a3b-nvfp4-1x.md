@@ -70,7 +70,8 @@ No drafting: Legion (2026-12-09) 37.2 / 37.5 / 37.1 tok/s on the three chats, 11
 prefill 4,272 / 4,455 / 4,067. vLLM (2026-12-06) 39.5 / 40.8 / 40.8, 120.3, 283.1; prefill 4,606 / 4,859 / 5,324. Both
 answer the chats cleanly; the texts differ after 26-221 characters (the NVFP4 kernels round differently).
 
-MTP (2026-12-09, two servers of each command, decode and prefill from the same run):
+MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the same run; the vLLM row is from
+2026-12-06 (above):
 
 | | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
 |--|--|--:|--:|--:|--:|--:|--|
@@ -78,7 +79,7 @@ MTP (2026-12-09, two servers of each command, decode and prefill from the same r
 | `--spec mtp --deterministic --spec-k 3` | 54.9 / 62.7-62.9 / 60.8-61.3 | 130.7 / 130.8 | 269.4 / 269.6 | 3,751 / 3,753 | 4,274 / 4,275 | 3,969 / 3,973 | 2.3 / 2.0 / 2.0 |
 | vLLM, 2 draft tokens | 54.3 / 65.8 / 60.4 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 | about 2.0 |
 
-- With more than 8 sequences decoding, the adaptive depth stops drafting, so 16 users run at the speed without it.
+- With 8 or more sequences decoding, the adaptive depth stops drafting, so 16 users run at the speed without it.
   A fixed `--spec-k 3` keeps drafting there and gains 2%.
 - The head's prompt take-in costs 1-4% of prefill. `--deterministic` adds its ~200 ms admission hold to every first
   token, which is most of its lower 8K number.

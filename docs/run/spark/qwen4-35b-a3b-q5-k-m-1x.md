@@ -56,7 +56,7 @@ llama.cpp (2026-12-07, two servers each, the median): without drafting 52.2 (50.
 177.6 at 16, prefill 2,119 / 2,051 / 1,853; with MTP 49.6 (45.8-62.7), 109.6, 189.5, prefill 1,892 / 1,855 / 1,678, with
 29-53% of the drafts accepted.
 
-- With more than 8 sequences decoding, the adaptive depth stops drafting, so 16 users run at about the speed without it.
+- With 8 or more sequences decoding, the adaptive depth stops drafting, so 16 users run at about the speed without it.
   A fixed `--spec-k 3` keeps drafting there (+8%), but loses at 1 and 4 users.
 - With MTP, greedy text differs from the text without it; with the adaptive depth it also differs from run to run,
   with `--deterministic` it repeats.
