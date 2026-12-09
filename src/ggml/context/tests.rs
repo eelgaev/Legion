@@ -953,3 +953,61 @@ fn set_f32_strided_writes_runs_as_a_gather_would() {
     want[5] = -1.0;
     assert_eq!(t.to_f32(), want);
 }
+
+/// Graph `z * 2`, `x * 2`, `w * 3`, then `x * 2 + w * 3` (marked output), with `z` and `x`
+/// inputs and `w` a weight (memory of its own); gives back `x` and the output. `swapped` adds
+/// `w * 3` first and moves `x * 2` back ahead of it: the same nodes reading the same kinds of
+/// sources, but leaves `z, w, x` where the other order has `z, x, w`.
+fn mixed_leaves<'a>(
+    ctx: &'a Context,
+    w: super::Tensor<'a>,
+    swapped: bool,
+) -> (Graph<'a>, super::Tensor<'a>, super::Tensor<'a>) {
+    let z = ctx.new_tensor(types::F32, &[64]).as_input();
+    let x = ctx.new_tensor(types::F32, &[64]).as_input();
+    let first = ctx.scale(z, 2.0);
+    let sx = ctx.scale(x, 2.0);
+    let sw = ctx.scale(w, 3.0);
+    let mut graph = ctx.new_graph(16);
+    graph.expand(first);
+    if swapped {
+        graph.expand(sw);
+        let from = graph.nodes();
+        graph.expand(sx);
+        graph.move_after(first, from);
+    } else {
+        graph.expand(sx);
+        graph.expand(sw);
+    }
+    let out = ctx.add(sx, sw).as_output();
+    graph.expand(out);
+    (graph, x, out)
+}
+
+/// #1228: ggml reuses the last plan for a graph with as many nodes and leaves whose nodes fit
+/// it, without looking at the leaves. A leaf needing memory where the last graph had a weight
+/// got a slot in no buffer (a crash in `ggml_gallocr_alloc_graph`); it is planned afresh.
+#[test]
+fn a_leaf_needing_memory_where_a_weight_was_is_planned_afresh() {
+    let mut cpu = Backend::cpu().unwrap();
+    let wctx = Context::new(1, 0);
+    let w = wctx.new_tensor(types::F32, &[64]);
+    wctx.alloc_tensors(cpu.buffer_type()).unwrap();
+    w.set_f32(&[1.0; 64]);
+    let ctx = Context::new(16, 16);
+    let (first, ..) = mixed_leaves(&ctx, w, false);
+    ctx.alloc_graph(
+        &first,
+        ComputeAllocator::new(cpu.buffer_type()).with_fresh_plans(false),
+    )
+    .unwrap();
+    let used = ctx.into_allocator().expect("its own allocator");
+    let ctx = Context::new(16, 16);
+    let (graph, x, out) = mixed_leaves(&ctx, w, true);
+    ctx.alloc_graph(&graph, used).unwrap();
+    // SAFETY: a tensor of an allocated graph.
+    assert!(!unsafe { (*x.raw()).data }.is_null(), "x got memory");
+    x.set_f32(&[2.0; 64]);
+    cpu.compute(&graph).unwrap();
+    assert_eq!(out.to_f32(), [7.0; 64]);
+}
