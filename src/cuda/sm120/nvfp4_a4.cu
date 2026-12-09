@@ -120,6 +120,11 @@ struct legion_nvfp4_a4_sum {
 // -1 for a missing variant.
 // Needs k % 64 == 0; activation rows padded to whole stages (see the quantizer).
 #define LEGION_NVFP4_A4_TWO_CTAS 0x100
+// LEGION_NVFP4_A4_STAT | 4 (grouped only, #1375): activation-stationary token tiles of 64 pairs
+// (nvfp4_a4_grouped_stat: a CTA keeps a token tile's activations in shared memory and walks all
+// its expert's row tiles over them; the same bits); -1 where its weights, k or shared memory do
+// not fit it. Bits 12-14 pick variants for legion nvfp4-a4-bench.
+#define LEGION_NVFP4_A4_STAT 0x800
 int legion_nvfp4_a4_gemm_launch(const legion_nvfp4_a4 * p, int nt, void * stream);
 
 // The routed experts' weighted sum: out (F32 rows of m, one per token) = the sum over the
@@ -1413,6 +1418,8 @@ int status() {
 // The TMA-fed dense GEMM (nvfp4_a4_gemm_tma, dense_tma).
 #include "../sm90/tma.cuh"
 #include "nvfp4_a4_tma.cuh"
+// The activation-stationary grouped GEMM (nvfp4_a4_grouped_stat, grouped_stat_pick).
+#include "nvfp4_a4_stat.cuh"
 
 // The grouped GEMM nvfp4_a4_gemm<ARGS..., DIAG> launched by GO, DIAG the probe of legion
 // nvfp4-a4-bench (variant bits 12-14; 0 the GEMM itself).
@@ -1631,6 +1638,9 @@ extern "C" const void * const legion_nvfp4_a4_sum_rms_quant_1024 =
 // the stages lost 5-30% everywhere (its loads alone run at 250-265 TFLOPS).
 int legion_nvfp4_a4_gemm_launch(const legion_nvfp4_a4 * p, int nt, void * stream) {
     const cudaStream_t st = (cudaStream_t) stream;
+    if ((nt & ~0x7000) == (LEGION_NVFP4_A4_STAT | 4)) {
+        return grouped_stat_pick(*p, nt, st);
+    }
     switch (nt) {
         case LEGION_NVFP4_A4_TWO_CTAS | 4: {
             const int r = grouped16<Tile<2, 4, 2, 3, 2, true>, true>(*p, st);
