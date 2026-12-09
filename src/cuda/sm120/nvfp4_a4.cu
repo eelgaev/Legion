@@ -120,6 +120,10 @@ struct legion_nvfp4_a4_sum {
 // -1 for a missing variant.
 // Needs k % 64 == 0; activation rows padded to whole stages (see the quantizer).
 #define LEGION_NVFP4_A4_TWO_CTAS 0x100
+// LEGION_NVFP4_A4_STREAM | 4 (grouped only): the same 64-token tiles in a persistent kernel, one
+// CTA per SM, fed by bulk copies (nvfp4_a4_grouped_stream; the same bits); -1 where its weights
+// or k do not fit it.
+#define LEGION_NVFP4_A4_STREAM 0x800
 int legion_nvfp4_a4_gemm_launch(const legion_nvfp4_a4 * p, int nt, void * stream);
 
 // The routed experts' weighted sum: out (F32 rows of m, one per token) = the sum over the
@@ -1640,6 +1644,16 @@ int legion_nvfp4_a4_gemm_launch(const legion_nvfp4_a4 * p, int nt, void * stream
         // 64 tokens x 4 blocks a stage, one CTA per SM.
         case LEGION_NVFP4_A4_TWO_CTAS | 0x200 | 4: return grouped16<Tile<2, 4, 2, 3, 2, true>, false>(*p, st);
         case 0x400 | 4: return grouped16<Tile<2, 4, 4, 2, 1, true>, false>(*p, st);
+        // The persistent bulk-copy-fed grouped GEMM (nvfp4_a4_grouped_stream, #1375): 3 stages
+        // with each tile's rows prefetched whole (LEGION_NVFP4_A4_STREAM | 4); for the bench, 3
+        // stages without the prefetch and 2 stages with it. -1 where it does not apply.
+        case LEGION_NVFP4_A4_STREAM | 4: return grouped_stream<4, 3, false>(*p, st);
+        case 0x1000 | LEGION_NVFP4_A4_STREAM | 4: return grouped_stream<8, 2, false>(*p, st);
+        case 0x2000 | LEGION_NVFP4_A4_STREAM | 4: return grouped_stream<8, 2, true>(*p, st);
+        case 0x4000 | LEGION_NVFP4_A4_STREAM | 4: return grouped_stream<4, 3, true>(*p, st);
+        // Probes (outputs not the GEMM's): no MMAs; no MMAs and no activation copies.
+        case 0x3000 | LEGION_NVFP4_A4_STREAM | 4: return grouped_stream<8, 2, true, 1>(*p, st);
+        case 0x5000 | LEGION_NVFP4_A4_STREAM | 4: return grouped_stream<8, 2, true, 2>(*p, st);
         case 2: return gemm<Tile<2, 2, 2, 4>>(*p, st);
         case 4: return gemm<Tile<2, 4, 2, 4>>(*p, st);
         case 8: {

@@ -22,6 +22,8 @@ enum Op {
     ChainA16Bf16,
     ChainA4,
     ChainA4Bf16,
+    /// `ChainA4Bf16` with `--nvfp4-a4-expert-stream`.
+    ChainA4Bf16Stream,
 }
 
 struct Arm {
@@ -47,6 +49,7 @@ impl Arm {
             Op::ChainA16Bf16 => "w4a16 layer b16",
             Op::ChainA4 => "a4 layer",
             Op::ChainA4Bf16 => "a4 layer b16",
+            Op::ChainA4Bf16Stream => "a4 layer b16 stream",
         };
         let mut s = op.to_string();
         if self.tile != 0 {
@@ -164,6 +167,7 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
         Op::ChainA16Bf16,
         Op::ChainA4,
         Op::ChainA4Bf16,
+        Op::ChainA4Bf16Stream,
     ] {
         arms.push(Arm {
             op,
@@ -199,6 +203,7 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
             for (ai, arm) in arms.iter().enumerate() {
                 a4::force_tokens_tile((arm.tile != 0).then_some(arm.tile));
                 a4::force_dense_variant(arm.probe << 12);
+                a4::set_expert_stream(arm.op == Op::ChainA4Bf16Stream);
                 let ctx = Context::new(16 * layers + 16, 16 * layers + 16);
                 let x = ctx
                     .new_tensor(types::F32, &[k as i64, 1, n_tok as i64])
@@ -241,8 +246,8 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                                 a16::mul_mat_id_act(&ctx, ds[l], act, id, s, a16::Act::Bf16)
                             }
                         }
-                        Op::ChainA4 | Op::ChainA4Bf16 => {
-                            let b16 = arm.op == Op::ChainA4Bf16;
+                        Op::ChainA4 | Op::ChainA4Bf16 | Op::ChainA4Bf16Stream => {
+                            let b16 = arm.op != Op::ChainA4;
                             let act = a4::swiglu_id_out(&ctx, gs[l], us[l], x, id, s, s, b16);
                             if b16 {
                                 a4::mul_mat_id_act(&ctx, ds[l], act, id, s, a16::Act::Bf16)
@@ -264,7 +269,8 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                     | Op::ChainA16
                     | Op::ChainA16Bf16
                     | Op::ChainA4
-                    | Op::ChainA4Bf16 => x.set_f32(&xs),
+                    | Op::ChainA4Bf16
+                    | Op::ChainA4Bf16Stream => x.set_f32(&xs),
                     Op::A16Down => ab.set_bytes(&bf16),
                     _ => a.set_f32(&acts),
                 }
@@ -309,13 +315,18 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
         }
         a4::force_tokens_tile(None);
         a4::force_dense_variant(0);
+        a4::set_expert_stream(false);
         for (ai, arm) in arms.iter().enumerate() {
             let flops = 2.0
                 * (n_used * n_tok) as f64
                 * (k * m) as f64
                 * match arm.op {
                     Op::A16Glu | Op::Glu => 2.0,
-                    Op::ChainA16 | Op::ChainA16Bf16 | Op::ChainA4 | Op::ChainA4Bf16 => 3.0,
+                    Op::ChainA16
+                    | Op::ChainA16Bf16
+                    | Op::ChainA4
+                    | Op::ChainA4Bf16
+                    | Op::ChainA4Bf16Stream => 3.0,
                     Op::QuantX | Op::QuantA => 0.0,
                     _ => 1.0,
                 };

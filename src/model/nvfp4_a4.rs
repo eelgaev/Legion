@@ -1645,6 +1645,23 @@ pub fn force_tokens_tile(nt: Option<i32>) {
 #[doc(hidden)]
 pub const TWO_CTAS_4: i32 = 0x104;
 
+/// The persistent bulk-copy-fed grouped GEMM's 64-token tile (`legion_nvfp4_a4_gemm_launch`'s
+/// `LEGION_NVFP4_A4_STREAM | 4`), also for [`force_tokens_tile`] (no kernel where its weights do
+/// not fit it).
+#[doc(hidden)]
+pub const STREAM_4: i32 = 0x804;
+
+static EXPERT_STREAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `legion serve --nvfp4-a4-expert-stream` (#1375; off by default): grouped W4A4 GEMMs that take
+/// the 64-token two-CTA tile ([`TWO_CTAS_4`], prompt steps of more than 32 pairs per expert) run
+/// as [`STREAM_4`] instead where their weights fit it: one persistent CTA per SM whose producer
+/// warp streams tile after tile's stages with bulk copies. The same sums in the same order, so
+/// the same bits.
+pub fn set_expert_stream(on: bool) {
+    EXPERT_STREAM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Launches every dense TMA-fed W4A4 GEMM (token tile 8) from now on with tile `variant`
 /// (`legion_nvfp4_a4`'s `variant`: 1 the kernel before #1133 r12, 2 to 5 one tile; bits 8-9 a
 /// probe of tiles 2 and 4, whose outputs are not the GEMM's), or the default choice for 0:
@@ -2535,6 +2552,16 @@ mod cuda {
         p.n_used = n_used as i32;
         p.n_x = n_x as i32;
         p.pw = pw;
+        if nt == TWO_CTAS_4 && EXPERT_STREAM.load(std::sync::atomic::Ordering::Relaxed) {
+            // The same tiles (64 tokens, 128 weight rows) on the persistent kernel, where the
+            // weights fit it.
+            // SAFETY: parameters checked above; the node's stream.
+            match unsafe { legion_nvfp4_a4_gemm_launch(&p, STREAM_4, stream) } {
+                0 => return Ok(()),
+                -1 => {}
+                e => return Err(format!("nvfp4 a4 stream: CUDA error {e}")),
+            }
+        }
         launch(&p, nt, stream)
     }
 

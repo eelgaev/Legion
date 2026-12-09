@@ -385,6 +385,391 @@ template <int NT, int ST, int PROBE = 0, bool GEN = false> int dense_tma(const l
     return status();
 }
 
+// The grouped (routed experts') W4A4 GEMM as a persistent, warp-specialized kernel fed by bulk
+// copies (#1375, `legion serve --nvfp4-a4-expert-stream`). nvfp4_a4_gemm's grouped tiles stream
+// the weights with 8-byte cp.async in stages of two blocks (72 bytes a row) and one CTA per tile;
+// at a MoE expert's short k (Qwen4-35B-A3B: k 2048 gate/up, 512 down, 8 and 2 stages of four
+// blocks) every tile fills and drains its pipeline, and the weight stream ran at ~140 GB/s on the
+// GB10 against ~210 in long runs. Here one CTA per SM walks the tiles (the same linear order:
+// row tiles fastest), and its producer warp (warp 8) streams the stages of tile after tile
+// without a gap: one TMA box per weight operand and stage (128 rows, or the gate's and the up
+// weight's 64, of four blocks as stored, 144 bytes a row) from a 2D map over all experts' rows,
+// and the tile's tokens gathered by 1D bulk copies (128 code bytes and 16 scale bytes a token
+// and stage, to rows of 144 bytes: ldmatrix's eight rows land in distinct bank groups). Each
+// tile's weight rows are prefetched into L2 whole at the tile's start (PF), one bulk prefetch
+// a row. The producer also resolves the tiles (find_tile) and hands each one's tokens' decode
+// scales and output offsets to the 8 MMA warps through a two-slot ring; the MMA warps run
+// nvfp4_a4_gemm's fragments and MMAs (MI 2, NT 4: 64 tokens) and its epilogue (a4_epilogue)
+// while the producer already loads the next tile. Every output takes the same MMAs in the same
+// k order and the same epilogue: the same bits as nvfp4_a4_gemm's grouped tiles.
+namespace a4s {
+constexpr int MI = 2, KB = 4, WN = 2, BM = 128, WARPS = 8, COPIERS = 4, THREADS = (WARPS + COPIERS) * 32;
+constexpr int LDW = KB * 36;       // a weight row's four blocks as stored
+constexpr int LDX = KB * 32 + 16;  // a token's codes, padded
+constexpr int X_OFF = BM * LDW;    // 18432
+// A stage of 16 * NT tokens: the weight rows, the codes, the scale words (KB * 4 bytes a token).
+template <int NT> struct Geo {
+    static constexpr int BN = 16 * NT, XS_OFF = X_OFF + BN * LDX;
+    static constexpr int STAGE = (XS_OFF + BN * KB * 4 + 1023) / 1024 * 1024;
+    static_assert(X_OFF % 128 == 0 && (BM / 2 * LDW) % 128 == 0, "TMA alignment");
+};
+template <int NT, int ST> __host__ __device__ constexpr int smem() {
+    return ST * Geo<NT>::STAGE + 1024;
+}
+struct Maps {
+    CUtensorMap w, w2;
+};
+}  // namespace a4s
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// `bytes` (a multiple of 16) from global `src` to shared `dst` (both 16-byte aligned), completing
+// on `bar`.
+__device__ __forceinline__ void a4_bulk_g2s(void * dst, const void * src, uint32_t bytes, uint64_t * bar) {
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n" ::"r"(
+                     legion_tma::saddr(dst)),
+                 "l"((uint64_t) src), "r"(bytes), "r"(legion_tma::saddr(bar))
+                 : "memory");
+}
+#endif
+
+template <int NT, int ST, bool GLU, bool PF, int PROBE = 0>
+__global__ void __launch_bounds__(a4s::THREADS, 1)
+    nvfp4_a4_grouped_stream(const legion_nvfp4_a4 p, const __grid_constant__ a4s::Maps maps) {
+#ifdef LEGION_FP4_MMA
+    using namespace a4s;
+    constexpr bool ACP = true;
+    constexpr int BN = Geo<NT>::BN, XS_OFF = Geo<NT>::XS_OFF, STAGE = Geo<NT>::STAGE, XR = BN / 32;
+    using namespace legion_tma;
+    constexpr int BM_OUT = GLU ? BM / 2 : BM;
+    extern __shared__ __align__(1024) unsigned char smem_raw[];
+    uint32_t base = saddr(smem_raw);
+    asm volatile("" : "+r"(base));
+    unsigned char * smem = smem_raw + ((1024 - (base & 1023)) & 1023);
+    __shared__ uint64_t full[ST], empty[ST], meta_full[2], meta_empty[2];
+    __shared__ float x_dec[2][BN];
+    __shared__ int64_t d_off[2][BN];
+    __shared__ int64_t x_rows[2][BN];  // ACP: the tokens' activation rows (the producer's)
+    __shared__ int32_t info[2][3];  // expert (-1: no more tiles), tokens, row tile
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t nblk = p.k / 64, steps = nblk / KB;
+    const int64_t total = (int64_t) p.tiles_m * p.tiles_n;
+
+    if (threadIdx.x == 0) {
+        prefetch_map(&maps.w);
+        if (GLU) {
+            prefetch_map(&maps.w2);
+        }
+#pragma unroll
+        for (int s = 0; s < ST; s++) {
+            bar_init(full + s, PROBE == 2 ? 1 : 1 + COPIERS * 32);
+            bar_init(empty + s, WARPS);
+        }
+        for (int s = 0; s < 2; s++) {
+            bar_init(meta_full + s, 1);
+            bar_init(meta_empty + s, WARPS);
+        }
+        bar_init_fence();
+    }
+    __syncthreads();
+
+    if (warp == WARPS) {
+        // The producer.
+        int it = 0;
+        int64_t gstep = 0;
+        for (int64_t tl = blockIdx.x;; tl += gridDim.x, it++) {
+            const int slot = it & 1;
+            int e = -1, first = 0, count = 0;
+            const bool more = tl < total && find_tile(p.plan, p.n_expert, BN, (int) (tl / p.tiles_m), lane, e, first, count);
+            if (it >= 2) {
+                bar_wait(meta_empty + slot, (uint32_t) ((it >> 1) - 1) & 1);
+            }
+            if (!more) {
+                if (lane == 0) {
+                    info[slot][0] = -1;
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    bar_arrive(meta_full + slot);
+                }
+                break;
+            }
+            const int64_t m0 = (int64_t) (tl % p.tiles_m) * BM_OUT;
+            int64_t xr[XR];
+#pragma unroll
+            for (int h = 0; h < XR; h++) {
+                const int i = lane + 32 * h;
+                xr[h] = 0;
+                if (i < count) {
+                    const int q = p.plan[p.n_expert + 1 + first + i];  // token * n_used + slot
+                    const int tk = q / p.n_used, sl = q % p.n_used;
+                    xr[h] = (int64_t) tk * p.n_x + (p.n_x == 1 ? 0 : sl);
+                    x_rows[slot][i] = xr[h];
+                    x_dec[slot][i] = p.pw ? p.xd[xr[h]] * p.pw[q] : p.xd[xr[h]];
+                    d_off[slot][i] = (int64_t) q * p.m;
+                } else {
+                    x_dec[slot][i] = 0.0f;
+                    d_off[slot][i] = 0;
+                }
+            }
+            if (lane == 0) {
+                info[slot][0] = e;
+                info[slot][1] = count;
+                info[slot][2] = (int) (tl % p.tiles_m);
+            }
+            __syncwarp();
+            if (lane == 0) {
+                bar_arrive(meta_full + slot);
+            }
+            const int64_t row0 = (int64_t) e * p.m + m0;  // in the maps' rows of all experts
+            if (PF) {
+                // The tile's weight rows, whole, into L2.
+                const int64_t row_bytes = nblk * 36;
+                for (int r = lane; r < BM; r += 32) {
+                    const uint8_t * wt = GLU && r >= BM / 2 ? p.w2 : p.w;
+                    const int64_t row = GLU ? m0 + r % (BM / 2) : m0 + r;
+                    if (row < p.m) {
+                        const uint8_t * a = wt + (int64_t) e * p.w_e + row * p.w_ld;
+                        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a), "r"((uint32_t) row_bytes));
+                    }
+                }
+            }
+            const uint32_t tx = (uint32_t) (BM * LDW + (ACP ? 0 : count * (KB * 32 + KB * 4)));
+            for (int64_t step = 0; step < steps; step++, gstep++) {
+                const int stage = (int) (gstep % ST);
+                if (gstep >= ST) {
+                    bar_wait(empty + stage, (uint32_t) (gstep / ST - 1) & 1);
+                }
+                unsigned char * s = smem + stage * STAGE;
+                uint64_t * bar = full + stage;
+                if (lane == 0) {
+                    // The MMA warps' reads of the stage (generic proxy) before the copies' writes.
+                    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                    bar_expect_tx(bar, tx);
+                    tma_2d(s, &maps.w, (int) (step * LDW), (int) row0, bar);
+                    if (GLU) {
+                        tma_2d(s + BM / 2 * LDW, &maps.w2, (int) (step * LDW), (int) row0, bar);
+                    }
+                }
+                __syncwarp();
+                if (ACP) {
+                    // 16-byte cp.async (8 of codes, 1 of scales a token), each lane's completing
+                    // on the stage's barrier (its 32 arrivals besides the expect_tx one).
+                    if (PROBE != 2)
+    {                    for (int c = lane; c < count * 9; c += COPIERS * 32) {
+                        const int i = c / 9, ch = c % 9;
+                        const int64_t xrow = x_rows[slot][i];
+                        if (ch < 8) {
+                            cp_async16(s + X_OFF + i * LDX + ch * 16, p.xq + xrow * p.xq_ld + step * (KB * 32) + ch * 16, true);
+                        } else {
+                            cp_async16(s + XS_OFF + i * (KB * 4), p.xs + xrow * p.xs_ld + step * (KB * 4), true);
+                        }
+                    }
+    }
+                    if (PROBE != 2)
+                    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(saddr(bar)) : "memory");
+                }
+            }
+        }
+        return;
+    }
+    if (warp > WARPS) {
+        // ACP: the other copy warps, their shares of each stage's activation copies.
+        if (PROBE != 2) {
+            int64_t gstep = 0;
+            const int c0 = (warp - WARPS) * 32 + lane;
+            for (int it = 0;; it++) {
+                const int slot = it & 1;
+                bar_wait(meta_full + slot, (uint32_t) (it >> 1) & 1);
+                if (info[slot][0] < 0) {
+                    break;
+                }
+                const int count = info[slot][1];
+                for (int64_t step = 0; step < steps; step++, gstep++) {
+                    const int stage = (int) (gstep % ST);
+                    if (gstep >= ST) {
+                        bar_wait(empty + stage, (uint32_t) (gstep / ST - 1) & 1);
+                    }
+                    unsigned char * s = smem + stage * STAGE;
+                    for (int c = c0; c < count * 9; c += COPIERS * 32) {
+                        const int i = c / 9, ch = c % 9;
+                        const int64_t xrow = x_rows[slot][i];
+                        if (ch < 8) {
+                            cp_async16(s + X_OFF + i * LDX + ch * 16, p.xq + xrow * p.xq_ld + step * (KB * 32) + ch * 16, true);
+                        } else {
+                            cp_async16(s + XS_OFF + i * (KB * 4), p.xs + xrow * p.xs_ld + step * (KB * 4), true);
+                        }
+                    }
+                    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(saddr(full + stage)) : "memory");
+                }
+            }
+        }
+        return;
+    }
+
+    // The MMA warps: 4 over the weight rows x 2 over the tokens, as nvfp4_a4_gemm_tma's.
+    const int g = lane / 4, t = lane % 4, wm = warp / WN, wn = warp % WN;
+    auto a_base = [&](int i) { return GLU ? i * (BM / 2) + wm * 16 : wm * 16 * MI + i * 16; };
+    const int b_tok = wn * 8 * NT + lane / 16 * 8 + lane % 8, b_col = (lane / 8) % 2 * 16;
+    const int sb_tok = wn * 8 * NT + g;
+    struct Frag {
+        uint32_t a[MI][4], b[NT][2], sa[MI], sb[NT];
+    };
+    int n_tok = 0;
+    auto live = [&](int j) { return wn * 8 * NT + j * 8 < n_tok; };
+    auto fragments = [&](const unsigned char * st, int blk, Frag & f) {
+#pragma unroll
+        for (int i = 0; i < MI; i++) {
+            const unsigned char * r = st + (a_base(i) + g) * LDW + blk * 36 + 4 + t * 4;
+            f.a[i][0] = *(const uint32_t *) r;
+            f.a[i][1] = *(const uint32_t *) (r + 8 * LDW);
+            f.a[i][2] = *(const uint32_t *) (r + 16);
+            f.a[i][3] = *(const uint32_t *) (r + 8 * LDW + 16);
+            f.sa[i] = *(const uint32_t *) (st + (a_base(i) + g + (t % 2) * 8) * LDW + blk * 36);
+        }
+#pragma unroll
+        for (int jj = 0; jj < NT / 2; jj++) {
+            if (!live(2 * jj)) {
+                break;
+            }
+            const uint32_t addr = saddr(st + X_OFF + (b_tok + jj * 16) * LDX + blk * 32 + b_col);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(f.b[2 * jj][0]), "=r"(f.b[2 * jj][1]), "=r"(f.b[2 * jj + 1][0]), "=r"(f.b[2 * jj + 1][1])
+                         : "r"(addr));
+        }
+        const uint32_t * bs = (const uint32_t *) (st + XS_OFF);
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            if (live(j)) {
+                f.sb[j] = bs[(sb_tok + j * 8) * KB + blk];
+            }
+        }
+    };
+
+    int64_t gstep = 0;
+    for (int it = 0;; it++) {
+        const int slot = it & 1;
+        bar_wait(meta_full + slot, (uint32_t) (it >> 1) & 1);
+        const int e = info[slot][0];
+        if (e < 0) {
+            break;
+        }
+        n_tok = info[slot][1];
+        const int64_t m0 = (int64_t) info[slot][2] * BM_OUT;
+        const float sc = p.scale ? p.scale[e] : 1.0f;
+        const float sc2 = GLU && p.scale2 ? p.scale2[e] : 1.0f;
+        float acc[MI][NT][4];
+#pragma unroll
+        for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int j = 0; j < NT; j++)
+#pragma unroll
+                for (int v = 0; v < 4; v++) acc[i][j][v] = 0.0f;
+        for (int64_t step = 0; step < steps; step++, gstep++) {
+            const int stage = (int) (gstep % ST);
+            bar_wait(full + stage, (uint32_t) (gstep / ST) & 1);
+            const unsigned char * st = smem + stage * STAGE;
+            if (PROBE == 0 && live(0)) {
+                Frag f[2];
+                fragments(st, 0, f[0]);
+#pragma unroll
+                for (int b = 0; b < KB; b++) {
+                    if (b + 1 < KB) {
+                        fragments(st, b + 1, f[(b + 1) % 2]);
+                    }
+                    const Frag & c = f[b % 2];
+#pragma unroll
+                    for (int i = 0; i < MI; i++)
+#pragma unroll
+                        for (int j = 0; j < NT; j++) {
+                            if (live(j)) {
+                                mma_fp4(acc[i][j], c.a[i], c.b[j][0], c.b[j][1], c.sa[i], c.sb[j]);
+                            }
+                        }
+                }
+            }
+            __syncwarp();
+            if (lane == 0) {
+                bar_arrive(empty + stage);
+            }
+        }
+        a4_epilogue<MI, NT, true, GLU, false>(p, acc, m0, 0, n_tok, x_dec[slot], d_off[slot], sc, sc2, wm, wn, g, t);
+        __syncwarp();
+        if (lane == 0) {
+            bar_arrive(meta_empty + slot);
+        }
+    }
+    // The plan's skipped pairs (ids of -1; nvfp4_a4_gemm's CTAs past the last tile): zeros, the
+    // pairs split over the CTAs, unless nothing reads them (#1176).
+    const int routed = p.plan[p.n_expert];
+    const int skipped = (int) p.n - routed;
+    if (skipped > 0 && !p.unread_skips) {
+        for (int j = blockIdx.x; j < skipped; j += gridDim.x) {
+            const int64_t off = (int64_t) p.plan[p.n_expert + 1 + routed + j] * p.m;
+            for (int64_t r = threadIdx.x; r < p.m; r += WARPS * 32) {
+                if (p.act == 0) {
+                    ((float *) p.dst)[off + r] = 0.0f;
+                } else {
+                    ((__nv_bfloat16 *) p.dst)[off + r] = __float2bfloat16_rn(0.0f);
+                }
+            }
+        }
+    }
+#else
+    __trap();  // launched only where nvfp4_a4_probe answers 1
+#endif
+}
+
+// nvfp4_a4_grouped_stream for a grouped GEMM (SwiGLU or plain) of whole stages (k % 256 == 0),
+// 16-byte aligned weight rows and experts stored back to back (w_e == m * w_ld); -1 when it does
+// not apply or a tensor map cannot be made (nothing launched). One CTA per SM (or per tile when
+// there are fewer).
+template <int NT, int ST, bool PF, int PROBE = 0> int grouped_stream(const legion_nvfp4_a4 & p0, cudaStream_t st) {
+    legion_nvfp4_a4 p = p0;
+    const uint64_t bases = (uint64_t) (uintptr_t) p.w | (uint64_t) (uintptr_t) p.w2 | (uint64_t) p.w_ld;
+    if (!p.plan || p.k % 256 != 0 || bases % 16 != 0 || p.w_e != p.m * p.w_ld || p.m <= 0 || p.n_expert <= 0) {
+        return -1;
+    }
+    const bool glu = p.w2 != nullptr;
+    const int rows = glu ? a4s::BM / 2 : a4s::BM;
+    a4s::Maps maps;
+    const int64_t row_bytes = p.k / 64 * 36;
+    const int64_t all = p.m * p.n_expert;
+    if (!a4_tma_map(&maps.w, p.w, row_bytes, all, p.w_ld, a4s::LDW, rows, CU_TENSOR_MAP_SWIZZLE_NONE) ||
+        (glu && !a4_tma_map(&maps.w2, p.w2, row_bytes, all, p.w_ld, a4s::LDW, rows, CU_TENSOR_MAP_SWIZZLE_NONE))) {
+        return -1;
+    }
+    if (!glu) {
+        maps.w2 = maps.w;
+    }
+    static int sms = 0;
+    if (sms <= 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            cudaGetLastError();
+            sms = 0;
+            return -1;
+        }
+    }
+    // Token tiles of 16 * NT pairs: the full ones, at most one partial one per expert, and a spare.
+    constexpr int BN = a4s::Geo<NT>::BN;
+    p.tiles_n = (int32_t) (p.n / BN + (p.n < p.n_expert ? p.n : p.n_expert) + 1);
+    const int64_t tiles = (int64_t) p.tiles_m * p.tiles_n;
+    const unsigned grid = (unsigned) (tiles < sms ? (tiles > 0 ? tiles : 1) : sms);
+    constexpr int SMEM = a4s::smem<NT, ST>();
+    static_assert(SMEM + 2048 <= 99 * 1024, "shared memory");
+    auto go = [&](auto kernel) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+        kernel<<<grid, a4s::THREADS, SMEM, st>>>(p, maps);
+    };
+    if (glu) {
+        go(nvfp4_a4_grouped_stream<NT, ST, true, PF, PROBE>);
+    } else {
+        go(nvfp4_a4_grouped_stream<NT, ST, false, PF, PROBE>);
+    }
+    return status();
+}
+
 // dense_tma<NT, ST, probe, GEN> (legion nvfp4-a4-bench; probe 0 the GEMM).
 template <int NT, int ST, bool GEN> int dense_tma_probe(const legion_nvfp4_a4 & p, cudaStream_t st, int probe) {
     switch (probe) {

@@ -230,6 +230,9 @@ pub struct Switches {
     /// The routed experts' down matmul of prompt steps storing BF16 per-pair rows
     /// ([`crate::model::nvfp4_mm::set_expert_rows_bf16`]; off by default).
     pub nvfp4_expert_rows_bf16: Option<bool>,
+    /// The routed experts' W4A4 GEMMs of prompt steps on the persistent bulk-copy-fed kernel
+    /// ([`crate::model::nvfp4_a4::set_expert_stream`]; off by default).
+    pub nvfp4_a4_expert_stream: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -771,6 +774,10 @@ impl Switches {
         set(
             self.nvfp4_expert_rows_bf16,
             crate::model::nvfp4_mm::set_expert_rows_bf16,
+        );
+        set(
+            self.nvfp4_a4_expert_stream,
+            crate::model::nvfp4_a4::set_expert_stream,
         );
         set(
             self.moe_pad_remap,

@@ -46,7 +46,9 @@ pub struct Nvfp4A4BenchArgs {
     #[arg(long, value_delimiter = ',', default_values_t = [4096])]
     tokens: Vec<usize>,
     /// Grouped token tiles for --experts (0 the default pick; 2, 4, 8, or 260 the 64-token tile
-    /// sized for two CTAs per SM).
+    /// sized for two CTAs per SM; 2052 the persistent bulk-copy-fed kernel of
+    /// --nvfp4-a4-expert-stream, 6148 the same without its whole-row L2 prefetch, 10244 with 2
+    /// stages instead of 3).
     #[arg(long, value_delimiter = ',', default_values_t = [0, 4, 8, 260])]
     tiles: Vec<i32>,
 }
