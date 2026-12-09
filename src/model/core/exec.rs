@@ -4018,10 +4018,11 @@ impl Executor {
             return Vec::new();
         }
         let layers = &self.stages[s].layers;
+        let (arch, n_layer) = (&self.model.hp.arch, self.model.hp.n_layer);
         self.hidden
             .iter()
             .copied()
-            .filter(|il| layers.contains(il))
+            .filter(|&il| layers.contains(&arch.capture_runs_in(il, n_layer)))
             .collect()
     }
 
