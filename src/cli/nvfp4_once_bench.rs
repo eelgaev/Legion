@@ -8,9 +8,19 @@ use legion::model::core::nvfp4_once::bench::{self, Config};
 
 #[derive(Args)]
 pub struct Nvfp4OnceBenchArgs {
-    /// Tokens per step, comma separated (2-8).
+    /// Tokens per step, comma separated (1-8; 1: the one-token kernels, #1241).
     #[arg(long, value_delimiter = ',')]
     toks: Vec<usize>,
+    /// The model's width: gate and up `[k, m]`, down `[m, k]` (Flash-Next's 2560 by default;
+    /// Qwen4-35B-A3B: 2048).
+    #[arg(long, default_value_t = 2560)]
+    k: usize,
+    /// The experts' width (Flash-Next's 640 by default; Qwen4-35B-A3B: 512).
+    #[arg(long, default_value_t = 640)]
+    m: usize,
+    /// Experts each token picks (Flash-Next's 10 by default; Qwen4-35B-A3B: 8).
+    #[arg(long, default_value_t = 10)]
+    used: usize,
     /// Pools the tokens pick their 10 experts from, comma separated (10: every token the same
     /// experts).
     #[arg(long, value_delimiter = ',')]
@@ -41,6 +51,9 @@ pub struct Nvfp4OnceBenchArgs {
 pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
+        k: args.k,
+        m: args.m,
+        n_used: args.used,
         layers: args.layers,
         n_expert: args.experts,
         rounds: args.rounds,
@@ -95,7 +108,7 @@ pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
     }
     // The nodes ggml's allocator placed over the input (once per step size and graph).
     for r in &rows {
-        if r.variant == "ggml" || r.variant == bench::variant_names()[1] {
+        if r.variant == "ggml" || r.variant == bench::variant_names(r.n_tok)[1] {
             let graph = if r.variant == "ggml" { "ggml" } else { "once" };
             let over = if r.over_input.is_empty() {
                 "none".to_string()
