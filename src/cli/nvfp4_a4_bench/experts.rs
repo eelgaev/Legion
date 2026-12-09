@@ -141,13 +141,16 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
             probe: 0,
         },
     ];
-    for op in [Op::Glu, Op::Down] {
+    for op in [Op::Glu, Op::Down, Op::DownBf16, Op::ChainA4Bf16] {
         for &t in &args.tiles {
             arms.push(Arm {
                 op,
                 tile: t,
                 probe: 0,
             });
+        }
+        if matches!(op, Op::DownBf16 | Op::ChainA4Bf16) {
+            continue;
         }
         for &p in &args.probes {
             arms.push(Arm {
@@ -159,11 +162,9 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
     }
     for op in [
         Op::DownWeighted,
-        Op::DownBf16,
         Op::ChainA16,
         Op::ChainA16Bf16,
         Op::ChainA4,
-        Op::ChainA4Bf16,
     ] {
         arms.push(Arm {
             op,
@@ -192,7 +193,8 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
             .iter()
             .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
             .collect();
-        let mut reference: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        // The tile-0 arms' outputs of the bit-checked ops (Glu, Down, DownBf16, ChainA4Bf16).
+        let mut reference: [Vec<u8>; 4] = Default::default();
         let mut best = vec![f64::INFINITY; arms.len()];
         let mut bits = vec![String::new(); arms.len()];
         for round in 0..args.rounds {
@@ -282,9 +284,16 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                     bits[ai] = "no kernel".into();
                     continue;
                 }
-                if round == 0 && arm.probe == 0 && matches!(arm.op, Op::Glu | Op::Down) {
+                let checked = match arm.op {
+                    Op::Glu => Some(0),
+                    Op::Down => Some(1),
+                    Op::DownBf16 => Some(2),
+                    Op::ChainA4Bf16 => Some(3),
+                    _ => None,
+                };
+                if let (0, 0, Some(ri)) = (round, arm.probe, checked) {
                     let got: Vec<u8> = outs[0].bytes();
-                    let r = &mut reference[(arm.op == Op::Down) as usize];
+                    let r = &mut reference[ri];
                     if arm.tile == 0 {
                         *r = got;
                         bits[ai] = "ref".into();
