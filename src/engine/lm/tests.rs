@@ -42,6 +42,19 @@ fn qwen4exp_windows_the_mtp_head_on_integrated_gpus() {
 }
 
 #[test]
+fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
+    assert!(default_mtp_ungated("qwen4exp", true, false, true, true));
+    // A discrete GPU, a fixed depth, no MTP head, several GPUs or machines: the gate stays.
+    assert!(!default_mtp_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, false, true, false));
+    // Other architectures keep it until measured.
+    assert!(!default_mtp_ungated("qwen35", true, false, true, true));
+    assert!(!default_mtp_ungated("gemma4", true, false, true, true));
+}
+
+#[test]
 fn block_drafters_draft_ungated_on_one_integrated_gpu() {
     assert!(default_block_ungated(true, false, true, true));
     // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
