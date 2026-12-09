@@ -620,6 +620,18 @@ pub(crate) fn step_pools_new(g: &Group<'_>, kpool: usize) -> usize {
     }
 }
 
+/// The layer whose block input a draft model's capture of layer `il` (of `n_layer`) is: the
+/// next one (vLLM's `block_input` tap at aux layer `il + 1`, #1373), `None` for the last
+/// layer (the final mixer's output). `LEGION_DEBUG_QWEN4_TAP_OWN=1`: layer `il`'s own block
+/// input (a probe of the tap's offset).
+fn tap_block(il: usize, n_layer: usize) -> Option<usize> {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OWN.get_or_init(|| std::env::var("LEGION_DEBUG_QWEN4_TAP_OWN").is_ok_and(|v| v == "1")) {
+        return Some(il);
+    }
+    (il + 1 < n_layer).then_some(il + 1)
+}
+
 /// The per-layer embedding's conv history at a prompt group's captures
 /// ([`crate::model::core::capture`]): the `hist` inputs of `x` (`[width, n_tok, ..]`) before
 /// each, into its saved slot.
@@ -1462,7 +1474,7 @@ impl Model {
         };
         let last = layers.end == hp.n_layer;
         // A draft model's taps: the block inputs this stage computes, then the final mixer's.
-        let final_tap = last && taps.contains(&(hp.n_layer - 1));
+        let final_tap = last && taps.iter().any(|&t| tap_block(t, hp.n_layer).is_none());
         let mut tapped: Vec<(usize, Tensor<'a>)> = Vec::with_capacity(taps.len());
         let as_tap = |t: Tensor<'a>| {
             let t = if t.ty() == types::F32 {
@@ -1581,8 +1593,10 @@ impl Model {
             } else {
                 gather_in(h, il, "attn_q.weight")
             };
-            if il > 0 && taps.contains(&(il - 1)) {
-                tapped.push((il - 1, as_tap(h)));
+            for &t in taps {
+                if tap_block(t, hp.n_layer) == Some(il) {
+                    tapped.push((t, as_tap(h)));
+                }
             }
             let mut attn = if hp.is_recurrent(il) {
                 self.delta_net(pass, il, h)?
@@ -3004,7 +3018,7 @@ impl Arch for Qwen4Params {
     /// A draft model's capture of layer `il` is the next layer's block input
     /// ([`Self::layers`]), of the last layer the final mixer's output.
     fn capture_runs_in(&self, il: usize, n_layer: usize) -> usize {
-        (il + 1).min(n_layer.saturating_sub(1))
+        tap_block(il, n_layer).unwrap_or(n_layer.saturating_sub(1))
     }
 
     /// The last layer ends in the final mixer over the output rows.
