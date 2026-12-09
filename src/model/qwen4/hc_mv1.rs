@@ -26,10 +26,10 @@
 //! normed streams' Q8_1 blocks come from the norm itself ([`super::hc_chain::rms_mul_q8`]) where
 //! it runs as Legion's op, so the down matvec has no quantize launch before it.
 //!
-//! Taken where [`enabled`]: CUDA on a GB10 (compute capability 12.1, where ggml's GB10 mmvq
-//! table applies and where it was measured), 1 to [`MAX_TOKENS`] tokens, Q8_0 weights in one
-//! GPU's memory. On by
-//! default there; `legion serve --hc-mv1-ggml` keeps ggml's matvecs ([`set_hc_mv1`]). The CPU
+//! Taken where [`enabled`]: CUDA on a GB10 (compute capability 12.1, ggml's GB10 mmvq table)
+//! or an RTX 40 (8.9, its generic table: 4 warps for one column; #1371), where they were
+//! measured, 1 to [`MAX_TOKENS`] tokens, Q8_0 weights in one GPU's memory. On by default
+//! there; `legion serve --hc-mv1-ggml` keeps ggml's matvecs ([`set_hc_mv1`]). The CPU
 //! implementations are references (dequantized weights, plain F32 sums).
 
 #[cfg(feature = "cuda")]
@@ -82,8 +82,17 @@ pub const HC: i64 = 4;
 /// Most tokens a step the ops take (ggml-cuda's `MMVQ_MAX_BATCH_SIZE`; more go to its MMQ).
 pub const MAX_TOKENS: i64 = 8;
 
-/// The compute capability the ops run on by default: a GB10.
+/// A GB10's compute capability (ggml's `MMVQ_PARAMETERS_GB10` table).
 const GB10_CC: i32 = 121;
+
+/// An RTX 40's (Ada, sm_89; #1371): ggml's generic mmvq table, 4 warps for one column.
+const ADA_CC: i32 = 89;
+
+/// Whether the ops run on compute capability `cc` by default: a GB10 and an RTX 40, where they
+/// were measured against ggml's bits.
+pub fn cc_takes(cc: i32) -> bool {
+    cc == GB10_CC || cc == ADA_CC
+}
 
 /// Whether graphs built from now on may take the ops (on by default).
 static ON: AtomicBool = AtomicBool::new(true);
@@ -132,9 +141,16 @@ pub fn ggml_small_k(blocks: i64) -> bool {
     blocks < GGML_WARPS * BLOCKS_PER_WARP_STEP
 }
 
-/// Whether graphs built now may take the ops: on, CUDA, a GB10.
+/// Whether graphs built now may take the ops: on, CUDA, a GB10 or an RTX 40 ([`cc_takes`]).
 pub fn enabled() -> bool {
-    on() && cfg!(feature = "cuda") && crate::model::dense_mv::compute_capability() == Some(GB10_CC)
+    on() && cfg!(feature = "cuda")
+        && crate::model::dense_mv::compute_capability().is_some_and(cc_takes)
+}
+
+/// Whether the current GPU is a GB10, whose ggml mmvq table widens one column's CTA
+/// ([`ggml_warps`]).
+pub fn gb10() -> bool {
+    crate::model::dense_mv::compute_capability() == Some(GB10_CC)
 }
 
 /// Whether `w` is a Q8_0 matrix in one GPU's memory of rows of `k` values, whole blocks
@@ -237,7 +253,7 @@ pub fn down<'a>(
 ) -> Tensor<'a> {
     let rows = w.ne()[1];
     let [k, n, _, _] = xn.ne();
-    let nw = ggml_warps_n(n, k / GROUP, true);
+    let nw = ggml_warps_n(n, k / GROUP, gb10());
     let xq = q8_group::quantized(ctx, xn);
     ctx.external_with(
         &HC_MV1_DOWN,
@@ -258,7 +274,11 @@ pub unsafe fn is_down(t: *const ffi::ggml_tensor) -> bool {
 }
 
 /// `hc_pre(xn, up @ lo, scale)` (ggml's gated hc_pre of the streams `xn`, `[e · hc, n]`, by the
-/// gates of the up projection of `lo`), F32 `[e, n]`. Needs [`up_mix_fits`].
+/// gates of the up projection of `lo`), F32 `[e, n]`. Needs [`up_mix_fits`]. With `q8` (`e` a
+/// multiple of 32) the op also writes the mix's Q8_1 blocks as ggml's `quantize_q8_1` would,
+/// beside it in the same node, and makes them what [`q8_group::quantized`] returns for it
+/// (#1371): the block input's Q8_0 matvecs and the routed experts that read them need no
+/// quantize launch of their own.
 pub fn up_mix<'a>(
     ctx: &'a Context,
     up: Tensor<'a>,
@@ -266,16 +286,39 @@ pub fn up_mix<'a>(
     xn: Tensor<'a>,
     hc: i64,
     scale: f32,
+    q8: bool,
 ) -> Tensor<'a> {
     let [k, n, _, _] = xn.ne();
     let e = k / hc;
-    ctx.external_with(
+    let q8 = q8 && e % GROUP == 0;
+    let nq = if q8 {
+        q8_group::quantized_elements(e, n)
+    } else {
+        0
+    };
+    let node = ctx.external_with(
         &HC_MV1_UP_MIX,
         types::F32,
-        [e, n, 1, 1],
+        if q8 {
+            [e * n + nq, 1, 1, 1]
+        } else {
+            [e, n, 1, 1]
+        },
         &[up, lo, xn],
-        &[hc as i32, scale.to_bits() as i32],
-    )
+        &[
+            hc as i32,
+            scale.to_bits() as i32,
+            e as i32,
+            n as i32,
+            i32::from(q8),
+        ],
+    );
+    if !q8 {
+        return node;
+    }
+    let mixed = ctx.view_2d(node, [e, n], e as usize * 4, 0);
+    q8_group::set_quantized(ctx, mixed, ctx.view_1d(node, nq, (e * n) as usize * 4));
+    mixed
 }
 
 fn param(dst: &ffi::ggml_tensor, i: usize) -> i32 {
@@ -335,7 +378,14 @@ unsafe fn cpu_up_mix(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let rank = lo.ne[0] as usize;
         let hc = param(dst, 0) as usize;
         let scale = f32::from_bits(param(dst, 1) as u32);
-        let (e, n) = (dst.ne[0] as usize, dst.ne[1] as usize);
+        let (e, n) = (param(dst, 2) as usize, param(dst, 3) as usize);
+        let q8 = param(dst, 4) != 0;
+        // With the Q8_1 blocks one thread writes every value first.
+        let (ith, nth) = match (q8, ith) {
+            (false, _) => (ith, nth),
+            (true, 0) => (0, 1),
+            (true, _) => return,
+        };
         let out = dst.data as *mut f32;
         for i in (ith..e).step_by(nth) {
             let rows: Vec<Vec<f32>> = (0..hc).map(|c| q8_row(up, c * e + i, rank)).collect();
@@ -352,6 +402,14 @@ unsafe fn cpu_up_mix(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 }
                 *out.add(t * e + i) = scale * sum;
             }
+        }
+        if q8 {
+            q8_group::write_q8_1(
+                |t| std::slice::from_raw_parts(out.add(t * e) as *const f32, e),
+                e,
+                n,
+                out.add(e * n) as *mut u8,
+            );
         }
     }
 }
@@ -429,7 +487,13 @@ unsafe fn cuda_up_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
         let p = Params {
             w: up.data as *const c_void,
             w_nb1: up.nb[1] as i64,
-            xq: std::ptr::null(),
+            // The Q8_1 blocks after the mix's values.
+            xq: if param(dst, 4) != 0 {
+                (dst.data as *const f32).add((param(dst, 2) * param(dst, 3)) as usize)
+                    as *const c_void
+            } else {
+                std::ptr::null()
+            },
             lo: lo.data as *const f32,
             xn: xn.data as *const f32,
             dst: dst.data as *mut f32,
@@ -437,11 +501,11 @@ unsafe fn cuda_up_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
             rows: up.ne[1] as i32,
             rank: 0,
             nw: 0,
-            e: dst.ne[0] as i32,
+            e: param(dst, 2),
             hc: param(dst, 0),
             scale: f32::from_bits(param(dst, 1) as u32),
             bias: 0.0,
-            n: dst.ne[1] as i32,
+            n: param(dst, 3),
             lo_ld: (lo.nb[1] / 4) as i32,
         };
         launched("hc_mv1_up_mix", legion_hc_mv1_up_mix_launch(&p, stream))
@@ -450,3 +514,5 @@ unsafe fn cuda_up_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
 
 #[cfg(test)]
 mod tests;
+
+pub mod check;

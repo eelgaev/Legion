@@ -922,11 +922,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// 13.4 -> 13.6, prefill unchanged (#748). Q8_0 mixers (the GGUF) take the op either way.
     #[arg(long, help_heading = HEADING)]
     hc_mix_bf16: bool,
-    /// qwen4exp, CUDA, GB10: keeps ggml's matvecs for the hyper-connection mixers of 1-8 token
-    /// steps with Q8_0 weights (Qwen4-35B-A3B's GGUF) instead of Legion's two ops (the default:
-    /// the down rows with the gate's SiLU, reading the Q8_1 blocks the norm wrote, then the up
-    /// rows with the gated mix; the same bits, three to four launches fewer per mixer). For
-    /// comparisons.
+    /// qwen4exp, CUDA, GB10 and RTX 40: keeps ggml's matvecs for the hyper-connection mixers of
+    /// 1-8 token steps with Q8_0 weights (Qwen4-35B-A3B's GGUF) instead of Legion's two ops (the
+    /// default: the down rows with the gate's SiLU, reading the Q8_1 blocks the norm wrote, then
+    /// the up rows with the gated mix, which on an RTX 40 also writes the block input's Q8_1
+    /// blocks; the same bits, three to five launches fewer per mixer). For comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_mv1_ggml: bool,
     /// qwen4exp, CUDA: steps of up to 8 tokens also run the hyper-connection mixer as Legion's

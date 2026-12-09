@@ -1058,7 +1058,8 @@ impl Model {
             let (xn, inj) = hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps);
             (xn, Some(inj))
         } else {
-            // 1-8 tokens on a GB10, Q8_0 mixer weights: Legion's matvecs, ggml's bits (#1228).
+            // 1-8 tokens on a GB10 or an RTX 40, Q8_0 mixer weights: Legion's matvecs, ggml's
+            // bits (#1228, #1371).
             let mv1 = self.hc_mv1_weight(prefix, inject, e * hc.n, n)?;
             let on_gpu = hc_chain::on_gpu(w("norm")?);
             // On a GPU one Legion op, ggml's bits (#836); for those matvecs it also writes the
@@ -1077,7 +1078,7 @@ impl Model {
                 ctx.reshape_2d(xn, e * hc.n, n)
             };
             if let Some(wd) = mv1
-                && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn, true)
+                && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn, hc_mv1::gb10())
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
@@ -1102,7 +1103,8 @@ impl Model {
     }
 
     /// The weight [`Self::hc_mix_mv1`] reads for the mixer `prefix` at a step of `n` tokens of
-    /// `k` normed values each, if it takes the step (#1228): [`hc_mv1`]'s ops on (a GB10, 1 to
+    /// `k` normed values each, if it takes the step (#1228): [`hc_mv1`]'s ops on (a GB10 or an
+    /// RTX 40, 1 to
     /// [`hc_mv1::MAX_TOKENS`] tokens), the Q8_0 down weight, or with `inject` the merged
     /// `hc_*_down_inject` weight a GGUF stored (down rows first), in shapes the ops take.
     fn hc_mv1_weight<'a>(
@@ -1125,10 +1127,11 @@ impl Model {
         } else {
             down
         };
-        Ok(hc_mv1::down_fits_shape(wd, down.ne()[1], k, n, true).then_some(wd))
+        Ok(hc_mv1::down_fits_shape(wd, down.ne()[1], k, n, hc_mv1::gb10()).then_some(wd))
     }
 
-    /// The mixer after its norm at a step of 1 to [`hc_mv1::MAX_TOKENS`] tokens on a GB10 with
+    /// The mixer after its norm at a step of 1 to [`hc_mv1::MAX_TOKENS`] tokens on a GB10 or an
+    /// RTX 40 with
     /// Q8_0 weights, on [`hc_mv1`]'s ops (#1228): the down projection by `wd`
     /// ([`Self::hc_mv1_weight`]) with the gate's activation (and a GGUF's merged inject rows) as
     /// one matvec, then the up projection and the gated mix as one where they fit. `(mixed,
@@ -1153,7 +1156,14 @@ impl Model {
         let lo = ctx.view_2d(r, [rank, n], nb1, 0);
         let inj = inject.then(|| ctx.view_2d(r, [rows - rank, n], nb1, rank as usize * 4));
         let mixed = if fused && hc_mv1::up_mix_fits(up, lo, xn, hc) {
-            hc_mv1::up_mix(ctx, up, lo, xn, hc, scale)
+            // Where the block input's Q8_0 matvecs read the mixer's Q8_1 blocks, the up-mix
+            // writes them (#1371): no quantize launch after it.
+            let q8 = crate::model::core::q8_group::enabled()
+                && crate::model::core::q8_group::part(
+                    "qwen4exp",
+                    crate::model::core::q8_group::PART_HC,
+                );
+            hc_mv1::up_mix(ctx, up, lo, xn, hc, scale, q8)
         } else {
             self.hc_mix_up(ctx, xn, lo, prefix, fused, n)?
         };

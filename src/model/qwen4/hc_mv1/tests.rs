@@ -90,3 +90,14 @@ fn down_shapes() {
     let up = ctx.new_tensor(types::Q8_0, &[256, 8192]);
     assert!(!down_fits_shape(up, 0, 256, 1, true));
 }
+
+/// The ops run by default on a GB10 and an RTX 40 (ggml's GB10 and generic mmvq tables, where
+/// their bits were checked), nowhere else.
+#[test]
+fn devices_taken() {
+    assert!(cc_takes(121));
+    assert!(cc_takes(89));
+    for cc in [70, 75, 80, 86, 90, 100, 120] {
+        assert!(!cc_takes(cc), "{cc}");
+    }
+}
