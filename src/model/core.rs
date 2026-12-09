@@ -120,6 +120,7 @@ pub mod turboquant;
 mod window_attn;
 
 pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
+pub(crate) use exec::round_drafts;
 pub use exec::{
     ChainOutput, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, Pool, PromptNext,
     Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire, from_wire_with,

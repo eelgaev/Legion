@@ -5396,6 +5396,9 @@ impl LmEngine {
         );
         // Each MTP draft pass queues the next one's inputs (#827; opt-in, `--mtp-ahead`).
         exec.set_mtp_ahead(cfg.switches.mtp_ahead.unwrap_or(false));
+        // A head reading the target's cache drafts one sequence's round as one graph (#1361;
+        // opt-in, `--mtp-round`).
+        exec.set_mtp_round(cfg.switches.mtp_round.unwrap_or(false));
         // Of those passes, ones of up to N rows are queued before the last pass's picks land,
         // behind the GPU's own stop check (#827; opt-in, `--mtp-pipe-rows N`).
         exec.set_mtp_pipe_rows(cfg.switches.mtp_pipe_rows.unwrap_or(0));

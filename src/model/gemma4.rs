@@ -496,6 +496,22 @@ impl Arch for Gemma4Params {
         m.build_assistant(ctx, kv, rec, shape)
     }
 
+    fn mtp_round(&self) -> bool {
+        true
+    }
+
+    fn build_mtp_round<'a>(
+        &self,
+        m: &'a Model,
+        ctx: &'a Context,
+        kv: &'a KvPool,
+        rec: &'a StatePool,
+        shape: &'a [GroupShape],
+        k: usize,
+    ) -> Option<Result<(Graph<'a>, MtpGraph<'a>, Vec<[Tensor<'a>; 3]>), ModelError>> {
+        Some(m.build_assistant_round(ctx, kv, rec, shape, k))
+    }
+
     /// Two DGX Sparks, Gemma 4 31B NVFP4's BF16 head tied to the embeddings (262,144 rows,
     /// 2.8 GB), each share soft-capped before its candidates: the same text split (#619).
     fn head_splits(&self) -> bool {

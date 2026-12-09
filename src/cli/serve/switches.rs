@@ -1305,6 +1305,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// 16 requests, #858); for experiments.
     #[arg(long, help_heading = HEADING)]
     mtp_ahead: bool,
+    /// --spec mtp with a head that reads the target's cache (Gemma 4's assistant): a draft
+    /// round of one sequence runs its passes as one graph, each pass fed the last one's pick
+    /// and residual on the GPU, instead of one launch and one wait per pass (#1361). The same
+    /// passes, so the same drafts and output. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    mtp_round: bool,
     /// --spec mtp with --mtp-ahead: a draft pass of at most this many rows is queued while
     /// the pass before it still computes, before the host has read that pass's picks, so the
     /// GPU does not wait for the host between passes (#827). On CUDA 12.3+ the queued pass is
@@ -1842,6 +1848,7 @@ impl SwitchArgs {
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
             mtp_ahead: self.mtp_ahead.then_some(true),
+            mtp_round: self.mtp_round.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
             mtp_moe_fused_rows: self.mtp_moe_fused_rows,
             saved_states_vram: self.prefix_states_vram.then_some(true),

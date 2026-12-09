@@ -45,6 +45,7 @@ mod mtp_ahead;
 mod mtp_chain;
 mod mtp_graphs;
 mod mtp_pipe;
+mod mtp_round;
 mod mtp_window;
 mod pair_step;
 mod par_mtp;
@@ -74,6 +75,7 @@ use rows::DeferredRows;
 
 pub use mtp_chain::{ChainOutput, PassRow};
 pub use mtp_graphs::set_kept as set_mtp_kept_graphs;
+pub(crate) use mtp_round::round_drafts;
 pub use prompt_ahead::PromptNext;
 pub use prompt_ahead::set_enabled as set_prompt_build_ahead;
 pub use prompt_stats::set_logging as set_prompt_step_stats;
@@ -797,6 +799,8 @@ pub struct Executor {
     late_rows_took: std::time::Duration,
     /// See [`Self::set_mtp_ahead`].
     mtp_ahead: bool,
+    /// See [`Self::set_mtp_round`].
+    mtp_round: bool,
     /// The inputs the last MTP pass queued for the next one ([`mtp_ahead`]), until the next
     /// pass.
     mtp_staged: Option<Staged>,
@@ -1082,6 +1086,7 @@ impl Executor {
             step_laps: None,
             late_rows_took: std::time::Duration::ZERO,
             mtp_ahead: false,
+            mtp_round: false,
             mtp_staged: None,
             mtp_pipe_rows: 0,
             mtp_enabled: false,

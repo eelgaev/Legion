@@ -151,11 +151,35 @@ impl Model {
         rec: &'a StatePool,
         shape: &'a [GroupShape],
     ) -> Result<(Graph<'a>, MtpGraph<'a>), ModelError> {
+        self.build_assistant_round(ctx, kv, rec, shape, 1)
+            .map(|(graph, g, _)| (graph, g))
+    }
+
+    /// `k` assistant passes over `shape` as one graph (#1361): the first as
+    /// [`Self::build_assistant`], each further one fed the pass before's pick and output
+    /// residual at the same position (every draft of a round runs at the bonus token's, see
+    /// the module docs), the same nodes the separate passes have. Per further pass its
+    /// `[argmax, pmax, h_out]` (the first's are in the [`MtpGraph`]). `k > 1` needs one output
+    /// row per token.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn build_assistant_round<'a>(
+        &'a self,
+        ctx: &'a Context,
+        kv: &'a KvPool,
+        rec: &'a StatePool,
+        shape: &'a [GroupShape],
+        k: usize,
+    ) -> Result<(Graph<'a>, MtpGraph<'a>, Vec<[Tensor<'a>; 3]>), ModelError> {
         let hp = &self.hp;
         let g = super::params(hp).expect("a Gemma 4 model");
         let a = g.assistant.as_ref().expect("the assistant's parameters");
         let n: i64 = shape.iter().map(|g| g.tokens() as i64).sum();
         let n_out: i64 = shape.iter().map(|g| g.out_rows() as i64).sum();
+        if k > 1 && n_out != n {
+            return Err(ModelError::Unsupported(
+                "an assistant round with rows that draft nothing".into(),
+            ));
+        }
         let mut inputs = self.new_inputs(ctx, shape, false);
         let h = ctx
             .new_tensor(types::F32, &[hp.n_embd, n])
@@ -163,7 +187,7 @@ impl Model {
             .as_input();
         let pass = Pass {
             ctx,
-            graph: std::cell::RefCell::new(ctx.new_graph(GRAPH_SIZE)),
+            graph: std::cell::RefCell::new(ctx.new_graph(GRAPH_SIZE * k.max(1))),
             tap: Tap {
                 ctx,
                 on: false,
@@ -195,70 +219,106 @@ impl Model {
         let norm = |t: Tensor<'a>, name: &str| -> Result<Tensor<'a>, ModelError> {
             Ok(ctx.mul(ctx.rms_norm(t, eps), self.aw(name)?))
         };
-        // The target's embedding of the token, next to the residual.
-        let x = self.gemma4_embed(
-            ctx,
-            ctx.get_rows(self.w("token_embd.weight")?, inputs.tokens),
-        );
-        let xh = ctx.concat(x, h, 0);
-        let mut cur = ctx.mul_mat(self.aw("nextn.pre_projection.weight")?, xh);
-        let pos = ctx.view_1d(pass.pos, n, 0);
-        for il in 0..a.n_layer {
-            let blk = |s: &str| format!("blk.{il}.{s}");
-            let swa = a.swa[il];
-            let kv_layer = if swa { hp.n_layer - 2 } else { hp.n_layer - 1 };
-            let (d, _) = hp.kv_dims(kv_layer);
-            let x = norm(cur, &blk("attn_norm.weight"))?;
-            let q = ctx.mul_mat(self.aw(&blk("attn_q.weight"))?, x);
-            let q = ctx.reshape_3d(q, d, a.n_head, n);
-            let q = norm(q, &blk("attn_q_norm.weight"))?;
-            let q = if swa {
-                ctx.rope_ext(
-                    q,
-                    pos,
-                    None,
-                    a.n_rot_swa,
-                    ROPE_NEOX,
-                    hp.n_ctx_train,
-                    a.rope_base_swa,
-                    1.0,
-                )
-            } else {
-                ctx.rope_ext(
-                    q,
-                    pos,
-                    self.aw("rope_freqs.weight").ok(),
-                    a.n_rot_full,
-                    ROPE_NEOX,
-                    hp.n_ctx_train,
-                    a.rope_base,
-                    1.0,
-                )
+        // The positions' view, made where a single pass makes it (after its first projection).
+        let mut pos = None;
+        // The first pass's outputs, then the further passes'.
+        let mut first: Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>, Tensor<'a>)> = None;
+        let mut more = Vec::new();
+        // The token ids and residual the next pass takes.
+        let (mut tokens, mut h_in) = (inputs.tokens, h);
+        for j in 0..k.max(1) {
+            // The target's embedding of the token, next to the residual.
+            let x = self.gemma4_embed(ctx, ctx.get_rows(self.w("token_embd.weight")?, tokens));
+            let xh = ctx.concat(x, h_in, 0);
+            let mut cur = ctx.mul_mat(self.aw("nextn.pre_projection.weight")?, xh);
+            let pos = *pos.get_or_insert_with(|| ctx.view_1d(pass.pos, n, 0));
+            for il in 0..a.n_layer {
+                let blk = |s: &str| format!("blk.{il}.{s}");
+                let swa = a.swa[il];
+                let kv_layer = if swa { hp.n_layer - 2 } else { hp.n_layer - 1 };
+                let (d, _) = hp.kv_dims(kv_layer);
+                let x = norm(cur, &blk("attn_norm.weight"))?;
+                let q = ctx.mul_mat(self.aw(&blk("attn_q.weight"))?, x);
+                let q = ctx.reshape_3d(q, d, a.n_head, n);
+                let q = norm(q, &blk("attn_q_norm.weight"))?;
+                let q = if swa {
+                    ctx.rope_ext(
+                        q,
+                        pos,
+                        None,
+                        a.n_rot_swa,
+                        ROPE_NEOX,
+                        hp.n_ctx_train,
+                        a.rope_base_swa,
+                        1.0,
+                    )
+                } else {
+                    ctx.rope_ext(
+                        q,
+                        pos,
+                        self.aw("rope_freqs.weight").ok(),
+                        a.n_rot_full,
+                        ROPE_NEOX,
+                        hp.n_ctx_train,
+                        a.rope_base,
+                        1.0,
+                    )
+                };
+                let o = self.gemma4_attend(&pass, kv_layer, swa, a.n_head, q)?;
+                // Over machines (#619) each rank has its share of the heads and FFN rows: the
+                // projections back to the residual are partial sums (no-ops otherwise).
+                let o = self.tp_sum(ctx, ctx.mul_mat(self.aw(&blk("attn_output.weight"))?, o));
+                let o = norm(o, &blk("post_attention_norm.weight"))?;
+                let attn_out = ctx.add(o, cur);
+                let f = norm(attn_out, &blk("ffn_norm.weight"))?;
+                let up = ctx.mul_mat(self.aw(&blk("ffn_up.weight"))?, f);
+                let gate = ctx.mul_mat(self.aw(&blk("ffn_gate.weight"))?, f);
+                let f = self.tp_sum(
+                    ctx,
+                    ctx.mul_mat(self.aw(&blk("ffn_down.weight"))?, ctx.geglu_split(gate, up)),
+                );
+                let f = norm(f, &blk("post_ffw_norm.weight"))?;
+                cur = ctx.mul(
+                    ctx.add(f, attn_out),
+                    self.aw(&blk("layer_output_scale.weight"))?,
+                );
+            }
+            let cur = norm(cur, "output_norm.weight")?;
+            if n_out == 0 {
+                pass.graph.borrow_mut().expand(cur);
+                break;
+            }
+            let cur = match inputs.out_rows {
+                Some(rows) => ctx.get_rows(cur, rows),
+                None => cur,
             };
-            let o = self.gemma4_attend(&pass, kv_layer, swa, a.n_head, q)?;
-            // Over machines (#619) each rank has its share of the heads and FFN rows: the
-            // projections back to the residual are partial sums (no-ops otherwise).
-            let o = self.tp_sum(ctx, ctx.mul_mat(self.aw(&blk("attn_output.weight"))?, o));
-            let o = norm(o, &blk("post_attention_norm.weight"))?;
-            let attn_out = ctx.add(o, cur);
-            let f = norm(attn_out, &blk("ffn_norm.weight"))?;
-            let up = ctx.mul_mat(self.aw(&blk("ffn_up.weight"))?, f);
-            let gate = ctx.mul_mat(self.aw(&blk("ffn_gate.weight"))?, f);
-            let f = self.tp_sum(
-                ctx,
-                ctx.mul_mat(self.aw(&blk("ffn_down.weight"))?, ctx.geglu_split(gate, up)),
+            let embd = self.aw("token_embd.weight")?;
+            let logits = ctx.mul_mat(embd, cur);
+            let argmax = crate::model::cluster_select::argmax_of(ctx, logits, embd).as_output();
+            let probs = ctx.soft_max(logits);
+            let pmax = ctx.get_rows(
+                ctx.reshape_3d(probs, 1, hp.n_vocab, n_out),
+                ctx.reshape_2d(argmax, 1, n_out),
             );
-            let f = norm(f, &blk("post_ffw_norm.weight"))?;
-            cur = ctx.mul(
-                ctx.add(f, attn_out),
-                self.aw(&blk("layer_output_scale.weight"))?,
-            );
+            let pmax = ctx.reshape_1d(pmax, n_out).as_output();
+            let h_out = ctx
+                .mul_mat(self.aw("nextn.post_projection.weight")?, cur)
+                .as_output();
+            {
+                let mut graph = pass.graph.borrow_mut();
+                graph.expand(h_out);
+                graph.expand(argmax);
+                graph.expand(pmax);
+            }
+            if j == 0 {
+                first = Some((logits, argmax, pmax, h_out));
+            } else {
+                more.push([argmax, pmax, h_out]);
+            }
+            (tokens, h_in) = (argmax, h_out);
         }
-        let cur = norm(cur, "output_norm.weight")?;
-
-        let mut graph = pass.graph.into_inner();
-        if n_out == 0 {
-            graph.expand(cur);
+        let graph = pass.graph.into_inner();
+        let Some((logits, argmax, pmax, h_out)) = first else {
             return Ok((
                 graph,
                 MtpGraph {
@@ -267,27 +327,9 @@ impl Model {
                     pmax: None,
                     h_out: None,
                 },
+                more,
             ));
-        }
-        let cur = match inputs.out_rows {
-            Some(rows) => ctx.get_rows(cur, rows),
-            None => cur,
         };
-        let embd = self.aw("token_embd.weight")?;
-        let logits = ctx.mul_mat(embd, cur);
-        let argmax = crate::model::cluster_select::argmax_of(ctx, logits, embd).as_output();
-        let probs = ctx.soft_max(logits);
-        let pmax = ctx.get_rows(
-            ctx.reshape_3d(probs, 1, hp.n_vocab, n_out),
-            ctx.reshape_2d(argmax, 1, n_out),
-        );
-        let pmax = ctx.reshape_1d(pmax, n_out).as_output();
-        let h_out = ctx
-            .mul_mat(self.aw("nextn.post_projection.weight")?, cur)
-            .as_output();
-        graph.expand(h_out);
-        graph.expand(argmax);
-        graph.expand(pmax);
         inputs.logits = Some(logits);
         inputs.argmax = Some(argmax);
         Ok((
@@ -298,6 +340,7 @@ impl Model {
                 pmax: Some(pmax),
                 h_out: Some(h_out),
             },
+            more,
         ))
     }
 }

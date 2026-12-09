@@ -494,6 +494,9 @@ pub struct Switches {
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
+    /// One sequence's MTP draft round as one graph
+    /// ([`crate::model::core::Executor::set_mtp_round`]; off by default).
+    pub mtp_round: Option<bool>,
     /// The most rows of an MTP draft pass queued before the host has the last pass's picks
     /// ([`crate::model::core::Executor::set_mtp_pipe_rows`]; 0, off, by default).
     pub mtp_pipe_rows: Option<usize>,

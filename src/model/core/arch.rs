@@ -498,6 +498,27 @@ pub trait Arch: Debug + Send + Sync + Any {
         )))
     }
 
+    /// Whether [`Self::build_mtp_round`] builds rounds.
+    fn mtp_round(&self) -> bool {
+        false
+    }
+
+    /// Builds `k` MTP passes over `shape` as one graph, each further pass fed the pass
+    /// before's pick and output residual (see [`Model::build_mtp_round`]); `None` where the
+    /// head has no such round.
+    #[allow(clippy::type_complexity)]
+    fn build_mtp_round<'a>(
+        &self,
+        _m: &'a Model,
+        _ctx: &'a Context,
+        _kv: &'a KvPool,
+        _rec: &'a StatePool,
+        _shape: &'a [GroupShape],
+        _k: usize,
+    ) -> Option<Result<(Graph<'a>, MtpGraph<'a>, Vec<[Tensor<'a>; 3]>), ModelError>> {
+        None
+    }
+
     /// Builds one MTP pass over `shape` (see [`Model::build_mtp`]).
     fn build_mtp<'a>(
         &self,

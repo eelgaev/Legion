@@ -851,6 +851,26 @@ impl MtpDrafter {
                     .collect(),
                 verify: false,
             };
+            // One sequence's whole round as one graph where it can (`--mtp-round`, #1361):
+            // the same passes, the drafts taken as below.
+            if let [(i, _, _)] = live[..] {
+                let room = batch[i].max.saturating_sub(batch[i].out.tokens.len());
+                let groups = std::slice::from_ref(&group);
+                if exec.mtp_round_fits(groups, room) {
+                    let outs = exec
+                        .mtp_round(groups, &h, room)
+                        .map_err(|e| e.to_string())?;
+                    let picks = outs.iter().map(|o| (o.argmax[0], o.pmax[0]));
+                    let (drafts, ran) = crate::model::core::round_drafts(picks, self.p_min, room);
+                    passes += ran;
+                    let r = &mut batch[i];
+                    for (t, p) in drafts {
+                        r.out.tokens.push(t);
+                        r.out.confidence.push(p);
+                    }
+                    break;
+                }
+            }
             let out = exec.mtp_step(&[group], &h).map_err(|e| e.to_string())?;
             passes += 1;
             let mut next = Vec::new();

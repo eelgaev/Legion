@@ -103,4 +103,20 @@ impl Model {
     ) -> Result<(Graph<'a>, MtpGraph<'a>), ModelError> {
         self.hp.arch.build_mtp(self, ctx, kv, rec, shape)
     }
+
+    /// `k` MTP passes over `shape` as one graph (#1361): the first as [`Self::build_mtp`]'s,
+    /// each further one fed the pass before's pick and output residual at the same positions,
+    /// with per further pass its `[argmax, pmax, h_out]` outputs. `None` where the
+    /// architecture has no such round ([`Arch::build_mtp_round`]).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn build_mtp_round<'a>(
+        &'a self,
+        ctx: &'a Context,
+        kv: &'a KvPool,
+        rec: &'a StatePool,
+        shape: &'a [GroupShape],
+        k: usize,
+    ) -> Option<Result<(Graph<'a>, MtpGraph<'a>, Vec<[Tensor<'a>; 3]>), ModelError>> {
+        self.hp.arch.build_mtp_round(self, ctx, kv, rec, shape, k)
+    }
 }
