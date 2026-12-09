@@ -25,10 +25,10 @@
 //! not buy a deep, expensive step.
 //!
 //! A shape's first step includes building its graph (on a GB10, 62-78 ms against 46-70 ms
-//! steady, #1366). A depth whose shape has been timed only once is chosen once more before the
-//! policy moves on (climbs, drops or probes), so every depth it compares is priced from a
-//! steady step: otherwise the climb's build timings stick to the shallow shapes, and the depth
-//! it climbed to, the only one timed again, looks cheapest.
+//! steady, #1366). The first depth and each depth the policy climbs to are chosen once more
+//! when their shape has been timed only once, before the policy moves on, so the climb
+//! compares steady steps: otherwise its build timings stick to the shallow shapes, and the
+//! depth it climbed to, the only one timed again, looks cheapest. Probes are not repeated.
 //!
 //! Step and pass costs grow with the context (attention reads every cached key): they are
 //! kept per context bucket ([`DepthModel::set_context`]: under 4K positions, then doubling),
@@ -202,8 +202,9 @@ pub struct DepthModel {
     active: usize,
     /// The last depth chosen by throughput (not a probe).
     current: Option<usize>,
-    /// The depth chosen last and the verify shape (rows) it was chosen for: if that shape's
-    /// only timing is the step just taken (which built its graph), it is chosen once more.
+    /// The first depth or the depth just climbed to, and the verify shape (rows) it was chosen
+    /// for: if that shape's only timing is the step just taken (which built its graph), it is
+    /// chosen once more.
     retime: Option<(usize, usize)>,
     choices: usize,
     calibration: Calibration,
@@ -406,7 +407,12 @@ impl DepthModel {
         } else {
             best
         };
-        self.retime = Some((k, b * (1 + k)));
+        // Only a climb's new depth: a probe keeps its single step (a neighbour priced at its
+        // build stays dear until the next probe of it, which the policy relies on at 8 users,
+        // where re-timed probes led it into deeper steps that did not pay).
+        if best > cur && k == best {
+            self.retime = Some((k, b * (1 + k)));
+        }
         k
     }
 
