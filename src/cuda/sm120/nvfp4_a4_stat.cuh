@@ -15,7 +15,8 @@
 // bank groups; the scale words block-major, a block's tokens side by side), then walks all the
 // expert's row tiles over them, streaming only the weights: a producer warp (warp 8) issues one
 // TMA box per weight operand and stage (128 rows, or the gate's and the up weight's 64, of KB
-// blocks as stored, LDW bytes a row) from 2D maps over all experts' rows, into ST stages on
+// blocks as stored, LDW bytes a row) from 2D maps over all experts' rows (KB 4; at KB 2 it and
+// three copy warps copy the rows 8 bytes at a time instead, see tma_w), into ST stages on
 // full / empty mbarriers, and resolves the next token tile (find_tile) into a two-slot ring of
 // the tokens' decode scales and output offsets. The 8 MMA warps copy a token tile's
 // activations in (16-byte cp.async for the codes, plain loads for the scales), then run
@@ -30,9 +31,19 @@
 // bytes) instead of the MMA layout's 2-byte stores (8 rows of a token per 16 bytes, four tokens
 // per instruction). The same values at the same places.
 namespace a4a {
-constexpr int MI = 2, WN = 2, BM = 128, WARPS = 8, THREADS = (WARPS + 1) * 32;
-// A weight row's KB blocks as stored, rounded up to whole 16-byte pieces (a TMA box's row; KB 2
-// reads 8 bytes of the next block, or zeros past the row).
+constexpr int MI = 2, WN = 2, BM = 128, WARPS = 8, COPIERS = 3;
+// A stage's weight rows by TMA boxes only when a row's KB blocks are whole 16-byte pieces (KB %
+// 4 == 0): a box must start 16-byte aligned, and KB 2's 72-byte steps are not (an illegal
+// instruction parameter on the GB10). Else the producer warp and COPIERS copy warps fill the
+// stages with 8-byte cp.async.
+template <int KB> constexpr bool tma_w() {
+    return KB * 36 % 16 == 0;
+}
+template <int KB> constexpr int threads() {
+    return (WARPS + 1 + (tma_w<KB>() ? 0 : COPIERS)) * 32;
+}
+// Shared memory bytes of a weight row's KB blocks: as stored, rounded up to 16 (80 bytes at KB
+// 2, so a fragment's eight rows g and four lanes t read 32 distinct banks).
 template <int KB> constexpr int ldw() {
     return (KB * 36 + 15) / 16 * 16;
 }
@@ -98,12 +109,15 @@ __device__ __forceinline__ void a4a_epilogue_b16(const legion_nvfp4_a4 & p, cons
 #endif
 
 template <int NT, int KB, int ST, bool GLU, bool PF, bool STG>
-__global__ void __launch_bounds__(a4a::THREADS, 1)
+__global__ void __launch_bounds__(a4a::threads<KB>(), 1)
     nvfp4_a4_grouped_stat(const legion_nvfp4_a4 p, const __grid_constant__ a4a::Maps maps) {
 #ifdef LEGION_FP4_MMA
     using namespace a4a;
     using namespace legion_tma;
     using G = Geo<NT, KB, ST, GLU, STG>;
+    constexpr bool TMAW = tma_w<KB>();
+    constexpr int NP = threads<KB>() - WARPS * 32;  // the producer's threads
+    static_assert(TMAW || KB % 2 == 0, "8-byte weight copies");
     constexpr int BN = G::BN, LDW = G::LDW, STAGE = G::STAGE, XR = BN / 32;
     constexpr int BM_OUT = GLU ? BM / 2 : BM;
     extern __shared__ __align__(128) unsigned char smem_raw[];
@@ -130,7 +144,7 @@ __global__ void __launch_bounds__(a4a::THREADS, 1)
         }
 #pragma unroll
         for (int s = 0; s < ST; s++) {
-            bar_init(full + s, 1);
+            bar_init(full + s, TMAW ? 1 : NP);
             bar_init(empty + s, WARPS);
         }
         for (int s = 0; s < 2; s++) {
@@ -141,8 +155,11 @@ __global__ void __launch_bounds__(a4a::THREADS, 1)
     }
     __syncthreads();
 
-    if (warp == WARPS) {
-        // The producer: token tile after token tile, each one's row tiles' weight stages.
+    if (warp >= WARPS) {
+        // The producer warp (warp 8; and, without TMA, the copy warps after it): token tile
+        // after token tile, each one's row tiles' weight stages.
+        const bool lead = warp == WARPS;
+        const int pt = threadIdx.x - WARPS * 32;  // 0 .. NP - 1
         int64_t gstep = 0;
         const int64_t row_bytes = nblk * 36;
         auto prefetch_rows = [&](int e, int64_t m0) {
@@ -158,46 +175,58 @@ __global__ void __launch_bounds__(a4a::THREADS, 1)
         for (int it = 0;; it++) {
             const int64_t tl = blockIdx.x + (int64_t) it * gridDim.x;
             const int slot = it & 1;
-            int e = -1, first = 0, count = 0;
-            const bool more = tl < p.tiles_n && find_tile(p.plan, p.n_expert, BN, (int) tl, lane, e, first, count);
-            if (it >= 2) {
-                bar_wait(meta_empty + slot, (uint32_t) ((it >> 1) - 1) & 1);
-            }
-            if (!more) {
-                if (lane == 0) {
-                    info[slot][0] = -1;
-                    bar_arrive(meta_full + slot);
+            int e = -1;
+            if (lead) {
+                int first = 0, count = 0;
+                const bool more = tl < p.tiles_n && find_tile(p.plan, p.n_expert, BN, (int) tl, lane, e, first, count);
+                if (it >= 2) {
+                    bar_wait(meta_empty + slot, (uint32_t) ((it >> 1) - 1) & 1);
                 }
-                break;
-            }
+                if (!more) {
+                    if (lane == 0) {
+                        info[slot][0] = -1;
+                        bar_arrive(meta_full + slot);
+                    }
+                    break;
+                }
 #pragma unroll
-            for (int h = 0; h < XR; h++) {
-                const int i = lane + 32 * h;
-                if (i < count) {
-                    const int q = p.plan[p.n_expert + 1 + first + i];  // token * n_used + slot
-                    const int tk = q / p.n_used, sl = q % p.n_used;
-                    const int xr = tk * p.n_x + (p.n_x == 1 ? 0 : sl);
-                    x_rows[slot][i] = xr;
-                    x_dec[slot][i] = p.pw ? p.xd[xr] * p.pw[q] : p.xd[xr];
-                    d_off[slot][i] = (int64_t) q * p.m;
-                } else {
-                    x_rows[slot][i] = -1;
-                    x_dec[slot][i] = 0.0f;
-                    d_off[slot][i] = 0;
+                for (int h = 0; h < XR; h++) {
+                    const int i = lane + 32 * h;
+                    if (i < count) {
+                        const int q = p.plan[p.n_expert + 1 + first + i];  // token * n_used + slot
+                        const int tk = q / p.n_used, sl = q % p.n_used;
+                        const int xr = tk * p.n_x + (p.n_x == 1 ? 0 : sl);
+                        x_rows[slot][i] = xr;
+                        x_dec[slot][i] = p.pw ? p.xd[xr] * p.pw[q] : p.xd[xr];
+                        d_off[slot][i] = (int64_t) q * p.m;
+                    } else {
+                        x_rows[slot][i] = -1;
+                        x_dec[slot][i] = 0.0f;
+                        d_off[slot][i] = 0;
+                    }
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    info[slot][0] = e;
+                    info[slot][1] = count;
+                    bar_arrive(meta_full + slot);  // releases the writes above
+                }
+            } else {
+                // A copy warp: the lead's token tile.
+                bar_wait(meta_full + slot, (uint32_t) (it >> 1) & 1);
+                e = info[slot][0];
+                if (e < 0) {
+                    break;
                 }
             }
-            __syncwarp();
-            if (lane == 0) {
-                info[slot][0] = e;
-                info[slot][1] = count;
-                bar_arrive(meta_full + slot);  // releases the writes above
-            }
-            if (PF) {
+            if (PF && lead) {
                 prefetch_rows(e, 0);
             }
+            const uint8_t * we = p.w + (int64_t) e * p.w_e;
+            const uint8_t * we2 = GLU ? p.w2 + (int64_t) e * p.w_e : we;
             for (int rt = 0; rt < p.tiles_m; rt++) {
                 const int64_t m0 = (int64_t) rt * BM_OUT;
-                if (PF && rt + 1 < p.tiles_m) {
+                if (PF && lead && rt + 1 < p.tiles_m) {
                     prefetch_rows(e, m0 + BM_OUT);
                 }
                 const int row0 = (int) ((int64_t) e * p.m + m0);  // in the maps' rows of all experts
@@ -206,17 +235,32 @@ __global__ void __launch_bounds__(a4a::THREADS, 1)
                     if (gstep >= ST) {
                         bar_wait(empty + stage, (uint32_t) (gstep / ST - 1) & 1);
                     }
-                    if (lane == 0) {
-                        unsigned char * s = smem + stage * STAGE;
-                        // The MMA warps' reads of the stage (generic proxy) before the copies' writes.
-                        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-                        bar_expect_tx(full + stage, (uint32_t) STAGE);
-                        tma_2d(s, &maps.w, (int) (step * KB * 36), row0, full + stage);
-                        if (GLU) {
-                            tma_2d(s + BM / 2 * LDW, &maps.w2, (int) (step * KB * 36), row0, full + stage);
+                    unsigned char * s = smem + stage * STAGE;
+                    if (TMAW) {
+                        if (lane == 0) {
+                            // The MMA warps' reads of the stage (generic proxy) before the copies' writes.
+                            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                            bar_expect_tx(full + stage, (uint32_t) STAGE);
+                            tma_2d(s, &maps.w, (int) (step * KB * 36), row0, full + stage);
+                            if (GLU) {
+                                tma_2d(s + BM / 2 * LDW, &maps.w2, (int) (step * KB * 36), row0, full + stage);
+                            }
                         }
+                        __syncwarp();
+                    } else {
+                        // 8-byte cp.async of the rows' KB blocks as stored (rows past m zero-filled),
+                        // each thread's completing on the stage's barrier.
+                        constexpr int PER = KB * 36 / 8;
+                        for (int c = pt; c < BM * PER; c += NP) {
+                            const int r = c / PER, wd = c % PER;
+                            const int64_t row = GLU ? m0 + r % (BM / 2) : m0 + r;
+                            const uint8_t * wt = GLU && r >= BM / 2 ? we2 : we;
+                            const bool ok = row < p.m;
+                            cp_async8(s + r * LDW + wd * 8, ok ? wt + row * p.w_ld + step * (KB * 36) + wd * 8 : p.w, ok);
+                        }
+                        asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(saddr(full + stage))
+                                     : "memory");
                     }
-                    __syncwarp();
                 }
             }
         }
@@ -421,7 +465,7 @@ template <int NT, int KB, int ST, bool PF, bool STG> int grouped_stat(const legi
     const bool stg = STG && p.act == 2 && p.m % bm_out == 0 && p.m % 8 == 0 && ((uintptr_t) p.dst & 15) == 0;
     auto go = [&](auto kernel) {
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        kernel<<<grid, a4a::THREADS, (size_t) smem, st>>>(p, maps);
+        kernel<<<grid, a4a::threads<KB>(), (size_t) smem, st>>>(p, maps);
     };
     if (glu) {
         stg ? go(nvfp4_a4_grouped_stat<NT, KB, ST, true, PF, STG>) : go(nvfp4_a4_grouped_stat<NT, KB, ST, true, PF, false>);
