@@ -922,6 +922,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// 13.4 -> 13.6, prefill unchanged (#748). Q8_0 mixers (the GGUF) take the op either way.
     #[arg(long, help_heading = HEADING)]
     hc_mix_bf16: bool,
+    /// qwen4exp, CUDA: steps of up to 8 tokens also run the hyper-connection mixer as Legion's
+    /// one op when its inject matrix is Q8_0 (GGUF files that store `hc_*_down_inject` as one
+    /// merged weight, e.g. Qwen4-35B-A3B's), instead of ggml's chain (the default, which runs
+    /// the down and inject rows as one matmul). The op sums in another order than ggml's
+    /// matvecs, so greedy output changes by rounding.
+    #[arg(long, help_heading = HEADING)]
+    hc_mix_q8_inject: bool,
     /// qwen4exp, CUDA, the hyper-connection mixer op's V100 Q8_0 kernels: which weights the
     /// kernel before their reader fetches into L2 while it runs, so the reader finds them there
     /// instead of in DRAM. `down`: extra CTAs of the norm read the down matrix (3.5 MB on
@@ -1782,6 +1789,7 @@ impl SwitchArgs {
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),
             hc_mix_bf16: self.hc_mix_bf16.then_some(true),
+            hc_mix_q8_inject: self.hc_mix_q8_inject.then_some(true),
             hc_l2_prefetch: self.hc_l2_prefetch,
             hc_norm_regs: self.no_hc_norm_regs.then_some(false),
             hc_down_split: self.no_hc_down_split.then_some(false),

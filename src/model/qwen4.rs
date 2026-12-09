@@ -1067,6 +1067,16 @@ impl Model {
                 )
             };
             let xn = ctx.reshape_2d(xn, e * hc.n, n);
+            // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
+            // matmul of the weight they were split from, each part's rows with its own bits.
+            if inject
+                && let Some(&[lo, inj]) = self
+                    .mm_merged(ctx, &[w("down")?, w("inject")?], xn, None)
+                    .as_deref()
+            {
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, Some(inj)));
+            }
             let inject = if inject {
                 Some(ctx.mul_mat(w("inject")?, xn))
             } else {
