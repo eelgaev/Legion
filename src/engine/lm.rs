@@ -2168,7 +2168,7 @@ fn fit_tp_cache(
         };
         if host > 0 {
             if device == 0 || device + host < ctx_blocks {
-                return Err(LoadError::Device(format!(
+                return Err(LoadError::NoRoom(format!(
                     "--kv-host-tokens {}: with the {} tokens the GPUs hold next to {} MiB of \
                      compute buffers per GPU, that is short of the {asked}-token context",
                     host * KV_BLOCK,
@@ -5289,8 +5289,10 @@ impl LmEngine {
                 }
                 Ok(exec)
             })
+            // A capacity failure: NoRoom, so a GPU vision tower can move to the CPU and the
+            // load retry (#1217).
             .map_err(|e| {
-                LoadError::Device(format!(
+                LoadError::NoRoom(format!(
                     "cannot allocate the decode state ({n_blocks} KV blocks, {max_seqs} sequences) \
                  on {}: {e}",
                     buft.name()
