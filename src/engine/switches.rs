@@ -233,6 +233,10 @@ pub struct Switches {
     /// The routed experts' W4A4 GEMMs of prompt steps on activation-stationary token tiles
     /// ([`crate::model::nvfp4_a4::set_expert_stationary`]; off by default).
     pub nvfp4_a4_expert_stationary: Option<bool>,
+    /// The routed experts' fused gate/up W4A4 GEMMs of prompt steps on 32-pair
+    /// activation-stationary token tiles, quantizing BF16 rows for the down GEMM
+    /// ([`crate::model::nvfp4_a4::set_gateup_stationary`]; off by default).
+    pub nvfp4_a4_gateup_stationary: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -778,6 +782,10 @@ impl Switches {
         set(
             self.nvfp4_a4_expert_stationary,
             crate::model::nvfp4_a4::set_expert_stationary,
+        );
+        set(
+            self.nvfp4_a4_gateup_stationary,
+            crate::model::nvfp4_a4::set_gateup_stationary,
         );
         set(
             self.moe_pad_remap,

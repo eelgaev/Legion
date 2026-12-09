@@ -22,6 +22,8 @@ enum Op {
     ChainA16Bf16,
     ChainA4,
     ChainA4Bf16,
+    /// ChainA4Bf16 with the SwiGLU's rows quantized for the down GEMM by the SwiGLU's node.
+    ChainA4Q,
 }
 
 struct Arm {
@@ -47,6 +49,7 @@ impl Arm {
             Op::ChainA16Bf16 => "w4a16 layer b16",
             Op::ChainA4 => "a4 layer",
             Op::ChainA4Bf16 => "a4 layer b16",
+            Op::ChainA4Q => "a4 layer b16q",
         };
         let mut s = op.to_string();
         if self.tile != 0 {
@@ -141,7 +144,13 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
             probe: 0,
         },
     ];
-    for op in [Op::Glu, Op::Down, Op::DownBf16, Op::ChainA4Bf16] {
+    for op in [
+        Op::Glu,
+        Op::Down,
+        Op::DownBf16,
+        Op::ChainA4Bf16,
+        Op::ChainA4Q,
+    ] {
         for &t in &args.tiles {
             arms.push(Arm {
                 op,
@@ -149,7 +158,7 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                 probe: 0,
             });
         }
-        if matches!(op, Op::DownBf16 | Op::ChainA4Bf16) {
+        if matches!(op, Op::DownBf16 | Op::ChainA4Bf16 | Op::ChainA4Q) {
             continue;
         }
         for &p in &args.probes {
@@ -252,6 +261,10 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                                 a4::mul_mat_id(&ctx, ds[l], act, id, s)
                             }
                         }
+                        Op::ChainA4Q => {
+                            let act = a4::swiglu_id_quantized(&ctx, gs[l], us[l], x, id, s, s);
+                            a4::mul_mat_id_quantized(&ctx, ds[l], act, id, s, a16::Act::Bf16)
+                        }
                     }
                     .as_output();
                     graph.expand(out);
@@ -266,7 +279,8 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                     | Op::ChainA16
                     | Op::ChainA16Bf16
                     | Op::ChainA4
-                    | Op::ChainA4Bf16 => x.set_f32(&xs),
+                    | Op::ChainA4Bf16
+                    | Op::ChainA4Q => x.set_f32(&xs),
                     Op::A16Down => ab.set_bytes(&bf16),
                     _ => a.set_f32(&acts),
                 }
@@ -288,13 +302,13 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                     Op::Glu => Some(0),
                     Op::Down => Some(1),
                     Op::DownBf16 => Some(2),
-                    Op::ChainA4Bf16 => Some(3),
+                    Op::ChainA4Bf16 | Op::ChainA4Q => Some(3),
                     _ => None,
                 };
                 if let (0, 0, Some(ri)) = (round, arm.probe, checked) {
                     let got: Vec<u8> = outs[0].bytes();
                     let r = &mut reference[ri];
-                    if arm.tile == 0 {
+                    if arm.tile == 0 && arm.op != Op::ChainA4Q {
                         *r = got;
                         bits[ai] = "ref".into();
                     } else {
@@ -324,7 +338,11 @@ pub fn run(spec: &str, args: &Nvfp4A4BenchArgs) -> anyhow::Result<()> {
                 * (k * m) as f64
                 * match arm.op {
                     Op::A16Glu | Op::Glu => 2.0,
-                    Op::ChainA16 | Op::ChainA16Bf16 | Op::ChainA4 | Op::ChainA4Bf16 => 3.0,
+                    Op::ChainA16
+                    | Op::ChainA16Bf16
+                    | Op::ChainA4
+                    | Op::ChainA4Bf16
+                    | Op::ChainA4Q => 3.0,
                     Op::QuantX | Op::QuantA => 0.0,
                     _ => 1.0,
                 };

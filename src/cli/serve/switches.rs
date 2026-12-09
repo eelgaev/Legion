@@ -615,6 +615,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// 256, unaligned rows, activations over the shared memory) keep the default kernel.
     #[arg(long, help_heading = HEADING)]
     nvfp4_a4_expert_stationary: bool,
+    /// CUDA, `--nvfp4-a4 experts` on compute capability 12.x (GB10, RTX 50), prompt steps with
+    /// 128+ pairs per expert: the routed experts' fused gate/up W4A4 GEMM keeps each 32-pair
+    /// token tile's activations in shared memory and walks all of its expert's row tiles over
+    /// them (one persistent CTA per SM, three weight stages streamed by bulk tensor copies). With
+    /// --nvfp4-expert-rows-bf16 the same kernel also quantizes each pair's finished BF16 row
+    /// for the down GEMM, which then skips its own quantization pass. The same sums and the
+    /// same codes: output does not change.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_a4_gateup_stationary: bool,
     /// qwen4exp speculative verify steps with NVFP4 routed experts on Legion's kernels: read
     /// the experts of the padding rows too (the rows after a sequence's drafts that fill every
     /// sequence up to the step's shape; nothing reads their output), instead of routing their
@@ -1746,6 +1755,7 @@ impl SwitchArgs {
             nvfp4_expert_mv_split: self.nvfp4_expert_mv_split,
             nvfp4_expert_rows_bf16: self.nvfp4_expert_rows_bf16.then_some(true),
             nvfp4_a4_expert_stationary: self.nvfp4_a4_expert_stationary.then_some(true),
+            nvfp4_a4_gateup_stationary: self.nvfp4_a4_gateup_stationary.then_some(true),
             moe_pad_remap: self.no_moe_pad_remap.then_some(false),
             moe_pad_remap_tiered: self.moe_pad_remap_tiered.then_some(true),
             moe_pad_remap_probe: self.moe_pad_remap_probe,

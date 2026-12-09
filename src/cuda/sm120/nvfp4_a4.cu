@@ -76,6 +76,15 @@ struct legion_nvfp4_a4 {
     // tiles 2 and 4 (legion nvfp4-a4-bench; not the GEMM's outputs). Bits 12-14: the grouped
     // 16-byte-copy GEMM's probes (nvfp4_a4_gemm's DIAG 1, 2, 4 or 5; the bench only).
     int32_t variant;
+    // The grouped SwiGLU with BF16 out (act 2) on the activation-stationary tile, qq set (#1375):
+    // each pair's finished row is also quantized as legion_nvfp4_a4_quant_launch quantizes the
+    // BF16 rows (the same codes, scales and decode scale) into codes qq (rows of q_ld bytes),
+    // scales qs (rows of s_ld bytes) and decode scales qd, row = the pair (token * n_used + slot).
+    // The other kernels ignore it.
+    uint8_t * qq;
+    uint8_t * qs;
+    float * qd;
+    int64_t q_ld, s_ld;
 };
 
 // Quantizes `rows` rows of k (F32 if x_bf16 is 0, else BF16; x_ld elements apart) to the layout
@@ -123,7 +132,9 @@ struct legion_nvfp4_a4_sum {
 // LEGION_NVFP4_A4_STAT | 4 (grouped only, #1375): activation-stationary token tiles of 64 pairs
 // (nvfp4_a4_grouped_stat: a CTA keeps a token tile's activations in shared memory and walks all
 // its expert's row tiles over them; the same bits); -1 where its weights, k or shared memory do
-// not fit it. Bits 12-14 pick variants for legion nvfp4-a4-bench.
+// not fit it. Bits 12-14 pick variants for legion nvfp4-a4-bench. LEGION_NVFP4_A4_STAT | 2: the
+// fused SwiGLU's 32-pair stationary tile (a plain GEMM takes | 4's), which with qq set also
+// quantizes the rows for the down GEMM.
 #define LEGION_NVFP4_A4_STAT 0x800
 int legion_nvfp4_a4_gemm_launch(const legion_nvfp4_a4 * p, int nt, void * stream);
 
@@ -1640,6 +1651,9 @@ int legion_nvfp4_a4_gemm_launch(const legion_nvfp4_a4 * p, int nt, void * stream
     const cudaStream_t st = (cudaStream_t) stream;
     if ((nt & ~0x7000) == (LEGION_NVFP4_A4_STAT | 4)) {
         return grouped_stat_pick(*p, nt, st);
+    }
+    if ((nt & ~0x7000) == (LEGION_NVFP4_A4_STAT | 2)) {
+        return grouped_stat_pick32(*p, nt, st);
     }
     switch (nt) {
         case LEGION_NVFP4_A4_TWO_CTAS | 4: {
