@@ -323,6 +323,14 @@ fn stages_all(real: Option<&[usize]>, il: usize, on: bool) -> bool {
     on && real.and_then(|r| r.get(il)).is_some_and(|&r| r == il)
 }
 
+/// The largest routing-gated pass ([`super::route_gate`]) of a cache gating up to `upto`
+/// tokens: none outside a short prompt's lend (`short_lent`) where only those gate
+/// (`short_only`, [`super::ResidencyConfig::route_gate_short`]). The graph's wait ops and the
+/// pass's copies both ask here, so they agree.
+fn route_gate_now(upto: usize, short_only: bool, short_lent: bool) -> usize {
+    if short_only && !short_lent { 0 } else { upto }
+}
+
 /// Each entry's row on its device (`dev_of`, by entry; `usize::MAX`: no entry): a device's
 /// entries numbered in the order its graphs run them, by model layer (`real` as in
 /// [`stages_entry`]: an expert-parallel copy takes its layer's place among the device's own
@@ -1046,6 +1054,8 @@ pub struct ExpertResidency {
     /// [`ResidencyConfig::route_gate`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     route_gate: usize,
+    /// [`ResidencyConfig::route_gate_short`].
+    route_gate_short: bool,
     /// CUDA devices idle during the passes [`Self::begin_pass`] starts ([`Self::set_idle`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     idle: Vec<usize>,
@@ -2266,6 +2276,7 @@ impl ExpertResidency {
             lend_repack: cfg.lend_repack,
             lend_spread_upto: cfg.lend_spread_upto,
             route_gate: cfg.route_gate,
+            route_gate_short: cfg.route_gate_short,
             stage_min: cfg.stage_min_tokens as i64,
             short_lend: false,
             idle: Vec::new(),
@@ -2441,7 +2452,17 @@ impl ExpertResidency {
     /// tier, its reads gated too).
     #[cfg(feature = "cuda")]
     fn gates(&self, n: usize) -> bool {
-        n <= self.route_gate && self.stage_pieces == 0
+        n <= self.gate_upto() && self.stage_pieces == 0
+    }
+
+    /// The largest routing-gated pass now ([`ResidencyConfig::route_gate`]): 0 outside a short
+    /// prompt's lend where only those gate ([`ResidencyConfig::route_gate_short`]).
+    fn gate_upto(&self) -> usize {
+        route_gate_now(
+            self.route_gate,
+            self.route_gate_short,
+            self.short_lend && self.lent.is_some(),
+        )
     }
 
     /// Device `d`'s staged layers among `ran`, in order: `(layer, row, copies)`.
@@ -2609,7 +2630,7 @@ impl ExpertResidency {
             share: self.share,
             pieces: self.stage_pieces,
             stage_min: self.stage_from(),
-            route_gate: self.route_gate,
+            route_gate: self.gate_upto(),
             short_lend: self.short_lend && self.lent.is_some(),
             host: self.host.as_deref().filter(|_| l.tier).map(|h| (h, il)),
         })

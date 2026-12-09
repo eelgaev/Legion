@@ -3,8 +3,8 @@ use std::sync::{Barrier, Mutex};
 
 use super::{
     TailGate, by_device, move_runs, per_device_thread, pick_cover, pick_parts, piece_groups,
-    plan_staging, refill_gated, refill_per_device, refill_until, run_rows, runs_of, stage_width,
-    stages_all, stages_entry, take_device,
+    plan_staging, refill_gated, refill_per_device, refill_until, route_gate_now, run_rows, runs_of,
+    stage_width, stages_all, stages_entry, take_device,
 };
 
 /// #37 round 27: the layers lent whole are refilled at once; the lent tails wait for the
@@ -601,4 +601,15 @@ fn a_lend_fills_from_ram_only_the_slots_it_keeps() {
     // A layer whose device does not stage keeps its slots whatever its mode says.
     assert_eq!(fill_below(false, Lend::Whole, 40, false), usize::MAX);
     assert_eq!(fill_below(false, Lend::Tail, 40, false), usize::MAX);
+}
+
+/// #1369: where only short prompts' lends gate (several stages), a long prompt's passes and
+/// unlent steps copy every uncached expert; one stage gates every pass up to its size.
+#[test]
+fn route_gate_only_in_short_lends_where_asked() {
+    assert_eq!(route_gate_now(8704, true, true), 8704);
+    assert_eq!(route_gate_now(8704, true, false), 0);
+    assert_eq!(route_gate_now(8704, false, false), 8704);
+    assert_eq!(route_gate_now(8704, false, true), 8704);
+    assert_eq!(route_gate_now(0, true, true), 0);
 }

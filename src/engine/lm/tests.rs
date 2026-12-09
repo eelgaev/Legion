@@ -196,6 +196,21 @@ fn short_lends_need_route_gated_steps() {
     assert_eq!(short_prompt_default(false, 1, gated), 0);
 }
 
+/// #1369: over several stages only short prompts' lends gate, on models whose short lends
+/// build an unlent step's ops, without split waits or an expert tier; one stage keeps its own
+/// gate; and short lends stay opt-in there.
+#[test]
+fn short_lends_gate_over_several_stages() {
+    assert!(short_route_gate(true, 0, 0, 2, false));
+    assert!(short_route_gate(true, 0, 0, 4, false));
+    assert!(!short_route_gate(true, 0, 0, 1, false));
+    assert!(!short_route_gate(false, 0, 0, 2, false));
+    assert!(!short_route_gate(true, 8704, 0, 2, false));
+    assert!(!short_route_gate(true, 0, 4, 2, false));
+    assert!(!short_route_gate(true, 0, 0, 2, true));
+    assert_eq!(short_prompt_default(false, 2, false), 0);
+}
+
 /// `--long-micro-even`: micro_for's count of micro-chunks, of equal size in whole KV blocks.
 #[test]
 fn even_micro_chunks_share_a_step_out() {

@@ -1160,6 +1160,7 @@ impl ModelArgs {
             lend_need: Vec::new(),
             lend_spread_upto: usize::MAX,
             route_gate: 0,
+            route_gate_short: false,
             stage_below: None,
             learn_long: !self.no_prefill_learn,
             cpu_share: legion::residency::cpu_share::CpuShareConfig {

@@ -382,6 +382,11 @@ pub struct ResidencyConfig {
     /// only the uncached experts their tokens route to. The engine sets it (one GPU with every
     /// routed expert in host memory); 0: every staged step copies every uncached expert.
     pub route_gate: usize,
+    /// Gate only the passes of a short prompt's lend
+    /// ([`experts::ExpertResidency::set_short_lend`], `--short-prompt-tokens`) with
+    /// [`Self::route_gate`]; a long prompt's passes copy every uncached expert, as before. The
+    /// engine sets it where only short lends gate (several stages, #1369).
+    pub route_gate_short: bool,
     /// Layers from this one read their experts in place during a long prompt and lend all
     /// their slots (an MTP head's; see [`experts::ExpertResidency::stage_below`]); `None`:
     /// every layer stages.
@@ -464,6 +469,7 @@ impl Default for ResidencyConfig {
             lend_need: Vec::new(),
             lend_spread_upto: usize::MAX,
             route_gate: 0,
+            route_gate_short: false,
             stage_below: None,
             learn_long: true,
             cpu_share: cpu_share::CpuShareConfig::default(),

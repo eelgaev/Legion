@@ -1646,6 +1646,24 @@ fn short_gate_steps(route_gate: usize, stage_pieces: usize, stages: usize) -> bo
     route_gate > 0 && stage_pieces == 0 && stages == 1
 }
 
+/// Whether only short prompts' lends are routing-gated (#1369,
+/// [`crate::residency::ResidencyConfig::route_gate_short`]): several stages on a model whose
+/// short lends build an unlent step's ops (`short_gate`, [`short_gate_on`]), no gate set for
+/// every pass already, no split waits (`--prefill-stage-pieces`, which the gate does not take)
+/// and no SSD or bounded host tier (`tiered`). In such a lend a step's matmuls read the uncached
+/// experts its tokens route to from VRAM copies instead of re-reading them over the link per
+/// token tile (concentrated routing, image prompts); the same kernels, so the same outputs.
+/// Short lends stay opt-in there (`--short-prompt-tokens`, [`short_prompt_default`]).
+fn short_route_gate(
+    short_gate: bool,
+    route_gate: usize,
+    stage_pieces: usize,
+    stages: usize,
+    tiered: bool,
+) -> bool {
+    short_gate && route_gate == 0 && stage_pieces == 0 && stages > 1 && !tiered
+}
+
 /// Whether short prompts' lends build an unlent step's ops over the staged copies (#37,
 /// [`crate::residency::experts::ExpertResidency::set_short_lend`]): models on the shared expert
 /// graph (not GLM-5.3-Flash's or DeepSeek's own), unless `LEGION_DEBUG_SHORT_GATE=0` (staged
@@ -4519,6 +4537,20 @@ impl LmEngine {
                 crate::residency::host_tier::slot_learn()
                     || short_gate_ram(t.plan.slots, model.hp.n_expert as usize)
             });
+        // #1369: over several stages, a short prompt's lend (`--short-prompt-tokens`) copies
+        // only the uncached experts its steps route to, as one GPU's steps do; a long prompt's
+        // passes still copy every uncached expert (`LEGION_DEBUG_ROUTE_GATE=0`: short lends
+        // copy every one too, as before).
+        if short_route_gate(
+            short_gate,
+            cfg.residency.route_gate,
+            cfg.residency.stage_pieces,
+            layout.stages.len(),
+            host_tier.is_some() || ssd_layers.is_some(),
+        ) {
+            cfg.residency.route_gate = crate::residency::route_gate::gate_upto();
+            cfg.residency.route_gate_short = true;
+        }
         let long_prompts = LongPrompts {
             short_min_tokens: Some(cfg.long_prompts.short_min_tokens.unwrap_or_else(|| {
                 short_prompt_default(glm, layout.stages.len(), short_gate && route_gated)
