@@ -270,12 +270,12 @@ fn drafts_go_on_while_the_head_is_confident_enough_to_pay_for_a_pass() {
     assert_eq!(dense.confidence_floor(&gains, 2, 0.5), MIN_CONFIDENCE);
     // Drafts at 0.2-0.3 turn out to be rejected: the floor rises above them.
     for _ in 0..40 {
-        m.record_drafts(&[0.9, 0.25], 1);
+        m.record_drafts(2, 2, &[0.9, 0.25], 1);
     }
     assert_eq!(m.confidence_floor(&gains, 2, 0.5), 0.3);
     // Only drafts up to the first rejection are judged: the third one here is not.
     let mut c = DepthModel::new(false);
-    c.record_drafts(&[0.95, 0.05, 0.05], 0);
+    c.record_drafts(3, 3, &[0.95, 0.05, 0.05], 0);
     assert_eq!(
         c.calibration.judged[9],
         PRIOR_DRAFTS * CALIBRATION_DECAY + 1.0
@@ -357,6 +357,47 @@ fn a_priced_row_raises_the_confidence_floor() {
         off.record_step(7, 60.0 + 3.0 * (1 + i % 6) as f64);
     }
     assert_eq!(off.confidence_floor(&gains, 6, 0.5), MIN_CONFIDENCE);
+}
+
+/// A shape's price follows its fill fit to the drafts the head makes under that cap: a head
+/// that stops after 2 drafts of 6 makes the 7-row shape cost what its padded steps cost, not
+/// what its steps with 1 to 6 drafts averaged.
+#[test]
+fn a_shape_is_priced_at_the_drafts_the_head_makes() {
+    let mut m = DepthModel::new(true);
+    // No fit yet: the step average.
+    steady(&mut m, 7, 70.0);
+    assert_eq!(m.verify_ms(1, 6), Some(70.0));
+    fill(&mut m, 60.0, 2.0, 30);
+    let (slope, mean) = m.buckets[0].fill[7].fit().expect("fitted");
+    assert!((slope - 2.0).abs() < 1e-6, "{slope}");
+    let step = m.step_ms(7).unwrap();
+    // Nothing known of the head yet: every draft made.
+    assert!((m.length.expected(6) - 6.0).abs() < 1e-9);
+    let full = m.verify_ms(1, 6).unwrap();
+    assert!((full - (step + 2.0 * (6.0 - mean))).abs() < 1e-9, "{full}");
+    // The head stops after 2 drafts (its confidence floor), whatever is accepted.
+    for i in 0..60 {
+        m.record_drafts(6, 2, &[], i % 3);
+    }
+    let two = m.length.expected(6);
+    assert!((two - 2.0).abs() < 0.05, "{two}");
+    let padded = m.verify_ms(1, 6).unwrap();
+    assert!(
+        (padded - (step + 2.0 * (two - mean))).abs() < 1e-9,
+        "{padded}"
+    );
+    assert!(padded < step && padded < full, "{padded} {step} {full}");
+    // Within a cap of 1 it makes its one draft; the n-gram's drafts (cap 0) teach nothing.
+    assert!((m.length.expected(1) - 1.0).abs() < 1e-3);
+    m.record_drafts(0, 6, &[], 6);
+    assert_eq!(m.length.expected(6), two);
+    // A block drafter that drafts the whole cap stays at the full shape.
+    let mut b = DraftLength::default();
+    for _ in 0..60 {
+        b.record(4, 4);
+    }
+    assert!((b.expected(4) - 4.0).abs() < 1e-9);
 }
 
 #[test]

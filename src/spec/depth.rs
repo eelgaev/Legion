@@ -44,6 +44,12 @@
 //! experts the real rows did not. A drafted row costs more than a padding row: at each shape,
 //! the step time is fitted against the rows that carry drafts ([`DepthModel::record_fill`]), and
 //! the slope is charged to every further draft next to the pass (`--spec-row-cost`, #836).
+//! The same fit prices each depth's shape at the drafts the head is expected to make under
+//! that cap ([`DepthModel::verify_ms`]), so a deep shape the head mostly pads is compared at
+//! what its padded steps cost, and the gain it is compared with counts only the drafts the
+//! head makes and the verifier accepts ([`crate::spec::adaptive::AdaptiveState::rate_at`]).
+
+use crate::spec::adaptive::MAX_GAIN_DEPTH;
 
 /// Relative weight of a new sample in the step and pass averages.
 const EWMA: f64 = 0.2;
@@ -106,6 +112,53 @@ impl Calibration {
     }
 }
 
+/// Per step that reached a draft position, the weight [`DraftLength`] keeps of what it knew.
+const LENGTH_DECAY: f32 = 0.95;
+/// Weight of [`DraftLength`]'s prior (every draft made), in steps that reached the position.
+const LENGTH_PRIOR: f32 = 2.0;
+
+/// How far the head drafts within a cap, whatever the verifier then accepts: per draft
+/// position `j` (index `j - 1`), the steps whose head made draft `j - 1` under a cap of at least
+/// `j`, and those where it made draft `j` too (its confidence floor did not stop it), decayed
+/// per such step. Starts at every draft made.
+#[derive(Debug, Clone)]
+struct DraftLength {
+    made: [f32; MAX_GAIN_DEPTH],
+    reached: [f32; MAX_GAIN_DEPTH],
+    prior: [f32; MAX_GAIN_DEPTH],
+}
+
+impl Default for DraftLength {
+    fn default() -> Self {
+        Self {
+            made: [0.0; MAX_GAIN_DEPTH],
+            reached: [0.0; MAX_GAIN_DEPTH],
+            prior: [LENGTH_PRIOR; MAX_GAIN_DEPTH],
+        }
+    }
+}
+
+impl DraftLength {
+    fn record(&mut self, cap: usize, drafted: usize) {
+        for j in 0..(drafted + 1).min(cap).min(MAX_GAIN_DEPTH) {
+            self.made[j] = LENGTH_DECAY * self.made[j] + f32::from(u8::from(j < drafted));
+            self.reached[j] = LENGTH_DECAY * self.reached[j] + 1.0;
+            self.prior[j] *= LENGTH_DECAY;
+        }
+    }
+
+    /// Expected drafts a sequence carries into a verify step under a cap of `k`.
+    fn expected(&self, k: usize) -> f64 {
+        let (mut sum, mut p) = (0.0, 1.0);
+        for j in 0..k.min(MAX_GAIN_DEPTH) {
+            let w = self.prior[j];
+            p *= ((self.made[j] + w) / (self.reached[j] + w)) as f64;
+            sum += p;
+        }
+        sum
+    }
+}
+
 /// The costs measured in one context bucket.
 #[derive(Debug, Clone, Default)]
 struct Costs {
@@ -155,6 +208,11 @@ impl Fill {
             return None;
         }
         Some(((self.xy / self.w - mx * my) / var).max(0.0))
+    }
+
+    /// The slope ([`Self::slope`]) and the mean drafted rows of the steps it was fitted on.
+    fn fit(&self) -> Option<(f64, f64)> {
+        Some((self.slope()?, self.x / self.w))
     }
 }
 
@@ -208,6 +266,7 @@ pub struct DepthModel {
     retime: Option<(usize, usize)>,
     choices: usize,
     calibration: Calibration,
+    length: DraftLength,
 }
 
 impl DepthModel {
@@ -221,6 +280,7 @@ impl DepthModel {
             retime: None,
             choices: 0,
             calibration: Calibration::default(),
+            length: DraftLength::default(),
         }
     }
 
@@ -234,9 +294,18 @@ impl DepthModel {
         }
     }
 
-    /// The head drafted `confidence.len()` tokens with these probabilities and the first
-    /// `accepted` were accepted: every draft up to the first rejected one is judged.
-    pub fn record_drafts(&mut self, confidence: &[f32], accepted: usize) {
+    /// Under a cap of `cap` (0: not the head's drafts), the drafter made `drafted` drafts, with
+    /// these probabilities when it reports them, and the first `accepted` were accepted: every
+    /// draft up to the first rejected one is judged, and the drafts made tell how far the
+    /// drafter goes within a cap ([`Self::verify_ms`] prices a shape at the drafts it carries).
+    pub fn record_drafts(
+        &mut self,
+        cap: usize,
+        drafted: usize,
+        confidence: &[f32],
+        accepted: usize,
+    ) {
+        self.length.record(cap, drafted);
         for (i, &c) in confidence.iter().enumerate().take(accepted + 1) {
             self.calibration.record(c, i < accepted);
         }
@@ -305,6 +374,24 @@ impl DepthModel {
         self.nearest(|c| predict(&c.step, rows))
     }
 
+    /// Predicted time of the verify step of `b` sequences at depth `k`: the step time of its
+    /// shape, moved along the shape's fill fit ([`Self::record_fill`]) from the drafts its
+    /// steps carried to the drafts the head is expected to make under a cap of `k`. A depth
+    /// whose drafts the head cuts short is priced with the padding it leaves, not with the
+    /// fill its shape had when it was last chosen (#1366: a deep shape timed while padded
+    /// looked cheap next to what the gain estimate expected it to carry).
+    pub fn verify_ms(&self, b: usize, k: usize) -> Option<f64> {
+        let rows = b * (1 + k);
+        let step = self.step_ms(rows)?;
+        let fit = self.nearest(|c| c.fill.get(rows).and_then(Fill::fit));
+        Some(match fit {
+            Some((slope, mean)) if k > 0 => {
+                (step + slope * (b as f64 * self.length.expected(k) - mean)).max(0.5 * step)
+            }
+            _ => step,
+        })
+    }
+
     /// Predicted time of one draft pass over `seqs` sequences (as [`Self::step_ms`]).
     pub fn pass_ms(&self, seqs: usize) -> Option<f64> {
         self.nearest(|c| predict(&c.pass, seqs))
@@ -312,7 +399,7 @@ impl DepthModel {
 
     /// `f` of the active bucket, else of the nearest bucket where it has a value (the shorter
     /// one first).
-    fn nearest(&self, f: impl Fn(&Costs) -> Option<f64>) -> Option<f64> {
+    fn nearest<T>(&self, f: impl Fn(&Costs) -> Option<T>) -> Option<T> {
         let a = self.active;
         (0..self.buckets.len()).find_map(|d| {
             let below = a
@@ -327,7 +414,7 @@ impl DepthModel {
     /// of the batch is expected to gain from a step with up to `k` drafts.
     pub fn throughput(&self, gains: &[Vec<f32>], k: usize) -> Option<f64> {
         let b = gains.len();
-        let step = self.step_ms(b * (1 + k))?;
+        let step = self.verify_ms(b, k)?;
         // Before the first draft pass, a tenth of the step (the heads are a layer or a few).
         let pass = self.pass_ms(b).unwrap_or(step / 10.0);
         let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();

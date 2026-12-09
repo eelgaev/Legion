@@ -9289,13 +9289,16 @@ impl Worker {
                 step_spec.record(verified, o.accepted);
                 crate::dashboard::hub::record_spec(verified, o.accepted);
                 // The n-gram's drafts teach the n-gram's estimates, not the head's.
-                if !seq.ngram_verified(drafts.tokens.len(), o.accepted) {
+                let head = !seq.ngram_verified(drafts.tokens.len(), o.accepted);
+                if head {
                     seq.adaptive.record(drafts.tokens.len(), o.accepted);
                     seq.adaptive
                         .record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
                 }
                 if let Some(d) = &mut self.depth {
-                    d.record_drafts(&drafts.confidence, o.accepted);
+                    // How far the head drafts: its own drafts only (cap 0 records none).
+                    let cap = if head { seq.draft_cap } else { 0 };
+                    d.record_drafts(cap, drafts.tokens.len(), &drafts.confidence, o.accepted);
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
