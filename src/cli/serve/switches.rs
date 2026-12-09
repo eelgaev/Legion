@@ -377,12 +377,24 @@ pub(in crate::cli) struct SwitchArgs {
     no_dense_mv_wide_chain: bool,
     /// Keep a MoE layer's router in steps of 1-3 tokens (decode at 1-3 sequences, MTP verify
     /// steps at one sequence, draft passes) as three launches: ggml's F32 matmul, then the top-k
-    /// and the weights ops. By default (CUDA, compute capability 9.0+) one kernel computes the
-    /// logits as ggml's mul_mat_vec_f does, and its last CTA selects the experts as the two ops
+    /// and the weights ops. By default (CUDA, compute capability 8.9 or 9.0+) one kernel computes
+    /// the logits as ggml's mul_mat_vec_f does, and its last CTA selects the experts as the two ops
     /// do: the same bits, two launches fewer per MoE layer, and on a GB10 the router's weight
     /// rows load while the kernel ahead still runs (#836). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_mv: bool,
+    /// Run that one-kernel router (see --no-router-mv) on a side stream while the shared
+    /// expert, which reads the same input, runs on the compute stream: the layer builds its
+    /// shared expert before its routed experts, and they wait for the router. The same kernels
+    /// and sums, so the same bits; only the launch order changes (#1371). The default on an RTX
+    /// 40 (compute capability 8.9, no programmatic dependent launch, so the router's launch
+    /// and ramp are hidden there); this turns it on elsewhere.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_router_side")]
+    router_side: bool,
+    /// Keep the one-kernel router on the compute stream and the shared expert after the routed
+    /// experts (see --router-side). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_router_side: bool,
     /// Keep a DeltaNet layer's BF16 alpha and beta gate projections in steps of 8 tokens (a
     /// one-user verify step) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
     /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does: the
@@ -398,9 +410,10 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     no_router_join: bool,
     /// Keep reading the MoE routers' F32 weights in decode and verify steps (1-16 tokens). By
-    /// default (CUDA, compute capability 9.0+) a router whose F32 values are all exact in BF16
-    /// (a BF16 checkpoint's router, widened to F32 by the loader or the GGUF converter) gets a
-    /// BF16 copy, which the 1-3 token router kernel and the 4-16 token F32 matmul read instead,
+    /// default (CUDA, compute capability 8.9 or 9.0+) a router whose F32 values are all exact in
+    /// BF16 (a BF16 checkpoint's router, widened to F32 by the loader or the GGUF converter) gets
+    /// a BF16 copy, which the 1-3 token router kernel and the 4-16 token F32 matmul (9.0+) read
+    /// instead,
     /// widening each value back to its F32 bits: the same bits from half the bytes (2.6 instead
     /// of 5.2 MB per layer for a 512 x 2560 router; ~126 MB more GPU memory for a 49-router
     /// model). Routers that are not exact in BF16 keep the F32 reads either way (#836). For
@@ -1720,6 +1733,11 @@ impl SwitchArgs {
                 self.dense_mv_wide_chain.then_some(true)
             },
             router_mv: self.no_router_mv.then_some(false),
+            router_side: if self.router_side {
+                Some(true)
+            } else {
+                self.no_router_side.then_some(false)
+            },
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
