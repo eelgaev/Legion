@@ -97,7 +97,15 @@ struct legion_nvfp4_mm {
     // 2- or 4-byte stores, as before. The grouped SwiGLU GEMM's tiles of 64 and 128 tokens
     // (variants 31 and 41) the same, EPI_CS with EPI_WIDE only. Other tiles ignore it.
     int32_t wst;
+    // nvfp4_gemm's L2 eviction priorities (#1375, legion nvfp4-gemm-bench only; cache hints,
+    // the same sums). Bit 0 (NVFP4_L2_W_FIRST, sm_90+): the weights' L2 prefetch evict-first;
+    // bit 1 (NVFP4_L2_X_LAST): the activation copies evict-last. Neither was faster on a GB10.
+    // (The weight copies take no hint: their partial 16-byte cp.async with an L2::cache_hint
+    // faults with an illegal instruction parameter on sm_121.) 0: no hints, as before.
+    int32_t l2;
 };
+#define NVFP4_L2_W_FIRST 1
+#define NVFP4_L2_X_LAST 2
 
 // The GEMM: tiles_m * tiles_n CTAs of 256 threads; mi = 1 or 2 (128 * mi rows), nt = 1, 2, 4,
 // 8 or 16 (8 * nt tokens). Needs k % 64 == 0 and x_ld % 8 == 0. variant: stages * 10 + CTAs
@@ -236,6 +244,30 @@ __device__ __forceinline__ void cp_async16_n(void * s, const void * g, int bytes
     } else {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a), "l"(g), "r"(bytes));
     }
+}
+
+// cp_async16_n (.cg) with an L2 eviction policy (#1375, legion_nvfp4_mm::l2): whole words or
+// none only (bytes 16 or 0; fewer faults on sm_121).
+__device__ __forceinline__ void cp_async16_n_pol(void * s, const void * g, int bytes, uint64_t pol) {
+    const uint32_t a = (uint32_t) __cvta_generic_to_shared(s);
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(a), "l"(g), "r"(bytes),
+                 "l"(pol));
+}
+
+// A policy of the given L2 priority for all of an access (createpolicy, sm_80+).
+__device__ __forceinline__ uint64_t l2_evict_first() {
+    uint64_t pol = 0;
+#if __CUDA_ARCH__ >= 800
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+#endif
+    return pol;
+}
+__device__ __forceinline__ uint64_t l2_evict_last() {
+    uint64_t pol = 0;
+#if __CUDA_ARCH__ >= 800
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
+#endif
+    return pol;
 }
 
 // A UE4M3 sub-block scale times 2^116 as a BF16 pair (ggml: sign ignored, 0x7f is 0).
@@ -511,6 +543,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         n_tok = tile_tokens;
     }
     const int64_t steps = DIAG & DIAG_NOK ? 0 : p.k / BK;
+    // p.l2 (#1375): the copies' L2 eviction priorities (hints only).
+    const bool w_pf = (p.l2 & NVFP4_L2_W_FIRST) != 0, x_last = (p.l2 & NVFP4_L2_X_LAST) != 0;
+    const uint64_t w_pol = w_pf ? l2_evict_first() : 0, x_pol = x_last ? l2_evict_last() : 0;
 
     // Shared row r's weight row (rows past m: row 0, never stored).
     auto row_src = [&](int r) -> const uint8_t * {
@@ -545,7 +580,11 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
                 const int t = c / 8, col = c % 8 * 8;
                 const bool ok = t < n_tok;
                 const int64_t off = !ok ? 0 : GROUPED ? x_off[t] : (n0 + t) * p.x_ld;
-                cp_async16<(DIAG & DIAG_CAX) != 0>(xs + t * LDX + col, p.x + off + step * BK + col, ok);
+                if (!(DIAG & DIAG_CAX) && x_last) {
+                    cp_async16_n_pol(xs + t * LDX + col, p.x + off + step * BK + col, ok ? 16 : 0, x_pol);
+                } else {
+                    cp_async16<(DIAG & DIAG_CAX) != 0>(xs + t * LDX + col, p.x + off + step * BK + col, ok);
+                }
             }
         }
     };
@@ -575,8 +614,13 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
                 const uintptr_t a = (uintptr_t) (wt + row * p.w_ld + step * 36);
                 const uintptr_t e = a + min((int64_t) PF, steps - step) * 36;
                 const uintptr_t a16 = a & ~(uintptr_t) 15;
-                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a16),
-                             "r"((uint32_t) ((e - a16 + 15) & ~(uintptr_t) 15)));
+                const uint32_t len = (uint32_t) ((e - a16 + 15) & ~(uintptr_t) 15);
+                if (w_pf) {
+                    asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;\n" ::"l"(a16), "r"(len),
+                                 "l"(w_pol));
+                } else {
+                    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a16), "r"(len));
+                }
             }
         }
 #endif

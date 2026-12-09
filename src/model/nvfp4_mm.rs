@@ -1863,6 +1863,15 @@ pub fn grouped_glu_wst(nt: i32, tune: GemmTune) -> i32 {
     }
 }
 
+/// `legion_nvfp4_mm::l2` bit 0 (`legion nvfp4-gemm-bench` only, #1375): a grouped GEMM's weight
+/// L2 prefetch evict-first. Hints only: the same sums. On a DGX Spark (GB10) at Qwen4-35B-A3B's
+/// expert shape no faster than none (the weight copies themselves take no cache hint there: a
+/// `cp.async` of fewer than 16 bytes with one faults on sm_121).
+pub const L2_W_FIRST: i32 = 1;
+/// `legion_nvfp4_mm::l2` bit 1 (bench only): the activation copies evict-last (the lines keep
+/// that priority past the kernel). No faster than none on a GB10 either.
+pub const L2_X_LAST: i32 = 2;
+
 #[cfg(feature = "cuda")]
 mod cuda {
     use std::os::raw::c_void;
@@ -1900,6 +1909,7 @@ mod cuda {
         unread_skips: i32,
         xpf: i32,
         wst: i32,
+        l2: i32,
     }
 
     /// `Params::sel_lo`, `sel_hi` for every expert.
@@ -2018,6 +2028,10 @@ mod cuda {
             }
             _ => 0,
         });
+        p.l2 = match kernel {
+            Kernel::Gemm { .. } if !p.plan.is_null() => forced_l2().unwrap_or(0),
+            _ => 0,
+        };
         // SAFETY: parameters checked by the callers; the node's stream.
         let code = unsafe {
             match kernel {
@@ -2068,6 +2082,16 @@ mod cuda {
 
     pub(super) fn forced_wst() -> Option<i32> {
         match FORCED_WST.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v as i32 - 1),
+        }
+    }
+
+    /// [`super::force_gemm_l2`]'s L2 priorities plus one (0: none forced).
+    pub(super) static FORCED_L2: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn forced_l2() -> Option<i32> {
+        match FORCED_L2.load(Ordering::Relaxed) {
             0 => None,
             v => Some(v as i32 - 1),
         }
@@ -2150,6 +2174,7 @@ mod cuda {
             unread_skips: 0,
             xpf: 0,
             wst: 0,
+            l2: 0,
         };
         launch(&mut p, kernel, stream)
     }
@@ -2201,6 +2226,7 @@ mod cuda {
             unread_skips: 0,
             xpf: forced_xpf().unwrap_or(0),
             wst: 0,
+            l2: 0,
         };
         // SAFETY: parameters checked above; the node's stream.
         let code = unsafe {
@@ -2350,6 +2376,7 @@ mod cuda {
             unread_skips: unread(dst) as i32,
             xpf: 0,
             wst: 0,
+            l2: 0,
         };
         if let Some(t) = forced_tiles() {
             p.tiles_n = p.tiles_n.min(t);
@@ -2539,6 +2566,7 @@ mod cuda {
             unread_skips: unread(dst) as i32,
             xpf: forced_xpf().unwrap_or(0),
             wst: 0,
+            l2: 0,
         };
         if let Some(cut) = split {
             // The experts of more than `cut` pairs on the GEMM first, so the grouped SwiGLU mv
@@ -2587,6 +2615,7 @@ mod cuda {
         stream: *mut c_void,
     ) -> Result<(), String> {
         p.wst = forced_wst().unwrap_or_else(|| grouped_glu_wst(nt, tune));
+        p.l2 = forced_l2().unwrap_or(0);
         let diag = match FORCED_DIAG.load(Ordering::Relaxed) as i32 {
             0 if forced_pf() != 0 => forced_pf(),
             0 if pf32() && matches!((nt, tune.code()), (16, 31) | (8, 31) | (8, 41)) => 2048,
@@ -2680,6 +2709,20 @@ pub fn force_gemm_wst(wst: Option<i32>) {
     );
     #[cfg(not(feature = "cuda"))]
     let _ = wst;
+}
+
+/// Launches every grouped GEMM (and the grouped SwiGLU's) from now on with the L2 priorities
+/// `l2` (`legion_nvfp4_mm::l2`: [`L2_W_FIRST`] and / or [`L2_X_LAST`]); `None` or 0: no hints,
+/// the default. `legion nvfp4-gemm-bench` only (#1375); the same bits either way.
+#[doc(hidden)]
+pub fn force_gemm_l2(l2: Option<i32>) {
+    #[cfg(feature = "cuda")]
+    cuda::FORCED_L2.store(
+        l2.map_or(0, |v| v.max(0) as u64 + 1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    #[cfg(not(feature = "cuda"))]
+    let _ = l2;
 }
 
 /// `nvfp4_gemm`'s `DIAG_CAW`: the weight copies through L1 (`cp.async.ca`).

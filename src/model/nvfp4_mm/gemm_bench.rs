@@ -7,9 +7,10 @@
 
 use super::bench::routing_tiles;
 use super::{
-    GemmTune, Grouped, Kernel, MV_MAX_N, bf16_bits, force_gemm_diag, force_gemm_l1, force_gemm_pf,
-    force_gemm_tune, force_grouped_tiles, force_kernel, glu_gemm_tile, leave_unread, mul_mat_id,
-    pick_grouped, plan_grouped, set_expert_mv_max, set_expert_mv_tile, skips, swiglu_id,
+    GemmTune, Grouped, Kernel, MV_MAX_N, bf16_bits, force_gemm_diag, force_gemm_l1, force_gemm_l2,
+    force_gemm_pf, force_gemm_tune, force_gemm_wst, force_gemm_xpf, force_grouped_tiles,
+    force_kernel, glu_gemm_tile, leave_unread, mul_mat_id, pick_grouped, plan_grouped,
+    set_expert_mv_max, set_expert_mv_tile, skips, swiglu_id,
 };
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 
@@ -57,7 +58,47 @@ pub struct Variant {
     /// [`super::L1_W`] / [`super::L1_X`] the weights / activations through L1): the same sums.
     /// -1: the default copies.
     pub l1: i32,
+    /// The default's GEMM with other cache hints (#1375): the same sums.
+    pub hint: Option<Hint>,
 }
+
+/// Cache hints of a grouped GEMM launch (#1375): `None`s are the defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct Hint {
+    pub name: &'static str,
+    /// `legion_nvfp4_mm::l2` ([`super::force_gemm_l2`]).
+    pub l2: Option<i32>,
+    /// `legion_nvfp4_mm::xpf` ([`super::force_gemm_xpf`]).
+    pub xpf: Option<i32>,
+    /// `legion_nvfp4_mm::wst` ([`super::force_gemm_wst`]).
+    pub wst: Option<i32>,
+}
+
+const fn hint(name: &'static str, l2: Option<i32>, xpf: Option<i32>, wst: Option<i32>) -> Hint {
+    Hint { name, l2, xpf, wst }
+}
+
+/// The hints [`variants`] tries on the SwiGLU GEMM (`legion_nvfp4_mm::l2` bits: 1 the weights'
+/// L2 prefetch evict-first, 2 the activation copies evict-last; `cs` the outputs streaming;
+/// `xpf1` the tile's own activation rows prefetched). The names are bracketed so `--variants`
+/// picks one alone.
+pub const GLU_HINTS: [Hint; 7] = [
+    hint("[l2 0]", Some(0), None, None),
+    hint("[l2 1]", Some(1), None, None),
+    hint("[l2 2]", Some(2), None, None),
+    hint("[l2 3]", Some(3), None, None),
+    hint("[l2 1 cs]", Some(1), None, Some(3)),
+    hint("[xpf1]", None, Some(1), None),
+    hint("[l2 3 xpf1]", Some(3), Some(1), None),
+];
+
+/// The hints [`variants`] tries on the down GEMM (as [`GLU_HINTS`]).
+pub const DOWN_HINTS: [Hint; 4] = [
+    hint("[l2 0]", Some(0), None, None),
+    hint("[l2 1]", Some(1), None, None),
+    hint("[l2 3]", Some(3), None, None),
+    hint("[l2 1 cs]", Some(1), None, Some(3)),
+];
 
 /// The prefetch runs [`variants`] tries on each op's default GEMM.
 pub const PFS: [i32; 4] = [32, 16, 8, 4];
@@ -101,6 +142,7 @@ impl Variant {
             && self.diag == 0
             && self.pf == 0
             && self.l1 < 0
+            && self.hint.is_none()
     }
 
     /// The kernel family this variant runs on at `per` pairs per expert.
@@ -126,6 +168,9 @@ impl Variant {
         }
         if self.pf != 0 {
             return format!("{op} pf{}", self.pf);
+        }
+        if let Some(h) = self.hint {
+            return format!("{op} {}", h.name);
         }
         if self.l1 >= 0 {
             let l = L1S.iter().find(|l| l.0 == self.l1).map_or("?", |l| l.1);
@@ -172,6 +217,11 @@ pub fn variants() -> Vec<Variant> {
         diag: 0,
         pf: 0,
         l1: -1,
+        hint: None,
+    };
+    let with_hint = |op, h: Hint| Variant {
+        hint: Some(h),
+        ..v(op, None, None, Family::Default)
     };
     let with_pf = |op, pf| Variant {
         pf,
@@ -203,10 +253,12 @@ pub fn variants() -> Vec<Variant> {
     out.extend(DIAGS.iter().map(|d| diag(d.0)));
     out.extend(PFS.map(|p| with_pf(Op::Glu, p)));
     out.extend(L1S.map(|l| with_l1(Op::Glu, l)));
+    out.extend(GLU_HINTS.map(|h| with_hint(Op::Glu, h)));
     out.push(v(Op::Down, None, None, Family::Default));
     out.push(exact(Op::Down));
     out.extend(PFS.map(|p| with_pf(Op::Down, p)));
     out.extend(L1S.map(|l| with_l1(Op::Down, l)));
+    out.extend(DOWN_HINTS.map(|h| with_hint(Op::Down, h)));
     for (mi, nt) in [(1, 8), (1, 16), (2, 8), (2, 16)] {
         for t in TUNES {
             out.push(v(Op::Down, Some((mi, nt)), tune(t), Family::Default));
@@ -563,6 +615,10 @@ fn force(v: Option<&Variant>) {
     force_gemm_diag(v.map_or(0, |v| v.diag));
     force_gemm_pf(v.map_or(0, |v| v.pf));
     force_gemm_l1(v.and_then(|v| (v.l1 >= 0).then_some(v.l1)));
+    let h = v.and_then(|v| v.hint);
+    force_gemm_l2(h.and_then(|h| h.l2));
+    force_gemm_xpf(h.and_then(|h| h.xpf));
+    force_gemm_wst(h.and_then(|h| h.wst));
 }
 
 /// Every variant at every chunk size and pool of `cfg` on `gpu`; the variants take turns within
