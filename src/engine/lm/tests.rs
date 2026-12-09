@@ -972,10 +972,33 @@ fn engram_tables_load_as_a_lookup_table() {
 
 #[test]
 fn qwen4exp_keeps_more_graph_shapes_with_mtp_on_integrated_gpus() {
-    assert_eq!(default_kept_graphs("qwen4exp", true, true), Some((256, 32)));
-    assert_eq!(default_kept_graphs("qwen4exp", true, false), None);
-    assert_eq!(default_kept_graphs("qwen4exp", false, true), None);
-    assert_eq!(default_kept_graphs("qwen35moe", true, true), None);
+    let none = (None, None);
+    assert_eq!(
+        default_kept_graphs("qwen4exp", true, false, true),
+        (Some(256), Some(32))
+    );
+    assert_eq!(default_kept_graphs("qwen4exp", true, false, false), none);
+    assert_eq!(default_kept_graphs("qwen4exp", false, false, true), none);
+    assert_eq!(default_kept_graphs("qwen35moe", true, false, true), none);
+}
+
+/// #1373: a block drafter (DFlash 2) keeps verify graphs of its own on qwen4exp on an
+/// integrated GPU, so its depth probes are not rebuilt and captured again; the MTP head's
+/// count stays the engine's.
+#[test]
+fn qwen4exp_keeps_verify_graphs_for_a_block_drafter_on_integrated_gpus() {
+    assert_eq!(
+        default_kept_graphs("qwen4exp", false, true, true),
+        (None, Some(32))
+    );
+    assert_eq!(
+        default_kept_graphs("qwen4exp", false, true, false),
+        (None, None)
+    );
+    assert_eq!(
+        default_kept_graphs("qwen35moe", false, true, true),
+        (None, None)
+    );
 }
 
 #[test]

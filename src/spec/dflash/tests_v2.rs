@@ -164,6 +164,69 @@ fn the_whole_block_runs_and_max_keeps_a_prefix() {
     assert_eq!(v1.block_drafts(), None);
 }
 
+/// #1373: a pass that keeps fewer positions than the block scores only those with the head:
+/// the same candidates, logits and selector projections as the whole block's first positions,
+/// for each of two sequences in one pass.
+#[test]
+fn the_head_scores_only_the_kept_positions() {
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &v2_draft());
+    let (a, b) = (tokens_to(17), tokens_to(12));
+    let mut d = fx.load(&path, DflashOptions::default());
+    step_many(
+        &mut d,
+        &[(1, &a[..], 0, 16, 0, 0), (2, &b[..], 0, 11, 0, 1)],
+    );
+    let n = d.model.cfg.block_size;
+    let all = n - d.model.first_row;
+    let (k, rank) = (TINY_V2.selector_top_k, TINY_V2.selector_rank);
+    let mut passes = Vec::new();
+    for outs in [all, 2] {
+        let seqs: Vec<BlockSeq<'_>> = [(1, &a), (2, &b)]
+            .iter()
+            .map(|&(s, t)| BlockSeq {
+                cache: d.caches.get(&s).expect("taken in"),
+                last: *t.last().expect("tokens"),
+                anchor_pos: t.len() - 1,
+            })
+            .collect();
+        let rows = d
+            .model
+            .draft_many(
+                &mut d.backend,
+                &mut d.draft_alloc,
+                &seqs,
+                None,
+                n,
+                outs,
+                false,
+                false,
+            )
+            .unwrap();
+        passes.push(rows);
+    }
+    for (s, (full, kept)) in passes[0].iter().zip(&passes[1]).enumerate() {
+        let (fc, fu, fp) = full.selector.as_ref().expect("DFlash 2");
+        let (kc, ku, kp) = kept.selector.as_ref().expect("DFlash 2");
+        assert_eq!((fc.len(), kc.len()), (all * k, 2 * k), "sequence {s}");
+        assert_eq!(kp.len(), 2 * rank, "sequence {s}");
+        for p in 0..2 {
+            // The device's top-k comes in no particular order: as sets, with their logits.
+            let pairs = |c: &[u32], u: &[f32]| {
+                let mut v: Vec<(u32, f32)> = (p * k..(p + 1) * k).map(|i| (c[i], u[i])).collect();
+                v.sort_by_key(|x| x.0);
+                v
+            };
+            let (want, got) = (pairs(fc, fu), pairs(kc, ku));
+            let ids = |v: &[(u32, f32)]| v.iter().map(|x| x.0).collect::<Vec<_>>();
+            assert_eq!(ids(&got), ids(&want), "sequence {s} position {p}");
+            let logits = |v: &[(u32, f32)]| v.iter().map(|x| x.1).collect::<Vec<_>>();
+            assert!(max_diff(&logits(&got), &logits(&want)) < 1e-5);
+        }
+        assert!(max_diff(kp, &fp[..2 * rank]) < 1e-5, "sequence {s}");
+    }
+}
+
 /// Ranks above 0 of tensor parallelism over machines size their verify rows by the config
 /// alone: the same block as the loaded drafter's, from a GGUF and a Hugging Face directory.
 #[test]

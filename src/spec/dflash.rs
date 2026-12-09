@@ -1120,12 +1120,15 @@ impl DflashDrafter {
                 anchor_pos: batch[i].tokens.len() - 1,
             })
             .collect();
+        // The head scores only the positions some sequence keeps a draft of (#1373).
+        let outs = asking.iter().map(|&i| batch[i].max).max().unwrap_or(1);
         let rows = self.model.draft_many(
             &mut self.backend,
             &mut self.draft_alloc,
             &seqs,
             self.pool.as_ref(),
             self.model.cfg.block_size,
+            outs,
             false,
             self.opts.min_confidence > 0.0,
         )?;

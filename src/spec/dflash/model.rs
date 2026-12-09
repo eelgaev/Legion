@@ -1096,7 +1096,9 @@ impl Model {
             last,
             anchor_pos,
         }];
-        let mut rows = self.draft_many(backend, alloc, &one, None, n, want_logits, want_hidden)?;
+        let all = n.saturating_sub(self.first_row);
+        let mut rows =
+            self.draft_many(backend, alloc, &one, None, n, all, want_logits, want_hidden)?;
         Ok(rows.pop().expect("one sequence"))
     }
 
@@ -1147,6 +1149,14 @@ impl Model {
     /// With `pool` (`--spec-draft-batched-attn`), when every cache is one of its slots, each
     /// layer's attention is one flash attention over all the sequences ([`Pooled`]) instead of
     /// a few small kernels per sequence; its sums round differently (drafts only).
+    ///
+    /// `outs`: the block positions after the first output rows that are wanted, per sequence
+    /// (`n - first` for all of them; at least 1). The layers run the whole block (the
+    /// convolutions and the attention see every position), but only these positions go through
+    /// the output head, its top-k and the selector's projection (#1373: a DFlash 2 round drafts
+    /// at most its depth, and at 16 sequences the head over every position was the pass's
+    /// biggest part). Each row's head output is its own, so the kept rows are the same
+    /// candidates. `--tp-draft-split`'s shared head always takes every position.
     #[allow(clippy::too_many_arguments)]
     pub fn draft_many(
         &self,
@@ -1155,6 +1165,7 @@ impl Model {
         seqs: &[BlockSeq<'_>],
         pool: Option<&CachePool>,
         n: usize,
+        outs: usize,
         want_logits: bool,
         want_hidden: bool,
     ) -> Result<Vec<Rows>, String> {
@@ -1165,6 +1176,11 @@ impl Model {
         for s in seqs {
             assert!((first + 1..=s.cache.scratch()).contains(&n));
         }
+        let outs = if self.tp.is_some() {
+            n - first
+        } else {
+            outs.clamp(1, n - first)
+        };
         let total = n * n_seq;
         let size = GRAPH_SIZE + GRAPH_PER_SEQ * (n_seq - 1);
         let ctx = Context::new(size, size);
@@ -1328,7 +1344,7 @@ impl Model {
         let split = if want_logits {
             None
         } else {
-            self.tp_head((n - first) * n_seq)
+            self.tp_head(outs * n_seq)
         };
         // A rank above 0 of `--tp-draft-split` otherwise: the pass ends with the last layer's
         // sum.
@@ -1343,8 +1359,8 @@ impl Model {
             return Ok(no_rows(n_seq));
         }
         let x = ctx.mul(ctx.rms_norm(h, c.rms_eps), self.w("output_norm.weight"));
-        // Output rows: every sequence's block positions `first..n`, in order.
-        let n_out = ((n - first) * n_seq) as i64;
+        // Output rows: every sequence's block positions `first..first + outs`, in order.
+        let n_out = (outs * n_seq) as i64;
         let es = x.element_size();
         let e = c.n_embd as i64;
         let x = if n_seq == 1 {
@@ -1354,7 +1370,7 @@ impl Model {
             let nbs = x.nb();
             let x = ctx.view_3d(
                 x,
-                [e, (n - first) as i64, n_seq as i64],
+                [e, outs as i64, n_seq as i64],
                 [nbs[1], nbs[2]],
                 first * nbs[1],
             );
@@ -1403,7 +1419,7 @@ impl Model {
             self.set_block_inputs(seqs, n, [tokens, pos], cells, pooled.as_ref(), &masks);
             identity.set_f32(&vec![-0.0; identity.elements()]);
             backend.compute(&graph).map_err(|e| e.to_string())?;
-            let rows = (n - first) * n_seq;
+            let rows = outs * n_seq;
             let out = lead.then(|| {
                 let shares = [sp.share(0), sp.share(1)];
                 let (cands, unary) = super::tp_head::unpack(&all.to_f32(), sp.k, rows, shares);

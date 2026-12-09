@@ -596,12 +596,24 @@ pub(crate) fn mtp_lm_head(
 /// again (GB10, det C=4 run: ~60 MTP + ~20 target builds per 10 s -> 0). The MTP head's kept
 /// graphs share one buffer; each kept verify graph has its own (~35-55 MiB on the GB10).
 /// The same kernels: the same bits.
+///
+/// A block drafter (DFlash 2, `block`) on qwen4exp on an integrated GPU keeps 32 verify graphs
+/// too (#1373): its depth policy tries a depth next to the current one every 16th step, and
+/// with 3 shared mixed graphs that probe and the step back were both rebuilt and captured again
+/// (GB10, 35B-A3B NVFP4 at 16 users: ~2 ms planning plus ~4 ms capture each), which the policy
+/// measured as the probed depth's cost: the depth next to the current one looked dearer than it
+/// is, so the depth stuck one step too deep.
 pub(crate) fn default_kept_graphs(
     arch: &str,
     mtp: bool,
+    block: bool,
     integrated: bool,
-) -> Option<(usize, usize)> {
-    (mtp && integrated && arch == "qwen4exp").then_some((256, 32))
+) -> (Option<usize>, Option<usize>) {
+    match (integrated && arch == "qwen4exp", mtp, block) {
+        (true, true, _) => (Some(256), Some(32)),
+        (true, false, true) => (None, Some(32)),
+        _ => (None, None),
+    }
 }
 
 /// The bytes a stage's kept verify graphs may hold ([`crate::model::core::Executor::set_verify_budget`]):
@@ -4729,15 +4741,6 @@ impl LmEngine {
         let mtp_window = cfg
             .mtp_window
             .unwrap_or_else(|| default_mtp_window(model.hp.arch.name(), mtp, integrated));
-        // Before the executor reads them.
-        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp, integrated) {
-            if cfg.switches.mtp_kept_graphs.is_none() {
-                crate::model::core::set_mtp_kept_graphs(m);
-            }
-            if cfg.switches.verify_kept_graphs.is_none() {
-                crate::model::core::set_verify_kept_graphs(v);
-            }
-        }
         let dflash =
             cfg.spec.kind == crate::spec::SpecKind::Dflash && cfg.spec.model_drafter.is_none();
         // The rows of the target's head a DFlash drafter scores its drafts with (0: all).
@@ -4893,6 +4896,19 @@ impl LmEngine {
         // (the depth policy picks less where verify rows cost).
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
+        }
+        // Before the executor reads them.
+        let (m, v) = default_kept_graphs(
+            model.hp.arch.name(),
+            mtp,
+            drafting.block_drafts().is_some(),
+            integrated,
+        );
+        if let (Some(m), None) = (m, cfg.switches.mtp_kept_graphs) {
+            crate::model::core::set_mtp_kept_graphs(m);
+        }
+        if let (Some(v), None) = (v, cfg.switches.verify_kept_graphs) {
+            crate::model::core::set_verify_kept_graphs(v);
         }
         // `--spec-gate-cost-model` not given: a block drafter's cost model, not the gate,
         // decides its depth at many users on one integrated GPU (#1373).

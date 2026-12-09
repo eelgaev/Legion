@@ -1531,7 +1531,7 @@ pub(in crate::cli) struct SwitchArgs {
     mtp_kept_graphs: Option<u16>,
     /// Verify-step graph shapes each pipeline stage keeps apart from prompt-chunk shapes
     /// (default 0: off, verify and prompt shapes share the stage's 3 kept mixed graphs; 32 for
-    /// qwen4exp with its MTP head on an integrated GPU such as the GB10). With
+    /// qwen4exp with its MTP head or a DFlash 2 drafter on an integrated GPU such as the GB10). With
     /// MTP at several sequences the verify shape follows the sequences' padded context, so a
     /// round of requests walks through several shapes and the next round walks them again;
     /// 3 shared slots rebuilt and re-captured each one (#858). With N, verify shapes evict only
