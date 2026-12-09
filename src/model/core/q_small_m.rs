@@ -27,6 +27,9 @@
 //! `legion q-small-m-bench` times the op against ggml's and checks its bits ([`bench`]). The
 //! CPU implementation is a plain F32 reference, for tests of the wiring.
 //!
+//! [`hmma`] is phase B: the same steps (Q4_K and Q5_K, 4-16 columns) on the tensor cores with
+//! FP16 activations, other bits, opt-in (`--q-small-m-hmma`).
+//!
 //! Ideas from 1Cat-vLLM (Apache-2.0): `csrc/sm70_turbomind/ops/qpn_pair_sm70.cuh`,
 //! `gguf_native_pair_readers_sm70.cuh`, `docs/design/sm70_awq_qpn_m1.md`,
 //! `docs/design/gguf_native_sm70.md` (PR #966), and from v100-skinny (MIT). No code is taken
@@ -39,6 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 pub mod bench;
+pub mod hmma;
 #[cfg(test)]
 mod tests;
 

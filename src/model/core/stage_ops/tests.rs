@@ -83,6 +83,8 @@ fn decode_matmuls_are_listed() {
         "q8_head_out",
         "q_small_m_quantize",
         "q_small_m",
+        "q_small_m_hmma_prep",
+        "q_small_m_hmma",
         "q4k_mv",
         "l2_prefetch",
         "l2_join",

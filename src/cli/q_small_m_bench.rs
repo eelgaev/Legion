@@ -30,6 +30,11 @@ pub struct QSmallMBenchArgs {
     /// any differing output where ggml runs MMVQ.
     #[arg(long)]
     check: bool,
+    /// Also the tensor-core op (`--q-small-m-hmma`: Q4_K and Q5_K, 1-16 columns) in each
+    /// variant, with the bitwise op in its default variant only; with `--check`, its error
+    /// against ggml and an F64 reference instead of the bits. Types default to Q4_K and Q5_K.
+    #[arg(long)]
+    hmma: bool,
 }
 
 pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
@@ -37,8 +42,12 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
     let mut cfg = Config {
         cols: args.cols,
         rounds: args.rounds,
+        hmma: args.hmma,
         ..Config::default()
     };
+    if args.hmma {
+        cfg.types = legion::model::core::q_small_m::hmma::TYPES.to_vec();
+    }
     if !args.types.is_empty() {
         cfg.types = args
             .types
@@ -63,6 +72,48 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
                 Ok((k.parse()?, rows.parse()?))
             })
             .collect::<anyhow::Result<_>>()?;
+    }
+    if args.check && args.hmma {
+        let checks = bench::check_hmma(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;
+        println!(
+            "{:<7} {:>6} {:>6} {:>5} {:>3} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>6}",
+            "type",
+            "k",
+            "rows",
+            "cols",
+            "ks",
+            "op abs",
+            "op rel",
+            "ggml abs",
+            "ggml rel",
+            "op-ggml",
+            "op-g rel",
+            "M diff"
+        );
+        for c in &checks {
+            println!(
+                "{:<7} {:>6} {:>6} {:>5} {:>3} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>6}",
+                bench::type_label(c.ty),
+                c.k,
+                c.rows,
+                c.cols,
+                c.ks,
+                c.op_abs,
+                c.op_rel,
+                c.ggml_abs,
+                c.ggml_rel,
+                c.vs_ggml_abs,
+                c.vs_ggml_rel,
+                c.m_differing
+            );
+        }
+        let bad = checks.iter().filter(|c| c.m_differing > 0).count();
+        anyhow::ensure!(
+            bad == 0,
+            "{bad} cases whose bits depend on the step's width"
+        );
+        println!("every column's bits are the same at every width");
+        return Ok(());
     }
     if args.check {
         let checks = bench::check(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;
@@ -94,24 +145,28 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
     }
     let rows = bench::run(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;
     println!(
-        "{:<7} {:>6} {:>6} {:>5} {:<7} {:>9} {:>7} {:>7}",
-        "type", "k", "rows", "cols", "variant", "µs", "GB/s", "vs ggml"
+        "{:<7} {:>6} {:>6} {:>5} {:<10} {:>9} {:>7} {:>7} {:>7}",
+        "type", "k", "rows", "cols", "variant", "µs", "GB/s", "vs ggml", "vs 1col"
     );
-    let mut reference = 0.0;
+    let (mut reference, mut one) = (0.0, 0.0);
     for r in &rows {
         if r.r == 0 {
             reference = r.secs;
-        }
-        let variant = if r.r == 0 {
-            "ggml".to_string()
-        } else {
-            match r.r {
-                r if r > 0 => format!("op r{r}"),
-                r => format!("op c{}", -r),
+            if r.cols == 1 {
+                one = r.secs;
             }
+        }
+        let variant = match r.r {
+            0 => "ggml".to_string(),
+            v if v >= bench::HMMA => {
+                let ks = legion::model::core::q_small_m::hmma::VARIANTS[(v - bench::HMMA) as usize];
+                format!("hmma k{ks}")
+            }
+            r if r > 0 => format!("op r{r}"),
+            r => format!("op c{}", -r),
         };
         println!(
-            "{:<7} {:>6} {:>6} {:>5} {:<7} {:>9.1} {:>7.1} {:>7.3}",
+            "{:<7} {:>6} {:>6} {:>5} {:<10} {:>9.1} {:>7.1} {:>7.3} {:>7.3}",
             bench::type_label(r.ty),
             r.k,
             r.rows,
@@ -120,6 +175,7 @@ pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
             r.secs * 1e6,
             r.bytes / r.secs / 1e9,
             r.secs / reference,
+            r.secs / one,
         );
     }
     Ok(())

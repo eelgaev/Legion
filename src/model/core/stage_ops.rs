@@ -127,6 +127,10 @@ pub(crate) const PURE: &[&str] = &[
     // weight's type, the column count and the variant fixed in the node at build time.
     "q_small_m_quantize",
     "q_small_m",
+    // The same steps on a V100's tensor cores (#1210 phase B, opt-in): the activations as
+    // FP16 into the node's own memory, then the HMMA matvec, one kernel each.
+    "q_small_m_hmma_prep",
+    "q_small_m_hmma",
     // Paged attention and the KV writes.
     "paged_attn",
     "norm_rope",

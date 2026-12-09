@@ -21,7 +21,13 @@ pub struct Config {
     pub rounds: usize,
     /// Weight bytes a timed graph reads at least (copies of the weight, at most [`MAX_COPIES`]).
     pub min_bytes: usize,
+    /// Time the tensor-core op ([`super::hmma`]) in each of its variants too (1-16 columns, its
+    /// types), and the bitwise op in its default variant only.
+    pub hmma: bool,
 }
+
+/// [`Row::r`] of the tensor-core op's variant 0.
+pub const HMMA: i32 = 100;
 
 /// Most copies of a weight a graph reads.
 pub const MAX_COPIES: usize = 16;
@@ -42,12 +48,14 @@ impl Default for Config {
             cols: vec![1, 2, 3, 4, 5, 6, 8, 16],
             rounds: 5,
             min_bytes: 512 << 20,
+            hmma: false,
         }
     }
 }
 
-/// One variant of one weight at one step: `r` 0 for ggml's `mul_mat`, else the op in variant
-/// `r` ([`super::VARIANTS`]).
+/// One variant of one weight at one step: `r` 0 for ggml's `mul_mat`, [`HMMA`] + v the
+/// tensor-core op in its variant v ([`super::hmma::VARIANTS`]), else the op in variant `r`
+/// ([`super::VARIANTS`]).
 #[derive(Clone, Debug)]
 pub struct Row {
     pub ty: ffi::ggml_type,
@@ -83,11 +91,11 @@ fn weights(ty: ffi::ggml_type, k: usize, rows: usize, seed: u64) -> Vec<u8> {
     pattern.iter().copied().cycle().take(bytes).collect()
 }
 
-/// The graph of one matmul per weight of `ws`, on the op (`op`) or ggml's `mul_mat`: the input
-/// and the graph.
+/// The graph of one matmul per weight of `ws`, on ggml's `mul_mat` (`r` 0), the tensor-core op
+/// (`r` [`HMMA`] + v) or the bitwise op: the input and the graph.
 fn build<'a>(
     ctx: &'a Context,
-    op: bool,
+    r: i32,
     ws: &[Tensor<'a>],
     k: usize,
     cols: usize,
@@ -97,10 +105,10 @@ fn build<'a>(
         .as_input();
     let mut graph = ctx.new_graph(8 * ws.len() + 16);
     for &w in ws {
-        let y = if op {
-            mul_mat(ctx, w, x)
-        } else {
-            ctx.mul_mat(w, x)
+        let y = match r {
+            0 => ctx.mul_mat(w, x),
+            r if r >= HMMA => super::hmma::mul_mat(ctx, w, x),
+            _ => mul_mat(ctx, w, x),
         };
         graph.expand(y.as_output());
     }
@@ -144,9 +152,21 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                 w.set_bytes(&weights(ty, k, rows, 3 + i as u64));
             }
             for &cols in &cfg.cols {
-                // Variant 0 ggml, then the op in each variant.
+                // Variant 0 ggml, then the op in each variant (with `hmma` its default one, then
+                // the tensor-core op's).
+                let bitwise: Vec<i32> = match (op_cols(cols), cfg.hmma) {
+                    (false, _) => vec![],
+                    (true, false) => VARIANTS.to_vec(),
+                    (true, true) => vec![super::variant(ty, cols as i64)],
+                };
+                let tensor = cfg.hmma && super::hmma::TYPES.contains(&ty) && cols <= 16;
                 let rs: Vec<i32> = std::iter::once(0)
-                    .chain(VARIANTS.iter().copied().filter(|_| op_cols(cols)))
+                    .chain(bitwise)
+                    .chain(
+                        (0..super::hmma::VARIANTS.len() as i32)
+                            .map(|v| HMMA + v)
+                            .filter(|_| tensor),
+                    )
                     .collect();
                 let ctxs: Vec<Context> = rs
                     .iter()
@@ -154,10 +174,15 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                     .collect();
                 let mut graphs = Vec::new();
                 for (&r, ctx) in rs.iter().zip(&ctxs) {
-                    force_variant((r != 0).then_some(r));
-                    graphs.push(build(ctx, r != 0, &ws, k, cols));
+                    if r >= HMMA {
+                        super::hmma::force_variant(Some((r - HMMA) as usize));
+                    } else {
+                        force_variant((r != 0).then_some(r));
+                    }
+                    graphs.push(build(ctx, r, &ws, k, cols));
                 }
                 force_variant(None);
+                super::hmma::force_variant(None);
                 let xs = noise(k * cols, 5 + cols as u64);
                 for (ctx, (x, graph)) in ctxs.iter().zip(&graphs) {
                     ctx.alloc_graph(graph, ComputeAllocator::new(gpu.buffer_type()))
@@ -275,6 +300,160 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
                     variants: ops.len(),
                     outputs: rows * cols,
                 });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One weight at one step in [`check_hmma`]: the tensor-core op's error and ggml's against an
+/// F64 reference (the dequantized weight times the F32 input, on the weight's distinct rows),
+/// and the op against ggml; each as the largest absolute difference and that over the largest
+/// reference magnitude of its column. `m_differing`: the op's outputs whose bits differ from the
+/// same column's in an earlier step of another width (must be 0).
+#[derive(Clone, Debug)]
+pub struct HmmaCheck {
+    pub ty: ffi::ggml_type,
+    pub k: usize,
+    pub rows: usize,
+    pub cols: usize,
+    /// The split of K (warps a row), one of [`super::hmma::VARIANTS`].
+    pub ks: i32,
+    pub op_abs: f64,
+    pub op_rel: f64,
+    pub ggml_abs: f64,
+    pub ggml_rel: f64,
+    pub vs_ggml_abs: f64,
+    pub vs_ggml_rel: f64,
+    pub m_differing: usize,
+}
+
+/// The input of column `j` of [`check_hmma`]: the same whatever the step's width; column 0 has
+/// an all-zero group, column 1 one large value.
+fn check_column(k: usize, j: usize) -> Vec<f32> {
+    let mut x = noise(k, 1000 + j as u64);
+    match j {
+        0 => x[32..64].fill(0.0),
+        1 => x[7] = 300.0,
+        _ => {}
+    }
+    x
+}
+
+/// The tensor-core op ([`super::hmma`]) against ggml's `mul_mat` and an F64 reference, for every
+/// weight of its types and step of `cfg` (1-16 columns) on `gpu`, in each variant.
+pub fn check_hmma(gpu: &mut Backend, cfg: &Config) -> Result<Vec<HmmaCheck>, String> {
+    use super::hmma;
+    let mut out = Vec::new();
+    for &ty in cfg.types.iter().filter(|t| hmma::TYPES.contains(t)) {
+        for &(k, rows) in &cfg.shapes {
+            check_shape(ty, k, rows)?;
+            let wb = weights(ty, k, rows, 2000 + rows as u64);
+            let row_bytes = crate::ggml::row_size(ty, k);
+            let distinct = rows.min(64);
+            let wf: Vec<Vec<f32>> = (0..distinct)
+                .map(|r| crate::ggml::dequantize(ty, &wb[r * row_bytes..(r + 1) * row_bytes], k))
+                .collect();
+            // Per variant and column: the op's bits from the first step that had the column.
+            let mut seen: Vec<Vec<Option<Vec<u32>>>> =
+                vec![vec![None; hmma::MAX_COLS as usize]; hmma::VARIANTS.len()];
+            for &cols in cfg.cols.iter().filter(|&&c| (1..=16).contains(&c)) {
+                let ctx = Context::new(64, 64);
+                let x = ctx
+                    .new_tensor(types::F32, &[k as i64, cols as i64])
+                    .as_input();
+                let w = ctx.new_tensor(ty, &[k as i64, rows as i64]).as_input();
+                let reference = ctx.mul_mat(w, x).as_output();
+                let mut graph = ctx.new_graph(64);
+                graph.expand(reference);
+                let ops: Vec<Tensor<'_>> = (0..hmma::VARIANTS.len())
+                    .map(|v| {
+                        hmma::force_variant(Some(v));
+                        let y = hmma::mul_mat(&ctx, w, x).as_output();
+                        graph.expand(y);
+                        y
+                    })
+                    .collect();
+                hmma::force_variant(None);
+                ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+                    .map_err(|e| e.to_string())?;
+                let xs: Vec<f32> = (0..cols).flat_map(|j| check_column(k, j)).collect();
+                x.set_f32(&xs);
+                w.set_bytes(&wb);
+                gpu.compute(&graph)
+                    .map_err(|e| format!("{} {k}x{rows} {cols} cols: {e}", type_label(ty)))?;
+                let g = reference.to_f32();
+                // F64 reference on the distinct rows, and each column's largest magnitude.
+                let mut want = vec![0f64; distinct * cols];
+                let mut big = vec![0f64; cols];
+                for j in 0..cols {
+                    let xj = &xs[j * k..(j + 1) * k];
+                    for (r, wr) in wf.iter().enumerate() {
+                        let s: f64 = wr
+                            .iter()
+                            .zip(xj)
+                            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                            .sum();
+                        want[j * distinct + r] = s;
+                        big[j] = big[j].max(s.abs());
+                    }
+                }
+                let errs = |y: &[f32]| {
+                    let (mut abs, mut rel) = (0f64, 0f64);
+                    for j in 0..cols {
+                        for r in 0..distinct {
+                            let e = (f64::from(y[j * rows + r]) - want[j * distinct + r]).abs();
+                            abs = abs.max(e);
+                            rel = rel.max(e / big[j].max(1e-30));
+                        }
+                    }
+                    (abs, rel)
+                };
+                let (ggml_abs, ggml_rel) = errs(&g);
+                let outs: Vec<Vec<f32>> = ops.iter().map(|t| t.to_f32()).collect();
+                for (v, y) in outs.iter().enumerate() {
+                    let ks = hmma::VARIANTS[v];
+                    let (op_abs, op_rel) = errs(y);
+                    let (mut vs_abs, mut vs_rel) = (0f64, 0f64);
+                    for j in 0..cols {
+                        let gbig = g[j * rows..(j + 1) * rows]
+                            .iter()
+                            .fold(0f64, |a, b| a.max(f64::from(b.abs())));
+                        for r in 0..rows {
+                            let e = f64::from((y[j * rows + r] - g[j * rows + r]).abs());
+                            vs_abs = vs_abs.max(e);
+                            vs_rel = vs_rel.max(e / gbig.max(1e-30));
+                        }
+                    }
+                    let mut m_differing = 0;
+                    for j in 0..cols {
+                        let bits: Vec<u32> = y[j * rows..(j + 1) * rows]
+                            .iter()
+                            .map(|f| f.to_bits())
+                            .collect();
+                        match &seen[v][j] {
+                            Some(prev) => {
+                                m_differing +=
+                                    prev.iter().zip(&bits).filter(|(a, b)| a != b).count()
+                            }
+                            None => seen[v][j] = Some(bits),
+                        }
+                    }
+                    out.push(HmmaCheck {
+                        ty,
+                        k,
+                        rows,
+                        cols,
+                        ks,
+                        op_abs,
+                        op_rel,
+                        ggml_abs,
+                        ggml_rel,
+                        vs_ggml_abs: vs_abs,
+                        vs_ggml_rel: vs_rel,
+                        m_differing,
+                    });
+                }
             }
         }
     }

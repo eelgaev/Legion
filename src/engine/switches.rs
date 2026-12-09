@@ -97,6 +97,9 @@ pub struct Switches {
     /// That op also for the steps ggml runs on MMQ, up to 8 columns
     /// ([`crate::model::core::q_small_m::set_wide`]).
     pub q_small_m_wide: Option<bool>,
+    /// Q4_K/Q5_K matmuls of 4-16 columns on a V100's tensor cores (opt-in, other bits)
+    /// ([`crate::model::core::q_small_m::hmma::set_hmma`]).
+    pub q_small_m_hmma: Option<bool>,
     /// A one-column Q8_0 MTP draft LM head on Legion's one-column Q8_0 matvec op
     /// ([`crate::model::core::set_q8_head`]).
     pub q8_head: Option<bool>,
@@ -668,6 +671,7 @@ impl Switches {
         set(self.q8_mv, core::set_q8_mv);
         set(self.q_small_m, core::set_q_small_m);
         set(self.q_small_m_wide, core::q_small_m::set_wide);
+        set(self.q_small_m_hmma, core::q_small_m::hmma::set_hmma);
         set(self.q8_head, core::set_q8_head);
         set(self.q8_head_pick, core::q8_head::pick::set_pick);
         set(self.q8_row_mv, core::q8_head::set_row_mv);
