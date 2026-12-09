@@ -36,15 +36,15 @@ constexpr int MI = 2, WN = 2, BM = 128, WARPS = 8, COPIERS = 3;
 // 4 == 0): a box must start 16-byte aligned, and KB 2's 72-byte steps are not (an illegal
 // instruction parameter on the GB10). Else the producer warp and COPIERS copy warps fill the
 // stages with 8-byte cp.async.
-template <int KB> constexpr bool tma_w() {
+template <int KB> __host__ __device__ constexpr bool tma_w() {
     return KB * 36 % 16 == 0;
 }
-template <int KB> constexpr int threads() {
+template <int KB> __host__ __device__ constexpr int threads() {
     return (WARPS + 1 + (tma_w<KB>() ? 0 : COPIERS)) * 32;
 }
 // Shared memory bytes of a weight row's KB blocks: as stored, rounded up to 16 (80 bytes at KB
 // 2, so a fragment's eight rows g and four lanes t read 32 distinct banks).
-template <int KB> constexpr int ldw() {
+template <int KB> __host__ __device__ constexpr int ldw() {
     return (KB * 36 + 15) / 16 * 16;
 }
 // Shared memory: the ST weight stages, the codes (BN x k / 2 bytes), the scale words (k / 64 x
