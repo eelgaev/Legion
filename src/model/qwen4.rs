@@ -632,6 +632,14 @@ fn tap_block(il: usize, n_layer: usize) -> Option<usize> {
     (il + 1 < n_layer).then_some(il + 1)
 }
 
+/// Whether `--tp-overlap` may run a step's split layers in two micro-batches with these
+/// draft-model `taps` requested: only without any, as the micro-batched layers do not hand
+/// their block inputs out. The taps are the step's captures, set at load from the same
+/// config on every rank, so every rank makes the same choice (#1373).
+fn micro_with_taps(taps: &[usize]) -> bool {
+    taps.is_empty()
+}
+
 /// The per-layer embedding's conv history at a prompt group's captures
 /// ([`crate::model::core::capture`]): the `hist` inputs of `x` (`[width, n_tok, ..]`) before
 /// each, into its saved slot.
@@ -1577,7 +1585,9 @@ impl Model {
                 res = ctx.reshape_3d(flat, e, hc.n, m);
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
-                micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
+                if micro_with_taps(taps) {
+                    micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
+                }
             }
             if let Some(st) = micro.as_mut() {
                 self.micro_layer(pass, il, st)?;
@@ -1657,7 +1667,7 @@ impl Model {
             tapped.push((hp.n_layer - 1, as_tap(mixed)));
         }
         if let Some(il) = taps.iter().find(|il| !tapped.iter().any(|(t, _)| t == *il)) {
-            // (`--tp-overlap`'s micro-batched layers do not hand their block inputs out.)
+            // (A tap of a layer this stage does not run, or one the loop above skipped.)
             return Err(ModelError::Unsupported(format!(
                 "a draft model's tap of layer {il} (the next layer's block input) in this step"
             )));
