@@ -5290,13 +5290,18 @@ impl LmEngine {
                 Ok(exec)
             })
             // A capacity failure: NoRoom, so a GPU vision tower can move to the CPU and the
-            // load retry (#1217).
+            // load retry (#1217). A layout error is not one: the retry would fail the same way.
             .map_err(|e| {
-                LoadError::NoRoom(format!(
+                let msg = format!(
                     "cannot allocate the decode state ({n_blocks} KV blocks, {max_seqs} sequences) \
                  on {}: {e}",
                     buft.name()
-                ))
+                );
+                if matches!(e, crate::model::core::ModelError::Layout(_)) {
+                    LoadError::Device(msg)
+                } else {
+                    LoadError::NoRoom(msg)
+                }
             })?;
         // The stop tokens a pick below `min_tokens` may not take (#1176). Set before the node
         // and TP followers branch off: a layer split's rank 1 makes the step's picks.
