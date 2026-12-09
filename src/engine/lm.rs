@@ -9478,7 +9478,11 @@ impl Worker {
             }
         } else if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
             d.set_context(span);
-            d.record_step(rows, step_ms + sample_ms);
+            let ms = step_ms + sample_ms;
+            d.record_step(rows, ms);
+            if self.spec_config.row_cost {
+                d.record_decode_fill(rows, ms);
+            }
         }
         if matches!(self.drafting, Drafting::Model(_) | Drafting::Mtp(_)) {
             let k = self.spec_k;

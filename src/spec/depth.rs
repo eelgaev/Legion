@@ -342,13 +342,31 @@ impl DepthModel {
     /// [`SPIKE`] times its mean) are left out of the fit. The drafts behind the step average
     /// ([`Fill::base`]) follow every step as [`Mean::add`] weighs it.
     pub fn record_fill(&mut self, rows: usize, drafted: usize, ms: f64) {
-        if !ms.is_finite() {
-            return;
-        }
-        let costs = &mut self.buckets[self.active];
-        let Some(mean) = costs.step.get(rows).copied().filter(|m| m.n > 0) else {
+        let Some(mean) = self.follow_base(rows, drafted, ms) else {
             return;
         };
+        if mean.n > 2 && ms <= SPIKE * mean.ms {
+            self.buckets[self.active].fill[rows].add(drafted as f64, ms);
+        }
+    }
+
+    /// The decode step (no drafts) of `rows` rows just given to [`Self::record_step`]: it
+    /// moved the step average a verify shape of as many rows shares, so the drafts behind that
+    /// average ([`Fill::base`]) follow it at 0. It stays out of the fit: its rows are every
+    /// sequence's first, not a verify step's padding.
+    pub fn record_decode_fill(&mut self, rows: usize, ms: f64) {
+        self.follow_base(rows, 0, ms);
+    }
+
+    /// Moves the drafts behind the step average of `rows` rows ([`Fill::base`]) as
+    /// [`Mean::add`] just weighed a step of `ms` that carried `drafted` drafts; the shape's
+    /// step average, `None` if it has none.
+    fn follow_base(&mut self, rows: usize, drafted: usize, ms: f64) -> Option<Mean> {
+        if !ms.is_finite() {
+            return None;
+        }
+        let costs = &mut self.buckets[self.active];
+        let mean = costs.step.get(rows).copied().filter(|m| m.n > 0)?;
         if costs.fill.len() <= rows {
             costs.fill.resize(rows + 1, Fill::default());
         }
@@ -361,9 +379,7 @@ impl DepthModel {
             (2, Some(base)) => base,
             (_, Some(base)) => base + EWMA * (x - base),
         });
-        if mean.n > 2 && ms <= SPIKE * mean.ms {
-            fill.add(x, ms);
-        }
+        Some(mean)
     }
 
     /// What a drafted row costs more than a padding row in a verify step of `rows` rows, in

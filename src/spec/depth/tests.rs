@@ -432,6 +432,34 @@ fn a_shape_is_moved_from_the_drafts_behind_its_step_average() {
     assert!((padded - (60.0 + 2.0 * two)).abs() < 1e-6, "{padded} {two}");
 }
 
+/// Seven sequences decoding and one sequence verifying at depth 6 share the 7-row step
+/// average: the decode steps move the drafts behind it too (at 0), so the verify shape is
+/// still priced from where the average stands.
+#[test]
+fn decode_steps_move_the_drafts_behind_a_shared_step_average() {
+    let mut m = DepthModel::new(true);
+    for i in 0..40 {
+        let drafted = if i % 2 == 0 { 1 } else { 6 };
+        let ms = 60.0 + 2.0 * drafted as f64;
+        m.record_step(7, ms);
+        m.record_fill(7, drafted, ms);
+    }
+    let before = m.verify_ms(1, 6).unwrap();
+    assert!((before - 72.0).abs() < 1e-6, "{before}");
+    // Decode steps of seven sequences at the fit's 0-draft time.
+    for _ in 0..30 {
+        m.record_step(7, 60.0);
+        m.record_decode_fill(7, 60.0);
+    }
+    let (slope, base) = m.buckets[0].fill[7].fit().expect("fitted");
+    assert!((slope - 2.0).abs() < 1e-6, "{slope}");
+    let step = m.step_ms(7).unwrap();
+    assert!((step - (60.0 + 2.0 * base)).abs() < 1e-9, "{step} {base}");
+    // With the baseline left at the verify steps' drafts, this would sit near 64.
+    let after = m.verify_ms(1, 6).unwrap();
+    assert!((after - 72.0).abs() < 1e-6, "{after}");
+}
+
 /// A bucket's step time is moved only by that bucket's fit: a long context timed twice (no fit
 /// yet) keeps its own time rather than the short context's correction, and a bucket with
 /// nothing borrows another's time and fit together.
