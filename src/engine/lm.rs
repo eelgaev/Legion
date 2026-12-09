@@ -4175,8 +4175,9 @@ impl LmEngine {
     /// 12K q8_0 context fit then, #1214).
     pub fn load(cfg: LmConfig) -> Result<Self, LoadError> {
         let retry = vision_cpu_retry(&cfg).then(|| cfg.clone());
+        vision::clear_placed_on_gpu();
         match Self::load_once(cfg) {
-            Err(LoadError::NoRoom(e)) if retry.is_some() => {
+            Err(LoadError::NoRoom(e)) if retry.is_some() && vision::placed_on_gpu() => {
                 tracing::warn!(
                     error = %e,
                     "vision: the context does not fit beside the GPU vision tower; loading \
