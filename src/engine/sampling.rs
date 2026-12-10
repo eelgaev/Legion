@@ -558,10 +558,13 @@ pub fn argmax(x: &[f32]) -> usize {
 }
 
 /// The token a step's device argmax `t` stands for in a vocabulary of `n_vocab`: `t`, or 0 when
-/// it is not a token. A device argmax is -1 for a row with no value above -inf (all NaN), which
-/// reaches the engine as `u32::MAX`, and a split head's join gives `u32::MAX` when neither
-/// share has a candidate: fed back as the next token, that is an embedding row outside the
-/// table (#1266). 0 is what [`argmax`] gives an all-NaN row on the host. Logged once.
+/// it is not a token. A device argmax is -1 for a row with no value above `-FLT_MAX` (all NaN,
+/// or only -inf and `-FLT_MAX`), which reaches the engine as `u32::MAX`, and a split head's join
+/// gives `u32::MAX` when neither share has a candidate: fed back as the next token, that is an
+/// embedding row outside the table (#1266). A step reads such a row back and takes the host's
+/// [`argmax`] in its place ([`crate::model::core::picks::Need::of`]); this is the last guard
+/// for the outputs that have no row to read (a split head's join, whose rows are on two ranks).
+/// 0 is what [`argmax`] gives an all-NaN row. Logged once.
 pub fn device_token(t: u32, n_vocab: usize) -> u32 {
     if (t as usize) < n_vocab {
         return t;

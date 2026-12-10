@@ -9269,7 +9269,8 @@ impl Worker {
         let hidden = std::sync::Arc::new(out.hidden);
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
-        // A device argmax that is no token (an all-NaN row) never comes back as one (#1266).
+        // A device argmax that is no token never comes back as one (#1266): steps read such rows
+        // back for the host argmax; a split head's join has no row to read.
         let n_vocab = self.exec.model().hp.n_vocab as usize;
         let mut rows = (out.argmax.into_iter())
             .map(|t| super::sampling::device_token(t, n_vocab))

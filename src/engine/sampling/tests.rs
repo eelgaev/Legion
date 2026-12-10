@@ -623,6 +623,12 @@ fn device_argmax_that_is_no_token_is_token_0() {
     assert_eq!(device_token(u32::MAX, 1000), 0);
     assert_eq!(device_token(1000, 1000), 0);
     assert_eq!(argmax(&[f32::NAN; 8]), 0);
+    // No device argmax here either (nothing above -f32::MAX), but the host's is 1: a step reads
+    // such greedy rows back for it (`picks::Need::of`), so only a row-less output lands here.
+    assert_eq!(
+        argmax(&[f32::NEG_INFINITY, -f32::MAX, f32::NEG_INFINITY]),
+        1
+    );
     for t in [0, 1, 517, 999] {
         assert_eq!(device_token(t, 1000), t);
     }

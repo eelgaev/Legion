@@ -42,7 +42,11 @@ const N: usize = 2048;
 const STOP: [u32; 2] = [7, 300];
 
 fn picks(exact: bool) -> Picks<'static> {
-    Picks { stop: &STOP, exact }
+    Picks {
+        stop: &STOP,
+        exact,
+        split: false,
+    }
 }
 
 #[test]
@@ -212,7 +216,11 @@ fn picks_match_the_host_on_rows_full_of_ties() {
         }
         let t = device(&row);
         for exact in [false, true] {
-            let p = Picks { stop: &stop, exact };
+            let p = Picks {
+                stop: &stop,
+                exact,
+                split: false,
+            };
             for (kind, i, masked) in [
                 (Logits::Pick, 0, true),
                 (Logits::FirstPick(4, 2), 1, true),
@@ -256,4 +264,47 @@ fn whole_rows_side_by_side_are_one_read_and_picks_are_not() {
     // A part longer than the buffer is read alone.
     assert_eq!(spans(&[(0, 10), (10, 100)], SPAN_GAP, 50), vec![0..1, 1..2]);
     assert!(spans(&[], SPAN_GAP, cap).is_empty());
+}
+
+/// A greedy row whose device argmax is no token (-1: nothing above -f32::MAX) comes back whole
+/// and takes the host's argmax (#1266): 0 for an all-NaN row, 1 for `[-inf, -f32::MAX, ..]`.
+/// A token reads nothing, and a split head's candidates never read a row.
+#[test]
+fn a_greedy_row_without_a_device_argmax_takes_the_hosts() {
+    let nan = vec![f32::NAN; N];
+    let mut low = vec![f32::NEG_INFINITY; N];
+    low[1] = -f32::MAX;
+    low[5] = -f32::MAX;
+    for (row, want) in [(&nan, 0), (&low, 1)] {
+        let t = device(row);
+        assert_eq!(t, u32::MAX, "no device argmax");
+        assert_eq!(host(row, false, &STOP), want);
+        for exact in [false, true] {
+            for kind in [Logits::Greedy, Logits::FirstGreedy(3)] {
+                assert_eq!(
+                    Need::of(kind, 0, t, N, picks(exact)),
+                    Need::Pick {
+                        len: N,
+                        masked: false
+                    }
+                );
+                let (pick, out, read) = step(kind, 0, row, t, picks(exact));
+                assert_eq!((pick, read), (want, N));
+                assert!(out.is_empty());
+            }
+        }
+        let split = Picks {
+            split: true,
+            ..picks(false)
+        };
+        assert_eq!(Need::of(Logits::Greedy, 0, t, N, split), Need::Nothing);
+    }
+    // A token is the pick as before: nothing read back.
+    let mut row = vec![0.0f32; N];
+    row[42] = 1.0;
+    for kind in [Logits::Greedy, Logits::FirstGreedy(3)] {
+        let (pick, out, read) = step(kind, 0, &row, 42, picks(false));
+        assert_eq!((pick, read), (42, 0));
+        assert!(out.is_empty());
+    }
 }

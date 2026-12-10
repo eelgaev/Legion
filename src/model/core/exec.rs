@@ -4629,6 +4629,7 @@ impl Executor {
         let picks = super::Picks {
             stop: &self.stop_tokens,
             exact,
+            split: shape.first().is_some_and(|g| g.head_half != 0),
         };
         // Every captured layer an F32 matrix on that device, or all are read back.
         let on_device = stay_on.and_then(|dev| {
