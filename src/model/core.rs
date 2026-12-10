@@ -2974,6 +2974,7 @@ impl Model {
             return false;
         };
         self.hp.arch.head_splits()
+            && self.hp.arch.head_splits_type(w.ty())
             && crate::model::cluster_select::on_cuda()
             && !w.is_meta()
             && !w.is_host()
@@ -3750,7 +3751,21 @@ impl Model {
                     None => x,
                 }
             };
-            let (logits, argmax) = match arch.head(self, ctx, x)? {
+            let own = match shape.first().map_or(0, |g| g.head_half) {
+                0 => arch.head(self, ctx, x)?,
+                // This rank's share of a split head ([`head_split`]) on an architecture with
+                // a head of its own (GLM-5.3-Flash, #1382).
+                half => match self.w("output.weight") {
+                    Ok(w) => {
+                        let (off, rows) = head_split::range(w.ne()[1] as usize, half);
+                        let nb1 = w.nb()[1];
+                        let part = ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1);
+                        arch.head_share(self, ctx, part, x)?
+                    }
+                    Err(_) => None,
+                },
+            };
+            let (logits, argmax) = match own {
                 Some(h) => h,
                 None => {
                     // Small models tie the LM head to the embeddings.

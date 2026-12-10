@@ -376,6 +376,36 @@ pub trait Arch: Debug + Send + Sync + Any {
         Ok(None)
     }
 
+    /// This rank's share of a split head ([`crate::model::core::head_split`]) for an
+    /// architecture with a head of its own ([`Self::head`]): the logits of `part` (a view of the
+    /// output weight's rows of the share) over `x`, and each output row's candidates among them
+    /// in a form [`Self::head_share_best`] reads back. `None`: the core's share (a plain matmul
+    /// and [`crate::model::cluster_select::argmax_best`]).
+    #[allow(clippy::type_complexity)]
+    fn head_share<'a>(
+        &self,
+        _m: &'a Model,
+        _ctx: &'a Context,
+        _part: Tensor<'a>,
+        _x: Tensor<'a>,
+    ) -> Result<Option<(Tensor<'a>, Tensor<'a>)>, ModelError> {
+        Ok(None)
+    }
+
+    /// Whether a head of weights of type `ty` may split ([`Self::head_splits`]): any type the
+    /// core's share takes (the default); an architecture with a [`Self::head_share`] of its
+    /// own names the types its share computes as its whole head does.
+    fn head_splits_type(&self, _ty: crate::ggml::ffi::ggml_type) -> bool {
+        true
+    }
+
+    /// Each of `rows` rows' candidate of a share [`Self::head_share`] computed, from its
+    /// candidates as read back (`best`): its column in the share (`u32::MAX`: none) and its
+    /// value. `None`: [`crate::model::cluster_select::join_best`]'s form.
+    fn head_share_best(&self, _best: &[u32], _rows: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+        None
+    }
+
     /// Whether the last stage's [`Self::layers`] output is already normed and cropped to the
     /// logits rows (the output head reads it as it is).
     fn output_ready(&self) -> bool {
@@ -408,6 +438,12 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// the same with it.
     fn head_splits(&self) -> bool {
         false
+    }
+
+    /// The most output rows a step may have to split its head ([`Self::head_splits`]): steps
+    /// of more rows keep the whole head on rank 0. No limit by default.
+    fn head_split_max_rows(&self) -> usize {
+        usize::MAX
     }
 
     /// The logits as the model returns them (a soft-cap, say).
