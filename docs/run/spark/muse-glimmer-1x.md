@@ -39,8 +39,11 @@ legion serve \
 ```
 
 One round of the deterministic client (2026-11-28, same prompts): 1 user 16.9 (chat-explain) to 24.1 tok/s
-(code), 23.3 median, mean accepted length 2.46; 4 users 51.9; 16 users 138.4 (157.4 without drafting, so leave
-it off for many users); prefill 927 / 896 / 780 tok/s at 8.5K / 33.7K / 126K tokens, the same as without it.
+(code), 23.3 median, mean accepted length 2.46; 4 users 51.9; 16 users 138.4 (157.4 without drafting); prefill
+927 / 896 / 780 tok/s at 8.5K / 33.7K / 126K tokens, the same as without it. From 8 users on nothing is drafted
+(`--spec-max-batch`), and since 2026-12-10 the drafter holds its take-ins back while nothing is drafted: two
+rounds of 128 tokens per request (2026-12-10) gave 1 user 26.6 tok/s (13.0 without drafting), 4 users 54.5-58.1
+(50.9), 6 users 65.7 (50.8), 8 users 91.7 (94.0) and 16 users 148.4 (152.2), where it had been 84.7 and 133.4.
 Greedy text can differ from the run without drafting at near ties, since the verify steps run the batched
 matmuls.
 
