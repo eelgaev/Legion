@@ -20,6 +20,7 @@ mod deepseek41;
 pub mod dense_fp8;
 mod gemma4;
 mod glm5next;
+mod glm_dsa;
 mod inkling2;
 mod kimik3;
 mod nemotron_h;
@@ -112,12 +113,16 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         // architecture and tensor names as Flash-Next's `qwen4_exp` (vLLM maps it there too).
         QWEN4_TYPES!() => qwen4::build(&mut b, &config).map_err(err)?,
         "glm5_next" | "glm5_next_text" => glm5next::build(&mut b, &config).map_err(err)?,
+        // GLM-5 / 5.1; GLM-5.4's own model_type is a guess until its config is public.
+        "glm_moe_dsa" | "glm_moe_dsa_text" | "glm_moe_dsa_loop" => {
+            glm_dsa::build(&mut b, &config).map_err(err)?
+        }
         "deepseek_v41" | "deepseek_v41_text" => deepseek41::build(&mut b, &config).map_err(err)?,
         "inkling2_loop" | "inkling2_loop_text" => inkling2::build(&mut b, &config).map_err(err)?,
         "kimi_k3" | "kimi_linear" => kimik3::build(&mut b, &config).map_err(err)?,
         other => {
             return Err(err(format!(
-                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, deepseek_v41, inkling2_loop, kimi_k3)"
+                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, glm_moe_dsa, deepseek_v41, inkling2_loop, kimi_k3)"
             )));
         }
     }

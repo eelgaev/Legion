@@ -347,6 +347,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/glm5next.cu")
         .file("src/cuda/deepseek41.cu")
         .file("src/cuda/kimik3.cu")
+        .file("src/cuda/glm_dsa.cu")
         .file("src/cuda/inkling2.cu")
         .file("src/cuda/vision.cu")
         .file("src/cuda/glm_exchange.cu")

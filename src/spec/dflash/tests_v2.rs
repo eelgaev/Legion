@@ -330,7 +330,22 @@ fn held_take_ins_draft_what_take_ins_at_once_draft() {
     // #1373: rounds that draft nothing hold their decode rows (a rollback into them too), and
     // the next round that drafts takes them in first: alone, and two sequences in one round.
     let fx = Fixture::new();
-    let path = fx.gguf("d.gguf", &v2_draft());
+    held_take_ins_match(&fx, &fx.gguf("d.gguf", &v2_draft()));
+}
+
+#[test]
+fn a_dflash_drafter_holds_take_ins_too() {
+    // #1377: DFlash (no selector) holds them as DFlash 2 does, with the same drafts.
+    let fx = Fixture::new();
+    let c = TinyDraft {
+        sliding_window: Some(12),
+        ..TinyDraft::default()
+    };
+    held_take_ins_match(&fx, &fx.gguf("d.gguf", &c));
+}
+
+/// [`held_take_ins_draft_what_take_ins_at_once_draft`] for the drafter at `path`.
+fn held_take_ins_match(fx: &Fixture, path: &std::path::Path) {
     let (a, b) = (tokens_to(20), tokens_to(18));
     for opts in [DflashOptions::default(), sampling(64)] {
         let held = DflashOptions {
@@ -347,8 +362,8 @@ fn held_take_ins_draft_what_take_ins_at_once_draft() {
             (1, &a[..17], 16, 1, 0, 0),
             (1, &a[..19], 17, 2, 7, 0),
         ];
-        let mut at_once = fx.load(&path, opts.clone());
-        let mut holding = fx.load(&path, held.clone());
+        let mut at_once = fx.load(path, opts.clone());
+        let mut holding = fx.load(path, held.clone());
         assert!(holding.holds_take_ins() && !at_once.holds_take_ins());
         for (i, &(seq, t, start, ran, max, salt)) in reqs.iter().enumerate() {
             let want = step(&mut at_once, seq, t, start, ran, max, salt);
@@ -362,8 +377,8 @@ fn held_take_ins_draft_what_take_ins_at_once_draft() {
         }
         assert_eq!(holding.held.len(), 0);
 
-        let mut at_once = fx.load(&path, opts.clone());
-        let mut holding = fx.load(&path, held);
+        let mut at_once = fx.load(path, opts.clone());
+        let mut holding = fx.load(path, held);
         let rounds: [&[Req<'_>]; 3] = [
             &[(1, &a[..10], 0, 10, 7, 0), (2, &b[..8], 0, 8, 7, 1)],
             &[(1, &a[..11], 10, 1, 0, 0), (2, &b[..10], 8, 2, 0, 1)],

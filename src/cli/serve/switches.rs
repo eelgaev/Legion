@@ -1339,8 +1339,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// together with the graphs run last, instead of whenever another graph ran over a buffer
     /// it uses (#1361). With MTP the verify step and the head's passes share the cache and the
     /// weights, so by default each is initialized again every step, with the GPUs idle; with
-    /// this they alternate without it once all are initialized together. The same graphs and
-    /// memory, so the same output. Off by default.
+    /// this they alternate without it once all are initialized together. Gemma 4's MTP passes
+    /// then also run on a second meta backend, so neither graph is rebuilt per token (#1131).
+    /// The same graphs and memory, so the same output. Off by default.
     #[arg(long, help_heading = HEADING)]
     meta_co_init: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks

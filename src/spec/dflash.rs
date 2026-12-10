@@ -149,11 +149,11 @@ pub struct DflashOptions {
     /// DFlash 2: the batched draft pass attends every sequence in one flash attention per
     /// layer, over caches that share one pool (`--spec-draft-batched-attn`).
     pub batched_attn: bool,
-    /// DFlash 2: a round in which no sequence drafts holds its decoding sequences' take-ins
-    /// back, and the round that drafts next (or the [`HOLD_ROWS`]th held row) takes them in
-    /// first ([`DflashDrafter::hold`], #1373). The engine sets it for a qwen4exp target unless
-    /// `--spec-draft-hold-take-ins off`, and for other targets with `--spec-draft-hold-take-ins
-    /// on`.
+    /// A round in which no sequence drafts holds its decoding sequences' take-ins back, and the
+    /// round that drafts next (or the [`HOLD_ROWS`]th held row) takes them in first
+    /// ([`DflashDrafter::hold`], #1373). The engine sets it for a qwen4exp target and (without a
+    /// fixed depth) a Muse Glimmer one (#1377) unless `--spec-draft-hold-take-ins off`, and for
+    /// other targets with `--spec-draft-hold-take-ins on`.
     pub hold_take_ins: bool,
     /// Tensor parallelism over machines: this rank's share of the drafter's FFN
     /// (`--tp-draft-split`); `None`: all of it.
@@ -1560,9 +1560,11 @@ impl ModelDrafter for DflashDrafter {
         self.model.cfg.v2.is_some().then(|| self.max_drafts())
     }
 
-    /// DFlash 2 on one machine with [`DflashOptions::hold_take_ins`] ([`Self::hold`]).
+    /// On one machine with [`DflashOptions::hold_take_ins`] ([`Self::hold`]): DFlash 2, and
+    /// DFlash (#1377), whose rounds take each sequence in alone, so a round of 16 gated
+    /// sequences ran 16 take-in graphs a step.
     fn holds_take_ins(&self) -> bool {
-        self.opts.hold_take_ins && self.opts.tp.is_none() && self.model.selector().is_some()
+        self.opts.hold_take_ins && self.opts.tp.is_none()
     }
 
     /// A lone request takes in its rows from [`ingest_from`] on (`step` runs [`Self::ingest`]

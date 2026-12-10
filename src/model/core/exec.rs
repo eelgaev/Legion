@@ -530,6 +530,18 @@ fn spill_type(_: &Stage) -> Option<BufferType> {
     None
 }
 
+/// [`spill_type`] of a stage's backend.
+#[cfg(feature = "cuda")]
+fn backend_spill_type(backend: &Backend) -> Option<BufferType> {
+    let index = backend.name().strip_prefix("CUDA")?.parse().ok()?;
+    crate::residency::cuda::spill_type(index)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn backend_spill_type(_: &Backend) -> Option<BufferType> {
+    None
+}
+
 /// The buffer type of `stage`'s step compute buffers while the expert cache is lent: the
 /// lent slots' VRAM mapped again (`residency::cuda::lent_type`, #37), on a CUDA device whose
 /// lend left some for it.
@@ -556,6 +568,55 @@ fn same_memory(had: BufferType, buft: BufferType) -> bool {
 #[cfg(not(feature = "cuda"))]
 fn same_memory(_: BufferType, _: BufferType) -> bool {
     true
+}
+
+/// VRAM a spilled step buffer leaves free beside itself when it moves back into VRAM
+/// ([`back_to_vram`]).
+#[cfg(feature = "cuda")]
+const BACK_TO_VRAM_ROOM: usize = 256 << 20;
+
+/// #1194: whether a step compute buffer of `bytes` in `had`, a spill type (built when VRAM ran
+/// short, so in host memory as far as it was), goes back to VRAM: `stage`'s device has it free
+/// now with [`BACK_TO_VRAM_ROOM`] beside. Asked at most every 250 ms per stage (a free-memory
+/// query); otherwise, or for a buffer in VRAM, `false` (reused as before). The bytes a step
+/// reads are the same wherever its buffer is.
+#[cfg(feature = "cuda")]
+fn back_to_vram(s: usize, backend: &Backend, had: BufferType, bytes: usize) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: [AtomicU64; MAX_STAGES] = [const { AtomicU64::new(0) }; MAX_STAGES];
+    if !crate::residency::cuda::is_spill_type(had) {
+        return false;
+    }
+    let Some(last) = LAST.get(s) else {
+        return false;
+    };
+    let now = T0
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let prev = last.load(Ordering::Relaxed);
+    if prev != 0 && now < prev + 250 {
+        return false;
+    }
+    last.store(now, Ordering::Relaxed);
+    let free = backend.device().memory().0;
+    let room = free >= bytes + BACK_TO_VRAM_ROOM;
+    if room {
+        tracing::info!(
+            stage = s,
+            mib = bytes >> 20,
+            free_mib = free >> 20,
+            "a spilled step compute buffer goes back to VRAM"
+        );
+    }
+    room
+}
+
+#[cfg(not(feature = "cuda"))]
+fn back_to_vram(_: usize, _: &Backend, _: BufferType, _: usize) -> bool {
+    false
 }
 
 /// Once a lent step's compute buffer is allocated, or when an allocation fails: the lent
@@ -688,6 +749,11 @@ pub struct Executor {
     par_mtp: Vec<par_mtp::ParMtpGraphs>,
     /// The take-in passes' compute buffer kept through an expert-cache lend ([`spare`]).
     mtp_spare: Option<ComputeAllocator>,
+    /// On a meta backend (`--tp` in one process): a second backend on the last stage's device
+    /// that runs the MTP passes, so the target's step graph and the head's pass graphs stay
+    /// built on a backend each instead of being rebuilt every time the other ran
+    /// ([`Backend::sibling`]). Work moves between the two only after the other is idle.
+    mtp_backend: Option<Backend>,
     /// Paged attention's block-table width: the most blocks one sequence can have.
     max_seq_blocks: usize,
     /// Layers whose outputs every step returns ([`Self::capture_hidden`]).
@@ -1043,6 +1109,7 @@ impl Executor {
             mtp_mixed: MtpGraphs::new(mtp_graphs::kept()),
             par_mtp: Vec::new(),
             mtp_spare: None,
+            mtp_backend: None,
             max_seq_blocks: kv_blocks.max(1),
             hidden: Vec::new(),
             spare_rows: rows_out::Spare::default(),
@@ -1128,6 +1195,20 @@ impl Executor {
 
     fn last(&self) -> &Stage {
         self.stages.last().expect("at least one stage")
+    }
+
+    /// Whether the MTP passes get a backend of their own ([`Self::mtp_backend`]): one stage on
+    /// a meta backend with `--meta-co-init` (without it the step's graphs are initialized
+    /// again every step, so each run rebuilds anyway), an architecture that asks for it, and
+    /// no pass that overlaps other work on the stage's stream (staged or piped passes).
+    fn mtp_sibling_wanted(&self) -> bool {
+        crate::ggml::co_init::on()
+            && self.stages.len() == 1
+            && self.last().backend.is_meta()
+            && self.model.hp.arch.mtp_own_backend()
+            && self.remote.is_none()
+            && !self.mtp_ahead()
+            && !self.par.every_step
     }
 
     /// The weight bytes and time of the steps run since start, by kind of step (#391): what
@@ -2052,6 +2133,9 @@ impl Executor {
                 "MTP drafts with a copy of the output head's picked rows"
             );
         }
+        if self.mtp_backend.is_none() && self.mtp_sibling_wanted() {
+            self.mtp_backend = Some(self.last().backend.sibling()?);
+        }
         if self.model.hp.arch.mtp_shares_kv() {
             // The head reads the target's cache.
             return Ok(());
@@ -2389,7 +2473,20 @@ impl Executor {
         ahead: Ahead<'_, '_>,
     ) -> Result<Pass, ModelError> {
         let t = std::time::Instant::now();
+        // On the head's own backend (`mtp_backend`): the stage's work done first, the pass
+        // done before the stage's next work, so the two streams run one after the other, in
+        // the order one stream ran them.
+        if let Some(b) = self.mtp_backend.as_mut() {
+            let stage = self.stages.last_mut().expect("at least one stage");
+            stage.backend.synchronize();
+            std::mem::swap(&mut stage.backend, b);
+        }
         let out = self.mtp_pass_run(groups, h, ahead);
+        if let Some(b) = self.mtp_backend.as_mut() {
+            let stage = self.stages.last_mut().expect("at least one stage");
+            std::mem::swap(&mut stage.backend, b);
+            b.synchronize();
+        }
         // The commit launches it started (or, failing early, held): queued before anything
         // else uses their GPUs.
         self.par.join_held();
@@ -2551,15 +2648,45 @@ impl Executor {
                 )
             });
             slot.evict_for_one();
+            // #1194: a buffer that spilled into host memory goes back to VRAM once there is
+            // room (its graphs are built again).
+            if slot
+                .buffer_type()
+                .is_some_and(|t| back_to_vram(last_stage, backend, t, slot.buffer_size()))
+            {
+                slot.clear();
+            }
             let before = slot.buffer_size();
             let size = graph_size(shape.len());
+            let mut spilled = false;
             let (ctx, parts) = loop {
                 let ctx = Context::new(size, size);
                 let parts = {
                     let (graph, g) = self.model.build_mtp(&ctx, kv, rec, &shape)?;
-                    match slot.alloc(&ctx, &graph, backend.buffer_type()) {
+                    let buft = slot.buffer_type().unwrap_or_else(|| backend.buffer_type());
+                    match slot.alloc(&ctx, &graph, buft) {
                         // As for the step graphs: the graphs a restore hands its thread.
                         Err(GgmlError::Alloc { .. }) if self.freeing.wait() => continue,
+                        // #1194: out of VRAM, the kind's buffer spills into host memory (VRAM
+                        // first) as the step graphs' do, instead of failing the step.
+                        Err(GgmlError::Alloc { bytes, .. }) if !spilled => {
+                            let Some(spill) = backend_spill_type(backend) else {
+                                return Err(GgmlError::Alloc {
+                                    bytes,
+                                    buffer: backend.name(),
+                                }
+                                .into());
+                            };
+                            tracing::warn!(
+                                need_mib = bytes >> 20,
+                                "out of VRAM for an MTP pass's compute buffer: allocating it in \
+                                 unified memory (VRAM, then host memory)"
+                            );
+                            spilled = true;
+                            slot.clear();
+                            slot.set_buffer_type(spill);
+                            continue;
+                        }
                         r => r?,
                     }
                     let mut list = g.inputs.list();
@@ -4122,6 +4249,20 @@ impl Executor {
 
     /// [`Self::prepare`] without making the graph ready.
     fn build_kept(&mut self, s: usize, shape: &[GroupShape]) -> Result<(), ModelError> {
+        // #1194: a kept graph whose buffer spilled into host memory is built again in VRAM once
+        // its device has the room (not while the cache is lent: its steps' buffers differ).
+        if !self.cache_lent {
+            let st = &mut self.stages[s];
+            let spilled = st
+                .kept(shape)
+                .and_then(|g| Some((g.allocator_type()?, g.allocator_size())))
+                .is_some_and(|(t, bytes)| back_to_vram(s, &st.backend, t, bytes));
+            if spilled {
+                for list in [&mut st.mixed, &mut st.decode] {
+                    list.retain(|(x, _)| x != shape);
+                }
+            }
+        }
         if self.stages[s].kept(shape).is_some() {
             // Most recent last.
             let st = &mut self.stages[s];
@@ -4251,6 +4392,11 @@ impl Executor {
             (None, None) => Some(
                 old.and_then(|(_, g)| g.into_allocator())
                     .filter(|a| same_memory(a.base_type(), buft))
+                    // #1194: a spilled buffer is not reused once its VRAM is free again.
+                    .filter(|a| {
+                        lent || a.base_type() == buft
+                            || !back_to_vram(s, &stage.backend, a.base_type(), a.buffer_size())
+                    })
                     // The first graph after an expert-cache restore: the buffer kept for it.
                     .or_else(|| {
                         let a = if lent { None } else { stage.spare.take() }?;

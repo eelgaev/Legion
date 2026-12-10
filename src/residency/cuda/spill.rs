@@ -578,6 +578,14 @@ pub fn is_lent_type(buft: BufferType) -> bool {
         .any(|t| t.lent && std::ptr::eq(&t.buft, buft.0.as_ptr()))
 }
 
+/// Whether `buft` is a [`spill_type`] (any `keep`), not a [`lent_type`]: buffers that may hold
+/// host memory once VRAM ran short.
+pub fn is_spill_type(buft: BufferType) -> bool {
+    let list = SPILLS.0.lock().unwrap();
+    list.iter()
+        .any(|t| !t.lent && std::ptr::eq(&t.buft, buft.0.as_ptr()))
+}
+
 /// [`registered`], or the lent step buffers' type of the device (`lent`).
 fn registered_as(device: usize, keep: usize, lent: bool) -> Option<&'static mut SpillType> {
     let mut list = SPILLS.0.lock().unwrap();
