@@ -9269,7 +9269,11 @@ impl Worker {
         let hidden = std::sync::Arc::new(out.hidden);
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
-        let mut rows = out.argmax.into_iter().zip(out.rows);
+        // A device argmax that is no token (an all-NaN row) never comes back as one (#1266).
+        let n_vocab = self.exec.model().hp.n_vocab as usize;
+        let mut rows = (out.argmax.into_iter())
+            .map(|t| super::sampling::device_token(t, n_vocab))
+            .zip(out.rows);
         let mut copies = Vec::new();
         let mut commits = Vec::new();
         let mut done = Vec::new();
