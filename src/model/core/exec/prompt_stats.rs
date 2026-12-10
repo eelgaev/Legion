@@ -131,8 +131,8 @@ impl Snap {
     }
 
     /// Logs the step's line: `tokens` its prompt tokens, `n_pool` its sparse-attention pools,
-    /// `built` whether it built its graph, `ahead_ms` the next chunk's graph built meanwhile
-    /// (`prompt_ahead`), the phases in ms since the step started, and the counters' growth.
+    /// `built` whether it built its graph, `ahead_ms` the next chunk's graph built and its n-gram
+    /// rows gathered meanwhile (`prompt_ahead`, `fill_ahead`), the phases in ms since the step started, and the counters' growth.
     #[allow(clippy::too_many_arguments)]
     pub fn log(
         &self,
