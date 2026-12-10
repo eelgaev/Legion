@@ -96,7 +96,24 @@ pub(super) fn lo_act<'a>(ctx: &'a Context, lo: Tensor<'a>, scale: f32, on_gpu: b
     if gpu(on_gpu) && lo.ty() == types::F32 && rows {
         return ctx.external_inplace(&HC_LO_ACT, lo, &[], &[scale.to_bits() as i32]);
     }
+    // (ggml-cuda's scale reads a flat array: a strided part made contiguous first. The callers
+    // keep merged parts away from here, `takes_merged`.)
+    let lo = if lo.is_contiguous() { lo } else { ctx.cont(lo) };
     ctx.silu(ctx.scale(lo, scale))
+}
+
+/// Whether a step of `n` tokens may hand [`lo_act`] and [`combine`] the down and inject parts of
+/// a merged down + inject matmul (`Model::mm_merged`, #1228) of the mixer `on_gpu` (from
+/// [`on_gpu`]) tells of: where this module's ops read their strided rows in place, or one token,
+/// whose parts are contiguous. Not with `--hc-chain-ggml` on bigger steps: ggml-cuda's scale
+/// there reads a flat array, so later tokens would read the wrong rows.
+pub(super) fn takes_merged(on_gpu: bool, n: i64) -> bool {
+    takes_merged_with(on(), on_gpu, n)
+}
+
+/// [`takes_merged`] with the chain switch `on` given.
+fn takes_merged_with(on: bool, on_gpu: bool, n: i64) -> bool {
+    n == 1 || on && cfg!(feature = "cuda") && on_gpu
 }
 
 /// Whether `t` is a 2-D F32 view of some of a matmul node's rows (a merged weight's part,
