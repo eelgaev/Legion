@@ -1501,6 +1501,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// bits. Use only to compare against the old behaviour.
     #[arg(long, help_heading = HEADING)]
     no_prompt_build_ahead: bool,
+    /// Do not gather a long prompt's next chunk's n-gram rows while the current chunk
+    /// computes (#1375). By default a one-stage step that runs one prompt's chunk alone
+    /// hashes and dequantizes the next chunk's per-layer n-gram embedding rows between its
+    /// launch and its wait, so the next chunk's input fill only copies them (~40 ms of host
+    /// time per 16,384-token chunk on a DGX Spark, with the GPU idle). The next fill takes
+    /// them only for the exact same rows, so the same bits. Not with an n-gram store that
+    /// reads the SSD. Use only to compare against the old behaviour.
+    #[arg(long, help_heading = HEADING)]
+    no_prompt_fill_ahead: bool,
     /// Do not allocate the kept prompt graphs' compute buffers at load (#836). By default, on
     /// an integrated GPU (a DGX Spark's GB10), the load measures a full prompt chunk at the
     /// end of the context and allocates buffers that big, writing each once, so the first
@@ -1938,6 +1947,7 @@ impl SwitchArgs {
             stage_graph_hold_kept: self.stage_graph_hold_kept.then_some(true),
             stage_graph_stats: self.stage_graph_stats.then_some(true),
             prompt_build_ahead: self.no_prompt_build_ahead.then_some(false),
+            prompt_fill_ahead: self.no_prompt_fill_ahead.then_some(false),
             prompt_buffer_reserve: self.no_prompt_buffer_reserve.then_some(false),
             prompt_step_stats: self.prompt_step_stats.then_some(true),
             audit_graph_inputs: self.audit_graph_inputs.then_some(true),

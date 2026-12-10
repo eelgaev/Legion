@@ -2145,6 +2145,15 @@ impl Model {
             .put(rows, values);
     }
 
+    /// Whether a one-stage step's fill writes per-layer embedding rows gathered on the host
+    /// from memory, so gathering them ahead ([`Self::gather_ple_ahead`]) saves it the gather:
+    /// a model with the embedding whose rows do not come from the SSD (those go late to the
+    /// step's compute, [`Self::set_ple_late`]).
+    pub(crate) fn gathers_ple_ahead(&self) -> bool {
+        params(&self.hp).is_some_and(|p| p.ple.is_some())
+            && !self.ngram.as_ref().is_some_and(|s| s.reads_disk())
+    }
+
     /// Fills so far that wrote rows gathered ahead ([`Self::gather_ple_ahead`]).
     #[cfg(test)]
     pub(crate) fn ple_ahead_hits(&self) -> u64 {

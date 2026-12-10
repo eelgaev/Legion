@@ -567,6 +567,9 @@ pub struct Switches {
     /// One-stage prompt steps build the next chunk's graph while they compute
     /// ([`crate::model::core::set_prompt_build_ahead`]; on by default).
     pub prompt_build_ahead: Option<bool>,
+    /// One-stage prompt steps gather the next chunk's n-gram rows while they compute
+    /// ([`crate::model::core::set_prompt_fill_ahead`]; on by default).
+    pub prompt_fill_ahead: Option<bool>,
     /// The load allocates an integrated GPU's kept prompt graphs' compute buffers
     /// ([`crate::model::core::set_prompt_buffer_reserve`]; on by default).
     pub prompt_buffer_reserve: Option<bool>,
@@ -965,6 +968,10 @@ impl Switches {
         set(
             self.prompt_build_ahead,
             crate::model::core::set_prompt_build_ahead,
+        );
+        set(
+            self.prompt_fill_ahead,
+            crate::model::core::set_prompt_fill_ahead,
         );
         set(
             self.prompt_buffer_reserve,

@@ -88,7 +88,7 @@ use crate::gguf::GgufFile;
 use crate::kv::{BlockPool, BlockTable, radix::RadixCache};
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
-    PromptNext, SeqInput, SpecPool, StatePool,
+    PromptNext, PromptNextTokens, SeqInput, SpecPool, StatePool,
 };
 use crate::residency::ExpertMode;
 use crate::residency::fallback::known_node;
@@ -9006,6 +9006,8 @@ impl Worker {
         }
         // A step of one prompt's chunk alone builds the next chunk's graph while it computes
         // (`--no-prompt-build-ahead` turns it off): that chunk, as long as this one or the rest.
+        // It also gathers that chunk's n-gram rows (`--no-prompt-fill-ahead` turns it off).
+        let mut next_tokens = None;
         let hint = match plan.chunks[..] {
             [(i, len)] if decoding.is_empty() => {
                 let s = &prefilling[i];
@@ -9019,6 +9021,10 @@ impl Worker {
                 };
                 let at_end = end + tokens == s.prompt.len();
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
+                next_tokens = (tokens > 0).then(|| PromptNextTokens {
+                    slot: s.slot,
+                    tokens: s.prompt[end..end + tokens].to_vec(),
+                });
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: if end + tokens == s.prompt.len() {
@@ -9031,6 +9037,7 @@ impl Worker {
             _ => None,
         };
         self.exec.set_prompt_next(hint);
+        self.exec.set_prompt_next_tokens(next_tokens);
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
         // most the tokens the drafter's request will name (`finish_step` may add the first

@@ -37,6 +37,7 @@ mod capture;
 mod commit_hold;
 mod dataflow;
 mod early;
+mod fill_ahead;
 mod freeing;
 mod headroom;
 mod launch_ahead;
@@ -72,6 +73,8 @@ use mtp_graphs::{MtpGraphs, take_in_waits_for_reuse};
 use mtp_pipe::{InFlight, Pass};
 use rows::DeferredRows;
 
+pub use fill_ahead::PromptNextTokens;
+pub use fill_ahead::set_enabled as set_prompt_fill_ahead;
 pub use mtp_chain::{ChainOutput, PassRow};
 pub use mtp_graphs::set_kept as set_mtp_kept_graphs;
 pub use prompt_ahead::PromptNext;
@@ -729,6 +732,8 @@ pub struct Executor {
     mixed_aside: usize,
     /// The prompt chunk the engine runs after the next step ([`Self::set_prompt_next`]).
     prompt_next: Option<PromptNext>,
+    /// The tokens of that chunk ([`Self::set_prompt_next_tokens`]).
+    prompt_next_tokens: Option<PromptNextTokens>,
     /// The next step's first captured row read back ([`Self::set_hidden_from`]).
     hidden_from: usize,
     /// The CUDA device the next step leaves its captured rows on
@@ -1060,6 +1065,7 @@ impl Executor {
             exact_steps: false,
             mixed_aside: 0,
             prompt_next: None,
+            prompt_next_tokens: None,
             hidden_from: 0,
             hidden_on_device: None,
             hidden_dev_from: None,
@@ -3230,6 +3236,7 @@ impl Executor {
         self.issue_ngram_ahead();
         if self.tp.is_some() {
             self.prompt_next = None;
+            self.prompt_next_tokens = None;
             // A DFlash prompt step's first row read back goes to every rank (`tp_step`): each
             // reads back the rows from it on, the ones its drafter (rank 0's, or a share of it
             // with `--tp-draft-split`) takes in (#1133).
@@ -3390,6 +3397,7 @@ impl Executor {
         self.step_laps = None;
         // Read by this step only (`prompt_ahead`).
         let prompt_next = self.prompt_next.take();
+        let prompt_next_tokens = self.prompt_next_tokens.take();
         let mut front = self.front_clock.step();
         // The last verify step's commit, if no MTP pass queued it (`commit_hold`): before any
         // stage's graph.
@@ -3748,8 +3756,19 @@ impl Executor {
                     }
                     _ => None,
                 };
+                // The prompt's next chunk's n-gram rows, gathered while this chunk computes
+                // (`fill_ahead`).
+                let fill_ahead = match active[..] {
+                    [(0, 0)] if self.fills_ahead(n_micro, prompt_next_tokens.as_ref()) => {
+                        prompt_next_tokens.as_ref()
+                    }
+                    _ => None,
+                };
                 front.lap("ahead");
-                let sync = n_stages == 1 && ahead.is_none() && prompt_ahead.is_none();
+                let sync = n_stages == 1
+                    && ahead.is_none()
+                    && prompt_ahead.is_none()
+                    && fill_ahead.is_none();
                 for &(s, k) in &active {
                     if !launched[s] {
                         self.launch_stage(s, &shapes[k], sync)?;
@@ -3772,6 +3791,13 @@ impl Executor {
                     let t = std::time::Instant::now();
                     self.build_prompt_ahead(0, &shapes[0], next);
                     ahead_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                if let Some(next) = fill_ahead {
+                    let t = std::time::Instant::now();
+                    self.gather_prompt_next(next);
+                    ahead_ms += t.elapsed().as_secs_f64() * 1e3;
+                }
+                if prompt_ahead.is_some() || fill_ahead.is_some() {
                     self.stages[0].backend.synchronize();
                 }
                 drop(idle);
