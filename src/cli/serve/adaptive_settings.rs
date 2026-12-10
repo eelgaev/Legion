@@ -32,6 +32,7 @@ pub(super) struct AdaptiveSettings {
     /// its draft pass, what its row in the verify step costs more than a padding row, measured
     /// by fitting each verify shape's step time to the rows that carried drafts. On a MoE a
     /// drafted row reads experts a padding row does not, so late, rarely accepted drafts stop.
+    /// With --spec-pad-longest and one sequence: the whole row the draft adds to the step.
     /// Default `on`; `off` charges the pass alone (the policy before #836 part 27). Greedy text
     /// changes with it, as with any depth change; --deterministic and --spec-fixed ignore it.
     #[arg(long, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set,
@@ -42,7 +43,9 @@ pub(super) struct AdaptiveSettings {
     /// depth. When every draft stopped early (--spec-p-min), the step runs fewer rows of
     /// attention, DeltaNet, dense matmuls and the output head; each row count is a verify graph
     /// of its own (kept, see --verify-kept-graphs). Default `off`. Try `on` with MTP on an
-    /// integrated GPU such as the GB10.
+    /// integrated GPU such as the GB10, and with Qwen4-35B-A3B on one RTX 4090. With `--spec
+    /// mtp` and the depth policy, a lone sequence then drafts up to --spec-k and each further
+    /// draft is priced as the verify row it adds (RTX 4090, Q5_K_M: code and list chats +3-4%).
     #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_pad_longest: bool,

@@ -6370,6 +6370,7 @@ impl LmEngine {
                     crate::spec::depth::DepthModel::block()
                 } else {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
+                        .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
                 }
             });
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.

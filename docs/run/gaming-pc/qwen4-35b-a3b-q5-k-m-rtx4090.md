@@ -27,16 +27,24 @@ legion serve \
   --ctx-size 65536 \
   --spec mtp \
   --spec-draft-vocab 65536 \
-  --spec-draft-lm-head q4
+  --spec-draft-lm-head q4 \
+  --spec-pad-longest on
 ```
 
-The README row (2026-12-09, this command): three single-user chats with thinking off decode at 171-184 tok/s;
-one 8K prompt prefills at 6,778 tok/s and one 32K prompt at 7,210 tok/s (time to the first token).
+The README row (2026-12-09, this command without `--spec-pad-longest on`): three single-user chats with thinking
+off decode at 171-184 tok/s; one 8K prompt prefills at 6,778 tok/s and one 32K prompt at 7,210 tok/s (time to the
+first token).
 
 `--spec mtp` drafts with the model's own multi-token-prediction layer (it is in the same file); drop it to run
 without drafting. `--spec-draft-vocab 65536 --spec-draft-lm-head q4` make each guess cheaper: the head scores only the
 first 65,536 tokens, from a 4-bit copy of those output-head rows. Guesses only, the target checks them with its own
 head, so the text is the same (the three chats: 155-165 tok/s without them, 171-195 with them over two runs).
+
+`--spec-pad-longest on` runs each check with only as many rows as the guesses the head is sure of. On this card every
+extra row costs about 1.2-1.5 ms (one row is 6.3 ms), because each row reads its own experts. One user then guesses up
+to two tokens ahead and pays for each guess as the row it adds. Over four runs each, the three chats went from
+166/205/190 to 166/211/197 tok/s. Prefill and the 8K/32K prompts stayed flat. 4 users stayed inside
+their run-to-run spread (about 2% lower on average).
 
 Measured 2026-12-06: one request per cell, temperature 0, thinking off, 256 tokens out; prefill is the prompt tokens
 over the last time to first token, decode the total tok/s of all users, in the same run.

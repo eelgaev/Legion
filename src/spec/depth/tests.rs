@@ -326,6 +326,80 @@ fn a_priced_row_raises_the_confidence_floor() {
 }
 
 #[test]
+fn pad_longest_prices_a_draft_as_a_whole_row() {
+    // One sequence on a MoE whose rows each read their own experts (an RTX 4090, #1371): 6.3 ms
+    // for one row, 1.5 ms more per row; a draft pass 0.5 ms.
+    let gains = geo(0.8, 2);
+    let steps = |m: &mut DepthModel| {
+        m.record_passes(1, 1, 0.5);
+        for _ in 0..4 {
+            for rows in 1..=3 {
+                m.record_step(rows, 6.3 + 1.5 * (rows - 1) as f64);
+            }
+        }
+    };
+    let mut padded = DepthModel::new(true);
+    steps(&mut padded);
+    // No fit of drafted rows within a shape: only the pass is charged.
+    assert_eq!(padded.row_ms(3), None);
+    let t = padded.throughput(&gains, 2).unwrap();
+    let pass_only = Calibration::default().floor((0.5 * t) as f32);
+    assert_eq!(padded.confidence_floor(&gains, 2, 0.5), pass_only);
+    let mut longest = DepthModel::new(true).pad_longest(true);
+    steps(&mut longest);
+    let row = longest.added_row_ms(1, 2).expect("rows measured");
+    assert!((row - 1.5).abs() < 1e-9, "{row}");
+    assert_eq!(longest.added_row_ms(1, 0), None);
+    let t = longest.throughput(&gains, 2).unwrap();
+    let want = Calibration::default().floor((0.5 * t + row * t) as f32);
+    assert_eq!(longest.confidence_floor(&gains, 2, 0.5), want);
+    assert!(want > pass_only, "{want} {pass_only}");
+    // The ceiling (--spec-p-min) still holds.
+    assert_eq!(longest.confidence_floor(&gains, 2, 0.2), 0.2);
+    // A depth that drafts is the cap, whatever the rows' times (a rarely reached shape timed
+    // on its rebuilds), and none without one.
+    longest.record_step(4, 40.0);
+    let gains = geo(0.8, 3);
+    for _ in 0..40 {
+        assert_eq!(longest.choose(&gains, 3), 3);
+    }
+    assert_eq!(longest.choose(&gains, 0), 0);
+    assert_eq!(longest.choose(&[], 3), 0);
+    // Where no draft pays (dear rows, drafts rarely accepted), no depth.
+    let mut dear = DepthModel::new(true).pad_longest(true);
+    dear.record_passes(1, 1, 0.5);
+    for _ in 0..4 {
+        for rows in 1..=4 {
+            dear.record_step(rows, 6.0 + 6.0 * (rows - 1) as f64);
+        }
+    }
+    let poor = geo(0.1, 3);
+    for _ in 0..8 {
+        dear.choose(&poor, 3);
+    }
+    assert_eq!(dear.choose(&poor, 3), 0);
+    // A batch keeps the policy by rows (every sequence pads to the longest draft).
+    let mut batch = DepthModel::new(true).pad_longest(true);
+    let mut plain = DepthModel::new(true);
+    for m in [&mut batch, &mut plain] {
+        m.record_passes(2, 1, 0.5);
+        for _ in 0..4 {
+            for rows in [2, 4, 6, 8] {
+                m.record_step(rows, 6.0 + 1.5 * rows as f64);
+            }
+        }
+    }
+    let two = [geo(0.8, 3), geo(0.8, 3)].concat();
+    for _ in 0..40 {
+        assert_eq!(batch.choose(&two, 3), plain.choose(&two, 3));
+        assert_eq!(
+            batch.confidence_floor(&two, 2, 0.5),
+            plain.confidence_floor(&two, 2, 0.5)
+        );
+    }
+}
+
+#[test]
 fn context_buckets() {
     assert_eq!(context_bucket(0), 0);
     assert_eq!(context_bucket(4095), 0);

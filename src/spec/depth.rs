@@ -38,6 +38,15 @@
 //! experts the real rows did not. A drafted row costs more than a padding row: at each shape,
 //! the step time is fitted against the rows that carry drafts ([`DepthModel::record_fill`]), and
 //! the slope is charged to every further draft next to the pass (`--spec-row-cost`, #836).
+//!
+//! With `--spec-pad-longest` and one sequence there is no padding row to fit against: a verify
+//! step runs as many rows as the draft, so each further draft adds a whole row to the step.
+//! There a draft is charged what a row adds to the step on average up to the chosen depth, from
+//! the step times by rows ([`DepthModel::pad_longest`]), and a depth that drafts at all is the
+//! cap: a draft not made costs no row, so the floor decides how deep each step goes. (A batch
+//! pads every sequence to its longest draft: it keeps the policy above.) On a MoE whose rows each
+//! read their own experts (an RTX 4090 with Qwen4-35B-A3B: 6.3 ms for one row, +1.2-1.5 ms per
+//! row), drafting on at low confidence cost more than it gained (#1371).
 
 /// Relative weight of a new sample in the step and pass averages.
 const EWMA: f64 = 0.2;
@@ -198,6 +207,9 @@ pub struct DepthModel {
     current: Option<usize>,
     choices: usize,
     calibration: Calibration,
+    /// Verify steps run only as many rows as their longest draft (`--spec-pad-longest`): a
+    /// further draft is priced as a whole row of the step ([`Self::pad_longest`]).
+    pad_longest: bool,
 }
 
 impl DepthModel {
@@ -210,7 +222,29 @@ impl DepthModel {
             current: None,
             choices: 0,
             calibration: Calibration::default(),
+            pad_longest: false,
         }
+    }
+
+    /// For verify steps that pad only to their longest draft (`--spec-pad-longest`): with one
+    /// sequence, each further draft costs what a row adds to the step, averaged over the rows
+    /// up to the chosen depth ([`Self::confidence_floor`]), instead of the drafted-row slope of
+    /// one shape, which such steps never measure (every step of a shape drafted alike), and a
+    /// depth that drafts at all is the cap ([`Self::choose`]).
+    pub fn pad_longest(mut self, on: bool) -> Self {
+        self.pad_longest = on;
+        self
+    }
+
+    /// What one more row of `b` sequences' verify step costs on average up to depth `k`:
+    /// `(V(b (1 + k)) - V(b)) / (b k)`, at least 0; `None` until both are known.
+    pub fn added_row_ms(&self, b: usize, k: usize) -> Option<f64> {
+        if k == 0 {
+            return None;
+        }
+        let full = self.step_ms(b * (1 + k))?;
+        let base = self.step_ms(b)?;
+        Some(((full - base) / (b * k) as f64).max(0.0))
     }
 
     /// For a drafter that drafts a whole block in one pass whatever the depth and takes in
@@ -339,7 +373,12 @@ impl DepthModel {
         let floor = match (self.pass_ms(b), self.throughput(gains, k)) {
             // Per sequence: its share of the pass, and its own row, in the batch's time.
             (Some(pass), Some(tokens_per_ms)) => {
-                let row = self.row_ms(b * (1 + k)).unwrap_or(0.0);
+                let row = if self.pad_longest && b == 1 {
+                    self.added_row_ms(b, k)
+                } else {
+                    self.row_ms(b * (1 + k))
+                }
+                .unwrap_or(0.0);
                 self.calibration
                     .floor((pass * tokens_per_ms / b as f64 + row * tokens_per_ms) as f32)
             }
@@ -350,7 +389,22 @@ impl DepthModel {
 
     /// The depth for the next step, at most `k_max`, of the batch whose sequences gain
     /// `gains[i][k]` tokens from a step of `k` drafts (`k` in `0..=k_max`).
+    ///
+    /// With [`Self::pad_longest`] and one sequence, `k_max` wherever drafting pays at all: a
+    /// draft the head stops short of costs no row, so the depth is only a cap and the
+    /// confidence floor prices each further draft as the row it adds. (Choosing between depths
+    /// by the rows' step times misreads them there: a deep shape the drafts rarely reach is
+    /// timed on its rebuilds and looks dear, so the depth sank to 1 and stayed.)
     pub fn choose(&mut self, gains: &[Vec<f32>], k_max: usize) -> usize {
+        let k = self.choose_depth(gains, k_max);
+        if self.pad_longest && gains.len() == 1 && k > 0 {
+            k_max
+        } else {
+            k
+        }
+    }
+
+    fn choose_depth(&mut self, gains: &[Vec<f32>], k_max: usize) -> usize {
         if gains.is_empty() || k_max == 0 {
             return 0;
         }
