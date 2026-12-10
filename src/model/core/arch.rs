@@ -439,6 +439,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Whether the MTP passes run on a backend of their own next to a meta (`--tp`) one, so
+    /// the target's step graph and the passes' graphs both stay built there instead of being
+    /// rebuilt every time the other ran ([`crate::ggml::Backend::sibling`]).
+    fn mtp_own_backend(&self) -> bool {
+        false
+    }
+
     /// The target layers whose caches an MTP head sharing them ([`Self::mtp_shares_kv`])
     /// reads in every draft pass. A pool whose sliding-window rings spill to host memory
     /// allocates these rings first, so they stay in VRAM ([`super::KvPool::hot_first`]).

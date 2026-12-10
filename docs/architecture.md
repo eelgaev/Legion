@@ -71,7 +71,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/engine/tool_parser/gemma4.rs` | Gemma 4 tool calls (`<|tool_call>call:NAME{...}<tool_call|>`, Gemma's argument notation). |
 | `src/engine/tool_parser.rs` | Streaming tool-call parsers: turn `<tool_call>...</tool_call>` blocks in model text into `TokenEvent::ToolCall` events. |
 | `src/ggml/` | ggml bindings. `ffi` is the raw bindgen output; the rest is a small safe layer over it. |
-| `src/ggml/backend.rs` | Devices and backends: what ggml can compute on, and handles to compute with. |
+| `src/ggml/backend.rs` | Devices and backends: what ggml can compute on, and handles to compute with. `Backend::sibling`: a second backend on the same device sharing the kept-graph state; Gemma 4's MTP passes run on one under `--tp` with `--meta-co-init`, so the meta backend's per-device subgraphs of the verify step and of the passes both stay built (#1131). |
 | `src/ggml/co_init.rs` | `--meta-co-init` (#1361, opt-in): on a meta device, the meta buffers' two per-device tensor containers followed exactly, so a kept graph is initialized again only when its tensors are gone, and then together with the recently active kept graphs (a registry of live kept graphs): the verify step and the MTP head's passes then alternate without re-initializing every step. |
 | `src/ggml/context.rs` | Contexts, tensors and graphs. |
 | `src/ggml/keep.rs` | Allocation dependencies (#472): `Graph::keep_until` keeps tensors allocated until a later node with a `GGML_OP_NONE` node reading them, as ggml's scheduler does for ggml-cuda's fusions. |

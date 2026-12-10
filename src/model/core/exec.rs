@@ -678,6 +678,11 @@ pub struct Executor {
     par_mtp: Vec<par_mtp::ParMtpGraphs>,
     /// The take-in passes' compute buffer kept through an expert-cache lend ([`spare`]).
     mtp_spare: Option<ComputeAllocator>,
+    /// On a meta backend (`--tp` in one process): a second backend on the last stage's device
+    /// that runs the MTP passes, so the target's step graph and the head's pass graphs stay
+    /// built on a backend each instead of being rebuilt every time the other ran
+    /// ([`Backend::sibling`]). Work moves between the two only after the other is idle.
+    mtp_backend: Option<Backend>,
     /// Paged attention's block-table width: the most blocks one sequence can have.
     max_seq_blocks: usize,
     /// Layers whose outputs every step returns ([`Self::capture_hidden`]).
@@ -1029,6 +1034,7 @@ impl Executor {
             mtp_mixed: MtpGraphs::new(mtp_graphs::kept()),
             par_mtp: Vec::new(),
             mtp_spare: None,
+            mtp_backend: None,
             max_seq_blocks: kv_blocks.max(1),
             hidden: Vec::new(),
             spare_rows: rows_out::Spare::default(),
@@ -1113,6 +1119,20 @@ impl Executor {
 
     fn last(&self) -> &Stage {
         self.stages.last().expect("at least one stage")
+    }
+
+    /// Whether the MTP passes get a backend of their own ([`Self::mtp_backend`]): one stage on
+    /// a meta backend with `--meta-co-init` (without it the step's graphs are initialized
+    /// again every step, so each run rebuilds anyway), an architecture that asks for it, and
+    /// no pass that overlaps other work on the stage's stream (staged or piped passes).
+    fn mtp_sibling_wanted(&self) -> bool {
+        crate::ggml::co_init::on()
+            && self.stages.len() == 1
+            && self.last().backend.is_meta()
+            && self.model.hp.arch.mtp_own_backend()
+            && self.remote.is_none()
+            && !self.mtp_ahead()
+            && !self.par.every_step
     }
 
     /// The weight bytes and time of the steps run since start, by kind of step (#391): what
@@ -2028,6 +2048,9 @@ impl Executor {
                 "MTP drafts with a copy of the output head's picked rows"
             );
         }
+        if self.mtp_backend.is_none() && self.mtp_sibling_wanted() {
+            self.mtp_backend = Some(self.last().backend.sibling()?);
+        }
         if self.model.hp.arch.mtp_shares_kv() {
             // The head reads the target's cache.
             return Ok(());
@@ -2365,7 +2388,20 @@ impl Executor {
         ahead: Ahead<'_, '_>,
     ) -> Result<Pass, ModelError> {
         let t = std::time::Instant::now();
+        // On the head's own backend (`mtp_backend`): the stage's work done first, the pass
+        // done before the stage's next work, so the two streams run one after the other, in
+        // the order one stream ran them.
+        if let Some(b) = self.mtp_backend.as_mut() {
+            let stage = self.stages.last_mut().expect("at least one stage");
+            stage.backend.synchronize();
+            std::mem::swap(&mut stage.backend, b);
+        }
         let out = self.mtp_pass_run(groups, h, ahead);
+        if let Some(b) = self.mtp_backend.as_mut() {
+            let stage = self.stages.last_mut().expect("at least one stage");
+            std::mem::swap(&mut stage.backend, b);
+            b.synchronize();
+        }
         // The commit launches it started (or, failing early, held): queued before anything
         // else uses their GPUs.
         self.par.join_held();

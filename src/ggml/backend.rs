@@ -8,6 +8,9 @@ use std::sync::Mutex;
 use super::context::{Graph, Tensor};
 use super::{GgmlError, ffi};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
     Cpu,
@@ -228,7 +231,7 @@ impl Device {
         Ok(Backend {
             raw,
             device: self,
-            kept_state: KeptState::default(),
+            kept_state: Default::default(),
             queued_buft,
         })
     }
@@ -294,8 +297,9 @@ pub struct Backend {
     raw: NonNull<ffi::ggml_backend>,
     device: Device,
     /// On a meta backend, which kept graphs' per-device tensors may have been dropped (see
-    /// [`Self::ready_kept`]).
-    kept_state: KeptState,
+    /// [`Self::ready_kept`]). Shared with the backend's siblings ([`Self::sibling`]): they
+    /// compute over the same buffers.
+    kept_state: std::sync::Arc<Mutex<KeptState>>,
     /// On a GPU backend that is not a meta one, its default buffer type: the memory whose
     /// tensors [`Self::set_async`] / [`Self::get_async`] queue copies of. Fixed at init.
     queued_buft: Option<NonNull<ffi::ggml_backend_buffer_type>>,
@@ -437,8 +441,8 @@ impl Backend {
         late: Option<LateInput<'_>>,
     ) -> Result<(), GgmlError> {
         self.prepare_kept(kept)?;
-        let plain = self.kept_state.plain;
-        self.kept_state.computed(None);
+        let plain = self.kept_state().plain;
+        self.kept_state().computed(None);
         // SAFETY: a live backend and an allocated kept graph, used from this thread only (&mut).
         let r = unsafe {
             run_graph(
@@ -449,8 +453,8 @@ impl Backend {
                 Some(kept.kept_run()),
             )
         };
-        self.kept_state.plain = plain;
-        self.kept_state.computed(Some(kept));
+        self.kept_state().plain = plain;
+        self.kept_state().computed(Some(kept));
         self.co_computed(Some(kept));
         r
     }
@@ -481,7 +485,7 @@ impl Backend {
     /// On a meta backend: kept-graph re-initializations so far ([`Self::ready_kept`]), and
     /// the tensors they initialized again.
     pub fn reinit_counts(&self) -> (u64, u64) {
-        self.kept_state.reinits
+        self.kept_state().reinits
     }
 
     /// Whether this is a meta backend (tensor parallelism, [`super::meta`]).
@@ -494,8 +498,26 @@ impl Backend {
     /// a kept graph's, or a plain one (`None`).
     fn co_computed(&mut self, kept: Option<&super::KeptGraph>) {
         if super::co_init::on() && self.is_meta() {
-            (self.kept_state.co).computed(kept.map(|k| (k.serial(), k.used_buffers())));
+            self.kept_state()
+                .co
+                .computed(kept.map(|k| (k.serial(), k.used_buffers())));
         }
+    }
+
+    fn kept_state(&self) -> std::sync::MutexGuard<'_, KeptState> {
+        self.kept_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A second backend on this one's device, sharing its record of which kept graphs need
+    /// initializing again ([`Self::ready_kept`]). A meta backend rebuilds its per-device
+    /// subgraphs whenever the graph it runs is not the one it ran last (`super::graph_uid`),
+    /// so two kept graphs that take turns on one backend (a target step and an MTP draft pass)
+    /// rebuild every run; on a backend each, both stay built. The two compute on streams of
+    /// their own: the caller orders work between them ([`Self::synchronize`]).
+    pub fn sibling(&self) -> Result<Backend, GgmlError> {
+        let mut b = self.device.init()?;
+        b.kept_state = std::sync::Arc::clone(&self.kept_state);
+        Ok(b)
     }
 
     fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
@@ -514,28 +536,28 @@ impl Backend {
             return Ok(());
         }
         if super::co_init::on() {
-            if self.kept_state.co.valid(kept.serial()) {
+            if self.kept_state().co.valid(kept.serial()) {
                 return Ok(());
             }
             let t = std::time::Instant::now();
             // SAFETY: this backend is idle (&mut), so none of its kept graphs runs.
-            let n = unsafe { super::co_init::co_init(&mut self.kept_state.co, kept)? };
+            let n = unsafe { super::co_init::co_init(&mut self.kept_state().co, kept)? };
             super::meta::count_reinit(t.elapsed());
-            self.kept_state.reinits.0 += 1;
-            self.kept_state.reinits.1 += n as u64;
-            let epoch = self.kept_state.epoch;
-            self.kept_state.ready.insert(kept.serial(), epoch);
+            self.kept_state().reinits.0 += 1;
+            self.kept_state().reinits.1 += n as u64;
+            let epoch = self.kept_state().epoch;
+            self.kept_state().ready.insert(kept.serial(), epoch);
             return Ok(());
         }
-        let stale = self.kept_state.stale(kept);
-        if !stale.is_empty() || !self.kept_state.ready.contains_key(&kept.serial()) {
+        let stale = self.kept_state().stale(kept);
+        if !stale.is_empty() || !self.kept_state().ready.contains_key(&kept.serial()) {
             let t = std::time::Instant::now();
             let n = kept.reinit_where(|b| stale.binary_search(&b).is_ok())?;
             super::meta::count_reinit(t.elapsed());
-            self.kept_state.reinits.0 += 1;
-            self.kept_state.reinits.1 += n as u64;
-            let epoch = self.kept_state.epoch;
-            self.kept_state.ready.insert(kept.serial(), epoch);
+            self.kept_state().reinits.0 += 1;
+            self.kept_state().reinits.1 += n as u64;
+            let epoch = self.kept_state().epoch;
+            self.kept_state().ready.insert(kept.serial(), epoch);
             // A new id: the meta backend rebuilds its per-device subgraphs over the tensors
             // initialized now, and reuses them for the runs of this graph that follow with
             // nothing else run in between (see `super::graph_uid`).
@@ -551,7 +573,7 @@ impl Backend {
     /// External ops ([`super::ExternalOp`]) run as ggml custom ops on the CPU; on CUDA the graph
     /// runs in segments around them (see `super::external`).
     pub fn compute(&mut self, graph: &Graph<'_>) -> Result<(), GgmlError> {
-        self.kept_state.computed(None);
+        self.kept_state().computed(None);
         self.co_computed(None);
         // SAFETY: a live backend and an allocated graph, used from this thread only (&mut).
         unsafe { run_graph(self.raw.as_ptr(), graph.raw(), true, None, None) }
@@ -561,7 +583,7 @@ impl Backend {
     /// reading results or touching its inputs). On CUDA, external ops are launched in order on
     /// the backend's stream like the graph's segments.
     pub fn compute_async(&mut self, graph: &Graph<'_>) -> Result<(), GgmlError> {
-        self.kept_state.computed(None);
+        self.kept_state().computed(None);
         self.co_computed(None);
         // SAFETY: as in `compute`.
         unsafe { run_graph(self.raw.as_ptr(), graph.raw(), false, None, None) }
@@ -580,10 +602,10 @@ impl Backend {
     pub unsafe fn launcher(&mut self, kept: &super::KeptGraph) -> Result<Launcher, GgmlError> {
         self.prepare_kept(kept)?;
         // What `compute_kept` records, in its order.
-        let plain = self.kept_state.plain;
-        self.kept_state.computed(None);
-        self.kept_state.plain = plain;
-        self.kept_state.computed(Some(kept));
+        let plain = self.kept_state().plain;
+        self.kept_state().computed(None);
+        self.kept_state().plain = plain;
+        self.kept_state().computed(Some(kept));
         self.co_computed(Some(kept));
         Ok(Launcher {
             raw: self.raw,
