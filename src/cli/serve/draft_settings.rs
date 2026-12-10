@@ -61,12 +61,14 @@ pub(super) struct DraftSettings {
     /// under --deterministic the text) can move. One sequence drafts as without it.
     #[arg(long)]
     pub spec_draft_batched_attn: bool,
-    /// DFlash 2: a round in which the depth policy drafts nothing (many users, or
+    /// DFlash and DFlash 2: a round in which nothing is drafted (many users, or
     /// `--spec-max-batch`) holds the decoding sequences' rows on the host, and the next round
     /// that drafts (or the 64th held row) takes them in first, in one graph: an idle drafter
     /// costs nothing per step (Qwen4-35B-A3B NVFP4 with its DFlash 2 drafter on a GB10, gated
     /// at 8+ users: 16 users 242 -> 262 tok/s). `off`: every step's rows go in at once. Default:
-    /// `on` for a qwen4exp target, `off` for others. The same positions reach the drafter
+    /// `on` for a qwen4exp target and for a Muse Glimmer target without --spec-fixed or
+    /// --deterministic (its DFlash drafter took each user's rows in alone, every step), `off`
+    /// for others. The same positions reach the drafter
     /// either way; only rounding of its cache can differ, so drafts (never the verified tokens'
     /// rule) and with them acceptance and greedy text may move.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,

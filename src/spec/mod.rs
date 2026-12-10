@@ -222,8 +222,8 @@ pub trait ModelDrafter: Send {
 
     /// Whether a round in which no sequence drafts holds its decode steps' take-ins back for
     /// the next round that drafts, given the step's rows on the host ([`Self::step`]; DFlash 2,
-    /// #1373): the engine then hands it a plain decode step's rows on the host, and its depth
-    /// policy prices drafting nothing without a pass.
+    /// #1373, and DFlash, #1377): the engine then hands it a plain decode step's rows on the
+    /// host, and a block drafter's depth policy prices drafting nothing without a pass.
     fn holds_take_ins(&self) -> bool {
         false
     }
@@ -458,9 +458,9 @@ pub struct SpecConfig {
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
-    /// DFlash 2: hold a round's take-ins back while no sequence drafts, for the next round that
+    /// DFlash: hold a round's take-ins back while no sequence drafts, for the next round that
     /// drafts (`--spec-draft-hold-take-ins`, #1373); `None`: the engine's default (on for
-    /// qwen4exp targets only).
+    /// qwen4exp targets, and for Muse Glimmer ones without a fixed depth, #1377).
     pub draft_hold_take_ins: Option<bool>,
     /// A block drafter's new sequences start their depth estimates from the drafter's recent
     /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's

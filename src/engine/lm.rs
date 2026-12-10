@@ -4923,7 +4923,11 @@ impl LmEngine {
         // apply to qwen4exp targets only, whose DFlash drafting is new with it; other targets'
         // DFlash commands keep their output unless the flags ask for them.
         let qwen4exp = hp.arch.name() == "qwen4exp";
-        cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp);
+        // Held take-ins also for Muse Glimmer's DFlash drafter (#1377): gated at 8+ users, it
+        // took each sequence's step in alone, 16 small graphs a step at 16 users. Not with a
+        // fixed depth (--spec-fixed, --deterministic), whose rounds always draft.
+        let muse = hp.arch.name() == crate::model::muse::ARCH && !cfg.spec.fixed;
+        cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp || muse);
         cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,
