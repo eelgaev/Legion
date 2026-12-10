@@ -1326,6 +1326,12 @@ pub fn free_vram(device: usize) -> Result<usize, String> {
 }
 
 /// Free VRAM on `device`, as the driver reports it.
+/// Free VRAM on `device` as the driver reports it, without the lent pool's bytes (the VRAM
+/// trace, #1194).
+pub fn raw_free(device: usize) -> Result<usize, String> {
+    raw_free_vram(device)
+}
+
 fn raw_free_vram(device: usize) -> Result<usize, String> {
     use_device(device)?;
     let (mut free, mut total) = (0usize, 0usize);

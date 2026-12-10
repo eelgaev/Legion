@@ -4192,6 +4192,15 @@ impl ExpertResidency {
         self.layers.iter().flatten().map(|l| l.cut).sum()
     }
 
+    /// Whether a restore's refill has not been taken in yet: its lent tails may still wait for
+    /// a step without VRAM ([`TailGate`]). [`Self::refill_unbacked`] takes it in.
+    pub fn refill_pending(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.lent.is_none() && self.restoring.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+
     /// Refills, while not lent, the layers [`Self::restore_leaving`] left without VRAM (after a
     /// restore still under way). Nothing to do when every layer has VRAM.
     pub fn refill_unbacked(&mut self) -> Result<(), String> {
@@ -5489,10 +5498,11 @@ const RAM_FILL_BATCH: usize = 16;
 /// When the slot thread of a restore ([`ExpertResidency::restore`]) gives the lent tails
 /// (`lend_spread`: the slots past [`Layer::keep`]) their VRAM back (#37 round 27). The kept
 /// slots' layers (lent whole) go first, at once; the tails wait until a step runs (an
-/// after-step opens the gate) or something needs the whole refill. A long prompt that comes
-/// before that (back-to-back prompts, or after an idle gap) finds the tails still lent and
-/// has nothing to unmap: on a 4090 the thread re-backed all 48 tails during a 3 s gap and the
-/// next lend unmapped them again (~2 ms a layer each way, 85-101 ms of its lend).
+/// after-step opens the gate), something needs the whole refill, or the engine has idled for
+/// a while (#1194: an idle engine keeps its VRAM in the cache, not several GiB free per GPU).
+/// A long prompt that comes before that (back-to-back prompts) finds the tails still lent
+/// and has nothing to unmap: on a 4090 the thread re-backed all 48 tails during a 3 s gap
+/// and the next lend unmapped them again (~2 ms a layer each way, 85-101 ms of its lend).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct TailGate {
     open: std::sync::Mutex<bool>,
