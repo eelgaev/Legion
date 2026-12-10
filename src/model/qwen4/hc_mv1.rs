@@ -19,9 +19,11 @@
 //!   small-K variant: one warp's sum of one product a lane), and ggml's gated `hc_pre` of them,
 //!   the gates kept in registers (the up quantize and `hc_pre` launches go).
 //!
-//! Taken where [`takes`]: CUDA on a GB10 (compute capability 12.1, where ggml's GB10 mmvq table
-//! applies and where it was measured), one token, Q8_0 weights in one GPU's memory. On by
-//! default there; `legion serve --hc-mv1-ggml` keeps ggml's matvecs ([`set_hc_mv1`]). The CPU
+//! Taken where [`down_fits`]: CUDA, one token, Q8_0 weights in the memory of one GPU that is a
+//! GB10 (compute capability 12.1, where ggml's GB10 mmvq table applies and where it was
+//! measured; the weight's own device, [`on_gb10`]). On by default there; `legion serve
+//! --hc-mv1-ggml` keeps ggml's matvecs ([`set_hc_mv1`]), and so does `--hc-chain-ggml`, which
+//! asks for ggml's scale and SiLU of the gate. The CPU
 //! implementations are references (dequantized weights, plain F32 sums).
 
 #[cfg(feature = "cuda")]
@@ -110,19 +112,32 @@ pub fn ggml_small_k(blocks: i64) -> bool {
     blocks < GGML_WARPS * BLOCKS_PER_WARP_STEP
 }
 
-/// Whether graphs built now may take the ops: on, CUDA, a GB10.
+/// Whether graphs built now may take the ops: on and built with CUDA. Each weight's device
+/// decides the rest ([`on_gb10`]).
 pub fn enabled() -> bool {
-    on() && cfg!(feature = "cuda") && crate::model::dense_mv::compute_capability() == Some(GB10_CC)
+    on() && cfg!(feature = "cuda")
 }
 
-/// Whether `w` is a Q8_0 matrix in one GPU's memory of rows of `k` values, whole blocks
-/// between rows.
+/// Whether the weight `w` lives on a GB10 (its own device, not the calling thread's: a box may
+/// hold GPUs of different kinds). Weights on other devices, or on none, keep ggml's matvecs.
+pub fn on_gb10(w: Tensor<'_>) -> bool {
+    gb10_by(w.cuda_device(), crate::hw::per_device::compute_capability)
+}
+
+/// [`on_gb10`] of the device `dev` with the compute capabilities `cc_of` gives.
+fn gb10_by(dev: Option<usize>, cc_of: impl FnOnce(usize) -> Option<i32>) -> bool {
+    dev.is_some_and(|d| cc_of(d) == Some(GB10_CC))
+}
+
+/// Whether `w` is a Q8_0 matrix in one GB10's memory ([`on_gb10`]) of rows of `k` values, whole
+/// blocks between rows.
 fn q8_rows(w: Tensor<'_>, k: i64) -> bool {
     let [wk, rows, w2, w3] = w.ne();
     let nb = w.nb();
     w.ty() == types::Q8_0
         && !w.is_host()
         && !w.is_meta()
+        && on_gb10(w)
         && wk == k
         && rows > 0
         && rows <= i32::MAX as i64
@@ -140,11 +155,12 @@ fn column(x: Tensor<'_>, k: i64) -> bool {
 
 /// Whether [`down`] computes `w @ xn` as ggml's mmvq would: a Q8_0 `w` (`[k, rows]`, at least
 /// `rank` rows), `k` a multiple of 32 whose blocks ggml runs without its small-K variant and
-/// the kernel holds ([`MAX_STEPS`] K steps a thread), one F32 column `xn`.
-pub fn down_fits(w: Tensor<'_>, rank: i64, xn: Tensor<'_>, gb10: bool) -> bool {
+/// the kernel holds ([`MAX_STEPS`] K steps a thread), one F32 column `xn`; `w` on a GB10
+/// ([`on_gb10`]), whose mmvq table sets the warps.
+pub fn down_fits(w: Tensor<'_>, rank: i64, xn: Tensor<'_>) -> bool {
     let k = xn.ne()[0];
     let blocks = k / GROUP;
-    let per_step = ggml_warps(blocks, gb10) * BLOCKS_PER_WARP_STEP;
+    let per_step = ggml_warps(blocks, true) * BLOCKS_PER_WARP_STEP;
     k > 0
         && k % GROUP == 0
         && k <= i32::MAX as i64
@@ -186,7 +202,7 @@ pub fn down<'a>(
     scale: f32,
 ) -> Tensor<'a> {
     let rows = w.ne()[1];
-    let nw = ggml_warps(xn.ne()[0] / GROUP, true);
+    let nw = ggml_warps(xn.ne()[0] / GROUP, on_gb10(w));
     let xq = q8_group::quantized(ctx, xn);
     ctx.external_with(
         &HC_MV1_DOWN,

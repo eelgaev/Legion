@@ -52,3 +52,14 @@ fn lo_act_is_scaled_silu() {
     let v = lo_act(8.0, 0.25);
     assert!((v - 2.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
 }
+
+/// The GB10 rule goes by the weight's own device: on a mixed box only the GB10's weights take
+/// the ops; a weight on no CUDA device, or on one that cannot be asked, keeps ggml's matvecs.
+#[test]
+fn gb10_is_the_weights_device() {
+    let cc = |d| crate::hw::per_device::test_cc(d).map(|(major, minor)| 10 * major + minor);
+    assert!(gb10_by(Some(0), cc));
+    for dev in [Some(1), Some(2), Some(3), Some(4), Some(9), None] {
+        assert!(!gb10_by(dev, cc), "{dev:?}");
+    }
+}

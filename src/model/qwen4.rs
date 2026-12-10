@@ -1106,7 +1106,9 @@ impl Model {
         inject: bool,
         fused: bool,
     ) -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
-        if !hc_mv1::enabled() || xn.ne()[1] != 1 {
+        // Not with `--hc-chain-ggml`: the down op applies the gate's scale and SiLU itself, and
+        // that switch asks for ggml's.
+        if !hc_mv1::enabled() || !hc_chain::on() || xn.ne()[1] != 1 {
             return Ok(None);
         }
         let hc = self.qwen4().hc.n;
@@ -1121,7 +1123,7 @@ impl Model {
         } else {
             down
         };
-        if !hc_mv1::down_fits(wd, rank, xn, true) {
+        if !hc_mv1::down_fits(wd, rank, xn) {
             return Ok(None);
         }
         let scale = 1.0 / hc as f32;
