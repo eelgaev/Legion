@@ -4928,6 +4928,9 @@ impl LmEngine {
         // fixed depth (--spec-fixed, --deterministic), whose rounds always draft.
         let muse = hp.arch.name() == crate::model::muse::ARCH && !cfg.spec.fixed;
         cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp || muse);
+        // And one draft pass for every drafting user (#1377): it drafted each one alone, a
+        // read of the 202K-row head each.
+        cfg.spec.draft_one_pass.get_or_insert(muse);
         cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,

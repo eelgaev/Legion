@@ -462,6 +462,10 @@ pub struct SpecConfig {
     /// drafts (`--spec-draft-hold-take-ins`, #1373); `None`: the engine's default (on for
     /// qwen4exp targets, and for Muse Glimmer ones without a fixed depth, #1377).
     pub draft_hold_take_ins: Option<bool>,
+    /// DFlash (not DFlash 2): the sequences drafting in a round share one draft pass and one
+    /// take-in graph (`--spec-draft-one-pass`, #1377); `None`: the engine's default (on for
+    /// Muse Glimmer targets without a fixed depth).
+    pub draft_one_pass: Option<bool>,
     /// A block drafter's new sequences start their depth estimates from the drafter's recent
     /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
     /// default (on for qwen4exp targets only).
@@ -501,6 +505,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_lm_head", &self.draft_lm_head)
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
+            .field("draft_one_pass", &self.draft_one_pass)
             .field("draft_shared_prior", &self.draft_shared_prior)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)

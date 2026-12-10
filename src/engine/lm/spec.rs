@@ -71,6 +71,7 @@ impl Drafting {
                 auto_q4_head,
                 batched_attn: cfg.draft_batched_attn,
                 hold_take_ins: cfg.draft_hold_take_ins.unwrap_or(false),
+                one_pass: cfg.draft_one_pass.unwrap_or(false),
                 tp,
                 ..Default::default()
             };

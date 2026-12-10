@@ -809,3 +809,95 @@ fn fp8_block_scaled_matrices_are_read_as_q8_0() {
         assert!(e.contains(why), "{bad}: {e}");
     }
 }
+
+/// Asserts that the greedy drafts `got` are `want`'s, request by request.
+fn same_drafts(got: &[Draft], want: &[Draft], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    for (i, (got, want)) in got.iter().zip(want).enumerate() {
+        assert_eq!(got.tokens, want.tokens, "{what} request {i}");
+        assert!(got.probs.is_empty(), "{what} request {i}");
+    }
+}
+
+#[test]
+fn dflash_sequences_drafting_in_one_pass_draft_what_they_draft_alone() {
+    // #1377: DFlash (no selector) with `one_pass`: one take-in graph and one pass per block
+    // length (two lengths here, and a sequence that only takes in), held rows taken in first.
+    let fx = Fixture::new();
+    let c = TinyDraft {
+        sliding_window: Some(12),
+        ..TinyDraft::default()
+    };
+    let path = fx.gguf("d.gguf", &c);
+    let (a, b, e) = (tokens_to(20), tokens_to(18), tokens_to(9));
+    for hold_take_ins in [false, true] {
+        let alone = DflashOptions {
+            hold_take_ins,
+            ..DflashOptions::default()
+        };
+        let one = DflashOptions {
+            one_pass: true,
+            ..alone.clone()
+        };
+        let mut each = fx.load(&path, alone);
+        let mut together = fx.load(&path, one);
+        assert!(together.one_pass() && !each.one_pass());
+        let rounds: [&[Req<'_>]; 4] = [
+            &[
+                (1, &a[..13], 0, 13, 7, 0),
+                (2, &b[..10], 0, 10, 3, 1),
+                (3, &e, 0, 9, 0, 2),
+            ],
+            &[(1, &a[..14], 13, 1, 0, 0), (2, &b[..11], 10, 1, 0, 1)],
+            &[(1, &a[..16], 14, 2, 7, 0), (2, &b[..13], 11, 2, 7, 1)],
+            &[(1, &a[..19], 16, 3, 2, 0), (2, &b[..14], 13, 1, 5, 1)],
+        ];
+        for (r, round) in rounds.iter().enumerate() {
+            let want = step_many(&mut each, round);
+            let got = step_many(&mut together, round);
+            same_drafts(&got, &want, &format!("hold {hold_take_ins} round {r}"));
+            if round.iter().any(|q| q.4 > 0) {
+                assert!(
+                    got.iter()
+                        .zip(*round)
+                        .all(|(d, q)| (q.4 > 0) == !d.tokens.is_empty())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn one_pass_take_ins_past_a_graph_go_in_several_sequences_a_graph() {
+    // #1377: 9 sequences of 60 rows (540, past `INGEST_CHUNK`) take them in in two graphs
+    // (8 sequences, then 1) and draft what each taken in alone drafts.
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &TinyDraft::default());
+    let t = tokens_to(61);
+    let reqs: Vec<Req<'_>> = (0..9).map(|s| (s + 1, &t[..60], 0, 60, 4, s)).collect();
+    assert_eq!(
+        pack_rows(reqs.iter().map(|q| (q.0 as usize, q.3)), INGEST_CHUNK),
+        [(1..=8).collect::<Vec<_>>(), vec![9]]
+    );
+    let mut each = fx.load(&path, DflashOptions::default());
+    let one = DflashOptions {
+        one_pass: true,
+        ..DflashOptions::default()
+    };
+    let mut together = fx.load(&path, one);
+    let want = step_many(&mut each, &reqs);
+    let got = step_many(&mut together, &reqs);
+    same_drafts(&got, &want, "prompts");
+    assert!(got.iter().all(|d| d.tokens.len() == 4));
+}
+
+#[test]
+fn rows_pack_in_order_up_to_the_cap() {
+    let pack = |rows: &[usize]| pack_rows(rows.iter().copied().enumerate(), 10);
+    assert_eq!(pack(&[]), Vec::<Vec<usize>>::new());
+    assert_eq!(pack(&[4, 6, 1]), [vec![0, 1], vec![2]]);
+    assert_eq!(
+        pack(&[12, 3, 3, 11, 10]),
+        [vec![0], vec![1, 2], vec![3], vec![4]]
+    );
+}

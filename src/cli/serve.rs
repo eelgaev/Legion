@@ -1862,6 +1862,7 @@ impl EngineArgs {
             draft_lm_head: self.draft_settings.spec_draft_lm_head,
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
+            draft_one_pass: self.draft_settings.spec_draft_one_pass,
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
             p_min: self.spec_p_min,
             mtp_ngram: self.spec_mtp_ngram,

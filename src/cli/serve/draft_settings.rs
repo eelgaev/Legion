@@ -74,6 +74,16 @@ pub(super) struct DraftSettings {
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_draft_hold_take_ins: Option<bool>,
+    /// DFlash (not DFlash 2, which always does), greedy drafts: the users drafting in a round
+    /// share one take-in graph and one draft pass per block length, so the drafter's layers and
+    /// the output head it borrows are read once a round instead of once per user (Muse Glimmer
+    /// 30B on a GB10, whose head has 202K rows). `off`: each user's take-in and pass alone.
+    /// Default: `on` for a Muse Glimmer target without --spec-fixed or --deterministic, `off`
+    /// for others. Drafts only: the batched matmuls round differently, so acceptance and
+    /// greedy text can move.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_draft_one_pass: Option<bool>,
     /// A block drafter (DFlash 2) without --spec-fixed: a new sequence starts its depth
     /// estimates from the drafter's recent chains over all sequences, instead of the fixed prior
     /// (0.7 acceptance per position, which had 16 new users of Qwen4-35B-A3B draft 7 deep for
