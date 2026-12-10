@@ -1055,6 +1055,11 @@ pub struct ExpertResidency {
     /// A short prompt's lend ([`Self::set_short_lend`]): its steps build an unlent step's ops
     /// over the staged copies, and stage from [`short_stage_min`] tokens.
     short_lend: bool,
+    /// The next lend is lean ([`Self::set_lean_lend`], #1369).
+    lean_next: bool,
+    /// The current lend left slot tails mapped ([`Self::set_lean_lend`]) that
+    /// [`Self::lend_rest`] can still lend.
+    lean_left: bool,
     /// [`ResidencyConfig::lend_keep`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     lend_keep: Vec<u64>,
@@ -2268,6 +2273,8 @@ impl ExpertResidency {
             route_gate: cfg.route_gate,
             stage_min: cfg.stage_min_tokens as i64,
             short_lend: false,
+            lean_next: false,
+            lean_left: false,
             idle: Vec::new(),
             lend_keep: cfg.lend_keep.clone(),
             settle: cfg.settles(),
@@ -3722,6 +3729,86 @@ impl ExpertResidency {
         self.short_lend
     }
 
+    /// Makes the next [`Self::lend_for`] lean (#1369): of the slot tails it lends
+    /// (`lend_spread`), a staging device unmaps only those its staging buffers are made of, and
+    /// the rest stay mapped, unused, until the restore, which then has no VRAM to map for them
+    /// (~0.25 s a V100 on two GPUs). For a short prompt's lend, whose steps need no VRAM past
+    /// the staging. The same slots are lent and the same experts staged into the same buffers:
+    /// the same outputs. [`Self::lend_rest`] lends the rest when more VRAM is needed.
+    pub fn set_lean_lend(&mut self, on: bool) {
+        self.lean_next = on;
+    }
+
+    /// Whether the current lend left slot tails mapped ([`Self::set_lean_lend`]).
+    pub fn lean_left(&self) -> bool {
+        self.lean_left && self.lent.is_some()
+    }
+
+    /// Per CUDA device, the bytes of the slot tails the current lend left mapped
+    /// ([`Self::set_lean_lend`]): what [`Self::lend_rest`] would free.
+    pub fn lean_left_bytes(&self) -> Vec<(usize, u64)> {
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut out: Vec<(usize, u64)> = Vec::new();
+        if !self.lean_left() {
+            return out;
+        }
+        #[cfg(feature = "cuda")]
+        for l in self.layers.iter().flatten() {
+            let Some(c) = self.devices[l.dev].place.cuda else {
+                continue;
+            };
+            if l.backed || !l.tail_lent {
+                continue;
+            }
+            for k in 0..3 {
+                if let Some((n, false)) = super::cuda::mapped_tail(l.tensor(k)) {
+                    match out.iter_mut().find(|e| e.0 == c) {
+                        Some(e) => e.1 += n as u64,
+                        None => out.push((c, n as u64)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// After a lean lend ([`Self::set_lean_lend`]): unmaps the slot tails it left mapped, their
+    /// VRAM free for the next taker as after a full lend. The bytes freed (0: none were left).
+    pub fn lend_rest(&mut self) -> Result<u64, String> {
+        if !std::mem::take(&mut self.lean_left) || self.lent.is_none() {
+            return Ok(0);
+        }
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut freed = 0u64;
+        #[cfg(feature = "cuda")]
+        {
+            let mut synced = vec![false; self.devices.len()];
+            for l in self.layers.iter().flatten() {
+                if l.backed || !l.tail_lent {
+                    continue;
+                }
+                for k in 0..3 {
+                    let Some((_, false)) = super::cuda::mapped_tail(l.tensor(k)) else {
+                        continue;
+                    };
+                    // Steps queued before may still run; none reads these slots (their table
+                    // entries left them at the lend), but the unmap waits for the device.
+                    if !synced[l.dev] {
+                        if let Some(c) = self.devices[l.dev].place.cuda {
+                            super::cuda::sync_device(c)?;
+                        }
+                        synced[l.dev] = true;
+                    }
+                    if let Some(mem) = super::cuda::unback_tail(l.tensor(k))? {
+                        freed += mem.size() as u64;
+                        super::cuda::lent_pool_put(mem);
+                    }
+                }
+            }
+        }
+        Ok(freed)
+    }
+
     /// The fewest tokens a pass stages: [`ResidencyConfig::stage_min_tokens`], or in a short
     /// prompt's lend [`short_stage_min`] if fewer. Steps of fewer tokens never stage.
     pub fn stage_from(&self) -> i64 {
@@ -3803,6 +3890,9 @@ impl ExpertResidency {
     pub fn lend_for(&mut self, tokens: usize, longest: usize) -> Result<(), String> {
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let repack_kept = self.lend_repack > 0 && longest >= self.lend_repack;
+        // #1369: [`Self::set_lean_lend`] holds for this lend only.
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let lean = std::mem::take(&mut self.lean_next);
         if self.lent.is_some() || !self.can_lend() {
             return Ok(());
         }
@@ -4059,6 +4149,7 @@ impl ExpertResidency {
                             layers,
                             parked,
                             repack: moves,
+                            lean,
                         },
                     )
                 })
@@ -4076,8 +4167,10 @@ impl ExpertResidency {
             let mut first_err = None;
             let (mut unback_ms, mut alloc_ms, mut repack_ms) = (0f64, 0f64, 0f64);
             let mut ranges_ms = 0f64;
+            let mut left_mapped = 0usize;
             for (d, r) in done {
                 let r = r.and_then(|r| {
+                    left_mapped += r.left_mapped;
                     unback_ms = unback_ms.max(r.unback_ms);
                     alloc_ms = alloc_ms.max(r.alloc_ms);
                     repack_ms = repack_ms.max(r.repack_ms);
@@ -4097,6 +4190,7 @@ impl ExpertResidency {
                     }
                 }
             }
+            self.lean_left = left_mapped > 0;
             if let Some(e) = first_err {
                 return Err(e);
             }
@@ -4104,6 +4198,8 @@ impl ExpertResidency {
             tracing::debug!(
                 unrefilled,
                 kept,
+                lean,
+                left_mapped,
                 sync_ms = ms(t_sync),
                 fill_ms,
                 from_ram,
@@ -4156,6 +4252,7 @@ impl ExpertResidency {
         leave: &[(usize, u64)],
     ) -> Result<(), String> {
         self.short_lend = false;
+        self.lean_left = false;
         let Some(held) = self.lent.take() else {
             free_first();
             return Ok(());
@@ -5805,6 +5902,9 @@ struct LendWork<'a> {
     /// `(CUDA index, copies)` that re-pack the kept slots ([`LayerSlots::repack_kept`]),
     /// made before any slot is unmapped (some read slots about to be lent).
     repack: Option<(usize, Copies)>,
+    /// A lean lend ([`ExpertResidency::set_lean_lend`]): slot tails its staging does not take
+    /// stay mapped.
+    lean: bool,
 }
 
 /// Device copies `(dst, src, bytes)` ([`Layer::repack_copies`]).
@@ -5833,6 +5933,8 @@ struct LendDone {
     alloc_ms: f64,
     ranges_ms: f64,
     repack_ms: f64,
+    /// Slot tails a lean lend left mapped ([`LendWork::lean`]).
+    left_mapped: usize,
 }
 
 /// Whether a whole lend takes the kept staging of a lend that kept slots (#37): with kept
@@ -5863,6 +5965,7 @@ impl LendWork<'_> {
             mut layers,
             mut parked,
             repack,
+            lean,
         } = self;
         let t = std::time::Instant::now();
         let repacked = match repack {
@@ -5877,6 +5980,7 @@ impl LendWork<'_> {
                 alloc_ms: 0.0,
                 ranges_ms: 0.0,
                 repack_ms,
+                left_mapped: 0,
             };
         }
         let reused = (reuse || adopt)
@@ -5886,12 +5990,19 @@ impl LendWork<'_> {
             };
         let stages = stage.is_some();
         let t = std::time::Instant::now();
+        // #1369, a lean lend: the slot tails no staging buffer takes stay mapped, and the
+        // staging buffers take the parts the plan over every lent part picked.
+        let (stay, planned) = match &stage {
+            Some((_, need, _)) if lean => lean_plan(&layers, need, reused, reuse),
+            _ => Default::default(),
+        };
         // The slots' VRAM, kept for the staging buffers (freed at once without staging).
         let mut pool = Vec::new();
         let unback = layers
             .iter_mut()
-            .filter(|(_, mode, _)| *mode != Lend::Keep)
-            .try_for_each(|(_, mode, l)| {
+            .enumerate()
+            .filter(|(_, (_, mode, _))| *mode != Lend::Keep)
+            .try_for_each(|(i, (_, mode, l))| {
                 l.backed = false;
                 l.tail_lent = *mode == Lend::Tail;
                 (0..3).try_for_each(|k| {
@@ -5900,6 +6011,9 @@ impl LendWork<'_> {
                         let tail = *mode == Lend::Tail;
                         l.shared[k] =
                             super::cuda::slot_handles(l.tensor(k), tail).filter(|_| reuse);
+                    }
+                    if stay.contains(&(i, k)) {
+                        return Ok(());
                     }
                     let mem = if *mode == Lend::Tail {
                         super::cuda::unback_tail(l.tensor(k))?
@@ -5935,7 +6049,14 @@ impl LendWork<'_> {
                 drop(parked.take());
                 let pooled: std::collections::HashSet<u64> =
                     pool.iter().flat_map(|m| m.handles()).map(|h| h.0).collect();
-                let st = super::staging::Staging::new(c, &need, rows, ring, pool, reuse)?;
+                // The lean plan, if the parts came out as it saw them.
+                let sizes: Vec<usize> = pool.iter().map(|m| m.size()).collect();
+                let st = match planned.filter(|(want, _)| *want == sizes) {
+                    Some((_, plan)) => {
+                        super::staging::Staging::with_plan(c, &need, rows, ring, pool, plan)?
+                    }
+                    None => super::staging::Staging::new(c, &need, rows, ring, pool, reuse)?,
+                };
                 (st, true, pooled)
             };
             alloc_ms = ms(t);
@@ -6050,9 +6171,96 @@ impl LendWork<'_> {
             alloc_ms,
             ranges_ms,
             repack_ms,
+            left_mapped: stay.len(),
         }
     }
 }
+
+/// #1369, a lean lend's plan ([`ExpertResidency::set_lean_lend`]) over a device's `layers`
+/// before they unmap anything: the tensors `(index into layers, kind)` whose slot tail stays
+/// mapped, and the staging plan over the parts the others hand out, in the order the unback
+/// hands them (with those parts' sizes, to check them against). A tail stays when it is a
+/// packed staged layer's own lent tail that no buffer takes: with kept staging that fits
+/// (`reused`) every such tail, else those [`plan_staging_sized`] (`cover`) over every part the
+/// lend would hand out leaves to be freed. Whole lent layers and a kept staging's tails
+/// unmap as before.
+#[cfg(feature = "cuda")]
+fn lean_plan(
+    layers: &[(bool, Lend, &mut Layer)],
+    need: &[usize],
+    reused: bool,
+    cover: bool,
+) -> LeanPlan {
+    // Per part the unback would hand out: its tensor, bytes and whether it may stay.
+    let mut parts: Vec<((usize, usize), usize, bool)> = Vec::new();
+    for (i, (stages, mode, l)) in layers.iter().enumerate() {
+        let packed = *stages && !l.stage_ids.is_empty();
+        for k in 0..3 {
+            let t = l.tensor(k);
+            match mode {
+                Lend::Keep => {}
+                Lend::Tail => match super::cuda::mapped_tail(t) {
+                    Some((n, false)) => parts.push(((i, k), n, packed)),
+                    // A kept staging buffer's: unmapped, it hands nothing out.
+                    Some((_, true)) | None => {}
+                },
+                Lend::Whole => {
+                    if let Some(n) = super::cuda::mapped_slots(t) {
+                        parts.push(((i, k), n, false));
+                    }
+                }
+            }
+        }
+    }
+    if reused {
+        let stay = parts.iter().filter(|p| p.2).map(|p| p.0).collect();
+        return (stay, None);
+    }
+    let sizes: Vec<(usize, bool)> = parts.iter().map(|p| (p.1, p.2)).collect();
+    let (stays, left, plan) = lean_split(&sizes, need, cover);
+    let stay = stays.into_iter().map(|p| parts[p].0).collect();
+    (stay, Some((left, plan)))
+}
+
+/// [`lean_plan`] over parts `(bytes, may stay)` in the order a lend hands them out: the
+/// [`plan_staging_sized`] (`cover`) over all of them, then the parts that may stay and that
+/// no buffer takes (their indices), the sizes of the others (the parts the lend hands out),
+/// and the plan renumbered over those. The buffers take the same parts as over all of them.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by `lean_plan` (CUDA only) and tests
+pub(super) fn lean_split(
+    parts: &[(usize, bool)],
+    need: &[usize],
+    cover: bool,
+) -> (Vec<usize>, Vec<usize>, Vec<(usize, Vec<usize>)>) {
+    let sizes: Vec<usize> = parts.iter().map(|p| p.0).collect();
+    let plan = plan_staging_sized(&sizes, need, cover);
+    let mut taken = vec![false; parts.len()];
+    for p in plan.iter().flat_map(|(_, picked)| picked) {
+        taken[*p] = true;
+    }
+    let stays = |p: usize| parts[p].1 && !taken[p];
+    // The parts that unmap, renumbered in their order.
+    let mut at = vec![usize::MAX; parts.len()];
+    let mut left = Vec::new();
+    for p in (0..parts.len()).filter(|&p| !stays(p)) {
+        at[p] = left.len();
+        left.push(parts[p].0);
+    }
+    let plan = plan
+        .into_iter()
+        .map(|(i, picked)| (i, picked.into_iter().map(|p| at[p]).collect()))
+        .collect();
+    let stay = (0..parts.len()).filter(|&p| stays(p)).collect();
+    (stay, left, plan)
+}
+
+/// [`lean_plan`]'s result: the tensors whose tail stays mapped, and the staging plan with the
+/// sizes of the parts it is over.
+#[cfg(feature = "cuda")]
+type LeanPlan = (
+    std::collections::HashSet<(usize, usize)>,
+    Option<(Vec<usize>, Vec<(usize, Vec<usize>)>)>,
+);
 
 /// Queues `copies` `(dst, src, bytes)` on a copy stream of CUDA device `device` and waits
 /// for them.
