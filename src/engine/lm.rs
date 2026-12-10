@@ -781,16 +781,17 @@ pub(crate) fn glm_par_out_rows(
 }
 
 /// The tensors of a GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves unread because
-/// nothing drafts with them (`mtp` false): GLM-5.3-Flash (`glm5-next`) only, whose layer's
-/// routed experts would otherwise take a share of the last GPU's expert cache, and its dense
-/// weights VRAM there (#632). Other architectures load theirs as before.
+/// nothing drafts with them (`mtp` false): GLM-5.3-Flash (`glm5-next`), whose layer's routed
+/// experts would otherwise take a share of the last GPU's expert cache, and its dense weights
+/// VRAM there (#632), and GLM-5 (`glm-dsa`, whose MTP head Legion does not run yet). Other
+/// architectures load theirs as before.
 pub(crate) fn unused_mtp_tensors<'a>(
     names: impl IntoIterator<Item = &'a str>,
     arch: &str,
     n_layer: usize,
     mtp: bool,
 ) -> Vec<String> {
-    if mtp || arch != "glm5-next" {
+    if mtp || !matches!(arch, "glm5-next" | crate::model::glm_dsa::ARCH) {
         return Vec::new();
     }
     names
@@ -1547,6 +1548,9 @@ pub struct LmConfig {
     /// GLM-5.3-Flash: soft pruning, the `(layer, expert)` pairs and their selection penalty
     /// ([`crate::model::glm5next::soft_prune`]).
     pub glm_prune: Option<crate::model::glm5next::SoftPrune>,
+    /// GLM-5 (`glm-dsa`): the looped blocks and passes `--glm-loop` sets in place of the
+    /// checkpoint's ([`crate::model::glm_dsa::set_loop_override`]).
+    pub glm_loop: Option<crate::model::glm_dsa::GlmLoop>,
     /// How long prompts borrow the expert cache's VRAM (with staging, see [`LongPrompts`]).
     pub long_prompts: LongPrompts,
     /// Keep every position of the sliding-window layers too, instead of a ring of their
@@ -1903,6 +1907,7 @@ impl LmConfig {
             keep_load_cache: false,
             glm_route_bias: 0.0,
             glm_prune: None,
+            glm_loop: None,
             paged_prefill_m884: false,
             tu_attn_ffma: false,
             paged_quant_decode: false,
@@ -4332,6 +4337,7 @@ impl LmEngine {
         crate::model::qwen4::qsa_attn::set_ggml_paths(cfg.qsa_scores_ggml, cfg.qsa_topk_ggml);
         crate::model::qwen4::set_generic_post_norm(cfg.hc_post_norm_generic);
         crate::model::glm5next::set_route_bias(cfg.glm_route_bias);
+        crate::model::glm_dsa::set_loop_override(cfg.glm_loop);
         check_kv_memory(
             cfg.kv_memory,
             std::env::var(UNIFIED_MEMORY_ENV).ok().as_deref(),
@@ -4513,10 +4519,14 @@ impl LmEngine {
         skip.extend(layout.node_skipped(&gguf, hp_file.n_layer));
         // GLM-5.3-Flash's MTP layer when nothing drafts with it (#632).
         let drafting_mtp = drafts_with_mtp_head(&cfg.spec);
+        // GLM-5's (`glm-dsa`, no MTP drafting yet) sits after its blocks, which a looped
+        // GLM-5.4 runs as more layer slots than it has.
+        let mtp_layer =
+            crate::model::glm_dsa::params(&hp_file).map_or(hp_file.n_layer, |p| p.n_phys);
         skip.extend(unused_mtp_tensors(
             gguf.tensors().iter().map(|t| t.name.as_str()),
             hp_file.arch.name(),
-            hp_file.n_layer,
+            mtp_layer,
             drafting_mtp,
         ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
@@ -5939,7 +5949,13 @@ impl LmEngine {
             // given size (`--expert-cache-gib`) must leave them as much (#433).
             let gpu = layout.stages[0].0.is_some();
             let (compute, long, measured_prompt) = if gpu {
-                let mut tokens = cfg.prefill_chunk.min(cfg.max_batch_tokens).max(1);
+                // A context shorter than a chunk (GLM-5's, capped at its indexer's budget)
+                // never takes more than the context in one step.
+                let mut tokens = cfg
+                    .prefill_chunk
+                    .min(cfg.max_batch_tokens)
+                    .min(cfg.ctx_size)
+                    .max(1);
                 if layout.stages.len() > 1 && cfg.pipeline_micro > 0 {
                     tokens = tokens.min(cfg.pipeline_micro);
                 }
@@ -6236,7 +6252,11 @@ impl LmEngine {
         // them chunk by chunk (#836; `--no-prompt-buffer-reserve`).
         if layout.stages[0].0.is_some() {
             let t_reserve = std::time::Instant::now();
-            let mut tokens = cfg.prefill_chunk.min(cfg.max_batch_tokens).max(1);
+            let mut tokens = cfg
+                .prefill_chunk
+                .min(cfg.max_batch_tokens)
+                .min(cfg.ctx_size)
+                .max(1);
             if layout.stages.len() > 1 && cfg.pipeline_micro > 0 {
                 tokens = tokens.min(cfg.pipeline_micro);
             }
