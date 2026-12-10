@@ -1432,17 +1432,6 @@ int status() {
         default: GO(nvfp4_a4_gemm<__VA_ARGS__, 0>); break;           \
     }
 
-// The grouped GEMM nvfp4_a4_gemm<ARGS..., DIAG> launched by GO, DIAG the probe of legion
-// nvfp4-a4-bench (variant bits 12-14; 0 the GEMM itself).
-#define A4_DIAG_GO(GO, ...)                                          \
-    switch (p.variant >> 12 & 7) {                                   \
-        case 1: GO(nvfp4_a4_gemm<__VA_ARGS__, 1>); break;            \
-        case 2: GO(nvfp4_a4_gemm<__VA_ARGS__, 2>); break;            \
-        case 4: GO(nvfp4_a4_gemm<__VA_ARGS__, 4>); break;            \
-        case 5: GO(nvfp4_a4_gemm<__VA_ARGS__, 5>); break;            \
-        default: GO(nvfp4_a4_gemm<__VA_ARGS__, 0>); break;           \
-    }
-
 // GROUPED_ONLY: the grouped kernels only (dense calls are -1).
 template <class T, bool GROUPED_ONLY = false>
 int gemm(const legion_nvfp4_a4 & p, cudaStream_t st) {
