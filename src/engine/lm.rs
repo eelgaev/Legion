@@ -785,9 +785,9 @@ pub(crate) fn saved_states_host(
 }
 
 /// Whether prefix caching's saved states go to pinned host memory to make room for a context
-/// (#1263): `eligible` (discrete GPUs, a model with recurrent state, no tensor parallelism, not
-/// already on the host), some `saved_slots`, not kept in VRAM by `--prefix-states-vram`
-/// (`vram`), a KV pool that fits `fit` blocks with them in VRAM, fewer than the `need` blocks
+/// (#1263): `eligible` (discrete GPUs, a model with recurrent state, no tensor parallelism, no
+/// prompt-step state captures, not already on the host), some `saved_slots`, not kept in VRAM
+/// by `--prefix-states-vram` (`vram`), a KV pool that fits `fit` blocks with them in VRAM, fewer than the `need` blocks
 /// of a context, and `without()` (the fit with them on the host) at least `need`. `without` is
 /// called only when the rest holds.
 pub(crate) fn saved_states_make_room(
@@ -5117,13 +5117,18 @@ impl LmEngine {
         let mut fit = fit_with(ring, true, charged(prompt_graphs));
         // A small discrete GPU (a 6 GB card, #1263) whose context does not fit beside the saved
         // prefix-cache states keeps them in pinned host memory, as with the expert cache (#441),
-        // when the context then fits. Loads whose context fits keep them in VRAM as before.
+        // when the context then fits. Loads whose context fits keep them in VRAM as before. Not
+        // when prompt steps save states inside them (`--prefix-cache-interval` on an
+        // architecture that captures): those need the saved states beside the running ones
+        // (`Executor::can_capture_states`), else the save points cut the steps and move bits.
         let discrete = layout
             .stages
             .iter()
             .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu));
+        let captures =
+            cfg.prefix_cache_interval > 0 && !cfg.prefix_capture_cut && hp.arch.state_captures();
         if saved_states_make_room(
-            !saved_host && discrete && hp.has_slot_state() && cfg.tp <= 1,
+            !saved_host && discrete && hp.has_slot_state() && cfg.tp <= 1 && !captures,
             saved_slots,
             cfg.switches.saved_states_vram,
             fit.map(|f| f.0),
@@ -5284,13 +5289,16 @@ impl LmEngine {
                 }
             })
             .collect();
+        // Saved states bound for pinned host memory are put there after (`saved_states_to_host`)
+        // and never take VRAM beside the KV pool sized without them (#1263).
+        let vram_saved_slots = if saved_host { 0 } else { saved_slots };
         let made = if par_hp.is_some() {
             Executor::new_glm_par(
                 model,
                 backends,
                 n_blocks,
                 max_seqs + prefill_slots,
-                saved_slots,
+                vram_saved_slots,
                 ring,
                 types,
             )
@@ -5304,7 +5312,7 @@ impl LmEngine {
                 stages,
                 n_blocks,
                 max_seqs + prefill_slots,
-                saved_slots,
+                vram_saved_slots,
                 ring,
                 types,
                 kv_spill,
@@ -5340,7 +5348,7 @@ impl LmEngine {
         exec.set_stop_tokens(&stop_tokens);
         let mut saved_host_bytes = 0u64;
         if saved_host {
-            let moved = exec.saved_states_to_host().map_err(|e| {
+            let moved = exec.saved_states_to_host(saved_slots).map_err(|e| {
                 LoadError::Device(format!(
                     "cannot allocate the {saved_slots} saved prefix-cache states in pinned host \
                      memory: {e}"
