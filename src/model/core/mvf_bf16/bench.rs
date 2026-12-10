@@ -1,9 +1,12 @@
 //! The op against ggml in isolation (#689): a DeltaNet layer's alpha and beta (BF16 `[k, 48]`
 //! each by default, Qwen3.8-27B's) over 1-8 tokens on one GPU, once as ggml's two `mul_mat`s
 //! (`mul_mat_vec_f`) and once as the op. Checks that every output has ggml's bits and times
-//! both per layer. Used by `legion gdn-bench --ab` (a build tree's binary on the GPU box).
+//! both per layer. Used by `legion gdn-bench --ab` (a build tree's binary on the GPU box). With
+//! `f32_rows` the last weights are F32 (#1375: a hyper-connection mixer's BF16 down `[8192, 256]`
+//! and F32 inject `[8192, 4]` at one token, `--ab-k 8192 --ab-rows 256 --ab-f32-rows 4
+//! --ab-tokens 1`).
 
-use super::{fits, mul_mat};
+use super::{fits, fits_hc, mul_mat};
 use crate::ggml::{Backend, ComputeAllocator, Context, Tensor, types};
 
 /// Shapes and runs.
@@ -11,8 +14,10 @@ use crate::ggml::{Backend, ComputeAllocator, Context, Tensor, types};
 pub struct Config {
     /// Row lengths (the model's hidden size).
     pub ks: Vec<usize>,
-    /// Rows of each weight of a layer (alpha's, beta's).
+    /// Rows of each BF16 weight of a layer (alpha's, beta's).
     pub rows: Vec<usize>,
+    /// Rows of each F32 weight of a layer, after the BF16 ones.
+    pub f32_rows: Vec<usize>,
     /// Tokens per step.
     pub tokens: Vec<usize>,
     /// Layers, each with its own weights (more than the L2 cache holds, so the reads stream).
@@ -26,6 +31,7 @@ impl Default for Config {
         Self {
             ks: vec![5120],
             rows: vec![48, 48],
+            f32_rows: Vec::new(),
             tokens: (1..=8).collect(),
             layers: 48,
             rounds: 5,
@@ -76,14 +82,21 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
         return Err("--layers must be at least 1".into());
     }
     let mut out = Vec::new();
-    let nw = cfg.rows.len();
+    // (rows, F32) of each weight of a layer.
+    let shapes: Vec<(usize, bool)> = (cfg.rows.iter().map(|&m| (m, false)))
+        .chain(cfg.f32_rows.iter().map(|&m| (m, true)))
+        .collect();
+    let nw = shapes.len();
     for &k in &cfg.ks {
         let wctx = Context::new(nw * cfg.layers + 2, 0);
         let ws: Vec<Vec<Tensor<'_>>> = (0..cfg.layers)
             .map(|_| {
-                cfg.rows
+                shapes
                     .iter()
-                    .map(|&m| wctx.new_tensor(types::BF16, &[k as i64, m as i64]))
+                    .map(|&(m, f32_w)| {
+                        let ty = if f32_w { types::F32 } else { types::BF16 };
+                        wctx.new_tensor(ty, &[k as i64, m as i64])
+                    })
                     .collect()
             })
             .collect();
@@ -91,12 +104,16 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             .map_err(|e| e.to_string())?;
         for (l, lw) in ws.iter().enumerate() {
             for (i, w) in lw.iter().enumerate() {
-                let m = cfg.rows[i];
+                let (m, f32_w) = shapes[i];
                 let v: Vec<f32> = noise(k * m, (1 + 7 * l + i) as u64)
                     .iter()
                     .map(|v| v * 0.04)
                     .collect();
-                w.set_bytes(&bf16_bytes(&v));
+                if f32_w {
+                    w.set_f32(&v);
+                } else {
+                    w.set_bytes(&bf16_bytes(&v));
+                }
             }
         }
         for &n in &cfg.tokens {
@@ -107,7 +124,11 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             for (vi, ctx) in ctxs.iter().enumerate() {
                 let x = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
                 let mut graph = ctx.new_graph(nodes);
-                if vi == 1 && !fits(&ws[0], x) {
+                let takes = match &ws[0][..] {
+                    &[d, i] if cfg.f32_rows.len() == 1 => fits_hc(d, i, x),
+                    w => fits(w, x),
+                };
+                if vi == 1 && !takes {
                     return Err(format!("the op does not take k {k} at {n} tokens"));
                 }
                 let mut outs = Vec::new();

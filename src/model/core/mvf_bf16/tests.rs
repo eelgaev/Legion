@@ -141,3 +141,97 @@ fn rows_per_cta_switch() {
     assert_eq!(rows_per_cta_from(Some(" 2 ")), 2);
     assert_eq!(rows_per_cta_from(Some("3")), 4);
 }
+
+/// The op's results for a BF16 `down` (`[k, m]`) and an F32 `inject` (`[k, mi]`) at one token
+/// (#1375) and ggml's two `mul_mat`s, as bits. `exact`: as in [`case`].
+fn case_hc(backend: &mut Backend, k: i64, m: i64, mi: i64, exact: bool) -> (Vec<u32>, Vec<u32>) {
+    let ctx = Context::new(64, 64);
+    let down = ctx.new_tensor(types::BF16, &[k, m]).as_input();
+    let inj = ctx.new_tensor(types::F32, &[k, mi]).as_input();
+    let x = ctx.new_tensor(types::F32, &[k, 1]).as_input();
+    assert!(fits_hc(down, inj, x));
+    let got: Vec<Tensor<'_>> = mul_mat(&ctx, &[down, inj], x)
+        .into_iter()
+        .map(|t| ctx.cont(t).as_output())
+        .collect();
+    let want = [down, inj].map(|w| ctx.mul_mat(w, x).as_output());
+    let mut graph = ctx.new_graph(64);
+    for &t in got.iter().chain(&want) {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let values = |n: i64, seed: u64, scale: f32| -> Vec<f32> {
+        noise(n as usize, seed)
+            .iter()
+            .map(|v| if exact { (v * 8.0).round() } else { v * scale })
+            .collect()
+    };
+    down.set_bytes(&bf16_bytes(&values(k * m, 5, 0.04)));
+    inj.set_f32(&values(k * mi, 7, 0.01));
+    let xv: Vec<f32> = noise(k as usize, 19)
+        .iter()
+        .map(|v| if exact { (v * 4.0).round() / 2.0 } else { *v })
+        .collect();
+    x.set_f32(&xv);
+    backend.compute(&graph).unwrap();
+    let bits = |ts: &[Tensor<'_>]| -> Vec<u32> {
+        ts.iter()
+            .flat_map(|t| t.to_f32())
+            .map(f32::to_bits)
+            .collect()
+    };
+    (bits(&got), bits(&want))
+}
+
+#[test]
+fn mvf_hc_is_ggmls_matmuls() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    for (k, m, mi) in [(512, 32, 4), (64, 6, 3), (2, 1, 1)] {
+        let (got, want) = case_hc(&mut backend, k, m, mi, true);
+        assert_eq!(got, want, "k {k}, down {m} rows, inject {mi} rows");
+    }
+}
+
+#[test]
+fn fits_hc_takes_one_token_bf16_then_f32() {
+    let ctx = Context::new(64, 16);
+    let down = ctx.new_tensor(types::BF16, &[8192, 256]);
+    let inj = ctx.new_tensor(types::F32, &[8192, 4]);
+    let x = |n: i64| ctx.new_tensor(types::F32, &[8192, n]);
+    assert!(fits_hc(down, inj, x(1)));
+    // ggml runs 2 or more tokens on other kernels; the types the other way round; a row-length
+    // mismatch; an F16 down.
+    assert!(!fits_hc(down, inj, x(2)));
+    assert!(!fits_hc(inj, down, x(1)));
+    assert!(!fits_hc(down, ctx.new_tensor(types::F32, &[4096, 4]), x(1)));
+    assert!(!fits_hc(
+        ctx.new_tensor(types::F16, &[8192, 256]),
+        inj,
+        x(1)
+    ));
+    // The pair is not a BF16-only set for `fits`.
+    assert!(!fits(&[down, inj], x(1)));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_mvf_hc_has_ggmls_bits() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    if !device_supported() {
+        return;
+    }
+    // The mixers' shape, and a down whose rows do not end at a CTA of four (one row a CTA).
+    for (k, m, mi) in [(8192, 256, 4), (2048, 30, 4)] {
+        let (got, want) = case_hc(&mut gpu, k, m, mi, false);
+        let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "k {k}, down {m} rows, inject {mi} rows");
+    }
+}

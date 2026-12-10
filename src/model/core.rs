@@ -93,7 +93,7 @@ pub use q_small_m::set_q_small_m;
 pub(crate) mod mtp;
 pub mod mtp_moe;
 pub mod mvf_bf16;
-pub use mvf_bf16::set_mvf_ab;
+pub use mvf_bf16::{set_mvf_ab, set_mvf_hc};
 pub mod pad_rows;
 pub(crate) mod paged;
 pub mod pair;

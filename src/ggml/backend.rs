@@ -383,6 +383,12 @@ impl Backend {
         str_of(unsafe { ffi::ggml_backend_name(self.raw.as_ptr()) })
     }
 
+    /// The ggml backend, for a copy queued on it from inside its own compute (a late input's
+    /// fill, `pinned_io::LateWrite`).
+    pub(crate) fn raw_ptr(&self) -> *mut ffi::ggml_backend {
+        self.raw.as_ptr()
+    }
+
     pub fn device(&self) -> Device {
         self.device
     }
@@ -750,7 +756,8 @@ pub struct LateInput<'f> {
     /// The input tensor: none of the graph's nodes before its first reader may write it.
     pub tensor: Tensor<'f>,
     /// Writes the tensor's data (with [`Tensor::set_f32`] or the like, which returns once the
-    /// bytes are on the device).
+    /// bytes are on the device, or as a copy queued on the backend's own stream,
+    /// [`super::pinned_io::LateWrite`], which lands before the reader's work queued after it).
     pub fill: &'f mut dyn FnMut(),
 }
 

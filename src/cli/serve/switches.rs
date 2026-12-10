@@ -390,6 +390,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// at once (#689). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mvf_ab: bool,
+    /// Keep a hyper-connection mixer's BF16 down and F32 inject projections of one token (the
+    /// NVFP4 Qwen4 checkpoints) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
+    /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does for its
+    /// type: the same bits, one launch fewer per mixer. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_mvf_hc: bool,
     /// Run a MoE layer's expert selection as two CUDA launches, the top-k and then the
     /// weights. By default (CUDA, routers outside the one-op router above and without
     /// `--nvfp4-once`'s routing plan or `--decode-fuse`) one launch picks the experts and makes
@@ -1278,6 +1284,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     no_qsa_pool_gen: bool,
+    /// CUDA: a decode step's late n-gram rows (read from the table's store while the step's first
+    /// layer computes) copied in with a wait for the copy, and so for that layer, before the rest
+    /// of the step is launched, instead of the default: copied through the stage's pinned
+    /// memory as a copy queued on its stream, the rest of the step launched at once (#1375; the
+    /// same bytes, so the same output). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_late_input_queued: bool,
     /// A decode or verify step over several GPUs (a layer split): each next stage's residual
     /// copy and graph are queued only after the host waited for the stage before it, instead
     /// of the default: queued while that stage computes, the next GPU waiting for it on an
@@ -1722,6 +1735,7 @@ impl SwitchArgs {
             },
             router_mv: self.no_router_mv.then_some(false),
             mvf_ab: self.no_mvf_ab.then_some(false),
+            mvf_hc: self.no_mvf_hc.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),
@@ -1857,6 +1871,7 @@ impl SwitchArgs {
             after_overlap: self.no_after_overlap.then_some(false),
             input_pack: self.no_input_pack.then_some(false),
             qsa_pool_gen: self.no_qsa_pool_gen.then_some(false),
+            late_input_queued: self.no_late_input_queued.then_some(false),
             launch_ahead: self.no_stage_launch_ahead.then_some(false),
             commit_beside_draft: self.no_commit_beside_draft.then_some(false),
             commit_last_late: self.commit_last_late.then_some(true),

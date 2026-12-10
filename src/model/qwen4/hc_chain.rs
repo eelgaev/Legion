@@ -117,13 +117,16 @@ fn takes_merged_with(on: bool, on_gpu: bool, n: i64) -> bool {
 }
 
 /// Whether `t` is a 2-D F32 view of some of a matmul node's rows (a merged weight's part,
-/// `Model::mm_merged`, #1228): its values a contiguous run per column, columns `nb[1]` bytes
+/// `Model::mm_merged`, #1228, or the down or inject part of the one-launch down + inject
+/// matmul of `mvf_bf16`, #1375): its values a contiguous run per column, columns `nb[1]` bytes
 /// apart, more than its own rows.
 fn merged_rows(t: Tensor<'_>) -> bool {
     // SAFETY: a live tensor and its view source; the fields are read only.
     let of_matmul = unsafe {
         let src = (*t.raw()).view_src;
-        !src.is_null() && (*src).op == ffi::ggml_op_GGML_OP_MUL_MAT
+        !src.is_null()
+            && ((*src).op == ffi::ggml_op_GGML_OP_MUL_MAT
+                || crate::model::core::mvf_bf16::is_node(src))
     };
     let [e, _, n2, n3] = t.ne();
     of_matmul

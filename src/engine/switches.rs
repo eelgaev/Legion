@@ -149,6 +149,9 @@ pub struct Switches {
     /// A DeltaNet layer's BF16 alpha and beta matmuls of 1-8 tokens as one op
     /// ([`crate::model::core::set_mvf_ab`]).
     pub mvf_ab: Option<bool>,
+    /// A hyper-connection mixer's BF16 down and F32 inject matmuls of one token as one op
+    /// ([`crate::model::core::set_mvf_hc`]).
+    pub mvf_hc: Option<bool>,
     /// The router's top-k and weights as one CUDA launch
     /// ([`crate::model::core::set_router_join`]).
     pub router_join: Option<bool>,
@@ -480,6 +483,9 @@ pub struct Switches {
     /// Sparse attention's listed-pool tables built on the device from the block tables where
     /// inputs are packed ([`crate::ggml::pinned_io::pools::set_pool_gen`]; on by default).
     pub qsa_pool_gen: Option<bool>,
+    /// A step's late n-gram rows as a copy queued on the stage's stream
+    /// ([`crate::ggml::pinned_io::set_late_queued`]; on by default).
+    pub late_input_queued: Option<bool>,
     /// A decode or verify step's next stage queued while the stage before it computes
     /// ([`crate::model::core::Executor::set_launch_ahead`]; on by default).
     pub launch_ahead: Option<bool>,
@@ -668,6 +674,10 @@ impl Switches {
             self.qsa_pool_gen,
             crate::ggml::pinned_io::pools::set_pool_gen,
         );
+        set(
+            self.late_input_queued,
+            crate::ggml::pinned_io::set_late_queued,
+        );
         set(self.dense_mv, crate::model::dense_mv::set_dense_mv);
         set(self.q8_mv, core::set_q8_mv);
         set(self.q_small_m, core::set_q_small_m);
@@ -698,6 +708,7 @@ impl Switches {
         );
         set(self.router_mv, core::set_router_mv);
         set(self.mvf_ab, core::set_mvf_ab);
+        set(self.mvf_hc, core::set_mvf_hc);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);

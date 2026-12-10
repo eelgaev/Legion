@@ -14,6 +14,13 @@
 //! On by default where it applies (CUDA, compute capability 9.0+, stage graphs on, so the op
 //! costs no split of ggml's CUDA graph); `legion serve --no-mvf-ab` keeps ggml's two matmuls.
 //! The CPU implementation is the reference (F32 sums in row order).
+//!
+//! The last weights may be F32 (#1375, [`takes_hc`]): Qwen4-35B-A3B's hyper-connection mixers
+//! (NVFP4 checkpoint) run a BF16 down `[8192, 256]` and an F32 inject `[8192, 4]` matmul of the
+//! same normed streams, two `mul_mat_vec_f` launches at one token (80 a step, the inject's ~3.8
+//! us on a GB10 mostly launch and tail). The op runs both in one launch, each row as ggml's
+//! kernel of its type runs it (ggml's F32 loop is its BF16 loop without the widening), so both
+//! keep their bits. `legion serve --no-mvf-hc` keeps ggml's two matmuls.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -52,6 +59,66 @@ static ON: AtomicBool = AtomicBool::new(true);
 /// matmuls (for comparisons).
 pub fn set_mvf_ab(on: bool) {
     ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether graphs built from now on may run a mixer's down and inject matmuls as one op
+/// ([`set_mvf_hc`]).
+static HC: AtomicBool = AtomicBool::new(true);
+
+/// Whether graphs built from now on run a hyper-connection mixer's BF16 down and F32 inject
+/// matmuls of one token as one op ([`takes_hc`], #1375): on by default; `legion serve
+/// --no-mvf-hc` keeps ggml's two matmuls (for comparisons).
+pub fn set_mvf_hc(on: bool) {
+    HC.store(on, Ordering::Relaxed);
+}
+
+/// Whether a mixer's `down @ x` and `inject @ x` take one op ([`mul_mat`] of `[down, inject]`):
+/// switched on ([`set_mvf_hc`]), a CUDA build with stage graphs on, a GPU that runs it, both
+/// weights in that GPU's memory, and [`fits_hc`].
+pub fn takes_hc(down: Tensor<'_>, inject: Tensor<'_>, x: Tensor<'_>) -> bool {
+    HC.load(Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && crate::ggml::stage_graph::enabled()
+        && [down, inject].iter().all(|w| !w.is_host() && !w.is_meta())
+        && fits_hc(down, inject, x)
+        && device_supported()
+}
+
+/// Whether the op computes `down @ x` and `inject @ x` as ggml-cuda does at one token (both on
+/// `mul_mat_vec_f`): a BF16 `down` and an F32 `inject` (`[k, m]`, rows contiguous, 4- and
+/// 8-byte aligned), `k` even, and an F32 `x` of one token (`[k, 1]`, values contiguous).
+pub fn fits_hc(down: Tensor<'_>, inject: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let [xk, n, x2, x3] = x.ne();
+    let plain = |w: Tensor<'_>, ty: ffi::ggml_type, size: usize| {
+        let [k, m, w2, w3] = w.ne();
+        let wnb = w.nb();
+        w.ty() == ty
+            && k == xk
+            && (1..=i32::MAX as i64).contains(&m)
+            && w2 == 1
+            && w3 == 1
+            && wnb[0] == size
+            && wnb[1..].iter().all(|b| b % (2 * size) == 0)
+    };
+    x.ty() == types::F32
+        && n == 1
+        && x2 == 1
+        && x3 == 1
+        && xk % 2 == 0
+        && xk > 0
+        && xk <= i32::MAX as i64
+        && x.nb()[0] == 4
+        && plain(down, types::BF16, 2)
+        && plain(inject, types::F32, 4)
+}
+
+/// Whether `t` is a node made by [`mul_mat`] (for its readers' checks on views of it).
+///
+/// # Safety
+/// `t` is a valid tensor.
+pub(crate) unsafe fn is_node(t: *const ffi::ggml_tensor) -> bool {
+    // SAFETY: the caller's; `op_of` reads its op fields.
+    unsafe { crate::ggml::op_of(t).is_some_and(|op| std::ptr::eq(op, &MVF_BF16)) }
 }
 
 /// Whether `w @ x` for every weight of `ws` takes one op: switched on, a CUDA build with stage
@@ -111,11 +178,14 @@ pub fn device_supported() -> bool {
     false
 }
 
-/// `w @ x` for each weight of `ws` ([`fits`]) from one op: F32 `[m_i, n]` views of its
-/// `[sum m_i, n]` result (each weight's rows in turn, so a view's columns are the sum of the
-/// rows apart).
+/// `w @ x` for each weight of `ws` ([`fits`], or a mixer's `[down, inject]`, [`fits_hc`]) from
+/// one op: F32 `[m_i, n]` views of its `[sum m_i, n]` result (each weight's rows in turn, so a
+/// view's columns are the sum of the rows apart).
 pub fn mul_mat<'a>(ctx: &'a Context, ws: &[Tensor<'a>], x: Tensor<'a>) -> Vec<Tensor<'a>> {
-    assert!(fits(ws, x), "mvf_bf16: shapes");
+    assert!(
+        fits(ws, x) || matches!(ws, &[d, i] if fits_hc(d, i, x)),
+        "mvf_bf16: shapes"
+    );
     let n = x.ne()[1];
     let total: i64 = ws.iter().map(|w| w.ne()[1]).sum();
     let mut args = vec![x];
@@ -154,13 +224,22 @@ unsafe fn cpu_mvf_bf16(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         for i in 0..weights(dst) {
             let w = &*dst.src[1 + i];
             let m = w.ne[1] as usize;
+            let f32_w = w.type_ == types::F32;
             for r in (ith..m).step_by(nth) {
-                let row = (w.data as *const u8).add(r * w.nb[1]) as *const u16;
+                let row = (w.data as *const u8).add(r * w.nb[1]);
+                // A BF16 value widened, or an F32 one ([`fits_hc`]'s inject).
+                let value = |c: usize| {
+                    if f32_w {
+                        *(row as *const f32).add(c)
+                    } else {
+                        f32::from_bits(u32::from(*(row as *const u16).add(c)) << 16)
+                    }
+                };
                 for t in 0..n {
                     let col = (x.data as *const u8).add(t * x.nb[1]) as *const f32;
                     let mut s = 0f32;
                     for c in 0..k {
-                        s += f32::from_bits(u32::from(*row.add(c)) << 16) * *col.add(c);
+                        s += value(c) * *col.add(c);
                     }
                     *(dst.data as *mut f32).add(t * total + base + r) = s;
                 }
@@ -174,10 +253,13 @@ unsafe fn cpu_mvf_bf16(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 #[cfg(feature = "cuda")]
 #[repr(C)]
 struct Params {
-    w: [*const u16; MAX_WEIGHTS],
+    w: [*const std::ffi::c_void; MAX_WEIGHTS],
+    /// In values of the weight's type.
     w_ld: [i64; MAX_WEIGHTS],
     rows: [i32; MAX_WEIGHTS],
     n_w: i32,
+    /// The weights from this one on are F32 (`n_w`: none), the ones before BF16.
+    f32_from: i32,
     x: *const f32,
     x_ld: i64,
     dst: *mut f32,
@@ -227,6 +309,7 @@ unsafe fn cuda_mvf_bf16(
             w_ld: [0; MAX_WEIGHTS],
             rows: [0; MAX_WEIGHTS],
             n_w: nw as i32,
+            f32_from: nw as i32,
             x: x.data as *const f32,
             x_ld: (x.nb[1] / 4) as i64,
             dst: dst.data as *mut f32,
@@ -237,8 +320,13 @@ unsafe fn cuda_mvf_bf16(
         };
         for i in 0..nw {
             let w = &*dst.src[1 + i];
-            p.w[i] = w.data as *const u16;
-            p.w_ld[i] = (w.nb[1] / 2) as i64;
+            let f32_w = w.type_ == types::F32;
+            // The F32 weights come last ([`fits_hc`]).
+            if f32_w && p.f32_from == nw as i32 {
+                p.f32_from = i as i32;
+            }
+            p.w[i] = w.data as *const std::ffi::c_void;
+            p.w_ld[i] = (w.nb[1] / if f32_w { 4 } else { 2 }) as i64;
             p.rows[i] = w.ne[1] as i32;
         }
         match legion_mvf_bf16_launch(&p, stream) {

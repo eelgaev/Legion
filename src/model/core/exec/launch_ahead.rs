@@ -72,17 +72,19 @@ impl Executor {
             r.set_idle(Vec::new());
         }
         begun?;
-        self.launch_stage(s, shape, n_stages == 1)
+        self.launch_stage(s, shape, n_stages == 1, true)
     }
 
     /// Launches stage `s`'s kept graph for `shape`, to completion when `sync` (one stage, as
     /// before #836's verify graphs built ahead) or without waiting for it, its late n-gram rows
-    /// (if the fill left any) written while its first layers run.
+    /// (if the fill left any) written while its first layers run. `queued`: the step's inputs
+    /// went through the stage's pinned buffer (`step_fill`), which the rows' copy may then take.
     pub(super) fn launch_stage(
         &mut self,
         s: usize,
         shape: &[GroupShape],
         sync: bool,
+        queued: bool,
     ) -> Result<(), ModelError> {
         let parts = self.parts(s);
         let late_rows = self.model.take_ple_late();
@@ -91,6 +93,7 @@ impl Executor {
             decode,
             mixed,
             backend,
+            mtp_io,
             ..
         } = &mut self.stages[s];
         let kept = super::kept_in(decode, mixed, shape).expect("prepared");
@@ -101,11 +104,22 @@ impl Executor {
             let t = super::Inputs::from_parts(shape, parts, |i| kept.tensor(i))
                 .ple
                 .expect("a step with n-gram rows has their input");
+            // Their copy queued through the stage's pinned buffer where it can be (#1375): the
+            // host then launches the graph's later pieces at once instead of waiting for the
+            // pieces before the rows' reader and the copy. Only in a step whose inputs went
+            // through that buffer (`queued`): its next begin waits for the copy.
+            let mut late = queued.then(|| mtp_io.late_write(backend, t)).flatten();
             let mut rows = Some(rows);
             (t, move || {
                 if let Some(rows) = rows.take() {
                     let t0 = std::time::Instant::now();
-                    model.write_ple(t, rows);
+                    match late.take() {
+                        // SAFETY: the fill runs inside the stage backend's compute on this
+                        // thread, the pinned buffer claimed just before it (nothing grows it in
+                        // between).
+                        Some(w) => unsafe { w.write_f32(&model.ple_values(rows)) },
+                        None => model.write_ple(t, rows),
+                    }
                     took_ref.set(t0.elapsed());
                 }
             })

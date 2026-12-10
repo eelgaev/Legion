@@ -85,7 +85,7 @@ use crate::model::core::pad_rows;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
-    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope,
+    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, mvf_bf16, norm_rope,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -1078,6 +1078,16 @@ impl Model {
             {
                 let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
                 return Ok((mixed, Some(inj)));
+            }
+            // One token on a GB10 with a BF16 down and an F32 inject (the NVFP4 checkpoints):
+            // both matmuls in one launch, each with ggml's `mul_mat_vec_f` bits (#1375).
+            if inject
+                && hc_chain::takes_merged(hc_chain::on_gpu(w("up")?), n)
+                && mvf_bf16::takes_hc(w("down")?, w("inject")?, xn)
+            {
+                let parts = mvf_bf16::mul_mat(ctx, &[w("down")?, w("inject")?], xn);
+                let mixed = self.hc_mix_tail(ctx, xn, Some(parts[0]), prefix, fused, n)?;
+                return Ok((mixed, Some(parts[1])));
             }
             let inject = if inject {
                 Some(ctx.mul_mat(w("inject")?, xn))
@@ -2110,6 +2120,12 @@ impl Model {
     /// (see [`Self::fill_ple`]).
     pub(crate) fn write_ple(&self, t: Tensor<'_>, late: LateRows) {
         t.set_f32(&self.gather_ple_from(late));
+    }
+
+    /// The per-layer embedding input's values from the n-gram table's rows the fill left, for
+    /// a caller that queues their copy itself ([`crate::ggml::pinned_io::LateWrite`], #1375).
+    pub(crate) fn ple_values(&self, late: LateRows) -> Vec<f32> {
+        self.gather_ple_from(late)
     }
 
     /// The per-layer embedding input's values for the n-gram table's `rows` (see

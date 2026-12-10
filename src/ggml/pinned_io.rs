@@ -16,6 +16,8 @@
 //! [`PinnedIo::begin_packed`] holds a pass's queueable input writes and [`PinnedIo::flush`]
 //! copies them all with one kernel launch ([`pack`], #814).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::backend::{Backend, Event};
 use super::context::{Context, Tensor};
 use super::{ffi, types};
@@ -488,6 +490,34 @@ impl PinnedIo {
         true
     }
 
+    /// Claims pinned room now for F32 input `t`, whose values come while `backend` already
+    /// computes the graph that reads it (a late input, [`super::LateInput`], #1375): its
+    /// [`LateWrite::write_f32`] then queues the copy on the backend's stream instead of waiting
+    /// for it (and so for the graph's pieces queued before it), and the host goes on to launch
+    /// the pieces after it while those still run. `None` where the copy cannot be queued
+    /// ([`late_queued`] off, writes held for a packed launch, no room, memory the backend does
+    /// not queue copies of): the caller writes the input synchronously. The bytes are the same.
+    pub fn late_write<'t>(
+        &mut self,
+        backend: &mut Backend,
+        t: Tensor<'t>,
+    ) -> Option<LateWrite<'t>> {
+        if !late_queued() || self.pack.is_some() || t.ty() != ffi::ggml_type_GGML_TYPE_F32 {
+            return None;
+        }
+        let len = t.nbytes();
+        let at = self.claim(backend, t, len)?;
+        self.pending = true;
+        // SAFETY: a range claimed for this write only; nothing is queued on it yet.
+        let dst = unsafe { self.bytes_mut(at, len) }.as_mut_ptr();
+        Some(LateWrite {
+            t,
+            dst,
+            len,
+            backend: backend.raw_ptr(),
+        })
+    }
+
     /// Queues a read of all of output `t` after the work queued on `backend` so far (call it
     /// after starting the graph); [`Self::take`] returns the bytes after [`Self::finish`].
     pub fn read<'t>(&mut self, backend: &mut Backend, t: Tensor<'t>) -> Read<'t> {
@@ -570,6 +600,61 @@ impl PinnedIo {
     /// [`Self::take`] as I32 values.
     pub fn take_i32(&mut self, r: Read<'_>) -> Vec<i32> {
         from_bytes(&self.take(r), i32::from_ne_bytes)
+    }
+}
+
+/// Whether late inputs are written as queued copies ([`PinnedIo::late_write`]).
+static LATE_QUEUED: AtomicBool = AtomicBool::new(true);
+
+/// Whether steps from now on write their late inputs (the n-gram rows of a GB10's decode step)
+/// as copies queued on the stream, the host going on to launch the graph's next pieces
+/// ([`PinnedIo::late_write`], #1375): on by default; `legion serve --no-late-input-queued` waits
+/// for each copy as before (for comparisons).
+pub fn set_late_queued(on: bool) {
+    LATE_QUEUED.store(on, Ordering::Relaxed);
+}
+
+/// See [`set_late_queued`].
+pub fn late_queued() -> bool {
+    LATE_QUEUED.load(Ordering::Relaxed)
+}
+
+/// A late input's write with its pinned room claimed ([`PinnedIo::late_write`]).
+#[must_use]
+pub struct LateWrite<'t> {
+    t: Tensor<'t>,
+    /// The claimed pinned range.
+    dst: *mut u8,
+    len: usize,
+    /// The backend whose stream the copy goes on.
+    backend: *mut ffi::ggml_backend,
+}
+
+impl LateWrite<'_> {
+    /// Writes all of the input, `values`, into the pinned range and queues its copy on the
+    /// backend's stream, behind the work queued there so far (the graph's pieces before the
+    /// input's first reader) and ahead of what comes after (the reader's piece).
+    ///
+    /// # Safety
+    /// The [`PinnedIo`] that claimed the range and its backend are live, the buffer has not
+    /// grown since the claim (no [`PinnedIo::begin`] or [`PinnedIo::reserve`] in between), and
+    /// the backend computes on this thread (the late input's fill, inside its compute).
+    pub unsafe fn write_f32(self, values: &[f32]) {
+        let bytes = as_bytes(values);
+        assert_eq!(bytes.len(), self.len, "late write `{}` size", self.t.name());
+        // SAFETY: the caller's: the claimed range is live pinned memory no queued copy touches
+        // yet; the tensor is in the backend's own memory (`claim`); the copy reads the range
+        // until the backend is synchronized (`pending`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.dst, self.len);
+            ffi::ggml_backend_tensor_set_async(
+                self.backend,
+                self.t.raw(),
+                self.dst.cast_const().cast(),
+                0,
+                self.len,
+            );
+        }
     }
 }
 

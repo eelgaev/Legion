@@ -3702,7 +3702,7 @@ impl Executor {
                 let sync = n_stages == 1 && ahead.is_none() && prompt_ahead.is_none();
                 for &(s, k) in &active {
                     if !launched[s] {
-                        self.launch_stage(s, &shapes[k], sync)?;
+                        self.launch_stage(s, &shapes[k], sync, queued)?;
                     }
                 }
                 front.done();
