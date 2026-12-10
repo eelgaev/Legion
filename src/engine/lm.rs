@@ -4704,21 +4704,6 @@ impl LmEngine {
         );
         #[cfg(not(feature = "cuda"))]
         let spill_default = false;
-        // #1194: there, with `--expert-cache-reserve-mib` at its default, the expert cache keeps
-        // the smaller reserve (`SPILL_CACHE_RESERVE`); a long prompt's lend still frees what it
-        // did with the default.
-        if spill_default
-            && mode == ExpertMode::Cache
-            && layout.stages.len() <= 2
-            && layout.stages.iter().all(|(d, _)| d.is_some())
-            && cfg.residency.cache_bytes.is_none()
-            && cfg.residency.cache_reserve == crate::residency::CACHE_RESERVE
-        {
-            cfg.residency
-                .lend_reserve
-                .get_or_insert(crate::residency::CACHE_RESERVE);
-            cfg.residency.cache_reserve = crate::residency::SPILL_CACHE_RESERVE;
-        }
         let cc = caps.map(|c| (c.0, c.1));
         let cc_major = cc.map(|c| c.0);
         // V100 (#574): the GB10 prompt kernels too (Maya-S, 8K-token prompt 565 -> 804 tok/s), but
