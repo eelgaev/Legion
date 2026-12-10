@@ -65,10 +65,12 @@ mod ple_late;
 pub(crate) use ple_late::LateRows;
 pub use ple_late::set_ple_early_reads;
 pub(crate) mod qsa_attn;
+pub use qsa_attn::DEFAULT_PASS_POSITIONS as QSA_PASS_POSITIONS;
 pub use qsa_attn::PromptKernel;
 #[cfg(feature = "cuda")]
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
+pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
 #[cfg(test)]
 mod tests;
 pub mod tiny;
@@ -2068,6 +2070,15 @@ impl Model {
         store.prefetch(&rows);
     }
 
+    /// Waits for the n-gram store's read-ahead still out and caches its rows
+    /// ([`crate::residency::lookup_table::LookupTable::settle_prefetched`]); nothing without
+    /// a store.
+    pub fn settle_ngram(&self) {
+        if let Some(store) = &self.ngram {
+            store.settle_prefetched();
+        }
+    }
+
     fn prefetch_ngram_for(&self, before: &[u32], tokens: &[u32], next: bool) {
         let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
         let (Some(ple), Some(store)) = (ple, &self.ngram) else {
@@ -2113,12 +2124,15 @@ impl Model {
                 rec.push_tokens(slot, tokens)
             }
         });
-        // Rows read through a store (the SSD, on a GPU sharing the host's memory) wait for the
-        // step's compute when it asked for them late (`Self::set_ple_late`); their reads are
-        // issued now (`ple_late`).
+        // Rows read through a store from the SSD (its direct tier) wait for the step's compute
+        // when it asked for them late (`Self::set_ple_late`); their reads are issued now
+        // (`ple_late`). Rows the store holds in RAM are written now: splitting the step's launch
+        // at the n-gram input cost more than the copy (an RTX 4090, Qwen4-35B-A3B: ~1.4 ms of
+        // idle GPU per decode step at the split).
         let mut late = self.ple_late.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(store) = &self.ngram
             && late.0
+            && store.reads_disk()
         {
             late.1 = Some(LateRows::new(rows, store));
             return;

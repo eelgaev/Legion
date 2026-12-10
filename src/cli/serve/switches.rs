@@ -595,13 +595,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// own kernel); decode and verify steps keep the default's kernels. For A/B runs.
     #[arg(long, value_enum, help_heading = HEADING, value_name = "MODE")]
     nvfp4_expert_mv_split: Option<MvSplit>,
-    /// CUDA, NVFP4 routed experts on Legion's W4A16 kernels, prompt steps of more than 64
-    /// tokens: the down projection stores each (token, expert) row as BF16 instead of F32, and
-    /// the weighted sum reads it back (on qwen4exp the hyper-connection norm the MoE tail folds
-    /// into reads the BF16 rows itself). Half the bytes of those rows written and read: on a
-    /// DGX Spark (GB10), Qwen3.8-Flash-Next NVFP4 prefill is a few percent faster. Each row is
-    /// rounded to BF16 before the sum, so output moves (opt-in); decode and verify steps, and
-    /// steps that batch a prompt with them, keep F32 rows.
+    /// CUDA, NVFP4 routed experts on Legion's kernels, prompt steps of more than 64 tokens: the
+    /// down projection stores each (token, expert) row as BF16 instead of F32, and the weighted
+    /// sum reads it back (on qwen4exp the hyper-connection norm the MoE tail folds into reads
+    /// the BF16 rows itself). With `--nvfp4-a4 experts` the fused gate/up stores BF16 rows too,
+    /// which the down projection's 4-bit quantization reads. Half the bytes of those rows
+    /// written and read: on a DGX Spark (GB10), Qwen3.8-Flash-Next NVFP4 prefill is a few
+    /// percent faster. Each row is rounded to BF16, so output moves (opt-in); decode and verify
+    /// steps, and steps that batch a prompt with them, keep F32 rows.
     #[arg(long, help_heading = HEADING)]
     nvfp4_expert_rows_bf16: bool,
     /// qwen4exp speculative verify steps with NVFP4 routed experts on Legion's kernels: read
@@ -903,6 +904,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, without
+    /// --dense-fp8-prompt): the sparse-attention kernel runs in passes over this many context
+    /// positions each (default 32768; 0: one pass), so a deep step's K / V reads stay in L2
+    /// instead of going to DRAM for every token. Each token's keys keep their order and
+    /// chunks: the same output bits at any value. For tuning.
+    #[arg(long, help_heading = HEADING, value_name = "POSITIONS",
+          value_parser = clap::value_parser!(i32).range(0..=(1 << 24)))]
+    qsa_attn_pass: Option<i32>,
     /// qwen4exp, CUDA paged sparse attention: score every visible pool and take the indexer's
     /// top_k even in steps where no token sees more pools than it picks (contexts up to its
     /// top_k positions, 2048 on Qwen3.8-Flash-Next), instead of selecting them all with no
@@ -1325,6 +1334,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// already run beside the first draft pass.
     #[arg(long, help_heading = HEADING)]
     commit_capture: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device): re-initialize a kept
+    /// graph's per-device tensors only when the meta buffers really dropped them, and then
+    /// together with the graphs run last, instead of whenever another graph ran over a buffer
+    /// it uses (#1361). With MTP the verify step and the head's passes share the cache and the
+    /// weights, so by default each is initialized again every step, with the GPUs idle; with
+    /// this they alternate without it once all are initialized together. The same graphs and
+    /// memory, so the same output. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    meta_co_init: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -1588,6 +1606,26 @@ pub(in crate::cli) struct SwitchArgs {
     /// 1 and 4 requests match). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mtp_take_in_sort: bool,
+    /// When a prompt's last chunk is at most a KV block (256 tokens), take the chunk before it
+    /// into the MTP head right after its step, from the rows the step left on the GPU, instead
+    /// of reading those rows back and taking them in after the prompt's first token. The default
+    /// on an integrated GPU such as the GB10, where the read back costs more than the take-in
+    /// (an 8K-token prompt's first token ~50 ms sooner); this turns it on elsewhere. The same
+    /// head passes in the same order, so the same drafts and output.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_mtp_take_in_now")]
+    mtp_take_in_now: bool,
+    /// Leave that take-in for the step after the prompt's short last chunk (see
+    /// --mtp-take-in-now; the default except on an integrated GPU). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_mtp_take_in_now: bool,
+    /// qwen4exp MTP head, CUDA: its prompt take-ins build the head's input (the normed embedding
+    /// per stream beside the normed streams) with ggml's six nodes and quantize it for the
+    /// input matmul in a pass of their own, instead of one Legion op that writes the matmul's
+    /// quantized input (the default on a compute capability 12.x GPU such as the GB10; the same
+    /// bits, ~13 ms less per 8K-token prompt there). With --dense-fp8-prompt the op runs on any
+    /// GPU. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    mtp_in_ggml: bool,
     /// Qwen3.8-Flash-Next (qsa attention): pad the pools a decode or verify step of several
     /// sequences lists so its graph shape lasts at least STEPS steps (e.g. 64: 1,024 pools at
     /// 16 sequences of 3 tokens) instead of changing every few steps and rebuilding and
@@ -1808,6 +1846,7 @@ impl SwitchArgs {
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
+            qsa_attn_pass: self.qsa_attn_pass,
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),
             hc_mix_bf16: self.hc_mix_bf16.then_some(true),
@@ -1877,6 +1916,7 @@ impl SwitchArgs {
             commit_beside_draft: self.no_commit_beside_draft.then_some(false),
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
+            meta_co_init: self.meta_co_init.then_some(true),
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
             mtp_moe_fused_rows: self.mtp_moe_fused_rows,
@@ -1917,6 +1957,12 @@ impl SwitchArgs {
             verify_kept_graphs: self.verify_kept_graphs.map(usize::from),
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),
+            mtp_take_in_now: if self.mtp_take_in_now {
+                Some(true)
+            } else {
+                self.no_mtp_take_in_now.then_some(false)
+            },
+            mtp_in_ggml: self.mtp_in_ggml.then_some(true),
             qsa_pool_pad_steps: self.qsa_pool_pad_steps.map(usize::from),
             kv_vmm: if self.no_kv_vmm {
                 Some(false)
