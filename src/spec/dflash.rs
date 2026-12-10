@@ -267,11 +267,19 @@ pub struct DflashDrafter {
     piece_done: Vec<Event>,
     /// Per sequence, the take-ins held back ([`Self::hold`]).
     held: HashMap<SeqId, Held>,
+    /// Emptied per-layer vectors of held take-ins, for the next sequences that hold rows
+    /// ([`Self::give_held`]): their pages stay mapped.
+    spare_held: Vec<Vec<Vec<f32>>>,
 }
 
 /// A held sequence's rows reaching this many takes in every held row of the round
 /// ([`DflashDrafter::hold`]): one take-in graph per this many plain decode steps.
 pub const HOLD_ROWS: usize = 64;
+
+/// Most emptied held take-ins' vectors kept for reuse ([`DflashDrafter::give_held`]): a full
+/// batch's, 16 sequences of about `HOLD_ROWS` rows (Muse Glimmer 30B: 5 layers of 5,120 floats,
+/// ~6.5 MB a sequence), twice over.
+const SPARE_HELD: usize = 32;
 
 /// A sequence's take-ins held back ([`DflashDrafter::hold`]): its rows from position `start`
 /// on, per fused layer (in [`ModelDrafter::hidden_layers`]' order) `n_embd` floats a row.
@@ -576,6 +584,7 @@ impl DflashDrafter {
             direct: ingest_rows(),
             piece_done: Vec::new(),
             held: HashMap::new(),
+            spare_held: Vec::new(),
         })
     }
 
@@ -1094,7 +1103,9 @@ impl DflashDrafter {
                 false
             }
             Some(_) => {
-                self.held.remove(&r.seq);
+                if let Some(h) = self.held.remove(&r.seq) {
+                    self.give_held(h);
+                }
                 false
             }
             None => false,
@@ -1102,10 +1113,21 @@ impl DflashDrafter {
         if gap {
             self.take_in_held(std::slice::from_ref(r), &[0])?;
         }
-        let h = self.held.entry(r.seq).or_insert_with(|| Held {
-            start: r.start,
-            layers: vec![Vec::new(); r.hidden.len()],
-        });
+        if !self.held.contains_key(&r.seq) {
+            // Vectors a sequence held before (emptied), whose pages are mapped already: new
+            // ones fault theirs in as they fill, ~1.6 MB a step at 16 users of Muse Glimmer
+            // 30B, and unmapped them again after each take-in, with the GPU idle (#1377).
+            let layers = match self.spare_held.pop() {
+                Some(l) if l.len() == r.hidden.len() => l,
+                _ => vec![Vec::new(); r.hidden.len()],
+            };
+            let h = Held {
+                start: r.start,
+                layers,
+            };
+            self.held.insert(r.seq, h);
+        }
+        let h = self.held.get_mut(&r.seq).expect("inserted above");
         if h.rows(n_embd) == 0 {
             h.start = r.start;
         }
@@ -1122,10 +1144,10 @@ impl DflashDrafter {
         let n_embd = self.n_embd;
         let mut held: Vec<(usize, Held)> = Vec::new();
         for &i in pick {
-            if let Some(h) = self.held.remove(&batch[i].seq)
-                && h.rows(n_embd) > 0
-            {
-                held.push((i, h));
+            match self.held.remove(&batch[i].seq) {
+                Some(h) if h.rows(n_embd) > 0 => held.push((i, h)),
+                Some(h) => self.give_held(h),
+                None => {}
             }
         }
         if held.is_empty() {
@@ -1152,7 +1174,20 @@ impl DflashDrafter {
             ms = t0.elapsed().as_secs_f64() * 1e3,
             "dflash held take-ins"
         );
+        drop(reqs);
+        for (_, h) in held {
+            self.give_held(h);
+        }
         result
+    }
+
+    /// Keeps held take-ins' vectors, emptied, for the next sequence that holds rows
+    /// ([`Self::hold`]), up to [`SPARE_HELD`] of them.
+    fn give_held(&mut self, mut h: Held) {
+        if self.spare_held.len() < SPARE_HELD {
+            h.layers.iter_mut().for_each(Vec::clear);
+            self.spare_held.push(h.layers);
+        }
     }
 
     /// DFlash 2: the drafts of every sequence of `batch` that asks for some, from one pass over
@@ -1647,7 +1682,9 @@ impl ModelDrafter for DflashDrafter {
     }
 
     fn release(&mut self, seq: SeqId) {
-        self.held.remove(&seq);
+        if let Some(h) = self.held.remove(&seq) {
+            self.give_held(h);
+        }
         let Some(c) = self.caches.remove(&seq) else {
             return;
         };

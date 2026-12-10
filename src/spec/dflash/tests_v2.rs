@@ -376,6 +376,14 @@ fn held_take_ins_match(fx: &Fixture, path: &std::path::Path) {
             }
         }
         assert_eq!(holding.held.len(), 0);
+        // #1377: the held vectors go back emptied (request 6 held its row in the ones request
+        // 5's take-in gave back, with the same drafts after).
+        assert_eq!(holding.spare_held.len(), 1);
+        assert!(
+            holding.spare_held[0]
+                .iter()
+                .all(|l| l.is_empty() && l.capacity() > 0)
+        );
 
         let mut at_once = fx.load(path, opts.clone());
         let mut holding = fx.load(path, held);
@@ -397,6 +405,7 @@ fn held_take_ins_match(fx: &Fixture, path: &std::path::Path) {
         }
         holding.release(1);
         assert!(holding.held.is_empty());
+        assert!(holding.spare_held.len() <= SPARE_HELD);
     }
 }
 
