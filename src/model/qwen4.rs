@@ -2360,7 +2360,7 @@ impl Model {
                 let pk = ctx.mul(ctx.rms_norm(pk, hp.rms_eps), k_norm);
                 let pk = ctx.reshape_3d(pk, d, 1, n_new);
                 let pk = ctx.reshape_2d(self.rope(ctx, pk, new_pos), d, n_new);
-                ctx.set_rows(pooled, pk, new_rep)
+                pass.kv.set_pool_keys(ctx, il, pk, new_rep)
             };
         pass.graph.borrow_mut().expand(written);
         Ok(pooled)
@@ -2912,6 +2912,10 @@ impl Arch for Qwen4Params {
 
     fn indexed(&self, il: usize) -> bool {
         self.qsa.as_ref().is_some_and(|q| q.layer(il))
+    }
+
+    fn pool_key_rows(&self) -> usize {
+        self.qsa.as_ref().map_or(0, |q| q.kpool)
     }
 
     fn chunks_step_scores(&self, hp: &Hparams, tokens: usize) -> bool {

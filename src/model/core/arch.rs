@@ -254,6 +254,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Cells per pool when the indexer's pool keys go to packed caches of their own (the key of
+    /// the pool ending at cell `c` read and written as row `c` of `KvPool::idx_rows`'s pool-key
+    /// view, #1378), 0 to keep them in the indexer cache's second half.
+    fn pool_key_rows(&self) -> usize {
+        0
+    }
+
     /// Sparse attention's reads (#391's KV bytes): `(keys a token selects, pool size)`; a
     /// paged step's sparse layers read those keys of each token plus its own incomplete pool.
     fn sparse_keys(&self) -> Option<(usize, usize)> {
