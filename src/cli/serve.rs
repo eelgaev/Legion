@@ -306,6 +306,9 @@ pub(super) struct ModelArgs {
     pub expert_cache_gib: Option<f64>,
     /// VRAM in MiB per GPU that the expert cache leaves free beside the measured step compute
     /// buffers, for ggml's CUDA pools and cuBLAS workspaces; long prompts keep it free too.
+    /// Left at the default on V100s and GH200s split over one or two GPUs, the cache keeps
+    /// 512 MiB instead (step buffers there spill into host memory and move back to VRAM once
+    /// it is free; long prompts still keep 1024 MiB free).
     #[arg(long, value_name = "MIB", default_value_t = legion::residency::CACHE_RESERVE >> 20)]
     pub expert_cache_reserve_mib: u64,
     /// The expert cache also takes the VRAM kept free for prompt steps' compute buffers, on

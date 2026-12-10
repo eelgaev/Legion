@@ -3779,6 +3779,24 @@ fn build_expert_cache(
             // split pair of ops.
             peer::set_auto(false);
         }
+        // The peer's staging buffers at their most now (#1194), not at the first decode step,
+        // after something else may have taken the VRAM the cache left.
+        if peer::enabled() {
+            let bytes = expert_mv::overlap::peer_stage_bytes(r.max_slot_bytes());
+            match peer::preallocate(bytes) {
+                Ok(bufs) => {
+                    for (device, b, host) in bufs {
+                        tracing::info!(
+                            device,
+                            mib = b.div_ceil(1 << 20),
+                            host,
+                            "expert peer staging allocated"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "expert peer staging: not allocated at load"),
+            }
+        }
         if cfg.stage_peer && ep_cuda.is_none() {
             stage_peers(&r, &nodes)?;
         }
@@ -4686,6 +4704,21 @@ impl LmEngine {
         );
         #[cfg(not(feature = "cuda"))]
         let spill_default = false;
+        // #1194: there, with `--expert-cache-reserve-mib` at its default, the expert cache keeps
+        // the smaller reserve (`SPILL_CACHE_RESERVE`); a long prompt's lend still frees what it
+        // did with the default.
+        if spill_default
+            && mode == ExpertMode::Cache
+            && layout.stages.len() <= 2
+            && layout.stages.iter().all(|(d, _)| d.is_some())
+            && cfg.residency.cache_bytes.is_none()
+            && cfg.residency.cache_reserve == crate::residency::CACHE_RESERVE
+        {
+            cfg.residency
+                .lend_reserve
+                .get_or_insert(crate::residency::CACHE_RESERVE);
+            cfg.residency.cache_reserve = crate::residency::SPILL_CACHE_RESERVE;
+        }
         let cc = caps.map(|c| (c.0, c.1));
         let cc_major = cc.map(|c| c.0);
         // V100 (#574): the GB10 prompt kernels too (Maya-S, 8K-token prompt 565 -> 804 tok/s), but

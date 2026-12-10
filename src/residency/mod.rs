@@ -256,6 +256,14 @@ pub const PROFILE_SEED: f32 = 16.0;
 /// [`ResidencyConfig::cache_reserve`]'s default.
 pub const CACHE_RESERVE: u64 = 1 << 30;
 
+/// The expert cache's reserve where `--expert-cache-reserve-mib` is at its default and the
+/// step compute buffers can spill into host memory (V100s, a GH200: `unified::spill_default`)
+/// on a split over up to two GPUs (#1194): the expert peer staging is allocated at load, a
+/// long prompt's lend still keeps [`CACHE_RESERVE`] free, and a kept step graph that spilled
+/// is built in VRAM again once there is room, so the reserve only covers what grows between
+/// steps (ggml-cuda's pool, cuBLAS).
+pub const SPILL_CACHE_RESERVE: u64 = 512 << 20;
+
 /// Settings of the residency layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidencyConfig {
