@@ -1184,6 +1184,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_chain_ggml: bool,
+    /// qwen4exp on one GPU, decode and verify steps of 2-8 tokens with BF16 mixers (the NVFP4
+    /// checkpoints, without --hc-mix-bf16): each mixer's F32 inject matmul as one Legion kernel
+    /// with ggml's mul_mat_vec_f arithmetic (one block per output) instead of ggml-cuda's
+    /// matmul. ggml-cuda runs it on mul_mat_vec_f at 2-3 tokens (the same bits) and on cuBLAS
+    /// (TF32 split-K, two kernels) from 4, where the output moves; so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    hc_inject_mv: bool,
     /// qwen4exp on a GPU, every step that runs the hyper-connection mixer's gated mix as its own
     /// op (prompt steps of the NVFP4 checkpoints and of runs without the up-mix kernel, decode
     /// steps of BF16 mixers without --hc-mix-bf16, the MTP head): ggml-cuda's hc_pre instead of
@@ -1826,6 +1833,7 @@ impl SwitchArgs {
             hc_mix16: self.hc_mix_f16.then_some(true),
             hc_mix_rebuild_bf16: self.hc_mix_rebuild_bf16.then_some(true),
             hc_chain: self.hc_chain_ggml.then_some(false),
+            hc_inject_mv: self.hc_inject_mv.then_some(true),
             hc_pre: self.hc_pre_ggml.then_some(false),
             gate_q8: self.gate_quant_ggml.then_some(false),
             gate_norm: self.gate_norm_ggml.then_some(false),

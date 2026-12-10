@@ -442,6 +442,9 @@ pub struct Switches {
     /// qwen4exp's mixer scale+SiLU, combine and grouped norm on a GPU as Legion's kernels
     /// instead of ggml-cuda's ops ([`crate::model::qwen4::set_hc_chain`], on by default).
     pub hc_chain: Option<bool>,
+    /// qwen4exp's mixer inject matmul of 2-8 token steps as Legion's kernel
+    /// ([`crate::model::qwen4::set_hc_inject_mv`], opt-in).
+    pub hc_inject_mv: Option<bool>,
     /// qwen4exp's mixer gated mix on a GPU as Legion's kernel instead of ggml-cuda's hc_pre
     /// ([`crate::model::qwen4::set_hc_pre`]).
     pub hc_pre: Option<bool>,
@@ -898,6 +901,7 @@ impl Switches {
         set(self.hc_mix16, qwen4::set_mix16);
         set(self.hc_mix_rebuild_bf16, qwen4::set_mix_rebuild_bf16);
         set(self.hc_chain, qwen4::set_hc_chain);
+        set(self.hc_inject_mv, qwen4::set_hc_inject_mv);
         set(self.hc_pre, qwen4::set_hc_pre);
         set(self.gate_q8, core::set_gate_q8);
         set(self.gate_norm, core::set_gate_norm);
