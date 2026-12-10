@@ -250,6 +250,17 @@ pub fn set_ggml_paths(scores: bool, topk: bool) {
     TOPK_GGML.store(topk, Relaxed);
 }
 
+/// Tokens a CTA of [`scores_dec`] takes (#1251; 0 lets the launcher pick). The kernel's bits do
+/// not depend on it; `legion qsa-bench --scores-dec` sets it to time the layouts.
+#[cfg(feature = "cuda")]
+static SCORES_DEC_TPC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Sets [`scores_dec`]'s tokens per CTA (0: the launcher picks), for `legion qsa-bench`.
+#[cfg(feature = "cuda")]
+pub(crate) fn set_scores_dec_tpc(tpc: i32) {
+    SCORES_DEC_TPC.store(tpc, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether [`scores_exact`] takes a step's pool scores: the indexer shape its kernel is written
 /// for (4 heads of 128 dims) and a prompt chunk (at least ggml's 8-token tile, below which ggml
 /// takes another kernel with another summation order), unless [`set_ggml_paths`] asked for
@@ -261,25 +272,63 @@ pub fn scores_exact_fit(n_head: i64, head_dim: i64, tokens: i64) -> bool {
         && tokens >= 8
 }
 
+/// Whether [`scores_exact`] runs on the tensor cores ([`set_scores_mma`]).
+static SCORES_MMA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes [`scores_exact`] take its tensor-core kernel from now on where it can (`legion serve
+/// --qsa-scores-mma`, #1238): F16 keys read through the cells, on CUDA devices of compute
+/// capability 8.0 or newer (others keep the exact kernel). FP32-level, not ggml's bits.
+pub fn set_scores_mma(on: bool) {
+    SCORES_MMA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `dev` would run [`scores_exact`]'s tensor-core kernel (compute capability 8.0+ and
+/// code for it in the binary).
+#[cfg(feature = "cuda")]
+pub fn scores_mma_ok(dev: i32) -> bool {
+    // SAFETY: reads device attributes only.
+    unsafe { cuda::legion_qsa_scores_mma_ok(dev) == 1 }
+}
+
+/// Whether [`scores_exact`] can read pool keys from `pooled` in place (`cells` instead of a
+/// gathered copy, #1248): the indexer cache's F16 rows of 128 dims.
+pub fn scores_keys_in_place(pooled: Tensor<'_>) -> bool {
+    pooled.ty() == types::F16 && pooled.ne()[0] == SCORE_DIM && pooled.nb()[0] == 2
+}
+
 /// `add(lightning_indexer(q, keys, w, pool_mask(vis)), bias)` bit for bit as ggml computes it on
 /// CUDA for a prompt chunk (its tile kernel: keys rounded to F16, each head's dot product an FMA
 /// chain over the dims in order, then `score += relu(qk) · w_h` over the heads in order, plus
 /// the mask, plus the bias), in one op: no mask tensor, no separate add, more of the products
-/// per thread. Shapes as [`scores`], `bias` F32 `[n_pool]`.
+/// per thread. Shapes as [`scores`], `bias` F32 `[n_pool]`. With `cells` (I32 `[n_pool]`, #1248)
+/// `keys` is F16 `[128, rows]` ([`scores_keys_in_place`]) and pool j's key is row `cells[j]`,
+/// read in place: the same bits as ggml's F32 `get_rows` copy (the kernel rounds that copy back
+/// to the same F16 values), without the copy. With `cells`, `prompt` (a prompt group's tokens,
+/// not a decode or verify step's) and [`set_scores_mma`] on, CUDA devices of compute
+/// capability 8.0+ take the products on the tensor cores instead (#1238): FP32-level (queries
+/// split into F16 high and low parts), not ggml's bits; the CPU op stays exact.
+#[allow(clippy::too_many_arguments)]
 pub fn scores_exact<'a>(
     ctx: &'a Context,
     q: Tensor<'a>,
     keys: Tensor<'a>,
+    cells: Option<Tensor<'a>>,
     w: Tensor<'a>,
     vis: Tensor<'a>,
     bias: Tensor<'a>,
+    prompt: bool,
 ) -> Tensor<'a> {
-    let (n_pool, ng) = (keys.ne()[2], q.ne()[2]);
-    ctx.external(
+    let n_pool = cells.map_or(keys.ne()[2], |c| c.ne()[0]);
+    let ng = q.ne()[2];
+    let mut args = vec![q, keys, w, vis, bias];
+    args.extend(cells);
+    let mma = prompt && cells.is_some() && SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed);
+    ctx.external_with(
         &SCORES_EXACT,
         types::F32,
         [n_pool, ng, 1, 1],
-        &[q, keys, w, vis, bias],
+        &args,
+        &[cells.is_some() as i32, mma as i32],
     )
 }
 
@@ -288,6 +337,8 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
+        let [has_cells, ..] = crate::ggml::external_params(dst);
+        let cells = (has_cells != 0).then(|| src(5));
         let (d, n_head, ng) = (q.ne[0] as usize, q.ne[1] as usize, q.ne[2] as usize);
         let n_pool = dst.ne[0] as usize;
         let row = |base: *const u8, off: usize, n: usize| {
@@ -304,8 +355,14 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 n_pool,
             );
             for (j, o) in out.iter_mut().enumerate() {
-                key.copy_from_slice(row(keys.data as *const u8, j * keys.nb[2], d));
-                round_f16(&mut key);
+                if let Some(c) = cells {
+                    let r = at_i32(c.data as *const u8, j) as usize;
+                    let at = (keys.data as *const u8).add(r * keys.nb[1]) as *const u16;
+                    ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+                } else {
+                    key.copy_from_slice(row(keys.data as *const u8, j * keys.nb[2], d));
+                    round_f16(&mut key);
+                }
                 let mut score = 0f32;
                 for (h, &wh) in wt.iter().enumerate() {
                     let qh = row(q.data as *const u8, t * q.nb[2] + h * q.nb[1], d);
@@ -332,7 +389,15 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
-        if q.ne[0] != SCORE_DIM || q.ne[1] != SCORE_HEADS || q.nb[0] != 4 || keys.nb[0] != 4 {
+        let [has_cells, mma, ..] = crate::ggml::external_params(dst);
+        let cells = (has_cells != 0).then(|| src(5));
+        let key_nb0 = if cells.is_some() { 2 } else { 4 };
+        if q.ne[0] != SCORE_DIM
+            || q.ne[1] != SCORE_HEADS
+            || q.nb[0] != 4
+            || keys.nb[0] != key_nb0
+            || keys.ne[0] != SCORE_DIM
+        {
             return Err(format!(
                 "qsa_scores_exact: {} heads of {} dims (the kernel takes {SCORE_HEADS} of {SCORE_DIM})",
                 q.ne[1], q.ne[0]
@@ -342,8 +407,12 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             q: q.data as *const f32,
             q_nb1: q.nb[1] as i64,
             q_nb2: q.nb[2] as i64,
-            keys: keys.data as *const f32,
-            k_nb: keys.nb[2] as i64,
+            keys: keys.data as *const c_void,
+            k_nb: if cells.is_some() {
+                keys.nb[1]
+            } else {
+                keys.nb[2]
+            } as i64,
             w: w.data as *const f32,
             w_nb1: w.nb[1] as i64,
             vis: vis.data as *const i32,
@@ -352,6 +421,8 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             dst_nb1: dst.nb[1] as i64,
             n_pool: dst.ne[0] as i32,
             ng: dst.ne[1] as i32,
+            cells: cells.map_or(std::ptr::null(), |c| c.data as *const i32),
+            mma,
         };
         launched(
             "qsa_scores_exact",
@@ -493,6 +564,7 @@ unsafe fn cuda_scores_dec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             dst_nb1: dst.nb[1] as i64,
             n_pool: dst.ne[0] as i32,
             ng: dst.ne[1] as i32,
+            tpc: SCORES_DEC_TPC.load(std::sync::atomic::Ordering::Relaxed),
         };
         launched(
             "qsa_scores_dec",
@@ -1113,6 +1185,71 @@ pub enum PromptKernel {
     GwL1V = 9,
     /// [`PromptKernel::GwOne`] with the copies through L1 (no CTA beside it to share lines).
     GwOneL1 = 10,
+    /// `attn_gw_kernel` in position passes of [`pass_positions`] positions (#1237) at any
+    /// context, where [`PromptKernel::Auto`] takes them only past one pass.
+    GwPass = 11,
+}
+
+/// Positions a position pass of the GB10 prompt kernel reads (#1237; 0: one pass over the
+/// whole selection): every CTA of a pass reads K / V rows of that range of the context only,
+/// so a deep prompt step's reads stay in L2. The same bits at any value. `legion serve
+/// --qsa-attn-pass`.
+static PASS_POSITIONS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(DEFAULT_PASS_POSITIONS);
+
+/// [`set_pass_positions`]'s default: 32,768 positions (32 MiB of one kv head's K and V rows at
+/// head size 256, F16). On a GB10, `legion qsa-bench` on real Qwen4-35B-A3B selections at
+/// 57K-110K: 0.74-0.83x one pass's time, where 16,384 gave 0.85-0.92x (more passes, each a
+/// launch with its own setup and tail).
+pub const DEFAULT_PASS_POSITIONS: i32 = 32768;
+
+/// Sets the positions of the prompt kernel's passes (0: one pass).
+pub fn set_pass_positions(n: i32) {
+    PASS_POSITIONS.store(n.max(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_pass_positions`]'s value.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn pass_positions() -> i32 {
+    PASS_POSITIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The position passes' running max and sum per (kv head, token) of each (device, stream),
+/// allocated on first use and grown by powers of two; never freed, since captured graphs
+/// replay its address. Prompt launches on one stream run one after the other, so they share
+/// it.
+#[cfg(feature = "cuda")]
+static PASS_SCRATCH: std::sync::Mutex<
+    Option<std::collections::HashMap<(i32, usize), (usize, usize)>>,
+> = std::sync::Mutex::new(None);
+
+/// A [`PASS_SCRATCH`] buffer of at least `bytes` for `stream` (on its current device).
+#[cfg(feature = "cuda")]
+fn pass_scratch(stream: *mut c_void, bytes: usize) -> Result<*mut f32, String> {
+    let mut dev = 0;
+    // SAFETY: plain queries and an allocation on the current device (a relaxed capture
+    // allows it).
+    unsafe {
+        if cuda::cudaGetDevice(&mut dev) != 0 {
+            cuda::cudaGetLastError();
+            return Err("qsa_attn: no current device".into());
+        }
+        let mut map = PASS_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(&(p, n)) = map.get(&(dev, stream as usize))
+            && n >= bytes
+        {
+            return Ok(p as *mut f32);
+        }
+        let n = bytes.next_power_of_two().max(1 << 20);
+        let mut p = std::ptr::null_mut();
+        if cuda::cudaMalloc(&mut p, n) != 0 {
+            cuda::cudaGetLastError();
+            return Err(format!("qsa_attn: cudaMalloc of {n} bytes"));
+        }
+        map.insert((dev, stream as usize), (p as usize, n));
+        Ok(p as *mut f32)
+    }
 }
 
 /// The prompt kernel launches take from now on ([`PromptKernel`]; `legion qsa-bench`). A graph
@@ -1863,6 +2000,12 @@ mod cuda {
         pub qn_attn_factor: f32,
         /// Set by the launcher.
         pub qn_theta_scale: f32,
+        /// Position passes of the GB10 prompt kernel (#1237; `pass_r` 0: one pass): the
+        /// running max and sum of each (kv head, token) between passes, F32
+        /// `[kv heads * tokens][2 * 16]`, and the positions a pass. `pass_k` is the launcher's.
+        pub pass_ml: *mut f32,
+        pub pass_r: i32,
+        pub pass_k: i32,
     }
 
     #[repr(C)]
@@ -1894,7 +2037,7 @@ mod cuda {
         pub q: *const f32,
         pub q_nb1: i64,
         pub q_nb2: i64,
-        pub keys: *const f32,
+        pub keys: *const c_void,
         pub k_nb: i64,
         pub w: *const f32,
         pub w_nb1: i64,
@@ -1904,6 +2047,8 @@ mod cuda {
         pub dst_nb1: i64,
         pub n_pool: i32,
         pub ng: i32,
+        pub cells: *const i32,
+        pub mma: i32,
     }
 
     #[repr(C)]
@@ -1922,6 +2067,7 @@ mod cuda {
         pub dst_nb1: i64,
         pub n_pool: i32,
         pub ng: i32,
+        pub tpc: i32,
     }
 
     #[repr(C)]
@@ -1942,10 +2088,14 @@ mod cuda {
         pub fn legion_qsa_scores_launch(p: *const Scores, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_sm7x() -> i32;
         pub fn legion_qsa_attn_mma256(dev: i32) -> i32;
+        pub fn legion_qsa_scores_mma_ok(dev: i32) -> i32;
         pub fn legion_qsa_pool_mask_launch(p: *const PoolMask, stream: *mut c_void) -> i32;
         pub fn legion_qsa_select_launch(p: *const Select, stream: *mut c_void) -> i32;
         pub fn legion_qsa_attn_launch(p: *const Attn, stream: *mut c_void) -> i32;
         pub fn cudaMemsetAsync(p: *mut c_void, v: i32, n: usize, stream: *mut c_void) -> i32;
+        pub fn cudaMalloc(p: *mut *mut c_void, n: usize) -> i32;
+        pub fn cudaGetDevice(dev: *mut i32) -> i32;
+        pub fn cudaGetLastError() -> i32;
     }
 }
 
@@ -2130,6 +2280,14 @@ unsafe fn cuda_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
     if let Some(f) = unsafe { folded(dst) } {
         // SAFETY: as above.
         unsafe { fold_params(&mut p, &f, &o, "qsa_attn")? };
+    }
+    // Prompt steps: the position passes' state (#1237; the launcher takes the passes where the
+    // context is longer than one).
+    let positions = pass_positions();
+    if p.part.is_null() && positions > 0 {
+        let items = p.grid[0] as usize * p.grid[1] as usize;
+        p.pass_ml = pass_scratch(stream, items * 2 * 16 * 4)?;
+        p.pass_r = positions;
     }
     let r = launched("qsa_attn", unsafe {
         cuda::legion_qsa_attn_launch(&p, stream)
@@ -2318,6 +2476,9 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         qn_freq_scale: 0.0,
         qn_attn_factor: 0.0,
         qn_theta_scale: 0.0,
+        pass_ml: std::ptr::null_mut(),
+        pass_r: 0,
+        pass_k: 0,
     };
     Ok(p)
 }

@@ -155,10 +155,14 @@ fn flags_set_their_switches() {
         "--expert-peer-ctas",
         "48",
         "--qsa-scores-tc",
+        "--qsa-scores-mma",
         "--qsa-always-score",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
+        "8192",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
+        "--hc-mv1-ggml",
         "--hc-l2-prefetch",
         "both",
         "--no-hc-norm-regs",
@@ -175,6 +179,7 @@ fn flags_set_their_switches() {
         "--hc-quant-ggml",
         "--expert-mmq",
         "--nvfp4-once",
+        "--nvfp4-mv1",
         "--nvfp4-mvq",
         "--q8-mmq",
         "--q8-mmq-stream",
@@ -203,6 +208,7 @@ fn flags_set_their_switches() {
         "--ple-ops",
         "--no-after-overlap",
         "--no-input-pack",
+        "--no-qsa-pool-gen",
         "--no-stage-launch-ahead",
         "--no-commit-beside-draft",
         "--commit-last-late",
@@ -368,10 +374,13 @@ fn flags_set_their_switches() {
             expert_peer_share: Some(Share { take: 3, every: 4 }),
             expert_peer_ctas: Some(48),
             qsa_scores_tc: Some(true),
+            qsa_scores_mma: Some(true),
             qsa_attn_chain: Some(true),
+            qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
             hc_mix: Some(false),
             hc_mix_bf16: Some(true),
+            hc_mv1: Some(false),
             hc_l2_prefetch: Some(L2Prefetch::Both),
             hc_norm_regs: Some(false),
             hc_down_split: Some(false),
@@ -387,6 +396,7 @@ fn flags_set_their_switches() {
             hc_quant: Some(false),
             mmq_ids: Some(true),
             nvfp4_once: Some(true),
+            nvfp4_mv1: Some(true),
             nvfp4_mvq: Some(true),
             q8_mmq: Some(true),
             q8_mmq_stream: Some(true),
@@ -414,6 +424,7 @@ fn flags_set_their_switches() {
             ple: Some(true),
             after_overlap: Some(false),
             input_pack: Some(false),
+            qsa_pool_gen: Some(false),
             launch_ahead: Some(false),
             commit_beside_draft: Some(false),
             commit_last_late: Some(true),
@@ -551,6 +562,29 @@ fn hc_moe_fold_forced_either_way() {
 }
 
 #[test]
+fn mtp_take_in_now_forced_either_way() {
+    assert_eq!(switches(&[]).mtp_take_in_now, None);
+    assert_eq!(switches(&["--mtp-take-in-now"]).mtp_take_in_now, Some(true));
+    assert_eq!(
+        switches(&["--no-mtp-take-in-now"]).mtp_take_in_now,
+        Some(false)
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+    ];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn mtp_in_ggml_keeps_the_chain() {
+    assert_eq!(switches(&[]).mtp_in_ggml, None);
+    assert_eq!(switches(&["--mtp-in-ggml"]).mtp_in_ggml, Some(true));
+}
+
+#[test]
 fn expert_mv_ptx_side_needs_the_ptx_kernels() {
     assert_eq!(switches(&[]).expert_mv_ptx_side, None);
     let s = switches(&["--expert-mv-ptx", "--expert-mv-ptx-side"]);
@@ -578,6 +612,16 @@ fn nvfp4_mvq_either_way() {
     assert_eq!(switches(&["--nvfp4-mvq"]).nvfp4_mvq, Some(true));
     assert_eq!(switches(&["--no-nvfp4-mvq"]).nvfp4_mvq, Some(false));
     let argv = ["legion", "serve", "--nvfp4-mvq", "--no-nvfp4-mvq"];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn nvfp4_mv1_either_way() {
+    // No flag: the default (rows that fill the kernel's warps, on 12.x).
+    assert_eq!(switches(&[]).nvfp4_mv1, None);
+    assert_eq!(switches(&["--nvfp4-mv1"]).nvfp4_mv1, Some(true));
+    assert_eq!(switches(&["--no-nvfp4-mv1"]).nvfp4_mv1, Some(false));
+    let argv = ["legion", "serve", "--nvfp4-mv1", "--no-nvfp4-mv1"];
     assert!(Cli::try_parse_from(argv).is_err());
 }
 
@@ -694,6 +738,7 @@ fn out_of_range_values_are_refused() {
         &["--nvfp4-expert-mv-tile", "3"],
         &["--nvfp4-expert-mv-tile", "8"],
         &["--nvfp4-expert-mv-split", "gemm"],
+        &["--qsa-attn-pass", "-1"],
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
         assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
@@ -751,6 +796,9 @@ fn help_lists_the_switches_under_their_heading() {
         "--verify-kept-graphs",
         "--verify-kept-mib",
         "--no-mtp-take-in-sort",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+        "--mtp-in-ggml",
         "--gated-norm",
         "--moe-combine",
         // --stable-fusions is hidden since it became the default.
@@ -811,10 +859,13 @@ fn help_lists_the_switches_under_their_heading() {
         "--expert-peer-fetch",
         "--no-expert-peer-fetch",
         "--qsa-scores-tc",
+        "--qsa-scores-mma",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
         "--qsa-always-score",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
+        "--hc-mv1-ggml",
         "--hc-l2-prefetch",
         "--no-hc-norm-regs",
         "--no-hc-down-split",
@@ -831,6 +882,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-quant-ggml",
         "--expert-mmq",
         "--nvfp4-once",
+        "--nvfp4-mv1",
+        "--no-nvfp4-mv1",
         // --nvfp4-mvq is hidden since it became the default (#1133).
         "--no-nvfp4-mvq",
         // --q8-mmq is hidden since it became the default (#858).
@@ -860,6 +913,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--ple-ops",
         "--no-after-overlap",
         "--no-input-pack",
+        "--no-qsa-pool-gen",
         "--no-stage-launch-ahead",
         "--no-commit-beside-draft",
         "--commit-last-late",
@@ -996,4 +1050,16 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
         assert!(Cli::try_parse_from(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_attn_pass_is_the_default_unless_given() {
+    // No flag: the built-in 32,768 positions a pass (#1237).
+    assert_eq!(switches(&[]).qsa_attn_pass, None);
+    assert_eq!(switches(&["--qsa-attn-pass", "0"]).qsa_attn_pass, Some(0));
+    assert_eq!(
+        legion::model::qwen4::QSA_PASS_POSITIONS,
+        32768,
+        "the --help text states 32768"
+    );
 }
