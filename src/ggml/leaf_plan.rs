@@ -127,15 +127,27 @@ pub(crate) unsafe fn misfit(
         let a = &*(galloc as *const Gallocr);
         let n = ffi::ggml_graph_n_nodes(graph);
         let leafs = super::graph_uid::leafs(graph);
+        // A plan with no nodes (or no leaves) may never have allocated that array: ggml grows
+        // `node_allocs` / `leaf_allocs` only when the count grows, so a null one is only a
+        // stale plan where it would be read.
         if a.n_nodes != n
             || a.n_leafs as usize != leafs.len()
-            || a.node_allocs.is_null()
-            || a.leaf_allocs.is_null()
+            || (n > 0 && a.node_allocs.is_null())
+            || (!leafs.is_empty() && a.leaf_allocs.is_null())
         {
             return None;
         }
-        let nodes = std::slice::from_raw_parts(ffi::ggml_graph_nodes(graph), n as usize);
-        let allocs = std::slice::from_raw_parts(a.node_allocs, n as usize);
+        if leafs.is_empty() {
+            return None;
+        }
+        let (nodes, allocs): (&[*mut ffi::ggml_tensor], &[NodeAlloc]) = if n > 0 {
+            (
+                std::slice::from_raw_parts(ffi::ggml_graph_nodes(graph), n as usize),
+                std::slice::from_raw_parts(a.node_allocs, n as usize),
+            )
+        } else {
+            (&[], &[])
+        };
         for (&t, na) in nodes.iter().zip(allocs) {
             if !fits(a, t, &na.dst) {
                 return None;
