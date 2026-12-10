@@ -8407,8 +8407,8 @@ impl Worker {
         }
         self.warming_seen = on;
         // The warm refill (`--expert-warm-refill`, #1194) counts the traffic after the warmup.
-        if !on && let Some(experts) = self.exec.experts_mut() {
-            experts.warmup_over();
+        if let Some(experts) = self.exec.experts_mut() {
+            experts.set_warming(on);
         }
         // Only such a cache is told; every other load runs as before.
         if !(self.exec.model().experts()).is_some_and(|x| x.holds_warmup()) {

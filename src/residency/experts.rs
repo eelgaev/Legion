@@ -966,12 +966,14 @@ pub struct ExpertResidency {
     /// plan [`COLD_SWAPS`] times as many.
     cold: bool,
     /// [`ResidencyConfig::warm_refill`]: routed tokens of the traffic after the startup
-    /// warmup ([`Self::warmup_over`]) at which the ranked refill runs; 0 once it ran (or off).
+    /// warmup ([`Self::set_warming`]) at which the ranked refill runs; 0 once it ran (or off).
     warm_refill: usize,
-    /// Tokens of the logged passes since the startup warmup.
+    /// Tokens of the logged passes since the startup warmup ([`Self::set_warming`]).
     routed: usize,
     /// Per layer: whether its warm refill ran (or it has no cache).
     warm_done: Vec<bool>,
+    /// [`Self::set_warming`]: the startup warmup runs.
+    warming: bool,
     /// Where the per-layer hits and misses go on exit (`--expert-split-misses`).
     split_misses: Option<PathBuf>,
     swaps: u64,
@@ -2232,6 +2234,7 @@ impl ExpertResidency {
             warm_refill: cfg.warm_refill,
             routed: 0,
             warm_done: Vec::new(),
+            warming: false,
             split_misses: cfg.split_misses.clone(),
             swaps: 0,
             logged: 0,
@@ -3118,7 +3121,7 @@ impl ExpertResidency {
             }
         }
         let held = self.held();
-        if count && !held {
+        if count && !held && !self.warming {
             self.routed = self.routed.saturating_add(n);
         }
         if n > 0 && n <= LOG_TOKENS {
@@ -3301,9 +3304,11 @@ impl ExpertResidency {
         })
     }
 
-    /// The startup warmup is over: the warm refill ([`ResidencyConfig::warm_refill`]) counts
-    /// the routed tokens from here, so the warmup's synthetic prompts do not rank the experts.
-    pub fn warmup_over(&mut self) {
+    /// The startup warmup begins (`true`) or is over: the warm refill
+    /// ([`ResidencyConfig::warm_refill`]) counts only the tokens routed after it, so the
+    /// warmup's synthetic prompts do not start it.
+    pub fn set_warming(&mut self, on: bool) {
+        self.warming = on;
         self.routed = 0;
     }
 
