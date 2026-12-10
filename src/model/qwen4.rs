@@ -2113,15 +2113,14 @@ impl Model {
             return;
         }
         drop(late);
-        // Gathered while the round before computed (`Self::gather_ple_ahead`).
-        let ahead = self
+        // Gathered while the round (or prompt step) before computed (`Self::gather_ple_ahead`).
+        let took = self
             .ple_ahead
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take(&rows);
-        match ahead {
-            Some(values) => sink.f32(t, &values),
-            None => sink.f32(t, &self.gather_ple(&rows)),
+            .take_with(&rows, |values| sink.f32(t, values));
+        if !took {
+            sink.f32(t, &self.gather_ple(&rows));
         }
     }
 
@@ -2143,6 +2142,43 @@ impl Model {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(rows, values);
+    }
+
+    /// [`Self::gather_ple_ahead`] of one-stage prompt steps (#1375): into pinned host memory of
+    /// buffer type `buft` (kept by the holder, see [`PleAhead::pinned`]) where given and it
+    /// allocates, so the next fill's copy to the device runs at DMA speed; else as
+    /// [`Self::gather_ple_ahead`]. The same values either way.
+    pub(crate) fn gather_ple_ahead_pinned(
+        &self,
+        groups: &[Group<'_>],
+        rec: &StatePool,
+        buft: Option<crate::ggml::BufferType>,
+    ) {
+        let Some(ple) = params(&self.hp).and_then(|p| p.ple.as_ref()) else {
+            return;
+        };
+        let Some(buft) = buft else {
+            return self.gather_ple_ahead(groups, rec);
+        };
+        if groups.iter().any(|g| g.verify) {
+            return;
+        }
+        let rows = ngram_rows(ple, groups, |_, slot, _| rec.peek_tokens(slot));
+        let n = rows.len() * ple.head_dim as usize;
+        let mut ahead = self.ple_ahead.lock().unwrap_or_else(|e| e.into_inner());
+        let wrote = match ahead.pinned(buft, n) {
+            Some(out) => {
+                self.gather_ple_rows_into(&rows, None, out);
+                true
+            }
+            None => false,
+        };
+        if wrote {
+            ahead.put_pinned(rows, n);
+        } else {
+            drop(ahead);
+            self.gather_ple_ahead(groups, rec);
+        }
     }
 
     /// Whether a one-stage step's fill writes per-layer embedding rows gathered on the host
@@ -2215,6 +2251,17 @@ impl Model {
     /// [`Self::gather_ple`], the store's bytes from `late`'s reads where given (`late` holds
     /// `rows`).
     fn gather_ple_rows(&self, rows: &[i32], late: Option<LateRows>) -> Vec<f32> {
+        let dim = params(&self.hp)
+            .and_then(|p| p.ple.as_ref())
+            .expect("per-layer embedding")
+            .head_dim as usize;
+        let mut out = vec![0f32; rows.len() * dim];
+        self.gather_ple_rows_into(rows, late, &mut out);
+        out
+    }
+
+    /// [`Self::gather_ple_rows`] into `out` (`rows.len()` rows of the table's width).
+    fn gather_ple_rows_into(&self, rows: &[i32], late: Option<LateRows>, out: &mut [f32]) {
         let ple = params(&self.hp)
             .and_then(|p| p.ple.as_ref())
             .expect("per-layer embedding");
@@ -2255,7 +2302,7 @@ impl Model {
         };
         // Big steps dequantize on several threads; with the weights' own memory they also wait
         // on page faults at once.
-        let mut out = vec![0f32; rows.len() * dim];
+        assert_eq!(out.len(), rows.len() * dim, "n-gram rows' output size");
         let threads = ple_gather_threads(rows.len(), self.ngram.is_some());
         let per = rows.len().div_ceil(threads).max(1);
         let fp8 = ple.fp8_scale;
@@ -2267,7 +2314,7 @@ impl Model {
         };
         if threads == 1 {
             // A decode step's few rows: starting a thread costs more than the work.
-            gather(&at, &mut out);
+            gather(&at, out);
         } else {
             // Off the engine thread's core (#250).
             let pin = &crate::hw::host_core::off_host_core(&[]);
@@ -2280,7 +2327,6 @@ impl Model {
                 }
             });
         }
-        out
     }
 }
 

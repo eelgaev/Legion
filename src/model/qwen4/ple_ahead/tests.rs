@@ -21,6 +21,37 @@ fn held_values_go_to_the_same_rows_only() {
     assert_eq!(a.hits(), 2);
 }
 
+/// Values gathered into the held host buffer (pinned on a GPU; plain host memory here) go to
+/// the same rows only, and a new buffer request drops what was held (the memory may move).
+#[test]
+fn values_in_the_held_buffer_go_to_the_same_rows_only() {
+    let buft = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    let mut a = PleAhead::default();
+    a.pinned(buft, 3).unwrap().copy_from_slice(&[1.0, 2.0, 3.0]);
+    a.put_pinned(vec![7], 3);
+    assert_eq!(a.take(&[8]), None);
+    assert_eq!(a.take(&[7]), None);
+    a.pinned(buft, 3).unwrap().copy_from_slice(&[1.0, 2.0, 3.0]);
+    a.put_pinned(vec![7], 3);
+    assert_eq!(a.take(&[7]), Some(vec![1.0, 2.0, 3.0]));
+    assert_eq!(a.hits(), 1);
+    // Held, then the buffer asked for again (grown): nothing held any more.
+    a.pinned(buft, 3).unwrap().copy_from_slice(&[4.0, 5.0, 6.0]);
+    a.put_pinned(vec![9], 3);
+    let big = a.pinned(buft, 100).unwrap();
+    assert_eq!(big.len(), 100);
+    big[..2].copy_from_slice(&[8.0, 9.0]);
+    assert_eq!(a.take(&[9]), None);
+    a.put_pinned(vec![9], 2);
+    assert_eq!(a.take(&[9]), Some(vec![8.0, 9.0]));
+    // A put of values replaces a pinned hold.
+    a.pinned(buft, 1).unwrap()[0] = 1.0;
+    a.put_pinned(vec![1], 1);
+    a.put(vec![2], vec![2.0]);
+    assert_eq!(a.take(&[1]), None);
+    assert_eq!(a.hits(), 2);
+}
+
 /// The tiny qwen4exp over two CPU stages, the per-layer n-gram embedding in the first, a
 /// prompt in micro-chunks: rounds of both stages gather the next micro-chunk's rows ahead,
 /// and the logits are bit-identical to the same steps without it.
