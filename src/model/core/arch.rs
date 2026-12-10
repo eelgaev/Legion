@@ -254,6 +254,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Cells per pool when the indexer's pool keys go to packed caches of their own (the key of
+    /// the pool ending at cell `c` read and written as row `c` of `KvPool::idx_rows`'s pool-key
+    /// view, #1378), 0 to keep them in the indexer cache's second half.
+    fn pool_key_rows(&self) -> usize {
+        0
+    }
+
     /// Sparse attention's reads (#391's KV bytes): `(keys a token selects, pool size)`; a
     /// paged step's sparse layers read those keys of each token plus its own incomplete pool.
     fn sparse_keys(&self) -> Option<(usize, usize)> {
@@ -443,6 +450,13 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// Whether the MTP head reads the target's KV cache instead of keeping one of its own:
     /// the executor then hands [`Self::build_mtp`] the target's pool and allocates none.
     fn mtp_shares_kv(&self) -> bool {
+        false
+    }
+
+    /// Whether the MTP passes run on a backend of their own next to a meta (`--tp`) one, so
+    /// the target's step graph and the passes' graphs both stay built there instead of being
+    /// rebuilt every time the other ran ([`crate::ggml::Backend::sibling`]).
+    fn mtp_own_backend(&self) -> bool {
         false
     }
 

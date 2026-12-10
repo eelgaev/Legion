@@ -584,7 +584,7 @@ pub(super) fn attention_ms(
         reps,
         1,
         super::bench::Layout::Spread,
-        &[PromptKernel::Auto],
+        &[(PromptKernel::Auto, super::DEFAULT_PASS_POSITIONS)],
     );
     (t[0].ms, t[0].bits)
 }

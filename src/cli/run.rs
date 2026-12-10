@@ -106,6 +106,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.paged_quant_decode = m.paged_quant_decode;
     cfg.glm_route_bias = m.glm_route_bias;
     cfg.glm_prune = m.glm_prune()?;
+    cfg.glm_loop = m.glm_loop;
     cfg.switches = m.switches.switches();
     cfg.max_seqs = 1;
     let engine = tokio::task::spawn_blocking(move || LmEngine::load(cfg)).await??;

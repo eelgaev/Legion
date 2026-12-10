@@ -158,8 +158,12 @@ fn flags_set_their_switches() {
         "--qsa-scores-mma",
         "--qsa-always-score",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
+        "8192",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
+        "--hc-mv1-ggml",
+        "--hc-mix-q8-inject",
         "--hc-l2-prefetch",
         "both",
         "--no-hc-norm-regs",
@@ -210,6 +214,7 @@ fn flags_set_their_switches() {
         "--no-commit-beside-draft",
         "--commit-last-late",
         "--commit-capture",
+        "--meta-co-init",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "2",
@@ -251,6 +256,8 @@ fn flags_set_their_switches() {
         "--verify-kept-mib",
         "512",
         "--no-mtp-take-in-sort",
+        "--mtp-take-in-now",
+        "--mtp-in-ggml",
         "--qsa-pool-pad-steps",
         "64",
         "--kv-vmm",
@@ -372,9 +379,12 @@ fn flags_set_their_switches() {
             qsa_scores_tc: Some(true),
             qsa_scores_mma: Some(true),
             qsa_attn_chain: Some(true),
+            qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
             hc_mix: Some(false),
             hc_mix_bf16: Some(true),
+            hc_mv1: Some(false),
+            hc_mix_q8_inject: Some(true),
             hc_l2_prefetch: Some(L2Prefetch::Both),
             hc_norm_regs: Some(false),
             hc_down_split: Some(false),
@@ -423,6 +433,7 @@ fn flags_set_their_switches() {
             commit_beside_draft: Some(false),
             commit_last_late: Some(true),
             commit_capture: Some(true),
+            meta_co_init: Some(true),
             mtp_ahead: Some(true),
             mtp_pipe_rows: Some(2),
             mtp_moe_fused_rows: Some(9),
@@ -456,6 +467,8 @@ fn flags_set_their_switches() {
             verify_kept_graphs: Some(12),
             verify_kept_mib: Some(512),
             mtp_take_in_sort: Some(false),
+            mtp_take_in_now: Some(true),
+            mtp_in_ggml: Some(true),
             qsa_pool_pad_steps: Some(64),
             kv_vmm: Some(true),
             kv_vmm_keep: Some(32768),
@@ -552,6 +565,29 @@ fn hc_moe_fold_forced_either_way() {
     assert_eq!(switches(&["--no-hc-moe-fold"]).hc_moe_fold, Some(false));
     let argv = ["legion", "serve", "--hc-moe-fold", "--no-hc-moe-fold"];
     assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn mtp_take_in_now_forced_either_way() {
+    assert_eq!(switches(&[]).mtp_take_in_now, None);
+    assert_eq!(switches(&["--mtp-take-in-now"]).mtp_take_in_now, Some(true));
+    assert_eq!(
+        switches(&["--no-mtp-take-in-now"]).mtp_take_in_now,
+        Some(false)
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+    ];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn mtp_in_ggml_keeps_the_chain() {
+    assert_eq!(switches(&[]).mtp_in_ggml, None);
+    assert_eq!(switches(&["--mtp-in-ggml"]).mtp_in_ggml, Some(true));
 }
 
 #[test]
@@ -708,6 +744,7 @@ fn out_of_range_values_are_refused() {
         &["--nvfp4-expert-mv-tile", "3"],
         &["--nvfp4-expert-mv-tile", "8"],
         &["--nvfp4-expert-mv-split", "gemm"],
+        &["--qsa-attn-pass", "-1"],
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
         assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
@@ -765,6 +802,9 @@ fn help_lists_the_switches_under_their_heading() {
         "--verify-kept-graphs",
         "--verify-kept-mib",
         "--no-mtp-take-in-sort",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+        "--mtp-in-ggml",
         "--gated-norm",
         "--moe-combine",
         // --stable-fusions is hidden since it became the default.
@@ -827,9 +867,12 @@ fn help_lists_the_switches_under_their_heading() {
         "--qsa-scores-tc",
         "--qsa-scores-mma",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
         "--qsa-always-score",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
+        "--hc-mv1-ggml",
+        "--hc-mix-q8-inject",
         "--hc-l2-prefetch",
         "--no-hc-norm-regs",
         "--no-hc-down-split",
@@ -882,6 +925,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-commit-beside-draft",
         "--commit-last-late",
         "--commit-capture",
+        "--meta-co-init",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",
@@ -1013,4 +1057,16 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
         assert!(Cli::try_parse_from(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_attn_pass_is_the_default_unless_given() {
+    // No flag: the built-in 32,768 positions a pass (#1237).
+    assert_eq!(switches(&[]).qsa_attn_pass, None);
+    assert_eq!(switches(&["--qsa-attn-pass", "0"]).qsa_attn_pass, Some(0));
+    assert_eq!(
+        legion::model::qwen4::QSA_PASS_POSITIONS,
+        32768,
+        "the --help text states 32768"
+    );
 }

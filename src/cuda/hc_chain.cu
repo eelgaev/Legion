@@ -14,10 +14,15 @@
 //   rms_mul:  y = rsqrt(mean(x^2) + eps) * x * g    ggml's rms_norm_f32 (norm.cu) with its fused
 //                                                   multiply: the same per-thread sums over the
 //                                                   same block size, the same warp and block
-//                                                   reduction, then (scale * x) * g
+//                                                   reduction, then (scale * x) * g; with `xq`
+//                                                   also y's Q8_1 blocks as ggml's quantize_q8_1
+//                                                   (quantize.cu) writes them for its mmvq, a
+//                                                   warp per block of 32 values (#1228)
 //
 // Adapted from ggml (MIT): ggml/src/ggml-cuda/{scale.cu,unary.cu,unary.cuh,dsv4-hc.cu,norm.cu,
-// common.cuh}.
+// quantize.cu,common.cuh}.
+
+#include "ggml-cuda/common.cuh"
 
 #include <cuda_runtime.h>
 
@@ -39,6 +44,7 @@ struct legion_hc_chain {
     int64_t x1, x2, r1, r2, i1;
     float   scale, bias;  // lo_act: ggml_scale's; combine: the inject scale (1/hc); rms_mul: eps
     float   scale2;       // combine: the second ggml_scale (2)
+    void *  xq;           // rms_mul: y's Q8_1 blocks ([n][hc * e / 32]), or null (e % 32 == 0)
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -131,8 +137,29 @@ __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_cha
     const float mean  = tmp / ncols;
     const float scale = rsqrtf(mean + p.scale);
 
+    if (p.xq == nullptr) {
+        for (int col = tid; col < ncols; col += block_size) {
+            dstc[col] = scale * xc[col] * mulc[col];
+        }
+        return;
+    }
+    // ggml's quantize_q8_1 of the values just written (one value a lane, a warp a block: e is a
+    // multiple of 32, so every warp's columns are one whole block).
+    block_q8_1 * y = (block_q8_1 *) p.xq + (tok * p.hc + row) * (p.e / QK8_1);
     for (int col = tid; col < ncols; col += block_size) {
-        dstc[col] = scale * xc[col] * mulc[col];
+        const float xi = scale * xc[col] * mulc[col];
+        dstc[col] = xi;
+        float amax = fabsf(xi);
+        float sum  = xi;
+        amax = warp_reduce_max<QK8_1>(amax);
+        sum  = warp_reduce_sum<QK8_1>(sum);
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        const int    ib = col / QK8_1, iqs = col % QK8_1;
+        y[ib].qs[iqs] = q;
+        if (iqs == 0) {
+            y[ib].ds = make_half2(d, sum);
+        }
     }
 }
 
@@ -166,7 +193,8 @@ extern "C" int legion_hc_combine_launch(const legion_hc_chain * p, void * stream
 }
 
 extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream) {
-    if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535) {
+    if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535 ||
+        (p->xq != nullptr && p->e % QK8_1 != 0)) {
         return (int) cudaErrorInvalidValue;
     }
     const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);
