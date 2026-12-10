@@ -222,3 +222,63 @@ fn cuda_ops_are_ggml_ops_bit_for_bit() {
         }
     }
 }
+
+/// [`rms_mul_q8`] on `backend` for `e` columns, 4 streams, `n` tokens: (its xn and Q8_1 blocks,
+/// [`rms_mul`]'s xn and [`q8_group::quantized`]'s blocks of a copy of it).
+fn q8_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 4] {
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[e, 4, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[e * 4]).as_input();
+    let xn = rms_mul_q8(&ctx, x, g, 1e-6);
+    assert!(q8_group::has_quantized(&ctx, xn));
+    let ours_q = q8_group::quantized(&ctx, xn).as_output();
+    let ours = ctx.cont(xn).as_output();
+    let plain = ctx.cont(ctx.reshape_2d(rms_mul(&ctx, x, g, 1e-6), e * 4, n));
+    let theirs_q = q8_group::quantized(&ctx, plain).as_output();
+    let theirs = plain.as_output();
+    let mut graph = ctx.new_graph(64);
+    for t in [ours_q, ours, theirs_q, theirs] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((e * 4 * n) as usize, 75));
+    g.set_f32(&noise((e * 4) as usize, 76));
+    backend.compute(&graph).unwrap();
+    [
+        ours.bytes(),
+        ours_q.bytes(),
+        theirs.bytes(),
+        theirs_q.bytes(),
+    ]
+}
+
+/// The norm's own Q8_1 blocks are the quantize op's of its output, its F32 values unchanged.
+#[test]
+fn rms_mul_q8_writes_the_quantize_ops_blocks_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for (e, n) in [(2048, 1), (256, 3)] {
+        let [xn, q, xn2, q2] = q8_case(&mut cpu, e, n);
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
+    }
+}
+
+/// The same on a GPU, bit for bit, at Qwen4-35B-A3B's width and 1-8 tokens.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rms_mul_q8_writes_the_quantize_ops_blocks() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (e, n) in [(2048, 1), (2048, 4), (2048, 8), (256, 3)] {
+        let [xn, q, xn2, q2] = q8_case(&mut gpu, e, n);
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
+    }
+}

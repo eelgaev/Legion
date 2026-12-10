@@ -161,7 +161,16 @@ fn a_leaf_larger_than_its_slot_is_planned_afresh() {
     // SAFETY: an allocated graph; every leaf and node has memory in one buffer.
     let mut spans: Vec<(usize, usize)> = unsafe {
         let g = swapped.raw();
-        let nodes = (0..ffi::ggml_graph_n_nodes(g)).map(|i| ffi::ggml_graph_node(g, i));
+        // A node ggml runs in place (the scale reuses `z`, an input only it reads) shares its
+        // source's memory by design; it is no overlap.
+        let nodes = (0..ffi::ggml_graph_n_nodes(g))
+            .map(|i| ffi::ggml_graph_node(g, i))
+            .filter(|&t| {
+                !(*t)
+                    .src
+                    .iter()
+                    .any(|&s| !s.is_null() && (*s).data == (*t).data)
+            });
         super::super::graph_uid::leafs(g)
             .iter()
             .copied()

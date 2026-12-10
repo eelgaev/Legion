@@ -578,6 +578,15 @@ impl Context {
         matches!(&*self.allocator.borrow(), Some(Alloc::Shared(a)) if std::sync::Arc::ptr_eq(a, allocator))
     }
 
+    /// The buffer type of the compute allocator of an allocated graph of its own (`None`
+    /// before one, or for a shared one).
+    pub fn allocator_type(&self) -> Option<BufferType> {
+        match &*self.allocator.borrow() {
+            Some(Alloc::Own(a)) => Some(a.base_type()),
+            _ => None,
+        }
+    }
+
     /// Ends this context and returns its compute allocator (with its grown buffer) for reuse;
     /// `None` for a shared one ([`Self::alloc_graph_shared`]).
     pub fn into_allocator(self) -> Option<ComputeAllocator> {
@@ -1693,6 +1702,11 @@ impl KeptGraph {
     /// Bytes its compute allocator reserves.
     pub fn allocator_size(&self) -> usize {
         self.ctx.allocator_size()
+    }
+
+    /// Its own compute allocator's buffer type ([`Context::allocator_type`]).
+    pub fn allocator_type(&self) -> Option<BufferType> {
+        self.ctx.allocator_type()
     }
 }
 

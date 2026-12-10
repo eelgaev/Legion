@@ -53,6 +53,40 @@ fn lo_act_is_scaled_silu() {
     assert!((v - 2.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
 }
 
+/// 2-8 columns: ggml's generic table (4 warps up to 4 columns, 2 above), whatever the GPU.
+#[test]
+fn warps_at_more_columns_follow_ggml_generic_table() {
+    for gb10 in [true, false] {
+        assert_eq!(ggml_warps_n(1, 256, gb10), ggml_warps(256, gb10));
+        for n in 2..=4 {
+            assert_eq!(ggml_warps_n(n, 256, gb10), 4, "{n} columns");
+        }
+        for n in 5..=MAX_TOKENS {
+            assert_eq!(ggml_warps_n(n, 256, gb10), 2, "{n} columns");
+        }
+    }
+}
+
+/// The down shapes taken: Qwen4-35B-A3B's merged down + inject (8192 x 260) at 1-8 tokens, not 9;
+/// odd row counts only at one column (ggml's two rows a CTA above).
+#[test]
+fn down_shapes() {
+    let ctx = Context::new(16, 16);
+    let merged = ctx.new_tensor(types::Q8_0, &[8192, 260]);
+    let odd = ctx.new_tensor(types::Q8_0, &[8192, 259]);
+    let f32w = ctx.new_tensor(types::F32, &[8192, 260]);
+    for n in 1..=MAX_TOKENS {
+        assert!(down_shape(merged, 256, 8192, n), "{n} tokens");
+        assert_eq!(down_shape(odd, 256, 8192, n), n == 1, "{n} tokens");
+    }
+    assert!(!down_shape(merged, 256, 8192, 9));
+    assert!(!down_shape(merged, 261, 8192, 1));
+    assert!(!down_shape(f32w, 256, 8192, 1));
+    // The up rows' width (8 blocks) is ggml's small-K variant: never a down shape.
+    let up = ctx.new_tensor(types::Q8_0, &[256, 8192]);
+    assert!(!down_shape(up, 0, 256, 1));
+}
+
 /// The GB10 rule goes by the weight's own device: on a mixed box only the GB10's weights take
 /// the ops; a weight on no CUDA device, or on one that cannot be asked, keeps ggml's matvecs.
 #[test]

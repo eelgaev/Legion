@@ -2662,6 +2662,16 @@ impl ExpertResidency {
         s
     }
 
+    /// The bytes of the biggest expert (gate, up and down) of any tiered layer: a slot.
+    pub fn max_slot_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .flatten()
+            .map(|l| l.expert_bytes.iter().sum::<usize>())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Per tiered layer: (layer id, the CUDA device (ggml index) whose memory holds its slots
     /// (`None` on the CPU backend), slots, bytes its slots take). Expert parallelism's copies
     /// (`--pair-tp`) are entries past the model's layers, on their own GPU.
