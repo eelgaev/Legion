@@ -70,9 +70,13 @@ pub struct OpenOptions {
     /// over tensor-parallel ranks that each hold the head's share.
     /// Only the drafter reads them, so the target's tokens under greedy verify do not change.
     pub mtp_nvfp4: bool,
-    /// `--dense-fp8`: a `qwen4_exp` checkpoint's BF16 dense projections get FP8 copies made
-    /// at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore it.
+    /// `--dense-fp8`: a `qwen4_exp` or `glm5_next` checkpoint's BF16 dense projections get FP8
+    /// copies made at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore
+    /// it.
     pub dense_fp8: bool,
+    /// `--dense-nvfp4` (with `dense_fp8`): a `glm5_next` checkpoint's copies are NVFP4 (W4A16,
+    /// one per-tensor scale) instead of FP8 ([`dense_fp8`]). Other architectures ignore it.
+    pub dense_nvfp4: bool,
     /// `--mtp-sparse-head`: the MTP head's layer gets the trunk's compress ratio and attends
     /// through its shipped indexer (sparse, as Qwen4-35B-A3B's head GGUF runs it) instead of
     /// densely ([`qwen4::build_mtp`]). Only the drafts can change.
@@ -102,7 +106,14 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         b.modelopt = nvfp4::ModelOpt::detect(&b.ckpt, &config, opts.fp8).map_err(err)?;
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
-    b.dense_fp8_on = opts.dense_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    b.dense_fp8_on = opts.dense_fp8
+        && matches!(
+            model_type.as_str(),
+            QWEN4_TYPES!() | "glm5_next" | "glm5_next_text"
+        );
+    b.dense_nvfp4 = b.dense_fp8_on
+        && opts.dense_nvfp4
+        && matches!(model_type.as_str(), "glm5_next" | "glm5_next_text");
     match model_type.as_str() {
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
             qwen35::build(&mut b, &config).map_err(err)?
@@ -187,6 +198,8 @@ pub(crate) struct Builder {
     mtp_nvfp4: bool,
     /// [`OpenOptions::dense_fp8`], for this checkpoint's architecture.
     dense_fp8_on: bool,
+    /// [`OpenOptions::dense_nvfp4`], for this checkpoint's architecture: the copies are NVFP4.
+    dense_nvfp4: bool,
     /// [`OpenOptions::mtp_sparse_head`].
     mtp_sparse_head: bool,
     /// `--dense-fp8`: the model's own layers (which get copies) and its MTP layers (which do
@@ -220,6 +233,7 @@ impl Builder {
             stacks: HashMap::new(),
             mtp_nvfp4: false,
             dense_fp8_on: false,
+            dense_nvfp4: false,
             mtp_sparse_head: false,
             dense_fp8_layers: None,
             dense_fp8_skipped: 0,
@@ -457,22 +471,33 @@ impl Builder {
                     trunk + m - 1
                 ),
             };
+            let what = if self.dense_nvfp4 {
+                "NVFP4 copies (one scale per tensor)"
+            } else {
+                "FP8 E4M3 copies (one scale per row)"
+            };
             tracing::info!(
-                "--dense-fp8: {} dense projections of {trunk} layers get FP8 E4M3 copies (one \
-                 scale per row) for decode-sized steps{mtp}",
+                "--dense-fp8: {} dense projections of {trunk} layers get {what} for decode-sized \
+                 steps{mtp}",
                 self.dense_fp8_names.len()
             );
+            let (ty, per_row) = if self.dense_nvfp4 {
+                (types::NVFP4, false)
+            } else {
+                (types::I8, true)
+            };
             let mut names = Vec::new();
             // A run's codes back to back, then its scales (`dense_fp8::RUNS`): one matrix and
             // one scale vector for `--dense-fp8-prompt`'s joined GEMMs.
             for group in dense_fp8::store_groups(std::mem::take(&mut self.dense_fp8_names)) {
                 for (name, shape) in &group {
                     let (codes, _) = dense_fp8::copy_names(name);
-                    self.push(&codes, types::I8, shape.clone(), 0, 0);
+                    self.push(&codes, ty, shape.clone(), 0, 0);
                 }
                 for (name, shape) in group {
                     let (_, scale) = dense_fp8::copy_names(&name);
-                    self.push(&scale, types::F32, vec![shape[1]], 0, 0);
+                    let n = if per_row { shape[1] } else { 1 };
+                    self.push(&scale, types::F32, vec![n], 0, 0);
                     names.push(Value::String(name));
                 }
             }

@@ -279,9 +279,19 @@ pub(super) struct ModelArgs {
     /// decoded text. The copy takes about half the dense weights' memory again (~2.7 GiB). The
     /// MTP layer keeps its BF16 weights. Not with --tp or --tp-per-gpu; with --tp-rank each rank
     /// copies its share of the weights (every row keeps its whole row's scale), and every rank
-    /// must be given the flag. Other models ignore it.
+    /// must be given the flag. GLM-5.3-Flash safetensors checkpoints take it too: the KDA and
+    /// MLA projections (q_a, q_b, latent, output) and the shared experts, about 6.3 GiB of
+    /// copies (about 3.2 GiB a rank with --tp-rank over two machines); its MTP block, indexer,
+    /// per-head k_b / v_b and routers keep their weights. Other models ignore it.
     #[arg(long)]
     pub dense_fp8: bool,
+    /// With --dense-fp8, GLM-5.3-Flash safetensors checkpoints only: the copies are NVFP4
+    /// instead of FP8 (W4A16, 16-element blocks with E4M3 scales and one F32 scale per tensor,
+    /// as ModelOpt quantizes a BF16 weight, made at load): about half the FP8 copies' bytes again
+    /// (about 3.5 GiB of copies, about 1.8 GiB a rank with --tp-rank over two machines) for
+    /// faster decode, and moves the output further than FP8. Other models ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_fp8_prompt")]
+    pub dense_nvfp4: bool,
     /// With --dense-fp8: prompt steps read the FP8 copies too, as W8A8 GEMMs with one FP8
     /// scale per token on FP8 tensor cores (sm_89+; elsewhere ignored), the copies of
     /// query/key/value and of the shared expert's gate/up each one GEMM as their BF16 weights
@@ -2344,6 +2354,7 @@ pub async fn run(
                 nvfp4_a4: e.model.nvfp4_a4,
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
+                dense_nvfp4: e.model.dense_nvfp4,
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,
@@ -2719,6 +2730,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     }
     if cfg.dense_fp8_prompt {
         moving.push("--dense-fp8-prompt".into());
+    }
+    if cfg.dense_nvfp4 {
+        moving.push("--dense-nvfp4".into());
     }
     if !moving.is_empty() {
         lines.push(format!(

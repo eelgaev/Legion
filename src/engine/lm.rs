@@ -744,6 +744,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         fp8: cfg.hf_fp8,
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
+        dense_nvfp4: cfg.dense_nvfp4,
         mtp_sparse_head: cfg.mtp_sparse_head,
     }
 }
@@ -1403,13 +1404,16 @@ pub struct LmConfig {
     pub fp16: crate::weights::Fp16Load,
     /// Which NVFP4 matmuls take 4-bit activations (W4A4 kernels).
     pub nvfp4_a4: crate::model::core::Nvfp4A4,
-    /// `--dense-fp8`: FP8 copies of a Qwen3.8-Flash-Next checkpoint's BF16 dense projections,
-    /// made at load, for decode and verify steps ([`crate::hf::dense_fp8`]).
+    /// `--dense-fp8`: FP8 copies of a Qwen3.8-Flash-Next or GLM-5.3-Flash checkpoint's BF16 dense
+    /// projections, made at load, for decode and verify steps ([`crate::hf::dense_fp8`]).
     pub dense_fp8: bool,
     /// `--dense-fp8-prompt`: prompt steps read those copies too, as W8A8 GEMMs
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
     /// then not loaded ([`crate::hf::dense_fp8::left_out`]).
     pub dense_fp8_prompt: bool,
+    /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
+    /// ([`crate::hf::OpenOptions::dense_nvfp4`]).
+    pub dense_nvfp4: bool,
     /// Where the routed experts live and the VRAM expert cache (see [`crate::residency`]).
     pub residency: crate::residency::ResidencyConfig,
     /// GPUs to split the layers over (CUDA0, CUDA1, ...; one pipeline stage each).
@@ -1885,6 +1889,7 @@ impl LmConfig {
             nvfp4_a4: crate::model::core::Nvfp4A4::Off,
             dense_fp8: false,
             dense_fp8_prompt: false,
+            dense_nvfp4: false,
             residency: Default::default(),
             gpus: 1,
             tp: 1,

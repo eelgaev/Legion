@@ -31,6 +31,43 @@ fn takes_the_layer_projections_only() {
     }
 }
 
+/// GLM-5.3-Flash's projections (#1382): the MLA query / latent projections and the dense FFN
+/// get copies; its per-head `k_b` / `v_b`, indexer, KDA gates and router do not.
+#[test]
+fn takes_glm_projections() {
+    for name in [
+        "blk.3.attn_q_a.weight",
+        "blk.3.attn_q_b.weight",
+        "blk.3.attn_kv_a_mqa.weight",
+        "blk.3.attn_output.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
+        "blk.0.ffn_down.weight",
+        "blk.7.ffn_up_shexp.weight",
+    ] {
+        assert!(takes(name), "{name}");
+    }
+    for name in [
+        "blk.3.attn_k_b.weight",
+        "blk.3.attn_v_b.weight",
+        "blk.3.indexer.attn_q_b.weight",
+        "blk.3.indexer.attn_k.weight",
+        "blk.3.indexer_compressor_gate.weight",
+        "blk.0.ssm_f_a.weight",
+        "blk.0.ssm_g_b.weight",
+        "blk.0.ssm_beta.weight",
+        "blk.7.ffn_gate_inp.weight",
+        "blk.7.ffn_gate_exps.weight",
+        "blk.3.attn_q_a_norm.weight",
+        "blk.45.nextn.eh_proj.weight",
+    ] {
+        assert!(!takes(name), "{name}");
+    }
+    assert!(takes_trunk("blk.44.attn_q_b.weight", 45));
+    assert!(!takes_trunk("blk.45.attn_q_b.weight", 45));
+}
+
 /// Copies stop at the model's own layers: the MTP layer after them keeps BF16.
 #[test]
 fn the_mtp_layer_gets_no_copy() {

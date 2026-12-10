@@ -84,6 +84,8 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
         b.has(&format!("{prefix}layers.{n_layer}.eh_proj.weight")),
     );
     let n_all = n_layer + nextn;
+    // `--dense-fp8` (#1382): copies for the decoder's layers only, never for the MTP block.
+    b.dense_fp8_layers = Some((n_layer, nextn));
 
     // Metadata: what llama.cpp's converter writes (the MTP block's layer in the per-layer
     // arrays: a DSA layer).
