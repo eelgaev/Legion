@@ -659,6 +659,26 @@ pub(crate) fn default_block_ungated(
     block && !fixed && integrated && single && arch == "qwen4exp"
 }
 
+/// `--spec-max-batch` where it is not given, if the model has a default of its own (#1377): a
+/// Muse Glimmer target's DFlash drafter (`dflash`) drafting each round's users in one pass
+/// (`one_pass`, `--spec-draft-one-pass`), not at a fixed depth, on one integrated GPU
+/// (`single`). One draft pass for all users reads the 202K-row output head once a round, so
+/// drafts still pay at 8 and 9 users on a GB10: 8 users 97.3 tok/s and 9 users 106.1, against
+/// 94.4 and 91.4 without drafting and 92.6 and 89.9 gated at 8. Elsewhere `None` (8).
+pub(crate) fn default_max_batch(
+    arch: &str,
+    dflash: bool,
+    one_pass: bool,
+    fixed: bool,
+    single: bool,
+) -> Option<usize> {
+    (arch == crate::model::muse::ARCH && dflash && one_pass && !fixed && single)
+        .then_some(MUSE_DFLASH_MAX_BATCH)
+}
+
+/// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
+pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 10;
+
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
 /// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
 pub(crate) fn draft_vocab_unused(
@@ -4932,6 +4952,23 @@ impl LmEngine {
         // read of the 202K-row head each.
         cfg.spec.draft_one_pass.get_or_insert(muse);
         cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
+        // `--spec-max-batch` not given: the model's default where it has one (#1377).
+        if !cfg.spec.max_batch_given
+            && let Some(n) = default_max_batch(
+                hp.arch.name(),
+                dflash,
+                cfg.spec.draft_one_pass == Some(true),
+                cfg.spec.fixed,
+                integrated && one_gpu,
+            )
+        {
+            cfg.spec.max_batch = n;
+            tracing::info!(
+                max_batch = n,
+                "the model's --spec-max-batch default on this integrated GPU: DFlash drafts \
+                 below this many decoding sequences (--spec-max-batch N sets it)"
+            );
+        }
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,
             None => {

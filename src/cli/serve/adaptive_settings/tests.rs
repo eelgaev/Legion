@@ -28,6 +28,8 @@ fn flags_reach_config() {
         let cfg = args.engine.spec().unwrap();
         assert_eq!(cfg.fixed, !extra.is_empty());
         assert_eq!(cfg.max_batch, if extra.is_empty() { 8 } else { 1 });
+        // Not given: the engine may pick the model's default (#1377).
+        assert_eq!(cfg.max_batch_given, !extra.is_empty());
         assert_eq!(cfg.p_floor, if extra.is_empty() { 0.5 } else { 0.2 });
         assert_eq!(cfg.gate_cost_model, extra.is_empty());
         // Not given: the engine may pick the layout's default (#814).

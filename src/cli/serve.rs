@@ -1843,7 +1843,9 @@ impl EngineArgs {
             // 0: the model's default (see the engine).
             k: self.spec_k.unwrap_or(0),
             fixed: self.adaptive_settings.spec_fixed || self.deterministic,
-            max_batch: self.adaptive_settings.spec_max_batch,
+            max_batch: (self.adaptive_settings.spec_max_batch)
+                .unwrap_or(crate::spec::DEFAULT_MAX_BATCH),
+            max_batch_given: self.adaptive_settings.spec_max_batch.is_some(),
             gate_cost_model: self.adaptive_settings.spec_gate_cost_model.unwrap_or(true),
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
             row_cost: self.adaptive_settings.spec_row_cost,

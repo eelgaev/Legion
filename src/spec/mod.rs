@@ -402,6 +402,9 @@ pub enum DraftLmHead {
     Q4,
 }
 
+/// `--spec-max-batch` when neither given nor set by the model's default.
+pub const DEFAULT_MAX_BATCH: usize = 8;
+
 /// Speculative decoding settings of an engine.
 #[derive(Clone)]
 pub struct SpecConfig {
@@ -412,6 +415,9 @@ pub struct SpecConfig {
     pub fixed: bool,
     /// Disable drafts at this many decoding sequences (`--spec-max-batch`).
     pub max_batch: usize,
+    /// Whether `--spec-max-batch` was given (the engine may otherwise pick the model's
+    /// default: `lm::default_max_batch`, #1377).
+    pub max_batch_given: bool,
     /// Whether `max_batch` also gates the drafters whose depth follows measured costs (MTP
     /// heads, block drafters: [`depth`]) (`--spec-gate-cost-model`; default true).
     pub gate_cost_model: bool,
@@ -487,6 +493,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("k", &self.k)
             .field("fixed", &self.fixed)
             .field("max_batch", &self.max_batch)
+            .field("max_batch_given", &self.max_batch_given)
             .field("gate_cost_model", &self.gate_cost_model)
             .field("gate_cost_model_given", &self.gate_cost_model_given)
             .field("gate_until", &self.gate_until)
