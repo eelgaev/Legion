@@ -998,8 +998,11 @@ impl DflashDrafter {
             }
             result?;
         }
-        // DFlash with `one_pass` (#1377) goes the same way, one pass per block length.
-        if (self.model.selector().is_some() || self.one_pass()) && asking > 0 {
+        // DFlash with `one_pass` (#1377) goes the same way, one pass per block length, when two
+        // or more sequences draft; one drafts as without it (that way, one user decoded 3%
+        // slower on a GB10).
+        let one_pass = self.one_pass() && asking > 1;
+        if (self.model.selector().is_some() || one_pass) && asking > 0 {
             for r in batch.iter() {
                 self.cache_for(r.seq)?;
             }

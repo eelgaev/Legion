@@ -842,7 +842,8 @@ fn dflash_sequences_drafting_in_one_pass_draft_what_they_draft_alone() {
         let mut each = fx.load(&path, alone);
         let mut together = fx.load(&path, one);
         assert!(together.one_pass() && !each.one_pass());
-        let rounds: [&[Req<'_>]; 4] = [
+        // The last round has one sequence drafting: it drafts as without `one_pass`.
+        let rounds: [&[Req<'_>]; 5] = [
             &[
                 (1, &a[..13], 0, 13, 7, 0),
                 (2, &b[..10], 0, 10, 3, 1),
@@ -851,6 +852,7 @@ fn dflash_sequences_drafting_in_one_pass_draft_what_they_draft_alone() {
             &[(1, &a[..14], 13, 1, 0, 0), (2, &b[..11], 10, 1, 0, 1)],
             &[(1, &a[..16], 14, 2, 7, 0), (2, &b[..13], 11, 2, 7, 1)],
             &[(1, &a[..19], 16, 3, 2, 0), (2, &b[..14], 13, 1, 5, 1)],
+            &[(1, &a[..20], 19, 1, 4, 0), (2, &b[..15], 14, 1, 0, 1)],
         ];
         for (r, round) in rounds.iter().enumerate() {
             let want = step_many(&mut each, round);

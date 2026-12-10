@@ -44,6 +44,8 @@ One round of the deterministic client (2026-11-28, same prompts): 1 user 16.9 (c
 (`--spec-max-batch`), and since 2026-12-10 the drafter holds its take-ins back while nothing is drafted: two
 rounds of 128 tokens per request (2026-12-10) gave 1 user 26.6 tok/s (13.0 without drafting), 4 users 54.5-58.1
 (50.9), 6 users 65.7 (50.8), 8 users 91.7 (94.0) and 16 users 148.4 (152.2), where it had been 84.7 and 133.4.
+The users that draft in a round share one draft pass and one read of the output head (`--spec-draft-one-pass`,
+on by default for this model): 4 users 59-61 tok/s, 6 users 70-73, 8 and 16 users unchanged.
 Greedy text can differ from the run without drafting at near ties, since the verify steps run the batched
 matmuls.
 
