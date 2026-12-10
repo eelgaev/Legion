@@ -13,7 +13,9 @@
 //! next micro-chunk ([`Model::gather_ple_ahead`](crate::model::core::Model)). The next fill
 //! writes the held values only for an identical row list, and they are the gather of exactly
 //! those rows, so the input's bytes are the same either way; any other step just gathers its
-//! own. Only host memory is touched while the GPU computes.
+//! own. Only host memory is touched while the GPU computes: the rows go into pinned memory
+//! where the device has it, so the fill's copy of them (128 MiB per 16,384-token chunk) runs
+//! at DMA speed instead of ~24 ms from pageable memory.
 //!
 //! Not with an n-gram store that reads the SSD (its rows go late to the step's compute, see
 //! `Model::set_ple_late`), not for models without the embedding. On by default;
@@ -99,9 +101,17 @@ impl Executor {
     }
 
     /// Gathers the n-gram rows of `next` for the next fill, from the slot history stage 0's
-    /// fill of this step left.
+    /// fill of this step left, into pinned host memory where the stage's device has it (the
+    /// fill's copy to the device then runs at DMA speed: 128 MiB of rows per 16,384-token
+    /// chunk of Qwen4-35B-A3B took ~24 ms from pageable memory on a GB10).
     pub(super) fn gather_prompt_next(&self, next: &PromptNextTokens) {
+        let st = &self.stages[0];
+        let buft = if st.backend.is_meta() {
+            None
+        } else {
+            st.backend.device().host_buffer_type()
+        };
         self.model
-            .gather_ple_ahead(&[next_group(next)], &self.stages[0].rec);
+            .gather_ple_ahead_pinned(&[next_group(next)], &st.rec, buft);
     }
 }
