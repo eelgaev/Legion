@@ -1372,11 +1372,13 @@ pub fn set_streams_bf16(on: bool) {
 }
 
 /// Whether [`hc_post_norm_rebuilt`] of the streams `res` with the inject weights `w` writes
-/// BF16 streams: [`set_streams_bf16`] on and qwen4exp's 4 x 2560 streams with 4 inject outputs
-/// (the shape of the kernel, `hc_post_norm_s16_kernel` in `src/cuda/fused.cu`).
+/// BF16 streams: [`set_streams_bf16`] on and 4 streams of [`REG_WIDTHS`] values (qwen4exp's
+/// 2560, Qwen4-35B-A3B's 2048, #1239) with 4 inject outputs (the shapes of the kernel,
+/// `hc_post_norm_s16_kernel` in `src/cuda/fused.cu`).
 pub(super) fn streams_bf16_fits(res: Tensor<'_>, w: Tensor<'_>) -> bool {
     STREAMS_BF16.load(std::sync::atomic::Ordering::Relaxed)
-        && res.ne()[..2] == [2560, 4]
+        && REG_WIDTHS.contains(&res.ne()[0])
+        && res.ne()[1] == 4
         && w.ne()[1] == 4
 }
 
@@ -1584,10 +1586,17 @@ pub fn hc_fuse() -> bool {
 }
 
 /// Whether [`hc_post_norm`] of `res` takes `out` over as the MoE op's sum ([`set_hc_fuse`]):
-/// on, qwen4exp's 4 x 2560 streams and 4 inject outputs (the kernel's shape), and `out` the
-/// whole sum of a fused MoE op ([`moe_ffn::deferrable`]), whose only reader is the norm.
+/// on, 4 streams with 4 inject outputs of the kernel's widths, and `out` the whole sum of a
+/// fused MoE op ([`moe_ffn::deferrable`]), whose only reader is the norm. The widths:
+/// qwen4exp's 2560, and on sm_80+ (#1239) Qwen4-35B-A3B's 2048, where the default norm is the
+/// register kernel whose pass the fused one repeats (on a V100 it is the generic kernel).
 pub(super) fn moe_sum_fits(res: Tensor<'_>, out: Tensor<'_>, w: Tensor<'_>) -> bool {
-    hc_fuse() && res.ne()[..2] == [2560, 4] && w.ne()[1] == 4 && moe_ffn::deferrable(out)
+    let width = match res.ne()[0] {
+        2560 => true,
+        2048 => SM80.load(std::sync::atomic::Ordering::Relaxed),
+        _ => false,
+    };
+    hc_fuse() && width && res.ne()[1] == 4 && w.ne()[1] == 4 && moe_ffn::deferrable(out)
 }
 
 /// Every [`hc_post_norm`] from now on takes the generic kernel rather than the one holding the

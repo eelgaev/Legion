@@ -135,17 +135,19 @@ void legion_hc_post_norm_set_generic(int on);
 // BF16 [e, hc, n_tok] at res_new (viewed as __nv_bfloat16 *); the rounded values are the
 // ones normed, quantized into xq and injected, so a reader rebuilding xn from the BF16 streams
 // and the scales (src/cuda/hc_up_mix.cu) sees what the norm saw. in16: res is BF16 too (res_ld
-// in BF16 values), else F32. Only qwen4exp's 4 x 2560 streams with 4 inject outputs, sm_80+,
-// with xq and scale_at (the rebuilt form), no xn16 / xnb; -1 otherwise.
+// in BF16 values), else F32. Only 4 x 2560 (qwen4exp) or 4 x 2048 (Qwen4-35B-A3B, #1239) streams
+// with 4 inject outputs, sm_80+, with xq and scale_at (the rebuilt form), no xn16 / xnb; -1
+// otherwise.
 int legion_hc_post_norm_s16_launch(const legion_hc_post_norm * p, int in16, void * stream);
 
 // hc_post_norm_moe (#774, `legion serve --hc-fuse`): hc_post_norm whose block output `out` is the
 // fused MoE op's per-token sum (src/cuda/moe_gemm.cu), made from the op's per-pair rows here
 // instead of written by its reduce_kernel and read back: the token's valid pairs in slot order,
 // the first one starting the sum, then the gated shared expert (if any) added as reduce_kernel
-// adds it. p->out is not read. qwen4exp's 4 x 2560 streams with 4 inject outputs only
-// (hc_post_norm_v70_kernel's shape), F32 pair rows; on sm_70 no xq, on sm_80+ (#826) xq (with
-// or without scale_at, the rebuilt form) or neither, and no xn16 / xnb; -1 otherwise.
+// adds it. p->out is not read. qwen4exp's 4 x 2560 streams (and on sm_80+, #1239, Qwen4-35B-A3B's
+// 4 x 2048) with 4 inject outputs only (hc_post_norm_v70_kernel's shapes), F32 pair rows; on
+// sm_70 no xq, on sm_80+ (#826) xq (with or without scale_at, the rebuilt form) or neither, and no
+// xn16 / xnb; -1 otherwise.
 struct legion_moe_pair_sum {
     const float * d;          // pair (t, j) of the sum at d + (t * n_used + j) * e (F32 rows)
     const int32_t * ids;      // token t's experts at ids + t * ids_ld
@@ -1252,12 +1254,14 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_v70_kernel(legion_
     }
 }
 
-// hc_post_norm_v70_kernel<4, 4, 10, true, true> (sm_80+, xq, the rebuilt form) with BF16 streams
+// hc_post_norm_v70_kernel<4, 4, PS, true, true> (sm_80+, xq, the rebuilt form) with BF16 streams
 // (#826, legion_hc_post_norm_s16_launch): half the bytes of the streams read and written. The
 // new stream value is rounded to BF16 before it is squared, quantized and injected.
-template <bool IN16>
+// PS: values per thread and stream (qwen4exp's 2560-wide streams 10, Qwen4-35B-A3B's 2048-wide
+// ones 8, #1239; see hc_reg_ps).
+template <bool IN16, int PS = 10>
 __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_s16_kernel(legion_hc_post_norm p) {
-    constexpr int HC = 4, NINJ = 4, PS = 10, PER = HC * PS;
+    constexpr int HC = 4, NINJ = 4, PER = HC * PS;
     __shared__ float red[HC_MAX][HC_THREADS / 32];
     const int64_t t = blockIdx.x;
     const float * out = p.out + t * p.out_ld;
@@ -2158,12 +2162,20 @@ int legion_hc_post_norm_s16_launch(const legion_hc_post_norm * p, int in16, void
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major < 8 || p->hc != 4 || p->n_inj != 4 || p->e != 10 * HC_THREADS || p->xq == nullptr ||
+    // 4 x 2560 (qwen4exp) or, #1239, 4 x 2048 (Qwen4-35B-A3B) streams with 4 inject outputs.
+    const int ps = hc_reg_ps(p);
+    if (major < 8 || ps == 0 || p->xq == nullptr ||
         p->scale_at == 0 || p->xn16 != nullptr || p->xnb != nullptr || p->n_tok < 1) {
         return -1;
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    if (in16) {
+    if (ps == 8) {
+        if (in16) {
+            hc_post_norm_s16_kernel<true, 8><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        } else {
+            hc_post_norm_s16_kernel<false, 8><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        }
+    } else if (in16) {
         hc_post_norm_s16_kernel<true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
     } else {
         hc_post_norm_s16_kernel<false><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
@@ -2179,8 +2191,10 @@ int legion_hc_post_norm_moe_launch(const legion_hc_post_norm * p, const legion_m
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    if (p->hc != 4 || p->n_inj != 4 || p->e != 10 * HC_THREADS || p->xnb != nullptr || s->n_used < 1 ||
-        s->n_used > MOE_MAX_USED || p->n_tok < 1) {
+    // 4 x 2560 streams (qwen4exp) or, on sm_80+ (#1239), 4 x 2048 (Qwen4-35B-A3B), whose default
+    // there is hc_post_norm_v70_kernel<4, 4, 8, true> (on sm_70 the generic kernel, so not here).
+    const int ps = hc_reg_ps(p);
+    if (ps == 0 || p->xnb != nullptr || s->n_used < 1 || s->n_used > MOE_MAX_USED || p->n_tok < 1) {
         return -1;
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -2189,14 +2203,20 @@ int legion_hc_post_norm_moe_launch(const legion_hc_post_norm * p, const legion_m
         if (p->xn16 != nullptr || (p->xq == nullptr && p->scale_at != 0)) {
             return -1;
         }
-        if (p->xq != nullptr) {
+        if (ps == 8) {
+            if (p->xq != nullptr) {
+                hc_post_norm_moe_kernel<4, 4, 8, true, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *s);
+            } else {
+                hc_post_norm_moe_kernel<4, 4, 8, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *s);
+            }
+        } else if (p->xq != nullptr) {
             hc_post_norm_moe_kernel<4, 4, 10, true, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *s);
         } else {
             hc_post_norm_moe_kernel<4, 4, 10, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *s);
         }
         return (int) cudaGetLastError();
     }
-    if (major != 7 || minor != 0 || p->xq != nullptr || p->scale_at != 0) {
+    if (major != 7 || minor != 0 || ps != 10 || p->xq != nullptr || p->scale_at != 0) {
         return -1;
     }
     hc_post_norm_moe_kernel<4, 4, 10><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *s);

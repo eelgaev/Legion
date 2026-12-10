@@ -820,8 +820,8 @@ fn hc_post_norm_rebuilt_bf16_streams_on_the_cpu() {
     check_rebuilt_bf16(&mut cpu, 256);
 }
 
-/// [`check_rebuilt_bf16`] on CUDA (sm_80+) at qwen4exp's shape: `hc_post_norm_s16_kernel`
-/// against the default kernel.
+/// [`check_rebuilt_bf16`] on CUDA (sm_80+) at qwen4exp's and Qwen4-35B-A3B's shapes:
+/// `hc_post_norm_s16_kernel` against the default kernel.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -833,6 +833,8 @@ fn cuda_hc_post_norm_rebuilt_bf16_streams() {
         .init()
         .unwrap();
     check_rebuilt_bf16(&mut gpu, 2560);
+    // Qwen4-35B-A3B's 2048-wide streams (#1239).
+    check_rebuilt_bf16(&mut gpu, 2048);
 }
 
 /// The rebuilt BF16-xn op (#836) with BF16 streams (`--hc-bf16`, #1183) next to the F32 one on
@@ -1183,7 +1185,6 @@ fn cuda_hc_post_norm_moe_sum_is_bit_identical() {
 #[ignore = "needs a GPU"]
 fn cuda_hc_post_norm_moe_sum_sm80_is_bit_identical() {
     use crate::ggml::{DeviceKind, device_by_kind};
-    use crate::model::moe_ffn::{ExpertRefs, PairOut, Shexp, moe_ffn_shexp};
     if !crate::residency::cuda::caps(0).is_some_and(|c| c.cc_major >= 8) {
         eprintln!("not an sm_80+ GPU: skipped");
         return;
@@ -1193,7 +1194,17 @@ fn cuda_hc_post_norm_moe_sum_sm80_is_bit_identical() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    let (e, hc, n_inj, f, s, used) = (2560i64, 4i64, 4i64, 256i64, 8i64, 3i64);
+    // qwen4exp's 2560-wide streams and Qwen4-35B-A3B's 2048-wide ones (#1239).
+    for e in [2560i64, 2048] {
+        check_moe_sum_sm80(&mut gpu, e);
+    }
+}
+
+/// [`cuda_hc_post_norm_moe_sum_sm80_is_bit_identical`] at `e`-wide streams.
+#[cfg(feature = "cuda")]
+fn check_moe_sum_sm80(gpu: &mut Backend, e: i64) {
+    use crate::model::moe_ffn::{ExpertRefs, PairOut, Shexp, moe_ffn_shexp};
+    let (hc, n_inj, f, s, used) = (4i64, 4i64, 256i64, 8i64, 3i64);
     let wctx = Context::new(3, 0);
     let up = wctx.new_tensor(types::Q8_0, &[e, f, s]);
     let gate = wctx.new_tensor(types::Q8_0, &[e, f, s]);
@@ -1272,8 +1283,8 @@ fn cuda_hc_post_norm_moe_sum_sm80_is_bit_identical() {
                 gpu.compute(&graph).unwrap();
                 outs.iter().map(|t| t.bytes()).collect::<Vec<_>>()
             };
-            let ours = run(&mut gpu, true);
-            let theirs = run(&mut gpu, false);
+            let ours = run(gpu, true);
+            let theirs = run(gpu, false);
             for (i, name) in ["streams", "xn or scales", "inject", "xq"]
                 .iter()
                 .enumerate()
@@ -1281,7 +1292,7 @@ fn cuda_hc_post_norm_moe_sum_sm80_is_bit_identical() {
             {
                 assert!(
                     ours[i] == theirs[i],
-                    "{name}, {n} tokens, quant {quant} rebuild {rebuild}: differs"
+                    "{name}, {e} wide, {n} tokens, quant {quant} rebuild {rebuild}: differs"
                 );
             }
         }
