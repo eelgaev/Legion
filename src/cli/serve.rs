@@ -381,10 +381,11 @@ pub(super) struct ModelArgs {
     /// Once the traffic after the startup warmup has routed this many tokens, the expert
     /// cache takes in the experts routed to most at once: every slot whose expert is colder
     /// than one outside the cache swaps (as the refill after a long prompt's lend does),
-    /// instead of `--expert-swaps` copies per pass. A fresh server then serves from VRAM what
-    /// it would after its first long prompt (an AC922 with 2 GPUs, Qwen3.8-Flash-Next, 16
-    /// users right after load: hit rate 0.72 -> 0.95). 0: never. Placement only: the same
-    /// outputs.
+    /// instead of `--expert-swaps` copies per pass, so a fresh server does not spend its first
+    /// requests reading most experts from host memory (an AC922 with 2 GPUs, Qwen3.8-Flash-Next
+    /// UD-Q4_K_XL + MTP, 16 users right after load: hit rate 0.70-0.74 -> 0.90-0.91 and their
+    /// 128 tokens 17.0-18.7 -> 15.8-16.1 s; later traffic unchanged). The startup warmup does
+    /// not count. 0: never. Placement only: the same outputs.
     #[arg(long, value_name = "TOKENS", default_value_t = 2048)]
     pub expert_warm_refill: usize,
     /// Hybrid decode (CUDA; decode and verify steps of up to 8 tokens): the host computes this
