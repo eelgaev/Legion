@@ -220,6 +220,13 @@ struct Layer {
     /// Its tail is lent and not refilled yet (the slots before it still have VRAM).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
     tail_lent: bool,
+    /// #1369, a lean lend ([`ExpertResidency::set_lean_lend`]): per slot, the expert it held
+    /// when the lend cleared it (empty: none recorded), and per kind whether its slot tail
+    /// stayed mapped since, so those slots still hold those bytes.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    lean_prev: Vec<Option<u32>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    lean_kept: [bool; 3],
     /// The bounded host tier: its last slots that gave their VRAM to the KV pools' mapped
     /// tail ([`ExpertResidency::restore_leaving`]); they stay empty.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // set by the CUDA restore only
@@ -2083,6 +2090,8 @@ impl ExpertResidency {
                 keep,
                 tier: in_tier,
                 tail_lent: false,
+                lean_prev: Vec::new(),
+                lean_kept: [false; 3],
                 cut: 0,
                 stage_ids: Vec::new(),
                 stage_first: 0,
@@ -3783,10 +3792,12 @@ impl ExpertResidency {
         #[cfg(feature = "cuda")]
         {
             let mut synced = vec![false; self.devices.len()];
-            for l in self.layers.iter().flatten() {
+            for l in self.layers.iter_mut().flatten() {
                 if l.backed || !l.tail_lent {
                     continue;
                 }
+                // Lent now: the slots' bytes go with it.
+                l.lean_kept = [false; 3];
                 for k in 0..3 {
                     let Some((_, false)) = super::cuda::mapped_tail(l.tensor(k)) else {
                         continue;
@@ -4046,6 +4057,16 @@ impl ExpertResidency {
                             repacked[l.dev].1 += moves.len() - host;
                             repack[l.dev].extend(l.repack_copies(&moves));
                         }
+                        // #1369: what the tail's slots hold, for a restore after a lean lend
+                        // that left them mapped (only with VRAM and no re-pack moving them).
+                        l.lean_kept = [false; 3];
+                        l.lean_prev = if lean && l.backed && !repack_kept {
+                            let mut prev = l.slots.ready();
+                            prev.iter_mut().take(keep).for_each(|p| *p = None);
+                            prev
+                        } else {
+                            Vec::new()
+                        };
                         held[il] = l.slots.clear_from(keep);
                     }
                     Lend::Whole => held[il] = l.slots.clear(),
@@ -4525,6 +4546,8 @@ impl ExpertResidency {
             }
             // Per layer to restore: its device, slot ranges and the copies that refill them.
             let mut work = Vec::new();
+            // Expert copies a lean lend's kept slot tails make unneeded (#1369).
+            let mut in_place = 0usize;
             for (il, (l, held)) in self.layers.iter_mut().zip(&held).enumerate() {
                 // Not lent: only devices without parked staging (it would hold their memory).
                 let Some(l) = l
@@ -4554,15 +4577,26 @@ impl ExpertResidency {
                 // seen, those it took.
                 // The bounded host tier has no host bytes of every expert: its layers' slots
                 // only take VRAM here, and `refill` fills them from the tier's RAM slots.
+                // #1369: after a lean lend, slots whose tail stayed mapped still hold what
+                // they held: the same experts go back there (refill_placed) without a copy.
+                let prev = std::mem::take(&mut l.lean_prev);
+                let lean_kept = std::mem::take(&mut l.lean_kept);
+                let placed = lean_kept.iter().any(|&b| b) && !prev.is_empty();
                 let fills = match l.slots.ranked() {
                     _ if l.tier => Vec::new(),
+                    Some(ranked) if placed => l.slots.refill_placed(&ranked, &prev),
                     Some(ranked) => l.slots.refill(&ranked),
+                    None if placed => l.slots.refill_placed(held, &prev),
                     None => l.slots.refill(held),
                 };
                 let n_slots = l.slots.n_slots();
                 let mut copies = Vec::with_capacity(3 * fills.len());
                 for &(slot, e) in &fills {
                     for k in 0..3 {
+                        if lean_kept[k] && prev.get(slot as usize) == Some(&Some(e)) {
+                            in_place += 1;
+                            continue;
+                        }
                         let n = l.expert_bytes[k];
                         copies.push((l.addr(k, slot as usize), l.addr(k, n_slots + e as usize), n));
                     }
@@ -4621,6 +4655,7 @@ impl ExpertResidency {
             self.restoring = Some(thread);
             tracing::debug!(
                 ms = t0.elapsed().as_secs_f64() * 1e3,
+                in_place,
                 "expert cache restore"
             );
         }
@@ -6013,6 +6048,7 @@ impl LendWork<'_> {
                             super::cuda::slot_handles(l.tensor(k), tail).filter(|_| reuse);
                     }
                     if stay.contains(&(i, k)) {
+                        l.lean_kept[k] = true;
                         return Ok(());
                     }
                     let mem = if *mode == Lend::Tail {
