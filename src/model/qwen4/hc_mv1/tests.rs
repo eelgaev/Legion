@@ -77,11 +77,7 @@ fn down_shapes() {
     let f32w = ctx.new_tensor(types::F32, &[8192, 260]);
     for n in 1..=MAX_TOKENS {
         assert!(down_shape(merged, 256, 8192, n), "{n} tokens");
-        assert_eq!(
-            down_shape(odd, 256, 8192, n),
-            n == 1,
-            "{n} tokens"
-        );
+        assert_eq!(down_shape(odd, 256, 8192, n), n == 1, "{n} tokens");
     }
     assert!(!down_shape(merged, 256, 8192, 9));
     assert!(!down_shape(merged, 261, 8192, 1));
