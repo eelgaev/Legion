@@ -298,6 +298,16 @@ impl DepthModel {
         }
     }
 
+    /// [`Self::block`] for a drafter that holds its take-ins back while nothing is drafted
+    /// ([`crate::spec::ModelDrafter::holds_take_ins`], #1373): depth 0 runs no pass, every
+    /// other depth one.
+    pub fn block_holding() -> Self {
+        Self {
+            block: true,
+            ..Self::new(false)
+        }
+    }
+
     /// Under a cap of `cap` (0: not the head's drafts), the drafter made `drafted` drafts, with
     /// these probabilities when it reports them, and the first `accepted` were accepted: every
     /// draft up to the first rejected one is judged, and the drafts made tell how far the
@@ -456,7 +466,8 @@ impl DepthModel {
         let pass = self.pass_ms(b).unwrap_or(step / 10.0);
         let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();
         let passes = match (self.block, self.take_in) {
-            (true, _) => 1,
+            (true, true) => 1,
+            (true, false) => usize::from(k > 0),
             (false, true) => k.max(1),
             (false, false) => k,
         };
