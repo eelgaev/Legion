@@ -970,7 +970,7 @@ pub struct ExpertResidency {
     warm_refill: usize,
     /// Tokens of the logged passes since the startup warmup.
     routed: usize,
-    /// Per device: whether its warm refill ran.
+    /// Per layer: whether its warm refill ran (or it has no cache).
     warm_done: Vec<bool>,
     /// Where the per-layer hits and misses go on exit (`--expert-split-misses`).
     split_misses: Option<PathBuf>,
@@ -2340,7 +2340,8 @@ impl ExpertResidency {
                  routed to most"
             );
         }
-        me.warm_done = vec![false; me.devices.len()];
+        // Layers without a cache need no warm refill.
+        me.warm_done = me.layers.iter().map(Option::is_none).collect();
         me.upload_tables(None)?;
         Ok(me)
     }
@@ -3283,36 +3284,21 @@ impl ExpertResidency {
         r
     }
 
-    /// Whether device `d`'s warm refill ([`ResidencyConfig::warm_refill`]) runs in this
-    /// after-step: once per device, when the traffic since the startup warmup routed that many
-    /// tokens, in an after-step whose `scope` covers all of the device's layers (a split
-    /// after-step, #362, plans each device in one of its calls); not with the bounded host
-    /// tier (its swaps read from disk). Marks it done.
-    fn warm_refill_due(&mut self, d: usize, scope: Option<&dyn Fn(usize) -> bool>) -> bool {
-        if self.warm_refill == 0
-            || self.routed < self.warm_refill
-            || self.host.is_some()
-            || self.warm_done.get(d).is_none_or(|&done| done)
-        {
+    /// Whether the warm refill ([`ResidencyConfig::warm_refill`]) runs on device `d` in this
+    /// after-step: once the traffic since the startup warmup routed that many tokens, over the
+    /// device's layers in `scope` (all: None) that it has not refilled yet (a split
+    /// after-step, #362, and an MTP head's own after-steps cover a device's layers in several
+    /// calls; [`Self::start_swaps`] marks each layer done). Not with the bounded host tier (its
+    /// swaps read from disk).
+    fn warm_refill_due(&self, d: usize, scope: Option<&dyn Fn(usize) -> bool>) -> bool {
+        if self.warm_refill == 0 || self.routed < self.warm_refill || self.host.is_some() {
             return false;
         }
-        let covers = scope.is_none_or(|f| {
-            (self.layers.iter().enumerate())
-                .all(|(il, l)| l.as_ref().is_none_or(|l| l.dev != d || f(il)))
-        });
-        if !covers {
-            return false;
-        }
-        self.warm_done[d] = true;
-        tracing::info!(
-            device = self.devices[d].place.cuda.unwrap_or(d),
-            tokens = self.routed,
-            "expert cache: ranked refill with the experts routed to most (--expert-warm-refill)"
-        );
-        if self.warm_done.iter().all(|&done| done) {
-            self.warm_refill = 0;
-        }
-        true
+        (self.layers.iter().enumerate()).any(|(il, l)| {
+            l.as_ref().is_some_and(|l| l.dev == d && l.backed)
+                && !self.warm_done[il]
+                && scope.is_none_or(|f| f(il))
+        })
     }
 
     /// The startup warmup is over: the warm refill ([`ResidencyConfig::warm_refill`]) counts
@@ -3464,6 +3450,7 @@ impl ExpertResidency {
         ranked: bool,
     ) -> Result<(), String> {
         let swaps = {
+            let done = &mut self.warm_done;
             let mut view: Vec<Option<&mut LayerSlots>> = self
                 .layers
                 .iter_mut()
@@ -3471,14 +3458,30 @@ impl ExpertResidency {
                 .map(|(il, l)| {
                     l.as_mut()
                         .filter(|l| l.dev == d && l.backed && scope.is_none_or(|f| f(il)))
+                        .filter(|_| !ranked || !done[il])
                         .map(|l| &mut l.slots)
                 })
                 .collect();
             let rule = self.rule.on_device(&self.device_swaps, d);
             if ranked {
                 // The warm refill: every slot whose expert is colder than one outside.
+                for (il, l) in view.iter().enumerate() {
+                    done[il] |= l.is_some();
+                }
+                if done.iter().all(|&x| x) {
+                    self.warm_refill = 0;
+                }
                 let slots = view.iter().flatten().map(|l| l.n_slots()).sum();
-                plan_swaps(&mut view, warm_rule(slots))
+                let swaps = plan_swaps(&mut view, warm_rule(slots));
+                tracing::info!(
+                    device = self.devices[d].place.cuda.unwrap_or(d),
+                    layers = view.iter().flatten().count(),
+                    swaps = swaps.len(),
+                    tokens = self.routed,
+                    "expert cache: ranked refill with the experts routed to most \
+                     (--expert-warm-refill)"
+                );
+                swaps
             } else {
                 let swaps =
                     plan_swaps(&mut view, cold_rule(rule, self.host.is_some() && self.cold));
