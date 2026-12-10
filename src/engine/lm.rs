@@ -663,8 +663,9 @@ pub(crate) fn default_block_ungated(
 /// Muse Glimmer target's DFlash drafter (`dflash`) drafting each round's users in one pass
 /// (`one_pass`, `--spec-draft-one-pass`), not at a fixed depth, on one integrated GPU
 /// (`single`). One draft pass for all users reads the 202K-row output head once a round, so
-/// drafts still pay at 8 and 9 users on a GB10: 8 users 97.3 tok/s and 9 users 106.1, against
-/// 94.4 and 91.4 without drafting and 92.6 and 89.9 gated at 8. Elsewhere `None` (8).
+/// drafts still pay at 8 to 10 users on a GB10: 8 users 108.6 tok/s, 9 users 106.7 and 10 users
+/// 111.3, against 94.7, 91.7 and 100.2 without drafting (gated at 8: 92.6 at 8 users, 89.9 at
+/// 9); 12 and 16 users as gated at 8. Elsewhere `None` (8).
 pub(crate) fn default_max_batch(
     arch: &str,
     dflash: bool,
@@ -677,7 +678,7 @@ pub(crate) fn default_max_batch(
 }
 
 /// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
-pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 10;
+pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
 
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
 /// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
