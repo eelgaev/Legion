@@ -29,6 +29,7 @@ pub mod hc_down;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
 mod hc_mix16;
+pub mod hc_mv1;
 pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf16};
 mod hc_norm;
 pub use hc_norm::lazy_bench as hc_lazy_bench;
@@ -64,10 +65,12 @@ mod ple_late;
 pub(crate) use ple_late::LateRows;
 pub use ple_late::set_ple_early_reads;
 pub(crate) mod qsa_attn;
+pub use qsa_attn::DEFAULT_PASS_POSITIONS as QSA_PASS_POSITIONS;
 pub use qsa_attn::PromptKernel;
 #[cfg(feature = "cuda")]
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
+pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
 #[cfg(test)]
 mod tests;
 pub mod tiny;
@@ -1067,6 +1070,22 @@ impl Model {
                 )
             };
             let xn = ctx.reshape_2d(xn, e * hc.n, n);
+            // One token on a GB10, Q8_0 mixer weights: Legion's matvecs, ggml's bits (#1228).
+            if let Some(r) = self.hc_mix_mv1(ctx, xn, prefix, inject, fused)? {
+                return Ok(r);
+            }
+            // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
+            // matmul of the weight they were split from, each part's rows with its own bits.
+            // (Not where ggml's chain would read the parts' strided rows, `--hc-chain-ggml`.)
+            if inject
+                && hc_chain::takes_merged(hc_chain::on_gpu(w("up")?), n)
+                && let Some(&[lo, inj]) = self
+                    .mm_merged(ctx, &[w("down")?, w("inject")?], xn, None)
+                    .as_deref()
+            {
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, Some(inj)));
+            }
             let inject = if inject {
                 Some(ctx.mul_mat(w("inject")?, xn))
             } else {
@@ -1075,6 +1094,51 @@ impl Model {
             (xn, inject)
         };
         Ok((self.hc_mix_tail(ctx, xn, None, prefix, fused, n)?, inject))
+    }
+
+    /// The mixer after its norm at a one-token step on a GB10 with Q8_0 weights, on
+    /// [`hc_mv1`]'s ops (#1228): the down projection with the gate's activation (and a GGUF's
+    /// merged inject rows) as one matvec, then the up projection and the gated mix as one where
+    /// they fit. `(mixed, inject)` as [`Self::hc_mix`]; `None`: the step or weights do not fit.
+    fn hc_mix_mv1<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        prefix: &str,
+        inject: bool,
+        fused: bool,
+    ) -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
+        // Not with `--hc-chain-ggml`: the down op applies the gate's scale and SiLU itself, and
+        // that switch asks for ggml's.
+        if !hc_mv1::enabled() || !hc_chain::on() || xn.ne()[1] != 1 {
+            return Ok(None);
+        }
+        let hc = self.qwen4().hc.n;
+        let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
+        let (down, up) = (w("down")?, w("up")?);
+        let rank = down.ne()[1];
+        let wd = if inject {
+            match self.merged_weight(&[down, w("inject")?]) {
+                Some(j) => j,
+                None => return Ok(None),
+            }
+        } else {
+            down
+        };
+        if !hc_mv1::down_fits(wd, rank, xn) {
+            return Ok(None);
+        }
+        let scale = 1.0 / hc as f32;
+        let r = hc_mv1::down(ctx, wd, xn, rank, scale);
+        let (rows, nb1) = (wd.ne()[1], r.nb()[1]);
+        let lo = ctx.view_2d(r, [rank, 1], nb1, 0);
+        let inj = inject.then(|| ctx.view_2d(r, [rows - rank, 1], nb1, rank as usize * 4));
+        let mixed = if fused && hc_mv1::up_mix_fits(up, lo, xn, hc) {
+            hc_mv1::up_mix(ctx, up, lo, xn, hc, scale)
+        } else {
+            self.hc_mix_up(ctx, xn, lo, prefix, fused, 1)?
+        };
+        Ok(Some((mixed, inj)))
     }
 
     /// The mixer after its norm: from the normed streams `xn` (`[n_embd · hc, n]`), the
@@ -1091,9 +1155,7 @@ impl Model {
         fused: bool,
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
-        let hp = &self.hp;
         let hc = &self.qwen4().hc;
-        let e = hp.n_embd;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let scale = 1.0 / hc.n as f32;
         let lo = match lo {
@@ -1124,6 +1186,23 @@ impl Model {
                 hc_chain::on_gpu(w("up")?),
             ),
         };
+        self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
+    }
+
+    /// The mixer after its low-rank gate's activation `lo` (`silu(down · xn / hc)`): the up
+    /// projection and the gated mix of the streams `xn` into `[n_embd, n]`.
+    fn hc_mix_up<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        lo: Tensor<'a>,
+        prefix: &str,
+        fused: bool,
+        n: i64,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let hc = &self.qwen4().hc;
+        let e = self.hp.n_embd;
+        let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // On a GB10, the up matmul and the gated mix as one op: ggml's bits (#526).
         if fused && hc_up_mix::fits(w("up")?, lo, xn, hc.n) {
             let mixed = hc_up_mix::up_mix(ctx, w("up")?, lo, xn, hc.n, 1.0 / hc.n as f32);
@@ -1490,6 +1569,12 @@ impl Model {
         if hc_chain::combine_fits(out, res, inject, gpu) {
             return hc_chain::combine(ctx, out, res, inject);
         }
+        // (ggml-cuda's scale reads a flat array: a strided inject made contiguous first.)
+        let inject = if inject.is_contiguous() {
+            inject
+        } else {
+            ctx.cont(inject)
+        };
         let w = ctx.scale(ctx.sigmoid(ctx.scale(inject, 1.0 / hc as f32)), 2.0);
         ctx.hc_post(out, res, w)
     }
@@ -1999,6 +2084,15 @@ impl Model {
         store.prefetch(&rows);
     }
 
+    /// Waits for the n-gram store's read-ahead still out and caches its rows
+    /// ([`crate::residency::lookup_table::LookupTable::settle_prefetched`]); nothing without
+    /// a store.
+    pub fn settle_ngram(&self) {
+        if let Some(store) = &self.ngram {
+            store.settle_prefetched();
+        }
+    }
+
     fn prefetch_ngram_for(&self, before: &[u32], tokens: &[u32], next: bool) {
         let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
         let (Some(ple), Some(store)) = (ple, &self.ngram) else {
@@ -2044,12 +2138,15 @@ impl Model {
                 rec.push_tokens(slot, tokens)
             }
         });
-        // Rows read through a store (the SSD, on a GPU sharing the host's memory) wait for the
-        // step's compute when it asked for them late (`Self::set_ple_late`); their reads are
-        // issued now (`ple_late`).
+        // Rows read through a store from the SSD (its direct tier) wait for the step's compute
+        // when it asked for them late (`Self::set_ple_late`); their reads are issued now
+        // (`ple_late`). Rows the store holds in RAM are written now: splitting the step's launch
+        // at the n-gram input cost more than the copy (an RTX 4090, Qwen4-35B-A3B: ~1.4 ms of
+        // idle GPU per decode step at the split).
         let mut late = self.ple_late.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(store) = &self.ngram
             && late.0
+            && store.reads_disk()
         {
             late.1 = Some(LateRows::new(rows, store));
             return;
