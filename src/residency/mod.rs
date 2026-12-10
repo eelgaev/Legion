@@ -414,7 +414,9 @@ pub struct ResidencyConfig {
     pub ep_predict: bool,
     /// With [`Self::ep`]: every CUDA device keeps a staging ring for this many of the next
     /// layer's guessed uncached experts per layer, out of the cache's budget
-    /// (`--glm-prefetch`, [`ep_prefetch::RingLayout`]); 0 none.
+    /// (`--glm-prefetch`, [`ep_prefetch::RingLayout`]); 0 none. Without [`Self::ep`] the same
+    /// ring serves one GPU's cache (`--expert-prefetch`, #1371,
+    /// [`crate::model::core::expert_ahead`]).
     pub ep_prefetch: usize,
     /// `--deterministic`: with [`Self::ep_cached`], the cache's contents follow the steps alone
     /// ([`Self::settles`]).

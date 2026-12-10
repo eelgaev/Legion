@@ -5349,9 +5349,9 @@ pub fn probe_device(device: usize, node: u32) -> Option<super::cuda::Probe> {
     })
 }
 
-/// The `--glm-prefetch` staging ring of device `d` ([`ResidencyConfig::ep_prefetch`]): slots
-/// of its largest layer's expert (gate, up and down), FFN inputs of the up projection's width.
-/// `None` off, on the CPU or without expert parallelism.
+/// The `--glm-prefetch` / `--expert-prefetch` staging ring of device `d`
+/// ([`ResidencyConfig::ep_prefetch`]): slots of its largest layer's expert (gate, up and down),
+/// FFN inputs of the up projection's width. `None` off or on the CPU.
 fn prefetch_ring(
     cfg: &ResidencyConfig,
     found: &[Option<(LayerPlace, [Tensor<'_>; 3])>],
@@ -5360,7 +5360,7 @@ fn prefetch_ring(
     cuda: Option<usize>,
     n_expert: usize,
 ) -> Option<super::ep_prefetch::RingLayout> {
-    if cfg.ep_prefetch == 0 || cfg.ep.is_none() || cuda.is_none() {
+    if cfg.ep_prefetch == 0 || cuda.is_none() {
         return None;
     }
     let mine = found

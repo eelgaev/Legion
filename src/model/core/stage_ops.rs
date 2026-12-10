@@ -83,6 +83,13 @@ pub(crate) const PURE: &[&str] = &[
     "l2_prefetch",
     "l2_join",
     "side_join",
+    // `--expert-prefetch` (#1371, `expert_ahead`): the guess (one kernel posting to the ring's
+    // mailbox, on the side stream as `router_mv`'s, joined by a `side_join` in the same layer)
+    // and the match (one kernel reading its landed flag). The copier's start, which joins the
+    // previous step's copier and launches the next on a stream of its own, is not listed: it
+    // runs between the captures.
+    "expert_ahead",
+    "expert_ahead_match",
     "moe_tail",
     "moe_sum_gate",
     "ids_remap",

@@ -352,6 +352,13 @@ mod cuda {
         n: i32,
         lo: i32,
         hi: i32,
+        /// `--expert-prefetch`'s mailbox (null here: no post).
+        seq: *mut u32,
+        rec: *mut i64,
+        src: [*const u8; 3],
+        nb2: [i64; 3],
+        vram_below: i32,
+        layer: i32,
     }
 
     /// `match_kernel`'s (`Match`).
@@ -366,6 +373,10 @@ mod cuda {
         n_guess: i32,
         vram_below: i32,
         out: *mut i32,
+        /// `--expert-prefetch`'s landed flag (null here: the stream waits for the copies).
+        flag: *const u32,
+        tag: u32,
+        stats: *mut u32,
     }
 
     /// `cached_kernel`'s (`Cached`).
@@ -526,6 +537,12 @@ mod cuda {
                 n: n as i32,
                 lo: p[P_LO],
                 hi: p[P_HI],
+                seq: std::ptr::null_mut(),
+                rec: std::ptr::null_mut(),
+                src: [std::ptr::null(); 3],
+                nb2: [0; 3],
+                vram_below: 0,
+                layer: 0,
             };
             launch(
                 legion_glm_prefetch_route_kernel,
@@ -592,6 +609,9 @@ mod cuda {
                 n_guess,
                 vram_below: p[Q_VRAM],
                 out: base.add(l.real).cast(),
+                flag: std::ptr::null(),
+                tag: 0,
+                stats: std::ptr::null_mut(),
             };
             launch(
                 legion_glm_prefetch_match_kernel,

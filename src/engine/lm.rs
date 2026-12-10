@@ -3670,6 +3670,17 @@ fn build_expert_cache(
         cfg.cpu_share.share = 0.0;
         Some(cuda)
     });
+    // `--expert-prefetch` (#1371): one GPU's cache keeps a staging ring for the next layer's
+    // guessed uncached experts.
+    if ep_cuda.is_none() {
+        cfg.ep_prefetch = crate::model::core::expert_ahead::cap();
+        if cfg.ep_prefetch > 0 {
+            tracing::info!(
+                per_layer = cfg.ep_prefetch,
+                "expert prefetch: the next layer's guessed uncached experts copied ahead"
+            );
+        }
+    }
     let real: Vec<usize> = cfg
         .ep
         .as_ref()

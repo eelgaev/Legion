@@ -368,6 +368,7 @@ fn flags_set_their_switches() {
             expert_mv_balance: Some(false),
             expert_mv_half_tiles: Some(false),
             expert_miss_overlap: Some(true),
+            expert_prefetch: None,
             expert_peer_fetch: Some(true),
             expert_peer_share: Some(Share { take: 3, every: 4 }),
             expert_peer_ctas: Some(48),
@@ -545,6 +546,17 @@ fn glm_gb10_kernels_forced_either_way() {
         Some(false)
     );
     let argv = ["legion", "serve", "--glm-gb10-linear", "--glm-linear-plain"];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn expert_prefetch_takes_a_count() {
+    assert_eq!(switches(&[]).expert_prefetch, None);
+    assert_eq!(
+        switches(&["--expert-prefetch", "2"]).expert_prefetch,
+        Some(2)
+    );
+    let argv = ["legion", "serve", "--expert-prefetch", "x"];
     assert!(Cli::try_parse_from(argv).is_err());
 }
 

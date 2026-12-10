@@ -323,6 +323,9 @@ pub struct Switches {
     /// A tiered layer's missed experts on a side stream
     /// ([`crate::model::core::expert_mv::overlap::set_enabled`]).
     pub expert_miss_overlap: Option<bool>,
+    /// The next layer's guessed uncached experts copied ahead, this many per layer
+    /// ([`crate::model::core::expert_ahead::set_cap`]).
+    pub expert_prefetch: Option<usize>,
     /// The running GPU's idle NVLink peer fetches a share of a tiered layer's missed experts
     /// ([`crate::model::core::expert_mv::peer::set_enabled`]); `None`: the automatic choice
     /// ([`crate::model::core::expert_mv::peer::auto`]).
@@ -854,6 +857,9 @@ impl Switches {
         set(self.expert_mv_balance, expert_mv::set_balance);
         set(self.expert_mv_half_tiles, expert_mv::set_half_tiles);
         set(self.expert_miss_overlap, expert_mv::overlap::set_enabled);
+        if let Some(n) = self.expert_prefetch {
+            core::expert_ahead::set_cap(n);
+        }
         set(self.expert_peer_fetch, expert_mv::peer::set_enabled);
         if let Some(sh) = self.expert_peer_share {
             expert_mv::peer::set_share(sh.take, sh.every);

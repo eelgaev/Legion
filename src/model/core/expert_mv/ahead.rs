@@ -6,7 +6,8 @@
 //! the #253 split's staged launch reads them ([`super::overlap`]): an i32 slot per pair (`-1`:
 //! read in place), the slot's bytes at the slots' start plus `slot * slot_bytes`, the matrix at
 //! its offset in the slot. The same rows, the same code: the same bits as reading them in
-//! place.
+//! place. `--expert-prefetch` (#1371, [`crate::model::core::expert_ahead`]) stages one GPU's
+//! cache misses the same way.
 
 use super::{EXPERT_MV, glu_node, q8_1_scratch};
 use crate::ggml::{Context, Tensor, types};

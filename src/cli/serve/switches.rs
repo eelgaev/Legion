@@ -864,6 +864,16 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     no_expert_miss_overlap: bool,
+    /// One-token decode steps (one user) over an expert cache on one GPU (--experts cache):
+    /// while a MoE layer computes, a second CUDA stream applies the next layer's router to this
+    /// layer's input and copies up to N of its guessed experts the cache does not hold into a
+    /// VRAM ring, so the next layer reads them from VRAM instead of over the host link. The
+    /// next layer never waits for the copies: what has not landed is read in place as without
+    /// this. The guess only decides what is copied, so the output bits stay the same. Takes 2 x N
+    /// experts' bytes of the cache's VRAM (~2.3 MB each on Qwen4-35B-A3B Q5_K_M). 0 (the default)
+    /// is off.
+    #[arg(long, help_heading = HEADING, value_name = "N", value_parser = clap::value_parser!(u8))]
+    expert_prefetch: Option<u8>,
     /// Decode over an expert cache (--experts cache) on a layer split over GPUs paired by NVLink
     /// on one host NUMA node (an AC922's 0-1, 2-3): while one GPU runs its layers its idle peer
     /// copies half of each MoE layer's missed experts from host memory into the running GPU's
@@ -1801,6 +1811,7 @@ impl SwitchArgs {
             } else {
                 self.no_expert_miss_overlap.then_some(false)
             },
+            expert_prefetch: self.expert_prefetch.map(usize::from),
             expert_peer_fetch: if self.expert_peer_fetch {
                 Some(true)
             } else {

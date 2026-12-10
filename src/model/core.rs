@@ -24,6 +24,7 @@ pub(crate) mod node_fuse;
 pub use node_fuse::set_node_fuse;
 mod draft_head;
 mod exec;
+pub mod expert_ahead;
 pub mod expert_mv;
 pub(crate) mod f16_weight;
 pub(crate) mod fused;
@@ -5590,6 +5591,10 @@ impl Model {
             graph.borrow_mut().expand(join);
             shexp_built = Some((sh, g));
         }
+        // `--expert-prefetch` (#1371): the next layer's guessed uncached experts copied into
+        // VRAM by a copier from here (nothing when off); the guess on the side stream, joined
+        // after the routed experts.
+        let ahead_guess = self.expert_ahead_launch(ctx, graph, il, h, n)?;
         let experts = if let Some(t) = self.experts.as_ref().and_then(|r| r.layer(il)) {
             // Tiered: cached experts from VRAM slots, the others from host memory in place.
             // With `--moe-pad-remap-tiered`, a verify step whose experts all run on Legion's
@@ -5610,6 +5615,9 @@ impl Model {
             let skip =
                 mv_rows.filter(|&r| pad_rows::skip_tiered() && expert_mv::pad_fits(r, selected));
             let ids = t.remap_rows(ctx, graph, selected, n, pad);
+            // `--expert-prefetch` (#1371): where the layer before staged this step's experts.
+            // Read by the small steps' expert matvecs below.
+            let ahead = self.expert_ahead_match(ctx, graph, il, ids, n);
             let refs = |w: [Tensor<'a>; 3]| moe_ffn::ExpertRefs {
                 up: w[0],
                 gate: w[1],
@@ -5702,10 +5710,35 @@ impl Model {
                         let (w_up, w_gate) = (t.weight(0), t.weight(1));
                         // The missed experts on a side stream beside the cached ones (#253).
                         let w = [w_gate, w_up, t.weight(2)];
+                        // `--expert-prefetch` (#1371): the staged pairs from VRAM, the others
+                        // as the plain path reads them (no host share then).
+                        let staged = ahead
+                            .filter(|_| {
+                                skip.is_none()
+                                    && !t.gathers(n)
+                                    && expert_mv::glu_fits(w_gate, w_up, x, ids)
+                            })
+                            .map(|a| {
+                                let act = expert_mv::ahead::glu_clamped(
+                                    ctx,
+                                    [w_gate, w_up],
+                                    x,
+                                    ids,
+                                    (t.n_slots(), 0.0),
+                                    &a,
+                                );
+                                let down = t.weight(2);
+                                if expert_mv::fits(down, act, ids) {
+                                    expert_mv::ahead::down(ctx, down, act, ids, t.n_slots(), &a)
+                                } else {
+                                    mm(2, act)
+                                }
+                            });
                         // The host computes a share of the missed experts (#268, opt-in).
                         // Laid out as the plain path below (the same pre-quantized gate and
                         // up, no memory of its own), so ggml's fusions see the same graph.
-                        let shared = t.cpu_share(n).and_then(|share| {
+                        let share = t.cpu_share(n).filter(|_| staged.is_none());
+                        let shared = share.and_then(|share| {
                             let xq =
                                 h_q8_1.filter(|&q| expert_mv::glu_preq_fits(w_gate, x, ids, q));
                             let layer = cpu_share::ops::ShareLayer {
@@ -5716,7 +5749,7 @@ impl Model {
                             };
                             cpu_share::ops::glu_down(ctx, w, (x, ids, xq), t.share_ids()?, layer)
                         });
-                        let split = shared.or_else(|| {
+                        let split = staged.or(shared).or_else(|| {
                             (!t.gathers(n))
                                 .then(|| {
                                     expert_mv::overlap::glu_down_tiered(ctx, w, x, ids, t.n_slots())
@@ -5929,6 +5962,10 @@ impl Model {
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             }
         };
+        if let (Some(node), Some(after)) = (ahead_guess, summed.or(experts)) {
+            let join = l2_prefetch::side_join(ctx, after, &[node, h]);
+            graph.borrow_mut().expand(join);
+        }
         if df
             && summed.is_none()
             && let Some(experts) = experts
