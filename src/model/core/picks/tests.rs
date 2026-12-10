@@ -241,8 +241,9 @@ fn picks_match_the_host_on_rows_full_of_ties() {
 #[test]
 fn whole_rows_side_by_side_are_one_read_and_picks_are_not() {
     const V: usize = 248_320;
-    // Three whole rows, then two picks' prefixes of rows 3 and 5.
-    let parts = [(0, V), (V, V), (2 * V, V), (3 * V, 900), (5 * V, 40_000)];
+    // Three whole rows, then two picks' prefixes of rows 4 and 5 (row 3 is not read: a
+    // prefix of row 3 would start right at row 2's end and join its read, see `near` below).
+    let parts = [(0, V), (V, V), (2 * V, V), (4 * V, 900), (5 * V, 40_000)];
     let cap = 48 * V;
     assert_eq!(spans(&parts, SPAN_GAP, cap), vec![0..3, 3..4, 4..5]);
     // A buffer of one row: every row is its own read.

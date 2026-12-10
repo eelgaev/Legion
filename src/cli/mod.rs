@@ -222,6 +222,32 @@ pub(super) fn command() -> clap::Command {
     Cli::command()
 }
 
+/// Runs `f` on a thread with a 64 MiB stack. Building or parsing the whole `Cli` (clap's derive
+/// code for `serve`'s few hundred flags) needs more than a test thread's default 2 MiB in a
+/// debug build (#1234); the binary's main thread has 8 MiB and never hits it.
+#[cfg(test)]
+fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(s, f)
+            .expect("cannot start a test thread")
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+/// `Cli::try_parse_from` for the tests, on a big stack ([`on_big_stack`]).
+#[cfg(test)]
+fn try_parse<I, T>(argv: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
+    on_big_stack(move || Cli::try_parse_from(argv))
+}
+
 /// Parses the command line, applies `serve --numa` while the process has one thread (#422), then
 /// runs the command on a multi-threaded runtime whose threads inherit that binding.
 pub fn main() -> anyhow::Result<()> {

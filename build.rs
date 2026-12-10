@@ -386,6 +386,11 @@ fn cuda_build(ggml: &Path, archs: &str) -> cc::Build {
         .flag("-std=c++17")
         .flag("-O3")
         .flag("--use_fast_math")
+        // No device debug code (cc passes nvcc -G whenever the profile has debug info, as the
+        // dev and test profiles do): -G kernels need more registers than their
+        // __launch_bounds__ allow and nvlink refuses them, so `cargo test --features cuda`
+        // never linked. Release builds have no debug info and are unchanged.
+        .debug(false)
         .warnings(false);
     for f in cuda_arch_flags(archs) {
         b.flag(&f);
