@@ -1077,13 +1077,15 @@ impl Model {
                 ctx.reshape_2d(xn, e * hc.n, n)
             };
             if let Some(wd) = mv1
-                && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn, true)
+                && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn)
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
             // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
             // matmul of the weight they were split from, each part's rows with its own bits.
+            // (Not where ggml's chain would read the parts' strided rows, `--hc-chain-ggml`.)
             if inject
+                && hc_chain::takes_merged(hc_chain::on_gpu(w("up")?), n)
                 && let Some(&[lo, inj]) = self
                     .mm_merged(ctx, &[w("down")?, w("inject")?], xn, None)
                     .as_deref()
@@ -1112,7 +1114,9 @@ impl Model {
         k: i64,
         n: i64,
     ) -> Result<Option<Tensor<'a>>, ModelError> {
-        if !hc_mv1::enabled() || !(1..=hc_mv1::MAX_TOKENS).contains(&n) {
+        // Not with `--hc-chain-ggml`: the down op applies the gate's scale and SiLU itself, and
+        // that switch asks for ggml's.
+        if !hc_mv1::enabled() || !hc_chain::on() || !(1..=hc_mv1::MAX_TOKENS).contains(&n) {
             return Ok(None);
         }
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
@@ -1125,7 +1129,7 @@ impl Model {
         } else {
             down
         };
-        Ok(hc_mv1::down_fits_shape(wd, down.ne()[1], k, n, true).then_some(wd))
+        Ok(hc_mv1::down_fits_shape(wd, down.ne()[1], k, n).then_some(wd))
     }
 
     /// The mixer after its norm at a step of 1 to [`hc_mv1::MAX_TOKENS`] tokens on a GB10 with
@@ -1549,6 +1553,12 @@ impl Model {
         if hc_chain::combine_fits(out, res, inject, gpu) {
             return hc_chain::combine(ctx, out, res, inject);
         }
+        // (ggml-cuda's scale reads a flat array: a strided inject made contiguous first.)
+        let inject = if inject.is_contiguous() {
+            inject
+        } else {
+            ctx.cont(inject)
+        };
         let w = ctx.scale(ctx.sigmoid(ctx.scale(inject, 1.0 / hc as f32)), 2.0);
         ctx.hc_post(out, res, w)
     }

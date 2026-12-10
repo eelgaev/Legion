@@ -76,17 +76,28 @@ fn down_shapes() {
     let odd = ctx.new_tensor(types::Q8_0, &[8192, 259]);
     let f32w = ctx.new_tensor(types::F32, &[8192, 260]);
     for n in 1..=MAX_TOKENS {
-        assert!(down_fits_shape(merged, 256, 8192, n, true), "{n} tokens");
+        assert!(down_shape(merged, 256, 8192, n), "{n} tokens");
         assert_eq!(
-            down_fits_shape(odd, 256, 8192, n, true),
+            down_shape(odd, 256, 8192, n),
             n == 1,
             "{n} tokens"
         );
     }
-    assert!(!down_fits_shape(merged, 256, 8192, 9, true));
-    assert!(!down_fits_shape(merged, 261, 8192, 1, true));
-    assert!(!down_fits_shape(f32w, 256, 8192, 1, true));
+    assert!(!down_shape(merged, 256, 8192, 9));
+    assert!(!down_shape(merged, 261, 8192, 1));
+    assert!(!down_shape(f32w, 256, 8192, 1));
     // The up rows' width (8 blocks) is ggml's small-K variant: never a down shape.
     let up = ctx.new_tensor(types::Q8_0, &[256, 8192]);
-    assert!(!down_fits_shape(up, 0, 256, 1, true));
+    assert!(!down_shape(up, 0, 256, 1));
+}
+
+/// The GB10 rule goes by the weight's own device: on a mixed box only the GB10's weights take
+/// the ops; a weight on no CUDA device, or on one that cannot be asked, keeps ggml's matvecs.
+#[test]
+fn gb10_is_the_weights_device() {
+    let cc = |d| crate::hw::per_device::test_cc(d).map(|(major, minor)| 10 * major + minor);
+    assert!(gb10_by(Some(0), cc));
+    for dev in [Some(1), Some(2), Some(3), Some(4), Some(9), None] {
+        assert!(!gb10_by(dev, cc), "{dev:?}");
+    }
 }
