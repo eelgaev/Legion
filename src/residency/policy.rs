@@ -42,6 +42,9 @@ pub struct LayerSlots {
     owned: Option<std::ops::Range<u32>>,
     /// The slots from here on have no memory now ([`Self::set_limit`]): they stay empty.
     limit: usize,
+    /// The slots `0..protect.0` (those a long prompt's lend keeps) count their holder's heat
+    /// `protect.1` higher when a swap picks the slot to give up ([`Self::set_protect`]).
+    protect: (usize, f32),
 }
 
 /// One planned copy: `new` goes into `slot` of `layer`, replacing `old`.
@@ -63,7 +66,18 @@ impl LayerSlots {
             misses: 0,
             owned: None,
             limit: n_slots,
+            protect: (0, 0.0),
         }
+    }
+
+    /// Makes a swap give up one of the slots `0..slots` only for a newcomer hotter than its
+    /// holder by `bonus` routings more than the margin (#1371). Those are the slots a long
+    /// prompt's lend keeps (`ExpertResidency::lend_for`); the swaps then churn the others,
+    /// and the kept ones hold what the load filled them with (the hottest experts of the saved
+    /// routing heat) instead of the last chats' experts, which serve a long prompt worse.
+    /// `bonus` 0 (the default) changes nothing. Placement only.
+    pub fn set_protect(&mut self, slots: usize, bonus: f32) {
+        self.protect = (slots, bonus.max(0.0));
     }
 
     /// Only the slots `0..limit` have memory from now on (all of them: `n_slots`): the others
@@ -415,6 +429,9 @@ impl LayerSlots {
             .take(self.limit)
             .filter_map(|(s, slot)| match *slot {
                 Slot::Empty => Some((f32::NEG_INFINITY, s as u32, None)),
+                Slot::Ready(e) if s < self.protect.0 => {
+                    Some((self.heat[e as usize] + self.protect.1, s as u32, Some(e)))
+                }
                 Slot::Ready(e) => Some((self.heat[e as usize], s as u32, Some(e))),
                 Slot::Filling(_) => None,
             })

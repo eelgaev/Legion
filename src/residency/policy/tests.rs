@@ -71,6 +71,38 @@ fn record_capped_skips_unowned_experts() {
 }
 
 #[test]
+fn protected_slots_go_last() {
+    // Slot 0 (protected) holds cold expert 0, slot 1 a warmer expert 1 (0.5); a hot newcomer 3
+    // takes slot 0 without protection, slot 1 with it.
+    let plan = |bonus: f32| {
+        let mut l = LayerSlots::new(4, 2);
+        l.set_protect(1, bonus);
+        l.fill(&[0, 1]);
+        l.record(&[1]);
+        l.decay(0.5);
+        l.record(&[2 + 3; 4]);
+        plan_swaps(
+            &mut [Some(&mut l)],
+            SwapRule {
+                budget: 1,
+                ..SwapRule::default()
+            },
+        )
+    };
+    assert_eq!(plan(0.0)[0].slot, 0);
+    assert_eq!(plan(1.0)[0].slot, 1);
+    // A newcomer that beats the unprotected holder but not the protected one by the margin
+    // plus the bonus takes only the unprotected slot.
+    let mut l = LayerSlots::new(4, 2);
+    l.set_protect(1, 1.0);
+    l.fill(&[0, 1]);
+    l.record(&[2 + 2, 2 + 2, 2 + 3, 2 + 3]);
+    let swaps = plan_swaps(&mut [Some(&mut l)], SwapRule::default());
+    assert_eq!(swaps.len(), 1);
+    assert_eq!(swaps[0].slot, 1);
+}
+
+#[test]
 fn heat_pass_cap_keeps_one_pass_burst_out() {
     // A host expert chosen by all 3 tokens of one pass: uncapped it beats a cold holder by
     // more than the default margin (3 > 1.5) and is copied in; capped at 1 it waits for a

@@ -117,6 +117,7 @@ fn expert_swap_rule_flags() {
         }
     );
     assert_eq!(c.decay, 0.9);
+    assert!(c.margin_given && !d.margin_given);
     // Out-of-range values are refused, not clamped.
     for bad in [
         &["--expert-heat-decay", "nan"][..],

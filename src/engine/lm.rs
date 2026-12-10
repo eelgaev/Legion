@@ -4436,6 +4436,12 @@ impl LmEngine {
         if tier_whole && !cfg.residency.swaps_given {
             cfg.residency.swaps.budget = ssd_tier::HOST_TIER_WHOLE_SWAPS;
         }
+        // And a lower swap margin (#1371), where `--expert-swap-margin` is not given, with the
+        // slots long prompts keep out of its churn (placement only).
+        if tier_whole && !cfg.residency.margin_given {
+            cfg.residency.swaps.margin = ssd_tier::HOST_TIER_WHOLE_MARGIN;
+            cfg.residency.kept_bonus = ssd_tier::HOST_TIER_WHOLE_KEPT_BONUS;
+        }
         // The other machine's layers and head.
         let hp_file = crate::model::core::Hparams::from_gguf(&gguf)?;
         skip.extend(layout.node_skipped(&gguf, hp_file.n_layer));

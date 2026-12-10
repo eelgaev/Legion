@@ -242,6 +242,7 @@ pub enum Fetch {
 
 /// [`ResidencyConfig::ring`]'s default: prefill staging buffers per expert kind and device.
 pub const PREFILL_RING: usize = 2;
+
 /// Default [`ResidencyConfig::stage_pieces`].
 pub const STAGE_PIECES: usize = 0;
 /// Default [`ResidencyConfig::stage_min_tokens`].
@@ -305,6 +306,13 @@ pub struct ResidencyConfig {
     /// Whether the budget in [`Self::swaps`] was asked for (`--expert-swaps`); if not, the load
     /// may raise it for the machine (every routed expert in host memory on one GPU).
     pub swaps_given: bool,
+    /// Whether the margin in [`Self::swaps`] was asked for (`--expert-swap-margin`); if not,
+    /// the load may lower it for the machine (every routed expert in host memory on one GPU).
+    pub margin_given: bool,
+    /// The extra routings a newcomer needs to take one of the slots a long prompt keeps (#1371,
+    /// see [`policy::LayerSlots::set_protect`]); 0: none. The load sets it for the machine
+    /// (with the lower margin there).
+    pub kept_bonus: f32,
     /// Per-device swap budgets (`--expert-swaps-device`, in the cache's device order),
     /// replacing [`Self::swaps`]' budget on the devices listed; empty: the same everywhere.
     pub device_swaps: Vec<usize>,
@@ -447,6 +455,8 @@ impl Default for ResidencyConfig {
             split_misses: None,
             swaps: policy::SwapRule::default(),
             swaps_given: false,
+            margin_given: false,
+            kept_bonus: 0.0,
             device_swaps: Vec::new(),
             decay: 0.95,
             heat_pass_cap: 0.0,

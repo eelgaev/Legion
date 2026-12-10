@@ -1073,6 +1073,9 @@ pub struct ExpertResidency {
     cached_rows: Vec<Vec<i32>>,
     /// The logged steps' id reads land here, reused from step to step.
     log_buf: Vec<i32>,
+    /// `LEGION_DEBUG_EXPERT_TRACE=<file>`: every logged pass's routed experts per layer, as
+    /// text, for replaying cache policies offline (debug only).
+    trace: Option<std::io::BufWriter<std::fs::File>>,
     /// [`ResidencyConfig::ep_stage_all`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     ep_stage_all: bool,
@@ -2043,6 +2046,7 @@ impl ExpertResidency {
             #[cfg(not(feature = "cuda"))]
             let keep = None;
             let mut slots = LayerSlots::new(n_expert, n_slots);
+            slots.set_protect(keep.unwrap_or(0), cfg.kept_bonus);
             if let Some(r) = owned(il) {
                 slots.set_owned(r);
             }
@@ -2277,6 +2281,9 @@ impl ExpertResidency {
             predict: Default::default(),
             cached_rows: Vec::new(),
             log_buf: Vec::new(),
+            trace: std::env::var_os("LEGION_DEBUG_EXPERT_TRACE")
+                .and_then(|p| std::fs::File::create(p).ok())
+                .map(std::io::BufWriter::new),
             ep_stage_all: cfg.ep_stage_all,
             shrunk,
             host,
@@ -3112,6 +3119,30 @@ impl ExpertResidency {
             }
             let per = self.n_used * n;
             let cap = self.n_used * LOG_TOKENS;
+            if let Some(w) = self.trace.as_mut() {
+                use std::io::Write;
+                // First pass: each layer's slot count and contents; then one line a pass.
+                if self.logged <= 1 {
+                    for (il, l) in self.layers.iter().enumerate() {
+                        if let Some(l) = l {
+                            let r = l.slots.ready();
+                            let _ = write!(w, "I {il} {}", l.slots.limit());
+                            for e in r.iter().flatten() {
+                                let _ = write!(w, " {e}");
+                            }
+                            let _ = write!(w, "\nH {il}");
+                            for h in l.slots.heat() {
+                                let _ = write!(w, " {h}");
+                            }
+                            let _ = writeln!(w);
+                        }
+                    }
+                }
+                let _ = writeln!(w, "P {n} {}", held as u8);
+                if self.logged.is_multiple_of(64) {
+                    let _ = w.flush();
+                }
+            }
             // Expert parallelism: every entry's owned experts of the pass (#729).
             let mut passes: Option<Vec<super::ep_balance::EntryPass>> =
                 self.ep_real.as_ref().map(|_| Vec::new());
@@ -3182,6 +3213,16 @@ impl ExpertResidency {
                             gpu,
                             chosen: l.owned_chosen(mine),
                         });
+                    }
+                    if let Some(w) = self.trace.as_mut() {
+                        use std::io::Write;
+                        let _ = write!(w, "{il}");
+                        for &id in mine {
+                            if let Some((e, hit)) = l.slots.decode(id) {
+                                let _ = write!(w, " {e}{}", if hit { "" } else { "!" });
+                            }
+                        }
+                        let _ = writeln!(w);
                     }
                     // The warmup's prompts over slots a heat file filled: not learned from.
                     if held {

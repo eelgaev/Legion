@@ -357,10 +357,12 @@ pub(super) struct ModelArgs {
     #[arg(long, value_name = "N,...", value_delimiter = ',')]
     pub expert_swaps_device: Vec<usize>,
     /// A host expert takes the coldest slot holder's slot when its routing heat is higher by
-    /// more than this many routings (finite, >= 0)...
-    #[arg(long, env = "LEGION_EXPERT_SWAP_MARGIN", value_parser = non_negative,
-        default_value_t = SwapRule::default().margin)]
-    pub expert_swap_margin: f32,
+    /// more than this many routings (finite, >= 0)... Default: 1.5; 0.5 on a qwen4exp model
+    /// with every routed expert in host memory beside one discrete GPU of an x86 PC (#1371:
+    /// there the misses are rare experts, and a chat's next ones are those it routed to last),
+    /// except into the slots long prompts keep, which still take 1.5.
+    #[arg(long, env = "LEGION_EXPERT_SWAP_MARGIN", value_parser = non_negative)]
+    pub expert_swap_margin: Option<f32>,
     /// ...and by more than this fraction of the holder's heat (finite, >= 0; 0: the margin
     /// alone, as in Strata-AC922's adaptive tier).
     #[arg(long, env = "LEGION_EXPERT_SWAP_RATIO", value_parser = non_negative,
@@ -1139,10 +1141,14 @@ impl ModelArgs {
             split_misses: self.expert_split_misses.clone(),
             swaps: SwapRule {
                 budget: self.expert_swaps.unwrap_or(SwapRule::default().budget),
-                margin: self.expert_swap_margin,
+                margin: self
+                    .expert_swap_margin
+                    .unwrap_or(SwapRule::default().margin),
                 ratio: self.expert_swap_ratio,
             },
             swaps_given: self.expert_swaps.is_some(),
+            margin_given: self.expert_swap_margin.is_some(),
+            kept_bonus: 0.0,
             device_swaps: self.expert_swaps_device.clone(),
             decay: self.expert_heat_decay,
             heat_pass_cap: self.expert_heat_pass_cap,
