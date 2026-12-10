@@ -48,7 +48,10 @@ The users that draft in a round share one draft pass and one read of the output 
 on by default for this model): 4 users 59-62 tok/s, 6 users 70-74. With that, drafts pay up to 10 users, so this
 model drafts below 11 decoding sequences by default (`--spec-max-batch` 11, 8 for other models): 8 users 108.6 tok/s
 (94.7 without drafting), 9 users 106.7 (91.7), 10 users 111.3 (100.2), 12 users 115.8 (118.2) and 16 users 148.0
-(151.8), 1 user 26.8 (2026-12-10, same client).
+(151.8), 1 user 26.8 (2026-12-10, same client). At 12 and 16 users nothing is drafted and the target's steps run
+the same kernels as without drafting; the 2-3% left is between steps: the drafter's input layers are read back
+every step (five small synchronous copies) and every 64th step takes in the rows held so far (~50 ms on the host
+and the GPU for 16 users).
 Greedy text can differ from the run without drafting at near ties, since the verify steps run the batched
 matmuls.
 
