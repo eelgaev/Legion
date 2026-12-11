@@ -612,7 +612,7 @@ pub struct Switches {
     /// ([`crate::engine::lm::set_mtp_take_in_sorted`]; on by default).
     pub mtp_take_in_sort: Option<bool>,
     /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
-    /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default on an integrated GPU).
+    /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
     pub mtp_take_in_now: Option<bool>,
     /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
     /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).

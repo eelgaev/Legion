@@ -230,12 +230,23 @@ pub(super) fn device_take_in_room(
 /// back of a 4,096-token chunk took ~70 ms and the take-in ~20 ms, so an 8K prompt's first token
 /// came ~50 ms later deferred; on a PCIe GPU the read is short and deferring keeps the take-in
 /// out of the time to the first token. The same passes in the same order either way. Set at
-/// load: on for an integrated GPU (`legion serve --mtp-take-in-now` / `--no-mtp-take-in-now`).
+/// load ([`take_in_now_default`]; `legion serve --mtp-take-in-now` / `--no-mtp-take-in-now`).
 static TAKE_IN_NOW: AtomicBool = AtomicBool::new(false);
 
 /// Sets [`TAKE_IN_NOW`] for the steps run from now on.
 pub fn set_take_in_now(on: bool) {
     TAKE_IN_NOW.store(on, Ordering::Relaxed);
+}
+
+/// [`TAKE_IN_NOW`] by default on a CUDA GPU: on unless the GPUs include a V100 (compute
+/// capability 7.0, `volta`) that is not `integrated`. A long prompt's last step is its last
+/// token or few alone, so deferring reads the whole chunk before it back before the first
+/// token: on an RTX 4090 (#1383) a 32K prompt's 1 GB of rows (a pinned bounce buffer grown for
+/// them, the copy, a fresh vector) put ~430 ms into its time to the first token where the
+/// take-in costs ~130 ms, and an 8K prompt's ~90 ms where it costs ~55 ms. An AC922's V100s
+/// read the rows back over NVLink, where deferring was measured (#477) and stays.
+pub fn take_in_now_default(integrated: bool, volta: bool) -> bool {
+    integrated || !volta
 }
 
 /// See [`TAKE_IN_NOW`].

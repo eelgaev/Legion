@@ -1640,13 +1640,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// When a prompt's last chunk is at most a KV block (256 tokens), take the chunk before it
     /// into the MTP head right after its step, from the rows the step left on the GPU, instead
     /// of reading those rows back and taking them in after the prompt's first token. The default
-    /// on an integrated GPU such as the GB10, where the read back costs more than the take-in
-    /// (an 8K-token prompt's first token ~50 ms sooner); this turns it on elsewhere. The same
-    /// head passes in the same order, so the same drafts and output.
+    /// on CUDA GPUs other than V100s, where the read back costs more than the take-in (an
+    /// 8K-token prompt's first token ~50 ms sooner on a GB10, a 32K one's ~0.4 s on an RTX
+    /// 4090); this turns it on on V100s too. The same head passes in the same order, so the
+    /// same drafts and output.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_mtp_take_in_now")]
     mtp_take_in_now: bool,
     /// Leave that take-in for the step after the prompt's short last chunk (see
-    /// --mtp-take-in-now; the default except on an integrated GPU). For comparisons.
+    /// --mtp-take-in-now; the default on V100s). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mtp_take_in_now: bool,
     /// qwen4exp MTP head, CUDA: its prompt take-ins build the head's input (the normed embedding

@@ -4370,8 +4370,12 @@ impl LmEngine {
             matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu(),
         );
         // A prompt's short last chunk no longer defers the MTP take-in before it on an
-        // integrated GPU, where reading the chunk's rows back costs more (#1375).
-        spec::set_take_in_now(matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu());
+        // integrated GPU (#1375) or a PCIe one (#1383), where reading the chunk's rows back
+        // costs more; V100s (NVLink on an AC922) keep deferring.
+        spec::set_take_in_now(
+            matches!(cfg.device, DeviceChoice::Cuda)
+                && spec::take_in_now_default(integrated_gpu(), any_volta(&crate::ggml::devices())),
+        );
         cfg.switches.apply();
         node::check_config(&cfg)?;
         tp_node::check_config(&cfg)?;

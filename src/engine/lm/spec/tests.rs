@@ -203,6 +203,15 @@ fn device_take_in_room_now_keeps_the_chunk_before_a_short_rest() {
 }
 
 #[test]
+fn take_in_now_by_default_except_on_discrete_v100s() {
+    // An integrated GPU (GB10) and a PCIe one (RTX 4090) take in now; an AC922's V100s defer.
+    assert!(take_in_now_default(true, false));
+    assert!(take_in_now_default(false, false));
+    assert!(!take_in_now_default(false, true));
+    assert!(take_in_now_default(true, true));
+}
+
+#[test]
 fn a_pass_reads_its_new_drafts_and_the_padding_of_rows_done() {
     let fed: Vec<u32> = (1..=10).collect();
     let row = |drafts, new, done| PassRow {
