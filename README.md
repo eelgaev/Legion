@@ -174,7 +174,7 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 
 | Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
 |---|---|---|--:|--:|--:|--:|--:|--:|
-| Legion | QAT UD-Q4_K_XL GGUF | MTP ¹¹ | 37-66 | 119.9 | 202.6 | 975 | 925 | 744 |
+| Legion | QAT UD-Q4_K_XL GGUF | MTP ¹¹ | 41-73 | 132.5 | 337.1 | 1,608 | 1,479 | 1,081 |
 | Legion | NVFP4 | DFlash 2 ¹⁹ | **38-68** | **135.8** | **390.4** | **2,992** | **2,568** | — |
 | vLLM 0.33.0 | NVFP4 | DFlash 2 ⁶ | 35-60 | 124.2 | 290.1 | 2,381 | 1,612 | — |
 
