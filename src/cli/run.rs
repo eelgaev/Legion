@@ -86,6 +86,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.nvfp4_a4 = m.nvfp4_a4;
     cfg.dense_fp8 = m.dense_fp8;
     cfg.dense_fp8_prompt = m.dense_fp8_prompt;
+    cfg.glm_hc_f32 = m.glm_hc_f32;
     cfg.attention = m.attention;
     cfg.moe_kernel = m.moe_kernel;
     cfg.split_batches = m.split_batches;
@@ -106,6 +107,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.paged_quant_decode = m.paged_quant_decode;
     cfg.glm_route_bias = m.glm_route_bias;
     cfg.glm_prune = m.glm_prune()?;
+    cfg.glm_loop = m.glm_loop;
     cfg.switches = m.switches.switches();
     cfg.max_seqs = 1;
     let engine = tokio::task::spawn_blocking(move || LmEngine::load(cfg)).await??;

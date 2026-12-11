@@ -65,10 +65,12 @@ mod ple_late;
 pub(crate) use ple_late::LateRows;
 pub use ple_late::set_ple_early_reads;
 pub(crate) mod qsa_attn;
+pub use qsa_attn::DEFAULT_PASS_POSITIONS as QSA_PASS_POSITIONS;
 pub use qsa_attn::PromptKernel;
 #[cfg(feature = "cuda")]
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
+pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
 #[cfg(test)]
 mod tests;
 pub mod tiny;
@@ -1078,13 +1080,15 @@ impl Model {
                 ctx.reshape_2d(xn, e * hc.n, n)
             };
             if let Some(wd) = mv1
-                && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn, hc_mv1::gb10())
+                && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn)
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
             // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
             // matmul of the weight they were split from, each part's rows with its own bits.
+            // (Not where ggml's chain would read the parts' strided rows, `--hc-chain-ggml`.)
             if inject
+                && hc_chain::takes_merged(hc_chain::on_gpu(w("up")?), n)
                 && let Some(&[lo, inj]) = self
                     .mm_merged(ctx, &[w("down")?, w("inject")?], xn, None)
                     .as_deref()
@@ -1114,7 +1118,9 @@ impl Model {
         k: i64,
         n: i64,
     ) -> Result<Option<Tensor<'a>>, ModelError> {
-        if !hc_mv1::enabled() || !(1..=hc_mv1::MAX_TOKENS).contains(&n) {
+        // Not with `--hc-chain-ggml`: the down op applies the gate's scale and SiLU itself, and
+        // that switch asks for ggml's.
+        if !hc_mv1::enabled() || !hc_chain::on() || !(1..=hc_mv1::MAX_TOKENS).contains(&n) {
             return Ok(None);
         }
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
@@ -1127,7 +1133,7 @@ impl Model {
         } else {
             down
         };
-        Ok(hc_mv1::down_fits_shape(wd, down.ne()[1], k, n, hc_mv1::gb10()).then_some(wd))
+        Ok(hc_mv1::down_fits_shape(wd, down.ne()[1], k, n).then_some(wd))
     }
 
     /// The mixer after its norm at a step of 1 to [`hc_mv1::MAX_TOKENS`] tokens on a GB10 or an
@@ -1559,6 +1565,12 @@ impl Model {
         if hc_chain::combine_fits(out, res, inject, gpu) {
             return hc_chain::combine(ctx, out, res, inject);
         }
+        // (ggml-cuda's scale reads a flat array: a strided inject made contiguous first.)
+        let inject = if inject.is_contiguous() {
+            inject
+        } else {
+            ctx.cont(inject)
+        };
         let w = ctx.scale(ctx.sigmoid(ctx.scale(inject, 1.0 / hc as f32)), 2.0);
         ctx.hc_post(out, res, w)
     }
@@ -2068,6 +2080,15 @@ impl Model {
         store.prefetch(&rows);
     }
 
+    /// Waits for the n-gram store's read-ahead still out and caches its rows
+    /// ([`crate::residency::lookup_table::LookupTable::settle_prefetched`]); nothing without
+    /// a store.
+    pub fn settle_ngram(&self) {
+        if let Some(store) = &self.ngram {
+            store.settle_prefetched();
+        }
+    }
+
     fn prefetch_ngram_for(&self, before: &[u32], tokens: &[u32], next: bool) {
         let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
         let (Some(ple), Some(store)) = (ple, &self.ngram) else {
@@ -2453,7 +2474,7 @@ impl Model {
                 let pk = ctx.mul(ctx.rms_norm(pk, hp.rms_eps), k_norm);
                 let pk = ctx.reshape_3d(pk, d, 1, n_new);
                 let pk = ctx.reshape_2d(self.rope(ctx, pk, new_pos), d, n_new);
-                ctx.set_rows(pooled, pk, new_rep)
+                pass.kv.set_pool_keys(ctx, il, pk, new_rep)
             };
         pass.graph.borrow_mut().expand(written);
         Ok(pooled)
@@ -3005,6 +3026,10 @@ impl Arch for Qwen4Params {
 
     fn indexed(&self, il: usize) -> bool {
         self.qsa.as_ref().is_some_and(|q| q.layer(il))
+    }
+
+    fn pool_key_rows(&self) -> usize {
+        self.qsa.as_ref().map_or(0, |q| q.kpool)
     }
 
     fn chunks_step_scores(&self, hp: &Hparams, tokens: usize) -> bool {

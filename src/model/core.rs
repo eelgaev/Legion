@@ -72,7 +72,7 @@ pub(crate) mod mmq_preq;
 pub use mmq_preq::set_mmq_preq;
 pub(crate) mod norm_rope;
 pub mod nvfp4_once;
-pub use nvfp4_once::set_nvfp4_once;
+pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
 pub(crate) mod head_split;
@@ -2974,6 +2974,7 @@ impl Model {
             return false;
         };
         self.hp.arch.head_splits()
+            && self.hp.arch.head_splits_type(w.ty())
             && crate::model::cluster_select::on_cuda()
             && !w.is_meta()
             && !w.is_host()
@@ -3228,7 +3229,8 @@ impl Model {
     }
 
     /// Layer `il`'s routed gate and up matmuls of `x` and their SwiGLU on
-    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836), when it takes them.
+    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836; one-token steps #1241), when it takes
+    /// them.
     fn once_glu<'a>(
         &'a self,
         ctx: &'a Context,
@@ -3749,7 +3751,21 @@ impl Model {
                     None => x,
                 }
             };
-            let (logits, argmax) = match arch.head(self, ctx, x)? {
+            let own = match shape.first().map_or(0, |g| g.head_half) {
+                0 => arch.head(self, ctx, x)?,
+                // This rank's share of a split head ([`head_split`]) on an architecture with
+                // a head of its own (GLM-5.3-Flash, #1382).
+                half => match self.w("output.weight") {
+                    Ok(w) => {
+                        let (off, rows) = head_split::range(w.ne()[1] as usize, half);
+                        let nb1 = w.nb()[1];
+                        let part = ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1);
+                        arch.head_share(self, ctx, part, x)?
+                    }
+                    Err(_) => None,
+                },
+            };
+            let (logits, argmax) = match own {
                 Some(h) => h,
                 None => {
                     // Small models tie the LM head to the embeddings.
@@ -5497,6 +5513,9 @@ impl Model {
             },
         };
         tap.tap("ffn_moe_logits", il, logits);
+        // On CUDA `router_mv`'s weights node launches the one kernel that writes the logits,
+        // the ids and the weights; its logits and ids nodes launch nothing.
+        let by_router_mv = routed.is_some();
         let (selected, w) = if !router {
             // ggml's chain, whose steps the taps name
             let probs = ctx.soft_max(logits);
@@ -5528,8 +5547,13 @@ impl Model {
         // ggml-cuda runs as one fused top-k MoE kernel instead of nine (with
         // `--stable-fusions`, whatever the layout).
         if router {
-            // With `--decode-fuse` the tail op finds the weights itself.
-            graph.borrow_mut().expand(if df { selected } else { w });
+            // With `--decode-fuse` the tail op finds the weights itself, but `router_mv`'s
+            // weights node goes in all the same: without it nothing wrote the logits and ids
+            // the experts and the tail read (#1243: an MMU fault on compute capability 9.0+,
+            // where steps of 1-3 tokens take `router_mv`).
+            graph
+                .borrow_mut()
+                .expand(if df && !by_router_mv { selected } else { w });
         } else {
             stable_fusions::pin_router(graph, logits, w);
         }
@@ -5912,8 +5936,10 @@ impl Model {
             } {
                 Some(out)
             } else if let Some(act) = self.once_glu(ctx, il, x, selected)? {
-                // Verify steps on a GB10 with `--nvfp4-once`: gate, up, their scales and the
-                // SwiGLU in one op reading each routed expert once, the bits of the ops below.
+                // Verify steps on a GB10 with `--nvfp4-once`, and decode steps there (#1241, rows
+                // that fill its warps unless `--nvfp4-mv1` / `--no-nvfp4-mv1`): gate, up, their
+                // scales and the SwiGLU in one op reading each routed expert once, the bits of
+                // the ops below.
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             } else if mmvq_glu::takes(refs.gate, refs.up, n) {
                 // Decode and verify steps on ggml's NVFP4 MMVQ: gate, up and the SwiGLU in the

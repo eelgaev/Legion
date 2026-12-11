@@ -4,7 +4,7 @@
 //! of the same inputs, and the Q8_1 blocks the up-mix writes against ggml's `quantize_q8_1`.
 //! Used by the hidden `legion hc-mv1-check` subcommand (a build tree's binary on the GPU box).
 
-use super::{GROUP, HC, Q8_0_BYTES, down, down_fits, gb10, up_mix, up_mix_fits};
+use super::{GROUP, HC, Q8_0_BYTES, down, down_fits, up_mix, up_mix_fits};
 use crate::ggml::{Backend, ComputeAllocator, Context, ffi, types};
 use crate::model::core::q8_group;
 
@@ -87,7 +87,7 @@ pub fn check(
         let up = ctx
             .new_tensor(types::Q8_0, &[rank as i64, k as i64])
             .as_input();
-        if !down_fits(wd, rank as i64, xn, gb10()) {
+        if !down_fits(wd, rank as i64, xn) {
             return Err(format!("{n} columns: the down op does not take them"));
         }
         // The ops.
