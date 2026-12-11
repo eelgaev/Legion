@@ -17,7 +17,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -1506,6 +1506,264 @@ pub(crate) unsafe fn cuda_expert_mv_preq(
     Ok(())
 }
 
+/// [`EXPERT_MV_GLU`] whose launch the down op reading it makes ([`fuse_glu_down`]).
+static EXPERT_MV_GLU_DEFER: ExternalOp = ExternalOp {
+    name: "expert_mv_glu",
+    cpu: cpu_expert_mv,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_deferred),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// [`EXPERT_MV_GLU_PREQ`] whose launch the down op reading it makes ([`fuse_glu_down`]).
+static EXPERT_MV_GLU_PREQ_DEFER: ExternalOp = ExternalOp {
+    name: "expert_mv_glu",
+    cpu: cpu_expert_mv,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_deferred),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// [`EXPERT_MV`] launching the SwiGLU op it reads too ([`fuse_glu_down`]).
+static EXPERT_MV_GLU_DOWN: ExternalOp = ExternalOp {
+    name: "expert_mv",
+    cpu: cpu_expert_mv,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_expert_mv_glu_down),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// Forced on or off ([`set_glu_down`]); automatic otherwise.
+const GLU_DOWN_AUTO: u8 = 0;
+const GLU_DOWN_ON: u8 = 1;
+const GLU_DOWN_OFF: u8 = 2;
+
+static GLU_DOWN: AtomicU8 = AtomicU8::new(GLU_DOWN_AUTO);
+
+/// Forces whether graphs built from now on run a MoE layer's SwiGLU op and down op as one
+/// launch where they fit ([`fuse_glu_down`], `legion serve --expert-mv-glu-down`, #1371).
+/// Automatic (unforced): off.
+pub fn set_glu_down(on: bool) {
+    GLU_DOWN.store(
+        if on { GLU_DOWN_ON } else { GLU_DOWN_OFF },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether graphs built now fuse the SwiGLU and down ops ([`set_glu_down`]).
+pub fn glu_down() -> bool {
+    GLU_DOWN.load(Ordering::Relaxed) == GLU_DOWN_ON
+}
+
+/// Makes the down op `down` (a [`mul_mat_id_tiered`] node) on the SwiGLU op `act` (a
+/// [`glu_tiered`] or [`glu_tiered_preq`] node, read by `down` alone) launch both, in one kernel
+/// where the launch fits (`src/cuda/expert_mv/glu_down.cu`: Q5_K gate/up with Q5_K or Q6_K down,
+/// the plain tile path of both), else as the two ops launch them; `act`'s own node then
+/// launches nothing. Nothing else reads `act`, so its launch can wait for `down`'s node on the
+/// same stream. The nodes, their sources and params stay as they were (the graph's layout too),
+/// and every row and Q8_1 block is computed by the same code: the same bits. Does nothing when
+/// [`glu_down`] is off or the nodes are not those ops.
+pub fn fuse_glu_down(act: Tensor<'_>, down: Tensor<'_>) {
+    if !glu_down() || !cfg!(feature = "cuda") {
+        return;
+    }
+    // SAFETY: valid nodes just built, in no graph that ran yet.
+    unsafe {
+        let (a, d) = (act.raw(), down.raw());
+        let deferred = match crate::ggml::op_of(a) {
+            Some(op) if std::ptr::eq(op, &EXPERT_MV_GLU) => &EXPERT_MV_GLU_DEFER,
+            Some(op) if std::ptr::eq(op, &EXPERT_MV_GLU_PREQ) => &EXPERT_MV_GLU_PREQ_DEFER,
+            _ => return,
+        };
+        let is_down = crate::ggml::op_of(d).is_some_and(|op| std::ptr::eq(op, &EXPERT_MV));
+        if !is_down || (*d).src[1] != a {
+            return;
+        }
+        crate::ggml::retarget(a, deferred);
+        crate::ggml::retarget(d, &EXPERT_MV_GLU_DOWN);
+    }
+}
+
+/// A SwiGLU op whose down op launches it ([`fuse_glu_down`]): nothing here.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_deferred(_dst: &ffi::ggml_tensor, _stream: *mut c_void) -> Result<(), String> {
+    Ok(())
+}
+
+/// The down op of [`fuse_glu_down`]: the SwiGLU op it reads and itself in one launch
+/// ([`glu_down_launch`]), or else each op's own launches, the SwiGLU op's first.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_expert_mv_glu_down(
+    dst: &ffi::ggml_tensor,
+    stream: *mut c_void,
+) -> Result<(), String> {
+    // SAFETY: the caller's; `fuse_glu_down` made src[1] the SwiGLU op's node.
+    unsafe {
+        let gu = &*dst.src[1];
+        let preq =
+            crate::ggml::op_of(gu).is_some_and(|op| std::ptr::eq(op, &EXPERT_MV_GLU_PREQ_DEFER));
+        if glu_down_launch(gu, dst, preq, stream)? {
+            return Ok(());
+        }
+        cuda_expert_mv_as(gu, stream, preq, None, 0, &[])?;
+        if dump::enabled() {
+            dump::after(gu, stream, preq);
+        }
+        cuda_expert_mv_as(dst, stream, false, None, 0, &[])?;
+        if dump::enabled() {
+            dump::after(dst, stream, false);
+        }
+    }
+    Ok(())
+}
+
+/// `legion_expert_glu_down` (glu_down.cu).
+#[cfg(feature = "cuda")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GluDownParams {
+    gu: LaunchParams,
+    dn: LaunchParams,
+    tiles_gu: i32,
+    tiles_dn: i32,
+    xs_cols: i32,
+    dn_tile: i32,
+}
+
+#[cfg(feature = "cuda")]
+unsafe extern "C" {
+    fn legion_expert_glu_down_supported(gu_type: i32, dn_type: i32) -> i32;
+    fn legion_expert_glu_down_launch(
+        gu_type: i32,
+        dn_type: i32,
+        p: *const GluDownParams,
+        smem: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+/// Rows of a down tile in the fused launch: the most of 32, 16, 8, 4 whose tile (16-byte
+/// aligned) and `xs` bytes of activations fit the gate/up tile's `smem`, so the fused kernel
+/// keeps the gate/up kernel's CTAs per SM. A row's sums do not depend on the tile's size.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn glu_down_rows(row_bytes: usize, xs: usize, smem: usize) -> Option<usize> {
+    [32, 16, 8, MIN_ROWS]
+        .into_iter()
+        .find(|r| (r * row_bytes).is_multiple_of(16) && r * row_bytes + xs <= smem)
+}
+
+/// The SwiGLU node `gu` and its down node `dn` in one launch, if they fit: the plain tile path
+/// of both (no split, staging, row map, PTX or VRAM kernels, prefetch, link workers, pipelined
+/// tiles, Q4_K unit activations, share or debug dump), the types the kernel has, the down op
+/// reading `gu`'s result per pair. Returns whether it launched.
+///
+/// # Safety
+/// As [`cuda_expert_mv`], for both nodes.
+#[cfg(feature = "cuda")]
+unsafe fn glu_down_launch(
+    gu: &ffi::ggml_tensor,
+    dn: &ffi::ggml_tensor,
+    preq: bool,
+    stream: *mut c_void,
+) -> Result<bool, String> {
+    // SAFETY: the caller's.
+    let (og, od) = unsafe { (Operands::of(gu), Operands::of(dn)) };
+    let plain = |o: &Operands| {
+        o.split == overlap::NONE
+            && o.pad.is_null()
+            && o.ahead.is_none()
+            && o.halves == 0
+            && !o.zero_skipped
+            && ptx::params_for(o).is_none()
+    };
+    let n_pairs = og.n_used * og.n_tok;
+    let fits = plain(&og)
+        && plain(&od)
+        && !og.w2.is_null()
+        && od.w2.is_null()
+        && VRAM_KERNEL.load(Ordering::Relaxed) == 0
+        && !prefetch()
+        && link_ctas() == 0
+        && DOT.load(Ordering::Relaxed) == Dot::Auto.code()
+        && pipe_tiles(og.ty, true, og.n_tok) == 0
+        && pipe_tiles(od.ty, false, od.n_tok) == 0
+        && (preq || !q4k_units_for(&og))
+        && !dump::enabled()
+        && od.x == og.dst as *const u8
+        && od.ids == og.ids
+        && od.n_used == og.n_used
+        && od.n_tok == og.n_tok
+        && od.n_x == od.n_used
+        && od.n_w == og.n_w
+        && od.id_base == og.id_base
+        && od.map == og.map
+        && od.k.is_multiple_of(32)
+        && n_pairs <= 512
+        // SAFETY: a query.
+        && unsafe { legion_expert_glu_down_supported(og.ty as i32, od.ty as i32) } != 0;
+    if !fits {
+        return Ok(false);
+    }
+    let rows_gu = rows_per_cta(og.w_nb[1], 2);
+    let smem = 2 * (rows_gu * og.w_nb[1]).next_multiple_of(16);
+    launch_check(&og, rows_gu, smem)?;
+    let xs_cols = og.n_tok.min(8);
+    let xs = xs_cols * q8_1_column_bytes(od.k);
+    let Some(rows_dn) = glu_down_rows(od.w_nb[1], xs, smem) else {
+        return Ok(false);
+    };
+    let dn_tile = rows_dn * od.w_nb[1];
+    launch_check(&od, rows_dn, dn_tile)?;
+    let pg = launch_params(&og, 2, rows_gu, preq, &[]);
+    let pd = LaunchParams {
+        steps: 2,
+        ..launch_params(&od, 1, rows_dn, true, &[])
+    };
+    if !preq {
+        // The gate/up activations' Q8_1 blocks first (quantize_x alone).
+        // SAFETY: operands checked above; `stream` is the compute stream.
+        let e = unsafe {
+            legion_expert_mv_launch(
+                og.ty as i32,
+                &LaunchParams { steps: 1, ..pg },
+                smem as i32,
+                stream,
+            )
+        };
+        if e != 0 {
+            return Err(format!("CUDA error {e} (glu_down quantize_x)"));
+        }
+    }
+    let g = GluDownParams {
+        gu: LaunchParams { steps: 2, ..pg },
+        dn: pd,
+        tiles_gu: og.rows.div_ceil(rows_gu) as i32,
+        tiles_dn: od.rows.div_ceil(rows_dn) as i32,
+        xs_cols: xs_cols as i32,
+        dn_tile: dn_tile as i32,
+    };
+    // SAFETY: operands checked above; `stream` is the compute stream.
+    match unsafe {
+        legion_expert_glu_down_launch(og.ty as i32, od.ty as i32, &g, smem as i32, stream)
+    } {
+        0 => Ok(true),
+        e => Err(format!(
+            "CUDA error {e} (glu_down, {} k {} rows {} / {} k {} rows {}, {} x {} pairs)",
+            crate::ggml::type_name(og.ty),
+            og.k,
+            og.rows,
+            crate::ggml::type_name(od.ty),
+            od.k,
+            od.rows,
+            og.n_used,
+            og.n_tok
+        )),
+    }
+}
+
 /// [`cuda_expert_mv`] (`preq`: [`cuda_expert_mv_preq`]) around `between` (#37 round 35, the
 /// bounded host tier's reads of the step's misses landing): the VRAM experts' pairs, then
 /// `between`, then the host experts' pairs, each pair by the same tile code from the same
@@ -1583,25 +1841,18 @@ pub(crate) unsafe fn cuda_expert_mv_part(
     Ok(())
 }
 
-/// The launches of an expert op; `preq`: its `xq` source holds the activations' Q8_1 blocks
-/// already ([`glu_tiered_preq`]), so no `quantize_x`. `only`: 0 every pair, else that part
-/// alone ([`cuda_expert_mv_part`], with its `pend`).
+/// The tile kernels' launch parameters of an op's operands `o` (`mats` matrices, tiles of
+/// `rows_per_cta` rows; `preq`: no `quantize_x`; `pend`: parts 5 and 6's host experts under way),
+/// for all its pairs (part 0) on the plain path (no link workers, no row map).
 #[cfg(feature = "cuda")]
-unsafe fn cuda_expert_mv_as(
-    dst: &ffi::ggml_tensor,
-    stream: *mut c_void,
+fn launch_params(
+    o: &Operands,
+    mats: usize,
+    rows_per_cta: usize,
     preq: bool,
-    mut between: Option<&mut dyn FnMut() -> Result<(), String>>,
-    only: i32,
     pend: &[usize],
-) -> Result<(), String> {
-    // SAFETY: a node made by `mul_mat_id`; weights in memory the GPU can read.
-    let o = unsafe { Operands::of(dst) };
-    let mats = if o.w2.is_null() { 1 } else { 2 };
-    let rows_per_cta = rows_per_cta(o.w_nb[1], mats);
-    let smem = mats * (rows_per_cta * o.w_nb[1]).next_multiple_of(16);
-    launch_check(&o, rows_per_cta, smem)?;
-    let p = LaunchParams {
+) -> LaunchParams {
+    LaunchParams {
         w: o.w,
         w2: o.w2,
         w_nb1: o.w_nb[1] as i64,
@@ -1663,7 +1914,28 @@ unsafe fn cuda_expert_mv_as(
             }
             a
         },
-    };
+    }
+}
+
+/// The launches of an expert op; `preq`: its `xq` source holds the activations' Q8_1 blocks
+/// already ([`glu_tiered_preq`]), so no `quantize_x`. `only`: 0 every pair, else that part
+/// alone ([`cuda_expert_mv_part`], with its `pend`).
+#[cfg(feature = "cuda")]
+unsafe fn cuda_expert_mv_as(
+    dst: &ffi::ggml_tensor,
+    stream: *mut c_void,
+    preq: bool,
+    mut between: Option<&mut dyn FnMut() -> Result<(), String>>,
+    only: i32,
+    pend: &[usize],
+) -> Result<(), String> {
+    // SAFETY: a node made by `mul_mat_id`; weights in memory the GPU can read.
+    let o = unsafe { Operands::of(dst) };
+    let mats = if o.w2.is_null() { 1 } else { 2 };
+    let rows_per_cta = rows_per_cta(o.w_nb[1], mats);
+    let smem = mats * (rows_per_cta * o.w_nb[1]).next_multiple_of(16);
+    launch_check(&o, rows_per_cta, smem)?;
+    let p = launch_params(&o, mats, rows_per_cta, preq, pend);
     if o.halves != 0 {
         if only != 0 {
             return Err("expert_mv: a part of a split op".into());

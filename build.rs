@@ -278,6 +278,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/expert_mv/q5_1.cu")
         .file("src/cuda/expert_mv/q6_k.cu")
         .file("src/cuda/expert_mv/q8_0.cu")
+        .file("src/cuda/expert_mv/glu_down.cu")
         .file("src/cuda/paged_attn/d256.cu")
         .file("src/cuda/paged_attn/d512_compact.cu")
         .file("src/cuda/paged_attn/d128.cu")

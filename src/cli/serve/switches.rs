@@ -723,6 +723,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// per MoE layer and step. For comparisons.
     #[arg(long, help_heading = HEADING)]
     node_fuse_ggml: bool,
+    /// CUDA: each MoE layer's routed-expert weighted sum that ggml-cuda fuses (one FMA per
+    /// expert) and the shared expert's sigmoid gate after it as one kernel, rounding as
+    /// ggml-cuda's sum kernel and the gate op round them: the same bits, one launch fewer per
+    /// MoE layer and step. Off by default.
+    #[arg(long, help_heading = HEADING, conflicts_with = "node_fuse_ggml")]
+    node_fuse_tail: bool,
     /// CUDA fused MoE op (--moe-kernel): how each (token, expert) output is kept between the
     /// down GEMM and the per-token sum. `f32` (default); `f16` / `bf16` halve the op's largest
     /// memory stream (GB10, Qwen3.8-Flash-Next: prefill +2-2.5%) but move the output (greedy
@@ -800,6 +806,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons. Replaces LEGION_EXPERT_MV_GLU=0.
     #[arg(long, help_heading = HEADING)]
     expert_mv_split_glu: bool,
+    /// Decode expert matvec over an expert cache: a MoE layer's SwiGLU (gate/up) op and its
+    /// down op in one launch, the down tiles after the gate/up tiles. Each down CTA loads its
+    /// weights first, waits for its expert's gate/up rows, then quantizes them as the down op
+    /// does: the same rows, sums and Q8_1 blocks, so the same bits, without the second launch
+    /// and its ramp. Q5_K gate/up with Q5_K or Q6_K down, on the plain tile path of both ops
+    /// (others keep two launches). Off by default.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_expert_mv_glu_down")]
+    expert_mv_glu_down: bool,
+    /// Keep the SwiGLU and down ops in two launches (see --expert-mv-glu-down). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_expert_mv_glu_down: bool,
     /// Decode expert matvec (--expert-mv legion), tile kernel: how a tile's rows are dotted with
     /// the users of its expert. `auto` (default): each weight unit decoded once for all users
     /// where that was faster on V100 (Q4_K/Q5_K gate+up always, Q5_1 from 3 tokens a step,
@@ -1779,6 +1797,7 @@ impl SwitchArgs {
             shexp_gate: self.shexp_gate.then_some(true),
             decode_fuse: self.decode_fuse.then_some(true),
             node_fuse: self.node_fuse_ggml.then_some(false),
+            node_fuse_tail: self.node_fuse_tail.then_some(true),
             moe_pair_out: self.moe_pair_out,
             moe_raw_staging: self.no_moe_raw_staging.then_some(false),
             moe_down_sum: self.moe_down_sum.then_some(true),
@@ -1790,6 +1809,11 @@ impl SwitchArgs {
             expert_mv_device: self.expert_mv_device.then_some(true),
             expert_mv_max_tokens: self.expert_mv_max_tokens.map(usize::from),
             expert_mv_glu: self.expert_mv_split_glu.then_some(false),
+            expert_mv_glu_down: if self.expert_mv_glu_down {
+                Some(true)
+            } else {
+                self.no_expert_mv_glu_down.then_some(false)
+            },
             expert_mv_dot: self.expert_mv_dot,
             expert_mv_pipe: self.expert_mv_pipe.map(usize::from),
             expert_mv_q4k_units: self.expert_mv_q4k_units.then_some(true),

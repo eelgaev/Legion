@@ -5755,19 +5755,22 @@ impl Model {
                                 ctx.mul(ctx.silu(gate), up)
                             };
                             let down = t.weight(2);
-                            match skip {
+                            let y = match skip {
                                 Some(_) if !t.gathers(n) && expert_mv::fits(down, act, ids) => {
-                                    Some(expert_mv::mul_mat_id_tiered_pad(
+                                    expert_mv::mul_mat_id_tiered_pad(
                                         ctx,
                                         down,
                                         act,
                                         ids,
                                         t.n_slots(),
                                         skip,
-                                    ))
+                                    )
                                 }
-                                _ => Some(mm(2, act)),
-                            }
+                                _ => mm(2, act),
+                            };
+                            // `--expert-mv-glu-down` (#1371): both ops in one launch.
+                            expert_mv::fuse_glu_down(act, y);
+                            Some(y)
                         })
                     }
                 }

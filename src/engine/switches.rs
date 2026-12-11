@@ -272,6 +272,9 @@ pub struct Switches {
     /// Small ggml node chains as Legion ops after allocation, with ggml's bits
     /// ([`crate::model::core::set_node_fuse`]; on by default).
     pub node_fuse: Option<bool>,
+    /// A MoE layer's fused weighted sum and shared-expert gate as one op
+    /// ([`crate::model::core::node_fuse::set_tail`]; off by default).
+    pub node_fuse_tail: Option<bool>,
     /// How the fused MoE op keeps per-pair outputs ([`PairOut::set_default`]).
     pub moe_pair_out: Option<PairOut>,
     /// The fused MoE op's GEMMs on sm_80+ staging weight rows through shared memory with
@@ -303,6 +306,9 @@ pub struct Switches {
     pub expert_mv_max_tokens: Option<usize>,
     /// Gate and up in one expert matvec ([`crate::model::core::expert_mv::set_glu`]).
     pub expert_mv_glu: Option<bool>,
+    /// A MoE layer's SwiGLU and down ops in one launch
+    /// ([`crate::model::core::expert_mv::set_glu_down`]); `None` is automatic.
+    pub expert_mv_glu_down: Option<bool>,
     /// The tile kernel's dot products ([`crate::model::core::expert_mv::set_dot`]).
     pub expert_mv_dot: Option<crate::model::core::expert_mv::Dot>,
     /// Tiles per CTA of the tile kernel, pipelined
@@ -817,6 +823,7 @@ impl Switches {
         set(self.shexp_gate, core::set_shexp_gate);
         set(self.decode_fuse, core::set_decode_fuse);
         set(self.node_fuse, core::set_node_fuse);
+        set(self.node_fuse_tail, core::node_fuse::set_tail);
         crate::ggml::post_alloc::set_order(crate::tp_net::seq_par::order_pass);
         crate::ggml::post_alloc::set_rewrite(core::node_fuse::rewrite);
         crate::ggml::post_alloc::set_relayout(core::node_fuse::fold::RELAYOUT);
@@ -843,6 +850,7 @@ impl Switches {
             expert_mv::set_max_tokens(n);
         }
         set(self.expert_mv_glu, expert_mv::set_glu);
+        set(self.expert_mv_glu_down, expert_mv::set_glu_down);
         if let Some(d) = self.expert_mv_dot {
             expert_mv::set_dot(d);
         }

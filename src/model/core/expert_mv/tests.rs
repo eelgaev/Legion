@@ -809,3 +809,124 @@ fn row_map_param_is_off_without_a_map() {
     assert_eq!(crate::ggml::external_params(p)[P_PAD], 0);
     assert_eq!(crate::ggml::external_params(q)[P_PAD], 4);
 }
+
+/// The fused SwiGLU + down launch's down tiles (#1371): no more shared memory than the gate/up
+/// tile, so the launch keeps the gate/up kernel's CTAs per SM.
+#[test]
+fn glu_down_tiles_fit_the_gate_up_tile() {
+    // Qwen4-35B-A3B Q5_K_M: gate/up Q5_K rows of 2048 (1408 bytes, 4-row tiles of both
+    // matrices: 11264 bytes), down Q6_K or Q5_K rows of 512 (420 or 352 bytes), one Q8_1
+    // column of 512 per user (576 bytes).
+    let smem = 2 * rows_per_cta(1408, 2) * 1408;
+    assert_eq!(smem, 11264);
+    let xs = q8_1_column_bytes(512);
+    assert_eq!(glu_down_rows(420, xs, smem), Some(16));
+    assert_eq!(glu_down_rows(352, xs, smem), Some(16));
+    // Three users (an MTP verify step) still take 16 rows; past that, fewer.
+    assert_eq!(glu_down_rows(420, 3 * xs, smem), Some(16));
+    assert_eq!(glu_down_rows(420, 8 * xs, smem), Some(8));
+    // A row that leaves a tile unaligned, or too little room: none.
+    assert_eq!(glu_down_rows(418, xs, smem), None);
+    assert_eq!(glu_down_rows(420, xs, 1000), None);
+}
+
+/// Off (the default) or on other ops, [`fuse_glu_down`] leaves the nodes as they are.
+#[test]
+fn glu_down_leaves_other_nodes() {
+    let weights = Context::new(4, 0);
+    let g = weights.new_tensor(types::Q5_K, &[256, 64, 4]);
+    let u = weights.new_tensor(types::Q5_K, &[256, 64, 4]);
+    let d = weights.new_tensor(types::Q6_K, &[64, 256, 4]);
+    let ctx = Context::new(16, 0);
+    let x = ctx.new_tensor(types::F32, &[256, 1, 1]);
+    let ids = ctx.new_tensor(types::I32, &[2, 1]);
+    let act = glu_tiered(&ctx, g, u, x, ids, 0);
+    let y = mul_mat_id_tiered(&ctx, d, act, ids, 0);
+    let ops = |a: Tensor<'_>, b: Tensor<'_>| {
+        // SAFETY: nodes of this context.
+        unsafe {
+            [a, b].map(|t| crate::ggml::op_of(t.raw()).map(|op| op as *const ExternalOp as usize))
+        }
+    };
+    let before = ops(act, y);
+    assert!(!glu_down());
+    fuse_glu_down(act, y);
+    assert_eq!(ops(act, y), before);
+    // A down op on another tensor than the SwiGLU op: not fused even when on.
+    let other = mul_mat_id_tiered(&ctx, d, ctx.new_tensor(types::F32, &[64, 2, 1]), ids, 0);
+    set_glu_down(true);
+    fuse_glu_down(act, other);
+    set_glu_down(false);
+    assert_eq!(ops(act, other)[0], before[0]);
+}
+
+/// The fused launch against the two ops' launches on the GPU (#1371): Q5_K gate/up with Q6_K
+/// and Q5_K down, steps of 1 and 3 tokens (an expert two tokens chose, an expert one chose),
+/// pre-quantized activations or not: every output bit the same.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_glu_down_is_the_two_ops() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut b = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let (k, ff, n_expert, n_used) = (512usize, 512usize, 6usize, 3usize);
+    let mk = |n: usize, kk: usize, seed: usize, ty| -> Vec<u8> {
+        let wf: Vec<f32> = (0..n)
+            .map(|i| (((i + seed) * 37 % 101) as f32 - 50.0) / 400.0)
+            .collect();
+        crate::ggml::quantize(ty, &wf, kk)
+    };
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    for dty in [types::Q6_K, types::Q5_K] {
+        let (gq, uq) = (
+            mk(k * ff * n_expert, k, 0, types::Q5_K),
+            mk(k * ff * n_expert, k, 7, types::Q5_K),
+        );
+        let dq = mk(ff * k * n_expert, ff, 3, dty);
+        for (n_tok, ids) in [
+            (1usize, vec![5i32, 0, 2]),
+            (3, vec![5, 0, 2, 2, 4, 5, 1, 3, 0]),
+        ] {
+            let xs: Vec<f32> = (0..k * n_tok)
+                .map(|i| ((i * 13 % 29) as f32 - 14.0) / 7.3)
+                .collect();
+            let run = |fused: bool| {
+                set_glu_down(fused);
+                let weights = Context::new(3, 0);
+                let gu_shape = [k as i64, ff as i64, n_expert as i64];
+                let g = weights.new_tensor(types::Q5_K, &gu_shape);
+                let u = weights.new_tensor(types::Q5_K, &gu_shape);
+                let d = weights.new_tensor(dty, &[ff as i64, k as i64, n_expert as i64]);
+                weights.alloc_tensors(b.buffer_type()).unwrap();
+                g.set_bytes(&gq);
+                u.set_bytes(&uq);
+                d.set_bytes(&dq);
+                let ctx = Context::new(8, 32);
+                let x = ctx.new_tensor(types::F32, &[k as i64, 1, n_tok as i64]);
+                let it = ctx.new_tensor(types::I32, &[n_used as i64, n_tok as i64]);
+                ctx.alloc_tensors(b.buffer_type()).unwrap();
+                x.set_f32(&xs);
+                it.set_i32(&ids);
+                let act = glu_tiered(&ctx, g, u, x, it, 0);
+                let y = mul_mat_id_tiered(&ctx, d, act, it, 0);
+                fuse_glu_down(act, y);
+                let mut gr = ctx.new_graph(32);
+                gr.expand(y);
+                ctx.alloc_graph(&gr, ComputeAllocator::new(b.buffer_type()))
+                    .unwrap();
+                b.compute(&gr).unwrap();
+                set_glu_down(false);
+                (act.to_f32(), y.to_f32())
+            };
+            let (two, one) = (run(false), run(true));
+            let what = format!("{} down, {n_tok} tokens", crate::ggml::type_name(dty));
+            assert_eq!(bits(&one.0), bits(&two.0), "SwiGLU, {what}");
+            assert_eq!(bits(&one.1), bits(&two.1), "down, {what}");
+            assert!(two.1.iter().any(|v| *v != 0.0), "{what}: all zero");
+        }
+    }
+}
