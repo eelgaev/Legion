@@ -1716,8 +1716,8 @@ fn cuda_linear_f32_sums_like_linear_mv() {
     }
 }
 
-/// On CUDA with the GB10 kernels, BF16 rows of 128, 256 and 512 values at 1-8 tokens
-/// (linear_mv_bf16_short, #1382 r4: KDA's ssm_f_b / ssm_g_b, MLA's per-head k_b / v_b) give
+/// On CUDA with the GB10 kernels, BF16 rows of 128, 256 and 512 values at 1-8 tokens (5-8 on
+/// linear_mv_bf16_short, #1382 r4: KDA's ssm_f_b / ssm_g_b, MLA's per-head k_b / v_b) give
 /// linear_mv's bits: each lane's block as two 16-term FMA chains added to 0, the warp's
 /// butterfly sum over 32 lanes (the idle ones' zeros included), times the row scale; one matrix
 /// and per-head ones, rows that are not a whole block's.

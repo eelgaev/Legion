@@ -444,6 +444,9 @@ __global__ void __launch_bounds__(128) linear_mv_bf16(const Lin p) {
 // offsets of LPR and above add the idle lanes' zeros (kept: __fadd_rn), the lower ones the same
 // partners in the same order. The same bits as linear_mv_bf16 / linear_mv_bf16x.
 constexpr int BF16S_T = 8;  // most tokens
+// Fewest tokens: at 1 token on two DGX Sparks (GLM-5.3-Flash NVFP4, no drafter) decode was ~2%
+// slower than on linear_mv_bf16, so 1-4 tokens keep the kernels before; 8-row verify steps gained.
+constexpr int BF16S_MIN = 5;
 
 template <int LPR>
 __global__ void __launch_bounds__(128) linear_mv_bf16_short(const Lin p) {
@@ -2395,9 +2398,10 @@ int launch_linear(const A & a, cudaStream_t st) {
         // under 2048 values (and 9+ tokens), 4 tokens a stage 2 deep otherwise, one weight step
         // ahead at 5-8 tokens. Rows of 256-511 values at 2 tokens stay on linear_mv_bf16 (one step
         // a row: the staging latency is not hidden there).
-        // Rows of 128, 256 or 512 values (#1382 r4): linear_mv_bf16_short, several rows a warp.
+        // Rows of 128, 256 or 512 values at 5-8 tokens (#1382 r4, DFlash verify steps):
+        // linear_mv_bf16_short, several rows a warp.
         const int lpr = p.k == 128 ? 4 : p.k == 256 ? 8 : p.k == 512 ? 16 : 0;
-        if (lpr && p.n <= BF16S_T) {
+        if (lpr && p.n >= BF16S_MIN && p.n <= BF16S_T) {
             const dim3 gs((unsigned) ((p.m + 128 / lpr - 1) / (128 / lpr)), (unsigned) p.h);
             if (lpr == 4) {
                 launch_pdl(linear_mv_bf16_short<4>, gs, 128, 0, st, p);
