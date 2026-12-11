@@ -395,6 +395,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
+    /// Compute the F32 matmuls of steps of 4-8 tokens (a MoE layer's router and its shared
+    /// expert's gate) as a 1-token step computes them, so MTP and DFlash verify steps of 4-8
+    /// rows, and 4-8 sequences decoding together, give the bits of one-token decode steps: the
+    /// router on the one-kernel router (see --no-router-mv), the gate on its matvec. ggml-cuda
+    /// runs them on TF32 tensor cores or cuBLAS there, which round otherwise, so drafting deeper
+    /// than 2 tokens moved greedy text (#1371). The default on an RTX 40 (compute capability
+    /// 8.9); this turns it on elsewhere the one-kernel router runs (9.0+).
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_exact_f32_rows")]
+    exact_f32_rows: bool,
+    /// Keep ggml's matmuls for the F32 matmuls of 4-8 token steps (see --exact-f32-rows). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_exact_f32_rows: bool,
     /// Keep a DeltaNet layer's BF16 alpha and beta gate projections in steps of 8 tokens (a
     /// one-user verify step) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
     /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does: the
@@ -1755,6 +1768,11 @@ impl SwitchArgs {
                 Some(true)
             } else {
                 self.no_router_side.then_some(false)
+            },
+            exact_f32_rows: if self.exact_f32_rows {
+                Some(true)
+            } else {
+                self.no_exact_f32_rows.then_some(false)
             },
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),

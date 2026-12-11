@@ -894,7 +894,7 @@ fn cuda_glu_down_is_the_two_ops() {
             let xs: Vec<f32> = (0..k * n_tok)
                 .map(|i| ((i * 13 % 29) as f32 - 14.0) / 7.3)
                 .collect();
-            let run = |fused: bool| {
+            let mut run = |fused: bool| {
                 set_glu_down(fused);
                 let weights = Context::new(3, 0);
                 let gu_shape = [k as i64, ff as i64, n_expert as i64];

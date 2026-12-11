@@ -149,6 +149,10 @@ pub struct Switches {
     /// The router op's kernel on a side stream beside the shared expert
     /// ([`crate::model::core::router_mv::set_router_side`]); `None` is automatic (an RTX 40).
     pub router_side: Option<bool>,
+    /// The F32 matmuls (MoE router, shared-expert gate) of 4-8 token steps with a 1-token
+    /// step's bits ([`crate::model::core::router_mv::set_exact_rows`]); `None` is automatic
+    /// (an RTX 40).
+    pub exact_f32_rows: Option<bool>,
     /// A DeltaNet layer's BF16 alpha and beta matmuls of 1-8 tokens as one op
     /// ([`crate::model::core::set_mvf_ab`]).
     pub mvf_ab: Option<bool>,
@@ -709,6 +713,7 @@ impl Switches {
         );
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
+        set(self.exact_f32_rows, core::router_mv::set_exact_rows);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);

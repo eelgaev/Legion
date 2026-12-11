@@ -309,6 +309,7 @@ fn flags_set_their_switches() {
             dense_mv_wide_chain: Some(true),
             router_mv: Some(false),
             router_side: None,
+            exact_f32_rows: None,
             mvf_ab: Some(false),
             router_join: Some(false),
             router_bf16: Some(false),
@@ -556,6 +557,18 @@ fn router_side_forced_either_way() {
     assert_eq!(switches(&["--router-side"]).router_side, Some(true));
     assert_eq!(switches(&["--no-router-side"]).router_side, Some(false));
     let argv = ["legion", "serve", "--router-side", "--no-router-side"];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn exact_f32_rows_forced_either_way() {
+    assert_eq!(switches(&[]).exact_f32_rows, None);
+    assert_eq!(switches(&["--exact-f32-rows"]).exact_f32_rows, Some(true));
+    assert_eq!(
+        switches(&["--no-exact-f32-rows"]).exact_f32_rows,
+        Some(false)
+    );
+    let argv = ["legion", "serve", "--exact-f32-rows", "--no-exact-f32-rows"];
     assert!(Cli::try_parse_from(argv).is_err());
 }
 
