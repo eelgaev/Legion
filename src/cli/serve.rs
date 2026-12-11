@@ -2206,6 +2206,8 @@ pub async fn run(
     let e = args.engine;
     let tui = tui::usable(args.server.tui);
     let max_seqs_arg = e.max_seqs as u32;
+    // Rank 0 of tensor parallelism over machines: the dashboard shows every rank's GPUs (#1222).
+    let dash_tp_peers = (e.model.tp_rank == Some(0)).then(|| e.model.tp_peers.clone());
     // The dashboard header's layout part (the model's load report), its path and drafter.
     let mut dash_layout = legion::dashboard::snapshot::Header::default();
     let mut dash_path: Option<String> = None;
@@ -2546,6 +2548,9 @@ pub async fn run(
         .map(Duration::from_secs);
     let _status = statusline::start(engine.clone(), live_status, stats_interval);
     let state = AppState::with_config(engine, server_config);
+    if let Some(peers) = dash_tp_peers {
+        state.stats.set_tp_peers(peers);
+    }
     state.stats.set_header(tui::finish(
         dash_layout,
         state

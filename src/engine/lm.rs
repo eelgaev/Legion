@@ -6514,6 +6514,7 @@ impl LmEngine {
                     n_blocks,
                     ring_save_bufts(&layout),
                     drafter,
+                    cfg.gpus,
                 ));
             }
             let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
