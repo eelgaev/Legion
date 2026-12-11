@@ -3803,9 +3803,7 @@ fn build_expert_cache(
         // builds it (`ResidencyConfig::nvfp4_cache`, the design:
         // `docs/ac922-nvfp4-residency.md`); without the flag those models keep plain experts.
         let scale = name.strip_suffix(".weight").map(|b| format!("{b}.scale"));
-        if scale.is_some_and(|s| model.tensor(&s).is_some())
-            && !cfg.nvfp4_cache
-        {
+        if scale.is_some_and(|s| model.tensor(&s).is_some()) && !cfg.nvfp4_cache {
             return None;
         }
         (!gpu || crate::residency::arena_node_of(t).is_some()).then_some(t)
