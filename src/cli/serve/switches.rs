@@ -605,6 +605,16 @@ pub(in crate::cli) struct SwitchArgs {
     /// steps, and steps that batch a prompt with them, keep F32 rows.
     #[arg(long, help_heading = HEADING)]
     nvfp4_expert_rows_bf16: bool,
+    /// CUDA, `--nvfp4-a4 experts` on compute capability 12.x (GB10, RTX 50), prompt steps with
+    /// 128+ pairs per expert: the routed experts' W4A4 down GEMM keeps each 64-pair
+    /// token tile's activations in shared memory and walks all of its expert's row tiles over
+    /// them (one persistent CTA per SM, weights streamed by bulk tensor copies), so each pair's
+    /// activation row is read once instead of once per row tile; with
+    /// --nvfp4-expert-rows-bf16 its rows leave as 16-byte stores. The same sums in
+    /// the same order: output does not change. Experts that do not fit it (k not a multiple of
+    /// 256, unaligned rows, activations over the shared memory) keep the default kernel.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_a4_expert_stationary: bool,
     /// qwen4exp speculative verify steps with NVFP4 routed experts on Legion's kernels: read
     /// the experts of the padding rows too (the rows after a sequence's drafts that fill every
     /// sequence up to the step's shape; nothing reads their output), instead of routing their
@@ -931,12 +941,20 @@ pub(in crate::cli) struct SwitchArgs {
     /// 13.4 -> 13.6, prefill unchanged (#748). Q8_0 mixers (the GGUF) take the op either way.
     #[arg(long, help_heading = HEADING)]
     hc_mix_bf16: bool,
-    /// qwen4exp, CUDA, GB10: keeps ggml's matvecs for one-token steps' hyper-connection mixers
-    /// with Q8_0 weights (Qwen4-35B-A3B's GGUF) instead of Legion's two ops (the default: the
-    /// down rows with the gate's SiLU, then the up rows with the gated mix; the same bits, two to
-    /// three launches fewer per mixer). For comparisons.
+    /// qwen4exp, CUDA, GB10 and RTX 40: keeps ggml's matvecs for the hyper-connection mixers of
+    /// 1-8 token steps with Q8_0 weights (Qwen4-35B-A3B's GGUF) instead of Legion's two ops (the
+    /// default: the down rows with the gate's SiLU, reading the Q8_1 blocks the norm wrote, then
+    /// the up rows with the gated mix, which on an RTX 40 also writes the block input's Q8_1
+    /// blocks; the same bits, three to five launches fewer per mixer). For comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_mv1_ggml: bool,
+    /// qwen4exp, CUDA: steps of up to 8 tokens also run the hyper-connection mixer as Legion's
+    /// one op when its inject matrix is Q8_0 (GGUF files that store `hc_*_down_inject` as one
+    /// merged weight, e.g. Qwen4-35B-A3B's), instead of ggml's chain (the default, which runs
+    /// the down and inject rows as one matmul). The op sums in another order than ggml's
+    /// matvecs, so greedy output changes by rounding.
+    #[arg(long, help_heading = HEADING)]
+    hc_mix_q8_inject: bool,
     /// qwen4exp, CUDA, the hyper-connection mixer op's V100 Q8_0 kernels: which weights the
     /// kernel before their reader fetches into L2 while it runs, so the reader finds them there
     /// instead of in DRAM. `down`: extra CTAs of the norm read the down matrix (3.5 MB on
@@ -1338,8 +1356,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// together with the graphs run last, instead of whenever another graph ran over a buffer
     /// it uses (#1361). With MTP the verify step and the head's passes share the cache and the
     /// weights, so by default each is initialized again every step, with the GPUs idle; with
-    /// this they alternate without it once all are initialized together. The same graphs and
-    /// memory, so the same output. Off by default.
+    /// this they alternate without it once all are initialized together. Gemma 4's MTP passes
+    /// then also run on a second meta backend, so neither graph is rebuilt per token (#1131).
+    /// The same graphs and memory, so the same output. Off by default.
     #[arg(long, help_heading = HEADING)]
     meta_co_init: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
@@ -1800,6 +1819,7 @@ impl SwitchArgs {
             nvfp4_expert_mv_tile: self.nvfp4_expert_mv_tile.map(i32::from),
             nvfp4_expert_mv_split: self.nvfp4_expert_mv_split,
             nvfp4_expert_rows_bf16: self.nvfp4_expert_rows_bf16.then_some(true),
+            nvfp4_a4_expert_stationary: self.nvfp4_a4_expert_stationary.then_some(true),
             moe_pad_remap: self.no_moe_pad_remap.then_some(false),
             moe_pad_remap_tiered: self.moe_pad_remap_tiered.then_some(true),
             moe_pad_remap_probe: self.moe_pad_remap_probe,
@@ -1850,6 +1870,7 @@ impl SwitchArgs {
             hc_mix: self.hc_mix_ggml.then_some(false),
             hc_mix_bf16: self.hc_mix_bf16.then_some(true),
             hc_mv1: self.hc_mv1_ggml.then_some(false),
+            hc_mix_q8_inject: self.hc_mix_q8_inject.then_some(true),
             hc_l2_prefetch: self.hc_l2_prefetch,
             hc_norm_regs: self.no_hc_norm_regs.then_some(false),
             hc_down_split: self.no_hc_down_split.then_some(false),

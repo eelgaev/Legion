@@ -5,9 +5,13 @@ pub(super) struct AdaptiveSettings {
     /// Use fixed speculative depth, disabling acceptance adaptation and the batch gate.
     #[arg(long)]
     pub spec_fixed: bool,
-    /// Disable speculative drafts at this many decoding sequences or more.
-    #[arg(long, default_value_t = 8)]
-    pub spec_max_batch: usize,
+    /// Disable speculative drafts at this many decoding sequences or more. Not given: 8, and 11
+    /// for a Muse Glimmer target's DFlash drafter with --spec-draft-one-pass on (its default)
+    /// on one integrated GPU: one GB10 decoded 8 users 94.7 -> 108.6 tok/s, 9 users 91.7 ->
+    /// 106.7 and 10 users 100.2 -> 111.3 against no drafting (gated at 8, 8 and 9 users had
+    /// 92.6 and 89.9); 12 and 16 users as with 8.
+    #[arg(long, value_name = "N")]
+    pub spec_max_batch: Option<usize>,
     /// Whether --spec-max-batch also stops the drafters whose depth follows measured step costs
     /// (`--spec mtp` and block drafters such as DFlash 2; src/spec/depth.rs). `off`: they keep
     /// drafting at any load and their cost model picks the depth (0 when drafts do not pay);

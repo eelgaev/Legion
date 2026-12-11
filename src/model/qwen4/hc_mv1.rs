@@ -19,11 +19,19 @@
 //!   small-K variant: one warp's sum of one product a lane), and ggml's gated `hc_pre` of them,
 //!   the gates kept in registers (the up quantize and `hc_pre` launches go).
 //!
-//! Taken where [`down_fits`]: CUDA, one token, Q8_0 weights in the memory of one GPU that is a
-//! GB10 (compute capability 12.1, where ggml's GB10 mmvq table applies and where it was
-//! measured; the weight's own device, [`on_gb10`]). On by default there; `legion serve
-//! --hc-mv1-ggml` keeps ggml's matvecs ([`set_hc_mv1`]), and so does `--hc-chain-ggml`, which
-//! asks for ggml's scale and SiLU of the gate. The CPU
+//! At 2-8 tokens (MTP verify groups, a few users; #1228 round 3) the same ops run ggml's
+//! `mul_mat_vec_q<Q8_0, n>` layout for the down rows (two rows a CTA, 4 warps up to 4 columns and
+//! 2 above, every column's sums of a row in one thread's registers) and the up-mix for each
+//! token (ggml's up mmvq leaves its small-K variant there but sums a row the same way). The
+//! normed streams' Q8_1 blocks come from the norm itself ([`super::hc_chain::rms_mul_q8`]) where
+//! it runs as Legion's op, so the down matvec has no quantize launch before it.
+//!
+//! Taken where [`down_fits`]: CUDA, 1 to [`MAX_TOKENS`] tokens, Q8_0 weights in the memory of
+//! one GPU that is a GB10 (compute capability 12.1, ggml's GB10 mmvq table) or an RTX 40 (8.9,
+//! its generic table: 4 warps for one column; #1371), where they were measured (the weight's own
+//! device, [`on_taking_gpu`]). On by default there; `legion serve --hc-mv1-ggml` keeps ggml's
+//! matvecs ([`set_hc_mv1`]), and so does `--hc-chain-ggml`, which asks for ggml's scale and SiLU
+//! of the gate. The CPU
 //! implementations are references (dequantized weights, plain F32 sums).
 
 #[cfg(feature = "cuda")]
@@ -73,8 +81,20 @@ pub const UP_MAX_BLOCKS: i64 = 8;
 /// Streams the up-mix kernel is built for.
 pub const HC: i64 = 4;
 
-/// The compute capability the ops run on by default: a GB10.
+/// Most tokens a step the ops take (ggml-cuda's `MMVQ_MAX_BATCH_SIZE`; more go to its MMQ).
+pub const MAX_TOKENS: i64 = 8;
+
+/// A GB10's compute capability (ggml's `MMVQ_PARAMETERS_GB10` table).
 const GB10_CC: i32 = 121;
+
+/// An RTX 40's (Ada, sm_89; #1371): ggml's generic mmvq table, 4 warps for one column.
+const ADA_CC: i32 = 89;
+
+/// Whether the ops run on compute capability `cc` by default: a GB10 and an RTX 40, where they
+/// were measured against ggml's bits.
+pub fn cc_takes(cc: i32) -> bool {
+    cc == GB10_CC || cc == ADA_CC
+}
 
 /// Whether graphs built from now on may take the ops (on by default).
 static ON: AtomicBool = AtomicBool::new(true);
@@ -106,6 +126,17 @@ pub fn ggml_warps(blocks: i64, gb10: bool) -> i64 {
     }
 }
 
+/// ggml-cuda's warps per CTA for a Q8_0 mmvq of `n` columns (1 to [`MAX_TOKENS`]) whose rows
+/// have `blocks` blocks: [`ggml_warps`] at one column, its generic table's 4 up to 4 columns and
+/// 2 above (the GB10 table widens one column only).
+pub fn ggml_warps_n(n: i64, blocks: i64, gb10: bool) -> i64 {
+    match n {
+        1 => ggml_warps(blocks, gb10),
+        2..=4 => GGML_WARPS,
+        _ => GGML_WARPS / 2,
+    }
+}
+
 /// Whether ggml-cuda takes its one-column small-K variant for rows of `blocks` blocks (more
 /// rows per CTA; [`up_mix`]'s layout, never [`down`]'s).
 pub fn ggml_small_k(blocks: i64) -> bool {
@@ -113,13 +144,14 @@ pub fn ggml_small_k(blocks: i64) -> bool {
 }
 
 /// Whether graphs built now may take the ops: on and built with CUDA. Each weight's device
-/// decides the rest ([`on_gb10`]).
+/// decides the rest ([`on_taking_gpu`]).
 pub fn enabled() -> bool {
     on() && cfg!(feature = "cuda")
 }
 
 /// Whether the weight `w` lives on a GB10 (its own device, not the calling thread's: a box may
-/// hold GPUs of different kinds). Weights on other devices, or on none, keep ggml's matvecs.
+/// hold GPUs of different kinds), whose ggml mmvq table widens one column's CTA
+/// ([`ggml_warps`]).
 pub fn on_gb10(w: Tensor<'_>) -> bool {
     gb10_by(w.cuda_device(), crate::hw::per_device::compute_capability)
 }
@@ -129,15 +161,30 @@ fn gb10_by(dev: Option<usize>, cc_of: impl FnOnce(usize) -> Option<i32>) -> bool
     dev.is_some_and(|d| cc_of(d) == Some(GB10_CC))
 }
 
-/// Whether `w` is a Q8_0 matrix in one GB10's memory ([`on_gb10`]) of rows of `k` values, whole
-/// blocks between rows.
+/// Whether the weight `w` lives on a GPU the ops run on ([`cc_takes`]: a GB10 or an RTX 40; its
+/// own device, as [`on_gb10`]). Weights on other devices, or on none, keep ggml's matvecs.
+pub fn on_taking_gpu(w: Tensor<'_>) -> bool {
+    takes_by(w.cuda_device(), crate::hw::per_device::compute_capability)
+}
+
+/// [`on_taking_gpu`] of the device `dev` with the compute capabilities `cc_of` gives.
+fn takes_by(dev: Option<usize>, cc_of: impl FnOnce(usize) -> Option<i32>) -> bool {
+    dev.is_some_and(|d| cc_of(d).is_some_and(cc_takes))
+}
+
+/// Whether `w` is a Q8_0 matrix in the memory of one GPU the ops run on ([`on_taking_gpu`]) of
+/// rows of `k` values, whole blocks between rows.
 fn q8_rows(w: Tensor<'_>, k: i64) -> bool {
+    q8_layout(w, k) && on_taking_gpu(w)
+}
+
+/// [`q8_rows`] whatever GPU `w` is on.
+fn q8_layout(w: Tensor<'_>, k: i64) -> bool {
     let [wk, rows, w2, w3] = w.ne();
     let nb = w.nb();
     w.ty() == types::Q8_0
         && !w.is_host()
         && !w.is_meta()
-        && on_gb10(w)
         && wk == k
         && rows > 0
         && rows <= i32::MAX as i64
@@ -148,50 +195,84 @@ fn q8_rows(w: Tensor<'_>, k: i64) -> bool {
         && nb[1] >= k as usize / GROUP as usize * Q8_0_BYTES
 }
 
-/// Whether `x` is one F32 column of `k` values, contiguous.
-fn column(x: Tensor<'_>, k: i64) -> bool {
-    x.ty() == types::F32 && x.ne() == [k, 1, 1, 1] && x.nb()[0] == 4
+/// Whether `x` is 1 to [`MAX_TOKENS`] F32 columns of `k` values, each contiguous, columns a
+/// whole number of floats apart and at least `k` (`packed`: exactly `k`).
+fn columns(x: Tensor<'_>, k: i64, packed: bool) -> bool {
+    let [xk, n, x2, x3] = x.ne();
+    let nb = x.nb();
+    x.ty() == types::F32
+        && xk == k
+        && (1..=MAX_TOKENS).contains(&n)
+        && x2 == 1
+        && x3 == 1
+        && nb[0] == 4
+        && nb[1].is_multiple_of(4)
+        && if packed {
+            n == 1 || nb[1] == k as usize * 4
+        } else {
+            nb[1] >= k as usize * 4 && nb[1] / 4 <= i32::MAX as usize
+        }
 }
 
 /// Whether [`down`] computes `w @ xn` as ggml's mmvq would: a Q8_0 `w` (`[k, rows]`, at least
-/// `rank` rows), `k` a multiple of 32 whose blocks ggml runs without its small-K variant and
-/// the kernel holds ([`MAX_STEPS`] K steps a thread), one F32 column `xn`; `w` on a GB10
-/// ([`on_gb10`]), whose mmvq table sets the warps.
+/// `rank` rows), `k` a multiple of 32 whose blocks ggml runs without its small-K variant, `xn`
+/// 1 to [`MAX_TOKENS`] packed F32 columns ([`down_fits_shape`]); `w` on a GPU the ops run on
+/// ([`on_taking_gpu`]), whose mmvq table sets the warps ([`on_gb10`]).
 pub fn down_fits(w: Tensor<'_>, rank: i64, xn: Tensor<'_>) -> bool {
-    let k = xn.ne()[0];
+    let [k, n, _, _] = xn.ne();
+    columns(xn, k, true) && down_fits_shape(w, rank, k, n)
+}
+
+/// [`down_fits`] before `xn` exists (the norm writes its Q8_1 blocks only for a matvec that will
+/// read them): `n` columns of `k` values. One column: the kernel holds a thread's K steps
+/// ([`MAX_STEPS`]); more: an even row count (ggml's two rows a CTA).
+pub fn down_fits_shape(w: Tensor<'_>, rank: i64, k: i64, n: i64) -> bool {
+    on_taking_gpu(w) && down_shape(w, rank, k, n, on_gb10(w))
+}
+
+/// [`down_fits_shape`] whatever GPU `w` is on: the warps of ggml's GB10 mmvq table (`gb10`)
+/// or its generic one.
+fn down_shape(w: Tensor<'_>, rank: i64, k: i64, n: i64, gb10: bool) -> bool {
     let blocks = k / GROUP;
-    let per_step = ggml_warps(blocks, true) * BLOCKS_PER_WARP_STEP;
+    let per_step = ggml_warps(blocks, gb10) * BLOCKS_PER_WARP_STEP;
+    let rows = w.ne()[1];
     k > 0
         && k % GROUP == 0
         && k <= i32::MAX as i64
-        && column(xn, k)
-        && q8_rows(w, k)
-        && (0..=w.ne()[1]).contains(&rank)
+        && (1..=MAX_TOKENS).contains(&n)
+        && q8_layout(w, k)
+        && (0..=rows).contains(&rank)
         && !ggml_small_k(blocks)
-        && blocks <= MAX_STEPS * per_step
+        && if n == 1 {
+            blocks <= MAX_STEPS * per_step
+        } else {
+            rows % 2 == 0 && rows * n <= i32::MAX as i64
+        }
 }
 
-/// Whether [`up_mix`] takes `up` (Q8_0 `[rank, hc · e]`), `lo` (one F32 column of `rank`
-/// values) and `xn` (one F32 column of `hc · e`): [`HC`] streams, a rank of whole blocks up to
+/// Whether [`up_mix`] takes `up` (Q8_0 `[rank, hc · e]`), `lo` (1 to [`MAX_TOKENS`] F32 columns
+/// of `rank` values, columns any whole number of floats apart: rows of [`down`]'s node) and
+/// `xn` (as many packed F32 columns of `hc · e`): [`HC`] streams, a rank of whole blocks up to
 /// [`UP_MAX_BLOCKS`] (ggml's small-K width).
 pub fn up_mix_fits(up: Tensor<'_>, lo: Tensor<'_>, xn: Tensor<'_>, hc: i64) -> bool {
     let rank = lo.ne()[0];
-    let k = xn.ne()[0];
+    let [k, n, _, _] = xn.ne();
     hc == HC
         && rank > 0
         && rank % GROUP == 0
         && rank / GROUP <= UP_MAX_BLOCKS
         && ggml_small_k(rank / GROUP)
         && k % hc == 0
-        && k / hc <= i32::MAX as i64
-        && column(lo, rank)
-        && column(xn, k)
+        && k <= i32::MAX as i64
+        && lo.ne()[1] == n
+        && columns(lo, rank, false)
+        && columns(xn, k, true)
         && q8_rows(up, rank)
         && up.ne()[1] == k
 }
 
-/// The down projection of the normed streams `xn` (one F32 column) by the Q8_0 rows of `w`
-/// (the down rows, then any others, e.g. a GGUF's merged inject rows): F32 `[rows, 1]`, the
+/// The down projection of the normed streams `xn` (`n` F32 columns) by the Q8_0 rows of `w`
+/// (the down rows, then any others, e.g. a GGUF's merged inject rows): F32 `[rows, n]`, the
 /// first `rank` rows as [`super::hc_chain::lo_act`] leaves them (`silu(scale · x)`), the others
 /// as the matmul writes them. Needs [`down_fits`].
 pub fn down<'a>(
@@ -202,12 +283,13 @@ pub fn down<'a>(
     scale: f32,
 ) -> Tensor<'a> {
     let rows = w.ne()[1];
-    let nw = ggml_warps(xn.ne()[0] / GROUP, on_gb10(w));
+    let [k, n, _, _] = xn.ne();
+    let nw = ggml_warps_n(n, k / GROUP, on_gb10(w));
     let xq = q8_group::quantized(ctx, xn);
     ctx.external_with(
         &HC_MV1_DOWN,
         types::F32,
-        [rows, 1, 1, 1],
+        [rows, n, 1, 1],
         &[w, xn, xq],
         &[rank as i32, scale.to_bits() as i32, nw as i32],
     )
@@ -222,8 +304,12 @@ pub unsafe fn is_down(t: *const ffi::ggml_tensor) -> bool {
     unsafe { crate::ggml::op_of(t) }.is_some_and(|op| std::ptr::eq(op, &HC_MV1_DOWN))
 }
 
-/// `hc_pre(xn, up @ lo, scale)` (ggml's gated hc_pre of the streams `xn`, `[e · hc, 1]`, by the
-/// gates of the up projection of `lo`), F32 `[e, 1]`. Needs [`up_mix_fits`].
+/// `hc_pre(xn, up @ lo, scale)` (ggml's gated hc_pre of the streams `xn`, `[e · hc, n]`, by the
+/// gates of the up projection of `lo`), F32 `[e, n]`. Needs [`up_mix_fits`]. With `q8` (`e` a
+/// multiple of 32) the op also writes the mix's Q8_1 blocks as ggml's `quantize_q8_1` would,
+/// beside it in the same node, and makes them what [`q8_group::quantized`] returns for it
+/// (#1371): the block input's Q8_0 matvecs and the routed experts that read them need no
+/// quantize launch of their own.
 pub fn up_mix<'a>(
     ctx: &'a Context,
     up: Tensor<'a>,
@@ -231,15 +317,39 @@ pub fn up_mix<'a>(
     xn: Tensor<'a>,
     hc: i64,
     scale: f32,
+    q8: bool,
 ) -> Tensor<'a> {
-    let e = xn.ne()[0] / hc;
-    ctx.external_with(
+    let [k, n, _, _] = xn.ne();
+    let e = k / hc;
+    let q8 = q8 && e % GROUP == 0;
+    let nq = if q8 {
+        q8_group::quantized_elements(e, n)
+    } else {
+        0
+    };
+    let node = ctx.external_with(
         &HC_MV1_UP_MIX,
         types::F32,
-        [e, 1, 1, 1],
+        if q8 {
+            [e * n + nq, 1, 1, 1]
+        } else {
+            [e, n, 1, 1]
+        },
         &[up, lo, xn],
-        &[hc as i32, scale.to_bits() as i32],
-    )
+        &[
+            hc as i32,
+            scale.to_bits() as i32,
+            e as i32,
+            n as i32,
+            i32::from(q8),
+        ],
+    );
+    if !q8 {
+        return node;
+    }
+    let mixed = ctx.view_2d(node, [e, n], e as usize * 4, 0);
+    q8_group::set_quantized(ctx, mixed, ctx.view_1d(node, nq, (e * n) as usize * 4));
+    mixed
 }
 
 fn param(dst: &ffi::ggml_tensor, i: usize) -> i32 {
@@ -273,14 +383,21 @@ unsafe fn cpu_down(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `down`: host tensors, `w` Q8_0, `xn` one F32 column.
     unsafe {
         let (w, xn) = (&*dst.src[0], &*dst.src[1]);
-        let k = xn.ne[0] as usize;
-        let x = std::slice::from_raw_parts(xn.data as *const f32, k);
+        let (k, n) = (xn.ne[0] as usize, xn.ne[1] as usize);
         let rank = param(dst, 0) as usize;
         let scale = f32::from_bits(param(dst, 1) as u32);
+        let rows = w.ne[1] as usize;
         let out = dst.data as *mut f32;
-        for r in (ith..w.ne[1] as usize).step_by(nth) {
-            let v: f32 = q8_row(w, r, k).iter().zip(x).map(|(a, b)| a * b).sum();
-            *out.add(r) = if r < rank { lo_act(v, scale) } else { v };
+        for r in (ith..rows).step_by(nth) {
+            let wr = q8_row(w, r, k);
+            for t in 0..n {
+                let x = std::slice::from_raw_parts(
+                    (xn.data as *const u8).add(t * xn.nb[1]) as *const f32,
+                    k,
+                );
+                let v: f32 = wr.iter().zip(x).map(|(a, b)| a * b).sum();
+                *out.add(t * rows + r) = if r < rank { lo_act(v, scale) } else { v };
+            }
         }
     }
 }
@@ -290,23 +407,40 @@ unsafe fn cpu_up_mix(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let (up, lo, xn) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
         let rank = lo.ne[0] as usize;
-        let l = std::slice::from_raw_parts(lo.data as *const f32, rank);
-        let x = xn.data as *const f32;
         let hc = param(dst, 0) as usize;
         let scale = f32::from_bits(param(dst, 1) as u32);
-        let e = dst.ne[0] as usize;
+        let (e, n) = (param(dst, 2) as usize, param(dst, 3) as usize);
+        let q8 = param(dst, 4) != 0;
+        // With the Q8_1 blocks one thread writes every value first.
+        let (ith, nth) = match (q8, ith) {
+            (false, _) => (ith, nth),
+            (true, 0) => (0, 1),
+            (true, _) => return,
+        };
         let out = dst.data as *mut f32;
         for i in (ith..e).step_by(nth) {
-            let mut sum = 0f32;
-            for c in 0..hc {
-                let g: f32 = q8_row(up, c * e + i, rank)
-                    .iter()
-                    .zip(l)
-                    .map(|(a, b)| a * b)
-                    .sum();
-                sum += *x.add(c * e + i) * (1.0 / (1.0 + (-g).exp()));
+            let rows: Vec<Vec<f32>> = (0..hc).map(|c| q8_row(up, c * e + i, rank)).collect();
+            for t in 0..n {
+                let l = std::slice::from_raw_parts(
+                    (lo.data as *const u8).add(t * lo.nb[1]) as *const f32,
+                    rank,
+                );
+                let x = (xn.data as *const u8).add(t * xn.nb[1]) as *const f32;
+                let mut sum = 0f32;
+                for (c, row) in rows.iter().enumerate() {
+                    let g: f32 = row.iter().zip(l).map(|(a, b)| a * b).sum();
+                    sum += *x.add(c * e + i) * (1.0 / (1.0 + (-g).exp()));
+                }
+                *out.add(t * e + i) = scale * sum;
             }
-            *out.add(i) = scale * sum;
+        }
+        if q8 {
+            q8_group::write_q8_1(
+                |t| std::slice::from_raw_parts(out.add(t * e) as *const f32, e),
+                e,
+                n,
+                out.add(e * n) as *mut u8,
+            );
         }
     }
 }
@@ -329,6 +463,8 @@ struct Params {
     hc: i32,
     scale: f32,
     bias: f32,
+    n: i32,
+    lo_ld: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -366,6 +502,8 @@ unsafe fn cuda_down(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
             hc: 0,
             scale: f32::from_bits(param(dst, 1) as u32),
             bias: 0.0,
+            n: xn.ne[1] as i32,
+            lo_ld: 0,
         };
         launched("hc_mv1_down", legion_hc_mv1_down_launch(&p, stream))
     }
@@ -380,7 +518,13 @@ unsafe fn cuda_up_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
         let p = Params {
             w: up.data as *const c_void,
             w_nb1: up.nb[1] as i64,
-            xq: std::ptr::null(),
+            // The Q8_1 blocks after the mix's values.
+            xq: if param(dst, 4) != 0 {
+                (dst.data as *const f32).add((param(dst, 2) * param(dst, 3)) as usize)
+                    as *const c_void
+            } else {
+                std::ptr::null()
+            },
             lo: lo.data as *const f32,
             xn: xn.data as *const f32,
             dst: dst.data as *mut f32,
@@ -388,10 +532,12 @@ unsafe fn cuda_up_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
             rows: up.ne[1] as i32,
             rank: 0,
             nw: 0,
-            e: dst.ne[0] as i32,
+            e: param(dst, 2),
             hc: param(dst, 0),
             scale: f32::from_bits(param(dst, 1) as u32),
             bias: 0.0,
+            n: param(dst, 3),
+            lo_ld: (lo.nb[1] / 4) as i32,
         };
         launched("hc_mv1_up_mix", legion_hc_mv1_up_mix_launch(&p, stream))
     }
@@ -399,3 +545,5 @@ unsafe fn cuda_up_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
 
 #[cfg(test)]
 mod tests;
+
+pub mod check;

@@ -390,3 +390,129 @@ fn a_step_with_draft_taps_skips_the_micro_batched_split() {
     // Taps alone (no communicator told of them) still keep the step whole.
     assert!(!micro_with_taps(&[1], false));
 }
+
+/// #1378: the packed pool keys (`cache_pkey-{il}`) of a model whose indexer keys are 128 wide:
+/// the pool-key view's row `c` is 64 bytes past row `c - 1`, the key of every pool's last cell
+/// and of every scratch cell has bytes of its own, all inside the view, and the bytes per block
+/// the fit counts are what the pool allocates.
+#[test]
+fn packed_pool_keys_do_not_overlap() {
+    use crate::model::core::{Hparams, KV_BLOCK, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let backend = Backend::cpu().unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let kpool = hp.arch.pool_key_rows();
+    assert_eq!(kpool, 4);
+    let n_blocks = 3;
+    let pool = KvPool::new_ring(
+        &hp,
+        backend.buffer_type(),
+        n_blocks,
+        &[il],
+        None,
+        KvTypes::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        KvPool::layer_block_bytes(&hp, il, KvTypes::default()),
+        pool.bytes_per_block()
+    );
+    let ctx = Context::new(4, 0);
+    let (raw, pooled) = pool.idx_rows(&ctx, il);
+    assert_eq!(raw.ne()[0], 128);
+    assert_eq!(pooled.ne()[0], 128);
+    assert_eq!(pooled.nb()[1], 64);
+    let key = 128 * 2;
+    let mut cells: Vec<usize> = (0..n_blocks * KV_BLOCK / kpool)
+        .map(|p| p * kpool + kpool - 1)
+        .collect();
+    cells.extend((0..QSA_SCRATCH).map(|i| pool.scratch_cell(i)));
+    let rows = pooled.ne()[1] as usize;
+    let mut spans: Vec<(usize, usize)> = cells
+        .iter()
+        .map(|&c| {
+            assert!(c < rows, "cell {c} past the view's {rows} rows");
+            assert!(c < raw.ne()[1] as usize, "cell {c} past the raw keys");
+            (c * 64, c * 64 + key)
+        })
+        .collect();
+    spans.sort_unstable();
+    for w in spans.windows(2) {
+        assert!(w[0].1 <= w[1].0, "pool keys {w:?} overlap");
+    }
+    // The keys run back to back from the first pool's, inside the view.
+    assert_eq!(spans[0].0, (kpool - 1) * 64);
+    assert!(spans.last().unwrap().1 <= (rows - 1) * 64 + key);
+}
+
+/// #1378: pool keys written through [`KvPool::set_pool_keys`] (ggml's `set_rows`, the path
+/// without `--kv-append`) into the packed pool-key cache read back whole from the view
+/// [`KvPool::idx_rows`] gives: neighbouring pools' keys, the last pool's and scratch cells',
+/// none clobbering another.
+#[test]
+fn packed_pool_keys_round_trip_through_set_rows() {
+    use crate::model::core::{Hparams, KV_BLOCK, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let backend = Backend::cpu().unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let kpool = hp.arch.pool_key_rows();
+    let n_blocks = 2;
+    let pool = KvPool::new_ring(
+        &hp,
+        backend.buffer_type(),
+        n_blocks,
+        &[il],
+        None,
+        KvTypes::default(),
+    )
+    .unwrap();
+    let ctx = Context::new(16, 16);
+    let rows = pool.idx_rows(&ctx, il).1.ne()[1] as usize;
+    let last_pool = n_blocks * KV_BLOCK - 1;
+    let cells = [
+        kpool - 1,
+        2 * kpool - 1,
+        last_pool,
+        pool.scratch_cell(0),
+        pool.scratch_cell(QSA_SCRATCH - 1),
+    ];
+    assert!(
+        cells.iter().all(|&c| c < rows),
+        "{cells:?} past the view's {rows} rows"
+    );
+    let d = 128usize;
+    let n = cells.len();
+    // Exact in F16: quarters below 64.
+    let vals: Vec<f32> = (0..d * n)
+        .map(|i| (i * 37 % 251) as f32 * 0.25 - 31.0)
+        .collect();
+    let keys = ctx.new_tensor(types::F32, &[d as i64, n as i64]).as_input();
+    let at = ctx.new_tensor(types::I64, &[n as i64]).as_input();
+    let ids = ctx.new_tensor(types::I32, &[n as i64]).as_input();
+    let written = pool.set_pool_keys(&ctx, il, keys, at);
+    assert_eq!(written.ne()[1] as usize, rows);
+    let read = ctx.get_rows(written, ids).as_output();
+    let mut graph = ctx.new_graph(16);
+    graph.expand(read);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    keys.set_f32(&vals);
+    let at_bytes: Vec<u8> = cells
+        .iter()
+        .flat_map(|&c| (c as i64).to_ne_bytes())
+        .collect();
+    at.set_bytes(&at_bytes);
+    ids.set_i32(&cells.iter().map(|&c| c as i32).collect::<Vec<_>>());
+    backend.compute(&graph).unwrap();
+    assert_eq!(read.to_f32(), vals);
+}

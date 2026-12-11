@@ -661,6 +661,27 @@ pub(crate) fn default_block_ungated(
     block && !fixed && integrated && single && arch == "qwen4exp"
 }
 
+/// `--spec-max-batch` where it is not given, if the model has a default of its own (#1377): a
+/// Muse Glimmer target's DFlash drafter (`dflash`) drafting each round's users in one pass
+/// (`one_pass`, `--spec-draft-one-pass`), not at a fixed depth, on one integrated GPU
+/// (`single`). One draft pass for all users reads the 202K-row output head once a round, so
+/// drafts still pay at 8 to 10 users on a GB10: 8 users 108.6 tok/s, 9 users 106.7 and 10 users
+/// 111.3, against 94.7, 91.7 and 100.2 without drafting (gated at 8: 92.6 at 8 users, 89.9 at
+/// 9); 12 and 16 users as gated at 8. Elsewhere `None` (8).
+pub(crate) fn default_max_batch(
+    arch: &str,
+    dflash: bool,
+    one_pass: bool,
+    fixed: bool,
+    single: bool,
+) -> Option<usize> {
+    (arch == crate::model::muse::ARCH && dflash && one_pass && !fixed && single)
+        .then_some(MUSE_DFLASH_MAX_BATCH)
+}
+
+/// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
+pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
+
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
 /// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
 pub(crate) fn draft_vocab_unused(
@@ -781,16 +802,17 @@ pub(crate) fn glm_par_out_rows(
 }
 
 /// The tensors of a GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves unread because
-/// nothing drafts with them (`mtp` false): GLM-5.3-Flash (`glm5-next`) only, whose layer's
-/// routed experts would otherwise take a share of the last GPU's expert cache, and its dense
-/// weights VRAM there (#632). Other architectures load theirs as before.
+/// nothing drafts with them (`mtp` false): GLM-5.3-Flash (`glm5-next`), whose layer's routed
+/// experts would otherwise take a share of the last GPU's expert cache, and its dense weights
+/// VRAM there (#632), and GLM-5 (`glm-dsa`, whose MTP head Legion does not run yet). Other
+/// architectures load theirs as before.
 pub(crate) fn unused_mtp_tensors<'a>(
     names: impl IntoIterator<Item = &'a str>,
     arch: &str,
     n_layer: usize,
     mtp: bool,
 ) -> Vec<String> {
-    if mtp || arch != "glm5-next" {
+    if mtp || !matches!(arch, "glm5-next" | crate::model::glm_dsa::ARCH) {
         return Vec::new();
     }
     names
@@ -1547,6 +1569,9 @@ pub struct LmConfig {
     /// GLM-5.3-Flash: soft pruning, the `(layer, expert)` pairs and their selection penalty
     /// ([`crate::model::glm5next::soft_prune`]).
     pub glm_prune: Option<crate::model::glm5next::SoftPrune>,
+    /// GLM-5 (`glm-dsa`): the looped blocks and passes `--glm-loop` sets in place of the
+    /// checkpoint's ([`crate::model::glm_dsa::set_loop_override`]).
+    pub glm_loop: Option<crate::model::glm_dsa::GlmLoop>,
     /// How long prompts borrow the expert cache's VRAM (with staging, see [`LongPrompts`]).
     pub long_prompts: LongPrompts,
     /// Keep every position of the sliding-window layers too, instead of a ring of their
@@ -1903,6 +1928,7 @@ impl LmConfig {
             keep_load_cache: false,
             glm_route_bias: 0.0,
             glm_prune: None,
+            glm_loop: None,
             paged_prefill_m884: false,
             tu_attn_ffma: false,
             paged_quant_decode: false,
@@ -3825,6 +3851,24 @@ fn build_expert_cache(
             // split pair of ops.
             peer::set_auto(false);
         }
+        // The peer's staging buffers at their most now (#1194), not at the first decode step,
+        // after something else may have taken the VRAM the cache left.
+        if peer::enabled() {
+            let bytes = expert_mv::overlap::peer_stage_bytes(r.max_slot_bytes());
+            match peer::preallocate(bytes) {
+                Ok(bufs) => {
+                    for (device, b, host) in bufs {
+                        tracing::info!(
+                            device,
+                            mib = b.div_ceil(1 << 20),
+                            host,
+                            "expert peer staging allocated"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "expert peer staging: not allocated at load"),
+            }
+        }
         if cfg.stage_peer && ep_cuda.is_none() {
             stage_peers(&r, &nodes)?;
         }
@@ -4332,6 +4376,7 @@ impl LmEngine {
         crate::model::qwen4::qsa_attn::set_ggml_paths(cfg.qsa_scores_ggml, cfg.qsa_topk_ggml);
         crate::model::qwen4::set_generic_post_norm(cfg.hc_post_norm_generic);
         crate::model::glm5next::set_route_bias(cfg.glm_route_bias);
+        crate::model::glm_dsa::set_loop_override(cfg.glm_loop);
         check_kv_memory(
             cfg.kv_memory,
             std::env::var(UNIFIED_MEMORY_ENV).ok().as_deref(),
@@ -4513,10 +4558,14 @@ impl LmEngine {
         skip.extend(layout.node_skipped(&gguf, hp_file.n_layer));
         // GLM-5.3-Flash's MTP layer when nothing drafts with it (#632).
         let drafting_mtp = drafts_with_mtp_head(&cfg.spec);
+        // GLM-5's (`glm-dsa`, no MTP drafting yet) sits after its blocks, which a looped
+        // GLM-5.4 runs as more layer slots than it has.
+        let mtp_layer =
+            crate::model::glm_dsa::params(&hp_file).map_or(hp_file.n_layer, |p| p.n_phys);
         skip.extend(unused_mtp_tensors(
             gguf.tensors().iter().map(|t| t.name.as_str()),
             hp_file.arch.name(),
-            hp_file.n_layer,
+            mtp_layer,
             drafting_mtp,
         ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
@@ -4983,8 +5032,32 @@ impl LmEngine {
         // apply to qwen4exp targets only, whose DFlash drafting is new with it; other targets'
         // DFlash commands keep their output unless the flags ask for them.
         let qwen4exp = hp.arch.name() == "qwen4exp";
-        cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp);
+        // Held take-ins also for Muse Glimmer's DFlash drafter (#1377): gated at 8+ users, it
+        // took each sequence's step in alone, 16 small graphs a step at 16 users. Not with a
+        // fixed depth (--spec-fixed, --deterministic), whose rounds always draft.
+        let muse = hp.arch.name() == crate::model::muse::ARCH && !cfg.spec.fixed;
+        cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp || muse);
+        // And one draft pass for every drafting user (#1377): it drafted each one alone, a
+        // read of the 202K-row head each.
+        cfg.spec.draft_one_pass.get_or_insert(muse);
         cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
+        // `--spec-max-batch` not given: the model's default where it has one (#1377).
+        if !cfg.spec.max_batch_given
+            && let Some(n) = default_max_batch(
+                hp.arch.name(),
+                dflash,
+                cfg.spec.draft_one_pass == Some(true),
+                cfg.spec.fixed,
+                integrated && one_gpu,
+            )
+        {
+            cfg.spec.max_batch = n;
+            tracing::info!(
+                max_batch = n,
+                "the model's --spec-max-batch default on this integrated GPU: DFlash drafts \
+                 below this many decoding sequences (--spec-max-batch N sets it)"
+            );
+        }
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,
             None => {
@@ -5939,7 +6012,13 @@ impl LmEngine {
             // given size (`--expert-cache-gib`) must leave them as much (#433).
             let gpu = layout.stages[0].0.is_some();
             let (compute, long, measured_prompt) = if gpu {
-                let mut tokens = cfg.prefill_chunk.min(cfg.max_batch_tokens).max(1);
+                // A context shorter than a chunk (GLM-5's, capped at its indexer's budget)
+                // never takes more than the context in one step.
+                let mut tokens = cfg
+                    .prefill_chunk
+                    .min(cfg.max_batch_tokens)
+                    .min(cfg.ctx_size)
+                    .max(1);
                 if layout.stages.len() > 1 && cfg.pipeline_micro > 0 {
                     tokens = tokens.min(cfg.pipeline_micro);
                 }
@@ -6236,7 +6315,11 @@ impl LmEngine {
         // them chunk by chunk (#836; `--no-prompt-buffer-reserve`).
         if layout.stages[0].0.is_some() {
             let t_reserve = std::time::Instant::now();
-            let mut tokens = cfg.prefill_chunk.min(cfg.max_batch_tokens).max(1);
+            let mut tokens = cfg
+                .prefill_chunk
+                .min(cfg.max_batch_tokens)
+                .min(cfg.ctx_size)
+                .max(1);
             if layout.stages.len() > 1 && cfg.pipeline_micro > 0 {
                 tokens = tokens.min(cfg.pipeline_micro);
             }
@@ -9486,7 +9569,12 @@ impl Worker {
         let hidden = std::sync::Arc::new(out.hidden);
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
-        let mut rows = out.argmax.into_iter().zip(out.rows);
+        // A device argmax that is no token never comes back as one (#1266): steps read such rows
+        // back for the host argmax; a split head's join has no row to read.
+        let n_vocab = self.exec.model().hp.n_vocab as usize;
+        let mut rows = (out.argmax.into_iter())
+            .map(|t| super::sampling::device_token(t, n_vocab))
+            .zip(out.rows);
         let mut copies = Vec::new();
         let mut commits = Vec::new();
         let mut done = Vec::new();

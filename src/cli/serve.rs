@@ -622,6 +622,12 @@ pub(super) struct ModelArgs {
     #[arg(long, value_name = "PENALTY", default_value_t = 0.05, value_parser = non_negative,
         requires = "glm_prune")]
     pub glm_prune_penalty: f32,
+    /// GLM-5 (`glm-dsa`) as a loop transformer (GLM-5.4): blocks START to END (both included)
+    /// run COUNT times per token, each pass with its own KV cache, whatever the checkpoint
+    /// says (e.g. 27:54:2 as GLM-5.4 is described; COUNT 1 runs the plain stack). Without it,
+    /// the checkpoint's own loop keys; a GLM-5.4 checkpoint with neither is refused.
+    #[arg(long, value_name = "START:END:COUNT", value_parser = legion::model::glm_dsa::GlmLoop::parse_arg)]
+    pub glm_loop: Option<legion::model::glm_dsa::GlmLoop>,
     /// How qwen4exp's n-gram table (27 GiB, read a few rows per token on the CPU) is read on a
     /// GPU, and DeepSeek-V4.1-Flash's Engram tables (~110 GB, on any device): `ram` (locked in
     /// memory), `direct` (unbuffered SSD reads plus a RAM row cache; it
@@ -1861,7 +1867,9 @@ impl EngineArgs {
             // 0: the model's default (see the engine).
             k: self.spec_k.unwrap_or(0),
             fixed: self.adaptive_settings.spec_fixed || self.deterministic,
-            max_batch: self.adaptive_settings.spec_max_batch,
+            max_batch: (self.adaptive_settings.spec_max_batch)
+                .unwrap_or(legion::spec::DEFAULT_MAX_BATCH),
+            max_batch_given: self.adaptive_settings.spec_max_batch.is_some(),
             gate_cost_model: self.adaptive_settings.spec_gate_cost_model.unwrap_or(true),
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
             row_cost: self.adaptive_settings.spec_row_cost,
@@ -1880,6 +1888,7 @@ impl EngineArgs {
             draft_lm_head: self.draft_settings.spec_draft_lm_head,
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
+            draft_one_pass: self.draft_settings.spec_draft_one_pass,
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
             p_min: self.spec_p_min,
             mtp_ngram: self.spec_mtp_ngram,
@@ -2411,6 +2420,7 @@ pub async fn run(
                 keep_load_cache: e.model.keep_load_cache,
                 glm_route_bias: e.model.glm_route_bias,
                 glm_prune: e.model.glm_prune()?,
+                glm_loop: e.model.glm_loop,
                 long_prompts: LongPrompts {
                     min_tokens: if e.model.prefill_staging {
                         e.long_prompt_tokens

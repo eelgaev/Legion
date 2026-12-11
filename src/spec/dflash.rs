@@ -149,12 +149,18 @@ pub struct DflashOptions {
     /// DFlash 2: the batched draft pass attends every sequence in one flash attention per
     /// layer, over caches that share one pool (`--spec-draft-batched-attn`).
     pub batched_attn: bool,
-    /// DFlash 2: a round in which no sequence drafts holds its decoding sequences' take-ins
-    /// back, and the round that drafts next (or the [`HOLD_ROWS`]th held row) takes them in
-    /// first ([`DflashDrafter::hold`], #1373). The engine sets it for a qwen4exp target unless
-    /// `--spec-draft-hold-take-ins off`, and for other targets with `--spec-draft-hold-take-ins
-    /// on`.
+    /// A round in which no sequence drafts holds its decoding sequences' take-ins back, and the
+    /// round that drafts next (or the [`HOLD_ROWS`]th held row) takes them in first
+    /// ([`DflashDrafter::hold`], #1373). The engine sets it for a qwen4exp target and (without a
+    /// fixed depth) a Muse Glimmer one (#1377) unless `--spec-draft-hold-take-ins off`, and for
+    /// other targets with `--spec-draft-hold-take-ins on`.
     pub hold_take_ins: bool,
+    /// DFlash (not DFlash 2, whose rounds always do), greedy, no Markov head, one machine: the
+    /// sequences of a round take in their rows in one graph and draft in one pass per block
+    /// length ([`DflashDrafter::one_pass`], `--spec-draft-one-pass`, #1377), instead of a
+    /// take-in and a pass each. The engine sets it for a Muse Glimmer target without a fixed
+    /// depth.
+    pub one_pass: bool,
     /// Tensor parallelism over machines: this rank's share of the drafter's FFN
     /// (`--tp-draft-split`); `None`: all of it.
     pub tp: Option<TpShare>,
@@ -208,6 +214,7 @@ impl Default for DflashOptions {
             auto_q4_head: false,
             batched_attn: false,
             hold_take_ins: false,
+            one_pass: false,
             tp: None,
         }
     }
@@ -884,18 +891,47 @@ impl DflashDrafter {
             }
             _ => false,
         };
-        if alone || rows > INGEST_CHUNK || take.iter().any(|&i| batch[i].ran > window) {
+        let long = take.iter().any(|&i| batch[i].ran > window);
+        // `one_pass` (#1377): more rows than a graph takes go in graphs of several sequences
+        // each (16 users' 64 held rows: 2 graphs, not 16), each but the last waited for (the
+        // next one takes its allocator).
+        if !alone && !long && rows > INGEST_CHUNK && self.one_pass() {
+            let groups = pack_rows(take.iter().map(|&i| (i, batch[i].ran)), INGEST_CHUNK);
+            let n = groups.len();
+            for (g, group) in groups.into_iter().enumerate() {
+                match group.as_slice() {
+                    &[i] => self.ingest(&batch[i], i, src)?,
+                    _ => self.ingest_group(batch, &group, src, g + 1 < n)?,
+                }
+            }
+            return Ok(());
+        }
+        if alone || rows > INGEST_CHUNK || long {
             return take
                 .into_iter()
                 .try_for_each(|i| self.ingest(&batch[i], i, src));
         }
+        self.ingest_group(batch, &take, src, false)
+    }
+
+    /// Takes in every row of the requests `take` of `batch` (together at most
+    /// [`INGEST_CHUNK`], each at most a window) in one graph, which runs on without being
+    /// waited for unless `wait`.
+    fn ingest_group(
+        &mut self,
+        batch: &[DraftRequest<'_>],
+        take: &[usize],
+        src: Src<'_>,
+        wait: bool,
+    ) -> Result<(), String> {
+        let rows: usize = take.iter().map(|&i| batch[i].ran).sum();
         let mut feats = match src {
             Src::Host if keep_feats() => self.kept_feats(rows * self.feats_width()),
             Src::Host => Vec::with_capacity(rows * self.feats_width()),
             Src::Device(_) => Vec::new(),
         };
         let mut idx = Vec::with_capacity(rows);
-        for &i in &take {
+        for &i in take {
             let r = &batch[i];
             self.check_hidden(r, i, src)?;
             self.features(r, i, src, 0..r.ran, &mut feats, &mut idx);
@@ -925,7 +961,7 @@ impl DflashDrafter {
                 self.pool.as_ref(),
                 feats_of(src, &feats, &idx),
                 &positions,
-                false,
+                wait,
             )
             .map(|_| ());
         for (&i, c) in take.iter().zip(caches) {
@@ -962,7 +998,11 @@ impl DflashDrafter {
             }
             result?;
         }
-        if self.model.selector().is_some() && asking > 0 {
+        // DFlash with `one_pass` (#1377) goes the same way, one pass per block length, when two
+        // or more sequences draft; one drafts as without it (that way, one user decoded 3%
+        // slower on a GB10).
+        let one_pass = self.one_pass() && asking > 1;
+        if (self.model.selector().is_some() || one_pass) && asking > 0 {
             for r in batch.iter() {
                 self.cache_for(r.seq)?;
             }
@@ -993,6 +1033,17 @@ impl DflashDrafter {
     /// with the step's rows on the host.
     fn holds(&self, src: Src<'_>) -> bool {
         self.holds_take_ins() && matches!(src, Src::Host)
+    }
+
+    /// DFlash's rounds as DFlash 2's ([`DflashOptions::one_pass`]): one take-in graph for the
+    /// round's decode rows, one draft pass per block length ([`Self::draft_all`]). Greedy
+    /// drafts without a Markov head (picked from the pass's argmaxes), on one machine.
+    fn one_pass(&self) -> bool {
+        self.opts.one_pass
+            && self.model.selector().is_none()
+            && !self.model.has_markov()
+            && self.opts.temperature == 0.0
+            && self.opts.tp.is_none()
     }
 
     /// A round in which no sequence drafts ([`Self::holds`]): a request of a decode step's few
@@ -1105,12 +1156,51 @@ impl DflashDrafter {
     }
 
     /// DFlash 2: the drafts of every sequence of `batch` that asks for some, from one pass over
-    /// all their blocks (#521).
+    /// all their blocks (#521). DFlash ([`Self::one_pass`]): one pass per block length (a
+    /// sequence's `max` drafts after the first row, at most the block), each sequence's drafts
+    /// the argmaxes of its rows, as [`Self::draft`] picks them (#1377).
     fn draft_all(&mut self, batch: &mut [DraftRequest<'_>]) -> Result<(), String> {
         let asking: Vec<usize> = (0..batch.len())
             .filter(|&i| batch[i].max > 0 && !batch[i].tokens.is_empty())
             .collect();
         if asking.is_empty() {
+            return Ok(());
+        }
+        if self.model.selector().is_none() {
+            let (first, block) = (self.model.first_row, self.model.cfg.block_size);
+            let len = |r: &DraftRequest<'_>| (r.max + first).min(block);
+            let mut lens: Vec<usize> = asking.iter().map(|&i| len(&batch[i])).collect();
+            lens.sort_unstable();
+            lens.dedup();
+            for n in lens.into_iter().filter(|&n| n > first) {
+                let group: Vec<usize> = (asking.iter().copied())
+                    .filter(|&i| len(&batch[i]) == n)
+                    .collect();
+                let seqs: Vec<BlockSeq<'_>> = (group.iter())
+                    .map(|&i| BlockSeq {
+                        cache: self.caches.get(&batch[i].seq).expect("made by cache_for"),
+                        last: *batch[i].tokens.last().expect("checked above"),
+                        anchor_pos: batch[i].tokens.len() - 1,
+                    })
+                    .collect();
+                let rows = self.model.draft_many(
+                    &mut self.backend,
+                    &mut self.draft_alloc,
+                    &seqs,
+                    None,
+                    n,
+                    false,
+                    false,
+                )?;
+                let d2t = self.model.d2t.as_deref();
+                for (&i, rows) in group.iter().zip(rows) {
+                    let r = &mut batch[i];
+                    r.out.tokens = (rows.argmax.iter())
+                        .map(|&t| d2t.map_or(t, |m| m[t as usize]))
+                        .collect();
+                    r.out.probs.clear();
+                }
+            }
             return Ok(());
         }
         let seqs: Vec<BlockSeq<'_>> = asking
@@ -1456,6 +1546,24 @@ fn ingest_from(n_tokens: usize, start: usize, ran: usize, window: usize) -> usiz
     ran
 }
 
+/// Consecutive groups of `(item, rows)` of at most `cap` rows each (an item of more rows than
+/// `cap` alone), in order.
+fn pack_rows(items: impl Iterator<Item = (usize, usize)>, cap: usize) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut rows = 0;
+    for (item, n) in items {
+        match groups.last_mut() {
+            Some(g) if rows + n <= cap => g.push(item),
+            _ => {
+                groups.push(vec![item]);
+                rows = 0;
+            }
+        }
+        rows += n;
+    }
+    groups
+}
+
 fn argmax(row: &[f32]) -> usize {
     let mut best = 0;
     for (i, &x) in row.iter().enumerate() {
@@ -1560,9 +1668,11 @@ impl ModelDrafter for DflashDrafter {
         self.model.cfg.v2.is_some().then(|| self.max_drafts())
     }
 
-    /// DFlash 2 on one machine with [`DflashOptions::hold_take_ins`] ([`Self::hold`]).
+    /// On one machine with [`DflashOptions::hold_take_ins`] ([`Self::hold`]): DFlash 2, and
+    /// DFlash (#1377), whose rounds take each sequence in alone, so a round of 16 gated
+    /// sequences ran 16 take-in graphs a step.
     fn holds_take_ins(&self) -> bool {
-        self.opts.hold_take_ins && self.opts.tp.is_none() && self.model.selector().is_some()
+        self.opts.hold_take_ins && self.opts.tp.is_none()
     }
 
     /// A lone request takes in its rows from [`ingest_from`] on (`step` runs [`Self::ingest`]

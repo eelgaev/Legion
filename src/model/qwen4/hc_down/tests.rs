@@ -162,7 +162,12 @@ fn check(backend: &mut Backend, e: i64, m: i64, ns: &[i64]) {
                     (a + d * d, b + f64::from(y) * f64::from(y))
                 });
         let rel = (num / den.max(f64::MIN_POSITIVE)).sqrt();
-        assert!(rel < 1e-5, "{n} tokens: off ggml's mul_mat by {rel}");
+        // F32 sums of 4·e products in another order: a GB10 measures up to 1.01e-5 at e 2560
+        // (33 tokens, the same for every token tile), against ggml's CUDA mul_mat.
+        assert!(
+            rel < 2e-5,
+            "{n} tokens, e {e}, m {m}: off ggml's mul_mat by {rel}"
+        );
         assert!(den > 0.0, "{n} tokens: zero output");
     }
 }

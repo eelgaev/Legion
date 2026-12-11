@@ -68,6 +68,24 @@ fn block_drafters_draft_ungated_on_one_integrated_gpu() {
 }
 
 #[test]
+fn muse_dflash_has_its_own_max_batch_default() {
+    let muse = crate::model::muse::ARCH;
+    assert_eq!(
+        default_max_batch(muse, true, true, false, true),
+        Some(MUSE_DFLASH_MAX_BATCH)
+    );
+    assert!(MUSE_DFLASH_MAX_BATCH > crate::spec::DEFAULT_MAX_BATCH);
+    // Not DFlash, drafts one by one, a fixed depth, not one integrated GPU: the general 8.
+    assert_eq!(default_max_batch(muse, false, true, false, true), None);
+    assert_eq!(default_max_batch(muse, true, false, false, true), None);
+    assert_eq!(default_max_batch(muse, true, true, true, true), None);
+    assert_eq!(default_max_batch(muse, true, true, false, false), None);
+    // Other models keep theirs.
+    assert_eq!(default_max_batch("qwen4exp", true, true, false, true), None);
+    assert_eq!(default_max_batch("gemma4", true, true, false, true), None);
+}
+
+#[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
     assert!(draft_head_q8(T::Q8_0, "qwen4exp", false, false));

@@ -222,8 +222,8 @@ pub trait ModelDrafter: Send {
 
     /// Whether a round in which no sequence drafts holds its decode steps' take-ins back for
     /// the next round that drafts, given the step's rows on the host ([`Self::step`]; DFlash 2,
-    /// #1373): the engine then hands it a plain decode step's rows on the host, and its depth
-    /// policy prices drafting nothing without a pass.
+    /// #1373, and DFlash, #1377): the engine then hands it a plain decode step's rows on the
+    /// host, and a block drafter's depth policy prices drafting nothing without a pass.
     fn holds_take_ins(&self) -> bool {
         false
     }
@@ -402,6 +402,9 @@ pub enum DraftLmHead {
     Q4,
 }
 
+/// `--spec-max-batch` when neither given nor set by the model's default.
+pub const DEFAULT_MAX_BATCH: usize = 8;
+
 /// Speculative decoding settings of an engine.
 #[derive(Clone)]
 pub struct SpecConfig {
@@ -412,6 +415,9 @@ pub struct SpecConfig {
     pub fixed: bool,
     /// Disable drafts at this many decoding sequences (`--spec-max-batch`).
     pub max_batch: usize,
+    /// Whether `--spec-max-batch` was given (the engine may otherwise pick the model's
+    /// default: `lm::default_max_batch`, #1377).
+    pub max_batch_given: bool,
     /// Whether `max_batch` also gates the drafters whose depth follows measured costs (MTP
     /// heads, block drafters: [`depth`]) (`--spec-gate-cost-model`; default true).
     pub gate_cost_model: bool,
@@ -458,10 +464,14 @@ pub struct SpecConfig {
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
-    /// DFlash 2: hold a round's take-ins back while no sequence drafts, for the next round that
+    /// DFlash: hold a round's take-ins back while no sequence drafts, for the next round that
     /// drafts (`--spec-draft-hold-take-ins`, #1373); `None`: the engine's default (on for
-    /// qwen4exp targets only).
+    /// qwen4exp targets, and for Muse Glimmer ones without a fixed depth, #1377).
     pub draft_hold_take_ins: Option<bool>,
+    /// DFlash (not DFlash 2): the sequences drafting in a round share one draft pass and one
+    /// take-in graph (`--spec-draft-one-pass`, #1377); `None`: the engine's default (on for
+    /// Muse Glimmer targets without a fixed depth).
+    pub draft_one_pass: Option<bool>,
     /// A block drafter's new sequences start their depth estimates from the drafter's recent
     /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
     /// default (on for qwen4exp targets only).
@@ -483,6 +493,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("k", &self.k)
             .field("fixed", &self.fixed)
             .field("max_batch", &self.max_batch)
+            .field("max_batch_given", &self.max_batch_given)
             .field("gate_cost_model", &self.gate_cost_model)
             .field("gate_cost_model_given", &self.gate_cost_model_given)
             .field("gate_until", &self.gate_until)
@@ -501,6 +512,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_lm_head", &self.draft_lm_head)
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
+            .field("draft_one_pass", &self.draft_one_pass)
             .field("draft_shared_prior", &self.draft_shared_prior)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)

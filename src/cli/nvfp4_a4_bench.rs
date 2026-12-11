@@ -46,7 +46,10 @@ pub struct Nvfp4A4BenchArgs {
     #[arg(long, value_delimiter = ',', default_values_t = [4096])]
     tokens: Vec<usize>,
     /// Grouped token tiles for --experts (0 the default pick; 2, 4, 8, or 260 the 64-token tile
-    /// sized for two CTAs per SM).
+    /// sized for two CTAs per SM; 2052 the activation-stationary tile of
+    /// --nvfp4-a4-expert-stationary, plus 4096 without its L2 prefetch, 8192 with the plain
+    /// epilogue, 16384 the down GEMM's 128-token tile). The fused gate/up, down and BF16 down
+    /// GEMMs and the BF16 layer are timed in each, bits checked against tile 0.
     #[arg(long, value_delimiter = ',', default_values_t = [0, 4, 8, 260])]
     tiles: Vec<i32>,
 }

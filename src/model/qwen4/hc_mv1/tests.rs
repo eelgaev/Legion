@@ -53,6 +53,40 @@ fn lo_act_is_scaled_silu() {
     assert!((v - 2.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
 }
 
+/// 2-8 columns: ggml's generic table (4 warps up to 4 columns, 2 above), whatever the GPU.
+#[test]
+fn warps_at_more_columns_follow_ggml_generic_table() {
+    for gb10 in [true, false] {
+        assert_eq!(ggml_warps_n(1, 256, gb10), ggml_warps(256, gb10));
+        for n in 2..=4 {
+            assert_eq!(ggml_warps_n(n, 256, gb10), 4, "{n} columns");
+        }
+        for n in 5..=MAX_TOKENS {
+            assert_eq!(ggml_warps_n(n, 256, gb10), 2, "{n} columns");
+        }
+    }
+}
+
+/// The down shapes taken: Qwen4-35B-A3B's merged down + inject (8192 x 260) at 1-8 tokens, not 9;
+/// odd row counts only at one column (ggml's two rows a CTA above).
+#[test]
+fn down_shapes() {
+    let ctx = Context::new(16, 16);
+    let merged = ctx.new_tensor(types::Q8_0, &[8192, 260]);
+    let odd = ctx.new_tensor(types::Q8_0, &[8192, 259]);
+    let f32w = ctx.new_tensor(types::F32, &[8192, 260]);
+    for n in 1..=MAX_TOKENS {
+        assert!(down_shape(merged, 256, 8192, n, true), "{n} tokens");
+        assert_eq!(down_shape(odd, 256, 8192, n, true), n == 1, "{n} tokens");
+    }
+    assert!(!down_shape(merged, 256, 8192, 9, true));
+    assert!(!down_shape(merged, 261, 8192, 1, true));
+    assert!(!down_shape(f32w, 256, 8192, 1, true));
+    // The up rows' width (8 blocks) is ggml's small-K variant: never a down shape.
+    let up = ctx.new_tensor(types::Q8_0, &[256, 8192]);
+    assert!(!down_shape(up, 0, 256, 1, true));
+}
+
 /// The GB10 rule goes by the weight's own device: on a mixed box only the GB10's weights take
 /// the ops; a weight on no CUDA device, or on one that cannot be asked, keeps ggml's matvecs.
 #[test]
@@ -61,5 +95,28 @@ fn gb10_is_the_weights_device() {
     assert!(gb10_by(Some(0), cc));
     for dev in [Some(1), Some(2), Some(3), Some(4), Some(9), None] {
         assert!(!gb10_by(dev, cc), "{dev:?}");
+    }
+}
+
+/// The ops run by default on a GB10 and an RTX 40 (ggml's GB10 and generic mmvq tables, where
+/// their bits were checked), nowhere else.
+#[test]
+fn devices_taken() {
+    assert!(cc_takes(121));
+    assert!(cc_takes(89));
+    for cc in [70, 75, 80, 86, 90, 100, 120] {
+        assert!(!cc_takes(cc), "{cc}");
+    }
+}
+
+/// Which weights take the ops goes by their own device too: on a mixed box the GB10's and the
+/// RTX 40's, not a V100's, an A100's or another 12.x GPU's, nor a weight on no device.
+#[test]
+fn taking_gpu_is_the_weights_device() {
+    let cc = |d| crate::hw::per_device::test_cc(d).map(|(major, minor)| 10 * major + minor);
+    assert!(takes_by(Some(0), cc));
+    assert!(takes_by(Some(1), cc));
+    for dev in [Some(2), Some(3), Some(4), Some(9), None] {
+        assert!(!takes_by(dev, cc), "{dev:?}");
     }
 }

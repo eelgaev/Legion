@@ -8,7 +8,8 @@
 //!   `--hc-mix-bf16`, the MTP head): one kernel in place of ggml's scale, sigmoid, scale and
 //!   hc_post.
 //! - [`rms_mul`]: the mixer's grouped norm there, `rms_norm(x) · gamma`, one kernel in place of
-//!   ggml's rms_norm and mul.
+//!   ggml's rms_norm and mul; before Legion's Q8_0 mixer matvecs ([`super::hc_mv1`], #1228)
+//!   also the normed streams' Q8_1 blocks ([`rms_mul_q8`]), in place of a quantize launch.
 //! - [`combine_rms`]: the two above in one kernel for decode and verify steps (#1375).
 //! - [`inject_mv`] (`--hc-inject-mv`, opt-in): the F32 inject matmul of 2-8 token steps with
 //!   `mul_mat_vec_f`'s arithmetic, off cuBLAS (#1375).
@@ -28,6 +29,7 @@ use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::model::core::q8_group;
 
 static HC_LO_ACT: ExternalOp = ExternalOp {
     name: "hc_lo_act",
@@ -246,7 +248,7 @@ pub(super) fn rms_mul<'a>(
         types::F32,
         x.ne(),
         &[x, gamma],
-        &[eps.to_bits() as i32],
+        &[eps.to_bits() as i32, 0],
     )
 }
 
@@ -342,6 +344,37 @@ pub(super) fn mmvf_threads(k: i64) -> i64 {
 pub(super) fn inject_mv<'a>(ctx: &'a Context, w: Tensor<'a>, xn: Tensor<'a>) -> Tensor<'a> {
     let (m, n) = (w.ne()[1], xn.ne()[1]);
     ctx.external(&HC_INJECT_MV, types::F32, [m, n, 1, 1], &[w, xn])
+}
+
+/// Whether [`rms_mul_q8`] takes `x` and `gamma`: [`rms_mul_fits`], rows of whole Q8_1 blocks.
+pub(super) fn rms_mul_q8_fits(x: Tensor<'_>, gamma: Tensor<'_>, on_gpu: bool) -> bool {
+    let [e, hc, n, _] = x.ne();
+    rms_mul_fits(x, gamma, on_gpu) && e % 32 == 0 && (e * hc) <= i32::MAX as i64 && n >= 1
+}
+
+/// [`rms_mul`] as `[e · hc, n]` (the mixer's normed streams `xn`) that also writes `xn`'s Q8_1
+/// blocks as ggml's `quantize_q8_1` would, beside it in the same node, and makes them what
+/// [`q8_group::quantized`] returns for `xn` (#1228): the Q8_0 mixer matvecs that read them
+/// ([`super::hc_mv1::down`]) need no quantize launch of their own. Needs [`rms_mul_q8_fits`].
+pub(super) fn rms_mul_q8<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    gamma: Tensor<'a>,
+    eps: f32,
+) -> Tensor<'a> {
+    let [e, hc, n, _] = x.ne();
+    let k = e * hc;
+    let nq = q8_group::quantized_elements(k, n);
+    let node = ctx.external_with(
+        &HC_RMS_MUL,
+        types::F32,
+        [k * n + nq, 1, 1, 1],
+        &[x, gamma],
+        &[eps.to_bits() as i32, 1],
+    );
+    let xn = ctx.view_2d(node, [k, n], k as usize * 4, 0);
+    q8_group::set_quantized(ctx, xn, ctx.view_1d(node, nq, (k * n) as usize * 4));
+    xn
 }
 
 fn param(dst: &ffi::ggml_tensor, i: usize) -> f32 {
@@ -441,6 +474,12 @@ unsafe fn cpu_rms_mul(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             for i in 0..e {
                 *y.add(i + h * e + t * e * hc) = (scale * row(i)) * *gp.add(i + h * e);
             }
+            // With the Q8_1 blocks ([`rms_mul_q8`]): the row's blocks after the F32 values.
+            if crate::ggml::external_params(dst)[1] != 0 {
+                let vals = std::slice::from_raw_parts(y.add(h * e + t * e * hc), e);
+                let blocks = (y.add(e * hc * n) as *mut u8).add((t * hc + h) * (e / 32) * 36);
+                q8_group::write_q8_1(|_| vals, e, 1, blocks);
+            }
         }
     }
 }
@@ -510,6 +549,7 @@ struct HcChain {
     bias: f32,
     scale2: f32,
     eps: f32,
+    xq: *mut c_void,
 }
 
 #[cfg(feature = "cuda")]
@@ -534,6 +574,7 @@ impl HcChain {
             bias: 0.0,
             scale2: 0.0,
             eps: 0.0,
+            xq: std::ptr::null_mut(),
         }
     }
 }
@@ -600,6 +641,14 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         (p.e, p.hc, p.n) = (x.ne[0], x.ne[1], x.ne[2]);
         (p.x1, p.x2) = ((x.nb[1] / 4) as i64, (x.nb[2] / 4) as i64);
         p.scale = param(dst, 0);
+        // With the Q8_1 blocks ([`rms_mul_q8`]): after the F32 values in the node.
+        if crate::ggml::external_params(dst)[1] != 0 {
+            p.xq = dst
+                .data
+                .cast::<f32>()
+                .add((p.e * p.hc * p.n) as usize)
+                .cast();
+        }
         launched("hc_rms_mul", legion_hc_rms_mul_launch(&p, stream))
     }
 }
