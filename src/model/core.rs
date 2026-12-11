@@ -2974,6 +2974,7 @@ impl Model {
             return false;
         };
         self.hp.arch.head_splits()
+            && self.hp.arch.head_splits_type(w.ty())
             && crate::model::cluster_select::on_cuda()
             && !w.is_meta()
             && !w.is_host()
@@ -3750,7 +3751,21 @@ impl Model {
                     None => x,
                 }
             };
-            let (logits, argmax) = match arch.head(self, ctx, x)? {
+            let own = match shape.first().map_or(0, |g| g.head_half) {
+                0 => arch.head(self, ctx, x)?,
+                // This rank's share of a split head ([`head_split`]) on an architecture with
+                // a head of its own (GLM-5.3-Flash, #1382).
+                half => match self.w("output.weight") {
+                    Ok(w) => {
+                        let (off, rows) = head_split::range(w.ne()[1] as usize, half);
+                        let nb1 = w.nb()[1];
+                        let part = ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1);
+                        arch.head_share(self, ctx, part, x)?
+                    }
+                    Err(_) => None,
+                },
+            };
+            let (logits, argmax) = match own {
                 Some(h) => h,
                 None => {
                     // Small models tie the LM head to the embeddings.
@@ -5579,6 +5594,26 @@ impl Model {
             && !df
             && crate::model::qwen4::hc_fuse()
             && crate::model::qwen4::params(hp).is_some();
+        // `--router-side` (#1371; the default on an RTX 40): the router's kernel on a side
+        // stream while the shared expert, which reads only h too, goes into the graph here,
+        // before the routed experts, on the compute stream; a join before the routed experts
+        // brings the side stream back (it keeps the router's nodes and input allocated until
+        // then). The same kernels, so the same bits.
+        if let Some((ids, wts)) = routed
+            && router_mv::side()
+            && fused.is_none()
+            && !df
+            && ep.is_none()
+            && gate_logit.is_none()
+            && shexp_built.is_none()
+        {
+            let (sh, g) = self.shexp(ctx, il, h, hq, None)?;
+            router_mv::set_side(wts);
+            // Expanded, the join pulls in sh's chain and then g's, the order `shexp` made them.
+            let join = l2_prefetch::side_join(ctx, sh, &[g, logits, ids, wts, h]);
+            graph.borrow_mut().expand(join);
+            shexp_built = Some((sh, g));
+        }
         let experts = if let Some(t) = self.experts.as_ref().and_then(|r| r.layer(il)) {
             // Tiered: cached experts from VRAM slots, the others from host memory in place.
             // With `--moe-pad-remap-tiered`, a verify step whose experts all run on Legion's

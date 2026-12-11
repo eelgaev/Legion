@@ -17,6 +17,7 @@ mod gguf;
 mod hc_down_bench;
 mod hc_lazy_bench;
 mod hc_mix_bench;
+mod hc_mv1_check;
 mod hc_up_mix_bench;
 mod head_mm_bench;
 mod hfmodel;
@@ -193,6 +194,9 @@ enum Command {
     /// Compare the grouped Q8_0 matvec op's bits with ggml's `mul_mat` (development).
     #[command(hide = true)]
     Q8GroupCheck(q8_group_check::Q8GroupCheckArgs),
+    /// Compare the Q8_0 hyper-connection mixer matvec ops' bits with ggml's chain (development).
+    #[command(hide = true)]
+    HcMv1Check(hc_mv1_check::HcMv1CheckArgs),
     /// Compare the two-launch Q8_0 MMQ op's bits and time with ggml's `mul_mat` (development).
     #[command(hide = true)]
     Q8MmqCheck(q8_mmq_check::Q8MmqCheckArgs),
@@ -322,6 +326,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::Q4kMvBench(args) => q4k_mv_bench::run(args),
         Command::HeadMmBench(args) => head_mm_bench::run(args),
         Command::Q8GroupCheck(args) => q8_group_check::run(args),
+        Command::HcMv1Check(args) => hc_mv1_check::run(args),
         Command::Q8MmqCheck(args) => q8_mmq_check::run(args),
         Command::LinBench(args) => lin_bench::run(args),
         Command::QsaBench(args) => qsa_bench::run(args),

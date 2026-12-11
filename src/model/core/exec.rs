@@ -4894,8 +4894,12 @@ impl Executor {
                 // vocabulary, and its value.
                 half => {
                     let off = super::head_split::range(n_vocab, half).0 as u32;
-                    let (cols, vals) =
-                        crate::model::cluster_select::join_best(&o.argmax, o.rows.len());
+                    let arch = &self.model.hp.arch;
+                    let (cols, vals) = arch
+                        .head_share_best(&o.argmax, o.rows.len())
+                        .unwrap_or_else(|| {
+                            crate::model::cluster_select::join_best(&o.argmax, o.rows.len())
+                        });
                     out.argmax.extend(
                         cols.into_iter()
                             .map(|c| if c == u32::MAX { c } else { c + off }),

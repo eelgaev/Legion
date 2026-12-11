@@ -303,6 +303,15 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
+    /// GLM-5.3-Flash safetensors checkpoints: widen the hyper-connection mixers' rows (hc_attn_fn,
+    /// hc_ffn_fn; BF16 as shipped, 2 x 0.8 MB a layer) to F32 at load, exactly. Decode and verify
+    /// steps of up to 8 tokens then take the few-token mix kernels (the tokens' warps in one
+    /// block, the weights read once), which read F32 rows only; BF16 rows take the generic
+    /// per-row loop (~47 us a call on a GB10, 90 calls a step). The same bits as without the
+    /// flag (the values are the same and every kernel sums them in the same order); about
+    /// 70 MB more memory. Other models ignore it.
+    #[arg(long)]
+    pub glm_hc_f32: bool,
     /// Where a MoE model's routed experts live with --device cuda: `auto` (VRAM if they fit,
     /// else pinned host memory on the GPU's NUMA node with the hottest cached in VRAM, or read
     /// in place where VRAM is the same memory), `device`, `host` (read in place, no cache) or
@@ -832,9 +841,9 @@ pub(super) struct ModelArgs {
     /// With --tp-mtp-chain, a decode draft round's rows from the verify step too (#1176).
     #[arg(long)]
     pub tp_mtp_local_rows: bool,
-    /// With --tp-rank on two machines, on rank 0, Qwen3.8-Flash-Next (qwen4exp) or Gemma 4
-    /// with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is tied to the
-    /// embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
+    /// With --tp-rank on two machines, on rank 0, Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
+    /// GLM-5.3-Flash with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is
+    /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
     /// all greedy picks computes its output head as two shares of the vocabulary, one on each
     /// rank, instead of all of it on rank 0 while the other rank waits. Each rank finds its
     /// share's best token per row (by value, then the device argmax's tie order), rank 1
@@ -2355,6 +2364,7 @@ pub async fn run(
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
                 dense_nvfp4: e.model.dense_nvfp4,
+                glm_hc_f32: e.model.glm_hc_f32,
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,

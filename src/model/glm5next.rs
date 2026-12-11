@@ -637,6 +637,48 @@ impl Arch for Glm5Params {
         Ok(Some((logits, ops::argmax_wide(ctx, logits))))
     }
 
+    /// Under tensor parallelism over two machines (`--tp-head-split`, #1382): a greedy verify
+    /// or decode step's head as two shares of the vocabulary. Each row's logit is the same
+    /// product as the whole head's (a row of the weights with the same input; the matvecs sum
+    /// each row on its own), and the shares' picks join as [`Self::argmax_first_of_ties`]
+    /// says ([`crate::model::core::head_split::pick_first`]): the whole head's pick.
+    fn head_splits(&self) -> bool {
+        true
+    }
+
+    /// Steps of up to 8 rows (the head's matvecs: 1 user, a few drafts): two DGX Sparks, 1 user
+    /// with MTP, the verify step 79.5 -> 76.0 ms. Steps of more rows (the head's GEMM, 4 and 16
+    /// users) measured no gain, so they keep the whole head on rank 0.
+    fn head_split_max_rows(&self) -> usize {
+        8
+    }
+
+    /// The plain heads (the NVFP4 checkpoint's BF16 one): their matvecs and GEMMs sum each row
+    /// alone, whatever the rows around it. Quantized heads stay whole.
+    fn head_splits_type(&self, ty: crate::ggml::ffi::ggml_type) -> bool {
+        ty == types::BF16 || ty == types::F16 || ty == types::F32
+    }
+
+    /// The share's logits, the head's product over `part` (its rows of `output.weight`), and
+    /// [`ops::argmax_wide`]'s whole node: each row's first largest value and where it is.
+    fn head_share<'a>(
+        &self,
+        m: &'a Model,
+        ctx: &'a Context,
+        part: Tensor<'a>,
+        x: Tensor<'a>,
+    ) -> Result<Option<(Tensor<'a>, Tensor<'a>)>, ModelError> {
+        if m.w("output.scale").is_ok() {
+            return Ok(None);
+        }
+        let logits = m.glm_mm_w(ctx, "output.weight", part, None, x, None)?;
+        Ok(Some((logits, ops::argmax_wide_node(ctx, logits))))
+    }
+
+    fn head_share_best(&self, best: &[u32], rows: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+        ops::wide_best(best, rows)
+    }
+
     /// The NextN layer in the GGUF (`blk.{n_layer}.nextn.*`), see `mtp.rs`.
     fn mtp(&self) -> bool {
         true

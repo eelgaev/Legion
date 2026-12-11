@@ -42,7 +42,8 @@ extern "C" {
 struct legion_hc_mv1 {
     const void *  w;      // Q8_0 rows of k values, w_nb1 bytes apart
     int64_t       w_nb1;
-    const void *  xq;     // down: block_q8_1 [n][k / 32], ggml's quantize_q8_1 of xn
+    const void *  xq;     // down: block_q8_1 [n][k / 32], ggml's quantize_q8_1 of xn; up: null,
+                          // or where the mix's Q8_1 blocks go ([n][e / 32], #1371)
     const float * lo;     // up: F32 [n][lo_ld], the activated low-rank gate (k values a token)
     const float * xn;     // up: F32 [n][hc][e], the normed streams
     float *       dst;    // down: F32 [n][rows]; up: F32 [n][e]
@@ -69,9 +70,12 @@ namespace {
 // Most K steps a thread of down_mv1 holds in registers.
 constexpr int MAX_IT = 8;
 
-// up_mix_mv1: warps per CTA, values per warp, most Q8_1 blocks of `lo`.
-constexpr int UP_WARPS  = 8;
-constexpr int UP_EPW    = 2;
+// up_mix_mv1: warps per CTA and values per warp (32 warps of one value when it writes the mix's
+// Q8_1 blocks: a CTA then holds one block's 32 values), most Q8_1 blocks of `lo`.
+constexpr int UP_WARPS    = 8;
+constexpr int UP_EPW      = 2;
+constexpr int UP_WARPS_Q8 = 32;
+constexpr int UP_EPW_Q8   = 1;
 constexpr int UP_BLOCKS = 8;
 
 // Most tokens (ggml's MMVQ_MAX_BATCH_SIZE).
@@ -108,18 +112,28 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 1) down_mv1(const legion_hc_mv
         }
     }
 
+    // The input's blocks of every K step too (from L2: every CTA reads them).
+    int   u[MAX_IT][vdr];
+    float dy[MAX_IT];
+#pragma unroll
+    for (int it = 0; it < MAX_IT; ++it) {
+        const int kbx = kb0 + it * blocks_per_iter;
+        if (kbx < blocks_per_row_x) {
+#pragma unroll
+            for (int i = 0; i < vdr; ++i) {
+                u[it][i] = get_int_b4(y[kbx].qs, kqs + i);
+            }
+            dy[it] = __low2float(y[kbx].ds);
+        }
+    }
+
     // partial sum for each thread, ggml's K loop
     float tmp = 0.0f;
 #pragma unroll
     for (int it = 0; it < MAX_IT; ++it) {
         const int kbx = kb0 + it * blocks_per_iter;
         if (kbx < blocks_per_row_x) {
-            int u[vdr];
-#pragma unroll
-            for (int i = 0; i < vdr; ++i) {
-                u[i] = get_int_b4(y[kbx].qs, kqs + i);
-            }
-            tmp += vec_dot_q8_0_q8_1_impl<float, vdr>(v[it], u, dw[it], __low2float(y[kbx].ds));
+            tmp += vec_dot_q8_0_q8_1_impl<float, vdr>(v[it], u[it], dw[it], dy[it]);
         }
     }
 
@@ -229,14 +243,14 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 1) down_mvn(const legion_hc_mv
     }
 }
 
-template <int HC>
-__global__ void __launch_bounds__(UP_WARPS * WARP_SIZE, 1) up_mix_mv1(const legion_hc_mv1 p) {
+template <int HC, int WARPS, int UP_EPW, bool Q8>
+__global__ void __launch_bounds__(WARPS * WARP_SIZE, 1) up_mix_mv1(const legion_hc_mv1 p) {
     constexpr int qi  = QI8_0;
     constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
 
     const int warp = threadIdx.y, lane = threadIdx.x;
     const int blocks_per_row_x = p.k / QK8_0;
-    const int i0  = (blockIdx.x * UP_WARPS + warp) * UP_EPW;
+    const int i0  = (blockIdx.x * WARPS + warp) * UP_EPW;
     const int kbx = lane / (qi / vdr);
     const int kqs = vdr * (lane % (qi / vdr));
     const bool active = kbx < blocks_per_row_x;
@@ -264,7 +278,9 @@ __global__ void __launch_bounds__(UP_WARPS * WARP_SIZE, 1) up_mix_mv1(const legi
     // ggml's quantize_q8_1 of every token's lo, a warp per block (one value a lane).
     __shared__ __align__(16) int8_t sqs[MAX_TOK][UP_BLOCKS * QK8_1];
     __shared__ float sd[MAX_TOK][UP_BLOCKS];
-    for (int tb = warp; tb < p.n * blocks_per_row_x; tb += UP_WARPS) {
+    // Q8: the CTA's outputs (one Q8_1 block of each token).
+    __shared__ float smix[Q8 ? MAX_TOK : 1][QK8_1];
+    for (int tb = warp; tb < p.n * blocks_per_row_x; tb += WARPS) {
         const int t = tb / blocks_per_row_x, b = tb % blocks_per_row_x;
         const float xi = p.lo[(int64_t) t * p.lo_ld + b * QK8_1 + lane];
         float amax = fabsf(xi);
@@ -310,7 +326,30 @@ __global__ void __launch_bounds__(UP_WARPS * WARP_SIZE, 1) up_mix_mv1(const legi
                     const float wv = 1.0f / (1.0f + expf(-g[c]));
                     sum += xv * wv;
                 }
-                p.dst[(int64_t) t * p.e + i] = p.scale * sum;
+                const float out = p.scale * sum;
+                p.dst[(int64_t) t * p.e + i] = out;
+                if constexpr (Q8) {
+                    smix[t][i - blockIdx.x * QK8_1] = out;
+                }
+            }
+        }
+    }
+    if constexpr (Q8) {
+        // ggml's quantize_q8_1 of the CTA's block of every token (one value a lane, a warp a
+        // token, as quantize.cu: the same reductions, rounding and F16 scale and sum).
+        __syncthreads();
+        if (warp < p.n) {
+            const float xi   = smix[warp][lane];
+            float       amax = fabsf(xi);
+            float       sum  = xi;
+            amax = warp_reduce_max<QK8_1>(amax);
+            sum  = warp_reduce_sum<QK8_1>(sum);
+            const float  d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+            block_q8_1 * y = (block_q8_1 *) p.xq + (int64_t) warp * (p.e / QK8_1) + blockIdx.x;
+            y->qs[lane] = q;
+            if (lane == 0) {
+                y->ds = make_half2(d, sum);
             }
         }
     }
@@ -359,8 +398,18 @@ extern "C" int legion_hc_mv1_up_mix_launch(const legion_hc_mv1 * p, void * strea
         p->w_nb1 % 2 != 0 || p->n < 1 || p->n > MAX_TOK || p->lo_ld < p->k) {
         return (int) cudaErrorInvalidValue;
     }
+    const auto st = (cudaStream_t) stream;
+    if (p->xq != nullptr) {
+        // One CTA a Q8_1 block of the mix: 32 warps of one value.
+        static_assert(UP_WARPS_Q8 * UP_EPW_Q8 == QK8_1, "a CTA is one block");
+        if (p->e % QK8_1 != 0) {
+            return (int) cudaErrorInvalidValue;
+        }
+        up_mix_mv1<4, UP_WARPS_Q8, UP_EPW_Q8, true><<<p->e / QK8_1, dim3(WARP_SIZE, UP_WARPS_Q8), 0, st>>>(*p);
+        return (int) cudaGetLastError();
+    }
     const int per  = UP_WARPS * UP_EPW;
     const int grid = (p->e + per - 1) / per;
-    up_mix_mv1<4><<<grid, dim3(WARP_SIZE, UP_WARPS), 0, (cudaStream_t) stream>>>(*p);
+    up_mix_mv1<4, UP_WARPS, UP_EPW, false><<<grid, dim3(WARP_SIZE, UP_WARPS), 0, st>>>(*p);
     return (int) cudaGetLastError();
 }

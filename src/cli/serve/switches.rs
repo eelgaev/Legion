@@ -377,12 +377,24 @@ pub(in crate::cli) struct SwitchArgs {
     no_dense_mv_wide_chain: bool,
     /// Keep a MoE layer's router in steps of 1-3 tokens (decode at 1-3 sequences, MTP verify
     /// steps at one sequence, draft passes) as three launches: ggml's F32 matmul, then the top-k
-    /// and the weights ops. By default (CUDA, compute capability 9.0+) one kernel computes the
-    /// logits as ggml's mul_mat_vec_f does, and its last CTA selects the experts as the two ops
+    /// and the weights ops. By default (CUDA, compute capability 8.9 or 9.0+) one kernel computes
+    /// the logits as ggml's mul_mat_vec_f does, and its last CTA selects the experts as the two ops
     /// do: the same bits, two launches fewer per MoE layer, and on a GB10 the router's weight
     /// rows load while the kernel ahead still runs (#836). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_mv: bool,
+    /// Run that one-kernel router (see --no-router-mv) on a side stream while the shared
+    /// expert, which reads the same input, runs on the compute stream: the layer builds its
+    /// shared expert before its routed experts, and they wait for the router. The same kernels
+    /// and sums, so the same bits; only the launch order changes (#1371). The default on an RTX
+    /// 40 (compute capability 8.9, no programmatic dependent launch, so the router's launch
+    /// and ramp are hidden there); this turns it on elsewhere.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_router_side")]
+    router_side: bool,
+    /// Keep the one-kernel router on the compute stream and the shared expert after the routed
+    /// experts (see --router-side). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_router_side: bool,
     /// Keep a DeltaNet layer's BF16 alpha and beta gate projections in steps of 8 tokens (a
     /// one-user verify step) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
     /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does: the
@@ -398,9 +410,10 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     no_router_join: bool,
     /// Keep reading the MoE routers' F32 weights in decode and verify steps (1-16 tokens). By
-    /// default (CUDA, compute capability 9.0+) a router whose F32 values are all exact in BF16
-    /// (a BF16 checkpoint's router, widened to F32 by the loader or the GGUF converter) gets a
-    /// BF16 copy, which the 1-3 token router kernel and the 4-16 token F32 matmul read instead,
+    /// default (CUDA, compute capability 8.9 or 9.0+) a router whose F32 values are all exact in
+    /// BF16 (a BF16 checkpoint's router, widened to F32 by the loader or the GGUF converter) gets
+    /// a BF16 copy, which the 1-3 token router kernel and the 4-16 token F32 matmul (9.0+) read
+    /// instead,
     /// widening each value back to its F32 bits: the same bits from half the bytes (2.6 instead
     /// of 5.2 MB per layer for a 512 x 2560 router; ~126 MB more GPU memory for a 49-router
     /// model). Routers that are not exact in BF16 keep the F32 reads either way (#836). For
@@ -941,11 +954,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// 13.4 -> 13.6, prefill unchanged (#748). Q8_0 mixers (the GGUF) take the op either way.
     #[arg(long, help_heading = HEADING)]
     hc_mix_bf16: bool,
-    /// qwen4exp, CUDA, GB10: keeps ggml's matvecs for the hyper-connection mixers of 1-8 token
-    /// steps with Q8_0 weights (Qwen4-35B-A3B's GGUF) instead of Legion's two ops (the default:
-    /// the down rows with the gate's SiLU, reading the Q8_1 blocks the norm wrote, then the up
-    /// rows with the gated mix; the same bits, three to four launches fewer per mixer). For
-    /// comparisons.
+    /// qwen4exp, CUDA, GB10 and RTX 40: keeps ggml's matvecs for the hyper-connection mixers of
+    /// 1-8 token steps with Q8_0 weights (Qwen4-35B-A3B's GGUF) instead of Legion's two ops (the
+    /// default: the down rows with the gate's SiLU, reading the Q8_1 blocks the norm wrote, then
+    /// the up rows with the gated mix, which on an RTX 40 also writes the block input's Q8_1
+    /// blocks; the same bits, three to five launches fewer per mixer). For comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_mv1_ggml: bool,
     /// qwen4exp, CUDA: steps of up to 8 tokens also run the hyper-connection mixer as Legion's
@@ -1232,6 +1245,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_chain_ggml: bool,
+    /// qwen4exp on one GPU, decode and verify steps of 2-8 tokens with BF16 mixers (the NVFP4
+    /// checkpoints, without --hc-mix-bf16): each mixer's F32 inject matmul as one Legion kernel
+    /// with ggml's mul_mat_vec_f arithmetic (one block per output) instead of ggml-cuda's
+    /// matmul. ggml-cuda runs it on mul_mat_vec_f at 2-3 tokens (the same bits) and on cuBLAS
+    /// (TF32 split-K, two kernels) from 4, where the output moves; so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    hc_inject_mv: bool,
     /// qwen4exp on a GPU, every step that runs the hyper-connection mixer's gated mix as its own
     /// op (prompt steps of the NVFP4 checkpoints and of runs without the up-mix kernel, decode
     /// steps of BF16 mixers without --hc-mix-bf16, the MTP head): ggml-cuda's hc_pre instead of
@@ -1784,6 +1804,11 @@ impl SwitchArgs {
                 self.dense_mv_wide_chain.then_some(true)
             },
             router_mv: self.no_router_mv.then_some(false),
+            router_side: if self.router_side {
+                Some(true)
+            } else {
+                self.no_router_side.then_some(false)
+            },
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
@@ -1913,6 +1938,7 @@ impl SwitchArgs {
             hc_mix16: self.hc_mix_f16.then_some(true),
             hc_mix_rebuild_bf16: self.hc_mix_rebuild_bf16.then_some(true),
             hc_chain: self.hc_chain_ggml.then_some(false),
+            hc_inject_mv: self.hc_inject_mv.then_some(true),
             hc_pre: self.hc_pre_ggml.then_some(false),
             gate_q8: self.gate_quant_ggml.then_some(false),
             gate_norm: self.gate_norm_ggml.then_some(false),

@@ -34,6 +34,10 @@ pub(crate) const PURE: &[&str] = &[
     "hc_lo_act",
     "hc_combine",
     "hc_rms_mul",
+    // The combine and the grouped norm of decode steps in one kernel (#1375).
+    "hc_combine_rms",
+    // The inject matmul of decode steps (`--hc-inject-mv`, #1375): one kernel.
+    "hc_inject_mv",
     // One-token Q8_0 mixer matvecs on a GB10 (#1228): one kernel each, picked by the node's
     // shapes and parameters. Left out, each cut a decode step's capture (C=1 3% slower).
     "hc_mv1_down",

@@ -20,7 +20,7 @@
 //                                                   warp per block of 32 values (#1228)
 //
 // Adapted from ggml (MIT): ggml/src/ggml-cuda/{scale.cu,unary.cu,unary.cuh,dsv4-hc.cu,norm.cu,
-// quantize.cu,common.cuh}.
+// mmvf.cu,quantize.cu,common.cuh}.
 
 #include "ggml-cuda/common.cuh"
 
@@ -44,12 +44,15 @@ struct legion_hc_chain {
     int64_t x1, x2, r1, r2, i1;
     float   scale, bias;  // lo_act: ggml_scale's; combine: the inject scale (1/hc); rms_mul: eps
     float   scale2;       // combine: the second ggml_scale (2)
+    float   eps;          // combine_rms: the norm's eps
     void *  xq;           // rms_mul: y's Q8_1 blocks ([n][hc * e / 32]), or null (e % 32 == 0)
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
 int legion_hc_combine_launch(const legion_hc_chain * p, void * stream);
 int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream);
+int legion_hc_combine_rms_launch(const legion_hc_chain * p, void * stream);
+int legion_hc_inject_mv_launch(const legion_hc_chain * p, void * stream);
 
 }  // extern "C"
 
@@ -163,7 +166,109 @@ __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_cha
     }
 }
 
+// combine_kernel then rms_mul_kernel<block_size> in one launch (decode steps, #1375): the block
+// of stream `blockIdx.x` of token `blockIdx.y` makes that row of the new streams with
+// combine_kernel's expressions, writes it (dst, [e, hc, n]) and sums its squares as rms_mul_kernel
+// sums the row it reads (the same columns per thread, the same reduction), then writes the normed
+// row (dst + e * hc * n) from the values it wrote. So both outputs have the two kernels' bits.
+template <int block_size>
+__global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc_chain p, const float bias) {
+    __shared__ float s_sum[WARP];
+    const int     tid   = threadIdx.x;
+    const int     ncols = (int) p.e;
+    const int64_t row   = blockIdx.x;
+    const int64_t tok   = blockIdx.y;
+    const float   a     = p.scale * p.inj[row + tok * p.i1] + bias;
+    const float   sg    = 1.0f / (1.0f + expf(-a));
+    const float   post  = p.scale2 * sg + bias;
+    const float * outc  = p.x + tok * p.x1;
+    const float * resc  = p.res + row * p.r1 + tok * p.r2;
+    const float * mulc  = p.g + row * p.e;
+    float *       rc    = p.dst + (tok * p.hc + row) * p.e;
+    float *       dstc  = rc + p.e * p.hc * p.n;
+
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        float sum = outc[col] * post;
+        sum += resc[col];
+        rc[col] = sum;
+        const float xi = sum;
+        tmp += xi * xi;
+    }
+    tmp = warp_sum(tmp);
+    if constexpr (block_size > WARP) {
+        const int warp_id = tid / WARP;
+        const int lane_id = tid % WARP;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = 0.0f;
+        if (lane_id < block_size / WARP) {
+            tmp = s_sum[lane_id];
+        }
+        tmp = warp_sum(tmp);
+    }
+
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + p.eps);
+
+    // (Each thread reads back only the values it wrote.)
+    for (int col = tid; col < ncols; col += block_size) {
+        dstc[col] = scale * rc[col] * mulc[col];
+    }
+}
+
+// The inject matmul of decode steps (`--hc-inject-mv`, #1375): F32 weights w (p.x, `p.hc` rows of
+// `p.e` values, p.x1 apart) times the normed streams (p.res, `p.n` columns, p.r2 apart) into
+// dst [hc, n]. One block of 256 threads per output, with ggml's mul_mat_vec_f<float, float>
+// arithmetic for one output (its per-thread float2 sums, then its warp and block reductions), so
+// every output has the bits ggml-cuda's mmvf gives it at 1-3 tokens; from 4 tokens ggml-cuda runs
+// cuBLAS (TF32 split-K) instead, so there the bits move. The loads of 8 pairs are issued ahead.
+__global__ void __launch_bounds__(256) inject_mv_kernel(const legion_hc_chain p) {
+    __shared__ float buf_iw[WARP];
+    const int     tid  = threadIdx.x;
+    const int64_t row  = blockIdx.x;
+    const int64_t tok  = blockIdx.y;
+    const float2 * x2  = (const float2 *) (p.x + row * p.x1);
+    const float2 * y2  = (const float2 *) (p.res + tok * p.r2);
+    const int     ncols2 = (int) (p.e / 2);
+    if (tid < WARP) {
+        buf_iw[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float sumf = 0.0f;
+#pragma unroll 8
+    for (int col2 = tid; col2 < ncols2; col2 += 256) {
+        const float2 tmpx = __ldg(x2 + col2);
+        const float2 tmpy = y2[col2];
+        sumf += tmpx.x * tmpy.x;
+        sumf += tmpx.y * tmpy.y;
+    }
+    sumf = warp_sum(sumf);
+    buf_iw[tid / WARP] = sumf;
+    __syncthreads();
+    if (tid < WARP) {
+        sumf = buf_iw[tid];
+        sumf = warp_sum(sumf);
+    }
+    if (tid == 0) {
+        p.dst[tok * p.hc + row] = sumf;
+    }
+}
+
 }  // namespace
+
+extern "C" int legion_hc_inject_mv_launch(const legion_hc_chain * p, void * stream) {
+    if (p->e < 2 || p->e % 2 != 0 || p->x1 % 2 != 0 || p->r2 % 2 != 0 || p->hc < 1 || p->hc > 65535 ||
+        p->n < 1 || p->n > 65535) {
+        return (int) cudaErrorInvalidValue;
+    }
+    const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);
+    inject_mv_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    return (int) cudaGetLastError();
+}
 
 extern "C" int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream) {
     if (p->n < 1) {
@@ -204,6 +309,21 @@ extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream
         rms_mul_kernel<256><<<grid, 256, 0, st>>>(*p);
     } else {
         rms_mul_kernel<1024><<<grid, 1024, 0, st>>>(*p);
+    }
+    return (int) cudaGetLastError();
+}
+
+extern "C" int legion_hc_combine_rms_launch(const legion_hc_chain * p, void * stream) {
+    if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535) {
+        return (int) cudaErrorInvalidValue;
+    }
+    const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);
+    const auto st = (cudaStream_t) stream;
+    // rms_mul's block size.
+    if (p->e < 1024) {
+        combine_rms_kernel<256><<<grid, 256, 0, st>>>(*p, p->bias);
+    } else {
+        combine_rms_kernel<1024><<<grid, 1024, 0, st>>>(*p, p->bias);
     }
     return (int) cudaGetLastError();
 }

@@ -10,13 +10,19 @@
 //! - [`rms_mul`]: the mixer's grouped norm there, `rms_norm(x) · gamma`, one kernel in place of
 //!   ggml's rms_norm and mul; before Legion's Q8_0 mixer matvecs ([`super::hc_mv1`], #1228)
 //!   also the normed streams' Q8_1 blocks ([`rms_mul_q8`]), in place of a quantize launch.
+//! - [`combine_rms`]: the two above in one kernel for decode and verify steps (#1375).
+//! - [`inject_mv`] (`--hc-inject-mv`, opt-in): the F32 inject matmul of 2-8 token steps with
+//!   `mul_mat_vec_f`'s arithmetic, off cuBLAS (#1375).
 //!
 //! Each kernel is ggml-cuda's expressions in ggml's order with the same fast-math flags, so the
 //! same bits; and each node takes the memory ggml's allocator gives the ops it replaces (the
 //! in-place ones in place, the others one tensor of the result's shape), so the graph's
 //! allocation stays ggml's. The CPU graph keeps ggml's ops (the reference); the CPU bodies here
 //! are references for the tests. On by default; `legion serve --hc-chain-ggml` keeps ggml's ops.
-//! The matmuls (down, up, inject) stay ggml's.
+//! The matmuls (down, up, inject) stay ggml's, except where [`inject_mv`] takes the inject and
+//! where the down matmul is Legion's dense op, which then runs [`lo_act`]'s expressions in its
+//! epilogue ([`crate::model::dense_mv::mul_mat_act`], #1375). [`combine_rms`]'s node takes one
+//! tensor of both its outputs' size instead of the two ops' two.
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -51,6 +57,34 @@ static HC_RMS_MUL: ExternalOp = ExternalOp {
     #[cfg(not(feature = "cuda"))]
     cuda: None,
 };
+
+static HC_COMBINE_RMS: ExternalOp = ExternalOp {
+    name: "hc_combine_rms",
+    cpu: cpu_combine_rms,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_combine_rms),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+static HC_INJECT_MV: ExternalOp = ExternalOp {
+    name: "hc_inject_mv",
+    cpu: cpu_inject_mv,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_inject_mv),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// Whether [`inject_mv_fits`] may take a step (`--hc-inject-mv`, off by default).
+static INJECT_MV: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether graphs built from now on run the mixers' F32 inject matmul of 2-8 token steps
+/// as [`inject_mv`] (`legion serve --hc-inject-mv`, #1375). Opt-in: from 4 tokens ggml-cuda runs
+/// that matmul on cuBLAS (TF32 products, split-K), so the bits move there.
+pub fn set_inject_mv(on: bool) {
+    INJECT_MV.store(on, Ordering::Relaxed);
+}
 
 /// Whether graphs built from now on run the chain's ops as this module's (on by default).
 static ON: AtomicBool = AtomicBool::new(true);
@@ -102,6 +136,13 @@ pub(super) fn lo_act<'a>(ctx: &'a Context, lo: Tensor<'a>, scale: f32, on_gpu: b
     // keep merged parts away from here, `takes_merged`.)
     let lo = if lo.is_contiguous() { lo } else { ctx.cont(lo) };
     ctx.silu(ctx.scale(lo, scale))
+}
+
+/// Whether [`lo_act`] would run as this module's kernel for a plain F32 node (on a GPU, the
+/// chain on): where it would, a matmul may make the activation itself with that kernel's
+/// expressions instead ([`crate::model::dense_mv::mul_mat_act`], #1375).
+pub(super) fn lo_act_on_gpu(on_gpu: bool) -> bool {
+    gpu(on_gpu)
 }
 
 /// Whether a step of `n` tokens may hand [`lo_act`] and [`combine`] the down and inject parts of
@@ -209,6 +250,100 @@ pub(super) fn rms_mul<'a>(
         &[x, gamma],
         &[eps.to_bits() as i32, 0],
     )
+}
+
+/// Whether [`combine_rms`] takes these operands: [`combine_fits`], and `gamma` as
+/// [`rms_mul_fits`] wants it for the combined streams.
+pub(super) fn combine_rms_fits(
+    out: Tensor<'_>,
+    res: Tensor<'_>,
+    inject: Tensor<'_>,
+    gamma: Tensor<'_>,
+    on_gpu: bool,
+) -> bool {
+    let [e, hc, n, _] = res.ne();
+    combine_fits(out, res, inject, on_gpu)
+        && gamma.ty() == types::F32
+        && gamma.is_contiguous()
+        && gamma.elements() == (e * hc) as usize
+        && e <= i32::MAX as i64
+        && hc <= 65535
+        && n <= 65535
+}
+
+/// [`combine`] then [`rms_mul`] of its result in one op (#1375): `(streams, xn)`, both F32
+/// `[e, hc, n]` and contiguous, with the two ops' bits (each block makes one stream of one token
+/// with the combine's expressions and norms it as the norm's block does). One kernel per mixer
+/// instead of two, and the new streams are not read back. Needs [`combine_rms_fits`].
+pub(super) fn combine_rms<'a>(
+    ctx: &'a Context,
+    out: Tensor<'a>,
+    res: Tensor<'a>,
+    inject: Tensor<'a>,
+    gamma: Tensor<'a>,
+    eps: f32,
+) -> (Tensor<'a>, Tensor<'a>) {
+    let [e, hc, n, _] = res.ne();
+    let inv = 1.0 / hc as f32;
+    let node = ctx.external_with(
+        &HC_COMBINE_RMS,
+        types::F32,
+        [e, hc, n, 2],
+        &[out, res, inject, gamma],
+        &[
+            inv.to_bits() as i32,
+            2f32.to_bits() as i32,
+            eps.to_bits() as i32,
+        ],
+    );
+    let (row, tok) = (e as usize * 4, (e * hc) as usize * 4);
+    let streams = ctx.view_3d(node, [e, hc, n], [row, tok], 0);
+    let xn = ctx.view_3d(node, [e, hc, n], [row, tok], tok * n as usize);
+    (streams, xn)
+}
+
+/// Whether [`inject_mv`] takes `w @ xn` (with `--hc-inject-mv`): F32 weights `w` (`[k, m]`, rows
+/// contiguous, an even stride) in a GPU's memory, F32 `xn` (`[k, n]`, values contiguous, an
+/// even column stride) of 2-8 tokens, and `k` for which ggml's `mul_mat_vec_f` picks 256
+/// threads (the order the kernel keeps).
+pub(super) fn inject_mv_fits(w: Tensor<'_>, xn: Tensor<'_>, on_gpu: bool) -> bool {
+    let [k, m, w2, w3] = w.ne();
+    let [xk, n, x2, x3] = xn.ne();
+    INJECT_MV.load(Ordering::Relaxed)
+        && gpu(on_gpu)
+        && w.ty() == types::F32
+        && xn.ty() == types::F32
+        && [w2, w3, x2, x3] == [1, 1, 1, 1]
+        && xk == k
+        && k % 2 == 0
+        && mmvf_threads(k) == 256
+        && (1..=65535).contains(&m)
+        && (2..=super::hc::MAX_TOKENS).contains(&n)
+        && w.nb()[0] == 4
+        && w.nb()[1] % 8 == 0
+        && xn.nb()[0] == 4
+        && xn.nb()[1] % 8 == 0
+}
+
+/// The block size ggml-cuda's `mul_mat_vec_f` picks for rows of `k` values (NVIDIA, warps of
+/// 32: the fewest iterations of two values a thread, the smallest such block from 32 to 256).
+pub(super) fn mmvf_threads(k: i64) -> i64 {
+    let iters = |b: i64| (k + 2 * b - 1) / (2 * b);
+    let mut best = 32;
+    for b in (64..=256).step_by(32) {
+        if iters(b) < iters(best) {
+            best = b;
+        }
+    }
+    best
+}
+
+/// `w @ xn` for the mixer's F32 inject weights (`[k, m]`) and normed streams (`[k, n]`): F32
+/// `[m, n]`, each output with ggml's `mul_mat_vec_f` arithmetic (the bits ggml-cuda gives at
+/// 1-3 tokens). Needs [`inject_mv_fits`].
+pub(super) fn inject_mv<'a>(ctx: &'a Context, w: Tensor<'a>, xn: Tensor<'a>) -> Tensor<'a> {
+    let (m, n) = (w.ne()[1], xn.ne()[1]);
+    ctx.external(&HC_INJECT_MV, types::F32, [m, n, 1, 1], &[w, xn])
 }
 
 /// Whether [`rms_mul_q8`] takes `x` and `gamma`: [`rms_mul_fits`], rows of whole Q8_1 blocks.
@@ -349,6 +484,51 @@ unsafe fn cpu_rms_mul(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
+unsafe fn cpu_combine_rms(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `combine_rms`, host tensors of the checked shapes.
+    unsafe {
+        let (out, res, inj, g) = (&*dst.src[0], &*dst.src[1], &*dst.src[2], &*dst.src[3]);
+        let (s1, s2, eps) = (param(dst, 0), param(dst, 1), param(dst, 2));
+        let (e, hc, n) = (res.ne[0] as usize, res.ne[1] as usize, res.ne[2] as usize);
+        let gp = g.data as *const f32;
+        let y = dst.data as *mut f32;
+        let xn = y.add(e * hc * n);
+        for r in (ith..hc * n).step_by(nth) {
+            let (h, t) = (r % hc, r / hc);
+            let a = s1 * at(inj, h * 4 + t * inj.nb[1]);
+            let post = s2 * (1.0 / (1.0 + (-a).exp()));
+            let base = h * e + t * e * hc;
+            let mut sum = 0f64;
+            for i in 0..e {
+                let x = at(out, i * 4 + t * out.nb[1]);
+                let v = x.mul_add(post, at(res, i * 4 + h * res.nb[1] + t * res.nb[2]));
+                *y.add(base + i) = v;
+                sum += f64::from(v) * f64::from(v);
+            }
+            let scale = 1.0 / ((sum / e as f64) as f32 + eps).sqrt();
+            for i in 0..e {
+                *xn.add(base + i) = (scale * *y.add(base + i)) * *gp.add(i + h * e);
+            }
+        }
+    }
+}
+
+unsafe fn cpu_inject_mv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `inject_mv`, host tensors of the checked shapes.
+    unsafe {
+        let (w, x) = (&*dst.src[0], &*dst.src[1]);
+        let (k, m, n) = (w.ne[0] as usize, w.ne[1] as usize, x.ne[1] as usize);
+        let y = dst.data as *mut f32;
+        for o in (ith..m * n).step_by(nth) {
+            let (r, t) = (o % m, o / m);
+            let s: f32 = (0..k)
+                .map(|i| at(w, i * 4 + r * w.nb[1]) * at(x, i * 4 + t * x.nb[1]))
+                .sum();
+            *y.add(t * m + r) = s;
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[repr(C)]
 struct HcChain {
@@ -368,6 +548,7 @@ struct HcChain {
     scale: f32,
     bias: f32,
     scale2: f32,
+    eps: f32,
     xq: *mut c_void,
 }
 
@@ -392,6 +573,7 @@ impl HcChain {
             // ggml_scale's bias (a kernel argument there too).
             bias: 0.0,
             scale2: 0.0,
+            eps: 0.0,
             xq: std::ptr::null_mut(),
         }
     }
@@ -402,6 +584,8 @@ unsafe extern "C" {
     fn legion_hc_lo_act_launch(p: *const HcChain, stream: *mut c_void) -> i32;
     fn legion_hc_combine_launch(p: *const HcChain, stream: *mut c_void) -> i32;
     fn legion_hc_rms_mul_launch(p: *const HcChain, stream: *mut c_void) -> i32;
+    fn legion_hc_combine_rms_launch(p: *const HcChain, stream: *mut c_void) -> i32;
+    fn legion_hc_inject_mv_launch(p: *const HcChain, stream: *mut c_void) -> i32;
 }
 
 #[cfg(feature = "cuda")]
@@ -466,6 +650,40 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
                 .cast();
         }
         launched("hc_rms_mul", legion_hc_rms_mul_launch(&p, stream))
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `combine_rms`, device tensors of the stream's device.
+    unsafe {
+        let (out, res, inj, g) = (&*dst.src[0], &*dst.src[1], &*dst.src[2], &*dst.src[3]);
+        let mut p = HcChain::empty(dst.data as *mut f32);
+        p.x = out.data as *const f32;
+        p.res = res.data as *const f32;
+        p.inj = inj.data as *const f32;
+        p.g = g.data as *const f32;
+        (p.e, p.hc, p.n) = (res.ne[0], res.ne[1], res.ne[2]);
+        p.x1 = (out.nb[1] / 4) as i64;
+        (p.r1, p.r2) = ((res.nb[1] / 4) as i64, (res.nb[2] / 4) as i64);
+        p.i1 = (inj.nb[1] / 4) as i64;
+        (p.scale, p.scale2, p.eps) = (param(dst, 0), param(dst, 1), param(dst, 2));
+        launched("hc_combine_rms", legion_hc_combine_rms_launch(&p, stream))
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_inject_mv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `inject_mv`, device tensors of the stream's device.
+    unsafe {
+        let (w, x) = (&*dst.src[0], &*dst.src[1]);
+        let mut p = HcChain::empty(dst.data as *mut f32);
+        p.x = w.data as *const f32;
+        p.res = x.data as *const f32;
+        (p.e, p.hc, p.n) = (w.ne[0], w.ne[1], x.ne[1]);
+        p.x1 = (w.nb[1] / 4) as i64;
+        p.r2 = (x.nb[1] / 4) as i64;
+        launched("hc_inject_mv", legion_hc_inject_mv_launch(&p, stream))
     }
 }
 

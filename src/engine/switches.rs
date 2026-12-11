@@ -146,6 +146,9 @@ pub struct Switches {
     pub dense_mv_wide_chain: Option<bool>,
     /// MoE routers of 1-3 tokens as one op ([`crate::model::core::set_router_mv`]).
     pub router_mv: Option<bool>,
+    /// The router op's kernel on a side stream beside the shared expert
+    /// ([`crate::model::core::router_mv::set_router_side`]); `None` is automatic (an RTX 40).
+    pub router_side: Option<bool>,
     /// A DeltaNet layer's BF16 alpha and beta matmuls of 1-8 tokens as one op
     /// ([`crate::model::core::set_mvf_ab`]).
     pub mvf_ab: Option<bool>,
@@ -458,6 +461,9 @@ pub struct Switches {
     /// qwen4exp's mixer scale+SiLU, combine and grouped norm on a GPU as Legion's kernels
     /// instead of ggml-cuda's ops ([`crate::model::qwen4::set_hc_chain`], on by default).
     pub hc_chain: Option<bool>,
+    /// qwen4exp's mixer inject matmul of 2-8 token steps as Legion's kernel
+    /// ([`crate::model::qwen4::set_hc_inject_mv`], opt-in).
+    pub hc_inject_mv: Option<bool>,
     /// qwen4exp's mixer gated mix on a GPU as Legion's kernel instead of ggml-cuda's hc_pre
     /// ([`crate::model::qwen4::set_hc_pre`]).
     pub hc_pre: Option<bool>,
@@ -720,6 +726,7 @@ impl Switches {
             crate::model::dense_mv::set_wide_chain,
         );
         set(self.router_mv, core::set_router_mv);
+        set(self.router_side, core::router_mv::set_router_side);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
@@ -935,6 +942,7 @@ impl Switches {
         set(self.hc_mix16, qwen4::set_mix16);
         set(self.hc_mix_rebuild_bf16, qwen4::set_mix_rebuild_bf16);
         set(self.hc_chain, qwen4::set_hc_chain);
+        set(self.hc_inject_mv, qwen4::set_hc_inject_mv);
         set(self.hc_pre, qwen4::set_hc_pre);
         set(self.gate_q8, core::set_gate_q8);
         set(self.gate_norm, core::set_gate_norm);

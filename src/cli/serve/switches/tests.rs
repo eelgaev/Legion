@@ -200,6 +200,7 @@ fn flags_set_their_switches() {
         "--hc-mix-f16",
         "--hc-mix-rebuild-bf16",
         "--hc-chain-ggml",
+        "--hc-inject-mv",
         "--hc-pre-ggml",
         "--gate-quant-ggml",
         "--gate-norm-ggml",
@@ -315,6 +316,7 @@ fn flags_set_their_switches() {
             dense_mv_split: Some(true),
             dense_mv_wide_chain: Some(true),
             router_mv: Some(false),
+            router_side: None,
             mvf_ab: Some(false),
             router_join: Some(false),
             router_bf16: Some(false),
@@ -420,6 +422,7 @@ fn flags_set_their_switches() {
             hc_mix16: Some(true),
             hc_mix_rebuild_bf16: Some(true),
             hc_chain: Some(false),
+            hc_inject_mv: Some(true),
             hc_pre: Some(false),
             gate_q8: Some(false),
             gate_norm: Some(false),
@@ -557,6 +560,15 @@ fn glm_gb10_kernels_forced_either_way() {
         Some(false)
     );
     let argv = ["legion", "serve", "--glm-gb10-linear", "--glm-linear-plain"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn router_side_forced_either_way() {
+    assert_eq!(switches(&[]).router_side, None);
+    assert_eq!(switches(&["--router-side"]).router_side, Some(true));
+    assert_eq!(switches(&["--no-router-side"]).router_side, Some(false));
+    let argv = ["legion", "serve", "--router-side", "--no-router-side"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
@@ -914,6 +926,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-mix-f16",
         "--hc-mix-rebuild-bf16",
         "--hc-chain-ggml",
+        "--hc-inject-mv",
         "--hc-pre-ggml",
         "--gate-quant-ggml",
         "--gate-norm-ggml",
