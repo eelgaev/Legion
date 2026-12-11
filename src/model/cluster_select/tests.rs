@@ -376,6 +376,13 @@ fn cuda_matches_one_cta_kernels() {
         (3000, 7, 64, 1),
         (300_000, 2, 512, 0),
         (300_000, 3, 2048, 20),
+        // #1378's wide clusters (where the GPU has them): a 524K and a 1M context's pools,
+        // ties included, and rows past the 8-CTA kernels' register variants.
+        (131_136, 1, 512, 0),
+        (131_136, 2, 512, 40),
+        (260_032, 1, 512, 0),
+        (266_240, 4, 512, 7),
+        (393_217, 1, 512, 0),
     ];
     for (i, &(n, rows, k, levels)) in topk_cases.iter().enumerate() {
         let scores = topk_scores(n, rows, levels, 50 + i as u64);
@@ -591,19 +598,50 @@ fn cuda_times() {
 
 #[test]
 fn admission_rejects_old_ptx_and_clusters_without_capacity() {
-    assert!(cluster_fits(90, 90, 8, 1));
-    assert!(cluster_fits(120, 90, 16, 2));
-    for (binary, ptx, size, active) in [
-        (90, 80, 8, 1),
-        (80, 90, 8, 1),
-        (90, 90, 4, 1),
-        (90, 90, 8, 0),
+    assert!(cluster_fits(90, 90, 8, 1, CLUSTER));
+    assert!(cluster_fits(120, 90, 16, 2, CLUSTER));
+    assert!(cluster_fits(120, 120, 12, 1, CLUSTER_WIDE));
+    for (binary, ptx, size, active, want) in [
+        (90, 80, 8, 1, CLUSTER),
+        (80, 90, 8, 1, CLUSTER),
+        (90, 90, 4, 1, CLUSTER),
+        (90, 90, 8, 0, CLUSTER),
+        (120, 120, 8, 4, CLUSTER_WIDE),
+        (120, 120, 12, 0, CLUSTER_WIDE),
     ] {
-        assert!(!cluster_fits(binary, ptx, size, active));
+        assert!(!cluster_fits(binary, ptx, size, active, want));
     }
     assert_eq!(topk_index(262_144), 4);
     for n in [262_145, 262_151, 300_000] {
         assert_eq!(topk_index(n), 5);
+    }
+}
+
+/// #1378: the wide top-k takes rows of more than 16 entries a thread on 8 CTAs (over 65,536
+/// pools), with the variant of its own entries a thread; shorter rows keep the 8-CTA kernels.
+#[test]
+fn wide_topk_takes_long_rows() {
+    for n in [8192, 32_832, 65_536] {
+        assert_eq!(topk_wide_index(n), None, "{n}");
+    }
+    // (pools, variant): 17 and 11 a thread at 65,537; a 524K context's 131,136 pools 33 on 8
+    // CTAs (PER 64) and 22 on 12 (PER 32); a 1M context's 260,032 64 and 43; past 262,144 the
+    // 8-CTA kernels re-read their entries, the wide ones hold 44 up to 393,216 pools.
+    for (n, per) in [
+        (65_537, 2),
+        (131_136, 3),
+        (196_608, 3),
+        (260_032, 4),
+        (266_240, 4),
+        (393_216, 4),
+        (393_217, 5),
+    ] {
+        assert_eq!(topk_wide_index(n), Some(WIDE_BASE + per), "{n}");
+        assert_eq!(cluster_of(WIDE_BASE + per), CLUSTER_WIDE);
+    }
+    assert_eq!(topk_index(266_240), 5);
+    for i in 0..WIDE_BASE {
+        assert_eq!(cluster_of(i), CLUSTER);
     }
 }
 

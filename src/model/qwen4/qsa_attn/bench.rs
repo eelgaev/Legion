@@ -99,8 +99,10 @@ pub enum TopkData {
 }
 
 /// [`top_k`] of `k` over `rows` score rows of `n` pools (`data`) on `backend` (`legion
-/// qsa-bench --topk`, #1240): the best time of a call over `reps` calls, and how many rows
-/// differ from the CPU rule ([`top_k_row`], the order included).
+/// qsa-bench --topk`, #1240), or with `cluster` the decode steps' cluster op
+/// ([`crate::model::cluster_select::top_k`], #1378: its wide clusters on long rows) where it
+/// takes the rows: the best time of a call over `reps` calls, and how many rows differ from the
+/// CPU rule ([`top_k_row`], the order included).
 #[cfg(feature = "cuda")]
 pub fn topk_ms(
     backend: &mut Backend,
@@ -109,6 +111,7 @@ pub fn topk_ms(
     k: usize,
     data: TopkData,
     reps: usize,
+    cluster: bool,
 ) -> (f64, usize) {
     use crate::ggml::ComputeAllocator;
     let seed = 11 + n as u64;
@@ -121,7 +124,12 @@ pub fn topk_ms(
     let s = ctx
         .new_tensor(types::F32, &[n as i64, rows as i64])
         .as_input();
-    let top = top_k(&ctx, s, k as i64).as_output();
+    let top = if cluster && crate::model::cluster_select::takes_top_k(s, k as i64) {
+        crate::model::cluster_select::top_k(&ctx, s, k as i64)
+    } else {
+        top_k(&ctx, s, k as i64)
+    }
+    .as_output();
     let mut graph = ctx.new_graph(8);
     graph.expand(top);
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))

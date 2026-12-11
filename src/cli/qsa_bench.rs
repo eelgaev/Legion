@@ -53,6 +53,11 @@ pub struct QsaBenchArgs {
     /// each row in one window, and a third of each row tied.
     #[arg(long, value_delimiter = ',')]
     topk: Vec<usize>,
+    /// --topk on the decode steps' thread-block-cluster top-k (sm_90+; its wide clusters on
+    /// long rows where the GPU launches them) instead of the one-CTA-a-row kernel, where it
+    /// takes the rows (up to 8 rows of 16,384 pools or more, 4 from 8,192).
+    #[arg(long)]
+    topk_cluster: bool,
     /// Instead of the attention kernels: a decode step's indexer scores over these many pools
     /// (comma separated), the one-pass op against ggml's chain (get_rows, mask, lightning
     /// indexer, bias add) for --scores-dec-tokens tokens, timed and checked bit for bit against
@@ -204,6 +209,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if !args.topk.is_empty() {
+        legion::model::cluster_select::set_cuda(args.topk_cluster);
         let mut differ = 0;
         for &n in &args.topk {
             anyhow::ensure!(n >= 1024, "--topk {n}: at least 1024 pools");
@@ -215,7 +221,15 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 (TopkData::Cluster, "top in one window"),
                 (TopkData::Ties(3), "a third tied"),
             ] {
-                let (ms, bad) = qsa_bench::topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
+                let (ms, bad) = qsa_bench::topk_ms(
+                    &mut gpu,
+                    n,
+                    args.tokens,
+                    512,
+                    data,
+                    args.reps,
+                    args.topk_cluster,
+                );
                 println!(
                     "top-k: {n} pools x {} rows, 512 picks, {name}: {ms:.3} ms/call, {:.0} GB/s of \
                      scores, {bad} rows differ from the CPU rule",

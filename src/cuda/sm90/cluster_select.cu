@@ -88,7 +88,16 @@ namespace cg = cooperative_groups;
 
 constexpr int TKC_T = 512;
 constexpr int TKC_BINS = 2048;
-constexpr int TKC_SLICE = TKC_BINS / CL;  // bins each CTA totals
+// Wide clusters (#1378): 12 CTAs a row, a non-portable cluster size (a GB10's largest), for long
+// rows, where the time goes with the entries a thread holds (at 8 CTAs a row: 32 at a 524K
+// context, 64 at 1M).
+constexpr int CL_WIDE = 12;
+
+// Bins each CTA of a C-CTA cluster totals: TKC_BINS / C rounded up to whole warps (a warp's
+// bins share one owner); the last owners may hold fewer bins, or none.
+template <int C>
+constexpr int TKC_SLICE_OF = ((TKC_BINS + C - 1) / C + 31) / 32 * 32;
+static_assert(TKC_SLICE_OF<CL> == TKC_BINS / CL, "the 8-CTA cluster's owners as before");
 
 __device__ __forceinline__ uint32_t tkc_key(float v) {
     // ggml's top_k_float_to_ordered.
@@ -128,35 +137,38 @@ __device__ __forceinline__ int tkc_scan(int x, int * sw, int * total) {
     return r;
 }
 
-// Grid CL x rows (cluster CL), TKC_T threads. CTA r of a row takes entries [r * slice, (r + 1) *
-// slice), thread t of it `per` consecutive ones from r * slice + t * per, in registers (PER >=
-// per) or read again on every pass (PER == 0).
-template <int PER>
+// Grid C x rows (cluster C: CL or CL_WIDE), TKC_T threads. CTA r of a row takes entries [r *
+// slice, (r + 1) * slice), thread t of it `per` consecutive ones from r * slice + t * per, in
+// registers (PER >= per) or read again on every pass (PER == 0). Every output position is a
+// function of integer counts over the whole row (entries in index order), so any C gives the
+// same output.
+template <int PER, int C>
 __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster p) {
 #if LEGION_CLUSTER
+    constexpr int TKC_SLICE = TKC_SLICE_OF<C>;
     __shared__ int hist[TKC_BINS];  // this CTA's counts
     __shared__ int tot[TKC_SLICE];  // the cluster's counts of the bins this CTA owns
-    __shared__ int ssum[CL];        // the cluster's count of each owner's bins
-    __shared__ int osum[CL];        // this CTA's count of each owner's bins
+    __shared__ int ssum[C];         // the cluster's count of each owner's bins
+    __shared__ int osum[C];         // this CTA's count of each owner's bins
     __shared__ int sw[TKC_T / 32];
-    __shared__ int cnt[CL][2];      // each CTA's entries above the threshold and at it
+    __shared__ int cnt[C][2];       // each CTA's entries above the threshold and at it
     __shared__ uint32_t s_digit;
     __shared__ int s_need;
 
     const cg::cluster_group cl = cg::this_cluster();
     const int rank = (int) cl.block_rank();
-    const int row = blockIdx.x / CL, t = threadIdx.x, lane = t % 32;
+    const int row = blockIdx.x / C, t = threadIdx.x, lane = t % 32;
     // Every CTA's tot and ssum zero before any CTA adds into them (the wait is before the first
     // push).
     for (int b = t; b < TKC_SLICE; b += TKC_T) {
         tot[b] = 0;
     }
-    if (t < CL) {
+    if (t < C) {
         ssum[t] = 0;
     }
     asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
     const float * src = (const float *) ((const char *) p.score + row * p.score_nb1);
-    const int slice = (p.n + CL - 1) / CL;
+    const int slice = (p.n + C - 1) / C;
     const int lo = min(p.n, rank * slice), hi = min(p.n, lo + slice);
     const int per = (slice + TKC_T - 1) / TKC_T;  // the same in every CTA of the cluster
     const int i0 = lo + t * per, i1 = min(hi, i0 + per);
@@ -189,7 +201,7 @@ __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster
         for (int i = t; i < TKC_BINS; i += TKC_T) {
             hist[i] = 0;
         }
-        if (t < CL) {
+        if (t < C) {
             osum[t] = 0;
         }
         __syncthreads();
@@ -235,14 +247,14 @@ __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster
             }
         }
         __syncthreads();
-        if (t < CL * CL && osum[t % CL] != 0) {
-            atomicAdd(cl.map_shared_rank(&ssum[t % CL], t / CL), osum[t % CL]);
+        if (t < C * C && osum[t % C] != 0) {
+            atomicAdd(cl.map_shared_rank(&ssum[t % C], t / C), osum[t % C]);
         }
         cl.sync();  // every owner's tot and every CTA's ssum complete
         // topk_kernel's search on the cluster's counts: the largest digit d whose bins d..
         // hold at least `need` entries. First the owner of d (owners hold ascending runs of
         // bins), then d among its bins.
-        int o = CL - 1, above = 0;
+        int o = C - 1, above = 0;
         while (o > 0 && above + ssum[o] < need) {
             above += ssum[o];
             o--;
@@ -254,7 +266,7 @@ __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster
             const int before = tkc_scan(mine, sw, &unused);
             if (before < nd && before + mine >= nd) {
                 const uint32_t d = (uint32_t) (rank * TKC_SLICE + TKC_SLICE - 1 - t);
-                for (int r = 0; r < CL; r++) {
+                for (int r = 0; r < C; r++) {
                     *cl.map_shared_rank(&s_digit, r) = d;
                     *cl.map_shared_rank(&s_need, r) = nd - before;
                 }
@@ -266,7 +278,7 @@ __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster
         for (int b = t; b < TKC_SLICE; b += TKC_T) {
             tot[b] = 0;
         }
-        if (t < CL) {
+        if (t < C) {
             ssum[t] = 0;
         }
         cl.sync();  // the digit everywhere
@@ -297,7 +309,7 @@ __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster
     int n_above, n_eq;
     int a = tkc_scan(above, sw, &n_above);
     int e = tkc_scan(eq, sw, &n_eq);
-    if (t < CL) {
+    if (t < C) {
         int * c = &cl.map_shared_rank(cnt, t)[rank][0];
         c[0] = n_above;
         c[1] = n_eq;
@@ -305,7 +317,7 @@ __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster
     // Every CTA's counts everywhere; no CTA touches another's shared memory after this.
     cl.sync();
     int above_all = 0;
-    for (int r = 0; r < CL; r++) {
+    for (int r = 0; r < C; r++) {
         above_all += cnt[r][0];
         if (r < rank) {
             a += cnt[r][0];
@@ -561,14 +573,21 @@ __global__ void __launch_bounds__(32) argmax_join_kernel(legion_argmax_split p) 
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's
 // cudaLaunchKernelExC (see gate_q8.cu for why they are pointers to anonymous-namespace kernels).
-// Top-k: PER = 4, 8, 16, 32, 64, then 0 (entries re-read on every pass).
-extern "C" const void * const legion_topk_cluster_kernels[6] = {
-    reinterpret_cast<const void *>(&topk_cluster_kernel<4>),
-    reinterpret_cast<const void *>(&topk_cluster_kernel<8>),
-    reinterpret_cast<const void *>(&topk_cluster_kernel<16>),
-    reinterpret_cast<const void *>(&topk_cluster_kernel<32>),
-    reinterpret_cast<const void *>(&topk_cluster_kernel<64>),
-    reinterpret_cast<const void *>(&topk_cluster_kernel<0>),
+// Top-k: PER = 4, 8, 16, 32, 64, then 0 (entries re-read on every pass), on clusters of CL CTAs,
+// then the same on clusters of CL_WIDE.
+extern "C" const void * const legion_topk_cluster_kernels[12] = {
+    reinterpret_cast<const void *>(&topk_cluster_kernel<4, CL>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<8, CL>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<16, CL>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<32, CL>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<64, CL>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<0, CL>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<4, CL_WIDE>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<8, CL_WIDE>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<16, CL_WIDE>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<32, CL_WIDE>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<64, CL_WIDE>),
+    reinterpret_cast<const void *>(&topk_cluster_kernel<0, CL_WIDE>),
 };
 extern "C" const void * const legion_argmax_cluster_kernel = reinterpret_cast<const void *>(&argmax_cluster_kernel);
 extern "C" const void * const legion_argmax_split_kernel = reinterpret_cast<const void *>(&argmax_split_kernel);
