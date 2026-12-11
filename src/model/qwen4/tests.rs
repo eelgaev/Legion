@@ -461,7 +461,7 @@ fn packed_pool_keys_round_trip_through_set_rows() {
     let path = dir.path().join("model.gguf");
     tiny::write_cuda_indexer(&path, None, 1).unwrap();
     let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
-    let backend = Backend::cpu().unwrap();
+    let mut backend = Backend::cpu().unwrap();
     let il = (0..hp.n_layer)
         .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
         .expect("an indexed layer");
