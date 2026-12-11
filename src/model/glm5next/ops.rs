@@ -827,6 +827,17 @@ pub fn hc_post<'a>(
     )
 }
 
+/// The mean of the residual streams of `x` (F32 `[n_embd, hc, n]`), not normed: F32
+/// `[n_embd, n]`. A DFlash drafter's tap of a layer's output (#1382): SGLang's `hc_contract`
+/// of the layer's completed streams, a plain mean over them.
+pub fn stream_mean<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
+    let [e, hc, n, _] = x.ne();
+    // `[hc, n_embd, n]`, so each output is one row's sum.
+    let t = ctx.cont(ctx.permute(x, [1, 0, 2, 3]));
+    let mean = ctx.scale(ctx.sum_rows(t), 1.0 / hc as f32);
+    ctx.reshape_2d(mean, e, n)
+}
+
 /// The output head's input (llama.cpp's `build_hc_mean`, the crop and the final norm): the
 /// mean of the streams of `x` (F32 `[n_embd, hc, n]`) at the tokens `rows` (I32 `[n_out]`,
 /// all if `None`), RMS-normed times `w`. F32 `[n_embd, n_out]`.

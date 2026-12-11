@@ -598,23 +598,27 @@ impl Arch for Glm5Params {
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         // The MTP head reads the last layer's output head input (the streams' normed mean) of
-        // every row; no other capture.
+        // every row. A draft model's (DFlash, #1382) capture of layer `il` is the mean of that
+        // layer's output streams, not normed ([`ops::stream_mean`]).
         let last = m.hp.n_layer - 1;
         let mtp = match capture {
             [] => false,
             [il] if *il == last && layers.end == m.hp.n_layer => true,
+            _ if capture.iter().all(|il| layers.contains(il)) && !pass.mtp => {
+                return m.glm_layers(pass, x, layers, false, capture);
+            }
             _ => {
                 return Err(ModelError::Unsupported(format!(
-                    "hidden-state captures {capture:?} of GLM-5.3-Flash (its last layer's only)"
+                    "hidden-state captures {capture:?} of GLM-5.3-Flash layers {layers:?}"
                 )));
             }
         };
         if !mtp {
-            return Ok((m.glm_layers(pass, x, layers, false)?, Vec::new()));
+            return m.glm_layers(pass, x, layers, false, &[]);
         }
         // Every row's head input; the logits' rows are taken out of it (each row as the
         // cropped head would give it).
-        let h = m.glm_layers(pass, x, layers, true)?;
+        let (h, _) = m.glm_layers(pass, x, layers, true, &[])?;
         let x = match pass.out_rows {
             Some(rows) => ops::get_cols(pass.ctx, h, rows),
             None => h,
@@ -708,8 +712,10 @@ impl Arch for Glm5Params {
         m.build_mtp_glm(ctx, kv, rec, shape)
     }
 
+    /// A DFlash drafter reads the mean of its target layers' output streams (#1382; GLM's own
+    /// steps, not `--glm-parallel-decode`'s).
     fn external_drafters(&self) -> bool {
-        false
+        true
     }
 
     /// [`ops::argmax`] and [`ops::argmax_wide`] take the first of the largest (#695).
@@ -968,14 +974,18 @@ impl Model {
     }
 
     /// Layers `layers` over the streams `x` (`[n_embd, hc, n]`); the last layer ends in the
-    /// output head's input, of every row with `all_rows` (else the output rows').
+    /// output head's input, of every row with `all_rows` (else the output rows'). Also returns
+    /// the mean of the output streams of each layer in `capture`, every row
+    /// ([`ops::stream_mean`], a DFlash drafter's taps).
+    #[allow(clippy::type_complexity)]
     fn glm_layers<'a>(
         &'a self,
         pass: &Pass<'a>,
         x: Tensor<'a>,
         layers: Range<usize>,
         all_rows: bool,
-    ) -> Result<Tensor<'a>, ModelError> {
+        capture: &[usize],
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let p = self.glm();
         let hp = &self.hp;
@@ -1006,6 +1016,7 @@ impl Model {
         // `--tp-overlap` (#560 r11): the mixers in two micro-batches, the sums' wire time
         // under them (`tp_overlap`).
         let mut micro = self.glm_micro_split(ctx, sp, n_all, res);
+        let mut taps = Vec::with_capacity(capture.len());
         // A sublayer's input from every rank's share of the tokens, and its partial output
         // summed: over the ranks for every token, or with `sp` for this rank's share only.
         let gather = |h: Tensor<'a>| match sp {
@@ -1024,7 +1035,13 @@ impl Model {
         let mut most = 0;
         for il in layers.clone() {
             if let Some(st) = micro.as_mut() {
-                self.glm_micro_layer(pass, il, st, sp)?;
+                // A capture of the layer before: its output is complete in this layer's mixer.
+                let prev = il.checked_sub(1).filter(|p| capture.contains(p));
+                if let Some(mean) = self.glm_micro_layer(pass, il, st, sp, prev.is_some())?
+                    && let Some(p) = prev
+                {
+                    taps.push((p, gather(mean)));
+                }
                 continue;
             }
             let start = ctx.tensors_left();
@@ -1074,6 +1091,10 @@ impl Model {
                 }
             };
             tap.tap("l_out", il, res);
+            if capture.contains(&il) {
+                // Every token's row: with `sp` this rank's share, gathered from every rank.
+                taps.push((il, gather(ops::stream_mean(ctx, res))));
+            }
             // The router lookahead from this layer's output (#611 trace, --ssd-prefetch
             // router-post / router-both, #615): the next layer's FFN mixer and norm over it,
             // then that layer's router.
@@ -1089,11 +1110,16 @@ impl Model {
             most = most.max(start - ctx.tensors_left());
         }
         if let Some(st) = micro.take() {
-            res = self.glm_micro_join(pass, st);
+            let last = layers.end - 1;
+            let (joined, mean) = self.glm_micro_join_tap(pass, st, capture.contains(&last));
+            res = joined;
+            if let Some(mean) = mean {
+                taps.push((last, gather(mean)));
+            }
         }
         if layers.end != hp.n_layer {
             // The next stage's input is [n_embd · hc, n].
-            return Ok(ctx.reshape_2d(res, e * p.hc, pass.n));
+            return Ok((ctx.reshape_2d(res, e * p.hc, pass.n), taps));
         }
         if let Some((c, ..)) = sp {
             // The head input of this rank's tokens, gathered from every rank's share, then the
@@ -1105,7 +1131,7 @@ impl Model {
                 None => x,
             };
             tap.tap("result_norm", 0, x);
-            return Ok(x);
+            return Ok((x, taps));
         }
         let x = ops::hc_head(
             ctx,
@@ -1115,7 +1141,7 @@ impl Model {
             hp.rms_eps,
         );
         tap.tap("result_norm", 0, x);
-        Ok(x)
+        Ok((x, taps))
     }
 
     /// A dense SwiGLU FFN (`suffix` "") or the shared expert (`"_shexp"`) of layer `il`, with

@@ -338,6 +338,26 @@ fn gated_rms_normalizes_rows() {
     close(&got, &want, 1e-5);
 }
 
+/// A DFlash drafter's tap (#1382): each token's mean over its streams, element by element,
+/// not normed (SGLang's `hc_contract`: `x.unflatten(-1, (hc, -1)).mean(-2)`).
+#[test]
+fn stream_mean_averages_each_tokens_streams() {
+    let (e, hc, n) = (5usize, 4usize, 3usize);
+    let x = noise(e * hc * n, 31);
+    let got = run(
+        &[(&[e as i64, hc as i64, n as i64], Data::F32(x.clone()))],
+        |ctx, t| stream_mean(ctx, t[0]),
+    );
+    let mut want = Vec::new();
+    for t in 0..n {
+        for i in 0..e {
+            let s: f32 = (0..hc).map(|j| x[(t * hc + j) * e + i]).sum();
+            want.push(s / hc as f32);
+        }
+    }
+    close(&got, &want, 1e-6);
+}
+
 /// [`run`] with several outputs: each output's values, then every input's after the run
 /// (the states an op advances in place, the buffers it stores into).
 #[allow(clippy::type_complexity)]
