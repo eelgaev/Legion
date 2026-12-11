@@ -20,6 +20,7 @@ mod deepseek41;
 pub mod dense_fp8;
 mod gemma4;
 mod glm5next;
+mod glm_dsa;
 mod inkling2;
 mod kimik3;
 mod nemotron_h;
@@ -72,6 +73,14 @@ pub struct OpenOptions {
     /// `--dense-fp8`: a `qwen4_exp` checkpoint's BF16 dense projections get FP8 copies made
     /// at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore it.
     pub dense_fp8: bool,
+    /// `--mtp-sparse-head`: the MTP head's layer gets the trunk's compress ratio and attends
+    /// through its shipped indexer (sparse, as Qwen4-35B-A3B's head GGUF runs it) instead of
+    /// densely ([`qwen4::build_mtp`]). Only the drafts can change.
+    pub mtp_sparse_head: bool,
+    /// `--glm-hc-f32`: a `glm5_next` checkpoint's hyper-connection mixer rows (`hc_*_fn`, BF16
+    /// as shipped) widened to F32 at load, exactly ([`glm5next`]). Other architectures ignore
+    /// it.
+    pub glm_hc_f32: bool,
 }
 
 /// Opens the checkpoint in `dir` as a synthetic GGUF model.
@@ -97,6 +106,7 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         b.modelopt = nvfp4::ModelOpt::detect(&b.ckpt, &config, opts.fp8).map_err(err)?;
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
+    b.glm_hc_f32 = opts.glm_hc_f32;
     b.dense_fp8_on = opts.dense_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
     match model_type.as_str() {
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
@@ -108,12 +118,16 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         // architecture and tensor names as Flash-Next's `qwen4_exp` (vLLM maps it there too).
         QWEN4_TYPES!() => qwen4::build(&mut b, &config).map_err(err)?,
         "glm5_next" | "glm5_next_text" => glm5next::build(&mut b, &config).map_err(err)?,
+        // GLM-5 / 5.1; GLM-5.4's own model_type is a guess until its config is public.
+        "glm_moe_dsa" | "glm_moe_dsa_text" | "glm_moe_dsa_loop" => {
+            glm_dsa::build(&mut b, &config).map_err(err)?
+        }
         "deepseek_v41" | "deepseek_v41_text" => deepseek41::build(&mut b, &config).map_err(err)?,
         "inkling2_loop" | "inkling2_loop_text" => inkling2::build(&mut b, &config).map_err(err)?,
         "kimi_k3" | "kimi_linear" => kimik3::build(&mut b, &config).map_err(err)?,
         other => {
             return Err(err(format!(
-                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, deepseek_v41, inkling2_loop, kimi_k3)"
+                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, glm_moe_dsa, deepseek_v41, inkling2_loop, kimi_k3)"
             )));
         }
     }
@@ -152,6 +166,7 @@ pub fn open_mtp(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError> {
     // Never `--dense-fp8` copies: the drafter reads the head's BF16 weights
     // ([`dense_fp8::takes_trunk`]).
     b.dense_fp8_on = false;
+    b.mtp_sparse_head = opts.mtp_sparse_head;
     match model_type.as_str() {
         QWEN4_TYPES!() => qwen4::build_mtp(&mut b, &config).map_err(err)?,
         other => {
@@ -177,6 +192,10 @@ pub(crate) struct Builder {
     mtp_nvfp4: bool,
     /// [`OpenOptions::dense_fp8`], for this checkpoint's architecture.
     dense_fp8_on: bool,
+    /// [`OpenOptions::mtp_sparse_head`].
+    mtp_sparse_head: bool,
+    /// [`OpenOptions::glm_hc_f32`].
+    glm_hc_f32: bool,
     /// `--dense-fp8`: the model's own layers (which get copies) and its MTP layers (which do
     /// not, [`dense_fp8::takes_trunk`]), set by the architecture's build.
     dense_fp8_layers: Option<(u64, u64)>,
@@ -208,6 +227,8 @@ impl Builder {
             stacks: HashMap::new(),
             mtp_nvfp4: false,
             dense_fp8_on: false,
+            mtp_sparse_head: false,
+            glm_hc_f32: false,
             dense_fp8_layers: None,
             dense_fp8_skipped: 0,
             dense_fp8_names: Vec::new(),

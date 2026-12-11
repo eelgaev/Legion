@@ -1547,6 +1547,98 @@ fn cuda_argmax_wide_is_argmax() {
     }
 }
 
+/// wide_best reads each column's pick and its value out of argmax_wide's node (the CUDA layout:
+/// picks, then the chunk bests' values, then their indices), the value from the chunk holding
+/// the pick; a node of another size or a pick no chunk holds is not one.
+#[test]
+fn wide_best_reads_the_pick_and_its_value() {
+    let s = ARGMAX_SPLIT as usize;
+    let rows = 2;
+    let mut node = vec![0u32; rows * (1 + 2 * s)];
+    node[..rows].copy_from_slice(&[40, 7]);
+    let (vals, idx) = node[rows..].split_at_mut(rows * s);
+    for t in 0..rows {
+        for c in 0..s {
+            vals[t * s + c] = (c as f32 - 100.0).to_bits();
+            idx[t * s + c] = (c * 10) as u32;
+        }
+    }
+    // Row 0's pick 40 sits in chunk 4; row 1's 7 in a chunk of its own, tied with chunk 9.
+    vals[4] = 5.0f32.to_bits();
+    idx[s + 3] = 7;
+    vals[s + 3] = 2.5f32.to_bits();
+    vals[s + 9] = 2.5f32.to_bits();
+    let (cols, v) = wide_best(&node, rows).unwrap();
+    assert_eq!(cols, [40, 7]);
+    assert_eq!(v, [5.0, 2.5]);
+    assert!(wide_best(&node[..node.len() - 1], rows).is_none());
+    node[0] = 41;
+    assert!(wide_best(&node, rows).is_none());
+}
+
+/// On CUDA, a head split in two shares (#1382, `--tp-head-split`): each share's argmax_wide node
+/// read by wide_best, its columns offset, and the shares joined first-of-ties, gives the whole
+/// row's argmax_wide pick, also with the largest value tied on both sides of the split, at the
+/// split's first column, and in a column of -inf.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_split_head_picks_are_argmax_wide() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::head_split::{join, range};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let (v, n) = (154_880usize, 5usize);
+    let mut x: Vec<f32> = noise(v * n, 91).iter().map(|e| e * 20.0).collect();
+    let (b0, _) = range(v, 2);
+    let col = |t: usize| t * v..(t + 1) * v;
+    x[10] = 30.0;
+    x[b0 + 10] = 30.0;
+    x[v + b0] = 31.0;
+    x[col(2)].fill(f32::NEG_INFINITY);
+    x[3 * v + b0 + 5] = 33.0;
+    x[3 * v + v - 1] = 33.0;
+    x[4 * v + b0 - 1] = 34.0;
+    let whole = run_on(
+        &mut gpu,
+        &[(&[v as i64, n as i64][..], Data::F32(x.clone()))],
+        |ctx, t| argmax_wide(ctx, t[0]),
+    );
+    let share = |gpu: &mut crate::ggml::Backend, half: u8| {
+        let (off, len) = range(v, half);
+        let part: Vec<f32> = (0..n)
+            .flat_map(|t| x[t * v + off..t * v + off + len].to_vec())
+            .collect();
+        let ctx = Context::new(16, 16);
+        let t = ctx
+            .new_tensor(types::F32, &[len as i64, n as i64])
+            .as_input();
+        let out = argmax_wide_node(&ctx, t).as_output();
+        let mut graph = ctx.new_graph(16);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        t.set_f32(&part);
+        gpu.compute(&graph).unwrap();
+        let node: Vec<u32> = out.to_i32().into_iter().map(|c| c as u32).collect();
+        let (cols, vals) = wide_best(&node, n).unwrap();
+        let cols: Vec<u32> = cols.into_iter().map(|c| c + off as u32).collect();
+        (cols, vals)
+    };
+    let (a, b) = (share(&mut gpu, 1), share(&mut gpu, 2));
+    let got = join((&a.0[..], &a.1[..]), (&b.0[..], &b.1[..]), true).unwrap();
+    let got: Vec<f32> = got.into_iter().map(|c| c as f32).collect();
+    assert_eq!(got, whole);
+    assert_eq!(got[0], 10.0);
+    assert_eq!(got[1], b0 as f32);
+    assert_eq!(got[2], 0.0);
+    assert_eq!(got[3], (b0 + 5) as f32);
+    assert_eq!(got[4], (b0 - 1) as f32);
+}
+
 /// On CUDA, linear_mv_f32 (F32 weights, 1-8 tokens) gives linear_mv's bits: each lane's blocks
 /// in order, a 16-term FMA chain a half block added to its sum, then the warp's butterfly sum,
 /// emulated here; at the routers' size and with rows a whole round of blocks does not cover.
