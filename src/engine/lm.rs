@@ -8526,9 +8526,21 @@ impl Worker {
                 return Ok(false);
             }
         }
-        // The bounded host tier's lend (#37) evicts no cached chat for the tail's sake:
-        // reading a chat again costs seconds, the mapped tail a few percent of decode.
-        let evicts = !self.kv_tier || self.kv_lend.as_ref().is_some_and(|l| l.full());
+        // The bounded host tier's lend (#37) evicts no cached chat to keep the tail unmapped:
+        // reading a chat again costs seconds, the mapped tail a few percent of decode. But
+        // cached chats never make a mapped tail grow (#1232, [`kv_vmm::tier_evicts`]).
+        let evicts = !self.kv_tier
+            || self.kv_lend.as_ref().is_some_and(|l| {
+                l.full() || {
+                    let cached = self.radix.as_ref().map_or(0, |r| r.sole_blocks(&self.pool));
+                    let warm = (self.warm.iter())
+                        .flat_map(|w| w.table.blocks())
+                        .filter(|&&b| self.pool.ref_count(b) == 1)
+                        .count();
+                    let free = self.pool.allocatable() as usize;
+                    kv_vmm::tier_evicts(l.grown, need, free, cached as usize + warm)
+                }
+            });
         if !resume && evicts {
             // Everything they hold is a kept block while the tail is lent, but blocks the
             // last shrink kept in host memory (#1196).
