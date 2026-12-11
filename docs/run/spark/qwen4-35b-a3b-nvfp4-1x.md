@@ -85,6 +85,18 @@ requests: temperature 0, thinking off (`chat_template_kwargs {"enable_thinking":
 - **Long context:** text from four public-domain novels with a passphrase inserted at 40-60% depth and a question
   about it at the end, 256 tokens out; prefill as above, decode the 255 tokens after the first.
 
+Rerun 2026-12-11 (the README rows): three servers of each Legion command, the median per cell, each with
+`--ngram-ram all` because the test box reads the model over NFS (with the n-gram table read from the file there, 1 user
+is 7% slower). Text without drafting is the same as on 2026-12-09.
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| no drafting | 38.2 / 38.5 / 38.2 | 112.6 | 266.8 | 4,525 | 4,603 | 4,264 | |
+| `--spec mtp` | 57.1 / 70.0 / 65.9 | 144.6 | 299.4 | 4,397 | 4,504 | 4,181 | 2.3 / 1.9-2.0 / 1.8-2.0 |
+| `--spec dflash` | 61.8 / 105.6 / 80.1 | 139.6 | 298.1 | 4,437 | 4,549 | 4,229 | 3.2-3.3 / 2.0-2.1 / 2.0-2.1 |
+
+The older runs below are kept for the settings the rerun did not cover.
+
 No drafting: Legion (2026-12-09) 37.2 / 37.5 / 37.1 tok/s on the three chats, 113.3 total at 4 users, 264.0 at 16;
 prefill 4,272 / 4,455 / 4,067. vLLM (2026-12-06) 39.5 / 40.8 / 40.8, 120.3, 283.1; prefill 4,606 / 4,859 / 5,324. Both
 answer the chats cleanly; the texts differ after 26-221 characters (the NVFP4 kernels round differently).
@@ -98,8 +110,8 @@ MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the
 | `--spec mtp --deterministic --spec-k 3` | 54.9 / 62.7-62.9 / 60.8-61.3 | 130.7 / 130.8 | 269.4 / 269.6 | 3,751 / 3,753 | 4,274 / 4,275 | 3,969 / 3,973 | 2.3 / 2.0 / 2.0 |
 | vLLM, 2 draft tokens | 54.3 / 65.8 / 60.4 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 | about 2.0 |
 
-- With 8 or more sequences decoding, the adaptive depth stops drafting, so 16 users run at the speed without it.
-  A fixed `--spec-k 3` keeps drafting there and gains 2%.
+- On 2026-12-09, with 8 or more sequences decoding, the adaptive depth stopped drafting, so 16 users ran at the speed
+  without it. On one GB10 it now keeps drafting there (#1374): 299.4 in the rerun above.
 - The head's prompt take-in costs 1-4% of prefill. `--deterministic` adds its ~200 ms admission hold to every first
   token, which is most of its lower 8K number.
 - Greedy text with drafting differs from the text without it. With the adaptive depth it also differs from run to
