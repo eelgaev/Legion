@@ -5575,7 +5575,10 @@ impl Model {
         // before the routed experts, on the compute stream; a join before the routed experts
         // brings the side stream back (it keeps the router's nodes and input allocated until
         // then). The same kernels, so the same bits.
+        // Steps of 1-3 tokens only: at 4-8 (`--exact-f32-rows`) the side stream cost an RTX 40
+        // ~4% at 4 users (#1371).
         if let Some((ids, wts)) = routed
+            && n <= router_mv::MAX_TOKENS
             && router_mv::side()
             && fused.is_none()
             && !df
@@ -6031,7 +6034,7 @@ impl Model {
                     let sh = q8_group::swiglu_down(ctx, ws[0], ws[1], down, h, il);
                     let g = match gate_logit {
                         Some(g) => g,
-                        None => self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq)?,
+                        None => self.shexp_gate_logit(ctx, il, h, hq)?,
                     };
                     return Ok((sh, g));
                 }
@@ -6067,9 +6070,28 @@ impl Model {
         let sh = self.lmm(ctx, il, "ffn_down_shexp.weight", sh)?;
         let g = match gate_logit {
             Some(g) => g,
-            None => self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq)?,
+            None => self.shexp_gate_logit(ctx, il, h, hq)?,
         };
         Ok((sh, g))
+    }
+
+    /// Layer `il`'s shared-expert gate logits `ffn_gate_inp_shexp · h` (`hq`: `h` quantized for
+    /// its projections). Steps of 4-8 tokens under `--exact-f32-rows` (#1371) take
+    /// [`router_mv::f32_mv`], a 1-token step's bits; others ggml's matmul.
+    fn shexp_gate_logit<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+        hq: Option<shared_q8::Shared<'a>>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        match self
+            .plain_weight(il, "ffn_gate_inp_shexp.weight")
+            .filter(|&w| router_mv::f32_mv_takes(w, h))
+        {
+            Some(w) => Ok(router_mv::f32_mv(ctx, w, h)),
+            None => self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq),
+        }
     }
 
     /// For [`Self::shexp`] of a prompt step (#1183): where its gate and up are a
