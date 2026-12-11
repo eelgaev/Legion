@@ -745,6 +745,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
         mtp_sparse_head: cfg.mtp_sparse_head,
+        glm_hc_f32: cfg.glm_hc_f32,
     }
 }
 
@@ -1410,6 +1411,9 @@ pub struct LmConfig {
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
     /// then not loaded ([`crate::hf::dense_fp8::left_out`]).
     pub dense_fp8_prompt: bool,
+    /// `--glm-hc-f32`: a GLM-5.3-Flash checkpoint's hyper-connection mixer rows widened to F32
+    /// at load ([`crate::hf::OpenOptions::glm_hc_f32`]).
+    pub glm_hc_f32: bool,
     /// Where the routed experts live and the VRAM expert cache (see [`crate::residency`]).
     pub residency: crate::residency::ResidencyConfig,
     /// GPUs to split the layers over (CUDA0, CUDA1, ...; one pipeline stage each).
@@ -1885,6 +1889,7 @@ impl LmConfig {
             nvfp4_a4: crate::model::core::Nvfp4A4::Off,
             dense_fp8: false,
             dense_fp8_prompt: false,
+            glm_hc_f32: false,
             residency: Default::default(),
             gpus: 1,
             tp: 1,

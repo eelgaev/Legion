@@ -236,11 +236,14 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
             &s("post_attention_layernorm.weight"),
         )?;
         for hc in ["hc_attn", "hc_ffn"] {
-            b.direct(
-                &d(&format!("{hc}_fn.weight")),
-                &s(&format!("{hc}_fn")),
-                None,
-            )?;
+            let (name, src) = (d(&format!("{hc}_fn.weight")), s(&format!("{hc}_fn")));
+            // `--glm-hc-f32` (#1382): the mixer rows widened to F32 (exactly), which decode
+            // steps' few-token mix kernels take; as shipped (BF16) they take the generic loop.
+            if b.glm_hc_f32 {
+                widen(b, &name, &src)?;
+            } else {
+                b.direct(&name, &src, None)?;
+            }
             widen(
                 b,
                 &d(&format!("{hc}_scale.weight")),

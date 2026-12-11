@@ -293,6 +293,15 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
+    /// GLM-5.3-Flash safetensors checkpoints: widen the hyper-connection mixers' rows (hc_attn_fn,
+    /// hc_ffn_fn; BF16 as shipped, 2 x 0.8 MB a layer) to F32 at load, exactly. Decode and verify
+    /// steps of up to 8 tokens then take the few-token mix kernels (the tokens' warps in one
+    /// block, the weights read once), which read F32 rows only; BF16 rows take the generic
+    /// per-row loop (~47 us a call on a GB10, 90 calls a step). The same bits as without the
+    /// flag (the values are the same and every kernel sums them in the same order); about
+    /// 70 MB more memory. Other models ignore it.
+    #[arg(long)]
+    pub glm_hc_f32: bool,
     /// Where a MoE model's routed experts live with --device cuda: `auto` (VRAM if they fit,
     /// else pinned host memory on the GPU's NUMA node with the hottest cached in VRAM, or read
     /// in place where VRAM is the same memory), `device`, `host` (read in place, no cache) or
@@ -2344,6 +2353,7 @@ pub async fn run(
                 nvfp4_a4: e.model.nvfp4_a4,
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
+                glm_hc_f32: e.model.glm_hc_f32,
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,

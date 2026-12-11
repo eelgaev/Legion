@@ -77,6 +77,10 @@ pub struct OpenOptions {
     /// through its shipped indexer (sparse, as Qwen4-35B-A3B's head GGUF runs it) instead of
     /// densely ([`qwen4::build_mtp`]). Only the drafts can change.
     pub mtp_sparse_head: bool,
+    /// `--glm-hc-f32`: a `glm5_next` checkpoint's hyper-connection mixer rows (`hc_*_fn`, BF16
+    /// as shipped) widened to F32 at load, exactly ([`glm5next`]). Other architectures ignore
+    /// it.
+    pub glm_hc_f32: bool,
 }
 
 /// Opens the checkpoint in `dir` as a synthetic GGUF model.
@@ -102,6 +106,7 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         b.modelopt = nvfp4::ModelOpt::detect(&b.ckpt, &config, opts.fp8).map_err(err)?;
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
+    b.glm_hc_f32 = opts.glm_hc_f32;
     b.dense_fp8_on = opts.dense_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
     match model_type.as_str() {
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
@@ -189,6 +194,8 @@ pub(crate) struct Builder {
     dense_fp8_on: bool,
     /// [`OpenOptions::mtp_sparse_head`].
     mtp_sparse_head: bool,
+    /// [`OpenOptions::glm_hc_f32`].
+    glm_hc_f32: bool,
     /// `--dense-fp8`: the model's own layers (which get copies) and its MTP layers (which do
     /// not, [`dense_fp8::takes_trunk`]), set by the architecture's build.
     dense_fp8_layers: Option<(u64, u64)>,
@@ -221,6 +228,7 @@ impl Builder {
             mtp_nvfp4: false,
             dense_fp8_on: false,
             mtp_sparse_head: false,
+            glm_hc_f32: false,
             dense_fp8_layers: None,
             dense_fp8_skipped: 0,
             dense_fp8_names: Vec::new(),
