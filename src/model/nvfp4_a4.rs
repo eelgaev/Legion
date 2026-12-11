@@ -805,6 +805,44 @@ pub fn mul_mat_id_act<'a>(
     scale: Option<Tensor<'a>>,
     act: Act,
 ) -> Tensor<'a> {
+    mul_mat_id_node(ctx, w, x, ids, scale, act, false)
+}
+
+/// [`mul_mat_id_act`] of the result `x` (`[k, n_used, n_tok]`) of a [`swiglu_id_quantized`]
+/// node, reading the codes, scales and decode scales that node left instead of quantizing
+/// `x` (#1375): the same bits.
+pub fn mul_mat_id_quantized<'a>(
+    ctx: &'a Context,
+    w: Tensor<'a>,
+    x: Tensor<'a>,
+    ids: Tensor<'a>,
+    scale: Option<Tensor<'a>>,
+    act: Act,
+) -> Tensor<'a> {
+    // SAFETY: a tensor of `ctx`; its view source, if any, too.
+    let quantized = unsafe {
+        let t = &*x.raw();
+        !t.view_src.is_null()
+            && t.view_offs == 0
+            && crate::ggml::op_of(t.view_src).is_some_and(|op| std::ptr::eq(op, &A4_SWIGLU_ID))
+            && external_params(&*t.view_src)[3] == 1
+    };
+    assert!(
+        quantized && x.ne()[1] == ids.ne()[0] && x.ty() == types::BF16,
+        "NVFP4 W4A4 mul_mat_id: x is not a quantized SwiGLU's result"
+    );
+    mul_mat_id_node(ctx, w, x, ids, scale, act, true)
+}
+
+fn mul_mat_id_node<'a>(
+    ctx: &'a Context,
+    w: Tensor<'a>,
+    x: Tensor<'a>,
+    ids: Tensor<'a>,
+    scale: Option<Tensor<'a>>,
+    act: Act,
+    quantized: bool,
+) -> Tensor<'a> {
     assert!(
         super::nvfp4_mm::supports(w),
         "unsupported NVFP4 experts {:?}",
@@ -849,7 +887,7 @@ pub fn mul_mat_id_act<'a>(
         ty,
         [(total / esize) as i64, 1, 1, 1],
         &args,
-        &[scale.is_some() as i32, act_code(act)],
+        &[scale.is_some() as i32, act_code(act), quantized as i32],
     );
     ctx.view_3d(
         node,
@@ -1191,6 +1229,48 @@ pub fn swiglu_id_out<'a>(
     su: Option<Tensor<'a>>,
     bf16: bool,
 ) -> Tensor<'a> {
+    swiglu_id_node(ctx, wg, wu, x, ids, (sg, su), bf16, false)
+}
+
+/// Where a node of [`swiglu_id_quantized`] keeps its rows quantized for the down GEMM, after
+/// its BF16 rows (`out` bytes): the codes, scales and decode scales of `pairs` rows of `m`, as
+/// [`layout`] lays them out; and the end of that part.
+fn rows_quant_at(out: usize, pairs: i64, m: i64) -> ([usize; 3], usize) {
+    let base = out.div_ceil(256) * 256;
+    let ([codes, scales, dec, end], _) = layout(0, pairs, m, 0);
+    ([base + codes, base + scales, base + dec], base + end)
+}
+
+/// [`swiglu_id_out`] with BF16 outputs, which the node also leaves quantized for the down
+/// matmul (#1375): [`mul_mat_id_quantized`] of its result reads those codes instead of
+/// quantizing the rows itself. The activation-stationary gate/up GEMM
+/// ([`set_gateup_stationary`]) quantizes each pair's row as soon as it is whole; elsewhere the
+/// node quantizes its rows after the GEMM. Either way the codes, scales and decode scales of
+/// the quantizer on the BF16 rows: the bits of [`swiglu_id_out`] then [`mul_mat_id_act`].
+#[allow(clippy::too_many_arguments)]
+pub fn swiglu_id_quantized<'a>(
+    ctx: &'a Context,
+    wg: Tensor<'a>,
+    wu: Tensor<'a>,
+    x: Tensor<'a>,
+    ids: Tensor<'a>,
+    sg: Option<Tensor<'a>>,
+    su: Option<Tensor<'a>>,
+) -> Tensor<'a> {
+    swiglu_id_node(ctx, wg, wu, x, ids, (sg, su), true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swiglu_id_node<'a>(
+    ctx: &'a Context,
+    wg: Tensor<'a>,
+    wu: Tensor<'a>,
+    x: Tensor<'a>,
+    ids: Tensor<'a>,
+    (sg, su): (Option<Tensor<'a>>, Option<Tensor<'a>>),
+    bf16: bool,
+    quant: bool,
+) -> Tensor<'a> {
     assert!(
         super::nvfp4_mm::supports(wg)
             && super::nvfp4_mm::supports(wu)
@@ -1206,6 +1286,10 @@ pub fn swiglu_id_out<'a>(
     assert_eq!(
         xk, k,
         "NVFP4 W4A4 SwiGLU experts: x rows of {xk} for k = {k}"
+    );
+    assert!(
+        !quant || m % 64 == 0,
+        "NVFP4 W4A4 SwiGLU experts: quantized rows of {m}"
     );
     assert!(
         (n_x == 1 || n_x == n_used) && xt == n_tok,
@@ -1237,7 +1321,11 @@ pub fn swiglu_id_out<'a>(
     } else {
         (types::F32, 4)
     };
-    let (_, total) = layout((m * n_used * n_tok) as usize * esize, n_x * n_tok, k, plan);
+    let mut out = (m * n_used * n_tok) as usize * esize;
+    if quant {
+        out = rows_quant_at(out, n_used * n_tok, m).1;
+    }
+    let (_, total) = layout(out, n_x * n_tok, k, plan);
     let mut args = vec![wg, wu, x, ids];
     args.extend(sg);
     args.extend(su);
@@ -1246,7 +1334,12 @@ pub fn swiglu_id_out<'a>(
         ty,
         [total.div_ceil(esize) as i64, 1, 1, 1],
         &args,
-        &[sg.is_some() as i32, su.is_some() as i32, bf16 as i32],
+        &[
+            sg.is_some() as i32,
+            su.is_some() as i32,
+            bf16 as i32,
+            quant as i32,
+        ],
     );
     ctx.view_3d(
         node,
@@ -1670,6 +1763,30 @@ pub fn set_expert_stationary(on: bool) {
     EXPERT_STATIONARY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The activation-stationary grouped GEMM's 32-token tile for the fused gate/up GEMM
+/// (`legion_nvfp4_a4_gemm_launch`'s `LEGION_NVFP4_A4_STAT | 2`; a plain GEMM takes [`STAT_4`]'s
+/// tile), also for [`force_tokens_tile`]; bits 12-14 the bench's variants.
+#[doc(hidden)]
+pub const STAT_2: i32 = 0x802;
+
+static GATEUP_STATIONARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `legion serve --nvfp4-a4-gateup-stationary` (#1375; off by default): the routed experts'
+/// fused gate/up W4A4 GEMMs that take the 64-token two-CTA tile in steps of 128+ pairs per
+/// expert run as [`STAT_2`] instead where it fits: 32-pair token tiles whose activations stay
+/// in shared memory while the CTA walks all of the expert's row tiles, with room for three
+/// weight stages of four blocks. The same sums in the same order, so the same bits. With BF16
+/// rows ([`gateup_stationary`]) the down matmul's input comes quantized from that kernel.
+pub fn set_gateup_stationary(on: bool) {
+    GATEUP_STATIONARY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_gateup_stationary`] is on: the routed experts' BF16 SwiGLU rows then go
+/// through [`swiglu_id_quantized`] and [`mul_mat_id_quantized`].
+pub fn gateup_stationary() -> bool {
+    GATEUP_STATIONARY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Launches every dense TMA-fed W4A4 GEMM (token tile 8) from now on with tile `variant`
 /// (`legion_nvfp4_a4`'s `variant`: 1 the kernel before #1133 r12, 2 to 5 one tile; bits 8-9 a
 /// probe of tiles 2 and 4, whose outputs are not the GEMM's), or the default choice for 0:
@@ -1819,6 +1936,11 @@ mod cuda {
         res: *const f32,
         unread_skips: i32,
         variant: i32,
+        qq: *mut u8,
+        qs: *mut u8,
+        qd: *mut f32,
+        q_ld: i64,
+        s_ld: i64,
     }
 
     unsafe extern "C" {
@@ -2009,6 +2131,11 @@ mod cuda {
             res: std::ptr::null(),
             unread_skips: 0,
             variant: dense_variant(),
+            qq: std::ptr::null_mut(),
+            qs: std::ptr::null_mut(),
+            qd: std::ptr::null_mut(),
+            q_ld: 0,
+            s_ld: 0,
         }
     }
 
@@ -2449,41 +2576,66 @@ mod cuda {
         // SAFETY: a node made by `mul_mat_id_act` or `mul_mat_id_weighted`, tensors in device
         // memory of the stream's device.
         let (w, x, ids) = unsafe { (&*dst.src[0], &*dst.src[1], &*dst.src[2]) };
+        let [_, _, quantized, ..] = external_params(dst);
+        let given = if quantized != 0 {
+            // The rows a `swiglu_id_quantized` node left quantized (`rows_quant_at`): x is its
+            // result, at the start of the node.
+            let (k, pairs) = (x.ne[0], x.ne[1] * x.ne[2]);
+            let ([codes, scales, dec], _) = rows_quant_at((k * pairs) as usize * 2, pairs, k);
+            let base = x.data as *const u8;
+            // SAFETY: offsets inside that node (`swiglu_id_node` sized it).
+            Some(unsafe {
+                (
+                    base.add(codes),
+                    base.add(scales),
+                    base.add(dec) as *const f32,
+                )
+            })
+        } else {
+            None
+        };
         grouped_on(
             dst,
             (w, None),
-            x,
+            (x, given),
             ids,
             (scale, std::ptr::null()),
             act,
-            out,
-            out_bytes,
+            (out, out_bytes, None),
             pw,
             stream,
         )
+        .map(|_| ())
     }
 
+    /// Quantized rows: codes, scales, decode scales (`legion_nvfp4_a4`'s `xq`, `xs`, `xd`).
+    type Rows = (*const u8, *const u8, *const f32);
+
     /// [`grouped`] on given tensors: experts `w.0` (and the SwiGLU's up experts `w.1`, scales
-    /// `scales.1`), activations `x`, `ids`.
+    /// `scales.1`), activations `x.0` (or their quantized rows `x.1`), `ids`; the output at
+    /// `out.0`, the node's scratch after `out.1` bytes, and `out.2`: where a BF16 SwiGLU's rows
+    /// go quantized too (`legion_nvfp4_a4`'s `qq`). Whether the GEMM stored those.
     #[allow(clippy::too_many_arguments)]
     fn grouped_on(
         dst: &ffi::ggml_tensor,
         w: (&ffi::ggml_tensor, Option<&ffi::ggml_tensor>),
-        x: &ffi::ggml_tensor,
+        (x, given): (&ffi::ggml_tensor, Option<Rows>),
         ids: &ffi::ggml_tensor,
         scales: (*const f32, *const f32),
         act: i32,
-        out: *mut c_void,
-        out_bytes: usize,
+        (out, out_bytes, qrows): (*mut c_void, usize, Option<Rows>),
         pw: *const f32,
         stream: *mut c_void,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let (w, w2) = w;
         let (scale, scale2) = scales;
         let (k, m, n_expert) = (w.ne[0], w.ne[1], w.ne[2]);
         let (n_used, n_tok) = (ids.ne[0], ids.ne[1]);
         let n_x = x.ne[1];
-        let xq = quantize(dst, x, k, n_x * n_tok, out_bytes, stream)?;
+        let xq = match given {
+            Some(rows) => rows,
+            None => quantize(dst, x, k, n_x * n_tok, out_bytes, stream)?,
+        };
         let ([.., plan_at], _) = layout(out_bytes, n_x * n_tok, k, 0);
         // SAFETY: the plan's I32s follow the scratch in the node (see `layout`).
         let plan = unsafe { (dst.data as *mut u8).add(plan_at) } as *mut i32;
@@ -2533,7 +2685,7 @@ mod cuda {
             p.pw = pw;
             // SAFETY: parameters checked above; the node's stream.
             match unsafe { legion_nvfp4_a4_mv_launch(&p, nt, rt, kw, stream) } {
-                0 => return Ok(()),
+                0 => return Ok(false),
                 -1 => {} // weights the kernel cannot copy: the GEMM below
                 e => return Err(format!("nvfp4 a4 mv: CUDA error {e}")),
             }
@@ -2570,12 +2722,35 @@ mod cuda {
             // and it ran 15% slower than the two-CTA tile on the GB10 (#1375).
             // SAFETY: parameters checked above; the node's stream.
             match unsafe { legion_nvfp4_a4_gemm_launch(&p, STAT_4, stream) } {
-                0 => return Ok(()),
+                0 => return Ok(false),
                 -1 => {}
                 e => return Err(format!("nvfp4 a4 stationary: CUDA error {e}")),
             }
         }
-        launch(&p, nt, stream)
+        let stat32 = |nt: i32| (nt & !0x7000) == STAT_2;
+        if let Some((q, s, d)) = qrows.filter(|_| w2.is_some() && act == 2) {
+            (p.qq, p.qs, p.qd) = (q as *mut u8, s as *mut u8, d as *mut f32);
+            (p.q_ld, p.s_ld) = q_strides(m);
+        }
+        if nt == TWO_CTAS_4
+            && w2.is_some()
+            && per >= STAT_MIN_PER
+            && GATEUP_STATIONARY.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // The fused gate/up GEMM on 32-token activation-stationary tiles, where they fit;
+            // with `qrows` it quantizes the rows for the down GEMM too.
+            // SAFETY: parameters checked above; the node's stream.
+            match unsafe { legion_nvfp4_a4_gemm_launch(&p, STAT_2, stream) } {
+                0 => return Ok(!p.qq.is_null()),
+                -1 => {}
+                e => return Err(format!("nvfp4 a4 stationary: CUDA error {e}")),
+            }
+        }
+        if !stat32(nt) || w2.is_none() {
+            p.qq = std::ptr::null_mut();
+        }
+        // A forced 32-token stationary SwiGLU tile ran (or the launch fails).
+        launch(&p, nt, stream).map(|_| !p.qq.is_null())
     }
 
     pub(super) unsafe fn mul_mat_id(
@@ -2595,28 +2770,69 @@ mod cuda {
         dst: &ffi::ggml_tensor,
         stream: *mut c_void,
     ) -> Result<(), String> {
-        let [has_g, has_u, bf16, ..] = external_params(dst);
-        // SAFETY: a node made by `swiglu_id_out`, tensors in device memory of the stream's
+        let [has_g, has_u, bf16, quant, ..] = external_params(dst);
+        // SAFETY: a node made by `swiglu_id_node`, tensors in device memory of the stream's
         // device.
         let (wg, wu, x, ids) = unsafe { (&*dst.src[0], &*dst.src[1], &*dst.src[2], &*dst.src[3]) };
         let esize = if bf16 != 0 { 2 } else { 4 };
-        let out = (wg.ne[1] * ids.ne[0] * ids.ne[1]) as usize * esize;
+        let (m, pairs) = (wg.ne[1], ids.ne[0] * ids.ne[1]);
+        let mut out = (m * pairs) as usize * esize;
+        let mut qrows = None;
+        if quant != 0 {
+            // The rows quantized for the down GEMM after the BF16 rows (`rows_quant_at`), the
+            // node's scratch after them.
+            let ([codes, scales, dec], end) = rows_quant_at(out, pairs, m);
+            let base = dst.data as *const u8;
+            // SAFETY: offsets inside the node (`swiglu_id_node` sized it).
+            qrows = Some(unsafe {
+                (
+                    base.add(codes),
+                    base.add(scales),
+                    base.add(dec) as *const f32,
+                )
+            });
+            out = end;
+        }
         let scales = (
             scale_ptr(dst, has_g, 4),
             scale_ptr(dst, has_u, 4 + has_g as usize),
         );
-        grouped_on(
+        let fused = grouped_on(
             dst,
             (wg, Some(wu)),
-            x,
+            (x, None),
             ids,
             scales,
             if bf16 != 0 { 2 } else { 0 },
-            dst.data,
-            out,
+            (dst.data, out, qrows),
             std::ptr::null(),
             stream,
-        )
+        )?;
+        let Some((q, s, d)) = qrows.filter(|_| !fused) else {
+            return Ok(());
+        };
+        // The kernel that ran stored only the BF16 rows: quantize them as the down GEMM would.
+        let (q_ld, s_ld) = q_strides(m);
+        // SAFETY: the node's BF16 rows and its quantized part (`rows_quant_at`).
+        let code = unsafe {
+            legion_nvfp4_a4_quant_launch(
+                dst.data as *const c_void,
+                1,
+                m,
+                m,
+                pairs,
+                q as *mut u8,
+                q_ld,
+                s as *mut u8,
+                s_ld,
+                d as *mut f32,
+                stream,
+            )
+        };
+        if code != 0 {
+            return Err(format!("nvfp4 a4 quant: CUDA error {code}"));
+        }
+        Ok(())
     }
 
     pub(super) unsafe fn mul_mat_id_weighted(

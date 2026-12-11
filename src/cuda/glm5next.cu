@@ -433,6 +433,93 @@ __global__ void __launch_bounds__(128) linear_mv_bf16(const Lin p) {
     bf16_store<N>(p, r, i, lane, acc);
 }
 
+// ---- BF16 GEMV of short rows (#1382 r4) ----
+// Rows of 128, 256 or 512 values (GLM-5.3-Flash NVFP4's KDA ssm_f_b / ssm_g_b, 4096 rows of 128;
+// the MLA's per-head k_b, 512 of 256, and v_b, 256 of 512) have 4, 8 or 16 blocks of 32: in
+// linear_mv_bf16 / linear_mv_bf16x a warp a row leaves 28, 24 or 16 of its lanes idle, and at 8
+// tokens each row's warp reads all 8 tokens' x again (~32 us for a 1 MB ssm_f_b). Here a warp takes
+// 32 / LPR rows, LPR = k / 32 lanes a row (lane b of a row its block b, linear_mv's lane b), the
+// block's x once in shared memory. Each lane sums its block as linear_mv's lane does (the halves'
+// 16-FMA chains added to 0), then the row's lanes meet in linear_mv's warp_sum: its steps at
+// offsets of LPR and above add the idle lanes' zeros (kept: __fadd_rn), the lower ones the same
+// partners in the same order. The same bits as linear_mv_bf16 / linear_mv_bf16x.
+constexpr int BF16S_T = 8;  // most tokens
+// Fewest tokens: at 1 token on two DGX Sparks (GLM-5.3-Flash NVFP4, no drafter) decode was ~2%
+// slower than on linear_mv_bf16, so 1-4 tokens keep the kernels before; 8-row verify steps gained.
+constexpr int BF16S_MIN = 5;
+
+template <int LPR>
+__global__ void __launch_bounds__(128) linear_mv_bf16_short(const Lin p) {
+    __shared__ float4 xs[BF16S_T * LPR * 8];
+    const int lane = threadIdx.x % 32, b = lane % LPR;
+    const int64_t r = (int64_t) blockIdx.x * (128 / LPR) + threadIdx.x / LPR, i = blockIdx.y;
+    const bool act = r < p.m;
+    // the weights (no kernel writes them) before the wait for the kernel ahead
+    const uint4 * row = (const uint4 *) (p.w + (act ? r : 0) * p.w_nb1 + i * p.w_nb2) + 4 * b;
+    uint4 wq[4];
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        wq[c] = act ? __ldcs(row + c) : make_uint4(0, 0, 0, 0);
+    }
+    pdl_wait();
+    const int nt = (int) p.n;
+    for (int c = threadIdx.x; c < nt * LPR * 8; c += 128) {
+        const int t = c / (LPR * 8), f = c % (LPR * 8);
+        xs[c] = __ldg((const float4 *) (p.x + i * p.x_nbi + t * p.x_nbt) + f);
+    }
+    __syncthreads();
+    float v[2][16];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        const uint32_t w[8] = {wq[2 * h].x,     wq[2 * h].y,     wq[2 * h].z,     wq[2 * h].w,
+                               wq[2 * h + 1].x, wq[2 * h + 1].y, wq[2 * h + 1].z, wq[2 * h + 1].w};
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            v[h][2 * j] = bf16f((uint16_t) (w[j] & 0xFFFF));
+            v[h][2 * j + 1] = bf16f((uint16_t) (w[j] >> 16));
+        }
+    }
+    const float sc = act ? lin_scale(p, r) : 0.0f;
+#pragma unroll
+    for (int t = 0; t < BF16S_T; t++) {
+        if (t >= nt) {
+            break;
+        }
+        float acc = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const float4 * x4 = xs + (t * LPR + b) * 8 + 4 * h;
+            float x[16];
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const float4 f = x4[q];
+                x[4 * q] = f.x;
+                x[4 * q + 1] = f.y;
+                x[4 * q + 2] = f.z;
+                x[4 * q + 3] = f.w;
+            }
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                s += v[h][j] * x[j];
+            }
+            acc += s;
+        }
+        // warp_sum's steps: offsets LPR..16 add an idle lane's +0, the rest the row's lanes
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            if (o >= LPR) {
+                acc = __fadd_rn(acc, 0.0f);
+            } else {
+                acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+            }
+        }
+        if (act && b == 0) {
+            p.dst[(t * p.h + i) * p.m + r] = acc * sc;
+        }
+    }
+}
+
 // ---- BF16 decode GEMV with x staged once per block (#560 r8) ----
 // linear_mv_bf16 at 2-8 tokens reads x from L1 in float4s, lane L 128 bytes from lane L + 1: each
 // warp load touches 32 lines, every line comes in 8 loads a token a step, and the block's 4 warps
@@ -785,6 +872,12 @@ constexpr int64_t LIN_F32_SPLIT_ROWS = 4096;
 // reads conflict free), and then each warp sums a row exactly as linear_mv_f32's warp does: the
 // same lanes, blocks, FMA chains and warp_sum (the same bits). The first weights of each warp's
 // row are loaded before the wait for the kernel ahead (weights, which no kernel writes).
+//
+// #1382 r4: 5-8 tokens (a DFlash verify step's rows) in chunks of N tokens: each chunk's x rows
+// in shared memory, then every row's sums of those tokens, as before. A row of up to
+// 32 * LIN_F32_U blocks (4096 values, the routers) stays in registers for every chunk, so the
+// weights are still read once; each token's sums are the ones a single chunk gives it (the same
+// bits as linear_mv_f32_split, which took these steps: ~2.5x the time at 8 tokens).
 constexpr int LIN_XS_F4 = 9;  // float4s a 32-value block takes in shared memory
 
 template <int N>
@@ -806,66 +899,74 @@ __global__ void __launch_bounds__(256) linear_mv_f32_xs(const Lin p) {
     }
     pdl_wait();
     const int64_t c8 = nb * 8;
-    for (int64_t c = threadIdx.x; c < p.n * c8; c += blockDim.x) {
-        const int64_t t = c / c8, o = c % c8;
-        lin_xs[(t * nb + o / 8) * LIN_XS_F4 + o % 8] = __ldg((const float4 *) (p.x + t * p.x_nbt) + o);
-    }
-    __syncthreads();
-    if (!live) {
-        return;
-    }
-    float acc[N];
+    // Whether the registers hold the whole row (one round of blocks): later chunks reuse them.
+    const bool one_round = nb <= 32 * LIN_F32_U;
+    for (int t0 = 0; t0 < p.n; t0 += N) {
+        const int nt = p.n - t0 < N ? p.n - t0 : N;
+        if (t0 > 0) {
+            __syncthreads();  // every warp is done with the chunk before
+        }
+        for (int64_t c = threadIdx.x; c < nt * c8; c += blockDim.x) {
+            const int64_t t = c / c8, o = c % c8;
+            lin_xs[(t * nb + o / 8) * LIN_XS_F4 + o % 8] = __ldg((const float4 *) (p.x + (t0 + t) * p.x_nbt) + o);
+        }
+        __syncthreads();
+        if (!live) {
+            continue;
+        }
+        float acc[N];
 #pragma unroll
-    for (int t = 0; t < N; t++) {
-        acc[t] = 0.0f;
-    }
-    for (int64_t b0 = lane; b0 < nb; b0 += 32 * LIN_F32_U) {
-        if (b0 != lane) {
+        for (int t = 0; t < N; t++) {
+            acc[t] = 0.0f;
+        }
+        for (int64_t b0 = lane; b0 < nb; b0 += 32 * LIN_F32_U) {
+            if (b0 != lane || (t0 > 0 && !one_round)) {
+#pragma unroll
+                for (int u = 0; u < LIN_F32_U; u++) {
+                    const int64_t b = b0 + 32 * u;
+#pragma unroll
+                    for (int q = 0; q < 8; q++) {
+                        w[u][q] = b < nb ? __ldg(row + b * 8 + q) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
+                }
+            }
 #pragma unroll
             for (int u = 0; u < LIN_F32_U; u++) {
                 const int64_t b = b0 + 32 * u;
-#pragma unroll
-                for (int q = 0; q < 8; q++) {
-                    w[u][q] = b < nb ? __ldg(row + b * 8 + q) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (b >= nb) {
+                    break;
                 }
-            }
-        }
 #pragma unroll
-        for (int u = 0; u < LIN_F32_U; u++) {
-            const int64_t b = b0 + 32 * u;
-            if (b >= nb) {
-                break;
-            }
+                for (int h = 0; h < 2; h++) {
+                    const float v[16] = {w[u][4 * h].x,     w[u][4 * h].y,     w[u][4 * h].z,     w[u][4 * h].w,
+                                         w[u][4 * h + 1].x, w[u][4 * h + 1].y, w[u][4 * h + 1].z, w[u][4 * h + 1].w,
+                                         w[u][4 * h + 2].x, w[u][4 * h + 2].y, w[u][4 * h + 2].z, w[u][4 * h + 2].w,
+                                         w[u][4 * h + 3].x, w[u][4 * h + 3].y, w[u][4 * h + 3].z, w[u][4 * h + 3].w};
 #pragma unroll
-            for (int h = 0; h < 2; h++) {
-                const float v[16] = {w[u][4 * h].x,     w[u][4 * h].y,     w[u][4 * h].z,     w[u][4 * h].w,
-                                     w[u][4 * h + 1].x, w[u][4 * h + 1].y, w[u][4 * h + 1].z, w[u][4 * h + 1].w,
-                                     w[u][4 * h + 2].x, w[u][4 * h + 2].y, w[u][4 * h + 2].z, w[u][4 * h + 2].w,
-                                     w[u][4 * h + 3].x, w[u][4 * h + 3].y, w[u][4 * h + 3].z, w[u][4 * h + 3].w};
+                    for (int t = 0; t < N; t++) {
+                        if (t < nt) {
+                            const float4 * xq = lin_xs + (t * nb + b) * LIN_XS_F4 + 4 * h;
+                            const float4 x0 = xq[0], x1 = xq[1], x2 = xq[2], x3 = xq[3];
+                            const float x[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
+                                                 x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+                            float s = 0.0f;
 #pragma unroll
-                for (int t = 0; t < N; t++) {
-                    if (t < p.n) {
-                        const float4 * xq = lin_xs + (t * nb + b) * LIN_XS_F4 + 4 * h;
-                        const float4 x0 = xq[0], x1 = xq[1], x2 = xq[2], x3 = xq[3];
-                        const float x[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
-                                             x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
-                        float s = 0.0f;
-#pragma unroll
-                        for (int j = 0; j < 16; j++) {
-                            s += v[j] * x[j];
+                            for (int j = 0; j < 16; j++) {
+                                s += v[j] * x[j];
+                            }
+                            acc[t] += s;
                         }
-                        acc[t] += s;
                     }
                 }
             }
         }
-    }
-    const float sc = lin_scale(p, r);
+        const float sc = lin_scale(p, r);
 #pragma unroll
-    for (int t = 0; t < N; t++) {
-        const float s = warp_sum(acc[t]);
-        if (lane == 0 && t < p.n) {
-            p.dst[t * p.m + r] = s * sc;
+        for (int t = 0; t < N; t++) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0 && t < nt) {
+                p.dst[(t0 + t) * p.m + r] = s * sc;
+            }
         }
     }
 }
@@ -2297,7 +2398,19 @@ int launch_linear(const A & a, cudaStream_t st) {
         // under 2048 values (and 9+ tokens), 4 tokens a stage 2 deep otherwise, one weight step
         // ahead at 5-8 tokens. Rows of 256-511 values at 2 tokens stay on linear_mv_bf16 (one step
         // a row: the staging latency is not hidden there).
-        if (p.n >= 2 && a.params[6] >= 2 && !(p.n == 2 && p.k < 512)) {
+        // Rows of 128, 256 or 512 values at 5-8 tokens (#1382 r4, DFlash verify steps):
+        // linear_mv_bf16_short, several rows a warp.
+        const int lpr = p.k == 128 ? 4 : p.k == 256 ? 8 : p.k == 512 ? 16 : 0;
+        if (lpr && p.n >= BF16S_MIN && p.n <= BF16S_T) {
+            const dim3 gs((unsigned) ((p.m + 128 / lpr - 1) / (128 / lpr)), (unsigned) p.h);
+            if (lpr == 4) {
+                launch_pdl(linear_mv_bf16_short<4>, gs, 128, 0, st, p);
+            } else if (lpr == 8) {
+                launch_pdl(linear_mv_bf16_short<8>, gs, 128, 0, st, p);
+            } else {
+                launch_pdl(linear_mv_bf16_short<16>, gs, 128, 0, st, p);
+            }
+        } else if (p.n >= 2 && a.params[6] >= 2 && !(p.n == 2 && p.k < 512)) {
             if (p.k < 2048 || p.n > 8) {
                 launch_bf16x<2, 2, 3>(p, grid, st);
             } else if (p.n > 4) {
@@ -2319,16 +2432,17 @@ int launch_linear(const A & a, cudaStream_t st) {
     } else if (p.n <= 8 && wt == T_Q5_K) {
         const dim3 grid((unsigned) ((p.m + 3) / 4), (unsigned) p.h);
         launch_pdl(linear_mv<8, true>, grid, 128,0, st, p);
-    } else if (p.n >= 2 && p.n <= 4 && wt == T_F32 && (a.params[7] & 1) && p.h == 1 && x16 &&
-               lin_xs_bytes(p.k, p.n) <= LIN_XS_MAX) {
+    } else if (p.n >= 2 && p.n <= 8 && wt == T_F32 && (a.params[7] & 1) && p.h == 1 && x16 &&
+               lin_xs_bytes(p.k, p.n < 4 ? p.n : 4) <= LIN_XS_MAX) {
         // params[7] bit 0 for F32 weights (ops::small_mv, #1172 r4): linear_mv_f32_xs, a warp a
         // row, as many rows a block as fill the SMs once (one block an SM: its x copy); from 2
-        // tokens (at 1 the router's split kernel is faster: 30 vs 35 us on a GB10)
+        // tokens (at 1 the router's split kernel is faster: 30 vs 35 us on a GB10); 5-8 tokens
+        // (#1382 r4, DFlash verify steps) 4 at a time.
         const int sms = lin_sms();
         const int64_t per = (p.m + sms - 1) / sms;
         const int warps = per > 8 ? 8 : per < 1 ? 1 : (int) per;
         const unsigned g = (unsigned) ((p.m + warps - 1) / warps);
-        const int smem = (int) lin_xs_bytes(p.k, p.n);
+        const int smem = (int) lin_xs_bytes(p.k, p.n < 4 ? p.n : 4);
         void (*k)(const Lin) = p.n == 1 ? &linear_mv_f32_xs<1> : p.n == 2 ? &linear_mv_f32_xs<2> : &linear_mv_f32_xs<4>;
         // the device's limit (lin_xs_limit), not this launch's size: a graph exec keeps the limit
         // the function had when it was made, and updating one made at a smaller size with a
@@ -3007,7 +3121,9 @@ __device__ __forceinline__ void hc_mix_tok_row(const A & a, int64_t r, int64_t t
     }
 }
 
-__global__ void __launch_bounds__(128) hc_mix_tok_kernel(const A a) {
+// Up to 8 tokens (#1382 r4: a DFlash verify step's 5-8 rows too; each warp is one token's block
+// of hc_mix_split_kernel whatever the block size).
+__global__ void __launch_bounds__(256) hc_mix_tok_kernel(const A a) {
     const int64_t r = blockIdx.x / HC_MIX_W;
     const int64_t t = threadIdx.x / 32;
     if (r == 0) {
@@ -5143,7 +5259,7 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                 }
                 const dim3 grid((unsigned) ((2 + hc) * hc * HC_MIX_W), (unsigned) a.src_ne[0][2]);
                 // params[6] bit 2 (ops::small_mv, #1172 r4): the tokens' warps in one block
-                if ((a.params[6] & 4) && a.src_ne[0][2] <= 4 && e * hc == HC_SPLIT_UW * 32 * HC_MIX_W &&
+                if ((a.params[6] & 4) && a.src_ne[0][2] <= 8 && e * hc == HC_SPLIT_UW * 32 * HC_MIX_W &&
                     (int64_t) ((uintptr_t) a.src[1]) % 4 == 0) {
                     launch_pdl(hc_mix_tok_kernel, dim3(grid.x), 32 * (int) a.src_ne[0][2], 0, st, a);
                     tok = true;

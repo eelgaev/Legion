@@ -27,7 +27,7 @@ pub mod hc;
 mod hc_chain;
 pub mod hc_down;
 pub(crate) use hc_chain::lo_act_scale;
-pub use hc_chain::set_hc_chain;
+pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
 mod hc_mix16;
 pub mod hc_mv1;
 pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf16};
@@ -1192,17 +1192,35 @@ impl Model {
     ) -> Result<Tensor<'a>, ModelError> {
         let hc = &self.qwen4().hc;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
+        let scale = 1.0 / hc.n as f32;
         let lo = match lo {
-            Some(lo) => lo,
-            // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860).
+            Some(lo) => hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?)),
+            // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860), with
+            // the gate's scale and SiLU in its epilogue where `lo_act` would run that kernel:
+            // its bits, one launch per mixer less (#1375).
+            None if dense_mv::takes_small(&[w("down")?], xn)
+                && w("down")?.ty() == types::BF16
+                && dense_mv::chain_count(&[w("down")?], xn) == Some(0)
+                && hc_chain::lo_act_on_gpu(hc_chain::on_gpu(w("up")?)) =>
+            {
+                dense_mv::mul_mat_act(ctx, w("down")?, xn, scale)
+            }
             None if dense_mv::takes_small(&[w("down")?], xn) => {
-                dense_mv::mul_mat(ctx, &[w("down")?], xn)[0]
+                let lo = dense_mv::mul_mat(ctx, &[w("down")?], xn)[0];
+                hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?))
             }
             // Steps of 9-255 tokens of Q8_0 on a GB10: ggml's MMQ bits, no fixup launch (#836).
-            None if q8_mmq::takes(w("down")?, xn) => q8_mmq::mul_mat(ctx, w("down")?, xn),
-            None => ctx.mul_mat(w("down")?, xn),
+            None if q8_mmq::takes(w("down")?, xn) => {
+                let lo = q8_mmq::mul_mat(ctx, w("down")?, xn);
+                hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?))
+            }
+            None => hc_chain::lo_act(
+                ctx,
+                ctx.mul_mat(w("down")?, xn),
+                scale,
+                hc_chain::on_gpu(w("up")?),
+            ),
         };
-        let lo = hc_chain::lo_act(ctx, lo, 1.0 / hc.n as f32, hc_chain::on_gpu(w("up")?));
         self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
     }
 
@@ -1505,6 +1523,27 @@ impl Model {
             return Ok((p.res, mixed, p.inject));
         }
         let res = f32_streams(res);
+        // A small step on a GPU where the small-step op does not take the mixer (BF16 mixers
+        // without --hc-mix-bf16): the combine and the norm `hc_mix` makes after it as one op
+        // with their bits (#1375), then the rest of `hc_mix`'s chain as it makes it.
+        if let Some((out, inject)) = pending
+            && res.ne()[2] <= hc::MAX_TOKENS
+            && !hc::fits(res, norm, down, up, Some(inj))
+            && hc_chain::rms_mul_fits(res, norm, hc_chain::on_gpu(norm))
+            && hc_chain::combine_rms_fits(out, res, inject, norm, hc_chain::on_gpu(up))
+        {
+            let [e, hc_n, n, _] = res.ne();
+            let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
+            let xn = ctx.reshape_2d(xn, e * hc_n, n);
+            // (`--hc-inject-mv`: the inject matmul on Legion's kernel, ggml's mmvf arithmetic.)
+            let inject = if hc_chain::inject_mv_fits(inj, xn, hc_chain::on_gpu(inj)) {
+                hc_chain::inject_mv(ctx, inj, xn)
+            } else {
+                ctx.mul_mat(inj, xn)
+            };
+            let mixed = self.hc_mix_tail(ctx, xn, None, prefix, true, n)?;
+            return Ok((res, mixed, inject));
+        }
         let res = match pending {
             Some((out, inject)) => self.hc_combine(ctx, res, out, inject, hc_chain::on_gpu(up)),
             None => res,

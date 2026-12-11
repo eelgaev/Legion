@@ -16,7 +16,20 @@ enum Op {
     LoAct,
     Combine,
     RmsMul,
+    /// [`combine_rms`]'s normed streams (ggml's: the combine, then the norm of its result).
+    CombineRms,
+    /// [`combine_rms`]'s new streams.
+    CombineRmsStreams,
 }
+
+/// Every op [`case`] builds.
+const OPS: [Op; 5] = [
+    Op::LoAct,
+    Op::Combine,
+    Op::RmsMul,
+    Op::CombineRms,
+    Op::CombineRmsStreams,
+];
 
 /// `op` as this module's node (`ours`) or ggml's ops on `backend`, `e` columns, 4 streams, `n`
 /// tokens (for [`Op::LoAct`] `e · n` values): the result's bytes. The streams of
@@ -62,6 +75,22 @@ fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
                 ctx.mul(ctx.rms_norm(x, 1e-6), ctx.reshape_2d(g, e, hc))
             }
         }
+        Op::CombineRms | Op::CombineRmsStreams => {
+            let res = ctx.view_3d(a, [e, hc, n], [e as usize * 4, (e * hc) as usize * 4], 0);
+            let inj = ctx.cont(c);
+            let (streams, xn) = if ours {
+                combine_rms(&ctx, b, res, inj, g, 1e-6)
+            } else {
+                let w = ctx.scale(ctx.sigmoid(ctx.scale(inj, 1.0 / hc as f32)), 2.0);
+                let s = ctx.hc_post(b, res, w);
+                (s, ctx.mul(ctx.rms_norm(s, 1e-6), ctx.reshape_2d(g, e, hc)))
+            };
+            if matches!(op, Op::CombineRms) {
+                xn
+            } else {
+                streams
+            }
+        }
     };
     let out = ctx.cont(y).as_output();
     let mut graph = ctx.new_graph(64);
@@ -73,6 +102,7 @@ fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
         Op::LoAct => (false, true, false, false),
         Op::Combine => (true, true, true, false),
         Op::RmsMul => (true, false, false, true),
+        Op::CombineRms | Op::CombineRmsStreams => (true, true, true, true),
     };
     if uses_a {
         a.set_f32(&noise((e * hc * 2 * n) as usize, 71));
@@ -110,7 +140,7 @@ fn floats(b: &[u8]) -> Vec<f32> {
 fn cpu_ops_are_ggml_ops() {
     let mut cpu = Backend::cpu().unwrap();
     cpu.set_threads(4);
-    for op in [Op::LoAct, Op::Combine, Op::RmsMul] {
+    for op in OPS {
         for (e, n) in [(256, 1), (2560, 3), (96, 9)] {
             let (a, b) = (
                 floats(&case(&mut cpu, op, true, e, n)),
@@ -202,7 +232,7 @@ fn cuda_ops_are_ggml_ops_bit_for_bit() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    for op in [Op::LoAct, Op::Combine, Op::RmsMul] {
+    for op in OPS {
         for (e, n) in [
             (2560, 1),
             (2560, 3),
@@ -219,6 +249,170 @@ fn cuda_ops_are_ggml_ops_bit_for_bit() {
                 .filter(|(a, b)| a != b)
                 .count();
             assert_eq!(diff, 0, "{op:?} {e}x{n}: {diff} values moved");
+        }
+    }
+}
+
+/// The mixer's down matmul with the gate activation in its epilogue
+/// ([`crate::model::dense_mv::mul_mat_act`], #1375) and the two ops it replaces (`ours` false:
+/// the matmul, then [`lo_act_op`]), BF16 `[k, m]` weights and `n` tokens: the result's bytes.
+fn down_act_case(backend: &mut Backend, ours: bool, k: i64, m: i64, n: i64) -> Vec<u8> {
+    use crate::model::dense_mv;
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+    let w = ctx.new_tensor(types::BF16, &[k, m]).as_input();
+    let y = if ours {
+        dense_mv::mul_mat_act(&ctx, w, x, 0.25)
+    } else {
+        lo_act_op(&ctx, dense_mv::mul_mat(&ctx, &[w], x)[0], 0.25)
+    };
+    let out = ctx.cont(y).as_output();
+    let mut graph = ctx.new_graph(32);
+    graph.expand(out);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(
+        &noise((k * n) as usize, 81)
+            .iter()
+            .map(|v| 4.0 * v)
+            .collect::<Vec<_>>(),
+    );
+    let bf16: Vec<u8> = noise((k * m) as usize, 82)
+        .iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_ne_bytes())
+        .collect();
+    w.set_bytes(&bf16);
+    backend.compute(&graph).unwrap();
+    out.bytes()
+}
+
+#[test]
+fn cpu_down_act_is_down_then_act() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for (k, m, n) in [(256, 64, 2), (512, 32, 9)] {
+        let (a, b) = (
+            down_act_case(&mut cpu, true, k, m, n),
+            down_act_case(&mut cpu, false, k, m, n),
+        );
+        assert_eq!(a, b, "{k}x{m}, {n} tokens");
+    }
+}
+
+/// On a GPU where the dense op runs, the down matmul with the activation in its epilogue gives
+/// the bits of the matmul then the activation kernel, at Qwen4-35B-A3B's mixer shape (8,192 x
+/// 256) and qwen4exp's (10,240 x 320), 2-16 tokens.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_down_act_is_down_then_act_bit_for_bit() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    if !crate::model::dense_mv::device_supported() {
+        eprintln!("dense_mv: not supported on this GPU, skipped");
+        return;
+    }
+    for (k, m) in [(8192, 256), (10240, 320)] {
+        for n in 2..=16 {
+            let ours = down_act_case(&mut gpu, true, k, m, n);
+            let two = down_act_case(&mut gpu, false, k, m, n);
+            let diff = ours
+                .chunks(4)
+                .zip(two.chunks(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(diff, 0, "{k}x{m}, {n} tokens: {diff} values moved");
+        }
+    }
+}
+
+#[test]
+fn mmvf_threads_is_ggmls_choice() {
+    // Qwen4-35B-A3B's and qwen4exp's mixer widths (4 x 2,048 and 4 x 2,560) take 256 threads.
+    assert_eq!(mmvf_threads(8192), 256);
+    assert_eq!(mmvf_threads(10240), 256);
+    assert_eq!(mmvf_threads(64), 32);
+    // 448 values: 224 threads run one pair each, 256 too, so the first (224) stays.
+    assert_eq!(mmvf_threads(448), 224);
+}
+
+#[test]
+fn inject_mv_is_opt_in() {
+    let ctx = Context::new(16, 16);
+    let w = ctx.new_tensor(types::F32, &[8192, 4]);
+    let xn = ctx.new_tensor(types::F32, &[8192, 4]);
+    assert!(!INJECT_MV.load(Ordering::Relaxed));
+    assert!(!inject_mv_fits(w, xn, true));
+}
+
+/// The inject op (`ours`) or ggml's `mul_mat` of F32 `[k, 4]` weights and `n` tokens: the
+/// result's bytes.
+fn inject_case(backend: &mut Backend, ours: bool, k: i64, n: i64) -> Vec<u8> {
+    let ctx = Context::new(32, 32);
+    let w = ctx.new_tensor(types::F32, &[k, 4]).as_input();
+    let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+    let y = if ours {
+        inject_mv(&ctx, w, x)
+    } else {
+        ctx.mul_mat(w, x)
+    };
+    let out = ctx.cont(y).as_output();
+    let mut graph = ctx.new_graph(32);
+    graph.expand(out);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    w.set_f32(&noise((k * 4) as usize, 91));
+    x.set_f32(&noise((k * n) as usize, 92));
+    backend.compute(&graph).unwrap();
+    out.bytes()
+}
+
+#[test]
+fn cpu_inject_mv_is_the_matmul() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for n in [2, 5, 8] {
+        let a = floats(&inject_case(&mut cpu, true, 8192, n));
+        let b = floats(&inject_case(&mut cpu, false, 8192, n));
+        for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
+                "{n} tokens, value {i}: {a} vs {b}"
+            );
+        }
+    }
+}
+
+/// On a GPU the inject op gives ggml-cuda's bits where ggml-cuda runs `mul_mat_vec_f` (1-3
+/// tokens on tensor-core GPUs), and runs at 4-8 tokens (cuBLAS's TF32 there: close, not equal).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_inject_mv_is_ggmls_mmvf() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for k in [8192, 10240] {
+        for n in 1..=8 {
+            let ours = inject_case(&mut gpu, true, k, n);
+            let ggml = inject_case(&mut gpu, false, k, n);
+            if n <= 3 {
+                assert_eq!(ours, ggml, "k {k}, {n} tokens");
+            } else {
+                for (a, b) in floats(&ours).iter().zip(&floats(&ggml)) {
+                    assert!(
+                        (a - b).abs() <= 1e-2 * (1.0 + b.abs()),
+                        "k {k}, {n} tokens: {a} vs {b}"
+                    );
+                }
+            }
         }
     }
 }

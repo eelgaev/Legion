@@ -963,6 +963,12 @@ impl Linear {
             use crate::model::nvfp4_a4;
             // BF16 per-pair rows here too (#1375): the SwiGLU's outputs (the down GEMM's
             // quantization reads them) and the down GEMM's, most of the bytes either writes.
+            if bf16_rows && nvfp4_a4::gateup_stationary() && m % 64 == 0 {
+                // The SwiGLU leaves its rows quantized for the down GEMM (#1375): the same bits.
+                let act = nvfp4_a4::swiglu_id_quantized(ctx, gate.1, up.1, x, ids, gate.2, up.2);
+                let rows = nvfp4_a4::mul_mat_id_quantized(ctx, down.1, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(rows, types::F32));
+            }
             let act = nvfp4_a4::swiglu_id_out(ctx, gate.1, up.1, x, ids, gate.2, up.2, bf16_rows);
             if bf16_rows {
                 let rows = nvfp4_a4::mul_mat_id_act(ctx, down.1, act, ids, down.2, Act::Bf16);

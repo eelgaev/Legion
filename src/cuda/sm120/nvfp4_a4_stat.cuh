@@ -26,6 +26,12 @@
 // side by side). Every output takes the same MMAs in the same k order and the same epilogue
 // arithmetic: the same bits as nvfp4_a4_gemm's grouped tiles.
 //
+// The fused gate/up GEMM takes the 32-pair tile (LEGION_NVFP4_A4_STAT | 2): its activations
+// take 36 KiB at k 2048 and leave room for three 18 KiB weight stages. With p.qq it also
+// quantizes each pair's finished BF16 row for the down GEMM (a4a_quant_rows) once the tile's
+// last row tile is stored. REG (bench variants): 64 pairs with the activations in registers
+// (a4a_reg_mma), faster at 16K-token steps, slower at 4K ones (fewer, longer tiles).
+//
 // STG (BF16 outputs, act 2): each warp's outputs go through a small piece of shared memory, one
 // n8 token tile at a time, and leave as 16-byte stores of whole runs of a token's rows (32 or 64
 // bytes) instead of the MMA layout's 2-byte stores (8 rows of a token per 16 bytes, four tokens
@@ -108,7 +114,147 @@ __device__ __forceinline__ void a4a_epilogue_b16(const legion_nvfp4_a4 & p, cons
 }
 #endif
 
-template <int NT, int KB, int ST, bool GLU, bool PF, bool STG>
+#ifdef LEGION_FP4_MMA
+// The finished BF16 rows of a token tile's pairs (dst at d_off) quantized for the down GEMM
+// (p.qq, see legion_nvfp4_a4), a warp per row, as nvfp4_a4_quant<__nv_bfloat16> does: the
+// row's amax (a max is the same in any order), then quant_row. The caller orders the other
+// warps' stores of the rows before it (a barrier).
+__device__ __forceinline__ void a4a_quant_rows(const legion_nvfp4_a4 & p, const int64_t * d_off, int n_tok, int warp,
+                                               int warps, int lane) {
+    for (int i = warp; i < n_tok; i += warps) {
+        const __nv_bfloat16 * xr = (const __nv_bfloat16 *) p.dst + d_off[i];
+        float amax = 0.0f;
+        for (int64_t c = lane * 8; c < p.m; c += 32 * 8) {
+            float v[8];
+            load8(xr + c, v);
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                amax = fmaxf(amax, fabsf(v[j]));
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        }
+        quant_row(xr, amax, p.m, d_off[i] / p.m, p.qq, p.q_ld, p.qs, p.s_ld, p.qd, lane, 32);
+    }
+}
+#endif
+
+#ifdef LEGION_FP4_MMA
+// nvfp4_a4_grouped_stat's MMA warps for REG (the SwiGLU, act 2, k = 64 * NB): warp w takes the
+// tokens 8w .. 8w + 7 of each token tile, loads their B fragments (lane g, t: token g's code
+// words t and t + 4 of each block, as ldmatrix gives them) and scale words for the whole k into
+// registers once, then multiplies every stage's 128 weight rows (gate rows 0-63, up rows 64-127)
+// by them: the same MMAs in the same k order as nvfp4_a4_gemm's, and a4a_epilogue_b16's
+// arithmetic, so the same bits. Outputs leave through this warp's piece of shared memory as
+// 16-byte stores of a token's 64 rows.
+template <int KB, int ST, int NB>
+__device__ __forceinline__ void a4a_reg_mma(const legion_nvfp4_a4 & p, unsigned char * smem, uint64_t * full,
+                                            uint64_t * empty, uint64_t * meta_full, uint64_t * meta_empty,
+                                            float (*x_dec)[64], int64_t (*d_off)[64], int32_t (*x_rows)[64],
+                                            int32_t (*info)[2], int warp, int lane) {
+    using namespace a4a;
+    using namespace legion_tma;
+    constexpr int LDW = ldw<KB>(), STAGE = BM * LDW, STEPS = NB / KB, LDS = BM / 2 + 8;
+    static_assert(NB % KB == 0 && WARPS * 8 == 64, "whole stages, 64 tokens");
+    const int g = lane / 4, t = lane % 4;
+    __nv_bfloat16 * ostage = (__nv_bfloat16 *) (smem + ST * STAGE) + warp * 8 * LDS;
+    __nv_bfloat16 * dst = (__nv_bfloat16 *) p.dst;
+    uint32_t bq[NB][2], bs[NB];
+    int64_t gstep = 0;
+    for (int it = 0;; it++) {
+        const int slot = it & 1;
+        bar_wait(meta_full + slot, (uint32_t) (it >> 1) & 1);
+        const int e = info[slot][0];
+        if (e < 0) {
+            break;
+        }
+        const int n_tok = info[slot][1];
+        const float sc = p.scale ? p.scale[e] : 1.0f;
+        const float sc2 = p.scale2 ? p.scale2[e] : 1.0f;
+        const bool live = warp * 8 < n_tok;
+        const int xr = x_rows[slot][warp * 8 + g];  // -1 past the tile's tokens: zeros
+        const uint8_t * xq = p.xq + (int64_t) (xr < 0 ? 0 : xr) * p.xq_ld + t * 4;
+        const uint8_t * xs = p.xs + (int64_t) (xr < 0 ? 0 : xr) * p.xs_ld;
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            bq[b][0] = xr >= 0 ? *(const uint32_t *) (xq + b * 32) : 0u;
+            bq[b][1] = xr >= 0 ? *(const uint32_t *) (xq + b * 32 + 16) : 0u;
+            bs[b] = xr >= 0 ? *(const uint32_t *) (xs + b * 4) : 0u;
+        }
+        for (int rt = 0; rt < p.tiles_m; rt++) {
+            const int64_t m0 = (int64_t) rt * (BM / 2);
+            float acc[8][4];
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+#pragma unroll
+                for (int v = 0; v < 4; v++) acc[i][v] = 0.0f;
+#pragma unroll
+            for (int s = 0; s < STEPS; s++) {
+                const int stage = (int) ((gstep + s) % ST);
+                bar_wait(full + stage, (uint32_t) ((gstep + s) / ST) & 1);
+                const unsigned char * st = smem + stage * STAGE;
+                if (live) {
+#pragma unroll
+                    for (int b = 0; b < KB; b++)
+#pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            const unsigned char * r = st + (i * 16 + g) * LDW + b * 36 + 4 + t * 4;
+                            uint32_t a[4];
+                            a[0] = *(const uint32_t *) r;
+                            a[1] = *(const uint32_t *) (r + 8 * LDW);
+                            a[2] = *(const uint32_t *) (r + 16);
+                            a[3] = *(const uint32_t *) (r + 8 * LDW + 16);
+                            const uint32_t sa = *(const uint32_t *) (st + (i * 16 + g + (t % 2) * 8) * LDW + b * 36);
+                            mma_fp4(acc[i], a, bq[s * KB + b][0], bq[s * KB + b][1], sa, bs[s * KB + b]);
+                        }
+                }
+                __syncwarp();
+                if (lane == 0) {
+                    bar_arrive(empty + stage);
+                }
+            }
+            gstep += STEPS;
+            if (live) {
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int v = 0; v < 4; v++) {
+                        const int r = i * 16 + g + (v / 2) * 8, tl = t * 2 + v % 2, tk = warp * 8 + tl;
+                        // As a4a_epilogue_b16's (ggml-cuda's silu, then its mul).
+                        const float gate = acc[i][v] * sc * x_dec[slot][tk];
+                        const float up = acc[i + 4][v] * sc2 * x_dec[slot][tk];
+                        ostage[tl * LDS + r] = __float2bfloat16_rn(gate / (1.0f + expf(-gate)) * up);
+                    }
+                __syncwarp();
+                for (int c = lane; c < 64; c += 32) {
+                    const int tl = c / 8, q = c % 8, tk = warp * 8 + tl;
+                    if (tk < n_tok) {
+                        *(uint4 *) (dst + d_off[slot][tk] + m0 + q * 8) = *(const uint4 *) (ostage + tl * LDS + q * 8);
+                    }
+                }
+                __syncwarp();
+            }
+        }
+        if (p.qq) {
+            // The tile's pairs' rows are whole now: quantize them for the down GEMM.
+            asm volatile("bar.sync 1, %0;\n" ::"n"(WARPS * 32) : "memory");
+            a4a_quant_rows(p, d_off[slot], n_tok, warp, WARPS, lane);
+        }
+        __syncwarp();
+        if (lane == 0) {
+            bar_arrive(meta_empty + slot);
+        }
+    }
+}
+#endif
+
+// REG (the SwiGLU, BF16 out, k = 64 * NB only): the MMA warps keep a token tile's activations in
+// registers instead of shared memory, each warp 8 tokens (all its B fragments and scale words
+// for the whole k) and all 128 weight rows of every stage, so the tile is 64 tokens and the
+// shared memory holds only weight stages (and STG's pieces).
+template <int NT, int KB, int ST, bool GLU, bool PF, bool STG, bool REG = false, int NB = 32>
 __global__ void __launch_bounds__(a4a::threads<KB>(), 1)
     nvfp4_a4_grouped_stat(const legion_nvfp4_a4 p, const __grid_constant__ a4a::Maps maps) {
 #ifdef LEGION_FP4_MMA
@@ -267,6 +413,10 @@ __global__ void __launch_bounds__(a4a::threads<KB>(), 1)
         return;
     }
 
+    if constexpr (REG) {
+        static_assert(GLU && STG && BN == 64, "REG: the SwiGLU's 64-token tile, staged stores");
+        a4a_reg_mma<KB, ST, NB>(p, smem, full, empty, meta_full, meta_empty, x_dec, d_off, x_rows, info, warp, lane);
+    } else {
     // The MMA warps: 4 over the weight rows x 2 over the tokens.
     const int g = lane / 4, t = lane % 4, wm = warp / WN, wn = warp % WN;
     auto a_base = [&](int i) { return GLU ? i * (BM / 2) + wm * 16 : wm * 16 * MI + i * 16; };
@@ -390,11 +540,17 @@ __global__ void __launch_bounds__(a4a::threads<KB>(), 1)
                                                       g, t);
             }
         }
+        if (GLU && p.qq && p.act == 2) {
+            // The tile's pairs' rows are whole now: quantize them for the down GEMM.
+            asm volatile("bar.sync 1, %0;\n" ::"n"(WARPS * 32) : "memory");
+            a4a_quant_rows(p, d_off[slot], n_tok, warp, WARPS, lane);
+        }
         __syncwarp();
         if (lane == 0) {
             bar_arrive(meta_empty + slot);
         }
     }
+    }  // REG
     // The plan's skipped pairs (ids of -1; nvfp4_a4_gemm's CTAs past the last tile): zeros, the
     // pairs split over the CTAs, unless nothing reads them (#1176).
     const int routed = p.plan[p.n_expert];
@@ -422,7 +578,9 @@ __global__ void __launch_bounds__(a4a::threads<KB>(), 1)
 // launched). STG only for BF16 outputs (act 2) of whole row tiles (m % 64 or 128 == 0); a
 // launch that asks for it otherwise takes the plain epilogue. One CTA per SM (or per token tile
 // when there are fewer).
-template <int NT, int KB, int ST, bool PF, bool STG> int grouped_stat(const legion_nvfp4_a4 & p0, cudaStream_t st) {
+// REG: a4a_reg_mma's register-resident tile (the SwiGLU only, BF16 out, k 2048, whole row tiles).
+template <int NT, int KB, int ST, bool PF, bool STG, bool REG = false>
+int grouped_stat(const legion_nvfp4_a4 & p0, cudaStream_t st) {
     legion_nvfp4_a4 p = p0;
     const uint64_t bases = (uint64_t) (uintptr_t) p.w | (uint64_t) (uintptr_t) p.w2 | (uint64_t) p.w_ld;
     if (!p.plan || p.k % 256 != 0 || bases % 16 != 0 || p.w_e != p.m * p.w_ld || p.m <= 0 || p.n_expert <= 0 ||
@@ -431,8 +589,16 @@ template <int NT, int KB, int ST, bool PF, bool STG> int grouped_stat(const legi
         return -1;
     }
     const bool glu = p.w2 != nullptr;
+    if (p.qq && (!glu || p.act != 2 || p.m % 64 != 0 || ((uintptr_t) p.dst & 15) != 0)) {
+        return -1;  // quantized rows only from whole 16-byte-aligned BF16 rows of the SwiGLU
+    }
+    if (REG && (!glu || p.act != 2 || p.k != 32 * 64 || p.m % 64 != 0 || ((uintptr_t) p.dst & 15) != 0)) {
+        return -1;
+    }
     const int bm_out = glu ? a4a::BM / 2 : a4a::BM;
-    const int64_t smem = glu ? a4a::Geo<NT, KB, ST, true, STG>::smem(p.k) : a4a::Geo<NT, KB, ST, false, STG>::smem(p.k);
+    const int64_t smem = REG ? ST * a4a::BM * a4a::ldw<KB>() + a4a::WARPS * 8 * (a4a::BM / 2 + 8) * 2 + 128
+                         : glu ? a4a::Geo<NT, KB, ST, true, STG>::smem(p.k)
+                               : a4a::Geo<NT, KB, ST, false, STG>::smem(p.k);
     if (smem + 3 * 1024 > 99 * 1024) {
         return -1;  // + the static arrays
     }
@@ -467,7 +633,9 @@ template <int NT, int KB, int ST, bool PF, bool STG> int grouped_stat(const legi
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         kernel<<<grid, a4a::threads<KB>(), (size_t) smem, st>>>(p, maps);
     };
-    if (glu) {
+    if constexpr (REG) {
+        go(nvfp4_a4_grouped_stat<NT, KB, ST, true, PF, true, true>);
+    } else if (glu) {
         stg ? go(nvfp4_a4_grouped_stat<NT, KB, ST, true, PF, STG>) : go(nvfp4_a4_grouped_stat<NT, KB, ST, true, PF, false>);
     } else {
         stg ? go(nvfp4_a4_grouped_stat<NT, KB, ST, false, PF, STG>)
@@ -498,4 +666,24 @@ int grouped_stat_pick(const legion_nvfp4_a4 & p, int nt, cudaStream_t st) {
         return stg ? grouped_stat<4, 4, 3, true, true>(p, st) : grouped_stat<4, 4, 3, true, false>(p, st);
     }
     return stg ? grouped_stat<4, 4, 3, false, true>(p, st) : grouped_stat<4, 4, 3, false, false>(p, st);
+}
+
+// The SwiGLU's stationary tiles picked for LEGION_NVFP4_A4_STAT | 2. 0: 32 tokens, whose
+// activations take 36 KiB at k 2048, which leaves room for three 18 KiB TMA-fed weight stages
+// of 4 blocks (the 64-token tile fits only two 10 KiB ones); staged BF16 stores. Bits 12-14 of
+// nt (the bench): 1 the register-resident 64-token tile (REG, BF16 out) with four such
+// stages, 2 with three, 3 with six of 2 blocks, 4 with four and the L2 prefetch. A plain GEMM
+// takes LEGION_NVFP4_A4_STAT | 4's default tile.
+int grouped_stat_pick32(const legion_nvfp4_a4 & p, int nt, cudaStream_t st) {
+    if (!p.w2) {
+        return grouped_stat<4, 4, 3, true, true>(p, st);
+    }
+    switch (nt >> 12 & 7) {
+        case 0: return grouped_stat<2, 4, 3, false, true>(p, st);
+        case 1: return grouped_stat<4, 4, 4, false, true, true>(p, st);
+        case 2: return grouped_stat<4, 4, 3, false, true, true>(p, st);
+        case 3: return grouped_stat<4, 2, 6, false, true, true>(p, st);
+        case 4: return grouped_stat<4, 4, 4, true, true, true>(p, st);
+        default: return -1;
+    }
 }
