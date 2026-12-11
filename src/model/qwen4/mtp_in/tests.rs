@@ -40,6 +40,55 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 const EPS: f32 = 1e-6;
 const HC: i64 = 4;
 
+/// The head graph's `hnorm` of `h` (`[e · HC, n]`): one norm over a token's streams, as
+/// `[e, HC, n]`.
+fn hnorm<'a>(ctx: &'a Context, h: Tensor<'a>, gh: Tensor<'a>, e: i64, n: i64) -> Tensor<'a> {
+    ctx.reshape_3d(ctx.mul(ctx.rms_norm(h, EPS), gh), e, HC, n)
+}
+
+/// The CPU op's streams are normed together, not one by one: scaling one stream changes the
+/// others' values (a per-stream norm would leave them).
+#[test]
+fn hnorm_spans_the_streams() {
+    let mut backend = Backend::cpu().unwrap();
+    let (e, n) = (64, 2);
+    let ctx = Context::new(16, 16);
+    let input = |shape: &[i64]| ctx.new_tensor(types::F32, shape).as_input();
+    let tok = input(&[e, n]);
+    let h = input(&[e * HC, n]);
+    let ge = input(&[e]);
+    let gh = input(&[e * HC]);
+    let out = super::input(&ctx, tok, h, ge, gh, HC, EPS).as_output();
+    let mut graph = ctx.new_graph(16);
+    graph.expand(out);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    tok.set_f32(&noise((e * n) as usize, 7));
+    ge.set_f32(&vec![1.0; e as usize]);
+    gh.set_f32(&vec![1.0; (e * HC) as usize]);
+    let mut hv = noise((e * HC * n) as usize, 8);
+    let mut run = |hv: &[f32]| {
+        h.set_f32(hv);
+        backend.compute(&graph).unwrap();
+        out.to_f32()
+    };
+    let a = run(&hv);
+    // Stream 3 of every token ten times larger.
+    for t in 0..n as usize {
+        for v in &mut hv[(t * HC as usize + 3) * e as usize..(t * HC as usize + 4) * e as usize] {
+            *v *= 10.0;
+        }
+    }
+    let b = run(&hv);
+    // Stream 0's normed values (token 0, after its normed embedding) shrink.
+    let s0 = e as usize..2 * e as usize;
+    let (na, nb) = (
+        a[s0.clone()].iter().map(|v| v * v).sum::<f32>(),
+        b[s0].iter().map(|v| v * v).sum::<f32>(),
+    );
+    assert!(nb < 0.1 * na, "stream 0's norm {na} -> {nb}");
+}
+
 /// (op's output, chain's output) for `n` tokens of width `e`.
 fn run(backend: &mut Backend, e: i64, n: i64, seed: u64) -> (Vec<f32>, Vec<f32>) {
     let ctx = Context::new(64, 64);
@@ -49,10 +98,7 @@ fn run(backend: &mut Backend, e: i64, n: i64, seed: u64) -> (Vec<f32>, Vec<f32>)
     let ge = input(&[e]);
     let gh = input(&[e * HC]);
     // The chain as the head's graph builds it.
-    let hn = ctx.mul(
-        ctx.rms_norm(ctx.reshape_3d(h, e, HC, n), EPS),
-        ctx.reshape_2d(gh, e, HC),
-    );
+    let hn = hnorm(&ctx, h, gh, e, n);
     let en = ctx.mul(ctx.rms_norm(tok, EPS), ge);
     let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, HC, n, 1]);
     let ob = ctx.cont(ctx.concat(en, hn, 0)).as_output();
@@ -102,10 +148,7 @@ fn run_q8(backend: &mut Backend, chain: bool, e: i64, n: i64, rows: i64) -> [Vec
     let gh = input(&[e * HC]);
     let w = ctx.new_tensor(types::Q8_0, &[2 * e, rows]).as_input();
     let x = if chain {
-        let hn = ctx.mul(
-            ctx.rms_norm(ctx.reshape_3d(h, e, HC, n), EPS),
-            ctx.reshape_2d(gh, e, HC),
-        );
+        let hn = hnorm(&ctx, h, gh, e, n);
         let en = ctx.mul(ctx.rms_norm(tok, EPS), ge);
         let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, HC, n, 1]);
         ctx.cont(ctx.concat(en, hn, 0))

@@ -9887,6 +9887,8 @@ impl Worker {
                 tokens = n_tok,
                 seqs = decoding.len(),
                 commit_ms,
+                drafted = step_spec.drafted,
+                accepted = step_spec.accepted,
                 "verify step"
             );
             if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {

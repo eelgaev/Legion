@@ -2,6 +2,8 @@
 // eh_proj matmul's input [enorm(embedding) repeated per stream ; hnorm(h) per stream] in one
 // kernel instead of ggml's chain (rms_norm + mul of the embedding, repeat to the hc streams,
 // rms_norm + mul of the streams, concat): six nodes, four passes over [2e * hc, n] F32 tensors.
+// hnorm is one norm over a token's hc * e stream values (the checkpoint's pre_fc_norm_hidden),
+// then split back into the streams.
 //
 // Both norms are ggml-cuda's rms_norm_f32<1024> (rows of 1024 or more values): each of 1024
 // threads adds the squares of columns tid, tid + 1024, ... with FFMA, then warp_reduce_sum, the
@@ -109,15 +111,16 @@ __device__ __forceinline__ void q8_put(int8_t * xq, int64_t ncols, int64_t j, in
 // One block per token. Q: the output quantized (see above).
 template <bool Q>
 __global__ void __launch_bounds__(MI_THREADS) mtp_in_kernel(legion_mtp_in p) {
-    __shared__ float red[MI_HC + 1][32];
+    __shared__ float red[2][32];
     const int tid = threadIdx.x;
     const int64_t t = blockIdx.x;
     const int e = p.e;
     const float * tok = p.tok + t * p.tok_ld;
     const float * h = p.h + t * p.h_ld;
 
-    // The embedding's and each stream's sum of squares.
-    float s[MI_HC + 1];
+    // The embedding's sum of squares, and the streams' as one row of hc * e values (hnorm is
+    // one norm over all of them): each thread's columns in rms_norm_f32's order.
+    float s[2];
     {
         float acc = 0.0f;
         for (int col = tid; col < e; col += MI_THREADS) {
@@ -126,14 +129,13 @@ __global__ void __launch_bounds__(MI_THREADS) mtp_in_kernel(legion_mtp_in p) {
         }
         s[0] = acc;
     }
-#pragma unroll
-    for (int c = 0; c < MI_HC; c++) {
+    {
         float acc = 0.0f;
-        for (int col = tid; col < e; col += MI_THREADS) {
-            const float x = h[c * e + col];
+        for (int col = tid; col < MI_HC * e; col += MI_THREADS) {
+            const float x = h[col];
             acc = __fmaf_rn(x, x, acc);
         }
-        s[1 + c] = acc;
+        s[1] = acc;
     }
     block_sums(s, red);
 
@@ -161,9 +163,9 @@ __global__ void __launch_bounds__(MI_THREADS) mtp_in_kernel(legion_mtp_in p) {
             }
         }
     }
+    const float sc = rms_scale(s[1], MI_HC * e, p.eps);
 #pragma unroll
     for (int c = 0; c < MI_HC; c++) {
-        const float sc = rms_scale(s[1 + c], e, p.eps);
         for (int col = tid; col < e; col += MI_THREADS) {
             const float hn = __fmul_rn(__fmul_rn(sc, h[c * e + col]), p.gh[c * e + col]);
             if constexpr (Q) {

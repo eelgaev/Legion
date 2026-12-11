@@ -159,7 +159,8 @@ pub(super) fn why_not(
 /// `concat(repeat(rms_norm(tok) · ge, hc), rms_norm(h) · gh, 0)` for `n` tokens: `tok` (F32
 /// `[e, n]`, rows contiguous), the streams `h` (F32 `[e · hc, n]`, rows contiguous) and the
 /// gammas `ge` (`[e]`) and `gh` (`[e · hc]`, one `e` per stream). Returns F32 `[2e, hc, n]`:
-/// per token and stream, the normed embedding then the stream's norm.
+/// per token and stream, the normed embedding then the stream's values of the streams' norm
+/// (one RMS norm over a token's `e · hc` stream values).
 pub(super) fn input<'a>(
     ctx: &'a Context,
     tok: Tensor<'a>,
@@ -254,6 +255,8 @@ unsafe fn cpu_mtp_in(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             };
             let (tr, hr) = (row(tok, e), row(h, e * hc));
             let se = rms_scale(tr, eps);
+            // One norm over all the streams' values (see `build_mtp_qwen4`).
+            let sh = rms_scale(hr, eps);
             for c in 0..hc {
                 let o = if q8 {
                     col.as_mut_ptr()
@@ -261,7 +264,6 @@ unsafe fn cpu_mtp_in(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                     out.add((t * hc + c) * 2 * e)
                 };
                 let hs = &hr[c * e..(c + 1) * e];
-                let sh = rms_scale(hs, eps);
                 for i in 0..e {
                     *o.add(i) = (se * tr[i]) * *ge.add(i);
                     *o.add(e + i) = (sh * hs[i]) * *gh.add(c * e + i);

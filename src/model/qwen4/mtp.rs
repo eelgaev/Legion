@@ -194,9 +194,16 @@ impl Model {
             let cat = if fused {
                 super::mtp_in::input(ctx, tok, h, ge, gh, hc, hp.rms_eps)
             } else {
-                let hn = ctx.mul(
-                    ctx.rms_norm(ctx.reshape_3d(h, e, hc, n), hp.rms_eps),
-                    ctx.reshape_2d(gh, e, hc),
+                // One norm over all `e · hc` values of a token's streams, as the checkpoint's
+                // `pre_fc_norm_hidden` (a norm of width `hc · hidden_size`) runs in vLLM's and
+                // SGLang's Qwen4-Exp MTP (Apache-2.0); llama.cpp's `graph_mtp` norms each stream
+                // alone, which scales the streams apart wherever their sizes differ (the head's
+                // own output residual, fed back for drafts 2 and on).
+                let hn = ctx.reshape_3d(
+                    ctx.mul(ctx.rms_norm(h, hp.rms_eps), ctx.reshape_1d(gh, e * hc)),
+                    e,
+                    hc,
+                    n,
                 );
                 let en = ctx.mul(ctx.rms_norm(tok, hp.rms_eps), ge);
                 let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, hc, n, 1]);
