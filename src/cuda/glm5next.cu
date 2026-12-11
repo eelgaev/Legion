@@ -451,15 +451,30 @@ constexpr int BF16S_MIN = 5;
 template <int LPR>
 __global__ void __launch_bounds__(128) linear_mv_bf16_short(const Lin p) {
     __shared__ float4 xs[BF16S_T * LPR * 8];
-    const int lane = threadIdx.x % 32, b = lane % LPR;
+    // #1382 r5: the warp's rows (2 KB, contiguous: w_nb1 = 2 k) come in as linear_mv_bf16's step
+    // does, 128 consecutive uint4s (each load one contiguous 512 bytes), and reach the summing
+    // lane through shared memory (bf16_sw). Each lane loading its own 64 bytes (every load of the
+    // warp touching 16 lines) ran at about half linear_mv_bf16's bandwidth on a GB10.
+    __shared__ uint4 wsm[4][128];
+    const int lane = threadIdx.x % 32, b = lane % LPR, warp = threadIdx.x / 32;
     const int64_t r = (int64_t) blockIdx.x * (128 / LPR) + threadIdx.x / LPR, i = blockIdx.y;
     const bool act = r < p.m;
     // the weights (no kernel writes them) before the wait for the kernel ahead
-    const uint4 * row = (const uint4 *) (p.w + (act ? r : 0) * p.w_nb1 + i * p.w_nb2) + 4 * b;
+    const int64_t r0 = (int64_t) blockIdx.x * (128 / LPR) + warp * (32 / LPR);
+    const int64_t nq = r0 < p.m ? (p.m - r0 < 32 / LPR ? p.m - r0 : 32 / LPR) * LPR * 4 : 0;
+    const uint4 * wrows = (const uint4 *) (p.w + (r0 < p.m ? r0 : 0) * p.w_nb1 + i * p.w_nb2);
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        const int q = 32 * c + lane;
+        if (q < nq) {
+            wsm[warp][bf16_sw(q)] = __ldcs(wrows + q);
+        }
+    }
+    __syncwarp();
     uint4 wq[4];
 #pragma unroll
     for (int c = 0; c < 4; c++) {
-        wq[c] = act ? __ldcs(row + c) : make_uint4(0, 0, 0, 0);
+        wq[c] = act ? wsm[warp][bf16_sw(4 * lane + c)] : make_uint4(0, 0, 0, 0);
     }
     pdl_wait();
     const int nt = (int) p.n;
@@ -2400,8 +2415,9 @@ int launch_linear(const A & a, cudaStream_t st) {
         // a row: the staging latency is not hidden there).
         // Rows of 128, 256 or 512 values at 5-8 tokens (#1382 r4, DFlash verify steps):
         // linear_mv_bf16_short, several rows a warp.
-        const int lpr = p.k == 128 ? 4 : p.k == 256 ? 8 : p.k == 512 ? 16 : 0;
-        if (lpr && p.n >= BF16S_MIN && p.n <= BF16S_T) {
+        // params[6] 4 (a debug A/B, #1382 r5): from 1 token.
+        const int lpr = (p.k == 128 ? 4 : p.k == 256 ? 8 : p.k == 512 ? 16 : 0) * (p.w_nb1 == 2 * p.k);
+        if (lpr && p.n >= (a.params[6] == 4 ? 1 : BF16S_MIN) && p.n <= BF16S_T) {
             const dim3 gs((unsigned) ((p.m + 128 / lpr - 1) / (128 / lpr)), (unsigned) p.h);
             if (lpr == 4) {
                 launch_pdl(linear_mv_bf16_short<4>, gs, 128, 0, st, p);
@@ -3857,9 +3873,12 @@ __global__ void sigmoid_kernel(const float * x, float * out, int64_t n) {
 // gets the same values in the same order: the same bits. A 1,024-thread block a head is 64
 // blocks for Maya-S's 64 heads, two waves on the GB10's 48 SMs (one block an SM); 256-thread
 // blocks are one wave. The first block of a head stores the verify group's decays and beta.
+// PF (#1382 r5, params[3] 3: ROWS KD / 4 with it): token t + 1's q, k, decay, beta and v loads go
+// out before token t's sums, so a verify group's 5-8 tokens do not wait for a global load round
+// trip each, one after the other. The same values in the same order: the same bits.
 constexpr int KD = 128, KL = 8, KR = KD / KL;
 
-template <int ROWS>
+template <int ROWS, bool PF = false>
 __global__ void __launch_bounds__(ROWS * KL) kda_scan_kernel(const A a) {
     static_assert(KD % ROWS == 0 && ROWS * KL >= 2 * KD, "a block's threads cover q and k's norms");
     pdl_wait();
@@ -3883,18 +3902,39 @@ __global__ void __launch_bounds__(ROWS * KL) kda_scan_kernel(const A a) {
     }
     const float qscale = rsqrtf((float) KD);
     float * out = (float *) a.dst;
+    // PF: the next token's loads, in flight while this token's sums run
+    float pq = 0.0f, pk = 0.0f, pg = 0.0f, pb = 0.0f, pv = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const int64_t off = ((s * n_tok + t) * h + hd) * KD;
+        if (tid < KD) {
+            pq = q[off + tid];
+            pk = k[off + tid];
+            pg = ((const float *) (g + t * a.src_nb[3][2]))[tid];
+        }
+        pb = *(const float *) (beta + t * a.src_nb[4][1]);
+        pv = v[off + j];
+    };
+    if constexpr (PF) {
+        fetch(0);
+    }
     for (int64_t t = 0; t < n_tok; t++) {
         const int64_t col = s * n_tok + t, off = (col * h + hd) * KD;
         if (tid < KD) {
-            qs[tid] = q[off + tid];
-            ks[tid] = k[off + tid];
-            const float gv = ((const float *) (g + t * a.src_nb[3][2]))[tid];
+            qs[tid] = PF ? pq : q[off + tid];
+            ks[tid] = PF ? pk : k[off + tid];
+            const float gv = PF ? pg : ((const float *) (g + t * a.src_nb[3][2]))[tid];
             dec[tid] = expf(gv);
             if (verify && first) {
                 ((float *) ((char *) a.src[6] + s * a.src_nb[6][2] + t * a.src_nb[6][1]))[hd * KD + tid] = gv;
             }
         }
-        const float bt = *(const float *) (beta + t * a.src_nb[4][1]);
+        const float bt = PF ? pb : *(const float *) (beta + t * a.src_nb[4][1]);
+        const float vj = PF ? pv : v[off + j];
+        if constexpr (PF) {
+            if (t + 1 < n_tok) {
+                fetch(t + 1);
+            }
+        }
         if (verify && first && tid == 0) {
             ((float *) ((char *) a.src[7] + s * a.src_nb[7][2] + t * a.src_nb[7][1]))[hd] = bt;
         }
@@ -3920,7 +3960,7 @@ __global__ void __launch_bounds__(ROWS * KL) kda_scan_kernel(const A a) {
         kv += __shfl_xor_sync(0xffffffffu, kv, 1);
         kv += __shfl_xor_sync(0xffffffffu, kv, 2);
         kv += __shfl_xor_sync(0xffffffffu, kv, 4);
-        const float delta = (v[off + j] - kv) * bt;
+        const float delta = (vj - kv) * bt;
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < KR; r++) {
@@ -5336,6 +5376,9 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                 launch_pdl(kda_scan_rows_kernel,
                            dim3((unsigned) (a.ne[1] * (KD / KS_ROWS)), (unsigned) (a.ne[2] / a.params[0])), 32 * KS_W,
                            0, st, a);
+            } else if (a.params[3] == 3) {  // ops::kda_split (#1382 r5): 4 blocks a head, loads a token ahead
+                launch_pdl(kda_scan_kernel<KD / 4, true>,
+                           dim3((unsigned) (a.ne[1] * 4), (unsigned) (a.ne[2] / a.params[0])), KD / 4 * KL, 0, st, a);
             } else if (a.params[3] == 2) {  // ops::kda_split (#1172 r8): 4 blocks a head
                 launch_pdl(kda_scan_kernel<KD / 4>, dim3((unsigned) (a.ne[1] * 4), (unsigned) (a.ne[2] / a.params[0])),
                            KD / 4 * KL, 0, st, a);

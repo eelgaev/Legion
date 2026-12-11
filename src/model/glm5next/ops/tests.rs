@@ -778,7 +778,8 @@ fn bf16_gemv_takes_the_debug_switch() {
     assert_eq!(bf16_gemv_of(Some("1")), 1);
     assert_eq!(bf16_gemv_of(Some("2")), 2);
     assert_eq!(bf16_gemv_of(Some("3")), 3);
-    assert_eq!(bf16_gemv_of(Some("4")), BF16_GEMV_DEFAULT);
+    assert_eq!(bf16_gemv_of(Some("4")), 4);
+    assert_eq!(bf16_gemv_of(Some("5")), BF16_GEMV_DEFAULT);
     assert_eq!(bf16_gemv_of(Some("x")), BF16_GEMV_DEFAULT);
 }
 
@@ -813,7 +814,8 @@ fn kda_split_takes_the_debug_switch() {
     assert_eq!(kda_split_of(Some(" 0\n")), 0);
     assert_eq!(kda_split_of(Some("1")), 1);
     assert_eq!(kda_split_of(Some("2")), 2);
-    assert_eq!(kda_split_of(Some("3")), KDA_SPLIT_DEFAULT);
+    assert_eq!(kda_split_of(Some("3")), 3);
+    assert_eq!(kda_split_of(Some("4")), KDA_SPLIT_DEFAULT);
     assert_eq!(kda_split_of(Some("x")), KDA_SPLIT_DEFAULT);
 }
 
@@ -1720,7 +1722,8 @@ fn cuda_linear_f32_sums_like_linear_mv() {
 /// linear_mv_bf16_short, #1382 r4: KDA's ssm_f_b / ssm_g_b, MLA's per-head k_b / v_b) give
 /// linear_mv's bits: each lane's block as two 16-term FMA chains added to 0, the warp's
 /// butterfly sum over 32 lanes (the idle ones' zeros included), times the row scale; one matrix
-/// and per-head ones, rows that are not a whole block's.
+/// and per-head ones, rows that are not a whole block's. [`bf16_gemv`] 4 (#1382 r5) takes 1-4
+/// tokens on linear_mv_bf16_short too.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -1733,7 +1736,11 @@ fn cuda_linear_bf16_short_rows_sum_like_linear_mv() {
         .unwrap();
     set_gb10_linear(true);
     let bf = |v: f32| f32::from_bits(v.to_bits() & 0xFFFF_0000);
-    for k in [128usize, 256, 512] {
+    for (gemv, k) in [BF16_GEMV_DEFAULT, 4]
+        .into_iter()
+        .flat_map(|g| [128usize, 256, 512].map(|k| (g, k)))
+    {
+        set_bf16_gemv(gemv);
         for (m, h) in [(4096usize, 1usize), (37, 1), (136, 3)] {
             let w: Vec<f32> = noise(k * m * h, 70 + k as u64)
                 .iter()
@@ -1793,10 +1800,14 @@ fn cuda_linear_bf16_short_rows_sum_like_linear_mv() {
                 let diff = (0..want.len())
                     .filter(|&j| got[j].to_bits() != want[j].to_bits())
                     .count();
-                assert_eq!(diff, 0, "k {k} m {m} h {h} n {n}: {diff} differ");
+                assert_eq!(
+                    diff, 0,
+                    "gemv {gemv} k {k} m {m} h {h} n {n}: {diff} differ"
+                );
             }
         }
     }
+    set_bf16_gemv(BF16_GEMV_DEFAULT);
     set_gb10_linear(false);
 }
 

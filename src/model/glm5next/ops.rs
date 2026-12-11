@@ -581,6 +581,8 @@ static BF16_GEMV: AtomicU8 = AtomicU8::new(BF16_GEMV_UNSET);
 /// L1). Every lane sums the same values in the same order in all three: the same bits.
 /// 3 (an opt-in) is 2 plus linear_mv_bf16x at 9-16 tokens on one matrix of 2048+-value rows,
 /// which otherwise take the GEMM (x rounded to F16, sums by K tiles): outputs move.
+/// 4 (a debug A/B, #1382 r5) is 2 with rows of 128, 256 or 512 values on linear_mv_bf16_short
+/// from 1 token (2 takes it at 5-8 tokens), the same bits.
 /// `LEGION_DEBUG_GLM_BF16_GEMV` picks one for A/B runs.
 pub fn bf16_gemv() -> u8 {
     let v = BF16_GEMV.load(Ordering::Relaxed);
@@ -604,7 +606,7 @@ pub(crate) fn bf16_gemv_of(env: Option<&str>) -> u8 {
 pub(crate) const BF16_GEMV_DEFAULT: u8 = 2;
 
 /// [`bf16_gemv`]'s largest value.
-pub(crate) const BF16_GEMV_MAX: u8 = 3;
+pub(crate) const BF16_GEMV_MAX: u8 = 4;
 
 /// Sets [`bf16_gemv`] for [`linear`]s built from now on (`legion lin-bench --gemv`).
 pub fn set_bf16_gemv(v: u8) {
@@ -1373,8 +1375,9 @@ static KDA_SPLIT: AtomicU8 = AtomicU8::new(KDA_SPLIT_UNSET);
 /// step's scan and every commit's, #1172 r8) gives each head on [`set_gb10_gemv`]'s GPUs, as a
 /// log2: 0 one (1,024 threads, the kernel before r8), 1 two, 2 four (256 threads). Each block
 /// holds its share of the head's state rows and computes the token's q and k norms itself, from
-/// the same values in the same order: the same bits. `LEGION_DEBUG_GLM_KDA_SPLIT` picks it for
-/// A/B runs.
+/// the same values in the same order: the same bits. 3 (#1382 r5) is 2 with each token's loads
+/// issued while the token before it is summed (a verify group's 5-8 tokens), the same bits.
+/// `LEGION_DEBUG_GLM_KDA_SPLIT` picks it for A/B runs.
 pub fn kda_split() -> u8 {
     let v = KDA_SPLIT.load(Ordering::Relaxed);
     if v != KDA_SPLIT_UNSET {
@@ -1385,10 +1388,10 @@ pub fn kda_split() -> u8 {
     v
 }
 
-/// [`kda_split`] given the environment's value: 0-2, else the default.
+/// [`kda_split`] given the environment's value: 0-3, else the default.
 pub(crate) fn kda_split_of(env: Option<&str>) -> u8 {
     match env.map(str::trim).and_then(|s| s.parse::<u8>().ok()) {
-        Some(v) if v <= 2 => v,
+        Some(v) if v <= 3 => v,
         _ => KDA_SPLIT_DEFAULT,
     }
 }
@@ -1399,7 +1402,7 @@ pub(crate) const KDA_SPLIT_DEFAULT: u8 = 2;
 
 /// Sets [`kda_split`] for nodes built from now on (`legion lin-bench --kda`).
 pub fn set_kda_split(v: u8) {
-    KDA_SPLIT.store(v.min(2), Ordering::Relaxed);
+    KDA_SPLIT.store(v.min(3), Ordering::Relaxed);
 }
 
 /// [`kda_split`] as the node's parameter: on the GPUs that take the GB10 decode kernels

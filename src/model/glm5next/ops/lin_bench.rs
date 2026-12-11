@@ -382,8 +382,9 @@ const fn gs(name: &'static str, k: i64, m: i64, h: i64) -> GemvShape {
 
 /// GLM-5.3-Flash NVFP4's BF16 matvecs (KDA q/k/v and o, MLA q_a/q_b/k_b/v_b/o, the shared
 /// expert, the output head), as a rank of two and as one machine runs them.
-pub const GEMV_SHAPES: [GemvShape; 15] = [
+pub const GEMV_SHAPES: [GemvShape; 16] = [
     gs("tp.kda.qkv", 4096, 4096, 1),
+    gs("tp.kda.f_b", 128, 4096, 1),
     gs("tp.kda.o", 4096, 4096, 1),
     gs("tp.mla.q_a", 4096, 1536, 1),
     gs("tp.mla.q_b", 1536, 8192, 1),

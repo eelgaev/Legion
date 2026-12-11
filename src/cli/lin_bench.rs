@@ -74,8 +74,8 @@ pub struct LinBenchArgs {
     /// stored value's bits differ from the first mode's. `--shapes` takes `commit` and `verify`.
     #[arg(long)]
     kda: bool,
-    /// `LEGION_DEBUG_GLM_KDA_SPLIT` modes for `--kda` (0-2: 1, 2 or 4 blocks a head), comma
-    /// separated.
+    /// `LEGION_DEBUG_GLM_KDA_SPLIT` modes for `--kda` (0-2: 1, 2 or 4 blocks a head; 3: 4 with
+    /// the loads a token ahead), comma separated.
     #[arg(long, value_delimiter = ',', default_values_t = [0u8, 1, 2])]
     kda_modes: Vec<u8>,
     /// Time GLM-5.3-Flash Maya-S's routed experts at decode instead (#1144): one MoE layer
