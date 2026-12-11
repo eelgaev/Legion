@@ -20,7 +20,7 @@
 //! measured value (optimistic above the largest: the policy goes there and measures it). Every
 //! [`PROBE_EVERY`]th choice tries a depth next to the best one, so neighbours get measured and
 //! drifting costs (a growing context) are followed. A new choice must beat the current one by
-//! [`HYSTERESIS`], so noise does not flip depths (and the verify graph's shape) every step, and
+//! [`HYSTERESIS`] (a block drafter's climb by [`BLOCK_CLIMB`]), so noise does not flip depths (and the verify graph's shape) every step, and
 //! the depth climbs one step per choice (it drops at once): a brief run of accepted drafts does
 //! not buy a deep, expensive step.
 //!
@@ -29,6 +29,13 @@
 //! when their shape has been timed only once, before the policy moves on, so the climb
 //! compares steady steps: otherwise its build timings stick to the shallow shapes, and the
 //! depth it climbed to, the only one timed again, looks cheapest. Probes are not repeated.
+//!
+//! A block drafter's shapes are priced from steady steps only (a step after one of the same
+//! shape): a step right after a shape change re-plans its graph and takes longer (+0.7 ms at
+//! 8 rows, about +4 ms at 4-5 rows on a GB10, #1385), and priced at those, a depth the policy
+//! only probes looked dearer than it runs. That extra time is kept per shape and charged once
+//! per depth change (spread over [`PROBE_EVERY`] steps), and a probe runs two steps, so the
+//! probed shape gets a steady timing too. A MTP head keeps pricing every step.
 //!
 //! Step and pass costs grow with the context (attention reads every cached key): they are
 //! kept per context bucket ([`DepthModel::set_context`]: under 4K positions, then doubling),
@@ -66,6 +73,11 @@ const EWMA: f64 = 0.2;
 pub const PROBE_EVERY: usize = 16;
 /// Factor by which a depth's predicted throughput must beat the current depth's to replace it.
 pub const HYSTERESIS: f64 = 1.02;
+/// [`HYSTERESIS`] for a block drafter's climb: its switch cost is charged on its own
+/// ([`DepthModel::switch_ms`]), and a climb that does not hold drops back at once. On a GB10
+/// with Qwen4-35B-A3B NVFP4 and DFlash 2, depth 7 beat depth 6 by 2-3% on a list chat, about
+/// [`HYSTERESIS`] itself, so the policy stayed at 6 on half the servers (#1385).
+const BLOCK_CLIMB: f64 = 1.01;
 /// Depth before anything is measured.
 const FIRST_DEPTH: usize = 2;
 /// Most a sample counts above the mean (see [`Mean::add`]).
@@ -172,6 +184,12 @@ impl DraftLength {
 #[derive(Debug, Clone, Default)]
 struct Costs {
     step: Vec<Mean>,
+    /// Block drafters ([`DepthModel::block`]): by verify shape, the steps that ran the shape of
+    /// the step before (a shape's price, [`DepthModel::shape_ms`]).
+    steady: Vec<Mean>,
+    /// Block drafters: by verify shape, what its first step after another shape took more than
+    /// its steady price ([`DepthModel::switch_ms`]).
+    switch: Vec<Mean>,
     pass: Vec<Mean>,
     /// By verify shape (rows), step time over the rows that carry drafts.
     fill: Vec<Fill>,
@@ -256,6 +274,16 @@ impl Mean {
         };
         self.n = self.n.saturating_add(1);
     }
+
+    /// A plain exponential average (no first-step or spike rule).
+    fn follow(&mut self, x: f64) {
+        self.ms = if self.n == 0 {
+            x
+        } else {
+            self.ms + EWMA * (x - self.ms)
+        };
+        self.n = self.n.saturating_add(1);
+    }
 }
 
 /// Measured costs and the current depth of one engine.
@@ -275,8 +303,13 @@ pub struct DepthModel {
     current: Option<usize>,
     /// The first depth or the depth just climbed to, and the verify shape (rows) it was chosen
     /// for: if that shape's only timing is the step just taken (which built its graph), it is
-    /// chosen once more.
-    retime: Option<(usize, usize)>,
+    /// chosen once more. For a block drafter, also a probe (the third field: always once more),
+    /// and "timed" means a steady step ([`Self::record_step`]).
+    retime: Option<(usize, usize, bool)>,
+    /// The rows of the last step given to [`Self::record_step`], and whether that step ran
+    /// another shape than the step before it (a switch).
+    last_rows: Option<usize>,
+    switched: bool,
     choices: usize,
     calibration: Calibration,
     /// Verify steps run only as many rows as their longest draft (`--spec-pad-longest`): a
@@ -294,6 +327,8 @@ impl DepthModel {
             active: 0,
             current: None,
             retime: None,
+            last_rows: None,
+            switched: false,
             choices: 0,
             calibration: Calibration::default(),
             length: DraftLength::default(),
@@ -369,15 +404,74 @@ impl DepthModel {
     }
 
     /// A target step of `rows` rows (decode or verify, no prompt chunk) took `ms`.
+    ///
+    /// For a block drafter ([`Self::block`]), a step that runs another shape than the step
+    /// before (a switch: a probe, a climb, a drop) re-plans or reloads its graph: on a GB10 with
+    /// Qwen4-35B-A3B NVFP4 and DFlash 2, an 8-row step right after a 7-row one took 39-40 ms
+    /// against 36.6-37.2 ms in a run of them, and a 4- or 5-row one about 4 ms more (#1385).
+    /// Priced at its switch steps, a depth the policy only probes looks dearer than it runs, and
+    /// the policy stuck a depth below where the chain held. So a shape is priced from its
+    /// steady steps (those after a step of the same shape), and what its switch steps take more
+    /// is kept apart ([`Self::switch_ms`]) and charged once per depth change ([`Self::choose`]).
+    /// A MTP head ([`Self::new`]) prices every step as before (#1366: its 8-user policy relies
+    /// on probes staying dear).
     pub fn record_step(&mut self, rows: usize, ms: f64) {
         if rows == 0 || !ms.is_finite() {
             return;
         }
-        let step = &mut self.buckets[self.active].step;
-        if step.len() <= rows {
-            step.resize(rows + 1, Mean::default());
+        self.switched = self.last_rows != Some(rows);
+        self.last_rows = Some(rows);
+        let costs = &mut self.buckets[self.active];
+        if costs.step.len() <= rows {
+            costs.step.resize(rows + 1, Mean::default());
         }
-        step[rows].add(ms);
+        costs.step[rows].add(ms);
+        if !self.block {
+            return;
+        }
+        if costs.steady.len() <= rows {
+            costs.steady.resize(rows + 1, Mean::default());
+            costs.switch.resize(rows + 1, Mean::default());
+        }
+        let steady = costs.steady[rows];
+        if !self.switched {
+            costs.steady[rows].add(ms);
+        } else if steady.n > 0 {
+            costs.switch[rows].follow((ms - steady.ms).min((SPIKE - 1.0) * steady.ms));
+        }
+    }
+
+    /// The price of a step of `rows` rows in `c` (measured there, not interpolated): for a
+    /// block drafter its steady steps' average once it has one ([`Self::record_step`]), else
+    /// (and for a MTP head) every step's.
+    fn shape_ms(&self, c: &Costs, rows: usize) -> Option<f64> {
+        let steady = c.steady.get(rows).filter(|m| self.block && m.n > 0);
+        steady
+            .or_else(|| c.step.get(rows).filter(|m| m.n > 0))
+            .map(|m| m.ms)
+    }
+
+    /// Block drafters: what the first step of `rows` rows after another shape takes more than
+    /// its steady price, in the active bucket (or the nearest one that has it; interpolated
+    /// between measured shapes, held outside them), at least 0; 0 until measured.
+    pub fn switch_ms(&self, rows: usize) -> f64 {
+        let m = self.nearest(|c| predict_by(c.switch.len(), |i| measured(&c.switch, i), rows));
+        m.unwrap_or(0.0).max(0.0)
+    }
+
+    /// The step average a verify shape's fill ([`Fill::base`]) follows: a block drafter's
+    /// steady average ([`Self::shape_ms`]), whose switch steps stay out of the fill; every
+    /// step's for a MTP head.
+    fn fill_mean(&self, rows: usize) -> Option<Mean> {
+        let costs = &self.buckets[self.active];
+        if self.block {
+            if self.switched {
+                return None;
+            }
+            costs.steady.get(rows).copied().filter(|m| m.n > 0)
+        } else {
+            costs.step.get(rows).copied().filter(|m| m.n > 0)
+        }
     }
 
     /// The verify step of `rows` rows just given to [`Self::record_step`] carried `drafted`
@@ -409,8 +503,8 @@ impl DepthModel {
         if !ms.is_finite() {
             return None;
         }
+        let mean = self.fill_mean(rows)?;
         let costs = &mut self.buckets[self.active];
-        let mean = costs.step.get(rows).copied().filter(|m| m.n > 0)?;
         if costs.fill.len() <= rows {
             costs.fill.resize(rows + 1, Fill::default());
         }
@@ -445,9 +539,15 @@ impl DepthModel {
     }
 
     /// Predicted time of a target step of `rows` rows, in the active bucket (or, before it has
-    /// any, the nearest one that has).
+    /// any, the nearest one that has). A block drafter's shapes are priced from their steady
+    /// steps ([`Self::record_step`]).
     pub fn step_ms(&self, rows: usize) -> Option<f64> {
-        self.nearest(|c| predict(&c.step, rows))
+        self.nearest(|c| self.price(c, rows))
+    }
+
+    /// [`Self::shape_ms`] at `rows`, else interpolated or held as [`predict`] does.
+    fn price(&self, c: &Costs, rows: usize) -> Option<f64> {
+        predict_by(c.step.len(), |i| self.shape_ms(c, i), rows)
     }
 
     /// Predicted time of the verify step of `b` sequences at depth `k`: the step time of its
@@ -459,12 +559,8 @@ impl DepthModel {
     /// its fit come from the same context bucket: a bucket without a fit keeps its step time.
     pub fn verify_ms(&self, b: usize, k: usize) -> Option<f64> {
         let rows = b * (1 + k);
-        let (step, fit) = self.nearest(|c| {
-            Some((
-                predict(&c.step, rows)?,
-                c.fill.get(rows).and_then(Fill::fit),
-            ))
-        })?;
+        let (step, fit) =
+            self.nearest(|c| Some((self.price(c, rows)?, c.fill.get(rows).and_then(Fill::fit))))?;
         Some(match fit {
             Some((slope, base)) if k > 0 => {
                 (step + slope * (b as f64 * self.length.expected(k) - base)).max(0.5 * step)
@@ -494,18 +590,23 @@ impl DepthModel {
     /// Predicted tokens per millisecond for depth `k`, where `gains[i][k]` is what sequence `i`
     /// of the batch is expected to gain from a step with up to `k` drafts.
     pub fn throughput(&self, gains: &[Vec<f32>], k: usize) -> Option<f64> {
-        let b = gains.len();
+        let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();
+        Some(tokens / self.step_cost(gains.len(), k)?)
+    }
+
+    /// Predicted time of a step of `b` sequences at depth `k`: its verify step and its draft
+    /// passes.
+    fn step_cost(&self, b: usize, k: usize) -> Option<f64> {
         let step = self.verify_ms(b, k)?;
         // Before the first draft pass, a tenth of the step (the heads are a layer or a few).
         let pass = self.pass_ms(b).unwrap_or(step / 10.0);
-        let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();
         let passes = match (self.block, self.take_in) {
             (true, true) => 1,
             (true, false) => usize::from(k > 0),
             (false, true) => k.max(1),
             (false, false) => k,
         };
-        Some(tokens / (step + pass * passes as f64))
+        Some(step + pass * passes as f64)
     }
 
     /// The head confidence below which a further draft does not pay at depth `k`: a draft
@@ -556,10 +657,10 @@ impl DepthModel {
         }
         let b = gains.len();
         // The last depth's shape timed once (its graph build): once more, then compare.
-        if let Some((k, rows)) = self.retime.take()
+        if let Some((k, rows, always)) = self.retime.take()
             && k <= k_max
             && rows == b * (1 + k)
-            && self.timed_once(rows)
+            && (always || self.untimed(rows))
         {
             return k;
         }
@@ -567,16 +668,31 @@ impl DepthModel {
             // Nothing measured yet: a moderate depth, measured from the next step on.
             let k = FIRST_DEPTH.min(k_max);
             self.current = Some(k);
-            self.retime = Some((k, b * (1 + k)));
+            self.retime = Some((k, b * (1 + k), false));
             return k;
         };
-        let score = |k: usize| self.throughput(gains, k).unwrap_or(0.0);
+        // A block drafter pays a shape's switch cost once per depth change: spread over the
+        // steps until the next probe, it is charged to every depth but the current one.
+        let score = |k: usize| {
+            if !self.block || k == cur {
+                return self.throughput(gains, k).unwrap_or(0.0);
+            }
+            let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();
+            let charge = self.switch_ms(b * (1 + k)) / PROBE_EVERY as f64;
+            self.step_cost(b, k)
+                .map_or(0.0, |ms| tokens / (ms + charge))
+        };
         let top = (0..=k_max)
             .max_by(|&x, &y| score(x).total_cmp(&score(y)))
             .unwrap_or(cur);
         // Down at once, up one step at a time: a short run of accepted drafts lifts the
         // acceptance estimate for a step or two, and a deep step it does not hold up costs.
-        let best = if score(top) <= score(cur) * HYSTERESIS {
+        let margin = if self.block && top > cur {
+            BLOCK_CLIMB
+        } else {
+            HYSTERESIS
+        };
+        let best = if score(top) <= score(cur) * margin {
             cur
         } else if top > cur {
             cur + 1
@@ -596,35 +712,52 @@ impl DepthModel {
         } else {
             best
         };
-        // Only a climb's new depth: a probe keeps its single step (a neighbour priced at its
-        // build stays dear until the next probe of it, which the policy relies on at 8 users,
-        // where re-timed probes led it into deeper steps that did not pay).
+        // Only a climb's new depth: a MTP head's probe keeps its single step (a neighbour
+        // priced at its build stays dear until the next probe of it, which the policy relies on
+        // at 8 users, where re-timed probes led it into deeper steps that did not pay). A block
+        // drafter prices a shape from its steady steps only, so its probe runs two steps: the
+        // first measures the switch, the second the shape.
         if best > cur && k == best {
-            self.retime = Some((k, b * (1 + k)));
+            self.retime = Some((k, b * (1 + k), false));
+        } else if self.block && k != best {
+            self.retime = Some((k, b * (1 + k), true));
         }
         k
     }
 
-    /// Whether a target step of `rows` rows has been timed exactly once in the active bucket.
-    fn timed_once(&self, rows: usize) -> bool {
-        self.buckets[self.active]
-            .step
-            .get(rows)
-            .is_some_and(|m| m.n == 1)
+    /// Whether a step of `rows` rows still needs a timing in the active bucket: a MTP head's
+    /// shape timed exactly once (its graph build), a block drafter's shape without a steady
+    /// step ([`Self::record_step`]).
+    fn untimed(&self, rows: usize) -> bool {
+        let costs = &self.buckets[self.active];
+        if self.block {
+            costs.steady.get(rows).is_none_or(|m| m.n == 0)
+        } else {
+            costs.step.get(rows).is_some_and(|m| m.n == 1)
+        }
     }
 }
 
 /// The average at `x`, or else interpolated between measured neighbours, or else the nearest
 /// measured value.
 fn predict(m: &[Mean], x: usize) -> Option<f64> {
-    if let Some(v) = m.get(x).filter(|v| v.n > 0) {
-        return Some(v.ms);
+    predict_by(m.len(), |i| measured(m, i), x)
+}
+
+/// `m[i]`'s average if it has samples.
+fn measured(m: &[Mean], i: usize) -> Option<f64> {
+    m.get(i).filter(|v| v.n > 0).map(|v| v.ms)
+}
+
+/// [`predict`] over the values `at(i)` of `i` in `0..len` (`None`: not measured).
+fn predict_by(len: usize, at: impl Fn(usize) -> Option<f64>, x: usize) -> Option<f64> {
+    if x < len
+        && let Some(v) = at(x)
+    {
+        return Some(v);
     }
-    let below = (0..x.min(m.len()))
-        .rev()
-        .find(|&i| m[i].n > 0)
-        .map(|i| (i, m[i].ms));
-    let above = (x + 1..m.len()).find(|&i| m[i].n > 0).map(|i| (i, m[i].ms));
+    let below = (0..x.min(len)).rev().find_map(|i| Some((i, at(i)?)));
+    let above = (x + 1..len).find_map(|i| Some((i, at(i)?)));
     match (below, above) {
         (Some((i, a)), Some((j, b))) => Some(a + (b - a) * (x - i) as f64 / (j - i) as f64),
         (Some((_, a)), None) => Some(a),

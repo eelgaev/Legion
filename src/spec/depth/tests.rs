@@ -615,3 +615,151 @@ fn a_long_context_does_not_price_short_steps() {
     m.set_context(5000);
     assert_eq!(m.step_ms(4), Some(34.0));
 }
+
+/// Depth 7 (8 rows) in a run, then depth 6 (7 rows) in a run, then a probe of depth 7 that
+/// re-plans its graph (GB10 timings, #1385).
+fn run_then_switch(m: &mut DepthModel) {
+    for _ in 0..4 {
+        m.record_step(8, 36.8);
+    }
+    for _ in 0..4 {
+        m.record_step(7, 36.0);
+    }
+    m.record_step(8, 40.0);
+}
+
+#[test]
+fn a_block_drafter_prices_a_shape_from_its_steady_steps() {
+    let mut m = DepthModel::block();
+    run_then_switch(&mut m);
+    assert!((m.step_ms(8).unwrap() - 36.8).abs() < 1e-9);
+    assert!((m.switch_ms(8) - 3.2).abs() < 1e-9);
+    // Back at depth 6: its first step is a switch too (cheaper than its run here: no charge).
+    m.record_step(7, 35.0);
+    assert!((m.step_ms(7).unwrap() - 36.0).abs() < 1e-9);
+    assert_eq!(m.switch_ms(7), 0.0);
+    // Steady steps move the price as before.
+    m.record_step(7, 37.0);
+    assert!((m.step_ms(7).unwrap() - (36.0 + EWMA * (37.0 - 36.0))).abs() < 1e-9);
+    // A shape never run twice in a row keeps every step's price.
+    m.record_step(3, 50.0);
+    m.record_step(7, 36.0);
+    m.record_step(3, 45.0);
+    assert_eq!(m.step_ms(3), Some(45.0));
+}
+
+#[test]
+fn a_heads_switch_steps_keep_their_price() {
+    // A MTP head prices every step (#1366: its 8-user policy relies on dear probes).
+    let mut m = DepthModel::new(true);
+    run_then_switch(&mut m);
+    assert!((m.step_ms(8).unwrap() - (36.8 + EWMA * (40.0 - 36.8))).abs() < 1e-9);
+    assert_eq!(m.switch_ms(8), 0.0);
+}
+
+#[test]
+fn a_block_drafter_climbs_past_dear_switch_steps() {
+    // One sequence whose chain holds deep: depth 7 pays at its steady price (36.8 ms against
+    // 36.0 at depth 6), even with its switch cost, but not at the 40 ms its probes took.
+    let gains = geo(0.9, 7);
+    let mut m = DepthModel::block();
+    run_then_switch(&mut m);
+    for _ in 0..40 {
+        m.record_step(7, 36.0);
+        m.record_step(7, 36.0);
+        m.record_step(8, 40.0);
+    }
+    m.record_passes(1, 1, 4.7);
+    assert_eq!((0..20).map(|_| m.choose(&gains, 7)).last(), Some(7));
+    let gain = |k: usize| geometric_gain(0.9, k) as f64;
+    assert!(gain(7) / (40.0 + 4.7) < gain(6) / (36.0 + 4.7));
+}
+
+/// At depth 6 (7 rows, 36 ms steady) with depth 3 (4 rows, 32.5 ms steady) slightly better by
+/// its steady price; with `switch` its first step after another shape took 8 ms more.
+fn shallow_cheaper(switch: bool) -> (DepthModel, Vec<Vec<f32>>) {
+    let mut m = DepthModel::block();
+    for _ in 0..4 {
+        m.record_step(4, 32.5);
+    }
+    for _ in 0..4 {
+        m.record_step(7, 36.0);
+    }
+    if switch {
+        m.record_step(4, 40.5);
+        m.record_step(4, 32.5);
+        m.record_step(7, 36.0);
+        m.record_step(7, 36.0);
+    }
+    m.record_passes(1, 1, 4.7);
+    m.current = Some(6);
+    m.choices = 1;
+    (m, vec![vec![1.0, 1.5, 2.0, 3.766, 3.8, 3.9, 4.0]])
+}
+
+#[test]
+fn a_block_drafter_charges_the_switch_once_per_depth_change() {
+    let (mut m, gains) = shallow_cheaper(true);
+    assert!((m.step_ms(4).unwrap() - 32.5).abs() < 1e-9);
+    assert!((m.switch_ms(4) - 8.0).abs() < 1e-9);
+    // 3.766 / 37.2 beats 4 / 40.7 by more than the hysteresis, but not once 8 ms over
+    // PROBE_EVERY steps is added.
+    assert_eq!(m.choose(&gains, 6), 6);
+    let (mut free, gains) = shallow_cheaper(false);
+    assert_eq!(free.switch_ms(4), 0.0);
+    assert_eq!(free.choose(&gains, 6), 3);
+}
+
+#[test]
+fn a_block_drafters_probe_runs_two_steps() {
+    // A flat verify step: the policy settles at 7, and its probes (6, every PROBE_EVERY
+    // choices) run twice, the second a steady step of the probed shape.
+    let price = |k: usize| 80.0 + (1 + k) as f64;
+    let mut m = DepthModel::block();
+    for r in 1..=8 {
+        steady(&mut m, r, 80.0 + r as f64);
+    }
+    m.record_passes(1, 1, 12.0);
+    let mut picks = Vec::new();
+    for _ in 0..3 * PROBE_EVERY {
+        let k = m.choose(&geo(0.8, 7), 7);
+        m.record_step(1 + k, price(k));
+        picks.push(k);
+    }
+    let s: String = picks.iter().map(|k| k.to_string()).collect();
+    assert!(s.contains("7667"), "{s}");
+    assert!(!s.contains("767"), "{s}");
+    // A MTP head's probe stays a single step.
+    let mut head = DepthModel::new(true);
+    for r in 1..=8 {
+        steady(&mut head, r, 80.0 + r as f64);
+    }
+    head.record_passes(1, 1, 0.1);
+    let mut picks = Vec::new();
+    for _ in 0..3 * PROBE_EVERY {
+        let k = head.choose(&geo(0.99, 7), 7);
+        head.record_step(1 + k, price(k));
+        picks.push(k);
+    }
+    let s: String = picks.iter().map(|k| k.to_string()).collect();
+    assert!(s.contains("767"), "{s}");
+}
+
+#[test]
+fn a_block_drafter_climbs_on_a_smaller_margin_than_it_drops() {
+    let at = |cur: usize| {
+        let mut m = DepthModel::block();
+        steady(&mut m, 7, 36.0);
+        steady(&mut m, 8, 36.0);
+        m.record_passes(1, 1, 4.7);
+        m.current = Some(cur);
+        m.choices = 1;
+        m
+    };
+    // Depth 7 gains 1.5% over 6 at the same cost: past BLOCK_CLIMB, within HYSTERESIS.
+    let up = vec![vec![1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.06]];
+    assert_eq!(at(6).choose(&up, 7), 7);
+    // The other way round it stays.
+    let down = vec![vec![1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.06, 4.0]];
+    assert_eq!(at(7).choose(&down, 7), 7);
+}
