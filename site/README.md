@@ -13,6 +13,7 @@ the web UI (`web/`): the same palette, mark and type, light and dark from the sy
 | `screens/*.html` | Dashboard captures as coloured text, shown in frames on `dashboard.html` |
 | `assets/style.css` | The one stylesheet |
 | `tools/ansi2html.py` | Turns a terminal capture into a `screens/` page (Python standard library only) |
+| `tools/contributors.py` | Fills the home page's contributors strip from the GitHub API at publish time (`gh api`, else the public REST API; bots skipped; on failure only the Contribute link stays) |
 | `tools/readme_tables.py` | Fills the Models page's markers from the README's per-machine tables (standard library only) |
 
 The banner (`docs/legion.png`) and the icon (`web/legion.svg`) are not copied here: `publish.sh` adds them to
