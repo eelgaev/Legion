@@ -614,6 +614,7 @@ struct HcChain {
     xq: *mut c_void,
     pf: [*const c_void; 2],
     pf_bytes: [i64; 2],
+    pf_ctas: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -641,6 +642,7 @@ impl HcChain {
             xq: std::ptr::null_mut(),
             pf: [std::ptr::null(); 2],
             pf_bytes: [0; 2],
+            pf_ctas: 0,
         }
     }
 }
@@ -719,6 +721,16 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
     }
 }
 
+/// combine_rms's CTAs that only prefetch `bytes` into L2 ([`combine_rms_q8`]'s `pf`): a
+/// 128-byte line a thread of the kernel's block (rms_mul's: 256 threads under 1024 columns,
+/// else 1024), at most 64.
+#[cfg(feature = "cuda")]
+fn prefetch_ctas(bytes: i64, e: i64) -> i32 {
+    let block: u64 = if e < 1024 { 256 } else { 1024 };
+    let lines = (bytes.max(0) as u64).div_ceil(128);
+    lines.div_ceil(block).min(64) as i32
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: a node made by `combine_rms`, device tensors of the stream's device.
@@ -749,6 +761,7 @@ unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resul
                 p.pf_bytes[i] = ffi::ggml_nbytes(w) as i64;
             }
         }
+        p.pf_ctas = prefetch_ctas(p.pf_bytes[0] + p.pf_bytes[1], p.e);
         launched("hc_combine_rms", legion_hc_combine_rms_launch(&p, stream))
     }
 }

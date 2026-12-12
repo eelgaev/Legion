@@ -49,6 +49,7 @@ struct legion_hc_chain {
     // combine_rms: null, or weights the mixer reads next, prefetched into L2 (#1371)
     const void * pf[2];
     int64_t      pf_bytes[2];
+    int32_t      pf_ctas;  // combine_rms: CTAs after the streams' that only prefetch (0: none)
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -192,16 +193,6 @@ __device__ __forceinline__ void prefetch_mixer(const legion_hc_chain & p) {
 #else
     (void) p;
 #endif
-}
-
-// combine_rms's CTAs that only prefetch: a 128-byte line a thread, at most 64.
-int prefetch_ctas(const legion_hc_chain * p, int block) {
-    const int64_t lines = (p->pf_bytes[0] + p->pf_bytes[1] + 127) / 128;
-    if (lines == 0) {
-        return 0;
-    }
-    const int64_t ctas = (lines + block - 1) / block;
-    return (int) (ctas < 64 ? ctas : 64);
 }
 
 // combine_kernel then rms_mul_kernel<block_size> in one launch (decode steps, #1375): the block
@@ -377,16 +368,16 @@ extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream
 
 extern "C" int legion_hc_combine_rms_launch(const legion_hc_chain * p, void * stream) {
     if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535 ||
-        (p->xq != nullptr && p->e % QK8_1 != 0)) {
+        (p->xq != nullptr && p->e % QK8_1 != 0) || p->pf_ctas < 0 || p->pf_ctas > 64) {
         return (int) cudaErrorInvalidValue;
     }
+    // The streams' CTAs, then those that only prefetch (counted on the Rust side).
+    const dim3 grid((unsigned) (p->hc + p->pf_ctas), (unsigned) p->n, 1);
     const auto st = (cudaStream_t) stream;
-    // rms_mul's block size; the streams' CTAs, then those that only prefetch.
+    // rms_mul's block size.
     if (p->e < 1024) {
-        const dim3 grid((unsigned) (p->hc + prefetch_ctas(p, 256)), (unsigned) p->n, 1);
         combine_rms_kernel<256><<<grid, 256, 0, st>>>(*p, p->bias);
     } else {
-        const dim3 grid((unsigned) (p->hc + prefetch_ctas(p, 1024)), (unsigned) p->n, 1);
         combine_rms_kernel<1024><<<grid, 1024, 0, st>>>(*p, p->bias);
     }
     return (int) cudaGetLastError();
