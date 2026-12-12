@@ -21,7 +21,13 @@ The banner (`docs/legion.png`) and the icon (`web/legion.svg`) are not copied he
 The benchmark numbers on the Models page are not copied by hand either: `publish.sh` runs `tools/readme_tables.py`,
 which reads the README's `## Performance` section (`###` per model, `####` per machine, one row per engine) and puts
 each model's tables at its marker. Per machine: Legion's rows, then a `<details>` with the whole table (every
-engine, Legion's rows tinted, the best value of each column bold). A new README model section needs a marker on the
+engine, Legion's rows tinted, the best value of each column bold).
+
+"Best" follows the README's bold: like with like. Rows compete only with rows of the same kind of weights: GGUF
+(the GGUF rows, llama.cpp, Project Maya, Strata) against GGUF, safetensors (NVFP4, FP8, BF16; vLLM) against
+safetensors, and on tables with a RAM column only rows with the same RAM. Within that group the highest value of each
+number column is bold, whichever engine has it; a range such as 44-64 counts as its middle; a group with one value
+in a column gets no mark. A new README model section needs a marker on the
 page; the script names any section no marker uses, and stops on a marker with no section. Opening `site/models.html`
 straight from the repo shows the page without its tables: preview through `publish.sh --out`.
 

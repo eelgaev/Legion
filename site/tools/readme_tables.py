@@ -5,9 +5,10 @@
 
 The page marks each place with `<!-- readme-tables: <README ### heading> -->` on a line of its own. Each marker
 becomes that model's README section: per `####` machine, Legion's rows in a visible table, and under it a
-<details> with the machine's full table (every engine, Legion's rows highlighted, the best value of each numeric
-column marked). A table after a line of text in the same machine section (like Qwen4-35B-A3B's long-context table)
-gets that line as its caption. README footnote marks stay as superscripts that link to the README.
+<details> with the machine's full table (every engine, Legion's rows highlighted, and the best value of each
+numeric column marked among rows of the same kind of weights, as the README's bold: GGUF against GGUF,
+safetensors against safetensors, and the same RAM where the table has a RAM column). A table after a line
+of text in the same machine section (like Qwen4-35B-A3B's long-context table) gets that line as its caption. README footnote marks stay as superscripts that link to the README.
 
 Exits non-zero if a marker names no README section. Prints to stderr the README model sections that no marker
 uses and any table it could not read. Python standard library only.
@@ -89,14 +90,33 @@ def is_legion(row, eng):
     return SUP_RE.sub("", row[eng]).replace("**", "").strip().startswith("Legion")
 
 
+def group(header, row, eng):
+    """Which rows compete, as in the README's bold: the same kind of weights (GGUF rows against GGUF rows,
+    safetensors rows such as NVFP4 against safetensors rows) and, where the table has a RAM column, the same RAM."""
+    low = [h.lower() for h in header]
+    weights = row[low.index("weights")] if "weights" in low else ""
+    engine = SUP_RE.sub("", row[eng]).replace("**", "").strip()
+    if "GGUF" in weights or engine.startswith(("llama.cpp", "Project Maya", "Strata")):
+        kind = "gguf"
+    elif engine.startswith("vLLM") or re.search(r"NVFP4|FP8|BF16|MXFP4", weights):
+        kind = "safetensors"
+    else:
+        kind = "gguf"
+    ram = row[low.index("ram")].strip() if "ram" in low else ""
+    return kind, ram
+
+
 def table(header, rows, eng, full):
     num = [j for j, h in enumerate(header) if h.lower() not in TEXT_COLS]
-    best = {}
+    best = {}  # (group, column) -> the best value; only where at least two rows of the group have one
     if full:
-        for j in num:
-            vals = [value(r[j]) for r in rows]
-            if sum(v is not None for v in vals) >= 2:
-                best[j] = max(v for v in vals if v is not None)
+        groups = [group(header, r, eng) for r in rows]
+        for g in set(groups):
+            mine = [r for r, rg in zip(rows, groups) if rg == g]
+            for j in num:
+                vals = [v for v in (value(r[j]) for r in mine) if v is not None]
+                if len(vals) >= 2:
+                    best[g, j] = max(vals)
     cols = [j for j in range(len(header)) if full or j != eng]
     out = ['<div class="table-wrap"><table>', "<thead><tr>"]
     out += [("<th class=\"n\">" if j in num else "<th>") + inline(header[j]) + "</th>" for j in cols]
@@ -105,7 +125,7 @@ def table(header, rows, eng, full):
         out.append('<tr class="legion">' if full and is_legion(r, eng) else "<tr>")
         for j in cols:
             cls = ["n"] if j in num else []
-            if j in best and value(r[j]) == best[j]:
+            if full and (group(header, r, eng), j) in best and value(r[j]) == best[group(header, r, eng), j]:
                 cls.append("best")
             attr = ' class="' + " ".join(cls) + '"' if cls else ""
             out.append("<td" + attr + ">" + inline(r[j]) + "</td>")
@@ -143,7 +163,8 @@ def section(machines):
                 if caption:
                     out.append(f'<p class="muted small">{inline(caption)}</p>')
                 out.append(table(header, rows, header.index("Engine"), full=True))
-            out.append(f'<p class="muted small">Bold: the best value in its column. Notes and dates: the '
+            out.append('<p class="muted small">Bold: the best value in its column among the rows with the same '
+                       'kind of weights (GGUF or safetensors). Notes and dates: the '
                        f'<a href="{README_URL}">README</a>.</p></details>')
     return "\n".join(out)
 
