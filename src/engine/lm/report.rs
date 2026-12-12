@@ -33,6 +33,7 @@ pub fn inspect(cfg: &LmConfig) -> Result<ModelFacts, LoadError> {
         fp8: cfg.hf_fp8,
         dense_fp8: cfg.dense_fp8,
         head_fp8: cfg.head_fp8,
+        hc_fp8: cfg.hc_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
         ..Default::default()
     };

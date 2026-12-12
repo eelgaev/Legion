@@ -131,6 +131,35 @@ pub const PROJECTIONS: &[&str] = &[
 /// ~0.95 GiB of the ~4.8 GiB a decode step reads with the BF16 dense weights.
 pub const HEAD: &str = "output.weight";
 
+/// `--hc-fp8` (#1375): the hyper-connection mixers' low-rank down and up matrices on
+/// `qwen4_exp` checkpoints, copied as a projection is (one scale per row): every layer's
+/// attention and FFN mixer (the model's own layers, [`takes_trunk`]'s) and the final mixer
+/// before the head. As the head's copy, theirs are not listed under [`KEY`]: the BF16 matrices
+/// stay loaded for the prompt steps' kernels, and only the few-token mixer op reads the copies
+/// ([`crate::model::qwen4::hc_fp8`]). On Qwen4-35B-A3B they are 81 x 8 MiB of BF16 (~0.64 GiB) a
+/// decode step reads.
+pub fn takes_mixer(name: &str, trunk: u64) -> bool {
+    const MATS: [&str; 2] = ["down", "up"];
+    if let Some(m) = name
+        .strip_prefix("output_hc_")
+        .and_then(|r| r.strip_suffix(".weight"))
+    {
+        return MATS.contains(&m);
+    }
+    let Some(il) = layer(name) else {
+        return false;
+    };
+    il < trunk
+        && name
+            .strip_prefix(&format!("blk.{il}."))
+            .and_then(|r| r.strip_suffix(".weight"))
+            .and_then(|r| {
+                r.strip_prefix("hc_attn_")
+                    .or_else(|| r.strip_prefix("hc_ffn_"))
+            })
+            .is_some_and(|m| MATS.contains(&m))
+}
+
 /// Runs of [`PROJECTIONS`] that `--dense-fp8-prompt` steps read as one W8A8 GEMM (the BF16
 /// weights' joined runs: a full-attention layer's query + gate, key and value, and a shared
 /// expert's gate and up), in storage order. [`Builder::finish`] stores each layer's copies of a
@@ -303,11 +332,18 @@ impl Builder {
     ) -> Result<(), String> {
         // `--head-fp8`: the output head too ([`HEAD`]).
         let head = self.head_fp8 && name == HEAD;
-        if !self.dense_fp8_on || !(head || takes(name)) {
+        // `--hc-fp8`: the mixers' down and up matrices ([`takes_mixer`], the model's own
+        // layers and the final mixer).
+        let mixer = self.hc_fp8
+            && self
+                .dense_fp8_layers
+                .is_some_and(|(trunk, _)| takes_mixer(name, trunk));
+        if !self.dense_fp8_on || !(head || mixer || takes(name)) {
             return Ok(());
         }
         // The model's own layers only: an MTP layer keeps BF16 ([`takes_trunk`]).
         if !head
+            && !mixer
             && !self
                 .dense_fp8_layers
                 .is_some_and(|(trunk, _)| takes_trunk(name, trunk))
@@ -341,7 +377,7 @@ impl Builder {
         let rows: Option<Arc<Vec<(u64, u64)>>> = rows.map(|r| Arc::new(r.to_vec()));
         let ckpt = self.ckpt.clone();
         let src = src.to_string();
-        if self.dense_nvfp4 && !head {
+        if self.dense_nvfp4 && !head && !mixer {
             if dtype != Dtype::BF16 {
                 return Ok(());
             }
@@ -413,6 +449,8 @@ impl Builder {
         );
         if head {
             self.head_fp8_shape = Some(shape);
+        } else if mixer {
+            self.hc_fp8_names.push((name.to_string(), shape));
         } else {
             self.dense_fp8_names.push((name.to_string(), shape));
         }
