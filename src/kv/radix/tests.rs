@@ -474,3 +474,27 @@ fn evict_lru_from_drops_one_past_leaf_least_recently_used_first() {
     assert_eq!(cache.cached_blocks(), 1);
     busy.release(&mut pool);
 }
+
+#[test]
+fn sole_blocks_counts_what_evicting_everything_frees() {
+    let mut pool = BlockPool::new(8, 1);
+    let mut cache = RadixCache::new(1);
+    assert_eq!(cache.sole_blocks(&pool), 0);
+    // A running sequence's prompt, cached: the sequence holds its blocks too.
+    let mut table = BlockTable::new();
+    table.append(&mut pool, 2).unwrap();
+    cache.insert(&mut pool, &[1, 2], table.blocks());
+    // A finished chat's: only the cache holds it.
+    insert(&mut cache, &mut pool, &[3, 4, 5]);
+    assert_eq!(cache.cached_blocks(), 5);
+    assert_eq!(cache.sole_blocks(&pool), 3);
+    // A match locks its entry until unlocked: not evictable meanwhile.
+    let m = cache.match_prefix(&[3, 4, 5]);
+    assert_eq!(cache.sole_blocks(&pool), 0);
+    cache.unlock(&m);
+    let free = pool.free_blocks();
+    assert_eq!(cache.evict(&mut pool, u32::MAX), 3);
+    assert_eq!(pool.free_blocks(), free + 3);
+    assert_eq!(cache.sole_blocks(&pool), 0);
+    table.release(&mut pool);
+}
