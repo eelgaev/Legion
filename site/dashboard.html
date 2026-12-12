@@ -62,35 +62,39 @@ legion top --url https://192.0.2.10:8443 --insecure</code></pre>
     </div>
 
     <h2 id="spark">DGX Spark (GB10)</h2>
-    <p>Qwen4-35B-A3B Q5_K_M with its MTP layer, the <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md">run docs' command</a>.
-    One C2C link (no hardware counter on the GB10, so the bar counts Legion's own host bytes, which a single Spark does
-    not have) and a memory dial of Legion's model bytes per step against the 273 GB/s of LPDDR5X.</p>
+    <p>Qwen3.8-Flash-Next NVFP4 with its own MTP head, the
+    <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-flash-next-nvfp4-1x.md">run docs' command</a>.
+    The GB10 has no counter for its CPU-GPU (C2C) link, so the Links panel shows only Legion's own estimate, which is
+    zero on a single Spark: CPU and GPU share one memory.</p>
 
     <figure class="screen">
       <div class="frame">
         <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
-        <iframe src="screens/spark-16-users.html" title="Legion dashboard on one DGX Spark, 16 users decoding" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+        <iframe src="screens/spark-flashnext-mixed.html" title="Legion dashboard on one DGX Spark: 12 users decoding while a 39K-token prompt is read" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
       </div>
-      <figcaption>16 chats decoding at once, 15 s in: the request table, decode tok/s with its 10 s peak and max, the
-      memory dial near the GB10's bandwidth, MTP acceptance by draft position, and the step bar.</figcaption>
+      <figcaption>Qwen3.8-Flash-Next NVFP4 on one DGX Spark: 12 users decoding at 136 tok/s together while a
+      39K-token prompt is read at about 2,200 tok/s, 13 requests in flight. MTP drafting accepts 1.75 tokens a step
+      on average and the GPU is at 96%. The memory dial's figure is left out (n/a): it counts the model bytes the steps
+      read, not measured memory traffic, so it can run above the GB10's 273 GB/s.</figcaption>
     </figure>
 
     <figure class="screen">
       <div class="frame">
         <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
-        <iframe src="screens/spark-prefill.html" title="Legion dashboard on one DGX Spark during a long prompt" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+        <iframe src="screens/spark-flashnext-16-users.html" title="Legion dashboard on one DGX Spark: 16 users decoding" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
       </div>
-      <figcaption>Right after: a 68K-token prompt prefilling at about 3,200 tok/s, while the log panel shows the 16 chats
-      finishing.</figcaption>
+      <figcaption>The same server with 16 users decoding: 132 tok/s at this moment, 289 tok/s at its highest so far,
+      with MTP acceptance by draft position under the Speculative panel. The memory dial's figure is left out for the
+      same reason.</figcaption>
     </figure>
 
     <figure class="screen">
       <div class="frame">
         <div class="bar"><i></i><i></i><i></i><span>legion top · 100 x 30</span></div>
-        <iframe src="screens/spark-compact.html" title="Legion dashboard, compact layout, 4 users" loading="lazy" style="aspect-ratio: 600 / 360"></iframe>
+        <iframe src="screens/spark-flashnext-compact.html" title="Legion dashboard, compact layout, one DGX Spark" loading="lazy" style="aspect-ratio: 600 / 360"></iframe>
       </div>
-      <figcaption>The compact layout for smaller terminals (here 100 x 30): the request table and the focused panel side
-      by side; <kbd>Tab</kbd> moves the focus. 80 x 24 works too.</figcaption>
+      <figcaption>The compact layout for smaller terminals (here 100 x 30), same moment as the first frame: the request
+      table and the focused panel side by side; <kbd>Tab</kbd> moves the focus. 80 x 24 works too.</figcaption>
     </figure>
 
     <h2 id="two-sparks">Two DGX Sparks</h2>
