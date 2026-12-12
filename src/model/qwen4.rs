@@ -1539,8 +1539,14 @@ impl Model {
             if let Some(wd) = self.hc_mv1_weight(prefix, true, e * hc_n, n)?
                 && hc_chain::combine_rms_q8_fits(out, res, inject, norm, hc_chain::on_gpu(up))
             {
+                // On an RTX 40 the combine prefetches the mixer's matvec weights into L2 (#1371).
+                let pf = if hc_mv1::on_gb10(wd) {
+                    vec![]
+                } else {
+                    vec![up]
+                };
                 let (res, xn) =
-                    hc_chain::combine_rms_q8(ctx, out, res, inject, norm, self.hp.rms_eps);
+                    hc_chain::combine_rms_q8(ctx, out, res, inject, norm, self.hp.rms_eps, &pf);
                 if hc_mv1::down_fits(wd, down.ne()[1], xn) {
                     let (mixed, inject) = self.hc_mix_mv1(ctx, xn, wd, prefix, true, true)?;
                     return Ok((res, mixed, inject.expect("inject")));

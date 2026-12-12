@@ -46,6 +46,9 @@ struct legion_hc_chain {
     float   scale2;       // combine: the second ggml_scale (2)
     float   eps;          // combine_rms: the norm's eps
     void *  xq;           // rms_mul: y's Q8_1 blocks ([n][hc * e / 32]), or null (e % 32 == 0)
+    // combine_rms: null, or weights the mixer reads next, prefetched into L2 (#1371)
+    const void * pf[2];
+    int64_t      pf_bytes[2];
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -166,6 +169,41 @@ __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_cha
     }
 }
 
+// combine_rms's prefetch of the mixer weights the matvecs after it read (#1371 round 12): on an
+// RTX 40 the Q8_0 mixer matvecs are short kernels bound by DRAM latency, and this kernel (a CTA
+// a stream) leaves DRAM idle; prefetched here, their rows are in the (72 MB) L2. The CTAs past
+// the streams' (their own SMs) only issue the prefetches, one 128-byte line a thread at a time;
+// no value moves.
+__device__ __forceinline__ void prefetch_mixer(const legion_hc_chain & p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (blockIdx.y != 0) {
+        return;
+    }
+    const int64_t threads = (int64_t) (gridDim.x - p.hc) * blockDim.x;
+    const int64_t tid     = (int64_t) (blockIdx.x - p.hc) * blockDim.x + threadIdx.x;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        if (p.pf[i] != nullptr) {
+            for (int64_t off = tid * 128; off < p.pf_bytes[i]; off += threads * 128) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"((const char *) p.pf[i] + off));
+            }
+        }
+    }
+#else
+    (void) p;
+#endif
+}
+
+// combine_rms's CTAs that only prefetch: a 128-byte line a thread, at most 64.
+int prefetch_ctas(const legion_hc_chain * p, int block) {
+    const int64_t lines = (p->pf_bytes[0] + p->pf_bytes[1] + 127) / 128;
+    if (lines == 0) {
+        return 0;
+    }
+    const int64_t ctas = (lines + block - 1) / block;
+    return (int) (ctas < 64 ? ctas : 64);
+}
+
 // combine_kernel then rms_mul_kernel<block_size> in one launch (decode steps, #1375): the block
 // of stream `blockIdx.x` of token `blockIdx.y` makes that row of the new streams with
 // combine_kernel's expressions, writes it (dst, [e, hc, n]) and sums its squares as rms_mul_kernel
@@ -174,6 +212,10 @@ __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_cha
 template <int block_size>
 __global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc_chain p, const float bias) {
     __shared__ float s_sum[WARP];
+    if (blockIdx.x >= p.hc) {
+        prefetch_mixer(p);
+        return;
+    }
     const int     tid   = threadIdx.x;
     const int     ncols = (int) p.e;
     const int64_t row   = blockIdx.x;
@@ -338,12 +380,13 @@ extern "C" int legion_hc_combine_rms_launch(const legion_hc_chain * p, void * st
         (p->xq != nullptr && p->e % QK8_1 != 0)) {
         return (int) cudaErrorInvalidValue;
     }
-    const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);
     const auto st = (cudaStream_t) stream;
-    // rms_mul's block size.
+    // rms_mul's block size; the streams' CTAs, then those that only prefetch.
     if (p->e < 1024) {
+        const dim3 grid((unsigned) (p->hc + prefetch_ctas(p, 256)), (unsigned) p->n, 1);
         combine_rms_kernel<256><<<grid, 256, 0, st>>>(*p, p->bias);
     } else {
+        const dim3 grid((unsigned) (p->hc + prefetch_ctas(p, 1024)), (unsigned) p->n, 1);
         combine_rms_kernel<1024><<<grid, 1024, 0, st>>>(*p, p->bias);
     }
     return (int) cudaGetLastError();
