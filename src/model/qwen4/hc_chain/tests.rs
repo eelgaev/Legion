@@ -488,7 +488,7 @@ fn combine_q8_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 6] {
     let inj_in = ctx.new_tensor(types::F32, &[hc, n]).as_input();
     let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
     let inj = ctx.cont(inj_in);
-    let (s, xn) = combine_rms_q8(&ctx, out, res, inj, g, 1e-6);
+    let (s, xn) = combine_rms_q8(&ctx, out, res, inj, g, 1e-6, &[]);
     assert!(q8_group::has_quantized(&ctx, xn));
     let ours_q = q8_group::quantized(&ctx, xn).as_output();
     let ours_s = ctx.cont(s).as_output();

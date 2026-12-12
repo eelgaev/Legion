@@ -86,6 +86,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.nvfp4_a4 = m.nvfp4_a4;
     cfg.dense_fp8 = m.dense_fp8;
     cfg.dense_fp8_prompt = m.dense_fp8_prompt;
+    cfg.head_fp8 = m.head_fp8;
+    cfg.hc_fp8 = m.hc_fp8;
     cfg.dense_nvfp4 = m.dense_nvfp4;
     cfg.glm_hc_f32 = m.glm_hc_f32;
     cfg.attention = m.attention;

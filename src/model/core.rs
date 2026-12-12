@@ -66,6 +66,8 @@ pub mod l2_prefetch;
 mod linear;
 pub mod media;
 pub mod mma_peak;
+pub mod mmid_group;
+pub use mmid_group::set_mmid_group;
 pub mod mmq_ids;
 pub use mmq_ids::set_mmq_ids;
 pub(crate) mod mmq_preq;
@@ -645,6 +647,9 @@ pub struct GroupShape {
     /// Sparse attention: every token sees at most the indexer's budget of pools, so it attends
     /// to all of them and the step needs no scores (see [`Arch::group_picks_all`]).
     pub(crate) pick_all: bool,
+    /// Sparse attention: the architecture's depth class of the group ([`Arch::group_depth`]),
+    /// coarse so that a long prompt's chunks keep sharing graphs; 0 without.
+    pub(crate) depth: usize,
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
@@ -711,6 +716,7 @@ impl GroupShape {
             n_pool,
             n_new,
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
+            depth: arch.map_or(0, |a| a.group_depth(g)),
             kv_slots: Vec::new(),
             par: false,
             pair: false,
@@ -733,7 +739,7 @@ impl GroupShape {
             .iter()
             .map(|g| {
                 format!(
-                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}",
+                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}{}",
                     g.slot,
                     g.n_seqs,
                     g.n_tok,
@@ -744,6 +750,11 @@ impl GroupShape {
                     g.out_rows(),
                     if g.verify { " v" } else { "" },
                     if g.pick_all { " all" } else { "" },
+                    if g.depth > 0 {
+                        format!(" d{}", g.depth)
+                    } else {
+                        String::new()
+                    },
                     if g.kv_slots.is_empty() {
                         String::new()
                     } else {
@@ -2186,6 +2197,38 @@ impl Model {
     /// over machines check that they agree (#1183).
     pub fn dense_fp8_mode(&self) -> u32 {
         self.dense_twins.mode()
+    }
+
+    /// `--head-fp8` (#1375): the output head's FP8 copy (I8 codes `[k, n_vocab]`, F32 row
+    /// scales `[n_vocab]`, [`crate::hf::dense_fp8::HEAD`]) while the graph being built reads
+    /// the dense projections' copies ([`dense_twins::DenseTwins::reads_copies`]) and the file
+    /// has one; `None` otherwise: the BF16 head.
+    pub(crate) fn head_twin(&self) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(crate::hf::dense_fp8::HEAD);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
+    /// `--hc-fp8` (#1375): the FP8 copy of the hyper-connection mixer matrix `name` (I8 codes
+    /// `[k, m]`, F32 row scales `[m]`, [`crate::hf::dense_fp8::takes_mixer`]) while the graph
+    /// being built reads the dense projections' copies, as [`Self::head_twin`]; `None` otherwise
+    /// or where the file has none: the BF16 matrix.
+    pub(crate) fn mixer_twin(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(name);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
     }
 
     /// Which kernels run NVFP4 matmuls on CUDA ([`Nvfp4Mm`]); graphs built after this call use
@@ -3775,7 +3818,14 @@ impl Model {
                     };
                     let w = self.w(head)?;
                     let half = shape.first().map_or(0, |g| g.head_half);
-                    match arch.logit_softcap() {
+                    // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
+                    // dense projections' copies.
+                    let twin = if half == 0 && head == crate::hf::dense_fp8::HEAD {
+                        self.head_twin()
+                    } else {
+                        None
+                    };
+                    match (arch.logit_softcap(), twin) {
                         // This rank's share of a split head ([`head_split`], #1176): the
                         // logits of its vocabulary rows and each output row's candidates
                         // among them.
@@ -3788,9 +3838,17 @@ impl Model {
                             let best = crate::model::cluster_select::argmax_best(ctx, logits);
                             (logits, best)
                         }
+                        // The W8A16 matmul of the copy, its row scales in the epilogue.
+                        (_, Some((codes, scale))) => {
+                            let logits = crate::model::fp8::mul_mat(ctx, codes, x, Some(scale));
+                            let logits = arch.logits(ctx, logits);
+                            let argmax =
+                                crate::model::cluster_select::argmax_of(ctx, logits, codes);
+                            (logits, argmax)
+                        }
                         // A BF16 head of verify steps of many sequences, matmul, soft-cap and
                         // argmax in one pass with ggml's bits (#1181).
-                        Some(cap) if self.head_mm_takes(head, w, x) => {
+                        (Some(cap), None) if self.head_mm_takes(head, w, x) => {
                             head_mm::head(ctx, w, x, cap)
                         }
                         _ => {
@@ -5763,6 +5821,15 @@ impl Model {
                                 // `--expert-mmq` (#814): ggml's MMQ bits, reading each
                                 // expert's rows once for only its own tokens.
                                 mmq_ids::mul_mat_id(ctx, w, x, ids)
+                            } else if !t.gathers(n)
+                                && t.n_slots() >= t.n_expert()
+                                && mmid_group::usable(w, x, ids)
+                            {
+                                // `--expert-grouped` (#1369): prompt steps' experts in a few
+                                // launches with the bits of ggml's per-expert loop. Only where
+                                // every expert has a cache slot: with host-resident experts
+                                // the VRAM is tight and its scratch slowed prompts down.
+                                mmid_group::mul_mat_id(ctx, w, x, ids)
                             } else {
                                 t.mul_mat_id(ctx, k, x, ids)
                             }

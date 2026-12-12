@@ -936,11 +936,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
-    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, without
-    /// --dense-fp8-prompt): the sparse-attention kernel runs in passes over this many context
-    /// positions each (default 32768; 0: one pass), so a deep step's K / V reads stay in L2
-    /// instead of going to DRAM for every token. Each token's keys keep their order and
-    /// chunks: the same output bits at any value. For tuning.
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache): the sparse-attention
+    /// kernel runs in passes over this many context positions each (default 32768; 0: one
+    /// pass) once the step's deepest position is past one pass, so a deep step's K / V reads
+    /// stay in L2 instead of going to DRAM for every token. With --dense-fp8-prompt such a
+    /// step's FP8 codes are made from the output after the passes. Each token's keys keep
+    /// their order and chunks: the same output bits at any value. For tuning.
     #[arg(long, help_heading = HEADING, value_name = "POSITIONS",
           value_parser = clap::value_parser!(i32).range(0..=(1 << 24)))]
     qsa_attn_pass: Option<i32>,
@@ -1083,6 +1084,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// as MMQ on that GPU (`legion mmq-ids-bench` checks them). Off by default.
     #[arg(long, help_heading = HEADING)]
     expert_mmq: bool,
+    /// Q4_K, Q5_K and Q6_K expert matmuls of prompt steps of 64-1024 tokens on a V100 whose
+    /// expert cache holds every expert (no effect elsewhere): run them on Legion's grouped op
+    /// instead of ggml-cuda's per-expert loop (which reads the expert ids on the host and
+    /// launches a few kernels per routed expert). The op reads the ids once and runs every
+    /// expert with the kernel and summation order ggml's loop picks for its token count, so the
+    /// outputs keep ggml's bits (`legion mmid-group-bench` checks them). Off by default.
+    #[arg(long, help_heading = HEADING)]
+    expert_grouped: bool,
     /// NVFP4 expert FFNs of 2-8 tokens (MTP verify steps) on compute capability 12.x (GB10;
     /// RTX 50, whose bits want a `legion nvfp4-once-bench` run first; no effect elsewhere):
     /// run Legion's ops that read each routed expert's weights once per step for all its tokens
@@ -1918,6 +1927,7 @@ impl SwitchArgs {
             hc_xn16: self.hc_xn_f32.then_some(false),
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
+            mmid_group: self.expert_grouped.then_some(true),
             nvfp4_once: self.nvfp4_once.then_some(true),
             nvfp4_mv1: if self.no_nvfp4_mv1 {
                 Some(false)

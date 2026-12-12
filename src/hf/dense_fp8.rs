@@ -35,9 +35,9 @@
 //! Which weights ([`takes`]): attention Q (with its gate), K, V and output, the DeltaNet `qkv`,
 //! `z` and output projections, and the shared expert's gate, up and down. The rest has no copy:
 //! the hyper-connection mixers and the n-gram projections (their own kernels), the DeltaNet
-//! alpha / beta and the indexer (small), the router, the embeddings and the output head, the
-//! routed experts (NVFP4) and the MTP layer. Nor does a weight whose row length is not a
-//! multiple of 64.
+//! alpha / beta and the indexer (small), the router, the embeddings and the output head (but
+//! see `--head-fp8`, [`HEAD`]), the routed experts (NVFP4) and the MTP layer. Nor does a weight
+//! whose row length is not a multiple of 64.
 //!
 //! The MTP layer (`blk.<num_hidden_layers>`, the checkpoint's `mtp.*`) keeps its BF16 weights:
 //! only the model's own layers get copies ([`takes_trunk`]), and the head, a model of its own
@@ -123,6 +123,42 @@ pub const PROJECTIONS: &[&str] = &[
     "ffn_up",
     "ffn_down",
 ];
+
+/// `--head-fp8` (#1375): the output head, copied as a projection is (one scale per vocabulary
+/// row) on `qwen4_exp` checkpoints. Its copy is not listed under [`KEY`]: the BF16 head stays
+/// loaded, and only the core's head reads the copy, in the graphs of the steps that read the
+/// projections' copies ([`crate::model::core::Model::head_twin`]). On Qwen4-35B-A3B the head is
+/// ~0.95 GiB of the ~4.8 GiB a decode step reads with the BF16 dense weights.
+pub const HEAD: &str = "output.weight";
+
+/// `--hc-fp8` (#1375): the hyper-connection mixers' low-rank down and up matrices on
+/// `qwen4_exp` checkpoints, copied as a projection is (one scale per row): every layer's
+/// attention and FFN mixer (the model's own layers, [`takes_trunk`]'s) and the final mixer
+/// before the head. As the head's copy, theirs are not listed under [`KEY`]: the BF16 matrices
+/// stay loaded for the prompt steps' kernels, and only the few-token mixer op reads the copies
+/// ([`crate::model::qwen4::hc_fp8`]). On Qwen4-35B-A3B they are 81 x 8 MiB of BF16 (~0.64 GiB) a
+/// decode step reads.
+pub fn takes_mixer(name: &str, trunk: u64) -> bool {
+    const MATS: [&str; 2] = ["down", "up"];
+    if let Some(m) = name
+        .strip_prefix("output_hc_")
+        .and_then(|r| r.strip_suffix(".weight"))
+    {
+        return MATS.contains(&m);
+    }
+    let Some(il) = layer(name) else {
+        return false;
+    };
+    il < trunk
+        && name
+            .strip_prefix(&format!("blk.{il}."))
+            .and_then(|r| r.strip_suffix(".weight"))
+            .and_then(|r| {
+                r.strip_prefix("hc_attn_")
+                    .or_else(|| r.strip_prefix("hc_ffn_"))
+            })
+            .is_some_and(|m| MATS.contains(&m))
+}
 
 /// Runs of [`PROJECTIONS`] that `--dense-fp8-prompt` steps read as one W8A8 GEMM (the BF16
 /// weights' joined runs: a full-attention layer's query + gate, key and value, and a shared
@@ -294,13 +330,23 @@ impl Builder {
         bytes: Option<Transform>,
         shape: Option<&[u64]>,
     ) -> Result<(), String> {
-        if !self.dense_fp8_on || !takes(name) {
+        // `--head-fp8`: the output head too ([`HEAD`]).
+        let head = self.head_fp8 && name == HEAD;
+        // `--hc-fp8`: the mixers' down and up matrices ([`takes_mixer`], the model's own
+        // layers and the final mixer).
+        let mixer = self.hc_fp8
+            && self
+                .dense_fp8_layers
+                .is_some_and(|(trunk, _)| takes_mixer(name, trunk));
+        if !self.dense_fp8_on || !(head || mixer || takes(name)) {
             return Ok(());
         }
         // The model's own layers only: an MTP layer keeps BF16 ([`takes_trunk`]).
-        if !self
-            .dense_fp8_layers
-            .is_some_and(|(trunk, _)| takes_trunk(name, trunk))
+        if !head
+            && !mixer
+            && !self
+                .dense_fp8_layers
+                .is_some_and(|(trunk, _)| takes_trunk(name, trunk))
         {
             self.dense_fp8_skipped += 1;
             return Ok(());
@@ -331,7 +377,7 @@ impl Builder {
         let rows: Option<Arc<Vec<(u64, u64)>>> = rows.map(|r| Arc::new(r.to_vec()));
         let ckpt = self.ckpt.clone();
         let src = src.to_string();
-        if self.dense_nvfp4 {
+        if self.dense_nvfp4 && !head && !mixer {
             if dtype != Dtype::BF16 {
                 return Ok(());
             }
@@ -401,7 +447,13 @@ impl Builder {
                 Ok(scales()?.iter().flat_map(|v| v.to_le_bytes()).collect())
             })),
         );
-        self.dense_fp8_names.push((name.to_string(), shape));
+        if head {
+            self.head_fp8_shape = Some(shape);
+        } else if mixer {
+            self.hc_fp8_names.push((name.to_string(), shape));
+        } else {
+            self.dense_fp8_names.push((name.to_string(), shape));
+        }
         Ok(())
     }
 }

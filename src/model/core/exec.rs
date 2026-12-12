@@ -3188,6 +3188,19 @@ impl Executor {
         if touched {
             self.flush_commits()?;
         }
+        // A pool that defers lays its replay windows out at the step's width (#1371,
+        // `SpecPool::before_verify`): one width a step.
+        let width = |g: &Group<'_>| g.seqs.first().map_or(0, |q| q.tokens.len());
+        let mut verify = groups.iter().filter(|g| g.verify).map(width);
+        let compact = |s: &Stage| s.spec.as_ref().is_some_and(|p| p.compact());
+        if self.stages.iter().any(compact)
+            && let Some(w) = verify.next()
+        {
+            assert!(
+                verify.all(|v| v == w),
+                "verify groups of different widths in one step"
+            );
+        }
         for s in &mut self.stages {
             if let Some(p) = s.spec.as_ref() {
                 for g in groups.iter().filter(|g| g.verify) {
