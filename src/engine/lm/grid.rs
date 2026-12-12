@@ -68,6 +68,19 @@ pub(crate) fn first_take(take: usize, first_cell: usize, stepped: bool) -> usize
     }
 }
 
+/// A step's token budget (or prompt chunk) `tokens` under [`big_steps_default`]: a step shared
+/// with decoding rows or other prompts (`shared`) takes at most one grid cell (`first_cell`,
+/// the default step's size), so its prompts are cut where the default steps cut them (a
+/// prompt beside 8 decoding rows takes 4,088 tokens, as before); a prompt alone keeps the big
+/// steps. `first_cell` 0: `tokens`.
+pub(crate) fn shared_step_cap(tokens: usize, first_cell: usize, shared: bool) -> usize {
+    if first_cell > 0 && shared {
+        tokens.min(first_cell)
+    } else {
+        tokens
+    }
+}
+
 /// The tokens a prompt's next chunk is read ahead for (its n-gram rows, its graph) after a
 /// chunk of `len` tokens: `len`, or with the first-cell cap (`first_cell` > 0) the step's
 /// prompt chunk `chunk` when it is longer (the first chunk took one cell, the next a whole
@@ -96,6 +109,22 @@ pub(crate) fn router_miss(
             .iter()
             .find_map(|(rank, why)| why.as_ref().map(|w| format!("rank {rank}: {w}")))
     })
+}
+
+/// Rank 0's check of another rank's router cell (`theirs`, its hello) against its own
+/// (`ours`, [`crate::model::core::router_cells::cell`], #1375): a step bigger than one rank's
+/// cell would run its router matmuls cut there and whole on the other, so a token could get
+/// other logits (and experts) than on one machine. The ranks must take the same
+/// `--prompt-step-grid`.
+pub(crate) fn same_router_cell(rank: usize, theirs: u32, ours: usize) -> Result<(), String> {
+    if theirs as usize == ours {
+        Ok(())
+    } else {
+        Err(format!(
+            "rank {rank} runs its MoE router matmuls in cells of {theirs} tokens, this rank in \
+             {ours} (0: none): give every rank the same --prompt-step-grid"
+        ))
+    }
 }
 
 /// The tokens a prompt chunk of `len` tokens (as the step's room, the prompt's end and its save

@@ -32,6 +32,36 @@ pub fn cell() -> usize {
     CELL.load(Ordering::Relaxed)
 }
 
+/// The smallest grid cell `--prompt-step-grid` takes (0 aside).
+pub const MIN_CELL: usize = 256;
+
+/// The most cells a step's router matmuls may run in: each cell adds a view, a matmul and a
+/// join per MoE layer to the step's graph, whose context ([`super::graph_size`]) is sized by
+/// its groups, not its cells (32 cells over 60 MoE layers: ~5,700 nodes more).
+pub const MAX_CELLS: usize = 32;
+
+/// Whether a grid of `cell` tokens (`--prompt-step-grid`; 0: none) fits steps of up to `step`
+/// tokens: at least [`MIN_CELL`] tokens and at most [`MAX_CELLS`] cells per step. A tiny
+/// cell would build more graph nodes than the step's context holds (ggml aborts then).
+pub fn check_cell(cell: usize, step: usize) -> Result<(), String> {
+    if cell == 0 {
+        return Ok(());
+    }
+    if cell < MIN_CELL {
+        return Err(format!(
+            "--prompt-step-grid {cell}: at least {MIN_CELL} tokens (or 0 for none)"
+        ));
+    }
+    let cells = step.div_ceil(cell);
+    if cells > MAX_CELLS {
+        return Err(format!(
+            "--prompt-step-grid {cell}: steps of {step} tokens would run {cells} cells, at most \
+             {MAX_CELLS} (a bigger grid or smaller steps)"
+        ));
+    }
+    Ok(())
+}
+
 /// The token ranges `(first, count)` a step of `n` tokens takes its router matmuls in on a grid
 /// of `cell` tokens: whole cells from the first token and the rest after them, or the whole step
 /// where `cell` is 0 or the step is no bigger than a cell.

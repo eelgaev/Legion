@@ -1402,7 +1402,8 @@ struct EngineArgs {
     /// (default 1024; 4096 on a GPU that shares memory with the host, e.g. the GB10, where a
     /// qwen4exp MoE model alone on one GPU takes 16384 on a --prompt-step-grid of 4096: the
     /// 4096-token steps' output, the routed experts read once per 16384 tokens after a first
-    /// step of 4096; giving this,
+    /// step of 4096, for a prompt alone in its steps (steps with decoding rows or other
+    /// prompts stay at 4096); giving this,
     /// --prefill-chunk or --prompt-step-grid keeps the plain steps). Prompts longer than the
     /// step run in other step sizes when it changes, so greedy output can move. On one GPU
     /// sharing the host's memory, steps over 4096 tokens keep fewer prompt graphs (two, else
@@ -2364,6 +2365,11 @@ pub async fn run(
                 legion::engine::lm::default_prefill_chunk(device, integrated, max_batch_tokens)
             });
             // cuBLAS router matmuls per grid cell, so the grid's bigger steps keep its bits.
+            legion::model::core::router_cells::check_cell(
+                e.prompt_step_grid,
+                max_batch_tokens.max(prefill_chunk),
+            )
+            .map_err(anyhow::Error::msg)?;
             legion::model::core::set_router_cell(e.prompt_step_grid);
             let cfg = LmConfig {
                 model_path,

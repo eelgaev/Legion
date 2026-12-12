@@ -6557,7 +6557,14 @@ impl LmEngine {
                 Ok(crate::node::Reply::Hello {
                     n_blocks,
                     router_miss,
+                    router_cell,
                 }) => {
+                    grid::same_router_cell(
+                        1,
+                        router_cell,
+                        crate::model::core::router_cells::cell(),
+                    )
+                    .map_err(LoadError::Device)?;
                     peer_router_miss.push((1, router_miss));
                     n_blocks as usize
                 }
@@ -9180,7 +9187,13 @@ impl Worker {
         // `--ngram-io direct`) while this step computes; this step's fill does not wait for
         // them (#1183).
         // After a first chunk of one cell ([`grid::first_take`]): a whole step's.
-        let next_chunk = self.max_batch_tokens.min(self.prefill_chunk);
+        // Steps shared with decoding rows or other prompts stay one cell
+        // ([`grid::shared_step_cap`]).
+        let next_chunk = grid::shared_step_cap(
+            self.max_batch_tokens.min(self.prefill_chunk),
+            self.prompt_first_cell,
+            !(decoding.is_empty() && prefilling.len() == 1),
+        );
         for &(i, len) in &plan.chunks {
             let s = &prefilling[i];
             let end = s.n_past + len;
@@ -9517,6 +9530,11 @@ impl Worker {
         } else {
             self.max_batch_tokens
         };
+        // The big steps' default (#1375) is for a prompt alone in its step: a step with
+        // decoding rows or other prompts keeps the default step's size (one grid cell), so it
+        // cuts its prompts where the default steps do.
+        let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
+        let max_batch = grid::shared_step_cap(max_batch, self.prompt_first_cell, shared_step);
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -9568,6 +9586,7 @@ impl Worker {
         } else {
             self.prefill_chunk
         };
+        let chunk = grid::shared_step_cap(chunk, self.prompt_first_cell, shared_step);
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);

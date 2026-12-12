@@ -575,6 +575,7 @@ impl Follower {
                 Reply::Hello {
                     n_blocks: n as u32,
                     router_miss: exec.model().grid_router_miss(),
+                    router_cell: crate::model::core::router_cells::cell() as u32,
                 }
             }
             Request::Resize { n_blocks } => {

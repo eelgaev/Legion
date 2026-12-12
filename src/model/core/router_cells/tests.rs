@@ -34,3 +34,20 @@ fn cells_cover_the_step_once() {
         }
     }
 }
+
+#[test]
+fn check_cell_takes_the_default_and_the_4k_grid() {
+    assert!(check_cell(0, 1 << 20).is_ok());
+    assert!(check_cell(4096, 16384).is_ok());
+    assert!(check_cell(4096, 4096).is_ok());
+    assert!(check_cell(MIN_CELL, MIN_CELL * MAX_CELLS).is_ok());
+}
+
+#[test]
+fn check_cell_refuses_tiny_cells_and_too_many_per_step() {
+    assert!(check_cell(1, 16384).is_err());
+    assert!(check_cell(MIN_CELL - 1, 1024).is_err());
+    // 16,384 tokens on a 256 grid: 64 cells.
+    assert!(check_cell(256, 16384).is_err());
+    assert!(check_cell(MIN_CELL, MIN_CELL * MAX_CELLS + 1).is_err());
+}

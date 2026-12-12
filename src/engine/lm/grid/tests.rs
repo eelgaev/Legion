@@ -288,3 +288,28 @@ fn next_chunk_reads_ahead_a_whole_step_after_the_first_cell() {
     assert_eq!(next_chunk_len(4096, BIG_STEP, 0), 4096);
     assert_eq!(next_chunk_len(1024, 4096, 0), 1024);
 }
+
+#[test]
+fn ranks_must_share_the_router_cell() {
+    use super::same_router_cell;
+    assert!(same_router_cell(1, 0, 0).is_ok());
+    assert!(same_router_cell(1, 4096, 4096).is_ok());
+    let e = same_router_cell(2, 8192, 4096).unwrap_err();
+    assert!(e.contains("rank 2") && e.contains("8192") && e.contains("4096"));
+    assert!(same_router_cell(1, 0, 4096).is_err());
+}
+
+#[test]
+fn shared_steps_keep_the_default_step() {
+    use super::shared_step_cap;
+    let cell = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    // A prompt alone: the big step.
+    assert_eq!(shared_step_cap(BIG_STEP, cell, false), BIG_STEP);
+    // Beside decoding rows or other prompts: one cell, as the default steps; 8 decoding rows
+    // then leave a prompt 4,088 tokens, as before.
+    assert_eq!(shared_step_cap(BIG_STEP, cell, true), cell);
+    assert_eq!(shared_step_cap(BIG_STEP, cell, true) - 8, 4_088);
+    assert_eq!(shared_step_cap(usize::MAX, cell, true), cell);
+    // Without the big steps' default: as it is.
+    assert_eq!(shared_step_cap(BIG_STEP, 0, true), BIG_STEP);
+}
