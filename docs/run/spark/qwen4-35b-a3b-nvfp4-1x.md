@@ -48,6 +48,44 @@ safetensors as shipped):
   --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2
 ```
 
+## Legion, fast (opt-in, output-moving)
+
+Any of the commands above plus 8-bit copies of the BF16 weights and the 4-bit prompt-step paths:
+
+```sh
+  --dense-fp8 --dense-fp8-prompt --head-fp8 --hc-fp8 \
+  --hc-bf16 --nvfp4-a4 experts --nvfp4-expert-rows-bf16 \
+  --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary
+```
+
+Not in the README rows (those keep the commands as shipped). One Spark, 2026-12-12, one server per row, the client
+of the measurements below (without `--ngram-ram all`; the as-shipped rows from that client the day before are 38.5 /
+38.7 / 38.3, 113.2, 273.5, 4,465 / 4,593 / 4,279 without drafting):
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K |
+|--|--|--:|--:|--:|--:|--:|
+| fast, no drafting | 62.9 / 62.1 / 62.1 | 147.8 | 290.4 | 6,500 | 6,633 | 5,781 |
+| fast, `--spec mtp` | 79.0 / 96.0 / 85.9 | 154.6 | 336.9 | 6,417 | 6,577 | 5,713 |
+| fast, `--spec dflash` | 79.6 / 104.3 / 83.7 | 151.1 | 305.6 | 6,417 | 6,651 | 5,789 |
+
+Against the same commands as shipped: 1 user +62% without drafting, prefill +44-47% at 8K and 32K and +35-36% at
+123K on all three.
+`--qsa-scores-mma` on top: 6,549 / 6,710 / 5,927 (+1% / +1% / +2.5%).
+
+Quality against the checkpoint as shipped (`bench/client.py quality`: 40 prompts of 0.3-8K tokens, 64 greedy tokens
+each with the top 20 log-probabilities, KL in nats over those; 100 exact-answer tasks, 87% as shipped):
+
+| | first token: top-1 / mean KL | decode positions: top-1 / mean KL | tasks |
+|--|--|--|--:|
+| `--dense-fp8 --dense-fp8-prompt --head-fp8 --hc-fp8` (#390's run) | 92.5% / 0.051 | 100% / 0.018 | 91% |
+| + `--hc-bf16 --nvfp4-expert-rows-bf16` | 92.5% / 0.057 | 100% / 0.020 | 89% |
+| the fast command (+ the W4A4 experts) | 90.0% / 0.094 | 100% / 0.030 | 88% |
+| the fast command + `--qsa-scores-mma` | 92.5% / 0.094 | 100% / 0.030 | 88% |
+
+The first token comes from a prompt step, the decode positions from decode steps over the prompt step's cache. The
+W4A4 prompt experts (`--nvfp4-a4 experts`, the two `-stationary` flags need it) are most of the prefill gain and most
+of the first token's KL: without them (the second row) prefill is 6,043 / 6,175 / 5,402.
+
 ## Long context
 
 The first command with `--ctx-size 1048576` (the model's native context). One 1M context and the 16 sequences share
@@ -156,3 +194,12 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 
 - `--deterministic`: Fixes the speculative depth at `--spec-k` (instead of following measured step times) and admits requests in waves, so the same requests give the same text every run; it also turns prefix caching off. Set `--spec-k` with it: without it the depth is fixed at 8 on a GB10, which is much slower.
 - `--spec-k` (`3` in the table above): Maximum draft tokens per sequence and step; with `--deterministic`, the fixed depth.
+- `--dense-fp8` (fast command): FP8 copies (one scale per row, made at load) of the BF16 dense projections (attention, DeltaNet, shared expert), read by decode and verify steps. Output-moving.
+- `--dense-fp8-prompt` (fast command, with `--dense-fp8`): prompt steps read the copies too, as W8A8 GEMMs on the FP8 tensor cores; the BF16 originals are not loaded.
+- `--head-fp8` (fast command, with `--dense-fp8`): an FP8 copy of the BF16 output head for the steps that read the dense copies; the BF16 head stays for the drafters.
+- `--hc-fp8` (fast command, with `--dense-fp8`): FP8 copies of the hyper-connection mixers' down and up matrices for steps of 1-8 tokens.
+- `--hc-bf16` (fast command): prompt steps keep the hyper-connection streams in BF16 between the mixers (half the stream bytes).
+- `--nvfp4-a4 experts` (fast command): prompt steps run the routed experts W4A4 on the block-scaled FP4 tensor cores (activations quantized to NVFP4).
+- `--nvfp4-expert-rows-bf16` (fast command): prompt steps store the experts' down-projection rows as BF16 instead of F32.
+- `--nvfp4-a4-expert-stationary`, `--nvfp4-a4-gateup-stationary` (fast command, with `--nvfp4-a4 experts`): the W4A4 down and gate/up GEMMs keep each token tile in shared memory and walk the expert's row tiles over it. Same output as without them.
+- `--qsa-scores-mma`: the sparse-attention indexer's prompt-step scores on the tensor cores (F16 high and low parts). Output-moving (FP32-level).
