@@ -1459,6 +1459,11 @@ pub struct LmConfig {
     /// part past them runs alone, as in steps of this size (`--prompt-step-grid`, [`grid`]); 0
     /// for none (the default).
     pub prompt_grid: usize,
+    /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
+    /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
+    /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
+    /// ([`grid::big_steps_default`], #1375).
+    pub prompt_steps_auto: bool,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -1924,6 +1929,7 @@ impl LmConfig {
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
+            prompt_steps_auto: false,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
@@ -4486,6 +4492,29 @@ impl LmEngine {
             None => None,
         };
         let id = model_id(&cfg, &gguf);
+        // Bigger prompt steps on the default steps' grid where they keep those steps' bits
+        // (#1375): `--max-batch-tokens`, `--prefill-chunk` or `--prompt-step-grid` keep theirs.
+        if cfg.prompt_steps_auto
+            && grid::big_steps_default(
+                gguf.architecture().as_deref(),
+                crate::model::core::Hparams::from_gguf(&gguf)?.n_expert,
+                matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu(),
+                cfg.gpus,
+                cfg.tp,
+                cfg.node.is_some() || cfg.tp_net.is_some() || cfg.tp_pair.is_some(),
+            )
+        {
+            cfg.max_batch_tokens = grid::BIG_STEP;
+            cfg.prefill_chunk = grid::BIG_STEP;
+            cfg.prompt_grid = MAX_BATCH_TOKENS_INTEGRATED;
+            crate::model::core::set_router_cell(cfg.prompt_grid);
+            tracing::info!(
+                max_batch_tokens = cfg.max_batch_tokens,
+                grid = cfg.prompt_grid,
+                "prompt steps: bigger steps on the default steps' grid, the same output \
+                 (--max-batch-tokens / --prompt-step-grid choose)"
+            );
+        }
 
         let layout = layout::Layout::plan(&cfg, &gguf)?;
         // A GPU this binary has no code of its architecture for fails here, before any weight
@@ -6783,10 +6812,11 @@ impl LmEngine {
         };
         exec.set_tier_passes(tier_step.is_some());
         // The grid's fold (#1183) only where every MoE router's prompt-step logits come from
-        // Legion's kernel (`--legion-router`): the cuBLAS ones depend on the step's size. Over
-        // machines, the other ranks' routers too (their hellos said).
+        // Legion's kernel (`--legion-router`) or from cuBLAS per grid cell (#1375): one cuBLAS
+        // matmul over a whole step depends on the step's size. Over machines, the other ranks'
+        // routers too (their hellos said).
         let router_miss = (cfg.prompt_grid > 0)
-            .then(|| grid::router_miss(exec.model().legion_router_miss(), &peer_router_miss))
+            .then(|| grid::router_miss(exec.model().grid_router_miss(), &peer_router_miss))
             .flatten();
         let prompt_grid_fold = grid::fold_min(cfg.prompt_grid > 0 && router_miss.is_none());
         if prompt_grid_fold > 0 {
@@ -6794,7 +6824,8 @@ impl LmEngine {
                 grid = cfg.prompt_grid,
                 fold = prompt_grid_fold,
                 "prompt steps: a prompt's last part of `fold` tokens or more past the grid's \
-                 cells runs in their step (Legion's router kernel on every main-pass MoE layer)"
+                 cells runs in their step (every main-pass MoE router gives a token the same bits in \
+                 any step)"
             );
         } else if let Some(why) = router_miss.filter(|_| crate::model::core::legion_router_on()) {
             tracing::info!(

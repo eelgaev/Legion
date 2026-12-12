@@ -1,4 +1,7 @@
-use super::{FOLD_MIN_TOKENS, fold_min, grid_take, grid_take_folded, router_miss};
+use super::{
+    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, fold_min, grid_take, grid_take_folded,
+    router_miss,
+};
 
 /// The chunk ends of a `prompt`-token prompt in steps of `step` tokens on `grid`, folding last
 /// parts of `fold` tokens or more.
@@ -187,4 +190,43 @@ fn every_rank_must_take_the_router_kernel() {
         fold(None, &[(1, None), (2, None), (3, None)]),
         (FOLD_MIN_TOKENS, None)
     );
+}
+
+#[test]
+fn big_steps_default_only_for_a_qwen4exp_moe_alone_on_an_integrated_gpu() {
+    let q = Some("qwen4exp");
+    assert!(big_steps_default(q, 256, true, 1, 1, false));
+    // A discrete GPU, a dense model, another architecture.
+    assert!(!big_steps_default(q, 256, false, 1, 1, false));
+    assert!(!big_steps_default(q, 0, true, 1, 1, false));
+    assert!(!big_steps_default(
+        Some("qwen35moe"),
+        256,
+        true,
+        1,
+        1,
+        false
+    ));
+    assert!(!big_steps_default(None, 256, true, 1, 1, false));
+    // Split over GPUs or machines.
+    assert!(!big_steps_default(q, 256, true, 2, 1, false));
+    assert!(!big_steps_default(q, 256, true, 1, 2, false));
+    assert!(!big_steps_default(q, 256, true, 1, 1, true));
+}
+
+#[test]
+fn big_steps_cut_prompts_where_the_default_steps_do() {
+    // 32,730 tokens: 4,096 x 7 + 4,058 in default steps; 16,384 + 16,346 on the grid with the
+    // fold (12,288 cells + a 4,058 last part).
+    let grid = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    assert_eq!(
+        grid_take_folded(BIG_STEP, grid, FOLD_MIN_TOKENS, false),
+        BIG_STEP
+    );
+    assert_eq!(
+        grid_take_folded(16_346, grid, FOLD_MIN_TOKENS, true),
+        16_346
+    );
+    // 8,253: 8,192, then the 61 alone, as 4,096 + 4,096 + 61.
+    assert_eq!(grid_take_folded(8_253, grid, FOLD_MIN_TOKENS, true), 8_192);
 }
