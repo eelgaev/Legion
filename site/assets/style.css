@@ -271,6 +271,20 @@
     & .table-wrap { background: var(--bg); }
   }
 
+  .model h4.machine { margin: 18px 0 4px; font: 700 0.92rem var(--mono); color: var(--accent); }
+  .model sup { font-size: 0.7em; line-height: 0; & a { text-decoration: none; } }
+
+  /* Generated from the README (tools/readme_tables.py): every engine on one machine, Legion's
+     rows tinted, the best value of each column bold. */
+  details.compare {
+    margin: -2px 0 10px;
+    & summary { cursor: pointer; font: 0.82rem var(--mono); color: var(--muted); padding: 4px 0; }
+    & summary:hover { color: var(--text); }
+    &[open] summary { color: var(--accent); }
+    & tr.legion td { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+    & td.best { font-weight: 700; color: var(--accent); }
+  }
+
   .toc { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0; & a { text-decoration: none; } }
 
   /* ---------- Dashboard screenshots ---------- */

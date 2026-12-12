@@ -1,7 +1,8 @@
 #!/bin/bash
 # Publish site/ to the gh-pages branch, which GitHub Pages serves (Settings > Pages > Deploy from a
 # branch > gh-pages, / (root)). The site is copied as is, plus the two images it shares with the repo
-# (docs/legion.png and web/legion.svg) and a .nojekyll file; site/tools, this script and the README stay out.
+# (docs/legion.png and web/legion.svg), the Models page's tables filled in from README.md and a .nojekyll
+# file; site/tools, this script and the README stay out.
 #
 #   site/publish.sh                 commit the site on top of gh-pages (or as its first commit) and push it
 #   site/publish.sh --no-push       make the commit only, and print it
@@ -31,6 +32,8 @@ stage() { # stage <dir>: the published tree
     mkdir -p "$dir"
     (cd "$site" && find . -path ./tools -prune -o -type f ! -name publish.sh ! -name README.md -print) |
         while read -r f; do mkdir -p "$dir/$(dirname "$f")"; cp "$site/$f" "$dir/$f"; done
+    # The Models page's benchmark tables come from the README's at publish time.
+    python3 "$site/tools/readme_tables.py" "$repo/README.md" "$site/models.html" > "$dir/models.html"
     cp "$repo/docs/legion.png" "$dir/assets/legion.png"
     cp "$repo/web/legion.svg" "$dir/assets/legion.svg"
     touch "$dir/.nojekyll"

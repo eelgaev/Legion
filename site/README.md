@@ -7,15 +7,23 @@ the web UI (`web/`): the same palette, mark and type, light and dark from the sy
 |---|---|
 | `index.html` | Home: the README's banner, headline numbers, machines, quick start, latest posts |
 | `features.html` | What Legion does |
-| `models.html` | Supported models per machine, Legion's rows from the README's performance tables, links to the run commands |
+| `models.html` | Supported models per machine: hand-written intros and run-command links, and a `<!-- readme-tables: <README ### heading> -->` marker where `publish.sh` puts that model's README tables |
 | `dashboard.html` | Screenshots of the live dashboard (`legion top`), one section per kind of machine |
 | `blog/index.html` | The list of posts; posts are `blog/YYYY-MM-DD-slug.html` |
 | `screens/*.html` | Dashboard captures as coloured text, shown in frames on `dashboard.html` |
 | `assets/style.css` | The one stylesheet |
 | `tools/ansi2html.py` | Turns a terminal capture into a `screens/` page (Python standard library only) |
+| `tools/readme_tables.py` | Fills the Models page's markers from the README's per-machine tables (standard library only) |
 
 The banner (`docs/legion.png`) and the icon (`web/legion.svg`) are not copied here: `publish.sh` adds them to
 `assets/` when it publishes.
+
+The benchmark numbers on the Models page are not copied by hand either: `publish.sh` runs `tools/readme_tables.py`,
+which reads the README's `## Performance` section (`###` per model, `####` per machine, one row per engine) and puts
+each model's tables at its marker. Per machine: Legion's rows, then a `<details>` with the whole table (every
+engine, Legion's rows tinted, the best value of each column bold). A new README model section needs a marker on the
+page; the script names any section no marker uses, and stops on a marker with no section. Opening `site/models.html`
+straight from the repo shows the page without its tables: preview through `publish.sh --out`.
 
 ## Preview
 
