@@ -1543,6 +1543,19 @@ impl Model {
             && hc_chain::combine_rms_fits(out, res, inject, norm, hc_chain::on_gpu(up))
         {
             let [e, hc_n, n, _] = res.ne();
+            // Q8_0 mixers (the GGUF's merged down + inject) on a GB10 or an RTX 40: the op also
+            // writes xn's Q8_1 blocks and Legion's mixer matvecs take the rest, as `hc_mix` runs
+            // them after its own norm (#1371; ggml's bits either way).
+            if let Some(wd) = self.hc_mv1_weight(prefix, true, e * hc_n, n)?
+                && hc_chain::combine_rms_q8_fits(out, res, inject, norm, hc_chain::on_gpu(up))
+            {
+                let (res, xn) =
+                    hc_chain::combine_rms_q8(ctx, out, res, inject, norm, self.hp.rms_eps);
+                if hc_mv1::down_fits(wd, down.ne()[1], xn) {
+                    let (mixed, inject) = self.hc_mix_mv1(ctx, xn, wd, prefix, true, true)?;
+                    return Ok((res, mixed, inject.expect("inject")));
+                }
+            }
             let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
             let xn = ctx.reshape_2d(xn, e * hc_n, n);
             // (`--hc-inject-mv`: the inject matmul on Legion's kernel, ggml's mmvf arithmetic.)
