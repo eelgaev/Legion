@@ -66,6 +66,8 @@ pub mod l2_prefetch;
 mod linear;
 pub mod media;
 pub mod mma_peak;
+pub mod mmid_group;
+pub use mmid_group::set_mmid_group;
 pub mod mmq_ids;
 pub use mmq_ids::set_mmq_ids;
 pub(crate) mod mmq_preq;
@@ -5794,6 +5796,15 @@ impl Model {
                                 // `--expert-mmq` (#814): ggml's MMQ bits, reading each
                                 // expert's rows once for only its own tokens.
                                 mmq_ids::mul_mat_id(ctx, w, x, ids)
+                            } else if !t.gathers(n)
+                                && t.n_slots() >= t.n_expert()
+                                && mmid_group::usable(w, x, ids)
+                            {
+                                // `--expert-grouped` (#1369): prompt steps' experts in a few
+                                // launches with the bits of ggml's per-expert loop. Only where
+                                // every expert has a cache slot: with host-resident experts
+                                // the VRAM is tight and its scratch slowed prompts down.
+                                mmid_group::mul_mat_id(ctx, w, x, ids)
                             } else {
                                 t.mul_mat_id(ctx, k, x, ids)
                             }

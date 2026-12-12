@@ -25,6 +25,7 @@ mod info;
 mod lin_bench;
 mod logging;
 mod mla_bench;
+mod mmid_group_bench;
 mod mmq_ids_bench;
 mod model_path;
 mod nvfp4_a4_bench;
@@ -126,6 +127,10 @@ enum Command {
     /// Check and time the Q4_K / Q5_1 expert-grid op against ggml's MMQ (development).
     #[command(hide = true)]
     MmqIdsBench(mmq_ids_bench::MmqIdsBenchArgs),
+    /// Check and time the grouped Q4_K / Q5_K / Q6_K prompt-step expert op against ggml's
+    /// mul_mat_id (development).
+    #[command(hide = true)]
+    MmidGroupBench(mmid_group_bench::MmidGroupBenchArgs),
     /// Check and time the NVFP4 decode expert FFN's grouped mv variants (development).
     #[command(hide = true)]
     Nvfp4MvBench(nvfp4_mv_bench::Nvfp4MvBenchArgs),
@@ -306,6 +311,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::CommBench(args) => comm_bench::run(args),
         Command::ExpertMvPtxBench(args) => expert_mv_ptx_bench::run(args),
         Command::MmqIdsBench(args) => mmq_ids_bench::run(args),
+        Command::MmidGroupBench(args) => mmid_group_bench::run(args),
         Command::Nvfp4MvBench(args) => nvfp4_mv_bench::run(args),
         Command::Nvfp4GemmBench(args) => nvfp4_gemm_bench::run(args),
         Command::Nvfp4A4Bench(args) => nvfp4_a4_bench::run(args),

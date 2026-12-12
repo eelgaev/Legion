@@ -1083,6 +1083,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// as MMQ on that GPU (`legion mmq-ids-bench` checks them). Off by default.
     #[arg(long, help_heading = HEADING)]
     expert_mmq: bool,
+    /// Q4_K, Q5_K and Q6_K expert matmuls of prompt steps of 64-1024 tokens on a V100 whose
+    /// expert cache holds every expert (no effect elsewhere): run them on Legion's grouped op
+    /// instead of ggml-cuda's per-expert loop (which reads the expert ids on the host and
+    /// launches a few kernels per routed expert). The op reads the ids once and runs every
+    /// expert with the kernel and summation order ggml's loop picks for its token count, so the
+    /// outputs keep ggml's bits (`legion mmid-group-bench` checks them). Off by default.
+    #[arg(long, help_heading = HEADING)]
+    expert_grouped: bool,
     /// NVFP4 expert FFNs of 2-8 tokens (MTP verify steps) on compute capability 12.x (GB10;
     /// RTX 50, whose bits want a `legion nvfp4-once-bench` run first; no effect elsewhere):
     /// run Legion's ops that read each routed expert's weights once per step for all its tokens
@@ -1918,6 +1926,7 @@ impl SwitchArgs {
             hc_xn16: self.hc_xn_f32.then_some(false),
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
+            mmid_group: self.expert_grouped.then_some(true),
             nvfp4_once: self.nvfp4_once.then_some(true),
             nvfp4_mv1: if self.no_nvfp4_mv1 {
                 Some(false)
