@@ -8,11 +8,14 @@
   <a href="https://github.com/eelgaev/Legion/actions/workflows/ci.yml"><img src="https://github.com/eelgaev/Legion/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-orange?logo=rust" alt="Rust 1.99.1"></a>
+  <a href="https://eelgaev.github.io/Legion/"><img src="https://img.shields.io/badge/website-eelgaev.github.io%2FLegion-6ff086" alt="Website"></a>
 </p>
 
 Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems.
 It is Rust first: the host side is Rust, kernels are PTX where we can, and C/C++ only where there
 is no other choice (ggml provides the quantized kernels underneath).
+
+**Website:** [eelgaev.github.io/Legion](https://eelgaev.github.io/Legion/): features, models with every engine's numbers, dashboard screenshots and the [blog](https://eelgaev.github.io/Legion/blog/).
 
 - **Models.** First-class: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (Qwen4 architecture),
   [GLM5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) and [DeepSeek4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
