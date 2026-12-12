@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Models · Legion</title>
-  <meta name="description" content="Models Legion serves, per machine (IBM AC922, DGX Spark, two Sparks, RTX 4090 PC), with measured decode and prefill speeds next to llama.cpp, vLLM, Project Maya and Strata.">
+  <meta name="description" content="Models Legion serves from GGUF and safetensors, per machine (IBM AC922, DGX Spark, two Sparks, RTX 4090 PC), with measured speeds next to llama.cpp, vLLM, Project Maya and Strata.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Models · Legion">
+  <meta property="og:description" content="Models Legion serves from GGUF and safetensors, per machine (IBM AC922, DGX Spark, two Sparks, RTX 4090 PC), with measured speeds next to llama.cpp, vLLM, Project Maya and Strata.">
   <link rel="icon" href="assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
 </head>
@@ -43,7 +46,8 @@
     <p class="lede">What Legion serves, on which machines, and how fast. The tables are the
     <a href="https://github.com/eelgaev/Legion#performance">README's performance tables</a>, copied in when the site is
     published: Legion's rows first, and under each machine the full table with llama.cpp, vLLM, Project Maya and Strata
-    on the same machine, weights and client.</p>
+    on the same machine, weights and client. Each model lists its GGUF rows and its safetensors (NVFP4) rows where
+    both exist: Legion runs both formats.</p>
     <p class="muted small">Decode in tok/s at 1, 4 and 16 users (per request at 1 user, the total at 4 and 16; with drafting
     the 1-user speed depends on the prompt, so a range runs from the slowest to the fastest benchmark prompt). Prefill:
     one prompt of 8K, 32K or 123K tokens, tok/s to the first token. &mdash;: not measured or did not finish.

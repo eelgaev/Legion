@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Features · Legion</title>
-  <meta name="description" content="What Legion does: GGUF and safetensors in one engine, host-resident MoE experts, speculative decoding, batching, prefix caching, three APIs, a web UI and a live dashboard.">
+  <meta name="description" content="Legion serves GGUF and safetensors (NVFP4, FP8, BF16 as shipped) in one engine, with host-resident MoE experts, speculative decoding, batching, prefix caching, three APIs, a web UI and a live dashboard.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Features · Legion">
+  <meta property="og:description" content="Legion serves GGUF and safetensors (NVFP4, FP8, BF16 as shipped) in one engine, with host-resident MoE experts, speculative decoding, batching, prefix caching, three APIs, a web UI and a live dashboard.">
   <link rel="icon" href="assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
 </head>
@@ -43,28 +46,32 @@
     <p class="lede">One binary: point <code>legion serve</code> at a GGUF file or a checkpoint directory. Everything below
     comes with it; the defaults keep greedy output byte-identical, and anything that moves the output is an opt-in flag.</p>
 
-    <h2>Models and formats</h2>
+    <h2 id="formats">GGUF and safetensors, one engine</h2>
+    <p>Most engines support one format or the other: llama.cpp runs GGUF, vLLM and SGLang run Hugging Face safetensors.
+    Legion serves both, with the same scheduler, kernels, KV cache and speculative decoding underneath.
+    <code>--model</code> takes a GGUF file or a checkpoint directory and figures out the rest, so a GGUF row and an
+    NVFP4 row of the same model differ only by the weights.</p>
     <div class="cards">
       <div class="card">
-        <h3>GGUF and safetensors, one engine</h3>
-        <p>Most engines pick a side. Legion runs both, with the same scheduler, KV cache, speculative decoding and
-        kernels underneath. <code>--model</code> takes a GGUF file or a checkpoint directory and figures out the rest.</p>
+        <h3>Safetensors as shipped</h3>
+        <p>NVFP4 (NVIDIA ModelOpt and compressed-tensors), FP8 and BF16 checkpoints load directly as published: no
+        conversion to GGUF and no dequantization to BF16. A vendor's quantized release runs the day it is published, at
+        the precision it was published in.</p>
       </div>
       <div class="card">
-        <h3>The release as shipped</h3>
-        <p>NVFP4 (NVIDIA ModelOpt and compressed-tensors), FP8 and BF16 safetensors load as they are: no conversion to
-        GGUF and no dequantization to BF16. A vendor's quantized release runs the day it is published.</p>
-      </div>
-      <div class="card">
-        <h3>Community quants too</h3>
-        <p>unsloth's dynamic GGUFs, QAT GGUFs and smaller custom quants (like Maya-S for GLM-5.3-Flash) for boxes
-        where the safetensors release does not fit.</p>
+        <h3>GGUF quants too</h3>
+        <p>llama.cpp-style GGUF files, read by ggml's GGUF parser: unsloth's dynamic quants, QAT GGUFs and smaller custom
+        quants (like Maya-S for GLM-5.3-Flash) for boxes where the safetensors release does not fit.</p>
       </div>
       <div class="card">
         <h3>Mix them</h3>
         <p>A safetensors target with a separately released drafter, or a GGUF target with its MTP head from another
         file: Qwen3.8-27B NVFP4 drafts with z-lab's BF16 DFlash 2 model.</p>
       </div>
+    </div>
+
+    <h2>Models</h2>
+    <div class="cards">
       <div class="card">
         <h3>Images</h3>
         <p>Qwen3.5 / 3.6, Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B take images through <code>--mmproj</code>,

@@ -160,6 +160,7 @@
 
     & img { width: min(820px, 100%); height: auto; border-radius: var(--radius); box-shadow: 0 10px 40px -12px var(--shadow-color); }
     & .tagline { margin: 18px 0 0; font: 1.1rem var(--mono); }
+    & .formats { margin: 6px 0 0; max-width: 62ch; font-size: 1rem; color: var(--accent); }
     & .serving { display: flex; align-items: center; gap: 8px; margin: 4px 0 0; font: 0.85rem var(--mono); color: var(--muted); }
   }
 

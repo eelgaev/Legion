@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Legion: a mixture-of-experts inference engine for unified memory</title>
-  <meta name="description" content="Legion is a Rust-first LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems: IBM AC922, DGX Spark and gaming PCs.">
+  <meta name="description" content="Legion is one inference engine for GGUF and safetensors: NVFP4, FP8 and BF16 checkpoints as shipped and llama.cpp-style GGUF quants, for mixture-of-experts models on IBM AC922, DGX Spark and gaming PCs.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Legion: one engine for GGUF and safetensors">
+  <meta property="og:description" content="A Rust-first MoE inference engine that serves NVFP4, FP8 and BF16 safetensors as shipped and GGUF quants, on IBM AC922, DGX Spark and gaming PCs.">
   <link rel="icon" href="assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
 </head>
@@ -42,6 +45,7 @@
     <section class="hero">
       <img src="assets/legion.png" alt="Legion. For we are many. Many experts. Many users. One engine." width="1774" height="887">
       <p class="tagline">For we are many.</p>
+      <p class="formats">One engine for GGUF and safetensors: NVFP4, FP8 and BF16 checkpoints as shipped, and llama.cpp-style GGUF quants.</p>
       <p class="serving"><span class="led" aria-hidden="true"></span>&gt; ready · many experts · many users · one engine</p>
       <div class="buttons">
         <a class="button primary" href="https://github.com/eelgaev/Legion">Get it on GitHub</a>
@@ -50,8 +54,10 @@
       </div>
     </section>
 
-    <p class="lede">Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems.
-    It is Rust first: the host side is Rust, kernels are PTX where we can, and C/C++ only where there is no other
+    <p class="lede">Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems,
+    and it runs both kinds of weights: Hugging Face safetensors checkpoints (NVFP4, FP8, BF16) load directly as
+    published, with no conversion and no dequantization, and GGUF files (unsloth's dynamic quants, QAT, custom quants)
+    load through ggml's GGUF reader. It is Rust first: the host side is Rust, kernels are PTX where we can, and C/C++ only where there is no other
     choice (ggml reads the GGUF files). Apache-2.0.</p>
 
     <div class="stats">
@@ -59,6 +65,24 @@
       <div class="stat"><b>79-101</b><span>tok/s for one user, the same model and machine, with MTP</span></div>
       <div class="stat"><b>265</b><span>tok/s at 16 users, Qwen3.8-Flash-Next NVFP4 on two DGX Sparks</span></div>
       <div class="stat"><b>176-224</b><span>tok/s for one user, Qwen4-35B-A3B on one RTX 4090, experts from RAM</span></div>
+    </div>
+
+    <div class="cards">
+      <a class="card" href="features.html#formats">
+        <h3><span class="led" aria-hidden="true"></span>GGUF and safetensors</h3>
+        <p>Point <code>--model</code> at a GGUF file or a checkpoint directory. Both run on the same scheduler,
+        KV cache, speculative decoding and kernels, so a GGUF row and an NVFP4 row of one model differ only by the weights.</p>
+      </a>
+      <a class="card" href="features.html">
+        <h3><span class="led" aria-hidden="true"></span>One user or many</h3>
+        <p>MTP, DFlash 2, EAGLE-3, n-gram and draft-model speculative decoding for one user; continuous batching,
+        paged KV and prefix caching (hybrid models too) for many.</p>
+      </a>
+      <a class="card" href="dashboard.html">
+        <h3><span class="led" aria-hidden="true"></span>Live dashboard</h3>
+        <p><code>legion top</code>: requests, throughput, link and memory bandwidth, GPUs, drafting, caches and logs,
+        in a terminal.</p>
+      </a>
     </div>
 
     <h2>Built for unified memory</h2>
@@ -93,7 +117,8 @@
     </div>
 
     <h2>Quick start</h2>
-<pre><code>git submodule update --init third_party/ggml
+<pre><code>git clone --recursive https://github.com/eelgaev/Legion.git
+cd Legion
 CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120 = RTX 50, 70 = V100
 
 legion serve --model &lt;model.gguf|hf-dir&gt; --port 8090      # GGUF file or safetensors checkpoint
