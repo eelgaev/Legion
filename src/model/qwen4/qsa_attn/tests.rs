@@ -1513,3 +1513,48 @@ fn scores_exact_mma_only_for_prompts() {
     let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
     assert_eq!((mma(decode), mma(prompt), mma(off)), (0, 1, 0));
 }
+
+/// The 8-bit pool-key copy (#1378): every dim within half a scale of the key, each block's
+/// scale its absmax / 127, and a block with a non-finite value an infinite scale.
+#[test]
+fn key_q8_row_is_within_half_a_scale() {
+    for seed in 0..64 {
+        let mut key: Vec<f32> = noise(SCORE_DIM as usize, seed)
+            .iter()
+            .map(|x| x * (1 + seed % 7) as f32)
+            .collect();
+        if seed % 5 == 0 {
+            key[3..35].iter_mut().for_each(|x| *x = 0.0);
+        }
+        let mut out = [0u8; KEY_Q8_BYTES];
+        key_q8_row(&key, &mut out);
+        for b in 0..4 {
+            let scale = f32::from_le_bytes(out[128 + 4 * b..132 + 4 * b].try_into().unwrap());
+            let m = key[32 * b..32 * b + 32]
+                .iter()
+                .fold(0f32, |m, x| m.max(x.abs()));
+            assert_eq!(scale, m / 127.0);
+            for i in 32 * b..32 * b + 32 {
+                let code = out[i] as i8;
+                assert!((-127..=127).contains(&code));
+                let err = (key[i] - code as f32 * scale).abs();
+                assert!(
+                    err <= 0.5001 * scale,
+                    "seed {seed} dim {i}: {err} > {scale} / 2"
+                );
+            }
+        }
+    }
+    let mut key = vec![0.25f32; SCORE_DIM as usize];
+    key[40] = f32::INFINITY;
+    let mut out = [0u8; KEY_Q8_BYTES];
+    key_q8_row(&key, &mut out);
+    assert_eq!(
+        f32::from_le_bytes(out[132..136].try_into().unwrap()),
+        f32::INFINITY
+    );
+    assert_eq!(
+        f32::from_le_bytes(out[128..132].try_into().unwrap()),
+        0.25 / 127.0
+    );
+}

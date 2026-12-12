@@ -199,6 +199,20 @@ const SPLIT_TIER_VIEWS: usize = 256;
 /// Scratch rows of the indexer cache (see [`KvPool`]).
 pub const QSA_SCRATCH: usize = 256;
 
+/// Bytes of a pool key's 8-bit copy (`cache_pkq-{il}`, see [`KvPool`]; the layout is
+/// `crate::model::qwen4::qsa_attn::key_q8`'s).
+const POOL_KEY_Q8_BYTES: usize = 144;
+
+/// Whether pools with packed pool keys also keep their 8-bit copies (`legion serve
+/// --qsa-key-bounds`, #1378).
+static POOL_KEY_Q8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes KV pools made from now on keep 8-bit copies of their packed pool keys, for the
+/// bounded decode scores (`legion serve --qsa-key-bounds`, #1378).
+pub fn set_pool_key_q8(on: bool) {
+    POOL_KEY_Q8.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A tiered cache tensor: name, type, values per cell and pad cells past the pool's.
 type CacheTensor = (String, crate::ggml::ffi::ggml_type, i64, i64);
 
@@ -293,7 +307,7 @@ impl KvPool {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
         let tier = tier.filter(|t| host_blocks > 0 || t.alias.is_some());
-        let ctx = Context::new(4 * layers.len().max(1), 0);
+        let ctx = Context::new(5 * layers.len().max(1), 0);
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
@@ -368,6 +382,11 @@ impl KvPool {
                     let width = idx_dim / pkey as i64;
                     ctx.new_tensor(types::F16, &[width, cells + scratch + pkey as i64])
                         .named(&format!("cache_pkey-{il}"));
+                    if let Some(w8) = Self::pkey_q8_width(pkey) {
+                        // The same rows: the copy of pool key `c` from row `c`.
+                        ctx.new_tensor(types::I8, &[w8, cells + scratch + pkey as i64])
+                            .named(&format!("cache_pkq-{il}"));
+                    }
                 }
             }
         }
@@ -742,6 +761,10 @@ impl KvPool {
                     + self
                         .ctx
                         .tensor(&format!("cache_pkey-{il}"))
+                        .map_or(0, |t| t.nb()[1])
+                    + self
+                        .ctx
+                        .tensor(&format!("cache_pkq-{il}"))
                         .map_or(0, |t| t.nb()[1]);
                 (self.cell_bytes(il, row) + idx) * KV_BLOCK
             })
@@ -769,6 +792,9 @@ impl KvPool {
                 out.push(2 * self.idx_dim as usize * 2);
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                out.push(t.nb()[1]);
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkq-{il}")) {
                 out.push(t.nb()[1]);
             }
         }
@@ -880,8 +906,26 @@ impl KvPool {
         let row = 2 * hp.arch.index_dim() as usize * 2;
         match Self::pkey_pool(hp) {
             0 => row,
-            k => row + hp.arch.index_dim() as usize * 2 / k,
+            k => {
+                row + hp.arch.index_dim() as usize * 2 / k
+                    + Self::pkey_q8_width(k).map_or(0, |w| w as usize)
+            }
         }
+    }
+
+    /// Bytes per cell of the 8-bit pool-key copies (`cache_pkq-{il}`) with `kpool` cells a
+    /// pool, if pools keep them ([`set_pool_key_q8`]; a copy's 4-byte loads need rows of a
+    /// multiple of 4 bytes).
+    fn pkey_q8_width(kpool: usize) -> Option<i64> {
+        let on = POOL_KEY_Q8.load(std::sync::atomic::Ordering::Relaxed);
+        (on && kpool > 0 && POOL_KEY_Q8_BYTES % kpool == 0 && (POOL_KEY_Q8_BYTES / kpool) % 4 == 0)
+            .then_some((POOL_KEY_Q8_BYTES / kpool) as i64)
+    }
+
+    /// Layer `il`'s 8-bit pool-key copies (I8 `[bytes per cell, rows]`, the copy of pool key
+    /// `c` from row `c`), if the pool keeps them ([`set_pool_key_q8`]).
+    pub fn pool_key_q8(&self, il: usize) -> Option<Tensor<'_>> {
+        self.ctx.tensor(&format!("cache_pkq-{il}"))
     }
 
     /// Layer `il`'s indexer cache as (raw keys, pool keys), both `[indexer dim, rows]` views: the

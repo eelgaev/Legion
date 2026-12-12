@@ -263,6 +263,39 @@ struct legion_qsa_scores_dec {
 
 int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream);
 
+// Pool-key bounds (#1378, `legion serve --qsa-key-bounds`): an 8-bit copy of each pool key,
+// 144 bytes a pool: 128 int8 codes (dim order) and 4 F32 scales, one per 32 dims (scale =
+// absmax / 127, code = rint(x / scale)), every dim within 0.5 scale of its F16 value. The copy
+// of the pool whose last cell is c is at q8 + c * q8_nb1 (q8_nb1 = 144 / kpool: a
+// sequence's pools back to back, as in the packed F16 pool keys).
+struct legion_qsa_key_q8 {
+    const uint16_t * keys;  // F16 [128][rows]: cell c at keys + c * k_nb1 (bytes)
+    int64_t k_nb1;
+    const int64_t * rows;  // [n]: the pool keys to copy
+    uint8_t * q8;
+    int64_t q8_nb1;
+    int32_t n;
+};
+
+int legion_qsa_key_q8_launch(const legion_qsa_key_q8 * p, void * stream);
+
+// qsa_scores_dec's scores of one token, the same bits, in two passes (#1378): the 8-bit copies
+// bound every visible pool's score from below and above; a histogram of the lower bounds gives
+// a threshold at or under the k-th largest of them, so at or under the k-th largest score; only
+// pools whose upper bound reaches it read their F16 keys and get qsa_scores_dec's score, the
+// others -inf. Every pool the top k picks (ties included) keeps its exact score, and every pool
+// left -inf scores below the k-th, so a top k picks the same pools. `scratch`: n_pool floats
+// (upper bounds), then QB_BINS counters and the threshold.
+struct legion_qsa_scores_bound {
+    legion_qsa_scores_dec s;  // ng 1
+    const uint8_t * q8;
+    int64_t q8_nb1;
+    float * scratch;
+    int32_t k;
+};
+
+int legion_qsa_scores_bound_launch(const legion_qsa_scores_bound * p, void * stream);
+
 // 1 when every visible CUDA device has compute capability 7.x (7.0, 7.2 or 7.5: the scores
 // kernel's target).
 int legion_qsa_scores_sm7x(void);
@@ -2871,6 +2904,291 @@ __global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_sc
     }
 }
 
+// ---- Pool-key bounds (#1378, see the declarations).
+constexpr int QB_BINS = 8192, QB_SHIFT = 19, QB_W = 8;
+// The bound per head: QB_ERR x sum over dims |q_i| x scale of the dim's block. 0.5 is the codes'
+// rounding (a code is within 0.5 + ~2^-17 of x / scale); the rest covers the F32 roundings of
+// the exact and the bounded sums (each within ~2e-3 of that sum, 128 terms, |code| <= 127).
+constexpr float QB_ERR = 0.53f;
+
+// Order-preserving map of a float to 32 bits (larger floats, larger values) and back.
+__device__ __forceinline__ uint32_t qb_ord(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float qb_unord(uint32_t o) {
+    return __uint_as_float((o & 0x80000000u) ? (o & 0x7fffffffu) : ~o);
+}
+
+// A warp of 8 pools' per-lane values summed over the warp: lane l ends with pool (l >> 2) & 7's
+// sum (sd_score8's reduce-scatter; any order serves a bound).
+__device__ __forceinline__ float qb_sum8(const float (&v)[SD_K], int lane) {
+    const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
+    float s4[4], s2[2];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const float keep = b4 ? v[i + 4] : v[i], send = b4 ? v[i] : v[i + 4];
+        s4[i] = keep + __shfl_xor_sync(0xffffffff, send, 16, 32);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const float keep = b3 ? s4[i + 2] : s4[i], send = b3 ? s4[i] : s4[i + 2];
+        s2[i] = keep + __shfl_xor_sync(0xffffffff, send, 8, 32);
+    }
+    const float keep = b2 ? s2[1] : s2[0], send = b2 ? s2[0] : s2[1];
+    float x = keep + __shfl_xor_sync(0xffffffff, send, 4, 32);
+    x += __shfl_xor_sync(0xffffffff, x, 2, 32);
+    x += __shfl_xor_sync(0xffffffff, x, 1, 32);
+    return x;
+}
+
+// A warp a pool key: lane l codes dims 4l..4l+3 with its 8 lanes' (32 dims') scale. A block with
+// a non-finite value gets an infinite scale, so every bound over it is unbounded.
+__global__ void __launch_bounds__(256) qsa_key_q8_kernel(legion_qsa_key_q8 p) {
+    const int lane = threadIdx.x % 32;
+    const int i = blockIdx.x * 8 + threadIdx.x / 32;
+    if (i >= p.n) {
+        return;
+    }
+    const int64_t c = p.rows[i];
+    const uint2 raw = *(const uint2 *) ((const char *) p.keys + c * p.k_nb1 + lane * 8);
+    const float2 a = __half22float2(*(const half2 *) &raw.x), b = __half22float2(*(const half2 *) &raw.y);
+    float m = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+    int fin = isfinite(a.x) && isfinite(a.y) && isfinite(b.x) && isfinite(b.y);
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o, 32));
+        fin &= __shfl_xor_sync(0xffffffff, fin, o, 32);
+    }
+    const float scale = fin ? m / 127.0f : INFINITY, inv = fin && m > 0.0f ? 127.0f / m : 0.0f;
+    const auto code = [inv](float x) {
+        return (uint32_t) (uint8_t) (int8_t) max(-127, min(127, __float2int_rn(x * inv)));
+    };
+    const uint32_t packed = code(a.x) | code(a.y) << 8 | code(b.x) << 16 | code(b.y) << 24;
+    uint8_t * dst = p.q8 + c * p.q8_nb1;
+    *(uint32_t *) (dst + lane * 4) = packed;
+    if (lane % 8 == 0) {
+        *(float *) (dst + 128 + lane / 2) = scale;
+    }
+}
+
+// Pass 1: each visible pool's upper bound to scratch[j], its lower bound into the histogram.
+// Warps take 16 pools at a time (all their codes and scales loaded before any is used), CTAs
+// stride over the listing; each CTA counts in shared memory and adds its counts at the end.
+__global__ void __launch_bounds__(32 * QB_W) qsa_bound_kernel(legion_qsa_scores_bound p) {
+    __shared__ uint32_t hist[QB_BINS];
+    for (int i = threadIdx.x; i < QB_BINS; i += blockDim.x) {
+        hist[i] = 0;
+    }
+    __syncthreads();
+    const legion_qsa_scores_dec & s = p.s;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int first = max(s.vis[0], 0), end = min(s.vis[1], s.n_pool);
+    float4 qv[SX_H];
+    float l1[SX_H], w[SX_H];
+#pragma unroll
+    for (int h = 0; h < SX_H; h++) {
+        qv[h] = *(const float4 *) ((const char *) s.q + h * s.q_nb1 + lane * 16);
+        l1[h] = fabsf(qv[h].x) + fabsf(qv[h].y) + fabsf(qv[h].z) + fabsf(qv[h].w);
+        w[h] = s.w[h];
+    }
+    const int kl = (lane >> 2) & 7;
+    const int stride = gridDim.x * QB_W * 16;
+    // A chunk's cells and biases (a lane each), loaded a chunk ahead.
+    const auto cells_of = [&](int jj, int32_t & c, float & b) {
+        c = 0;
+        b = 0.0f;
+        if (lane < 16 && jj + lane >= first && jj + lane < end) {
+            c = s.cells[jj + lane];
+            b = s.bias[jj + lane];
+        }
+    };
+    int j0 = first / 16 * 16 + (blockIdx.x * QB_W + warp) * 16;
+    int32_t cell;
+    float bias;
+    cells_of(j0, cell, bias);
+    for (; j0 < end; j0 += stride) {
+        const int fj = max(j0, first), jn = min(j0 + 16, end);
+        uint32_t cr[16];
+        float sc[16];
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            const int32_t c = __shfl_sync(0xffffffff, cell, k, 32);
+            cr[k] = 0;
+            sc[k] = 0.0f;
+            if (j0 + k >= fj && j0 + k < jn) {
+                const uint8_t * base = p.q8 + (int64_t) c * p.q8_nb1;
+                cr[k] = __ldcs((const unsigned int *) (base + lane * 4));
+                sc[k] = __ldcs((const float *) (base + 128 + (lane >> 3) * 4));
+            }
+        }
+        int32_t next_cell;
+        float next_bias;
+        cells_of(j0 + stride, next_cell, next_bias);
+#pragma unroll
+        for (int g = 0; g < 2; g++) {
+            const int g0 = j0 + g * SD_K;
+            if (max(fj, g0) >= min(jn, g0 + SD_K)) {
+                continue;
+            }
+            float a[SX_H], e[SX_H];
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                float a8[SD_K], e8[SD_K];
+#pragma unroll
+                for (int k = 0; k < SD_K; k++) {
+                    const uint32_t r = cr[g * SD_K + k];
+                    float d = 0.0f;
+                    d = fmaf(qv[h].x, (float) (int8_t) (r & 0xff), d);
+                    d = fmaf(qv[h].y, (float) (int8_t) (r >> 8 & 0xff), d);
+                    d = fmaf(qv[h].z, (float) (int8_t) (r >> 16 & 0xff), d);
+                    d = fmaf(qv[h].w, (float) (int8_t) (r >> 24), d);
+                    a8[k] = d * sc[g * SD_K + k];
+                    e8[k] = l1[h] * sc[g * SD_K + k];
+                }
+                a[h] = qb_sum8(a8, lane);
+                e[h] = qb_sum8(e8, lane);
+            }
+            const int j = g0 + kl;
+            const float b = __shfl_sync(0xffffffff, bias, g * SD_K + kl, 32);
+            if ((lane & 3) != 0 || j < fj || j >= jn) {
+                continue;
+            }
+            float lb = 0.0f, ub = 0.0f, mag = fabsf(b);
+            bool bad = false;
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                const float err = QB_ERR * e[h];
+                bad |= !(err <= 3.0e38f) || !(fabsf(a[h]) <= 3.0e38f);
+                const float lo = a[h] - err, hi = a[h] + err;
+                const float rl = lo > 0.0f ? lo : 0.0f, rh = hi > 0.0f ? hi : 0.0f;
+                lb += (w[h] >= 0.0f ? rl : rh) * w[h];
+                ub += (w[h] >= 0.0f ? rh : rl) * w[h];
+                mag += rh * fabsf(w[h]);
+            }
+            // The F32 roundings of the score's last steps (4 FMAs and the bias add).
+            const float slack = 1e-6f * mag;
+            lb = (lb + b) - slack;
+            ub = (ub + b) + slack;
+            bad |= ub != ub;
+            p.scratch[j] = bad ? INFINITY : ub;
+            if (!bad && lb > -INFINITY) {
+                atomicAdd(&hist[qb_ord(lb) >> QB_SHIFT], 1u);
+            }
+        }
+        cell = next_cell;
+        bias = next_bias;
+    }
+    __syncthreads();
+    uint32_t * out = (uint32_t *) (p.scratch + s.n_pool);
+    for (int i = threadIdx.x; i < QB_BINS; i += blockDim.x) {
+        if (hist[i] != 0) {
+            atomicAdd(&out[i], hist[i]);
+        }
+    }
+}
+
+// Pass 2: the threshold, the lower edge of the bin where the count of lower bounds from the top
+// reaches k (-inf when fewer than k pools are counted).
+__global__ void __launch_bounds__(1024) qsa_bound_thr_kernel(legion_qsa_scores_bound p) {
+    constexpr int PER = QB_BINS / 1024;
+    __shared__ uint32_t part[1024];
+    const uint32_t * hist = (const uint32_t *) (p.scratch + p.s.n_pool);
+    float * thr = (float *) (p.scratch + p.s.n_pool + QB_BINS);
+    const int t = threadIdx.x, top = QB_BINS - 1 - PER * t;
+    uint32_t c[PER], sum = 0;
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        c[i] = hist[top - i];
+        sum += c[i];
+    }
+    part[t] = sum;
+    __syncthreads();
+    for (int off = 1; off < 1024; off <<= 1) {
+        const uint32_t v = t >= off ? part[t - off] : 0;
+        __syncthreads();
+        part[t] += v;
+        __syncthreads();
+    }
+    const uint32_t k = (uint32_t) p.k, before = part[t] - sum;
+    if (t == 1023 && part[t] < k) {
+        *thr = -INFINITY;
+    }
+    if (before < k && part[t] >= k) {
+        uint32_t acc = before;
+        int bin = top;
+#pragma unroll
+        for (int i = 0; i < PER; i++) {
+            acc += c[i];
+            if (acc >= k) {
+                bin = top - i;
+                break;
+            }
+        }
+        const float f = qb_unord((uint32_t) bin << QB_SHIFT);
+        *thr = f > -INFINITY ? f : -INFINITY;
+    }
+}
+
+// Pass 3: a warp 32 pools; those whose upper bound reaches the threshold get qsa_scores_dec's
+// score (its keys, its sd_score8 sums, 8 pools at a time: a pool's bits do not depend on the
+// others in its group), the rest -inf.
+__global__ void __launch_bounds__(256) qsa_bound_exact_kernel(legion_qsa_scores_bound p) {
+    const legion_qsa_scores_dec & s = p.s;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int j0 = (blockIdx.x * 8 + warp) * 32, j = j0 + lane;
+    if (j0 >= s.n_pool) {
+        return;
+    }
+    const float thr = p.scratch[s.n_pool + QB_BINS];
+    bool cand = false;
+    if (j < s.n_pool) {
+        cand = j >= s.vis[0] && j < s.vis[1] && !(p.scratch[j] < thr);
+        if (!cand) {
+            s.dst[j] = -INFINITY;
+        }
+    }
+    unsigned m = __ballot_sync(0xffffffff, cand);
+    int32_t cell = 0;
+    float bias = 0.0f;
+    if (cand) {
+        cell = s.cells[j];
+        bias = s.bias[j];
+    }
+    const int kl = (lane >> 2) & 7;
+    while (m != 0) {
+        int src[SD_K];
+#pragma unroll
+        for (int k = 0; k < SD_K; k++) {
+            src[k] = m != 0 ? __ffs(m) - 1 : -1;
+            m &= m - 1;
+        }
+        uint2 kr[SD_K];
+#pragma unroll
+        for (int k = 0; k < SD_K; k++) {
+            const int32_t c = __shfl_sync(0xffffffff, cell, max(src[k], 0), 32);
+            kr[k] = make_uint2(0, 0);
+            if (src[k] >= 0) {
+                kr[k] = __ldcs((const uint2 *) ((const char *) s.keys + (int64_t) c * s.k_nb1 + lane * 8));
+            }
+        }
+        float4 kf[SD_K];
+        int mine = -1;
+#pragma unroll
+        for (int k = 0; k < SD_K; k++) {
+            const float2 a = __half22float2(*(const half2 *) &kr[k].x), c = __half22float2(*(const half2 *) &kr[k].y);
+            kf[k] = make_float4(a.x, a.y, c.x, c.y);
+            mine = k == kl ? src[k] : mine;
+        }
+        const float score = sd_score8(kf, (const char *) s.q, s.q_nb1, s.w, lane);
+        const float b = __shfl_sync(0xffffffff, bias, max(mine, 0), 32);
+        if ((lane & 3) == 0 && mine >= 0) {
+            s.dst[j0 + mine] = (score + 0.0f) + b;
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -3010,6 +3328,48 @@ int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream)
     const int tpc = p->tpc > 0 ? min(p->tpc, p->ng) : p->n_pool >= SD_TPC_POOLS ? p->ng : 1;
     const dim3 grid((p->n_pool + per - 1) / per, (p->ng + tpc - 1) / tpc);
     qsa_scores_dec_kernel<<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p, tpc);
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+int legion_qsa_key_q8_launch(const legion_qsa_key_q8 * p, void * stream) {
+    if (p->n <= 0) {
+        return 0;
+    }
+    if ((uintptr_t) p->keys % 8 != 0 || p->k_nb1 % 8 != 0 || (uintptr_t) p->q8 % 4 != 0 || p->q8_nb1 % 4 != 0) {
+        return 1;
+    }
+    qsa_key_q8_kernel<<<(p->n + 7) / 8, 256, 0, (cudaStream_t) stream>>>(*p);
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+int legion_qsa_scores_bound_launch(const legion_qsa_scores_bound * p, void * stream) {
+    const legion_qsa_scores_dec & s = p->s;
+    if (s.ng != 1 || s.n_pool <= 0 || p->k <= 0) {
+        return 1;
+    }
+    if (((uintptr_t) s.q | (uintptr_t) s.keys) % 16 != 0 || s.q_nb1 % 16 != 0 || s.k_nb1 % 8 != 0 ||
+        (uintptr_t) p->q8 % 4 != 0 || p->q8_nb1 % 4 != 0 || (uintptr_t) p->scratch % 4 != 0) {
+        return 1;
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (cudaMemsetAsync(p->scratch + s.n_pool, 0, QB_BINS * sizeof(uint32_t), st) != cudaSuccess) {
+        return 2;
+    }
+    static std::atomic<int> sms{0};
+    if (sms.load(std::memory_order_relaxed) == 0) {
+        int dev = 0, n = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            n = 16;
+        }
+        sms.store(n, std::memory_order_relaxed);
+    }
+    const int chunks = (s.n_pool + 15) / 16;
+    // Two CTAs an SM (32 KB of counters each), one wave.
+    const int blocks = max(1, min((chunks + QB_W - 1) / QB_W, 2 * sms.load(std::memory_order_relaxed)));
+    qsa_bound_kernel<<<blocks, 32 * QB_W, 0, st>>>(*p);
+    qsa_bound_thr_kernel<<<1, 1024, 0, st>>>(*p);
+    qsa_bound_exact_kernel<<<(s.n_pool + 255) / 256, 256, 0, st>>>(*p);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

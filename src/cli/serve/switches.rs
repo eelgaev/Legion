@@ -951,6 +951,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// indexer query, scores or top_k (the default: the same selection). For comparisons.
     #[arg(long, help_heading = HEADING)]
     qsa_always_score: bool,
+    /// qwen4exp, CUDA, packed pool keys (Qwen4-35B-A3B and Flash-Next): keep an 8-bit copy of
+    /// every sparse-attention pool key (144 bytes a pool, ~56% more pool-key memory) and score
+    /// one-token decode steps over 65,536+ pools (256K+ context) in two passes: the copies bound
+    /// each pool's score, and only the pools that can reach the indexer's top-k read their F16
+    /// keys and get their exact score. The same picks and the same output as without; at depth
+    /// the scores read ~40% fewer bytes.
+    #[arg(long, help_heading = HEADING)]
+    qsa_key_bounds: bool,
     /// qwen4exp, CUDA: steps of up to 8 tokens build the hyper-connection mixer from ggml's
     /// nodes instead of Legion's one op (the default; the two agree to rounding). For
     /// comparisons. Replaces LEGION_QWEN4_HC=0.
@@ -1905,6 +1913,7 @@ impl SwitchArgs {
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_attn_pass: self.qsa_attn_pass,
             qsa_pick_all: self.qsa_always_score.then_some(false),
+            qsa_key_bounds: self.qsa_key_bounds.then_some(true),
             hc_mix: self.hc_mix_ggml.then_some(false),
             hc_mix_bf16: self.hc_mix_bf16.then_some(true),
             hc_mv1: self.hc_mv1_ggml.then_some(false),

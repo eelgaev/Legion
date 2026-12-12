@@ -2557,6 +2557,11 @@ impl Model {
                 pass.kv.set_pool_keys(ctx, il, pk, new_rep)
             };
         pass.graph.borrow_mut().expand(written);
+        if let Some(q8) = pass.kv.pool_key_q8(il) {
+            // Their 8-bit copies for the bounded decode scores (--qsa-key-bounds, #1378).
+            let node = qsa_attn::key_q8(ctx, q8, written, pooled, new_rep);
+            pass.graph.borrow_mut().expand(node);
+        }
         Ok(pooled)
     }
 
@@ -2632,7 +2637,32 @@ impl Model {
             ctx.new_tensor(types::F32, &[q.n_head, ng]),
             1.0 / (d as f32).sqrt(),
         );
-        let score = if qsa_attn::scores_fit(q.n_head, d, ng) {
+        let n_top = n_pool.min(q.top_k as i64 / kpool);
+        let bound_q8 = pass.kv.pool_key_q8(il).filter(|_| {
+            own_top
+                && qsa_attn::own_top_k()
+                && !pass.tap.on
+                && qsa_attn::scores_bound_fit(ng, n_pool, n_top)
+        });
+        let score = if let Some(q8) = bound_q8.filter(|_| {
+            !qsa_attn::scores_fit(q.n_head, d, ng)
+                && crate::model::cluster_select::on_cuda()
+                && qsa_attn::scores_dec_fit(q.n_head, d, ng, pooled)
+        }) {
+            // Long decode steps with --qsa-key-bounds (#1378): the same picks from the F16 keys
+            // of the pools whose 8-bit copies' bounds can reach the top.
+            qsa_attn::scores_bound(
+                ctx,
+                qg,
+                pooled,
+                q8,
+                inp.pool_cells,
+                w,
+                inp.pool_vis,
+                inp.pool_bias,
+                n_top,
+            )
+        } else if qsa_attn::scores_fit(q.n_head, d, ng) {
             // On Volta's tensor cores (from Strata-AC922 52a35fe): the key gather, mask and
             // bias in the op.
             qsa_attn::scores(
@@ -2669,7 +2699,6 @@ impl Model {
         };
         pass.tap.tap("indexer_score", il, score);
 
-        let n_top = n_pool.min(q.top_k as i64 / kpool);
         let top = if own_top && qsa_attn::own_top_k() {
             if crate::model::cluster_select::takes_top_k(score, n_top) {
                 // Decode steps: the same picks on thread-block clusters (#554).

@@ -354,6 +354,9 @@ pub struct Switches {
     /// qwen4exp's indexer early exit: steps whose tokens see at most its budget of pools select
     /// them all unscored ([`crate::model::qwen4::qsa_attn::set_pick_all`]).
     pub qsa_pick_all: Option<bool>,
+    /// 8-bit copies of qwen4exp's packed pool keys bounding its one-token indexer scores
+    /// ([`crate::model::core::state::set_pool_key_q8`], #1378).
+    pub qsa_key_bounds: Option<bool>,
     /// qwen4exp's small-step hyper-connection mixer op ([`crate::model::qwen4::hc::set_mix_op`]).
     pub hc_mix: Option<bool>,
     /// qwen4exp's small-step hyper-connection mixer op on BF16 mixer weights
@@ -907,6 +910,10 @@ impl Switches {
             qsa_attn::set_pass_positions(n);
         }
         set(self.qsa_pick_all, qsa_attn::set_pick_all);
+        set(
+            self.qsa_key_bounds,
+            crate::model::core::state::set_pool_key_q8,
+        );
         set(self.hc_mix, qwen4::hc::set_mix_op);
         set(self.hc_mix_bf16, qwen4::hc::set_mix_bf16);
         set(self.hc_mv1, qwen4::hc_mv1::set_hc_mv1);

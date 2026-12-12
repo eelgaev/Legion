@@ -103,6 +103,25 @@ static SCORES_DEC: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+static KEY_Q8: ExternalOp = ExternalOp {
+    name: "qsa_key_q8",
+    cpu: cpu_key_q8,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_key_q8),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+static SCORES_BOUND: ExternalOp = ExternalOp {
+    name: "qsa_scores_bound",
+    // The same scores as `scores_dec` (row 0 of the node; the CPU leaves the scratch rows).
+    cpu: cpu_scores_dec,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_scores_bound),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 static TOPK: ExternalOp = ExternalOp {
     name: "qsa_topk",
     cpu: cpu_topk,
@@ -569,6 +588,169 @@ unsafe fn cuda_scores_dec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         launched(
             "qsa_scores_dec",
             cuda::legion_qsa_scores_dec_launch(&p, stream),
+        )
+    }
+}
+
+/// Bytes of a pool key's 8-bit copy ([`key_q8`]): 128 codes, then 4 F32 scales.
+pub const KEY_Q8_BYTES: usize = 144;
+
+/// Pools from which a one-token step's scores take [`scores_bound`] (its scratch rows need
+/// 8,193 or more; on a GB10 its fixed costs ate the saving at 32K pools); fewer take
+/// [`scores_dec`].
+pub const BOUND_MIN_POOLS: i64 = 65536;
+
+/// Writes the 8-bit copies (#1378, `legion serve --qsa-key-bounds`) of the pool keys at rows
+/// `rows` (I64 `[n]`) of `pooled` (F16 `[128, rows]`) into `q8` (I8 `[KEY_Q8_BYTES / kpool,
+/// cells]`: the copy of the pool whose last cell is `c` from row `c`, [`KEY_Q8_BYTES`] long):
+/// per 32 dims a scale, absmax / 127 (infinite over a non-finite value), and the codes
+/// rint(x / scale), each dim within half a scale of its F16 value. `written` is the node that
+/// wrote the keys (read for its order only). In place: returns the node writing `q8`.
+pub fn key_q8<'a>(
+    ctx: &'a Context,
+    q8: Tensor<'a>,
+    written: Tensor<'a>,
+    pooled: Tensor<'a>,
+    rows: Tensor<'a>,
+) -> Tensor<'a> {
+    ctx.external_inplace(&KEY_Q8, q8, &[written, pooled, rows], &[])
+}
+
+/// One pool key's 8-bit copy ([`key_q8`]) into `out` ([`KEY_Q8_BYTES`]).
+pub(crate) fn key_q8_row(key: &[f32], out: &mut [u8]) {
+    for b in 0..SCORE_DIM as usize / 32 {
+        let blk = &key[32 * b..32 * b + 32];
+        let m = blk.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let fin = blk.iter().all(|x| x.is_finite());
+        let scale = if fin { m / 127.0 } else { f32::INFINITY };
+        let inv = if fin && m > 0.0 { 127.0 / m } else { 0.0 };
+        for (i, &x) in blk.iter().enumerate() {
+            out[32 * b + i] = ((x * inv).round_ties_even() as i32).clamp(-127, 127) as i8 as u8;
+        }
+        out[128 + 4 * b..132 + 4 * b].copy_from_slice(&scale.to_le_bytes());
+    }
+}
+
+unsafe fn cpu_key_q8(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `key_q8`, host tensors.
+    unsafe {
+        let (keys, rows) = (&*dst.src[2], &*dst.src[3]);
+        let d = keys.ne[0] as usize;
+        let mut key = vec![0f32; d];
+        for i in (ith..rows.ne[0] as usize).step_by(nth) {
+            let c = *(rows.data as *const i64).add(i) as usize;
+            let at = (keys.data as *const u8).add(c * keys.nb[1]) as *const u16;
+            ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+            let out = std::slice::from_raw_parts_mut(
+                (dst.data as *mut u8).add(c * dst.nb[1]),
+                KEY_Q8_BYTES,
+            );
+            key_q8_row(&key, out);
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_key_q8(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `key_q8`, device tensors of the stream's device.
+    unsafe {
+        let (keys, rows) = (&*dst.src[2], &*dst.src[3]);
+        if keys.ne[0] != SCORE_DIM || keys.nb[0] != 2 {
+            return Err(format!("qsa_key_q8: keys of {} dims", keys.ne[0]));
+        }
+        let p = cuda::KeyQ8 {
+            keys: keys.data as *const u16,
+            k_nb1: keys.nb[1] as i64,
+            rows: rows.data as *const i64,
+            q8: dst.data as *mut u8,
+            q8_nb1: dst.nb[1] as i64,
+            n: rows.ne[0] as i32,
+        };
+        launched("qsa_key_q8", cuda::legion_qsa_key_q8_launch(&p, stream))
+    }
+}
+
+/// Whether a step's scores can take [`scores_bound`]: one token, at least
+/// [`BOUND_MIN_POOLS`] pools listed, and a top `n_top` below them.
+pub fn scores_bound_fit(tokens: i64, n_pool: i64, n_top: i64) -> bool {
+    tokens == 1 && n_pool >= BOUND_MIN_POOLS && n_top > 0 && n_top < n_pool
+}
+
+/// [`scores_dec`]'s scores of one token in two passes (#1378, `legion serve
+/// --qsa-key-bounds`), for a top `k` of them: `q8` (the 8-bit copies, [`key_q8`]) bounds each
+/// visible pool's score from below and above; from the lower bounds a threshold at or under the
+/// k-th largest score; pools whose upper bound reaches it get [`scores_dec`]'s score (their F16
+/// keys, the same bits), the others -inf. Every pool a top `k` picks, ties included, keeps its
+/// score and every pool left -inf scores below the k-th, so a top `k` of these scores picks the
+/// same pools as of [`scores_dec`]'s. Only the candidates' F16 keys are read: at depth about
+/// 60% of the one-pass op's bytes. Returns the scores, F32 `[n_pool, 1]` (a view of the node,
+/// whose other rows are the kernels' scratch). The CPU computes [`scores_dec`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn scores_bound<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    keys: Tensor<'a>,
+    q8: Tensor<'a>,
+    cells: Tensor<'a>,
+    w: Tensor<'a>,
+    vis: Tensor<'a>,
+    bias: Tensor<'a>,
+    k: i64,
+) -> Tensor<'a> {
+    let n_pool = cells.ne()[0];
+    assert!(
+        scores_bound_fit(q.ne()[2], n_pool, k),
+        "qsa_scores_bound: shapes"
+    );
+    let out = ctx.external_with(
+        &SCORES_BOUND,
+        types::F32,
+        [n_pool, 3, 1, 1],
+        &[q, keys, cells, w, vis, bias, q8],
+        &[k as i32],
+    );
+    ctx.view_2d(out, [n_pool, 1], out.nb()[1], 0)
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_scores_bound(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `scores_bound`, device tensors of the stream's device.
+    unsafe {
+        let src = |i: usize| &*dst.src[i];
+        let (q, keys, cells, w, vis, bias, q8) =
+            (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
+        if q.ne[0] != SCORE_DIM || q.ne[1] != SCORE_HEADS || q.nb[0] != 4 || keys.nb[0] != 2 {
+            return Err(format!(
+                "qsa_scores_bound: {} heads of {} dims (the kernel takes {SCORE_HEADS} of {SCORE_DIM})",
+                q.ne[1], q.ne[0]
+            ));
+        }
+        let p = cuda::ScoresBound {
+            s: cuda::ScoresDec {
+                q: q.data as *const f32,
+                q_nb1: q.nb[1] as i64,
+                q_nb2: q.nb[2] as i64,
+                keys: keys.data as *const u16,
+                k_nb1: keys.nb[1] as i64,
+                cells: cells.data as *const i32,
+                w: w.data as *const f32,
+                w_nb1: w.nb[1] as i64,
+                vis: vis.data as *const i32,
+                bias: bias.data as *const f32,
+                dst: dst.data as *mut f32,
+                dst_nb1: dst.nb[1] as i64,
+                n_pool: dst.ne[0] as i32,
+                ng: q.ne[2] as i32,
+                tpc: 0,
+            },
+            q8: q8.data as *const u8,
+            q8_nb1: q8.nb[1] as i64,
+            scratch: (dst.data as *mut u8).add(dst.nb[1]) as *mut f32,
+            k: crate::ggml::external_params(dst)[0],
+        };
+        launched(
+            "qsa_scores_bound",
+            cuda::legion_qsa_scores_bound_launch(&p, stream),
         )
     }
 }
@@ -2109,6 +2291,25 @@ mod cuda {
     }
 
     #[repr(C)]
+    pub struct KeyQ8 {
+        pub keys: *const u16,
+        pub k_nb1: i64,
+        pub rows: *const i64,
+        pub q8: *mut u8,
+        pub q8_nb1: i64,
+        pub n: i32,
+    }
+
+    #[repr(C)]
+    pub struct ScoresBound {
+        pub s: ScoresDec,
+        pub q8: *const u8,
+        pub q8_nb1: i64,
+        pub scratch: *mut f32,
+        pub k: i32,
+    }
+
+    #[repr(C)]
     pub struct TopK {
         pub score: *const f32,
         pub score_nb1: i64,
@@ -2123,6 +2324,8 @@ mod cuda {
         pub fn legion_qsa_topk_launch(p: *const TopK, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_exact_launch(p: *const ScoresExact, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_dec_launch(p: *const ScoresDec, stream: *mut c_void) -> i32;
+        pub fn legion_qsa_key_q8_launch(p: *const KeyQ8, stream: *mut c_void) -> i32;
+        pub fn legion_qsa_scores_bound_launch(p: *const ScoresBound, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_launch(p: *const Scores, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_sm7x() -> i32;
         pub fn legion_qsa_attn_mma256(dev: i32) -> i32;

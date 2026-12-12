@@ -51,6 +51,11 @@ pub(crate) const PURE: &[&str] = &[
     "qsa_scores",
     "qsa_scores_exact",
     "qsa_scores_dec",
+    // --qsa-key-bounds (#1378): the pool keys' 8-bit copies (one kernel) and the bounded
+    // scores (a memset of the node's own counters and three kernels; the SM count it reads
+    // once is fixed).
+    "qsa_key_q8",
+    "qsa_scores_bound",
     "qsa_topk",
     "qsa_attn",
     // The shared blocks: gated DeltaNet, the fused norms and gates, the MoE router and tail.
