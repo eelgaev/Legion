@@ -936,11 +936,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
-    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, without
-    /// --dense-fp8-prompt): the sparse-attention kernel runs in passes over this many context
-    /// positions each (default 32768; 0: one pass), so a deep step's K / V reads stay in L2
-    /// instead of going to DRAM for every token. Each token's keys keep their order and
-    /// chunks: the same output bits at any value. For tuning.
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache): the sparse-attention
+    /// kernel runs in passes over this many context positions each (default 32768; 0: one
+    /// pass) once the step's deepest position is past one pass, so a deep step's K / V reads
+    /// stay in L2 instead of going to DRAM for every token. With --dense-fp8-prompt such a
+    /// step's FP8 codes are made from the output after the passes. Each token's keys keep
+    /// their order and chunks: the same output bits at any value. For tuning.
     #[arg(long, help_heading = HEADING, value_name = "POSITIONS",
           value_parser = clap::value_parser!(i32).range(0..=(1 << 24)))]
     qsa_attn_pass: Option<i32>,

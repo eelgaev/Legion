@@ -745,6 +745,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
         head_fp8: cfg.head_fp8,
+        hc_fp8: cfg.hc_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
@@ -770,6 +771,10 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
     // split over machines checks only the dense copies' mode between ranks.
     if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
         return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
+    }
+    // `--hc-fp8`: the same, for the mixers' copies (not sharded either).
+    if cfg.hc_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
+        return Err("--hc-fp8 does not run with --tp-rank or a model split over machines".into());
     }
     Ok(())
 }
@@ -1423,6 +1428,10 @@ pub struct LmConfig {
     /// copy too, read by the steps that read the dense copies
     /// ([`crate::hf::OpenOptions::head_fp8`]).
     pub head_fp8: bool,
+    /// `--hc-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 hyper-connection mixer
+    /// matrices get FP8 copies too, read by the few-token mixer op in the steps that read the
+    /// dense copies ([`crate::hf::OpenOptions::hc_fp8`]).
+    pub hc_fp8: bool,
     /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
     /// ([`crate::hf::OpenOptions::dense_nvfp4`]).
     pub dense_nvfp4: bool,
@@ -1905,6 +1914,7 @@ impl LmConfig {
             dense_fp8: false,
             dense_fp8_prompt: false,
             head_fp8: false,
+            hc_fp8: false,
             dense_nvfp4: false,
             glm_hc_f32: false,
             residency: Default::default(),
