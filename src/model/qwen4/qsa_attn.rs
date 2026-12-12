@@ -2342,11 +2342,14 @@ fn pass_params(
     stream: *mut c_void,
 ) -> Result<(), String> {
     let positions = pass_positions();
-    if p.part.is_null() && positions > 0 {
+    let span = crate::ggml::external_params(dst)[P_SPAN];
+    // A step whose keys one pass covers runs as one: nothing to set (the launch as without
+    // the passes).
+    if p.part.is_null() && positions > 0 && !(span > 0 && span <= positions) {
         let items = p.grid[0] as usize * p.grid[1] as usize;
         p.pass_ml = pass_scratch(stream, items * 2 * 16 * 4)?;
         p.pass_r = positions;
-        p.pass_end = crate::ggml::external_params(dst)[P_SPAN];
+        p.pass_end = span;
     }
     Ok(())
 }
