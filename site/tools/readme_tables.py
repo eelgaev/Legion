@@ -68,10 +68,20 @@ def parse(readme):
     return models
 
 
+# Words the site leaves out of visible text (link targets keep them, so they still resolve).
+HIDE = re.compile(r"-?Uncensored(?=\b)|Uncensored[- ]?")
+
+
+def plain(text):
+    return HIDE.sub("", text)
+
+
 def inline(text):
     """Markdown cell text to HTML: links, code, bold dropped (the page marks its own best), footnote marks."""
     text = html.escape(text.replace("**", ""), quote=False)
-    text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", lambda m: f'<a href="{html.escape(m[2])}">{m[1]}</a>', text)
+    parts = re.split(r"(\[[^\]]+\]\([^)\s]+\))", text)
+    text = "".join(p if p.startswith("[") and p.endswith(")") else plain(p) for p in parts)
+    text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", lambda m: f'<a href="{html.escape(m[2])}">{plain(m[1])}</a>', text)
     text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
     return SUP_RE.sub(lambda m: f'<sup><a href="{README_URL}" title="README note">'
                       f'{"".join(str(SUPS.index(c)) for c in m[0])}</a></sup>', text)
