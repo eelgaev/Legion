@@ -516,3 +516,38 @@ fn packed_pool_keys_round_trip_through_set_rows() {
     backend.compute(&graph).unwrap();
     assert_eq!(read.to_f32(), vals);
 }
+
+/// #1375: a prompt group's depth class is the passes of its deepest position (so a 32K
+/// prompt's last chunk stays in one pass of 32,768 positions, and the class moves only every
+/// pass); decode and verify groups, and the passes off, have none.
+#[test]
+fn pass_depth_counts_the_deepest_positions_passes() {
+    let r = 32768;
+    let chunk = [0u32; 4096];
+    let mut g = pool_group(&chunk, 1, 0);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    // 32,730 positions at the step's end (a 32K prompt's last chunk): one pass.
+    let last = [0u32; 4058];
+    let mut g = pool_group(&last, 1, 28672);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    let mut g = pool_group(&chunk, 1, 28672);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    let mut g = pool_group(&chunk, 1, 28673);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 2);
+    // 122,217 positions: 4 passes; the deepest sequence of a group counts.
+    let mut g = pool_group(&chunk, 1, 122217 - 4096);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 4);
+    let mut g = pool_group(&chunk, 2, 0);
+    g.seqs[1].n_past = 70000;
+    assert_eq!(pass_depth(&g, r), 3);
+    // Passes off, and groups of at most 64 tokens (the decode kernels): none.
+    assert_eq!(pass_depth(&g, 0), 0);
+    let verify = [0u32; 4];
+    assert_eq!(pass_depth(&pool_group(&verify, 16, 100000), r), 0);
+    assert_eq!(pass_depth(&pool_group(&verify, 17, 100000), r), 4);
+}

@@ -581,6 +581,18 @@ pub(crate) fn step_pools_listed(g: &Group<'_>, kpool: usize, steps: usize) -> us
     (real + 1).div_ceil(pad).max(1) * pad
 }
 
+/// [`Qwen4Params::group_depth`] for passes of `pass_r` positions: the passes of `pass_r` the
+/// prompt attention of `g` needs at its deepest position (at least 1), 0 for a group of at most
+/// [`qsa_attn::DECODE_TOKENS`] tokens (decode and verify kernels) or with the passes off.
+pub(crate) fn pass_depth(g: &Group<'_>, pass_r: i32) -> usize {
+    let n_tok = g.seqs.first().map_or(0, |s| s.tokens.len());
+    if pass_r <= 0 || (n_tok * g.seqs.len()) as i64 <= qsa_attn::DECODE_TOKENS {
+        return 0;
+    }
+    let end = g.seqs.iter().map(|s| s.n_past + n_tok).max().unwrap_or(0);
+    end.div_ceil(pass_r as usize).max(1)
+}
+
 /// Pool keys a group computes: the pools its tokens complete, padded to a bound that only
 /// depends on the group's shape for decode and verify steps (`ceil(n_tok / kpool)` per
 /// sequence), so a kept graph fits the next steps too.
@@ -3042,6 +3054,18 @@ impl Arch for Qwen4Params {
         })
     }
 
+    /// How many position passes the prompt attention of a group of more than
+    /// [`qsa_attn::DECODE_TOKENS`] tokens needs at its deepest position
+    /// ([`qsa_attn::pass_positions`] each, at least 1; #1375): the launcher takes the passes
+    /// past one, instead of keying them on the block table's width (the context size). 0 for
+    /// smaller groups and with the passes off.
+    fn group_depth(&self, g: &Group<'_>) -> usize {
+        if self.qsa.is_none() {
+            return 0;
+        }
+        pass_depth(g, qsa_attn::pass_positions())
+    }
+
     /// The sparse-attention tables and the per-layer embedding rows.
     fn fill_inputs(
         &self,
@@ -3175,7 +3199,12 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
-        Ok(qsa_attn::attention(pass.ctx, q, k, v, table, sel))
+        let depth = pass.groups().nth(gi).map_or(0, |(_, sh)| sh.depth);
+        let span = depth as i64 * qsa_attn::pass_positions() as i64;
+        let span = span.min(i32::MAX as i64) as i32;
+        Ok(qsa_attn::attention_within(
+            pass.ctx, q, k, v, table, sel, span,
+        ))
     }
 
     fn sparse_mask<'a>(

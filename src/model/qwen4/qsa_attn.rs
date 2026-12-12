@@ -829,10 +829,29 @@ pub fn attention<'a>(
     table: Tensor<'a>,
     sel: Tensor<'a>,
 ) -> Tensor<'a> {
+    attention_within(ctx, q, k, v, table, sel, 0)
+}
+
+/// [`attention`], where a prompt step's keys all lie below position `span` (#1375; 0: anywhere
+/// in the block table): the GB10 prompt kernel's position passes ([`set_pass_positions`]) then
+/// cover `span` positions rather than the table's width, so a step that one pass covers runs
+/// as one, writing the FP8 codes itself under `--dense-fp8-prompt`. The same bits either way.
+/// A function of the step's shape (the graph is kept across the steps of one shape).
+pub fn attention_within<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    table: Tensor<'a>,
+    sel: Tensor<'a>,
+    span: i32,
+) -> Tensor<'a> {
     let [d, n_head, n_tok, n_seqs] = q.ne();
     let tokens = n_tok * n_seqs;
     if tokens > DECODE_TOKENS {
-        return ctx.external(&ATTN, types::F32, q.ne(), &[q, k, v, table, sel]);
+        let mut params = [0; P_SPAN + 1];
+        params[P_SPAN] = span.max(0);
+        return ctx.external_with(&ATTN, types::F32, q.ne(), &[q, k, v, table, sel], &params);
     }
     let n_head_kv = k.ne()[0] / d;
     let out = d * n_head * tokens;
@@ -893,7 +912,16 @@ pub(crate) fn gated_codes<'a>(
         args.push(gate);
         let (_, total) = crate::model::fp8::dynamic_layout(k, tokens);
         let bytes = codes_scratch(total) + 4 * (k * tokens) as usize + codes_sync(tokens);
-        let node = ctx.external(&ATTN_CODES, types::I8, [bytes as i64, 1, 1, 1], &args);
+        // The attention's span (#1375) carries over.
+        let mut params = [0; P_SPAN + 1];
+        params[P_SPAN] = crate::ggml::external_params(&*node)[P_SPAN];
+        let node = ctx.external_with(
+            &ATTN_CODES,
+            types::I8,
+            [bytes as i64, 1, 1, 1],
+            &args,
+            &params,
+        );
         Some(ctx.view_1d(node, total as i64, 0))
     }
 }
@@ -934,6 +962,11 @@ pub(crate) struct QNormRope {
 /// A [`gated_codes`] or [`is_prompt_attn`] node's parameter 0 after [`fold_q`]: 1 (MROPE) or 2
 /// (IMROPE); 0 before.
 const P_FOLD: usize = 0;
+
+/// A prompt step's [`attention_within`] or [`gated_codes`] node's parameter 8 (after
+/// [`fold_q`]'s 0-7, which keeps it): the positions its keys all lie below, 0 for anywhere in
+/// the block table.
+const P_SPAN: usize = 8;
 
 /// Whether `node` is a prompt step's [`attention`] (more than [`DECODE_TOKENS`] tokens, the
 /// output as the query's shape), the node [`fold_q`] takes without codes (#1183: the
@@ -1059,7 +1092,8 @@ pub(crate) unsafe fn fold_q(node: *mut ffi::ggml_tensor, f: &QNormRope) {
         };
         let mut srcs: Vec<*mut ffi::ggml_tensor> = (0..base).map(|i| (*node).src[i]).collect();
         srcs.extend([f.raw, f.w, f.pos]);
-        let params = [
+        let span = crate::ggml::external_params(&*node)[P_SPAN];
+        let params: [i32; P_SPAN + 1] = [
             1 + f.imrope as i32,
             f.n_dims,
             packed as i32,
@@ -1068,6 +1102,7 @@ pub(crate) unsafe fn fold_q(node: *mut ffi::ggml_tensor, f: &QNormRope) {
             f.freq_scale.to_bits() as i32,
             f.attn_factor.to_bits() as i32,
             f.off,
+            span,
         ];
         crate::ggml::make_external(node, op, &srcs, &params);
     }
@@ -2006,6 +2041,9 @@ mod cuda {
         pub pass_ml: *mut f32,
         pub pass_r: i32,
         pub pass_k: i32,
+        /// The positions the step's keys all lie below (#1375, [`super::attention_within`]);
+        /// the passes cover that many rather than the table's width. 0: the table's width.
+        pub pass_end: i32,
     }
 
     #[repr(C)]
@@ -2283,12 +2321,7 @@ unsafe fn cuda_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
     }
     // Prompt steps: the position passes' state (#1237; the launcher takes the passes where the
     // context is longer than one).
-    let positions = pass_positions();
-    if p.part.is_null() && positions > 0 {
-        let items = p.grid[0] as usize * p.grid[1] as usize;
-        p.pass_ml = pass_scratch(stream, items * 2 * 16 * 4)?;
-        p.pass_r = positions;
-    }
+    pass_params(&mut p, dst, stream)?;
     let r = launched("qsa_attn", unsafe {
         cuda::legion_qsa_attn_launch(&p, stream)
     });
@@ -2297,6 +2330,25 @@ unsafe fn cuda_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
         unsafe { after_attn(&o, stream) };
     }
     r
+}
+
+/// A prompt step's position passes in `p` (#1237): their scratch, positions a pass and the
+/// positions they cover (`dst`'s [`P_SPAN`], #1375). Nothing for decode and verify steps or
+/// with the passes off.
+#[cfg(feature = "cuda")]
+fn pass_params(
+    p: &mut cuda::Attn,
+    dst: &ffi::ggml_tensor,
+    stream: *mut c_void,
+) -> Result<(), String> {
+    let positions = pass_positions();
+    if p.part.is_null() && positions > 0 {
+        let items = p.grid[0] as usize * p.grid[1] as usize;
+        p.pass_ml = pass_scratch(stream, items * 2 * 16 * 4)?;
+        p.pass_r = positions;
+        p.pass_end = crate::ggml::external_params(dst)[P_SPAN];
+    }
+    Ok(())
 }
 
 /// [`gated_codes`] on CUDA: the prompt kernel writes the codes where it can (the GB10's
@@ -2320,6 +2372,10 @@ unsafe fn cuda_attn_codes(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         // SAFETY: as above.
         unsafe { fold_params(&mut p, &f, o, "qsa_attn_codes")? };
     }
+    // The position passes' state too (#1375): where the step's keys reach past one pass, the
+    // launcher runs the passes, which write the output, and the gate below makes the codes
+    // from it (the codes the kernel writes in one pass).
+    pass_params(&mut p, dst, stream)?;
     // SAFETY: the node's counters, `codes_sync(tokens)` bytes.
     let e = unsafe { cuda::cudaMemsetAsync(c.sync as *mut c_void, 0, codes_sync(tokens), stream) };
     if e != 0 {
@@ -2479,6 +2535,7 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_ml: std::ptr::null_mut(),
         pass_r: 0,
         pass_k: 0,
+        pass_end: 0,
     };
     Ok(p)
 }

@@ -645,6 +645,9 @@ pub struct GroupShape {
     /// Sparse attention: every token sees at most the indexer's budget of pools, so it attends
     /// to all of them and the step needs no scores (see [`Arch::group_picks_all`]).
     pub(crate) pick_all: bool,
+    /// Sparse attention: the architecture's depth class of the group ([`Arch::group_depth`]),
+    /// coarse so that a long prompt's chunks keep sharing graphs; 0 without.
+    pub(crate) depth: usize,
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
@@ -711,6 +714,7 @@ impl GroupShape {
             n_pool,
             n_new,
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
+            depth: arch.map_or(0, |a| a.group_depth(g)),
             kv_slots: Vec::new(),
             par: false,
             pair: false,
@@ -733,7 +737,7 @@ impl GroupShape {
             .iter()
             .map(|g| {
                 format!(
-                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}",
+                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}{}",
                     g.slot,
                     g.n_seqs,
                     g.n_tok,
@@ -744,6 +748,11 @@ impl GroupShape {
                     g.out_rows(),
                     if g.verify { " v" } else { "" },
                     if g.pick_all { " all" } else { "" },
+                    if g.depth > 0 {
+                        format!(" d{}", g.depth)
+                    } else {
+                        String::new()
+                    },
                     if g.kv_slots.is_empty() {
                         String::new()
                     } else {
