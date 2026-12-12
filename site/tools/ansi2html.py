@@ -14,11 +14,13 @@ import argparse
 import html
 import re
 import sys
+import unicodedata
 
-# The 16 basic colours: a dark terminal palette close to the site's phosphor theme.
+# The 16 basic colours: a dark terminal palette close to the site's phosphor theme. Bright black
+# (the dashboard's labels) is light enough for 4.5:1 contrast on the background.
 BASIC = [
     "#0b120d", "#e5534b", "#57d36b", "#e3b341", "#5b8def", "#c46fd6", "#45c7d4", "#c9d6cb",
-    "#4d5c51", "#ff7b72", "#8af59b", "#ffd166", "#86aefc", "#e29bef", "#7fe3ee", "#f4fbf5",
+    "#7a8a7e", "#ff7b72", "#8af59b", "#ffd166", "#86aefc", "#e29bef", "#7fe3ee", "#f4fbf5",
 ]
 FG = "#dce8dd"
 BG = "#08100b"
@@ -53,7 +55,23 @@ class State:
         self.bold = self.dim = self.italic = self.underline = self.reverse = False
 
     def apply(self, params):
-        codes = [int(p) if p.isdigit() else 0 for p in re.split(r"[;:]", params)] if params else [0]
+        # Parameters are split by ';'. A colour can also come as one ':' group: 38:5:N, 38:2:R:G:B or
+        # 38:2:CS:R:G:B (CS, the colourspace, is often empty); it is rewritten to the ';' form here.
+        codes = []
+        for group in (params or "0").split(";"):
+            sub = group.split(":")
+            if sub[0] == "58":
+                continue  # underline colour: not drawn
+            if len(sub) > 1 and sub[0] in ("38", "48"):
+                if sub[1] == "2" and len(sub) >= 5:
+                    sub = sub[:2] + sub[-3:]
+                elif sub[1] == "5" and len(sub) >= 3:
+                    sub = sub[:3]
+                else:
+                    sub = sub[:1] + ["-1"]
+            elif len(sub) > 1:
+                sub = sub[:1]  # 4:3 (curly underline) and the like: the base code only
+            codes += [int(p) if p.lstrip("-").isdigit() else 0 for p in sub]
         i = 0
         while i < len(codes):
             c = codes[i]
@@ -126,6 +144,12 @@ class State:
         return ";".join(css)
 
 
+def width(line):
+    """Terminal cells a line takes: wide (East Asian) characters take two, combining marks none."""
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+               for ch in line)
+
+
 def convert(text):
     state = State()
     out = []
@@ -145,7 +169,7 @@ def convert(text):
             chunk = html.escape(chunk, quote=False)
             row.append(f'<span style="{style}">{chunk}</span>' if style else chunk)
         out.append("".join(row))
-    cols = max((len(SGR.sub("", OTHER.sub("", l))) for l in text.rstrip("\n").split("\n")), default=80)
+    cols = max((width(SGR.sub("", OTHER.sub("", l))) for l in text.rstrip("\n").split("\n")), default=80)
     return "\n".join(out), cols, len(out)
 
 

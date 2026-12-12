@@ -39,6 +39,9 @@ site/publish.sh --out /tmp/legion-site
 python3 -m http.server -d /tmp/legion-site 8000     # then open http://localhost:8000/
 ```
 
+The directory must be new, empty or an earlier preview (which is emptied first, so removed pages go too), and outside
+`site/`.
+
 ## Publish
 
 GitHub Pages serves a branch's root or its `docs/` folder, so the site goes to its own branch, `gh-pages`:
@@ -64,6 +67,9 @@ Run `legion top` (or `serve --tui`) in a tmux pane of a fixed size, then capture
 
 ```sh
 tmux new-session -d -s top -x 160 -y 50 'COLORTERM=truecolor legion top --url http://localhost:8090'
+# Wait (up to 30 s) for a full frame with live numbers; a capture taken at once can be empty or partial.
+for i in $(seq 30); do tmux capture-pane -p -t top | grep -q 'tok/s' && break; sleep 1; done
+sleep 3   # let the rates settle over a few refreshes
 tmux capture-pane -e -p -t top > screen.ansi
 python3 site/tools/ansi2html.py screen.ansi site/screens/<machine>.html --cols 160 --title "Legion dashboard: <machine>"
 ```

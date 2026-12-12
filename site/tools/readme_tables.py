@@ -78,10 +78,16 @@ def plain(text):
 
 def inline(text):
     """Markdown cell text to HTML: links, code, bold dropped (the page marks its own best), footnote marks."""
-    text = html.escape(text.replace("**", ""), quote=False)
-    parts = re.split(r"(\[[^\]]+\]\([^)\s]+\))", text)
-    text = "".join(p if p.startswith("[") and p.endswith(")") else plain(p) for p in parts)
-    text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", lambda m: f'<a href="{html.escape(m[2])}">{plain(m[1])}</a>', text)
+    # Links are split out before escaping, so each target is escaped exactly once.
+    parts = re.split(r"(\[[^\]]+\]\([^)\s]+\))", text.replace("**", ""))
+    out = []
+    for p in parts:
+        m = re.fullmatch(r"\[([^\]]+)\]\(([^)\s]+)\)", p)
+        if m:
+            out.append(f'<a href="{html.escape(m[2])}">{plain(html.escape(m[1], quote=False))}</a>')
+        else:
+            out.append(plain(html.escape(p, quote=False)))
+    text = "".join(out)
     text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
     return SUP_RE.sub(lambda m: f'<sup><a href="{README_URL}" title="README note">'
                       f'{"".join(str(SUPS.index(c)) for c in m[0])}</a></sup>', text)

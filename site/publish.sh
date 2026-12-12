@@ -42,7 +42,21 @@ stage() { # stage <dir>: the published tree
 }
 
 if [ -n "$out" ]; then
+    # A preview goes to a new or empty directory, or one an earlier preview wrote (it is emptied, so pages
+    # removed from site/ go too), and never inside site/, which stage() copies from.
+    mkdir -p "$out"
+    out=$(cd "$out" && pwd -P)
+    case "$out/" in "$(cd "$site" && pwd -P)/"*)
+        echo "publish.sh: --out must be outside $site" >&2; exit 2 ;;
+    esac
+    if [ -n "$(ls -A "$out")" ]; then
+        if [ ! -e "$out/.legion-site-preview" ]; then
+            echo "publish.sh: $out is not empty and not an earlier preview; give a new directory" >&2; exit 2
+        fi
+        find "$out" -mindepth 1 -delete
+    fi
     stage "$out"
+    touch "$out/.legion-site-preview"
     echo "site written to $out"
     exit 0
 fi
@@ -55,10 +69,15 @@ cd "$repo"
 gitdir=$(git rev-parse --absolute-git-dir)
 src=$(git rev-parse --short HEAD)
 parent=""
-if git ls-remote --exit-code --heads "$remote" "$branch" >/dev/null 2>&1; then
-    git fetch -q "$remote" "$branch"
-    parent=$(git rev-parse FETCH_HEAD)
-fi
+# ls-remote --exit-code: 0 = the branch exists, 2 = it does not (first publish); anything else is a failed
+# lookup, and committing then would start a new history instead of building on the published one.
+status=0
+git ls-remote --exit-code --heads "$remote" "$branch" >/dev/null || status=$?
+case $status in
+    0) git fetch -q "$remote" "$branch"; parent=$(git rev-parse FETCH_HEAD) ;;
+    2) ;;
+    *) echo "publish.sh: could not read $branch from $remote (ls-remote exit $status)" >&2; exit 1 ;;
+esac
 
 tree=$(cd "$tmp/site" && export GIT_INDEX_FILE=$tmp/index &&
     git --git-dir="$gitdir" --work-tree=. add -A -f . && git --git-dir="$gitdir" write-tree)
