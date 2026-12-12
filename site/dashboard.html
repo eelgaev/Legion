@@ -104,12 +104,34 @@ legion top --url https://192.0.2.10:8443 --insecure</code></pre>
     <figure class="screen">
       <div class="frame">
         <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
+        <iframe src="screens/ac922-4x-v100-glm-prefill.html" title="Legion dashboard on an AC922 with four V100s, GLM-5.3-Flash, a long prompt" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+      </div>
+      <figcaption>GLM-5.3-Flash UD-Q4_K_XL on four V100s, one pipeline stage per GPU. A 33K-token prompt is being read
+      at about 1,200 tok/s while 13 short requests wait. The model is far bigger than the GPUs' 64 GB, so most experts
+      stay in host memory: each GPU pulls 47-55 GB/s from the CPU over its NVLink 2.0 links, and all four GPUs are at
+      100%. Two figures the dashboard showed here were wrong and are blanked (n/a): Legion's own byte count on the
+      CPU links and the experts' streamed rate, both above what the links can carry.</figcaption>
+    </figure>
+
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
+        <iframe src="screens/ac922-4x-v100-glm-decode.html" title="Legion dashboard on an AC922 with four V100s, GLM-5.3-Flash, 16 users" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+      </div>
+      <figcaption>24 seconds later on the same server: 16 users decoding together at 192 tok/s with MTP drafting
+      (up to two drafted tokens a step), still reading about 45 GB/s of experts per GPU from host memory.
+      The highest-ever value on the CPU links (max) and the experts' streamed rate read above the links' 75 GB/s here,
+      which cannot be right, so they are blanked (n/a).</figcaption>
+    </figure>
+
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
         <iframe src="screens/ac922-2x-v100.html" title="Legion dashboard on an AC922 with two V100s, idle" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
       </div>
-      <figcaption>Qwen4-35B-A3B Q4_K_M on two V100s, two pipeline stages, MTP k2, between requests: 10,496 expert slots
-      resident over 41 layers, the KV cache, and both GPUs' NVLink CPU and peer gauges.</figcaption>
+      <figcaption>For comparison, an idle server on two of the V100s: Qwen4-35B-A3B Q4_K_M, which fits its 10,496 expert
+      slots in VRAM, so its CPU links stay quiet.</figcaption>
     </figure>
-    <div class="pending"><span><b>Screenshot coming.</b><br>AC922 under load, 4x V100: experts streaming over NVLink from host memory.</span></div>
 
     <h2 id="pcie">PCIe: an RTX 4090 PC</h2>
     <p>One PCIe gauge measured by NVML, with Legion's host bytes: the experts that do not fit VRAM, read from RAM as the
