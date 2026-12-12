@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Models · Legion</title>
+  <meta name="description" content="Models Legion serves, per machine (IBM AC922, DGX Spark, two Sparks, RTX 4090 PC), with measured decode and prefill speeds.">
+  <link rel="icon" href="assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="./"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="./">Home</a>
+        <a href="features.html">Features</a>
+        <a href="models.html" aria-current="page">Models</a>
+        <a href="dashboard.html">Dashboard</a>
+        <a href="blog/">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>Models</h1>
+    <p class="lede">What Legion serves, on which machines, and how fast. Every number is Legion's measured row from the
+    <a href="https://github.com/eelgaev/Legion#performance">README's performance tables</a>, where llama.cpp, vLLM,
+    Project Maya and Strata sit next to it on the same machines; each row links to its exact command.</p>
+    <p class="muted small">Decode in tok/s at 1, 4 and 16 users (per request at 1 user, the total at 4 and 16; with drafting
+    the 1-user speed depends on the prompt, so a range runs from the slowest to the fastest benchmark prompt). Prefill:
+    one prompt of 8K, 32K or 123K tokens, tok/s to the first token. &mdash; means not measured.</p>
+
+    <nav class="toc" aria-label="Models">
+      <a class="tag on" href="#qwen38-flash-next">Qwen3.8-Flash-Next</a>
+      <a class="tag on" href="#qwen4-35b-a3b">Qwen4-35B-A3B</a>
+      <a class="tag on" href="#glm-53-flash">GLM-5.3-Flash</a>
+      <a class="tag on" href="#gemma-4-31b">Gemma 4 31B</a>
+      <a class="tag on" href="#qwen38-27b">Qwen3.8-27B</a>
+      <a class="tag on" href="#muse-glimmer">Muse Glimmer 30B</a>
+      <a class="tag" href="#more">More models</a>
+    </nav>
+
+    <section class="model" id="qwen38-flash-next">
+      <h2>Qwen3.8-Flash-Next</h2>
+      <div class="meta"><span class="tag on">first-class</span><span class="tag">Qwen4 architecture (qwen4exp)</span><span class="tag">MoE</span><span class="tag">GGUF + NVFP4</span><span class="tag">images</span></div>
+      <p>The flagship. Far bigger than any of these GPUs' memory: on the AC922 its experts are read from host memory
+      over NVLink, on the RTX 4090 from RAM. Weights: <a href="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF">unsloth UD-Q4_K_XL</a>
+      and <a href="https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4">NVIDIA NVFP4</a> with its own MTP head.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Machine</th><th>Weights</th><th>Drafting</th><th class="n">1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">8K</th><th class="n">32K</th><th class="n">123K</th><th>Command</th></tr></thead>
+        <tbody>
+          <tr><td>DGX Spark</td><td>UD-Q4_K_XL</td><td>MTP</td><td class="n">44-64</td><td class="n">83.8</td><td class="n">109.4</td><td class="n">1,872</td><td class="n">2,008</td><td class="n">1,916</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-flash-next-ud-q4-k-xl-1x.md">run</a></td></tr>
+          <tr><td>DGX Spark</td><td>NVFP4</td><td>MTP</td><td class="n">36-59</td><td class="n">91.7</td><td class="n">172.9</td><td class="n">2,764</td><td class="n">2,848</td><td class="n">2,621</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-flash-next-nvfp4-1x.md">run</a></td></tr>
+          <tr><td>Two DGX Sparks</td><td>UD-Q4_K_XL</td><td>MTP</td><td class="n">55-70</td><td class="n">112.6</td><td class="n">216.9</td><td class="n">2,933</td><td class="n">2,940</td><td class="n">2,758</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-flash-next-ud-q4-k-xl-2x-tp.md">run</a></td></tr>
+          <tr><td>Two DGX Sparks</td><td>NVFP4</td><td>MTP</td><td class="n">46-61</td><td class="n">125.4</td><td class="n">265.3</td><td class="n">3,611</td><td class="n">3,689</td><td class="n">3,590</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-flash-next-nvfp4-2x-tp.md">run</a></td></tr>
+          <tr><td>AC922, 2x V100</td><td>UD-Q4_K_XL</td><td>MTP</td><td class="n">70-90</td><td class="n">86.4</td><td class="n">88.5</td><td class="n">2,789</td><td class="n">4,094</td><td class="n">4,302</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/ac922/qwen38-flash-next-ud-q4-k-xl-2x.md">run</a></td></tr>
+          <tr><td>AC922, 4x V100</td><td>UD-Q4_K_XL</td><td>MTP</td><td class="n">79-101</td><td class="n">118.6</td><td class="n">136.2</td><td class="n">4,370</td><td class="n">6,316</td><td class="n">8,050</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/ac922/qwen38-flash-next-ud-q4-k-xl-4x.md">run</a></td></tr>
+          <tr><td>RTX 4090, 128 GB RAM</td><td>UD-Q4_K_XL</td><td>MTP</td><td class="n">66-70</td><td class="n">&mdash;</td><td class="n">&mdash;</td><td class="n">3,258</td><td class="n">5,322</td><td class="n">&mdash;</td><td rowspan="3"><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/gaming-pc/qwen38-flash-next-ud-q4-k-xl-rtx4090.md">run</a></td></tr>
+          <tr><td>RTX 4090, 64 GB RAM</td><td>UD-Q4_K_XL</td><td>none</td><td class="n">50-53</td><td class="n">&mdash;</td><td class="n">&mdash;</td><td class="n">2,460</td><td class="n">3,430</td><td class="n">&mdash;</td></tr>
+          <tr><td>RTX 4090, 32 GB RAM</td><td>UD-Q4_K_XL</td><td>none</td><td class="n">30-31</td><td class="n">&mdash;</td><td class="n">&mdash;</td><td class="n">1,458</td><td class="n">1,353</td><td class="n">&mdash;</td></tr>
+        </tbody>
+      </table></div>
+      <p class="muted small">RTX 4090 rows: a Ryzen 9 7950X3D with DDR5-4800; 1 user is three chats right after the load; 4 sequences.</p>
+    </section>
+
+    <section class="model" id="qwen4-35b-a3b">
+      <h2>Qwen4-35B-A3B</h2>
+      <div class="meta"><span class="tag on">Qwen4 architecture</span><span class="tag">MoE, 3B active</span><span class="tag">GGUF + NVFP4</span><span class="tag">images</span><span class="tag">MTP, DFlash 2</span></div>
+      <p>A small, fast MoE. Weights: <a href="https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4">RadixArk NVFP4</a> with its own MTP
+      head and <a href="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2">DFlash 2 drafter</a>, and
+      <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF">AtomicChat Q5_K_M GGUF</a> with the MTP layer in the file.
+      Native context 1M tokens: on one Spark a 1M-token prompt prefills at 2,123 tok/s and decodes at 28 tok/s.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Machine</th><th>Weights</th><th>Drafting</th><th class="n">1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">8K</th><th class="n">32K</th><th class="n">123K</th><th>Command</th></tr></thead>
+        <tbody>
+          <tr><td>DGX Spark</td><td>NVFP4</td><td>none</td><td class="n">38-39</td><td class="n">112.6</td><td class="n">266.8</td><td class="n">4,525</td><td class="n">4,603</td><td class="n">4,264</td><td rowspan="3"><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md">run</a></td></tr>
+          <tr><td>DGX Spark</td><td>NVFP4</td><td>MTP</td><td class="n">57-70</td><td class="n">144.6</td><td class="n">299.4</td><td class="n">4,397</td><td class="n">4,504</td><td class="n">4,181</td></tr>
+          <tr><td>DGX Spark</td><td>NVFP4</td><td>DFlash 2</td><td class="n">62-106</td><td class="n">139.6</td><td class="n">298.1</td><td class="n">4,437</td><td class="n">4,549</td><td class="n">4,229</td></tr>
+          <tr><td>DGX Spark</td><td>Q5_K_M</td><td>none</td><td class="n">54-55</td><td class="n">116.8</td><td class="n">224.2</td><td class="n">3,146</td><td class="n">3,154</td><td class="n">2,963</td><td rowspan="2"><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md">run</a></td></tr>
+          <tr><td>DGX Spark</td><td>Q5_K_M</td><td>MTP</td><td class="n">58-75</td><td class="n">130.8</td><td class="n">224.5</td><td class="n">3,099</td><td class="n">3,111</td><td class="n">2,924</td></tr>
+          <tr><td>RTX 4090, ~120 GB RAM</td><td>Q5_K_M</td><td>MTP</td><td class="n">176-224</td><td class="n">&mdash;</td><td class="n">&mdash;</td><td class="n">7,482</td><td class="n">7,764</td><td class="n">&mdash;</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/gaming-pc/qwen4-35b-a3b-q5-k-m-rtx4090.md">run</a></td></tr>
+        </tbody>
+      </table></div>
+      <p class="muted small">On one Spark the opt-in <a href="blog/2026-12-12-one-night-of-gains.html">fast set</a> for the NVFP4
+      checkpoint takes 1 user to 62.9 tok/s without drafting and prefill to 6,500 / 6,633 / 5,781, at a measured quality cost;
+      the rows above are the checkpoint as shipped.</p>
+    </section>
+
+    <section class="model" id="glm-53-flash">
+      <h2>GLM-5.3-Flash</h2>
+      <div class="meta"><span class="tag on">first-class</span><span class="tag">glm5-next</span><span class="tag">MoE</span><span class="tag">GGUF + NVFP4</span><span class="tag">MTP</span></div>
+      <p>Weights: <a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF">Maya-S v2 IQ2_XXS</a> (a small custom quant),
+      <a href="https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF">unsloth UD-Q4_K_XL</a> and NVIDIA NVFP4.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Machine</th><th>Weights</th><th>Drafting</th><th class="n">1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">8K</th><th class="n">32K</th><th class="n">123K</th><th>Command</th></tr></thead>
+        <tbody>
+          <tr><td>DGX Spark</td><td>Maya-S v2 IQ2_XXS</td><td>MTP k=2</td><td class="n">24-29</td><td class="n">42.5</td><td class="n">69.3</td><td class="n">689</td><td class="n">633</td><td class="n">498</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/glm-53-flash-maya-s-v2-iq2-xxs-1x.md">run</a></td></tr>
+          <tr><td>AC922, 4x V100</td><td>Maya-S v2 IQ2_XXS</td><td>MTP k=2</td><td class="n">61-68</td><td class="n">71.4</td><td class="n">84.0</td><td class="n">1,299</td><td class="n">1,302</td><td class="n">1,205</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/ac922/glm-53-flash-maya-s-v2-iq2-xxs-4x.md">run</a></td></tr>
+          <tr><td>AC922, 4x V100</td><td>UD-Q4_K_XL</td><td>MTP k=2</td><td class="n">39-44</td><td class="n">42.7</td><td class="n">55.4</td><td class="n">1,198</td><td class="n">1,171</td><td class="n">1,120</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/ac922/glm-53-flash-ud-q4-k-xl-4x.md">run</a></td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section class="model" id="gemma-4-31b">
+      <h2>Gemma 4 31B</h2>
+      <div class="meta"><span class="tag on">gemma4</span><span class="tag">dense</span><span class="tag">GGUF + NVFP4</span><span class="tag">MTP, DFlash 2</span></div>
+      <p>Weights: <a href="https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF">QAT UD-Q4_K_XL GGUF</a> with its MTP head, and
+      <a href="https://huggingface.co/RedHatAI/gemma-4-31B-it-NVFP4">RedHatAI NVFP4</a> with a DFlash 2 drafter.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Machine</th><th>Weights</th><th>Drafting</th><th class="n">1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">8K</th><th class="n">32K</th><th class="n">123K</th><th>Command</th></tr></thead>
+        <tbody>
+          <tr><td>DGX Spark</td><td>QAT UD-Q4_K_XL</td><td>MTP</td><td class="n">23-49</td><td class="n">93.5</td><td class="n">250.5</td><td class="n">1,306</td><td class="n">1,122</td><td class="n">738</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/gemma-4-31b-qat-ud-q4-k-xl-1x.md">run</a></td></tr>
+          <tr><td>DGX Spark</td><td>NVFP4</td><td>DFlash 2</td><td class="n">22-39</td><td class="n">83.9</td><td class="n">252.4</td><td class="n">2,041</td><td class="n">1,630</td><td class="n">907</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/gemma-4-31b-nvfp4-1x.md">run</a></td></tr>
+          <tr><td>Two DGX Sparks</td><td>QAT UD-Q4_K_XL</td><td>MTP</td><td class="n">41-73</td><td class="n">132.5</td><td class="n">337.1</td><td class="n">1,608</td><td class="n">1,479</td><td class="n">1,081</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/gemma-4-31b-qat-ud-q4-k-xl-2x-tp.md">run</a></td></tr>
+          <tr><td>Two DGX Sparks</td><td>NVFP4</td><td>DFlash 2</td><td class="n">38-68</td><td class="n">135.8</td><td class="n">390.4</td><td class="n">2,992</td><td class="n">2,568</td><td class="n">&mdash;</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/gemma-4-31b-nvfp4-2x-tp.md">run</a></td></tr>
+          <tr><td>AC922, 2x V100</td><td>QAT UD-Q4_K_XL</td><td>MTP</td><td class="n">64-106</td><td class="n">141.1</td><td class="n">247.2</td><td class="n">1,000</td><td class="n">799</td><td class="n">441</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/ac922/gemma-4-31b-qat-ud-q4-k-xl-2x.md">run</a></td></tr>
+        </tbody>
+      </table></div>
+      <p class="muted small">AC922: 16 sequences of 262,144 tokens each, the cache in host memory.</p>
+    </section>
+
+    <section class="model" id="qwen38-27b">
+      <h2>Qwen3.8-27B</h2>
+      <div class="meta"><span class="tag on">dense</span><span class="tag">GGUF + NVFP4</span><span class="tag">MTP, DFlash 2</span><span class="tag">images</span></div>
+      <p>Weights: <a href="https://huggingface.co/unsloth/Qwen3.8-27B-GGUF">unsloth UD-Q4_K_XL</a> and
+      <a href="https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4">unsloth NVFP4</a>, drafting with z-lab's BF16 DFlash 2 model.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Machine</th><th>Weights</th><th>Drafting</th><th class="n">1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">8K</th><th class="n">32K</th><th class="n">123K</th><th>Command</th></tr></thead>
+        <tbody>
+          <tr><td>DGX Spark</td><td>UD-Q4_K_XL</td><td>MTP</td><td class="n">23-40</td><td class="n">80.1</td><td class="n">121.7</td><td class="n">880</td><td class="n">822</td><td class="n">652</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-27b-ud-q4-k-xl-1x.md">run</a></td></tr>
+          <tr><td>DGX Spark</td><td>NVFP4</td><td>DFlash 2</td><td class="n">23-51</td><td class="n">97.0</td><td class="n">235.2</td><td class="n">2,697</td><td class="n">2,309</td><td class="n">1,438</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-27b-nvfp4-1x.md">run</a></td></tr>
+          <tr><td>Two DGX Sparks</td><td>NVFP4</td><td>DFlash 2</td><td class="n">38-82</td><td class="n">141.0</td><td class="n">302.2</td><td class="n">3,393</td><td class="n">3,159</td><td class="n">&mdash;</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-27b-nvfp4-2x-tp.md">run</a></td></tr>
+          <tr><td>AC922, 2x V100</td><td>UD-Q4_K_XL</td><td>MTP</td><td class="n">58-79</td><td class="n">122.1</td><td class="n">194.6</td><td class="n">1,375</td><td class="n">1,023</td><td class="n">509</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/ac922/qwen38-27b-ud-q4-k-xl-2x.md">run</a></td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section class="model" id="muse-glimmer">
+      <h2>Muse Glimmer 30B</h2>
+      <div class="meta"><span class="tag on">muse-glimmer</span><span class="tag">dense</span><span class="tag">GGUF</span><span class="tag">DFlash</span></div>
+      <p>Weights: <a href="https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF">unsloth UD-Q4_K_XL</a> and the repo's own DFlash drafter.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Machine</th><th>Weights</th><th>Drafting</th><th class="n">1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">8K</th><th class="n">32K</th><th class="n">123K</th><th>Command</th></tr></thead>
+        <tbody>
+          <tr><td>DGX Spark</td><td>UD-Q4_K_XL</td><td>none</td><td class="n">13.0</td><td class="n">50.8</td><td class="n">157.4</td><td class="n">927</td><td class="n">890</td><td class="n">776</td><td rowspan="2"><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/muse-glimmer-1x.md">run</a></td></tr>
+          <tr><td>DGX Spark</td><td>UD-Q4_K_XL</td><td>DFlash</td><td class="n">17-24</td><td class="n">51.9</td><td class="n">138.4</td><td class="n">927</td><td class="n">896</td><td class="n">780</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section class="model" id="more">
+      <h2>More models</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Model</th><th>Architecture</th><th>Formats</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td>DeepSeek4.1-Flash</td><td>MoE</td><td>GGUF; FP8 / MXFP4 safetensors</td><td>Serves from GGUF; being tuned on the AC922 and the DGX Spark</td></tr>
+          <tr><td>Qwen3.5 / 3.6 (dense and MoE, e.g. Qwen3.6-35B-A3B)</td><td>qwen35, qwen35moe</td><td>GGUF; BF16, FP8, NVFP4</td><td>Serves on one or several GPUs, images through <code>--mmproj</code></td></tr>
+          <tr><td>Nemotron-H (e.g. Nemotron3.5-30B-A3B)</td><td>nemotron_h, nemotron_h_moe</td><td>GGUF; BF16, FP8, NVFP4</td><td>Serves on one or several GPUs</td></tr>
+          <tr><td>Nemotron 3.5 Bolt E4B and 74B-A9B</td><td>gemma4, nemotron_h</td><td>GGUF</td><td><a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/nemotron-35-bolt-1x.md">Run command</a> for one DGX Spark</td></tr>
+          <tr><td>Gemma4-26B-A4B</td><td>gemma4</td><td>GGUF</td><td>Serves</td></tr>
+          <tr><td>Inkling-2-Mini</td><td>inkling2_loop (looped MoE)</td><td>unsloth UD-Q4_K_XL; Thinking Machines NVFP4</td><td>Text only; <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/inkling-2-mini-1x.md">run command</a> for one DGX Spark</td></tr>
+          <tr><td>GLM-5 and GLM-5.4</td><td>glm-dsa</td><td>safetensors; GGUF</td><td>Runs; <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/glm-5.4.md">not benchmarked yet</a></td></tr>
+        </tbody>
+      </table></div>
+      <p class="muted small">The run commands for every machine and model, and the other engines' commands next to them, are in
+      <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/README.md">docs/run</a>.</p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>
