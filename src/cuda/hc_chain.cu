@@ -214,8 +214,28 @@ __global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc
     const float scale = rsqrtf(mean + p.eps);
 
     // (Each thread reads back only the values it wrote.)
+    if (p.xq == nullptr) {
+        for (int col = tid; col < ncols; col += block_size) {
+            dstc[col] = scale * rc[col] * mulc[col];
+        }
+        return;
+    }
+    // With `xq`: rms_mul_kernel's Q8_1 blocks of the normed row too (#1371), the same code.
+    block_q8_1 * y = (block_q8_1 *) p.xq + (tok * p.hc + row) * (p.e / QK8_1);
     for (int col = tid; col < ncols; col += block_size) {
-        dstc[col] = scale * rc[col] * mulc[col];
+        const float xi = scale * rc[col] * mulc[col];
+        dstc[col] = xi;
+        float amax = fabsf(xi);
+        float sum  = xi;
+        amax = warp_reduce_max<QK8_1>(amax);
+        sum  = warp_reduce_sum<QK8_1>(sum);
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        const int    ib = col / QK8_1, iqs = col % QK8_1;
+        y[ib].qs[iqs] = q;
+        if (iqs == 0) {
+            y[ib].ds = make_half2(d, sum);
+        }
     }
 }
 
@@ -314,7 +334,8 @@ extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream
 }
 
 extern "C" int legion_hc_combine_rms_launch(const legion_hc_chain * p, void * stream) {
-    if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535) {
+    if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535 ||
+        (p->xq != nullptr && p->e % QK8_1 != 0)) {
         return (int) cudaErrorInvalidValue;
     }
     const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);

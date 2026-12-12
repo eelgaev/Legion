@@ -476,3 +476,88 @@ fn cuda_rms_mul_q8_writes_the_quantize_ops_blocks() {
         assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
     }
 }
+
+/// [`combine_rms_q8`] on `backend` for `e` columns, 4 streams, `n` tokens: (its streams, xn and
+/// Q8_1 blocks, [`combine_rms`]'s streams and xn and [`q8_group::quantized`]'s blocks of a copy
+/// of that xn).
+fn combine_q8_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 6] {
+    let hc = 4i64;
+    let ctx = Context::new(32, 32);
+    let res = ctx.new_tensor(types::F32, &[e, hc, n]).as_input();
+    let out = ctx.new_tensor(types::F32, &[e, n]).as_input();
+    let inj_in = ctx.new_tensor(types::F32, &[hc, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
+    let inj = ctx.cont(inj_in);
+    let (s, xn) = combine_rms_q8(&ctx, out, res, inj, g, 1e-6);
+    assert!(q8_group::has_quantized(&ctx, xn));
+    let ours_q = q8_group::quantized(&ctx, xn).as_output();
+    let ours_s = ctx.cont(s).as_output();
+    let ours = ctx.cont(xn).as_output();
+    let (s2, xn2) = combine_rms(&ctx, out, res, inj, g, 1e-6);
+    let theirs_s = ctx.cont(s2).as_output();
+    let plain = ctx.cont(ctx.reshape_2d(ctx.cont(xn2), e * hc, n));
+    let theirs_q = q8_group::quantized(&ctx, plain).as_output();
+    let theirs = plain.as_output();
+    let mut graph = ctx.new_graph(64);
+    for t in [ours_q, ours_s, ours, theirs_s, theirs_q, theirs] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    res.set_f32(&noise((e * hc * n) as usize, 81));
+    out.set_f32(
+        &noise((e * n) as usize, 82)
+            .iter()
+            .map(|v| 8.0 * v)
+            .collect::<Vec<_>>(),
+    );
+    inj_in.set_f32(
+        &noise((hc * n) as usize, 83)
+            .iter()
+            .map(|v| 4.0 * v)
+            .collect::<Vec<_>>(),
+    );
+    g.set_f32(&noise((e * hc) as usize, 84));
+    backend.compute(&graph).unwrap();
+    [
+        ours_s.bytes(),
+        ours.bytes(),
+        ours_q.bytes(),
+        theirs_s.bytes(),
+        theirs.bytes(),
+        theirs_q.bytes(),
+    ]
+}
+
+/// The combine-and-norm's own Q8_1 blocks are the quantize op's of its xn; its streams and xn
+/// stay [`combine_rms`]'s.
+#[test]
+fn combine_rms_q8_writes_the_quantize_ops_blocks_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for (e, n) in [(2048, 1), (256, 3)] {
+        let [s, xn, q, s2, xn2, q2] = combine_q8_case(&mut cpu, e, n);
+        assert_eq!(s, s2, "{e}x{n}: streams");
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
+    }
+}
+
+/// The same on a GPU, bit for bit, at Qwen4-35B-A3B's width and 1-8 tokens.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_combine_rms_q8_writes_the_quantize_ops_blocks() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (e, n) in [(2048, 1), (2048, 3), (2048, 8), (256, 3)] {
+        let [s, xn, q, s2, xn2, q2] = combine_q8_case(&mut gpu, e, n);
+        assert_eq!(s, s2, "{e}x{n}: streams");
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
+    }
+}
