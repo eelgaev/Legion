@@ -228,11 +228,20 @@ impl Device {
                 None
             }
         };
+        // SAFETY: as above.
+        let meta_buft = unsafe {
+            if ffi::ggml_backend_is_meta(raw.as_ptr()) && self.host_buffer_type().is_some() {
+                NonNull::new(ffi::ggml_backend_get_default_buffer_type(raw.as_ptr()))
+            } else {
+                None
+            }
+        };
         Ok(Backend {
             raw,
             device: self,
             kept_state: Default::default(),
             queued_buft,
+            meta_buft,
         })
     }
 }
@@ -303,6 +312,10 @@ pub struct Backend {
     /// On a GPU backend that is not a meta one, its default buffer type: the memory whose
     /// tensors [`Self::set_async`] / [`Self::get_async`] queue copies of. Fixed at init.
     queued_buft: Option<NonNull<ffi::ggml_backend_buffer_type>>,
+    /// On a meta backend over devices with pinned host memory (GPUs), its default buffer type:
+    /// the compute buffers whose graph inputs [`Self::queues_writes_of`] queues writes of.
+    /// Fixed at init.
+    meta_buft: Option<NonNull<ffi::ggml_backend_buffer_type>>,
 }
 
 /// What a meta backend's computes did to its buffers' per-device tensors. A meta buffer keeps
@@ -691,11 +704,42 @@ impl Backend {
         !buf.is_null() && unsafe { ffi::ggml_backend_buffer_get_type(buf) } == buft.as_ptr()
     }
 
+    /// Whether [`Self::set_async`] queues a write of `t` on this backend's stream(s): what
+    /// [`Self::queues_copies_of`] queues, and on a meta backend over GPUs (tensor parallelism)
+    /// a graph input, i.e. a contiguous tensor of no op and no view placed in a compute buffer
+    /// of the backend's own buffer type, which the meta backend mirrors on every device. ggml
+    /// then queues one copy into each device's tensor on that device's stream, ahead of the
+    /// graph queued after it (#1131). The synchronous write it replaces was a copy plus a
+    /// stream synchronize per device, for ~15 inputs before every verify step and every MTP
+    /// pass, with the GPUs idle. The same bytes land before the same graph either way. Reads
+    /// stay synchronous on a meta backend.
+    pub(crate) fn queues_writes_of(&self, t: Tensor<'_>) -> bool {
+        if self.queues_copies_of(t) {
+            return true;
+        }
+        let Some(buft) = self.meta_buft else {
+            return false;
+        };
+        // SAFETY: a live tensor; its buffer is a live buffer if set; the calls read them.
+        unsafe {
+            let raw = t.raw();
+            let buf = (*raw).buffer;
+            (*raw).view_src.is_null()
+                && (*raw).op == ffi::ggml_op_GGML_OP_NONE
+                && !(*raw).data.is_null()
+                && !buf.is_null()
+                && ffi::ggml_backend_buffer_get_type(buf) == buft.as_ptr()
+                && ffi::ggml_backend_buffer_get_usage(buf)
+                    == ffi::ggml_backend_buffer_usage_GGML_BACKEND_BUFFER_USAGE_COMPUTE
+                && ffi::ggml_is_contiguous(raw)
+        }
+    }
+
     /// Queues a copy of `len` bytes from host memory at `src` into the start of `t` on this
     /// backend's stream: ordered with its computes, done by its next [`Self::synchronize`].
     ///
     /// # Safety
-    /// [`Self::queues_copies_of`] holds for `t`; `src` points to `len` readable bytes (pinned
+    /// [`Self::queues_writes_of`] holds for `t`; `src` points to `len` readable bytes (pinned
     /// host memory, for the copy to be asynchronous at all) that nothing writes until the
     /// backend is synchronized; `len` fits in `t`.
     pub(crate) unsafe fn set_async(&mut self, t: Tensor<'_>, src: *const u8, len: usize) {
