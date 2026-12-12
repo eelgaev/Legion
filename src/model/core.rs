@@ -2188,6 +2188,22 @@ impl Model {
         self.dense_twins.mode()
     }
 
+    /// `--head-fp8` (#1375): the output head's FP8 copy (I8 codes `[k, n_vocab]`, F32 row
+    /// scales `[n_vocab]`, [`crate::hf::dense_fp8::HEAD`]) while the graph being built reads
+    /// the dense projections' copies ([`dense_twins::DenseTwins::reads_copies`]) and the file
+    /// has one; `None` otherwise: the BF16 head.
+    pub(crate) fn head_twin(&self) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(crate::hf::dense_fp8::HEAD);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
     /// Which kernels run NVFP4 matmuls on CUDA ([`Nvfp4Mm`]); graphs built after this call use
     /// it.
     pub fn set_nvfp4_mm(&mut self, m: Nvfp4Mm) {
@@ -3775,7 +3791,14 @@ impl Model {
                     };
                     let w = self.w(head)?;
                     let half = shape.first().map_or(0, |g| g.head_half);
-                    match arch.logit_softcap() {
+                    // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
+                    // dense projections' copies.
+                    let twin = if half == 0 && head == crate::hf::dense_fp8::HEAD {
+                        self.head_twin()
+                    } else {
+                        None
+                    };
+                    match (arch.logit_softcap(), twin) {
                         // This rank's share of a split head ([`head_split`], #1176): the
                         // logits of its vocabulary rows and each output row's candidates
                         // among them.
@@ -3788,9 +3811,17 @@ impl Model {
                             let best = crate::model::cluster_select::argmax_best(ctx, logits);
                             (logits, best)
                         }
+                        // The W8A16 matmul of the copy, its row scales in the epilogue.
+                        (_, Some((codes, scale))) => {
+                            let logits = crate::model::fp8::mul_mat(ctx, codes, x, Some(scale));
+                            let logits = arch.logits(ctx, logits);
+                            let argmax =
+                                crate::model::cluster_select::argmax_of(ctx, logits, codes);
+                            (logits, argmax)
+                        }
                         // A BF16 head of verify steps of many sequences, matmul, soft-cap and
                         // argmax in one pass with ggml's bits (#1181).
-                        Some(cap) if self.head_mm_takes(head, w, x) => {
+                        (Some(cap), None) if self.head_mm_takes(head, w, x) => {
                             head_mm::head(ctx, w, x, cap)
                         }
                         _ => {

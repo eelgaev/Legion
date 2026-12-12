@@ -303,6 +303,16 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
+    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an
+    /// FP8 E4M3 copy of the BF16 output head too (one scale per vocabulary row, made at load),
+    /// which the steps that read the dense copies multiply instead of the BF16 head (decode
+    /// and verify steps; with --dense-fp8-prompt, the prompt steps' last rows too). Half the
+    /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
+    /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
+    /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
+    /// Not with --tp-rank or a model split over machines. Other models ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    pub head_fp8: bool,
     /// GLM-5.3-Flash safetensors checkpoints: widen the hyper-connection mixers' rows (hc_attn_fn,
     /// hc_ffn_fn; BF16 as shipped, 2 x 0.8 MB a layer) to F32 at load, exactly. Decode and verify
     /// steps of up to 8 tokens then take the few-token mix kernels (the tokens' warps in one
@@ -2399,6 +2409,7 @@ pub async fn run(
                 nvfp4_a4: e.model.nvfp4_a4,
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
+                head_fp8: e.model.head_fp8,
                 dense_nvfp4: e.model.dense_nvfp4,
                 glm_hc_f32: e.model.glm_hc_f32,
                 residency,
@@ -2779,6 +2790,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     }
     if cfg.dense_fp8_prompt {
         moving.push("--dense-fp8-prompt".into());
+    }
+    if cfg.head_fp8 {
+        moving.push("--head-fp8".into());
     }
     if cfg.dense_nvfp4 {
         moving.push("--dense-nvfp4".into());

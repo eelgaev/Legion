@@ -233,3 +233,22 @@ fn prompt_reads_leave_every_original_out() {
     assert_eq!(bytes, 5120);
     assert_eq!(left_out(&[], true, size), (Vec::new(), 0), "no copies");
 }
+
+/// `--head-fp8` (#1375): the head is not one of the projections (its copy is not listed under
+/// [`KEY`], so `--dense-fp8-prompt` never leaves the BF16 head out), and its copy is named as a
+/// projection's.
+#[test]
+fn the_head_copy_is_named_apart_from_the_projections() {
+    assert!(!takes(HEAD));
+    assert!(!takes_trunk(HEAD, 40));
+    assert_eq!(
+        copy_names(HEAD),
+        (
+            "output.fp8.weight".to_string(),
+            "output.fp8.scale".to_string()
+        )
+    );
+    let size = |_: &str| Some(1u64);
+    let (names, _) = left_out(&["blk.0.attn_q.weight".to_string()], true, size);
+    assert!(!names.iter().any(|n| n == HEAD));
+}
