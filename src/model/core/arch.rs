@@ -227,6 +227,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Sparse attention: a coarse class of the group's depth that its prompt attention's launch
+    /// depends on (see [`GroupShape`]); 0 where none does.
+    fn group_depth(&self, _g: &Group<'_>) -> usize {
+        0
+    }
+
     /// Fills the architecture's inputs of a step (after [`Inputs::fill`]) through `sink`.
     #[allow(clippy::too_many_arguments)]
     fn fill_inputs(

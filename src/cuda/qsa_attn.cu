@@ -144,6 +144,9 @@ struct legion_qsa_attn {
     float * pass_ml;
     int32_t pass_r;
     int32_t pass_k;
+    // The positions the step's keys all lie below (#1375; 0: the block table's width): the
+    // passes cover that many, so a step one pass covers runs as one (and writes its codes).
+    int32_t pass_end;
 };
 
 int legion_qsa_pool_mask_launch(const legion_qsa_pool_mask * p, void * stream);
@@ -1545,10 +1548,18 @@ __global__ void __launch_bounds__(128) qsa_scores_kernel(const legion_qsa_scores
 // attn_gw_kernel<HD, VAR> (sm80/qsa_attn_gb10.cuh): ~39 KB at HD 256, under the 48 KB default,
 // two CTAs per SM with the largest shared-memory carveout (GW_ONE: 64 KB, one CTA per SM).
 // PASS (#1237): position passes of p.pass_r positions over the sequences' block tables (the
-// last pass the one that holds position table_width * BLK - 1), one launch each; passes past
-// the deepest selected position find nothing and end at once. At most GW_MAX_PASSES: wider
-// passes past that.
+// last pass the one that holds position gw_span(p) - 1), one launch each; passes past the
+// deepest selected position find nothing and end at once. At most GW_MAX_PASSES: wider passes
+// past that.
 constexpr int GW_MAX_PASSES = 64;
+
+// The positions the passes cover: the step's own bound where the caller gave one (#1375,
+// pass_end: every key of the step lies below it), else the block table's width (the context
+// size, whatever the step's depth).
+inline long long gw_span(const legion_qsa_attn & p) {
+    const long long w = (long long) p.table_width * BLK;
+    return p.pass_end > 0 && p.pass_end < w ? (long long) p.pass_end : w;
+}
 template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
 int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
     void (*kern)(legion_qsa_attn) = attn_gw_kernel<HD, VAR, CODES, QN, PASS>;
@@ -1565,7 +1576,7 @@ int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
         return 2;
     }
     if constexpr (PASS) {
-        const long long span = (long long) p.table_width * BLK;
+        const long long span = gw_span(p);
         long long r = p.pass_r;
         if ((span + r - 1) / r > GW_MAX_PASSES) {
             r = (span + GW_MAX_PASSES - 1) / GW_MAX_PASSES;
@@ -1590,7 +1601,7 @@ int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
 constexpr long long GW_PASS_MIN_CTAS = 2048;
 inline bool gw_passes(const legion_qsa_attn & p) {
     return p.pass_r > 0 && p.pass_ml != nullptr && p.mma_kernel == 0 && p.gw_cg == 0 &&
-           (long long) p.table_width * BLK > p.pass_r &&
+           gw_span(p) > p.pass_r &&
            (long long) p.grid[0] * p.grid[1] >= GW_PASS_MIN_CTAS;
 }
 
@@ -1607,7 +1618,10 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 legion_qsa_attn q = p;
                 // As ggml-cuda's rope_multi_cuda (host side).
                 q.qn_theta_scale = powf(p.qn_freq_base, -2.0f / p.qn_rot);
-                if (p.codes == nullptr) {
+                // With codes asked for at a depth that takes the passes (#1375), the passes
+                // write the output and the caller gates and quantizes it (fp8_act.cu's gate
+                // kind of the same values: the codes the kernel writes in one pass).
+                if (p.codes == nullptr || gw_passes(q)) {
                     return gw_passes(q) ? launch_gw_variant<HD, GW_CA, false, true, true>(q, st)
                                         : launch_gw_variant<HD, GW_CA, false, true>(q, st);
                 }
@@ -1656,11 +1670,13 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
         if (gb == 3) {
             // Codes only on the auto pick: a forced kernel (--qsa-mma-kernel) keeps the
             // standalone gate, so A/B runs of the variants compare like with like.
-            if (p.codes != nullptr && !p.gw_cg && p.mma_kernel == 0) {
+            // (Codes at a depth that takes the passes: the passes, then the caller's gate, as
+            // above.)
+            if (p.codes != nullptr && !p.gw_cg && p.mma_kernel == 0 && !gw_passes(p)) {
                 const int r = launch_gw_variant<HD, GW_CA, true>(p, st);
                 return r == 0 ? CODES_WRITTEN : r;
             }
-            if (p.codes == nullptr && gw_passes(p)) {
+            if (gw_passes(p)) {
                 return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
             }
             return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_variant<HD, GW_CA>(p, st);
