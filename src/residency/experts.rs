@@ -238,6 +238,10 @@ struct Layer {
     /// tail ([`ExpertResidency::restore_leaving`]); they stay empty.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // set by the CUDA restore only
     cut: usize,
+    /// Whether the table the graphs read, as last written, names a VRAM slot for every expert
+    /// ([`TieredLayer::home`]): not while lent, nor after a restore until the refill is taken
+    /// in and the table written.
+    home: bool,
     /// While lent with packed staging: per expert, its id in the staged tensors (a kept slot,
     /// or `stage_first + i` for the `i`-th uncached expert, `stage_miss[i]`); empty otherwise.
     stage_ids: Vec<i32>,
@@ -443,6 +447,15 @@ impl Parts {
 impl Layer {
     fn tensor(&self, k: usize) -> Tensor<'_> {
         self.tensors[k].tensor(KINDS[k]).expect("tiered tensor")
+    }
+
+    /// Notes the table `row` written for the graphs ([`Self::home`]); whether every expert
+    /// came back to a VRAM slot with it.
+    fn set_home(&mut self, row: &[i32]) -> bool {
+        let home = names_slots(row, self.slots.n_slots());
+        let back = home && !self.home;
+        self.home = home;
+        back
     }
 
     /// The scale pool of kind `k`: the tensor to pass as the per-expert scale of a matmul of
@@ -1056,6 +1069,9 @@ pub struct ExpertResidency {
     /// While the slots are lent to a long prompt ([`Self::lend`]): per layer, the experts its
     /// slots held, refilled by [`Self::restore`].
     lent: Option<Vec<Vec<u32>>>,
+    /// How many table writes brought a layer's experts back to VRAM slots
+    /// ([`Self::home_gen`]).
+    home_gen: u64,
     /// After [`Self::restore`]: the thread giving the slots their VRAM and experts back, with
     /// per layer whether it did.
     #[cfg(feature = "cuda")]
@@ -1255,6 +1271,8 @@ pub struct TieredLayer<'a> {
     route_gate: usize,
     /// [`ExpertResidency::set_short_lend`].
     short_lend: bool,
+    /// [`Self::home`].
+    home: bool,
     /// The bounded host tier and this layer in it ([`ExpertResidency::host_tier`]).
     host: Option<(&'a super::host_tier::HostTier, usize)>,
 }
@@ -1272,7 +1290,22 @@ pub fn short_stage_min() -> i64 {
         + 1
 }
 
+/// Whether a layer's lookup table `row` names a VRAM slot (an index below `n_slots`) for every
+/// expert ([`TieredLayer::home`]).
+fn names_slots(row: &[i32], n_slots: usize) -> bool {
+    row.iter()
+        .all(|&s| usize::try_from(s).is_ok_and(|s| s < n_slots))
+}
+
 impl<'a> TieredLayer<'a> {
+    /// Whether the layer's table, as last written, reads every expert from a VRAM slot: not
+    /// while the cache is lent, nor after a restore until its refill is taken in (those steps
+    /// read the lent experts from host memory). `--expert-grouped` (#1369) takes only such
+    /// layers: with host-resident experts its op was slower than ggml's loop.
+    pub fn home(&self) -> bool {
+        self.home
+    }
+
     /// Whether this step runs in a short prompt's lend ([`ExpertResidency::set_short_lend`]):
     /// its graph then builds the ops of an unlent step over the staged copies (the fused expert
     /// op only where an unlent step takes it too), so the output stays that of an unlent cache.
@@ -2290,6 +2323,7 @@ impl ExpertResidency {
                 lean_prev: Vec::new(),
                 lean_kept: [false; 3],
                 cut: 0,
+                home: false,
                 stage_ids: Vec::new(),
                 stage_first: 0,
                 stage_miss: Vec::new(),
@@ -2447,6 +2481,7 @@ impl ExpertResidency {
             #[cfg(feature = "cuda")]
             lend_audit: cfg.lend_audit,
             lent: None,
+            home_gen: 0,
             #[cfg(feature = "cuda")]
             restoring: None,
             #[cfg(feature = "cuda")]
@@ -2837,6 +2872,7 @@ impl ExpertResidency {
             stage_min: self.stage_from(),
             route_gate: self.route_gate,
             short_lend: self.short_lend && self.lent.is_some(),
+            home: l.home && self.lent.is_none(),
             host: self.host.as_deref().filter(|_| l.tier).map(|h| (h, il)),
         })
     }
@@ -3192,6 +3228,7 @@ impl ExpertResidency {
     fn upload_tables(&mut self, scope: Option<&dyn Fn(usize) -> bool>) -> Result<(), String> {
         self.tier_lent_unread()?;
         let n_expert = self.n_expert;
+        let mut came_home = false;
         for (d, dev) in self.devices.iter_mut().enumerate() {
             let mine = self
                 .layers
@@ -3207,8 +3244,9 @@ impl ExpertResidency {
                     }
                     let mut table = vec![0i32; n_expert * dev.rows];
                     for (_, l) in mine {
-                        l.slots
-                            .write_table(&mut table[l.row * n_expert..][..n_expert]);
+                        let row = &mut table[l.row * n_expert..][..n_expert];
+                        l.slots.write_table(row);
+                        came_home |= l.set_home(row);
                         l.upload_scale();
                         l.dirty = false;
                     }
@@ -3227,21 +3265,27 @@ impl ExpertResidency {
                         // bytes).
                         let mut table = vec![0i32; n_expert * (hi - lo)];
                         for (_, l) in inside {
-                            l.slots
-                                .write_table(&mut table[(l.row - lo) * n_expert..][..n_expert]);
+                            let row = &mut table[(l.row - lo) * n_expert..][..n_expert];
+                            l.slots.write_table(row);
+                            came_home |= l.set_home(row);
                             l.upload_scale();
                             l.dirty = false;
                         }
                         dev.table().set_i32_at(lo * n_expert, &table);
                     } else {
                         for (_, l) in inside.into_iter().filter(|(_, l)| l.dirty) {
-                            dev.table().set_i32_at(l.row * n_expert, &l.slots.table());
+                            let row = l.slots.table();
+                            came_home |= l.set_home(&row);
+                            dev.table().set_i32_at(l.row * n_expert, &row);
                             l.upload_scale();
                             l.dirty = false;
                         }
                     }
                 }
             }
+        }
+        if came_home {
+            self.home_gen += 1;
         }
         if self.lent.is_some() {
             self.audit_lend_tables("table-write")?;
@@ -4214,6 +4258,13 @@ impl ExpertResidency {
     /// Whether the slots are lent out now.
     pub fn is_lent(&self) -> bool {
         self.lent.is_some()
+    }
+
+    /// Counts the table writes after which a layer read every expert from a VRAM slot again
+    /// while it had not before ([`TieredLayer::home`]): graphs built before such a write may
+    /// have left out ops for those layers that their next build takes (`--expert-grouped`).
+    pub fn home_gen(&self) -> u64 {
+        self.home_gen
     }
 
     /// Marks the lend as a short prompt's (#37, `--short-prompt-tokens`): its steps keep an
