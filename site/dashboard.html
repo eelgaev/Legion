@@ -109,8 +109,9 @@ legion top --url https://192.0.2.10:8443 --insecure</code></pre>
       <figcaption>GLM-5.3-Flash UD-Q4_K_XL on four V100s, one pipeline stage per GPU. A 33K-token prompt is being read
       at about 1,200 tok/s while 13 short requests wait. The model is far bigger than the GPUs' 64 GB, so most experts
       stay in host memory: each GPU pulls 47-55 GB/s from the CPU over its NVLink 2.0 links, and all four GPUs are at
-      100%. Two figures the dashboard showed here were wrong and are blanked (n/a): Legion's own byte count on the
-      CPU links and the experts' streamed rate, both above what the links can carry.</figcaption>
+      100%. Two fields are left out (n/a) to avoid confusion: Legion's figure on each CPU link and the experts'
+      streamed rate count the model bytes the steps read (re-reads included), not traffic on the link, so they can run
+      well above the 75 GB/s the links carry.</figcaption>
     </figure>
 
     <figure class="screen">
@@ -120,8 +121,9 @@ legion top --url https://192.0.2.10:8443 --insecure</code></pre>
       </div>
       <figcaption>24 seconds later on the same server: 16 users decoding together at 192 tok/s with MTP drafting
       (up to two drafted tokens a step), still reading about 45 GB/s of experts per GPU from host memory.
-      The highest-ever value on the CPU links (max) and the experts' streamed rate read above the links' 75 GB/s here,
-      which cannot be right, so they are blanked (n/a).</figcaption>
+      The CPU links' "max" values read 95-105 GB/s here, above the links' 75 GB/s: a dashboard bug, so they are
+      blanked (n/a). The experts' streamed rate is left out too: it counts model bytes the steps read, not link
+      traffic.</figcaption>
     </figure>
 
     <figure class="screen">
