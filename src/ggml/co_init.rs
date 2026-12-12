@@ -22,7 +22,11 @@
 //! together with those of the backend's last [`RECENT`] kept graphs still alive (through the
 //! [`Registration`] each kept graph holds) that ran since the last such initialization or
 //! lately ([`ACTIVE`]): all in the same container, so the step's graphs then alternate with no
-//! initialization at all until a new graph is built or a plain graph runs.
+//! initialization at all until a new graph is built or a plain graph runs. One sequence's verify
+//! graphs (one per draft depth) are pinned ([`State::pin`]) and go along even when they have
+//! not run lately, so a change of draft depth at one user runs the next verify graph as it is
+//! filed (only the meta backend's rebuild of its subgraphs) instead of initializing every
+//! graph of the step again (25-60 ms for a step of ~22 ms, Gemma 4 31B on two V100s).
 //!
 //! Only the host's bookkeeping changes: the same graphs run with the same tensors and memory,
 //! so outputs are the same. Off by default.
@@ -139,6 +143,10 @@ pub(crate) struct State {
     co_at: u64,
     /// The kept graphs initialized here before.
     known: std::collections::HashSet<u64>,
+    /// One sequence's verify graphs ([`super::Backend::pin_kept`]): initialized together with
+    /// the step's graphs whenever one of them is, so a change of draft depth finds the next
+    /// verify shape still filed instead of initializing every graph of the step again.
+    pinned: std::collections::HashSet<u64>,
     next: u64,
 }
 
@@ -228,7 +236,36 @@ impl State {
         self.recs.remove(&serial);
         self.last.remove(&serial);
         self.known.remove(&serial);
+        self.pinned.remove(&serial);
         self.recent.retain(|&s| s != serial);
+    }
+
+    /// Kept graph `serial` is one of the verify shapes of one sequence: the next draft depth's.
+    pub(crate) fn pin(&mut self, serial: u64) {
+        self.pinned.insert(serial);
+    }
+
+    /// The kept graphs [`co_init`] initializes with `serial` (not valid any more): the recent
+    /// ones active since compute `since`, and while a pinned graph is among them (or is
+    /// `serial`), every pinned one, active or not, oldest first.
+    fn companions(&self, serial: u64, since: u64) -> Vec<u64> {
+        let pinned = |s: &u64| self.pinned.contains(s);
+        let family =
+            pinned(&serial) || (self.recent.iter()).any(|s| pinned(s) && self.active(*s, since));
+        let mut out: Vec<u64> = (self.recent.iter())
+            .filter(|&&s| self.active(s, since) || (family && pinned(&s)))
+            .copied()
+            .collect();
+        if family {
+            let mut rest: Vec<u64> = (self.pinned.iter())
+                .filter(|s| !self.recent.contains(s))
+                .copied()
+                .collect();
+            rest.sort_unstable();
+            out.extend(rest);
+        }
+        out.retain(|&s| s != serial && !self.valid(s));
+        out
     }
 
     /// Whether kept graph `serial` is initialized with the next one made ready: computed since
@@ -262,11 +299,10 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
         return Ok(n);
     }
     let guard = reg();
-    let recent: Vec<u64> = state.recent.iter().copied().collect();
-    let since = state.co_at;
+    let companions = state.companions(kept.serial(), state.co_at);
     state.co_at = state.computes;
-    for serial in recent {
-        if serial == kept.serial() || state.valid(serial) || !state.active(serial, since) {
+    for serial in companions {
+        if state.valid(serial) {
             continue;
         }
         let Some(e) = guard.as_ref().and_then(|m| m.get(&serial)) else {

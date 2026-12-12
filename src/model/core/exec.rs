@@ -4268,6 +4268,13 @@ impl Executor {
             ..
         } = &mut self.stages[s];
         if let Some(kept) = kept_in(decode, mixed, shape) {
+            // One sequence's decode and verify graphs (a graph per draft depth) stay filed
+            // together under `--meta-co-init`: a change of depth runs the next one as it is.
+            if shape.iter().map(|g| g.n_seqs).sum::<usize>() == 1
+                && shape.iter().all(|g| g.verify || g.n_tok == 1)
+            {
+                backend.pin_kept(kept);
+            }
             backend.ready_kept(kept)?;
         }
         Ok(())
