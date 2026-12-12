@@ -275,9 +275,10 @@ pub fn scores_exact_fit(n_head: i64, head_dim: i64, tokens: i64) -> bool {
 /// Whether [`scores_exact`] runs on the tensor cores ([`set_scores_mma`]).
 static SCORES_MMA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Makes [`scores_exact`] take its tensor-core kernel from now on where it can (`legion serve
-/// --qsa-scores-mma`, #1238): F16 keys read through the cells, on CUDA devices of compute
-/// capability 8.0 or newer (others keep the exact kernel). FP32-level, not ggml's bits.
+/// Makes [`scores_exact`] take its tensor-core kernel from now on where it can (#1238; `legion
+/// serve` turns it on unless `--deterministic` or `--no-qsa-scores-mma`, #1259; off until
+/// set): F16 keys read through the cells, on CUDA devices of compute capability 8.0 or newer
+/// (others keep the exact kernel). FP32-level, not ggml's bits.
 pub fn set_scores_mma(on: bool) {
     SCORES_MMA.store(on, std::sync::atomic::Ordering::Relaxed);
 }

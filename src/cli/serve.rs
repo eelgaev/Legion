@@ -1884,6 +1884,15 @@ impl EngineArgs {
         }
     }
 
+    /// The switches the model engine applies: the model's ([`ModelArgs::served_switches`]),
+    /// with the prompt indexer scores on the tensor cores where the GPU has them (#1259) unless
+    /// `--deterministic` or `--no-qsa-scores-mma` keeps the exact kernel.
+    fn served_switches(&self) -> Switches {
+        let mut s = self.model.served_switches();
+        s.qsa_scores_mma.get_or_insert(!self.deterministic);
+        s
+    }
+
     /// `--prefix-cache-states`, 0 with `--deterministic`.
     fn prefix_cache_states(&self) -> usize {
         if self.deterministic {
@@ -2300,7 +2309,7 @@ pub async fn run(
         })),
         EngineKind::Model => {
             let spec = e.spec()?;
-            let switches = e.model.served_switches();
+            let switches = e.served_switches();
             if e.model.switches.stage_graphs_given() && !e.model.stage_graphs() {
                 tracing::warn!(
                     "--stage-graphs: not with --tp, --pair-tp or --glm-parallel-decode; off"

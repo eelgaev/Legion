@@ -181,6 +181,13 @@ Long context (2026-12-07, one request each, prefill / decode tok/s):
 
 Both found the passphrase at every length. A 1M prompt takes Legion about 490 s to the first token, vLLM 344 s.
 
+The Legion column was measured with the exact indexer scores kernel. Since #1259 prompt steps compute those scores on
+the tensor cores by default (`--qsa-scores-mma`, not with `--deterministic`, so not in the MTP command above;
+`--no-qsa-scores-mma` keeps the exact kernel). On the same GB10, one request each, that is +2.9% prefill at 262K,
++5.4% at 524K and +9.6% at 1M (2,320 -> 2,543 tok/s), decode unchanged. The scores pick the same pools as the exact
+kernel's in all but a few near ties, and five needles at five depths were found the same at 128K-1M, but greedy text
+can differ from the exact kernel's.
+
 ## What each flag does
 
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
