@@ -1422,9 +1422,42 @@ fn down_wide_store_only_on_the_down_gemm() {
     set_down_store_evict_first(true);
 }
 
-/// The epilogues the staged-store bit test compares with the fragments' own stores (0).
+/// The activation-stationary down tile (#1375) only for F32 rows of a wide down projection of
+/// k up to [`XS_MAX_K`] (a multiple of 64) at [`XS_MIN_PER`]+ pairs per expert, and the switch
+/// turns it off. Holds [`XPF_LOCK`]: the switches are process-wide.
+#[test]
+fn down_stationary_only_where_it_fits() {
+    let _lock = XPF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(WST_XS & (WST_WIDE | WST_CS), 0);
+    // Qwen4-35B-A3B's down projection (k 512, 256 experts, top 8): 4,096- and 16,384-token
+    // steps, not 2,048 (64 pairs per expert).
+    assert!(down_stationary(512, 256, 4096 * 8, 2, 8, false));
+    assert!(down_stationary(512, 256, 16384 * 8, 2, 8, false));
+    assert!(!down_stationary(512, 256, 2048 * 8, 2, 8, false));
+    // BF16 rows keep their staged streaming stores.
+    assert!(!down_stationary(512, 256, 4096 * 8, 2, 8, true));
+    // Qwen3.8-Flash-Next's k 640 does not fit; nor other tiles, nor a narrow down projection.
+    assert!(!down_stationary(640, 512, 4096 * 10, 2, 8, false));
+    assert!(down_stationary(576, 512, 8192 * 10, 2, 8, false));
+    assert!(!down_stationary(512, 256, 4096 * 8, 2, 16, false));
+    assert!(!down_stationary(512, 256, 4096 * 8, 1, 8, false));
+    assert!(!down_stationary(512, 64, 4096 * 8, 2, 8, false));
+    // --no-nvfp4-down-stationary.
+    set_down_stationary(false);
+    assert!(!down_stationary(512, 256, 4096 * 8, 2, 8, false));
+    set_down_stationary(true);
+}
+
+/// The epilogues the staged-store bit test compares with the fragments' own stores (0), and the
+/// activation-stationary tile (#1375; the kernel takes the other bits where it does not fit).
 #[cfg(feature = "cuda")]
-const WST_CHECKED: [i32; 3] = [WST_WIDE, WST_CS, WST_WIDE | WST_CS];
+const WST_CHECKED: [i32; 5] = [
+    WST_WIDE,
+    WST_CS,
+    WST_WIDE | WST_CS,
+    WST_XS,
+    WST_XS | WST_WIDE,
+];
 
 /// One staged-store bit test case: a down projection of `n_expert` NVFP4 experts of `m` rows by
 /// `k`, `n_used` per token, the routing `ids`, `n_x` input rows a token.
@@ -1564,6 +1597,26 @@ fn cuda_down_wide_store_keeps_bits() {
             n_used: 10,
             n_x: 1,
             ids: gemm_bench::routing(10, 300, 512, 512, 9),
+        },
+        // Qwen4-35B-A3B's down projection (2048 rows, k 512, 256 experts, top 8): the
+        // activation-stationary tile's shape (#1375).
+        WstCase {
+            name: "qwen4-35b-a3b counted",
+            m: 2048,
+            k: 512,
+            n_expert: 256,
+            n_used: 8,
+            n_x: 8,
+            ids: counted_routing(&spread_counts(&special, 256, 8, 400), 8, 400),
+        },
+        WstCase {
+            name: "qwen4-35b-a3b random 256",
+            m: 2048,
+            k: 512,
+            n_expert: 256,
+            n_used: 8,
+            n_x: 8,
+            ids: gemm_bench::routing(8, 1500, 256, 256, 7),
         },
         // Small shapes: 320 rows (a partial row tile) and 324 (not a multiple of 8).
         WstCase {

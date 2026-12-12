@@ -27,7 +27,7 @@ fn next(tokens: usize, logits: Logits) -> PromptNext {
 fn the_next_chunk_starts_where_this_one_ends() {
     let toks = [7u32; 4096];
     let groups = [chunk(&toks, 8192)];
-    let ahead = next_groups(&groups, next(4096, Logits::None), None).expect("a prompt chunk");
+    let ahead = next_groups(&groups, next(4096, Logits::None), None, None).expect("a prompt chunk");
     assert_eq!(ahead.len(), 1);
     assert_eq!(ahead[0].slot, 3);
     assert!(!ahead[0].verify);
@@ -43,7 +43,7 @@ fn the_next_chunk_starts_where_this_one_ends() {
 fn a_shorter_last_chunk_takes_its_count_and_logits() {
     let toks = [7u32; 4096];
     let groups = [chunk(&toks, 0)];
-    let ahead = next_groups(&groups, next(1500, Logits::Last), None).expect("a prompt chunk");
+    let ahead = next_groups(&groups, next(1500, Logits::Last), None, None).expect("a prompt chunk");
     let s = &ahead[0].seqs[0];
     assert_eq!(
         (s.n_past, s.tokens.len(), s.logits),
@@ -55,8 +55,35 @@ fn a_shorter_last_chunk_takes_its_count_and_logits() {
 fn a_longer_or_empty_next_chunk_is_not_built() {
     let toks = [7u32; 1024];
     let groups = [chunk(&toks, 0)];
-    assert!(next_groups(&groups, next(2048, Logits::None), None).is_none());
-    assert!(next_groups(&groups, next(0, Logits::None), None).is_none());
+    assert!(next_groups(&groups, next(2048, Logits::None), None, None).is_none());
+    assert!(next_groups(&groups, next(0, Logits::None), None, None).is_none());
+}
+
+#[test]
+fn a_longer_next_chunk_takes_the_given_tokens() {
+    // A first chunk of one 4,096 cell, then a 16,384-token step (#1375).
+    let toks = [7u32; 4096];
+    let zeros = vec![0u32; 16384];
+    let groups = [chunk(&toks, 0)];
+    let ahead = next_groups(&groups, next(16384, Logits::None), None, Some(&zeros))
+        .expect("a prompt chunk");
+    let s = &ahead[0].seqs[0];
+    assert_eq!((s.n_past, s.tokens.len()), (4096, 16384));
+    // Too few given tokens, or a block table too narrow: none.
+    assert!(
+        next_groups(
+            &groups,
+            next(16384, Logits::None),
+            None,
+            Some(&zeros[..8192])
+        )
+        .is_none()
+    );
+    assert!(next_groups(&groups, next(16384, Logits::None), Some(64), Some(&zeros)).is_none());
+    // A chunk no longer than this one keeps this one's tokens.
+    let ahead =
+        next_groups(&groups, next(1024, Logits::Last), None, Some(&zeros)).expect("a prompt chunk");
+    assert_eq!(ahead[0].seqs[0].tokens, &toks[..1024]);
 }
 
 #[test]
@@ -64,19 +91,19 @@ fn only_one_prompt_chunk_alone() {
     let toks = [7u32; 1024];
     let one = [1u32; 1];
     let two = [chunk(&toks, 0), chunk(&one, 50)];
-    assert!(next_groups(&two, next(1024, Logits::None), None).is_none());
+    assert!(next_groups(&two, next(1024, Logits::None), None, None).is_none());
     let both = [Group {
         slot: 0,
         seqs: vec![seq(&toks, 0), seq(&toks, 0)],
         verify: false,
     }];
-    assert!(next_groups(&both, next(1024, Logits::None), None).is_none());
+    assert!(next_groups(&both, next(1024, Logits::None), None, None).is_none());
     let verify = [Group {
         verify: true,
         ..chunk(&toks, 0)
     }];
-    assert!(next_groups(&verify, next(1024, Logits::None), None).is_none());
-    assert!(next_groups(&[], next(1024, Logits::None), None).is_none());
+    assert!(next_groups(&verify, next(1024, Logits::None), None, None).is_none());
+    assert!(next_groups(&[], next(1024, Logits::None), None, None).is_none());
 }
 
 #[test]

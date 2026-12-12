@@ -95,7 +95,9 @@ struct legion_nvfp4_mm {
     // the free stages' shared memory and stored 16 bytes a thread, a pair's rows a warp at a
     // time (EPI_WIDE); bit 1: streaming (evict-first) stores (EPI_CS). 0: the fragments'
     // 2- or 4-byte stores, as before. The grouped SwiGLU GEMM's tiles of 64 and 128 tokens
-    // (variants 31 and 41) the same, EPI_CS with EPI_WIDE only. Other tiles ignore it.
+    // (variants 31 and 41) the same, EPI_CS with EPI_WIDE only. Other tiles ignore it. Bit 2
+    // (#1375, the down tile only): its activation-stationary kernel (nvfp4_gemm_xs, the
+    // fragments' own stores) where its shared memory fits, else bits 0-1 as without it.
     int32_t wst;
 };
 
@@ -875,6 +877,272 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         }
     }
     }
+#else
+    __trap();  // device_supported() launches it on compute capability 8.0+ only
+#endif
+}
+
+// The grouped down projection's activation-stationary tile (#1375, legion_nvfp4_mm::wst bit 2,
+// EPI_XS): nvfp4_gemm's 256 x 64 down tile (variant 22) runs one CTA per (row tile, token
+// tile), so every row tile of an expert copies its 64 pairs' activation rows again (8 times at
+// 2,048 rows), and at a short k those gathered rows are what the copies wait on. Here one CTA
+// takes a token tile, copies its pairs' whole rows (all of k) into shared memory once, then
+// walks all of the expert's row tiles over them, streaming only the weights: the steps (row
+// tile, k block) run back to back through XS_ST (4) stages of one block of XS_BM (128) weight
+// rows (warps of 16 rows by the 64 tokens: three steps' weights in flight, as many bytes as two
+// CTAs of variant 22 keep in flight), and
+// each row tile's sums leave through the fragments' own stores as its last block is done (no
+// shared memory left for a staged epilogue, and no drain of the stages between row tiles).
+// Every output is nvfp4_gemm's: the same A fragments (the same decode of the same bytes), the
+// same B fragments (ldmatrix of the same activations, only the shared row stride differs), the
+// same MMAs in the same k order from zero, the same store_out of acc * scale; so the same
+// bits as any of the down tile's epilogues. Needs the activations of 64 rows of k and XS_ST
+// stages in an sm_120 / sm_121 CTA's 99 KiB (k <= 576: Qwen4-35B-A3B's k 512, not
+// Qwen3.8-Flash-Next's 640, which keeps variant 22); gemm_xs returns -1 otherwise.
+constexpr int EPI_XS = 4, XS_MI = 1, XS_ST = 4, XS_BM = 128 * XS_MI, XS_BN = 64;
+__host__ __device__ constexpr int64_t xs_smem(int64_t k) {
+    return XS_ST * XS_BM * LDW + XS_BN * (k + 8) * 2;
+}
+template <int MI>
+__global__ void __launch_bounds__(256, 1) nvfp4_gemm_xs(const legion_nvfp4_mm p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(MI == XS_MI, "xs_smem's rows");
+    constexpr int NT = 8, THREADS = 256, BM = XS_BM, BN = XS_BN, W_STAGE = BM * LDW;
+    extern __shared__ __align__(16) unsigned char smem[];
+    __shared__ int64_t x_off[BN], d_off[BN];
+    __shared__ int32_t tile_expert, tile_tokens, tile_first;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int tile = blockIdx.x;
+    // A token row's BF16 in shared memory: k plus 8, so the eight rows of an ldmatrix start
+    // in distinct 16-byte bank groups ((k / 8 + 1) % 8 == 1 for k % 64 == 0).
+    const int64_t ldx = p.k + 8;
+    __nv_bfloat16 * xs = (__nv_bfloat16 *) (smem + XS_ST * W_STAGE);
+    constexpr int TI = legion_nvfp4::plan_tile_index(BN);
+    // Past the routing's last tile: nvfp4_gemm's zeros for the skipped pairs, every row here
+    // (one CTA per token tile).
+    if (legion_nvfp4::past_plan_tiles<TI>(p, tile)) {
+        const int routed = p.plan[p.n_expert];
+        const int skipped = (int) p.n - routed;
+        if (skipped > 0 && !p.unread_skips) {
+            const int tiles = p.plan[p.n_expert + 1 + p.n + TI];
+            const int spare = tile - tiles, n_spare = (int) gridDim.x - tiles;
+            for (int j = spare; j < skipped; j += n_spare) {
+                const int64_t off = (int64_t) p.plan[p.n_expert + 1 + routed + j] * p.m;
+                for (int64_t r = threadIdx.x; r < p.m; r += THREADS) {
+                    store_out(p, off + r, 0.0f);
+                }
+            }
+        }
+        return;
+    }
+    if (warp == 0) {
+        int e, first, count;
+        if (!find_tile(p.plan, p.n_expert, BN, tile, lane, p.sel_lo, p.sel_hi, e, first, count)) {
+            if (lane == 0) {
+                tile_expert = -1;
+            }
+        } else {
+            if (lane == 0) {
+                tile_expert = e;
+                tile_tokens = count;
+                tile_first = first;
+            }
+            for (int i = lane; i < count; i += 32) {
+                const int q = p.plan[p.n_expert + 1 + first + i];  // token * n_used + slot
+                const int t = q / p.n_used, slot = q % p.n_used;
+                x_off[i] = ((int64_t) t * p.n_x + (p.n_x == 1 ? 0 : slot)) * p.x_ld;
+                d_off[i] = (int64_t) q * p.m;
+            }
+        }
+    }
+    __syncthreads();
+    if (tile_expert < 0) {
+        return;
+    }
+    const uint8_t * w = p.w + (int64_t) tile_expert * p.w_e;
+    const float sc = (p.scale ? p.scale[tile_expert] : 1.0f) * 1024.0f;
+    const int n_tok = tile_tokens;
+    const int ksteps = (int) (p.k / BK);
+    const int tiles_m = (int) ((p.m + BM - 1) / BM);
+    const int total = tiles_m * ksteps;
+
+    // Row tile rt's whole weight rows into L2, one bulk prefetch a row (nvfp4_gemm's PF 32).
+    auto prefetch_rt = [&](int rt) {
+#if __CUDA_ARCH__ >= 900
+        if (rt < tiles_m && threadIdx.x < BM) {
+            const int64_t row = (int64_t) rt * BM + threadIdx.x;
+            if (row < p.m) {
+                const uintptr_t a = (uintptr_t) (w + row * p.w_ld);
+                const uintptr_t e = a + (uintptr_t) ksteps * 36;
+                const uintptr_t a16 = a & ~(uintptr_t) 15;
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a16),
+                             "r"((uint32_t) ((e - a16 + 15) & ~(uintptr_t) 15)));
+            }
+        }
+#endif
+    };
+    // Step f's weights (row tile f / ksteps, k block f % ksteps): nvfp4_gemm's copies.
+    auto load_w = [&](int f, int stage) {
+        const int64_t m0 = (int64_t) (f / ksteps) * BM, step = f % ksteps;
+        unsigned char * ws = smem + stage * W_STAGE;
+#pragma unroll
+        for (int i = 0; i < (BM * 3 + THREADS - 1) / THREADS; i++) {
+            const int c = threadIdx.x + i * THREADS;
+            if (BM * 3 % THREADS != 0 && c >= BM * 3) {
+                break;
+            }
+            const int r = c / 3, part = c % 3;
+            const int64_t row = m0 + r;
+            const uint8_t * start = w + (row < p.m ? row : 0) * p.w_ld + step * 36;
+            const uint8_t * src = (const uint8_t *) ((uintptr_t) start & ~(uintptr_t) 15) + part * 16;
+            const int bytes = row < p.m ? min(16, (int) (start + 36 - src)) : 0;
+            cp_async16_n(ws + r * LDW + part * 16, src, bytes);
+        }
+    };
+    prefetch_rt(0);
+    prefetch_rt(1);
+    // The token tile's whole activation rows (zeros past its last pair, as nvfp4_gemm's), with
+    // the first step's weights: the first commit group.
+    {
+        const int chunks = (int) (p.k / 8);  // 16-byte pieces a row
+        for (int c = threadIdx.x; c < BN * chunks; c += THREADS) {
+            const int t = c / chunks, col = c % chunks * 8;
+            const bool ok = t < n_tok;
+            cp_async16(xs + t * ldx + col, p.x + (ok ? x_off[t] : 0) + col, ok);
+        }
+    }
+    load_w(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    for (int f = 1; f < XS_ST - 1; f++) {
+        if (f < total) {
+            load_w(f, f);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+#if __CUDA_ARCH__ >= 900
+    // p.xpf (the down tile's activation prefetch on): the whole rows of the pairs one SM count
+    // of token tiles past this one's into L2, the tile about one CTA's lifetime ahead (one CTA
+    // per SM). L2 hints only.
+    if (p.xpf != 0 && threadIdx.x < BN) {
+        uint32_t sms;
+        asm("mov.u32 %0, %%nsmid;\n" : "=r"(sms));
+        const int64_t pos = (int64_t) tile_first + (int64_t) sms * BN + threadIdx.x;
+        if (pos < p.plan[p.n_expert]) {
+            const int q = p.plan[p.n_expert + 1 + pos];
+            const int t = q / p.n_used, slot = q % p.n_used;
+            const uintptr_t a = (uintptr_t) (p.x + ((int64_t) t * p.n_x + (p.n_x == 1 ? 0 : slot)) * p.x_ld);
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a), "r"((uint32_t) (p.k * 2)));
+        }
+    }
+#endif
+
+    float acc[MI][NT][4];
+#pragma unroll
+    for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NT; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[i][j][e] = 0.0f;
+    uint32_t row_off[MI][2];
+
+    // One step's MMAs: nvfp4_gemm's mma_stage (NT 8: one half of 8 n8 tiles), its activations
+    // at k block `step` of the stationary rows.
+    auto mma_step = [&](const unsigned char * ws, const __nv_bfloat16 * xk, int64_t step, auto full) {
+        constexpr bool FULL = decltype(full)::value;
+        const unsigned char * rows[MI][2];
+        uint32_t ssc[MI][2];
+#pragma unroll
+        for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                rows[i][h] = ws + (warp * 16 * MI + i * 16 + h * 8 + lane / 4) * LDW +
+                             ((row_off[i][h] + (uint32_t) step * 36) & 15);
+                ssc[i][h] = scale_bf16x2(rows[i][h][lane % 4]);
+            }
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            uint32_t a[MI][4];
+#pragma unroll
+            for (int i = 0; i < MI; i++)
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const uint32_t q = *(const uint16_t *) (rows[i][h] + 4 + 8 * s + 2 * (lane % 4));
+                    const uint32_t d = __shfl_sync(0xffffffffu, ssc[i][h], (lane & ~3) | s);
+                    uint32_t lo, hi;
+                    codes_bf16x2(__byte_perm(q, 0, 0x4140), lo, hi);
+                    a[i][h] = mul_bf16x2(lo, d);
+                    a[i][2 + h] = mul_bf16x2(hi, d);
+                }
+            uint32_t b[NT][2];
+#pragma unroll
+            for (int j = 0; j < NT / 2; j++) {
+                if (!FULL && j * 16 >= n_tok) {
+                    break;
+                }
+                const int tok = j * 16 + lane % 8 + (lane / 16) * 8;
+                const __nv_bfloat16 * src = xk + tok * ldx + s * 16 + ((lane / 8) % 2) * 8;
+                const uint32_t addr = (uint32_t) __cvta_generic_to_shared(src);
+                asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b[2 * j][0]), "=r"(b[2 * j][1]), "=r"(b[2 * j + 1][0]), "=r"(b[2 * j + 1][1])
+                    : "r"(addr));
+            }
+#pragma unroll
+            for (int i = 0; i < MI; i++)
+#pragma unroll
+                for (int j = 0; j < NT; j++) {
+                    if (FULL || j * 8 < n_tok) {
+                        mma(acc[i][j], a[i], b[j][0], b[j][1]);
+                    }
+                }
+        }
+    };
+
+    for (int f = 0; f < total; f++) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(XS_ST - 2));
+        __syncthreads();
+        if (f + XS_ST - 1 < total) {
+            load_w(f + XS_ST - 1, (f + XS_ST - 1) % XS_ST);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        const int rt = f / ksteps;
+        const int64_t step = f % ksteps, m0 = (int64_t) rt * BM;
+        if (step == 0) {
+            prefetch_rt(rt + 2);
+#pragma unroll
+            for (int i = 0; i < MI; i++)
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int64_t row = m0 + warp * 16 * MI + i * 16 + h * 8 + lane / 4;
+                    row_off[i][h] = (uint32_t) (uintptr_t) (w + (row < p.m ? row : 0) * p.w_ld);
+                }
+        }
+        const unsigned char * ws = smem + (f % XS_ST) * W_STAGE;
+        if (n_tok == BN) {
+            mma_step(ws, xs + step * BK, step, std::true_type{});
+        } else {
+            mma_step(ws, xs + step * BK, step, std::false_type{});
+        }
+        if (step == ksteps - 1) {
+            // The row tile's outputs: nvfp4_gemm's fragment stores, then the sums start over.
+#pragma unroll
+            for (int i = 0; i < MI; i++) {
+                const int64_t r0 = m0 + warp * 16 * MI + i * 16 + lane / 4;
+#pragma unroll
+                for (int j = 0; j < NT; j++) {
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        const int64_t row = r0 + (e / 2) * 8;
+                        const int t = j * 8 + (lane % 4) * 2 + e % 2;
+                        if (row < p.m && t < n_tok) {
+                            store_out(p, d_off[t] + row, acc[i][j][e] * sc);
+                        }
+                        acc[i][j][e] = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
 #else
     __trap();  // device_supported() launches it on compute capability 8.0+ only
 #endif
@@ -1844,12 +2112,31 @@ int gemm_l1(const legion_nvfp4_mm & p, int & variant, cudaStream_t st) {
     return r == -1 ? -2 : r;
 }
 
+// nvfp4_gemm_xs's launch (#1375): one CTA per token tile (p.tiles_n, the host's upper bound),
+// one per SM. -1 where its shared memory does not fit (k over 576) or k is no multiple of 64.
+template <int MI> int gemm_xs(const legion_nvfp4_mm & p, cudaStream_t st) {
+    const int64_t smem = xs_smem(p.k);
+    if (!p.plan || p.k % BK != 0 || smem > 99 * 1024) {
+        return -1;
+    }
+    auto kernel = nvfp4_gemm_xs<XS_MI>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    kernel<<<(unsigned) p.tiles_n, 256, (size_t) smem, st>>>(p);
+    return status();
+}
+
 // Variant 22 (two stages, two CTAs per SM): the grouped down projection's 256 x 64 tile with
 // p.wst's epilogue (#1183): bit 0 EPI_WIDE, bit 1 EPI_CS (see legion_nvfp4_mm::wst); the same
-// bits every way. Other tiles: the plain kernel, wst ignored.
+// bits every way. Bit 2 (EPI_XS, #1375): the activation-stationary tile (nvfp4_gemm_xs) where
+// it fits, else bits 0-1 as without it. Other tiles: the plain kernel, wst ignored.
 template <int MI, int NT, bool GLU>
 int gemm_down(const legion_nvfp4_mm & p, cudaStream_t st) {
     if constexpr (MI == 2 && NT == 8 && !GLU) {
+        if (p.plan && (p.wst & EPI_XS)) {
+            if (const int r = gemm_xs<MI>(p, st); r != -1) {
+                return r;
+            }
+        }
         if (p.plan) {
             switch (p.wst & 3) {
                 case 1: return gemm_tuned<MI, NT, GLU, 2, 2, EPI_WIDE>(p, st);

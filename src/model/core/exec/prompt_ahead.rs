@@ -18,8 +18,12 @@
 //! Not on meta backends (one shared buffer per kind), not while the expert cache is lent or
 //! big prompt steps keep one prompt graph (one kept mixed graph, [`keeps_two`]), not under a
 //! compute budget (`set_compute_budget`), not for steps with state captures, images or other
-//! groups (the next step's shape is not known from this one), and not when the next chunk is
-//! longer than this one. On by default; `legion serve --no-prompt-build-ahead` turns it off.
+//! groups (the next step's shape is not known from this one). A next chunk longer than this one
+//! (a prompt's first chunk of one grid cell, then a whole step, #1375) only where the kept
+//! prompt graphs' buffers were reserved at load for steps that long
+//! ([`Executor::reserve_prompt_buffers`]): it then fits the buffer it takes over, as a chunk as
+//! long as this one does, where growing one would wait for the device. On by default; `legion
+//! serve --no-prompt-build-ahead` turns it off.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -57,19 +61,27 @@ pub(super) fn keeps_two(lent: bool, mixed_kept: usize) -> bool {
 }
 
 /// The step after `groups` as [`PromptNext`] says: `groups` must be one prompt chunk of one
-/// sequence (no verify, no images) at least as long as the next one, which must still fit a
+/// sequence (no verify, no images) at least as long as the next one, or with `longer` (of at
+/// least `next.tokens` tokens) any shorter one, and the next one must still fit a
 /// `table`-block table (paged attention; `None`: gather attention, no limit). Its tokens are the
-/// first `next.tokens` of this chunk's: a shape depends on their count, not their values.
+/// first `next.tokens` of this chunk's, or of `longer`: a shape depends on their count, not
+/// their values.
 pub(super) fn next_groups<'b>(
     groups: &[Group<'b>],
     next: PromptNext,
     table: Option<usize>,
+    longer: Option<&'b [u32]>,
 ) -> Option<Vec<Group<'b>>> {
     let [g] = groups else { return None };
     let [s] = &g.seqs[..] else { return None };
-    if g.verify || s.media.is_some() || next.tokens == 0 || next.tokens > s.tokens.len() {
+    if g.verify || s.media.is_some() || next.tokens == 0 {
         return None;
     }
+    let tokens = if next.tokens <= s.tokens.len() {
+        &s.tokens[..next.tokens]
+    } else {
+        longer.filter(|t| t.len() >= next.tokens)?
+    };
     let n_past = s.n_past + s.tokens.len();
     if table.is_some_and(|w| (n_past + next.tokens).div_ceil(KV_BLOCK) > w) {
         return None;
@@ -77,7 +89,7 @@ pub(super) fn next_groups<'b>(
     Some(vec![Group {
         slot: g.slot,
         seqs: vec![SeqInput {
-            tokens: &s.tokens[..next.tokens],
+            tokens: &tokens[..next.tokens],
             n_past,
             logits: next.logits,
             ..s.clone()
@@ -119,7 +131,9 @@ impl Executor {
         if st.backend.is_meta() {
             return None;
         }
-        let ahead = next_groups(groups, next, table)?;
+        // A longer next chunk where the kept buffers were reserved for it (#1375).
+        let zeros = (next.tokens <= st.ready_tokens).then(|| vec![0u32; next.tokens]);
+        let ahead = next_groups(groups, next, table, zeros.as_deref())?;
         let arch = &*self.model.hp.arch;
         let next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
         (next.as_slice() != shape && st.kept(&next).is_none()).then_some(next)

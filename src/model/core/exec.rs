@@ -158,6 +158,11 @@ struct Stage {
     /// While a prompt graph is built beside the running one ([`prompt_ahead`]): the lane the
     /// running graph is in, which the build must not plan or grow.
     lane_running: Option<usize>,
+    /// The prompt step (tokens) every kept prompt graph's compute buffer was reserved for at
+    /// load ([`Executor::reserve_prompt_buffers`]: all it wanted, at the end of the context);
+    /// 0 where it reserved fewer or none. A graph built ahead of up to this many tokens fits
+    /// the buffer it takes over ([`prompt_ahead`], #1375).
+    ready_tokens: usize,
     backend: Backend,
 }
 
@@ -199,6 +204,7 @@ impl Stage {
             ready: Vec::new(),
             lanes: Vec::new(),
             lane_running: None,
+            ready_tokens: 0,
             layers,
             backend,
         })
@@ -1674,6 +1680,11 @@ impl Executor {
                 }
             }
             out.push((st.ready.len(), if wanted[s] > 0 { bytes } else { 0 }));
+            st.ready_tokens = if wanted[s] > 0 && st.ready.len() >= wanted[s] {
+                tokens
+            } else {
+                0
+            };
             // Shared by the kept prompt graphs, each planned afresh (#836).
             if ready_buffers::shared(sharing, st.ready.len()) {
                 st.lanes = (st.ready.drain(..))

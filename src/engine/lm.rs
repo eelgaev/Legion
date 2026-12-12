@@ -6817,6 +6817,14 @@ impl LmEngine {
             _ => None,
         };
         exec.set_tier_passes(tier_step.is_some());
+        // N-gram rows in host memory (no table read through a store): a short prompt's first
+        // step need not wait on file reads, so it takes the prompt whole (#1375).
+        let prompt_first_whole =
+            if cfg.prompt_first_cell > 0 && exec.model().ngram_table_shared().is_none() {
+                grid::FIRST_WHOLE_MAX
+            } else {
+                0
+            };
         // The grid's fold (#1183) only where every MoE router's prompt-step logits come from
         // Legion's kernel (`--legion-router`) or from cuBLAS per grid cell (#1375): one cuBLAS
         // matmul over a whole step depends on the step's size. Over machines, the other ranks'
@@ -6920,6 +6928,7 @@ impl LmEngine {
             prompt_grid: cfg.prompt_grid,
             prompt_grid_fold,
             prompt_first_cell: cfg.prompt_first_cell,
+            prompt_first_whole,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
@@ -7392,6 +7401,10 @@ struct Worker {
     prompt_grid_fold: usize,
     /// [`LmConfig::prompt_first_cell`].
     prompt_first_cell: usize,
+    /// [`grid::FIRST_WHOLE_MAX`] where [`Self::prompt_first_cell`] is set and the n-gram rows
+    /// are in host memory (no table read from a file): a prompt of up to that many tokens
+    /// takes its first step whole ([`grid::first_cap`], #1375); else 0.
+    prompt_first_whole: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -9589,8 +9602,14 @@ impl Worker {
             }
             // The most this step can hold of the prompt (the batch, rings and riders allow it).
             let room = take;
-            // A prompt's first chunk: one grid cell under the big steps' default (#1375).
-            let take = grid::first_take(take, self.prompt_first_cell, seq.stepped);
+            // A prompt's first chunk: one grid cell under the big steps' default, a short
+            // prompt whole with its rows in host memory (#1375).
+            let cap = grid::first_cap(
+                self.prompt_first_cell,
+                self.prompt_first_whole,
+                seq.prompt.len() - seq.n_past,
+            );
+            let take = grid::first_take(take, cap, seq.stepped);
             let take = if self.prefill_even || tier_pass {
                 even::even_take(
                     seq.prompt.len() - seq.n_past,

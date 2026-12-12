@@ -1,6 +1,6 @@
 use super::{
-    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fold_min, grid_take,
-    grid_take_folded, next_chunk_len, router_miss,
+    BIG_STEP, FIRST_WHOLE_MAX, FOLD_MIN_TOKENS, big_steps_default, first_cap, first_take, fold_min,
+    grid_take, grid_take_folded, next_chunk_len, router_miss,
 };
 
 /// The chunk ends of a `prompt`-token prompt in steps of `step` tokens on `grid`, folding last
@@ -287,4 +287,28 @@ fn next_chunk_reads_ahead_a_whole_step_after_the_first_cell() {
     // Without the cap: the chunk's own length, as before.
     assert_eq!(next_chunk_len(4096, BIG_STEP, 0), 4096);
     assert_eq!(next_chunk_len(1024, 4096, 0), 1024);
+}
+
+#[test]
+fn rows_in_memory_take_a_short_prompt_whole() {
+    let cell = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    // Rows in host memory: up to three cells whole, longer ones one cell first.
+    assert_eq!(first_cap(cell, FIRST_WHOLE_MAX, 8_253), 0);
+    assert_eq!(first_cap(cell, FIRST_WHOLE_MAX, 12_288), 0);
+    assert_eq!(first_cap(cell, FIRST_WHOLE_MAX, 12_289), cell);
+    assert_eq!(first_cap(cell, FIRST_WHOLE_MAX, 1_972), 0);
+    // Rows from a file, or no cap at all: as before.
+    assert_eq!(first_cap(cell, 0, 1_972), cell);
+    assert_eq!(first_cap(0, FIRST_WHOLE_MAX, 1_972), 0);
+    // An 8,253-token prompt whole: 8,192 on the grid, then the 61 (the 4,096-token steps'
+    // cuts), two steps instead of three.
+    let fold = FOLD_MIN_TOKENS;
+    let first = first_cap(cell, FIRST_WHOLE_MAX, 8_253);
+    assert_eq!(
+        ends_first(8_253, BIG_STEP, cell, fold, first),
+        vec![8_192, 8_253]
+    );
+    for end in ends_first(8_253, BIG_STEP, cell, fold, first) {
+        assert!(ends(8_253, cell, cell).contains(&end));
+    }
 }

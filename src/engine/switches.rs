@@ -212,6 +212,9 @@ pub struct Switches {
     /// The routed experts' prompt-step down GEMM storing its outputs 16 bytes a thread through
     /// shared memory ([`crate::model::nvfp4_mm::set_down_wide_store`]).
     pub nvfp4_down_wide_store: Option<bool>,
+    /// The routed experts' prompt-step down GEMM keeping a token tile's activation rows in
+    /// shared memory over all of its row tiles ([`crate::model::nvfp4_mm::set_down_stationary`]).
+    pub nvfp4_down_stationary: Option<bool>,
     /// The routed experts' prompt-step down GEMM writing BF16 rows with evict-first stores
     /// ([`crate::model::nvfp4_mm::set_down_store_evict_first`]).
     pub nvfp4_down_store_evict_first: Option<bool>,
@@ -787,6 +790,10 @@ impl Switches {
         set(
             self.nvfp4_down_wide_store,
             crate::model::nvfp4_mm::set_down_wide_store,
+        );
+        set(
+            self.nvfp4_down_stationary,
+            crate::model::nvfp4_mm::set_down_stationary,
         );
         set(
             self.nvfp4_down_store_evict_first,

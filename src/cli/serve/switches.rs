@@ -561,6 +561,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// turns the evict-first stores off. The same bits either way. For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_nvfp4_down_wide_store: bool,
+    /// CUDA, NVFP4 routed experts on Legion's W4A16 kernels, prompt steps on the grouped GEMM
+    /// with F32 rows: the down projection runs one CTA per (row tile, token tile), each copying
+    /// its tokens' activation rows again (the default where k is at most 576 and experts get
+    /// 128+ pairs, e.g. Qwen4-35B-A3B at 4,096-token steps: one CTA per token tile keeps those
+    /// rows in shared memory and walks all of the expert's row tiles). The same bits either way.
+    /// For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_nvfp4_down_stationary: bool,
     /// CUDA, NVFP4 routed experts on Legion's W4A16 kernels, prompt steps on the grouped GEMM,
     /// --nvfp4-expert-rows-bf16: the down projection's staged stores are plain ones (the
     /// default: evict-first, so the rows written leave the weights and activations in L2; F32
@@ -1849,6 +1857,7 @@ impl SwitchArgs {
             nvfp4_expert_tile_prefetch: self.no_nvfp4_expert_tile_prefetch.then_some(false),
             nvfp4_down_x_prefetch: self.no_nvfp4_down_x_prefetch.then_some(false),
             nvfp4_down_wide_store: self.no_nvfp4_down_wide_store.then_some(false),
+            nvfp4_down_stationary: self.no_nvfp4_down_stationary.then_some(false),
             nvfp4_down_store_evict_first: self.no_nvfp4_down_store_evict_first.then_some(false),
             nvfp4_glu_wide_store: self.no_nvfp4_glu_wide_store.then_some(false),
             nvfp4_glu_store_evict_first: self.nvfp4_glu_store_evict_first.then_some(true),

@@ -68,6 +68,25 @@ pub(crate) fn first_take(take: usize, first_cell: usize, stepped: bool) -> usize
     }
 }
 
+/// The longest prompt (tokens still to take) whose first chunk takes all of it, past
+/// [`first_take`]'s cap, where the n-gram rows are in host memory (#1375): three grid cells, so
+/// an 8K prompt with its last part (8,253 tokens: 8,192 on the grid, then the 61) is two steps
+/// instead of three. The cap keeps the first step from waiting on rows read from a file; from
+/// host memory the first step's fill is short. The cuts stay on the grid, so the bits are the
+/// 4,096-token steps'.
+pub const FIRST_WHOLE_MAX: usize = 3 * super::MAX_BATCH_TOKENS_INTEGRATED;
+
+/// [`first_take`]'s cap for a prompt with `left` tokens to take: none (0) where its rows are
+/// in host memory (`whole_max` [`FIRST_WHOLE_MAX`]; 0 where they are read from a file) and
+/// `left` is at most `whole_max`, else `first_cell`.
+pub(crate) fn first_cap(first_cell: usize, whole_max: usize, left: usize) -> usize {
+    if first_cell > 0 && left <= whole_max {
+        0
+    } else {
+        first_cell
+    }
+}
+
 /// The tokens a prompt's next chunk is read ahead for (its n-gram rows, its graph) after a
 /// chunk of `len` tokens: `len`, or with the first-cell cap (`first_cell` > 0) the step's
 /// prompt chunk `chunk` when it is longer (the first chunk took one cell, the next a whole

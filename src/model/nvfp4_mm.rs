@@ -1817,6 +1817,54 @@ pub fn grouped_gemm_wst(
     }
 }
 
+/// `legion_nvfp4_mm::wst` bit 2 (`EPI_XS`, #1375): the grouped down tile ([`GEMM_DOWN`]) as its
+/// activation-stationary kernel (`nvfp4_gemm_xs` in `src/cuda/nvfp4_mm/common.cuh`): one CTA
+/// per token tile keeps its 64 pairs' whole activation rows in shared memory and walks all of
+/// the expert's row tiles over them, so each row is copied once instead of once per row tile.
+/// The fragments' own stores. The same MMAs in the same order and the same stores: the same
+/// bits. Where its shared memory does not fit (k over [`XS_MAX_K`]) the kernel takes the other
+/// bits as without it.
+pub const WST_XS: i32 = 4;
+
+/// The longest k [`WST_XS`]'s kernel takes: 64 rows of k + 8 BF16 and four stages of 128
+/// 48-byte weight rows in an sm_120 / sm_121 CTA's 99 KiB.
+pub const XS_MAX_K: i64 = 576;
+
+/// The fewest pairs per expert (on an even routing) a down GEMM needs for [`WST_XS`]: one CTA
+/// a token tile, so about two token tiles per expert (4,096-token steps of Qwen4-35B-A3B, 8 of
+/// 256 experts) give every SM about ten of them; fewer leave a long tail.
+pub const XS_MIN_PER: i64 = 128;
+
+static DOWN_STATIONARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the routed experts' down projection GEMM of prompt steps with F32 rows runs
+/// activation-stationary where it can ([`WST_XS`], #1375). The same bits either way. On by
+/// default; `legion serve --no-nvfp4-down-stationary` turns it off for comparisons.
+pub fn set_down_stationary(on: bool) {
+    DOWN_STATIONARY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a grouped down GEMM ([`GEMM_DOWN`]'s tile: `mi` 2, `nt` 8, a wide down projection)
+/// of `pairs` over `n_expert` experts of k `k`, writing BF16 rows (`bf16_rows`) or F32 rows,
+/// takes [`WST_XS`]: F32 rows (BF16 ones keep their streaming staged stores), k a multiple of 64
+/// up to [`XS_MAX_K`], at least [`XS_MIN_PER`] pairs per expert, [`set_down_stationary`] on.
+pub fn down_stationary(
+    k: i64,
+    n_expert: i64,
+    pairs: i64,
+    mi: i32,
+    nt: i32,
+    bf16_rows: bool,
+) -> bool {
+    let down = grouped_gemm_tune(k, n_expert, mi, nt, false) == GEMM_DOWN;
+    let per = pairs / pairs.min(n_expert).max(1);
+    down && !bf16_rows
+        && k % 64 == 0
+        && k <= XS_MAX_K
+        && per >= XS_MIN_PER
+        && DOWN_STATIONARY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Four stages, one CTA per SM: the grouped SwiGLU GEMM's tile of 64 tokens at up to
 /// [`MV_MAX_N`] pairs per expert (the GEMM there only under [`set_expert_mv_max`]).
 pub const GEMM_GLU_SHORT: GemmTune = GemmTune {
@@ -2014,7 +2062,12 @@ mod cuda {
         p.wst = forced_wst().unwrap_or(match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => {
                 let bf16_rows = p.act == Act::Bf16.code() || p.act == Act::ReluSqr.code();
-                grouped_gemm_wst(p.k, p.n_expert as i64, mi, nt, false, bf16_rows)
+                let n_expert = p.n_expert as i64;
+                let wst = grouped_gemm_wst(p.k, n_expert, mi, nt, false, bf16_rows);
+                // A forced tune keeps its own kernel.
+                let xs = forced_tune().is_none()
+                    && down_stationary(p.k, n_expert, p.n, mi, nt, bf16_rows);
+                if xs { wst | WST_XS } else { wst }
             }
             _ => 0,
         });
