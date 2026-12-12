@@ -9399,6 +9399,13 @@ impl Worker {
         {
             tracing::warn!(error = %e, "could not refill the expert cache");
         }
+        // #1369 `--expert-grouped`: prompt graphs built while lent experts were read from host
+        // memory go once the refill brought them back (the op skips such layers).
+        if !self.lent
+            && let Err(e) = self.exec.experts_home_graphs()
+        {
+            tracing::warn!(error = %e, "could not drop the prompt graphs after the refill");
+        }
         // Plan as a long prompt: big steps over the borrowed cache.
         let big = self.lent && !self.lent_short;
         if self.lent && !big {

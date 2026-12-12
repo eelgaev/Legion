@@ -5798,12 +5798,17 @@ impl Model {
                                 mmq_ids::mul_mat_id(ctx, w, x, ids)
                             } else if !t.gathers(n)
                                 && t.n_slots() >= t.n_expert()
+                                && t.home()
                                 && mmid_group::usable(w, x, ids)
                             {
                                 // `--expert-grouped` (#1369): prompt steps' experts in a few
                                 // launches with the bits of ggml's per-expert loop. Only where
                                 // every expert has a cache slot: with host-resident experts
-                                // the VRAM is tight and its scratch slowed prompts down.
+                                // the VRAM is tight and its scratch slowed prompts down. And
+                                // only while the table reads them all from those slots: after
+                                // a long prompt's lend, until the refill is taken in, every
+                                // lent expert is read from host memory, where the op was
+                                // slower than ggml's loop (+0.2 s on a short prompt).
                                 mmid_group::mul_mat_id(ctx, w, x, ids)
                             } else {
                                 t.mul_mat_id(ctx, k, x, ids)

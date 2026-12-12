@@ -75,6 +75,11 @@ pub fn set_mmid_group(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether [`set_mmid_group`] switched the op on.
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// The engine's GPU (`cc`: compute capability), for tensors that name no device.
 pub fn set_gpu(cc: Option<(i32, i32)>) {
     ENGINE_V100.store(u8::from(cc == Some((7, 0))), Ordering::Relaxed);

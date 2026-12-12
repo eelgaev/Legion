@@ -784,6 +784,11 @@ pub struct Executor {
     prompt_kept: usize,
     /// A long prompt borrows the expert cache ([`Self::lend_experts`]): one kept mixed graph.
     cache_lent: bool,
+    /// `--expert-grouped` (#1369): the expert cache's [`ExpertResidency::home_gen`] the kept
+    /// prompt graphs were built under ([`Self::experts_home_graphs`]).
+    ///
+    /// [`ExpertResidency::home_gen`]: crate::residency::experts::ExpertResidency::home_gen
+    home_gen: u64,
     /// The bounded host tier (#37): lent steps' buffers pad as staged passes
     /// ([`ComputeAllocator::pass`]; [`Self::set_tier_passes`]).
     tier_passes: bool,
@@ -1123,6 +1128,7 @@ impl Executor {
             mixed_kept: MIXED_KEPT,
             prompt_kept: MIXED_KEPT,
             cache_lent: false,
+            home_gen: 0,
             tier_passes: false,
             exact_steps: false,
             mixed_aside: 0,
@@ -5184,6 +5190,31 @@ impl Executor {
                 .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}")))),
             None => Ok(()),
         }
+    }
+
+    /// `--expert-grouped` (#1369), before a step: once a refill brought layers' experts back to
+    /// their VRAM slots ([`ExpertResidency::home_gen`]), drops the kept prompt graphs, so the
+    /// next ones take the grouped op that graphs built while those experts were read from host
+    /// memory left out. Both run ggml's bits: the outputs do not change. Nothing to do with the
+    /// op off, while lent, or with no change.
+    ///
+    /// [`ExpertResidency::home_gen`]: crate::residency::experts::ExpertResidency::home_gen
+    pub fn experts_home_graphs(&mut self) -> Result<(), ModelError> {
+        if !super::mmid_group::on() {
+            return Ok(());
+        }
+        let Some(r) = self.model.experts().filter(|r| !r.is_lent()) else {
+            return Ok(());
+        };
+        let generation = r.home_gen();
+        if generation == self.home_gen {
+            return Ok(());
+        }
+        self.home_gen = generation;
+        self.wait_commit();
+        self.flush_deferred()?;
+        self.drop_mixed();
+        Ok(())
     }
 
     /// Refills the expert slots [`Self::restore_experts_leaving`] left without VRAM, while the
