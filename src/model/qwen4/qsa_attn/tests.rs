@@ -546,6 +546,62 @@ fn cuda_matches_oracle_and_dense_path() {
     }
 }
 
+/// `--qsa-attn-hl` (#1375): the GB10 prompt kernel with the high and low parts in the tile's
+/// two row halves stays as close to the f64 oracle as the exact kernel, at 8 query heads per
+/// kv head (Qwen4-35B-A3B's 16 over 2, both head sizes), fewer (1 and 4), and dense and sparse
+/// selections. More than 8 (24 over 2) keeps the exact kernel. Elsewhere than a GB10 the flag
+/// changes nothing and the same bounds hold.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_attn_hl_matches_oracle() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_attn_hl(false);
+        }
+    }
+    let _reset = Reset;
+    set_attn_hl(true);
+    // (head size, heads, kv heads, context, tokens)
+    let cases = [
+        (256, 16, 2, 2048, 128),
+        (256, 16, 2, 8192, 300),
+        (128, 16, 2, 4096, 256),
+        (256, 2, 2, 2048, 300),
+        (128, 8, 2, 4096, 128),
+        (256, 24, 2, 8192, 128),
+    ];
+    for &(d, n_head, n_head_kv, n_ctx, n_tok) in &cases {
+        let n_blocks = n_ctx / KV_BLOCK + 1;
+        let c = Case {
+            d,
+            n_head,
+            n_head_kv,
+            kpool: 4,
+            n_top: 512,
+            n_tok,
+            n_past: vec![n_ctx - n_tok],
+            tables: vec![(0..n_blocks).map(|i| (i * 37 % n_blocks) as u32).collect()],
+        };
+        let r = run(&c, &mut backend, 3.0);
+        println!(
+            "hl, d {d}, {n_head}/{n_head_kv} heads, {n_tok} tokens at {n_ctx}: op vs exact {:.2e} \
+             (bias {:.1e}), vs dense {:.2e}",
+            r.op_exact, r.op_bias, r.op_gather
+        );
+        assert!(r.op_exact < 3e-5, "|op - exact| {}", r.op_exact);
+        assert!(r.op_bias.abs() < 1e-6, "relative bias {}", r.op_bias);
+        assert!(r.op_gather < 2e-3, "|op - dense| {}", r.op_gather);
+    }
+}
+
 /// Times the CUDA ops at qwen4exp's shape: a 4,096-token chunk at the end of a 32K context,
 /// every token with 512 pools of 4 (2,048 + tail keys). Prints milliseconds per op call.
 #[cfg(feature = "cuda")]

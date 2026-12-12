@@ -495,7 +495,16 @@ __device__ __forceinline__ void qn_column(float (&x)[ROWS_], int g, const float 
 // the zero padding rows past G are not kept, and no real row reads them), and a pass that does
 // not end the selection stores them back instead of the output. So the output has the
 // one-pass bits.
-template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
+//
+// HL (#1375, `legion serve --qsa-attn-hl`, G <= 8 only): the m16 tile's rows 8-15, zeros for
+// the heads past G otherwise, carry the low F16 parts of rows 0-7. q's fragments hold head
+// gid's high part in row gid and its low part in row gid + 8, so one MMA per K step gives both
+// halves of every score (the exact kernel chains a high and a low MMA over the half-empty
+// tile); each score is their F32 sum after the K steps. The softmax runs on rows 0-7 and
+// writes p's low part into S.ph's rows 8-15, so one ldmatrix gives p.v's A operand and one MMA
+// both halves of every output, summed in F32 before the rescale. Half the tensor-core products;
+// the sums' order differs from the exact kernel's, so F32-level, not its bits.
+template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false, bool HL = false>
 __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     GbSmem<HD> & S = *reinterpret_cast<GbSmem<HD> *>(smem_raw);
@@ -711,7 +720,8 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     for (int ks = 0; ks < KS; ++ks) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int h = gid + 8 * (i & 1), d = ks * 16 + 2 * tig + 8 * (i >> 1);
+            // HL: rows gid and gid + 8 are both head gid (its high and low parts).
+            const int h = HL ? gid : gid + 8 * (i & 1), d = ks * 16 + 2 * tig + 8 * (i >> 1);
             float x0, x1;
             if constexpr (QN) {
                 // The tile's rows past G are not written.
@@ -728,8 +738,13 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
             const __half2 hi = __halves2half2(h0, h1);
             const __half2 lo = __halves2half2(__float2half_rn(x0 - __half2float(h0)),
                                               __float2half_rn(x1 - __half2float(h1)));
-            qh[ks][i] = *reinterpret_cast<const uint32_t *>(&hi);
-            ql[ks][i] = *reinterpret_cast<const uint32_t *>(&lo);
+            if constexpr (HL) {
+                qh[ks][i] = (i & 1) != 0 ? *reinterpret_cast<const uint32_t *>(&lo)
+                                         : *reinterpret_cast<const uint32_t *>(&hi);
+            } else {
+                qh[ks][i] = *reinterpret_cast<const uint32_t *>(&hi);
+                ql[ks][i] = *reinterpret_cast<const uint32_t *>(&lo);
+            }
         }
     }
     if constexpr (QN) {
@@ -807,29 +822,39 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
                     ldmatrix_x4(b, &S.k[cb + (lane & 7)][ks * 16 + 8 * (lane >> 3)]);
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        float tg[4] = {0.f, 0.f, 0.f, 0.f};
-                        mma16816(tg, qh[ks + h], b + 2 * h);
-                        mma16816(tg, ql[ks + h], b + 2 * h);
+                        if constexpr (HL) {
+                            // sc[0..1]: the high parts' sums, sc[2..3] the low parts'.
+                            mma16816(sc, qh[ks + h], b + 2 * h);
+                        } else {
+                            float tg[4] = {0.f, 0.f, 0.f, 0.f};
+                            mma16816(tg, qh[ks + h], b + 2 * h);
+                            mma16816(tg, ql[ks + h], b + 2 * h);
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            sc[i] += tg[i];
+                            for (int i = 0; i < 4; ++i) {
+                                sc[i] += tg[i];
+                            }
                         }
                     }
                 }
             }
             const int c = cb + 2 * tig;
-            S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
-            S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            if constexpr (HL) {
+                S.s[gid][c] = c < nh ? (sc[0] + sc[2]) * qdown : -INFINITY;
+                S.s[gid][c + 1] = c + 1 < nh ? (sc[1] + sc[3]) * qdown : -INFINITY;
+            } else {
+                S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
+                S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
+                S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
+                S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            }
         }
         // This warp's K rows are free: the next chunk's come in during the softmax and p.v.
         if (more) {
             issue_k(cell_n);
         }
         __syncthreads();
-        // online softmax: as attn_gb_kernel
-        {
+        // online softmax: as attn_gb_kernel (HL: rows 0-7 only, warps 0 and 1)
+        if (!HL || t < 8 * 8) {
             constexpr int PER = MCH / 8;
             constexpr float VUP = 16384.0f;
             const int r = t >> 3, sub = t & 7;
@@ -853,7 +878,8 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
                 const float pu = e * VUP;
                 const __half hi = __float2half_rn(pu);
                 S.ph[r][sub * PER + j] = hi;
-                S.pl[r][sub * PER + j] = __float2half_rn(pu - __half2float(hi));
+                // HL: the low part in the tile's row r + 8.
+                (HL ? S.ph[r + 8] : S.pl[r])[sub * PER + j] = __float2half_rn(pu - __half2float(hi));
             }
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) {
@@ -887,26 +913,38 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
             const int lr = (lane & 7) + 8 * ((lane >> 3) & 1), lc = 8 * (lane >> 4);
 #pragma unroll
             for (int k0 = 0; k0 < MCH; k0 += 16) {
+                // HL: ah holds p's high parts (rows 0-7) and low parts (rows 8-15).
                 uint32_t ah[4], al[4];
                 ldmatrix_x4(ah, &S.ph[lr][k0 + lc]);
-                ldmatrix_x4(al, &S.pl[lr][k0 + lc]);
+                if constexpr (!HL) {
+                    ldmatrix_x4(al, &S.pl[lr][k0 + lc]);
+                }
 #pragma unroll
                 for (int j = 0; j < NT; j += 2) {
                     uint32_t b[4];
                     ldmatrix_x4_trans(b, &S.v[k0 + lr][warp * DW + j * 8 + lc]);
                     mma16816(tmp[j], ah, b);
-                    mma16816(tmp[j], al, b);
+                    if constexpr (!HL) {
+                        mma16816(tmp[j], al, b);
+                    }
                     mma16816(tmp[j + 1], ah, b + 2);
-                    mma16816(tmp[j + 1], al, b + 2);
+                    if constexpr (!HL) {
+                        mma16816(tmp[j + 1], al, b + 2);
+                    }
                 }
             }
             const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                acc[j][0] = fmaf(acc[j][0], a0, tmp[j][0] * VDOWN);
-                acc[j][1] = fmaf(acc[j][1], a0, tmp[j][1] * VDOWN);
-                acc[j][2] = fmaf(acc[j][2], a1, tmp[j][2] * VDOWN);
-                acc[j][3] = fmaf(acc[j][3], a1, tmp[j][3] * VDOWN);
+                if constexpr (HL) {
+                    acc[j][0] = fmaf(acc[j][0], a0, (tmp[j][0] + tmp[j][2]) * VDOWN);
+                    acc[j][1] = fmaf(acc[j][1], a0, (tmp[j][1] + tmp[j][3]) * VDOWN);
+                } else {
+                    acc[j][0] = fmaf(acc[j][0], a0, tmp[j][0] * VDOWN);
+                    acc[j][1] = fmaf(acc[j][1], a0, tmp[j][1] * VDOWN);
+                    acc[j][2] = fmaf(acc[j][2], a1, tmp[j][2] * VDOWN);
+                    acc[j][3] = fmaf(acc[j][3], a1, tmp[j][3] * VDOWN);
+                }
             }
         }
         // This warp's V dims are free: the next chunk's come in during the next scores.

@@ -351,6 +351,9 @@ pub struct Switches {
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
+    /// qwen4exp's GB10 prompt kernel with q's and p's high and low parts in the tile's two row
+    /// halves ([`crate::model::qwen4::qsa_attn::set_attn_hl`], opt-in, moves output).
+    pub qsa_attn_hl: Option<bool>,
     /// qwen4exp's indexer early exit: steps whose tokens see at most its budget of pools select
     /// them all unscored ([`crate::model::qwen4::qsa_attn::set_pick_all`]).
     pub qsa_pick_all: Option<bool>,
@@ -900,6 +903,7 @@ impl Switches {
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
+        set(self.qsa_attn_hl, qsa_attn::set_attn_hl);
         if let Some(n) = self.qsa_attn_pass {
             qsa_attn::set_pass_positions(n);
         }

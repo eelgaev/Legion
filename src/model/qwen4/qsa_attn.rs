@@ -1214,6 +1214,24 @@ pub fn pass_positions() -> i32 {
     PASS_POSITIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the GB10 prompt kernel puts each query head's F16 high and low parts in the two row
+/// halves of its m16 tile ([`set_attn_hl`]).
+static ATTN_HL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the GB10 prompt kernel (`attn_gw_kernel`, compute capability 12.x) take its HL form
+/// from now on where a kv head has at most 8 query heads (`legion serve --qsa-attn-hl`, #1375):
+/// q's and p's high parts in rows 0-7 of the tile and their low parts in rows 8-15 (the zero
+/// padding rows otherwise), one MMA where the exact kernel takes two, the halves summed in F32
+/// after the products. Half the tensor-core products; F32-level, not the exact kernel's bits.
+pub fn set_attn_hl(on: bool) {
+    ATTN_HL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_attn_hl`]'s value.
+pub fn attn_hl() -> bool {
+    ATTN_HL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The position passes' running max and sum per (kv head, token) of each (device, stream),
 /// allocated on first use and grown by powers of two; never freed, since captured graphs
 /// replay its address. Prompt launches on one stream run one after the other, so they share
@@ -2006,6 +2024,9 @@ mod cuda {
         pub pass_ml: *mut f32,
         pub pass_r: i32,
         pub pass_k: i32,
+        /// 1: the GB10 prompt kernel with each query head's high and low parts in the two row
+        /// halves of the tile ([`super::set_attn_hl`], at most 8 query heads per kv head).
+        pub hl: i32,
     }
 
     #[repr(C)]
@@ -2320,6 +2341,14 @@ unsafe fn cuda_attn_codes(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         // SAFETY: as above.
         unsafe { fold_params(&mut p, &f, o, "qsa_attn_codes")? };
     }
+    // The position passes' state too (#1375): past one pass the launcher runs the passes,
+    // which write the output, and the gate below makes the codes from it.
+    let positions = pass_positions();
+    if p.part.is_null() && positions > 0 {
+        let items = p.grid[0] as usize * p.grid[1] as usize;
+        p.pass_ml = pass_scratch(stream, items * 2 * 16 * 4)?;
+        p.pass_r = positions;
+    }
     // SAFETY: the node's counters, `codes_sync(tokens)` bytes.
     let e = unsafe { cuda::cudaMemsetAsync(c.sync as *mut c_void, 0, codes_sync(tokens), stream) };
     if e != 0 {
@@ -2479,6 +2508,7 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_ml: std::ptr::null_mut(),
         pass_r: 0,
         pass_k: 0,
+        hl: attn_hl() as i32,
     };
     Ok(p)
 }

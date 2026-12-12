@@ -936,11 +936,21 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
-    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, without
-    /// --dense-fp8-prompt): the sparse-attention kernel runs in passes over this many context
-    /// positions each (default 32768; 0: one pass), so a deep step's K / V reads stay in L2
-    /// instead of going to DRAM for every token. Each token's keys keep their order and
-    /// chunks: the same output bits at any value. For tuning.
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, at most 8 query
+    /// heads per kv head, e.g. Qwen4-35B-A3B): the sparse-attention kernel puts each query
+    /// head's F16 high and low parts in the two row halves of its tensor-core tile (the zero
+    /// padding rows otherwise), for the queries and for the softmax weights, so one MMA does
+    /// what two do in the exact kernel: half the tensor-core products. Each value's two
+    /// halves are summed in F32 after the products instead of inside them: FP32-level, not
+    /// the exact kernel's bits, so opt-in (faster prefill at depth; moves the output slightly).
+    #[arg(long, help_heading = HEADING)]
+    qsa_attn_hl: bool,
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache): the
+    /// sparse-attention kernel runs in passes over this many context positions each (default
+    /// 32768; 0: one pass), so a deep step's K / V reads stay in L2 instead of going to DRAM
+    /// for every token. Each token's keys keep their order and chunks: the same output bits at
+    /// any value (with --dense-fp8-prompt the output's gate and FP8 codes are then made after
+    /// the passes, the same codes). For tuning.
     #[arg(long, help_heading = HEADING, value_name = "POSITIONS",
           value_parser = clap::value_parser!(i32).range(0..=(1 << 24)))]
     qsa_attn_pass: Option<i32>,
@@ -1894,6 +1904,7 @@ impl SwitchArgs {
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
+            qsa_attn_hl: self.qsa_attn_hl.then_some(true),
             qsa_attn_pass: self.qsa_attn_pass,
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),
