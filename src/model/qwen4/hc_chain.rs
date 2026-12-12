@@ -320,7 +320,8 @@ pub(super) fn combine_rms_q8_fits(
 /// (#1371): `(streams [e, hc, n], xn [e · hc, n])`, and `xn`'s blocks are what
 /// [`q8_group::quantized`] returns for it, so the Q8_0 mixer matvecs ([`super::hc_mv1::down`])
 /// read them with no quantize launch. One kernel for the combine, the norm and the quantize.
-/// Needs [`combine_rms_q8_fits`].
+/// `pf`: up to two weights the mixer reads next, which an RTX 40's kernel prefetches into L2
+/// while it runs (#1371; the same values). Needs [`combine_rms_q8_fits`].
 pub(super) fn combine_rms_q8<'a>(
     ctx: &'a Context,
     out: Tensor<'a>,
@@ -328,7 +329,12 @@ pub(super) fn combine_rms_q8<'a>(
     inject: Tensor<'a>,
     gamma: Tensor<'a>,
     eps: f32,
+    pf: &[Tensor<'a>],
 ) -> (Tensor<'a>, Tensor<'a>) {
+    assert!(
+        pf.len() <= 2,
+        "combine_rms_q8: at most two prefetched weights"
+    );
     let [e, hc, n, _] = res.ne();
     let k = e * hc;
     let nq = q8_group::quantized_elements(k, n);
@@ -337,7 +343,7 @@ pub(super) fn combine_rms_q8<'a>(
         &HC_COMBINE_RMS,
         types::F32,
         [2 * k * n + nq, 1, 1, 1],
-        &[out, res, inject, gamma],
+        &[&[out, res, inject, gamma][..], pf].concat(),
         &[
             inv.to_bits() as i32,
             2f32.to_bits() as i32,
@@ -606,6 +612,9 @@ struct HcChain {
     scale2: f32,
     eps: f32,
     xq: *mut c_void,
+    pf: [*const c_void; 2],
+    pf_bytes: [i64; 2],
+    pf_ctas: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -631,6 +640,9 @@ impl HcChain {
             scale2: 0.0,
             eps: 0.0,
             xq: std::ptr::null_mut(),
+            pf: [std::ptr::null(); 2],
+            pf_bytes: [0; 2],
+            pf_ctas: 0,
         }
     }
 }
@@ -709,6 +721,16 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
     }
 }
 
+/// combine_rms's CTAs that only prefetch `bytes` into L2 ([`combine_rms_q8`]'s `pf`): a
+/// 128-byte line a thread of the kernel's block (rms_mul's: 256 threads under 1024 columns,
+/// else 1024), at most 64.
+#[cfg(feature = "cuda")]
+fn prefetch_ctas(bytes: i64, e: i64) -> i32 {
+    let block: u64 = if e < 1024 { 256 } else { 1024 };
+    let lines = (bytes.max(0) as u64).div_ceil(128);
+    lines.div_ceil(block).min(64) as i32
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: a node made by `combine_rms`, device tensors of the stream's device.
@@ -732,6 +754,14 @@ unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resul
                 .add((2 * p.e * p.hc * p.n) as usize)
                 .cast();
         }
+        // The weights to prefetch ([`combine_rms_q8`]'s `pf`), after the four operands.
+        for i in 0..2 {
+            if let Some(w) = dst.src[4 + i].as_ref() {
+                p.pf[i] = w.data as *const c_void;
+                p.pf_bytes[i] = ffi::ggml_nbytes(w) as i64;
+            }
+        }
+        p.pf_ctas = prefetch_ctas(p.pf_bytes[0] + p.pf_bytes[1], p.e);
         launched("hc_combine_rms", legion_hc_combine_rms_launch(&p, stream))
     }
 }
