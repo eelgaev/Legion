@@ -52,7 +52,7 @@
 
     <p class="lede">Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems.
     It is Rust first: the host side is Rust, kernels are PTX where we can, and C/C++ only where there is no other
-    choice (ggml provides the quantized kernels underneath). Apache-2.0.</p>
+    choice (ggml reads the GGUF files). Apache-2.0.</p>
 
     <div class="stats">
       <div class="stat"><b>8,050</b><span>tok/s prefill of a 123K-token prompt, Qwen3.8-Flash-Next on an AC922 (4x V100)</span></div>

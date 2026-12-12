@@ -81,47 +81,55 @@
   --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary</code></pre>
 
       <figure class="chart">
-        <h3>Qwen4-35B-A3B NVFP4, one DGX Spark</h3>
+        <h3>Qwen4-35B-A3B NVFP4, one DGX Spark: decode</h3>
         <p class="note">tok/s; as shipped vs the fast set, no drafting, one server per row, the same client.</p>
         <div class="legend"><span><i></i>as shipped</span><span><i class="after"></i>fast set</span></div>
       <div class="bars">
         <div class="bar-row">
           <div class="lab">1 user<small>no drafting, mean of 3 chats</small></div>
           <div class="track">
-            <div class="b"><i style="width:0.6%"></i><span>38.5</span></div>
-            <div class="b after"><i style="width:0.9%"></i><span>62.4 (+62%)</span></div>
+            <div class="b"><i style="width:13.3%"></i><span>38.5</span></div>
+            <div class="b after"><i style="width:21.5%"></i><span>62.4 (+62%)</span></div>
           </div>
         </div>
         <div class="bar-row">
           <div class="lab">4 users<small>total</small></div>
           <div class="track">
-            <div class="b"><i style="width:1.7%"></i><span>113.2</span></div>
-            <div class="b after"><i style="width:2.2%"></i><span>147.8 (+31%)</span></div>
+            <div class="b"><i style="width:39.0%"></i><span>113.2</span></div>
+            <div class="b after"><i style="width:50.9%"></i><span>147.8 (+31%)</span></div>
           </div>
         </div>
         <div class="bar-row">
           <div class="lab">16 users<small>total</small></div>
           <div class="track">
-            <div class="b"><i style="width:4.1%"></i><span>273.5</span></div>
-            <div class="b after"><i style="width:4.4%"></i><span>290.4 (+6%)</span></div>
+            <div class="b"><i style="width:94.2%"></i><span>273.5</span></div>
+            <div class="b after"><i style="width:100.0%"></i><span>290.4 (+6%)</span></div>
           </div>
         </div>
+      </div>
+      </figure>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4, one DGX Spark: prefill</h3>
+        <p class="note">tok/s to the first token, one prompt each; the same servers.</p>
+        <div class="legend"><span><i></i>as shipped</span><span><i class="after"></i>fast set</span></div>
+      <div class="bars">
         <div class="bar-row">
-          <div class="lab">Prefill 8K</div>
+          <div class="lab">8K prompt</div>
           <div class="track">
             <div class="b"><i style="width:67.3%"></i><span>4,465</span></div>
             <div class="b after"><i style="width:98.0%"></i><span>6,500 (+46%)</span></div>
           </div>
         </div>
         <div class="bar-row">
-          <div class="lab">Prefill 32K</div>
+          <div class="lab">32K prompt</div>
           <div class="track">
             <div class="b"><i style="width:69.2%"></i><span>4,593</span></div>
             <div class="b after"><i style="width:100.0%"></i><span>6,633 (+44%)</span></div>
           </div>
         </div>
         <div class="bar-row">
-          <div class="lab">Prefill 123K</div>
+          <div class="lab">123K prompt</div>
           <div class="track">
             <div class="b"><i style="width:64.5%"></i><span>4,279</span></div>
             <div class="b after"><i style="width:87.2%"></i><span>5,781 (+35%)</span></div>
