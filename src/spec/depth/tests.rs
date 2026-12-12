@@ -763,3 +763,52 @@ fn a_block_drafter_climbs_on_a_smaller_margin_than_it_drops() {
     let down = vec![vec![1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.06, 4.0]];
     assert_eq!(at(7).choose(&down, 7), 7);
 }
+
+/// Depth picks of a lone sequence over `steps` steps whose verify shapes cost 21.8 ms (3 rows)
+/// and 22.5 ms (4 rows) in a run, 20 ms more right after another shape, and whose first two
+/// steps of a shape build and initialize its graphs, the deeper one's second dearer (Gemma 4
+/// 31B on two V100s with `--meta-co-init`, #1361: 59.9 and 43.0 ms, then 55.8 and 100.5 ms).
+fn co_init_picks(m: &mut DepthModel, steps: usize) -> Vec<usize> {
+    let gains = geo(0.8, 3);
+    let mut seen = [0usize; 5];
+    let mut last = None;
+    let mut picks = Vec::new();
+    for _ in 0..steps {
+        let k = m.choose(&gains, 3);
+        let rows = 1 + k;
+        let mut ms = if rows == 4 { 22.5 } else { 21.8 };
+        if last != Some(rows) {
+            ms += 20.0;
+        }
+        ms += match (seen[rows], rows) {
+            (0, _) => 30.0,
+            (1, 4) => 80.0,
+            (1, _) => 20.0,
+            _ => 0.0,
+        };
+        seen[rows] += 1;
+        last = Some(rows);
+        m.record_step(rows, ms);
+        if k > 0 {
+            m.record_passes(1, k, k as f64);
+        }
+        picks.push(k);
+    }
+    picks
+}
+
+#[test]
+fn a_co_initialized_head_prices_shapes_from_steady_steps() {
+    let steps = 4 * PROBE_EVERY;
+    let tail = |p: &[usize]| p[steps / 2..].iter().filter(|&&k| k == 3).count();
+    // Every step priced: depth 3's shape keeps its build and switch timings (its probes are
+    // all switch steps) and the policy stays at 2.
+    let plain = co_init_picks(&mut DepthModel::new(false), steps);
+    // Steady prices: a probe of depth 3 runs two steps, the second times it at 22.5 ms, and the
+    // policy climbs there (2.95 / 25.5 ms against 2.44 / 23.8 ms).
+    let mut m = DepthModel::new(false).steady_prices(true);
+    let steady = co_init_picks(&mut m, steps);
+    assert!(tail(&steady) >= steps / 2 - PROBE_EVERY / 2, "{steady:?}");
+    assert!(tail(&plain) < PROBE_EVERY / 2, "{plain:?}");
+    assert!((m.step_ms(4).unwrap() - 22.5).abs() < 1e-9);
+}
