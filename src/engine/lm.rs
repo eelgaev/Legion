@@ -9953,7 +9953,7 @@ impl Worker {
                 if crate::spec::adaptive::cost_model_gated(draft_batch, &self.spec_config)
                     || !groups_drafts(piped_remote)
                 {
-                    return (0, self.spec_config.p_min);
+                    return (0, self.spec_config.p_min, self.spec_config.p_min);
                 }
                 // The head's ceiling (`--spec-k`; `k` may be the n-gram's deeper one).
                 let k_max = (self.spec_config.k.min(k)).min(crate::spec::adaptive::MAX_GAIN_DEPTH);
@@ -9963,21 +9963,32 @@ impl Worker {
                     k_max,
                     self.spec_config.max_rows,
                 );
-                let gains: Vec<Vec<f32>> = (decoding.iter().enumerate())
+                let drafting: Vec<&Seq<'_>> = (decoding.iter().enumerate())
                     .filter(|(i, _)| !done.contains(i))
                     .map(|(_, s)| s)
                     .chain(joined.iter().map(|&i| &prefilling[i]))
+                    .collect();
+                if let [one] = drafting[..] {
+                    d.one_sequence(one.id);
+                }
+                let gains: Vec<Vec<f32>> = (drafting.iter())
                     .map(|s| (0..=k_max).map(|j| s.adaptive.gain(j)).collect())
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
-                (c, d.confidence_floor(&gains, c, self.spec_config.p_min))
+                let p_min = self.spec_config.p_min;
+                (
+                    c,
+                    d.confidence_floor(&gains, c, p_min),
+                    d.first_floor(&gains, c, p_min),
+                )
             });
-            let chosen = chosen.map(|(c, p_min)| {
+            let chosen = chosen.map(|(c, p_min, first_p_min)| {
                 self.mtp_k = c;
                 if let Drafting::Mtp(d) = &mut self.drafting {
                     d.set_p_min(p_min);
+                    d.set_first_p_min(first_p_min);
                 }
                 c
             });
