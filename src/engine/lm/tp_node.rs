@@ -921,7 +921,7 @@ fn handle(
             // routers take Legion's kernel (#1183).
             Reply::Hello {
                 n_blocks: n as u32,
-                router_miss: exec.model().legion_router_miss(),
+                router_miss: exec.model().grid_router_miss(),
             }
         }
         Request::TpStep {
