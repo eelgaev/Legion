@@ -13,7 +13,7 @@
 
 Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems.
 It is Rust first: the host side is Rust, kernels are PTX where we can, and C/C++ only where there
-is no other choice (ggml provides the quantized kernels underneath).
+is no other choice (ggml reads the GGUF files).
 
 **Website:** [eelgaev.github.io/Legion](https://eelgaev.github.io/Legion/): features, models with every engine's numbers, dashboard screenshots and the [blog](https://eelgaev.github.io/Legion/blog/).
 
