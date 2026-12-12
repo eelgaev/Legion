@@ -475,3 +475,39 @@ fn cuda_bf16_op_matches_f64() {
         assert_close(case, &format!("{k} x {m} x {n}"));
     }
 }
+
+/// The BF16 route asks the weight's own GPU (a pipeline builds every stage's graph on one
+/// thread, whose current device may be another stage's), and only when the flag is on and the
+/// shape fits.
+#[test]
+fn bf16_gate_asks_the_weights_device() {
+    use std::cell::Cell;
+    let asked = Cell::new(None);
+    let hopper_is_1 = |dev: usize| {
+        asked.set(Some(dev));
+        dev == 1
+    };
+    assert!(bf16_gate(true, || true, Some(1), hopper_is_1));
+    assert_eq!(asked.get(), Some(1));
+    asked.set(None);
+    assert!(!bf16_gate(true, || true, Some(0), hopper_is_1));
+    assert_eq!(
+        asked.get(),
+        Some(0),
+        "device 0 is asked, not the current one"
+    );
+    // Not on a GPU, flag off, shape refused: no device is asked.
+    for (on, fits, dev) in [
+        (true, true, None),
+        (false, true, Some(1)),
+        (true, false, Some(1)),
+    ] {
+        asked.set(None);
+        assert!(!bf16_gate(on, || fits, dev, hopper_is_1));
+        assert_eq!(asked.get(), None, "{on} {fits} {dev:?}");
+    }
+    // No CUDA device in a CPU-only context: never taken.
+    let ctx = Context::new(8, 0);
+    let w = ctx.new_tensor(types::BF16, &[5120, 256]);
+    assert_eq!(w.cuda_device(), None);
+}

@@ -234,15 +234,27 @@ pub fn bf16_fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
 
 /// Whether [`crate::model::core::Linear::mul_mat`] runs the plain BF16 matmul `w @ x` on the
 /// Hopper BF16 GEMM ([`mul_mat_bf16`]): `--hopper-gemm` on, [`bf16_fits`], `w` in device memory,
-/// and the current device runs the kernels ([`supported`]). Off (the default), nothing else is
-/// asked.
+/// and the GPU that holds `w` runs the kernels ([`supported_on`]). That GPU, not the building
+/// thread's current device, is the one the node runs on: a pipeline builds every stage's graph
+/// on one thread. Off (the default), nothing else is asked.
 pub fn takes_bf16(w: Tensor<'_>, x: Tensor<'_>) -> bool {
-    enabled()
-        && cfg!(feature = "cuda")
-        && bf16_fits(w, x)
-        && !w.is_host()
-        && !w.is_meta()
-        && supported().unwrap_or(false)
+    bf16_gate(
+        enabled() && cfg!(feature = "cuda"),
+        || bf16_fits(w, x) && !w.is_host() && !w.is_meta(),
+        w.cuda_device(),
+        |dev| supported_on(dev).unwrap_or(false),
+    )
+}
+
+/// [`takes_bf16`]'s decision: `on` (the flag), then the shape (`fits`), then the weight's CUDA
+/// device `dev` (none: not on a GPU) through `supported`, asked only for that device.
+pub(crate) fn bf16_gate(
+    on: bool,
+    fits: impl FnOnce() -> bool,
+    dev: Option<usize>,
+    supported: impl FnOnce(usize) -> bool,
+) -> bool {
+    on && fits() && dev.is_some_and(supported)
 }
 
 /// `w @ x` ([`bf16_fits`]) as one op on the Hopper BF16 GEMM: F32 `[m, n]`. It reads the BF16
@@ -306,6 +318,20 @@ pub struct Args {
     pub desc_hi: u64,
     pub tiles_m: i32,
     pub tiles_n: i32,
+}
+
+/// Whether CUDA device `dev` runs the kernels: compute capability 9.0 and an sm_90a binary
+/// ([`supported`] for a device that need not be current; the current one is kept).
+pub fn supported_on(dev: usize) -> Result<bool, String> {
+    #[cfg(feature = "cuda")]
+    {
+        launch::supported_on(dev)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = dev;
+        Ok(false)
+    }
 }
 
 /// Whether the current device runs the kernels: compute capability 9.0 and an sm_90a binary.
@@ -393,6 +419,7 @@ pub(crate) mod launch {
             stream: *mut c_void,
         ) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
+        fn cudaSetDevice(device: c_int) -> c_int;
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaFuncGetAttributes(attr: *mut FuncAttributes, func: *const c_void) -> c_int;
         pub(crate) fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int)
@@ -445,11 +472,20 @@ pub(crate) mod launch {
     /// no later GPU runs) and the sm_90a bodies in the binary (the probe's static shared memory;
     /// a plain sm_90 build has trap stubs there). Asked once per device, no launch.
     pub(super) fn supported() -> Result<bool, String> {
-        let dev = current()?;
+        supported_on(current()?)
+    }
+
+    /// [`supported`] for CUDA device `dev`, whichever device is current: the binary's image is
+    /// asked with `dev` made current for the query (the runtime picks a kernel's image by the
+    /// current device), the previous device restored after it.
+    pub(super) fn supported_on(dev: usize) -> Result<bool, String> {
+        if dev >= DEVICES {
+            return Err(format!("Hopper device {dev} exceeds capability cache"));
+        }
         let slot = &SUPPORTED[dev];
         let mut s = slot.load(Ordering::Relaxed);
         if s == 0 {
-            // SAFETY: plain queries of the current device and of a kernel of this binary.
+            // SAFETY: plain queries of device `dev` and of a kernel of this binary.
             let ok = unsafe {
                 let (mut major, mut minor) = (0, 0);
                 let mut fa: FuncAttributes = std::mem::zeroed();
@@ -468,9 +504,19 @@ pub(crate) mod launch {
                     );
                     false
                 } else {
-                    let image = cuda_probe::check("Hopper WGMMA image", &[98, 209], || {
+                    let prev = current()?;
+                    if prev != dev {
+                        cuda_probe::required("Hopper set device", || cudaSetDevice(dev as c_int))?;
+                    }
+                    let probed = cuda_probe::check("Hopper WGMMA image", &[98, 209], || {
                         cudaFuncGetAttributes(&mut fa, legion_wgmma_gemm_probe)
-                    })? && fa.shared > 0;
+                    });
+                    if prev != dev {
+                        cuda_probe::required("Hopper restore device", || {
+                            cudaSetDevice(prev as c_int)
+                        })?;
+                    }
+                    let image = probed? && fa.shared > 0;
                     if !image {
                         tracing::warn!(
                             dev,
