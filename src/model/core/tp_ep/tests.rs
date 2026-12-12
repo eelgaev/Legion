@@ -136,6 +136,7 @@ fn partial(e: &Experts, ep: Option<usize>, place: Option<&Placement>, fused: boo
             gate,
             down,
             table: share.as_ref().map(|s| s.table(IL)),
+            scale: None,
         };
         let op = moe_ffn(&ctx, xt, idt, wt, refs, PairOut::F32).as_output();
         graph.expand(op);

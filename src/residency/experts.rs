@@ -42,6 +42,15 @@ const REPORT_EVERY: u64 = 512;
 /// The expert tensors of a MoE layer, in the order [`TieredLayer::weight`] takes.
 pub const KINDS: [&str; 3] = ["ffn_up_exps", "ffn_gate_exps", "ffn_down_exps"];
 
+/// `LEGION_NVFP4_FUSED=1` (phase-4 P2): the tiered branch hands a scaled (NVFP4) stack to
+/// Legion's fused expert op instead of the `mul_mat_id` products, reading each kind's
+/// per-expert scalar inside the epilogue. The pool the op reads is allocated only with this
+/// flag: an off lane's VRAM plan, slot counts and bytes stay exactly today's, and the
+/// `mul_mat_id` shape stays reachable beside it as the A/B control.
+pub fn nvfp4_fused() -> bool {
+    std::env::var("LEGION_NVFP4_FUSED").is_ok_and(|v| v == "1")
+}
+
 /// Where one MoE layer's tiered tensors and tables go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerPlace {
@@ -186,6 +195,11 @@ struct Layer {
     /// after the kind, read by the remapped ids beside the tiered weights. `None` for stacks
     /// without per-expert scales ([`Self::scaled`]).
     scale_pool: [Option<Context>; 3],
+    /// The fused expert op's scalar pool: the three kinds' rows in one F32
+    /// `[n_slots | n_expert, 3]` tensor, so the op's node can carry the whole stack in its
+    /// nine sources (phase-4 P2). Filled beside [`Self::upload_scale`]; `None` for unscaled
+    /// stacks and for every scaled stack on a lane without [`nvfp4_fused`].
+    scale_fused: Option<Context>,
     /// The checkpoint's scale values per kind: the pool's tail rows, and the slot rows' source
     /// at every [`Self::upload_scale`]. `None` for unscaled stacks.
     scale_tail: Option<[Vec<f32>; 3]>,
@@ -465,6 +479,14 @@ impl Layer {
         self.scale_pool[k].as_ref().and_then(|c| c.tensor(KINDS[k]))
     }
 
+    /// The fused op's scalar pool: the same rows as [`Self::scale`]'s three, stacked in kind
+    /// order in one node source (phase-4 P2). `None` unless [`nvfp4_fused`] armed this lane.
+    fn scale_fused(&self) -> Option<Tensor<'_>> {
+        self.scale_fused
+            .as_ref()
+            .and_then(|c| c.tensor("ffn_scales_fused"))
+    }
+
     /// Whether this layer's experts are NVFP4 with a scale pool: its products must take the
     /// scale of the remapped ids, not the bare `mul_mat_id` an unscaled stack runs.
     fn scaled(&self) -> bool {
@@ -480,6 +502,7 @@ impl Layer {
         };
         let n_slots = self.slots.n_slots();
         let table = self.slots.table();
+        let mut fused = Vec::new();
         for k in 0..3 {
             let Some(pool) = self.scale(k) else {
                 continue;
@@ -493,6 +516,18 @@ impl Layer {
                 }
             }
             pool.set_f32(&row);
+            if self.scale_fused.is_some() {
+                fused.extend_from_slice(&row);
+            }
+        }
+        // The fused op reads one tensor: the three rows stacked in kind order (column-major
+        // `[n, 3]`), moved with the pools so a step's ids, weights and scalars stay together.
+        if let Some(t) = self
+            .scale_fused
+            .as_ref()
+            .and_then(|c| c.tensor("ffn_scales_fused"))
+        {
+            t.set_f32(&fused);
         }
     }
 
@@ -1322,6 +1357,13 @@ impl<'a> TieredLayer<'a> {
     /// read with the remapped ids. `None` for unscaled stacks ([`Self::scaled`]).
     pub fn scale(&self, k: usize) -> Option<Tensor<'a>> {
         self.layer.scale(k)
+    }
+
+    /// The fused expert op's scalar pool (phase-4 P2): [`Self::scale`]'s three rows in one
+    /// source. `None` for unscaled stacks, and for scaled stacks on a lane without
+    /// `LEGION_NVFP4_FUSED=1`.
+    pub fn scale_fused(&self) -> Option<Tensor<'a>> {
+        self.layer.scale_fused()
     }
 
     /// Whether this layer's experts are NVFP4 with a scale pool.
@@ -2195,6 +2237,29 @@ impl ExpertResidency {
                     scale_pool = [None, None, None];
                 }
             }
+            // The fused op's pool, with the same shape rule as the per-kind ones and the same
+            // re-plan path. Only ever allocated under `nvfp4_fused()`: bytes this lane would
+            // otherwise hand to expert slots must not move with the flag off.
+            let mut scale_fused: Option<Context> = None;
+            if scales[il].is_some() && no_vram.is_none() && nvfp4_fused() {
+                let c = Context::new(1, 0);
+                c.new_tensor(types::F32, &[(n_slots + n_expert) as i64, 3])
+                    .named("ffn_scales_fused");
+                match c.alloc_tensors(p.buft) {
+                    Ok(_) => scale_fused = Some(c),
+                    Err(e) if n_slots > 0 && failures[d] < MAX_FIT_TRIES => {
+                        no_vram = Some(format!("fused scale pool: {e}"));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "the fused NVFP4 scale pool of layer {il} found no memory: {e}"
+                        ));
+                    }
+                }
+                if no_vram.is_some() {
+                    scale_fused = None;
+                }
+            }
             if let Some(msg) = no_vram {
                 // Every slot of the device given back, then what others took since the plan:
                 // the free VRAM the plan saw less what is free now.
@@ -2282,6 +2347,7 @@ impl ExpertResidency {
             // the checkpoint's scalars to pool.
             let scale_tail = scales[il].clone();
             if let Some(tail) = scale_tail.as_ref() {
+                let mut fused = Vec::new();
                 for (k, pool) in scale_pool.iter().enumerate() {
                     let Some(pool) = pool.as_ref().and_then(|c| c.tensor(KINDS[k])) else {
                         continue;
@@ -2295,6 +2361,15 @@ impl ExpertResidency {
                         }
                     }
                     pool.set_f32(&row);
+                    if scale_fused.is_some() {
+                        fused.extend_from_slice(&row);
+                    }
+                }
+                if let Some(t) = scale_fused
+                    .as_ref()
+                    .and_then(|c| c.tensor("ffn_scales_fused"))
+                {
+                    t.set_f32(&fused);
                 }
             }
             layers[il] = Some(Layer {
@@ -2303,6 +2378,7 @@ impl ExpertResidency {
                 slots,
                 tensors,
                 scale_pool,
+                scale_fused,
                 scale_tail,
                 expert_bytes: [ts[0].nb()[2], ts[1].nb()[2], ts[2].nb()[2]],
                 counts: vec![0; n_expert],

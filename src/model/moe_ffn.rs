@@ -45,6 +45,13 @@ pub struct ExpertRefs<'a> {
     pub down: Tensor<'a>,
     /// I32 `[n_expert]`: expert -> index along dim 2 of the weights; `None` is the identity.
     pub table: Option<Tensor<'a>>,
+    /// The NVFP4 fused arm's scalar pool (`LEGION_NVFP4_FUSED=1`, phase-4 P2): one F32
+    /// `[n_slots | n_expert, 3]` tensor, the per-expert scalars of the three kinds in kind
+    /// order, read by the same slot ids as the weights. `None` for every self-describing
+    /// quant; `supported_as` turns a scaled (NVFP4) stack away without it, and takes the
+    /// table and the pool apart (the node's nine sources cannot carry both with a shared
+    /// expert, and the tiered stack remaps its ids before the op).
+    pub scale: Option<Tensor<'a>>,
 }
 
 /// Where the op keeps whether it has a table in the node's `op_params`, after the custom
@@ -169,6 +176,10 @@ const P_CLAMP: usize = 13;
 const P_GLM: usize = 14;
 /// ... and whether those may run on int8 tensor cores in prompt steps ([`glm_q8`]; 0: no).
 const P_GLM_Q8: usize = 15;
+/// The node's remaining optional sources ride in [`P_SHEXP`]'s word (the ffi array's fifteen
+/// slots are all spent by index): bit 3 marks that the fused NVFP4 scalar pool follows the
+/// weights, table and shared expert, which the CUDA epilogues read (phase-4 P2).
+const SCALE_POOL: i32 = 8;
 
 /// How the CUDA op keeps each (token, expert) pair's weighted output before the per-token sum
 /// (`legion serve --moe-pair-out`). F32 by default. F16 / BF16 (opt-in) halve the op's largest memory
@@ -248,6 +259,9 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
                     | types::IQ2_S
                     | types::IQ1_M
                     | types::Q2_0
+                    // Accepted by type here; the tail match below takes a scaled stack only
+                    // as a whole NVFP4 stack with its fused pool (phase-4 P2).
+                    | types::NVFP4
             )
     };
     // Formats of 256-value blocks (Q2_0's are 64 values: a K step holds whole ones).
@@ -265,6 +279,14 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
     };
     // A K step reads whole 32-value blocks, and K-quant super-blocks of 256 whole.
     let k_ok = |t, k: i64| k % if kquant(t) { 256 } else { TILE_K } == 0;
+    // NVFP4 (phase-4 P2) enters only as a whole scaled stack with its fused pool: the pieces
+    // are u32-addressed 36-byte blocks (`check`'s align rule), a block spans exactly one K
+    // step (`k_ok`'s TILE_K branch, no `kquant` super-block rule), and the pool is the three
+    // kinds' F32 rows in one source the kernel splits by `nb[1]`. The CUDA gate: the CPU op
+    // does not read these blocks.
+    // The fused arm takes NVFP4 on CUDA only: the CPU op does not read these blocks, and a
+    // non-CUDA build must keep the type out of the op's reach entirely.
+    let nvfp4 = |t| cfg!(feature = "cuda") && t == types::NVFP4;
     e.gate.ty() == e.up.ty()
         && e.gate.ne() == e.up.ne()
         && e.gate.nb() == e.up.nb()
@@ -276,6 +298,19 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
         && k_ok(e.down.ty(), n_ff)
         && (2 * n_ff) % TILE_ROWS == 0
         && n_embd % TILE_ROWS == 0
+        && match (nvfp4(e.up.ty()), nvfp4(e.down.ty()), e.scale) {
+            // A whole NVFP4 stack enters with its fused pool and without a table: the node's
+            // nine sources carry weights, pool and a shared expert, and the tiered arm that
+            // supplies the pool has already remapped the ids into the weights' slot space.
+            (true, true, Some(s)) => {
+                e.table.is_none()
+                    && s.ty() == types::F32
+                    && s.ne()[1] == 3
+                    && s.ne()[0] >= e.up.ne()[2]
+            }
+            (false, false, None) => true,
+            _ => false,
+        }
 }
 
 /// Where the CUDA kernels' scratch lives behind the result, in bytes from its start (each
@@ -603,12 +638,14 @@ fn moe_ffn_with<'a>(
         assert!(shexp_fits(&s, n_embd, n), "moe_ffn: shared expert");
         args.extend([s.sh, s.g]);
     }
+    args.extend(e.scale);
     let node = ctx.external(&MOE_FFN, types::F32, [total as i64, 1, 1, 1], &args);
     // SAFETY: a fresh node; indices past the custom op's own parameters (see P_TABLE).
     unsafe {
         (*node.raw()).op_params[P_TABLE] = e.table.is_some() as i32;
         (*node.raw()).op_params[P_PAIR] = pair.code();
-        (*node.raw()).op_params[P_SHEXP] = if shexp.is_some() { SHEXP_ADDED } else { 0 };
+        (*node.raw()).op_params[P_SHEXP] = if shexp.is_some() { SHEXP_ADDED } else { 0 }
+            | if e.scale.is_some() { SCALE_POOL } else { 0 };
         if let Some((id, row)) = stage {
             (*node.raw()).op_params[P_STAGE] = id as i32;
             (*node.raw()).op_params[P_STAGE_ROW] = row as i32;

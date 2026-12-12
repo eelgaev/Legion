@@ -274,6 +274,7 @@ fn check_experts(all: &BTreeMap<String, TensorInfo>, n_layer: usize, r: &mut Rep
             gate: ctx.new_tensor(gate.ggml_type, &shape(gate)),
             down: ctx.new_tensor(down.ggml_type, &shape(down)),
             table: None,
+            scale: None,
         };
         if !moe_ffn::supported_glm(&refs) {
             r.experts.push(format!(
