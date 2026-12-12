@@ -84,6 +84,13 @@ fn quantized(dst: &ffi::ggml_tensor) -> bool {
 
 /// The op's parameter set where it writes its values quantized ([`input_q8`]).
 const P_Q8: usize = 1;
+/// The op's parameter set where it norms each stream on its own (`per_stream`).
+const P_PER_STREAM: usize = 2;
+
+/// The [`P_PER_STREAM`] parameter of an op's node.
+fn per_stream(dst: &ffi::ggml_tensor) -> bool {
+    crate::ggml::external_params(dst)[P_PER_STREAM] == 1
+}
 
 /// Why [`input_q8`] and [`mmq_preq::mul_mat_cols`] do not take the `eh_proj` weight `w` for
 /// `n` tokens of `hc` streams of width `e` (the first reason found), `None` where they do:
@@ -159,8 +166,10 @@ pub(super) fn why_not(
 /// `concat(repeat(rms_norm(tok) · ge, hc), rms_norm(h) · gh, 0)` for `n` tokens: `tok` (F32
 /// `[e, n]`, rows contiguous), the streams `h` (F32 `[e · hc, n]`, rows contiguous) and the
 /// gammas `ge` (`[e]`) and `gh` (`[e · hc]`, one `e` per stream). Returns F32 `[2e, hc, n]`:
-/// per token and stream, the normed embedding then the stream's values of the streams' norm
-/// (one RMS norm over a token's `e · hc` stream values).
+/// per token and stream, the normed embedding then the stream's normed values: one RMS norm
+/// over a token's `e · hc` stream values, or with `per_stream` one per stream
+/// ([`super::mtp::hnorm_per_stream`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn input<'a>(
     ctx: &'a Context,
     tok: Tensor<'a>,
@@ -169,6 +178,7 @@ pub(super) fn input<'a>(
     gh: Tensor<'a>,
     hc: i64,
     eps: f32,
+    per_stream: bool,
 ) -> Tensor<'a> {
     let [e, n, ..] = tok.ne();
     check(tok, h, ge, gh, hc);
@@ -177,7 +187,7 @@ pub(super) fn input<'a>(
         types::F32,
         [2 * e, hc, n, 1],
         &[tok, h, ge, gh],
-        &[eps.to_bits() as i32, 0],
+        &[eps.to_bits() as i32, 0, i32::from(per_stream)],
     )
 }
 
@@ -185,6 +195,7 @@ pub(super) fn input<'a>(
 /// doc): `hc · n` columns of `2e` values (column `t · hc + c`: token `t`, stream `c`) in
 /// [`mmq_preq`]'s layout, an F32 node of [`mmq_preq::q8_1_bytes`] for
 /// [`mmq_preq::mul_mat_cols`]. `e` a multiple of 256 ([`why_not_q8`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn input_q8<'a>(
     ctx: &'a Context,
     tok: Tensor<'a>,
@@ -193,6 +204,7 @@ pub(super) fn input_q8<'a>(
     gh: Tensor<'a>,
     hc: i64,
     eps: f32,
+    per_stream: bool,
 ) -> Tensor<'a> {
     let [e, n, ..] = tok.ne();
     check(tok, h, ge, gh, hc);
@@ -203,7 +215,7 @@ pub(super) fn input_q8<'a>(
         types::F32,
         [floats, 1, 1, 1],
         &[tok, h, ge, gh],
-        &[eps.to_bits() as i32, 1],
+        &[eps.to_bits() as i32, 1, i32::from(per_stream)],
     )
 }
 
@@ -241,6 +253,7 @@ unsafe fn cpu_mtp_in(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let hc = h.ne[0] as usize / e;
         let eps = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
         let q8 = quantized(dst);
+        let ps = per_stream(dst);
         let out = dst.data as *mut f32;
         // Quantized: one column's values, then its blocks ([`mmq_preq::quantize_ref`]).
         let len = if q8 { 2 * e } else { 0 };
@@ -255,8 +268,9 @@ unsafe fn cpu_mtp_in(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             };
             let (tr, hr) = (row(tok, e), row(h, e * hc));
             let se = rms_scale(tr, eps);
-            // One norm over all the streams' values (see `build_mtp_qwen4`).
-            let sh = rms_scale(hr, eps);
+            // One norm over all the streams' values, or one per stream
+            // ([`super::mtp::hnorm_per_stream`]).
+            let joint = rms_scale(hr, eps);
             for c in 0..hc {
                 let o = if q8 {
                     col.as_mut_ptr()
@@ -264,6 +278,7 @@ unsafe fn cpu_mtp_in(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                     out.add((t * hc + c) * 2 * e)
                 };
                 let hs = &hr[c * e..(c + 1) * e];
+                let sh = if ps { rms_scale(hs, eps) } else { joint };
                 for i in 0..e {
                     *o.add(i) = (se * tr[i]) * *ge.add(i);
                     *o.add(e + i) = (sh * hs[i]) * *gh.add(c * e + i);
@@ -320,7 +335,7 @@ mod cuda {
     const THREADS: u32 = 1024;
 
     unsafe extern "C" {
-        static legion_mtp_in_kernels: [*const c_void; 2];
+        static legion_mtp_in_kernels: [*const c_void; 4];
         fn cudaLaunchKernel(
             func: *const c_void,
             grid: Dim3,
@@ -338,6 +353,7 @@ mod cuda {
             let (e, n) = (tok.ne[0], tok.ne[1]);
             let hc = h.ne[0] / e;
             let q8 = super::quantized(dst);
+            let ps = super::per_stream(dst);
             let fits = if q8 {
                 e % 256 == 0 && ffi::ggml_nbytes(dst) >= super::mmq_preq::q8_1_bytes(2 * e, hc * n)
             } else {
@@ -378,7 +394,7 @@ mod cuda {
             let mut args = [(&mut p as *mut Params).cast::<c_void>()];
             // SAFETY: the kernel takes one argument of type `Params`; the launch copies it.
             match cudaLaunchKernel(
-                legion_mtp_in_kernels[usize::from(q8)],
+                legion_mtp_in_kernels[usize::from(q8) + 2 * usize::from(ps)],
                 grid,
                 block,
                 args.as_mut_ptr(),
