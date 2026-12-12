@@ -16,10 +16,11 @@ legion serve \
   --max-seqs 16 \
   --ctx-size 131072 \
   --prefix-cache-states 0 \
-  --spec mtp
+  --spec mtp \
+  --spec-k 1
 ```
 
-Without drafting: the same without `--spec mtp`.
+Without drafting: the same without `--spec mtp --spec-k 1`.
 
 ### Images
 
@@ -66,12 +67,24 @@ Legion (2026-12-09; two servers with MTP, one without):
 | `--spec mtp` | 58.3-59.8 / 74.6-74.7 / 62.3-62.6 | 129.7 / 131.8 | 217.2 / 231.7 | 3,097 / 3,100 | 3,100 / 3,121 | 2,918 / 2,930 | 1.7-2.3 / 2.1 / no drafts |
 | `--spec mtp --deterministic --spec-k 3` | 51.7-51.8 / 65.1-65.2 / 54.7 | 110.0 / 111.3 | 240.1 / 241.9 | 2,895 / 2,905 | 3,052 / 3,073 | 2,901 / 2,915 | 2.2 / 2.2 / 2.3 |
 
+Legion (2026-12-12, after the Q8_0 mixer change; 7 servers with `--spec mtp`, 6 with `--spec mtp --spec-k 1`,
+interleaved, the same chats, 4 and 16 users, and one 8K prompt, no warm-up; means, ranges in the chats):
+
+| | 3 chats | 4 users | 16 users | 8K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--|
+| `--spec mtp` | 59.4-60.8 / 72.6-77.8 / 62.9-66.4 | 134.8 | 278.7 | 3,032 | 1.9-2.0 / 1.8-2.1 / 1.9-2.1 |
+| `--spec mtp --spec-k 1` | 63.6-65.1 / 74.2-76.9 / 65.1-67.7 | 142.3 | 287.2 | 3,027 | 1.8 / 1.8 / 1.8 |
+
 llama.cpp (2026-12-07, two servers each, the median): without drafting 52.2 (50.8-53.4) on the chats, 105.2 at 4 users,
 177.6 at 16, prefill 2,119 / 2,051 / 1,853; with MTP 49.6 (45.8-62.7), 109.6, 189.5, prefill 1,892 / 1,855 / 1,678, with
 29-53% of the drafts accepted.
 
-- With 8 or more sequences decoding, the adaptive depth stops drafting, so 16 users run at about the speed without it.
-  A fixed `--spec-k 3` keeps drafting there (+8%), but loses at 1 and 4 users.
+- `--spec-k 1` caps the depth at one draft per step. On this model the adaptive depth (up to 8 here) mostly drafts 1
+  anyway, but its deeper steps cost more than the extra accepted tokens bring: with the cap, the chats run +2.6% on
+  average (prose +7%, code even, list +2%), 4 users +5.6% and 16 users +3%; prefill and the 8K reply's decode are the
+  same. Copy-heavy replies (quoting or editing the prompt) were not measured; there the deeper default may still win.
+- Since 2026-12-12 the MTP head keeps drafting with 16 users on the GB10 (279-287 against 224 without drafting); the
+  2026-12-09 rows above stopped drafting at 8 or more sequences.
 - With MTP, greedy text differs from the text without it; with the adaptive depth it also differs from run to run,
   with `--deterministic` it repeats.
 
@@ -81,6 +94,7 @@ llama.cpp (2026-12-07, two servers each, the median): without drafting 52.2 (50.
 - `--ctx-size` (`131072`): Maximum tokens per sequence (prompt plus output). The KV cache is shared, so short requests do not reserve it.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `--spec` (`mtp`): Speculative decoding with the model's own multi-token-prediction layer, read from the same file. The draft depth follows the measured step times. Every draft is verified by the full model.
+- `--spec-k` (`1`): The most drafts per sequence and step (the depth policy still drops to 0 where drafts do not pay). One is fastest for this model on a GB10 (see above); without it the cap is 8.
 - `--mmproj` (`mmproj-Qwen4-35B-A3B-BF16.gguf`, opt-in above): The vision projector (`qwen3vl_merger`), so requests may carry images. Loading it does not change text-only requests.
 
 ## Optional
