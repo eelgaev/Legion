@@ -744,6 +744,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         fp8: cfg.hf_fp8,
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
+        head_fp8: cfg.head_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
@@ -763,6 +764,12 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
              (--tp; over machines, --tp-rank, it does)"
                 .into(),
         );
+    }
+    // `--head-fp8`: one machine only. Tensor parallelism over machines shards the dense copies
+    // by rows ([`crate::tp_net::shard::qwen4::copy_piece`]) but not the head's copy, and a model
+    // split over machines checks only the dense copies' mode between ranks.
+    if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
+        return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
     }
     Ok(())
 }
@@ -1412,6 +1419,10 @@ pub struct LmConfig {
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
     /// then not loaded ([`crate::hf::dense_fp8::left_out`]).
     pub dense_fp8_prompt: bool,
+    /// `--head-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 output head gets an FP8
+    /// copy too, read by the steps that read the dense copies
+    /// ([`crate::hf::OpenOptions::head_fp8`]).
+    pub head_fp8: bool,
     /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
     /// ([`crate::hf::OpenOptions::dense_nvfp4`]).
     pub dense_nvfp4: bool,
@@ -1893,6 +1904,7 @@ impl LmConfig {
             nvfp4_a4: crate::model::core::Nvfp4A4::Off,
             dense_fp8: false,
             dense_fp8_prompt: false,
+            head_fp8: false,
             dense_nvfp4: false,
             glm_hc_f32: false,
             residency: Default::default(),
