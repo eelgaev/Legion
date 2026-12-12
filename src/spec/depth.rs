@@ -35,7 +35,9 @@
 //! 8 rows, about +4 ms at 4-5 rows on a GB10, #1385), and priced at those, a depth the policy
 //! only probes looked dearer than it runs. That extra time is kept per shape and charged once
 //! per depth change (spread over [`PROBE_EVERY`] steps), and a probe runs two steps, so the
-//! probed shape gets a steady timing too. A MTP head keeps pricing every step.
+//! probed shape gets a steady timing too. A MTP head keeps pricing every step, except on a meta
+//! backend with `--meta-co-init`, where its switch steps cost far more than its steady ones
+//! ([`DepthModel::steady_prices`], #1361).
 //!
 //! Step and pass costs grow with the context (attention reads every cached key): they are
 //! kept per context bucket ([`DepthModel::set_context`]: under 4K positions, then doubling),
@@ -294,6 +296,10 @@ pub struct DepthModel {
     take_in: bool,
     /// Whether one pass drafts any depth (a block drafter, [`Self::block`]).
     block: bool,
+    /// Whether shapes are priced from their steady steps, with what a switch step takes more
+    /// charged once per depth change ([`Self::record_step`]): a block drafter, and a MTP head
+    /// whose switch steps cost far more than its steady ones ([`Self::steady_prices`]).
+    steady: bool,
     /// Per context bucket ([`context_bucket`]): target step time by rows (sequences x tokens
     /// per sequence), and draft pass time by sequences in the pass.
     buckets: Vec<Costs>,
@@ -323,6 +329,7 @@ impl DepthModel {
         Self {
             take_in,
             block: false,
+            steady: false,
             buckets: vec![Costs::default()],
             active: 0,
             current: None,
@@ -346,6 +353,19 @@ impl DepthModel {
         self
     }
 
+    /// For a MTP head on a meta backend with `--meta-co-init` (#1361): price its shapes from
+    /// their steady steps as a block drafter's ([`Self::record_step`]), its switch cost charged
+    /// once per depth change and its probes run two steps. There a step that runs another shape
+    /// than the step before initializes the step's graphs again (all of them, together), and on
+    /// two V100s with Gemma 4 31B a 4-row verify step right after 3-row ones took 25-60 ms
+    /// against 21.8 ms for the 3-row ones in a run. Priced at those, depth 3 (whose shape only
+    /// its probes ran) looked 37-39 ms dear and the policy stayed at depth 2: 2.41 tokens a
+    /// step against 2.79 without the flag on the same prompts.
+    pub fn steady_prices(mut self, on: bool) -> Self {
+        self.steady |= on;
+        self
+    }
+
     /// What one more row of `b` sequences' verify step costs on average up to depth `k`:
     /// `(V(b (1 + k)) - V(b)) / (b k)`, at least 0; `None` until both are known.
     pub fn added_row_ms(&self, b: usize, k: usize) -> Option<f64> {
@@ -363,6 +383,7 @@ impl DepthModel {
     pub fn block() -> Self {
         Self {
             block: true,
+            steady: true,
             ..Self::new(true)
         }
     }
@@ -373,6 +394,7 @@ impl DepthModel {
     pub fn block_holding() -> Self {
         Self {
             block: true,
+            steady: true,
             ..Self::new(false)
         }
     }
@@ -414,7 +436,7 @@ impl DepthModel {
     /// steady steps (those after a step of the same shape), and what its switch steps take more
     /// is kept apart ([`Self::switch_ms`]) and charged once per depth change ([`Self::choose`]).
     /// A MTP head ([`Self::new`]) prices every step as before (#1366: its 8-user policy relies
-    /// on probes staying dear).
+    /// on probes staying dear), unless [`Self::steady_prices`] asks for the block drafter's.
     pub fn record_step(&mut self, rows: usize, ms: f64) {
         if rows == 0 || !ms.is_finite() {
             return;
@@ -426,7 +448,7 @@ impl DepthModel {
             costs.step.resize(rows + 1, Mean::default());
         }
         costs.step[rows].add(ms);
-        if !self.block {
+        if !self.steady {
             return;
         }
         if costs.steady.len() <= rows {
@@ -445,7 +467,7 @@ impl DepthModel {
     /// block drafter its steady steps' average once it has one ([`Self::record_step`]), else
     /// (and for a MTP head) every step's.
     fn shape_ms(&self, c: &Costs, rows: usize) -> Option<f64> {
-        let steady = c.steady.get(rows).filter(|m| self.block && m.n > 0);
+        let steady = c.steady.get(rows).filter(|m| self.steady && m.n > 0);
         steady
             .or_else(|| c.step.get(rows).filter(|m| m.n > 0))
             .map(|m| m.ms)
@@ -464,7 +486,7 @@ impl DepthModel {
     /// step's for a MTP head.
     fn fill_mean(&self, rows: usize) -> Option<Mean> {
         let costs = &self.buckets[self.active];
-        if self.block {
+        if self.steady {
             if self.switched {
                 return None;
             }
@@ -674,7 +696,7 @@ impl DepthModel {
         // A block drafter pays a shape's switch cost once per depth change: spread over the
         // steps until the next probe, it is charged to every depth but the current one.
         let score = |k: usize| {
-            if !self.block || k == cur {
+            if !self.steady || k == cur {
                 return self.throughput(gains, k).unwrap_or(0.0);
             }
             let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();
@@ -719,7 +741,7 @@ impl DepthModel {
         // first measures the switch, the second the shape.
         if best > cur && k == best {
             self.retime = Some((k, b * (1 + k), false));
-        } else if self.block && k != best {
+        } else if self.steady && k != best {
             self.retime = Some((k, b * (1 + k), true));
         }
         k
@@ -730,7 +752,7 @@ impl DepthModel {
     /// step ([`Self::record_step`]).
     fn untimed(&self, rows: usize) -> bool {
         let costs = &self.buckets[self.active];
-        if self.block {
+        if self.steady {
             costs.steady.get(rows).is_none_or(|m| m.n == 0)
         } else {
             costs.step.get(rows).is_some_and(|m| m.n == 1)

@@ -2169,6 +2169,13 @@ impl Executor {
         self.model.hp.arch.mtp_shares_kv()
     }
 
+    /// Whether the last stage runs on a meta backend with `--meta-co-init`: a verify step of
+    /// another shape than the step before initializes the step's graphs again, so it costs far
+    /// more than one in a run ([`crate::spec::depth::DepthModel::steady_prices`]).
+    pub fn meta_co_init(&self) -> bool {
+        crate::ggml::co_init::on() && self.last().backend.is_meta()
+    }
+
     /// The width of the residual rows an MTP pass reads and returns.
     pub fn mtp_width(&self) -> usize {
         self.model.mtp_width()
