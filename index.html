@@ -122,8 +122,8 @@
 cd Legion
 CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120 = RTX 50, 70 = V100
 
-legion serve --model &lt;model.gguf|hf-dir&gt; --port 8090      # GGUF file or safetensors checkpoint
-legion top                                                  # live dashboard of the running server</code></pre>
+./target/release/legion serve --model &lt;model.gguf|hf-dir&gt; --port 8090# GGUF file or safetensors checkpoint
+./target/release/legion top                                          # live dashboard of the running server</code></pre>
     <p class="muted small">Then open <code>http://localhost:8090/</code> for the built-in web UI, or point any
     OpenAI- or Anthropic-compatible client at it. Build requirements and every flag are in the
     <a href="https://github.com/eelgaev/Legion#build">README</a> and

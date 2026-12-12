@@ -34,6 +34,8 @@
   *, *::before, *::after { box-sizing: border-box; }
 
   html { scroll-padding-top: 72px; }
+  /* The header wraps to two or three rows on narrow screens. */
+  @media (max-width: 600px) { html { scroll-padding-top: 150px; } }
 
   body {
     margin: 0;
@@ -402,7 +404,9 @@
 
     & .lab { font-size: 0.88rem; line-height: 1.3; & small { display: block; color: var(--muted); } }
     & .track { display: grid; gap: 3px; }
-    & .b { display: flex; align-items: center; gap: 8px; font: 0.8rem var(--mono); }
+    /* The bar's width is a share of its own track, the same width on every row; the value sits in a
+       fixed column after it, so a 100% bar and a 50% bar are on one scale. */
+    & .b { display: grid; grid-template-columns: minmax(0, 1fr) 10em; align-items: center; gap: 8px; font: 0.8rem var(--mono); }
     & .b i { display: block; height: 13px; border-radius: 3px; background: var(--bar-old); }
     & .b.after i { background: var(--accent); box-shadow: 0 0 8px var(--glow); }
     & .b.after span { font-weight: 700; }

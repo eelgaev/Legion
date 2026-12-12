@@ -45,7 +45,8 @@
   <main>
     <h1>Features</h1>
     <p class="lede">One binary: point <code>legion serve</code> at a GGUF file or a checkpoint directory. Everything below
-    comes with it; the defaults keep greedy output byte-identical, and anything that moves the output is an opt-in flag.</p>
+    comes with it. Speed changes keep greedy output byte-identical or come as opt-in flags, with a few documented
+    exceptions in the defaults.</p>
 
     <h2 id="formats">GGUF and safetensors, one engine</h2>
     <p>Most engines support one format or the other: llama.cpp runs GGUF, vLLM and SGLang run Hugging Face safetensors.
@@ -171,9 +172,13 @@
         <code>--tls-key</code>, a health check and Prometheus metrics.</p>
       </div>
       <div class="card">
-        <h3>Byte-identical defaults</h3>
-        <p>Every speed change ships with greedy output identical to before, or behind a flag with a measured quality
-        cost (KL and task scores), like the NVFP4 <a href="blog/2026-12-12-one-night-of-gains.html">fast set</a>.</p>
+        <h3>Output you can reproduce</h3>
+        <p>Nearly every speed change ships with greedy output identical to before it, or behind a flag with a measured quality
+        cost (KL and task scores), like the NVFP4 <a href="blog/2026-12-12-one-night-of-gains.html">fast set</a>.
+        A few defaults do move the bytes: prompts of 64+ tokens on sm_80+ run Legion's fused expert op
+        (<code>--moe-kernel graph</code> gives the earlier MMQ results), and a GB10 takes bigger prompt steps. The
+        <a href="https://github.com/eelgaev/Legion/blob/main/docs/serving.md#deterministic-output">serving guide</a>
+        lists what changes the bytes and how to pin them.</p>
       </div>
     </div>
 
