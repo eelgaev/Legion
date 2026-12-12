@@ -4864,6 +4864,7 @@ impl LmEngine {
         crate::model::qwen4::set_xn16_gpu(cc);
         crate::model::core::mmq_preq::set_gpu(cc_major);
         crate::model::core::mmq_ids::set_gpu(cc);
+        crate::model::core::mmid_group::set_gpu(cc);
         crate::model::core::nvfp4_once::set_gpu(cc);
         crate::model::core::nvfp4_mvq::set_gpu(cc);
         crate::model::qwen4::set_up_mix_gpu(cc_major, caps.map_or(0, |c| c.2));

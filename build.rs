@@ -311,6 +311,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/l2_prefetch.cu")
         .file("src/cuda/mmq_preq.cu")
         .file("src/cuda/mmq_ids.cu")
+        .file("src/cuda/mmid_group.cu")
         .file("src/cuda/hc_up_mix.cu")
         .file("src/cuda/hc_down.cu")
         .file("src/cuda/hc_mix16.cu")
