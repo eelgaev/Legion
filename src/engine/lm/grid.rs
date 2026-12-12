@@ -19,15 +19,64 @@
 //! small-step paths stop below it: the joined GEMMs at `--joined-prompt-min-tokens`, the BF16
 //! hc down projection at 2,048 tokens, the grouped expert mv kernel at 32 pairs per expert),
 //! so its tokens get the same bits beside the cells as alone. Without that kernel the router
-//! logits of prompt steps come from cuBLAS, whose algorithm follows the step's token count:
-//! folding would move the output, so the last part runs alone, as before.
+//! logits of prompt steps come from cuBLAS, whose algorithm follows the step's token count; on
+//! a grid those matmuls run once per cell and once for the last part
+//! ([`crate::model::core::router_cells`], #1375), each as a step of only its tokens runs it, so
+//! plain F32 / BF16 routers fold too ([`crate::model::core::Model::grid_router_miss`]). Other
+//! routers' last part runs alone, as before.
 
 /// The fewest tokens of a prompt's last part past the whole grid cells that the fold runs in
 /// their step: the shortest step that takes every big-step prompt kernel (the BF16 hc down
 /// projection starts at 2,048 tokens, the joined GEMMs at 1,024).
 pub const FOLD_MIN_TOKENS: usize = 2048;
 
-/// The fold's floor for [`grid_take_folded`]: [`FOLD_MIN_TOKENS`] where every MoE router of the
+/// The prompt step [`big_steps_default`] takes (`--max-batch-tokens` and `--prefill-chunk`), on
+/// a grid of [`super::MAX_BATCH_TOKENS_INTEGRATED`] tokens.
+pub const BIG_STEP: usize = 16384;
+
+/// Whether a model loaded with the serve defaults for its prompt steps
+/// ([`super::LmConfig::prompt_steps_auto`]) takes [`BIG_STEP`]-token steps on a grid of
+/// [`super::MAX_BATCH_TOKENS_INTEGRATED`] (#1375): a qwen4exp MoE model (`arch`, `n_expert`)
+/// on one integrated GPU (GB10), not split (`gpus` 1, `tp` 1) and not over machines
+/// (`remote`). A prompt alone in its steps then gets the 4,096-token steps' bits (the grid,
+/// [`crate::model::core::router_cells`] for the routers' cuBLAS matmuls), and each step reads
+/// every routed expert once for up to four times the tokens. A prompt's first chunk takes one
+/// cell ([`first_take`]). Qwen4-35B-A3B NVFP4 on one GB10: prefill +2-3% at 32K / 123K for
+/// ~9 GiB more step buffers.
+pub(crate) fn big_steps_default(
+    arch: Option<&str>,
+    n_expert: i64,
+    integrated: bool,
+    gpus: usize,
+    tp: usize,
+    remote: bool,
+) -> bool {
+    integrated && arch == Some("qwen4exp") && n_expert > 0 && gpus <= 1 && tp <= 1 && !remote
+}
+
+/// The most tokens a prompt's chunk takes of `take` (the step's room) with
+/// [`big_steps_default`]'s first-cell cap (`first_cell`, one grid cell; 0: none): a prompt's
+/// first chunk (not `stepped` yet) at most one cell, later ones `take`. The first step only
+/// waits for its own n-gram rows (a 16,384-token one waited for all of an 8K prompt's, read
+/// from the file, where 4,096-token steps read the rest while the first one computes); the
+/// cuts stay on the grid, so the bits are those of the grid's steps.
+pub(crate) fn first_take(take: usize, first_cell: usize, stepped: bool) -> usize {
+    if first_cell > 0 && !stepped {
+        take.min(first_cell)
+    } else {
+        take
+    }
+}
+
+/// The tokens a prompt's next chunk is read ahead for (its n-gram rows, its graph) after a
+/// chunk of `len` tokens: `len`, or with the first-cell cap (`first_cell` > 0) the step's
+/// prompt chunk `chunk` when it is longer (the first chunk took one cell, the next a whole
+/// step). Callers cap it at the prompt's end.
+pub(crate) fn next_chunk_len(len: usize, chunk: usize, first_cell: usize) -> usize {
+    if first_cell > 0 { len.max(chunk) } else { len }
+}
+
+/// The fold's floor for [`grid_take_folded`]:[`FOLD_MIN_TOKENS`] where every MoE router of the
 /// main pass runs on Legion's kernel (`legion_router`), else 0 (no fold: the grid alone).
 pub(crate) fn fold_min(legion_router: bool) -> usize {
     if legion_router { FOLD_MIN_TOKENS } else { 0 }
