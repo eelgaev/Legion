@@ -130,3 +130,53 @@ fn only_the_buffers_whose_container_switched_are_stale() {
     assert!(s.valid(VERIFY));
     assert!(s.valid(DRAFT));
 }
+
+#[test]
+fn pinned_verify_graphs_go_along_while_one_of_them_runs() {
+    // Two verify depths of one sequence (both target graphs), the head's take-in and draft.
+    const VERIFY4: u64 = 4;
+    let mut s = State::default();
+    for g in [VERIFY, VERIFY4, TAKE_IN, DRAFT] {
+        s.computed(Some((g, used(g))));
+    }
+    // Many steps at the first depth since VERIFY4 last ran: it is not active.
+    for _ in 0..ACTIVE {
+        s.computed(Some((VERIFY, used(VERIFY))));
+        s.computed(Some((DRAFT, used(DRAFT))));
+    }
+    s.co_at = s.computes;
+    assert!(!s.active(VERIFY4, s.co_at));
+    assert_eq!(s.companions(VERIFY, s.co_at), vec![DRAFT]);
+    s.pin(VERIFY);
+    s.pin(VERIFY4);
+    let mut c = s.companions(VERIFY, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![DRAFT, VERIFY4]);
+    // From the head's graph too, since a pinned one is active.
+    let mut c = s.companions(DRAFT, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![VERIFY, VERIFY4]);
+    // Valid ones are left as they are.
+    s.init(VERIFY4, resident(VERIFY4));
+    assert_eq!(s.companions(VERIFY, s.co_at), vec![DRAFT]);
+    s.forget(VERIFY4);
+    assert!(!s.pinned.contains(&VERIFY4));
+}
+
+#[test]
+fn pinned_graphs_stay_behind_when_none_of_them_runs() {
+    // Several sequences decoding: the one-sequence verify graphs are not dragged along.
+    const VERIFY4: u64 = 4;
+    const BATCH: u64 = 5;
+    let mut s = State::default();
+    s.computed(Some((VERIFY4, used(VERIFY))));
+    s.pin(VERIFY4);
+    for _ in 0..ACTIVE {
+        s.computed(Some((BATCH, used(VERIFY))));
+        s.computed(Some((DRAFT, used(DRAFT))));
+    }
+    s.co_at = s.computes;
+    let mut c = s.companions(BATCH, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![DRAFT]);
+}
