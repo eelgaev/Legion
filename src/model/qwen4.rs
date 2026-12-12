@@ -26,6 +26,7 @@
 pub mod hc;
 mod hc_chain;
 pub mod hc_down;
+pub mod hc_fp8;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
 mod hc_mix16;
@@ -1193,6 +1194,15 @@ impl Model {
         let hc = &self.qwen4().hc;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let scale = 1.0 / hc.n as f32;
+        // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies run the whole
+        // mixer after its norm on the FP8 copies of its down and up matrices, one op.
+        if lo.is_none()
+            && let Some(down) = self.mixer_twin(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.mixer_twin(&format!("{prefix}_up.weight"))
+            && hc_fp8::fits(down, up, xn, hc.n)
+        {
+            return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale));
+        }
         let lo = match lo {
             Some(lo) => hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?)),
             // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860), with

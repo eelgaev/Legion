@@ -2204,6 +2204,22 @@ impl Model {
             .then_some((codes, scale))
     }
 
+    /// `--hc-fp8` (#1375): the FP8 copy of the hyper-connection mixer matrix `name` (I8 codes
+    /// `[k, m]`, F32 row scales `[m]`, [`crate::hf::dense_fp8::takes_mixer`]) while the graph
+    /// being built reads the dense projections' copies, as [`Self::head_twin`]; `None` otherwise
+    /// or where the file has none: the BF16 matrix.
+    pub(crate) fn mixer_twin(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(name);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
     /// Which kernels run NVFP4 matmuls on CUDA ([`Nvfp4Mm`]); graphs built after this call use
     /// it.
     pub fn set_nvfp4_mm(&mut self, m: Nvfp4Mm) {
