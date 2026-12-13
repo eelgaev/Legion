@@ -1162,64 +1162,72 @@ fn one_sequences_climb_is_priced_at_the_measured_next_draft() {
 /// One cycle of one sequence at depth `k`: the choice, a verify step of its shape alone that
 /// took `step_ms`, and `ms` until the next choice.
 fn cycle(m: &mut DepthModel, k: usize, step_ms: f64, ms: f64) {
-    m.cycle_of = Some((m.active, k));
+    m.cycle_of = Some(k);
     m.record_step(1 + k, step_ms);
     m.record_cycle(ms);
 }
 
-/// A cycle counts only for the depth chosen, after a verify step of its shape alone.
+/// A cycle is timed only for the depth chosen, after a verify step of its shape alone, and
+/// what it takes more than the modelled step is the host's share of a step.
 #[test]
 fn a_cycle_is_timed_only_after_its_own_shape() {
     let mut m = DepthModel::new(true);
+    for (rows, ms) in [(1, 12.0), (2, 14.0), (3, 16.4)] {
+        steady(&mut m, rows, ms);
+    }
+    m.record_passes(1, 1, 1.0);
     m.one_sequence(1);
     assert_eq!(m.choose(&geo(0.7, 2), 2), FIRST_DEPTH);
     // The first step at a depth (a switch) is not timed, the next one at the same depth is.
     assert_eq!(m.cycle_of, None);
     let k = m.choose(&geo(0.7, 2), 2);
-    assert_eq!(m.cycle_of, (k == FIRST_DEPTH).then_some((0, k)));
+    assert_eq!(m.cycle_of, (k == FIRST_DEPTH).then_some(k));
     // No step, or another shape (a prompt chunk's step is not given to `record_step`).
-    m.record_cycle(20.0);
-    m.cycle_of = Some((0, 2));
+    m.record_cycle(30.0);
+    m.cycle_of = Some(2);
     m.record_step(2, 14.0);
-    m.record_cycle(20.0);
-    assert!(m.buckets[0].cycle.is_empty());
-    cycle(&mut m, 2, 16.0, 19.0);
-    assert_eq!(m.buckets[0].cycle[2].n, 1);
+    m.record_cycle(30.0);
+    assert_eq!(m.host.n, 0);
+    assert_eq!(m.solo_cost(2), m.step_cost(1, 2));
+    // 18.4 ms modelled at depth 2 (16.4 + 2 passes of 1.0), 20.4 timed.
+    cycle(&mut m, 2, 16.4, 20.4);
+    assert_eq!(m.host.n, 1);
+    assert!((m.solo_cost(2).unwrap() - 20.4).abs() < 1e-9);
+    assert!((m.solo_cost(1).unwrap() - 17.0).abs() < 1e-9);
     // Consumed: a second call without a choice adds nothing.
-    m.record_step(3, 16.0);
-    m.record_cycle(19.0);
-    assert_eq!(m.buckets[0].cycle[2].n, 1);
+    m.record_step(3, 16.4);
+    m.record_cycle(40.0);
+    assert_eq!(m.host.n, 1);
     // A batch's choice is not timed.
     m.choose(&[geo(0.7, 2)[0].clone(), geo(0.7, 2)[0].clone()], 2);
     assert_eq!(m.cycle_of, None);
 }
 
-/// One sequence's depth is priced from its whole cycles once both depths have two: the
-/// modelled costs leave out the host work around a step, the same at every depth, and price
-/// depth 1 too cheap (#1371: an AC922 with 2 GPUs sank to depth 1 on half of one user's
+/// One sequence's depth is priced with the host's share of a step its cycles measured: the
+/// modelled costs leave it out, it is about the same at every depth, and without it depth 1
+/// looked too cheap (#1371: an AC922 with 2 GPUs sank to depth 1 on half of one user's
 /// random-prompt steps, 3.6% slower).
 #[test]
-fn one_sequences_depth_is_priced_from_its_whole_cycles() {
-    let run = |cycles: bool| {
+fn one_sequences_depth_is_priced_with_the_hosts_share_of_a_step() {
+    let run = |host: bool| {
         let mut m = DepthModel::new(true);
         for (rows, ms) in [(1, 12.0), (2, 14.0), (3, 16.4)] {
             steady(&mut m, rows, ms);
         }
         m.record_passes(1, 1, 1.0);
-        if cycles {
-            for _ in 0..2 {
-                cycle(&mut m, 1, 14.0, 17.5);
-                cycle(&mut m, 2, 16.4, 18.7);
-            }
+        if host {
+            // 6 ms past the modelled 15.0 at depth 1.
+            cycle(&mut m, 1, 14.0, 21.0);
         }
-        // Modelled: 18.4 against 15.0 ms (1.23); cycles: 18.7 against 17.5 (1.07).
-        assert_eq!(m.solo_costs(2, 1).is_some_and(|(d, l)| d / l < 1.1), cycles);
+        // Modelled: 18.4 against 15.0 ms (1.23); with the host: 24.4 against 21.0 (1.16).
+        let (deep, less) = m.solo_costs(2, 1).unwrap();
+        assert_eq!(deep / less < 1.2, host);
         let chat = geo(0.7, 2);
         m.one_sequence(1);
         assert_eq!(m.choose(&chat, 2), FIRST_DEPTH);
-        // Chains gaining 1.12 times the tokens they would one draft shorter.
+        // Chains gaining 1.19 times the tokens they would one draft shorter.
         for i in 0..20 {
-            m.record_drafts(2, 2, &[], [2, 1, 1, 0][i % 4]);
+            m.record_drafts(2, 2, &[], [2, 2, 1, 1, 0][i % 5]);
         }
         m.choose(&chat, 2)
     };

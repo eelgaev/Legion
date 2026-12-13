@@ -297,9 +297,6 @@ struct Costs {
     /// its steady price ([`DepthModel::switch_ms`]).
     switch: Vec<Mean>,
     pass: Vec<Mean>,
-    /// MTP heads: by depth, the whole cycle of one sequence drafting alone, from one choice to
-    /// the next ([`DepthModel::record_cycle`]).
-    cycle: Vec<Mean>,
     /// By verify shape (rows), step time over the rows that carry drafts.
     fill: Vec<Fill>,
 }
@@ -458,14 +455,17 @@ pub struct DepthModel {
     /// Choices since a batch of several sequences last changed size or depth or probed up
     /// ([`Self::choose`]).
     since_up: usize,
-    /// A MTP head's last choice for one sequence (context bucket, depth), whose cycle the next
+    /// A MTP head's last choice for one sequence (its depth), whose cycle the next
     /// [`Self::record_cycle`] times, and the rows of the target step since then.
-    cycle_of: Option<(usize, usize)>,
+    cycle_of: Option<usize>,
     stepped: Option<usize>,
     /// The depth of the last choice for one sequence drafting alone.
     solo_last: Option<usize>,
     /// When [`Self::tick`] last ran.
     ticked: Option<Instant>,
+    /// What one sequence's whole cycle, from one choice to the next, took more than its
+    /// modelled step cost ([`Self::record_cycle`]).
+    host: Mean,
 }
 
 impl DepthModel {
@@ -498,6 +498,7 @@ impl DepthModel {
             cycle_of: None,
             stepped: None,
             solo_last: None,
+            host: Mean::default(),
             ticked: None,
         }
     }
@@ -899,7 +900,7 @@ impl DepthModel {
         // (far more under `--meta-co-init`), and a depth timed only on its probes looked dear.
         let solo = !self.block && gains.len() == 1;
         let same = solo && self.solo_last == Some(k);
-        self.cycle_of = same.then_some((self.active, k));
+        self.cycle_of = same.then_some(k);
         self.solo_last = solo.then_some(k);
         k
     }
@@ -918,38 +919,42 @@ impl DepthModel {
     /// `ms` passed since the last [`Self::choose`]: for one sequence drafting alone under a MTP
     /// head, the whole cycle of the depth chosen there (its draft passes, the verify step, and
     /// the host work around them), if a verify step of that depth's shape alone ran in between
-    /// ([`Self::record_step`]; a step with a prompt chunk is not timed).
+    /// ([`Self::record_step`]; a step with a prompt chunk is not timed). What it took more than
+    /// the modelled cost of that depth ([`Self::step_cost`]; at least 0, at most that cost) is
+    /// averaged as the host's share of a step ([`Self::solo_cost`]).
     pub fn record_cycle(&mut self, ms: f64) {
         let stepped = self.stepped.take();
-        let Some((bucket, k)) = self.cycle_of.take() else {
+        let Some(k) = self.cycle_of.take() else {
             return;
         };
-        if stepped != Some(1 + k) || !ms.is_finite() || ms <= 0.0 {
+        if stepped != Some(1 + k) || !ms.is_finite() {
             return;
         }
-        let Some(costs) = self.buckets.get_mut(bucket) else {
-            return;
-        };
-        if costs.cycle.len() <= k {
-            costs.cycle.resize(k + 1, Mean::default());
+        if let Some(model) = self.step_cost(1, k) {
+            self.host.follow((ms - model).clamp(0.0, model));
         }
-        costs.cycle[k].add(ms);
     }
 
-    /// What one sequence's steps at depths `deep` and `less` cost: their measured cycles
-    /// ([`Self::record_cycle`]) where both have at least two (past a graph build), in the
-    /// active bucket or the nearest one that has both, else the modelled step costs
-    /// ([`Self::step_cost`]) of both. The model leaves out what a step costs the host around
-    /// the verify step and the draft passes, the same at every depth, so it prices a shallow
-    /// step too cheap next to a deep one: on an AC922 with 2 GPUs and Qwen4-35B-A3B Q4_K_M,
-    /// one user's random-prompt steps were modelled at 18.9 ms (depth 2) against 16.0 (depth 1),
-    /// a 1.18 ratio, and ran 19.4 against 16.9 (1.15), where depth 2 gained 1.19 times the
-    /// tokens of depth 1 on the same chains; priced on the model, the depth sank to 1 on half
-    /// the steps (main: a fifth) and decoded 3.6% slower (#1371).
+    /// What one sequence's step at depth `k` costs: its modelled cost ([`Self::step_cost`])
+    /// and, for a MTP head, the host's share of a step measured on its whole cycles
+    /// ([`Self::record_cycle`]). The model leaves that share out, and it is about the same at
+    /// every depth, so the model prices a shallow step too cheap next to a deep one: on an
+    /// AC922 with 2 GPUs and Qwen4-35B-A3B Q4_K_M, one user's random-prompt steps were modelled
+    /// at 18.9 ms (depth 2) against 16.0 (depth 1), a 1.18 ratio, and ran 19.4 against 16.9
+    /// (1.15), where depth 2 gained 1.19 times the tokens of depth 1 on the same chains; priced
+    /// on the model, the depth sank to 1 on half the steps (main: a fifth), 3.6% slower (#1371).
+    fn solo_cost(&self, k: usize) -> Option<f64> {
+        let host = if self.block || self.host.n == 0 {
+            0.0
+        } else {
+            self.host.ms
+        };
+        Some(self.step_cost(1, k)? + host)
+    }
+
+    /// [`Self::solo_cost`] of depths `deep` and `less`.
     fn solo_costs(&self, deep: usize, less: usize) -> Option<(f64, f64)> {
-        let timed = |c: &Costs, k: usize| c.cycle.get(k).filter(|m| m.n >= 2).map(|m| m.ms);
-        self.nearest(|c| Some((timed(c, deep)?, timed(c, less)?)))
-            .or_else(|| Some((self.step_cost(1, deep)?, self.step_cost(1, less)?)))
+        Some((self.solo_cost(deep)?, self.solo_cost(less)?))
     }
 
     /// How often draft `j` of the sequence drafting alone was accepted where every draft
@@ -1000,14 +1005,21 @@ impl DepthModel {
         };
         // A block drafter pays a shape's switch cost once per depth change: spread over the
         // steps until the next probe, it is charged to every depth but the current one.
+        // One sequence under a MTP head: each depth also pays the host's share of a step
+        // ([`Self::solo_cost`]).
         let score = |k: usize| {
-            if !self.steady || k == cur {
-                return self.throughput(gains, k).unwrap_or(0.0);
-            }
             let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();
-            let charge = self.switch_ms(b * (1 + k)) / PROBE_EVERY as f64;
-            self.step_cost(b, k)
-                .map_or(0.0, |ms| tokens / (ms + charge))
+            let cost = if b == 1 {
+                self.solo_cost(k)
+            } else {
+                self.step_cost(b, k)
+            };
+            let charge = if !self.steady || k == cur {
+                0.0
+            } else {
+                self.switch_ms(b * (1 + k)) / PROBE_EVERY as f64
+            };
+            cost.map_or(0.0, |ms| tokens / (ms + charge))
         };
         let top = (0..=k_max)
             .max_by(|&x, &y| score(x).total_cmp(&score(y)))
