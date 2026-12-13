@@ -1,6 +1,6 @@
 use super::{
-    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fold_min, grid_take,
-    grid_take_folded, next_chunk_len, router_miss,
+    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fitting_big_step, fold_min,
+    grid_take, grid_take_folded, next_chunk_len, router_miss,
 };
 
 /// The chunk ends of a `prompt`-token prompt in steps of `step` tokens on `grid`, folding last
@@ -212,6 +212,32 @@ fn big_steps_default_only_for_a_qwen4exp_moe_alone_on_an_integrated_gpu() {
     assert!(!big_steps_default(q, 256, true, 2, 1, false));
     assert!(!big_steps_default(q, 256, true, 1, 2, false));
     assert!(!big_steps_default(q, 256, true, 1, 1, true));
+}
+
+#[test]
+fn big_steps_shrink_on_the_grid_until_the_pool_fits() {
+    let cell = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    // Everything fits: the big step.
+    assert_eq!(fitting_big_step(BIG_STEP, cell, |_| true), Some(BIG_STEP));
+    // Up to 12,288 fits (Flash-Next NVFP4 beside a 262,144-token pool): one cell less.
+    assert_eq!(
+        fitting_big_step(BIG_STEP, cell, |s| s <= 12288),
+        Some(12288)
+    );
+    assert_eq!(fitting_big_step(BIG_STEP, cell, |s| s <= 8192), Some(8192));
+    // Not even two cells: the default steps.
+    assert_eq!(fitting_big_step(BIG_STEP, cell, |s| s <= cell), None);
+    assert_eq!(fitting_big_step(BIG_STEP, cell, |_| false), None);
+    // Only whole cells are tried, largest first.
+    let tried = std::cell::RefCell::new(Vec::new());
+    fitting_big_step(BIG_STEP, cell, |s| {
+        tried.borrow_mut().push(s);
+        false
+    });
+    assert_eq!(*tried.borrow(), vec![16384, 12288, 8192]);
+    // No grid: the big step or nothing.
+    assert_eq!(fitting_big_step(BIG_STEP, 0, |_| true), Some(BIG_STEP));
+    assert_eq!(fitting_big_step(BIG_STEP, 0, |_| false), None);
 }
 
 #[test]

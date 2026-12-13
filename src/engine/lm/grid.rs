@@ -54,6 +54,30 @@ pub(crate) fn big_steps_default(
     integrated && arch == Some("qwen4exp") && n_expert > 0 && gpus <= 1 && tp <= 1 && !remote
 }
 
+/// The prompt step [`big_steps_default`]'s load keeps when its KV pool must fit beside the
+/// step buffers (#1183): `big`, else the next whole multiple of `cell` down for which `fits`
+/// (the pool fits beside one kept prompt graph's buffer at that step), down to two cells.
+/// `None` when none fits: the load then takes the default steps of one `cell` with no grid,
+/// as without the big steps. Qwen3.8-Flash-Next NVFP4 beside a 262,144-token pool on one GB10
+/// fits 12,288-token steps, not 16,384.
+pub(crate) fn fitting_big_step(
+    big: usize,
+    cell: usize,
+    fits: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if cell == 0 {
+        return fits(big).then_some(big);
+    }
+    let mut step = big / cell * cell;
+    while step >= 2 * cell {
+        if fits(step) {
+            return Some(step);
+        }
+        step -= cell;
+    }
+    None
+}
+
 /// The most tokens a prompt's chunk takes of `take` (the step's room) with
 /// [`big_steps_default`]'s first-cell cap (`first_cell`, one grid cell; 0: none): a prompt's
 /// first chunk (not `stepped` yet) at most one cell, later ones `take`. The first step only
