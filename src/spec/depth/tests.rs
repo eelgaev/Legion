@@ -1189,11 +1189,16 @@ fn a_cycle_is_timed_only_after_its_own_shape() {
     m.record_cycle(30.0);
     assert_eq!(m.host.n, 0);
     assert_eq!(m.solo_cost(2), m.step_cost(1, 2));
-    // 18.4 ms modelled at depth 2 (16.4 + 2 passes of 1.0), 20.4 timed.
+    // 18.4 ms modelled at depth 2 (16.4 + 2 passes of 1.0), 20.4 timed after a step of its shape.
+    m.record_step(3, 16.4);
     cycle(&mut m, 2, 16.4, 20.4);
     assert_eq!(m.host.n, 1);
     assert!((m.solo_cost(2).unwrap() - 20.4).abs() < 1e-9);
     assert!((m.solo_cost(1).unwrap() - 17.0).abs() < 1e-9);
+    // A step of the chosen shape right after another shape (a switch) is not timed.
+    m.record_step(2, 14.0);
+    cycle(&mut m, 2, 16.4, 40.0);
+    assert_eq!(m.host.n, 1);
     // Consumed: a second call without a choice adds nothing.
     m.record_step(3, 16.4);
     m.record_cycle(40.0);
@@ -1216,7 +1221,8 @@ fn one_sequences_depth_is_priced_with_the_hosts_share_of_a_step() {
         }
         m.record_passes(1, 1, 1.0);
         if host {
-            // 6 ms past the modelled 15.0 at depth 1.
+            // 6 ms past the modelled 15.0 at depth 1, after a step of its shape.
+            m.record_step(2, 14.0);
             cycle(&mut m, 1, 14.0, 21.0);
         }
         // Modelled: 18.4 against 15.0 ms (1.23); with the host: 24.4 against 21.0 (1.16).

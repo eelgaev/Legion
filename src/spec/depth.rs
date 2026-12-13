@@ -919,7 +919,9 @@ impl DepthModel {
     /// `ms` passed since the last [`Self::choose`]: for one sequence drafting alone under a MTP
     /// head, the whole cycle of the depth chosen there (its draft passes, the verify step, and
     /// the host work around them), if a verify step of that depth's shape alone ran in between
-    /// ([`Self::record_step`]; a step with a prompt chunk is not timed). What it took more than
+    /// ([`Self::record_step`]; a step with a prompt chunk is not timed) and ran the shape of the
+    /// step before it (a switch re-plans the graph: with `--spec-pad-longest` a cap repeated
+    /// over a 2-row and then a 4-row step is not one). What it took more than
     /// the modelled cost of that depth ([`Self::step_cost`]; at least 0, at most that cost) is
     /// averaged as the host's share of a step ([`Self::solo_cost`]).
     pub fn record_cycle(&mut self, ms: f64) {
@@ -927,7 +929,7 @@ impl DepthModel {
         let Some(k) = self.cycle_of.take() else {
             return;
         };
-        if stepped != Some(1 + k) || !ms.is_finite() {
+        if stepped != Some(1 + k) || self.switched || !ms.is_finite() {
             return;
         }
         if let Some(model) = self.step_cost(1, k) {
