@@ -9950,6 +9950,8 @@ impl Worker {
             // Decoding groups in flight over two machines (#560): no drafts ([`groups_drafts`]).
             let piped_remote = self.exec.has_remote() && self.exec.pipe_in_flight() > 0;
             let chosen = self.depth.as_mut().map(|d| {
+                // One sequence's whole cycle at the depth chosen last ([`DepthModel::tick`]).
+                d.tick(Instant::now());
                 if crate::spec::adaptive::cost_model_gated(draft_batch, &self.spec_config)
                     || !groups_drafts(piped_remote)
                 {
