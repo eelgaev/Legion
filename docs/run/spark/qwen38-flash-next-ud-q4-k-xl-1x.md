@@ -27,7 +27,8 @@ legion serve \
 ## What each flag does
 
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
-- `--ctx-size` (`131072`): Maximum tokens per sequence (prompt plus output). The full native 262,144 does not fit next to the weights on one Spark (the server stops at start: room for about 241,000 tokens). The KV cache is shared, so short requests do not reserve it.
+- `--ctx-size` (`131072`): Maximum tokens per sequence (prompt plus output). The full native 262,144 does not fit next to the weights on one Spark (the server stops at start: room for 227,648 tokens with this command and the default `--uma-free-gib`, main a3057544). The KV cache is shared, so short requests do not reserve it.
+  Long prompts heat the GB10: a single ~225K prompt takes it from 40 C to 77-81 C in about 2 minutes, so rest between long prompts.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `--spec` (`mtp`): Speculative decoding drafter. `mtp` uses the model's own multi-token-prediction head to draft tokens that one verify step then checks, which raises decode speed without changing greedy output.
 - `--spec-draft` (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`): The MTP head's weights, for models whose main GGUF does not include it (the `mtp-*.gguf` file in the same Hugging Face repo).

@@ -189,7 +189,7 @@ pub struct Switches {
     /// The W8A8 FP8 prompt GEMMs' staggered first wave on the wide tile
     /// ([`crate::model::fp8::set_wide_stagger`]; on by default).
     pub fp8_wide_stagger: Option<bool>,
-    /// W8A8 FP8 prompt matmuls on the Hopper wgmma GEMM, untested on hardware
+    /// W8A8 FP8 and dense BF16 prompt matmuls on the Hopper wgmma GEMM, untested on hardware
     /// ([`crate::model::wgmma_gemm::set_enabled`]).
     pub hopper_gemm: Option<bool>,
     /// Paged attention prefill on the Hopper wgmma kernel, untested on hardware
@@ -237,6 +237,13 @@ pub struct Switches {
     /// The routed experts' down matmul of prompt steps storing BF16 per-pair rows
     /// ([`crate::model::nvfp4_mm::set_expert_rows_bf16`]; off by default).
     pub nvfp4_expert_rows_bf16: Option<bool>,
+    /// The routed experts' W4A4 GEMMs of prompt steps on activation-stationary token tiles
+    /// ([`crate::model::nvfp4_a4::set_expert_stationary`]; off by default).
+    pub nvfp4_a4_expert_stationary: Option<bool>,
+    /// The routed experts' fused gate/up W4A4 GEMMs of prompt steps on 32-pair
+    /// activation-stationary token tiles, quantizing BF16 rows for the down GEMM
+    /// ([`crate::model::nvfp4_a4::set_gateup_stationary`]; off by default).
+    pub nvfp4_a4_gateup_stationary: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -276,9 +283,6 @@ pub struct Switches {
     /// Small ggml node chains as Legion ops after allocation, with ggml's bits
     /// ([`crate::model::core::set_node_fuse`]; on by default).
     pub node_fuse: Option<bool>,
-    /// A MoE layer's fused weighted sum and shared-expert gate as one op
-    /// ([`crate::model::core::node_fuse::set_tail`]; off by default).
-    pub node_fuse_tail: Option<bool>,
     /// How the fused MoE op keeps per-pair outputs ([`PairOut::set_default`]).
     pub moe_pair_out: Option<PairOut>,
     /// The fused MoE op's GEMMs on sm_80+ staging weight rows through shared memory with
@@ -310,9 +314,6 @@ pub struct Switches {
     pub expert_mv_max_tokens: Option<usize>,
     /// Gate and up in one expert matvec ([`crate::model::core::expert_mv::set_glu`]).
     pub expert_mv_glu: Option<bool>,
-    /// A MoE layer's SwiGLU and down ops in one launch
-    /// ([`crate::model::core::expert_mv::set_glu_down`]); `None` is automatic.
-    pub expert_mv_glu_down: Option<bool>,
     /// The tile kernel's dot products ([`crate::model::core::expert_mv::set_dot`]).
     pub expert_mv_dot: Option<crate::model::core::expert_mv::Dot>,
     /// Tiles per CTA of the tile kernel, pipelined
@@ -348,6 +349,9 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
+    /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
+    pub qsa_attn_pass: Option<i32>,
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
@@ -406,9 +410,16 @@ pub struct Switches {
     /// Q4_K / Q5_1 expert matmuls of 9-63 tokens on Legion's kernel with MMQ's bits
     /// ([`crate::model::core::set_mmq_ids`]).
     pub mmq_ids: Option<bool>,
+    /// Q4_K / Q5_K / Q6_K expert matmuls of 64+ token steps on a V100 grouped into a few
+    /// launches with ggml's per-expert bits ([`crate::model::core::set_mmid_group`]).
+    pub mmid_group: Option<bool>,
     /// NVFP4 expert matmuls of 2-8 tokens reading each routed expert once, with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_once`]).
     pub nvfp4_once: Option<bool>,
+    /// NVFP4 expert matmuls of one token on Legion's kernels with ggml's MMVQ bits for every
+    /// row length (`true`) or none (`false`); unset: the rows that fill the kernel's warps
+    /// (#1241, [`crate::model::core::set_nvfp4_mv1`]).
+    pub nvfp4_mv1: Option<bool>,
     /// NVFP4 dense matmuls of 5-8 tokens on Legion's tensor-core op with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_mvq`]).
     pub nvfp4_mvq: Option<bool>,
@@ -461,6 +472,9 @@ pub struct Switches {
     /// qwen4exp's mixer scale+SiLU, combine and grouped norm on a GPU as Legion's kernels
     /// instead of ggml-cuda's ops ([`crate::model::qwen4::set_hc_chain`], on by default).
     pub hc_chain: Option<bool>,
+    /// qwen4exp's mixer inject matmul of 2-8 token steps as Legion's kernel
+    /// ([`crate::model::qwen4::set_hc_inject_mv`], opt-in).
+    pub hc_inject_mv: Option<bool>,
     /// qwen4exp's mixer gated mix on a GPU as Legion's kernel instead of ggml-cuda's hc_pre
     /// ([`crate::model::qwen4::set_hc_pre`]).
     pub hc_pre: Option<bool>,
@@ -510,6 +524,10 @@ pub struct Switches {
     /// ([`crate::model::core::stage_ops::set_commit_capture`]; off by default,
     /// `--commit-capture`).
     pub commit_capture: Option<bool>,
+    /// On a meta device, kept graphs initialized again only when their per-device tensors
+    /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
+    /// off by default, `--meta-co-init`).
+    pub meta_co_init: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -604,6 +622,12 @@ pub struct Switches {
     /// MTP take-in passes order their sequences by rows
     /// ([`crate::engine::lm::set_mtp_take_in_sorted`]; on by default).
     pub mtp_take_in_sort: Option<bool>,
+    /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
+    /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
+    pub mtp_take_in_now: Option<bool>,
+    /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
+    /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
+    pub mtp_in_ggml: Option<bool>,
     /// qwen4exp's decode and verify pool padding in steps
     /// ([`crate::model::qwen4::set_step_pool_steps`]; 0, the default: off).
     pub qsa_pool_pad_steps: Option<usize>,
@@ -704,6 +728,7 @@ impl Switches {
             self.cluster_select,
             crate::model::cluster_select::set_cluster_select,
         );
+        set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
         set(self.dense_mv_split, crate::model::dense_mv::set_split);
@@ -794,6 +819,14 @@ impl Switches {
             crate::model::nvfp4_mm::set_expert_rows_bf16,
         );
         set(
+            self.nvfp4_a4_expert_stationary,
+            crate::model::nvfp4_a4::set_expert_stationary,
+        );
+        set(
+            self.nvfp4_a4_gateup_stationary,
+            crate::model::nvfp4_a4::set_gateup_stationary,
+        );
+        set(
             self.moe_pad_remap,
             crate::model::core::pad_rows::set_pad_remap,
         );
@@ -828,7 +861,6 @@ impl Switches {
         set(self.shexp_gate, core::set_shexp_gate);
         set(self.decode_fuse, core::set_decode_fuse);
         set(self.node_fuse, core::set_node_fuse);
-        set(self.node_fuse_tail, core::node_fuse::set_tail);
         crate::ggml::post_alloc::set_order(crate::tp_net::seq_par::order_pass);
         crate::ggml::post_alloc::set_rewrite(core::node_fuse::rewrite);
         crate::ggml::post_alloc::set_relayout(core::node_fuse::fold::RELAYOUT);
@@ -855,7 +887,6 @@ impl Switches {
             expert_mv::set_max_tokens(n);
         }
         set(self.expert_mv_glu, expert_mv::set_glu);
-        set(self.expert_mv_glu_down, expert_mv::set_glu_down);
         if let Some(d) = self.expert_mv_dot {
             expert_mv::set_dot(d);
         }
@@ -877,6 +908,9 @@ impl Switches {
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
+        if let Some(n) = self.qsa_attn_pass {
+            qsa_attn::set_pass_positions(n);
+        }
         set(self.qsa_pick_all, qsa_attn::set_pick_all);
         set(self.hc_mix, qwen4::hc::set_mix_op);
         set(self.hc_mix_bf16, qwen4::hc::set_mix_bf16);
@@ -901,7 +935,9 @@ impl Switches {
         set(self.hc_xn16, qwen4::set_xn16);
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
+        set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
+        set(self.nvfp4_mv1, core::set_nvfp4_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
         set(self.q8_mmq, crate::model::q8_mmq::set_q8_mmq);
         set(self.q8_mmq_stream, |on| {
@@ -923,6 +959,7 @@ impl Switches {
         set(self.hc_mix16, qwen4::set_mix16);
         set(self.hc_mix_rebuild_bf16, qwen4::set_mix_rebuild_bf16);
         set(self.hc_chain, qwen4::set_hc_chain);
+        set(self.hc_inject_mv, qwen4::set_hc_inject_mv);
         set(self.hc_pre, qwen4::set_hc_pre);
         set(self.gate_q8, core::set_gate_q8);
         set(self.gate_norm, core::set_gate_norm);
@@ -994,6 +1031,12 @@ impl Switches {
         }
         if let Some(on) = self.mtp_take_in_sort {
             crate::engine::lm::set_mtp_take_in_sorted(on);
+        }
+        if let Some(on) = self.mtp_take_in_now {
+            crate::engine::lm::set_mtp_take_in_now(on);
+        }
+        if let Some(on) = self.mtp_in_ggml {
+            crate::model::qwen4::mtp_in::set_ggml_chain(on);
         }
         if let Some(n) = self.qsa_pool_pad_steps {
             qwen4::set_step_pool_steps(n);

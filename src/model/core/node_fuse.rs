@@ -11,8 +11,10 @@
 //! - A MoE layer's weighted expert sum that ggml-cuda runs unfused (the `mul` by the router
 //!   weights and an add per expert: ten kernels for ten experts) runs as one op that rounds the
 //!   same way ([`MOE_SUM_GATE`]), with the shared expert's gate (`sigmoid`, `mul`, `add`) added
-//!   in the same kernel where the inputs' memory allows. The sums ggml-cuda fuses stay its own.
-//! - The shared expert's gate behind a sum ggml-cuda fuses: one op instead of three kernels.
+//!   in the same kernel where the inputs' memory allows.
+//! - A sum ggml-cuda fuses and its shared expert's gate: one op in the fused sum's rounding (the
+//!   first product, then one FMA per expert) where the experts' rows are still there at the
+//!   gate's add (#1371); otherwise the gate alone, one op instead of three kernels.
 //! - Where qwen4exp's next hyper-connection norm (the rebuilt BF16-xn form of prompt steps on an
 //!   sm_80+ GPU) is the only reader of a MoE tail's output (the weighted sum and the shared
 //!   expert's gate), the norm makes those values itself from the tail's inputs, rounded as the
@@ -114,17 +116,6 @@ pub fn set_node_fuse(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
-/// Whether a MoE layer's weighted sum that ggml-cuda fuses (one FMA per expert) and its shared
-/// expert's gate run as one op in the graphs allocated from now on ([`MOE_SUM_GATE`]'s fused-sum
-/// form, `legion serve --node-fuse-tail`, #1371), instead of ggml's sum kernel and the gate op:
-/// the same roundings, one launch fewer per MoE layer. Off by default.
-static TAIL: AtomicBool = AtomicBool::new(false);
-
-/// See [`TAIL`].
-pub fn set_tail(on: bool) {
-    TAIL.store(on, Ordering::Relaxed);
-}
-
 /// What one rewrite did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -136,6 +127,8 @@ pub(crate) struct Counts {
     pub sum: usize,
     /// Gates alone (behind a sum ggml-cuda fuses, or one done alone).
     pub gate: usize,
+    /// Sums ggml-cuda fuses with their gate as one op in the fused sum's rounding (#1371).
+    pub fused_gate: usize,
     /// Expert id remaps.
     pub remap: usize,
     /// BF16 hyper-connection mixes writing their cast to BF16 themselves.
@@ -250,6 +243,7 @@ unsafe fn fuse(graph: *mut ffi::ggml_cgraph) {
             weighted_gate = c.weighted_gate,
             sum = c.sum,
             gate = c.gate,
+            fused_gate = c.fused_gate,
             remap = c.remap,
             mix_cast = c.mix_cast,
             mix_f32_skipped = c.mix_f32_skipped,
@@ -876,21 +870,13 @@ impl Graph {
         k: usize,
         gate: Option<(Node, Node)>,
         none: &[usize],
-        fma: bool,
     ) {
         let mut srcs = vec![x];
         srcs.extend(w);
         if let Some((sh, g)) = gate {
             srcs.extend([sh, g]);
         }
-        // The fused-sum form ([`TAIL`]): the weights and the gate are there.
-        let fma = i32::from(w.is_some() && gate.is_some() && fma);
-        let params = [
-            i32::from(w.is_some()),
-            i32::from(gate.is_some()),
-            k as i32,
-            fma,
-        ];
+        let params = [i32::from(w.is_some()), i32::from(gate.is_some()), k as i32];
         // SAFETY: the caller's.
         unsafe { make_external(self.nodes[at], &MOE_SUM_GATE, &srcs, &params) };
         for &i in none {
@@ -921,6 +907,37 @@ impl Graph {
             let sum_internal = adds[..adds.len() - 1]
                 .iter()
                 .all(|&i| self.only_read_by(self.nodes[i], &adds));
+            // A sum ggml-cuda fuses and its gate (#1371): one op at the gate's add in the fused
+            // sum's rounding (the first product, then one FMA per expert, as ggml-cuda's
+            // moe_weighted_reduction_f32), where the experts' rows are still there; the sum is
+            // no longer written and read back, and a launch per layer goes.
+            if fused
+                && sum_internal
+                && self.only_read_by(m, &adds)
+                && let Some(gt) = &gate
+                && self.only_read_by(last, &[gt.add])
+            {
+                let out = self.nodes[gt.add];
+                let mut skip = adds.clone();
+                skip.push(s.at);
+                skip.extend(&gt.chain);
+                let all = [
+                    (s.experts, false),
+                    (s.weights, false),
+                    (gt.sh, true),
+                    (gt.g, false),
+                ];
+                if self.may_read_at(gt.add, out, &all, &skip) {
+                    let srcs = [s.experts, s.weights, gt.sh, gt.g];
+                    make_external(out, &MOE_SUM_GATE, &srcs, &[1, 1, s.k as i32, 1]);
+                    for &i in &skip {
+                        (*self.nodes[i]).op = ffi::ggml_op_GGML_OP_NONE;
+                        self.none[i] = true;
+                    }
+                    c.fused_gate += 1;
+                    return;
+                }
+            }
             if !fused && sum_internal && self.only_read_by(m, &adds) {
                 if let Some(gt) = &gate {
                     let out = self.nodes[gt.add];
@@ -939,15 +956,7 @@ impl Graph {
                         let mut none = skip.clone();
                         none.sort_unstable();
                         let gate = Some((gt.sh, gt.g));
-                        self.make_sum_gate(
-                            gt.add,
-                            s.experts,
-                            Some(s.weights),
-                            s.k,
-                            gate,
-                            &none,
-                            false,
-                        );
+                        self.make_sum_gate(gt.add, s.experts, Some(s.weights), s.k, gate, &none);
                         c.sum_gate += 1;
                         return;
                     }
@@ -958,7 +967,7 @@ impl Graph {
                     if self.only_read_by(last, &[gt.add])
                         && self.may_read_at(gt.add, out, &weighted, &skip)
                     {
-                        self.make_sum_gate(gt.add, m, None, s.k, Some((gt.sh, gt.g)), &skip, false);
+                        self.make_sum_gate(gt.add, m, None, s.k, Some((gt.sh, gt.g)), &skip);
                         c.weighted_gate += 1;
                         return;
                     }
@@ -966,36 +975,8 @@ impl Graph {
                 // The adds alone, at the last (the mul's output is still allocated there).
                 let none: Vec<usize> = adds[..adds.len() - 1].to_vec();
                 if self.may_read_at(s.last, last, &[(m, false)], &none) {
-                    self.make_sum_gate(s.last, m, None, s.k, None, &none, false);
+                    self.make_sum_gate(s.last, m, None, s.k, None, &none);
                     c.sum += 1;
-                }
-            }
-            // A sum ggml-cuda fuses and its gate as one op ([`TAIL`]): the mul, the adds and the
-            // gate's nodes go, the op reading the experts' outputs and the weights at the gate's
-            // add, rounding as ggml-cuda's fused kernel and the gate's nodes do.
-            if fused
-                && TAIL.load(Ordering::Relaxed)
-                && sum_internal
-                && self.only_read_by(m, &adds)
-                && let Some(gt) = &gate
-            {
-                let out = self.nodes[gt.add];
-                let mut none = adds.clone();
-                none.push(s.at);
-                none.extend(&gt.chain);
-                let all = [
-                    (s.experts, false),
-                    (s.weights, false),
-                    (gt.sh, true),
-                    (gt.g, false),
-                ];
-                if self.only_read_by(last, &[gt.add]) && self.may_read_at(gt.add, out, &all, &none)
-                {
-                    none.sort_unstable();
-                    let g = Some((gt.sh, gt.g));
-                    self.make_sum_gate(gt.add, s.experts, Some(s.weights), s.k, g, &none, true);
-                    c.sum_gate += 1;
-                    return;
                 }
             }
             // The gate alone, reading the sum (ggml's, or the op's just made).
@@ -1005,15 +986,7 @@ impl Graph {
                 let out = self.nodes[gt.add];
                 let inputs = [(last, true), (gt.sh, true), (gt.g, false)];
                 if self.may_read_at(gt.add, out, &inputs, &gt.chain) {
-                    self.make_sum_gate(
-                        gt.add,
-                        last,
-                        None,
-                        1,
-                        Some((gt.sh, gt.g)),
-                        &gt.chain,
-                        false,
-                    );
+                    self.make_sum_gate(gt.add, last, None, 1, Some((gt.sh, gt.g)), &gt.chain);
                     c.gate += 1;
                 }
             }

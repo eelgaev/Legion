@@ -6,6 +6,13 @@ fn geo(a: f32, k_max: usize) -> Vec<Vec<f32>> {
     vec![(0..=k_max).map(|k| geometric_gain(a, k)).collect()]
 }
 
+/// A shape timed twice at `ms` (past its graph-building first step, which the policy times
+/// again before it moves on).
+fn steady(m: &mut DepthModel, rows: usize, ms: f64) {
+    m.record_step(rows, ms);
+    m.record_step(rows, ms);
+}
+
 #[test]
 fn unmeasured_rows_are_interpolated_or_held() {
     let mut m = DepthModel::new(false);
@@ -43,7 +50,7 @@ fn first_choice_is_moderate_then_follows_costs() {
     assert_eq!(m.choose(&geo(0.8, 0), 0), 0);
     // A flat verify step and cheap passes: as deep as allowed, one step up per choice.
     for r in 1..=9 {
-        m.record_step(r, 80.0);
+        steady(&mut m, r, 80.0);
     }
     m.record_passes(1, 1, 1.0);
     let climb: Vec<usize> = (0..8).map(|_| m.choose(&geo(0.9, 8), 8)).collect();
@@ -52,10 +59,37 @@ fn first_choice_is_moderate_then_follows_costs() {
     let mut m = DepthModel::new(false);
     m.choose(&geo(0.5, 4), 4);
     for r in 1..=5 {
-        m.record_step(r, 10.0 * r as f64);
+        steady(&mut m, r, 10.0 * r as f64);
     }
     m.record_passes(1, 1, 1.0);
     assert_eq!(m.choose(&geo(0.5, 4), 4), 0);
+}
+
+/// A fresh server (#1366, GB10 timings at 8K): each shape's first step builds its graph, so a
+/// depth timed once is chosen once more before the policy moves on, and the climb compares
+/// steady costs instead of build timings.
+#[test]
+fn a_shape_timed_once_is_timed_again_before_moving_on() {
+    let gains = geo(0.8, 8);
+    let mut m = DepthModel::new(false);
+    let mut picks = vec![m.choose(&gains, 8)];
+    m.record_step(3, 62.0);
+    picks.push(m.choose(&gains, 8));
+    m.record_step(3, 46.6);
+    m.record_passes(1, 1, 0.3);
+    picks.push(m.choose(&gains, 8));
+    m.record_step(4, 64.2);
+    picks.push(m.choose(&gains, 8));
+    m.record_step(4, 51.2);
+    picks.push(m.choose(&gains, 8));
+    assert_eq!(picks, [2, 2, 3, 3, 4]);
+    assert_eq!(m.step_ms(3), Some(46.6));
+    assert_eq!(m.step_ms(4), Some(51.2));
+    // Only once: a shape the next step did not time again (another shape ran) is not held.
+    m.record_step(5, 70.0);
+    let next = m.choose(&gains, 8);
+    assert_eq!(next, 4);
+    assert_ne!(m.choose(&gains, 8), 4, "held twice");
 }
 
 #[test]
@@ -73,7 +107,7 @@ fn a_head_that_takes_in_pays_a_pass_at_depth_zero() {
 fn a_block_drafter_pays_one_pass_at_every_depth() {
     let mut m = DepthModel::block();
     for r in 1..=8 {
-        m.record_step(r, 80.0 + r as f64);
+        steady(&mut m, r, 80.0 + r as f64);
     }
     m.record_passes(1, 1, 12.0);
     for k in 0..=7 {
@@ -84,12 +118,28 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
     // A flat verify step: as deep as allowed, where a head paying per draft stays shallower.
     let mut per_pass = DepthModel::new(true);
     for r in 1..=8 {
-        per_pass.record_step(r, 80.0 + r as f64);
+        steady(&mut per_pass, r, 80.0 + r as f64);
     }
     per_pass.record_passes(1, 1, 12.0);
     let settle = |m: &mut DepthModel| (0..12).map(|_| m.choose(&geo(0.8, 7), 7)).last();
     assert_eq!(settle(&mut m), Some(7));
     assert!(settle(&mut per_pass).unwrap() < 7);
+}
+
+#[test]
+fn a_holding_block_drafter_pays_no_pass_at_depth_zero() {
+    let mut m = DepthModel::block_holding();
+    for r in 1..=8 {
+        m.record_step(r, 80.0 + r as f64);
+    }
+    m.record_passes(1, 1, 12.0);
+    let t0 = m.throughput(&geo(0.7, 7), 0).unwrap();
+    assert!((t0 - 1.0 / 81.0).abs() < 1e-9, "{t0}");
+    for k in 1..=7 {
+        let t = m.throughput(&geo(0.7, 7), k).unwrap();
+        let want = geometric_gain(0.7, k) as f64 / (80.0 + (1 + k) as f64 + 12.0);
+        assert!((t - want).abs() < 1e-9, "k {k}: {t} vs {want}");
+    }
 }
 
 #[test]
@@ -109,7 +159,7 @@ fn probes_alternate_around_the_best_depth() {
     let mut m = DepthModel::new(false);
     m.choose(&geo(0.9, 8), 8);
     for r in 1..=9 {
-        m.record_step(r, 50.0);
+        steady(&mut m, r, 50.0);
     }
     m.record_passes(1, 1, 5.0);
     // Climbs while a step up gains more than HYSTERESIS (G(k) / (50 + 5 k) at 0.8: 5 gives
@@ -132,7 +182,7 @@ fn small_differences_keep_the_current_depth() {
     let gains = geo(0.75, 6);
     let mut m = DepthModel::new(false);
     m.choose(&gains, 6);
-    m.record_step(3, 20.0);
+    steady(&mut m, 3, 20.0);
     m.record_passes(1, 1, 2.0);
     // Flat at 20 ms: the policy goes deep first, up to where a step gains less than
     // HYSTERESIS (G(k) / (20 + 2 k) at 0.75: 4 gives 0.1090, 5 0.1095).
@@ -236,12 +286,12 @@ fn drafts_go_on_while_the_head_is_confident_enough_to_pay_for_a_pass() {
     assert_eq!(dense.confidence_floor(&gains, 2, 0.5), MIN_CONFIDENCE);
     // Drafts at 0.2-0.3 turn out to be rejected: the floor rises above them.
     for _ in 0..40 {
-        m.record_drafts(&[0.9, 0.25], 1);
+        m.record_drafts(2, 2, &[0.9, 0.25], 1);
     }
     assert_eq!(m.confidence_floor(&gains, 2, 0.5), 0.3);
     // Only drafts up to the first rejection are judged: the third one here is not.
     let mut c = DepthModel::new(false);
-    c.record_drafts(&[0.95, 0.05, 0.05], 0);
+    c.record_drafts(3, 3, &[0.95, 0.05, 0.05], 0);
     assert_eq!(
         c.calibration.judged[9],
         PRIOR_DRAFTS * CALIBRATION_DECAY + 1.0
@@ -323,6 +373,124 @@ fn a_priced_row_raises_the_confidence_floor() {
         off.record_step(7, 60.0 + 3.0 * (1 + i % 6) as f64);
     }
     assert_eq!(off.confidence_floor(&gains, 6, 0.5), MIN_CONFIDENCE);
+}
+
+/// A shape's price follows its fill fit to the drafts the head makes under that cap: a head
+/// that stops after 2 drafts of 6 makes the 7-row shape cost what its padded steps cost, not
+/// what its steps with 1 to 6 drafts averaged.
+#[test]
+fn a_shape_is_priced_at_the_drafts_the_head_makes() {
+    let mut m = DepthModel::new(true);
+    // No fit yet: the step average.
+    steady(&mut m, 7, 70.0);
+    assert_eq!(m.verify_ms(1, 6), Some(70.0));
+    fill(&mut m, 60.0, 2.0, 30);
+    let (slope, base) = m.buckets[0].fill[7].fit().expect("fitted");
+    assert!((slope - 2.0).abs() < 1e-6, "{slope}");
+    let step = m.step_ms(7).unwrap();
+    // Nothing known of the head yet: every draft made.
+    assert!((m.length.expected(6) - 6.0).abs() < 1e-9);
+    let full = m.verify_ms(1, 6).unwrap();
+    assert!((full - (step + 2.0 * (6.0 - base))).abs() < 1e-9, "{full}");
+    // The head stops after 2 drafts (its confidence floor), whatever is accepted.
+    for i in 0..60 {
+        m.record_drafts(6, 2, &[], i % 3);
+    }
+    let two = m.length.expected(6);
+    assert!((two - 2.0).abs() < 0.05, "{two}");
+    let padded = m.verify_ms(1, 6).unwrap();
+    assert!(
+        (padded - (step + 2.0 * (two - base))).abs() < 1e-9,
+        "{padded}"
+    );
+    assert!(padded < step && padded < full, "{padded} {step} {full}");
+    // Within a cap of 1 it makes its one draft; the n-gram's drafts (cap 0) teach nothing.
+    assert!((m.length.expected(1) - 1.0).abs() < 1e-3);
+    m.record_drafts(0, 6, &[], 6);
+    assert_eq!(m.length.expected(6), two);
+    // A block drafter that drafts the whole cap stays at the full shape.
+    let mut b = DraftLength::default();
+    for _ in 0..60 {
+        b.record(4, 4);
+    }
+    assert!((b.expected(4) - 4.0).abs() < 1e-9);
+}
+
+/// The step average is moved along the fit from the drafts behind that average (weighted as
+/// the average weighs its steps), not from the fit's own slower mean: after 100 steps with 1
+/// draft and 12 with 6, a shape costing `60 + 2 x drafted` is priced on that line.
+#[test]
+fn a_shape_is_moved_from_the_drafts_behind_its_step_average() {
+    let mut m = DepthModel::new(true);
+    // A graph build at 3 drafts, replaced by a cheaper second step at 1 draft.
+    m.record_step(7, 90.0);
+    m.record_fill(7, 3, 90.0);
+    for i in 0..112 {
+        let drafted = if i < 100 { 1 } else { 6 };
+        let ms = 60.0 + 2.0 * drafted as f64;
+        m.record_step(7, ms);
+        m.record_fill(7, drafted, ms);
+    }
+    let (slope, base) = m.buckets[0].fill[7].fit().expect("fitted");
+    assert!((slope - 2.0).abs() < 1e-6, "{slope}");
+    let step = m.step_ms(7).unwrap();
+    assert!((step - (60.0 + 2.0 * base)).abs() < 1e-9, "{step} {base}");
+    // Every draft made: the full shape's cost (moved from the fit's own mean drafts, about
+    // 2.2, it would be priced near 78.9).
+    let full = m.verify_ms(1, 6).unwrap();
+    assert!((full - 72.0).abs() < 1e-6, "{full}");
+    // The head stops after 2 drafts: the padded shape's cost.
+    for _ in 0..60 {
+        m.record_drafts(6, 2, &[], 2);
+    }
+    let two = m.length.expected(6);
+    let padded = m.verify_ms(1, 6).unwrap();
+    assert!((padded - (60.0 + 2.0 * two)).abs() < 1e-6, "{padded} {two}");
+}
+
+/// Seven sequences decoding and one sequence verifying at depth 6 share the 7-row step
+/// average: the decode steps move the drafts behind it too (at 0), so the verify shape is
+/// still priced from where the average stands.
+#[test]
+fn decode_steps_move_the_drafts_behind_a_shared_step_average() {
+    let mut m = DepthModel::new(true);
+    for i in 0..40 {
+        let drafted = if i % 2 == 0 { 1 } else { 6 };
+        let ms = 60.0 + 2.0 * drafted as f64;
+        m.record_step(7, ms);
+        m.record_fill(7, drafted, ms);
+    }
+    let before = m.verify_ms(1, 6).unwrap();
+    assert!((before - 72.0).abs() < 1e-6, "{before}");
+    // Decode steps of seven sequences at the fit's 0-draft time.
+    for _ in 0..30 {
+        m.record_step(7, 60.0);
+        m.record_decode_fill(7, 60.0);
+    }
+    let (slope, base) = m.buckets[0].fill[7].fit().expect("fitted");
+    assert!((slope - 2.0).abs() < 1e-6, "{slope}");
+    let step = m.step_ms(7).unwrap();
+    assert!((step - (60.0 + 2.0 * base)).abs() < 1e-9, "{step} {base}");
+    // With the baseline left at the verify steps' drafts, this would sit near 64.
+    let after = m.verify_ms(1, 6).unwrap();
+    assert!((after - 72.0).abs() < 1e-6, "{after}");
+}
+
+/// A bucket's step time is moved only by that bucket's fit: a long context timed twice (no fit
+/// yet) keeps its own time rather than the short context's correction, and a bucket with
+/// nothing borrows another's time and fit together.
+#[test]
+fn a_shape_is_priced_from_one_bucket() {
+    let mut m = DepthModel::new(true);
+    m.set_context(500);
+    fill(&mut m, 60.0, 2.0, 30);
+    let short = m.verify_ms(1, 6).unwrap();
+    assert_ne!(short, m.step_ms(7).unwrap());
+    m.set_context(13000);
+    steady(&mut m, 7, 200.0);
+    assert_eq!(m.verify_ms(1, 6), Some(200.0));
+    m.set_context(5000);
+    assert_eq!(m.verify_ms(1, 6), Some(short));
 }
 
 #[test]
@@ -420,7 +588,7 @@ fn a_long_context_does_not_price_short_steps() {
     m.choose(&geo(0.8, 3), 3);
     // Short: a verify row costs little.
     for r in 1..=4 {
-        m.record_step(r, 30.0 + r as f64);
+        steady(&mut m, r, 30.0 + r as f64);
     }
     m.record_passes(1, 1, 1.4);
     let picks: Vec<usize> = (0..4).map(|_| m.choose(&geo(0.8, 3), 3)).collect();
@@ -446,4 +614,201 @@ fn a_long_context_does_not_price_short_steps() {
     // A context between them borrows the shorter bucket.
     m.set_context(5000);
     assert_eq!(m.step_ms(4), Some(34.0));
+}
+
+/// Depth 7 (8 rows) in a run, then depth 6 (7 rows) in a run, then a probe of depth 7 that
+/// re-plans its graph (GB10 timings, #1385).
+fn run_then_switch(m: &mut DepthModel) {
+    for _ in 0..4 {
+        m.record_step(8, 36.8);
+    }
+    for _ in 0..4 {
+        m.record_step(7, 36.0);
+    }
+    m.record_step(8, 40.0);
+}
+
+#[test]
+fn a_block_drafter_prices_a_shape_from_its_steady_steps() {
+    let mut m = DepthModel::block();
+    run_then_switch(&mut m);
+    assert!((m.step_ms(8).unwrap() - 36.8).abs() < 1e-9);
+    assert!((m.switch_ms(8) - 3.2).abs() < 1e-9);
+    // Back at depth 6: its first step is a switch too (cheaper than its run here: no charge).
+    m.record_step(7, 35.0);
+    assert!((m.step_ms(7).unwrap() - 36.0).abs() < 1e-9);
+    assert_eq!(m.switch_ms(7), 0.0);
+    // Steady steps move the price as before.
+    m.record_step(7, 37.0);
+    assert!((m.step_ms(7).unwrap() - (36.0 + EWMA * (37.0 - 36.0))).abs() < 1e-9);
+    // A shape never run twice in a row keeps every step's price.
+    m.record_step(3, 50.0);
+    m.record_step(7, 36.0);
+    m.record_step(3, 45.0);
+    assert_eq!(m.step_ms(3), Some(45.0));
+}
+
+#[test]
+fn a_heads_switch_steps_keep_their_price() {
+    // A MTP head prices every step (#1366: its 8-user policy relies on dear probes).
+    let mut m = DepthModel::new(true);
+    run_then_switch(&mut m);
+    assert!((m.step_ms(8).unwrap() - (36.8 + EWMA * (40.0 - 36.8))).abs() < 1e-9);
+    assert_eq!(m.switch_ms(8), 0.0);
+}
+
+#[test]
+fn a_block_drafter_climbs_past_dear_switch_steps() {
+    // One sequence whose chain holds deep: depth 7 pays at its steady price (36.8 ms against
+    // 36.0 at depth 6), even with its switch cost, but not at the 40 ms its probes took.
+    let gains = geo(0.9, 7);
+    let mut m = DepthModel::block();
+    run_then_switch(&mut m);
+    for _ in 0..40 {
+        m.record_step(7, 36.0);
+        m.record_step(7, 36.0);
+        m.record_step(8, 40.0);
+    }
+    m.record_passes(1, 1, 4.7);
+    assert_eq!((0..20).map(|_| m.choose(&gains, 7)).last(), Some(7));
+    let gain = |k: usize| geometric_gain(0.9, k) as f64;
+    assert!(gain(7) / (40.0 + 4.7) < gain(6) / (36.0 + 4.7));
+}
+
+/// At depth 6 (7 rows, 36 ms steady) with depth 3 (4 rows, 32.5 ms steady) slightly better by
+/// its steady price; with `switch` its first step after another shape took 8 ms more.
+fn shallow_cheaper(switch: bool) -> (DepthModel, Vec<Vec<f32>>) {
+    let mut m = DepthModel::block();
+    for _ in 0..4 {
+        m.record_step(4, 32.5);
+    }
+    for _ in 0..4 {
+        m.record_step(7, 36.0);
+    }
+    if switch {
+        m.record_step(4, 40.5);
+        m.record_step(4, 32.5);
+        m.record_step(7, 36.0);
+        m.record_step(7, 36.0);
+    }
+    m.record_passes(1, 1, 4.7);
+    m.current = Some(6);
+    m.choices = 1;
+    (m, vec![vec![1.0, 1.5, 2.0, 3.766, 3.8, 3.9, 4.0]])
+}
+
+#[test]
+fn a_block_drafter_charges_the_switch_once_per_depth_change() {
+    let (mut m, gains) = shallow_cheaper(true);
+    assert!((m.step_ms(4).unwrap() - 32.5).abs() < 1e-9);
+    assert!((m.switch_ms(4) - 8.0).abs() < 1e-9);
+    // 3.766 / 37.2 beats 4 / 40.7 by more than the hysteresis, but not once 8 ms over
+    // PROBE_EVERY steps is added.
+    assert_eq!(m.choose(&gains, 6), 6);
+    let (mut free, gains) = shallow_cheaper(false);
+    assert_eq!(free.switch_ms(4), 0.0);
+    assert_eq!(free.choose(&gains, 6), 3);
+}
+
+#[test]
+fn a_block_drafters_probe_runs_two_steps() {
+    // A flat verify step: the policy settles at 7, and its probes (6, every PROBE_EVERY
+    // choices) run twice, the second a steady step of the probed shape.
+    let price = |k: usize| 80.0 + (1 + k) as f64;
+    let mut m = DepthModel::block();
+    for r in 1..=8 {
+        steady(&mut m, r, 80.0 + r as f64);
+    }
+    m.record_passes(1, 1, 12.0);
+    let mut picks = Vec::new();
+    for _ in 0..3 * PROBE_EVERY {
+        let k = m.choose(&geo(0.8, 7), 7);
+        m.record_step(1 + k, price(k));
+        picks.push(k);
+    }
+    let s: String = picks.iter().map(|k| k.to_string()).collect();
+    assert!(s.contains("7667"), "{s}");
+    assert!(!s.contains("767"), "{s}");
+    // A MTP head's probe stays a single step.
+    let mut head = DepthModel::new(true);
+    for r in 1..=8 {
+        steady(&mut head, r, 80.0 + r as f64);
+    }
+    head.record_passes(1, 1, 0.1);
+    let mut picks = Vec::new();
+    for _ in 0..3 * PROBE_EVERY {
+        let k = head.choose(&geo(0.99, 7), 7);
+        head.record_step(1 + k, price(k));
+        picks.push(k);
+    }
+    let s: String = picks.iter().map(|k| k.to_string()).collect();
+    assert!(s.contains("767"), "{s}");
+}
+
+#[test]
+fn a_block_drafter_climbs_on_a_smaller_margin_than_it_drops() {
+    let at = |cur: usize| {
+        let mut m = DepthModel::block();
+        steady(&mut m, 7, 36.0);
+        steady(&mut m, 8, 36.0);
+        m.record_passes(1, 1, 4.7);
+        m.current = Some(cur);
+        m.choices = 1;
+        m
+    };
+    // Depth 7 gains 1.5% over 6 at the same cost: past BLOCK_CLIMB, within HYSTERESIS.
+    let up = vec![vec![1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.06]];
+    assert_eq!(at(6).choose(&up, 7), 7);
+    // The other way round it stays.
+    let down = vec![vec![1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.06, 4.0]];
+    assert_eq!(at(7).choose(&down, 7), 7);
+}
+
+/// Depth picks of a lone sequence over `steps` steps whose verify shapes cost 21.8 ms (3 rows)
+/// and 22.5 ms (4 rows) in a run, 20 ms more right after another shape, and whose first two
+/// steps of a shape build and initialize its graphs, the deeper one's second dearer (Gemma 4
+/// 31B on two V100s with `--meta-co-init`, #1361: 59.9 and 43.0 ms, then 55.8 and 100.5 ms).
+fn co_init_picks(m: &mut DepthModel, steps: usize) -> Vec<usize> {
+    let gains = geo(0.8, 3);
+    let mut seen = [0usize; 5];
+    let mut last = None;
+    let mut picks = Vec::new();
+    for _ in 0..steps {
+        let k = m.choose(&gains, 3);
+        let rows = 1 + k;
+        let mut ms = if rows == 4 { 22.5 } else { 21.8 };
+        if last != Some(rows) {
+            ms += 20.0;
+        }
+        ms += match (seen[rows], rows) {
+            (0, _) => 30.0,
+            (1, 4) => 80.0,
+            (1, _) => 20.0,
+            _ => 0.0,
+        };
+        seen[rows] += 1;
+        last = Some(rows);
+        m.record_step(rows, ms);
+        if k > 0 {
+            m.record_passes(1, k, k as f64);
+        }
+        picks.push(k);
+    }
+    picks
+}
+
+#[test]
+fn a_co_initialized_head_prices_shapes_from_steady_steps() {
+    let steps = 4 * PROBE_EVERY;
+    let tail = |p: &[usize]| p[steps / 2..].iter().filter(|&&k| k == 3).count();
+    // Every step priced: depth 3's shape keeps its build and switch timings (its probes are
+    // all switch steps) and the policy stays at 2.
+    let plain = co_init_picks(&mut DepthModel::new(false), steps);
+    // Steady prices: a probe of depth 3 runs two steps, the second times it at 22.5 ms, and the
+    // policy climbs there (2.95 / 25.5 ms against 2.44 / 23.8 ms).
+    let mut m = DepthModel::new(false).steady_prices(true);
+    let steady = co_init_picks(&mut m, steps);
+    assert!(tail(&steady) >= steps / 2 - PROBE_EVERY / 2, "{steady:?}");
+    assert!(tail(&plain) < PROBE_EVERY / 2, "{plain:?}");
+    assert!((m.step_ms(4).unwrap() - 22.5).abs() < 1e-9);
 }

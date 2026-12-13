@@ -66,13 +66,15 @@ pub mod l2_prefetch;
 mod linear;
 pub mod media;
 pub mod mma_peak;
+pub mod mmid_group;
+pub use mmid_group::set_mmid_group;
 pub mod mmq_ids;
 pub use mmq_ids::set_mmq_ids;
 pub(crate) mod mmq_preq;
 pub use mmq_preq::set_mmq_preq;
 pub(crate) mod norm_rope;
 pub mod nvfp4_once;
-pub use nvfp4_once::set_nvfp4_once;
+pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
 pub(crate) mod head_split;
@@ -107,7 +109,9 @@ pub mod route_rec;
 pub use legion_router::{on as legion_router_on, set_legion_router};
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
+pub mod router_cells;
 pub(crate) mod router_mv;
+pub use router_cells::set_router_cell;
 pub use router_mv::set_router_mv;
 pub(crate) mod mmvq_glu;
 pub use mmvq_glu::set_mmvq_glu;
@@ -645,6 +649,9 @@ pub struct GroupShape {
     /// Sparse attention: every token sees at most the indexer's budget of pools, so it attends
     /// to all of them and the step needs no scores (see [`Arch::group_picks_all`]).
     pub(crate) pick_all: bool,
+    /// Sparse attention: the architecture's depth class of the group ([`Arch::group_depth`]),
+    /// coarse so that a long prompt's chunks keep sharing graphs; 0 without.
+    pub(crate) depth: usize,
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
@@ -711,6 +718,7 @@ impl GroupShape {
             n_pool,
             n_new,
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
+            depth: arch.map_or(0, |a| a.group_depth(g)),
             kv_slots: Vec::new(),
             par: false,
             pair: false,
@@ -733,7 +741,7 @@ impl GroupShape {
             .iter()
             .map(|g| {
                 format!(
-                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}",
+                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}{}",
                     g.slot,
                     g.n_seqs,
                     g.n_tok,
@@ -744,6 +752,11 @@ impl GroupShape {
                     g.out_rows(),
                     if g.verify { " v" } else { "" },
                     if g.pick_all { " all" } else { "" },
+                    if g.depth > 0 {
+                        format!(" d{}", g.depth)
+                    } else {
+                        String::new()
+                    },
                     if g.kv_slots.is_empty() {
                         String::new()
                     } else {
@@ -2188,6 +2201,38 @@ impl Model {
         self.dense_twins.mode()
     }
 
+    /// `--head-fp8` (#1375): the output head's FP8 copy (I8 codes `[k, n_vocab]`, F32 row
+    /// scales `[n_vocab]`, [`crate::hf::dense_fp8::HEAD`]) while the graph being built reads
+    /// the dense projections' copies ([`dense_twins::DenseTwins::reads_copies`]) and the file
+    /// has one; `None` otherwise: the BF16 head.
+    pub(crate) fn head_twin(&self) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(crate::hf::dense_fp8::HEAD);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
+    /// `--hc-fp8` (#1375): the FP8 copy of the hyper-connection mixer matrix `name` (I8 codes
+    /// `[k, m]`, F32 row scales `[m]`, [`crate::hf::dense_fp8::takes_mixer`]) while the graph
+    /// being built reads the dense projections' copies, as [`Self::head_twin`]; `None` otherwise
+    /// or where the file has none: the BF16 matrix.
+    pub(crate) fn mixer_twin(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(name);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
     /// Which kernels run NVFP4 matmuls on CUDA ([`Nvfp4Mm`]); graphs built after this call use
     /// it.
     pub fn set_nvfp4_mm(&mut self, m: Nvfp4Mm) {
@@ -2499,6 +2544,44 @@ impl Model {
             };
             legion_router::weight_miss(b).map(|why| format!("layer {il}: {why}"))
         })
+    }
+
+    /// Why a main-pass MoE router's prompt-step logits can depend on the step's size, which
+    /// keeps `--prompt-step-grid`'s fold off; `None` where none can: every router takes
+    /// Legion's kernel ([`Self::legion_router_miss`]), or a grid is set
+    /// ([`router_cells::set_router_cell`]) and every router is a plain F32 or BF16 weight,
+    /// whose cuBLAS matmuls then run per grid cell (#1375; a last part past the cells as a
+    /// step of its own tokens would).
+    pub fn grid_router_miss(&self) -> Option<String> {
+        let why = self.legion_router_miss()?;
+        if router_cells::cell() == 0 {
+            return Some(why);
+        }
+        let layers: Vec<usize> = self
+            .weights
+            .tensors()
+            .filter_map(|t| {
+                let name = t.name();
+                let il = name
+                    .strip_prefix("blk.")?
+                    .strip_suffix(router_bf16::ROUTER)?;
+                il.parse().ok()
+            })
+            .filter(|&il| il < self.hp.n_layer)
+            .collect();
+        if layers.is_empty() {
+            return Some(why);
+        }
+        let cells_miss =
+            layers
+                .into_iter()
+                .find_map(|il| match self.plain_weight(il, "ffn_gate_inp.weight") {
+                    Some(w) if w.ty() == types::F32 || w.ty() == types::BF16 => None,
+                    _ => Some(format!(
+                        "layer {il}: the router is not a plain F32 or BF16 weight"
+                    )),
+                });
+        cells_miss.map(|c| format!("{why}; {c}"))
     }
 
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
@@ -2974,6 +3057,7 @@ impl Model {
             return false;
         };
         self.hp.arch.head_splits()
+            && self.hp.arch.head_splits_type(w.ty())
             && crate::model::cluster_select::on_cuda()
             && !w.is_meta()
             && !w.is_host()
@@ -3228,7 +3312,8 @@ impl Model {
     }
 
     /// Layer `il`'s routed gate and up matmuls of `x` and their SwiGLU on
-    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836), when it takes them.
+    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836; one-token steps #1241), when it takes
+    /// them.
     fn once_glu<'a>(
         &'a self,
         ctx: &'a Context,
@@ -3749,7 +3834,21 @@ impl Model {
                     None => x,
                 }
             };
-            let (logits, argmax) = match arch.head(self, ctx, x)? {
+            let own = match shape.first().map_or(0, |g| g.head_half) {
+                0 => arch.head(self, ctx, x)?,
+                // This rank's share of a split head ([`head_split`]) on an architecture with
+                // a head of its own (GLM-5.3-Flash, #1382).
+                half => match self.w("output.weight") {
+                    Ok(w) => {
+                        let (off, rows) = head_split::range(w.ne()[1] as usize, half);
+                        let nb1 = w.nb()[1];
+                        let part = ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1);
+                        arch.head_share(self, ctx, part, x)?
+                    }
+                    Err(_) => None,
+                },
+            };
+            let (logits, argmax) = match own {
                 Some(h) => h,
                 None => {
                     // Small models tie the LM head to the embeddings.
@@ -3759,7 +3858,14 @@ impl Model {
                     };
                     let w = self.w(head)?;
                     let half = shape.first().map_or(0, |g| g.head_half);
-                    match arch.logit_softcap() {
+                    // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
+                    // dense projections' copies.
+                    let twin = if half == 0 && head == crate::hf::dense_fp8::HEAD {
+                        self.head_twin()
+                    } else {
+                        None
+                    };
+                    match (arch.logit_softcap(), twin) {
                         // This rank's share of a split head ([`head_split`], #1176): the
                         // logits of its vocabulary rows and each output row's candidates
                         // among them.
@@ -3772,9 +3878,17 @@ impl Model {
                             let best = crate::model::cluster_select::argmax_best(ctx, logits);
                             (logits, best)
                         }
+                        // The W8A16 matmul of the copy, its row scales in the epilogue.
+                        (_, Some((codes, scale))) => {
+                            let logits = crate::model::fp8::mul_mat(ctx, codes, x, Some(scale));
+                            let logits = arch.logits(ctx, logits);
+                            let argmax =
+                                crate::model::cluster_select::argmax_of(ctx, logits, codes);
+                            (logits, argmax)
+                        }
                         // A BF16 head of verify steps of many sequences, matmul, soft-cap and
                         // argmax in one pass with ggml's bits (#1181).
-                        Some(cap) if self.head_mm_takes(head, w, x) => {
+                        (Some(cap), None) if self.head_mm_takes(head, w, x) => {
                             head_mm::head(ctx, w, x, cap)
                         }
                         _ => {
@@ -5491,12 +5605,29 @@ impl Model {
                         .filter(|&b| legion_router::takes(b, h))
                     {
                         Some(b) => (legion_router::mul_mat(ctx, b, h), None),
-                        None => (self.lmm_q(ctx, il, "ffn_gate_inp.weight", h, hq)?, None),
+                        // On a `--prompt-step-grid`, once per grid cell (#1375): a cell's
+                        // logits then have a grid-sized step's bits.
+                        None => {
+                            let name = "ffn_gate_inp.weight";
+                            let q8 = hq.is_some_and(|q| {
+                                self.plain_weight(il, name).is_some_and(|w| q.takes(w))
+                            });
+                            if q8 {
+                                (self.lmm_q(ctx, il, name, h, hq)?, None)
+                            } else {
+                                let l =
+                                    router_cells::mul_mat(ctx, h, |x| self.lmm(ctx, il, name, x))?;
+                                (l, None)
+                            }
+                        }
                     },
                 },
             },
         };
         tap.tap("ffn_moe_logits", il, logits);
+        // On CUDA `router_mv`'s weights node launches the one kernel that writes the logits,
+        // the ids and the weights; its logits and ids nodes launch nothing.
+        let by_router_mv = routed.is_some();
         let (selected, w) = if !router {
             // ggml's chain, whose steps the taps name
             let probs = ctx.soft_max(logits);
@@ -5528,8 +5659,13 @@ impl Model {
         // ggml-cuda runs as one fused top-k MoE kernel instead of nine (with
         // `--stable-fusions`, whatever the layout).
         if router {
-            // With `--decode-fuse` the tail op finds the weights itself.
-            graph.borrow_mut().expand(if df { selected } else { w });
+            // With `--decode-fuse` the tail op finds the weights itself, but `router_mv`'s
+            // weights node goes in all the same: without it nothing wrote the logits and ids
+            // the experts and the tail read (#1243: an MMU fault on compute capability 9.0+,
+            // where steps of 1-3 tokens take `router_mv`).
+            graph
+                .borrow_mut()
+                .expand(if df && !by_router_mv { selected } else { w });
         } else {
             stable_fusions::pin_router(graph, logits, w);
         }
@@ -5604,6 +5740,7 @@ impl Model {
             let mv_rows = rows.filter(|r| {
                 r.ne()[0] == selected.ne()[1]
                     && fused.is_none()
+                    && !t.scaled()
                     && !t.gathers(n)
                     && !t.stages(n)
                     && t.cpu_share(n).is_none()
@@ -5619,7 +5756,8 @@ impl Model {
                 down: w[2],
                 table: None,
             };
-            let ok = |w: [Tensor<'a>; 3]| fused.is_some() && moe_ffn::supported(&refs(w));
+            let ok =
+                |w: [Tensor<'a>; 3]| fused.is_some() && !t.scaled() && moe_ffn::supported(&refs(w));
             let tiered = [t.weight(0), t.weight(1), t.weight(2)];
             // A big step reads uncached experts from staged VRAM copies.
             if ok(tiered) {
@@ -5667,7 +5805,31 @@ impl Model {
             if summed.is_some() {
                 None
             } else {
-                let staged = if t.short_lend() {
+                let staged = if t.scaled() {
+                    // NVFP4 with a scale pool (`--nvfp4-stage`): its staged copies keep
+                    // the tiered tensor's id space, so the pool reads with the same ids as the
+                    // weights and each product is exactly the in-place one below, from VRAM.
+                    t.staged_routed(ctx, graph, x, Some(selected), n, |x, ws| {
+                        let mm = |k: usize, w: Tensor<'a>, x: Tensor<'a>| {
+                            self.linear
+                                .mul_mat_id(
+                                    ctx,
+                                    &format!(
+                                        "blk.{il}.{}.weight",
+                                        crate::residency::experts::KINDS[k]
+                                    ),
+                                    w,
+                                    t.scale(k),
+                                    x,
+                                    ids,
+                                )
+                                .expect("tiered NVFP4 staged experts")
+                        };
+                        let up = mm(0, ws[0], x);
+                        let gate = mm(1, ws[1], x);
+                        mm(2, ws[2], ctx.mul(ctx.silu(gate), up))
+                    })
+                } else if t.short_lend() {
                     // A short prompt's lend: the products `mm` below takes for steps past the
                     // small steps' kernels (`residency::experts::short_stage_min`), over the
                     // staged copies (indexed like the tiered tensors).
@@ -5692,12 +5854,44 @@ impl Model {
                         // Small steps: Legion's expert matvec reads the misses at the link rate.
                         let mm = |k: usize, x: Tensor<'a>| {
                             let w = t.weight(k);
+                            if let Some(s) = t.scale(k) {
+                                // NVFP4 with a scale pool: the plain path's op, hint and
+                                // scale tail, the pool read with the remapped ids.
+                                return self
+                                    .linear
+                                    .mul_mat_id(
+                                        ctx,
+                                        &format!(
+                                            "blk.{il}.{}.weight",
+                                            crate::residency::experts::KINDS[k]
+                                        ),
+                                        w,
+                                        Some(s),
+                                        x,
+                                        ids,
+                                    )
+                                    .expect("tiered NVFP4 experts");
+                            }
                             if !t.gathers(n) && expert_mv::fits(w, x, ids) {
                                 expert_mv::mul_mat_id_tiered(ctx, w, x, ids, t.n_slots())
                             } else if !t.gathers(n) && mmq_ids::usable(w, x, ids) {
                                 // `--expert-mmq` (#814): ggml's MMQ bits, reading each
                                 // expert's rows once for only its own tokens.
                                 mmq_ids::mul_mat_id(ctx, w, x, ids)
+                            } else if !t.gathers(n)
+                                && t.n_slots() >= t.n_expert()
+                                && t.home()
+                                && mmid_group::usable(w, x, ids)
+                            {
+                                // `--expert-grouped` (#1369): prompt steps' experts in a few
+                                // launches with the bits of ggml's per-expert loop. Only where
+                                // every expert has a cache slot: with host-resident experts
+                                // the VRAM is tight and its scratch slowed prompts down. And
+                                // only while the table reads them all from those slots: after
+                                // a long prompt's lend, until the refill is taken in, every
+                                // lent expert is read from host memory, where the op was
+                                // slower than ggml's loop (+0.2 s on a short prompt).
+                                mmid_group::mul_mat_id(ctx, w, x, ids)
                             } else {
                                 t.mul_mat_id(ctx, k, x, ids)
                             }
@@ -5720,7 +5914,7 @@ impl Model {
                             cpu_share::ops::glu_down(ctx, w, (x, ids, xq), t.share_ids()?, layer)
                         });
                         let split = shared.or_else(|| {
-                            (!t.gathers(n))
+                            (!t.gathers(n) && !t.scaled())
                                 .then(|| {
                                     expert_mv::overlap::glu_down_tiered(ctx, w, x, ids, t.n_slots())
                                 })
@@ -5758,22 +5952,19 @@ impl Model {
                                 ctx.mul(ctx.silu(gate), up)
                             };
                             let down = t.weight(2);
-                            let y = match skip {
+                            match skip {
                                 Some(_) if !t.gathers(n) && expert_mv::fits(down, act, ids) => {
-                                    expert_mv::mul_mat_id_tiered_pad(
+                                    Some(expert_mv::mul_mat_id_tiered_pad(
                                         ctx,
                                         down,
                                         act,
                                         ids,
                                         t.n_slots(),
                                         skip,
-                                    )
+                                    ))
                                 }
-                                _ => mm(2, act),
-                            };
-                            // `--expert-mv-glu-down` (#1371): both ops in one launch.
-                            expert_mv::fuse_glu_down(act, y);
-                            Some(y)
+                                _ => Some(mm(2, act)),
+                            }
                         })
                     }
                 }
@@ -5918,8 +6109,10 @@ impl Model {
             } {
                 Some(out)
             } else if let Some(act) = self.once_glu(ctx, il, x, selected)? {
-                // Verify steps on a GB10 with `--nvfp4-once`: gate, up, their scales and the
-                // SwiGLU in one op reading each routed expert once, the bits of the ops below.
+                // Verify steps on a GB10 with `--nvfp4-once`, and decode steps there (#1241, rows
+                // that fill its warps unless `--nvfp4-mv1` / `--no-nvfp4-mv1`): gate, up, their
+                // scales and the SwiGLU in one op reading each routed expert once, the bits of
+                // the ops below.
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             } else if mmvq_glu::takes(refs.gate, refs.up, n) {
                 // Decode and verify steps on ggml's NVFP4 MMVQ: gate, up and the SwiGLU in the

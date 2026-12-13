@@ -1,6 +1,6 @@
 //! The kernel and load switches' flags.
 
-use clap::{CommandFactory as _, Parser as _};
+use clap::CommandFactory as _;
 use legion::engine::switches::Switches;
 use legion::model::core::expert_mv::Dot;
 use legion::model::core::expert_mv::peer::Share;
@@ -11,7 +11,7 @@ use crate::cli::{Cli, Command};
 
 fn args(argv: &[&str]) -> super::super::ServeArgs {
     let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-    match Cli::try_parse_from(argv).unwrap().command {
+    match crate::cli::try_parse(argv).unwrap().command {
         Command::Serve(args) => *args,
         _ => unreachable!("the parser returned a command other than serve"),
     }
@@ -112,6 +112,8 @@ fn flags_set_their_switches() {
         "--nvfp4-expert-mv-split",
         "expert-down",
         "--nvfp4-expert-rows-bf16",
+        "--nvfp4-a4-expert-stationary",
+        "--nvfp4-a4-gateup-stationary",
         "--no-moe-pad-remap",
         "--moe-pad-remap-tiered",
         "--moe-pad-remap-probe",
@@ -158,6 +160,8 @@ fn flags_set_their_switches() {
         "--qsa-scores-mma",
         "--qsa-always-score",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
+        "8192",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
         "--hc-mv1-ggml",
@@ -177,7 +181,9 @@ fn flags_set_their_switches() {
         "--hc-xn-f32",
         "--hc-quant-ggml",
         "--expert-mmq",
+        "--expert-grouped",
         "--nvfp4-once",
+        "--nvfp4-mv1",
         "--nvfp4-mvq",
         "--q8-mmq",
         "--q8-mmq-stream",
@@ -196,6 +202,7 @@ fn flags_set_their_switches() {
         "--hc-mix-f16",
         "--hc-mix-rebuild-bf16",
         "--hc-chain-ggml",
+        "--hc-inject-mv",
         "--hc-pre-ggml",
         "--gate-quant-ggml",
         "--gate-norm-ggml",
@@ -211,6 +218,7 @@ fn flags_set_their_switches() {
         "--no-commit-beside-draft",
         "--commit-last-late",
         "--commit-capture",
+        "--meta-co-init",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "2",
@@ -252,6 +260,8 @@ fn flags_set_their_switches() {
         "--verify-kept-mib",
         "512",
         "--no-mtp-take-in-sort",
+        "--mtp-take-in-now",
+        "--mtp-in-ggml",
         "--qsa-pool-pad-steps",
         "64",
         "--kv-vmm",
@@ -338,6 +348,8 @@ fn flags_set_their_switches() {
             nvfp4_expert_mv_tile: Some(2),
             nvfp4_expert_mv_split: Some(legion::model::nvfp4_mm::MvSplit::ExpertDown),
             nvfp4_expert_rows_bf16: Some(true),
+            nvfp4_a4_expert_stationary: Some(true),
+            nvfp4_a4_gateup_stationary: Some(true),
             moe_pad_remap: Some(false),
             moe_pad_remap_tiered: Some(true),
             moe_pad_remap_probe: Some(legion::model::core::pad_rows::Probe::Kernels),
@@ -351,7 +363,6 @@ fn flags_set_their_switches() {
             shexp_gate: Some(true),
             decode_fuse: Some(true),
             node_fuse: Some(false),
-            node_fuse_tail: None,
             moe_pair_out: Some(PairOut::Bf16),
             moe_raw_staging: Some(false),
             moe_down_sum: Some(true),
@@ -363,7 +374,6 @@ fn flags_set_their_switches() {
             expert_mv_device: Some(true),
             expert_mv_max_tokens: Some(64),
             expert_mv_glu: Some(false),
-            expert_mv_glu_down: None,
             expert_mv_dot: Some(Dot::Sub16),
             expert_mv_pipe: Some(4),
             expert_mv_q4k_units: Some(true),
@@ -377,6 +387,7 @@ fn flags_set_their_switches() {
             qsa_scores_tc: Some(true),
             qsa_scores_mma: Some(true),
             qsa_attn_chain: Some(true),
+            qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
             hc_mix: Some(false),
             hc_mix_bf16: Some(true),
@@ -396,7 +407,9 @@ fn flags_set_their_switches() {
             hc_xn16: Some(false),
             hc_quant: Some(false),
             mmq_ids: Some(true),
+            mmid_group: Some(true),
             nvfp4_once: Some(true),
+            nvfp4_mv1: Some(true),
             nvfp4_mvq: Some(true),
             q8_mmq: Some(true),
             q8_mmq_stream: Some(true),
@@ -414,6 +427,7 @@ fn flags_set_their_switches() {
             hc_mix16: Some(true),
             hc_mix_rebuild_bf16: Some(true),
             hc_chain: Some(false),
+            hc_inject_mv: Some(true),
             hc_pre: Some(false),
             gate_q8: Some(false),
             gate_norm: Some(false),
@@ -429,6 +443,7 @@ fn flags_set_their_switches() {
             commit_beside_draft: Some(false),
             commit_last_late: Some(true),
             commit_capture: Some(true),
+            meta_co_init: Some(true),
             mtp_ahead: Some(true),
             mtp_pipe_rows: Some(2),
             mtp_moe_fused_rows: Some(9),
@@ -462,6 +477,8 @@ fn flags_set_their_switches() {
             verify_kept_graphs: Some(12),
             verify_kept_mib: Some(512),
             mtp_take_in_sort: Some(false),
+            mtp_take_in_now: Some(true),
+            mtp_in_ggml: Some(true),
             qsa_pool_pad_steps: Some(64),
             kv_vmm: Some(true),
             kv_vmm_keep: Some(32768),
@@ -487,7 +504,7 @@ fn expert_peer_fetch_is_automatic_unless_forced() {
         "--expert-peer-fetch",
         "--no-expert-peer-fetch",
     ];
-    assert!(Cli::try_parse_from(both).is_err());
+    assert!(crate::cli::try_parse(both).is_err());
 }
 
 #[test]
@@ -499,10 +516,10 @@ fn expert_peer_share_takes_take_of_every() {
     );
     for bad in ["0/2", "3/2", "1/65", "2", "a/3", "2/"] {
         let argv = ["legion", "serve", "--expert-peer-share", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad} parsed");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad} parsed");
     }
     let argv = ["legion", "serve", "--expert-peer-ctas", "0"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -515,7 +532,7 @@ fn dense_mv_small_follows_stage_graphs_unless_forced() {
         Some(false)
     );
     let both = ["legion", "serve", "--dense-mv-small", "--no-dense-mv-small"];
-    assert!(Cli::try_parse_from(both).is_err());
+    assert!(crate::cli::try_parse(both).is_err());
 }
 
 #[test]
@@ -536,7 +553,7 @@ fn dense_mv_wide_chain_bitwise_unless_forced() {
         "--dense-mv-wide-chain",
         "--no-dense-mv-wide-chain",
     ];
-    assert!(Cli::try_parse_from(both).is_err());
+    assert!(crate::cli::try_parse(both).is_err());
 }
 
 #[test]
@@ -548,7 +565,7 @@ fn glm_gb10_kernels_forced_either_way() {
         Some(false)
     );
     let argv = ["legion", "serve", "--glm-gb10-linear", "--glm-linear-plain"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -557,7 +574,7 @@ fn router_side_forced_either_way() {
     assert_eq!(switches(&["--router-side"]).router_side, Some(true));
     assert_eq!(switches(&["--no-router-side"]).router_side, Some(false));
     let argv = ["legion", "serve", "--router-side", "--no-router-side"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -578,7 +595,30 @@ fn hc_moe_fold_forced_either_way() {
     assert_eq!(switches(&["--hc-moe-fold"]).hc_moe_fold, Some(true));
     assert_eq!(switches(&["--no-hc-moe-fold"]).hc_moe_fold, Some(false));
     let argv = ["legion", "serve", "--hc-moe-fold", "--no-hc-moe-fold"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn mtp_take_in_now_forced_either_way() {
+    assert_eq!(switches(&[]).mtp_take_in_now, None);
+    assert_eq!(switches(&["--mtp-take-in-now"]).mtp_take_in_now, Some(true));
+    assert_eq!(
+        switches(&["--no-mtp-take-in-now"]).mtp_take_in_now,
+        Some(false)
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+    ];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn mtp_in_ggml_keeps_the_chain() {
+    assert_eq!(switches(&[]).mtp_in_ggml, None);
+    assert_eq!(switches(&["--mtp-in-ggml"]).mtp_in_ggml, Some(true));
 }
 
 #[test]
@@ -590,7 +630,7 @@ fn expert_mv_ptx_side_needs_the_ptx_kernels() {
         (Some(true), Some(true))
     );
     let argv = ["legion", "serve", "--expert-mv-ptx-side"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -599,7 +639,7 @@ fn glm_mla_tc_is_opt_in() {
     assert_eq!(switches(&["--glm-mla-tc"]).glm_mla_tc, Some(true));
     // it runs with the GB10 kernels only
     let argv = ["legion", "serve", "--glm-mla-tc", "--glm-linear-plain"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -609,7 +649,17 @@ fn nvfp4_mvq_either_way() {
     assert_eq!(switches(&["--nvfp4-mvq"]).nvfp4_mvq, Some(true));
     assert_eq!(switches(&["--no-nvfp4-mvq"]).nvfp4_mvq, Some(false));
     let argv = ["legion", "serve", "--nvfp4-mvq", "--no-nvfp4-mvq"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn nvfp4_mv1_either_way() {
+    // No flag: the default (rows that fill the kernel's warps, on 12.x).
+    assert_eq!(switches(&[]).nvfp4_mv1, None);
+    assert_eq!(switches(&["--nvfp4-mv1"]).nvfp4_mv1, Some(true));
+    assert_eq!(switches(&["--no-nvfp4-mv1"]).nvfp4_mv1, Some(false));
+    let argv = ["legion", "serve", "--nvfp4-mv1", "--no-nvfp4-mv1"];
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -622,7 +672,7 @@ fn stable_fusions_either_way() {
         Some(false)
     );
     let argv = ["legion", "serve", "--stable-fusions", "--no-stable-fusions"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -633,7 +683,7 @@ fn q8_group_either_way() {
     assert_eq!(switches(&["--no-q8-group"]).q8_group, Some(false));
     assert_eq!(switches(&["--q8-group-parts", "4"]).q8_group_parts, Some(4));
     let argv = ["legion", "serve", "--q8-group", "--no-q8-group"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -650,7 +700,7 @@ fn gdn_commit_in_verify_either_way() {
         "--gdn-commit-in-verify",
         "--no-gdn-commit-in-verify",
     ];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -678,9 +728,9 @@ fn gdn_state_defer_either_way() {
         "--gdn-state-defer",
         "--no-gdn-state-defer",
     ];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
     let argv = ["legion", "serve", "--gdn-state-defer-rows", "33"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -695,7 +745,7 @@ fn glm_expert_q8_is_opt_in() {
     );
     // it runs with the GB10 kernels only
     let argv = ["legion", "serve", "--glm-expert-q8", "--glm-linear-plain"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -725,9 +775,10 @@ fn out_of_range_values_are_refused() {
         &["--nvfp4-expert-mv-tile", "3"],
         &["--nvfp4-expert-mv-tile", "8"],
         &["--nvfp4-expert-mv-split", "gemm"],
+        &["--qsa-attn-pass", "-1"],
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad:?}");
     }
 }
 
@@ -757,11 +808,13 @@ fn draft_window_and_profile_seed() {
 
 #[test]
 fn help_lists_the_switches_under_their_heading() {
-    let help = Cli::command()
-        .find_subcommand_mut("serve")
-        .unwrap()
-        .render_long_help()
-        .to_string();
+    let help = crate::cli::on_big_stack(|| {
+        Cli::command()
+            .find_subcommand_mut("serve")
+            .unwrap()
+            .render_long_help()
+            .to_string()
+    });
     let heading = help
         .find("Kernel and load switches:")
         .expect("no switch heading");
@@ -782,6 +835,9 @@ fn help_lists_the_switches_under_their_heading() {
         "--verify-kept-graphs",
         "--verify-kept-mib",
         "--no-mtp-take-in-sort",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+        "--mtp-in-ggml",
         "--gated-norm",
         "--moe-combine",
         // --stable-fusions is hidden since it became the default.
@@ -844,6 +900,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--qsa-scores-tc",
         "--qsa-scores-mma",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
         "--qsa-always-score",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
@@ -864,7 +921,10 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-xn-f32",
         "--hc-quant-ggml",
         "--expert-mmq",
+        "--expert-grouped",
         "--nvfp4-once",
+        "--nvfp4-mv1",
+        "--no-nvfp4-mv1",
         // --nvfp4-mvq is hidden since it became the default (#1133).
         "--no-nvfp4-mvq",
         // --q8-mmq is hidden since it became the default (#858).
@@ -884,6 +944,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-mix-f16",
         "--hc-mix-rebuild-bf16",
         "--hc-chain-ggml",
+        "--hc-inject-mv",
         "--hc-pre-ggml",
         "--gate-quant-ggml",
         "--gate-norm-ggml",
@@ -899,6 +960,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-commit-beside-draft",
         "--commit-last-late",
         "--commit-capture",
+        "--meta-co-init",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",
@@ -1014,7 +1076,7 @@ fn kv_vmm_keep_implies_kv_vmm_and_no_kv_vmm_turns_both_off() {
         &["--no-kv-vmm", "--kv-vmm-keep", "1"],
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad:?} parsed");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad:?} parsed");
     }
 }
 
@@ -1028,6 +1090,18 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
     );
     for bad in ["0", "100", "-64", "x"] {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad} parsed");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_attn_pass_is_the_default_unless_given() {
+    // No flag: the built-in 32,768 positions a pass (#1237).
+    assert_eq!(switches(&[]).qsa_attn_pass, None);
+    assert_eq!(switches(&["--qsa-attn-pass", "0"]).qsa_attn_pass, Some(0));
+    assert_eq!(
+        legion::model::qwen4::QSA_PASS_POSITIONS,
+        32768,
+        "the --help text states 32768"
+    );
 }

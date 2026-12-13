@@ -25,6 +25,7 @@ mod info;
 mod lin_bench;
 mod logging;
 mod mla_bench;
+mod mmid_group_bench;
 mod mmq_ids_bench;
 mod model_path;
 mod nvfp4_a4_bench;
@@ -126,6 +127,10 @@ enum Command {
     /// Check and time the Q4_K / Q5_1 expert-grid op against ggml's MMQ (development).
     #[command(hide = true)]
     MmqIdsBench(mmq_ids_bench::MmqIdsBenchArgs),
+    /// Check and time the grouped Q4_K / Q5_K / Q6_K prompt-step expert op against ggml's
+    /// mul_mat_id (development).
+    #[command(hide = true)]
+    MmidGroupBench(mmid_group_bench::MmidGroupBenchArgs),
     /// Check and time the NVFP4 decode expert FFN's grouped mv variants (development).
     #[command(hide = true)]
     Nvfp4MvBench(nvfp4_mv_bench::Nvfp4MvBenchArgs),
@@ -226,6 +231,32 @@ pub(super) fn command() -> clap::Command {
     Cli::command()
 }
 
+/// Runs `f` on a thread with a 64 MiB stack. Building or parsing the whole `Cli` (clap's derive
+/// code for `serve`'s few hundred flags) needs more than a test thread's default 2 MiB in a
+/// debug build (#1234); the binary's main thread has 8 MiB and never hits it.
+#[cfg(test)]
+fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(s, f)
+            .expect("cannot start a test thread")
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+/// `Cli::try_parse_from` for the tests, on a big stack ([`on_big_stack`]).
+#[cfg(test)]
+fn try_parse<I, T>(argv: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
+    on_big_stack(move || Cli::try_parse_from(argv))
+}
+
 /// Parses the command line, applies `serve --numa` while the process has one thread (#422), then
 /// runs the command on a multi-threaded runtime whose threads inherit that binding.
 pub fn main() -> anyhow::Result<()> {
@@ -280,6 +311,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::CommBench(args) => comm_bench::run(args),
         Command::ExpertMvPtxBench(args) => expert_mv_ptx_bench::run(args),
         Command::MmqIdsBench(args) => mmq_ids_bench::run(args),
+        Command::MmidGroupBench(args) => mmid_group_bench::run(args),
         Command::Nvfp4MvBench(args) => nvfp4_mv_bench::run(args),
         Command::Nvfp4GemmBench(args) => nvfp4_gemm_bench::run(args),
         Command::Nvfp4A4Bench(args) => nvfp4_a4_bench::run(args),
