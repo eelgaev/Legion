@@ -462,6 +462,8 @@ pub struct DepthModel {
     /// [`Self::record_cycle`] times, and the rows of the target step since then.
     cycle_of: Option<(usize, usize)>,
     stepped: Option<usize>,
+    /// The depth of the last choice for one sequence drafting alone.
+    solo_last: Option<usize>,
     /// When [`Self::tick`] last ran.
     ticked: Option<Instant>,
 }
@@ -495,6 +497,7 @@ impl DepthModel {
             own_reach: [0.0; MAX_GAIN_DEPTH + 1],
             cycle_of: None,
             stepped: None,
+            solo_last: None,
             ticked: None,
         }
     }
@@ -892,7 +895,12 @@ impl DepthModel {
         } else {
             k
         };
-        self.cycle_of = (!self.block && gains.len() == 1).then_some((self.active, k));
+        // Timed only where the step before ran the same depth: a switch step re-plans its graph
+        // (far more under `--meta-co-init`), and a depth timed only on its probes looked dear.
+        let solo = !self.block && gains.len() == 1;
+        let same = solo && self.solo_last == Some(k);
+        self.cycle_of = same.then_some((self.active, k));
+        self.solo_last = solo.then_some(k);
         k
     }
 
