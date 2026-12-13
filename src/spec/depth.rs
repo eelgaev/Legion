@@ -461,6 +461,10 @@ pub struct DepthModel {
     stepped: Option<usize>,
     /// The depth of the last choice for one sequence drafting alone.
     solo_last: Option<usize>,
+    /// Whether the step before the last [`Self::record_cycle`] was a decode or verify step
+    /// alone ([`Self::record_step`]): a cycle is armed only after one, so it does not start
+    /// with a prompt chunk's work (its take-in runs after the choice).
+    pure: bool,
     /// When [`Self::tick`] last ran.
     ticked: Option<Instant>,
     /// What one sequence's whole cycle, from one choice to the next, took more than its
@@ -498,6 +502,7 @@ impl DepthModel {
             cycle_of: None,
             stepped: None,
             solo_last: None,
+            pure: false,
             host: Mean::default(),
             ticked: None,
         }
@@ -899,7 +904,7 @@ impl DepthModel {
         // Timed only where the step before ran the same depth: a switch step re-plans its graph
         // (far more under `--meta-co-init`), and a depth timed only on its probes looked dear.
         let solo = !self.block && gains.len() == 1;
-        let same = solo && self.solo_last == Some(k);
+        let same = solo && self.pure && self.solo_last == Some(k);
         self.cycle_of = same.then_some(k);
         self.solo_last = solo.then_some(k);
         k
@@ -913,10 +918,12 @@ impl DepthModel {
         } else {
             self.cycle_of = None;
             self.stepped = None;
+            self.pure = false;
         }
     }
 
-    /// `ms` passed since the last [`Self::choose`]: for one sequence drafting alone under a MTP
+    /// `ms` passed since the last [`Self::choose`] (which arms a cycle only after a step without
+    /// a prompt chunk, [`Self::pure`]): for one sequence drafting alone under a MTP
     /// head, the whole cycle of the depth chosen there (its draft passes, the verify step, and
     /// the host work around them), if a verify step of that depth's shape alone ran in between
     /// ([`Self::record_step`]; a step with a prompt chunk is not timed) and ran the shape of the
@@ -926,6 +933,7 @@ impl DepthModel {
     /// averaged as the host's share of a step ([`Self::solo_cost`]).
     pub fn record_cycle(&mut self, ms: f64) {
         let stepped = self.stepped.take();
+        self.pure = stepped.is_some();
         let Some(k) = self.cycle_of.take() else {
             return;
         };

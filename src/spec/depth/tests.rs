@@ -1180,8 +1180,18 @@ fn a_cycle_is_timed_only_after_its_own_shape() {
     assert_eq!(m.choose(&geo(0.7, 2), 2), FIRST_DEPTH);
     // The first step at a depth (a switch) is not timed, the next one at the same depth is.
     assert_eq!(m.cycle_of, None);
+    m.record_step(1 + FIRST_DEPTH, 16.4);
+    m.record_cycle(18.0);
     let k = m.choose(&geo(0.7, 2), 2);
     assert_eq!(m.cycle_of, (k == FIRST_DEPTH).then_some(k));
+    // After a step with a prompt chunk (no `record_step`) the next cycle is not armed: the
+    // chunk's take-in runs after the choice.
+    m.record_cycle(30.0);
+    let k = m.choose(&geo(0.7, 2), 2);
+    assert_eq!(m.cycle_of, None, "{k}");
+    m.record_step(1 + k, 16.4);
+    m.record_cycle(30.0);
+    assert_eq!(m.host.n, 0);
     // No step, or another shape (a prompt chunk's step is not given to `record_step`).
     m.record_cycle(30.0);
     m.cycle_of = Some(2);
