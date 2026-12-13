@@ -1054,16 +1054,17 @@ impl DepthModel {
             // A neighbour, alternating up and down, so both sides stay measured. A MTP head
             // skips a probe up that could not pay even if every chain were accepted
             // ([`Self::climb_pays`]): on a GB10 with Qwen4-35B-A3B, 4 sequences' 3- and 4-row
-            // steps took ~10 ms more right after another shape (#1371). Not where the shape
-            // above is priced on fewer than two of its own timings ([`Self::settled`]): priced
-            // at its first steps it could never pay, so it was never probed again (Gemma 4 31B
-            // under `--meta-co-init` on an AC922 with 2 GPUs: one user stayed at depth 2, its
-            // 4-row shape priced at 51.6 ms where it runs 23.7 against 21.8 at 3 rows, #1371).
+            // steps took ~10 ms more right after another shape (#1371). One sequence does not
+            // skip it where the shape above is priced on fewer than two of its own timings
+            // ([`Self::settled`]): priced at its first steps it could never pay, so it was
+            // never probed again (Gemma 4 31B under `--meta-co-init` on an AC922 with 2 GPUs:
+            // one user stayed at depth 2, its 4-row shape priced at 51.6 ms where it runs 23.7
+            // against 21.8 at 3 rows, #1371).
             let up = (self.choices / PROBE_EVERY) % 2 == 1;
             match (up, best) {
                 (true, d)
                     if d < k_max
-                        && self.settled(b * (2 + d))
+                        && (b > 1 || self.settled(2 + d))
                         && !self.climb_pays(gains, d, true) =>
                 {
                     d
