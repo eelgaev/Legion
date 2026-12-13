@@ -106,9 +106,9 @@
       Qwen4-35B-A3B Q5_K_M now runs adaptive again in the run docs instead of <code>--spec-k 1</code>: chats are within
       half a percent and the long-document recall test gets 18% faster.</p>
       <h2>What it costs</h2>
-      <p>Nothing to set up. Text with drafting on depends on the depth anyway, so replies can differ from before;
-      <code>--deterministic</code> and <code>--spec-fixed</code> still give fixed widths when you need the same bits
-      every run. One honest note: in my three Gemma chats on the V100s the middle one wrote different text and came out
+      <p>Nothing to set up. Text with drafting on depends on the depth anyway, so replies can differ from before.
+      When you need the same bits every run, <code>--deterministic</code> still gives them (it fixes the draft width and
+      the other things that can move a reply); <code>--spec-fixed</code> alone only fixes the draft width. One honest note: in my three Gemma chats on the V100s the middle one wrote different text and came out
       3.7% slower; all three together took the same time as before.</p>
     </article>
   </main>
