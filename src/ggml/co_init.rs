@@ -268,6 +268,25 @@ impl State {
         out
     }
 
+    /// The order [`co_init`] initializes `graphs` in: one sequence's pinned graphs first, then
+    /// the rest, each by serial (the order they were built in).
+    ///
+    /// A meta buffer files the per-device tensors one after another in its container, so a
+    /// graph's land where the graphs initialized before it in there end. ggml-cuda knows a
+    /// captured CUDA graph by its first per-device node and checks every node's fields (its
+    /// sources' addresses too) before it runs it again: a graph whose tensors moved runs once
+    /// without a CUDA graph and is captured again. Initializing the graph made ready first
+    /// and the others in the order they ran moved every graph of the step whenever a new
+    /// prompt's graph, or another draft depth's verify graph, came first (the first verify
+    /// step of a request 60-100 ms instead of ~22, Gemma 4 31B on two V100s). In this
+    /// order the step's graphs keep their places in each container, and a graph that comes and
+    /// goes (a prompt's) sits behind them.
+    fn order(&self, mut graphs: Vec<u64>) -> Vec<u64> {
+        graphs.sort_unstable_by_key(|s| (!self.pinned.contains(s), *s));
+        graphs.dedup();
+        graphs
+    }
+
     /// Whether kept graph `serial` is initialized with the next one made ready: computed since
     /// compute `since` (the last [`co_init`]) or within the last [`ACTIVE`] computes.
     fn active(&self, serial: u64, since: u64) -> bool {
@@ -285,40 +304,65 @@ impl State {
 /// # Safety
 /// `kept` and the backend's other kept graphs are not running (the backend is idle: `&mut`).
 pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usize, GgmlError> {
-    let stale = state.stale(kept.serial(), kept.resident_buffers());
-    let (mut n, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
-    // SAFETY: a live kept graph, not running (the caller's).
-    unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
-    let known = !state.known.insert(kept.serial());
-    state.init(kept.serial(), &redone);
+    let serial = kept.serial();
+    let stale = state.stale(serial, kept.resident_buffers());
+    let known = !state.known.insert(serial);
+    let mine = |state: &mut State| -> Result<usize, GgmlError> {
+        let (n, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
+        // SAFETY: a live kept graph, not running (the caller's).
+        unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
+        state.init(serial, &redone);
+        Ok(n)
+    };
     // A graph built just now (a prompt's chunks, new shapes), or graphs dropped again soon after
     // the last co-initialization: no steady alternation to keep, so only this one is
     // initialized, as by default (the others' per-device tensors would move again, and
     // ggml-cuda capture their CUDA graphs anew).
     if !known || state.computes < state.co_at + ACTIVE {
-        return Ok(n);
+        return mine(state);
     }
     let guard = reg();
-    let companions = state.companions(kept.serial(), state.co_at);
+    let since = state.co_at;
     state.co_at = state.computes;
-    for serial in companions {
-        if state.valid(serial) {
-            continue;
+    // Its stale buffers switch container at its initialization, whichever graph initializes
+    // them first: the graphs filed there are gone too, and go along.
+    state.init(serial, &stale);
+    let mut order = state.companions(serial, since);
+    order.push(serial);
+    let order = state.order(order);
+    let mut n = 0;
+    // In [`State::order`], then any that a buffer switched later on dropped again.
+    for pass in 0..2 {
+        let list = if pass == 0 {
+            order.clone()
+        } else {
+            state.companions(serial, since)
+        };
+        for s in list {
+            if s == serial {
+                if pass == 0 {
+                    n += mine(state)?;
+                }
+                continue;
+            }
+            if state.valid(s) {
+                continue;
+            }
+            let Some(e) = guard.as_ref().and_then(|m| m.get(&s)) else {
+                state.forget(s);
+                continue;
+            };
+            let stale = state.stale(s, &e.resident);
+            // SAFETY: a registered kept graph is alive (its registration is dropped first) and,
+            // computed on this idle backend, not running.
+            let (m, redone) = unsafe {
+                KeptGraph::reinit_raw(e.graph, &e.tensors, &e.resident, |b| stale.contains(&b))?
+            };
+            n += m;
+            // SAFETY: as above.
+            unsafe { super::graph_uid::set_uid(e.graph.as_ptr(), super::graph_uid::next_uid()) };
+            state.init(s, &redone);
         }
-        let Some(e) = guard.as_ref().and_then(|m| m.get(&serial)) else {
-            state.forget(serial);
-            continue;
-        };
-        let stale = state.stale(serial, &e.resident);
-        // SAFETY: a registered kept graph is alive (its registration is dropped first) and,
-        // computed on this idle backend, not running.
-        let (m, redone) = unsafe {
-            KeptGraph::reinit_raw(e.graph, &e.tensors, &e.resident, |b| stale.contains(&b))?
-        };
-        n += m;
-        // SAFETY: as above.
-        unsafe { super::graph_uid::set_uid(e.graph.as_ptr(), super::graph_uid::next_uid()) };
-        state.init(serial, &redone);
     }
     Ok(n)
 }

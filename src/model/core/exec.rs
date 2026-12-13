@@ -2755,6 +2755,11 @@ impl Executor {
         if ahead.spec && !staged {
             return Ok(Pass::Skipped);
         }
+        // One sequence's passes are filed with its verify graphs under `--meta-co-init`, ahead
+        // of a prompt's graph (which would move them when it changes).
+        if shape.iter().map(|g| g.n_seqs).sum::<usize>() == 1 {
+            backend.pin_kept(kept);
+        }
         backend.ready_kept(kept)?;
         let swa = self.model.swa_window();
         // A sparse head's passes take the per-group inputs (`Arch::mtp_sparse`).

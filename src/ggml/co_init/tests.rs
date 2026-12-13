@@ -180,3 +180,17 @@ fn pinned_graphs_stay_behind_when_none_of_them_runs() {
     c.sort_unstable();
     assert_eq!(c, vec![DRAFT]);
 }
+
+#[test]
+fn the_order_puts_pinned_graphs_first_each_by_serial() {
+    // One sequence's verify graphs (4, 7), its head pass (3), a prompt's graph (9, newest) and
+    // an older prompt's (2): the step's graphs first, in a fixed order whichever came first.
+    let mut s = State::default();
+    for g in [3, 4, 7] {
+        s.pin(g);
+    }
+    assert_eq!(s.order(vec![7, 9, 3, 2, 4]), vec![3, 4, 7, 2, 9]);
+    assert_eq!(s.order(vec![4, 3, 7, 4]), vec![3, 4, 7]);
+    // A new prompt's graph changes nothing ahead of it.
+    assert_eq!(s.order(vec![12, 4, 7, 3]), vec![3, 4, 7, 12]);
+}
