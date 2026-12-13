@@ -1267,3 +1267,33 @@ fn one_sequences_climb_back_is_priced_at_its_own_rate() {
     }
     assert_eq!(m.choose(&code, 2), 2);
 }
+
+/// One sequence under `--meta-co-init` probes the depth above though that shape was timed only
+/// at a switch step (Gemma 4 31B on an AC922 with 2 GPUs: its 4-row shape, priced at 51.6 ms
+/// against 23.7 steady, was never probed again and one user stayed at depth 2, #1371), and
+/// climbs once the probe gave it a steady price.
+#[test]
+fn a_probe_up_is_not_skipped_on_a_shape_without_a_steady_timing() {
+    let mut m = DepthModel::new(true).steady_prices(true);
+    for (rows, ms) in [(1, 18.0), (2, 20.0), (3, 21.8)] {
+        steady(&mut m, rows, ms);
+    }
+    m.record_step(4, 51.6);
+    m.record_step(3, 21.8);
+    m.record_passes(1, 1, 1.0);
+    assert!(m.untimed(4));
+    let gains = geo(0.8, 3);
+    m.one_sequence(1);
+    let mut picks = Vec::new();
+    for i in 0..48 {
+        let k = m.choose(&gains, 3);
+        let ms = [18.0, 20.0, 21.8, 23.7][k];
+        m.record_step(1 + k, ms);
+        m.record_drafts(k, k, &[], k.min([3, 2, 3, 1][i % 4]));
+        picks.push(k);
+    }
+    let first = picks.iter().position(|&k| k == 3);
+    assert!(first.is_some_and(|i| i >= 8), "{picks:?}");
+    assert!(!m.untimed(4));
+    assert_eq!(picks.last(), Some(&3), "{picks:?}");
+}
