@@ -247,3 +247,50 @@ fn one_step_tells_every_cap_its_gain() {
     // Deeper than estimated: the deepest estimate.
     assert_eq!(s.gain(MAX_GAIN_DEPTH + 3), s.gain(MAX_GAIN_DEPTH));
 }
+
+/// #1377: the gate counts prompts still prefilling and requests waiting, unless
+/// `--spec-gate-queued off`; a lone user (nothing queued) is unchanged.
+#[test]
+fn gate_counts_queued_requests() {
+    let cfg = SpecConfig {
+        max_batch: 11,
+        ..Default::default()
+    };
+    assert_eq!(gate_batch(4, 8, &cfg), 12);
+    assert_eq!(adaptive_k(1.0, 4, gate_batch(4, 8, &cfg), &cfg), 0);
+    assert_eq!(adaptive_k(1.0, 4, gate_batch(4, 6, &cfg), &cfg), 4);
+    assert_eq!(gate_batch(1, 0, &cfg), 1);
+    let off = SpecConfig {
+        gate_queued: false,
+        ..cfg
+    };
+    assert_eq!(gate_batch(4, 8, &off), 4);
+    assert_eq!(adaptive_k(1.0, 4, gate_batch(4, 8, &off), &off), 4);
+}
+
+/// #1377: `--spec-gated-depth` keeps that many drafts at most past the gate, still by
+/// acceptance; 0 or not set drafts nothing there.
+#[test]
+fn gated_depth_caps_past_the_gate() {
+    let cfg = SpecConfig {
+        max_batch: 11,
+        gated_depth: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(adaptive_k(1.0, 15, 10, &cfg), 15);
+    assert_eq!(adaptive_k(1.0, 15, 11, &cfg), 1);
+    assert_eq!(adaptive_k(0.9, 15, 16, &cfg), 1);
+    assert_eq!(adaptive_k(0.3, 15, 16, &cfg), 0);
+    assert_eq!(adaptive_k(1.0, 0, 16, &cfg), 0);
+    let none = SpecConfig {
+        gated_depth: None,
+        ..cfg.clone()
+    };
+    assert_eq!(adaptive_k(1.0, 15, 11, &none), 0);
+    let zero = SpecConfig {
+        gated_depth: Some(0),
+        ..cfg
+    };
+    assert_eq!(adaptive_k(1.0, 15, 11, &zero), 0);
+    assert_eq!(gated_depth(&zero), 0);
+}

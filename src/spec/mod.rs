@@ -428,6 +428,14 @@ pub struct SpecConfig {
     /// drafters, which draft again past it (0: no end). Set by the engine where the layout
     /// gains from it (`lm::vram::mtp_gate_until_default`, #814).
     pub gate_until: usize,
+    /// Drafters whose depth follows acceptance alone ([`adaptive::adaptive_k`]): the gate
+    /// counts the prompts still prefilling and the requests waiting for a slot with the
+    /// decoding sequences (`--spec-gate-queued`, #1377; default true).
+    pub gate_queued: bool,
+    /// Drafters whose depth follows acceptance alone: the most drafts a sequence still makes
+    /// at `max_batch` sequences or more, instead of none (`--spec-gated-depth`, #1377; `None`:
+    /// the engine's default, `lm::default_gated_depth`, else 0).
+    pub gated_depth: Option<usize>,
     /// MTP heads under the depth policy: charge each further draft what its verify row costs
     /// more than padding, measured per verify shape ([`depth::DepthModel::record_fill`];
     /// `--spec-row-cost`, default true).
@@ -498,6 +506,8 @@ impl std::fmt::Debug for SpecConfig {
             .field("gate_cost_model", &self.gate_cost_model)
             .field("gate_cost_model_given", &self.gate_cost_model_given)
             .field("gate_until", &self.gate_until)
+            .field("gate_queued", &self.gate_queued)
+            .field("gated_depth", &self.gated_depth)
             .field("row_cost", &self.row_cost)
             .field("pad_longest", &self.pad_longest)
             .field("max_rows", &self.max_rows)

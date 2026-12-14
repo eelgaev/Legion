@@ -85,6 +85,25 @@ fn muse_dflash_has_its_own_max_batch_default() {
     assert_eq!(default_max_batch("gemma4", true, true, false, true), None);
 }
 
+/// #1377: a Muse Glimmer target's DFlash drafter (one pass, adaptive depth, one integrated GPU)
+/// drafts two deep past its gate; elsewhere the gate drafts nothing.
+#[test]
+fn muse_dflash_gated_depth_default() {
+    let muse = crate::model::muse::ARCH;
+    assert_eq!(
+        default_gated_depth(muse, true, true, false, true),
+        Some(MUSE_DFLASH_GATED_DEPTH)
+    );
+    assert_eq!(default_gated_depth(muse, false, true, false, true), None);
+    assert_eq!(default_gated_depth(muse, true, false, false, true), None);
+    assert_eq!(default_gated_depth(muse, true, true, true, true), None);
+    assert_eq!(default_gated_depth(muse, true, true, false, false), None);
+    assert_eq!(
+        default_gated_depth("qwen4exp", true, true, false, true),
+        None
+    );
+}
+
 #[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
@@ -1527,4 +1546,34 @@ fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
     }
     let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
     assert!(matches!(e, LoadError::Device(m) if m == "x"));
+}
+
+/// #1377: past `--spec-max-batch`, a verify step of a drafter following acceptance pads each
+/// sequence to `--spec-gated-depth` drafts, not the whole `spec_k`; below it, under the depth
+/// policy or at a fixed depth, `spec_k` as before.
+#[test]
+fn gated_steps_pad_to_the_gated_depth() {
+    let cfg = SpecConfig {
+        max_batch: 11,
+        gated_depth: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(gated_pad_k(15, 10, &cfg, false), 15);
+    assert_eq!(gated_pad_k(15, 11, &cfg, false), 1);
+    assert_eq!(gated_pad_k(15, 16, &cfg, false), 1);
+    assert_eq!(
+        verify_rows(1, None, gated_pad_k(15, 16, &cfg, false), false),
+        2
+    );
+    assert_eq!(gated_pad_k(15, 16, &cfg, true), 15);
+    let fixed = SpecConfig {
+        fixed: true,
+        ..cfg.clone()
+    };
+    assert_eq!(gated_pad_k(15, 16, &fixed, false), 15);
+    let none = SpecConfig {
+        gated_depth: None,
+        ..cfg
+    };
+    assert_eq!(gated_pad_k(15, 16, &none, false), 0);
 }

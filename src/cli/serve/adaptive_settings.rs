@@ -9,9 +9,31 @@ pub(super) struct AdaptiveSettings {
     /// for a Muse Glimmer target's DFlash drafter with --spec-draft-one-pass on (its default)
     /// on one integrated GPU: one GB10 decoded 8 users 94.7 -> 108.6 tok/s, 9 users 91.7 ->
     /// 106.7 and 10 users 100.2 -> 111.3 against no drafting (gated at 8, 8 and 9 users had
-    /// 92.6 and 89.9); 12 and 16 users as with 8.
+    /// 92.6 and 89.9). At this many or more, drafters following acceptance still draft up to
+    /// --spec-gated-depth (Muse's default 2).
     #[arg(long, value_name = "N")]
     pub spec_max_batch: Option<usize>,
+    /// Whether --spec-max-batch counts the prompts still prefilling and the requests waiting
+    /// for a slot with the decoding sequences, for model drafters whose depth follows
+    /// acceptance (DFlash, --spec draft, eagle3; not MTP heads or DFlash 2, whose depth follows
+    /// measured costs, nor n-gram drafters). `on` (default): a burst of more users
+    /// than the gate drafts nothing while it is admitted, as it will once it all decodes; the
+    /// first prompts' drafts otherwise delay the later prompts. One GB10, Muse Glimmer 30B
+    /// with its DFlash drafter, total tok/s at 12 and 16 users: see docs/serving.md. `off`:
+    /// only the decoding sequences count (the gate before #1377).
+    #[arg(long, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_gate_queued: bool,
+    /// The most drafts a sequence still makes at --spec-max-batch decoding sequences or more,
+    /// for model drafters whose depth follows acceptance (DFlash, --spec draft, eagle3), instead
+    /// of none. Not given: 2 for a Muse Glimmer target's DFlash drafter with
+    /// --spec-draft-one-pass on (its default) on one integrated GPU, where one GB10 decoded 12
+    /// users 118 -> 136-138 tok/s and 16 users 152 -> 174-175 against no drafting (gated: 115
+    /// and 148; depth 1: 134-141 and 165-168); 0 elsewhere. Verify steps there pad each sequence to this many drafts.
+    /// Greedy text where drafting changes moves, as with any depth change; --spec-fixed and
+    /// --deterministic ignore it.
+    #[arg(long, value_name = "N")]
+    pub spec_gated_depth: Option<usize>,
     /// Whether --spec-max-batch also stops the drafters whose depth follows measured step costs
     /// (`--spec mtp` and block drafters such as DFlash 2; src/spec/depth.rs). `off`: they keep
     /// drafting at any load and their cost model picks the depth (0 when drafts do not pay);

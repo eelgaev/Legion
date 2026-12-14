@@ -3,9 +3,15 @@
 use super::SpecConfig;
 
 /// Largest draft depth whose last token has at least `p_floor` acceptance probability.
-/// The batch gate takes precedence, even for a perfect drafter.
+/// The batch gate takes precedence, even for a perfect drafter: at `max_batch` sequences or
+/// more at most [`gated_depth`] drafts.
 pub fn adaptive_k(alpha: f32, k_max: usize, batch: usize, cfg: &SpecConfig) -> usize {
-    if batch >= cfg.max_batch {
+    let k_max = if batch >= cfg.max_batch {
+        k_max.min(gated_depth(cfg))
+    } else {
+        k_max
+    };
+    if k_max == 0 {
         return 0;
     }
     if alpha >= 0.999 {
@@ -15,6 +21,27 @@ pub fn adaptive_k(alpha: f32, k_max: usize, batch: usize, cfg: &SpecConfig) -> u
         return 0;
     }
     k_max.min((cfg.p_floor.ln() / alpha.ln()).floor().max(0.0) as usize)
+}
+
+/// The most drafts a sequence makes at `--spec-max-batch` sequences or more, for drafters whose
+/// depth follows acceptance alone ([`adaptive_k`]): `--spec-gated-depth`, 0 (none) where
+/// neither it nor the engine's default set it.
+pub fn gated_depth(cfg: &SpecConfig) -> usize {
+    cfg.gated_depth.unwrap_or(0)
+}
+
+/// The batch [`adaptive_k`]'s gate weighs: the `drafting` sequences of the next verify step,
+/// and with `gate_queued` (`--spec-gate-queued`, #1377) the `queued` ones still prefilling or
+/// waiting for a slot. A burst of more users than `--spec-max-batch` then drafts nothing while
+/// it is admitted, as it will once it all decodes: the first prompts' verify steps and draft
+/// passes otherwise delay the later prompts (one GB10, Muse Glimmer 30B, 12 and 16 users: the
+/// last prompt's first token ~0.2 s later than without drafting).
+pub fn gate_batch(drafting: usize, queued: usize, cfg: &SpecConfig) -> usize {
+    if cfg.gate_queued {
+        drafting + queued
+    } else {
+        drafting
+    }
 }
 
 /// Whether a drafter whose depth follows measured costs ([`super::depth`]) drafts nothing at
@@ -202,6 +229,8 @@ impl Default for SpecConfig {
             gate_cost_model: true,
             gate_cost_model_given: false,
             gate_until: 0,
+            gate_queued: true,
+            gated_depth: None,
             row_cost: true,
             pad_longest: false,
             max_rows: 0,

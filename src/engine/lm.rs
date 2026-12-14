@@ -683,6 +683,26 @@ pub(crate) fn default_max_batch(
 /// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
 pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
 
+/// `--spec-gated-depth` where it is not given, if the model has a default of its own (#1377):
+/// where [`default_max_batch`] has one (a Muse Glimmer target's DFlash drafter in one pass, not
+/// at a fixed depth, on one integrated GPU). Two drafts per sequence still pay at 12 and 16
+/// users there: a dense 30B's verify step of three rows a sequence costs little more than one
+/// row, and one pass drafts every user (one GB10, total tok/s at 12 / 16 users: depth 1
+/// 141 / 168 and 134 / 165, depth 2 138 / 174 and 136 / 175 in two sessions; no drafting 118 /
+/// 152). Elsewhere `None` (0: no drafts past the gate).
+pub(crate) fn default_gated_depth(
+    arch: &str,
+    dflash: bool,
+    one_pass: bool,
+    fixed: bool,
+    single: bool,
+) -> Option<usize> {
+    default_max_batch(arch, dflash, one_pass, fixed, single).map(|_| MUSE_DFLASH_GATED_DEPTH)
+}
+
+/// [`default_gated_depth`] for Muse Glimmer's DFlash drafter.
+pub(crate) const MUSE_DFLASH_GATED_DEPTH: usize = 2;
+
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
 /// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
 pub(crate) fn draft_vocab_unused(
@@ -5226,6 +5246,24 @@ impl LmEngine {
                  below this many decoding sequences (--spec-max-batch N sets it)"
             );
         }
+        // `--spec-gated-depth` not given: the model's default where it has one (#1377).
+        if cfg.spec.gated_depth.is_none()
+            && let Some(n) = default_gated_depth(
+                hp.arch.name(),
+                dflash,
+                cfg.spec.draft_one_pass == Some(true),
+                cfg.spec.fixed,
+                integrated && one_gpu,
+            )
+        {
+            cfg.spec.gated_depth = Some(n);
+            tracing::info!(
+                gated_depth = n,
+                max_batch = cfg.spec.max_batch,
+                "the model's --spec-gated-depth default on this integrated GPU: DFlash drafts \
+                 at most this deep from --spec-max-batch decoding sequences on"
+            );
+        }
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,
             None => {
@@ -5673,7 +5711,9 @@ impl LmEngine {
                 ungated,
                 cfg.spec.max_batch,
                 depth_policy_max_rows(&cfg.spec, &drafting),
-            );
+            )
+            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
+            .max(max_seqs * (1 + spec_k.min(crate::spec::adaptive::gated_depth(&cfg.spec))));
             let head = ["output.weight", "token_embd.weight"]
                 .into_iter()
                 .find_map(|n| model.w(n).ok());
@@ -6356,7 +6396,9 @@ impl LmEngine {
                     ungated,
                     cfg.spec.max_batch,
                     depth_policy_max_rows(&cfg.spec, &drafting),
-                );
+                )
+                // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
+                .max(max_seqs * (1 + spec_k.min(crate::spec::adaptive::gated_depth(&cfg.spec))));
                 match exec.model().w("output.weight") {
                     Ok(w) if !w.is_host() && !w.is_meta() => vram::head_pool_bytes(
                         volta,
@@ -7049,6 +7091,7 @@ impl LmEngine {
             spec_k,
             spec_config: cfg.spec.clone(),
             draft_deferred: Vec::new(),
+            waiting_now: 0,
             next_id: 0,
             long: long_prompts,
             micro,
@@ -7527,6 +7570,9 @@ struct Worker {
     /// DFlash prompt chunks' take-in-only rounds left for the next round that runs at once
     /// ([`draft_defer`], #1133), oldest first.
     draft_deferred: Vec<draft_defer::Round>,
+    /// Requests waiting for a slot as the current step started: `--spec-gate-queued` counts
+    /// them with the step's prompts and decoding sequences (#1377).
+    waiting_now: usize,
     /// Rings of the sliding-window layers no sequence holds (with rings; empty without).
     free_rings: Vec<usize>,
     /// KV sequence slots no sequence holds (with slots; empty without).
@@ -7995,6 +8041,7 @@ impl Worker {
             }
             self.clock.lap(host_time::Phase::Loop, &mut at);
             let t_step = Instant::now();
+            self.waiting_now = waiting.len();
             if let Some(t) = &mut vram_trace {
                 t.before();
             }
@@ -9430,6 +9477,7 @@ impl Worker {
                     // Model drafts were selected after the previous target step. Recheck
                     // load now without advancing the probe cadence a second time. The depth
                     // policy's drafters follow `--spec-gate-cost-model`.
+                    // Drafters following acceptance keep up to `--spec-gated-depth` there.
                     let gated = !self.spec_config.fixed
                         && if self.depth.is_some() {
                             crate::spec::adaptive::cost_model_gated(decode_batch, &self.spec_config)
@@ -9437,8 +9485,13 @@ impl Worker {
                             decode_batch >= self.spec_config.max_batch
                         };
                     draft_cap(
-                        if seq.active.constrained() || gated {
+                        if seq.active.constrained() {
                             0
+                        } else if gated && self.depth.is_some() {
+                            0
+                        } else if gated {
+                            self.spec_k
+                                .min(crate::spec::adaptive::gated_depth(&self.spec_config))
                         } else {
                             self.spec_k
                         },
@@ -9465,7 +9518,20 @@ impl Worker {
             n_tok = verify_rows(
                 n_tok - 1,
                 self.depth.is_some().then_some(self.mtp_k),
-                self.spec_k,
+                // The gate count the drafts were capped by: with the prompts and requests
+                // still queued (`--spec-gate-queued`).
+                gated_pad_k(
+                    self.spec_k,
+                    crate::spec::adaptive::gate_batch(
+                        decode_batch,
+                        prefilling.len() + self.waiting_now,
+                        &self.spec_config,
+                    ),
+                    &self.spec_config,
+                    self.depth.is_some(),
+                )
+                // Never fewer rows than a draft made.
+                .max(n_tok - 1),
                 self.spec_config.pad_longest,
             );
         }
@@ -10123,6 +10189,13 @@ impl Worker {
             // These drafts will be verified by the next decode batch, including prompts
             // that just finished and excluding sequences that have ended.
             let draft_batch = batch - done.len() + joined.len();
+            // What the gate of drafters following acceptance weighs: with the prompts still
+            // prefilling and the requests waiting (`--spec-gate-queued`, #1377).
+            let gate_batch = crate::spec::adaptive::gate_batch(
+                draft_batch,
+                prefilling.len().saturating_sub(joined.len() + ended.len()) + self.waiting_now,
+                &self.spec_config,
+            );
             // Drafts sit past the kept positions: room for them in the block tables (the
             // next step takes those blocks anyway). A drafter reading the step's rows on the
             // device (#1181) reads them first: growing can lend the expert cache, which drops
@@ -10257,7 +10330,7 @@ impl Worker {
                 let (start, n) = ran[i];
                 let max = match chosen {
                     Some(c) => seq.depth_cap(c, max_ctx, &mut depths),
-                    None => seq.adaptive_cap(&self.spec_config, draft_batch, max_ctx, &mut depths),
+                    None => seq.adaptive_cap(&self.spec_config, gate_batch, max_ctx, &mut depths),
                 };
                 seq.draft = Draft::default();
                 seq.draft_cap = max;
@@ -10306,7 +10379,7 @@ impl Worker {
                     (false, _) => 0,
                     (true, Some(c)) => seq.depth_cap(c, max_ctx, &mut depths),
                     (true, None) => {
-                        seq.adaptive_cap(&self.spec_config, draft_batch, max_ctx, &mut depths)
+                        seq.adaptive_cap(&self.spec_config, gate_batch, max_ctx, &mut depths)
                     }
                 };
                 seq.draft = Draft::default();
@@ -10605,6 +10678,18 @@ fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) ->
         spec.max_rows
     } else {
         0
+    }
+}
+
+/// The drafts a verify step of `batch` decoding sequences pads each sequence to without the
+/// depth policy (`depth_policy`) or a fixed depth: `spec_k`, but past `--spec-max-batch` at
+/// most `--spec-gated-depth` (#1377), which caps every draft there. A step of 16 users each
+/// drafting one token then runs 2 rows a sequence, not `1 + spec_k` (a DFlash block: 16).
+fn gated_pad_k(spec_k: usize, batch: usize, cfg: &SpecConfig, depth_policy: bool) -> usize {
+    if depth_policy || cfg.fixed || batch < cfg.max_batch {
+        spec_k
+    } else {
+        spec_k.min(crate::spec::adaptive::gated_depth(cfg))
     }
 }
 
