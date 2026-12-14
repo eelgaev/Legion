@@ -748,10 +748,16 @@ pub struct Timing {
     pub kernel: PromptKernel,
     /// The positions of its passes ([`set_pass_positions`]).
     pub pass: i32,
+    /// Its q / p precision ([`set_attn_half`], #1375).
+    pub half: AttnHalf,
     /// Milliseconds per call: the best round's mean over its `reps` calls.
     pub ms: f64,
     /// [`bits_hash`] of the output: equal for kernels that agree bit for bit.
     pub bits: u64,
+    /// The output against the first kernel's: the largest absolute difference, and the RMS of
+    /// the differences over the RMS of the first kernel's values (0 for the same bits).
+    pub err_max: f64,
+    pub err_rel: f64,
     /// Selected keys over all tokens (each kv head reads them all).
     pub keys: u64,
     /// Chunks of 32 selected keys over all tokens (the prompt kernels' unit of work).
@@ -785,8 +791,9 @@ pub enum Layout<'a> {
 /// caches of `types`: `n_tok` tokens at the end of an `n_ctx` context, every token with the
 /// pools of [`prompt_pools`] (2,048 keys or fewer) plus its tail, or the recorded rows of
 /// [`Layout::Real`] (their tokens and positions instead). Each round runs every kernel of
-/// `kernels` in turn (each with its [`set_pass_positions`] value), one warm-up call and `reps`
-/// timed ones. Leaves the launches on [`PromptKernel::Auto`] and the default passes.
+/// `kernels` in turn (each with its [`set_pass_positions`] value and [`AttnHalf`]), one warm-up
+/// call and `reps` timed ones. Leaves the launches on [`PromptKernel::Auto`], the default passes
+/// and [`AttnHalf::Off`].
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub fn prompt_ms(
@@ -798,7 +805,7 @@ pub fn prompt_ms(
     reps: usize,
     rounds: usize,
     layout: Layout<'_>,
-    kernels: &[(PromptKernel, i32)],
+    kernels: &[(PromptKernel, i32, AttnHalf)],
 ) -> Vec<Timing> {
     use crate::ggml::ComputeAllocator;
     let (n_ctx, n_tok) = match layout {
@@ -879,11 +886,14 @@ pub fn prompt_ms(
     sel.set_i32(&rows);
     let mut out: Vec<Timing> = kernels
         .iter()
-        .map(|&(kernel, pass)| Timing {
+        .map(|&(kernel, pass, half)| Timing {
             kernel,
             pass,
+            half,
             ms: f64::INFINITY,
             bits: 0,
+            err_max: 0.0,
+            err_rel: 0.0,
             keys,
             chunks,
             pair_rows,
@@ -891,10 +901,12 @@ pub fn prompt_ms(
             tokens: n_tok,
         })
         .collect();
+    let mut reference: Option<Vec<f32>> = None;
     for _ in 0..rounds.max(1) {
         for o in out.iter_mut() {
             set_prompt_kernel(o.kernel);
             set_pass_positions(o.pass);
+            set_attn_half(o.half);
             backend.compute(&graph).unwrap();
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
@@ -902,10 +914,22 @@ pub fn prompt_ms(
             }
             let ms = t0.elapsed().as_secs_f64() * 1e3 / reps.max(1) as f64;
             o.ms = o.ms.min(ms);
-            o.bits = bits_hash(&att.to_f32());
+            let y = att.to_f32();
+            o.bits = bits_hash(&y);
+            let r = reference.get_or_insert_with(|| y.clone());
+            let (mut mx, mut d2, mut r2) = (0f64, 0f64, 0f64);
+            for (&a, &b) in y.iter().zip(r.iter()) {
+                let d = (a as f64 - b as f64).abs();
+                mx = mx.max(d);
+                d2 += d * d;
+                r2 += b as f64 * b as f64;
+            }
+            o.err_max = mx;
+            o.err_rel = if r2 > 0.0 { (d2 / r2).sqrt() } else { 0.0 };
         }
     }
     set_prompt_kernel(PromptKernel::Auto);
     set_pass_positions(DEFAULT_PASS_POSITIONS);
+    set_attn_half(AttnHalf::Off);
     out
 }

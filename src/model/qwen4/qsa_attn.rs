@@ -22,7 +22,8 @@
 //!
 //! Selection rows (I32 `[1 + capacity, tokens]`): the count, then that many positions, then -1.
 //! A pool is selected when its score is finite (an invisible pool scores -inf through the
-//! mask); a tail position when it is at or before the token (the padding sentinel never is).
+//! mask); a tail position when it is at or before the token's index in its sequence, or, with
+//! no positions given, when it is not the padding sentinel (see [`select`]).
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -673,14 +674,18 @@ unsafe fn cuda_scores(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
 /// tokens]`. `top` (I32 `[n_top, tokens]`) are the selected pools (indices into the listing),
 /// `score` (F32 `[n_pool, tokens]`) their scores, `pool_idxs` (I32 `[kpool, n_pool]`) every
 /// listed pool's member positions, `tail` (I32 `[kpool - 1, tokens]`) the positions of each
-/// token's own incomplete pool, `pos` (I32 `[tokens]`) each token's position.
+/// token's own incomplete pool, `pos` (I32 `[tokens]`) each token's index in its sequence: a
+/// tail position is live when it is at or before it. `None`: every tail position that is not
+/// the paged padding sentinel (`i32::MAX`) or negative is live, the tables being causal in
+/// sequence order already (qwen4exp, #1370: the M-RoPE position of an image's tokens and of
+/// the text after it is below the token's index, so it must not stand in for it).
 pub fn select<'a>(
     ctx: &'a Context,
     top: Tensor<'a>,
     score: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     select_rows(ctx, top, score, pool_idxs, tail, pos, top.ne()[1])
 }
@@ -695,7 +700,7 @@ pub fn select_rows<'a>(
     score: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
     tokens: i64,
 ) -> Tensor<'a> {
     let n_top = top.ne()[0];
@@ -706,7 +711,7 @@ pub fn select_rows<'a>(
         &SELECT,
         types::I32,
         [1 + cap, tokens, 1, 1],
-        &[top, score, pool_idxs, tail, pos],
+        &with_pos(&[top, score, pool_idxs, tail], pos),
     )
 }
 
@@ -722,7 +727,7 @@ pub fn select_into<'a>(
     score: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let [n_top, ng, ..] = top.ne();
     let kpool = pool_idxs.ne()[0];
@@ -740,7 +745,7 @@ pub fn select_into<'a>(
     ctx.external_inplace(
         &SELECT_INTO,
         rows,
-        &[top, score, pool_idxs, tail, pos],
+        &with_pos(&[top, score, pool_idxs, tail], pos),
         &[first as i32],
     )
 }
@@ -772,7 +777,7 @@ pub fn select_all<'a>(
     n_top: i64,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let ng = vis.ne()[1];
     let kpool = pool_idxs.ne()[0];
@@ -781,7 +786,7 @@ pub fn select_all<'a>(
         &SELECT_ALL,
         types::I32,
         [1 + cap, ng, 1, 1],
-        &[vis, pool_idxs, tail, pos],
+        &with_pos(&[vis, pool_idxs, tail], pos),
     )
 }
 
@@ -797,7 +802,7 @@ pub fn select_vis<'a>(
     vis: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let [n_top, ng, ..] = top.ne();
     assert_eq!(vis.ne()[1], ng, "qsa select_vis: a range a token");
@@ -807,8 +812,27 @@ pub fn select_vis<'a>(
         &SELECT_VIS,
         types::I32,
         [1 + cap, ng, 1, 1],
-        &[top, vis, pool_idxs, tail, pos],
+        &with_pos(&[top, vis, pool_idxs, tail], pos),
     )
+}
+
+/// The select ops' operands: `args`, then `pos` if given (the ops read it as their last
+/// operand when there is one).
+fn with_pos<'a>(args: &[Tensor<'a>], pos: Option<Tensor<'a>>) -> Vec<Tensor<'a>> {
+    args.iter().copied().chain(pos).collect()
+}
+
+/// Token `t`'s position from the select op's optional `pos` operand (`dst.src[i]`, null when
+/// the op was made without one).
+///
+/// # Safety
+/// `dst` a select node, its `pos` operand (if any) a host I32 `[tokens]` tensor.
+unsafe fn pos_at(dst: &ffi::ggml_tensor, i: usize, t: usize) -> Option<i32> {
+    // SAFETY: the caller's.
+    unsafe {
+        let pos = dst.src[i];
+        (!pos.is_null()).then(|| at_i32(((*pos).data as *const u8).add(t * (*pos).nb[0]), 0))
+    }
 }
 
 /// Attention of `q` (F32 `[d, n_head, n_tok, n_seqs]`, may be a strided view) over the pools
@@ -829,14 +853,17 @@ pub fn attention<'a>(
     table: Tensor<'a>,
     sel: Tensor<'a>,
 ) -> Tensor<'a> {
-    attention_within(ctx, q, k, v, table, sel, 0)
+    attention_within(ctx, q, k, v, table, sel, 0, false)
 }
 
 /// [`attention`], where a prompt step's keys all lie below position `span` (#1375; 0: anywhere
 /// in the block table): the GB10 prompt kernel's position passes ([`set_pass_positions`]) then
 /// cover `span` positions rather than the table's width, so a step that one pass covers runs
 /// as one, writing the FP8 codes itself under `--dense-fp8-prompt`. The same bits either way.
-/// A function of the step's shape (the graph is kept across the steps of one shape).
+/// A function of the step's shape (the graph is kept across the steps of one shape). `verify`:
+/// the step is a speculative verify group, which keeps the exact products under
+/// `--qsa-attn-half` however many rows it has ([`launch_half`]).
+#[allow(clippy::too_many_arguments)]
 pub fn attention_within<'a>(
     ctx: &'a Context,
     q: Tensor<'a>,
@@ -845,12 +872,14 @@ pub fn attention_within<'a>(
     table: Tensor<'a>,
     sel: Tensor<'a>,
     span: i32,
+    verify: bool,
 ) -> Tensor<'a> {
     let [d, n_head, n_tok, n_seqs] = q.ne();
     let tokens = n_tok * n_seqs;
     if tokens > DECODE_TOKENS {
-        let mut params = [0; P_SPAN + 1];
+        let mut params = [0; P_VERIFY + 1];
         params[P_SPAN] = span.max(0);
+        params[P_VERIFY] = verify as i32;
         return ctx.external_with(&ATTN, types::F32, q.ne(), &[q, k, v, table, sel], &params);
     }
     let n_head_kv = k.ne()[0] / d;
@@ -912,9 +941,11 @@ pub(crate) fn gated_codes<'a>(
         args.push(gate);
         let (_, total) = crate::model::fp8::dynamic_layout(k, tokens);
         let bytes = codes_scratch(total) + 4 * (k * tokens) as usize + codes_sync(tokens);
-        // The attention's span (#1375) carries over.
-        let mut params = [0; P_SPAN + 1];
-        params[P_SPAN] = crate::ggml::external_params(&*node)[P_SPAN];
+        // The attention's span and verify mark (#1375) carry over.
+        let mut params = [0; P_VERIFY + 1];
+        let from = crate::ggml::external_params(&*node);
+        params[P_SPAN] = from[P_SPAN];
+        params[P_VERIFY] = from[P_VERIFY];
         let node = ctx.external_with(
             &ATTN_CODES,
             types::I8,
@@ -967,6 +998,20 @@ const P_FOLD: usize = 0;
 /// [`fold_q`]'s 0-7, which keeps it): the positions its keys all lie below, 0 for anywhere in
 /// the block table.
 const P_SPAN: usize = 8;
+
+/// Parameter 9 of the same nodes (kept by [`gated_codes`] and [`fold_q`]): 1 for a speculative
+/// verify group (a step of more than [`DECODE_TOKENS`] rows can be one: many sequences, or a
+/// long draft), whose launch keeps the exact products whatever `--qsa-attn-half` says
+/// ([`launch_half`]); 0 for a prompt step.
+const P_VERIFY: usize = 9;
+const _: () = assert!(P_VERIFY < crate::ggml::EXTERNAL_PARAMS);
+
+/// The `--qsa-attn-half` mode a prompt-shaped launch runs with: [`attn_half`] for a prompt
+/// step, the exact products for a verify group (`verify`, its node's [`P_VERIFY`]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn launch_half(verify: bool) -> AttnHalf {
+    if verify { AttnHalf::Off } else { attn_half() }
+}
 
 /// Whether `node` is a prompt step's [`attention`] (more than [`DECODE_TOKENS`] tokens, the
 /// output as the query's shape), the node [`fold_q`] takes without codes (#1183: the
@@ -1092,8 +1137,8 @@ pub(crate) unsafe fn fold_q(node: *mut ffi::ggml_tensor, f: &QNormRope) {
         };
         let mut srcs: Vec<*mut ffi::ggml_tensor> = (0..base).map(|i| (*node).src[i]).collect();
         srcs.extend([f.raw, f.w, f.pos]);
-        let span = crate::ggml::external_params(&*node)[P_SPAN];
-        let params: [i32; P_SPAN + 1] = [
+        let from = crate::ggml::external_params(&*node);
+        let params: [i32; P_VERIFY + 1] = [
             1 + f.imrope as i32,
             f.n_dims,
             packed as i32,
@@ -1102,7 +1147,8 @@ pub(crate) unsafe fn fold_q(node: *mut ffi::ggml_tensor, f: &QNormRope) {
             f.freq_scale.to_bits() as i32,
             f.attn_factor.to_bits() as i32,
             f.off,
-            span,
+            from[P_SPAN],
+            from[P_VERIFY],
         ];
         crate::ggml::make_external(node, op, &srcs, &params);
     }
@@ -1334,6 +1380,66 @@ fn gw_cg() -> bool {
     *CG.get_or_init(|| std::env::var_os("LEGION_DEBUG_QSA_GW_L1").is_some_and(|v| v == "0"))
 }
 
+/// `legion serve --qsa-attn-half` (#1375; opt-in, not the exact bits): the GB10 prompt kernel
+/// (`attn_gw_kernel` at head size 256, where the launcher picks it) keeps p, or q and p, as one
+/// F16 value each instead of a hi + lo pair, so its p.v (and q.k) products take one
+/// mma.m16n8k16 instead of two. F16 q and P with F32 accumulators is what FlashAttention-style
+/// kernels do, Basalt's `union_attn` among them (jesdga95/basalt, MIT, Jesus Gulfo). K and V are
+/// the cache's F16 either way; decode and verify steps and every other GPU are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum AttnHalf {
+    /// The exact products (q and p as hi + lo halves): the default.
+    #[default]
+    Off,
+    /// p as one F16 value: one MMA per p.v product.
+    P,
+    /// q and p as one F16 value each: one MMA per q.k and per p.v product.
+    Qp,
+    /// `qp`, and each CTA takes 8 neighbouring tokens and walks the union of their selections,
+    /// reading every K / V row of it once for all 8 (Basalt's `union_attn` idea): a token's
+    /// softmax runs over its own keys in the union's chunks, so the sums round differently.
+    /// Steps deep enough for the position passes ([`set_pass_positions`]) and kv heads with
+    /// more than 8 query heads run as `qp`.
+    Union,
+}
+
+impl AttnHalf {
+    /// The launch parameter's value ([`cuda::Attn::gw_half`]).
+    pub fn code(self) -> i32 {
+        match self {
+            AttnHalf::Off => 0,
+            AttnHalf::P => 1,
+            AttnHalf::Qp => 2,
+            AttnHalf::Union => 3,
+        }
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    fn from_code(c: u8) -> Self {
+        match c {
+            1 => AttnHalf::P,
+            2 => AttnHalf::Qp,
+            3 => AttnHalf::Union,
+            _ => AttnHalf::Off,
+        }
+    }
+}
+
+/// [`set_attn_half`]'s choice ([`AttnHalf::code`]).
+static ATTN_HALF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`AttnHalf`] for prompt launches from now on (`legion serve --qsa-attn-half`, `legion
+/// qsa-bench`'s `+p` / `+qp` kernels).
+pub fn set_attn_half(h: AttnHalf) {
+    ATTN_HALF.store(h.code() as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_attn_half`]'s value.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn attn_half() -> AttnHalf {
+    AttnHalf::from_code(ATTN_HALF.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The decode kernel's head groups ([`cuda::Attn::hgroups`]): 0, the launcher's choice, except
 /// in tests ([`DECODE_HG_OVERRIDE`]).
 #[cfg(feature = "cuda")]
@@ -1404,8 +1510,9 @@ unsafe fn cpu_pool_mask(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 }
 
 /// One token's selection: the live pools (finite score) sorted by first member (ties by pool
-/// index), their members, then the live tail positions in ascending order. Written as the
-/// count, the positions, then -1 up to `out.len()`. The CUDA kernel follows the same steps.
+/// index), their members, then the live tail positions in ascending order (see [`select`] for
+/// `pos`). Written as the count, the positions, then -1 up to `out.len()`. The CUDA kernel
+/// follows the same steps.
 #[allow(clippy::too_many_arguments)]
 fn select_row(
     top: &[i32],
@@ -1413,7 +1520,7 @@ fn select_row(
     member: impl Fn(usize, usize) -> i32,
     kpool: usize,
     tail: &[i32],
-    pos: i32,
+    pos: Option<i32>,
     out: &mut [i32],
 ) {
     let mut pools: Vec<(i32, i32)> = top
@@ -1431,7 +1538,7 @@ fn select_row(
     }
     // The tail lists the token first, then backwards.
     for &p in tail.iter().rev() {
-        if p <= pos && p >= 0 {
+        if p >= 0 && pos.map_or(p != i32::MAX, |pos| p <= pos) {
             out[1 + n] = p;
             n += 1;
         }
@@ -1460,7 +1567,7 @@ unsafe fn cpu_select_at(dst: &ffi::ggml_tensor, s0: usize, first: usize, ith: us
     // SAFETY: the caller's.
     unsafe {
         let src = |i: usize| &*dst.src[s0 + i];
-        let (top, score, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, score, pidx, tail) = (src(0), src(1), src(2), src(3));
         let (n_top, ng) = (top.ne[0] as usize, top.ne[1] as usize);
         let kpool = pidx.ne[0] as usize;
         let row_len = dst.ne[0] as usize;
@@ -1474,7 +1581,7 @@ unsafe fn cpu_select_at(dst: &ffi::ggml_tensor, s0: usize, first: usize, ith: us
                 (tail.data as *const u8).add(t * tail.nb[1]) as *const i32,
                 kpool - 1,
             );
-            let p = at_i32((pos.data as *const u8).add(t * pos.nb[0]), 0);
+            let p = pos_at(dst, s0 + 4, t);
             let out = std::slice::from_raw_parts_mut(
                 (dst.data as *mut u8).add((first + t) * dst.nb[1]) as *mut i32,
                 row_len,
@@ -1496,7 +1603,7 @@ unsafe fn cpu_select_vis(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `select_vis`, host tensors.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (top, vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, vis, pidx, tail) = (src(0), src(1), src(2), src(3));
         let (n_top, ng) = (top.ne[0] as usize, top.ne[1] as usize);
         let kpool = pidx.ne[0] as usize;
         let row_len = dst.ne[0] as usize;
@@ -1511,7 +1618,7 @@ unsafe fn cpu_select_vis(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 (tail.data as *const u8).add(t * tail.nb[1]) as *const i32,
                 kpool - 1,
             );
-            let p = at_i32((pos.data as *const u8).add(t * pos.nb[0]), 0);
+            let p = pos_at(dst, 4, t);
             let out = std::slice::from_raw_parts_mut(
                 (dst.data as *mut u8).add(t * dst.nb[1]) as *mut i32,
                 row_len,
@@ -1539,7 +1646,7 @@ unsafe fn cpu_select_all(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `select_all`, host tensors.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3));
+        let (vis, pidx, tail) = (src(0), src(1), src(2));
         let ng = vis.ne[1] as usize;
         let kpool = pidx.ne[0] as usize;
         let row_len = dst.ne[0] as usize;
@@ -1557,7 +1664,7 @@ unsafe fn cpu_select_all(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 (tail.data as *const u8).add(t * tail.nb[1]) as *const i32,
                 kpool - 1,
             );
-            let p = at_i32((pos.data as *const u8).add(t * pos.nb[0]), 0);
+            let p = pos_at(dst, 3, t);
             let out = std::slice::from_raw_parts_mut(
                 (dst.data as *mut u8).add(t * dst.nb[1]) as *mut i32,
                 row_len,
@@ -2044,6 +2151,9 @@ mod cuda {
         /// The positions the step's keys all lie below (#1375, [`super::attention_within`]);
         /// the passes cover that many rather than the table's width. 0: the table's width.
         pub pass_end: i32,
+        /// [`super::AttnHalf::code`] (`legion serve --qsa-attn-half`, #1375): 0 the exact
+        /// hi + lo products, 1 p as one F16 value, 2 q and p, 3 the union kernel.
+        pub gw_half: i32,
     }
 
     #[repr(C)]
@@ -2183,6 +2293,22 @@ unsafe fn cuda_select_into(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resul
     unsafe { cuda_select_at(dst, 1, first, stream) }
 }
 
+/// The select op's optional `pos` operand (`dst.src[i]`) for the kernel: its data and stride,
+/// or null (no position test, see [`select`]).
+///
+/// # Safety
+/// `dst` a select node.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_pos(dst: &ffi::ggml_tensor, i: usize) -> (*const i32, i64) {
+    let pos = dst.src[i];
+    if pos.is_null() {
+        (std::ptr::null(), 0)
+    } else {
+        // SAFETY: the caller's: a tensor of the node.
+        unsafe { ((*pos).data as *const i32, (*pos).nb[0] as i64) }
+    }
+}
+
 /// [`cpu_select_at`] on CUDA.
 ///
 /// # Safety
@@ -2198,7 +2324,8 @@ unsafe fn cuda_select_at(
     // SAFETY: the caller's.
     unsafe {
         let src = |i: usize| &*dst.src[s0 + i];
-        let (top, score, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, score, pidx, tail) = (src(0), src(1), src(2), src(3));
+        let pos = cuda_pos(dst, s0 + 4);
         let n_top = top.ne[0] as usize;
         if n_top > CUDA_MAX_TOP {
             return Err(format!(
@@ -2214,8 +2341,8 @@ unsafe fn cuda_select_at(
             pool_nb1: pidx.nb[1] as i64,
             tail: tail.data as *const i32,
             tail_nb1: tail.nb[1] as i64,
-            pos: pos.data as *const i32,
-            pos_nb0: pos.nb[0] as i64,
+            pos: pos.0,
+            pos_nb0: pos.1,
             dst: (dst.data as *mut u8).add(first * dst.nb[1]) as *mut i32,
             dst_nb1: dst.nb[1] as i64,
             n_top: n_top as i32,
@@ -2236,7 +2363,8 @@ unsafe fn cuda_select_all(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     // SAFETY: a node made by `select_all`, device tensors of the stream's device.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3));
+        let (vis, pidx, tail) = (src(0), src(1), src(2));
+        let pos = cuda_pos(dst, 3);
         let kpool = pidx.ne[0] as usize;
         let n_top = dst.ne[0] as usize / kpool - 1;
         if n_top > CUDA_MAX_TOP {
@@ -2253,8 +2381,8 @@ unsafe fn cuda_select_all(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             pool_nb1: pidx.nb[1] as i64,
             tail: tail.data as *const i32,
             tail_nb1: tail.nb[1] as i64,
-            pos: pos.data as *const i32,
-            pos_nb0: pos.nb[0] as i64,
+            pos: pos.0,
+            pos_nb0: pos.1,
             dst: dst.data as *mut i32,
             dst_nb1: dst.nb[1] as i64,
             n_top: n_top as i32,
@@ -2275,7 +2403,8 @@ unsafe fn cuda_select_vis(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     // SAFETY: a node made by `select_vis`, device tensors of the stream's device.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (top, vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, vis, pidx, tail) = (src(0), src(1), src(2), src(3));
+        let pos = cuda_pos(dst, 4);
         let n_top = top.ne[0] as usize;
         if n_top > CUDA_MAX_TOP {
             return Err(format!(
@@ -2292,8 +2421,8 @@ unsafe fn cuda_select_vis(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             pool_nb1: pidx.nb[1] as i64,
             tail: tail.data as *const i32,
             tail_nb1: tail.nb[1] as i64,
-            pos: pos.data as *const i32,
-            pos_nb0: pos.nb[0] as i64,
+            pos: pos.0,
+            pos_nb0: pos.1,
             dst: dst.data as *mut i32,
             dst_nb1: dst.nb[1] as i64,
             n_top: n_top as i32,
@@ -2314,6 +2443,7 @@ unsafe fn cuda_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
     // SAFETY: a node made by `attention`, device tensors of the stream's device.
     let o = unsafe { Operands::of(dst) };
     let mut p = attn_params(&o)?;
+    p.gw_half = launch_half(crate::ggml::external_params(dst)[P_VERIFY] != 0).code();
     // SAFETY: an `attention` node; `fold_q`'s tensors are the node's, allocated.
     if let Some(f) = unsafe { folded(dst) } {
         // SAFETY: as above.
@@ -2364,6 +2494,7 @@ unsafe fn cuda_attn_codes(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     let o = &c.attn;
     let (k, tokens) = ((o.d * o.n_head) as i64, (o.n_tok * o.n_seqs) as i64);
     let mut p = attn_params(o)?;
+    p.gw_half = launch_half(crate::ggml::external_params(dst)[P_VERIFY] != 0).code();
     p.gate = c.gate;
     p.gate_hd = c.gate_hd as i64;
     p.gate_ld = c.gate_ld as i64;
@@ -2539,6 +2670,8 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_r: 0,
         pass_k: 0,
         pass_end: 0,
+        // The exact products; the launchers set the node's mode ([`launch_half`]).
+        gw_half: AttnHalf::Off.code(),
     };
     Ok(p)
 }

@@ -30,7 +30,13 @@ pub struct QsaBenchArgs {
     /// LEGION_DEBUG_QSA_GW_L1=0), gw-l1k / gw-l1v (only K / only V through L1), gw-one /
     /// gw-one-l1 (one CTA per SM), gw-far / gw-far-l1 (consecutive CTAs take tokens far apart),
     /// gw-pass (gw in position passes at any context). `auto` and `gw-pass` take the positions
-    /// of a pass after a colon (auto:0 runs one pass; without one, the default 32768).
+    /// of a pass after a colon (auto:0 runs one pass; without one, the default 32768). A `+p`,
+    /// `+qp` or `+u` suffix on the name (before the colon: auto+qp:0) runs it with
+    /// --qsa-attn-half p / qp / union (#1375: gw at head size 256 with F16 p, or q and p, or
+    /// auto's union kernel; their bits differ by design, so the error columns compare them with
+    /// the first kernel's output instead, and the bit check with the first exact kernel's). +p /
+    /// +qp take auto, gw and gw-pass, +u only auto; auto+u at a depth the passes split runs as
+    /// +qp, as `legion serve` does (auto+u:0 always runs the union kernel).
     #[arg(long, value_delimiter = ',', default_values_t = ["mma".to_string(), "gw".to_string(), "auto".to_string()])]
     kernels: Vec<String>,
     /// Pool layouts, comma separated: local (neighbouring tokens share most pools, as in a
@@ -88,7 +94,7 @@ pub struct QsaBenchArgs {
 #[cfg(feature = "cuda")]
 pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     use legion::model::core::KvTypes;
-    use legion::model::qwen4::{PromptKernel, qsa_bench};
+    use legion::model::qwen4::{PromptKernel, QsaAttnHalf, qsa_bench};
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     if !args.pool_tables.is_empty() {
         let mut differ = 0;
@@ -241,9 +247,27 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 ),
                 None => (k.as_str(), legion::model::qwen4::QSA_PASS_POSITIONS),
             };
+            let (k, half) = match k.split_once('+') {
+                Some((k, "p")) => (k, QsaAttnHalf::P),
+                Some((k, "qp")) => (k, QsaAttnHalf::Qp),
+                Some((k, "u")) => (k, QsaAttnHalf::Union),
+                Some((_, h)) => anyhow::bail!("--kernels: unknown precision +{h} (p, qp, u)"),
+                None => (k, QsaAttnHalf::Off),
+            };
             anyhow::ensure!(
                 pass > 0 || k != "gw-pass",
                 "--kernels: gw-pass needs positions above 0"
+            );
+            // Only the launches that take --qsa-attn-half: +p / +qp the launcher's gw (auto, gw,
+            // gw-pass), +u its own pick (auto); a forced kernel would run another precision than
+            // its label says.
+            anyhow::ensure!(
+                match half {
+                    QsaAttnHalf::Off => true,
+                    QsaAttnHalf::P | QsaAttnHalf::Qp => matches!(k, "auto" | "gw" | "gw-pass"),
+                    QsaAttnHalf::Union => k == "auto",
+                },
+                "--kernels: {k} does not take that precision (+p / +qp: auto, gw, gw-pass; +u: auto)"
             );
             Ok((
                 match k {
@@ -262,6 +286,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                     _ => anyhow::bail!("--kernels: unknown kernel {k} (see --help)"),
                 },
                 pass,
+                half,
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -282,7 +307,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         args.heads, args.kv_heads, args.peak_tflops
     );
     println!(
-        "{:<7} {:>7} {:>6} {:>11} {:>9} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>8} {:>18}",
+        "{:<7} {:>7} {:>6} {:>11} {:>9} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>8} {:>18} {:>9} {:>9}",
         "pools",
         "ctx",
         "tokens",
@@ -295,7 +320,9 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         "floor ms",
         "GB/s",
         "pair/key",
-        "output bits"
+        "output bits",
+        "max err",
+        "rel err"
     );
     let mut differ = 0;
     let mut cases = Vec::new();
@@ -316,6 +343,15 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     for f in &args.sel {
         let (_, row, rows) = legion::model::qwen4::qsa_sel::read(f)
             .map_err(|e| anyhow::anyhow!("--sel {f}: {e}"))?;
+        // The kernels take each token's positions ascending and distinct, as the select writes
+        // them (the union kernel merges them as such).
+        for (i, r) in rows.chunks(row.max(1)).enumerate() {
+            let n = (r[0].max(0) as usize).min(r.len() - 1);
+            anyhow::ensure!(
+                r[1..1 + n].windows(2).all(|w| w[0] < w[1]),
+                "--sel {f}: row {i}: positions not strictly ascending"
+            );
+        }
         let name = std::path::Path::new(f)
             .file_stem()
             .map_or("sel".into(), |s| s.to_string_lossy().into_owned());
@@ -345,12 +381,19 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         );
         for (r, kname) in t.iter().zip(&args.kernels) {
             let useful = r.keys as f64 * args.heads as f64 * hd * 4.0;
-            let issued = r.chunks as f64 * args.kv_heads as f64 * 32.0 * 16.0 * hd * 8.0;
+            // 2 FLOPs a product, q.k and p.v, two halves of each (one with +p for p.v, +qp both).
+            // +u: as +qp per token's chunk (the union's chunks, 64 rows each, are not counted).
+            let halves = match r.half {
+                QsaAttnHalf::Off => 8.0,
+                QsaAttnHalf::P => 6.0,
+                QsaAttnHalf::Qp | QsaAttnHalf::Union => 4.0,
+            };
+            let issued = r.chunks as f64 * args.kv_heads as f64 * 32.0 * 16.0 * hd * halves;
             let bytes = r.keys as f64 * args.kv_heads as f64 * hd * 4.0;
             let s = r.ms * 1e-3;
             let floor_ms = issued / (args.peak_tflops * 1e12) * 1e3;
             println!(
-                "{:<7} {:>7} {:>6} {:>11} {:>9.3} {:>7.3} {:>7.1} {:>7.1} {:>5.0}% {:>8.3} {:>7.0} {:>8.3} {:>18}",
+                "{:<7} {:>7} {:>6} {:>11} {:>9.3} {:>7.3} {:>7.1} {:>7.1} {:>5.0}% {:>8.3} {:>7.0} {:>8.3} {:>18} {:>9.2e} {:>9.2e}",
                 name,
                 r.ctx,
                 r.tokens,
@@ -363,16 +406,19 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 floor_ms,
                 bytes / s * 1e-9,
                 r.pair_rows as f64 / r.keys.max(1) as f64,
-                format!("{:016x}", r.bits)
+                format!("{:016x}", r.bits),
+                r.err_max,
+                r.err_rel
             );
-            differ += (r.bits != t[0].bits) as usize;
+            // Exact kernels against the first exact one (the first kernel stays the time and
+            // error reference).
+            if let Some(e) = t.iter().find(|r| r.half == QsaAttnHalf::Off) {
+                differ += (r.half == QsaAttnHalf::Off && r.bits != e.bits) as usize;
+            }
         }
     }
     if differ > 0 {
-        anyhow::bail!(
-            "{differ} outputs differ from the {} kernel's bits",
-            args.kernels[0]
-        );
+        anyhow::bail!("{differ} outputs differ from the first exact kernel's bits");
     }
     Ok(())
 }

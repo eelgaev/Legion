@@ -47,6 +47,7 @@ mod pipe;
 pub mod pipe_split;
 mod plan;
 mod preempt;
+mod prompt_lp;
 mod reasoning_stop;
 pub mod report;
 mod response_format;
@@ -705,6 +706,26 @@ pub(crate) fn draft_vocab_unused(
         Some(format!(
             "--spec-draft-vocab {n} covers the whole {n_vocab}-token vocabulary: no effect"
         ))
+    } else {
+        None
+    }
+}
+
+/// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
+/// (`mtp`) on one machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose
+/// heads are cut or run on another rank).
+pub(crate) fn draft_vocab_list_unused(mtp: bool, arch: &str, one_machine: bool) -> Option<String> {
+    if !mtp || arch != "qwen4exp" {
+        Some(format!(
+            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) only, not \
+             {arch}{}: ignored",
+            if mtp { "" } else { " without --spec mtp" }
+        ))
+    } else if !one_machine {
+        Some(
+            "--spec-draft-vocab-list runs on one machine only (not over ranks or nodes): ignored"
+                .into(),
+        )
     } else {
         None
     }
@@ -1398,6 +1419,9 @@ pub struct LmConfig {
     pub spec: SpecConfig,
     /// `--spec mtp`: the head drafts over the first this many tokens only (0: all).
     pub draft_vocab: usize,
+    /// `--spec mtp` on qwen4exp: the head drafts over this list's tokens only
+    /// (`--spec-draft-vocab-list`: `builtin` or a file, [`crate::spec::draft_vocab::load`]).
+    pub draft_vocab_list: Option<String>,
     /// `--spec mtp`: the head attends to the last this many positions only (0: all; `None`: the
     /// default for the model and device, [`default_mtp_window`]).
     pub mtp_window: Option<usize>,
@@ -1920,6 +1944,7 @@ impl LmConfig {
             slo: SloTargets::default(),
             spec: SpecConfig::default(),
             draft_vocab: 0,
+            draft_vocab_list: None,
             mtp_window: None,
             mtp_sparse_head: false,
             draft_head_type: Default::default(),
@@ -5002,26 +5027,62 @@ impl LmEngine {
         }
         let dflash =
             cfg.spec.kind == crate::spec::SpecKind::Dflash && cfg.spec.model_drafter.is_none();
+        // `--spec-draft-vocab-list` (#1394): the qwen4exp head drafts over the list's tokens
+        // and --spec-draft-vocab's first rows, if given.
+        let mut vocab_list = false;
+        if let Some(list) = cfg.draft_vocab_list.as_deref() {
+            let one_machine =
+                cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
+            match draft_vocab_list_unused(mtp, model.hp.arch.name(), one_machine) {
+                Some(why) => tracing::warn!(list, "{why}"),
+                None => {
+                    let n_vocab = model.hp.n_vocab as usize;
+                    let ids = crate::spec::draft_vocab::load(list, n_vocab)
+                        .map_err(|e| LoadError::Device(format!("--spec-draft-vocab-list: {e}")))?;
+                    match crate::spec::draft_vocab::rows(ids, cfg.draft_vocab, n_vocab) {
+                        None => tracing::warn!(
+                            list,
+                            draft_vocab = cfg.draft_vocab,
+                            "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
+                             vocabulary: no effect"
+                        ),
+                        Some(ids) => {
+                            tracing::info!(
+                                list,
+                                first = cfg.draft_vocab,
+                                rows = ids.len(),
+                                "MTP drafts over a token list"
+                            );
+                            model.set_draft_ids(ids);
+                        }
+                    }
+                    vocab_list = true;
+                }
+            }
+        }
         // The rows of the target's head a DFlash drafter scores its drafts with (0: all).
+        // With a list, --spec-draft-vocab only joins it (above): no first-rows limit of its
+        // own, also where the two cover the whole vocabulary.
+        let draft_vocab = if vocab_list { 0 } else { cfg.draft_vocab };
         let mut dflash_vocab = 0;
         match draft_vocab_unused(
-            cfg.draft_vocab,
+            draft_vocab,
             mtp,
             dflash,
             model.hp.arch.name(),
             model.hp.n_vocab,
         ) {
-            Some(why) => tracing::warn!(draft_vocab = cfg.draft_vocab, "{why}"),
-            None if dflash => dflash_vocab = cfg.draft_vocab,
+            Some(why) => tracing::warn!(draft_vocab, "{why}"),
+            None if dflash => dflash_vocab = draft_vocab,
             None => {
-                model.set_draft_vocab(cfg.draft_vocab);
+                model.set_draft_vocab(draft_vocab);
                 // GLM-5.3-Flash: the number tokens too, which its vocabulary keeps far past
                 // the first rows (#1172).
                 if model.hp.arch.name() == "glm5-next"
                     && let Some(ids) = model.glm_draft_ids(|i| tokenizer.token_to_piece(i))
                 {
                     tracing::info!(
-                        draft_vocab = cfg.draft_vocab,
+                        draft_vocab,
                         rows = ids.len(),
                         "MTP drafts over the first tokens and the number tokens"
                     );
@@ -7679,6 +7740,18 @@ impl Seq<'_> {
         self.media.as_ref().map(|(m, _)| &**m)
     }
 
+    /// What its prompt chunk of `len` tokens ending at `end` returns ([`prompt_lp::chunk_logits`]).
+    fn chunk_logits(&self, len: usize, end: usize) -> Logits {
+        let a = &self.active;
+        prompt_lp::chunk_logits(
+            a.logits_kind(),
+            a.prompt_logprobs,
+            len,
+            end,
+            self.prompt.len(),
+        )
+    }
+
     /// What the prefix cache knows its prompt by: the prompt, each image's tokens told apart by
     /// the image ([`vision`]).
     fn cache_key(&self) -> &[u32] {
@@ -9242,11 +9315,7 @@ impl Worker {
                     n_past: s.n_past,
                     blocks: &s.blocks,
                     ring: s.ring,
-                    logits: if end == s.prompt.len() {
-                        s.active.logits_kind()
-                    } else {
-                        Logits::None
-                    },
+                    logits: s.chunk_logits(len, end),
                     media: s.media(),
                 }],
                 verify: false,
@@ -9295,11 +9364,7 @@ impl Worker {
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
-                    logits: if end + tokens == s.prompt.len() {
-                        s.active.logits_kind()
-                    } else {
-                        Logits::None
-                    },
+                    logits: s.chunk_logits(tokens, end + tokens),
                 })
             }
             _ => None,
@@ -9949,6 +10014,16 @@ impl Worker {
         let mut rejoined = 0;
         for &(i, len) in &chunks {
             let seq = &mut prefilling[i];
+            // Its rows of a scored prompt tail before the last one ([`prompt_lp`]).
+            let end = seq.n_past + len;
+            if let Some(p) = seq.active.prompt_logprobs {
+                let (first, n) = prompt_lp::scored_rows(p, len, end, seq.prompt.len());
+                let scored: Vec<_> = (rows.by_ref().take(n))
+                    .enumerate()
+                    .map(|(j, (_, row))| (first + j, row))
+                    .collect();
+                seq.active.send_prompt_logprobs(&seq.prompt, &scored, p.top);
+            }
             seq.n_past += len;
             if let Some(&(at, kind)) = seq.saves.first()
                 && at == seq.n_past
@@ -10745,6 +10820,11 @@ struct Active<'t> {
     /// Counts it among the live sequences while it exists ([`stream::Outbox::text`]).
     _live: stream::Live,
     logprobs: Option<u32>,
+    /// `SamplingParams::prompt_logprobs` ([`prompt_lp`]).
+    prompt_logprobs: Option<crate::engine::PromptLogprobs>,
+    /// The prompt positions whose scores were sent (a prompt read again after a preemption
+    /// sends none twice).
+    prompt_sent: usize,
     max_tokens: u32,
     prompt_tokens: u32,
     generated: u32,
@@ -10839,6 +10919,8 @@ impl<'t> Active<'t> {
             text,
             _live: live,
             logprobs: job.sampling.logprobs,
+            prompt_logprobs: job.sampling.prompt_logprobs,
+            prompt_sent: 0,
             max_tokens: job.max_tokens,
             prompt_tokens: job.prompt.len() as u32,
             generated: 0,
@@ -10918,6 +11000,21 @@ impl<'t> Active<'t> {
     fn cut_at_budget(&self, drafts: &mut Vec<u32>) {
         if let Some(b) = &self.budget {
             b.cut(drafts);
+        }
+    }
+
+    /// Sends the scores of the prompt tokens after positions `rows` (each with its row of
+    /// logits) that were not sent yet ([`prompt_lp::score`]).
+    fn send_prompt_logprobs(&mut self, prompt: &[u32], rows: &[(usize, Vec<f32>)], top: u32) {
+        let lps: Vec<_> = (rows.iter())
+            .filter(|(p, row)| {
+                *p >= self.prompt_sent && *p + 1 < self.prompt_tokens as usize && !row.is_empty()
+            })
+            .map(|(p, row)| prompt_lp::score(row, p + 1, prompt[p + 1], top))
+            .collect();
+        if let Some(l) = lps.last() {
+            self.prompt_sent = l.pos as usize;
+            let _ = self.out.send(TokenEvent::PromptLogprobs(lps));
         }
     }
 

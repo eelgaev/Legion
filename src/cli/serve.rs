@@ -1489,14 +1489,11 @@ struct EngineArgs {
     /// pool and the step's scratch buffers: ~130 ms once on a DGX Spark, paid by the first
     /// request of that size after start. Sizes above half the context are skipped, and a
     /// failed warmup prompt only logs a warning. The kept buffers are those of these sizes, so
-    /// memory stays bounded. 0 turns it off. Default: 1024,256,128.
-    #[arg(
-        long,
-        value_name = "TOKENS,...",
-        value_delimiter = ',',
-        default_value = "1024,256,128"
-    )]
-    warmup_shapes: Vec<usize>,
+    /// memory stays bounded. 0 turns it off. Default: 1024,256,128, and 4096 after them with
+    /// --nvfp4-a4 (its W4A4 prompt kernels cost the first 4K step ~50-60 ms once on a DGX
+    /// Spark).
+    #[arg(long, value_name = "TOKENS,...", value_delimiter = ',')]
+    warmup_shapes: Option<Vec<usize>>,
     /// Model engine: keep every position of sliding-window layers (Gemma 4) in the KV cache,
     /// instead of a ring of their window per sequence.
     #[arg(long)]
@@ -1820,6 +1817,20 @@ struct EngineArgs {
     /// (higher), which --spec-p-min and the depth policy see. See docs/tuning-integrated-gpus.md.
     #[arg(long, env = "LEGION_SPEC_DRAFT_VOCAB", default_value_t = 0)]
     spec_draft_vocab: usize,
+    /// Model engine, the MTP head of qwen4exp (`--spec mtp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next):
+    /// the head scores only the tokens of this list when it drafts, from a copy of their rows
+    /// of the output head made at load (4-bit where --spec-draft-lm-head picks the 4-bit copy),
+    /// instead of all 248,320. `builtin` is the shipped list (Basalt's Qwen4 MTP draft
+    /// vocabulary: the 24,000 tokens the model generates most); a FILE holds token ids
+    /// separated by white space, `#` starting a comment. With --spec-draft-vocab N the head
+    /// scores the list's tokens and the vocabulary's first N. Drafts only: every token is verified
+    /// by the full model, but the drafts and their probabilities (over the list's tokens, which
+    /// --spec-p-min and the depth policy see) change the draft depth and the verify steps'
+    /// width, so the text can differ, also with --deterministic (byte-identical only at a fixed
+    /// width: --spec-fixed --spec-p-min 0); a token outside the list is never drafted. One machine
+    /// only (not with --tp-rank or a model split over nodes).
+    #[arg(long, value_name = "builtin|FILE")]
+    spec_draft_vocab_list: Option<String>,
     /// Model engine, `--spec mtp`: the MTP head attends to the last this many positions only
     /// (0: every one), as Strata's `--mtp-window` (its default 32768). Long contexts then cost
     /// the head less per draft (Qwen3.8-Flash-Next on the GB10 at 62K: 1.4 ms of dense attention
@@ -2440,6 +2451,7 @@ pub async fn run(
                 },
                 spec,
                 draft_vocab: e.spec_draft_vocab,
+                draft_vocab_list: e.spec_draft_vocab_list.clone(),
                 mtp_window: e.mtp_window.map(|n| n as usize),
                 mtp_sparse_head: e.mtp_sparse_head,
                 draft_head_type: e.spec_draft_head_type,
@@ -2604,7 +2616,11 @@ pub async fn run(
     };
     engine.set_warming(true);
     if kind == EngineKind::Model {
-        warmup::shapes(engine.as_ref(), &e.warmup_shapes).await;
+        let sizes = e
+            .warmup_shapes
+            .clone()
+            .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
+        warmup::shapes(engine.as_ref(), &sizes).await;
     }
     let warmed = if e.warmup_prompt > 0 {
         warmup::run(engine.as_ref(), e.warmup_prompt)
@@ -2790,7 +2806,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
         if cfg.spec.kind == SpecKind::Mtp {
             line += &format!(
                 " · draft vocabulary {} · MTP window {}",
-                if cfg.draft_vocab == 0 {
+                if let Some(list) = &cfg.draft_vocab_list {
+                    format!("list {list}")
+                } else if cfg.draft_vocab == 0 {
                     "full".to_string()
                 } else {
                     cfg.draft_vocab.to_string()

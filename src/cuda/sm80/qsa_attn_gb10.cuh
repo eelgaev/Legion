@@ -337,6 +337,12 @@ constexpr int GW_CAV = 2;  // cp.async.ca: V rows through L1
 constexpr int GW_CA = GW_CAK | GW_CAV;
 constexpr int GW_FAR = 4;  // consecutive CTAs take tokens far apart (no neighbour shares a wave)
 constexpr int GW_ONE = 8;  // launched with 64 KB of shared memory: one CTA per SM
+// --qsa-attn-half (#1375, opt-in, not the exact bits): p (GW_P1), and with GW_Q1 q too, as one
+// F16 value each instead of hi + lo, so p.v (and q.k) take one mma.m16n8k16 per product instead
+// of two, as FlashAttention-style kernels and Basalt's union_attn (jesdga95/basalt, MIT, Jesus
+// Gulfo) do: F16 q and P, F32 accumulators. K and V are the cache's F16 either way.
+constexpr int GW_P1 = 16;
+constexpr int GW_Q1 = 32;
 
 // The token CTA blockIdx.x takes.
 template <int VAR>
@@ -809,7 +815,9 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
                     for (int h = 0; h < 2; ++h) {
                         float tg[4] = {0.f, 0.f, 0.f, 0.f};
                         mma16816(tg, qh[ks + h], b + 2 * h);
-                        mma16816(tg, ql[ks + h], b + 2 * h);
+                        if constexpr ((VAR & GW_Q1) == 0) {
+                            mma16816(tg, ql[ks + h], b + 2 * h);
+                        }
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             sc[i] += tg[i];
@@ -853,7 +861,9 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
                 const float pu = e * VUP;
                 const __half hi = __float2half_rn(pu);
                 S.ph[r][sub * PER + j] = hi;
-                S.pl[r][sub * PER + j] = __float2half_rn(pu - __half2float(hi));
+                if constexpr ((VAR & GW_P1) == 0) {
+                    S.pl[r][sub * PER + j] = __float2half_rn(pu - __half2float(hi));
+                }
             }
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) {
@@ -887,17 +897,24 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
             const int lr = (lane & 7) + 8 * ((lane >> 3) & 1), lc = 8 * (lane >> 4);
 #pragma unroll
             for (int k0 = 0; k0 < MCH; k0 += 16) {
-                uint32_t ah[4], al[4];
+                uint32_t ah[4];
+                [[maybe_unused]] uint32_t al[4];
                 ldmatrix_x4(ah, &S.ph[lr][k0 + lc]);
-                ldmatrix_x4(al, &S.pl[lr][k0 + lc]);
+                if constexpr ((VAR & GW_P1) == 0) {
+                    ldmatrix_x4(al, &S.pl[lr][k0 + lc]);
+                }
 #pragma unroll
                 for (int j = 0; j < NT; j += 2) {
                     uint32_t b[4];
                     ldmatrix_x4_trans(b, &S.v[k0 + lr][warp * DW + j * 8 + lc]);
                     mma16816(tmp[j], ah, b);
-                    mma16816(tmp[j], al, b);
+                    if constexpr ((VAR & GW_P1) == 0) {
+                        mma16816(tmp[j], al, b);
+                    }
                     mma16816(tmp[j + 1], ah, b + 2);
-                    mma16816(tmp[j + 1], al, b + 2);
+                    if constexpr ((VAR & GW_P1) == 0) {
+                        mma16816(tmp[j + 1], al, b + 2);
+                    }
                 }
             }
             const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
