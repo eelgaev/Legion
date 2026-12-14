@@ -70,12 +70,15 @@ fn fits_takes_q4_k_and_q5_k_at_1_to_16_columns() {
 #[test]
 fn variant_depends_on_the_shape_for_its_bits() {
     assert!(force_variant(None));
-    assert_eq!(VARIANTS[variant(17408)], 2);
-    assert_eq!(VARIANTS[variant(10240)], 2);
+    // By the row length: gate/up (5,120 values) two warps a group, down (17,408) four.
+    assert_eq!(VARIANTS[variant(5120)], 2);
+    assert_eq!(VARIANTS[variant(4096)], 2);
     assert_eq!(VARIANTS[variant(6144)], 4);
-    assert_eq!(VARIANTS[variant(5120)], 4);
-    assert_eq!(min_cols(17408), 4);
-    assert_eq!(min_cols(5120), 6);
+    assert_eq!(VARIANTS[variant(17408)], 4);
+    assert_eq!(min_cols(5120, 17408), 4);
+    assert_eq!(min_cols(17408, 5120), 4);
+    assert_eq!(min_cols(5120, 6144), 6);
+    assert_eq!(min_cols(6144, 5120), 6);
     for v in 0..VARIANTS.len() {
         assert!(force_variant(Some(v)));
         assert_eq!(variant(17408), v);
@@ -134,4 +137,37 @@ fn cpu_mul_mat_is_the_product() {
             }
         }
     }
+}
+
+#[test]
+fn prep_interleaves_the_columns_by_word() {
+    assert_eq!(pad_cols(1), 8);
+    assert_eq!(pad_cols(8), 8);
+    assert_eq!(pad_cols(9), 16);
+    assert_eq!(pad_cols(16), 16);
+    // Word 1 (positions 8-15) of column 2 of 8: word slot 8 + 2.
+    assert_eq!(x_index(2, 9, 8), (8 + 2) * 8 + 1);
+    assert_eq!(x_index(15, 7, 16), 15 * 8 + 7);
+    // The padded columns are zeros (scale 0), the scales follow the padded halves.
+    let (k, n) = (256usize, 3usize);
+    let xs = noise(k * n, 3);
+    let mut out = vec![0xffu8; x_bytes(k as i64, n as i64)];
+    prep_ref(&xs, k, n, &mut out);
+    for p in 0..k {
+        for j in n..8 {
+            let i = x_index(j, p, 8) * 2;
+            assert_eq!(&out[i..i + 2], &[0, 0], "column {j} position {p}");
+        }
+    }
+    let inv = f32::from_le_bytes(out[8 * k * 2..][..4].try_into().unwrap());
+    assert!(inv > 0.0 && inv.log2().fract() == 0.0);
+    assert_eq!(scale_offset(k, 8, 0, 2), 8 * k * 2 + 8);
+    for j in n..8 {
+        assert_eq!(
+            &out[scale_offset(k, 8, 0, j)..][..4],
+            &[0; 4],
+            "scale of column {j}"
+        );
+    }
+    assert_eq!(out.len(), scale_offset(k, 8, 1, 0));
 }
