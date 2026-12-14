@@ -293,8 +293,10 @@ __global__ void pool_mask_kernel(legion_qsa_pool_mask p) {
 // (a bitonic sort of (first, pool) pairs in shared memory), their members, then the tail.
 __global__ void select_kernel(legion_qsa_select p) {
     __shared__ long long key[1024];
+    __shared__ long long merged[1024];
     __shared__ int n_live;
     __shared__ int n_out;
+    __shared__ int n_desc, brk;
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int32_t * top = (const int32_t *) ((const char *) p.top + t * p.top_nb1);
@@ -302,6 +304,7 @@ __global__ void select_kernel(legion_qsa_select p) {
     const int dead = INT_MAX;
     if (tid == 0) {
         n_live = 0;
+        n_desc = 0;
     }
     __syncthreads();
     for (int j = tid; j < p.sort_n; j += blockDim.x) {
@@ -338,26 +341,74 @@ __global__ void select_kernel(legion_qsa_select p) {
         key[j] = k;
     }
     __syncthreads();
-    for (int size = 2; size <= p.sort_n; size <<= 1) {
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            for (int j = tid; j < p.sort_n; j += blockDim.x) {
-                const int o = j ^ stride;
-                if (o > j) {
-                    const bool up = (j & size) == 0;
-                    const long long a = key[j], b = key[o];
-                    if ((a > b) == up) {
-                        key[j] = b;
-                        key[o] = a;
+    // The keys in order in at most two ascending runs (#1392): qsa_topk's picks are the pools
+    // above its threshold in index order, then those at it, and a prompt step lists its pools in
+    // position order, so each run is sorted by (first member, pool) already and a merge gives
+    // the bitonic sort's order (the keys of live pools are distinct; the dead ones, all equal,
+    // sort past n_live and are never read). Anything else takes the sort.
+    for (int j = tid + 1; j < p.sort_n; j += blockDim.x) {
+        if (key[j - 1] > key[j]) {
+            atomicAdd(&n_desc, 1);
+            brk = j;
+        }
+    }
+    __syncthreads();
+    const long long * sorted = key;
+    if (n_desc == 1) {
+        // A = key[0, brk), B = key[brk, sort_n): an entry's place is its own rank in its run
+        // plus the entries of the other run before it (B's equal ones after A's).
+        const int b0 = brk;
+        for (int j = tid; j < p.sort_n; j += blockDim.x) {
+            const long long x = key[j];
+            int lo, hi;
+            if (j < b0) {
+                lo = b0, hi = p.sort_n;  // B entries < x
+                while (lo < hi) {
+                    const int m = (lo + hi) >> 1;
+                    if (key[m] < x) {
+                        lo = m + 1;
+                    } else {
+                        hi = m;
                     }
                 }
+                merged[j + (lo - b0)] = x;
+            } else {
+                lo = 0, hi = b0;  // A entries <= x
+                while (lo < hi) {
+                    const int m = (lo + hi) >> 1;
+                    if (key[m] <= x) {
+                        lo = m + 1;
+                    } else {
+                        hi = m;
+                    }
+                }
+                merged[(j - b0) + lo] = x;
             }
-            __syncthreads();
+        }
+        sorted = merged;
+        __syncthreads();
+    } else if (n_desc > 1) {
+        for (int size = 2; size <= p.sort_n; size <<= 1) {
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int j = tid; j < p.sort_n; j += blockDim.x) {
+                    const int o = j ^ stride;
+                    if (o > j) {
+                        const bool up = (j & size) == 0;
+                        const long long a = key[j], b = key[o];
+                        if ((a > b) == up) {
+                            key[j] = b;
+                            key[o] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
     }
     int32_t * out = (int32_t *) ((char *) p.dst + t * p.dst_nb1);
     const int n_pool_pos = n_live * p.kpool;
     for (int i = tid; i < n_pool_pos; i += blockDim.x) {
-        const int pool = (int) (key[i / p.kpool] & 0xffffffffll);
+        const int pool = (int) (sorted[i / p.kpool] & 0xffffffffll);
         const int32_t * m = (const int32_t *) ((const char *) p.pool_idxs + pool * p.pool_nb1);
         out[1 + i] = m[i % p.kpool];
     }
@@ -2442,6 +2493,191 @@ __global__ void SX_BOUNDS qsa_scores_exact_kernel(legion_qsa_scores_exact p) {
     }
 }
 
+// ---- qsa_scores_y_kernel (#1392): qsa_scores_exact_kernel<true>'s products on sm_80+ with
+// fewer shared-memory reads a product. There every thread's 4 x 4 (token, pool) pairs came from
+// two token groups a warp, so each query read served 8 products and the warp's query and key
+// reads kept the shared-memory pipe about as busy as its FMAs kept the FP32 units. Here a warp
+// takes 4 tokens and 128 pools (lane l: pools l + 32 j, j < 4), so every query read (float4, 4
+// dims) is one broadcast for 16 products, and each key read is 4 F16 dims of one pool (8 bytes a
+// lane, conflict-free rows). A CTA: 32 tokens x 128 pools, 8 warps. Queries and keys come 16
+// dims at a time through a two-stage cp.async ring. Each (token, pool, head) is the same FMA
+// chain over the dims in order, then the same head sum, mask and bias, so the output is
+// qsa_scores_exact_kernel's to the bit.
+
+constexpr int SY_T = 32, SY_P = 128, SY_DC = 16;  // tokens, pools, dims a stage
+constexpr int SY_KR = SY_DC / 4 + 1;              // uint2 a staged key row (4 halves each; 1 pad)
+
+struct ScoresYSmem {
+    float4 q[2][SY_T][SX_H][SY_DC / 4];  // 16 KB
+    uint2 k[2][SY_P][SY_KR];             // 10 KB
+};
+
+__device__ __forceinline__ void cp_async8_zfill(void * smem, const void * gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(dst), "l"(gmem), "r"(valid ? 8 : 0));
+#else
+    __trap();
+#endif
+}
+
+__global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_exact p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) ScoresYSmem S;
+    __shared__ int s_any;
+    const int t0 = blockIdx.y * SY_T, j0 = blockIdx.x * SY_P;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    // Tiles no token of which sees any of the pools: -inf (+ bias) without the products.
+    if (tid == 0) {
+        s_any = 0;
+    }
+    __syncthreads();
+    if (tid < SY_T && t0 + tid < p.ng) {
+        const int32_t * v = p.vis + 2 * (t0 + tid);
+        if (v[0] < min(j0 + SY_P, p.n_pool) && v[1] > j0 && v[0] < v[1]) {
+            s_any = 1;
+        }
+    }
+    __syncthreads();
+    const bool any = s_any != 0;
+
+    float qk[4][4][SX_H];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                qk[i][j][h] = 0.0f;
+            }
+        }
+    }
+    if (any) {
+        // Copies of a stage: thread tid takes query pieces tid and tid + 256 (token, head, 4
+        // dims) and 16 bytes (8 dims) of key row tid / 2, whose cell it looks up once.
+        const char * krow = nullptr;
+        {
+            const int r = tid / 2;
+            if (j0 + r < p.n_pool) {
+                krow = (const char *) p.keys + (int64_t) __ldg(p.cells + j0 + r) * p.k_nb + (tid % 2) * 8 * sizeof(__half);
+            }
+        }
+        auto stage = [&](int c0, int b) {
+#pragma unroll
+            for (int u = 0; u < 2; u++) {
+                const int i = tid + 256 * u;
+                const int c4 = i % (SY_DC / 4), h = i / (SY_DC / 4) % SX_H, t = i / (SY_DC / 4 * SX_H);
+                const bool ok = t0 + t < p.ng;
+                const char * g = (const char *) p.q + (ok ? (int64_t) (t0 + t) * p.q_nb2 + h * p.q_nb1 +
+                                                                (c0 + 4 * c4) * (int64_t) sizeof(float)
+                                                          : 0);
+                cp_async16(&S.q[b][t][h][c4], g, ok);
+            }
+            const int r = tid / 2;
+            const char * g = krow ? krow + c0 * sizeof(__half) : (const char *) p.keys;
+            cp_async8_zfill(&S.k[b][r][(tid % 2) * 2], g, krow != nullptr);
+            cp_async8_zfill(&S.k[b][r][(tid % 2) * 2 + 1], g + 8, krow != nullptr);
+            cp_async_commit();
+        };
+        stage(0, 0);
+        constexpr int NC = SX_D / SY_DC;
+#pragma unroll 1
+        for (int c = 0; c < NC; c++) {
+            const int b = c & 1;
+            if (c + 1 < NC) {
+                stage((c + 1) * SY_DC, b ^ 1);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncthreads();
+#pragma unroll
+            for (int s = 0; s < SY_DC / 4; s++) {
+                float4 kf[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const uint2 raw = S.k[b][lane + 32 * j][s];
+                    const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+                    const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+                    kf[j] = make_float4(lo.x, lo.y, hi.x, hi.y);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+#pragma unroll
+                    for (int h = 0; h < SX_H; h++) {
+                        const float4 qv = S.q[b][warp * 4 + i][h][s];
+#pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            qk[i][j][h] = fmaf(kf[j].x, qv.x, qk[i][j][h]);
+                            qk[i][j][h] = fmaf(kf[j].y, qv.y, qk[i][j][h]);
+                            qk[i][j][h] = fmaf(kf[j].z, qv.z, qk[i][j][h]);
+                            qk[i][j][h] = fmaf(kf[j].w, qv.w, qk[i][j][h]);
+                        }
+                    }
+                }
+            }
+            // The next stage's copies go to this buffer.
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int t = t0 + warp * 4 + i;
+        if (t >= p.ng) {
+            continue;
+        }
+        const int32_t * v = p.vis + 2 * t;
+        const int first = v[0], end = v[1];
+        const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
+        float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int jj = j0 + lane + 32 * j;
+            if (jj >= p.n_pool) {
+                continue;
+            }
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                score = fmaf(fmaxf(qk[i][j][h], 0.0f), w[h], score);
+            }
+            const float m = jj >= first && jj < end ? 0.0f : -INFINITY;
+            out[jj] = (score + m) + p.bias[jj];
+        }
+    }
+#else
+    (void) p;
+    __trap();
+#endif
+}
+
+// Whether device `dev` takes qsa_scores_y_kernel: compute capability 8.0 or newer and sm_80+ code
+// for the kernel in the binary (it is a trap elsewhere). Decided once per device.
+bool scores_y_on(int dev) {
+    static std::atomic<int> state[64];  // per device: 0 unknown, 1 yes, 2 no
+    if (dev < 0 || dev >= 64) {
+        return false;
+    }
+    int s = state[dev].load(std::memory_order_acquire);
+    if (s == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        int cur = -1;
+        const bool moved = cudaGetDevice(&cur) == cudaSuccess && cur != dev && cudaSetDevice(dev) == cudaSuccess;
+        cudaFuncAttributes a{};
+        const bool ok = major >= 8 && cudaFuncGetAttributes(&a, qsa_scores_y_kernel) == cudaSuccess &&
+                        a.binaryVersion >= 80 && a.ptxVersion >= 80;
+        if (moved) {
+            cudaSetDevice(cur);
+        }
+        (void) cudaGetLastError();
+        s = ok ? 1 : 2;
+        state[dev].store(s, std::memory_order_release);
+    }
+    return s == 1;
+}
+
 // ---- qsa_scores_mma_kernel (#1238; legion_qsa_scores_exact with mma, see the declaration).
 // A CTA: 32 tokens, their queries (all 4 heads, all 128 dims) staged once in shared memory as F16
 // hi + lo halves of the row times a power of two that puts its largest value near 2^14 (exact;
@@ -2982,6 +3218,13 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
         const int token_tiles = (p->ng + SM_T - 1) / SM_T, pool_tiles = (p->n_pool + SM_P - 1) / SM_P;
         const dim3 grid(scores_mma_splits(dev, token_tiles, pool_tiles), token_tiles);
         qsa_scores_mma_kernel<<<grid, 256, sizeof(ScoresMmaSmem), (cudaStream_t) stream>>>(*p);
+        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    }
+    (void) cudaGetLastError();
+    // sm_80+ (#1392): the same bits with fewer shared-memory reads a product.
+    if (p->cells != nullptr && (dev >= 0 || cudaGetDevice(&dev) == cudaSuccess) && scores_y_on(dev)) {
+        const dim3 grid((p->n_pool + SY_P - 1) / SY_P, (p->ng + SY_T - 1) / SY_T);
+        qsa_scores_y_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
         return cudaGetLastError() == cudaSuccess ? 0 : 2;
     }
     (void) cudaGetLastError();

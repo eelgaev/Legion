@@ -98,9 +98,24 @@ pub enum TopkData {
     Cluster,
 }
 
+/// [`topk_ms`]'s result.
+#[cfg(feature = "cuda")]
+pub struct TopkMs {
+    /// Best time of a [`top_k`] call.
+    pub topk: f64,
+    /// Rows of [`top_k`] that differ from the CPU rule ([`top_k_row`], the order included).
+    pub topk_differ: usize,
+    /// Best time of a [`select`] call on the picks (#1392): pools listed in position order
+    /// (a prompt step's), or scrambled when asked.
+    pub select: f64,
+    /// Rows of [`select`] that differ from the CPU rule (`select_row` on the same picks).
+    pub select_differ: usize,
+}
+
 /// [`top_k`] of `k` over `rows` score rows of `n` pools (`data`) on `backend` (`legion
-/// qsa-bench --topk`, #1240): the best time of a call over `reps` calls, and how many rows
-/// differ from the CPU rule ([`top_k_row`], the order included).
+/// qsa-bench --topk`, #1240), then [`select`] of the picks (pool `j` the positions `4 j ..
+/// 4 j + 3`, or a scrambled pool order with `scramble`): the best time of each over `reps`
+/// calls, and the rows that differ from the CPU rules.
 #[cfg(feature = "cuda")]
 pub fn topk_ms(
     backend: &mut Backend,
@@ -109,7 +124,8 @@ pub fn topk_ms(
     k: usize,
     data: TopkData,
     reps: usize,
-) -> (f64, usize) {
+    scramble: bool,
+) -> TopkMs {
     use crate::ggml::ComputeAllocator;
     let seed = 11 + n as u64;
     let scores = match data {
@@ -122,19 +138,52 @@ pub fn topk_ms(
         .new_tensor(types::F32, &[n as i64, rows as i64])
         .as_input();
     let top = top_k(&ctx, s, k as i64).as_output();
+    // A prompt step's pools: pool j holds positions 4 m(j) .. 4 m(j) + 3, m the identity (pools
+    // in position order) or a permutation; each token's tail is its own position and the two
+    // before it, its position past every pool.
+    let kpool = 4usize;
+    let mult = if scramble { block_mult(n) } else { 1 };
+    let members: Vec<i32> = (0..n)
+        .flat_map(|j| (0..kpool).map(move |c| (kpool * ((j * mult) % n) + c) as i32))
+        .collect();
+    let pos_v: Vec<i32> = (0..rows).map(|r| (kpool * n + r) as i32).collect();
+    let tail_v: Vec<i32> = pos_v
+        .iter()
+        .flat_map(|&p| [p, p - 1, p - 2 - 4 * n as i32])
+        .collect();
+    let pidx = ctx
+        .new_tensor(types::I32, &[kpool as i64, n as i64])
+        .as_input();
+    let tail = ctx
+        .new_tensor(types::I32, &[kpool as i64 - 1, rows as i64])
+        .as_input();
+    let pos = ctx.new_tensor(types::I32, &[rows as i64]).as_input();
+    let sel = select(&ctx, top, s, pidx, tail, pos).as_output();
     let mut graph = ctx.new_graph(8);
     graph.expand(top);
-    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+    let mut both = ctx.new_graph(8);
+    both.expand(sel);
+    ctx.alloc_graph(&both, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     s.set_f32(&scores);
-    backend.compute(&graph).unwrap();
-    let mut ms = f64::INFINITY;
-    for _ in 0..reps.max(1) {
-        let t0 = std::time::Instant::now();
-        backend.compute(&graph).unwrap();
-        ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
-    }
+    pidx.set_i32(&members);
+    tail.set_i32(&tail_v);
+    pos.set_i32(&pos_v);
+    backend.compute(&both).unwrap();
+    let mut time = |g: &crate::ggml::Graph<'_>| {
+        let mut ms = f64::INFINITY;
+        for _ in 0..reps.max(1) {
+            let t0 = std::time::Instant::now();
+            backend.compute(g).unwrap();
+            ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ms
+    };
+    let ms = time(&graph);
+    let ms_both = time(&both);
     let got = top.to_i32();
+    let got_sel = sel.to_i32();
+    let row_len = sel.ne()[0] as usize;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let per = rows.div_ceil(threads);
     let differ = std::thread::scope(|sc| {
@@ -155,7 +204,28 @@ pub fn topk_ms(
             .collect();
         jobs.into_iter().map(|j| j.join().unwrap()).sum()
     });
-    (ms, differ)
+    let mut want = vec![0i32; row_len];
+    let select_differ = (0..rows)
+        .filter(|&r| {
+            let row = &scores[r * n..(r + 1) * n];
+            super::select_row(
+                &got[r * k..(r + 1) * k],
+                |j| row[j],
+                |j, c| members[j * kpool + c],
+                kpool,
+                &tail_v[r * (kpool - 1)..(r + 1) * (kpool - 1)],
+                pos_v[r],
+                &mut want,
+            );
+            want[..] != got_sel[r * row_len..(r + 1) * row_len]
+        })
+        .count();
+    TopkMs {
+        topk: ms,
+        topk_differ: differ,
+        select: ms_both - ms,
+        select_differ,
+    }
 }
 
 /// A multiplier coprime to `blocks` (from 7919 up): block b of a benched sequence sits in cache
