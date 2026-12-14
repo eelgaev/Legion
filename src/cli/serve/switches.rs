@@ -85,6 +85,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// arithmetic, so the same bits; one pass over the rows less). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_conv_fold: bool,
+    /// CUDA, compute capability 12.x (GB10, RTX 50), a Basalt pack's gated DeltaNet layers,
+    /// prompt steps: the folded delta rule on one CTA a value head, instead of the default, a
+    /// cluster of four CTAs a head with 32 value columns each that share the head's q and k rows,
+    /// Gram products and norm sums (the same arithmetic in the same order, so the same bits;
+    /// every SM busy). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_gdn_cluster: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -1774,6 +1781,7 @@ impl SwitchArgs {
             gdn_staged: self.gdn_prompt_ggml.then_some(false),
             gdn_ahead: self.no_gdn_ahead.then_some(false),
             gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
+            gdn_cluster: self.no_gdn_cluster.then_some(false),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),

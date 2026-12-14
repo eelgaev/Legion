@@ -86,7 +86,7 @@ pub(super) enum Schedule {
 
 /// Kernels in `legion_gdn_mma_kernels`.
 #[cfg(feature = "cuda")]
-const KERNELS: usize = 13;
+const KERNELS: usize = 14;
 
 /// The table's [`Schedule::WideTwo`] with the gated output norm (`gdn_split<128, 16, 1, 1, 2,
 /// true>`, the same shared memory; [`gdn_mma_gn`]).
@@ -142,6 +142,29 @@ const AHEAD_CONV_SMEM: usize = 4 * 4 * 16 * 128
     + 2 * 4 * 16 * 16
     + 4 * (16 * 16 + 2 * 16)
     + 4 * (3 * 19 * 128 + 2 * 16 + 3 * 16 * 128 + 3 * 4 * 128);
+
+/// [`AHEAD_CONV_KERNEL`]'s form over a cluster of [`DN_CL`] CTAs a value head (`gdn_dn`, #1392
+/// part 7; [`set_gdn_cluster`]): the same bits.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const DN_KERNEL: usize = 13;
+
+/// CTAs a value head of [`DN_KERNEL`] (its cluster), each with 128 / [`DN_CL`] value columns and
+/// a warp per 8 of them.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const DN_CL: u32 = 4;
+
+/// [`DN_KERNEL`]'s dynamic shared memory, as `gdn_mma.cu`'s `dn_shared` (static_asserted
+/// there): q and k (BF16 halves, 16 x 128), p and the inverse (16 x 16), delta and solved (16 x
+/// 32), the Gram's lower triangle, prefix and beta, the outputs (16 x 32), the four CTAs' sums
+/// of squares (16 each) and the q and k taps (2 x 4 x 128), F32.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const DN_SMEM: usize = 2 * 4 * 16 * 128
+    + 2 * 4 * 16 * 16
+    + 2 * 4 * 16 * 32
+    + 4 * (16 * 16 + 2 * 16)
+    + 4 * 16 * 32
+    + 4 * 4 * 16
+    + 4 * 2 * 4 * 128;
 
 /// Most value heads [`CODES_KERNEL`] takes (`CODES_HEADS` in `gdn_mma.cu`): one GPU's heads of
 /// Qwen3.8-Flash-Next.
@@ -326,6 +349,28 @@ static AHEAD: AtomicBool = AtomicBool::new(true);
 /// on by default, `legion serve --no-gdn-ahead` turns it off).
 pub fn set_gdn_ahead(on: bool) {
     AHEAD.store(on, Ordering::Relaxed);
+}
+
+/// Whether the folded-conv prompt kernel runs over a cluster of [`DN_CL`] CTAs a value head
+/// ([`DN_KERNEL`]; on by default, `legion serve --no-gdn-cluster` turns it off).
+static CLUSTER: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether a Basalt pack's folded-conv delta rule ([`gdn_mma_gn_conv`]) runs over a cluster
+/// of [`DN_CL`] CTAs a value head where the GPU can hold every head's cluster at once (#1392
+/// part 7: the same arithmetic in the same order, so the same bits; on by default, `legion serve
+/// --no-gdn-cluster` keeps one CTA a head).
+pub fn set_gdn_cluster(on: bool) {
+    CLUSTER.store(on, Ordering::Relaxed);
+}
+
+/// The tests' switch: [`DN_KERNEL`] runs wherever [`CLUSTER`] is on, even where not every head's
+/// cluster fits at once.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+static DN_FORCE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "cuda")]
+fn dn_forced() -> bool {
+    cfg!(test) && DN_FORCE.load(Ordering::Relaxed)
 }
 
 /// A kernel forced for every launch (`legion gdn-bench --prompt`): a [`Schedule`] discriminant,
@@ -519,17 +564,40 @@ mod launch {
 
     use super::{
         AHEAD, AHEAD_CODES_KERNEL, AHEAD_CODES_SMEM, AHEAD_CONV_KERNEL, AHEAD_CONV_SMEM,
-        AHEAD_GN_KERNEL, AHEAD_SMEM, Args, CODES_HEADS, CODES_KERNEL, CODES_SMEM, FORCE, GN_KERNEL,
-        KERNELS, Ran, STAGED, Schedule, staged_for,
+        AHEAD_GN_KERNEL, AHEAD_SMEM, Args, CLUSTER, CODES_HEADS, CODES_KERNEL, CODES_SMEM, DN_CL,
+        DN_KERNEL, DN_SMEM, FORCE, GN_KERNEL, KERNELS, Ran, STAGED, Schedule, staged_for,
     };
 
     /// `dim3`.
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Dim3 {
         x: u32,
         y: u32,
         z: u32,
     }
+
+    /// `cudaLaunchAttribute`: the id, padding to 8 bytes, a 64-byte value union.
+    #[repr(C, align(8))]
+    struct LaunchAttribute {
+        id: c_int,
+        pad: [u8; 4],
+        val: [u32; 16],
+    }
+
+    /// `cudaLaunchConfig_t`.
+    #[repr(C)]
+    struct LaunchConfig {
+        grid: Dim3,
+        block: Dim3,
+        dynamic_smem: usize,
+        stream: *mut c_void,
+        attrs: *mut LaunchAttribute,
+        num_attrs: u32,
+    }
+
+    /// `cudaLaunchAttributeClusterDimension`.
+    const ATTR_CLUSTER_DIMENSION: c_int = 4;
 
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs), indexed by
@@ -547,6 +615,16 @@ mod launch {
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int) -> c_int;
         fn cudaGetLastError() -> c_int;
+        fn cudaLaunchKernelExC(
+            config: *const LaunchConfig,
+            func: *const c_void,
+            args: *mut *mut c_void,
+        ) -> c_int;
+        fn cudaOccupancyMaxActiveClusters(
+            count: *mut c_int,
+            func: *const c_void,
+            config: *const LaunchConfig,
+        ) -> c_int;
     }
 
     const DEV_ATTR_SMS: c_int = 16;
@@ -607,13 +685,14 @@ mod launch {
             AHEAD_GN_KERNEL => AHEAD_SMEM,
             AHEAD_CODES_KERNEL => AHEAD_CODES_SMEM,
             AHEAD_CONV_KERNEL => AHEAD_CONV_SMEM,
+            DN_KERNEL => DN_SMEM,
             _ => s.smem(),
         }
     }
 
     /// Gives kernel `k` of the table (schedule `s`'s, a gated-norm or a codes kernel) its
     /// dynamic shared memory on device `dev`, once (ggml's `init`); the two-CTAs-an-SM kernel
-    /// also asks for the whole shared-memory carveout.
+    /// and [`DN_KERNEL`] (three an SM) also ask for the whole shared-memory carveout.
     fn opt_in(dev: usize, s: Schedule, k: usize) -> bool {
         let slot = &SMEM[dev][k];
         let mut state = slot.load(Ordering::Relaxed);
@@ -623,7 +702,7 @@ mod launch {
                 let func = legion_gdn_mma_kernels[k];
                 if cudaFuncSetAttribute(func, FUNC_ATTR_MAX_DYNAMIC_SHARED, smem(s, k) as c_int)
                     == 0
-                    && (s != Schedule::Pair
+                    && ((s != Schedule::Pair && k != DN_KERNEL)
                         || cudaFuncSetAttribute(func, FUNC_ATTR_CARVEOUT, CARVEOUT_MAX_SHARED) == 0)
                 {
                     1
@@ -659,7 +738,8 @@ mod launch {
     /// scales and zeroed slots) [`CODES_KERNEL`] where its grid is co-resident: at most
     /// [`CODES_HEADS`] heads, one CTA an SM; their gdn_ahead forms where [`AHEAD`] is on.
     /// With `conv` (`a`'s q, k and v the conv's raw input, [`super::gdn_mma_gn_conv`]) always
-    /// [`AHEAD_CONV_KERNEL`] on whole heads: nothing else reads those rows. Returns which ran.
+    /// that form: [`DN_KERNEL`] where [`CLUSTER`] is on and every head's cluster fits the GPU at
+    /// once, else [`AHEAD_CONV_KERNEL`] on whole heads (the same bits). Returns which ran.
     pub(super) fn run(
         a: &mut Args,
         stream: *mut c_void,
@@ -675,6 +755,12 @@ mod launch {
                 return Err(
                     "gdn_mma: the folded conv needs aligned rows and the norm's rows".into(),
                 );
+            }
+            if CLUSTER.load(Ordering::Relaxed)
+                && opt_in(dev, s, DN_KERNEL)
+                && (clusters(dev) >= a.h || super::dn_forced())
+            {
+                return launch_dn(a, stream).map(|()| Ran::Norm);
             }
             if !opt_in(dev, s, k) {
                 return Err(format!(
@@ -732,6 +818,106 @@ mod launch {
             (true, false) => Ran::Norm,
             (false, false) => Ran::Plain,
         })
+    }
+
+    /// Each device's count of [`DN_KERNEL`] clusters that fit at once (0 not yet read, negative
+    /// none: minus the query's CUDA error, or -1).
+    static DN_CLUSTERS: [AtomicI32; DEVICES] = [const { AtomicI32::new(0) }; DEVICES];
+
+    /// [`DN_KERNEL`]'s launch configuration for `heads` value heads: a cluster of [`DN_CL`] CTAs
+    /// of a warp per 8 columns a head.
+    fn dn_config(heads: i64, attr: &mut LaunchAttribute, stream: *mut c_void) -> LaunchConfig {
+        attr.val[..3].copy_from_slice(&[DN_CL, 1, 1]);
+        LaunchConfig {
+            grid: Dim3 {
+                x: DN_CL * heads as u32,
+                y: 1,
+                z: 1,
+            },
+            block: Dim3 {
+                x: 32,
+                y: 128 / DN_CL / 8,
+                z: 1,
+            },
+            dynamic_smem: DN_SMEM,
+            stream,
+            attrs: attr,
+            num_attrs: 1,
+        }
+    }
+
+    fn dn_attr() -> LaunchAttribute {
+        LaunchAttribute {
+            id: ATTR_CLUSTER_DIMENSION,
+            pad: [0; 4],
+            val: [0; 16],
+        }
+    }
+
+    /// How many [`DN_KERNEL`] clusters device `dev` (the current one, its shared memory opted
+    /// in) holds at once, read once: the kernel runs where every head's cluster fits, so no head
+    /// waits for another's to finish.
+    fn clusters(dev: usize) -> i64 {
+        let slot = &DN_CLUSTERS[dev];
+        let mut n = slot.load(Ordering::Relaxed);
+        if n == 0 {
+            let mut attr = dn_attr();
+            let config = dn_config(1, &mut attr, std::ptr::null_mut());
+            let mut count: c_int = 0;
+            // SAFETY: an occupancy query of a kernel of this build with its launch configuration.
+            n = unsafe {
+                if cudaOccupancyMaxActiveClusters(
+                    &mut count,
+                    legion_gdn_mma_kernels[DN_KERNEL],
+                    &config,
+                ) == 0
+                    && count > 0
+                {
+                    count
+                } else {
+                    // The query's error (or 0 clusters) as a negative count.
+                    -cudaGetLastError().max(1)
+                }
+            };
+            slot.store(n, Ordering::Relaxed);
+            tracing::info!(
+                device = dev,
+                clusters = n,
+                "gdn_mma: clusters of {DN_CL} CTAs the folded delta rule's kernel holds at once"
+            );
+        }
+        n as i64
+    }
+
+    /// The current device's [`DN_KERNEL`] facts: whether its shared memory opt-in took and how
+    /// many clusters fit at once (the tests' report).
+    #[cfg(test)]
+    pub(super) fn dn_facts() -> (bool, i64) {
+        match device() {
+            Ok((dev, _)) => (opt_in(dev, Schedule::WideTwo, DN_KERNEL), clusters(dev)),
+            Err(_) => (false, 0),
+        }
+    }
+
+    /// Launches [`DN_KERNEL`] on `a` (its shared memory opted in).
+    fn launch_dn(a: &mut Args, stream: *mut c_void) -> Result<(), String> {
+        let mut attr = dn_attr();
+        let config = dn_config(a.h, &mut attr, stream);
+        #[cfg(test)]
+        super::LAST_KERNEL.store(DN_KERNEL as i8, Ordering::Relaxed);
+        let mut argv = [(a as *mut Args).cast::<c_void>()];
+        // SAFETY: the kernel reads `a` from the launch's copy of it; the pointers in it are
+        // device memory of the stream's device (the caller's node).
+        match unsafe {
+            cudaLaunchKernelExC(
+                &config,
+                legion_gdn_mma_kernels[DN_KERNEL],
+                argv.as_mut_ptr(),
+            )
+        } {
+            0 => Ok(()),
+            e => Err(format!("gdn_mma: CUDA error {e} (cluster launch)")),
+        }
     }
 
     /// Launches kernel `k` of the table on `a` with schedule `s`'s grid, block and the kernel's

@@ -2021,6 +2021,574 @@ static __global__ __launch_bounds__(512, 1) void gdn_ahead(legion_gdn_mma_args a
 #endif  // LEGION_GDN_MMA_AVAILABLE
 }
 
+// gdn_dn (#1392 part 7): gdn_ahead's CONV form (gated norm rows, F32 values or plain outputs;
+// one sequence) with its arithmetic in the same order, so its bits, spread over DN_CL CTAs a
+// value head: a cluster of DN_CL CTAs, CTA (cluster rank) r owning value columns DN_COLS * r ..
+// of the state, a warp per 8-column block (gdn_ahead: one CTA of 16 warps a head, which leaves a
+// third of a GB10's 48 SMs idle for 32 heads and runs every tensor-core product of a head on one
+// SM). Structure from Basalt's prompt GDN (github.com/jesdga95/basalt,
+// src/kernels/cuda/gdn_prompt.cu, MIT, Jesús Gulfo: gdn_chunk_kernel's value-column stripes, a
+// warp holding its columns of the state for all key rows in its accumulators; ninfer and
+// Infernix, Apache-2.0, before it): what does not depend on the state is made once a head, not
+// once a CTA, and shared through distributed shared memory:
+// - The q and k rows of a chunk: warp w of CTA r makes token DN_WARPS * r + w's conv, SiLU and
+//   l2 norm (gdn_ahead's expressions) and stores its BF16 halves into every CTA of the cluster.
+// - The Gram (K K^T) and P (Q K^T) tiles: warp 0 of CTA r makes tile r (gdn_ahead's tile order
+//   and decays) into every CTA's lower triangle or P; every CTA then inverts (I + A) itself.
+// - The gated norm's sum of squares of a token: CTA r makes the warp sum of its 32 columns (the
+//   sum[r] of gdn_ahead: lane l column 32 r + l) into every CTA; each adds the four in gdn_ahead's
+//   order once a cluster barrier has passed. The norm of a chunk is written at the top of the next
+//   chunk, after the barrier that also frees the stages.
+// The inputs of the next chunk (a warp's raw q and k rows, a lane's v rows, the gates; and the
+// chunk's z values) are loaded into registers while a chunk computes, so a CTA needs no input
+// buffers in shared memory and three fit an SM. Per chunk: cluster barriers at the top (the chunk
+// before is done everywhere), after the q/k rows and after the Gram tiles; block barriers after
+// the inverse and the outputs.
+constexpr int DN_CL    = 4;
+constexpr int DN_COLS  = D / DN_CL;
+constexpr int DN_WARPS = DN_COLS / 8;
+static_assert(DN_CL * DN_WARPS == 16, "a warp a token of the chunk's q/k rows");
+
+struct alignas(128) dn_shared {
+    matrix<16, D>       q, k;
+    matrix<16, 16>      p, inverse;
+    matrix<16, DN_COLS> delta, solved;
+    float               lower[16 * 16], prefix[16], beta[16];
+    float               obuf[16 * DN_COLS];
+    float               red[DN_CL][16];
+    float               w[2][CONV_TAPS][D];
+
+    static __device__ __forceinline__ int lower_index(int r, int c) { return r * 16 + c; }
+};
+
+// gdn_mma.rs's DN_SMEM: three CTAs (and the driver's 1 KiB each) fit a GB10 SM's 100 KiB.
+static_assert(sizeof(dn_shared) == 30080, "gdn_mma.rs's DN_SMEM");
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define LEGION_GDN_DN_AVAILABLE
+
+__device__ __forceinline__ uint32_t dn_rank() {
+    uint32_t r;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+    return r;
+}
+
+__device__ __forceinline__ uint32_t dn_ranks() {
+    uint32_t r;
+    asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(r));
+    return r;
+}
+
+// The shared::cluster address of local shared address `a` in CTA `rank`.
+__device__ __forceinline__ uint32_t dn_map(uint32_t a, uint32_t rank) {
+    uint32_t r;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank));
+    return r;
+}
+
+__device__ __forceinline__ void dn_st32(uint32_t a, uint32_t v) {
+    asm volatile("st.shared::cluster.b32 [%0], %1;" ::"r"(a), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void dn_st16(uint32_t a, uint16_t v) {
+    asm volatile("st.shared::cluster.b16 [%0], %1;" ::"r"(a), "h"(v) : "memory");
+}
+
+__device__ __forceinline__ void dn_arrive() {
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ void dn_wait() {
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ uint16_t dn_bits(bf16 x) {
+    return *reinterpret_cast<const uint16_t *>(&x);
+}
+#endif
+
+static __global__ __launch_bounds__(32 * DN_WARPS, 3) void gdn_dn(legion_gdn_mma_args a) {
+#if defined(LEGION_GDN_MMA_AVAILABLE) && defined(LEGION_GDN_DN_AVAILABLE)
+    constexpr int C = 16, N = 8, WARPS = DN_WARPS, COLS = DN_COLS, THREADS = 32 * WARPS;
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto &         s    = *reinterpret_cast<dn_shared *>(bytes);
+    const int      lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
+    if (dn_ranks() != DN_CL) {
+        __trap();  // gdn_mma.rs launches clusters of DN_CL CTAs
+    }
+    const int      rank = (int) dn_rank();
+    const int      h    = blockIdx.x / DN_CL;
+    const int      v0   = rank * COLS;
+    const int64_t  soff = (int64_t) h * D * D;
+    const int64_t  qoff = (h % a.H_k) * a.sq1;
+    const int64_t  voff = h * a.sv1 + v0;
+    const int64_t  goff = h * a.sb1;
+    const int64_t  nt   = a.n_tokens;
+    // Channels of column 0 of the head's q and k and of the CTA's v columns.
+    const int64_t  chq = qoff, chk = a.conv_kc + qoff, chv = a.conv_vc + voff;
+    const float *  qrows = a.q + qoff;
+    const float *  krows = a.k + qoff;
+    const float *  vrows = a.v + voff;
+    // The CTA's shared memory as each CTA of the cluster sees it.
+    const uint32_t local = (uint32_t) __cvta_generic_to_shared(bytes);
+    uint32_t       remote[DN_CL];
+#pragma unroll
+    for (int r = 0; r < DN_CL; r++) {
+        remote[r] = dn_map(local, r);
+    }
+    auto at = [&](const void * p) { return (uint32_t) __cvta_generic_to_shared(p) - local; };
+    // The q and k taps; the next step's conv state (the head's q and k from rank 0 of the
+    // first H_k heads, the CTA's v columns).
+    for (int i = tid; i < 2 * CONV_TAPS * D; i += THREADS) {
+        const int m = i / (CONV_TAPS * D), k = (i / D) % CONV_TAPS, c = i % D;
+        s.w[m][k][c] = a.conv_w[k + CONV_TAPS * ((m == 0 ? chq : chk) + c)];
+    }
+    if (rank == 0 && h < a.H_k) {
+        for (int i = tid; i < 2 * (CONV_TAPS - 1) * D; i += THREADS) {
+            const int     m = i / ((CONV_TAPS - 1) * D), j = (i / D) % (CONV_TAPS - 1), c = i % D;
+            const int64_t tok = nt - (CONV_TAPS - 1) + j;
+            a.conv_hist[j + (CONV_TAPS - 1) * ((m == 0 ? chq : chk) + c)] = (m == 0 ? qrows : krows)[tok * a.sq2 + c];
+        }
+    }
+    for (int i = tid; i < (CONV_TAPS - 1) * COLS; i += THREADS) {
+        const int     j = i / COLS, c = i % COLS;
+        const int64_t tok = nt - (CONV_TAPS - 1) + j;
+        a.conv_hist[j + (CONV_TAPS - 1) * (chv + c)] = vrows[tok * a.sv2 + c];
+    }
+    // The warp's 8 state columns (all key rows), as gdn_ahead holds them.
+    const int c = warp * N;
+    acc       state[D / 16];
+#pragma unroll
+    for (int kb = 0; kb < D / 16; ++kb) {
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            state[kb].x[i] = a.state[soff + (v0 + c + acc::get_j(i)) * D + 16 * kb + acc::get_i(i)];
+        }
+    }
+    // Lane (g, t4) of the accumulators: tokens g and g + 8, the CTA's columns c + 2 t4 + e.
+    const int g = lane / 4, cl = c + 2 * (lane % 4);
+    float     wv[2][conv_math::MAX_D];
+#pragma unroll
+    for (int e = 0; e < 2; e++) {
+#pragma unroll
+        for (int k = 0; k < conv_math::MAX_D; k++) {
+            wv[e][k] = k < CONV_TAPS ? a.conv_w[k + CONV_TAPS * (chv + cl + e)] : 0.0f;
+        }
+    }
+    // Input j of [conv_state | rows] for channel ch, as gdn_ahead stages it: rows past the end
+    // are zeros.
+    auto input = [&](const float * rows, int64_t ld, int64_t ch, int64_t j, int col) -> float {
+        const int64_t tok = j - (CONV_TAPS - 1);
+        if (tok < 0) {
+            return a.conv_state[j + (CONV_TAPS - 1) * (ch + col)];
+        }
+        return tok < nt ? rows[tok * ld + col] : 0.0f;
+    };
+    // The register stages. qk: the warp's token's window (rows t .. t + 3 of the chunk's inputs),
+    // lane l columns 32 j + l of q (m 0) and k (m 1). vin: a lane's v windows (tokens g and
+    // g + 8, its two columns). gb: lane t's gate and beta (warp 0). zr: a lane's z values.
+    const int tq = rank * WARPS + warp;
+    float     qk[2][4][CONV_TAPS];
+    float2    vin[2][CONV_TAPS];
+    float     gin = 0.f, bin = 0.f;
+    float2    zr[2];
+    auto load_qk = [&](int64_t t0) {
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+#pragma unroll
+                for (int k = 0; k < CONV_TAPS; k++) {
+                    qk[m][j][k] = input(m == 0 ? qrows : krows, a.sq2, m == 0 ? chq : chk, t0 + tq + k, 32 * j + lane);
+                }
+            }
+        }
+    };
+    auto load_v = [&](int64_t t0) {
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+#pragma unroll
+            for (int k = 0; k < CONV_TAPS; k++) {
+                const int64_t j = t0 + g + 8 * r + k, tok = j - (CONV_TAPS - 1);
+                if (tok >= 0) {
+                    vin[r][k] = tok < nt ? *reinterpret_cast<const float2 *>(vrows + tok * a.sv2 + cl) :
+                                           make_float2(0.0f, 0.0f);
+                } else {
+                    vin[r][k] = make_float2(a.conv_state[j + (CONV_TAPS - 1) * (chv + cl)],
+                                            a.conv_state[j + (CONV_TAPS - 1) * (chv + cl + 1)]);
+                }
+            }
+        }
+    };
+    auto load_gb = [&](int64_t t0) {
+        if (warp == 0) {
+            const bool ok = lane < C && t0 + lane < nt;
+            gin           = ok ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
+            bin           = ok ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
+        }
+    };
+    auto load_z = [&](int64_t t0) {
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const int64_t tok = t0 + g + 8 * r;
+            zr[r] = tok < nt ? *reinterpret_cast<const float2 *>(a.z + tok * a.z_ld + h * D + v0 + cl) :
+                               make_float2(0.0f, 0.0f);
+        }
+    };
+    // The gated norm of the chunk at t0 (its valid tokens) from the lane's outputs o (accumulator
+    // layout) and z values, once every CTA's sums are in s.red: gdn_ahead's expressions.
+    auto norm_out = [&](int64_t t0, int valid, const float (&o)[4], const float2 (&z)[2]) {
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const int t = g + 8 * r;
+            if (t >= valid) {
+                continue;
+            }
+            const float   tot   = (s.red[0][t] + s.red[2][t]) + (s.red[1][t] + s.red[3][t]);
+            const float   mean  = tot / a.head_v;
+            const float   scale = rsqrtf(mean + a.eps);
+            const int64_t row   = (t0 + t) * a.H * D + h * D + v0 + cl;
+            float         out[2];
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const float zv = e == 0 ? z[r].x : z[r].y;
+                const float y  = scale * o[2 * r + e] * a.norm_w[v0 + cl + e];
+                const float gg = a.silu ? zv / (1.0f + expf(-zv)) : 1.0f / (1.0f + expf(-zv));
+                out[e]         = y * gg;
+            }
+            if (a.f32_out) {
+                __stcs(reinterpret_cast<float2 *>(a.dst + row), make_float2(out[0], out[1]));
+            } else {
+                *reinterpret_cast<__nv_bfloat162 *>((__nv_bfloat16 *) a.gout + row) =
+                    __halves2bfloat162(__float2bfloat16(out[0]), __float2bfloat16(out[1]));
+            }
+        }
+    };
+    const bool norm = a.f32_out != 2;
+    float      o_prev[4] = { 0.f, 0.f, 0.f, 0.f };
+    load_qk(0);
+    load_gb(0);
+    load_v(0);
+    // Every CTA of the cluster has started (and set its taps) before any stores into it.
+    dn_arrive();
+    for (int64_t t0 = 0; t0 < nt; t0 += C) {
+        const int  valid = (int) min((int64_t) C, nt - t0);
+        const bool more  = t0 + C < nt;
+        // The chunk before is done in every CTA: its reads of q, k, lower, P and the sums.
+        dn_wait();
+        if (norm && t0 > 0) {
+            norm_out(t0 - C, C, o_prev, zr);
+        }
+        // Token tq's q and k rows (gdn_ahead's convert step) into every CTA.
+        {
+            const int t = tq;
+            float     y[2][4];
+#pragma unroll
+            for (int m = 0; m < 2; m++) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int col = 32 * j + lane;
+                    float     win[conv_math::MAX_D], w[conv_math::MAX_D];
+#pragma unroll
+                    for (int k = 0; k < conv_math::MAX_D; k++) {
+                        win[k] = k < CONV_TAPS ? qk[m][j][k] : 0.0f;
+                        w[k]   = k < CONV_TAPS ? s.w[m][k][col] : 0.0f;
+                    }
+                    y[m][j] = conv_math::silu_dot(win, w, CONV_TAPS);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < 2; m++) {
+                float sum[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    float tmp = conv_math::square(y[m][j]);
+#pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        tmp += __shfl_xor_sync(0xffffffff, tmp, offset, 32);
+                    }
+                    sum[j] = tmp;
+                }
+                const float tot = (sum[0] + sum[2]) + (sum[1] + sum[3]);
+                auto &      mat = m == 0 ? s.q : s.k;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int   col = 32 * j + lane;
+                    const float x =
+                        t < valid ? conv_math::normed(y[m][j], tot, a.head_v, a.conv_eps, a.conv_scale) : 0.0f;
+                    // matrix::store's halves.
+                    const float  val = m == 0 ? x * a.scale : x;
+                    const bf16   hi  = __float2bfloat16(val);
+                    const bf16   lo  = __float2bfloat16(val - __bfloat162float(hi));
+                    // Even lanes store their column and the next one's as one word.
+                    const uint32_t pair = (uint32_t) dn_bits(hi) | ((uint32_t) dn_bits(lo) << 16);
+                    const uint32_t next = __shfl_down_sync(0xffffffff, pair, 1, 32);
+                    if (lane % 2 == 0) {
+                        const int      idx = matrix<16, D>::index(t, col);
+                        const uint32_t ho  = at(mat.hi + idx), lo2 = at(mat.lo + idx);
+                        const uint32_t hw  = (pair & 0xffffu) | (next << 16);
+                        const uint32_t lw  = (pair >> 16) | (next & 0xffff0000u);
+#pragma unroll
+                        for (int r = 0; r < DN_CL; r++) {
+                            dn_st32(remote[r] + ho, hw);
+                            dn_st32(remote[r] + lo2, lw);
+                        }
+                    }
+                }
+            }
+        }
+        if (warp == 0) {
+            float carry = 0.f;
+            {
+                const int   t    = lane;
+                float       gv   = t < valid ? gin : 0.f;
+                const float beta = t < valid ? bin : 0.f;
+#pragma unroll
+                for (int offset = 1; offset < 32; offset *= 2) {
+                    const float previous = __shfl_up_sync(0xffffffff, gv, offset, 32);
+                    if (lane >= offset) {
+                        gv += previous;
+                    }
+                }
+                gv += carry;
+                if (t < C) {
+                    s.prefix[t] = gv;
+                    s.beta[t]   = beta;
+                }
+            }
+        }
+        dn_arrive();
+        // The conv's v values of the lane's accumulator places (gdn_ahead's v rows t .. t + 3 of
+        // the chunk's inputs), so the next chunk's rows can be loaded.
+        float vconv[4];
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            vconv[i] = 0.f;
+            if (acc::get_i(i) < valid) {
+                float win[conv_math::MAX_D];
+#pragma unroll
+                for (int k = 0; k < conv_math::MAX_D; k++) {
+                    win[k] = k < CONV_TAPS ? (i % 2 == 0 ? vin[i / 2][k].x : vin[i / 2][k].y) : 0.0f;
+                }
+                vconv[i] = conv_math::silu_dot(win, wv[i % 2], CONV_TAPS);
+            }
+        }
+        dn_wait();
+        // Tile `rank` of A = beta * strict_tril(K K^T * decay) and P = tril(Q K^T * decay)
+        // (gdn_ahead's tiles 0 .. 3) into every CTA.
+        if (warp == 0) {
+            const bool gram = rank < 2;
+            const int  cc0  = (rank % 2) * N;
+            acc        x;
+            if (gram) {
+                product<D>(x, s.k, s.k, 0, cc0);
+            } else {
+                product<D>(x, s.q, s.k, 0, cc0);
+            }
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int   rr = acc::get_i(i), cc = cc0 + acc::get_j(i);
+                const float v  = rr < valid && cc <= rr ? x.x[i] * expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                if (gram) {
+                    if (cc < rr) {
+                        const uint32_t o = at(s.lower + s.lower_index(rr, cc));
+                        const float    l = v * s.beta[rr];
+#pragma unroll
+                        for (int r = 0; r < DN_CL; r++) {
+                            dn_st32(remote[r] + o, __float_as_uint(l));
+                        }
+                    }
+                } else {
+                    const int  idx = matrix<16, 16>::index(rr, cc);
+                    const bf16 hi  = __float2bfloat16(v);
+                    const bf16 lo  = __float2bfloat16(v - __bfloat162float(hi));
+#pragma unroll
+                    for (int r = 0; r < DN_CL; r++) {
+                        dn_st16(remote[r] + at(s.p.hi + idx), dn_bits(hi));
+                        dn_st16(remote[r] + at(s.p.lo + idx), dn_bits(lo));
+                    }
+                }
+            }
+        }
+        dn_arrive();
+        // The next chunk's rows and gates, this chunk's z values (read by its norm at the next
+        // chunk's top): loaded here, after the last arrive that releases this chunk's stores, so
+        // they land during the chunk (a release waits for the loads before it).
+        if (more) {
+            load_qk(t0 + C);
+            load_gb(t0 + C);
+            load_v(t0 + C);
+        }
+        if (norm) {
+            load_z(t0);
+        }
+        // delta = beta * (v - decay * K S), base output = decay * Q S, for the warp's columns.
+        acc base_output;
+        {
+            acc qs, ks;
+#pragma unroll
+            for (int kb = 0; kb < D / 16; ++kb) {
+                const auto qh = load<a_tile, false>(s.q, 0, 16 * kb, false);
+                const auto ql = load<a_tile, false>(s.q, 0, 16 * kb, true);
+                const auto kh = load<a_tile, false>(s.k, 0, 16 * kb, false);
+                const auto kl = load<a_tile, false>(s.k, 0, 16 * kb, true);
+                b_tile     bh, bl;
+                state_b(state[kb], bh, bl);
+                mma::mma(qs, ql, bh);
+                mma::mma(qs, qh, bl);
+                mma::mma(qs, qh, bh);
+                mma::mma(ks, kl, bh);
+                mma::mma(ks, kh, bl);
+                mma::mma(ks, kh, bh);
+            }
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int   t = acc::get_i(i), v = c + acc::get_j(i);
+                const float decay = expf(s.prefix[t]);
+                const float vv    = vconv[i];
+                s.delta.store(t, v, s.beta[t] * (vv - decay * ks.x[i]));
+                base_output.x[i] = decay * qs.x[i];
+            }
+        }
+        // inverse = (I + A)^-1 by forward substitution, the whole matrix in every CTA (gdn_ahead's
+        // rows), once every CTA's Gram tiles are in.
+        dn_wait();
+#pragma unroll
+        for (int n = 0; n < 4; n++) {
+            const int row = n == 0 ? warp : (n == 1 ? 7 - warp : (n == 2 ? 8 + warp : 15 - warp));
+            float     x;
+            {
+                const int col = lane;
+                x             = col == row ? 1.f : (col < row ? -s.lower[s.lower_index(row, col)] : 0.f);
+            }
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = __shfl_sync(0xffffffff, x, pivot, 32);
+                if (lane < pivot) {
+                    x -= xp * s.lower[s.lower_index(pivot, lane)];
+                }
+            }
+            if (lane < C) {
+                s.inverse.store(row, lane, x);
+            }
+        }
+        __syncthreads();
+        // solved = inverse * delta
+        {
+            const auto ih = load<a_tile, false>(s.inverse, 0, 0, false);
+            const auto il = load<a_tile, false>(s.inverse, 0, 0, true);
+            const auto bh = load<b_tile, true>(s.delta, c, 0, false);
+            const auto bl = load<b_tile, true>(s.delta, c, 0, true);
+            acc        x;
+            mma::mma(x, il, bh);
+            mma::mma(x, ih, bl);
+            mma::mma(x, ih, bh);
+            store(s.solved, x, 0, c);
+        }
+        __syncwarp();
+        // out = base output + P * solved
+        float o[4];
+        {
+            const auto ph = load<a_tile, false>(s.p, 0, 0, false);
+            const auto pl = load<a_tile, false>(s.p, 0, 0, true);
+            const auto bh = load<b_tile, true>(s.solved, c, 0, false);
+            const auto bl = load<b_tile, true>(s.solved, c, 0, true);
+            acc        x;
+            mma::mma(x, pl, bh);
+            mma::mma(x, ph, bl);
+            mma::mma(x, ph, bh);
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                // Never merged into a multiply-add with base_output's product (gdn_split's).
+                o[i] = __fadd_rn(base_output.x[i], x.x[i]);
+            }
+        }
+        if (norm) {
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                s.obuf[acc::get_i(i) * COLS + c + acc::get_j(i)] = o[i];
+            }
+            __syncthreads();
+            // The CTA's 32 columns' sum of squares of each token (gdn_ahead's sum[rank]) into
+            // every CTA.
+#pragma unroll
+            for (int n = 0; n < C / WARPS; n++) {
+                const int t   = warp + WARPS * n;
+                const float x = s.obuf[t * COLS + lane];
+                float     tmp = 0.0f;
+                tmp += x * x;
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    tmp += __shfl_xor_sync(0xffffffff, tmp, offset, 32);
+                }
+                if (lane == 0) {
+                    const uint32_t off = at(&s.red[rank][t]);
+#pragma unroll
+                    for (int r = 0; r < DN_CL; r++) {
+                        dn_st32(remote[r] + off, __float_as_uint(tmp));
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                o_prev[i] = o[i];
+            }
+        } else {
+            // No norm: the delta rule's outputs (gdn_ahead's f32_out 2).
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                const int t = g + 8 * r;
+                if (t < valid) {
+                    __stcs(reinterpret_cast<float2 *>(a.dst + (t0 + t) * a.H * D + h * D + v0 + cl),
+                           make_float2(o[2 * r], o[2 * r + 1]));
+                }
+            }
+        }
+        // delta = solved * decay to chunk end, the warp's columns (gdn_single's values).
+        const float end = s.prefix[valid - 1];
+#pragma unroll
+        for (int e = lane; e < C * N; e += 32) {
+            const int   t = e / N, v = c + e % N, j = s.solved.index(t, v);
+            const float x = __bfloat162float(s.solved.hi[j]) + __bfloat162float(s.solved.lo[j]);
+            s.delta.store(t, v, x * expf(end - s.prefix[t]));
+        }
+        __syncwarp();
+        // S = decay(chunk) * S + K^T * delta
+        const float decay = expf(end);
+        const auto  dh    = load<b_tile, true>(s.delta, c, 0, false);
+        const auto  dl    = load<b_tile, true>(s.delta, c, 0, true);
+#pragma unroll
+        for (int kb = 0; kb < D / 16; ++kb) {
+            const auto kh = load<a_tile, true>(s.k, 16 * kb, 0, false);
+            const auto kl = load<a_tile, true>(s.k, 16 * kb, 0, true);
+            acc &      x  = state[kb];
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                x.x[i] *= decay;
+            }
+            mma::mma(x, kl, dh);
+            mma::mma(x, kh, dl);
+            mma::mma(x, kh, dh);
+        }
+        dn_arrive();
+    }
+    dn_wait();
+    if (norm) {
+        const int64_t last = ((nt - 1) / C) * C;
+        norm_out(last, (int) (nt - last), o_prev, zr);
+    }
+#pragma unroll
+    for (int kb = 0; kb < D / 16; ++kb) {
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + 16 * kb + acc::get_i(i)] = state[kb].x[i];
+        }
+    }
+#else
+    (void) a;
+    __trap();  // gdn_mma.rs launches it on compute capability 9.0+ only
+#endif
+}
+
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel, in
@@ -2029,9 +2597,10 @@ static __global__ __launch_bounds__(512, 1) void gdn_ahead(legion_gdn_mma_args a
 // a head, 16 warps a head with two input buffers), and last the latter with the gated output
 // norm (GN, #1176 round 44), and that writing the FP8 codes (CODES, #1183), then gdn_ahead's
 // two forms of those (#1183), and last gdn_ahead's rows form with the conv folded in (#1392
-// part 4). They sit in an anonymous namespace: with relocatable device code the device link
-// left extern "C" kernels out of the linked image.
-extern "C" const void * const legion_gdn_mma_kernels[13] = {
+// part 4), then gdn_dn, that form over a cluster of CTAs a head (#1392 part 7, launched with a
+// cluster dimension). They sit in an anonymous namespace: with relocatable device code the device
+// link left extern "C" kernels out of the linked image.
+extern "C" const void * const legion_gdn_mma_kernels[14] = {
     reinterpret_cast<const void *>(&gdn_single<16, 32, 1>),
     reinterpret_cast<const void *>(&gdn_single<16, 32, 2>),
     reinterpret_cast<const void *>(&gdn_single<16, 128>),
@@ -2045,4 +2614,5 @@ extern "C" const void * const legion_gdn_mma_kernels[13] = {
     reinterpret_cast<const void *>(&gdn_ahead<false>),
     reinterpret_cast<const void *>(&gdn_ahead<true>),
     reinterpret_cast<const void *>(&gdn_ahead<false, true>),
+    reinterpret_cast<const void *>(&gdn_dn),
 };

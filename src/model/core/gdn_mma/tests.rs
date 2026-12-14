@@ -298,6 +298,11 @@ fn launch_sizes_match_the_kernels() {
     // gdn_ahead's `ahead_shared` (one q/k/g/beta buffer, two v and z buffers) and with codes.
     assert_eq!(AHEAD_SMEM, 85248);
     assert_eq!(AHEAD_CODES_SMEM, 100608);
+    // gdn_dn's `dn_shared`: three CTAs (and the driver's 1 KiB each) an SM of a GB10, so the 128
+    // CTAs of 32 heads fit at once on its 48 SMs.
+    assert_eq!(DN_SMEM, 30080);
+    assert!(3 * (DN_SMEM + 1024) <= 100 * 1024);
+    assert_eq!(DN_CL * 32, 128);
     assert!(AHEAD_CODES_SMEM <= 99 * 1024);
     assert_eq!(
         (AHEAD_GN_KERNEL, AHEAD_CODES_KERNEL, AHEAD_CONV_KERNEL),
@@ -913,13 +918,34 @@ enum ConvNorm {
     F32,
 }
 
+/// Restores [`set_gdn_cluster`]'s switch (on, the default) when dropped.
+#[cfg(feature = "cuda")]
+struct KeepCluster;
+
+#[cfg(feature = "cuda")]
+impl Drop for KeepCluster {
+    fn drop(&mut self) {
+        set_gdn_cluster(true);
+        DN_FORCE.store(false, Ordering::Relaxed);
+    }
+}
+
 /// #1392 part 4: a [`gdn_mma_gn_conv`] node of `n_k` key and `n_v` value heads and `nt` tokens
 /// (the conv folded into the delta rule) against `fused::conv_silu_norm`, `fused::delta_gates`
 /// and a [`gdn_mma_gn`] node over its output, the unfolded chain, with the norm `norm` on both:
 /// the bytes a reader reads (the tokens' F32 rows or the BF16 rows), the final states and the
 /// conv's next history, bit for bit, on `gpu`. A non-zero conv state and delta-rule state.
+/// #1392 part 7: once for each [`set_gdn_cluster`] switch in `plan` (the folded node on
+/// [`DN_KERNEL`] or [`AHEAD_CONV_KERNEL`]); with `reps` > 0 no check, each entry's mean time of
+/// `reps` runs of the whole graph (the unfolded chain and the folded node) instead.
 #[cfg(feature = "cuda")]
-fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm) {
+fn conv_case(
+    gpu: &mut Backend,
+    (n_k, n_v, nt): (i64, i64, i64),
+    norm: ConvNorm,
+    plan: &[bool],
+    reps: usize,
+) -> Vec<f64> {
     use super::super::fused;
     let s = HEAD;
     let row = 2 * s * n_k + s * n_v;
@@ -1041,32 +1067,56 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm)
             .map(|v| 1.0 + 0.5 * v)
             .collect::<Vec<_>>(),
     );
-    LAST_KERNEL.store(-1, Ordering::Relaxed);
-    gpu.compute(&graph).unwrap();
-    assert_eq!(LAST_KERNEL.load(Ordering::Relaxed), AHEAD_CONV_KERNEL as i8);
-    let case = (n_k, n_v, nt, norm);
-    for (what, a, b) in [
-        ("rows", want_rows, got_rows),
-        ("states", want_states, got_states),
-        ("history", want_hist, got_hist),
-    ] {
-        let (a, b) = (a.to_f32(), b.to_f32());
-        assert_eq!(a.len(), b.len());
-        let i = a
-            .iter()
-            .zip(&b)
-            .position(|(x, y)| x.to_bits() != y.to_bits());
-        assert_eq!(
-            i.map(|i| (i, a[i], b[i])),
-            None,
-            "{case:?} {what}: (index, unfolded, folded)"
-        );
-    }
+    let _keep = KeepCluster;
+    DN_FORCE.store(true, Ordering::Relaxed);
+    plan.iter()
+        .map(|&on| {
+            set_gdn_cluster(on);
+            let case = (n_k, n_v, nt, norm, on);
+            // Outputs from an earlier entry must not pass for this one's.
+            got.set_bytes_at(0, &vec![0xA5; got.nbytes()]);
+            LAST_KERNEL.store(-1, Ordering::Relaxed);
+            gpu.compute(&graph).unwrap();
+            let kernel = if on { DN_KERNEL } else { AHEAD_CONV_KERNEL };
+            assert_eq!(
+                LAST_KERNEL.load(Ordering::Relaxed),
+                kernel as i8,
+                "{case:?}: the kernel (DN opt-in, clusters: {:?})",
+                launch::dn_facts()
+            );
+            if reps > 0 {
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    gpu.compute(&graph).unwrap();
+                }
+                return t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            }
+            for (what, a, b) in [
+                ("rows", want_rows, got_rows),
+                ("states", want_states, got_states),
+                ("history", want_hist, got_hist),
+            ] {
+                let (a, b) = (a.to_f32(), b.to_f32());
+                assert_eq!(a.len(), b.len());
+                let i = a
+                    .iter()
+                    .zip(&b)
+                    .position(|(x, y)| x.to_bits() != y.to_bits());
+                assert_eq!(
+                    i.map(|i| (i, a[i], b[i])),
+                    None,
+                    "{case:?} {what}: (index, unfolded, folded)"
+                );
+            }
+            0.0
+        })
+        .collect()
 }
 
 /// #1392 part 4: the conv folded into `gdn_ahead` against the conv's own op then the delta
 /// rule, bit for bit, at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value) and fewer,
-/// token counts on and off the chunk, each norm form.
+/// token counts on and off the chunk, each norm form; part 7: on one CTA a head and on the
+/// clusters of [`DN_KERNEL`].
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU of compute capability 12.x"]
@@ -1075,7 +1125,41 @@ fn cuda_conv_fold_matches_conv_then_delta_rule() {
     let mut gpu = codes_gpu();
     for c in [(16, 32, 4096), (16, 32, 777), (8, 24, 300), (16, 32, 64)] {
         for norm in [ConvNorm::F32, ConvNorm::Rows, ConvNorm::Off] {
-            conv_case(&mut gpu, c, norm);
+            conv_case(&mut gpu, c, norm, &[false, true], 0);
         }
+    }
+}
+
+/// #1392 part 7's microbench: a prompt step of 4096 tokens at a Basalt pack's Qwen4-35B-A3B
+/// heads (the unfolded chain and the folded node, F32 norm values), the folded node on one CTA a
+/// head (old) and on [`DN_KERNEL`]'s clusters (new), the order alternating each round; prints
+/// each one's median and the difference of the medians (the folded kernels' difference).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU of compute capability 12.x; a timing"]
+fn cuda_dn_bench() {
+    let _lock = lock();
+    let mut gpu = codes_gpu();
+    for nt in [4096, 16384] {
+        let rounds = 9;
+        let plan: Vec<bool> = (0..rounds).flat_map(|r| [r % 2 == 1, r % 2 == 0]).collect();
+        let ms = conv_case(&mut gpu, (16, 32, nt), ConvNorm::F32, &plan, 10);
+        let median = |on: bool| {
+            let mut v: Vec<f64> = plan
+                .iter()
+                .zip(&ms)
+                .filter(|(p, _)| **p == on)
+                .map(|(_, m)| *m)
+                .collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let (old, new) = (median(false), median(true));
+        println!("dn (opt-in, clusters at once): {:?}", launch::dn_facts());
+        println!(
+            "dn 16x32 {nt} tokens (graph with the unfolded chain): old {old:.3} ms, new {new:.3} \
+             ms, folded kernel saves {:.3} ms",
+            old - new
+        );
     }
 }
