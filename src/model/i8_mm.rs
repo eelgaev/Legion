@@ -18,10 +18,15 @@
 //!   `(f32) sum · s_t · s_j`. Those bits depend neither on the token count nor on the GEMM's
 //!   tile, so the CPU implementation has them too.
 //!
+//! On compute capability 12.x (GB10) the GEMMs of 128+ tokens are fed by TMA
+//! (`src/cuda/sm90/i8_gemm_tma.cuh`, a port of Basalt's i8 gemm_kernel; [`tma_route`]), with the
+//! same bits.
+//!
 //! The kernels are `src/cuda/i8_mm.cu` (device code; launched from here).
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
+pub mod bench;
 #[cfg(test)]
 mod tests;
 
@@ -376,6 +381,118 @@ pub fn takes_gemm(n: i64) -> bool {
     n > GEMV_MAX_N && tensor_cores() && !debug_a16()
 }
 
+/// Fewest tokens the GEMMs fed by TMA take (one 128-token tile; below, the skinny and 128 x 128
+/// GEMMs).
+pub const TMA_MIN_N: i64 = 128;
+
+/// Activation bytes above which the TMA GEMMs raster in groups of row tiles (as the cp.async
+/// GEMMs' grouped_tile: the activations no longer stay in L2 over a row tile's sweep).
+const TMA_GROUPED_BYTES: i64 = 16 << 20;
+/// Row tiles a raster group.
+const TMA_GROUP: i64 = 8;
+
+/// Which prompt GEMM [`mul_mat_xq`] runs (#1392): [`Gemm::Auto`] picks ([`Gemm::TmaMid3`] on
+/// compute capability 12.x, else the cp.async GEMMs); the others force one for `legion
+/// i8-mm-bench`. Every choice gives the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Gemm {
+    Auto = 0,
+    /// The cp.async GEMMs (128 x 128 or 256 x 128 rows x tokens).
+    CpAsync = 1,
+    /// The TMA GEMM, 128 tokens x 256 rows, persistent CTAs (one per SM) where its tiles exceed
+    /// the SMs.
+    TmaBig = 2,
+    /// The TMA GEMM, 128 tokens x 128 rows, two stages, a CTA a tile.
+    TmaMid = 3,
+    /// [`Gemm::TmaMid`] with persistent CTAs.
+    TmaMidP = 4,
+    /// The TMA GEMM, 128 tokens x 128 rows, three stages, a CTA a tile.
+    TmaMid3 = 5,
+}
+
+impl Gemm {
+    pub const ALL: [Gemm; 6] = [
+        Gemm::Auto,
+        Gemm::CpAsync,
+        Gemm::TmaBig,
+        Gemm::TmaMid,
+        Gemm::TmaMidP,
+        Gemm::TmaMid3,
+    ];
+}
+
+static GEMM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Gemm::Auto as u8);
+
+/// Forces the prompt GEMM for later launches (a development knob of `legion i8-mm-bench`).
+pub fn force_gemm(g: Gemm) {
+    GEMM.store(g as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn forced_gemm() -> Gemm {
+    let v = GEMM.load(std::sync::atomic::Ordering::Relaxed);
+    Gemm::ALL
+        .into_iter()
+        .find(|g| *g as u8 == v)
+        .unwrap_or(Gemm::Auto)
+}
+
+/// A TMA GEMM launch ([`tma_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TmaLaunch {
+    /// Index into `legion_i8_tma_kernels`: 0 the 128 x 256 tile, 1 the 128 x 128 one, 2 the
+    /// 128 x 128 one with three stages.
+    pub kernel: usize,
+    pub tiles: i64,
+    /// CTAs (fewer than `tiles`: persistent, each loops over every grid-th tile).
+    pub grid: i64,
+    /// Row tiles a raster group (0: every token tile of a row tile, then the next row tile).
+    pub group: i64,
+}
+
+/// The TMA GEMM's launch for `m` rows x `n` tokens over `k` on `sms` SMs. [`Gemm::Auto`] takes
+/// the 128 x 128 tile with three stages, a CTA a tile: on a GB10 it was the fastest form at
+/// every Qwen4-35B-A3B projection shape and step size measured (Basalt's own routing, the
+/// 128 x 256 tile on persistent CTAs at these shapes, was slower). `None` where the shape
+/// doesn't fit the kernels (k a multiple of 128, m of 128, at least [`TMA_MIN_N`] tokens) or
+/// `force` is no TMA GEMM.
+pub fn tma_route(m: i64, n: i64, k: i64, sms: i64, force: Gemm) -> Option<TmaLaunch> {
+    if n < TMA_MIN_N || k % 128 != 0 || m % 128 != 0 || sms < 1 {
+        return None;
+    }
+    let tok = (n + 127) / 128;
+    let mid_tiles = m / 128 * tok;
+    let big = (m % 256 == 0).then(|| m / 256 * tok);
+    let group = if n * k > TMA_GROUPED_BYTES {
+        TMA_GROUP
+    } else {
+        0
+    };
+    let mid = |kernel: usize, persist: bool| TmaLaunch {
+        kernel,
+        tiles: mid_tiles,
+        grid: if persist {
+            mid_tiles.min(sms)
+        } else {
+            mid_tiles
+        },
+        group,
+    };
+    let big_launch = |b: i64| TmaLaunch {
+        kernel: 0,
+        tiles: b,
+        grid: b.min(sms),
+        group,
+    };
+    match (force, big) {
+        (Gemm::CpAsync, _) => None,
+        (Gemm::TmaMid, _) => Some(mid(1, false)),
+        (Gemm::TmaMidP, _) => Some(mid(1, true)),
+        (Gemm::TmaMid3 | Gemm::Auto, _) => Some(mid(2, false)),
+        (Gemm::TmaBig, Some(b)) => Some(big_launch(b)),
+        (Gemm::TmaBig, None) => Some(mid(1, false)),
+    }
+}
 /// `x · sigmoid(g)`, as the kernel computes it.
 fn gate_value(x: f32, g: f32) -> f32 {
     x * (1.0 / (1.0 + (-g).exp()))
@@ -496,8 +613,9 @@ mod cuda {
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicI8, Ordering};
 
-    use super::{GEMV_MAX_N, K_ALIGN, MODE_Q, layout};
+    use super::{GEMV_MAX_N, Gemm, K_ALIGN, MODE_Q, forced_gemm, layout, tma_route};
     use crate::ggml::ffi;
+    use crate::model::wgmma_gemm::launch::{TensorMap, map_2d};
 
     /// `legion_i8_mm` in src/cuda/i8_mm.cu.
     #[repr(C)]
@@ -544,7 +662,42 @@ mod cuda {
     /// Devices the shared-memory opt-ins cover.
     const DEVICES: usize = 64;
 
+    /// `legion_i8_tma` in src/cuda/i8_mm.cu: the GEMM fed by TMA (#1392).
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    struct TmaParams {
+        x: TensorMap,
+        w: TensorMap,
+        xs: *const f32,
+        wscale: *const f32,
+        dst: *mut f32,
+        m: c_int,
+        n: c_int,
+        k_tiles: c_int,
+        tok_tiles: c_int,
+        tiles: c_int,
+        row_tiles: c_int,
+        group: c_int,
+    }
+
+    /// The TMA kernels (`legion_i8_tma_kernels`).
+    const TMA_KERNELS: usize = 3;
+
+    /// `legion_i8_tma_cfg` columns: dynamic shared memory, rows and tokens a tile, threads.
+    const TMA_SMEM: usize = 0;
+    const TMA_BR: usize = 1;
+    const TMA_BT: usize = 2;
+    const TMA_NT: usize = 3;
+
+    /// Per device: whether the TMA GEMMs run there (0 not yet asked, 1 yes, -1 no), and each
+    /// kernel's shared-memory opt-in (0 not yet, 1 done, -1 refused).
+    static TMA_DEVICE: [AtomicI8; DEVICES] = [const { AtomicI8::new(0) }; DEVICES];
+    static TMA_SMEM_IN: [[AtomicI8; TMA_KERNELS]; DEVICES] =
+        [const { [const { AtomicI8::new(0) }; TMA_KERNELS] }; DEVICES];
+
     unsafe extern "C" {
+        static legion_i8_tma_kernels: [*const c_void; TMA_KERNELS];
+        static legion_i8_tma_cfg: [[c_int; 4]; TMA_KERNELS];
         static legion_i8_mm_kernels: [*const c_void; KERNELS];
         static legion_i8_mm_smem: [c_int; 5];
         fn cudaLaunchKernel(
@@ -643,6 +796,129 @@ mod cuda {
         match unsafe { cudaLaunchKernel(func, grid, block, argv.as_mut_ptr(), shared, stream) } {
             0 => Ok(()),
             e => Err(format!("i8_mm: CUDA error {e}")),
+        }
+    }
+
+    const DEV_ATTR_CC_MAJOR: c_int = 75;
+
+    /// Whether device `dev` runs the TMA GEMMs by default: compute capability 12.x (consumer
+    /// Blackwell, the GB10 where they were measured, as fp8_mm.cu's gemm8_tma_device).
+    fn tma_device(dev: c_int) -> bool {
+        let slot = &TMA_DEVICE[dev as usize];
+        let mut s = slot.load(Ordering::Relaxed);
+        if s == 0 {
+            let mut major = 0;
+            // SAFETY: an out-parameter.
+            let ok = unsafe { cudaDeviceGetAttribute(&mut major, DEV_ATTR_CC_MAJOR, dev) } == 0;
+            if !ok {
+                // SAFETY: clears the failed call's error.
+                unsafe { cudaGetLastError() };
+            }
+            s = if ok && major == 12 { 1 } else { -1 };
+            slot.store(s, Ordering::Relaxed);
+        }
+        s > 0
+    }
+
+    /// The GEMM fed by TMA for `p` (W8A8, `p.n` >= TMA_MIN_N tokens), as [`tma_route`] picks or
+    /// `force` says; `Ok(false)` where it doesn't take the operands (then the cp.async GEMMs run).
+    fn mm_tma(p: &Params, force: Gemm, stream: *mut c_void) -> Result<bool, String> {
+        let dev = device()?;
+        if force == Gemm::CpAsync || (force == Gemm::Auto && !tma_device(dev)) {
+            return Ok(false);
+        }
+        let Some(route) = tma_route(p.m, p.n, p.k, sm_count(dev), force) else {
+            return Ok(false);
+        };
+        // The 16-byte stores and the scales' 8-byte loads.
+        if (p.dst as usize) % 16 != 0 || (p.wscale as usize) % 8 != 0 {
+            return Ok(false);
+        }
+        let i = route.kernel;
+        // SAFETY: constants of src/cuda/i8_mm.cu.
+        let (cfg, func) = unsafe { (legion_i8_tma_cfg[i], legion_i8_tma_kernels[i]) };
+        let (br, bt) = (i64::from(cfg[TMA_BR]), i64::from(cfg[TMA_BT]));
+        let (Some(x), Some(w)) = (
+            map_2d(
+                0,
+                p.xq as *const u8,
+                p.k as u64,
+                p.n as u64,
+                p.k as u64,
+                128,
+                bt as u32,
+            )?,
+            map_2d(
+                0,
+                p.w as *const u8,
+                p.k as u64,
+                p.m as u64,
+                p.k as u64,
+                128,
+                br as u32,
+            )?,
+        ) else {
+            return Ok(false);
+        };
+        let slot = &TMA_SMEM_IN[dev as usize][i];
+        let mut state = slot.load(Ordering::Relaxed);
+        if state == 0 {
+            // SAFETY: a kernel of the table and its shared memory size.
+            state = if unsafe {
+                cudaFuncSetAttribute(func, FUNC_ATTR_MAX_DYNAMIC_SHARED, cfg[TMA_SMEM])
+            } == 0
+            {
+                1
+            } else {
+                // SAFETY: clears the failed call's error.
+                unsafe { cudaGetLastError() };
+                -1
+            };
+            slot.store(state, Ordering::Relaxed);
+        }
+        if state < 0 {
+            return Ok(false);
+        }
+        let int = |v: i64| c_int::try_from(v).map_err(|_| format!("i8_mm: {v} past i32"));
+        let mut tp = TmaParams {
+            x,
+            w,
+            xs: p.xs,
+            wscale: p.wscale,
+            dst: p.dst,
+            m: int(p.m)?,
+            n: int(p.n)?,
+            k_tiles: int(p.k / 128)?,
+            tok_tiles: int((p.n + bt - 1) / bt)?,
+            tiles: int(route.tiles)?,
+            row_tiles: int(p.m / br)?,
+            group: int(route.group)?,
+        };
+        let mut argv = [(&raw mut tp).cast::<c_void>()];
+        let grid = Dim3 {
+            x: u32::try_from(route.grid).map_err(|_| format!("i8_mm: grid {}", route.grid))?,
+            y: 1,
+            z: 1,
+        };
+        let block = Dim3 {
+            x: cfg[TMA_NT] as u32,
+            y: 1,
+            z: 1,
+        };
+        // SAFETY: a kernel of src/cuda/i8_mm.cu taking `legion_i8_tma` by value from `tp`; its
+        // pointers and tensor maps are device memory of the stream's device.
+        match unsafe {
+            cudaLaunchKernel(
+                func,
+                grid,
+                block,
+                argv.as_mut_ptr(),
+                cfg[TMA_SMEM] as usize,
+                stream,
+            )
+        } {
+            0 => Ok(true),
+            e => Err(format!("i8_mm: TMA GEMM CUDA error {e}")),
         }
     }
 
@@ -819,6 +1095,9 @@ mod cuda {
                 )?;
                 t0 += c;
             }
+            return Ok(());
+        }
+        if mm_tma(&p, forced_gemm(), stream)? {
             return Ok(());
         }
         let (i, grid, block) = if p.n <= 64 {

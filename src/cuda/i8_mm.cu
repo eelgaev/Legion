@@ -53,6 +53,25 @@ struct legion_i8_gate {
     int64_t       x_ld, x_run, x_stride, g_ld, g_run, g_stride;
 };
 
+// `TmaParams` in src/model/i8_mm.rs: the GEMM fed by TMA (sm90/i8_gemm_tma.cuh, #1392). The
+// tensor maps (CUtensorMap, 128 opaque bytes) of the activation codes [n][k] in boxes of 128
+// bytes x BT tokens and of the weight codes [m][k] in boxes of 128 bytes x BR rows, both in the
+// 128-byte swizzle; m a multiple of BR, k of 128.
+struct alignas(64) legion_i8_tma_map {
+    unsigned long long w[16];
+};
+
+struct alignas(64) legion_i8_tma {
+    legion_i8_tma_map x;
+    legion_i8_tma_map w;
+    const float *     xs;      // [n]
+    const float *     wscale;  // [m]
+    float *           dst;     // [m, n]
+    int               m, n, k_tiles, tok_tiles, tiles;
+    int               row_tiles;
+    int               group;    // row tiles a raster group (0: every token tile of a row tile, then the next)
+};
+
 }  // extern "C"
 
 namespace {
@@ -532,6 +551,8 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
 #endif
 }
 
+#include "sm90/i8_gemm_tma.cuh"
+
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel
@@ -560,4 +581,17 @@ extern "C" const void * const legion_i8_mm_kernels[16] = {
 // Dynamic shared memory of the GEMMs (the same order, from the skinny ones).
 extern "C" const int legion_i8_mm_smem[5] = {
     sk::smem<16>(), sk::smem<32>(), sk::smem<64>(), Narrow::SMEM, Wide::SMEM,
+};
+
+// The GEMMs fed by TMA (sm_90+, #1392): 128 tokens x 256 rows, 128 x 128 with two and with
+// three stages a tile, and their dynamic shared memory, rows and tokens a tile, threads.
+extern "C" const void * const legion_i8_tma_kernels[3] = {
+    reinterpret_cast<const void *>(&tma8::i8_gemm_tma<tma8::Big>),
+    reinterpret_cast<const void *>(&tma8::i8_gemm_tma<tma8::Mid>),
+    reinterpret_cast<const void *>(&tma8::i8_gemm_tma<tma8::Mid3>),
+};
+extern "C" const int legion_i8_tma_cfg[3][4] = {
+    { tma8::Big::SMEM, tma8::Big::BR, tma8::Big::BT, tma8::Big::NT },
+    { tma8::Mid::SMEM, tma8::Mid::BR, tma8::Mid::BT, tma8::Mid::NT },
+    { tma8::Mid3::SMEM, tma8::Mid3::BR, tma8::Mid3::BT, tma8::Mid3::NT },
 };

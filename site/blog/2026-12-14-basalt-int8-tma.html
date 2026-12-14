@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basalt packs: the int8 prompt GEMMs fed by TMA · Legion</title>
+  <meta name="description" content="The int8 matmuls of a Basalt pack's prompt steps now run on a TMA-fed kernel ported from Basalt's own, with the same bits: 8K prefill on Qwen4-35B-A3B on a DGX Spark 5,607 to 5,827 tok/s, 32K 6,450 to 6,559.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Basalt packs: the int8 prompt GEMMs fed by TMA · Legion">
+  <meta property="og:description" content="The int8 matmuls of a Basalt pack's prompt steps now run on a TMA-fed kernel ported from Basalt's own, with the same bits: 8K prefill on Qwen4-35B-A3B on a DGX Spark 5,607 to 5,827 tok/s, 32K 6,450 to 6,559.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Basalt packs: the int8 prompt GEMMs fed by TMA</h1>
+      <p class="lede">A <a href="https://github.com/jesdga95/basalt">Basalt</a> pack stores Qwen4-35B-A3B's dense projections
+      as int8 rows, and Legion runs them in place as W8A8 GEMMs on the int8 tensor cores. On a DGX Spark those GEMMs were
+      about a sixth of an 8K prompt's GPU time and ran at ~100 of the GB10's ~250 int8 TOPS. They now run on a kernel fed by
+      TMA, ported from Basalt's own i8 GEMM, and give the same bits.</p>
+      <div class="stats">
+        <div class="stat"><b>+3.9%</b><span>prefill at 8K, same bits (5,607 to 5,827 tok/s)</span></div>
+        <div class="stat"><b>0.75x</b><span>time of the biggest projection's GEMM at 4K-token steps</span></div>
+        <div class="stat"><b>0</b><span>output bits changed: chats and long answers hash as before</span></div>
+      </div>
+      <h2>What changed</h2>
+      <p>The GEMM is Basalt's i8 gemm_kernel (itself adapted from NInfer's row-scaled FP8 TMA schedule): one producer warp
+      streams 128-byte-swizzled TMA boxes of the activations and the weights through an mbarrier ring, the other warps
+      ping-pong their fragments over each stage and keep the whole K in int32 registers, and the tokens sit on the
+      mma's M side so every lane stores 16 bytes of output. Every output is still the exact int32 sum scaled once, so the
+      tile doesn't matter for the bits. Legion keeps two things of its own: on the GB10 a 128 x 128 tile with three stages
+      measured fastest at every projection shape (Basalt picks a 128 x 256 tile on persistent CTAs, which was up to a quarter slower
+      here), and steps of 16K tokens raster in groups of row tiles, since their activations no longer fit the L2. There's no
+      flag: it's the default on compute capability 12.x, and the hidden <code>legion i8-mm-bench</code> times every variant
+      and checks their bits.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">prefill tok/s, the docs' prefill flags, one request each, mean of two interleaved runs per side.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,253 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:85.0%"></i><span>5,607</span></div>
+              <div class="b after"><i style="width:88.3%"></i><span>5,827 (+3.9%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K, second prompt<small>8,273 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:89.9%"></i><span>5,936</span></div>
+              <div class="b after"><i style="width:92.5%"></i><span>6,103 (+2.8%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,730 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:97.7%"></i><span>6,450</span></div>
+              <div class="b after"><i style="width:99.4%"></i><span>6,559 (+1.7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>122,966 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:88.5%"></i><span>5,843</span></div>
+              <div class="b after"><i style="width:89.7%"></i><span>5,918 (+1.3%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Per GEMM at 4,096-token steps: GDN qkv / attention q (8192 x 2048) 1.34 to 1.02 ms, GDN z (4096 x 2048) 0.68 to
+      0.50 ms; the small projections gain 1-5%. Decode doesn't use these kernels (one user stays at 56 tok/s). Basalt itself
+      does 6,608 at 8K on the same box, 5,506 at 32K and 4,993 at 128K. The hyper-connection mixers, the other piece of the
+      8K gap, didn't change: their prompt kernels already move their bytes at about the GB10's memory bandwidth.</p>
+    </article>
+  </main>
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -201,7 +201,8 @@ fn one_quantization_per_activation() {
     }
 }
 
-/// The GPU's W8A8 GEMMs (skinny, 128 x 128 and 256 x 128 tiles) give the CPU's bits; the GEMV
+/// The GPU's W8A8 GEMMs (skinny, 128 x 128 and 256 x 128 tiles, the TMA ones) give the CPU's
+/// bits; the GEMV
 /// matches the CPU to F32 rounding.
 #[cfg(feature = "cuda")]
 #[test]
@@ -256,6 +257,16 @@ fn cuda_matches_the_cpu() {
                 g.iter().zip(&c).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{k} x {m} x {n}: the GEMM's bits"
             );
+            // Each GEMM forced in turn (the TMA ones where the GPU and the shape take them).
+            for f in Gemm::ALL {
+                force_gemm(f);
+                let g = run(&mut gpu);
+                force_gemm(Gemm::Auto);
+                assert!(
+                    g.iter().zip(&c).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{k} x {m} x {n} {f:?}: the GEMM's bits"
+                );
+            }
         } else {
             for (a, b) in g.iter().zip(&c) {
                 assert!(
@@ -398,4 +409,56 @@ fn cuda_quantize_dot_matches_quantize_and_ggml() {
             .position(|(a, b)| a.to_bits() != b.to_bits());
         assert_eq!(i.map(|i| (i, g[i], want_g[i])), None, "{k} x {n}: the dots");
     }
+}
+
+/// The TMA GEMM's routing: [`Gemm::Auto`] takes the three-stage 128 x 128 tile, a CTA a tile;
+/// the 128 x 256 tile runs persistent CTAs over the SMs (the 128 x 128 one where m isn't a
+/// multiple of 256); row-tile raster groups past 16 MiB of activations; none below 128 tokens,
+/// off the K step or for the cp.async GEMMs.
+#[test]
+fn tma_route_picks_the_tile() {
+    let l = |kernel, tiles, grid, group| {
+        Some(TmaLaunch {
+            kernel,
+            tiles,
+            grid,
+            group,
+        })
+    };
+    // A 4,096-token step on 48 SMs: 64 x 32 tiles.
+    assert_eq!(
+        tma_route(8192, 4096, 2048, 48, Gemm::Auto),
+        l(2, 2048, 2048, 0)
+    );
+    assert_eq!(
+        tma_route(8192, 4096, 2048, 48, Gemm::TmaBig),
+        l(0, 1024, 48, 0)
+    );
+    assert_eq!(
+        tma_route(384, 4096, 2048, 48, Gemm::TmaBig),
+        l(1, 96, 96, 0)
+    );
+    assert_eq!(
+        tma_route(8192, 4096, 2048, 48, Gemm::TmaMid),
+        l(1, 2048, 2048, 0)
+    );
+    assert_eq!(
+        tma_route(8192, 4096, 2048, 48, Gemm::TmaMidP),
+        l(1, 2048, 48, 0)
+    );
+    assert_eq!(
+        tma_route(8192, 4096, 2048, 48, Gemm::TmaMid3),
+        l(2, 2048, 2048, 0)
+    );
+    // 1,000 tokens: 8 token tiles, the last one partial.
+    assert_eq!(tma_route(256, 1000, 2048, 48, Gemm::Auto), l(2, 16, 16, 0));
+    // 16,384 tokens of 2,048 (32 MiB): groups of 8 row tiles.
+    assert_eq!(
+        tma_route(4096, 16384, 2048, 48, Gemm::Auto),
+        l(2, 4096, 4096, 8)
+    );
+    assert_eq!(tma_route(8192, 4096, 2048, 48, Gemm::CpAsync), None);
+    assert_eq!(tma_route(8192, 127, 2048, 48, Gemm::Auto), None);
+    assert_eq!(tma_route(8192, 4096, 2000, 48, Gemm::Auto), None);
+    assert_eq!(tma_route(8000, 4096, 2048, 48, Gemm::Auto), None);
 }
