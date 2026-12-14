@@ -177,6 +177,39 @@ pub fn share_quantize<'a>(ctx: &'a Context, x: Tensor<'a>, xq: Tensor<'a>) {
     ctx.set_shared_node(x, QUANT_KEY, xq);
 }
 
+/// For a node made by [`quantize`] or [`quantize_dot`]: its F32 activations `[k, n]` and, for
+/// [`quantize_dot`], the dot's F32 `[k]` vector (null for [`quantize`]); `None` for any other
+/// node. The node holds the codes `[k, n]`, the scales at [`layout`]`(k, n).0`, then (dot) the
+/// dots `[n]` at [`layout`]`(k, n).1`.
+///
+/// # Safety
+/// `node` is a valid tensor; its sources valid tensors.
+pub(crate) unsafe fn quant_node(
+    node: *const ffi::ggml_tensor,
+) -> Option<(*mut ffi::ggml_tensor, *mut ffi::ggml_tensor)> {
+    // SAFETY: the caller's.
+    unsafe {
+        let op = crate::ggml::op_of(node)?;
+        (std::ptr::eq(op, &I8_QUANT) && !(*node).src[0].is_null())
+            .then(|| ((*node).src[0], (*node).src[1]))
+    }
+}
+
+/// Runs the [`quantize`] or [`quantize_dot`] node `node` on `stream` (as its op would), for a
+/// producer that was to write its values and could not (#1392).
+///
+/// # Safety
+/// `node` is such a node of an allocated graph whose source holds its values, device tensors of
+/// the stream's device.
+#[cfg(feature = "cuda")]
+pub(crate) unsafe fn launch_quant(
+    node: &ffi::ggml_tensor,
+    stream: *mut std::os::raw::c_void,
+) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe { cuda::quant(node, stream) }
+}
+
 /// Whether [`f32_rows`] leaves the F32 `x` as it is (the kernels read its rows in place).
 fn rows_in_place(x: Tensor<'_>) -> bool {
     let [_, n1, n2, _] = x.ne();

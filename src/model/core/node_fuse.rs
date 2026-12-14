@@ -135,6 +135,9 @@ pub(crate) struct Counts {
     pub mix_cast: usize,
     /// Of those, mixes whose F32 values nothing else reads, so not written.
     pub mix_f32_skipped: usize,
+    /// BF16 hyper-connection mixes writing the int8 rows of their values for a Basalt pack's
+    /// int8 GEMMs themselves, the quantize node turned off ([`Graph::mix_codes`], #1392).
+    pub mix_codes: usize,
     /// BF16 hyper-connection mixes writing their cast to BF16 themselves, the cast planned as
     /// their source by the fold's relayout ([`fold`]'s early casts, `--dense-fp8-prompt`,
     /// #1183). Counted, not rewritten.
@@ -247,6 +250,7 @@ unsafe fn fuse(graph: *mut ffi::ggml_cgraph) {
             remap = c.remap,
             mix_cast = c.mix_cast,
             mix_f32_skipped = c.mix_f32_skipped,
+            mix_codes = c.mix_codes,
             early_cast = c.early_cast,
             gather_mix = c.gather_mix,
             gather_cast = c.gather_cast,
@@ -317,6 +321,8 @@ pub(crate) unsafe fn rewrite_graph(graph: *mut ffi::ggml_cgraph, cuda: bool) -> 
                     g.mix_cast(i, &mut c);
                     if cuda {
                         g.gather(i, &mut c);
+                        // After the gather: a mix it runs writes no int8 rows.
+                        g.mix_codes(i, &mut c);
                     }
                     if cuda && super::fused::gemm_allowed(g.nodes[i]) {
                         g.conv_gemm(i, &mut c);
@@ -436,12 +442,13 @@ unsafe fn overlap(a: Node, b: Node) -> bool {
 ///
 /// # Safety
 /// A valid tensor.
-unsafe fn writes(n: Node) -> [(usize, usize); 3] {
-    // SAFETY: the caller's; a mix's cast and a down node's `lo` node are valid tensors.
+unsafe fn writes(n: Node) -> [(usize, usize); 4] {
+    // SAFETY: the caller's; a mix's cast and codes and a down node's `lo` node are valid tensors.
     unsafe {
         let cast = crate::model::qwen4::mix_cast_set(n).map_or((0, 0), |(c, _)| span(c));
         let lob = crate::model::qwen4::hc_down::lob_of(n).map_or((0, 0), |l| span(l));
-        [span(n), cast, lob]
+        let codes = crate::model::qwen4::mix_codes(n).map_or((0, 0), |q| span(q));
+        [span(n), cast, lob, codes]
     }
 }
 
@@ -1150,6 +1157,76 @@ impl Graph {
             self.moved.push((at, cast));
             c.mix_cast += 1;
             c.mix_f32_skipped += usize::from(skip_f32);
+        }
+    }
+
+    /// qwen4exp's BF16 hyper-connection mix at `at` and a quantize of its F32 values for a
+    /// Basalt pack's int8 GEMMs (`crate::model::i8_mm::quantize` or `quantize_dot`, #1392):
+    /// the mix writes the quantize's values itself (its codes, scales and dots, the quantize
+    /// kernel's bits) from its rows while they are in L2, and the quantize becomes
+    /// `GGML_OP_NONE` ([`crate::model::qwen4::set_mix_codes`]; Basalt's producers writing their
+    /// rows' codes, `include/basalt/prefill/i8_rows.cuh`, MIT). Its memory is written earlier
+    /// than the quantize did, so only where none of it is what the mix reads or writes, and no
+    /// node in between writes or reads it.
+    ///
+    /// # Safety
+    /// `at` is a node index.
+    unsafe fn mix_codes(&mut self, at: usize, c: &mut Counts) {
+        // SAFETY: the caller's; nodes and sources are valid tensors.
+        unsafe {
+            let mix = self.nodes[at];
+            let Some(reads) = crate::model::qwen4::mix_cast_reads(mix)
+                .or_else(|| crate::model::qwen4::mix_cast_set(mix).map(|(_, r)| r))
+            else {
+                return;
+            };
+            // The quantizes reading it, directly or through a view.
+            let mut quants: Vec<usize> = Vec::new();
+            for &u in self.users(mix) {
+                let un = self.nodes[u];
+                if is_view_op((*un).op) {
+                    quants.extend(self.users(un).iter().copied());
+                } else {
+                    quants.push(u);
+                }
+            }
+            quants.sort_unstable();
+            quants.dedup();
+            for j in quants {
+                let q = self.nodes[j];
+                if j <= at || self.none[j] || !crate::model::qwen4::mix_codes_fit(mix, q) {
+                    continue;
+                }
+                let (q0, q1) = span(q);
+                let hits = |(a, b): (usize, usize)| a < b && a < q1 && q0 < b;
+                if q0 >= q1
+                    || writes(mix).iter().any(|&w| hits(w))
+                    || reads.iter().any(|&r| hits(r))
+                {
+                    continue;
+                }
+                let between = (at + 1..j).all(|k| {
+                    let n = self.nodes[k];
+                    self.none[k]
+                        || is_view_op((*n).op)
+                        || (*n).op == ffi::ggml_op_GGML_OP_NONE
+                        || !(writes_over(n, q)
+                            || (*n).src.iter().any(|&s| !s.is_null() && overlap(s, q)))
+                });
+                let moved = self
+                    .moved
+                    .iter()
+                    .any(|&(k, t)| k > at && k < j && overlap(t, q));
+                if !between || moved {
+                    continue;
+                }
+                crate::model::qwen4::set_mix_codes(mix, q);
+                (*q).op = ffi::ggml_op_GGML_OP_NONE;
+                self.none[j] = true;
+                self.moved.push((at, q));
+                c.mix_codes += 1;
+                return;
+            }
         }
     }
 

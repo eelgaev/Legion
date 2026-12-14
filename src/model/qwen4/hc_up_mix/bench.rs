@@ -609,3 +609,163 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
     }
     Ok(out)
 }
+
+/// One form of [`codes`]: the mixes alone (`mix`), each mix then its quantize's kernel
+/// (`separate`, as without the node fusion), or each mix writing its quantize's int8 rows itself
+/// (`fused`, [`super::set_mix_codes`], #1392).
+pub const CODES_FORMS: [&str; 3] = ["mix", "separate", "fused"];
+
+/// One token count of [`codes`].
+#[derive(Clone, Debug)]
+pub struct CodesRow {
+    pub tokens: i64,
+    /// Whether the quantize also makes the dot ([`crate::model::i8_mm::quantize_dot`]).
+    pub dot: bool,
+    /// Median seconds per mixer over the rounds, per form of [`CODES_FORMS`].
+    pub median: [f64; 3],
+    pub min: [f64; 3],
+    /// Bytes of the quantizes' values (codes, scales, dots) and how many differ between
+    /// `separate` and `fused`.
+    pub bytes: usize,
+    pub differing: usize,
+    /// FNV-1a of the fused form's values.
+    pub hash: u64,
+}
+
+/// The BF16-stream mixer (`--hc-bf16`) with a quantize of its F32 values for int8 GEMMs (a
+/// Basalt pack's, #1392) at Qwen4-35B-A3B's shape (`cfg.e` 2048, `cfg.rank` 256): per token
+/// count, the three [`CODES_FORMS`] timed in rotating order (median and min of `cfg.rounds`
+/// after an untimed one), and the quantizes' values of `fused` compared with `separate`'s bit
+/// for bit (filled with 0xff before each run). `dot`: [`crate::model::i8_mm::quantize_dot`]
+/// with an F32 vector, as the MoE layers' shared-expert gate takes it.
+pub fn codes(gpu: &mut Backend, cfg: &Config, dot: bool) -> Result<Vec<CodesRow>, String> {
+    use crate::ggml::ffi;
+    use crate::model::i8_mm;
+    check_config(cfg)?;
+    let mode = "s16";
+    let mut rows = Vec::new();
+    for &n in &cfg.tokens {
+        let wctx = Context::new(2 * cfg.copies + 8, 0);
+        let wdot = wctx.new_tensor(types::F32, &[cfg.e]);
+        let w = weights(&wctx, gpu, cfg, n)?;
+        wdot.set_f32(
+            &noise(cfg.e as usize, 87)
+                .iter()
+                .map(|v| 0.1 * v)
+                .collect::<Vec<_>>(),
+        );
+        let ctx = Context::new(32 * cfg.copies + 16, 16 * cfg.copies + 16);
+        let i = inputs(&ctx, cfg, mode, n);
+        let mut graph = ctx.new_graph(16 * cfg.copies + 16);
+        // Per mixer: the mix, the quantize node and the views its values are read through.
+        let mut parts = Vec::new();
+        for &up in &w.ups {
+            let y = up_mix_rebuilt(&ctx, up, i.lo, i.res, i.sc, i.g, 4, 0.25).as_output();
+            graph.expand(y);
+            let views = if dot {
+                let (xq, g) = i8_mm::quantize_dot(&ctx, y, wdot);
+                vec![xq.as_output(), g.as_output()]
+            } else {
+                vec![i8_mm::quantize(&ctx, y).as_output()]
+            };
+            for &v in &views {
+                graph.expand(v);
+            }
+            // SAFETY: a live tensor; `quantize_dot`'s views have the node as their source.
+            let node = unsafe {
+                let r = views[0].raw();
+                if (*r).view_src.is_null() {
+                    r
+                } else {
+                    (*r).view_src
+                }
+            };
+            parts.push((y, node, views));
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .map_err(|e| e.to_string())?;
+        fill(&i, &w, cfg, mode, n);
+        // The fused form needs each quantize's memory clear of what its mix reads and writes.
+        for (y, node, _) in &parts {
+            // SAFETY: nodes of the graph just allocated.
+            let ok = unsafe {
+                let (q0, q1) = (
+                    (**node).data as usize,
+                    (**node).data as usize + ffi::ggml_nbytes(*node),
+                );
+                let hits = |(a, b): (usize, usize)| a < b && a < q1 && q0 < b;
+                let yr = y.raw();
+                let ys = (
+                    (*yr).data as usize,
+                    (*yr).data as usize + ffi::ggml_nbytes(yr),
+                );
+                super::mix_codes_fit(yr, *node)
+                    && !hits(ys)
+                    && super::mix_cast_reads(yr).is_some_and(|r| !r.iter().any(|&s| hits(s)))
+            };
+            if !ok {
+                return Err(format!(
+                    "{n} tokens: a quantize the mix cannot write (layout or shape)"
+                ));
+            }
+        }
+        // SAFETY: a node of the allocated graph.
+        let op = unsafe { (*parts[0].1).op };
+        let set = |form: &str| {
+            for (y, node, _) in &parts {
+                let (codes, quant_op) = match form {
+                    "mix" => (std::ptr::null_mut(), ffi::ggml_op_GGML_OP_NONE),
+                    "separate" => (std::ptr::null_mut(), op),
+                    _ => (*node, ffi::ggml_op_GGML_OP_NONE),
+                };
+                // SAFETY: nodes of the allocated graph, between its runs.
+                unsafe {
+                    (*y.raw()).src[super::MIX_CODES_SRC] = codes;
+                    (**node).op = quant_op;
+                }
+            }
+        };
+        let mut get = |form: &str| -> Result<Vec<u8>, String> {
+            for (_, _, v) in &parts {
+                for t in v {
+                    t.set_bytes(&vec![0xff; t.nbytes()]);
+                }
+            }
+            set(form);
+            gpu.compute(&graph)
+                .map_err(|e| format!("{n} tokens {form}: {e}"))?;
+            Ok(parts
+                .iter()
+                .flat_map(|(_, _, v)| v.iter().flat_map(|t| t.bytes()))
+                .collect())
+        };
+        let want = get("separate")?;
+        let got = get("fused")?;
+        let differing =
+            want.iter().zip(&got).filter(|(a, b)| a != b).count() + want.len().abs_diff(got.len());
+        let mut secs: [Vec<f64>; 3] = Default::default();
+        for round in 0..=cfg.rounds {
+            for f in (0..3).map(|j| (round + j) % 3) {
+                set(CODES_FORMS[f]);
+                let t = std::time::Instant::now();
+                gpu.compute(&graph)
+                    .map_err(|e| format!("{n} tokens {}: {e}", CODES_FORMS[f]))?;
+                if round > 0 {
+                    secs[f].push(t.elapsed().as_secs_f64() / cfg.copies as f64);
+                }
+            }
+        }
+        set("separate");
+        let min = |x: &[f64]| x.iter().copied().fold(f64::INFINITY, f64::min);
+        rows.push(CodesRow {
+            tokens: n,
+            dot,
+            median: [median(&secs[0]), median(&secs[1]), median(&secs[2])],
+            min: [min(&secs[0]), min(&secs[1]), min(&secs[2])],
+            bytes: want.len(),
+            differing,
+            hash: fnv(&got),
+        });
+    }
+    Ok(rows)
+}

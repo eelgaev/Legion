@@ -201,6 +201,88 @@ __global__ void __launch_bounds__(WARPS * 32) up_mix_bf16(const legion_hc_up_mix
 #endif
 }
 
+// The int8 rows of tokens t_begin .. t_end - 1 of mixed (#1392, legion_hc_up_mix::q; e = Q_E), a
+// warp per token, nwarps warps: what i8_mm.cu's i8_quant (and with qw its DOT form) writes for
+// them, from the rows read once through L2 (ld.global.cg: other CTAs wrote them) and held in
+// registers. A lane holds the float2 pairs lane + 32 w + 256 j (w < 8, j < QJ), the pairs i8_quant's
+// thread 32 w + lane reads, so the dot is its sums in its order: per w the FMAs over j, the
+// butterfly of warp w, then the eight warp sums in lanes 0-7 (zeros above) and the butterfly of
+// its warp 0. The amax is a max (exact in any order) and every code and scale i8_quant's
+// expression. After Basalt's producers that write their rows' codes (include/basalt/prefill/
+// i8_rows.cuh, github.com/jesdga95/basalt, MIT, Jesús Gulfo).
+__device__ __forceinline__ void quant_rows(const legion_hc_up_mix & p, int t_begin, int t_end, int warp, int lane,
+                                           int nwarps) {
+    constexpr int QJ = Q_E / 512;
+    for (int tok = t_begin + warp; tok < t_end; tok += nwarps) {
+        const float2 * x = (const float2 *) (p.mixed + (int64_t) tok * Q_E);
+        float2         v[8][QJ];
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+#pragma unroll
+            for (int j = 0; j < QJ; j++) {
+                v[w][j] = __ldcg(x + w * 32 + lane + 256 * j);
+            }
+        }
+        float a = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+#pragma unroll
+            for (int j = 0; j < QJ; j++) {
+                a = fmaxf(a, fabsf(v[w][j].x));
+                a = fmaxf(a, fabsf(v[w][j].y));
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+        }
+        if (p.qw != nullptr) {
+            const float2 * w2  = (const float2 *) p.qw;
+            float          dot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; w++) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int j = 0; j < QJ; j++) {
+                    const float2 u = v[w][j];
+                    const float2 c = w2[w * 32 + lane + 256 * j];
+                    acc            = fmaf(u.x, c.x, acc);
+                    acc            = fmaf(u.y, c.y, acc);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    acc += __shfl_xor_sync(0xffffffff, acc, o, 32);
+                }
+                if (lane == w) {
+                    dot = acc;
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                dot += __shfl_xor_sync(0xffffffff, dot, o, 32);
+            }
+            if (lane == 0) {
+                p.qdot[tok] = dot;
+            }
+        }
+        const float inv = a > 0.0f ? __fdiv_rn(127.0f, a) : 0.0f;
+        char2 *     q   = (char2 *) (p.q + (int64_t) tok * Q_E);
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+#pragma unroll
+            for (int j = 0; j < QJ; j++) {
+                char2 c;
+                c.x = (signed char) max(-127, min(127, __float2int_rn(__fmul_rn(v[w][j].x, inv))));
+                c.y = (signed char) max(-127, min(127, __float2int_rn(__fmul_rn(v[w][j].y, inv))));
+                q[w * 32 + lane + 256 * j] = c;
+            }
+        }
+        if (lane == 0) {
+            p.qs[tok] = __fdiv_rn(a, 127.0f);
+        }
+    }
+}
+
 // up_mix_bf16_reg (#1183): up_mix_bf16's sums and mix, laid out for the memory floor of a
 // prompt step. The mix streams the 4 streams of every token once (F32: 40 KB a token at
 // qwen4exp's shape) and its matmul is small (rank 320), so what costs is everything around the
@@ -528,6 +610,21 @@ __global__ void __launch_bounds__(CG * HC * 32, MINB)
                     ((__nv_bfloat16 *) p.mixedb)[mo] = __float2bfloat16(v);
                 }
             }
+        }
+    }
+    // The int8 rows (#1392, p.q): the run's last CTA to finish its columns makes them (the
+    // fences: every CTA's mixed values visible before its count, and read after it).
+    if (p.q != nullptr) {
+        __shared__ int q_last;
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            q_last = atomicAdd(p.qcnt + blockIdx.y, 1u) == gridDim.x - 1;
+        }
+        __syncthreads();
+        if (q_last) {
+            __threadfence();
+            quant_rows(p, t_begin, t_end, warp, lane, THREADS / 32);
         }
     }
 #else

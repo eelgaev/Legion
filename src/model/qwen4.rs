@@ -48,11 +48,12 @@ pub use hc_up_mix::bench as hc_up_mix_bench;
 pub(crate) use hc_up_mix::launch_mix;
 pub(crate) use hc_up_mix::{
     MixAudit, audit as mix_audit, is_bf16_mix, lazy_mix_target, mix_cast_reads, mix_cast_set,
-    set_by_exchange as set_mix_by_exchange, set_lazy_streams, set_mix_cast, up_lob,
+    mix_codes, mix_codes_fit, set_by_exchange as set_mix_by_exchange, set_lazy_streams,
+    set_mix_cast, set_mix_codes, up_lob,
 };
 pub use hc_up_mix::{
     set_gpu as set_up_mix_gpu, set_rebuild as set_up_mix_rebuild, set_up_mix, set_up_mix_bf16,
-    set_up_mix_ldmatrix, set_up_mix_stage,
+    set_up_mix_codes, set_up_mix_ldmatrix, set_up_mix_stage,
 };
 mod mtp;
 pub(crate) mod mtp_in;

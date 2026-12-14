@@ -1207,6 +1207,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_hc_up_mix_stage: bool,
+    /// The same kernel on a model with int8-row projections (a Basalt pack), 2,048+ token steps:
+    /// keep the int8 quantize of the mixed values as a kernel of its own, reading them back from
+    /// memory, instead of the mix writing their int8 rows (codes and scales) itself while they
+    /// are in L2 (the default: the same expressions, so the same output). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_hc_up_mix_codes: bool,
     /// qwen4exp prompt steps where --hc-bf16's down matmul kernel runs (2,048+ tokens): keep
     /// the gate's scale and SiLU and the BF16 rounding of the up-mix's input as kernels of their
     /// own after that matmul, instead of the matmul doing both in its epilogue (the default:
@@ -1962,6 +1968,7 @@ impl SwitchArgs {
             hc_up_mix_bf16: self.no_hc_up_mix_bf16.then_some(false),
             hc_up_mix_ldmatrix: self.no_hc_up_mix_ldmatrix.then_some(false),
             hc_up_mix_stage: self.no_hc_up_mix_stage.then_some(false),
+            hc_up_mix_codes: self.no_hc_up_mix_codes.then_some(false),
             hc_down_lob: self.no_hc_down_lob.then_some(false),
             hc_xn_rebuild: self.hc_xn_written.then_some(false),
             hc_streams_bf16: self.hc_streams_bf16.then_some(true),
