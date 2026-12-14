@@ -2646,7 +2646,13 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_r: 0,
         pass_k: 0,
         pass_end: 0,
-        gw_half: attn_half().code(),
+        // Prompt steps only: a speculative verify group of more than DECODE_TOKENS rows (many
+        // sequences of a few tokens each) takes this launch too, and keeps the exact products.
+        gw_half: if o.n_tok as i64 > DECODE_TOKENS {
+            attn_half().code()
+        } else {
+            AttnHalf::Off.code()
+        },
     };
     Ok(p)
 }

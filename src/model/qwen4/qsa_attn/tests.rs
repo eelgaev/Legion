@@ -374,7 +374,7 @@ fn attn_half_codes_round_trip() {
     }
     assert_eq!(AttnHalf::from_code(7), AttnHalf::Off);
     assert_eq!(
-        attn_half(),
+        AttnHalf::default(),
         AttnHalf::Off,
         "the default is the exact products"
     );

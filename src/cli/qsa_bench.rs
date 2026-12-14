@@ -34,7 +34,9 @@ pub struct QsaBenchArgs {
     /// `+qp` or `+u` suffix on the name (before the colon: auto+qp:0) runs it with
     /// --qsa-attn-half p / qp / union (#1375: gw at head size 256 with F16 p, or q and p, or
     /// auto's union kernel; their bits differ by design, so the error columns compare them with
-    /// the first kernel's output instead).
+    /// the first kernel's output instead, and the bit check with the first exact kernel's). +p /
+    /// +qp take auto, gw and gw-pass, +u only auto; auto+u at a depth the passes split runs as
+    /// +qp, as `legion serve` does (auto+u:0 always runs the union kernel).
     #[arg(long, value_delimiter = ',', default_values_t = ["mma".to_string(), "gw".to_string(), "auto".to_string()])]
     kernels: Vec<String>,
     /// Pool layouts, comma separated: local (neighbouring tokens share most pools, as in a
@@ -256,6 +258,17 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 pass > 0 || k != "gw-pass",
                 "--kernels: gw-pass needs positions above 0"
             );
+            // Only the launches that take --qsa-attn-half: +p / +qp the launcher's gw (auto, gw,
+            // gw-pass), +u its own pick (auto); a forced kernel would run another precision than
+            // its label says.
+            anyhow::ensure!(
+                match half {
+                    QsaAttnHalf::Off => true,
+                    QsaAttnHalf::P | QsaAttnHalf::Qp => matches!(k, "auto" | "gw" | "gw-pass"),
+                    QsaAttnHalf::Union => k == "auto",
+                },
+                "--kernels: {k} does not take that precision (+p / +qp: auto, gw, gw-pass; +u: auto)"
+            );
             Ok((
                 match k {
                     "mma" => PromptKernel::Mma,
@@ -330,6 +343,15 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     for f in &args.sel {
         let (_, row, rows) = legion::model::qwen4::qsa_sel::read(f)
             .map_err(|e| anyhow::anyhow!("--sel {f}: {e}"))?;
+        // The kernels take each token's positions ascending and distinct, as the select writes
+        // them (the union kernel merges them as such).
+        for (i, r) in rows.chunks(row.max(1)).enumerate() {
+            let n = (r[0].max(0) as usize).min(r.len() - 1);
+            anyhow::ensure!(
+                r[1..1 + n].windows(2).all(|w| w[0] < w[1]),
+                "--sel {f}: row {i}: positions not strictly ascending"
+            );
+        }
         let name = std::path::Path::new(f)
             .file_stem()
             .map_or("sel".into(), |s| s.to_string_lossy().into_owned());
@@ -388,14 +410,15 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 r.err_max,
                 r.err_rel
             );
-            differ += (r.half == QsaAttnHalf::Off && r.bits != t[0].bits) as usize;
+            // Exact kernels against the first exact one (the first kernel stays the time and
+            // error reference).
+            if let Some(e) = t.iter().find(|r| r.half == QsaAttnHalf::Off) {
+                differ += (r.half == QsaAttnHalf::Off && r.bits != e.bits) as usize;
+            }
         }
     }
     if differ > 0 {
-        anyhow::bail!(
-            "{differ} outputs differ from the {} kernel's bits",
-            args.kernels[0]
-        );
+        anyhow::bail!("{differ} outputs differ from the first exact kernel's bits");
     }
     Ok(())
 }
