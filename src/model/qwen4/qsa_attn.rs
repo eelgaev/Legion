@@ -1376,9 +1376,12 @@ pub enum AttnHalf {
     /// `qp`, and each CTA takes 8 neighbouring tokens and walks the union of their selections,
     /// reading every K / V row of it once for all 8 (Basalt's `union_attn` idea): a token's
     /// softmax runs over its own keys in the union's chunks, so the sums round differently.
-    /// Steps deep enough for the position passes ([`set_pass_positions`]) and kv heads with
-    /// more than 8 query heads run as `qp`.
+    /// Steps deep enough for the position passes ([`set_pass_positions`]) walk the union in
+    /// those passes; kv heads with more than 8 query heads run as `qp`.
     Union,
+    /// `union` with 4 tokens a CTA (32 query rows): for `legion qsa-bench`'s `+u4`.
+    #[value(hide = true)]
+    Union4,
 }
 
 impl AttnHalf {
@@ -1389,6 +1392,7 @@ impl AttnHalf {
             AttnHalf::P => 1,
             AttnHalf::Qp => 2,
             AttnHalf::Union => 3,
+            AttnHalf::Union4 => 4,
         }
     }
 
@@ -1398,6 +1402,7 @@ impl AttnHalf {
             1 => AttnHalf::P,
             2 => AttnHalf::Qp,
             3 => AttnHalf::Union,
+            4 => AttnHalf::Union4,
             _ => AttnHalf::Off,
         }
     }

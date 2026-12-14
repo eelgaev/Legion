@@ -35,8 +35,8 @@ pub struct QsaBenchArgs {
     /// --qsa-attn-half p / qp / union (#1375: gw at head size 256 with F16 p, or q and p, or
     /// auto's union kernel; their bits differ by design, so the error columns compare them with
     /// the first kernel's output instead, and the bit check with the first exact kernel's). +p /
-    /// +qp take auto, gw and gw-pass, +u only auto; auto+u at a depth the passes split runs as
-    /// +qp, as `legion serve` does (auto+u:0 always runs the union kernel).
+    /// +qp take auto, gw and gw-pass, +u only auto; auto+u at a depth the passes split runs the
+    /// union kernel in those passes, as `legion serve` does (auto+u:0 in one pass).
     #[arg(long, value_delimiter = ',', default_values_t = ["mma".to_string(), "gw".to_string(), "auto".to_string()])]
     kernels: Vec<String>,
     /// Pool layouts, comma separated: local (neighbouring tokens share most pools, as in a
@@ -251,7 +251,8 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 Some((k, "p")) => (k, QsaAttnHalf::P),
                 Some((k, "qp")) => (k, QsaAttnHalf::Qp),
                 Some((k, "u")) => (k, QsaAttnHalf::Union),
-                Some((_, h)) => anyhow::bail!("--kernels: unknown precision +{h} (p, qp, u)"),
+                Some((k, "u4")) => (k, QsaAttnHalf::Union4),
+                Some((_, h)) => anyhow::bail!("--kernels: unknown precision +{h} (p, qp, u, u4)"),
                 None => (k, QsaAttnHalf::Off),
             };
             anyhow::ensure!(
@@ -265,7 +266,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 match half {
                     QsaAttnHalf::Off => true,
                     QsaAttnHalf::P | QsaAttnHalf::Qp => matches!(k, "auto" | "gw" | "gw-pass"),
-                    QsaAttnHalf::Union => k == "auto",
+                    QsaAttnHalf::Union | QsaAttnHalf::Union4 => k == "auto",
                 },
                 "--kernels: {k} does not take that precision (+p / +qp: auto, gw, gw-pass; +u: auto)"
             );
@@ -386,7 +387,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             let halves = match r.half {
                 QsaAttnHalf::Off => 8.0,
                 QsaAttnHalf::P => 6.0,
-                QsaAttnHalf::Qp | QsaAttnHalf::Union => 4.0,
+                QsaAttnHalf::Qp | QsaAttnHalf::Union | QsaAttnHalf::Union4 => 4.0,
             };
             let issued = r.chunks as f64 * args.kv_heads as f64 * 32.0 * 16.0 * hd * halves;
             let bytes = r.keys as f64 * args.kv_heads as f64 * hd * 4.0;

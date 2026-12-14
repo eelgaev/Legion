@@ -1570,6 +1570,18 @@ inline long long gw_span(const legion_qsa_attn & p) {
     const long long w = (long long) p.table_width * BLK;
     return p.pass_end > 0 && p.pass_end < w ? (long long) p.pass_end : w;
 }
+
+// The passes over gw_span(q): sets q.pass_r to a pass's positions (wider past GW_MAX_PASSES)
+// and returns how many.
+inline int gw_pass_count(legion_qsa_attn & q) {
+    const long long span = gw_span(q);
+    long long r = q.pass_r;
+    if ((span + r - 1) / r > GW_MAX_PASSES) {
+        r = (span + GW_MAX_PASSES - 1) / GW_MAX_PASSES;
+    }
+    q.pass_r = (int) r;
+    return (int) ((span + r - 1) / r);
+}
 template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
 int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
     void (*kern)(legion_qsa_attn) = attn_gw_kernel<HD, VAR, CODES, QN, PASS>;
@@ -1586,14 +1598,8 @@ int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
         return 2;
     }
     if constexpr (PASS) {
-        const long long span = gw_span(p);
-        long long r = p.pass_r;
-        if ((span + r - 1) / r > GW_MAX_PASSES) {
-            r = (span + GW_MAX_PASSES - 1) / GW_MAX_PASSES;
-        }
-        const int passes = (int) ((span + r - 1) / r);
         legion_qsa_attn q = p;
-        q.pass_r = (int) r;
+        const int passes = gw_pass_count(q);
         for (int k = 0; k < passes; ++k) {
             q.pass_k = k;
             kern<<<dim3(p.grid[0], p.grid[1]), THREADS, bytes, st>>>(q);
@@ -1632,28 +1638,48 @@ inline bool gw_passes(const legion_qsa_attn & p) {
 // --qsa-attn-half union (p.gw_half 3, #1375): attn_union_kernel where the launcher would run
 // attn_gw_kernel at head size 256 in one pass and a kv head has at most 8 query heads (-1: not
 // taken; attn_gw_kernel as --qsa-attn-half qp then). It writes the output (no codes: the caller
-// gates and quantizes it). A step deep enough for the passes keeps them: deep in a real prompt
-// neighbouring tokens share fewer picks, and the union walk, without passes, lost there (a 123K
+// gates and quantizes it). A step deep enough for the passes takes them as attn_gw_kernel does
+// (attn_union_kernel's PASS): without them the union walk lost deep in a real prompt (a 123K
 // prompt on a GB10 2% slower than the exact kernel, a 32K one 1% faster, an 8K one 4%).
+template <int HD, bool QN, bool PASS, int UT>
+int launch_union_kern(const legion_qsa_attn & p, cudaStream_t st) {
+    void (*kern)(legion_qsa_attn) = attn_union_kernel<HD, QN, PASS, UT>;
+    const int bytes = (int) sizeof(UnionSmem<HD, UT>);
+    if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        cudaSuccess) {
+        return 2;
+    }
+    const unsigned n_seqs = p.grid[0] / (unsigned) p.n_tok;
+    const unsigned tiles = (unsigned) (p.n_tok + UT - 1) / UT;
+    const dim3 grid(n_seqs * tiles, p.grid[1]);
+    if constexpr (PASS) {
+        legion_qsa_attn q = p;
+        const int passes = gw_pass_count(q);
+        for (int k = 0; k < passes; ++k) {
+            q.pass_k = k;
+            kern<<<grid, UTHREADS, bytes, st>>>(q);
+        }
+    } else {
+        kern<<<grid, UTHREADS, bytes, st>>>(p);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
 template <int HD, bool QN>
 int launch_union(const legion_qsa_attn & p, cudaStream_t st) {
     if constexpr (HD != 256) {
         return -1;
     } else {
-        if (p.gw_half != 3 || p.n_head_kv <= 0 || p.n_head % p.n_head_kv != 0 ||
-            p.n_head / p.n_head_kv > 8 || p.n_tok <= 0 || gw_passes(p)) {
+        if ((p.gw_half != 3 && p.gw_half != 4) || p.n_head_kv <= 0 ||
+            p.n_head % p.n_head_kv != 0 || p.n_head / p.n_head_kv > 8 || p.n_tok <= 0) {
             return -1;
         }
-        void (*kern)(legion_qsa_attn) = attn_union_kernel<HD, QN>;
-        const int bytes = (int) sizeof(UnionSmem<HD>);
-        if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
-            return 2;
+        if (p.gw_half == 4) {
+            return gw_passes(p) ? launch_union_kern<HD, QN, true, 4>(p, st)
+                                : launch_union_kern<HD, QN, false, 4>(p, st);
         }
-        const unsigned n_seqs = p.grid[0] / (unsigned) p.n_tok;
-        const unsigned tiles = (unsigned) (p.n_tok + UT - 1) / UT;
-        kern<<<dim3(n_seqs * tiles, p.grid[1]), UTHREADS, bytes, st>>>(p);
-        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+        return gw_passes(p) ? launch_union_kern<HD, QN, true, 8>(p, st)
+                            : launch_union_kern<HD, QN, false, 8>(p, st);
     }
 }
 

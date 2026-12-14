@@ -422,6 +422,49 @@ fn cuda_attn_half_stays_near_the_exact_output() {
     }
 }
 
+/// `--qsa-attn-half union` in position passes (#1375): 1,024 tokens x 2 kv heads (enough CTAs
+/// for the passes) at 16K in passes of 4,096 positions stay within F16 rounding of the exact
+/// kernel, on neighbour-sharing and on spread selections.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_attn_union_in_passes_stays_near_the_exact_output() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (name, layout) in [
+        ("local", super::bench::Layout::Local),
+        ("spread", super::bench::Layout::Spread),
+    ] {
+        let t = super::bench::prompt_ms(
+            &mut backend,
+            KvTypes::default(),
+            (16, 2),
+            16384,
+            1024,
+            1,
+            1,
+            layout,
+            &[
+                (PromptKernel::Auto, 0, AttnHalf::Off),
+                (PromptKernel::Auto, 4096, AttnHalf::Union),
+                (PromptKernel::Auto, 0, AttnHalf::Union),
+            ],
+        );
+        for r in [&t[1], &t[2]] {
+            assert!(
+                r.err_rel < 2e-3,
+                "{name} pass {}: relative RMS error {}",
+                r.pass,
+                r.err_rel
+            );
+        }
+    }
+}
+
 pub(super) fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
     b.set_threads(4);

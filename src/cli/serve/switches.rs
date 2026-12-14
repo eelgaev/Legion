@@ -945,8 +945,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// q.k) products take one tensor-core MMA instead of two (F16 q and P with F32 sums, as
     /// FlashAttention-style kernels and Basalt's union_attn do). `union`: `qp`, and each block of
     /// 8 neighbouring tokens reads the union of their selected keys once for all 8 (Basalt's
-    /// union_attn idea; up to 8 query heads per kv head, and steps that --qsa-attn-pass does not
-    /// split, else as `qp`). `off` (default): the
+    /// union_attn idea; up to 8 query heads per kv head, else as `qp`; steps that
+    /// --qsa-attn-pass splits walk the union in those passes). `off` (default): the
     /// exact products. Opt-in: the attention output changes by F16 rounding. Decode and verify
     /// steps and other GPUs are unchanged.
     #[arg(long, value_enum, help_heading = HEADING, value_name = "MODE")]
