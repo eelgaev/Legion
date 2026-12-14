@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basalt packs: the DeltaNet conv folds into the delta rule · Legion</title>
+  <meta name="description" content="On a Basalt pack the DeltaNet conv now runs inside the delta rule kernel, and the shared-expert gate logit comes out of the int8 quantize. Prefill is about 3% faster, same output bits.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Basalt packs: the DeltaNet conv folds into the delta rule · Legion">
+  <meta property="og:description" content="On a Basalt pack the DeltaNet conv now runs inside the delta rule kernel, and the shared-expert gate logit comes out of the int8 quantize. Prefill is about 3% faster, same output bits.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Basalt packs: the DeltaNet conv folds into the delta rule</h1>
+      <p class="lede">The last profile against <a href="https://github.com/jesdga95/basalt">Basalt</a> left the DeltaNet
+      convolution as its own pass: a kernel that wrote every token's 8,192 conv outputs in F32, only for the delta rule
+      to read them straight back. On a Basalt pack that pass is gone now. The delta rule kernel runs the conv itself
+      while it stages each chunk. Prompts are about 3% faster, with the same output bits.</p>
+      <div class="stats">
+        <div class="stat"><b>6,416</b><span>tok/s prefill at 32K (was 6,212)</span></div>
+        <div class="stat"><b>5,831</b><span>tok/s at 123K (was 5,634)</span></div>
+        <div class="stat"><b>same bits</b><span>chats and long answers hash the same</span></div>
+      </div>
+      <h2>The conv inside the delta rule</h2>
+      <p>Basalt's <code>gdn_prepare_kernel</code> and <code>gdn_chunk_kernel</code> (MIT, themselves adapted from
+      Infernix, Apache-2.0) do the causal conv as part of
+      preparing each chunk. The idea is borrowed here: Legion's tensor-core delta rule kernel now loads the qkv GEMM's
+      raw rows for a chunk plus the three rows before it (or the saved conv state at the start), applies the
+      4-tap conv, SiLU and the q/k l2 norm in shared memory, and goes on with the delta rule. It also writes the conv's
+      next history for the following step. The sums run in the same order as the old conv kernel's, so a GPU test
+      matches the rows, the states and the history bit for bit against the old two-kernel chain.</p>
+      <h2>The shared-expert gate from the quantize</h2>
+      <p>The router step had a small pass too: ggml's <code>mul_mat_vec_f</code> for the shared expert's gate logit read
+      every token's hidden row once more. The int8 quantize of that same row (for the shared expert's GEMMs) now
+      computes the logit on the way, with <code>mul_mat_vec_f</code>'s multiply-add and reduce order, so the logit's
+      bits do not change. The MoE router itself stays on cuBLAS; I could not match its TF32 bits in a kernel of my
+      own.</p>
+      <table>
+        <thead><tr><th>GPU ms, one 32K prompt</th><th>before</th><th>after</th></tr></thead>
+        <tbody>
+          <tr><td>conv + delta rule</td><td>612</td><td>496</td></tr>
+          <tr><td>int8 quantize + shared-expert gate logit</td><td>253</td><td>209</td></tr>
+          <tr><td>total</td><td>5,161</td><td>4,997</td></tr>
+        </tbody>
+      </table>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">prefill tok/s, the docs' prefill flags, one request each.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,253 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:84.9%"></i><span>5,449</span></div>
+              <div class="b after"><i style="width:87.2%"></i><span>5,594 (+3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,730 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:96.8%"></i><span>6,212</span></div>
+              <div class="b after"><i style="width:100.0%"></i><span>6,416 (+3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>122,966 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:87.8%"></i><span>5,634</span></div>
+              <div class="b after"><i style="width:90.9%"></i><span>5,831 (+3%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>The 3 chats and the 8K and 32K long answers hash the same as before, and decode is unchanged. Basalt is still
+      ahead at 8K (6,608), Legion ahead at 32K and 128K. <code>--no-gdn-conv-fold</code> turns the fold off. Thanks to
+      Jesús Gulfo's Basalt and to Infernix for the prepare-kernel design.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

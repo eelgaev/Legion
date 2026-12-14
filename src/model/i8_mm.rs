@@ -110,6 +110,81 @@ pub fn quantize<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
     ctx.external(&I8_QUANT, types::I8, [total as i64, 1, 1, 1], &[x])
 }
 
+/// [`quantize`] of `x` (F32 `[k, n]`, rows as the kernels read them, see [`quantize_dot_fits`])
+/// and `w · x` per token from one op reading `x` once (#1392): `(xq, g)`, `xq` the bytes of
+/// [`quantize`]`(x)` and `g` F32 `[1, n]` with the bits of ggml-cuda's `mul_mat_vec_f` of `mul_mat(w,
+/// x)` for `w` F32 `[k, 1]` (a MoE layer's shared-expert gate logit; the same order as
+/// `fp8_act::plain_dot`'s). The node holds `xq`, then `g`.
+pub fn quantize_dot<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    w: Tensor<'a>,
+) -> (Tensor<'a>, Tensor<'a>) {
+    assert!(quantize_dot_fits(x, w), "i8_mm::quantize_dot: shapes");
+    let [k, n, _, _] = x.ne();
+    let (_, total) = layout(k, n);
+    let node = ctx.external(
+        &I8_QUANT,
+        types::I8,
+        [total as i64 + 4 * n, 1, 1, 1],
+        &[x, w],
+    );
+    let xq = ctx.view_1d(node, total as i64, 0);
+    let g = ctx.reinterpret(ctx.view_1d(node, 4 * n, total), types::F32, [1, n, 1, 1]);
+    (xq, g)
+}
+
+/// Whether [`quantize_dot`] takes `x` and `w` with ggml-cuda's bits for the dot: `x` F32 `[k,
+/// n]` (more than 8 tokens, the GEMMs' steps) whose rows the kernels read in place, `k` a
+/// multiple of 4 for which ggml's `mul_mat_vec_f` block is 256 threads, `w` F32 `[k, 1]`
+/// contiguous in GPU memory, on a CUDA build.
+pub fn quantize_dot_fits(x: Tensor<'_>, w: Tensor<'_>) -> bool {
+    let [k, n, n2, n3] = x.ne();
+    cfg!(feature = "cuda")
+        && x.ty() == types::F32
+        && n2 == 1
+        && n3 == 1
+        && n > GEMV_MAX_N
+        && k % 4 == 0
+        && crate::model::fp8_act::mmvf_block(k) == 256
+        && rows_in_place(x)
+        && w.ty() == types::F32
+        && w.is_contiguous()
+        && w.ne() == [k, 1, 1, 1]
+        && !w.is_host()
+        && !w.is_meta()
+}
+
+/// Whether `x`'s [`quantize`] is shared already (some matmul made it, or [`share_quantize`]).
+pub fn has_quantize(ctx: &Context, x: Tensor<'_>) -> bool {
+    ctx.has_shared_node(x, QUANT_KEY)
+}
+
+/// Makes `xq` (a [`quantize_dot`]'s) the quantization every int8 GEMM over `x` reads.
+pub fn share_quantize<'a>(ctx: &'a Context, x: Tensor<'a>, xq: Tensor<'a>) {
+    let [k, n1, n2, n3] = x.ne();
+    assert_eq!(
+        xq.elements(),
+        layout(k, n1 * n2 * n3).1,
+        "i8_mm::share_quantize: not the quantization of {:?}",
+        x.ne()
+    );
+    ctx.set_shared_node(x, QUANT_KEY, xq);
+}
+
+/// Whether [`f32_rows`] leaves the F32 `x` as it is (the kernels read its rows in place).
+fn rows_in_place(x: Tensor<'_>) -> bool {
+    let [_, n1, n2, _] = x.ne();
+    let nb = x.nb();
+    // SAFETY: a tensor of the context.
+    let offs = unsafe { (*x.raw()).view_offs };
+    nb[0] == 4
+        && nb[1] % 16 == 0
+        && offs % 16 == 0
+        && (n2 == 1 || nb[2] == nb[1] * n1 as usize)
+        && (x.ne()[3] == 1 || nb[3] == nb[2] * n2 as usize)
+}
+
 /// `x` as F32 rows the kernels read: contiguous after its first dimension, rows 16-byte
 /// aligned apart (a cast or a copy where it is not).
 fn f32_rows<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
@@ -118,16 +193,7 @@ fn f32_rows<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
     } else {
         ctx.cast(x, types::F32)
     };
-    let [_, n1, n2, _] = x.ne();
-    let nb = x.nb();
-    // SAFETY: a tensor of the context.
-    let offs = unsafe { (*x.raw()).view_offs };
-    let rows_ok = nb[0] == 4
-        && nb[1] % 16 == 0
-        && offs % 16 == 0
-        && (n2 == 1 || nb[2] == nb[1] * n1 as usize)
-        && (x.ne()[3] == 1 || nb[3] == nb[2] * n2 as usize);
-    if rows_ok { x } else { ctx.cont(x) }
+    if rows_in_place(x) { x } else { ctx.cont(x) }
 }
 
 /// `w · x` for an int8-row weight `w` (I8 `[k, m]`) with row scales `scale` (F32 `[m]`) and
@@ -348,14 +414,22 @@ unsafe fn cpu_quant(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let k = x.ne[0] as usize;
         let n = (x.ne[1] * x.ne[2] * x.ne[3]) as usize;
         let ld = x.nb[1] / 4;
-        let (codes, _) = layout(k as i64, n as i64);
+        let (codes, total) = layout(k as i64, n as i64);
         let out = dst.data as *mut u8;
         let scales = out.add(codes) as *mut f32;
+        // `quantize_dot`: the dot with w after the quantization (in K order: the reference).
+        let w = dst.src[1]
+            .as_ref()
+            .map(|w| std::slice::from_raw_parts(w.data as *const f32, k));
         for t in (ith..n).step_by(nth) {
             let row = std::slice::from_raw_parts((x.data as *const f32).add(t * ld), k);
             let (q, s) = quantize_token(row);
             std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(t * k), k);
             scales.add(t).write_unaligned(s);
+            if let Some(w) = w {
+                let d = row.iter().zip(w).fold(0f32, |a, (x, w)| x.mul_add(*w, a));
+                (out.add(total) as *mut f32).add(t).write_unaligned(d);
+            }
         }
     }
 }
@@ -460,7 +534,8 @@ mod cuda {
     const K_NARROW: usize = 12;
     const K_WIDE: usize = 13;
     const K_GATE: usize = 14;
-    const KERNELS: usize = 15;
+    const K_QUANT_DOT: usize = 15;
+    const KERNELS: usize = 16;
 
     /// The 256-row tile where its tiles make at least this many waves of one CTA per SM (as
     /// the FP8 GEMM picks, src/cuda/fp8_mm.cu `GEMM8_WIDE_WAVES`), else the 128-row tile.
@@ -577,17 +652,27 @@ mod cuda {
 
     pub(super) unsafe fn quant(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
         // SAFETY: a node made by `quantize`, device tensors.
+        // `quantize_dot`: the gate vector w (source 1) at wscale, the dots after the scales.
+        let dot = !dst.src[1].is_null();
         let p = unsafe {
             let x = &*dst.src[0];
             let (k, n) = (x.ne[0], x.ne[1] * x.ne[2] * x.ne[3]);
-            let (codes, _) = layout(k, n);
+            let (codes, total) = layout(k, n);
             Params {
                 w: std::ptr::null(),
-                wscale: std::ptr::null(),
+                wscale: if dot {
+                    (*dst.src[1]).data as *const f32
+                } else {
+                    std::ptr::null()
+                },
                 x: x.data as *const f32,
                 xq: dst.data as *const i8,
                 xs: (dst.data as *const u8).add(codes) as *const f32,
-                dst: std::ptr::null_mut(),
+                dst: if dot {
+                    (dst.data as *mut u8).add(total) as *mut f32
+                } else {
+                    std::ptr::null_mut()
+                },
                 k,
                 m: 0,
                 n,
@@ -600,7 +685,8 @@ mod cuda {
         if p.n == 0 {
             return Ok(());
         }
-        launch(K_QUANT, (blocks(p.n, 1)?, 1), 256, p, 0, stream)
+        let kernel = if dot { K_QUANT_DOT } else { K_QUANT };
+        launch(kernel, (blocks(p.n, 1)?, 1), 256, p, 0, stream)
     }
 
     /// `legion_i8_gate` in src/cuda/i8_mm.cu.

@@ -355,3 +355,47 @@ fn many_weights_match_one_each() {
         assert_eq!(a.to_f32(), b.to_f32(), "weight {i}");
     }
 }
+
+/// #1392: [`quantize_dot`] against [`quantize`] and ggml's `mul_mat(w, x)` (ggml-cuda's
+/// `mul_mat_vec_f`) on a GPU, the codes, the scales and the dots bit for bit, at a Basalt pack's
+/// hidden size (2048) and prompt step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU with int8 tensor cores"]
+fn cuda_quantize_dot_matches_quantize_and_ggml() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for &(k, n) in &[(2048i64, 9i64), (2048, 61), (2048, 4096), (2048, 16384)] {
+        let mut r = Rng(k as u64 * 13 + n as u64);
+        let xs: Vec<f32> = (0..k * n).map(|_| 4.0 * r.unit()).collect();
+        let ws: Vec<f32> = (0..k).map(|_| 0.05 * r.unit()).collect();
+        let ctx = Context::new(32, 32);
+        let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+        let w = ctx.new_tensor(types::F32, &[k, 1]).as_input();
+        assert!(quantize_dot_fits(x, w), "{k} x {n}");
+        let (xq, g) = quantize_dot(&ctx, x, w);
+        let (xq, g) = (ctx.cont(xq).as_output(), ctx.cont(g).as_output());
+        let want_q = quantize(&ctx, x).as_output();
+        let want_g = ctx.mul_mat(w, x).as_output();
+        let mut graph = ctx.new_graph(32);
+        for t in [xq, g, want_q, want_g] {
+            graph.expand(t);
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        x.set_f32(&xs);
+        w.set_f32(&ws);
+        gpu.compute(&graph).unwrap();
+        assert_eq!(xq.bytes(), want_q.bytes(), "{k} x {n}: codes and scales");
+        let (g, want_g) = (g.to_f32(), want_g.to_f32());
+        let i = g
+            .iter()
+            .zip(&want_g)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(i.map(|i| (i, g[i], want_g[i])), None, "{k} x {n}: the dots");
+    }
+}

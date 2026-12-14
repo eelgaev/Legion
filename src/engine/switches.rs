@@ -32,6 +32,9 @@ pub struct Switches {
     /// That kernel's gated-norm forms copying a chunk's z rows one chunk ahead
     /// ([`crate::model::core::set_gdn_ahead`]).
     pub gdn_ahead: Option<bool>,
+    /// A Basalt pack's gated DeltaNet conv folded into that kernel
+    /// ([`crate::model::core::set_gdn_conv_fold`]).
+    pub gdn_conv_fold: Option<bool>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -664,6 +667,7 @@ impl Switches {
         set(self.gdn_mma, core::set_gdn_mma);
         set(self.gdn_staged, core::set_gdn_staged);
         set(self.gdn_ahead, core::set_gdn_ahead);
+        set(self.gdn_conv_fold, core::set_gdn_conv_fold);
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);

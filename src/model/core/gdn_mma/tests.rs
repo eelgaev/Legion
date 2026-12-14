@@ -211,6 +211,13 @@ fn staged_needs_aligned_rows() {
         codes: std::ptr::null_mut(),
         scales: std::ptr::null_mut(),
         slots: std::ptr::null_mut(),
+        conv_w: std::ptr::null(),
+        conv_state: std::ptr::null(),
+        conv_hist: std::ptr::null_mut(),
+        conv_kc: 0,
+        conv_vc: 0,
+        conv_eps: 0.0,
+        conv_scale: 0.0,
     };
     assert!(args(2048, 128).staged_aligned());
     assert!(!args(2049, 128).staged_aligned());
@@ -271,7 +278,10 @@ fn launch_sizes_match_the_kernels() {
     assert_eq!((Schedule::Wide.warps(), Schedule::Pair.warps()), (16, 8));
     // Two pair CTAs (and the driver's 1 KiB each) fit a GB10 SM's 100 KiB.
     assert!(2 * (Schedule::Pair.smem() + 1024) <= 100 * 1024);
-    assert_eq!(std::mem::size_of::<Args>(), 256);
+    assert_eq!(std::mem::size_of::<Args>(), 296);
+    assert_eq!(std::mem::offset_of!(Args, conv_w), 256);
+    assert_eq!(std::mem::offset_of!(Args, conv_kc), 280);
+    assert_eq!(std::mem::offset_of!(Args, conv_scale), 292);
     assert_eq!(std::mem::offset_of!(Args, h), 64);
     assert_eq!(std::mem::offset_of!(Args, sq), 104);
     assert_eq!(std::mem::offset_of!(Args, scale), 176);
@@ -290,9 +300,12 @@ fn launch_sizes_match_the_kernels() {
     assert_eq!(AHEAD_CODES_SMEM, 100608);
     assert!(AHEAD_CODES_SMEM <= 99 * 1024);
     assert_eq!(
-        (AHEAD_GN_KERNEL, AHEAD_CODES_KERNEL),
-        (CODES_KERNEL + 1, CODES_KERNEL + 2)
+        (AHEAD_GN_KERNEL, AHEAD_CODES_KERNEL, AHEAD_CONV_KERNEL),
+        (CODES_KERNEL + 1, CODES_KERNEL + 2, CODES_KERNEL + 3)
     );
+    // gdn_ahead's CONV form (`ahead_conv_shared`), one CTA (and the driver's 1 KiB) an SM.
+    assert_eq!(AHEAD_CONV_SMEM, 96000);
+    assert!(AHEAD_CONV_SMEM <= 99 * 1024);
 }
 
 /// `gdn_ahead` on by default.
@@ -887,5 +900,182 @@ fn staged_answers_per_device_of_a_mixed_box() {
             "engine {engine}"
         );
         assert_eq!(staged_for_by(None, engine, test_cc), engine);
+    }
+}
+
+/// The norm of a [`conv_case`] node: off (the tokens' F32 outputs), BF16 rows ([`norm_on`]) or
+/// F32 values ([`norm_f32_on`]).
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug)]
+enum ConvNorm {
+    Off,
+    Rows,
+    F32,
+}
+
+/// #1392 part 4: a [`gdn_mma_gn_conv`] node of `n_k` key and `n_v` value heads and `nt` tokens
+/// (the conv folded into the delta rule) against `fused::conv_silu_norm`, `fused::delta_gates`
+/// and a [`gdn_mma_gn`] node over its output, the unfolded chain, with the norm `norm` on both:
+/// the bytes a reader reads (the tokens' F32 rows or the BF16 rows), the final states and the
+/// conv's next history, bit for bit, on `gpu`. A non-zero conv state and delta-rule state.
+#[cfg(feature = "cuda")]
+fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm) {
+    use super::super::fused;
+    let s = HEAD;
+    let row = 2 * s * n_k + s * n_v;
+    let ctx = Context::new(64, 64);
+    let x = ctx.new_tensor(types::F32, &[row, nt, 1]).as_input();
+    let conv_w = ctx.new_tensor(types::F32, &[CONV_TAPS, row]).as_input();
+    let conv_state = ctx
+        .new_tensor(types::F32, &[CONV_TAPS - 1, row, 1])
+        .as_input();
+    let alpha = ctx.new_tensor(types::F32, &[n_v, nt]).as_input();
+    let beta_raw = ctx.new_tensor(types::F32, &[n_v, nt]).as_input();
+    let dt_bias = ctx.new_tensor(types::F32, &[n_v]).as_input();
+    let ssm_a = ctx.new_tensor(types::F32, &[n_v]).as_input();
+    let state = ctx.new_tensor(types::F32, &[s, s, n_v, 1]).as_input();
+    let z = ctx.new_tensor(types::F32, &[s * n_v, nt]).as_input();
+    let norm_w = ctx.new_tensor(types::F32, &[s]).as_input();
+    let heads = (s, n_k, s, n_v);
+    let conv_eps = 1e-6 / s as f32;
+    let es = 4usize;
+    let nb = [s as usize * es, row as usize * es, (row * nt) as usize * es];
+    let views = |t| {
+        [
+            ctx.view_4d(t, [s, n_k, nt, 1], nb, 0),
+            ctx.view_4d(t, [s, n_k, nt, 1], nb, (s * n_k) as usize * es),
+            ctx.view_4d(t, [s, n_v, nt, 1], nb, (2 * s * n_k) as usize * es),
+        ]
+    };
+    let gates = |t| fused::delta_gates(&ctx, t, alpha, beta_raw, dt_bias, ssm_a, heads, conv_eps);
+    // The unfolded chain.
+    let (conv, want_hist) = fused::conv_silu_norm(&ctx, x, conv_state, conv_w, heads, conv_eps);
+    let [q, k, v] = views(conv);
+    let [g, beta] = gates(conv);
+    let (want, want_ob) = gdn_mma_gn(&ctx, [q, k, v, g, beta], state, z, norm_w, 1e-6, false);
+    // The folded node.
+    let [q, k, v] = views(x);
+    let [g, beta] = gates(x);
+    let parts = [q, k, v, g, beta];
+    assert!(conv_fits(x, conv_w, conv_state, parts, state, z, norm_w));
+    let (got, got_ob, got_hist) = gdn_mma_gn_conv(
+        &ctx,
+        x,
+        conv_w,
+        conv_state,
+        parts,
+        state,
+        z,
+        norm_w,
+        (1e-6, false, conv_eps),
+    );
+    assert!(is_conv(got) && !is_conv(want));
+    for node in [want, got] {
+        match norm {
+            ConvNorm::Off => {}
+            ConvNorm::Rows => norm_on(node),
+            ConvNorm::F32 => norm_f32_on(node),
+        }
+    }
+    let width = s * n_v;
+    // What a reader reads: the tokens' rows (F32 values or outputs) or the BF16 rows, then the
+    // final states.
+    let read = |node, ob| {
+        let states = ctx.view_2d(node, [width, s], node.nb()[1], (nt * width) as usize * es);
+        let rows = match norm {
+            ConvNorm::Rows => ctx.cast(ob, types::F32),
+            _ => ctx.view_2d(node, [width, nt], node.nb()[1], 0),
+        };
+        [ctx.cont(rows).as_output(), ctx.cont(states).as_output()]
+    };
+    let [want_rows, want_states] = read(want, want_ob);
+    let [got_rows, got_states] = read(got, got_ob);
+    let want_hist = ctx.cont(want_hist).as_output();
+    let got_hist = ctx.cont(got_hist).as_output();
+    let mut graph = ctx.new_graph(128);
+    for t in [
+        want_rows,
+        want_states,
+        got_rows,
+        got_states,
+        want_hist,
+        got_hist,
+    ] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((row * nt) as usize, 11));
+    conv_w.set_f32(
+        &noise((CONV_TAPS * row) as usize, 12)
+            .iter()
+            .map(|v| 0.6 * v)
+            .collect::<Vec<_>>(),
+    );
+    conv_state.set_f32(&noise(((CONV_TAPS - 1) * row) as usize, 13));
+    let gb = (n_v * nt) as usize;
+    alpha.set_f32(&noise(gb, 14));
+    beta_raw.set_f32(&noise(gb, 15));
+    dt_bias.set_f32(&noise(n_v as usize, 16));
+    ssm_a.set_f32(
+        &noise(n_v as usize, 17)
+            .iter()
+            .map(|v| -1.0 - v.abs())
+            .collect::<Vec<_>>(),
+    );
+    state.set_f32(
+        &noise((s * s * n_v) as usize, 4)
+            .iter()
+            .map(|v| 0.1 * v)
+            .collect::<Vec<_>>(),
+    );
+    z.set_f32(
+        &noise((width * nt) as usize, 5)
+            .iter()
+            .map(|v| 3.0 * v)
+            .collect::<Vec<_>>(),
+    );
+    norm_w.set_f32(
+        &noise(s as usize, 6)
+            .iter()
+            .map(|v| 1.0 + 0.5 * v)
+            .collect::<Vec<_>>(),
+    );
+    LAST_KERNEL.store(-1, Ordering::Relaxed);
+    gpu.compute(&graph).unwrap();
+    assert_eq!(LAST_KERNEL.load(Ordering::Relaxed), AHEAD_CONV_KERNEL as i8);
+    let case = (n_k, n_v, nt, norm);
+    for (what, a, b) in [
+        ("rows", want_rows, got_rows),
+        ("states", want_states, got_states),
+        ("history", want_hist, got_hist),
+    ] {
+        let (a, b) = (a.to_f32(), b.to_f32());
+        assert_eq!(a.len(), b.len());
+        let i = a
+            .iter()
+            .zip(&b)
+            .position(|(x, y)| x.to_bits() != y.to_bits());
+        assert_eq!(
+            i.map(|i| (i, a[i], b[i])),
+            None,
+            "{case:?} {what}: (index, unfolded, folded)"
+        );
+    }
+}
+
+/// #1392 part 4: the conv folded into `gdn_ahead` against the conv's own op then the delta
+/// rule, bit for bit, at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value) and fewer,
+/// token counts on and off the chunk, each norm form.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU of compute capability 12.x"]
+fn cuda_conv_fold_matches_conv_then_delta_rule() {
+    let _lock = lock();
+    let mut gpu = codes_gpu();
+    for c in [(16, 32, 4096), (16, 32, 777), (8, 24, 300), (16, 32, 64)] {
+        for norm in [ConvNorm::F32, ConvNorm::Rows, ConvNorm::Off] {
+            conv_case(&mut gpu, c, norm);
+        }
     }
 }

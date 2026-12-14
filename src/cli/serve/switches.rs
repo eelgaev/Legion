@@ -79,6 +79,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// same order, so the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_ahead: bool,
+    /// CUDA, a Basalt pack's gated DeltaNet layers, prompt steps: the causal conv as its own
+    /// pass over the projection's rows, instead of the default, where the delta rule's kernel
+    /// runs the conv, its SiLU and the q and k norms from those rows itself (the same
+    /// arithmetic, so the same bits; one pass over the rows less). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_gdn_conv_fold: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -1767,6 +1773,7 @@ impl SwitchArgs {
             gdn_mma: self.gdn_mma.then_some(true),
             gdn_staged: self.gdn_prompt_ggml.then_some(false),
             gdn_ahead: self.no_gdn_ahead.then_some(false),
+            gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),

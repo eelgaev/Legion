@@ -62,11 +62,50 @@ namespace {
 constexpr int QT = 256;
 
 // One CTA per token: pass 1 the amax (max is exact, any order), pass 2 the codes, 4 a step.
-__global__ void __launch_bounds__(QT) i8_quant(const legion_i8_mm p) {
+// DOT (#1392, i8_quant_dot: a MoE layer's shared-expert gate logit from the same read of x): first
+// x . w per token into dst[t], w the F32 [k] vector at wscale, as ggml-cuda's
+// mul_mat_vec_f<float, float, 1, 256> computes mul_mat(w [k, 1], x) (fp8_act.cu's plain_dot: thread
+// tid's float2 pairs tid, tid + 256, ... each a fused multiply-add, warp sums, then the eight warp
+// sums in 32 zeroed slots reduced by warp 0). The host takes it only where ggml's block for k is 256.
+template <bool DOT = false> __global__ void __launch_bounds__(QT) i8_quant(const legion_i8_mm p) {
     const int64_t t = blockIdx.x;
     const float * x = p.x + t * p.x_ld;
     int8_t * q = const_cast<int8_t *>(p.xq) + t * p.k;
     __shared__ float red[QT / 32];
+    if constexpr (DOT) {
+        static_assert(QT == 256, "ggml's 256-thread mul_mat_vec_f block");
+        __shared__ float s_dot[32];
+        const int tid = threadIdx.x;
+        if (tid < 32) {
+            s_dot[tid] = 0.0f;
+        }
+        __syncthreads();
+        const float2 * x2 = (const float2 *) x;
+        const float2 * w2 = (const float2 *) p.wscale;
+        float acc = 0.0f;
+        for (int64_t c2 = tid; c2 < p.k / 2; c2 += QT) {
+            const float2 u = x2[c2];
+            const float2 v = w2[c2];
+            acc = fmaf(u.x, v.x, acc);
+            acc = fmaf(u.y, v.y, acc);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            acc += __shfl_xor_sync(0xffffffff, acc, o, 32);
+        }
+        s_dot[tid / 32] = acc;
+        __syncthreads();
+        if (tid < 32) {
+            acc = s_dot[tid];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                acc += __shfl_xor_sync(0xffffffff, acc, o, 32);
+            }
+            if (tid == 0) {
+                p.dst[t] = acc;
+            }
+        }
+    }
     float a = 0.0f;
     for (int64_t i = threadIdx.x; i < p.k; i += QT) {
         a = fmaxf(a, fabsf(x[i]));
@@ -497,9 +536,10 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel
 // (src/model/i8_mm.rs, `K_*`): the quantization, the GEMV for 1-8 tokens, the skinny GEMM for
-// 16, 32 and 64 tokens a CTA, the 128 x 128 and 256 x 128 GEMMs.
-extern "C" const void * const legion_i8_mm_kernels[15] = {
-    reinterpret_cast<const void *>(&i8_quant),
+// 16, 32 and 64 tokens a CTA, the 128 x 128 and 256 x 128 GEMMs, the gate's quantization and the
+// quantization with the gate logit (#1392).
+extern "C" const void * const legion_i8_mm_kernels[16] = {
+    reinterpret_cast<const void *>(&i8_quant<false>),
     reinterpret_cast<const void *>(&i8_gemv<1>),
     reinterpret_cast<const void *>(&i8_gemv<2>),
     reinterpret_cast<const void *>(&i8_gemv<3>),
@@ -514,6 +554,7 @@ extern "C" const void * const legion_i8_mm_kernels[15] = {
     reinterpret_cast<const void *>(&i8_gemm<Narrow>),
     reinterpret_cast<const void *>(&i8_gemm<Wide>),
     reinterpret_cast<const void *>(&i8_gate),
+    reinterpret_cast<const void *>(&i8_quant<true>),
 };
 
 // Dynamic shared memory of the GEMMs (the same order, from the skinny ones).
