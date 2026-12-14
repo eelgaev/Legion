@@ -2646,6 +2646,29 @@ impl Model {
             ctx.new_tensor(types::F32, &[q.n_head, ng]),
             1.0 / (d as f32).sqrt(),
         );
+        let n_top = n_pool.min(q.top_k as i64 / kpool);
+        if own_top
+            && prompt
+            && !pass.tap.on
+            && ng > crate::model::cluster_select::MAX_TOPK_ROWS
+            && !qsa_attn::scores_fit(q.n_head, d, ng)
+            && qsa_attn::scores_exact_fit(q.n_head, d, ng)
+            && qsa_attn::own_top_k()
+            && qsa_attn::scores_keys_in_place(pooled)
+            && qsa_attn::score_top_k_fit(n_pool, n_top)
+        {
+            // The scores and their picks in one pass over the rows (#1392): the same bits.
+            return Ok(qsa_attn::score_top_k(
+                ctx,
+                qg,
+                pooled,
+                inp.pool_cells,
+                w,
+                inp.pool_vis,
+                inp.pool_bias,
+                n_top,
+            ));
+        }
         let score = if qsa_attn::scores_fit(q.n_head, d, ng) {
             // On Volta's tensor cores (from Strata-AC922 52a35fe): the key gather, mask and
             // bias in the op.
@@ -2683,7 +2706,6 @@ impl Model {
         };
         pass.tap.tap("indexer_score", il, score);
 
-        let n_top = n_pool.min(q.top_k as i64 / kpool);
         let top = if own_top && qsa_attn::own_top_k() {
             if crate::model::cluster_select::takes_top_k(score, n_top) {
                 // Decode steps: the same picks on thread-block clusters (#554).
@@ -2843,8 +2865,17 @@ impl Model {
                 1.0 / (d as f32).sqrt(),
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, m);
-            let score = qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
-            let top = qsa_attn::top_k(ctx, score, n_top);
+            let (score, top) = match cells {
+                // The scores and their picks in one pass over the rows (#1392): the same bits.
+                Some(c) if prompt && qsa_attn::score_top_k_fit(n_pool, n_top) => {
+                    qsa_attn::score_top_k(ctx, qg, keys, c, w, vis, inp.pool_bias, n_top)
+                }
+                _ => {
+                    let score =
+                        qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
+                    (score, qsa_attn::top_k(ctx, score, n_top))
+                }
+            };
             let tail = crate::model::core::cols(ctx, inp.tail_idxs, a, m);
             // No positions for the tail, as in `qsa_select` (#1370).
             let pos = None;

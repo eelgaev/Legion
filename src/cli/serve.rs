@@ -660,6 +660,10 @@ pub(super) struct ModelArgs {
     /// For comparisons. Rejected with --deterministic because cutoff ties are not repeatable.
     #[arg(long)]
     pub qsa_topk_ggml: bool,
+    /// qwen4exp prompt steps: read the indexer's whole score rows for its top-k instead of the
+    /// candidates the scores kernel keeps (the same picks). For comparisons.
+    #[arg(long)]
+    pub qsa_topk_unfused: bool,
     /// qwen4exp: the hyper-connection mixer's combine-and-norm through the generic kernel
     /// instead of the one holding the values in registers (sm_80+, and V100s; the same bits).
     /// For comparisons.
@@ -2530,6 +2534,7 @@ pub async fn run(
                 paged_quant_decode: e.model.paged_quant_decode,
                 qsa_scores_ggml: e.model.qsa_scores_ggml,
                 qsa_topk_ggml: e.model.qsa_topk_ggml,
+                qsa_topk_unfused: e.model.qsa_topk_unfused,
                 hc_post_norm_generic: e.model.hc_post_norm_generic,
                 keep_load_cache: e.model.keep_load_cache,
                 glm_route_bias: e.model.glm_route_bias,

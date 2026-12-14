@@ -75,6 +75,13 @@ pub struct QsaBenchArgs {
     /// bit for bit, the tensor-core one's score error and top-512 picks against them.
     #[arg(long, value_delimiter = ',')]
     scores_prompt: Vec<usize>,
+    /// Instead of the attention kernels: a prompt chunk's indexer scores (--tokens tokens) over
+    /// these many pools (comma separated) and their top 512, the scores op then the top-k
+    /// against the top-k from the scores kernel's candidates (#1392), timed and checked bit for
+    /// bit (picks, scores and selections against each other, the picks against the CPU rule)
+    /// on noise, tied and clustered scores.
+    #[arg(long, value_delimiter = ',')]
+    score_topk: Vec<usize>,
     /// Caches of their own --scores-dec reads, one op each in a graph (as the model's layers:
     /// the keys come from DRAM, not L2).
     #[arg(long, default_value_t = 8)]
@@ -154,6 +161,45 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         anyhow::ensure!(differ == 0, "{differ} decode score entries differ");
         return Ok(());
     }
+    if !args.score_topk.is_empty() {
+        anyhow::ensure!(
+            args.tokens >= 64,
+            "--score-topk needs --tokens of at least 64"
+        );
+        use qsa_bench::ScoreTopkData;
+        let mut differ = 0;
+        for &n in &args.score_topk {
+            anyhow::ensure!(n >= 4096, "--score-topk {n}: at least 4096 pools");
+            for data in [
+                ScoreTopkData::Plain,
+                ScoreTopkData::Ties,
+                ScoreTopkData::Cluster,
+            ] {
+                let r = qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
+                println!(
+                    "score top-k ({data:?}): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
+                     scores + top-k {:.3} ms (top-k {:.3}), fused {:.3} ms (top-k {:.3}); \
+                     {} rows from the whole row, {:.0} candidates a row; differ: picks {} rows, \
+                     picks vs CPU {} rows, scores {} entries, selections {} rows",
+                    args.tokens,
+                    r.scores_ms,
+                    r.unfused_ms,
+                    r.unfused_ms - r.scores_ms,
+                    r.fused_ms,
+                    r.fused_ms - r.scores_ms,
+                    r.fallback_rows,
+                    r.cand_mean,
+                    r.top_differ,
+                    r.cpu_differ,
+                    r.score_differ,
+                    r.select_differ
+                );
+                differ += r.top_differ + r.cpu_differ + r.score_differ + r.select_differ;
+            }
+        }
+        anyhow::ensure!(differ == 0, "{differ} score top-k rows or entries differ");
+        return Ok(());
+    }
     if !args.scores_prompt.is_empty() {
         anyhow::ensure!(
             args.tokens > 0,
@@ -209,23 +255,34 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             anyhow::ensure!(n >= 1024, "--topk {n}: at least 1024 pools");
             // Ties(3): a third of each row ties at the threshold (the sampled kernel's fallback).
             use qsa_bench::TopkData;
-            for (data, name) in [
-                (TopkData::Plain, "no ties"),
-                (TopkData::Ties(300), "ties"),
-                (TopkData::Cluster, "top in one window"),
-                (TopkData::Ties(3), "a third tied"),
+            // Scrambled: the pools listed out of position order (the select's sort, #1392).
+            for (data, name, scramble) in [
+                (TopkData::Plain, "no ties", false),
+                (TopkData::Ties(300), "ties", false),
+                (TopkData::Cluster, "top in one window", false),
+                (TopkData::Ties(3), "a third tied", false),
+                (TopkData::Plain, "no ties, scrambled pools", true),
+                (TopkData::Ties(3), "a third tied, scrambled pools", true),
             ] {
-                let (ms, bad) = qsa_bench::topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
+                let r =
+                    qsa_bench::topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps, scramble);
                 println!(
-                    "top-k: {n} pools x {} rows, 512 picks, {name}: {ms:.3} ms/call, {:.0} GB/s of \
-                     scores, {bad} rows differ from the CPU rule",
+                    "top-k: {n} pools x {} rows, 512 picks, {name}: {:.3} ms/call, {:.0} GB/s of \
+                     scores, {} rows differ from the CPU rule; select {:.3} ms/call, {} rows differ",
                     args.tokens,
-                    (n * args.tokens * 4) as f64 / ms * 1e-6
+                    r.topk,
+                    (n * args.tokens * 4) as f64 / r.topk * 1e-6,
+                    r.topk_differ,
+                    r.select,
+                    r.select_differ
                 );
-                differ += bad;
+                differ += r.topk_differ + r.select_differ;
             }
         }
-        anyhow::ensure!(differ == 0, "{differ} top-k rows differ from the CPU rule");
+        anyhow::ensure!(
+            differ == 0,
+            "{differ} top-k or select rows differ from the CPU rules"
+        );
         return Ok(());
     }
     let kernels = args

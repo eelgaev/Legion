@@ -1620,6 +1620,10 @@ pub struct LmConfig {
     /// qwen4exp prompt steps: ggml's `top_k` for the indexer's pools instead of Legion's
     /// one-launch top-k (the same pools but for exact ties at the threshold).
     pub qsa_topk_ggml: bool,
+    /// qwen4exp prompt steps: the indexer's scores and top-k as two passes over the scores
+    /// instead of the top-k from the candidates the scores kernel keeps (#1392; the same
+    /// bits), for comparisons.
+    pub qsa_topk_unfused: bool,
     /// qwen4exp: the generic hc_post_norm kernel instead of the register one on sm_80+ and sm_70
     /// (the same bits), for comparisons.
     pub hc_post_norm_generic: bool,
@@ -1996,6 +2000,7 @@ impl LmConfig {
             expert_mv: true,
             qsa_scores_ggml: false,
             qsa_topk_ggml: false,
+            qsa_topk_unfused: false,
             hc_post_norm_generic: false,
             keep_load_cache: false,
             glm_route_bias: 0.0,
@@ -4466,6 +4471,7 @@ impl LmEngine {
         slo::check(cfg.slo, cfg.pipeline_groups, cfg.node.is_some()).map_err(LoadError::Device)?;
         crate::model::core::paged::set_m884_prefill(cfg.paged_prefill_m884);
         crate::model::qwen4::qsa_attn::set_ggml_paths(cfg.qsa_scores_ggml, cfg.qsa_topk_ggml);
+        crate::model::qwen4::qsa_attn::set_score_top_k(!cfg.qsa_topk_unfused);
         crate::model::qwen4::set_generic_post_norm(cfg.hc_post_norm_generic);
         crate::model::glm5next::set_route_bias(cfg.glm_route_bias);
         crate::model::glm_dsa::set_loop_override(cfg.glm_loop);
