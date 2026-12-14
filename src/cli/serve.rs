@@ -1803,6 +1803,18 @@ struct EngineArgs {
     /// (higher), which --spec-p-min and the depth policy see. See docs/tuning-integrated-gpus.md.
     #[arg(long, env = "LEGION_SPEC_DRAFT_VOCAB", default_value_t = 0)]
     spec_draft_vocab: usize,
+    /// Model engine, the MTP head of qwen4exp (`--spec mtp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next):
+    /// the head scores only the tokens of this list when it drafts, from a copy of their rows
+    /// of the output head made at load (4-bit where --spec-draft-lm-head picks the 4-bit copy),
+    /// instead of all 248,320. `builtin` is the shipped list (Basalt's Qwen4 MTP draft
+    /// vocabulary: the 24,000 tokens the model generates most); a FILE holds token ids
+    /// separated by white space, `#` starting a comment. With --spec-draft-vocab N the head
+    /// scores the list's tokens and the vocabulary's first N. Drafts only: every token is verified by the full model, so the output
+    /// does not change; a token outside the list is never drafted, and the head's probability
+    /// is then over the list's tokens, which --spec-p-min and the depth policy see. One machine
+    /// only (not with --tp-rank or a model split over nodes).
+    #[arg(long, value_name = "builtin|FILE")]
+    spec_draft_vocab_list: Option<String>,
     /// Model engine, `--spec mtp`: the MTP head attends to the last this many positions only
     /// (0: every one), as Strata's `--mtp-window` (its default 32768). Long contexts then cost
     /// the head less per draft (Qwen3.8-Flash-Next on the GB10 at 62K: 1.4 ms of dense attention
@@ -2414,6 +2426,7 @@ pub async fn run(
                 },
                 spec,
                 draft_vocab: e.spec_draft_vocab,
+                draft_vocab_list: e.spec_draft_vocab_list.clone(),
                 mtp_window: e.mtp_window.map(|n| n as usize),
                 mtp_sparse_head: e.mtp_sparse_head,
                 draft_head_type: e.spec_draft_head_type,
@@ -2763,7 +2776,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
         if cfg.spec.kind == SpecKind::Mtp {
             line += &format!(
                 " · draft vocabulary {} · MTP window {}",
-                if cfg.draft_vocab == 0 {
+                if let Some(list) = &cfg.draft_vocab_list {
+                    format!("list {list}")
+                } else if cfg.draft_vocab == 0 {
                     "full".to_string()
                 } else {
                     cfg.draft_vocab.to_string()
