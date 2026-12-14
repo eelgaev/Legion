@@ -430,6 +430,9 @@ pub struct Model {
     /// The token ids the MTP head drafts over when they are not the vocabulary's first
     /// [`Self::draft_vocab`] ([`Self::set_draft_ids`]): ascending.
     draft_ids: Option<Vec<u32>>,
+    /// Per drafting sequence, the head also scores this many of the tokens its conversation
+    /// used that [`Self::draft_ids`] lacks (`--spec-draft-vocab-conv`, #1394; 0: none).
+    draft_conv: usize,
     /// Where the per-layer n-gram table's rows come from when it is read through a store
     /// ([`crate::residency::lookup_table`]: RAM, page cache or direct SSD reads); `None`: from
     /// the weights' own host memory.
@@ -1754,6 +1757,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -1809,6 +1813,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -2057,6 +2062,24 @@ impl Model {
             "draft ids not ascending"
         );
         self.draft_ids = Some(ids);
+    }
+
+    /// Each drafting sequence's head pass also scores up to `n` rows of the output head for
+    /// tokens of its own conversation that [`Self::draft_ids`] leaves out (0: none;
+    /// `--spec-draft-vocab-conv`, #1394): the executor fills them per pass
+    /// (`Executor::set_mtp_conv`).
+    pub fn set_draft_conv(&mut self, n: usize) {
+        self.draft_conv = n;
+    }
+
+    /// The rows per sequence set by [`Self::set_draft_conv`], once the head drafts over a copy
+    /// of picked rows with their ids' table (0 otherwise).
+    pub(crate) fn draft_conv(&self) -> usize {
+        if self.draft_head_ids_f32().is_some() {
+            self.draft_conv
+        } else {
+            0
+        }
     }
 
     /// The token ids set by [`Self::set_draft_ids`], if any.

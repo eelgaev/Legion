@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MTP drafts that keep the conversation's own tokens · Legion</title>
+  <meta name="description" content="--spec-draft-vocab-conv: each sequence's MTP head also scores the tokens its conversation used that the 24,000-token draft list lacks, as Basalt's context rows do. One user's JSON answer decodes 10% faster on a DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="MTP drafts that keep the conversation's own tokens · Legion">
+  <meta property="og:description" content="--spec-draft-vocab-conv: each sequence's MTP head also scores the tokens its conversation used that the 24,000-token draft list lacks, as Basalt's context rows do. One user's JSON answer decodes 10% faster on a DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>MTP drafts that keep the conversation's own tokens</h1>
+      <p class="lede">With <code>--spec-draft-vocab-list builtin</code> the Qwen4 MTP head drafts over a list of 24,000
+      tokens, and a token outside the list can never be drafted. In a JSON answer that is 7.8% of the tokens, and half
+      of them already appeared earlier in the prompt or the answer. <a href="https://github.com/jesdga95/basalt">Basalt</a>
+      keeps such tokens draftable through the conversation's own tokens (its context rows); Legion now does the same with
+      <code>--spec-draft-vocab-conv on</code>.</p>
+      <div class="stats">
+        <div class="stat"><b>+10%</b><span>JSON answer, 1 user (122 to 134 tok/s)</span></div>
+        <div class="stat"><b>+3-4%</b><span>Python code and the 3 chats</span></div>
+        <div class="stat"><b>+0.03 ms</b><span>a draft pass, for 256 rows a sequence</span></div>
+      </div>
+      <h2>What it does</h2>
+      <p>The drafter keeps, per sequence, the last 256 distinct tokens of its prompt and answer that the list leaves out.
+      Each head pass gathers those rows of the full output head next to the list's 24,000, scores them with the same
+      input, and picks the draft and its confidence over both. The rows ride along as the pass's inputs, so no extra
+      host sync. The first JSON draft is now accepted 76% of the time instead of 71%. Basalt keeps 1,024 such rows;
+      on this model 1,024 drafted JSON just as well but cost twice as much per pass (0.06 ms), so <code>on</code> means
+      256 and a number sets your own.</p>
+      <p>Opt-in: drafts only change, so with an adaptive depth the greedy text can move a little. With a fixed width
+      (<code>--spec-fixed --spec-k 3 --spec-p-min 0</code>) the text was the same with and without the flag, and with
+      the flag off the <code>--deterministic --spec-k 3</code> hashes did not change.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">1 user, 256 tokens a prompt (chats 384), tok/s, mean of 4-5 servers; before: <code>--spec mtp
+        --spec-draft-vocab-list builtin --spec-pad-longest on --spec-chain-stop on</code>, now: plus
+        <code>--spec-draft-vocab-conv on</code>.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">count<small>1 to 200</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100.0%"></i><span>227.4</span></div>
+              <div class="b after"><i style="width:99.5%"></i><span>226.2 (-1%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">json<small>20 records</small></div>
+            <div class="track">
+              <div class="b"><i style="width:53.6%"></i><span>121.8</span></div>
+              <div class="b after"><i style="width:59.0%"></i><span>134.2 (+10%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">lru<small>Python code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:50.3%"></i><span>114.3</span></div>
+              <div class="b after"><i style="width:52.2%"></i><span>118.8 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">ipv4<small>C code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:66.6%"></i><span>151.4</span></div>
+              <div class="b after"><i style="width:65.3%"></i><span>148.5 (-2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">cache<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:36.3%"></i><span>82.5</span></div>
+              <div class="b after"><i style="width:35.7%"></i><span>81.2 (-2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">story<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:31.5%"></i><span>71.7</span></div>
+              <div class="b after"><i style="width:30.7%"></i><span>69.8 (-3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">3 chats<small>mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:45.5%"></i><span>103.5</span></div>
+              <div class="b after"><i style="width:46.7%"></i><span>106.1 (+3%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <h2>What it costs, and what is left</h2>
+      <p>Each draft pass reads 256 more head rows a sequence, about 0.03 ms on the GB10. Count, C code and the two prose
+      prompts land within 1-3% of before, and 4 users decode 167 vs 169 tok/s. Basalt v0.7.3 is still ahead on JSON
+      (177 tok/s) and Python code (137).</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

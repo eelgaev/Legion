@@ -368,6 +368,23 @@ fn spec_draft_vocab_list_flag() {
 }
 
 #[test]
+fn spec_draft_vocab_conv_flag() {
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        match crate::cli::try_parse(argv).map(|c| c.command) {
+            Ok(Command::Serve(args)) => Some(args.engine.spec_draft_vocab_conv),
+            Ok(_) => unreachable!("the parser returned a command other than serve"),
+            Err(_) => None,
+        }
+    };
+    assert_eq!(parse(&[]), Some(0));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "off"]), Some(0));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "on"]), Some(256));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "256"]), Some(256));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "maybe"]), None);
+}
+
+#[test]
 fn spec_draft_head_type_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());

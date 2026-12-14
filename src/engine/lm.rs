@@ -1422,6 +1422,9 @@ pub struct LmConfig {
     /// `--spec mtp` on qwen4exp: the head drafts over this list's tokens only
     /// (`--spec-draft-vocab-list`: `builtin` or a file, [`crate::spec::draft_vocab::load`]).
     pub draft_vocab_list: Option<String>,
+    /// With [`Self::draft_vocab_list`]: per sequence, the head also drafts over this many of
+    /// its conversation's tokens the list lacks (`--spec-draft-vocab-conv`; 0: none).
+    pub draft_vocab_conv: usize,
     /// `--spec mtp`: the head attends to the last this many positions only (0: all; `None`: the
     /// default for the model and device, [`default_mtp_window`]).
     pub mtp_window: Option<usize>,
@@ -1945,6 +1948,7 @@ impl LmConfig {
             spec: SpecConfig::default(),
             draft_vocab: 0,
             draft_vocab_list: None,
+            draft_vocab_conv: 0,
             mtp_window: None,
             mtp_sparse_head: false,
             draft_head_type: Default::default(),
@@ -5054,11 +5058,26 @@ impl LmEngine {
                                 "MTP drafts over a token list"
                             );
                             model.set_draft_ids(ids);
+                            // `--spec-draft-vocab-conv`: each sequence's conversation tokens
+                            // the list lacks too (Basalt's context rows).
+                            if cfg.draft_vocab_conv > 0 {
+                                tracing::info!(
+                                    rows = cfg.draft_vocab_conv,
+                                    "MTP drafts over the list and each conversation's own \
+                                     tokens outside it"
+                                );
+                                model.set_draft_conv(cfg.draft_vocab_conv);
+                            }
                         }
                     }
                     vocab_list = true;
                 }
             }
+        }
+        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() {
+            tracing::warn!(
+                "--spec-draft-vocab-conv adds rows to a --spec-draft-vocab-list head: ignored"
+            );
         }
         // The rows of the target's head a DFlash drafter scores its drafts with (0: all).
         // With a list, --spec-draft-vocab only joins it (above): no first-rows limit of its

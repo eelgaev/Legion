@@ -882,6 +882,9 @@ pub struct Executor {
     ngram_ahead: Vec<Vec<u32>>,
     /// See [`Self::set_mtp_ahead`].
     mtp_ahead: bool,
+    /// Per output row of the next MTP pass, the conversation tokens it also scores
+    /// ([`Self::set_mtp_conv`], `--spec-draft-vocab-conv`).
+    mtp_conv: Vec<Vec<u32>>,
     /// The inputs the last MTP pass queued for the next one ([`mtp_ahead`]), until the next
     /// pass.
     mtp_staged: Option<Staged>,
@@ -1170,6 +1173,7 @@ impl Executor {
             late_rows_took: std::time::Duration::ZERO,
             ngram_ahead: Vec::new(),
             mtp_ahead: false,
+            mtp_conv: Vec::new(),
             mtp_staged: None,
             mtp_pipe_rows: 0,
             mtp_enabled: false,
@@ -2706,6 +2710,10 @@ impl Executor {
                     list.push(g.h);
                     list.extend(g.pmax);
                     list.extend(g.h_out);
+                    // `--spec-draft-vocab-conv`: after the outputs, `n_in + 3..n_in + 6`.
+                    if let Some(c) = g.conv {
+                        list.extend([c.ids, c.tok, c.mask]);
+                    }
                     KeptParts::new(&graph, &list)
                 };
                 break (ctx, parts);
@@ -2808,6 +2816,19 @@ impl Executor {
             } else {
                 mtp_io.write_f32_parts(backend, h_in, h);
             }
+        }
+        // The rows' conversation tokens (`--spec-draft-vocab-conv`), every pass with output
+        // rows: the drafter set them for its passes' rows, in order ([`Self::set_mtp_conv`]);
+        // a pass over the gather budget's chunks takes its own rows' share.
+        let conv_k = self.model.draft_conv();
+        if conv_k > 0 && n_out > 0 {
+            let conv: Vec<Vec<u32>> = (self.mtp_conv)
+                .drain(..n_out.min(self.mtp_conv.len()))
+                .collect();
+            let (ids, tok, mask) = crate::spec::draft_vocab::conv_inputs(&conv, conv_k, n_out);
+            mtp_io.write_i32(backend, kept.tensor(n_in + 3), &ids);
+            mtp_io.write_f32(backend, kept.tensor(n_in + 4), &tok);
+            mtp_io.write_f32(backend, kept.tensor(n_in + 5), &mask);
         }
         mtp_io.flush(backend);
         let t_filled = t_pass.elapsed();

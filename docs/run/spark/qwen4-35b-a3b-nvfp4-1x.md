@@ -159,12 +159,20 @@ mean), one Spark, 2026-12-14, a server per row and run (4 runs of the list alone
 | the list | 182-213 | 118-121 | 114-116 | 138-144 | 86-90 | 65-67 | 98-101 |
 | the list, `--spec-pad-longest on` | 228 | 121 | 101 | 145 | 66 | 54 | 88 |
 | the list, `--spec-pad-longest on --spec-chain-stop on` | 227-228 | 120-122 | 112-113 | 139-153 | 79-87 | 66-72 | 103-106 |
+| the list, `--spec-pad-longest on --spec-chain-stop on --spec-draft-vocab-conv on` | 224-227 | 132-136 | 114-120 | 146-154 | 79-83 | 68-72 | 104-107 |
 | Basalt v0.7.3, `--drafter mtp --suffix-draft 0` | 245-250 | 177 | 137 | 177 | 98 | 76 | 116 |
 
 4 users: 166-175 tok/s with or without the stop (Basalt 154-159). `--spec-fast-climb on` lets one request's depth
 climb after two steps whose drafts were all accepted (count 212-214 in every server instead of 182 or 213, the rest
 unchanged); with `--spec-pad-longest on` it does nothing (the depth is the cap there). Without the list the chain stop
 is mixed (count 163 vs 136, lru 94 vs 98, cache 70 vs 74), so keep it with the list.
+
+`--spec-draft-vocab-conv on` keeps the tokens a conversation used that the list lacks draftable, as Basalt's context
+rows do: each sequence's head pass also scores the last 256 distinct such tokens of its prompt and answer. 7.8% of the
+json answer's tokens are outside the list; with the flag the head's first json draft is accepted 76% of the time
+instead of 71%, and json decodes 134 tok/s instead of 122 (4 servers vs 5, the rows above), lru +4%, chats +3%, count,
+ipv4 and prose within 1-3%, 4 users -1% (167 vs 169). A draft pass costs 0.03 ms more (1,024 rows: 0.06 ms, the same
+json gain).
 
 The int8 prompt GEMMs take prefill 4-16% above `Q8_0`. On a pack, the DeltaNet output norm and gate run inside the
 delta rule kernel, and its F32 rows go straight to the int8 quantization. That gives the same bits and about 4% more

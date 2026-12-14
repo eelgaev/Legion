@@ -122,6 +122,7 @@ impl Model {
                     h,
                     pmax: None,
                     h_out: None,
+                    conv: None,
                 },
             ));
         }
@@ -185,6 +186,7 @@ impl Model {
                 h,
                 pmax: Some(pmax),
                 h_out: Some(h_out),
+                conv: None,
             },
         ))
     }

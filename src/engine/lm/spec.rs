@@ -375,6 +375,10 @@ pub(super) struct MtpDrafter {
     /// next draft no longer pays for it. Rounds of a head with its own cache drafted here,
     /// pass by pass (the chained, remote and shared-cache rounds keep `p_min` alone).
     chain: Option<ChainStop>,
+    /// The tokens of each sequence's conversation the draft list lacks, which its passes also
+    /// score (`--spec-draft-vocab-conv`, #1394; made at the first step where the model has
+    /// those rows).
+    conv: Option<crate::spec::draft_vocab::ConvVocab>,
 }
 
 impl MtpDrafter {
@@ -386,6 +390,7 @@ impl MtpDrafter {
             media: HashMap::new(),
             verify_rows: 0,
             chain: None,
+            conv: None,
         }
     }
 
@@ -429,6 +434,35 @@ impl MtpDrafter {
     pub(super) fn release(&mut self, seq: SeqId) {
         self.pending.remove(&seq);
         self.media.remove(&seq);
+        if let Some(c) = &mut self.conv {
+            c.release(seq);
+        }
+    }
+
+    /// Per request of `batch`, its conversation rows (`--spec-draft-vocab-conv`) after taking in
+    /// its tokens up to the step's bonus token; `None` without them.
+    fn conv_rows(&mut self, exec: &Executor, batch: &[DraftRequest<'_>]) -> Option<Vec<Vec<u32>>> {
+        let k = exec.model().draft_conv();
+        if k == 0 {
+            return None;
+        }
+        let conv = self.conv.get_or_insert_with(|| {
+            let model = exec.model();
+            crate::spec::draft_vocab::ConvVocab::new(
+                k,
+                model.draft_ids().unwrap_or(&[]),
+                model.hp.n_vocab as usize,
+            )
+        });
+        Some(
+            batch
+                .iter()
+                .map(|r| {
+                    let end = (r.start + r.ran + usize::from(r.max > 0)).min(r.tokens.len());
+                    conv.update(r.seq, &r.tokens[..end]).to_vec()
+                })
+                .collect(),
+        )
     }
 
     /// Starts reading the per-layer n-gram rows of `r`'s newest token for the verify step
@@ -478,6 +512,7 @@ impl MtpDrafter {
         if exec.mtp_shares_kv() {
             return self.step_shared(exec, batch, blocks, rings);
         }
+        let conv = self.conv_rows(exec, batch);
         let w = exec.mtp_width();
         for r in batch.iter() {
             assert_eq!(
@@ -675,6 +710,10 @@ impl MtpDrafter {
             };
             return self.chain(exec, batch, &groups, &order, &parts);
         }
+        if let Some(conv) = &conv {
+            let rows = order.iter().filter(|&&i| batch[i].max > 0);
+            exec.set_mtp_conv(rows.map(|&i| conv[i].clone()).collect());
+        }
         let out = exec.mtp_step(&groups, &h).map_err(|e| e.to_string())?;
         let mut passes = 1;
         drop(groups);
@@ -736,6 +775,9 @@ impl MtpDrafter {
                     .collect(),
                 verify: false,
             };
+            if let Some(conv) = &conv {
+                exec.set_mtp_conv(live.iter().map(|(i, _, _)| conv[*i].clone()).collect());
+            }
             let out = exec.mtp_step(&[group], &h).map_err(|e| e.to_string())?;
             passes += 1;
             let mut next = Vec::new();

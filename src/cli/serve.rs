@@ -1831,6 +1831,16 @@ struct EngineArgs {
     /// only (not with --tp-rank or a model split over nodes).
     #[arg(long, value_name = "builtin|FILE")]
     spec_draft_vocab_list: Option<String>,
+    /// Model engine, with --spec-draft-vocab-list: each drafting sequence's head pass also
+    /// scores the tokens of its own conversation (prompt and answer) that the list lacks, so
+    /// they stay draftable: the last N distinct ones it used (`on`: 256; `off`: none), as
+    /// Basalt's context rows. Their rows are read from the whole output head per pass, beside
+    /// the list's (+0.03 ms a draft pass at 256 on a GB10). On a Basalt pack of Qwen4-35B-A3B
+    /// (one GB10, 1 user) a JSON answer decodes 10% faster, the rest within 3%. Drafts only:
+    /// every token is verified by the full model, but the drafts change, so the text can differ
+    /// with adaptive depth (not at a fixed width with --spec-p-min 0). Off by default.
+    #[arg(long, value_name = "off|on|N", default_value = "off", value_parser = legion::spec::draft_vocab::parse_conv)]
+    spec_draft_vocab_conv: usize,
     /// Model engine, `--spec mtp`: the MTP head attends to the last this many positions only
     /// (0: every one), as Strata's `--mtp-window` (its default 32768). Long contexts then cost
     /// the head less per draft (Qwen3.8-Flash-Next on the GB10 at 62K: 1.4 ms of dense attention
@@ -2452,6 +2462,7 @@ pub async fn run(
                 spec,
                 draft_vocab: e.spec_draft_vocab,
                 draft_vocab_list: e.spec_draft_vocab_list.clone(),
+                draft_vocab_conv: e.spec_draft_vocab_conv,
                 mtp_window: e.mtp_window.map(|n| n as usize),
                 mtp_sparse_head: e.mtp_sparse_head,
                 draft_head_type: e.spec_draft_head_type,
@@ -2807,7 +2818,10 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
             line += &format!(
                 " · draft vocabulary {} · MTP window {}",
                 if let Some(list) = &cfg.draft_vocab_list {
-                    format!("list {list}")
+                    match cfg.draft_vocab_conv {
+                        0 => format!("list {list}"),
+                        n => format!("list {list} + {n} conversation tokens"),
+                    }
                 } else if cfg.draft_vocab == 0 {
                     "full".to_string()
                 } else {
