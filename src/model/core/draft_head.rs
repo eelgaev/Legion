@@ -66,9 +66,17 @@ impl Model {
     /// Makes a copy of the rows of `output.weight` that [`Self::set_draft_ids`] picked, as
     /// stored (same type, same bytes: a kept token's draft logit has the same bits), the one
     /// the MTP head drafts with from now on, next to the weight with the rows' token ids
-    /// (#1172). A weight with a scale of its own is not copied. Returns (rows, MiB of the copy).
+    /// (#1172). A weight with a scale of its own is not copied. Gemma 4's MTP assistant drafts
+    /// with its own tied head, its `token_embd.weight` (#1361): the rows come from that. Returns
+    /// (rows, MiB of the copy).
     pub fn copy_draft_head(&mut self) -> Result<(usize, f64), ModelError> {
-        let w = self.w("output.weight")?;
+        let w = if self.hp.arch.name() == "gemma4" {
+            self.mtp_weights()
+                .and_then(|w| w.get("token_embd.weight"))
+                .ok_or_else(|| ModelError::Tensor("the assistant's token_embd.weight".into()))?
+        } else {
+            self.w("output.weight")?
+        };
         let [k, m, n2, n3] = w.ne();
         if m != self.hp.n_vocab || n2 != 1 || n3 != 1 || self.draft_ids().is_none() {
             return Err(ModelError::Tensor(format!(

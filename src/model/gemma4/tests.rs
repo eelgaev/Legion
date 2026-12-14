@@ -1258,3 +1258,34 @@ fn whole_images_match_over_two_stages() {
     assert!(cut_d > 1e-2, "cut image: {cut_d}");
     assert!(short_d > 1e-2, "whole image, rings too short: {short_d}");
 }
+
+#[test]
+fn draft_ids_add_the_single_characters_past_the_first_rows() {
+    let pieces: Vec<&[u8]> = vec![
+        b"<pad>",
+        b"the",
+        b" and",
+        b"ing",
+        "\u{0b95}\u{0bcd}".as_bytes(),
+        b" ",
+        b"e",
+        b".",
+        "\u{4e00}".as_bytes(),
+        "\u{2019}".as_bytes(),
+        "\u{e9}".as_bytes(),
+        b"<|image>",
+        b"7",
+    ];
+    let piece = |i: u32| pieces[i as usize];
+    let n = pieces.len();
+    // The first 4, then the Latin characters, the punctuation and the digit past them; not the
+    // Tamil pair, the CJK character or a control token.
+    assert_eq!(
+        draft_ids(4, n, piece),
+        Some(vec![0, 1, 2, 3, 5, 6, 7, 9, 10, 12])
+    );
+    assert_eq!(draft_ids(0, n, piece), None);
+    assert_eq!(draft_ids(n, n, piece), None);
+    // Nothing past the first rows to add: just those.
+    assert_eq!(draft_ids(12, n, piece), Some((0..13).collect()));
+}

@@ -1299,6 +1299,38 @@ pub(crate) fn ple_rows<'s>(s: &'s SeqInput<'_>) -> impl Iterator<Item = usize> +
     })
 }
 
+/// The rows the MTP assistant scores with `--spec-draft-vocab n` (#1361): the first `n` tokens
+/// and every single-character token past them whose character is Latin (below U+0250),
+/// general punctuation (U+2000-U+206F), a currency sign (U+20A0-U+20CF) or the word-start mark
+/// `▁`, ascending; `None` when `n` is 0 or covers the `rows`.
+///
+/// Gemma 4's vocabulary keeps its single characters in one block near its end, by frequency
+/// (`▁` at 236,743, then `e t a i o n ...`, `.` at 236,761, `,` at 236,764, the digits, which
+/// it always writes one by one): the first rows alone never draft a period or a number. These
+/// characters are a fixed, small set (~0.4% of the vocabulary), not a frequency count of some
+/// corpus. After GLM-5.3-Flash's number tokens (#1172).
+pub(crate) fn draft_ids<'p>(
+    n: usize,
+    rows: usize,
+    piece: impl Fn(u32) -> &'p [u8],
+) -> Option<Vec<u32>> {
+    if n == 0 || n >= rows {
+        return None;
+    }
+    let single = |b: &[u8]| {
+        let mut c = std::str::from_utf8(b).ok()?.chars();
+        match (c.next(), c.next()) {
+            (Some(ch), None) => Some(ch),
+            _ => None,
+        }
+    };
+    let kept =
+        |ch: char| matches!(ch as u32, 0..0x250 | 0x2000..=0x206f | 0x20a0..=0x20cf | 0x2581);
+    let mut ids: Vec<u32> = (0..n as u32).collect();
+    ids.extend((n as u32..rows as u32).filter(|&i| single(piece(i)).is_some_and(kept)));
+    Some(ids)
+}
+
 #[cfg(test)]
 mod tests;
 

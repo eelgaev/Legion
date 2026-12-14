@@ -274,13 +274,26 @@ impl Model {
             Some(rows) => ctx.get_rows(cur, rows),
             None => cur,
         };
-        let embd = self.aw("token_embd.weight")?;
+        // `--spec-draft-vocab` (#1361): a copy of the head's picked rows ([`super::draft_ids`],
+        // as stored, so a kept token's logit has the same bits), whose token ids the pick maps
+        // back to with ggml ops (a meta device runs no Legion ops). Drafts only: the target
+        // verifies every token with its own head.
+        let (embd, ids) = match (self.draft_head(), self.draft_head_ids()) {
+            (Some(head), Some(ids)) => (head, Some(ids)),
+            _ => (self.aw("token_embd.weight")?, None),
+        };
+        let rows = embd.ne()[1];
         let logits = ctx.mul_mat(embd, cur);
-        let argmax = crate::model::cluster_select::argmax_of(ctx, logits, embd).as_output();
+        let pick = crate::model::cluster_select::argmax_of(ctx, logits, embd);
+        let argmax = match ids {
+            Some(ids) => ctx.reshape_1d(ctx.get_rows(ctx.reshape_2d(ids, 1, rows), pick), n_out),
+            None => pick,
+        }
+        .as_output();
         let probs = ctx.soft_max(logits);
         let pmax = ctx.get_rows(
-            ctx.reshape_3d(probs, 1, hp.n_vocab, n_out),
-            ctx.reshape_2d(argmax, 1, n_out),
+            ctx.reshape_3d(probs, 1, rows, n_out),
+            ctx.reshape_2d(pick, 1, n_out),
         );
         let pmax = ctx.reshape_1d(pmax, n_out).as_output();
         let h_out = ctx

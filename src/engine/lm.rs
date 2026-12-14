@@ -683,7 +683,8 @@ pub(crate) fn default_max_batch(
 pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
 
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
-/// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
+/// qwen35 and glm5-next, Gemma 4's MTP assistant and DFlash drafters (`dflash`), and below the
+/// vocabulary's size.
 pub(crate) fn draft_vocab_unused(
     n: usize,
     mtp: bool,
@@ -694,11 +695,16 @@ pub(crate) fn draft_vocab_unused(
     if n == 0 {
         None
     } else if !dflash
-        && (!mtp || !matches!(arch, "qwen4exp" | "qwen35" | "qwen35moe" | "glm5-next"))
+        && (!mtp
+            || !matches!(
+                arch,
+                "qwen4exp" | "qwen35" | "qwen35moe" | "glm5-next" | "gemma4"
+            ))
     {
         Some(format!(
-            "--spec-draft-vocab applies to the MTP heads of qwen4exp, qwen35 and glm5-next \
-             (--spec mtp) and to DFlash drafters (--spec dflash) only, not {arch}: ignored"
+            "--spec-draft-vocab applies to the MTP heads of qwen4exp, qwen35, glm5-next and \
+             gemma4 (--spec mtp) and to DFlash drafters (--spec dflash) only, not {arch}: \
+             ignored"
         ))
     } else if n as i64 >= n_vocab {
         Some(format!(
@@ -5015,6 +5021,22 @@ impl LmEngine {
                         draft_vocab = cfg.draft_vocab,
                         rows = ids.len(),
                         "MTP drafts over the first tokens and the number tokens"
+                    );
+                    model.set_draft_ids(ids);
+                }
+                // Gemma 4: its single characters (punctuation, digits, letters) sit past
+                // id 236,000, so the first rows alone never draft them.
+                if model.hp.arch.name() == "gemma4"
+                    && let Some(ids) = crate::model::gemma4::draft_ids(
+                        cfg.draft_vocab,
+                        model.hp.n_vocab as usize,
+                        |i| tokenizer.token_to_piece(i),
+                    )
+                {
+                    tracing::info!(
+                        draft_vocab = cfg.draft_vocab,
+                        rows = ids.len(),
+                        "MTP drafts over the first tokens and the single characters"
                     );
                     model.set_draft_ids(ids);
                 }
