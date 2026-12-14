@@ -13,16 +13,24 @@
 //! ring 1, and so on; tensors without rings last. Only where the bytes live changes: the same
 //! tensors, the same addresses, the same kernels, so outputs are the same.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
+
+use crate::ggml::ffi;
 
 #[cfg(test)]
 mod tests;
 
-/// One tensor of a KV pool's buffer, in allocation order.
+/// One tensor of a KV pool's context, in allocation order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanTensor {
-    /// The whole tensor's bytes (every GPU's share together under tensor parallelism).
-    pub bytes: usize,
+    pub ty: ffi::ggml_type,
+    /// Elements per row, the whole tensor's (every GPU's share together).
+    pub ne0: i64,
+    /// Rows (all dimensions past the first).
+    pub rows: i64,
+    /// A cache's KV heads: under tensor parallelism it is split by heads when they divide
+    /// evenly over the GPUs, else whole on each (`model::core::tp::split_of`). 0: whole on each.
+    pub heads: i64,
     /// Rings it holds back to back (0: not a ring tensor).
     pub rings: usize,
     /// Read in every MTP draft pass: all of it before any ring of the others.
@@ -35,50 +43,94 @@ pub struct RingPlan {
     pub tensors: Vec<PlanTensor>,
 }
 
-static PLAN: Mutex<Option<RingPlan>> = Mutex::new(None);
-
-/// Sets the plan the next decode-state spill buffers follow, until [`clear`]. The pool sets
-/// it around its allocation only.
-pub fn set(plan: RingPlan) {
-    *PLAN.lock().unwrap() = Some(plan);
+/// One tensor as one GPU's buffer holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceTensor {
+    /// Its data, which its rings split evenly.
+    pub bytes: usize,
+    /// What the buffer allocates for it before alignment: `bytes` and ggml-cuda's row padding.
+    pub alloc: usize,
+    pub rings: usize,
+    pub hot: bool,
 }
 
-/// Drops the plan: spill buffers are VRAM first again.
-pub fn clear() {
-    *PLAN.lock().unwrap() = None;
+thread_local! {
+    // Per thread: the pool allocates on the thread that builds it, and tensor-parallel ranks
+    // build theirs at once on their own threads.
+    static PLAN: RefCell<Option<RingPlan>> = const { RefCell::new(None) };
 }
 
-/// The plan set now.
+/// Clears the plan when dropped.
+pub struct PlanScope(());
+
+impl Drop for PlanScope {
+    fn drop(&mut self) {
+        PLAN.with(|p| *p.borrow_mut() = None);
+    }
+}
+
+/// Sets the plan this thread's decode-state spill buffers follow while the returned scope
+/// lives. The pool sets it around its allocation only.
+#[must_use]
+pub fn set(plan: RingPlan) -> PlanScope {
+    PLAN.with(|p| *p.borrow_mut() = Some(plan));
+    PlanScope(())
+}
+
+/// The plan set on this thread now.
 pub fn current() -> Option<RingPlan> {
-    PLAN.lock().unwrap().clone()
+    PLAN.with(|p| p.borrow().clone())
 }
 
-/// The byte ranges of one GPU's buffer in the order they get VRAM, under `plan`: each tensor
-/// is `1/share` of its bytes on this GPU, packed from 0 at `align` (as ggml allocates a
-/// context's tensors). `None` when the plan does not describe a buffer of `total` bytes (its
-/// tensors would end past it, or a ring tensor does not split evenly).
-pub fn ranges(
-    plan: &RingPlan,
-    share: usize,
-    align: usize,
-    total: usize,
-) -> Option<Vec<(usize, usize)>> {
-    let (share, align) = (share.max(1), align.max(1));
-    let mut placed = Vec::with_capacity(plan.tensors.len());
-    let mut off = 0usize;
-    for t in &plan.tensors {
-        let bytes = if t.rings > 0 {
-            if t.bytes % share != 0 || (t.bytes / share) % t.rings != 0 {
+/// The plan's tensors as each of `share` GPUs holds them: a cache split by heads keeps
+/// `1/share` of each row, anything else all of it; quantized rows get ggml-cuda's padding
+/// (`ggml_backend_cuda_buffer_type_get_alloc_size`). `None` for a split that does not divide
+/// the row into whole blocks.
+pub fn on_device(plan: &RingPlan, share: usize) -> Option<Vec<DeviceTensor>> {
+    let share = share.max(1) as i64;
+    plan.tensors
+        .iter()
+        .map(|t| {
+            let split = share > 1 && t.heads > 0 && t.heads % share == 0;
+            let ne0 = if split {
+                if t.ne0 % share != 0 {
+                    return None;
+                }
+                t.ne0 / share
+            } else {
+                t.ne0
+            };
+            let block = crate::ggml::block_size(t.ty) as i64;
+            if ne0 < 0 || t.rows < 0 || ne0 % block.max(1) != 0 {
                 return None;
             }
-            t.bytes / share
-        } else {
-            t.bytes.div_ceil(share)
-        };
-        placed.push((off, bytes, *t));
-        off = (off + bytes).div_ceil(align) * align;
+            let bytes = crate::ggml::row_size(t.ty, ne0 as usize) * t.rows as usize;
+            Some(DeviceTensor {
+                bytes,
+                alloc: bytes + crate::ggml::mapped_tail_padding(t.ty, ne0),
+                rings: t.rings,
+                hot: t.hot,
+            })
+        })
+        .collect()
+}
+
+/// The byte ranges of one GPU's buffer in the order they get VRAM: `tensors` packed from 0,
+/// each padded to `align` (as ggml allocates a context's tensors). `None` unless that packing
+/// is exactly the buffer's `total` bytes, or when a ring tensor does not split evenly into
+/// its rings: then the plan does not describe this buffer and it is placed as before.
+pub fn ranges(tensors: &[DeviceTensor], align: usize, total: usize) -> Option<Vec<(usize, usize)>> {
+    let align = align.max(1);
+    let mut placed = Vec::with_capacity(tensors.len());
+    let mut off = 0usize;
+    for t in tensors {
+        if t.rings > 0 && t.bytes % t.rings != 0 {
+            return None;
+        }
+        placed.push((off, t.bytes, *t));
+        off += t.alloc.div_ceil(align) * align;
     }
-    if placed.iter().any(|&(o, b, _)| o + b > total) {
+    if off != total {
         return None;
     }
     let mut out = Vec::new();

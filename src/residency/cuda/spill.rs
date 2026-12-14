@@ -25,7 +25,7 @@ struct SpillType {
     /// A lent step's buffers instead ([`lent_type`]): the lent slots' VRAM, then new VRAM.
     lent: bool,
     /// GPUs a tensor-parallel decode state is split over ([`spill_devices`]; 1 otherwise): a
-    /// [`ring_plan`]'s tensors are this many times larger than their share in a buffer.
+    /// [`ring_plan`]'s caches split by heads over them ([`ring_plan::on_device`]).
     share: usize,
     name: CString,
     buft: ffi::ggml_backend_buffer_type,
@@ -274,7 +274,8 @@ fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
         // SAFETY: ggml's static buffer type of a device index.
         let align = unsafe { ffi::ggml_backend_buft_get_alignment(cuda_buft(t.device)) };
         let planned = ring_plan::current()
-            .and_then(|p| ring_plan::ranges(&p, t.share, align, size))
+            .and_then(|p| ring_plan::on_device(&p, t.share))
+            .and_then(|d| ring_plan::ranges(&d, align, size))
             .map(|r| ring_plan::runs(&ring_plan::granules(&r, total, t.gran, vram_bytes)));
         if let Some(runs) = planned {
             return striped_map(t, total, &runs);

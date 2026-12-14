@@ -1,10 +1,23 @@
 use super::*;
+use crate::ggml::types::{F16, Q8_0};
 
 const M: usize = 1 << 20;
 
-fn ring(bytes: usize, rings: usize) -> PlanTensor {
-    PlanTensor {
+fn ring(bytes: usize, rings: usize) -> DeviceTensor {
+    DeviceTensor {
         bytes,
+        alloc: bytes,
+        rings,
+        hot: false,
+    }
+}
+
+fn cache(ty: ffi::ggml_type, ne0: i64, rows: i64, heads: i64, rings: usize) -> PlanTensor {
+    PlanTensor {
+        ty,
+        ne0,
+        rows,
+        heads,
         rings,
         hot: false,
     }
@@ -12,21 +25,17 @@ fn ring(bytes: usize, rings: usize) -> PlanTensor {
 
 #[test]
 fn ranges_go_ring_by_ring_after_the_hot_tensors() {
-    // Two GPUs: each holds half of every tensor. Tensor 0 is hot, 1 and 2 hold 4 rings each, 3
-    // has no rings.
-    let plan = RingPlan {
-        tensors: vec![
-            PlanTensor {
-                bytes: 16 * M,
-                rings: 4,
-                hot: true,
-            },
-            ring(16 * M, 4),
-            ring(16 * M, 4),
-            ring(2 * M, 0),
-        ],
-    };
-    let r = ranges(&plan, 2, 256, 26 * M).unwrap();
+    // One GPU's share: tensor 0 is hot, 1 and 2 hold 4 rings each, 3 has no rings.
+    let tensors = [
+        DeviceTensor {
+            hot: true,
+            ..ring(8 * M, 4)
+        },
+        ring(8 * M, 4),
+        ring(8 * M, 4),
+        ring(M, 0),
+    ];
+    let r = ranges(&tensors, 256, 25 * M).unwrap();
     assert_eq!(
         r,
         vec![
@@ -45,28 +54,58 @@ fn ranges_go_ring_by_ring_after_the_hot_tensors() {
 }
 
 #[test]
-fn ranges_reject_a_plan_that_does_not_fit_the_buffer() {
-    let plan = RingPlan {
-        tensors: vec![ring(16 * M, 4), ring(16 * M, 4)],
-    };
-    // Each GPU's buffer is 16 MiB: on one GPU the tensors take 32.
-    assert!(ranges(&plan, 1, 256, 16 * M).is_none());
-    assert!(ranges(&plan, 2, 256, 16 * M).is_some());
-    // A ring tensor that does not split evenly over the GPUs or its rings.
-    let odd = RingPlan {
-        tensors: vec![ring(15, 4)],
-    };
-    assert!(ranges(&odd, 1, 1, 64).is_none());
+fn ranges_need_the_buffer_exactly() {
+    let tensors = [ring(16 * M, 4), ring(16 * M, 4)];
+    // Larger or smaller than the buffer: the plan describes some other layout.
+    assert!(ranges(&tensors, 256, 16 * M).is_none());
+    assert!(ranges(&tensors, 256, 33 * M).is_none());
+    assert!(ranges(&tensors, 256, 32 * M).is_some());
+    // A ring tensor that does not split evenly into its rings.
+    assert!(ranges(&[ring(15, 4)], 1, 15).is_none());
 }
 
 #[test]
 fn ranges_pack_tensors_at_the_alignment() {
-    let plan = RingPlan {
-        tensors: vec![ring(100, 0), ring(8 * 256, 2)],
-    };
     // The ring tensor starts at 256 (100 rounded up): its rings first, then the other.
-    let r = ranges(&plan, 1, 256, 4096).unwrap();
+    let r = ranges(&[ring(100, 0), ring(8 * 256, 2)], 256, 256 + 8 * 256).unwrap();
     assert_eq!(r, vec![(256, 1024), (1280, 1024), (0, 100)]);
+    // Allocation padding moves the next tensor but is no ring's.
+    let padded = DeviceTensor {
+        alloc: 8 * 256 + 300,
+        ..ring(8 * 256, 2)
+    };
+    let r = ranges(&[padded, ring(512, 1)], 256, 9 * 256 + 512 + 256).unwrap();
+    assert_eq!(r, vec![(0, 1024), (2560, 512), (1024, 1024)]);
+}
+
+#[test]
+fn on_device_splits_caches_by_heads_and_pads_quantized_rows() {
+    let plan = RingPlan {
+        tensors: vec![
+            // 8 heads of 128: split over 2 GPUs, 512 values a row each.
+            cache(F16, 1024, 64, 8, 4),
+            // 1 head: whole on each GPU.
+            cache(F16, 1024, 64, 1, 4),
+            // q8_0, 256 values a row per GPU: ggml-cuda pads the tensor by 256 values' bytes.
+            cache(Q8_0, 512, 64, 2, 0),
+        ],
+    };
+    let d = on_device(&plan, 2).unwrap();
+    assert_eq!((d[0].bytes, d[0].alloc), (512 * 2 * 64, 512 * 2 * 64));
+    assert_eq!((d[1].bytes, d[1].alloc), (1024 * 2 * 64, 1024 * 2 * 64));
+    assert_eq!(
+        (d[2].bytes, d[2].alloc),
+        (8 * 34 * 64, 8 * 34 * 64 + 8 * 34)
+    );
+    // One GPU: whole rows; q8_0 at 512 values needs no padding.
+    let d = on_device(&plan, 1).unwrap();
+    assert_eq!(d[0].bytes, 1024 * 2 * 64);
+    assert_eq!(d[2].alloc, 16 * 34 * 64);
+    // A split that leaves part of a quantization block: no plan.
+    let odd = RingPlan {
+        tensors: vec![cache(Q8_0, 64, 4, 4, 0)],
+    };
+    assert!(on_device(&odd, 4).is_none());
 }
 
 #[test]
@@ -106,12 +145,14 @@ fn runs_group_equal_granules() {
 }
 
 #[test]
-fn the_plan_is_set_and_cleared() {
+fn the_plan_lives_with_its_scope_on_its_thread() {
     let plan = RingPlan {
-        tensors: vec![ring(4096, 2)],
+        tensors: vec![cache(F16, 64, 2, 1, 2)],
     };
-    set(plan.clone());
+    let scope = set(plan.clone());
     assert_eq!(current(), Some(plan));
-    clear();
+    // Another thread (another rank's pool) does not see it.
+    assert_eq!(std::thread::spawn(current).join().unwrap(), None);
+    drop(scope);
     assert_eq!(current(), None);
 }

@@ -67,7 +67,7 @@
 
       <figure class="chart">
         <h3>Gemma 4 31B QAT UD-Q4_K_XL, AC922 (2x V100), --tp 2, MTP k=3, 16 sequences</h3>
-        <p class="note">tok/s in total over 8 requests, temperature 0, --deterministic, mean of 2 rounds (the context rows: 1 round); before = main, after = this change.</p>
+        <p class="note">tok/s in total, 256 tokens per request at temperature 0 (8 requests; 16 at 16 users; 3 in the context rows), --deterministic, mean of 2 rounds (the context rows: 1 round); before = main, after = this change.</p>
         <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
         <div class="bars">
           <div class="bar-row">
@@ -85,7 +85,7 @@
             </div>
           </div>
           <div class="bar-row">
-            <div class="lab">16 users<small>8 chats</small></div>
+            <div class="lab">16 users<small>16 chats</small></div>
             <div class="track">
               <div class="b"><i style="width:99%"></i><span>159.1</span></div>
               <div class="b after"><i style="width:100%"></i><span>160.2 (+1%)</span></div>
