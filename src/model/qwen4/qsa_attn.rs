@@ -853,14 +853,17 @@ pub fn attention<'a>(
     table: Tensor<'a>,
     sel: Tensor<'a>,
 ) -> Tensor<'a> {
-    attention_within(ctx, q, k, v, table, sel, 0)
+    attention_within(ctx, q, k, v, table, sel, 0, false)
 }
 
 /// [`attention`], where a prompt step's keys all lie below position `span` (#1375; 0: anywhere
 /// in the block table): the GB10 prompt kernel's position passes ([`set_pass_positions`]) then
 /// cover `span` positions rather than the table's width, so a step that one pass covers runs
 /// as one, writing the FP8 codes itself under `--dense-fp8-prompt`. The same bits either way.
-/// A function of the step's shape (the graph is kept across the steps of one shape).
+/// A function of the step's shape (the graph is kept across the steps of one shape). `verify`:
+/// the step is a speculative verify group, which keeps the exact products under
+/// `--qsa-attn-half` however many rows it has ([`launch_half`]).
+#[allow(clippy::too_many_arguments)]
 pub fn attention_within<'a>(
     ctx: &'a Context,
     q: Tensor<'a>,
@@ -869,12 +872,14 @@ pub fn attention_within<'a>(
     table: Tensor<'a>,
     sel: Tensor<'a>,
     span: i32,
+    verify: bool,
 ) -> Tensor<'a> {
     let [d, n_head, n_tok, n_seqs] = q.ne();
     let tokens = n_tok * n_seqs;
     if tokens > DECODE_TOKENS {
-        let mut params = [0; P_SPAN + 1];
+        let mut params = [0; P_VERIFY + 1];
         params[P_SPAN] = span.max(0);
+        params[P_VERIFY] = verify as i32;
         return ctx.external_with(&ATTN, types::F32, q.ne(), &[q, k, v, table, sel], &params);
     }
     let n_head_kv = k.ne()[0] / d;
@@ -936,9 +941,11 @@ pub(crate) fn gated_codes<'a>(
         args.push(gate);
         let (_, total) = crate::model::fp8::dynamic_layout(k, tokens);
         let bytes = codes_scratch(total) + 4 * (k * tokens) as usize + codes_sync(tokens);
-        // The attention's span (#1375) carries over.
-        let mut params = [0; P_SPAN + 1];
-        params[P_SPAN] = crate::ggml::external_params(&*node)[P_SPAN];
+        // The attention's span and verify mark (#1375) carry over.
+        let mut params = [0; P_VERIFY + 1];
+        let from = crate::ggml::external_params(&*node);
+        params[P_SPAN] = from[P_SPAN];
+        params[P_VERIFY] = from[P_VERIFY];
         let node = ctx.external_with(
             &ATTN_CODES,
             types::I8,
@@ -991,6 +998,20 @@ const P_FOLD: usize = 0;
 /// [`fold_q`]'s 0-7, which keeps it): the positions its keys all lie below, 0 for anywhere in
 /// the block table.
 const P_SPAN: usize = 8;
+
+/// Parameter 9 of the same nodes (kept by [`gated_codes`] and [`fold_q`]): 1 for a speculative
+/// verify group (a step of more than [`DECODE_TOKENS`] rows can be one: many sequences, or a
+/// long draft), whose launch keeps the exact products whatever `--qsa-attn-half` says
+/// ([`launch_half`]); 0 for a prompt step.
+const P_VERIFY: usize = 9;
+const _: () = assert!(P_VERIFY < crate::ggml::EXTERNAL_PARAMS);
+
+/// The `--qsa-attn-half` mode a prompt-shaped launch runs with: [`attn_half`] for a prompt
+/// step, the exact products for a verify group (`verify`, its node's [`P_VERIFY`]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn launch_half(verify: bool) -> AttnHalf {
+    if verify { AttnHalf::Off } else { attn_half() }
+}
 
 /// Whether `node` is a prompt step's [`attention`] (more than [`DECODE_TOKENS`] tokens, the
 /// output as the query's shape), the node [`fold_q`] takes without codes (#1183: the
@@ -1116,8 +1137,8 @@ pub(crate) unsafe fn fold_q(node: *mut ffi::ggml_tensor, f: &QNormRope) {
         };
         let mut srcs: Vec<*mut ffi::ggml_tensor> = (0..base).map(|i| (*node).src[i]).collect();
         srcs.extend([f.raw, f.w, f.pos]);
-        let span = crate::ggml::external_params(&*node)[P_SPAN];
-        let params: [i32; P_SPAN + 1] = [
+        let from = crate::ggml::external_params(&*node);
+        let params: [i32; P_VERIFY + 1] = [
             1 + f.imrope as i32,
             f.n_dims,
             packed as i32,
@@ -1126,7 +1147,8 @@ pub(crate) unsafe fn fold_q(node: *mut ffi::ggml_tensor, f: &QNormRope) {
             f.freq_scale.to_bits() as i32,
             f.attn_factor.to_bits() as i32,
             f.off,
-            span,
+            from[P_SPAN],
+            from[P_VERIFY],
         ];
         crate::ggml::make_external(node, op, &srcs, &params);
     }
@@ -2421,6 +2443,7 @@ unsafe fn cuda_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
     // SAFETY: a node made by `attention`, device tensors of the stream's device.
     let o = unsafe { Operands::of(dst) };
     let mut p = attn_params(&o)?;
+    p.gw_half = launch_half(crate::ggml::external_params(dst)[P_VERIFY] != 0).code();
     // SAFETY: an `attention` node; `fold_q`'s tensors are the node's, allocated.
     if let Some(f) = unsafe { folded(dst) } {
         // SAFETY: as above.
@@ -2471,6 +2494,7 @@ unsafe fn cuda_attn_codes(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     let o = &c.attn;
     let (k, tokens) = ((o.d * o.n_head) as i64, (o.n_tok * o.n_seqs) as i64);
     let mut p = attn_params(o)?;
+    p.gw_half = launch_half(crate::ggml::external_params(dst)[P_VERIFY] != 0).code();
     p.gate = c.gate;
     p.gate_hd = c.gate_hd as i64;
     p.gate_ld = c.gate_ld as i64;
@@ -2646,13 +2670,8 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_r: 0,
         pass_k: 0,
         pass_end: 0,
-        // Prompt steps only: a speculative verify group of more than DECODE_TOKENS rows (many
-        // sequences of a few tokens each) takes this launch too, and keeps the exact products.
-        gw_half: if o.n_tok as i64 > DECODE_TOKENS {
-            attn_half().code()
-        } else {
-            AttnHalf::Off.code()
-        },
+        // The exact products; the launchers set the node's mode ([`launch_half`]).
+        gw_half: AttnHalf::Off.code(),
     };
     Ok(p)
 }

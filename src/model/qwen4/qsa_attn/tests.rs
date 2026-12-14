@@ -380,6 +380,38 @@ fn attn_half_codes_round_trip() {
     );
 }
 
+/// `--qsa-attn-half` (#1375) reaches prompt steps only: a verify group's node is marked
+/// (however many rows it has, e.g. 16 sequences x 8 rows or one sequence of 65), and its launch
+/// keeps the exact products; a prompt step's runs the chosen mode.
+#[test]
+fn attn_half_skips_verify_groups() {
+    let ctx = Context::new(64, 0);
+    let (d, nh) = (256i64, 16i64);
+    let k = ctx.new_tensor(types::F16, &[d * 2, 4096]);
+    let v = ctx.new_tensor(types::F16, &[d * 2, 4096]);
+    let table = ctx.new_tensor(types::I32, &[64, 16]);
+    // SAFETY: nodes of this live context.
+    let mark = |t: Tensor<'_>| unsafe { crate::ggml::external_params(&*t.raw())[P_VERIFY] };
+    for (n_tok, n_seqs) in [(8i64, 16i64), (65, 1), (4096, 1)] {
+        let q = ctx.new_tensor(types::F32, &[d, nh, n_tok, n_seqs]);
+        let sel = ctx.new_tensor(types::I32, &[1 + 2048, n_tok * n_seqs]);
+        for verify in [false, true] {
+            let a = attention_within(&ctx, q, k, v, table, sel, 0, verify);
+            assert_eq!(
+                mark(a),
+                verify as i32,
+                "{n_tok} x {n_seqs}, verify {verify}"
+            );
+            assert_eq!(
+                launch_half(mark(a) != 0) == attn_half(),
+                !verify || attn_half() == AttnHalf::Off
+            );
+        }
+        assert_eq!(mark(attention(&ctx, q, k, v, table, sel)), 0);
+    }
+    assert_eq!(launch_half(true), AttnHalf::Off);
+}
+
 /// `--qsa-attn-half` (#1375): on a GB10 the F16 q / p kernels stay within F16 rounding of the
 /// exact kernel (elsewhere the launcher ignores the mode: the same bits); the exact kernel's
 /// bits do not depend on the other kernels having run.
