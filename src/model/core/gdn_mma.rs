@@ -86,7 +86,7 @@ pub(super) enum Schedule {
 
 /// Kernels in `legion_gdn_mma_kernels`.
 #[cfg(feature = "cuda")]
-const KERNELS: usize = 13;
+const KERNELS: usize = 15;
 
 /// The table's [`Schedule::WideTwo`] with the gated output norm (`gdn_split<128, 16, 1, 1, 2,
 /// true>`, the same shared memory; [`gdn_mma_gn`]).
@@ -132,6 +132,49 @@ const AHEAD_CONV_KERNEL: usize = 12;
 
 /// The taps of the conv [`AHEAD_CONV_KERNEL`] takes.
 const CONV_TAPS: i64 = 4;
+
+/// [`AHEAD_CONV_KERNEL`] split in two (#1392 part 8; [`set_gdn_prep`]): `gdn_prep`, a CTA per
+/// chunk and key head, makes each chunk's state-free parts (the conv, the q/k norms, the gates'
+/// prefix, P and the solve's inverse) for all chunks at once and writes them to the node's work
+/// packets; [`CHAIN_KERNEL`] then runs the chunks' serial chain from them.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PREP_KERNEL: usize = 13;
+
+/// `gdn_chain`: a CTA per value head, the state-dependent part of each chunk from
+/// [`PREP_KERNEL`]'s packets, two chunks deep.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const CHAIN_KERNEL: usize = 14;
+
+/// [`PREP_KERNEL`]'s dynamic shared memory, as `gdn_mma.cu`'s `prep_shared` (static_asserted
+/// there): q and k (BF16 halves, 16 x 128), a control packet, the Gram's lower triangle (F32).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PREP_SMEM: usize = PREP_QK + PREP_CONTROL + 4 * 16 * 16;
+
+/// [`CHAIN_KERNEL`]'s, as `gdn_mma.cu`'s `chain_shared`: two stages of a q/k packet, a control
+/// packet, a chunk's raw v rows with the 3 inputs before it (19 x 128) and its z rows (16 x 128,
+/// F32), then delta and solved (BF16 halves, 16 x 128) and the v conv's taps (4 x 128, F32).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const CHAIN_SMEM: usize =
+    2 * (PREP_QK + PREP_CONTROL + 4 * (19 * 128 + 16 * 128)) + 4 * 2 * 16 * 128 + 4 * 4 * 128;
+
+/// A chunk's q/k packet of one key head (`PREP_QK`): q and k, BF16 halves, 16 x 128.
+const PREP_QK: usize = 4 * 2 * 16 * 128;
+
+/// A chunk's control packet of one value head (`prep_control`): P and the inverse (BF16 halves,
+/// 16 x 16), the gates' prefix and beta (16 F32 each).
+const PREP_CONTROL: usize = 2 * 4 * 16 * 16 + 4 * 2 * 16;
+
+/// The bytes of [`PREP_KERNEL`]'s packets for `chunks` chunks of 16 tokens of `n_k` key and
+/// `n_v` value heads: each chunk a q/k packet per key head and a control packet per value head.
+pub(super) fn prep_work_bytes(n_k: i64, n_v: i64, chunks: i64) -> usize {
+    chunks as usize * (n_k as usize * PREP_QK + n_v as usize * PREP_CONTROL)
+}
+
+/// Chunks of 16 tokens in a segment of [`PREP_KERNEL`] and [`CHAIN_KERNEL`]: the two run in turn
+/// for each segment, so its packets (5.3 MB at a Basalt pack's 16 key and 32 value heads) stay in
+/// L2 from the one to the other instead of going through DRAM. Read when a graph is built (the
+/// node's work packets hold one segment).
+static SEG_CHUNKS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(16);
 
 /// [`AHEAD_CONV_KERNEL`]'s dynamic shared memory, as `gdn_mma.cu`'s `ahead_conv_shared`
 /// (static_asserted there): [`AHEAD_SMEM`]'s matrices and small arrays, one buffer of a chunk's
@@ -328,6 +371,19 @@ pub fn set_gdn_ahead(on: bool) {
     AHEAD.store(on, Ordering::Relaxed);
 }
 
+/// Whether a folded conv's node runs as [`PREP_KERNEL`] then [`CHAIN_KERNEL`] (on by default,
+/// `legion serve --no-gdn-prep` turns it off): read when a graph is built (the node's work
+/// packets) and when it runs.
+static PREP: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether the folded conv's delta rule runs split in two (#1392 part 8, Basalt's
+/// structure: the state-free parts of every chunk first, all chunks at once, then the serial
+/// chain; the same arithmetic in the same order, so the same bits; on by default, `legion serve
+/// --no-gdn-prep` turns it off).
+pub fn set_gdn_prep(on: bool) {
+    PREP.store(on, Ordering::Relaxed);
+}
+
 /// A kernel forced for every launch (`legion gdn-bench --prompt`): a [`Schedule`] discriminant,
 /// or -1 for the schedule rule.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -492,6 +548,10 @@ pub(super) struct Args {
     conv_vc: i32,
     conv_eps: f32,
     conv_scale: f32,
+    work: *mut c_void,
+    seg_c0: i64,
+    seg_c1: i64,
+    seg_chunks: i64,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -519,8 +579,9 @@ mod launch {
 
     use super::{
         AHEAD, AHEAD_CODES_KERNEL, AHEAD_CODES_SMEM, AHEAD_CONV_KERNEL, AHEAD_CONV_SMEM,
-        AHEAD_GN_KERNEL, AHEAD_SMEM, Args, CODES_HEADS, CODES_KERNEL, CODES_SMEM, FORCE, GN_KERNEL,
-        KERNELS, Ran, STAGED, Schedule, staged_for,
+        AHEAD_GN_KERNEL, AHEAD_SMEM, Args, CHAIN_KERNEL, CHAIN_SMEM, CODES_HEADS, CODES_KERNEL,
+        CODES_SMEM, FORCE, GN_KERNEL, KERNELS, PREP, PREP_KERNEL, PREP_SMEM, Ran, STAGED, Schedule,
+        staged_for,
     };
 
     /// `dim3`.
@@ -607,6 +668,8 @@ mod launch {
             AHEAD_GN_KERNEL => AHEAD_SMEM,
             AHEAD_CODES_KERNEL => AHEAD_CODES_SMEM,
             AHEAD_CONV_KERNEL => AHEAD_CONV_SMEM,
+            PREP_KERNEL => PREP_SMEM,
+            CHAIN_KERNEL => CHAIN_SMEM,
             _ => s.smem(),
         }
     }
@@ -659,7 +722,8 @@ mod launch {
     /// scales and zeroed slots) [`CODES_KERNEL`] where its grid is co-resident: at most
     /// [`CODES_HEADS`] heads, one CTA an SM; their gdn_ahead forms where [`AHEAD`] is on.
     /// With `conv` (`a`'s q, k and v the conv's raw input, [`super::gdn_mma_gn_conv`]) always
-    /// [`AHEAD_CONV_KERNEL`] on whole heads: nothing else reads those rows. Returns which ran.
+    /// [`AHEAD_CONV_KERNEL`] on whole heads (nothing else reads those rows), or with `a`'s work
+    /// packets and [`PREP`] on [`PREP_KERNEL`] then [`CHAIN_KERNEL`]. Returns which ran.
     pub(super) fn run(
         a: &mut Args,
         stream: *mut c_void,
@@ -675,6 +739,31 @@ mod launch {
                 return Err(
                     "gdn_mma: the folded conv needs aligned rows and the norm's rows".into(),
                 );
+            }
+            if !a.work.is_null()
+                && PREP.load(Ordering::Relaxed)
+                && opt_in(dev, s, PREP_KERNEL)
+                && opt_in(dev, s, CHAIN_KERNEL)
+            {
+                let chunks = (a.n_tokens + 15) / 16;
+                #[cfg(test)]
+                let part = super::PREP_PART.load(Ordering::Relaxed);
+                #[cfg(not(test))]
+                let part = 0;
+                let mut c0 = 0;
+                while c0 < chunks {
+                    a.seg_c0 = c0;
+                    a.seg_c1 = (c0 + a.seg_chunks).min(chunks);
+                    if part != 2 {
+                        let grid = (a.seg_c1 - c0) * a.h_k;
+                        launch_grid(a, stream, PREP_KERNEL, grid as u32)?;
+                    }
+                    if part != 1 {
+                        launch_grid(a, stream, CHAIN_KERNEL, a.h as u32)?;
+                    }
+                    c0 = a.seg_c1;
+                }
+                return Ok(Ran::Norm);
             }
             if !opt_in(dev, s, k) {
                 return Err(format!(
@@ -737,14 +826,32 @@ mod launch {
     /// Launches kernel `k` of the table on `a` with schedule `s`'s grid, block and the kernel's
     /// shared memory (opted in already).
     fn launch(a: &mut Args, stream: *mut c_void, s: Schedule, k: usize) -> Result<(), String> {
+        launch_with(a, stream, s, k, s.grid(a.h, a.n_seqs) as u32, s.warps())
+    }
+
+    /// Launches [`PREP_KERNEL`] or [`CHAIN_KERNEL`] on `a`: `grid` CTAs of 16 warps.
+    fn launch_grid(a: &mut Args, stream: *mut c_void, k: usize, grid: u32) -> Result<(), String> {
+        launch_with(a, stream, Schedule::WideTwo, k, grid, 16)
+    }
+
+    /// Launches kernel `k` of the table on `a`: `grid` CTAs of `warps` warps, the kernel's shared
+    /// memory (opted in already).
+    fn launch_with(
+        a: &mut Args,
+        stream: *mut c_void,
+        s: Schedule,
+        k: usize,
+        grid: u32,
+        warps: u32,
+    ) -> Result<(), String> {
         let grid = Dim3 {
-            x: s.grid(a.h, a.n_seqs) as u32,
+            x: grid,
             y: 1,
             z: 1,
         };
         let block = Dim3 {
             x: 32,
-            y: s.warps(),
+            y: warps,
             z: 1,
         };
         #[cfg(test)]
@@ -787,6 +894,11 @@ static CODES_RAN: AtomicI8 = AtomicI8::new(-1);
 /// tests' check of which kernel a case ran.
 #[cfg(all(test, feature = "cuda"))]
 static LAST_KERNEL: AtomicI8 = AtomicI8::new(-1);
+
+/// The microbench's split of a [`PREP_KERNEL`] node's launch: 0 both kernels, 1 the prep only, 2
+/// the chain only (on the packets an earlier run left).
+#[cfg(all(test, feature = "cuda"))]
+static PREP_PART: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
@@ -872,6 +984,10 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             conv_vc: 0,
             conv_eps: 0.0,
             conv_scale: 0.0,
+            work: std::ptr::null_mut(),
+            seg_c0: 0,
+            seg_c1: 0,
+            seg_chunks: 0,
         };
         let ran = launch::run(&mut a, stream, gn.is_some(), codes.is_some(), false)?;
         #[cfg(test)]
@@ -935,6 +1051,16 @@ unsafe fn cuda_gdn_mma_conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
         let (rows, half) = (nt + s_v, (nt + 1) / 2);
         let width = (s_v * h) as usize;
         let x_ld = (x.nb[1] / 4) as i64;
+        let work_at = (rows + half + conv_hist_rows(x.ne[0], s_v * h)) as usize * width;
+        // The node's work packets, where it was built with them (`PREP` on then): room for
+        // `seg` chunks.
+        let room = (dst.ne[1] as usize * width).saturating_sub(work_at) * 4;
+        let seg = (room / prep_work_bytes(n_k, h, 1)) as i64;
+        let work = if seg > 0 {
+            out.add(work_at).cast::<c_void>()
+        } else {
+            std::ptr::null_mut()
+        };
         let mut a = Args {
             q: x.data as *const f32,
             k: (x.data as *const f32).add((HEAD * n_k) as usize),
@@ -977,6 +1103,10 @@ unsafe fn cuda_gdn_mma_conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             conv_eps: f32::from_bits(params[5] as u32),
             // delta_prep's scale: 1 / sqrt(head_k).
             conv_scale: 1.0 / (HEAD as f32).sqrt(),
+            work,
+            seg_c0: 0,
+            seg_c1: 0,
+            seg_chunks: seg,
         };
         launch::run(&mut a, stream, true, false, true).map(|_| ())
     }
@@ -1070,13 +1200,21 @@ pub(super) fn gdn_mma_gn_conv<'a>(
     let [s_v, h, nt, _] = v.ne();
     let c = x.ne()[0];
     let width = s_v * h;
-    // F32 rows: the tokens', the states', the BF16 rows two to a row, then the history.
+    // F32 rows: the tokens', the states', the BF16 rows two to a row, the history, then with
+    // `PREP` on the work packets.
     let (rows, half) = (nt + s_v, (nt + 1) / 2);
     let hist = (CONV_TAPS - 1) * c;
+    let work = if PREP.load(Ordering::Relaxed) {
+        let row = 4 * width as usize;
+        let seg = SEG_CHUNKS.load(Ordering::Relaxed).min((nt + 15) / 16);
+        prep_work_bytes(q.ne()[1], h, seg).div_ceil(row) as i64
+    } else {
+        0
+    };
     let out = ctx.external_with(
         &GDN_MMA,
         types::F32,
-        [width, rows + half + (hist + width - 1) / width, 1, 1],
+        [width, rows + half + conv_hist_rows(c, width) + work, 1, 1],
         &[x, conv_w, v, g, beta, state, z, norm_w, conv_state],
         &[
             0,
@@ -1102,6 +1240,12 @@ pub(super) fn gdn_mma_gn_conv<'a>(
         (rows + half) as usize * width as usize * es,
     );
     (out, ctx.view_2d(bf, [width, nt], bf.nb()[1], 0), history)
+}
+
+/// The rows of `width` F32 values a [`gdn_mma_gn_conv`] node keeps for the conv's next history
+/// of `c` channels.
+fn conv_hist_rows(c: i64, width: i64) -> i64 {
+    ((CONV_TAPS - 1) * c + width - 1) / width
 }
 
 /// Whether `node` is a [`gdn_mma_gn_conv`] node.

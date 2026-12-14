@@ -85,6 +85,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// arithmetic, so the same bits; one pass over the rows less). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_conv_fold: bool,
+    /// CUDA, a Basalt pack's gated DeltaNet layers, prompt steps with the conv folded in: the
+    /// delta rule as one kernel a head, instead of the default, where a first kernel makes every
+    /// chunk's parts that do not read the state (the conv, the q and k norms, the gates' decays
+    /// and the chunk's triangular solve) for all chunks at once and a second runs the chunks'
+    /// serial chain from them (the same arithmetic, so the same bits). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_gdn_prep: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -1774,6 +1781,7 @@ impl SwitchArgs {
             gdn_staged: self.gdn_prompt_ggml.then_some(false),
             gdn_ahead: self.no_gdn_ahead.then_some(false),
             gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
+            gdn_prep: self.no_gdn_prep.then_some(false),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),

@@ -127,11 +127,24 @@ struct legion_gdn_mma_args {
     int32_t       conv_vc;
     float         conv_eps;
     float         conv_scale;
+
+    // gdn_prep and gdn_chain (#1392 part 8, the CONV form split in two), launched in turn for each
+    // segment of chunks seg_c0 .. seg_c1 - 1: gdn_prep writes the segment's packets here (room for
+    // seg_chunks chunks, prep_qk and prep_ctl), gdn_chain reads them, the state from `state` for
+    // the first segment, else from state_out, where the segment before left it. A segment's
+    // packets stay in L2 between the two. Unused by the other kernels.
+    void *        work;
+    int64_t       seg_c0;
+    int64_t       seg_c1;
+    int64_t       seg_chunks;
 };
 
 }  // extern "C"
 
-static_assert(sizeof(legion_gdn_mma_args) == 296 && offsetof(legion_gdn_mma_args, conv_w) == 256 &&
+static_assert(sizeof(legion_gdn_mma_args) == 328 && offsetof(legion_gdn_mma_args, work) == 296 &&
+                  offsetof(legion_gdn_mma_args, seg_chunks) == 320,
+              "gdn_mma.rs's Args has this layout (the work packets)");
+static_assert(offsetof(legion_gdn_mma_args, conv_w) == 256 &&
                   offsetof(legion_gdn_mma_args, conv_kc) == 280 && offsetof(legion_gdn_mma_args, conv_scale) == 292,
               "gdn_mma.rs's Args has this layout (the conv's fields)");
 static_assert(offsetof(legion_gdn_mma_args, H) == 64 &&
@@ -2021,6 +2034,491 @@ static __global__ __launch_bounds__(512, 1) void gdn_ahead(legion_gdn_mma_args a
 #endif  // LEGION_GDN_MMA_AVAILABLE
 }
 
+// gdn_prep and gdn_chain (#1392 part 8): gdn_ahead's CONV form split in two kernels, the
+// structure of Basalt's prompt-path delta rule (github.com/jesdga95/basalt,
+// src/kernels/cuda/gdn_prompt.cu, MIT, Jesus Gulfo: gdn_prepare_kernel, then gdn_chunk_kernel
+// streaming its packets; Basalt adapted it from Infernix and ninfer, Apache-2.0). gdn_ahead keeps
+// the conv, the q/k norms, the Gram and P products and the 16-step forward substitution on every
+// chunk's serial chain, though none of them reads the state. gdn_prep does them for all chunks at
+// once (a CTA per chunk and key head) and writes them as packets: per chunk and key head the q
+// and k matrices (prep_qk: the bytes gdn_ahead's shared q and k hold), per chunk and value head
+// P, the inverse, the gates' prefix and beta (prep_control). gdn_chain (a CTA per value head)
+// copies them two chunks deep and keeps the state-dependent work only: the v conv at each warp's
+// own columns, Q S and K S, the solve, the outputs, the gated norm and the state update.
+// The same expressions in the same order as gdn_ahead<false, true>, so the same bits.
+struct prep_control {
+    matrix<16, 16> p, inverse;
+    float          prefix[16], beta[16];
+};
+
+static_assert(sizeof(prep_control) == 2176 && sizeof(prep_control) % 16 == 0, "gdn_mma.rs's PREP_CONTROL");
+
+// The q and k matrices, one after the other (prep_shared and chain_stage keep them so).
+constexpr int PREP_QK = 2 * (int) sizeof(matrix<16, D>);
+static_assert(PREP_QK == 16384, "gdn_mma.rs's PREP_QK");
+
+// The work buffer (legion_gdn_mma_args::work): seg_chunks * H_k q/k packets, chunk-major, then
+// seg_chunks * H control packets, chunk-major; chunk seg_c0 first.
+static __device__ __forceinline__ char * prep_qk(const legion_gdn_mma_args & a, int64_t chunk, int64_t hk) {
+    return static_cast<char *>(a.work) + ((chunk - a.seg_c0) * a.H_k + hk) * PREP_QK;
+}
+
+static __device__ __forceinline__ char * prep_ctl(const legion_gdn_mma_args & a, int64_t chunk, int64_t h) {
+    return static_cast<char *>(a.work) + a.seg_chunks * a.H_k * PREP_QK +
+           ((chunk - a.seg_c0) * a.H + h) * (int64_t) sizeof(prep_control);
+}
+
+struct alignas(128) prep_shared {
+    matrix<16, D> q, k;
+    prep_control  c;
+    float         lower[16 * 16];
+
+    static __device__ __forceinline__ int lower_index(int r, int c) { return r * 16 + c; }
+};
+
+// gdn_mma.rs's PREP_SMEM.
+static_assert(sizeof(prep_shared) == 19584, "gdn_mma.rs's PREP_SMEM");
+
+// CTA (chunk, key head hk), 16 warps: gdn_ahead's convert step for the chunk (warp t token t: the
+// q and k conv, SiLU and norms, read straight from the rows or the conv state), its Gram and P
+// products once, then for each value head hk + H_k i the prefix, beta, the decayed and gated
+// products and the inverse (warp w row w; a row's substitution is the same whichever warp runs
+// it).
+static __global__ __launch_bounds__(512, 2) void gdn_prep(legion_gdn_mma_args a) {
+#ifdef LEGION_GDN_MMA_AVAILABLE
+    constexpr int C       = 16;
+    constexpr int N       = 8;
+    constexpr int THREADS = 512;
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto &        s    = *reinterpret_cast<prep_shared *>(bytes);
+    const int     lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
+    const int64_t hk    = blockIdx.x % a.H_k;
+    const int64_t chunk = a.seg_c0 + blockIdx.x / a.H_k;
+    const int64_t t0    = chunk * C;
+    const int     valid = min((int64_t) C, a.n_tokens - t0);
+    const int64_t qoff  = hk * a.sq1;
+    {
+        const int     t       = warp;
+        const int64_t ch[2]   = { qoff, a.conv_kc + qoff };
+        const float * rows[2] = { a.q + qoff, a.k + qoff };
+        float         y[2][4];
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int c = 32 * j + lane;
+                float     win[conv_math::MAX_D], w[conv_math::MAX_D];
+#pragma unroll
+                for (int k = 0; k < conv_math::MAX_D; k++) {
+                    if (k < CONV_TAPS) {
+                        // Input t0 + t + k of [conv_state | rows] (gdn_ahead's row t + k).
+                        const int64_t tok = t0 + t + k - (CONV_TAPS - 1);
+                        win[k]            = tok < 0 ? a.conv_state[(t0 + t + k) + (CONV_TAPS - 1) * (ch[m] + c)] :
+                                                      (tok < a.n_tokens ? rows[m][tok * a.sq2 + c] : 0.0f);
+                        w[k]              = a.conv_w[k + CONV_TAPS * (ch[m] + c)];
+                    } else {
+                        win[k] = 0.0f;
+                        w[k]   = 0.0f;
+                    }
+                }
+                y[m][j] = conv_math::silu_dot(win, w, CONV_TAPS);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+            float sum[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float tmp = conv_math::square(y[m][j]);
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    tmp += __shfl_xor_sync(0xffffffff, tmp, offset, 32);
+                }
+                sum[j] = tmp;
+            }
+            const float tot = (sum[0] + sum[2]) + (sum[1] + sum[3]);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int   c = 32 * j + lane;
+                const float x =
+                    t < valid ? conv_math::normed(y[m][j], tot, a.head_v, a.conv_eps, a.conv_scale) : 0.0f;
+                if (m == 0) {
+                    s.q.store(t, c, x * a.scale);
+                } else {
+                    s.k.store(t, c, x);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    {
+        const uint4 * src = reinterpret_cast<const uint4 *>(&s.q);
+        uint4 *       dst = reinterpret_cast<uint4 *>(prep_qk(a, chunk, hk));
+        for (int i = tid; i < PREP_QK / 16; i += THREADS) {
+            dst[i] = src[i];
+        }
+    }
+    // K K^T (warps 0 and 1) and Q K^T (warps 2 and 3), before the decays: gdn_ahead's tiles.
+    const bool gram = warp < 2;
+    const int  tc   = (warp % 2) * N;
+    acc        x;
+    if (warp < 4) {
+        if (gram) {
+            product<D>(x, s.k, s.k, 0, tc);
+        } else {
+            product<D>(x, s.q, s.k, 0, tc);
+        }
+    }
+    for (int64_t h = hk; h < a.H; h += a.H_k) {
+        const int64_t goff = h * a.sb1;
+        if (warp == 0) {
+            float carry = 0.f;
+            for (int base = 0; base < C; base += 32) {
+                const int     t    = base + lane;
+                const int64_t tt   = t < valid ? t0 + t : 0;
+                float         g    = t < valid ? a.g[goff + tt * a.sb2] : 0.f;
+                const float   beta = t < valid ? a.beta[goff + tt * a.sb2] : 0.f;
+#pragma unroll
+                for (int offset = 1; offset < 32; offset *= 2) {
+                    const float previous = __shfl_up_sync(0xffffffff, g, offset, 32);
+                    if (lane >= offset) {
+                        g += previous;
+                    }
+                }
+                g += carry;
+                if (t < C) {
+                    s.c.prefix[t] = g;
+                    s.c.beta[t]   = beta;
+                }
+                carry = __shfl_sync(0xffffffff, g, 31, 32);
+            }
+        }
+        __syncthreads();
+        if (warp < 4) {
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int   rr = acc::get_i(i), cc = tc + acc::get_j(i);
+                const float v  = rr < valid && cc <= rr ? x.x[i] * expf(s.c.prefix[rr] - s.c.prefix[cc]) : 0.f;
+                if (gram) {
+                    if (cc < rr) {
+                        s.lower[s.lower_index(rr, cc)] = v * s.c.beta[rr];
+                    }
+                } else {
+                    s.c.p.store(rr, cc, v);
+                }
+            }
+        }
+        __syncthreads();
+        {
+            const int row = warp;
+            float     xr;
+            {
+                const int col = lane;
+                xr            = col == row ? 1.f : (col < row ? -s.lower[s.lower_index(row, col)] : 0.f);
+            }
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = __shfl_sync(0xffffffff, xr, pivot, 32);
+                if (lane < pivot) {
+                    xr -= xp * s.lower[s.lower_index(pivot, lane)];
+                }
+            }
+            if (lane < C) {
+                s.c.inverse.store(row, lane, xr);
+            }
+        }
+        __syncthreads();
+        {
+            const uint4 * src = reinterpret_cast<const uint4 *>(&s.c);
+            uint4 *       dst = reinterpret_cast<uint4 *>(prep_ctl(a, chunk, h));
+            if (tid < (int) sizeof(prep_control) / 16) {
+                dst[tid] = src[tid];
+            }
+        }
+        // The packet's copy reads s.c before the next head writes it.
+        __syncthreads();
+    }
+#else
+    (void) a;
+    __trap();  // gdn_mma.rs launches it on compute capability 8.0+ only
+#endif  // LEGION_GDN_MMA_AVAILABLE
+}
+
+// One stage of gdn_chain's ring: the chunk's packets (the q/k packet's bytes as q and k, the
+// control packet's as c), its raw v rows with the 3 inputs before it (row r: input t0 + r of
+// [conv_state | rows]; rows 0-15 then take the chunk's outputs) and its z rows.
+struct alignas(128) chain_stage {
+    matrix<16, D> q, k;
+    prep_control  c;
+    float         v_in[CONV_ROWS * D];
+    float         z_in[16 * D];
+};
+
+// Two stages, delta and solved (each warp its own columns) and the v conv's taps.
+struct alignas(128) chain_shared {
+    chain_stage   st[2];
+    matrix<16, D> delta, solved;
+    float         w[CONV_TAPS][D];
+};
+
+// gdn_mma.rs's CHAIN_SMEM.
+static_assert(sizeof(chain_stage) == 36480 && sizeof(chain_shared) == 91392, "gdn_mma.rs's CHAIN_SMEM");
+
+// CTA (value head h), 16 warps, warp w the state's columns 8 w .. 8 w + 7 (gdn_ahead's). A chunk:
+// its copies were issued a chunk ahead; after the top barrier every warp does its own columns'
+// v conv (at its accumulators' positions), Q S and K S, delta, the solve and the outputs, then
+// (a barrier: a token's norm reads every warp's columns) warp t token t's gated norm, then its
+// columns' delta and state update.
+static __global__ __launch_bounds__(512, 1) void gdn_chain(legion_gdn_mma_args a) {
+#ifdef LEGION_GDN_MMA_AVAILABLE
+    constexpr int C       = 16;
+    constexpr int N       = 8;
+    constexpr int THREADS = 512;
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto &        s    = *reinterpret_cast<chain_shared *>(bytes);
+    const int     lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
+    const int     h    = blockIdx.x;
+    const int64_t hk   = h % a.H_k;
+    const int64_t soff = (int64_t) h * D * D;
+    const int64_t qoff = hk * a.sq1;
+    const int64_t voff = h * a.sv1;
+    const int64_t c0 = a.seg_c0, c1 = a.seg_c1;
+    const int     c      = warp * N;
+    {
+        const int64_t ch[3] = { qoff, a.conv_kc + qoff, a.conv_vc + voff };
+        for (int i = tid; i < CONV_TAPS * D; i += THREADS) {
+            const int k = i / D, cc = i % D;
+            s.w[k][cc]  = a.conv_w[k + CONV_TAPS * (ch[2] + cc)];
+        }
+        // The next step's conv state, as gdn_ahead writes it.
+        const float * rows[3] = { a.q + qoff, a.k + qoff, a.v + voff };
+        for (int i = tid; i < 3 * (CONV_TAPS - 1) * D && c0 == 0; i += THREADS) {
+            const int m = i / ((CONV_TAPS - 1) * D), j = (i / D) % (CONV_TAPS - 1), cc = i % D;
+            if (m == 2 || h < a.H_k) {
+                const int64_t tok = a.n_tokens - (CONV_TAPS - 1) + j;
+                a.conv_hist[j + (CONV_TAPS - 1) * (ch[m] + cc)] = rows[m][tok * (m == 2 ? a.sv2 : a.sq2) + cc];
+            }
+        }
+    }
+    // The state: the call's for the first segment, else the one the segment before left.
+    const float * state0 = c0 == 0 ? a.state : a.state_out;
+    acc           state[D / 16];
+#pragma unroll
+    for (int kb = 0; kb < D / 16; ++kb) {
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            state[kb].x[i] = state0[soff + (c + acc::get_j(i)) * D + 16 * kb + acc::get_i(i)];
+        }
+    }
+    // The copies of chunk cc into stage b, one group.
+    auto issue = [&](int b, int64_t cc) {
+        chain_stage & st = s.st[b];
+        const int64_t t0 = cc * C;
+        {
+            const float * src = reinterpret_cast<const float *>(prep_qk(a, cc, hk));
+            float *       dst = reinterpret_cast<float *>(&st.q);
+            for (int i = tid; i < PREP_QK / 16; i += THREADS) {
+                cp_async16(dst + 4 * i, src + 4 * i, true);
+            }
+        }
+        if (tid < (int) sizeof(prep_control) / 16) {
+            const float * src = reinterpret_cast<const float *>(prep_ctl(a, cc, h));
+            cp_async16(reinterpret_cast<float *>(&st.c) + 4 * tid, src + 4 * tid, true);
+        }
+        for (int i = tid; i < CONV_ROWS * (D / 4); i += THREADS) {
+            const int     r = i / (D / 4), d = 4 * (i % (D / 4));
+            float *       dst = st.v_in + r * D + d;
+            const int64_t tok = t0 + r - (CONV_TAPS - 1);
+            if (tok >= 0) {
+                const bool    ok = tok < a.n_tokens;
+                const int64_t tt = ok ? tok : 0;
+                cp_async16(dst, a.v + voff + tt * a.sv2 + d, ok);
+            } else {
+                const int64_t c0 = a.conv_vc + voff + d;
+                const int     j  = (int) (t0 + r);
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    dst[e] = a.conv_state[j + (CONV_TAPS - 1) * (c0 + e)];
+                }
+            }
+        }
+        {
+            const int     d  = 4 * lane;
+            const bool    ok = t0 + warp < a.n_tokens;
+            const int64_t tt = ok ? t0 + warp : 0;
+            cp_async16(st.z_in + warp * D + d, a.z + tt * a.z_ld + h * D + d, ok);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    issue(0, c0);
+    for (int64_t chunk = c0; chunk < c1; ++chunk) {
+        const int     buf   = (int) ((chunk - c0) & 1);
+        const int64_t t0    = chunk * C;
+        const int     valid = min((int64_t) C, a.n_tokens - t0);
+        chain_stage & st    = s.st[buf];
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        // The chunk's copies in place for every warp, and the chunk before's norm and state
+        // update done with the other stage.
+        __syncthreads();
+        if (chunk + 1 < c1) {
+            issue(buf ^ 1, chunk + 1);
+        }
+        // The v conv at this lane's accumulator positions (gdn_ahead's vc values; zeros past the
+        // end, as its delta step reads them).
+        float vv[acc::ne];
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            const int t = acc::get_i(i), v = c + acc::get_j(i);
+            float     win[conv_math::MAX_D], w[conv_math::MAX_D];
+#pragma unroll
+            for (int k = 0; k < conv_math::MAX_D; k++) {
+                win[k] = k < CONV_TAPS ? st.v_in[(t + k) * D + v] : 0.0f;
+                w[k]   = k < CONV_TAPS ? s.w[k][v] : 0.0f;
+            }
+            const float y = conv_math::silu_dot(win, w, CONV_TAPS);
+            vv[i]         = t < valid ? y : 0.f;
+        }
+        // delta = beta * (v - decay * K S), base output = decay * Q S, the warp's columns.
+        acc base_output;
+        {
+            acc qs, ks;
+#pragma unroll
+            for (int kb = 0; kb < D / 16; ++kb) {
+                const auto qh = load<a_tile, false>(st.q, 0, 16 * kb, false);
+                const auto ql = load<a_tile, false>(st.q, 0, 16 * kb, true);
+                const auto kh = load<a_tile, false>(st.k, 0, 16 * kb, false);
+                const auto kl = load<a_tile, false>(st.k, 0, 16 * kb, true);
+                b_tile     bh, bl;
+                state_b(state[kb], bh, bl);
+                mma::mma(qs, ql, bh);
+                mma::mma(qs, qh, bl);
+                mma::mma(qs, qh, bh);
+                mma::mma(ks, kl, bh);
+                mma::mma(ks, kh, bl);
+                mma::mma(ks, kh, bh);
+            }
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int   t = acc::get_i(i), v = c + acc::get_j(i);
+                const float decay = expf(st.c.prefix[t]);
+                s.delta.store(t, v, st.c.beta[t] * (vv[i] - decay * ks.x[i]));
+                base_output.x[i] = decay * qs.x[i];
+            }
+        }
+        __syncwarp();
+        // solved = inverse * delta
+        {
+            const auto ih = load<a_tile, false>(st.c.inverse, 0, 0, false);
+            const auto il = load<a_tile, false>(st.c.inverse, 0, 0, true);
+            const auto bh = load<b_tile, true>(s.delta, c, 0, false);
+            const auto bl = load<b_tile, true>(s.delta, c, 0, true);
+            acc        x;
+            mma::mma(x, il, bh);
+            mma::mma(x, ih, bl);
+            mma::mma(x, ih, bh);
+            store(s.solved, x, 0, c);
+        }
+        __syncwarp();
+        // out = base output + P * solved, into the stage's v rows (the warp's columns; its conv
+        // read them above).
+        {
+            const auto ph = load<a_tile, false>(st.c.p, 0, 0, false);
+            const auto pl = load<a_tile, false>(st.c.p, 0, 0, true);
+            const auto bh = load<b_tile, true>(s.solved, c, 0, false);
+            const auto bl = load<b_tile, true>(s.solved, c, 0, true);
+            acc        x;
+            mma::mma(x, pl, bh);
+            mma::mma(x, ph, bl);
+            mma::mma(x, ph, bh);
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int t = acc::get_i(i), v = c + acc::get_j(i);
+                // Never merged into a multiply-add with base_output's product (gdn_split's).
+                st.v_in[t * D + v] = __fadd_rn(base_output.x[i], x.x[i]);
+            }
+        }
+        // Every warp's outputs in place.
+        __syncthreads();
+        {
+            const int t = warp;
+            if (t < valid) {
+                const float * o = st.v_in + t * D;
+                const float * z = st.z_in + t * D;
+                float         x[4], sum[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    x[j] = o[32 * j + lane];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    float tmp = 0.0f;
+                    tmp += x[j] * x[j];
+#pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        tmp += __shfl_xor_sync(0xffffffff, tmp, offset, 32);
+                    }
+                    sum[j] = tmp;
+                }
+                const float   tot   = (sum[0] + sum[2]) + (sum[1] + sum[3]);
+                const float   mean  = tot / a.head_v;
+                const float   scale = rsqrtf(mean + a.eps);
+                const int64_t row   = (t0 + t) * a.H * D + h * D;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const float         zv = z[32 * j + lane];
+                    const float         y  = scale * x[j] * a.norm_w[32 * j + lane];
+                    const float         g  = a.silu ? zv / (1.0f + expf(-zv)) : 1.0f / (1.0f + expf(-zv));
+                    const __nv_bfloat16 b  = __float2bfloat16(y * g);
+                    if (a.f32_out == 2) {
+                        __stcs(a.dst + row + 32 * j + lane, x[j]);
+                    } else if (a.f32_out) {
+                        __stcs(a.dst + row + 32 * j + lane, y * g);
+                    } else {
+                        __stcs((__nv_bfloat16 *) a.gout + row + 32 * j + lane, b);
+                    }
+                }
+            }
+        }
+        // delta = solved * decay to chunk end, the warp's columns (gdn_single's values).
+        const float end = st.c.prefix[valid - 1];
+#pragma unroll
+        for (int e = lane; e < C * N; e += 32) {
+            const int   t = e / N, v = c + e % N, j = s.solved.index(t, v);
+            const float x = __bfloat162float(s.solved.hi[j]) + __bfloat162float(s.solved.lo[j]);
+            s.delta.store(t, v, x * expf(end - st.c.prefix[t]));
+        }
+        __syncwarp();
+        // S = decay(chunk) * S + K^T * delta
+        const float decay = expf(end);
+        const auto  dh    = load<b_tile, true>(s.delta, c, 0, false);
+        const auto  dl    = load<b_tile, true>(s.delta, c, 0, true);
+#pragma unroll
+        for (int kb = 0; kb < D / 16; ++kb) {
+            const auto kh = load<a_tile, true>(st.k, 16 * kb, 0, false);
+            const auto kl = load<a_tile, true>(st.k, 16 * kb, 0, true);
+            acc &      x  = state[kb];
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                x.x[i] *= decay;
+            }
+            mma::mma(x, kl, dh);
+            mma::mma(x, kh, dl);
+            mma::mma(x, kh, dh);
+        }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+#pragma unroll
+    for (int kb = 0; kb < D / 16; ++kb) {
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            a.state_out[soff + (c + acc::get_j(i)) * D + 16 * kb + acc::get_i(i)] = state[kb].x[i];
+        }
+    }
+#else
+    (void) a;
+    __trap();  // gdn_mma.rs launches it on compute capability 8.0+ only
+#endif  // LEGION_GDN_MMA_AVAILABLE
+}
+
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel, in
@@ -2028,10 +2526,11 @@ static __global__ __launch_bounds__(512, 1) void gdn_ahead(legion_gdn_mma_args a
 // heads, whole heads staged, then the split kernels (two CTAs a head, 16 warps a head, 8 warps
 // a head, 16 warps a head with two input buffers), and last the latter with the gated output
 // norm (GN, #1176 round 44), and that writing the FP8 codes (CODES, #1183), then gdn_ahead's
-// two forms of those (#1183), and last gdn_ahead's rows form with the conv folded in (#1392
-// part 4). They sit in an anonymous namespace: with relocatable device code the device link
-// left extern "C" kernels out of the linked image.
-extern "C" const void * const legion_gdn_mma_kernels[13] = {
+// two forms of those (#1183), gdn_ahead's rows form with the conv folded in (#1392 part 4), and
+// last that form split in two, gdn_prep and gdn_chain (#1392 part 8). They sit in an anonymous
+// namespace: with relocatable device code the device link left extern "C" kernels out of the
+// linked image.
+extern "C" const void * const legion_gdn_mma_kernels[15] = {
     reinterpret_cast<const void *>(&gdn_single<16, 32, 1>),
     reinterpret_cast<const void *>(&gdn_single<16, 32, 2>),
     reinterpret_cast<const void *>(&gdn_single<16, 128>),
@@ -2045,4 +2544,6 @@ extern "C" const void * const legion_gdn_mma_kernels[13] = {
     reinterpret_cast<const void *>(&gdn_ahead<false>),
     reinterpret_cast<const void *>(&gdn_ahead<true>),
     reinterpret_cast<const void *>(&gdn_ahead<false, true>),
+    reinterpret_cast<const void *>(&gdn_prep),
+    reinterpret_cast<const void *>(&gdn_chain),
 };

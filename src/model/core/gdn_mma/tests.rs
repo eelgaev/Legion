@@ -218,6 +218,10 @@ fn staged_needs_aligned_rows() {
         conv_vc: 0,
         conv_eps: 0.0,
         conv_scale: 0.0,
+        work: std::ptr::null_mut(),
+        seg_c0: 0,
+        seg_c1: 0,
+        seg_chunks: 0,
     };
     assert!(args(2048, 128).staged_aligned());
     assert!(!args(2049, 128).staged_aligned());
@@ -278,7 +282,9 @@ fn launch_sizes_match_the_kernels() {
     assert_eq!((Schedule::Wide.warps(), Schedule::Pair.warps()), (16, 8));
     // Two pair CTAs (and the driver's 1 KiB each) fit a GB10 SM's 100 KiB.
     assert!(2 * (Schedule::Pair.smem() + 1024) <= 100 * 1024);
-    assert_eq!(std::mem::size_of::<Args>(), 296);
+    assert_eq!(std::mem::size_of::<Args>(), 328);
+    assert_eq!(std::mem::offset_of!(Args, work), 296);
+    assert_eq!(std::mem::offset_of!(Args, seg_chunks), 320);
     assert_eq!(std::mem::offset_of!(Args, conv_w), 256);
     assert_eq!(std::mem::offset_of!(Args, conv_kc), 280);
     assert_eq!(std::mem::offset_of!(Args, conv_scale), 292);
@@ -306,6 +312,27 @@ fn launch_sizes_match_the_kernels() {
     // gdn_ahead's CONV form (`ahead_conv_shared`), one CTA (and the driver's 1 KiB) an SM.
     assert_eq!(AHEAD_CONV_SMEM, 96000);
     assert!(AHEAD_CONV_SMEM <= 99 * 1024);
+    // Its split form: `prep_shared`, `chain_shared` and the packets (`PREP_QK`, `prep_control`).
+    assert_eq!(
+        (PREP_KERNEL, CHAIN_KERNEL),
+        (AHEAD_CONV_KERNEL + 1, AHEAD_CONV_KERNEL + 2)
+    );
+    assert_eq!((PREP_QK, PREP_CONTROL), (16384, 2176));
+    assert_eq!((PREP_SMEM, CHAIN_SMEM), (19584, 91392));
+    assert!(CHAIN_SMEM <= 99 * 1024);
+    // A segment of 16 chunks at a Basalt pack's 16 key and 32 value heads: 16 q/k and 32 control
+    // packets a chunk, 5.3 MB (a GB10's L2 keeps them from the prep to the chain).
+    assert_eq!(prep_work_bytes(16, 32, 16), 16 * (16 * 16384 + 32 * 2176));
+    assert_eq!(prep_work_bytes(16, 32, 16), 5_308_416);
+    assert_eq!(prep_work_bytes(8, 24, 19), 19 * (8 * 16384 + 24 * 2176));
+    assert_eq!(SEG_CHUNKS.load(Ordering::Relaxed), 16);
+}
+
+/// The split folded delta rule on by default.
+#[test]
+fn prep_is_on_by_default() {
+    let _lock = lock();
+    assert!(PREP.load(Ordering::Relaxed));
 }
 
 /// `gdn_ahead` on by default.
@@ -918,9 +945,22 @@ enum ConvNorm {
 /// and a [`gdn_mma_gn`] node over its output, the unfolded chain, with the norm `norm` on both:
 /// the bytes a reader reads (the tokens' F32 rows or the BF16 rows), the final states and the
 /// conv's next history, bit for bit, on `gpu`. A non-zero conv state and delta-rule state.
+/// #1392 part 8: once for each [`set_gdn_prep`] switch in `plan` (the folded node, built with
+/// its work packets, on [`PREP_KERNEL`] and [`CHAIN_KERNEL`] or on [`AHEAD_CONV_KERNEL`]); with
+/// `reps` > 0 no check, each entry's mean time of `reps` runs of the whole graph (the unfolded
+/// chain and the folded node) instead, `part` the [`PREP_PART`] of the split entries.
 #[cfg(feature = "cuda")]
-fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm) {
+fn conv_case(
+    gpu: &mut Backend,
+    (n_k, n_v, nt): (i64, i64, i64),
+    norm: ConvNorm,
+    plan: &[bool],
+    (reps, part): (usize, u8),
+) -> Vec<f64> {
     use super::super::fused;
+    let _keep = KeepPrep;
+    set_gdn_prep(true);
+    let seg = SEG_CHUNKS.load(Ordering::Relaxed);
     let s = HEAD;
     let row = 2 * s * n_k + s * n_v;
     let ctx = Context::new(64, 64);
@@ -1041,41 +1081,150 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm)
             .map(|v| 1.0 + 0.5 * v)
             .collect::<Vec<_>>(),
     );
-    LAST_KERNEL.store(-1, Ordering::Relaxed);
-    gpu.compute(&graph).unwrap();
-    assert_eq!(LAST_KERNEL.load(Ordering::Relaxed), AHEAD_CONV_KERNEL as i8);
-    let case = (n_k, n_v, nt, norm);
-    for (what, a, b) in [
-        ("rows", want_rows, got_rows),
-        ("states", want_states, got_states),
-        ("history", want_hist, got_hist),
-    ] {
-        let (a, b) = (a.to_f32(), b.to_f32());
-        assert_eq!(a.len(), b.len());
-        let i = a
-            .iter()
-            .zip(&b)
-            .position(|(x, y)| x.to_bits() != y.to_bits());
-        assert_eq!(
-            i.map(|i| (i, a[i], b[i])),
-            None,
-            "{case:?} {what}: (index, unfolded, folded)"
-        );
+    plan.iter()
+        .map(|&on| {
+            set_gdn_prep(on);
+            PREP_PART.store(0, Ordering::Relaxed);
+            let case = (n_k, n_v, nt, norm, on, seg);
+            // Outputs from an earlier entry must not pass for this one's.
+            got.set_bytes_at(0, &vec![0xA5; got.nbytes()]);
+            LAST_KERNEL.store(-1, Ordering::Relaxed);
+            gpu.compute(&graph).unwrap();
+            let kernel = if on { CHAIN_KERNEL } else { AHEAD_CONV_KERNEL };
+            assert_eq!(
+                LAST_KERNEL.load(Ordering::Relaxed),
+                kernel as i8,
+                "{case:?}: the kernel"
+            );
+            if reps > 0 {
+                if on {
+                    PREP_PART.store(part, Ordering::Relaxed);
+                }
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    gpu.compute(&graph).unwrap();
+                }
+                PREP_PART.store(0, Ordering::Relaxed);
+                return t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            }
+            for (what, a, b) in [
+                ("rows", want_rows, got_rows),
+                ("states", want_states, got_states),
+                ("history", want_hist, got_hist),
+            ] {
+                let (a, b) = (a.to_f32(), b.to_f32());
+                assert_eq!(a.len(), b.len());
+                let i = a
+                    .iter()
+                    .zip(&b)
+                    .position(|(x, y)| x.to_bits() != y.to_bits());
+                assert_eq!(
+                    i.map(|i| (i, a[i], b[i])),
+                    None,
+                    "{case:?} {what}: (index, unfolded, folded)"
+                );
+            }
+            0.0
+        })
+        .collect()
+}
+
+/// Restores [`set_gdn_prep`]'s switch (on, the default) and [`PREP_PART`] when dropped.
+#[cfg(feature = "cuda")]
+struct KeepPrep;
+
+#[cfg(feature = "cuda")]
+impl Drop for KeepPrep {
+    fn drop(&mut self) {
+        set_gdn_prep(true);
+        PREP_PART.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Restores [`SEG_CHUNKS`] (16) when dropped.
+#[cfg(feature = "cuda")]
+struct KeepSeg;
+
+#[cfg(feature = "cuda")]
+impl Drop for KeepSeg {
+    fn drop(&mut self) {
+        SEG_CHUNKS.store(16, Ordering::Relaxed);
     }
 }
 
 /// #1392 part 4: the conv folded into `gdn_ahead` against the conv's own op then the delta
 /// rule, bit for bit, at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value) and fewer,
-/// token counts on and off the chunk, each norm form.
+/// token counts on and off the chunk, each norm form; part 8: on one CTA a head and split in
+/// [`PREP_KERNEL`] and [`CHAIN_KERNEL`].
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU of compute capability 12.x"]
 fn cuda_conv_fold_matches_conv_then_delta_rule() {
     let _lock = lock();
+    let _seg = KeepSeg;
     let mut gpu = codes_gpu();
     for c in [(16, 32, 4096), (16, 32, 777), (8, 24, 300), (16, 32, 64)] {
         for norm in [ConvNorm::F32, ConvNorm::Rows, ConvNorm::Off] {
-            conv_case(&mut gpu, c, norm);
+            conv_case(&mut gpu, c, norm, &[false, true], (0, 0));
         }
+    }
+    // Segments of one chunk, of 3 and one segment for the whole call.
+    for seg in [1, 3, 1 << 20] {
+        SEG_CHUNKS.store(seg, Ordering::Relaxed);
+        for c in [(16, 32, 777), (8, 24, 300)] {
+            conv_case(&mut gpu, c, ConvNorm::F32, &[true], (0, 0));
+        }
+    }
+}
+
+/// #1392 part 8's microbench: a prompt step of `nt` tokens at a Basalt pack's Qwen4-35B-A3B
+/// heads (the unfolded chain and the folded node, F32 norm values), the folded node on one CTA
+/// a head (old) and split (new; also its prep kernel alone and its chain alone), the order
+/// alternating each round; prints each one's median and the differences of the medians.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU of compute capability 12.x; a timing"]
+fn cuda_dn_bench() {
+    let _lock = lock();
+    let _seg = KeepSeg;
+    let mut gpu = codes_gpu();
+    for (nt, seg) in [
+        (4096, 8),
+        (4096, 16),
+        (4096, 32),
+        (4096, 64),
+        (4096, 256),
+        (16384, 16),
+    ] {
+        SEG_CHUNKS.store(seg, Ordering::Relaxed);
+        let rounds = 9;
+        let plan: Vec<bool> = (0..rounds).flat_map(|r| [r % 2 == 1, r % 2 == 0]).collect();
+        let median = |ms: &[f64], on: bool| {
+            let mut v: Vec<f64> = plan
+                .iter()
+                .zip(ms)
+                .filter(|(p, _)| **p == on)
+                .map(|(_, m)| *m)
+                .collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let [both, prep, chain] = [0u8, 1, 2].map(|part| {
+            let ms = conv_case(&mut gpu, (16, 32, nt), ConvNorm::F32, &plan, (10, part));
+            (median(&ms, false), median(&ms, true))
+        });
+        println!(
+            "dn 16x32 {nt} tokens, segments of {seg} chunks (graph with the unfolded chain): old \
+             {:.3} ms, new {:.3} ms \
+             (saves {:.3} ms); prep only {:.3} ms (old - prep {:.3}), chain only {:.3} ms (old - \
+             chain {:.3})",
+            both.0,
+            both.1,
+            both.0 - both.1,
+            prep.1,
+            prep.0 - prep.1,
+            chain.1,
+            chain.0 - chain.1,
+        );
     }
 }
