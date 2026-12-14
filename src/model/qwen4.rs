@@ -72,6 +72,7 @@ pub use qsa_attn::PromptKernel;
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
 pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
+pub use qsa_attn::{AttnHalf as QsaAttnHalf, set_attn_half as set_qsa_attn_half};
 #[cfg(test)]
 mod tests;
 pub mod tiny;

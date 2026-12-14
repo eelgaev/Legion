@@ -147,6 +147,12 @@ struct legion_qsa_attn {
     // The positions the step's keys all lie below (#1375; 0: the block table's width): the
     // passes cover that many, so a step one pass covers runs as one (and writes its codes).
     int32_t pass_end;
+    // --qsa-attn-half (#1375; 0: off, the exact bits): attn_gw_kernel at head size 256, where
+    // the launcher picks it, takes p (1), or q and p (2), as one F16 value each (one MMA per
+    // product instead of hi + lo); 3 runs attn_union_kernel there instead (8 tokens' union of
+    // selections per CTA, F16 q and p; at most 8 query heads per kv head, else as 2). Every
+    // other kernel ignores it.
+    int32_t gw_half;
 };
 
 int legion_qsa_pool_mask_launch(const legion_qsa_pool_mask * p, void * stream);
@@ -554,6 +560,7 @@ __device__ __forceinline__ void qrun_unpack(const char * row, int W, __half * ds
 // The GB10 prompt kernels: attn_mma_kernel's bits, two CTAs per SM (attn_gb_kernel,
 // attn_gw_kernel).
 #include "sm80/qsa_attn_gb10.cuh"
+#include "sm80/qsa_attn_union.cuh"
 
 // --qsa-attn-chain on a GPU running attn_mma_kernel: said once per process.
 std::atomic<bool> chain_notice_said{false};
@@ -1597,6 +1604,20 @@ int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
+// launch_gw_variant with --qsa-attn-half's bits (p.gw_half, #1375) added at head size 256.
+template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
+int launch_gw_half(const legion_qsa_attn & p, cudaStream_t st) {
+    if constexpr (HD == 256) {
+        if (p.gw_half == 1) {
+            return launch_gw_variant<HD, VAR | GW_P1, CODES, QN, PASS>(p, st);
+        }
+        if (p.gw_half >= 2) {
+            return launch_gw_variant<HD, VAR | GW_P1 | GW_Q1, CODES, QN, PASS>(p, st);
+        }
+    }
+    return launch_gw_variant<HD, VAR, CODES, QN, PASS>(p, st);
+}
+
 // Whether a prompt launch takes the position passes (#1237): asked for (pass_r and its
 // scratch), on the launcher's own pick, a context of more than one pass, and at least
 // GW_PASS_MIN_CTAS CTAs (each pass is a launch with its own tail; a 301-token step ran 1.3x
@@ -1606,6 +1627,34 @@ inline bool gw_passes(const legion_qsa_attn & p) {
     return p.pass_r > 0 && p.pass_ml != nullptr && p.mma_kernel == 0 && p.gw_cg == 0 &&
            gw_span(p) > p.pass_r &&
            (long long) p.grid[0] * p.grid[1] >= GW_PASS_MIN_CTAS;
+}
+
+// --qsa-attn-half union (p.gw_half 3, #1375): attn_union_kernel where the launcher would run
+// attn_gw_kernel at head size 256 in one pass and a kv head has at most 8 query heads (-1: not
+// taken; attn_gw_kernel as --qsa-attn-half qp then). It writes the output (no codes: the caller
+// gates and quantizes it). A step deep enough for the passes keeps them: deep in a real prompt
+// neighbouring tokens share fewer picks, and the union walk, without passes, lost there (a 123K
+// prompt on a GB10 2% slower than the exact kernel, a 32K one 1% faster, an 8K one 4%).
+template <int HD, bool QN>
+int launch_union(const legion_qsa_attn & p, cudaStream_t st) {
+    if constexpr (HD != 256) {
+        return -1;
+    } else {
+        if (p.gw_half != 3 || p.n_head_kv <= 0 || p.n_head % p.n_head_kv != 0 ||
+            p.n_head / p.n_head_kv > 8 || p.n_tok <= 0 || gw_passes(p)) {
+            return -1;
+        }
+        void (*kern)(legion_qsa_attn) = attn_union_kernel<HD, QN>;
+        const int bytes = (int) sizeof(UnionSmem<HD>);
+        if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+            cudaSuccess) {
+            return 2;
+        }
+        const unsigned n_seqs = p.grid[0] / (unsigned) p.n_tok;
+        const unsigned tiles = (unsigned) (p.n_tok + UT - 1) / UT;
+        kern<<<dim3(n_seqs * tiles, p.grid[1]), UTHREADS, bytes, st>>>(p);
+        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    }
 }
 
 template <int HD>
@@ -1621,14 +1670,18 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 legion_qsa_attn q = p;
                 // As ggml-cuda's rope_multi_cuda (host side).
                 q.qn_theta_scale = powf(p.qn_freq_base, -2.0f / p.qn_rot);
+                const int u = launch_union<HD, true>(q, st);
+                if (u >= 0) {
+                    return u;
+                }
                 // With codes asked for at a depth that takes the passes (#1375), the passes
                 // write the output and the caller gates and quantizes it (fp8_act.cu's gate
                 // kind of the same values: the codes the kernel writes in one pass).
                 if (p.codes == nullptr || gw_passes(q)) {
-                    return gw_passes(q) ? launch_gw_variant<HD, GW_CA, false, true, true>(q, st)
-                                        : launch_gw_variant<HD, GW_CA, false, true>(q, st);
+                    return gw_passes(q) ? launch_gw_half<HD, GW_CA, false, true, true>(q, st)
+                                        : launch_gw_half<HD, GW_CA, false, true>(q, st);
                 }
-                const int r = launch_gw_variant<HD, GW_CA, true, true>(q, st);
+                const int r = launch_gw_half<HD, GW_CA, true, true>(q, st);
                 return r == 0 ? CODES_WRITTEN : r;
             }
         }
@@ -1666,23 +1719,29 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 if (p.pass_r <= 0 || p.pass_ml == nullptr) {
                     return 1;
                 }
-                return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
+                return launch_gw_half<HD, GW_CA, false, false, true>(p, st);
             default: break;
         }
         const int gb = p.mma_kernel == 1 ? 0 : use_gb<HD>(p.mma_kernel);
         if (gb == 3) {
+            if (p.mma_kernel == 0 && !p.gw_cg) {
+                const int u = launch_union<HD, false>(p, st);
+                if (u >= 0) {
+                    return u;
+                }
+            }
             // Codes only on the auto pick: a forced kernel (--qsa-mma-kernel) keeps the
             // standalone gate, so A/B runs of the variants compare like with like.
             // (Codes at a depth that takes the passes: the passes, then the caller's gate, as
             // above.)
             if (p.codes != nullptr && !p.gw_cg && p.mma_kernel == 0 && !gw_passes(p)) {
-                const int r = launch_gw_variant<HD, GW_CA, true>(p, st);
+                const int r = launch_gw_half<HD, GW_CA, true>(p, st);
                 return r == 0 ? CODES_WRITTEN : r;
             }
             if (gw_passes(p)) {
-                return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
+                return launch_gw_half<HD, GW_CA, false, false, true>(p, st);
             }
-            return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_variant<HD, GW_CA>(p, st);
+            return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_half<HD, GW_CA>(p, st);
         }
         if (gb != 0) {
             // ~39 KB at HD 256: under the 48 KB default, two CTAs per SM with the largest

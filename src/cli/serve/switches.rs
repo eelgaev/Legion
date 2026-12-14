@@ -6,6 +6,7 @@ use legion::model::core::expert_mv::Dot;
 use legion::model::core::pad_rows::Probe;
 use legion::model::moe_ffn::PairOut;
 use legion::model::nvfp4_mm::MvSplit;
+use legion::model::qwen4::QsaAttnHalf;
 use legion::model::qwen4::hc::L2Prefetch;
 
 /// `--help`'s heading for the switches (per argument: a struct-wide heading would carry on to
@@ -938,6 +939,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, head size 256):
+    /// the sparse-attention kernel keeps the softmax weights (`p`), or the query and the
+    /// weights (`qp`), as one F16 value each instead of an exact hi + lo pair, so its p.v (and
+    /// q.k) products take one tensor-core MMA instead of two (F16 q and P with F32 sums, as
+    /// FlashAttention-style kernels and Basalt's union_attn do). `union`: `qp`, and each block of
+    /// 8 neighbouring tokens reads the union of their selected keys once for all 8 (Basalt's
+    /// union_attn idea; up to 8 query heads per kv head, and steps that --qsa-attn-pass does not
+    /// split, else as `qp`). `off` (default): the
+    /// exact products. Opt-in: the attention output changes by F16 rounding. Decode and verify
+    /// steps and other GPUs are unchanged.
+    #[arg(long, value_enum, help_heading = HEADING, value_name = "MODE")]
+    qsa_attn_half: Option<QsaAttnHalf>,
     /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache): the sparse-attention
     /// kernel runs in passes over this many context positions each (default 32768; 0: one
     /// pass) once the step's deepest position is past one pass, so a deep step's K / V reads
@@ -1906,6 +1919,7 @@ impl SwitchArgs {
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
+            qsa_attn_half: self.qsa_attn_half,
             qsa_attn_pass: self.qsa_attn_pass,
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),

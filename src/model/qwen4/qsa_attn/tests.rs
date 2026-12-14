@@ -367,6 +367,61 @@ pub(super) fn run_typed_with(
 /// See paged attention's tests: ggml's CPU matmuls on aarch64 accumulate F16 products in F16.
 pub(super) const GATHER_TOLERANCE: f32 = 2e-3;
 
+#[test]
+fn attn_half_codes_round_trip() {
+    for h in [AttnHalf::Off, AttnHalf::P, AttnHalf::Qp, AttnHalf::Union] {
+        assert_eq!(AttnHalf::from_code(h.code() as u8), h);
+    }
+    assert_eq!(AttnHalf::from_code(7), AttnHalf::Off);
+    assert_eq!(
+        attn_half(),
+        AttnHalf::Off,
+        "the default is the exact products"
+    );
+}
+
+/// `--qsa-attn-half` (#1375): on a GB10 the F16 q / p kernels stay within F16 rounding of the
+/// exact kernel (elsewhere the launcher ignores the mode: the same bits); the exact kernel's
+/// bits do not depend on the other kernels having run.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_attn_half_stays_near_the_exact_output() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let pass = super::DEFAULT_PASS_POSITIONS;
+    let t = super::bench::prompt_ms(
+        &mut backend,
+        KvTypes::default(),
+        (16, 2),
+        16384,
+        512,
+        1,
+        1,
+        super::bench::Layout::Spread,
+        &[
+            (PromptKernel::Auto, pass, AttnHalf::Off),
+            (PromptKernel::Auto, pass, AttnHalf::P),
+            (PromptKernel::Auto, pass, AttnHalf::Qp),
+            (PromptKernel::Auto, pass, AttnHalf::Off),
+            (PromptKernel::Auto, pass, AttnHalf::Union),
+        ],
+    );
+    assert_eq!(t[3].bits, t[0].bits, "the exact kernel after the half ones");
+    for r in [&t[1], &t[2], &t[4]] {
+        assert!(
+            r.err_rel < 2e-3,
+            "{:?}: relative RMS error {}",
+            r.half,
+            r.err_rel
+        );
+    }
+}
+
 pub(super) fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
     b.set_threads(4);
@@ -626,7 +681,11 @@ pub(super) fn attention_ms(
         reps,
         1,
         super::bench::Layout::Spread,
-        &[(PromptKernel::Auto, super::DEFAULT_PASS_POSITIONS)],
+        &[(
+            PromptKernel::Auto,
+            super::DEFAULT_PASS_POSITIONS,
+            super::AttnHalf::Off,
+        )],
     );
     (t[0].ms, t[0].bits)
 }
