@@ -1975,6 +1975,8 @@ impl EngineArgs {
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
             row_cost: self.adaptive_settings.spec_row_cost,
             pad_longest: self.adaptive_settings.spec_pad_longest,
+            chain_stop: self.adaptive_settings.spec_chain_stop,
+            fast_climb: self.adaptive_settings.spec_fast_climb,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,

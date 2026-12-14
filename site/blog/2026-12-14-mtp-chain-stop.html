@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basalt packs: MTP drafts that stop where the chain stops paying · Legion</title>
+  <meta name="description" content="--spec-chain-stop stops a draft where the chance of the whole chain being accepted no longer pays for it; with verify steps as wide as the drafts, one user decodes the count prompt 15% faster, code and chats about 4%.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Basalt packs: MTP drafts that stop where the chain stops paying · Legion">
+  <meta property="og:description" content="--spec-chain-stop stops a draft where the chance of the whole chain being accepted no longer pays for it; with verify steps as wide as the drafts, one user decodes the count prompt 15% faster, code and chats about 4%.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Basalt packs: MTP drafts that stop where the chain stops paying</h1>
+      <p class="lede">Basalt's pack carries a Qwen4-35B-A3B MTP head good enough to draft 8 tokens deep on structured
+      output, and <a href="https://github.com/jesdga95/basalt">Basalt</a> drafts a wide window and stops on the head's
+      confidence. Legion's depth policy stopped each draft on its own confidence, which let long chains of middling
+      drafts through, so its depth sat at 5-6. <code>--spec-chain-stop on</code> prices each draft by the chance that
+      the whole chain is accepted through it; with verify steps only as wide as the drafts
+      (<code>--spec-pad-longest on</code>) every step may draft up to 8 and stops where that chance no longer pays.</p>
+      <div class="stats">
+        <div class="stat"><b>+15%</b><span>count prompt, 1 user (198 to 228 tok/s)</span></div>
+        <div class="stat"><b>+4-5%</b><span>C code and the 3 chats</span></div>
+        <div class="stat"><b>-5%</b><span>cache prose: the one prompt that loses</span></div>
+      </div>
+      <h2>What changed</h2>
+      <p>A draft only gains a token where every draft before it was accepted, but it costs its draft pass and its verify
+      row either way. The policy already measures how often the head's drafts are accepted at each confidence (first
+      drafts apart) and what a pass and a drafted row cost. With <code>--spec-chain-stop on</code> the head keeps the
+      product of those acceptances along its chain and stops before the draft where it falls below the draft's cost in
+      tokens (never above <code>--spec-p-min</code>). Under the policy's padded verify shapes that alone gains nothing,
+      because the shape is paid whether the drafts fill it or not; with <code>--spec-pad-longest on</code> a draft not
+      made costs no row, so the stop decides each step's width, as in Basalt. Without the stop, pad-longest drafted 8 on
+      prose too and lost 19-25% there.</p>
+      <p><code>--spec-fast-climb on</code> also lets one request's depth climb after two steps whose drafts were all
+      accepted, instead of four or five per depth (the count prompt then runs at 212-214 tok/s on every server instead of
+      182 or 213). It does nothing with pad-longest. Both are opt-in: greedy text moves as with any depth change, and
+      <code>--deterministic</code> and <code>--spec-fixed</code> ignore them (their hashes are unchanged).</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">1 user, 256 tokens a prompt (chats 384), tok/s, mean of 3-4 servers; before: <code>--spec mtp
+        --spec-draft-vocab-list builtin</code>, now: plus <code>--spec-pad-longest on --spec-chain-stop on</code>.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">count<small>1 to 200</small></div>
+            <div class="track">
+              <div class="b"><i style="width:86.9%"></i><span>197.6</span></div>
+              <div class="b after"><i style="width:100.0%"></i><span>227.5 (+15%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">json<small>20 records</small></div>
+            <div class="track">
+              <div class="b"><i style="width:52.7%"></i><span>119.8</span></div>
+              <div class="b after"><i style="width:53.2%"></i><span>121.1 (+1%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">lru<small>Python code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:50.6%"></i><span>115.2</span></div>
+              <div class="b after"><i style="width:49.6%"></i><span>112.8 (-2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">ipv4<small>C code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:62.5%"></i><span>142.1</span></div>
+              <div class="b after"><i style="width:65.0%"></i><span>147.8 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">cache<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:38.6%"></i><span>87.9</span></div>
+              <div class="b after"><i style="width:36.6%"></i><span>83.2 (-5%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">story<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:29.3%"></i><span>66.6</span></div>
+              <div class="b after"><i style="width:30.3%"></i><span>69.0 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">3 chats<small>mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:43.9%"></i><span>99.8</span></div>
+              <div class="b after"><i style="width:45.9%"></i><span>104.4 (+5%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <h2>What it costs, and what is left</h2>
+      <p>4 users decode the same (166-175 tok/s total either way), and prefill does not change. Basalt v0.7.3 is still ahead
+      at one user: count 248, json 177, Python code 137 tok/s. Part of the json gap is the draft list: 7.8% of the json
+      answer's tokens are outside Basalt's 24,000-token list, so the head can never draft them, and half of those appeared
+      earlier in the prompt or the answer. Basalt also scores the conversation's own tokens next to the list; Legion's
+      list does not yet.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

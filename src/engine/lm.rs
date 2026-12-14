@@ -6775,6 +6775,7 @@ impl LmEngine {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
                         .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
                         .steady_prices(exec.meta_co_init())
+                        .fast_climb(cfg.spec.fast_climb)
                 }
             });
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
@@ -10099,7 +10100,7 @@ impl Worker {
                 if crate::spec::adaptive::cost_model_gated(draft_batch, &self.spec_config)
                     || !groups_drafts(piped_remote)
                 {
-                    return (0, self.spec_config.p_min, self.spec_config.p_min);
+                    return (0, self.spec_config.p_min, self.spec_config.p_min, None);
                 }
                 // The head's ceiling (`--spec-k`; `k` may be the n-gram's deeper one).
                 let k_max = (self.spec_config.k.min(k)).min(crate::spec::adaptive::MAX_GAIN_DEPTH);
@@ -10128,13 +10129,27 @@ impl Worker {
                     c,
                     d.confidence_floor(&gains, c, p_min),
                     d.first_floor(&gains, c, p_min),
+                    // `--spec-chain-stop`: the chain's chance prices each further draft too.
+                    if self.spec_config.chain_stop {
+                        d.chain_stop(&gains, c, p_min)
+                    } else {
+                        None
+                    },
                 )
             });
-            let chosen = chosen.map(|(c, p_min, first_p_min)| {
+            let chosen = chosen.map(|(c, p_min, first_p_min, chain)| {
+                tracing::debug!(
+                    depth = c,
+                    p_min,
+                    first_p_min,
+                    chain_floor = chain.map(|s| s.floor),
+                    "mtp depth"
+                );
                 self.mtp_k = c;
                 if let Drafting::Mtp(d) = &mut self.drafting {
                     d.set_p_min(p_min);
                     d.set_first_p_min(first_p_min);
+                    d.set_chain_stop(chain);
                 }
                 c
             });

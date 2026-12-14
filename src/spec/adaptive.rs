@@ -204,6 +204,8 @@ impl Default for SpecConfig {
             gate_until: 0,
             row_cost: true,
             pad_longest: false,
+            chain_stop: false,
+            fast_climb: false,
             max_rows: 0,
             p_floor: 0.5,
             draft: None,

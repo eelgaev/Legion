@@ -137,6 +137,25 @@ The prefill flags are `--nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-ex
 answers (2 prompts each, 256 tokens): `--spec mtp` 109.8 / 99.8 / 67.9, the pack's DFlash 2 147.2 / 113.7 / 64.8.
 16 users: 285-294 without drafts, 332-342 with `--spec mtp`, 314-335 with the pack's DFlash 2.
 
+The pack's MTP head drafts deep enough that a wide window with a stop pays, as Basalt drafts it: add
+`--spec-draft-vocab-list builtin --spec-pad-longest on --spec-chain-stop on` to `--spec mtp`. Each step may draft up
+to 8 tokens and stops where the chance of the whole chain being accepted through the next draft (the product of the
+head's measured acceptance at its confidence for each draft) no longer pays for that draft; the verify step is only as
+wide as the drafts. One user, 256 tokens a prompt (count / json / lru / ipv4 / cache / story, then the 3 chats'
+mean), one Spark, 2026-12-14, a server per row and run (4 runs of the list alone, 3 with the stop):
+
+| `--spec mtp` + | count | json | lru | ipv4 | cache | story | chats |
+|--|--:|--:|--:|--:|--:|--:|--:|
+| the list | 182-213 | 118-121 | 114-116 | 138-144 | 86-90 | 65-67 | 98-101 |
+| the list, `--spec-pad-longest on` | 228 | 121 | 101 | 145 | 66 | 54 | 88 |
+| the list, `--spec-pad-longest on --spec-chain-stop on` | 227-228 | 120-122 | 112-113 | 139-153 | 79-87 | 66-72 | 103-106 |
+| Basalt v0.7.3, `--drafter mtp --suffix-draft 0` | 245-250 | 177 | 137 | 177 | 98 | 76 | 116 |
+
+4 users: 166-175 tok/s with or without the stop (Basalt 154-159). `--spec-fast-climb on` lets one request's depth
+climb after two steps whose drafts were all accepted (count 212-214 in every server instead of 182 or 213, the rest
+unchanged); with `--spec-pad-longest on` it does nothing (the depth is the cap there). Without the list the chain stop
+is mixed (count 163 vs 136, lru 94 vs 98, cache 70 vs 74), so keep it with the list.
+
 The int8 prompt GEMMs take prefill 4-16% above `Q8_0`. On a pack, the DeltaNet output norm and gate run inside the
 delta rule kernel, and its F32 rows go straight to the int8 quantization. That gives the same bits and about 4% more
 prefill: in one session against the binary before it, 8K 5,451 vs 5,248, 32K 6,203 vs 5,960, 123K 5,655 vs 5,418.

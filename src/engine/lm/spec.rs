@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::engine::sampling::{Dist, Sampler};
 use crate::model::core::{Executor, Group, Logits, Media, PassRow, SeqInput};
 use crate::spec::accept::Target;
+use crate::spec::depth::ChainStop;
 use crate::spec::dflash::{DflashDrafter, DflashOptions, TpShare};
 use crate::spec::draft::DraftModel;
 use crate::spec::dspark::{DsparkDrafter, DsparkOptions};
@@ -369,6 +370,11 @@ pub(super) struct MtpDrafter {
     /// The rows each sequence feeds the verify step after this round, padding included
     /// ([`Self::set_verify_rows`]; 0: not known).
     verify_rows: usize,
+    /// The depth policy's chain stop (`--spec-chain-stop`, [`Self::set_chain_stop`]): a
+    /// sequence also stops drafting where the chance of its chain being accepted through the
+    /// next draft no longer pays for it. Rounds of a head with its own cache drafted here,
+    /// pass by pass (the chained, remote and shared-cache rounds keep `p_min` alone).
+    chain: Option<ChainStop>,
 }
 
 impl MtpDrafter {
@@ -379,6 +385,7 @@ impl MtpDrafter {
             pending: HashMap::new(),
             media: HashMap::new(),
             verify_rows: 0,
+            chain: None,
         }
     }
 
@@ -391,6 +398,21 @@ impl MtpDrafter {
     /// The floor of a sequence's first draft (after [`Self::set_p_min`]).
     pub(super) fn set_first_p_min(&mut self, p_min: f32) {
         self.first_p_min = p_min;
+    }
+
+    /// The chain stop of the next round (`None`: the floors alone stop drafts).
+    pub(super) fn set_chain_stop(&mut self, chain: Option<ChainStop>) {
+        self.chain = chain;
+    }
+
+    /// Whether a sequence whose chain so far has `chance` of being accepted drafts on with a
+    /// draft at `confidence` (its `first`), and its chain's chance through it: always, at
+    /// chance 1, without a chain stop.
+    fn chain_pays(&self, chance: f32, first: bool, confidence: f32) -> (f32, bool) {
+        match &self.chain {
+            Some(c) => c.next(chance, first, confidence),
+            None => (1.0, true),
+        }
     }
 
     /// The rows a sequence feeds the verify step after the next round (its bonus token, its
@@ -667,19 +689,21 @@ impl MtpDrafter {
         for (k, &i) in order.iter().filter(|&&i| batch[i].max > 0).enumerate() {
             out_row[i] = k;
         }
-        // Per drafting request: (index in batch, its residual for the next draft).
-        let mut live: Vec<(usize, Vec<f32>)> = Vec::new();
+        // Per drafting request: (index in batch, its residual for the next draft, the chance of
+        // its chain being accepted so far).
+        let mut live: Vec<(usize, Vec<f32>, f32)> = Vec::new();
         for (i, r) in batch.iter_mut().enumerate() {
             if r.max == 0 {
                 continue;
             }
             let k = out_row[i];
-            if out.pmax[k] >= self.first_p_min {
+            let (chance, pays) = self.chain_pays(1.0, true, out.pmax[k]);
+            if out.pmax[k] >= self.first_p_min && pays {
                 r.out.tokens.push(out.argmax[k]);
                 r.out.confidence.push(out.pmax[k]);
                 Self::prefetch_rows(exec, r);
                 if r.max > 1 {
-                    live.push((i, out.hidden[k * w..(k + 1) * w].to_vec()));
+                    live.push((i, out.hidden[k * w..(k + 1) * w].to_vec(), chance));
                 }
             }
         }
@@ -687,15 +711,18 @@ impl MtpDrafter {
         while !live.is_empty() {
             let toks: Vec<u32> = live
                 .iter()
-                .map(|(i, _)| *batch[*i].out.tokens.last().unwrap())
+                .map(|(i, _, _)| *batch[*i].out.tokens.last().unwrap())
                 .collect();
-            let h: Vec<f32> = live.iter().flat_map(|(_, h)| h.iter().copied()).collect();
+            let h: Vec<f32> = live
+                .iter()
+                .flat_map(|(_, h, _)| h.iter().copied())
+                .collect();
             let group = Group {
                 slot: 0,
                 seqs: live
                     .iter()
                     .zip(&toks)
-                    .map(|((i, _), t)| {
+                    .map(|((i, _, _), t)| {
                         let r = &batch[*i];
                         SeqInput {
                             tokens: std::slice::from_ref(t),
@@ -712,8 +739,9 @@ impl MtpDrafter {
             let out = exec.mtp_step(&[group], &h).map_err(|e| e.to_string())?;
             passes += 1;
             let mut next = Vec::new();
-            for (k, (i, _)) in live.into_iter().enumerate() {
-                if out.pmax[k] < self.p_min {
+            for (k, (i, _, chance)) in live.into_iter().enumerate() {
+                let (chance, pays) = self.chain_pays(chance, false, out.pmax[k]);
+                if out.pmax[k] < self.p_min || !pays {
                     continue;
                 }
                 let r = &mut batch[i];
@@ -721,7 +749,7 @@ impl MtpDrafter {
                 r.out.confidence.push(out.pmax[k]);
                 Self::prefetch_rows(exec, r);
                 if r.out.tokens.len() < r.max {
-                    next.push((i, out.hidden[k * w..(k + 1) * w].to_vec()));
+                    next.push((i, out.hidden[k * w..(k + 1) * w].to_vec(), chance));
                 }
             }
             live = next;
