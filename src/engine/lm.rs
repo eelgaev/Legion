@@ -597,13 +597,14 @@ pub(crate) fn mtp_lm_head(
 /// the stage's 3 shared mixed graphs cycled through. Kept, they stop being rebuilt and captured
 /// again (GB10, det C=4 run: ~60 MTP + ~20 target builds per 10 s -> 0). The MTP head's kept
 /// graphs share one buffer; each kept verify graph has its own (~35-55 MiB on the GB10).
+/// On discrete GPUs too (#1369): Qwen4-35B-A3B over an AC922's 2 V100s drafts at most 2 tokens,
+/// yet at 1 request the depth policy's 1-3 verify rows and the MTP passes cycled through the 3
+/// shared mixed graphs (~40 builds and ~600 captures per 10 s), ~2% of the step time with the
+/// GPUs idle; kept: ~8 builds, 0 captures. The kept verify graphs stay within
+/// [`crate::model::core::default_verify_budget`] of the free VRAM (~250-300 MiB a V100 there).
 /// The same kernels: the same bits.
-pub(crate) fn default_kept_graphs(
-    arch: &str,
-    mtp: bool,
-    integrated: bool,
-) -> Option<(usize, usize)> {
-    (mtp && integrated && arch == "qwen4exp").then_some((256, 32))
+pub(crate) fn default_kept_graphs(arch: &str, mtp: bool) -> Option<(usize, usize)> {
+    (mtp && arch == "qwen4exp").then_some((256, 32))
 }
 
 /// The bytes a stage's kept verify graphs may hold ([`crate::model::core::Executor::set_verify_budget`]):
@@ -1316,6 +1317,9 @@ pub struct LmConfig {
     /// where a GPU tower (its weights and largest image's scratch) left the context no room on
     /// a small GPU (#1214).
     pub vision_cpu: bool,
+    /// `--chat-template-file`: a Jinja chat template used instead of the model's
+    /// (`tokenizer.chat_template`), e.g. for a Basalt pack, which ships none for Qwen4.
+    pub chat_template_file: Option<std::path::PathBuf>,
     /// Model id reported by /v1/models; `None` takes `general.name` or the file name.
     pub model_name: Option<String>,
     pub device: DeviceChoice,
@@ -1898,6 +1902,7 @@ impl LmConfig {
             mmproj: None,
             no_mmproj: false,
             vision_cpu: false,
+            chat_template_file: None,
             model_name: None,
             device,
             ctx_size: 8192,
@@ -4499,12 +4504,17 @@ impl LmEngine {
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
         let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
-        let effort_switch = gguf
-            .get_str("tokenizer.chat_template")
-            .map_or(think_budget::Switch::None, |src| {
-                think_budget::Switch::of(&src)
-            });
-        let template = match gguf.get_str("tokenizer.chat_template") {
+        // `--chat-template-file` before the model's own.
+        let template_src = match &cfg.chat_template_file {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
+            })?),
+            None => gguf.get_str("tokenizer.chat_template"),
+        };
+        let effort_switch = template_src
+            .as_deref()
+            .map_or(think_budget::Switch::None, think_budget::Switch::of);
+        let template = match template_src {
             Some(src) => {
                 let text = |id: Option<u32>| {
                     id.and_then(|i| tokenizer.token_text(i))
@@ -4975,7 +4985,7 @@ impl LmEngine {
             .mtp_window
             .unwrap_or_else(|| default_mtp_window(model.hp.arch.name(), mtp, integrated));
         // Before the executor reads them.
-        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp, integrated) {
+        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp) {
             if cfg.switches.mtp_kept_graphs.is_none() {
                 crate::model::core::set_mtp_kept_graphs(m);
             }
@@ -7073,6 +7083,9 @@ impl LmEngine {
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
         let worker = std::thread::Builder::new()
             .name("legion-qwen35".into())
+            // The main thread's size (`crate::cli`): a step of 16 new prompts over a meta
+            // device (`--tp 2`, Gemma 4 31B with MTP) overflowed the default 2 MiB (#1131).
+            .stack_size(64 << 20)
             .spawn(move || {
                 if !engine_cpus.is_empty() {
                     let _ = crate::hw::numa::pin_current_thread(&engine_cpus);
@@ -8438,9 +8451,12 @@ impl Worker {
         {}
         (
             if rings {
-                self.free_rings
-                    .pop()
-                    .expect("a free ring per admitted sequence")
+                // The lowest free ring: a decode state that spills keeps its VRAM for the
+                // first rings (`residency::ring_plan`), so a few users read theirs from VRAM.
+                let i = (0..self.free_rings.len())
+                    .min_by_key(|&i| self.free_rings[i])
+                    .expect("a free ring per admitted sequence");
+                self.free_rings.swap_remove(i)
             } else {
                 0
             },
