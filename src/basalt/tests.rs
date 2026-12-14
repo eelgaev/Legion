@@ -383,3 +383,138 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
         &[0x00, 0x40, 0x00, 0x40]
     );
 }
+
+/// Why a pack of an empty pool, `meta` merged into a `qwen4exp` meta (n_embd = ff = 64) and
+/// `extra` sections fails to open.
+fn open_error(meta: serde_json::Value, extra: Vec<(&str, Vec<u8>)>) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("bad.basalt");
+    let mut m = json!({
+        "format": "basalt", "version": 2,
+        "gguf_kv": {
+            "general.architecture": "qwen4exp",
+            "qwen4exp.embedding_length": 64,
+            "qwen4exp.expert_feed_forward_length": 64,
+        },
+    });
+    for (k, v) in meta.as_object().unwrap() {
+        m[k] = v.clone();
+    }
+    let mut sections = vec![
+        ("meta", serde_json::to_vec(&m).unwrap()),
+        ("dense", vec![0; 64]),
+        ("dense.index", b"# dense index v3\n".to_vec()),
+    ];
+    sections.extend(extra);
+    write_pack(&p, &sections);
+    open(&p).err().expect("a malformed pack opens").to_string()
+}
+
+#[test]
+fn malformed_gguf_tensors_are_errors() {
+    let one = |d: serde_json::Value| {
+        open_error(json!({"tensors": {"t": d}}), vec![("gguf", vec![0; 4096])])
+    };
+    let q8 = |shape: serde_json::Value, type_id: u64, offset: u64, bytes: u64| {
+        one(json!({"type_id": type_id, "shape": shape, "offset": offset, "bytes": bytes}))
+    };
+    assert!(q8(json!([]), 8, 0, 34).contains("bad shape"));
+    assert!(q8(json!([32, "x"]), 8, 0, 34).contains("bad shape"));
+    assert!(q8(json!([32, -1]), 8, 0, 34).contains("bad shape"));
+    assert!(q8(json!([32]), 9999, 0, 34).contains("not a ggml type"));
+    assert!(
+        q8(json!([32]), 4, 0, 34).contains("not a ggml type"),
+        "removed Q4_2"
+    );
+    assert!(q8(json!([33]), 8, 0, 34).contains("whole blocks"));
+    assert!(q8(json!([32, u64::MAX, 4]), 8, 0, 34).contains("overflows"));
+    assert!(q8(json!([32]), 8, u64::MAX - 15, 272).contains("past the gguf section"));
+    assert!(q8(json!([32]), 8, 4000, 200).contains("past the gguf section"));
+}
+
+#[test]
+fn malformed_int8_and_fp8_rows_are_errors() {
+    let i8s = |d: serde_json::Value| {
+        open_error(
+            json!({"dense_i8": {"tensors": {"w": d}}}),
+            vec![("dense_i8", vec![0; 4096])],
+        )
+    };
+    let e = i8s(json!({"in": 0, "out": 2, "offset": 0, "scales_offset": 0}));
+    assert!(e.contains("int8 rows of 0 values"), "{e}");
+    let e = i8s(json!({"in": 32, "out": 0, "offset": 0, "scales_offset": 0}));
+    assert!(e.contains("0 int8 rows"), "{e}");
+    let e = i8s(json!({"in": 32, "out": u64::MAX, "offset": 0, "scales_offset": 0}));
+    assert!(e.contains("overflows"), "{e}");
+    let e = i8s(json!({"in": 32, "out": 2, "offset": u64::MAX - 10, "scales_offset": 0}));
+    assert!(e.contains("past the dense_i8 section"), "{e}");
+
+    let head =
+        |d: serde_json::Value| open_error(json!({"head_i8": d}), vec![("head_i8", vec![0; 4096])]);
+    let e = head(json!({"in": 0, "out": 2, "scales_offset": 0}));
+    assert!(e.contains("int8 rows of 0 values"), "{e}");
+    let e = head(json!({"in": 32, "out": 2, "scales_offset": u64::MAX - 4}));
+    assert!(e.contains("do not fit"), "{e}");
+
+    let hc = |d: serde_json::Value| {
+        open_error(
+            json!({"hc_fp8": {"tensors": {"w": d}}}),
+            vec![("hc_fp8", vec![0; 4096])],
+        )
+    };
+    let e = hc(json!({"rows": 2, "cols": 0, "codes": 0, "scales": 0}));
+    assert!(e.contains("is empty"), "{e}");
+    let e = hc(json!({"rows": 0, "cols": 64, "codes": 0, "scales": 0}));
+    assert!(e.contains("is empty"), "{e}");
+    let e = hc(json!({"rows": 2, "cols": 64, "codes": u64::MAX - 8, "scales": 0}));
+    assert!(e.contains("past the hc_fp8 section"), "{e}");
+}
+
+#[test]
+fn malformed_expert_layouts_are_errors() {
+    let layout = |n_expert: u64, line: &str| {
+        open_error(
+            json!({}),
+            vec![
+                ("experts", vec![0; 4096]),
+                (
+                    "experts.layout",
+                    format!("# experts v5 (n_expert {n_expert})\n{line}\n").into_bytes(),
+                ),
+            ],
+        )
+    };
+    let q8 = 3 * 64 * row_size(types::Q8_0, 64) as u64;
+    let e = layout(2, "0 9999 8 0 1");
+    assert!(e.contains("not a ggml type"), "{e}");
+    let e = layout(2, "0 8 4 0 1");
+    assert!(e.contains("not a ggml type"), "{e}");
+    let e = layout(2, "0 4294967336 8 0 1");
+    assert!(e.contains("experts.layout"), "{e}");
+    // Q4_K blocks of 256 do not fit rows of 64.
+    let e = layout(2, "0 12 12 0 1");
+    assert!(e.contains("whole blocks"), "{e}");
+    let e = layout(u64::MAX, &format!("0 8 8 0 {q8}"));
+    assert!(
+        e.contains("overflows") || e.contains("past the section"),
+        "{e}"
+    );
+    let e = layout(2, &format!("0 8 8 {} {q8}", u64::MAX - q8));
+    assert!(e.contains("past the section"), "{e}");
+    let e = layout(0, &format!("0 8 8 0 {q8}"));
+    assert!(e.contains("past the section"), "{e}");
+}
+
+#[test]
+fn checked_ranges_and_sizes() {
+    use super::qwen4::{ggml_type, rows_bytes, within};
+    assert!(within(10, 4, 6));
+    assert!(!within(10, 4, 7));
+    assert!(!within(u64::MAX, u64::MAX - 15, 272));
+    assert!(ggml_type(8, "t").is_ok());
+    assert!(ggml_type(4, "t").is_err());
+    assert!(ggml_type(u64::MAX, "t").is_err());
+    assert_eq!(rows_bytes(types::Q8_0, 64, 3, "t"), Ok(3 * 68));
+    assert!(rows_bytes(types::Q8_0, 33, 1, "t").is_err());
+    assert!(rows_bytes(types::F32, 1 << 62, 8, "t").is_err());
+}

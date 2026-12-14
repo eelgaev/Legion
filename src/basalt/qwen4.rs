@@ -35,7 +35,7 @@ use std::sync::Arc;
 use serde_json::Value as Json;
 
 use super::{Pack, kv_value};
-use crate::ggml::{ffi, row_size, types};
+use crate::ggml::{block_size, ffi, types};
 use crate::gguf::{Compute, FileRange, GgufWriter, Recipe, TensorInfo, Value};
 
 /// The synthetic model's parts.
@@ -47,6 +47,40 @@ pub(super) struct Model {
 
 /// Bytes of an NVFP4 blob's FP32 tail (`{s_gate, s_up, s_down, 0}`, layout v6).
 const NVFP4_TAIL: u64 = 16;
+
+/// Whether `[off, off + len)` lies within `total` bytes (false when the end overflows).
+pub(super) fn within(total: u64, off: u64, len: u64) -> bool {
+    off.checked_add(len).is_some_and(|end| end <= total)
+}
+
+/// `a * b`, or an error naming `what` when it overflows.
+fn mul(a: u64, b: u64, what: &str) -> Result<u64, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| format!("{what}: the size overflows"))
+}
+
+/// The ggml type `id` from the pack, if ggml has it (an id below the type count, a block size
+/// above 0).
+pub(super) fn ggml_type(id: u64, what: &str) -> Result<ffi::ggml_type, String> {
+    let known = id < ffi::ggml_type_GGML_TYPE_COUNT as u64;
+    if !known || block_size(id as ffi::ggml_type) == 0 {
+        return Err(format!("{what}: {id} is not a ggml type"));
+    }
+    Ok(id as ffi::ggml_type)
+}
+
+/// Bytes of `rows` rows of `n` values of `ty`: `n` must be whole blocks, the size must fit u64.
+pub(super) fn rows_bytes(ty: ffi::ggml_type, n: u64, rows: u64, what: &str) -> Result<u64, String> {
+    let block = ggml_type(ty as u64, what).map(block_size)? as u64;
+    if !n.is_multiple_of(block) {
+        return Err(format!(
+            "{what}: rows of {n} values are not whole blocks of {block}"
+        ));
+    }
+    // SAFETY: `ty` is a ggml type (checked above).
+    let block_bytes = unsafe { ffi::ggml_type_size(ty) } as u64;
+    mul(mul(n / block, block_bytes, what)?, rows, what)
+}
 
 /// Collects tensors by name.
 #[derive(Default)]
@@ -75,7 +109,15 @@ impl Tensors {
         if self.has(name) {
             return Err(format!("`{name}` twice"));
         }
-        let size = row_size(ty, shape[0] as usize) as u64 * shape[1..].iter().product::<u64>();
+        let what = format!("`{name}`");
+        let Some((&n, outer)) = shape.split_first() else {
+            return Err(format!("{what}: no shape"));
+        };
+        let rows = outer
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| format!("{what}: the shape overflows"))?;
+        let size = rows_bytes(ty, n, rows, &what)?;
         self.by_name.insert(name.to_string(), self.list.len());
         self.list.push((
             TensorInfo {
@@ -290,14 +332,16 @@ fn dense_pool(pack: &Arc<Pack>, t: &mut Tensors) -> Result<(), String> {
         } else {
             vec![r.ne0, r.ne1]
         };
-        let numel: u64 = shape.iter().product();
+        let numel = mul(r.ne0, r.ne1.max(1), &format!("dense.index: `{}`", r.name))?;
         let (ty, width) = match r.kind {
             2 | 3 => (types::F32, 4),
             4 => (types::BF16, 2),
             5 => (types::F16, 2),
             k => return Err(format!("dense.index: `{}` has kind {k}", r.name)),
         };
-        if r.src_bytes != numel * width || r.src_off + r.src_bytes > pool.bytes {
+        if numel.checked_mul(width) != Some(r.src_bytes)
+            || !within(pool.bytes, r.src_off, r.src_bytes)
+        {
             return Err(format!(
                 "dense.index: `{}`: {} bytes at {} for {numel} values",
                 r.name, r.src_bytes, r.src_off
@@ -351,19 +395,16 @@ fn gguf_tensors(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<(), St
         let shape: Vec<u64> = d
             .get("shape")
             .and_then(Json::as_array)
-            .map(|a| a.iter().filter_map(Json::as_u64).collect())
-            .ok_or_else(|| format!("meta.tensors.{name}: no shape"))?;
+            .and_then(|a| a.iter().map(Json::as_u64).collect::<Option<Vec<_>>>())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("meta.tensors.{name}: bad shape"))?;
+        let ty = ggml_type(get("type_id")?, &format!("meta.tensors.{name}"))?;
         let (off, bytes) = (get("offset")?, get("bytes")?);
-        if off + bytes > sec.bytes {
+        if !within(sec.bytes, off, bytes) {
             return Err(format!("meta.tensors.{name}: past the gguf section"));
         }
-        t.range(
-            name,
-            get("type_id")? as ffi::ggml_type,
-            shape,
-            sec.offset + off,
-            bytes,
-        )?;
+        // In the section, which the header keeps within the file: no overflow.
+        t.range(name, ty, shape, sec.offset + off, bytes)?;
     }
     Ok(())
 }
@@ -395,6 +436,9 @@ fn int8_rows(
     codes: u64,
     scales: u64,
 ) -> Result<(), String> {
+    if k == 0 || rows == 0 {
+        return Err(format!("`{name}`: {rows} int8 rows of {k} values"));
+    }
     if !k.is_multiple_of(32) {
         return Err(format!(
             "`{name}`: int8 rows of {k} values are not whole Q8_0 blocks"
@@ -440,7 +484,10 @@ fn dense_i8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, Str
         }
         let (k, rows) = (get("in")?, get("out")?);
         let (codes, scales) = (get("offset")?, get("scales_offset")?);
-        if codes + k * rows > sec.bytes || scales + 4 * rows > sec.bytes {
+        let what = format!("meta.dense_i8.{name}");
+        if !within(sec.bytes, codes, mul(k, rows, &what)?)
+            || !within(sec.bytes, scales, mul(4, rows, &what)?)
+        {
             return Err(format!("meta.dense_i8.{name}: past the dense_i8 section"));
         }
         int8_rows(
@@ -469,7 +516,9 @@ fn head_i8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<(), String>
             .ok_or_else(|| format!("meta.head_i8: no `{k}`"))
     };
     let (k, rows, scales) = (get("in")?, get("out")?, get("scales_offset")?);
-    if k * rows > scales || scales + 4 * rows > sec.bytes {
+    if mul(k, rows, "meta.head_i8")? > scales
+        || !within(sec.bytes, scales, mul(4, rows, "meta.head_i8")?)
+    {
         return Err("meta.head_i8: codes and scales do not fit the section".into());
     }
     int8_rows(
@@ -523,10 +572,18 @@ fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, Strin
                 .ok_or_else(|| format!("meta.hc_fp8.{name}: no `{k}`"))
         };
         let (rows, cols) = (get("rows")?, get("cols")?);
-        let (codes, scales) = (sec.offset + get("codes")?, sec.offset + get("scales")?);
-        if get("codes")? + rows * cols > sec.bytes || get("scales")? + 2 * rows > sec.bytes {
+        if rows == 0 || cols == 0 {
+            return Err(format!("meta.hc_fp8.{name}: {rows} x {cols} is empty"));
+        }
+        let what = format!("meta.hc_fp8.{name}");
+        let (codes, scales) = (get("codes")?, get("scales")?);
+        if !within(sec.bytes, codes, mul(rows, cols, &what)?)
+            || !within(sec.bytes, scales, mul(2, rows, &what)?)
+        {
             return Err(format!("meta.hc_fp8.{name}: past the hc_fp8 section"));
         }
+        // In the section, which the header keeps within the file: no overflow.
+        let (codes, scales) = (sec.offset + codes, sec.offset + scales);
         let p = pack.clone();
         t.computed(name, types::BF16, vec![cols, rows], move || {
             let c = p.read_at(codes, rows * cols)?;
@@ -588,10 +645,11 @@ pub fn parse_expert_layout(text: &str) -> Result<(u32, u64, Vec<ExpertLayer>), S
         let [layer, gu, d, offset, blob] = f[..] else {
             return Err(format!("experts.layout: `{line}` is not 5 fields"));
         };
+        let ty = |v: u64| u32::try_from(v).map_err(|_| format!("experts.layout: `{line}`"));
         layers.push(ExpertLayer {
             layer,
-            gu_type: gu as u32,
-            d_type: d as u32,
+            gu_type: ty(gu)?,
+            d_type: ty(d)?,
             offset,
             blob,
         });
@@ -604,22 +662,27 @@ fn experts(pack: &Arc<Pack>, t: &mut Tensors, n_embd: u64, ff: u64) -> Result<us
     let sec = pack.need("experts")?.clone();
     let (version, n_expert, layers) = parse_expert_layout(&pack.text("experts.layout")?)?;
     for l in &layers {
-        let (gu, d) = (l.gu_type as ffi::ggml_type, l.d_type as ffi::ggml_type);
-        let g_bytes = ff * row_size(gu, n_embd as usize) as u64;
-        let d_bytes = n_embd * row_size(d, ff as usize) as u64;
+        let what = format!("experts.layout: layer {}", l.layer);
+        let gu = ggml_type(l.gu_type.into(), &what)?;
+        let d = ggml_type(l.d_type.into(), &what)?;
+        let g_bytes = rows_bytes(gu, n_embd, ff, &what)?;
+        let d_bytes = rows_bytes(d, ff, n_embd, &what)?;
         let tail = if version >= 6 { NVFP4_TAIL } else { 0 };
         if tail != 0 && (gu != types::NVFP4 || d != types::NVFP4) {
             return Err(format!("experts.layout v6: layer {} is not NVFP4", l.layer));
         }
-        if 2 * g_bytes + d_bytes + tail != l.blob {
+        let want = mul(2, g_bytes, &what)?
+            .checked_add(d_bytes)
+            .and_then(|b| b.checked_add(tail))
+            .ok_or_else(|| format!("{what}: the size overflows"))?;
+        if want != l.blob || l.blob == 0 {
             return Err(format!(
-                "experts.layout: layer {}: blobs of {} bytes, the shapes give {}",
-                l.layer,
-                l.blob,
-                2 * g_bytes + d_bytes + tail
+                "{what}: blobs of {} bytes, the shapes give {want}",
+                l.blob
             ));
         }
-        if l.offset + n_expert * l.blob > sec.bytes {
+        // Every expert offset below is within the section (so the file): no overflow there.
+        if n_expert == 0 || !within(sec.bytes, l.offset, mul(n_expert, l.blob, &what)?) {
             return Err(format!(
                 "experts.layout: layer {} past the section",
                 l.layer
