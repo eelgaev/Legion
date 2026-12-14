@@ -78,8 +78,9 @@ pub struct QsaBenchArgs {
     /// Instead of the attention kernels: a prompt chunk's indexer scores (--tokens tokens) over
     /// these many pools (comma separated) and their top 512, the scores op then the top-k
     /// against the top-k from the scores kernel's candidates (#1392), timed and checked bit for
-    /// bit (picks, scores and selections against each other, the picks against the CPU rule)
-    /// on noise, tied and clustered scores.
+    /// bit (picks, the scores the select reads and selections against each other, the picks
+    /// against the CPU rule) on noise, tied and clustered scores, and noise every token of
+    /// which sees the pools before it.
     #[arg(long, value_delimiter = ',')]
     score_topk: Vec<usize>,
     /// Caches of their own --scores-dec reads, one op each in a graph (as the model's layers:
@@ -169,17 +170,20 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         use qsa_bench::ScoreTopkData;
         let mut differ = 0;
         for &n in &args.score_topk {
-            anyhow::ensure!(n >= 4096, "--score-topk {n}: at least 4096 pools");
+            anyhow::ensure!(n >= 2048, "--score-topk {n}: at least 2048 pools");
             for data in [
                 ScoreTopkData::Plain,
                 ScoreTopkData::Ties,
                 ScoreTopkData::Cluster,
+                ScoreTopkData::Long,
             ] {
                 let r = qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
                 println!(
                     "score top-k ({data:?}): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
                      scores + top-k {:.3} ms (top-k {:.3}), fused {:.3} ms (top-k {:.3}); \
-                     {} rows from the whole row, {:.0} candidates a row; differ: picks {} rows, \
+                     with the select {:.3} / fused {:.3} ms; \
+                     {} rows from the whole row, {:.0} candidates a row, {} rows with dead picks; \
+                     differ: picks {} rows, \
                      picks vs CPU {} rows, scores {} entries, selections {} rows",
                     args.tokens,
                     r.scores_ms,
@@ -187,8 +191,11 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                     r.unfused_ms - r.scores_ms,
                     r.fused_ms,
                     r.fused_ms - r.scores_ms,
+                    r.unfused_sel_ms,
+                    r.fused_sel_ms,
                     r.fallback_rows,
                     r.cand_mean,
+                    r.dead_rows,
                     r.top_differ,
                     r.cpu_differ,
                     r.score_differ,

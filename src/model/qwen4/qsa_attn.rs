@@ -358,12 +358,12 @@ fn scores_exact_rows<'a>(
 const CAND_CAP: i64 = 2048;
 /// Pools [`score_top_k`]'s rows may list: at least the CUDA kernels' sample (`CAND_S`, 1024)
 /// and the fewest where it gains, at most their bitmaps' `CAND_MAX_N`.
-const CAND_MIN_N: i64 = 8192;
+const CAND_MIN_N: i64 = 5120;
 const CAND_MAX_N: i64 = 131_072;
 
 /// Floats a row of [`score_top_k`]'s scores node takes: the scores, the candidates' header
-/// (from the scores rounded up to 4 floats: threshold key, count, 2 unused), `CAND_CAP` keys and
-/// `CAND_CAP` indexes.
+/// (from the scores rounded up to 4 floats: threshold key, count, 2 for the CUDA kernels'
+/// list of rows to fill), `CAND_CAP` keys and `CAND_CAP` indexes.
 fn cand_row(n_pool: i64) -> i64 {
     (n_pool as usize).next_multiple_of(4) as i64 + 4 + 2 * CAND_CAP
 }
@@ -380,8 +380,9 @@ pub fn set_score_top_k(on: bool) {
 
 /// Whether [`score_top_k`] takes the scores and the best `k` of `n_pool` pools read in place
 /// (`cells`): on ([`set_score_top_k`]), the own `top_k`, not the tensor-core scores, and a
-/// shape its kernels take (it gains from 8192 pools on, 32K of context; below, the row's top-k is
-/// cheap and the sample costs more than it saves).
+/// shape its kernels take (with the select after it, it gains from about 4096 pools on, 16K of
+/// context, and is on from 5120; below, the row's top-k is cheap and the sample and candidates
+/// cost more than they save).
 pub fn score_top_k_fit(n_pool: i64, k: i64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     SCORE_TOPK.load(Relaxed) && own_top_k() && !SCORES_MMA.load(Relaxed) && cand_shape(n_pool, k)
@@ -398,7 +399,10 @@ fn cand_shape(n_pool: i64, k: i64) -> bool {
 /// (sm_80+) the scores kernel also keeps each row's candidates: every entry at or above a
 /// threshold guessed from a sample of the row's pools; where at least `k` and at most
 /// `CAND_CAP` reach it, they hold the row's top `k`, so the top-k reads them (about `2 k`
-/// entries) instead of the row. Other rows (and devices) take the row.
+/// entries) instead of the row, and the row itself is never written but for the picks'
+/// scores, which the top-k writes from their keys (the select and the mask read no other
+/// entry). Other rows are scored again (the same FMA chains) and written whole for the top-k,
+/// and other devices write every row.
 #[allow(clippy::too_many_arguments)]
 pub fn score_top_k<'a>(
     ctx: &'a Context,
@@ -2121,6 +2125,11 @@ mod cuda {
         /// for [`super::select`].
         pub vis: *const i32,
         pub vis_nb1: i64,
+        /// [`super::score_top_k`]'s picks (`cand_cap` 0: plain score rows): where a score row's
+        /// candidates' header starts (floats) and their room; rows whose picks are all live
+        /// hold no scores.
+        pub score_hdr: i32,
+        pub cand_cap: i32,
     }
 
     #[repr(C)]
@@ -2378,6 +2387,20 @@ unsafe fn cuda_select_at(
                 "qsa_select: {n_top} pools per token (at most {CUDA_MAX_TOP})"
             ));
         }
+        // Picks from score_top_k's candidates (#1392 rows): its score rows hold the candidates'
+        // header, and those whose picks are all live no scores.
+        let (score_hdr, cand_cap) = if crate::ggml::op_of(top)
+            .is_some_and(|op| std::ptr::eq(op, &TOPK))
+            && std::ptr::eq(top.src[0], score)
+            && crate::ggml::external_params(top)[0] > 0
+        {
+            (
+                cand_header(score.ne[0] as usize).0 as i32,
+                crate::ggml::external_params(top)[0],
+            )
+        } else {
+            (0, 0)
+        };
         let p = cuda::Select {
             top: top.data as *const i32,
             top_nb1: top.nb[1] as i64,
@@ -2399,6 +2422,8 @@ unsafe fn cuda_select_at(
             block: 256,
             vis: std::ptr::null(),
             vis_nb1: 0,
+            score_hdr,
+            cand_cap,
         };
         launched("qsa_select", cuda::legion_qsa_select_launch(&p, stream))
     }
@@ -2439,6 +2464,8 @@ unsafe fn cuda_select_all(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             block: 256,
             vis: vis.data as *const i32,
             vis_nb1: vis.nb[1] as i64,
+            score_hdr: 0,
+            cand_cap: 0,
         };
         launched("qsa_select_all", cuda::legion_qsa_select_launch(&p, stream))
     }
@@ -2479,6 +2506,8 @@ unsafe fn cuda_select_vis(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             block: 256,
             vis: vis.data as *const i32,
             vis_nb1: vis.nb[1] as i64,
+            score_hdr: 0,
+            cand_cap: 0,
         };
         launched("qsa_select_vis", cuda::legion_qsa_select_launch(&p, stream))
     }

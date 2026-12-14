@@ -676,6 +676,9 @@ pub enum ScoreTopkData {
     /// [`Self::Plain`] with the keys of one window of `n_pool / 64` pools four times larger: the
     /// top of every row there, where the sample sees least well.
     Cluster,
+    /// [`Self::Plain`] without the tokens that see few pools: every token sees the pools before
+    /// it, as in a prompt chunk deep in its context (no row falls back for them).
+    Long,
 }
 
 /// [`score_topk_ms`]'s result.
@@ -686,8 +689,12 @@ pub struct ScoreTopk {
     pub scores_ms: f64,
     pub unfused_ms: f64,
     pub fused_ms: f64,
+    /// Best ms of the same with the select after them.
+    pub unfused_sel_ms: f64,
+    pub fused_sel_ms: f64,
     /// Rows whose picks differ: fused against unfused, unfused against the CPU rule on its
-    /// scores; score entries whose bits differ (fused against unfused); selection rows that
+    /// scores; score entries whose bits differ (fused against unfused: the whole row where the
+    /// top-k read it, the picks' entries elsewhere, the only ones written); selection rows that
     /// differ (fused against unfused).
     pub top_differ: usize,
     pub cpu_differ: usize,
@@ -697,14 +704,16 @@ pub struct ScoreTopk {
     /// mean candidates of the others.
     pub fallback_rows: usize,
     pub cand_mean: f64,
+    /// Rows with candidates and a dead pick: the top-k wrote their picks' scores.
+    pub dead_rows: usize,
 }
 
 /// [`score_top_k`] against [`scores_exact`] then [`top_k`] for a prompt chunk of `ng` tokens
 /// over `n_pool` pools, `k` picks (`legion qsa-bench --score-topk`, #1392): the keys in an
 /// indexer-cache layout read in place (scrambled blocks, as [`scores_prompt_ms`]), `data` as
 /// [`ScoreTopkData`] says. Times both (and the scores alone) over `reps` calls, checks the
-/// picks, scores and selections bit for bit against each other and the picks against the CPU
-/// rule.
+/// picks, the scores the select reads and selections bit for bit against each other and the
+/// picks against the CPU rule.
 #[cfg(feature = "cuda")]
 pub fn score_topk_ms(
     backend: &mut Backend,
@@ -747,7 +756,7 @@ pub fn score_topk_ms(
     let before = n_pool.saturating_sub(ng / 4);
     let vis: Vec<i32> = (0..ng)
         .flat_map(|t| {
-            if t % 7 == 3 {
+            if t % 7 == 3 && data != ScoreTopkData::Long {
                 let a = (t % 13).min(n_pool);
                 [a as i32, (a + 300).min(n_pool) as i32]
             } else {
@@ -770,6 +779,7 @@ pub fn score_topk_ms(
     struct Run {
         scores_ms: f64,
         ms: f64,
+        sel_ms: f64,
         rows: Vec<f32>,
         top: Vec<i32>,
         sel: Vec<i32>,
@@ -797,6 +807,8 @@ pub fn score_topk_ms(
         let sel = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
         let mut g_scores = ctx.new_graph(16);
         g_scores.expand(plain.as_output());
+        let mut g_sel = ctx.new_graph(32);
+        g_sel.expand(sel);
         let mut g_top = ctx.new_graph(16);
         g_top.expand(top);
         let mut g_all = ctx.new_graph(32);
@@ -825,10 +837,12 @@ pub fn score_topk_ms(
             ms
         };
         let ms = time(&g_top);
+        let sel_ms = time(&g_sel);
         let scores_ms = time(&g_scores);
         Run {
             scores_ms,
             ms,
+            sel_ms,
             rows: out.to_f32(),
             top: top.to_i32(),
             sel: sel.to_i32(),
@@ -838,22 +852,32 @@ pub fn score_topk_ms(
     let fused = run(backend, true);
     let (hdr, cap) = cand_header(n_pool);
     let row_f = fused.rows.len() / ng;
-    let (mut score_differ, mut fallback_rows, mut cands) = (0usize, 0usize, 0usize);
+    let (mut score_differ, mut fallback_rows, mut cands, mut dead_rows) = (0, 0, 0usize, 0);
     for t in 0..ng {
         let (a, b) = (
             &unfused.rows[t * n_pool..][..n_pool],
             &fused.rows[t * row_f..][..n_pool],
         );
-        score_differ += a
-            .iter()
-            .zip(b)
-            .filter(|(x, y)| x.to_bits() != y.to_bits())
-            .count();
+        let differ = |j: usize| a[j].to_bits() != b[j].to_bits();
         let c = fused.rows[t * row_f + hdr + 1].to_bits() as i32;
         if c < k as i32 || c > cap as i32 {
+            // Scored again and written whole.
             fallback_rows += 1;
+            score_differ += (0..n_pool).filter(|&j| differ(j)).count();
         } else {
+            // No scores are written (#1392 rows) but, where a pick is dead, the picks': the
+            // select reads no others. "All live" (header float 0 is 1) must be the truth.
             cands += c as usize;
+            let picks = &fused.top[t * k..(t + 1) * k];
+            if fused.rows[t * row_f + hdr].to_bits() == 1 {
+                score_differ += picks
+                    .iter()
+                    .filter(|&&j| a[j as usize] <= f32::NEG_INFINITY || a[j as usize].is_nan())
+                    .count();
+            } else {
+                dead_rows += 1;
+                score_differ += picks.iter().filter(|&&j| differ(j as usize)).count();
+            }
         }
     }
     let rows_differ = |a: &[i32], b: &[i32], len: usize| {
@@ -886,11 +910,14 @@ pub fn score_topk_ms(
         scores_ms: unfused.scores_ms.min(fused.scores_ms),
         unfused_ms: unfused.ms,
         fused_ms: fused.ms,
+        unfused_sel_ms: unfused.sel_ms,
+        fused_sel_ms: fused.sel_ms,
         top_differ: rows_differ(&unfused.top, &fused.top, k),
         cpu_differ,
         score_differ,
         select_differ: rows_differ(&unfused.sel, &fused.sel, sel_len),
         fallback_rows,
+        dead_rows,
         cand_mean: cands as f64 / (ng - fallback_rows).max(1) as f64,
     }
 }

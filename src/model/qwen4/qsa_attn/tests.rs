@@ -1631,13 +1631,13 @@ fn same_row(a: &[f32], b: &[f32]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
-/// [`score_top_k`]'s shapes: from 8192 pools to the bitmaps' 131072, up to half the
+/// [`score_top_k`]'s shapes: from 5120 pools to the bitmaps' 131072, up to half the
 /// candidates' room in picks.
 #[test]
 fn score_top_k_shapes() {
-    assert!(cand_shape(8192, 512));
+    assert!(cand_shape(5120, 512));
     assert!(cand_shape(131_072, 1024));
-    assert!(!cand_shape(8191, 512));
+    assert!(!cand_shape(5119, 512));
     assert!(!cand_shape(131_073, 512));
     assert!(!cand_shape(8192, 1025));
     assert!(!cand_shape(8192, 0));
