@@ -289,9 +289,9 @@ impl PairSum {
     /// in place, queued by one thread on `streams` (each rank's): the meta backend's
     /// all-reduce (`crate::ggml::meta::pair_comm`, #1131), whose host thread queues both GPUs'
     /// work in one order itself, so the ranks' host meeting of [`all_reduce`] is not needed.
-    /// Per piece both sends go before either receive, so a GPU only ever waits for a kernel
-    /// already queued on the other (and the kernel's module is loaded on both GPUs before
-    /// either waits). `device(r)` makes rank `r`'s device current. The same bits as
+    /// Per piece one kernel on each GPU sends its part, waits for the other's and adds it; the
+    /// GPUs' kernels wait for each other, so a sum is queued on both before the next one. (The
+    /// kernel's module loads at the first launch on each GPU, before that kernel runs.) `device(r)` makes rank `r`'s device current. The same bits as
     /// [`all_reduce`]: one F32 addition per value.
     ///
     /// # Safety
@@ -311,33 +311,28 @@ impl PairSum {
         let err = self.err as *mut u32;
         for (off, len) in self.pieces(bytes) {
             let v = [self.next(0), self.next(1)];
+            // Each GPU's thread sends, waits for and adds the same 16 bytes (its 4 values).
+            let blocks = grid(len, 16);
             for me in 0..2 {
                 device(me)?;
-                let mut send = Kernel::empty(v[me], err, TIMEOUT);
-                send.seg_dst[0] = self.slot_of(1 - me, v[me]) as *mut u8;
+                let mut k = Kernel::empty(v[me], err, TIMEOUT);
+                k.mode = 3;
                 // SAFETY: inside the caller's `bytes`.
-                send.seg_src[0] = unsafe { x[me].add(off) };
-                send.seg_bytes[0] = len as i64;
-                send.flag = self.flag(1 - me, v[me]).as_ptr();
-                send.done = (self.inbox[me].hdr + DONE_AT) as *mut u32;
+                let at = unsafe { x[me].add(off) };
+                k.seg_dst[0] = self.slot_of(1 - me, v[me]) as *mut u8;
+                k.seg_src[0] = at;
+                k.seg_bytes[0] = len as i64;
+                k.flag = self.flag(1 - me, v[me]).as_ptr();
+                k.done = (self.inbox[me].hdr + DONE_AT) as *mut u32;
+                k.wait = self.flag(me, v[me]).as_ptr();
+                k.from = self.slot_of(me, v[me]) as *const u8;
+                k.own = at as *const f32;
+                k.dst = at;
+                k.n = (len / 4) as i64;
                 // SAFETY: the caller's memory and stream; the inboxes are VRAM of this GPU
-                // and of its peer (peer access on).
-                unsafe { send.launch(grid(len, 64), streams[me]) }
-                    .map_err(|e| format!("pair_sum: {e}"))?;
-            }
-            for me in 0..2 {
-                device(me)?;
-                let mut add = Kernel::empty(v[me], err, TIMEOUT);
-                add.mode = 2;
-                add.flag = self.flag(me, v[me]).as_ptr();
-                add.from = self.slot_of(me, v[me]) as *const u8;
-                // SAFETY: as above; each value is read before it is written, by one thread.
-                add.own = unsafe { x[me].add(off) } as *const f32;
-                add.dst = unsafe { x[me].add(off) };
-                add.n = (len / 4) as i64;
-                // SAFETY: as above.
-                unsafe { add.launch(grid(len / 4, 4), streams[me]) }
-                    .map_err(|e| format!("pair_sum: {e}"))?;
+                // and of its peer (peer access on); every thread reads its values before it
+                // writes them.
+                unsafe { k.launch(blocks, streams[me]) }.map_err(|e| format!("pair_sum: {e}"))?;
             }
         }
         Ok(())

@@ -26,6 +26,7 @@ struct legion_pair_link {
     const char * from;        // recv: the payload in this GPU's inbox
     const float * own;        // recv add: this GPU's part
     char * dst;               // recv: the result
+    uint64_t * wait;          // send-add: this GPU's own flag (`flag` is the receiver's)
     int64_t n;                // recv: values (ids: i32; add: f32)
     uint64_t v;
     int64_t timeout_ns;
@@ -39,6 +40,9 @@ namespace {
 constexpr int MODE_SEND = 0;
 constexpr int MODE_RECV_COPY = 1;
 constexpr int MODE_RECV_ADD = 2;
+// Send, then receive-add, in one kernel (#1131): both GPUs of a sum launch it at once, so every
+// block of it is resident while it waits (a grid of at most the SMs' blocks).
+constexpr int MODE_SEND_ADD = 3;
 constexpr int THREADS = 256;
 
 __device__ __forceinline__ uint64_t now_ns() {
@@ -68,9 +72,9 @@ __device__ void grid_copy(char * dst, const char * src, int64_t bytes) {
 
 // Thread 0 of each block: waits for this GPU's flag to reach `v`. Once one wait timed out (the
 // error word), the rest give up at once: the step fails anyway.
-__device__ void await_flag(const legion_pair_link & p) {
+__device__ void await_flag(const legion_pair_link & p, uint64_t * own_flag) {
     const uint64_t t0           = now_ns();
-    volatile uint64_t * flag    = (volatile uint64_t *) p.flag;
+    volatile uint64_t * flag    = (volatile uint64_t *) own_flag;
     volatile uint32_t * err     = (volatile uint32_t *) p.err;
     while (*flag != p.v) {
         if (*err != 0 || (int64_t) (now_ns() - t0) > p.timeout_ns) {
@@ -82,7 +86,7 @@ __device__ void await_flag(const legion_pair_link & p) {
 }
 
 __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_link p) {
-    if (p.mode == MODE_SEND) {
+    if (p.mode == MODE_SEND || p.mode == MODE_SEND_ADD) {
         for (int s = 0; s < 3; s++) {
             if (p.seg_bytes[s] > 0) {
                 grid_copy(p.seg_dst[s], p.seg_src[s], p.seg_bytes[s]);
@@ -100,10 +104,12 @@ __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_li
                 *(volatile uint64_t *) p.flag = p.v;
             }
         }
-        return;
+        if (p.mode == MODE_SEND) {
+            return;
+        }
     }
     if (threadIdx.x == 0) {
-        await_flag(p);
+        await_flag(p, p.mode == MODE_SEND_ADD ? p.wait : p.flag);
     }
     __syncthreads();
     const int64_t tid    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -116,9 +122,20 @@ __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_li
         }
         return;
     }
-    static_assert(MODE_RECV_ADD == 2, "the last mode");
+    static_assert(MODE_SEND_ADD == 3, "the last mode");
     const float * part = (const float *) p.from;
     float * d          = (float *) p.dst;
+    if (p.mode == MODE_SEND_ADD && ((((uintptr_t) d) | ((uintptr_t) p.own) | (uintptr_t) part |
+                                     (uintptr_t) (p.n * 4)) % 16) == 0) {
+        // The values this thread sent (grid_copy's 16-byte mapping), so a block never
+        // overwrites a value another block has yet to send.
+        for (int64_t i = tid; i < p.n / 4; i += stride) {
+            const float4 o = ((const float4 *) p.own)[i];
+            const float4 q = __ldcv((const float4 *) part + i);
+            ((float4 *) d)[i] = make_float4(o.x + q.x, o.y + q.y, o.z + q.z, o.w + q.w);
+        }
+        return;
+    }
     for (int64_t i = tid; i < p.n; i += stride) {
         d[i] = p.own[i] + __ldcv(part + i);
     }
