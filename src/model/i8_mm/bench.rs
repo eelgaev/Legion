@@ -7,7 +7,7 @@
 //! for bit with the cp.async GEMMs'. Used by the hidden `legion i8-mm-bench` subcommand (a build
 //! tree's binary on the GPU box).
 
-use super::{Gemm, force_gemm, mul_mat_xq, quantize};
+use super::{GEMV_MAX_N, Gemm, force_gemm, force_gemv_rows, mul_mat, mul_mat_xq, quantize};
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 
 /// What [`run`] measures.
@@ -217,5 +217,86 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
         Ok(())
     })();
     force_gemm(Gemm::Auto);
+    result.map(|()| rows)
+}
+
+/// The GEMV's rows a warp [`gemv`] times, in order; the first is the reference for the bits.
+pub const GEMV_VARIANTS: [(&str, u8); 3] = [("rows1", 1), ("rows2", 2), ("rows4", 4)];
+
+/// The F32 GEMV of 1-8 tokens (decode and verify steps, #1394) at one, two and four rows a warp
+/// ([`force_gemv_rows`]), over the shapes and token counts of `cfg` (tokens past
+/// [`GEMV_MAX_N`] are skipped); each timed graph runs [`Config::copies`] GEMVs with weights of
+/// their own. Every variant's outputs are compared bit for bit with one row a warp's. The pick
+/// is back afterwards.
+pub fn gemv(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
+    if cfg.copies == 0 || cfg.rounds == 0 || cfg.tokens.iter().any(|&n| n < 1) {
+        return Err(format!("copies > 0, rounds > 0, tokens > 0: {cfg:?}"));
+    }
+    let mut rows = Vec::new();
+    let result = (|| {
+        for &(m, k) in &cfg.shapes {
+            if k % 128 != 0 {
+                return Err(format!("{m} x {k}: k a multiple of 128"));
+            }
+            let wctx = Context::new(2 * cfg.copies + 4, 0);
+            let w = weights(&wctx, gpu, m, k, cfg.copies)?;
+            for &n in cfg.tokens.iter().filter(|&&n| n <= GEMV_MAX_N) {
+                let mut r = Rng(0x51ED_270B + n as u64);
+                let xs: Vec<f32> = (0..k * n).map(|_| r.unit()).collect();
+                let ctx = Context::new(4 * cfg.copies + 16, 4 * cfg.copies + 16);
+                let x = ctx.new_tensor(types::F32, &[k, n]).as_input().as_output();
+                let mut graph = ctx.new_graph(4 * w.len() + 8);
+                let outs: Vec<Tensor<'_>> = (w.iter())
+                    .map(|&(codes, scale)| {
+                        let y = mul_mat(&ctx, codes, x, scale).as_output();
+                        graph.expand(y);
+                        y
+                    })
+                    .collect();
+                ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+                    .map_err(|e| e.to_string())?;
+                x.set_f32(&xs);
+                let mut best = [f64::MAX; GEMV_VARIANTS.len()];
+                let mut bits: Vec<Vec<u32>> = Vec::new();
+                for round in 0..=cfg.rounds {
+                    for (vi, &(_, f)) in GEMV_VARIANTS.iter().enumerate() {
+                        force_gemv_rows(f);
+                        let t = std::time::Instant::now();
+                        let res = gpu.compute(&graph);
+                        let secs = t.elapsed().as_secs_f64();
+                        force_gemv_rows(0);
+                        res.map_err(|e| format!("{m} x {k} x {n}: {e}"))?;
+                        if round > 0 {
+                            best[vi] = best[vi].min(secs);
+                        }
+                        if round == cfg.rounds {
+                            bits.push(
+                                outs.iter()
+                                    .flat_map(|y| y.to_f32())
+                                    .map(f32::to_bits)
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                for (vi, (name, _)) in GEMV_VARIANTS.iter().enumerate() {
+                    rows.push(Row {
+                        m,
+                        k,
+                        tokens: n,
+                        variant: name,
+                        secs: best[vi] / cfg.copies as f64,
+                        differing: bits[vi]
+                            .iter()
+                            .zip(&bits[0])
+                            .filter(|(a, b)| a != b)
+                            .count(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+    force_gemv_rows(0);
     result.map(|()| rows)
 }

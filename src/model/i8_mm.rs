@@ -9,7 +9,9 @@
 //!
 //! - up to [`GEMV_MAX_N`] tokens (decode, and verify steps of few sequences): W8A16, the F32
 //!   activations as they are; one warp per row converts the codes to F32 (exact) and sums the
-//!   products in F32, then times the row's scale.
+//!   products in F32, then times the row's scale. From 4 tokens (verify steps) a warp takes 2
+//!   or 4 rows, so each activation load serves them all ([`gemv_rows`], #1394), with the same
+//!   sums.
 //! - more tokens (prompt steps, wide verify steps) on GPUs with int8 tensor cores (sm_80+): W8A8
 //!   as Basalt runs its prompt steps. [`quantize`] gives every token its own scale
 //!   `s = amax / 127` and codes `rint(x · (127 / amax))` clamped to ±127 (once per activation
@@ -470,6 +472,42 @@ fn forced_gemm() -> Gemm {
         .unwrap_or(Gemm::Auto)
 }
 
+/// Tokens from which the GEMV takes 2 and 4 rows a warp ([`gemv_rows`]): with a warp a row,
+/// every row re-reads each token's activations through L1, and from about 5 tokens that, not
+/// the weight stream, sets its time. On a GB10 (Basalt's pack of Qwen4-35B-A3B) GDN's qkv and
+/// gate weights (12,288 x 2,048) took 242 µs at 8 tokens against 109 µs at one, and a verify
+/// step of 8 rows ran 36.5 ms against 32.7 ms for 9 rows on the W8A8 GEMMs (#1394). Four rows a
+/// warp: 120 µs at 8 tokens, 118 at 6 (171); at 4 tokens two rows a warp gain ~4%; at 2-3 more
+/// rows a warp are ~1-5% slower. The same for matrices of 512-8,192 rows.
+const GEMV_R2_TOKENS: i64 = 4;
+const GEMV_R4_TOKENS: i64 = 5;
+
+static GEMV_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Forces the GEMV's rows a warp (1, 2 or 4; 0: [`gemv_rows`] picks) for later launches of 2-8
+/// tokens (a development knob of `legion i8-mm-bench`). Every choice gives the same bits.
+pub fn force_gemv_rows(r: u8) {
+    GEMV_ROWS.store(r, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn forced_gemv_rows() -> u8 {
+    GEMV_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Rows a warp of the GEMV of `n` tokens: 1 below [`GEMV_R2_TOKENS`] (decode), then 2, and 4
+/// from [`GEMV_R4_TOKENS`], unless `forced` (1, 2 or 4) says. Every choice gives the same bits.
+pub fn gemv_rows(n: i64, forced: u8) -> i64 {
+    if n < 2 {
+        return 1;
+    }
+    match forced {
+        1 | 2 | 4 => i64::from(forced),
+        _ if n >= GEMV_R4_TOKENS => 4,
+        _ if n >= GEMV_R2_TOKENS => 2,
+        _ => 1,
+    }
+}
+
 /// A TMA GEMM launch ([`tma_route`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TmaLaunch {
@@ -646,7 +684,10 @@ mod cuda {
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicI8, Ordering};
 
-    use super::{GEMV_MAX_N, Gemm, K_ALIGN, MODE_Q, forced_gemm, layout, tma_route};
+    use super::{
+        GEMV_MAX_N, Gemm, K_ALIGN, MODE_Q, forced_gemm, forced_gemv_rows, gemv_rows, layout,
+        tma_route,
+    };
     use crate::ggml::ffi;
     use crate::model::wgmma_gemm::launch::{TensorMap, map_2d};
 
@@ -678,7 +719,8 @@ mod cuda {
 
     /// Indices into `legion_i8_mm_kernels`: the quantization, the GEMV for 1 token (+ n - 1 for
     /// n tokens), the skinny GEMMs for 16 / 32 / 64 tokens a CTA, the 128 x 128 and 256 x 128
-    /// GEMMs. `legion_i8_mm_smem` holds the GEMMs' shared memory from `K_SKINNY` on.
+    /// GEMMs, then the GEMV for 2 tokens (+ n - 2 for n) with 2 and with 4 rows a warp.
+    /// `legion_i8_mm_smem` holds the GEMMs' shared memory from `K_SKINNY` on.
     const K_QUANT: usize = 0;
     const K_GEMV: usize = 1;
     const K_SKINNY: usize = 9;
@@ -686,7 +728,9 @@ mod cuda {
     const K_WIDE: usize = 13;
     const K_GATE: usize = 14;
     const K_QUANT_DOT: usize = 15;
-    const KERNELS: usize = 16;
+    const K_GEMV_R2: usize = 16;
+    const K_GEMV_R4: usize = 23;
+    const KERNELS: usize = 30;
 
     /// The 256-row tile where its tiles make at least this many waves of one CTA per SM (as
     /// the FP8 GEMM picks, src/cuda/fp8_mm.cu `GEMM8_WIDE_WAVES`), else the 128-row tile.
@@ -1118,14 +1162,13 @@ mod cuda {
                     n: c,
                     ..p
                 };
-                launch(
-                    K_GEMV + c as usize - 1,
-                    (blocks(rows, 4)?, 1),
-                    128,
-                    part,
-                    0,
-                    stream,
-                )?;
+                let r = gemv_rows(c, forced_gemv_rows());
+                let i = match r {
+                    1 => K_GEMV + c as usize - 1,
+                    2 => K_GEMV_R2 + c as usize - 2,
+                    _ => K_GEMV_R4 + c as usize - 2,
+                };
+                launch(i, (blocks(rows, 4 * r)?, 1), 128, part, 0, stream)?;
                 t0 += c;
             }
             return Ok(());

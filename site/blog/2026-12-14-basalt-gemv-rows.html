@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basalt packs: deeper MTP drafts with a GEMV that shares its activations · Legion</title>
+  <meta name="description" content="On a Basalt pack's verify steps of 4-8 tokens the int8 GEMV now has each warp do 2 or 4 rows, so an activation load serves them all, with the same bits: the 8-token GEMV 2x faster, Qwen4-35B-A3B with its MTP head up to +26% single-user decode on a DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Basalt packs: deeper MTP drafts with a GEMV that shares its activations · Legion">
+  <meta property="og:description" content="On a Basalt pack's verify steps of 4-8 tokens the int8 GEMV now has each warp do 2 or 4 rows, so an activation load serves them all, with the same bits: the 8-token GEMV 2x faster, Qwen4-35B-A3B with its MTP head up to +26% single-user decode on a DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Basalt packs: deeper MTP drafts with a GEMV that shares its activations</h1>
+      <p class="lede"><a href="https://github.com/jesdga95/basalt">Basalt</a>'s pack of Qwen4-35B-A3B carries a newer MTP
+      head than the GGUF one, and it's good: on a count-to-100 reply 8 drafts deep it gets 97-100% of them accepted. But
+      Legion's adaptive depth stayed at 5 there. The reason wasn't the policy: a verify step of 8 rows cost 36.5 ms and one of
+      9 rows 32.7. Up to 8 tokens the pack's int8 projections run as a GEMV with one warp per row, and from about 5 tokens
+      each warp re-reading every token's activations, not the weights, set its time. Now a warp takes 2 rows from 4 tokens
+      and 4 rows from 5, so one activation load serves them all.</p>
+      <div class="stats">
+        <div class="stat"><b>0.49x</b><span>time of the 8-token GEMV of GDN's 12,288 x 2,048 projection</span></div>
+        <div class="stat"><b>+26%</b><span>single-user decode on the count reply with --spec mtp</span></div>
+        <div class="stat"><b>0</b><span>output bits changed: every row sums in the same order</span></div>
+      </div>
+      <h2>What changed</h2>
+      <p>Each row's lanes still visit the same codes in the same order and sum each token's products with the same
+      expression, then the same warp reduction, so 1, 2 and 4 rows a warp give the same bits (the hidden
+      <code>legion i8-mm-bench --gemv</code> times all three and compares them). Decode (one token) keeps a warp a row.
+      Per 12,288 x 2,048 projection: 6 tokens 171 &rarr; 118 µs, 8 tokens 242 &rarr; 120 µs, against 109 µs for one
+      token. A verify step of 6 rows went from 31 to 28 ms, so the policy now climbs to 7 drafts on the count reply.
+      Fixed-depth replies and <code>--deterministic</code> ones hash as before.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">single-user decode tok/s, <code>--spec mtp --spec-draft-vocab-list builtin</code>, adaptive depth,
+        256-384 tokens a reply, one to three runs each.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">count to 100<small>structured</small></div>
+            <div class="track">
+              <div class="b"><i style="width:66.4%"></i><span>166</span></div>
+              <div class="b after"><i style="width:84.0%"></i><span>210 (+27%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">JSON records<small>structured</small></div>
+            <div class="track">
+              <div class="b"><i style="width:44.0%"></i><span>110</span></div>
+              <div class="b after"><i style="width:48.0%"></i><span>120 (+9%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">LRU cache<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:44.0%"></i><span>110</span></div>
+              <div class="b after"><i style="width:45.6%"></i><span>114 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">IPv4 parser<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:50.8%"></i><span>127</span></div>
+              <div class="b after"><i style="width:58.0%"></i><span>145 (+14%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">three chats<small>mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:34.8%"></i><span>87</span></div>
+              <div class="b after"><i style="width:40.0%"></i><span>100 (+15%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Without the draft vocabulary list the count reply goes 124 &rarr; 137 tok/s and JSON 96 &rarr; 105; plain decode
+      stays at 56. Basalt's own MTP on the same box is still ahead on most of these: 249 on the count reply, 176 on JSON, 136 on
+      the LRU cache, 177 on the IPv4 parser.</p>
+    </article>
+  </main>
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -219,6 +219,9 @@ fn cuda_matches_the_cpu() {
     for &(k, m, n) in &[
         (2048i64, 512i64, 1i64),
         (2048, 512, 8),
+        (2048, 4096, 4),
+        (4096, 2048, 3),
+        (2048, 8192, 8),
         (2048, 512, 9),
         (2048, 384, 33),
         (4096, 256, 64),
@@ -274,8 +277,39 @@ fn cuda_matches_the_cpu() {
                     "{k} x {m} x {n}: {a} vs {b}"
                 );
             }
+            // One, 2 and 4 rows a warp (#1394): the same bits.
+            force_gemv_rows(1);
+            let one = run(&mut gpu);
+            for f in [2u8, 4] {
+                force_gemv_rows(f);
+                let g = run(&mut gpu);
+                assert!(
+                    g.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{k} x {m} x {n}: {f} rows a warp"
+                );
+            }
+            force_gemv_rows(0);
+            assert!(
+                g.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{k} x {m} x {n}: the GEMV's pick"
+            );
         }
     }
+}
+
+#[test]
+fn gemv_rows_by_tokens() {
+    // One token (decode) keeps a warp a row.
+    assert_eq!(gemv_rows(1, 0), 1);
+    assert_eq!(gemv_rows(1, 4), 1);
+    assert_eq!(gemv_rows(GEMV_R2_TOKENS - 1, 0), 1);
+    assert_eq!(gemv_rows(GEMV_R2_TOKENS, 0), 2);
+    assert_eq!(gemv_rows(GEMV_R4_TOKENS, 0), 4);
+    assert_eq!(gemv_rows(GEMV_MAX_N, 0), 4);
+    // Forced.
+    assert_eq!(gemv_rows(3, 4), 4);
+    assert_eq!(gemv_rows(8, 1), 1);
+    assert_eq!(gemv_rows(8, 3), 4);
 }
 
 /// The gate op's bytes: `x` times `sigmoid(g)` read through a view of heads, quantized as
