@@ -74,7 +74,7 @@
         <li>With the select's reads gone, the fused path now pays off from 5,120 listed pools (about 20K of context)
         instead of 8,192.</li>
       </ul>
-      <p><code>legion qsa-bench --score-topk</code> checks picks, selections and every score the select reads against
+      <p><code>legion qsa-bench --score-topk 6144,8192,30720 --tokens 4096</code> checks picks, selections and every score the select reads against
       the two-pass path, and the picks against the CPU rule, on noise, tied, clustered and long-context data: no bit
       differs. Per 4,096-token call with every token deep in its context, scores + top-k + select went from 11.9 ms
       (two passes) and about 9.5 ms (the candidate top-k with the rows written) to 8.6 ms at 30,720 pools, and from
