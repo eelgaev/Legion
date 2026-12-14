@@ -1394,6 +1394,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// The same graphs and memory, so the same output. Off by default.
     #[arg(long, help_heading = HEADING)]
     meta_co_init: bool,
+    /// Tensor parallelism on one machine (--tp 2 over a meta device on two CUDA GPUs): sum the
+    /// GPUs' partial results with NCCL everywhere. By default the sums of up to 32,767 values
+    /// (decode and verify steps of a few rows) go over NVLink peer writes into the other GPU's
+    /// memory and one F32 addition per value on each GPU's own stream, with no NCCL launch and
+    /// no events between the streams (#1131); larger ones take NCCL either way. NCCL sums those
+    /// in F32 too, so the output is the same.
+    #[arg(long, help_heading = HEADING)]
+    meta_nccl: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -1978,6 +1986,7 @@ impl SwitchArgs {
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
             meta_co_init: self.meta_co_init.then_some(true),
+            meta_pair_sum: self.meta_nccl.then_some(false),
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
             mtp_moe_fused_rows: self.mtp_moe_fused_rows,

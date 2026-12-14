@@ -275,6 +275,75 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
 #[cfg(feature = "cuda")]
 const MAX_BLOCKS: u32 = 80;
 
+/// Grid blocks for `values` items of `per_thread` each, a block being [`super::link::THREADS`]
+/// threads.
+#[cfg(feature = "cuda")]
+fn grid(values: usize, per_thread: usize) -> u32 {
+    let per_block = super::link::THREADS as usize * per_thread;
+    (values.div_ceil(per_block) as u32).clamp(1, MAX_BLOCKS)
+}
+
+#[cfg(feature = "cuda")]
+impl PairSum {
+    /// Both GPUs' sums of the `bytes` (F32) at `x[0]` (rank 0's device) and `x[1]` (rank 1's),
+    /// in place, queued by one thread on `streams` (each rank's): the meta backend's
+    /// all-reduce (`crate::ggml::meta::pair_comm`, #1131), whose host thread queues both GPUs'
+    /// work in one order itself, so the ranks' host meeting of [`all_reduce`] is not needed.
+    /// Per piece both sends go before either receive, so a GPU only ever waits for a kernel
+    /// already queued on the other (and the kernel's module is loaded on both GPUs before
+    /// either waits). `device(r)` makes rank `r`'s device current. The same bits as
+    /// [`all_reduce`]: one F32 addition per value.
+    ///
+    /// # Safety
+    /// `x[r]` holds `bytes` (a multiple of 4) of device memory on rank `r`'s device, `streams[r]`
+    /// is a stream of that device, and peer access is on between the two devices.
+    pub(crate) unsafe fn queue_both(
+        &self,
+        x: [*mut u8; 2],
+        bytes: usize,
+        streams: [*mut c_void; 2],
+        device: impl Fn(usize) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use super::link::Kernel;
+        if let Some(e) = self.error() {
+            return Err(e);
+        }
+        let err = self.err as *mut u32;
+        for (off, len) in self.pieces(bytes) {
+            let v = [self.next(0), self.next(1)];
+            for me in 0..2 {
+                device(me)?;
+                let mut send = Kernel::empty(v[me], err, TIMEOUT);
+                send.seg_dst[0] = self.slot_of(1 - me, v[me]) as *mut u8;
+                // SAFETY: inside the caller's `bytes`.
+                send.seg_src[0] = unsafe { x[me].add(off) };
+                send.seg_bytes[0] = len as i64;
+                send.flag = self.flag(1 - me, v[me]).as_ptr();
+                send.done = (self.inbox[me].hdr + DONE_AT) as *mut u32;
+                // SAFETY: the caller's memory and stream; the inboxes are VRAM of this GPU
+                // and of its peer (peer access on).
+                unsafe { send.launch(grid(len, 64), streams[me]) }
+                    .map_err(|e| format!("pair_sum: {e}"))?;
+            }
+            for me in 0..2 {
+                device(me)?;
+                let mut add = Kernel::empty(v[me], err, TIMEOUT);
+                add.mode = 2;
+                add.flag = self.flag(me, v[me]).as_ptr();
+                add.from = self.slot_of(me, v[me]) as *const u8;
+                // SAFETY: as above; each value is read before it is written, by one thread.
+                add.own = unsafe { x[me].add(off) } as *const f32;
+                add.dst = unsafe { x[me].add(off) };
+                add.n = (len / 4) as i64;
+                // SAFETY: as above.
+                unsafe { add.launch(grid(len / 4, 4), streams[me]) }
+                    .map_err(|e| format!("pair_sum: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     use super::link::{Kernel, THREADS};

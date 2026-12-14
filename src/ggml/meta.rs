@@ -15,6 +15,8 @@ use std::ptr::NonNull;
 use super::backend::Device;
 use super::ffi;
 
+pub mod pair_comm;
+
 /// How one tensor is laid out over the devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Split {

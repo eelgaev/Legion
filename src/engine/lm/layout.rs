@@ -476,6 +476,10 @@ impl Layout {
                 gpus.len()
             )));
         }
+        // The meta backend's sums over an NVLink pair through the pair sum, not NCCL (#1131;
+        // `--meta-nccl` keeps NCCL): set before its backends ask for their `comm` functions.
+        #[cfg(feature = "cuda")]
+        crate::ggml::meta::pair_comm::install(&gpus);
         let meta = crate::ggml::meta::meta_device(
             &gpus,
             crate::model::core::tp::megatron_rule(hp, gpus.len()),
