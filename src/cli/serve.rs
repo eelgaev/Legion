@@ -1478,14 +1478,11 @@ struct EngineArgs {
     /// pool and the step's scratch buffers: ~130 ms once on a DGX Spark, paid by the first
     /// request of that size after start. Sizes above half the context are skipped, and a
     /// failed warmup prompt only logs a warning. The kept buffers are those of these sizes, so
-    /// memory stays bounded. 0 turns it off. Default: 1024,256,128.
-    #[arg(
-        long,
-        value_name = "TOKENS,...",
-        value_delimiter = ',',
-        default_value = "1024,256,128"
-    )]
-    warmup_shapes: Vec<usize>,
+    /// memory stays bounded. 0 turns it off. Default: 1024,256,128, and 4096 after them with
+    /// --nvfp4-a4 (its W4A4 prompt kernels cost the first 4K step ~50-60 ms once on a DGX
+    /// Spark).
+    #[arg(long, value_name = "TOKENS,...", value_delimiter = ',')]
+    warmup_shapes: Option<Vec<usize>>,
     /// Model engine: keep every position of sliding-window layers (Gemma 4) in the KV cache,
     /// instead of a ring of their window per sequence.
     #[arg(long)]
@@ -2598,7 +2595,11 @@ pub async fn run(
     };
     engine.set_warming(true);
     if kind == EngineKind::Model {
-        warmup::shapes(engine.as_ref(), &e.warmup_shapes).await;
+        let sizes = e
+            .warmup_shapes
+            .clone()
+            .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
+        warmup::shapes(engine.as_ref(), &sizes).await;
     }
     let warmed = if e.warmup_prompt > 0 {
         warmup::run(engine.as_ref(), e.warmup_prompt)

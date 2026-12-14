@@ -270,7 +270,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/cli/serve.rs` | `legion serve`: start the inference server. |
 | `src/cli/serve/tui.rs` | `legion serve --tui` (#1198): the dashboard in the server's terminal, and the snapshot's header. |
 | `src/cli/top.rs` | `legion top` (#1198): the dashboard of a running server, over `/v1/stats/stream` and `/v1/logs/stream`. |
-| `src/cli/serve/warmup.rs` | `--warmup-prompt` (#760): one greedy prompt before the server takes requests, so the first long prompt does not grow the step buffers (compute buffers, ggml-cuda's pool, TP exchange buffers). `--warmup-shapes` (#836, default `1024,256,128`, model engine): one short prompt per size first, so the first short request after start does not pay its first step's lazy kernel loads and buffer growth. |
+| `src/cli/serve/warmup.rs` | `--warmup-prompt` (#760): one greedy prompt before the server takes requests, so the first long prompt does not grow the step buffers (compute buffers, ggml-cuda's pool, TP exchange buffers). `--warmup-shapes` (#836, default `1024,256,128`, plus `4096` with `--nvfp4-a4` (#1375), model engine): one short prompt per size first, so the first short request after start does not pay its first step's lazy kernel loads and buffer growth. |
 | `src/cli/st.rs` | `legion st`: internal state debugging tool. |
 | `src/cli/tokenize.rs` | `legion tokenize`: show how a model tokenizes text. |
 | `src/cli/version.rs` | The build identity printed by `--version`. |
