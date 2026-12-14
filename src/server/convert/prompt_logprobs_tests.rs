@@ -1,4 +1,5 @@
-//! `prompt_logprobs` / `prompt_logprobs_last` on `/v1/completions` (#1392).
+//! `prompt_logprobs` / `prompt_logprobs_last` on `/v1/completions` (#1392). Async tests: the mock
+//! engine starts its loop on the Tokio runtime.
 
 use std::sync::Arc;
 
@@ -21,13 +22,13 @@ fn param(r: Result<SamplingParams, ApiError>) -> Option<String> {
     r.err().and_then(|e| e.param)
 }
 
-#[test]
-fn off_unless_asked() {
+#[tokio::test]
+async fn off_unless_asked() {
     assert_eq!(convert(json!({})).unwrap().prompt_logprobs, None);
 }
 
-#[test]
-fn takes_top_and_last() {
+#[tokio::test]
+async fn takes_top_and_last() {
     let s = convert(json!({"prompt_logprobs": 64, "prompt_logprobs_last": 256})).unwrap();
     assert_eq!(
         s.prompt_logprobs,
@@ -46,8 +47,8 @@ fn takes_top_and_last() {
     assert_eq!((s.temperature, s.logprobs), (0.0, Some(2)));
 }
 
-#[test]
-fn rejects_out_of_range_and_streaming() {
+#[tokio::test]
+async fn rejects_out_of_range_and_streaming() {
     let top = MAX_PROMPT_LOGPROBS_TOP + 1;
     assert_eq!(
         param(convert(json!({"prompt_logprobs": top}))).as_deref(),
