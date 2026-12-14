@@ -85,6 +85,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// arithmetic, so the same bits; one pass over the rows less). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_conv_fold: bool,
+    /// Opt-in, moves output. A Basalt pack's int8 projections in prompt steps (more than 8
+    /// tokens, compute capability 8.0+): the activations' int8 scales per group of this many
+    /// values of a token (32, 64 or 128) instead of one scale per token (0, the default, Basalt's
+    /// own recipe). Smaller groups follow the F32 activations more closely (32 is Q8_0's block
+    /// size) at the cost of an F32 multiply-add per 32 values in the GEMMs, which then run on
+    /// the 128-row tile. Decode steps read F32 activations and do not change.
+    #[arg(long, help_heading = HEADING, value_name = "VALUES", value_parser = act_group)]
+    i8_act_group: Option<i64>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -1774,6 +1782,7 @@ impl SwitchArgs {
             gdn_staged: self.gdn_prompt_ggml.then_some(false),
             gdn_ahead: self.no_gdn_ahead.then_some(false),
             gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
+            i8_act_group: self.i8_act_group,
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
@@ -2040,6 +2049,14 @@ impl SwitchArgs {
             },
             kv_vmm_keep: self.kv_vmm_keep.map(|t| t as usize),
         }
+    }
+}
+
+/// `--i8-act-group`: 0, 32, 64 or 128 ([`legion::model::i8_mm::ACT_GROUPS`]).
+fn act_group(value: &str) -> Result<i64, String> {
+    match value.parse::<i64>() {
+        Ok(g) if legion::model::i8_mm::ACT_GROUPS.contains(&g) => Ok(g),
+        _ => Err(format!("0, 32, 64 or 128 values, not {value}")),
     }
 }
 

@@ -17,6 +17,11 @@
 //!   the whole `k` exactly in int32 on `mma.sync m16n8k32` s8 and scale it once,
 //!   `(f32) sum · s_t · s_j`. Those bits depend neither on the token count nor on the GEMM's
 //!   tile, so the CPU implementation has them too.
+//! - K-group activations (#1392 part 5, opt-in, [`set_act_group`], `legion serve
+//!   --i8-act-group`): every group of 32, 64 or 128 values of a token gets its own scale instead
+//!   (the granularity of Q8_0's blocks at 32); the GEMMs fold each output's exact int32 sum over
+//!   [`fold_width`] values of `k` into an F32 sum, `acc = fma((f32) sum, s_group, acc)` in `k`
+//!   order, and scale by `s_j` at the end, again the same bits at any token count and tile.
 //!
 //! The kernels are `src/cuda/i8_mm.cu` (device code; launched from here).
 
@@ -37,6 +42,58 @@ pub const K_ALIGN: i64 = 128;
 
 /// [`Context::shared_node`] key of an activation's [`quantize`].
 const QUANT_KEY: &str = "i8_quant";
+
+/// The K-group sizes [`set_act_group`] takes (0: one scale a token).
+pub const ACT_GROUPS: [i64; 4] = [0, 32, 64, 128];
+
+static ACT_GROUP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The activations' scale granularity of the W8A8 prompt GEMMs (#1392 part 5, `legion serve
+/// --i8-act-group`): one scale per token (0, the default, Basalt's recipe) or per group of 32,
+/// 64 or 128 values of a token. Set before graphs are built.
+pub fn set_act_group(g: i64) {
+    assert!(ACT_GROUPS.contains(&g), "i8_mm: activation group {g}");
+    ACT_GROUP.store(g, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_act_group`]'s value.
+pub fn act_group() -> i64 {
+    ACT_GROUP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The K values the W8A8 GEMMs sum in int32 before folding them into F32 with a group scale, for
+/// groups of `g` (> 0): the group, at most 64 (one K step of the 128-row tile).
+pub fn fold_width(g: i64) -> i64 {
+    g.min(64)
+}
+
+/// How many F32 scales [`quantize`] writes for `n` tokens of `k` with groups of `g` (0: one a
+/// token): group `i` of token `t` at `i · n + t`.
+fn scale_count(k: i64, n: i64, g: i64) -> i64 {
+    if g == 0 { n } else { k / g * n }
+}
+
+/// One token's int8 rows over groups of `g` values (0: the whole row, [`quantize_token`]): the
+/// codes and each group's scale.
+pub fn quantize_groups(x: &[f32], g: usize) -> (Vec<i8>, Vec<f32>) {
+    if g == 0 {
+        let (q, s) = quantize_token(x);
+        return (q, vec![s]);
+    }
+    assert!(
+        x.len() % g == 0,
+        "i8_mm: {} values in groups of {g}",
+        x.len()
+    );
+    let mut q = Vec::with_capacity(x.len());
+    let mut s = Vec::with_capacity(x.len() / g);
+    for c in x.chunks(g) {
+        let (cq, cs) = quantize_token(c);
+        q.extend(cq);
+        s.push(cs);
+    }
+    (q, s)
+}
 
 static I8_QUANT: ExternalOp = ExternalOp {
     name: "i8_quant",
@@ -70,11 +127,12 @@ static I8_MM: ExternalOp = ExternalOp {
 const MODE_F32: i32 = 0;
 const MODE_Q: i32 = 1;
 
-/// Where [`quantize`] puts `n` tokens of `k`: the codes `[k, n]` at 0, the F32 scales `[n]` at
-/// the returned offset, and the total bytes.
-pub fn layout(k: i64, n: i64) -> (usize, usize) {
+/// Where [`quantize`] puts `n` tokens of `k` with groups of `g` ([`set_act_group`]): the codes
+/// `[k, n]` at 0, the F32 scales (`[n]`, or `[n, k / g]` group-major) at the returned offset,
+/// and the total bytes.
+pub fn layout(k: i64, n: i64, g: i64) -> (usize, usize) {
     let codes = (k * n) as usize;
-    (codes, codes + 4 * n as usize)
+    (codes, codes + 4 * scale_count(k, n, g) as usize)
 }
 
 /// One token's int8 row: its codes and its scale `amax / 127` (0 and zero codes for an all-zero
@@ -100,14 +158,26 @@ pub fn takes_k(k: i64) -> bool {
     k > 0 && k % K_ALIGN == 0
 }
 
-/// `x` (F32 `[k, n, ..]`) as per-token int8 rows: I8 `[layout(k, n).1]`, the codes `[k, n]`
-/// then the tokens' F32 scales ([`quantize_token`] each).
+/// `x` (F32 `[k, n, ..]`) as per-token int8 rows: I8 `[layout(k, n, g).1]`, the codes `[k, n]`
+/// then the F32 scales ([`quantize_groups`] of each token, `g` [`act_group`]).
 pub fn quantize<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
+    quantize_g(ctx, x, act_group())
+}
+
+/// [`quantize`] with groups of `g`.
+fn quantize_g<'a>(ctx: &'a Context, x: Tensor<'a>, g: i64) -> Tensor<'a> {
     let x = f32_rows(ctx, x);
     let [k, n1, n2, n3] = x.ne();
     assert!(k % 4 == 0, "int8 rows: k a multiple of 4, not {k}");
-    let (_, total) = layout(k, n1 * n2 * n3);
-    ctx.external(&I8_QUANT, types::I8, [total as i64, 1, 1, 1], &[x])
+    assert!(g == 0 || k % g == 0, "int8 rows: k {k} in groups of {g}");
+    let (_, total) = layout(k, n1 * n2 * n3, g);
+    ctx.external_with(
+        &I8_QUANT,
+        types::I8,
+        [total as i64, 1, 1, 1],
+        &[x],
+        &[g as i32],
+    )
 }
 
 /// [`quantize`] of `x` (F32 `[k, n]`, rows as the kernels read them, see [`quantize_dot_fits`])
@@ -120,18 +190,30 @@ pub fn quantize_dot<'a>(
     x: Tensor<'a>,
     w: Tensor<'a>,
 ) -> (Tensor<'a>, Tensor<'a>) {
+    quantize_dot_g(ctx, x, w, act_group())
+}
+
+/// [`quantize_dot`] with groups of `g`.
+fn quantize_dot_g<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    w: Tensor<'a>,
+    g: i64,
+) -> (Tensor<'a>, Tensor<'a>) {
     assert!(quantize_dot_fits(x, w), "i8_mm::quantize_dot: shapes");
     let [k, n, _, _] = x.ne();
-    let (_, total) = layout(k, n);
-    let node = ctx.external(
+    assert!(g == 0 || k % g == 0, "int8 rows: k {k} in groups of {g}");
+    let (_, total) = layout(k, n, g);
+    let node = ctx.external_with(
         &I8_QUANT,
         types::I8,
         [total as i64 + 4 * n, 1, 1, 1],
         &[x, w],
+        &[g as i32],
     );
     let xq = ctx.view_1d(node, total as i64, 0);
-    let g = ctx.reinterpret(ctx.view_1d(node, 4 * n, total), types::F32, [1, n, 1, 1]);
-    (xq, g)
+    let dot = ctx.reinterpret(ctx.view_1d(node, 4 * n, total), types::F32, [1, n, 1, 1]);
+    (xq, dot)
 }
 
 /// Whether [`quantize_dot`] takes `x` and `w` with ggml-cuda's bits for the dot: `x` F32 `[k,
@@ -165,7 +247,7 @@ pub fn share_quantize<'a>(ctx: &'a Context, x: Tensor<'a>, xq: Tensor<'a>) {
     let [k, n1, n2, n3] = x.ne();
     assert_eq!(
         xq.elements(),
-        layout(k, n1 * n2 * n3).1,
+        layout(k, n1 * n2 * n3, act_group()).1,
         "i8_mm::share_quantize: not the quantization of {:?}",
         x.ne()
     );
@@ -297,15 +379,26 @@ pub fn mul_mat_q<'a>(
     x: Tensor<'a>,
     scale: Tensor<'a>,
 ) -> Tensor<'a> {
+    mul_mat_q_g(ctx, w, x, scale, act_group())
+}
+
+/// [`mul_mat_q`] with activation groups of `g`.
+fn mul_mat_q_g<'a>(
+    ctx: &'a Context,
+    w: Tensor<'a>,
+    x: Tensor<'a>,
+    scale: Tensor<'a>,
+    g: i64,
+) -> Tensor<'a> {
     let m = w.ne()[1];
     let [_, n1, n2, n3] = x.ne();
-    let xq = ctx.shared_node(x, QUANT_KEY, || quantize(ctx, x));
+    let xq = ctx.shared_node(x, QUANT_KEY, || quantize_g(ctx, x, g));
     ctx.external_with(
         &I8_MM,
         types::F32,
         [m, n1, n2, n3],
         &[w, scale, xq],
-        &[MODE_Q],
+        &[MODE_Q, g as i32],
     )
 }
 
@@ -334,7 +427,23 @@ pub fn gate_quantize<'a>(
     k: i64,
     n: i64,
 ) -> Tensor<'a> {
+    gate_quantize_g(ctx, x, xr, g, gr, k, n, act_group())
+}
+
+/// [`gate_quantize`] with groups of `group`.
+#[allow(clippy::too_many_arguments)]
+fn gate_quantize_g<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    xr: Rows,
+    g: Tensor<'a>,
+    gr: Rows,
+    k: i64,
+    n: i64,
+    group: i64,
+) -> Tensor<'a> {
     assert!(takes_k(k) && k <= GATE_MAX_K, "i8_gate: {k} values a token");
+    assert!(ACT_GROUPS.contains(&group), "i8_gate: groups of {group}");
     assert!(
         x.ty() == types::F32 && g.ty() == types::F32,
         "i8_gate: F32 operands"
@@ -345,9 +454,11 @@ pub fn gate_quantize<'a>(
             "i8_gate: rows {r:?}"
         );
     }
-    let (_, total) = layout(k, n);
-    let params = [k, n, xr.ld, xr.run, xr.stride, gr.ld, gr.run, gr.stride]
-        .map(|v| i32::try_from(v).expect("i8_gate: a parameter past i32"));
+    let (_, total) = layout(k, n, group);
+    let params = [
+        k, n, xr.ld, xr.run, xr.stride, gr.ld, gr.run, gr.stride, group,
+    ]
+    .map(|v| i32::try_from(v).expect("i8_gate: a parameter past i32"));
     ctx.external_with(
         &I8_GATE,
         types::I8,
@@ -357,8 +468,8 @@ pub fn gate_quantize<'a>(
     )
 }
 
-/// `w · xq` (F32 `[m, n]`) for `xq` a [`quantize`] or [`gate_quantize`] of `n` tokens: the
-/// W8A8 GEMMs.
+/// `w · xq` (F32 `[m, n]`) for `xq` a [`quantize`] or [`gate_quantize`] of `n` tokens (with
+/// [`act_group`]'s groups): the W8A8 GEMMs.
 pub fn mul_mat_xq<'a>(
     ctx: &'a Context,
     w: Tensor<'a>,
@@ -367,7 +478,14 @@ pub fn mul_mat_xq<'a>(
     n: i64,
 ) -> Tensor<'a> {
     let m = w.ne()[1];
-    ctx.external_with(&I8_MM, types::F32, [m, n, 1, 1], &[w, scale, xq], &[MODE_Q])
+    let g = act_group() as i32;
+    ctx.external_with(
+        &I8_MM,
+        types::F32,
+        [m, n, 1, 1],
+        &[w, scale, xq],
+        &[MODE_Q, g],
+    )
 }
 
 /// Whether the GEMMs run `n` tokens on this GPU (int8 tensor cores, more than
@@ -385,11 +503,11 @@ unsafe fn cpu_gate(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `gate_quantize`, host tensors, rows as its parameters say.
     unsafe {
         let p = crate::ggml::external_params(dst);
-        let [k, n, x_ld, x_run, x_stride, g_ld, g_run, g_stride] =
+        let [k, n, x_ld, x_run, x_stride, g_ld, g_run, g_stride, group] =
             std::array::from_fn(|i| p[i] as usize);
         let (x, g) = (dst.src[0].as_ref().unwrap(), dst.src[1].as_ref().unwrap());
         let at = |i: usize, run: usize, stride: usize| (i / run) * stride + i % run;
-        let (codes, _) = layout(k as i64, n as i64);
+        let (codes, _) = layout(k as i64, n as i64, group as i64);
         let out = dst.data as *mut u8;
         let scales = out.add(codes) as *mut f32;
         let (xp, gp) = (x.data as *const f32, g.data as *const f32);
@@ -400,9 +518,11 @@ unsafe fn cpu_gate(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             for (i, a) in v.iter_mut().enumerate() {
                 *a = gate_value(*a, *gp.add(t * g_ld + at(i, g_run, g_stride)));
             }
-            let (q, s) = quantize_token(&v);
+            let (q, s) = quantize_groups(&v, group);
             std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(t * k), k);
-            scales.add(t).write_unaligned(s);
+            for (i, s) in s.into_iter().enumerate() {
+                scales.add(i * n + t).write_unaligned(s);
+            }
         }
     }
 }
@@ -414,7 +534,8 @@ unsafe fn cpu_quant(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let k = x.ne[0] as usize;
         let n = (x.ne[1] * x.ne[2] * x.ne[3]) as usize;
         let ld = x.nb[1] / 4;
-        let (codes, total) = layout(k as i64, n as i64);
+        let group = crate::ggml::external_params(dst)[0] as usize;
+        let (codes, total) = layout(k as i64, n as i64, group as i64);
         let out = dst.data as *mut u8;
         let scales = out.add(codes) as *mut f32;
         // `quantize_dot`: the dot with w after the quantization (in K order: the reference).
@@ -423,9 +544,11 @@ unsafe fn cpu_quant(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             .map(|w| std::slice::from_raw_parts(w.data as *const f32, k));
         for t in (ith..n).step_by(nth) {
             let row = std::slice::from_raw_parts((x.data as *const f32).add(t * ld), k);
-            let (q, s) = quantize_token(row);
+            let (q, s) = quantize_groups(row, group);
             std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(t * k), k);
-            scales.add(t).write_unaligned(s);
+            for (i, s) in s.into_iter().enumerate() {
+                scales.add(i * n + t).write_unaligned(s);
+            }
             if let Some(w) = w {
                 let d = row.iter().zip(w).fold(0f32, |a, (x, w)| x.mul_add(*w, a));
                 (out.add(total) as *mut f32).add(t).write_unaligned(d);
@@ -443,20 +566,35 @@ unsafe fn cpu_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let wb = std::slice::from_raw_parts(w.data as *const i8, k * m);
         let ws = std::slice::from_raw_parts(sc.data as *const f32, m);
         let out = dst.data as *mut f32;
-        if crate::ggml::external_params(dst)[0] == MODE_Q {
+        let params = crate::ggml::external_params(dst);
+        if params[0] == MODE_Q {
+            let group = params[1] as usize;
             let xq = std::slice::from_raw_parts(x.data as *const i8, k * n);
-            let (codes, _) = layout(k as i64, n as i64);
+            let (codes, _) = layout(k as i64, n as i64, group as i64);
             let xs = (x.data as *const u8).add(codes) as *const f32;
+            let dot = |a: &[i8], b: &[i8]| -> i32 {
+                a.iter()
+                    .zip(b)
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                    .sum()
+            };
             for j in (ith..m).step_by(nth) {
                 let row = &wb[j * k..(j + 1) * k];
                 for t in 0..n {
                     let col = &xq[t * k..(t + 1) * k];
-                    let sum: i32 = row
-                        .iter()
-                        .zip(col)
-                        .map(|(&a, &b)| i32::from(a) * i32::from(b))
-                        .sum();
-                    *out.add(t * m + j) = sum as f32 * xs.add(t).read_unaligned() * ws[j];
+                    *out.add(t * m + j) = if group == 0 {
+                        dot(row, col) as f32 * xs.add(t).read_unaligned() * ws[j]
+                    } else {
+                        // The GEMMs' order: each fold's int sum, in k order.
+                        let fw = fold_width(group as i64) as usize;
+                        let mut acc = 0f32;
+                        for c in 0..k / fw {
+                            let s = xs.add(c * fw / group * n + t).read_unaligned();
+                            let r = c * fw..(c + 1) * fw;
+                            acc = (dot(&row[r.clone()], &col[r]) as f32).mul_add(s, acc);
+                        }
+                        acc * ws[j]
+                    };
                 }
             }
         } else {
@@ -496,7 +634,28 @@ mod cuda {
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicI8, Ordering};
 
-    use super::{GEMV_MAX_N, K_ALIGN, MODE_Q, layout};
+    use super::{GEMV_MAX_N, K_ALIGN, MODE_Q, fold_width, layout};
+
+    /// The GEMMs' launches: kernel index (into `legion_i8_mm_kernels`) by tile, for per-token
+    /// activations (`group` 0) or K groups (folded every 32 or 64 values).
+    fn gemm_kernel(tile: usize, group: i64) -> usize {
+        match group {
+            0 => K_SKINNY + tile,
+            g if fold_width(g) == 32 => K_GROUPED + tile,
+            _ => K_GROUPED + GROUPED_TILES + tile,
+        }
+    }
+
+    /// Slot of GEMM kernel `i` in `legion_i8_mm_smem` and `SMEM`.
+    fn gemm_slot(i: usize) -> Option<usize> {
+        if (K_SKINNY..K_GATE).contains(&i) {
+            Some(i - K_SKINNY)
+        } else if (K_GROUPED..KERNELS).contains(&i) {
+            Some(GEMMS + i - K_GROUPED)
+        } else {
+            None
+        }
+    }
     use crate::ggml::ffi;
 
     /// `legion_i8_mm` in src/cuda/i8_mm.cu.
@@ -516,6 +675,7 @@ mod cuda {
         w_more: [*const i8; 2],
         wscale_more: [*const f32; 2],
         m_more: [i64; 2],
+        group: i64,
     }
 
     #[repr(C)]
@@ -527,15 +687,24 @@ mod cuda {
 
     /// Indices into `legion_i8_mm_kernels`: the quantization, the GEMV for 1 token (+ n - 1 for
     /// n tokens), the skinny GEMMs for 16 / 32 / 64 tokens a CTA, the 128 x 128 and 256 x 128
-    /// GEMMs. `legion_i8_mm_smem` holds the GEMMs' shared memory from `K_SKINNY` on.
+    /// GEMMs, the gate's quantization, the quantization with the dot, then the skinny and
+    /// 128 x 128 GEMMs on K-group activations. `legion_i8_mm_smem` holds the GEMMs' shared
+    /// memory in `gemm_slot` order.
     const K_QUANT: usize = 0;
     const K_GEMV: usize = 1;
     const K_SKINNY: usize = 9;
-    const K_NARROW: usize = 12;
-    const K_WIDE: usize = 13;
     const K_GATE: usize = 14;
     const K_QUANT_DOT: usize = 15;
-    const KERNELS: usize = 16;
+    const K_GROUPED: usize = 16;
+    const KERNELS: usize = 24;
+    /// Tiles with a K-group form (skinny 16 / 32 / 64, 128 x 128), per fold width.
+    const GROUPED_TILES: usize = 4;
+    /// Tiles: skinny 16 / 32 / 64 tokens (`TILE_SKINNY + 0..3`), 128 x 128, 256 x 128 (only per
+    /// token: the K-group form's F32 sums spill its registers).
+    const TILE_SKINNY: usize = 0;
+    const TILE_NARROW: usize = 3;
+    const TILE_WIDE: usize = 4;
+    const GEMMS: usize = 5;
 
     /// The 256-row tile where its tiles make at least this many waves of one CTA per SM (as
     /// the FP8 GEMM picks, src/cuda/fp8_mm.cu `GEMM8_WIDE_WAVES`), else the 128-row tile.
@@ -546,7 +715,7 @@ mod cuda {
 
     unsafe extern "C" {
         static legion_i8_mm_kernels: [*const c_void; KERNELS];
-        static legion_i8_mm_smem: [c_int; 5];
+        static legion_i8_mm_smem: [c_int; SLOTS];
         fn cudaLaunchKernel(
             func: *const c_void,
             grid: Dim3,
@@ -564,9 +733,12 @@ mod cuda {
     const FUNC_ATTR_MAX_DYNAMIC_SHARED: c_int = 8;
     const DEV_ATTR_SM_COUNT: c_int = 16;
 
-    /// Each device's opt-in of each GEMM (from `K_SKINNY`): 0 not yet, 1 done, -1 refused.
-    static SMEM: [[AtomicI8; K_GATE - K_SKINNY]; DEVICES] =
-        [const { [const { AtomicI8::new(0) }; K_GATE - K_SKINNY] }; DEVICES];
+    /// Each device's opt-in of each GEMM kernel (`gemm_slot`): 0 not yet, 1 done, -1 refused.
+    static SMEM: [[AtomicI8; SLOTS]; DEVICES] =
+        [const { [const { AtomicI8::new(0) }; SLOTS] }; DEVICES];
+
+    /// GEMM kernels with a shared-memory size (`gemm_slot`).
+    const SLOTS: usize = GEMMS + KERNELS - K_GROUPED;
 
     fn device() -> Result<c_int, String> {
         let mut dev = 0;
@@ -600,10 +772,10 @@ mod cuda {
     ) -> Result<(), String> {
         // SAFETY: constants of src/cuda/i8_mm.cu.
         let func = unsafe { legion_i8_mm_kernels[i] };
-        let shared = if (K_SKINNY..K_GATE).contains(&i) {
+        let shared = if let Some(row) = gemm_slot(i) {
             // SAFETY: as above.
-            let bytes = unsafe { legion_i8_mm_smem[i - K_SKINNY] };
-            let slot = &SMEM[device()? as usize][i - K_SKINNY];
+            let bytes = unsafe { legion_i8_mm_smem[row] };
+            let slot = &SMEM[device()? as usize][row];
             let mut state = slot.load(Ordering::Relaxed);
             if state == 0 {
                 // SAFETY: a kernel of the table and its shared memory size.
@@ -654,10 +826,11 @@ mod cuda {
         // SAFETY: a node made by `quantize`, device tensors.
         // `quantize_dot`: the gate vector w (source 1) at wscale, the dots after the scales.
         let dot = !dst.src[1].is_null();
+        let group = i64::from(crate::ggml::external_params(dst)[0]);
         let p = unsafe {
             let x = &*dst.src[0];
             let (k, n) = (x.ne[0], x.ne[1] * x.ne[2] * x.ne[3]);
-            let (codes, total) = layout(k, n);
+            let (codes, total) = layout(k, n, group);
             Params {
                 w: std::ptr::null(),
                 wscale: if dot {
@@ -680,6 +853,7 @@ mod cuda {
                 w_more: [std::ptr::null(); 2],
                 wscale_more: [std::ptr::null(); 2],
                 m_more: [0; 2],
+                group,
             }
         };
         if p.n == 0 {
@@ -705,13 +879,14 @@ mod cuda {
         g_ld: i64,
         g_run: i64,
         g_stride: i64,
+        group: i64,
     }
 
     pub(super) unsafe fn gate(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
         let p = crate::ggml::external_params(dst);
         let v = |i: usize| i64::from(p[i]);
         let (k, n) = (v(0), v(1));
-        let (codes, _) = layout(k, n);
+        let (codes, _) = layout(k, n, v(8));
         // SAFETY: a node made by `gate_quantize`, device tensors.
         let gp = unsafe {
             GateParams {
@@ -727,6 +902,7 @@ mod cuda {
                 g_ld: v(5),
                 g_run: v(6),
                 g_stride: v(7),
+                group: v(8),
             }
         };
         if n == 0 {
@@ -736,7 +912,9 @@ mod cuda {
     }
 
     pub(super) unsafe fn mm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
-        let q = crate::ggml::external_params(dst)[0] == MODE_Q;
+        let params = crate::ggml::external_params(dst);
+        let q = params[0] == MODE_Q;
+        let group = if q { i64::from(params[1]) } else { 0 };
         // SAFETY: a node made by `mul_mat`, device tensors.
         let p = unsafe {
             let (w, sc, x) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
@@ -748,7 +926,7 @@ mod cuda {
             } else {
                 x.ne[1] * x.ne[2] * x.ne[3]
             };
-            let (codes, _) = layout(k, n);
+            let (codes, _) = layout(k, n, group);
             let more = |j: usize| dst.src[3 + 2 * j].as_ref().zip(dst.src[4 + 2 * j].as_ref());
             let (mut w_more, mut wscale_more, mut m_more) =
                 ([std::ptr::null(); 2], [std::ptr::null(); 2], [0; 2]);
@@ -785,6 +963,7 @@ mod cuda {
                 w_more,
                 wscale_more,
                 m_more,
+                group,
             }
         };
         if p.n == 0 || p.m == 0 {
@@ -821,19 +1000,29 @@ mod cuda {
             }
             return Ok(());
         }
+        let grouped = p.group > 0;
         let (i, grid, block) = if p.n <= 64 {
-            let (i, bn) = match p.n {
-                ..=16 => (K_SKINNY, 16),
-                17..=32 => (K_SKINNY + 1, 32),
-                _ => (K_SKINNY + 2, 64),
+            let (tile, bn) = match p.n {
+                ..=16 => (TILE_SKINNY, 16),
+                17..=32 => (TILE_SKINNY + 1, 32),
+                _ => (TILE_SKINNY + 2, 64),
             };
+            let i = gemm_kernel(tile, p.group);
             (i, (blocks(p.m, 64)?, blocks(p.n, bn)?), 128)
         } else {
             let wide_tiles = p.m / 256 * ((p.n + 127) / 128);
-            if p.m % 256 == 0 && wide_tiles >= WIDE_WAVES * sm_count(device()?) {
-                (K_WIDE, (blocks(p.n, 128)?, blocks(p.m, 256)?), 256)
+            if !grouped && p.m % 256 == 0 && wide_tiles >= WIDE_WAVES * sm_count(device()?) {
+                (
+                    gemm_kernel(TILE_WIDE, 0),
+                    (blocks(p.n, 128)?, blocks(p.m, 256)?),
+                    256,
+                )
             } else {
-                (K_NARROW, (blocks(p.n, 128)?, blocks(p.m, 128)?), 256)
+                (
+                    gemm_kernel(TILE_NARROW, p.group),
+                    (blocks(p.n, 128)?, blocks(p.m, 128)?),
+                    256,
+                )
             }
         };
         launch(i, grid, block, p, 0, stream)

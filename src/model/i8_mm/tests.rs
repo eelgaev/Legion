@@ -52,11 +52,13 @@ fn quantize_token_scales_by_amax() {
     assert_eq!(&q[1..], &[2, 4, -2]);
 }
 
-/// The packed layout: codes first, then one F32 scale per token.
+/// The packed layout: codes first, then one F32 scale per token, or per group of a token.
 #[test]
 fn layout_packs_codes_then_scales() {
-    assert_eq!(layout(128, 3), (384, 396));
-    assert_eq!(layout(2048, 0), (0, 0));
+    assert_eq!(layout(128, 3, 0), (384, 396));
+    assert_eq!(layout(2048, 0, 0), (0, 0));
+    assert_eq!(layout(128, 3, 32), (384, 384 + 4 * 12));
+    assert_eq!(layout(256, 5, 128), (1280, 1280 + 4 * 10));
     assert!(takes_k(128) && takes_k(4096));
     assert!(!takes_k(64) && !takes_k(0) && !takes_k(200));
 }
@@ -64,6 +66,12 @@ fn layout_packs_codes_then_scales() {
 /// One CPU graph of `w` (`[k, m]`, scales per row) over `n` tokens: the W8A8 GEMM's bits and
 /// the GEMV's values against plain references, and the quantization node's bytes.
 fn cpu_case(k: i64, m: i64, n: i64, seed: u64) {
+    cpu_case_g(k, m, n, seed, 0);
+}
+
+/// [`cpu_case`] with activation groups of `g` (0: per token): the codes, the group-major scales,
+/// and the GEMM's bits as the folds of [`fold_width`] values in `k` order give them.
+fn cpu_case_g(k: i64, m: i64, n: i64, seed: u64, g: i64) {
     let mut r = Rng(seed | 1);
     let codes = r.codes((k * m) as usize);
     let scales: Vec<f32> = (0..m).map(|_| 0.001 + 0.01 * r.unit().abs()).collect();
@@ -82,7 +90,7 @@ fn cpu_case(k: i64, m: i64, n: i64, seed: u64) {
     let w = ctx.new_tensor(types::I8, &[k, m]).as_input();
     let sc = ctx.new_tensor(types::F32, &[m]).as_input();
     let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
-    let q = mul_mat_q(&ctx, w, x, sc).as_output();
+    let q = mul_mat_q_g(&ctx, w, x, sc, g).as_output();
     let f = ctx
         .external_with(&I8_MM, types::F32, [m, n, 1, 1], &[w, sc, x], &[MODE_F32])
         .as_output();
@@ -101,24 +109,36 @@ fn cpu_case(k: i64, m: i64, n: i64, seed: u64) {
     x.set_f32(&xs);
     cpu.compute(&graph).unwrap();
 
-    let (k, m, n) = (k as usize, m as usize, n as usize);
-    let (cbytes, _) = layout(k as i64, n as i64);
+    let (cbytes, total) = layout(k, n, g);
+    let (k, m, n, gu) = (k as usize, m as usize, n as usize, g as usize);
     let packed = xq.bytes();
+    assert_eq!(packed.len(), total);
     let (got_q, got_q8) = (q.to_f32(), f.to_f32());
+    let scale_at = |i: usize| f32::from_le_bytes(packed[cbytes + 4 * i..][..4].try_into().unwrap());
     for t in 0..n {
-        let (tq, ts) = quantize_token(&xs[t * k..(t + 1) * k]);
+        let (tq, ts) = quantize_groups(&xs[t * k..(t + 1) * k], gu);
         let qb: Vec<u8> = tq.iter().map(|&c| c as u8).collect();
         assert_eq!(&packed[t * k..(t + 1) * k], &qb[..], "token {t}'s codes");
-        let s = f32::from_le_bytes(packed[cbytes + 4 * t..][..4].try_into().unwrap());
-        assert_eq!(s, ts, "token {t}'s scale");
+        for (i, &s) in ts.iter().enumerate() {
+            assert_eq!(scale_at(i * n + t), s, "token {t}'s scale {i}");
+        }
         for j in 0..m {
             let row = &codes[j * k..(j + 1) * k];
-            let sum: i64 = row
-                .iter()
-                .zip(&tq)
-                .map(|(&a, &b)| i64::from(a as i8) * i64::from(b))
-                .sum();
-            let want = sum as i32 as f32 * ts * scales[j];
+            let dot = |r: std::ops::Range<usize>| -> i64 {
+                row[r.clone()]
+                    .iter()
+                    .zip(&tq[r])
+                    .map(|(&a, &b)| i64::from(a as i8) * i64::from(b))
+                    .sum()
+            };
+            let want = if g == 0 {
+                dot(0..k) as i32 as f32 * ts[0] * scales[j]
+            } else {
+                let fw = fold_width(g) as usize;
+                (0..k / fw).fold(0f32, |acc, c| {
+                    (dot(c * fw..c * fw + fw) as f32).mul_add(ts[c * fw / gu], acc)
+                }) * scales[j]
+            };
             assert_eq!(
                 got_q[t * m + j].to_bits(),
                 want.to_bits(),
@@ -148,6 +168,37 @@ fn cpu_case(k: i64, m: i64, n: i64, seed: u64) {
 fn cpu_matmuls_match_the_references() {
     cpu_case(128, 5, 3, 1);
     cpu_case(256, 9, 12, 2);
+}
+
+/// #1392 part 5: the same with K-group activations of 32, 64 and 128 values.
+#[test]
+fn cpu_grouped_matmuls_match_the_references() {
+    for (i, g) in [32i64, 64, 128].into_iter().enumerate() {
+        cpu_case_g(128, 5, 3, 3 + i as u64, g);
+        cpu_case_g(256, 9, 12, 7 + i as u64, g);
+    }
+}
+
+/// Groups: each group of a token is quantized on its own (its own amax), so a group of small
+/// values keeps its resolution next to a large one; the per-token row rounds it to few codes.
+#[test]
+fn quantize_groups_scale_each_group() {
+    let mut x = vec![0.01f32; 64];
+    x[40] = 5.0;
+    let (q, s) = quantize_groups(&x, 32);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0], 0.01 / 127.0);
+    assert_eq!(s[1], 5.0 / 127.0);
+    assert!(q[..32].iter().all(|&c| c == 127));
+    assert_eq!(q[40], 127);
+    let (q0, s0) = quantize_groups(&x, 0);
+    assert_eq!(s0, vec![5.0 / 127.0]);
+    assert!(
+        q0[..32].iter().all(|&c| c == 0),
+        "per token: 0.01 rounds to 0"
+    );
+    let (qt, st) = quantize_token(&x);
+    assert_eq!((q0, s0[0]), (qt, st));
 }
 
 /// The GEMV's node for at most [`GEMV_MAX_N`] tokens, the activations as they are; a node of
@@ -197,12 +248,12 @@ fn one_quantization_per_activation() {
     // SAFETY: nodes of the live context.
     unsafe {
         assert_eq!((*a.raw()).src[2], (*b.raw()).src[2]);
-        assert_eq!((*(*a.raw()).src[2]).ne[0] as usize, layout(256, 40).1);
+        assert_eq!((*(*a.raw()).src[2]).ne[0] as usize, layout(256, 40, 0).1);
     }
 }
 
-/// The GPU's W8A8 GEMMs (skinny, 128 x 128 and 256 x 128 tiles) give the CPU's bits; the GEMV
-/// matches the CPU to F32 rounding.
+/// The GPU's W8A8 GEMMs (skinny, 128 x 128 and 256 x 128 tiles; per-token and K-group
+/// activations) give the CPU's bits; the GEMV matches the CPU to F32 rounding.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU with int8 tensor cores"]
@@ -215,62 +266,73 @@ fn cuda_matches_the_cpu() {
         .unwrap();
     let mut cpu = Backend::cpu().unwrap();
     cpu.set_threads(8);
-    for &(k, m, n) in &[
-        (2048i64, 512i64, 1i64),
-        (2048, 512, 8),
-        (2048, 512, 9),
-        (2048, 384, 33),
-        (4096, 256, 64),
-        (2048, 640, 65),
-        (2048, 4096, 1000),
-        (2048, 8192, 4096),
-    ] {
-        let mut r = Rng(k as u64 * 31 + m as u64 * 7 + n as u64);
-        let codes = r.codes((k * m) as usize);
-        let scales: Vec<f32> = (0..m).map(|_| 0.001 + 0.01 * r.unit().abs()).collect();
-        let xs: Vec<f32> = (0..k * n).map(|_| r.unit()).collect();
-        let mut run = |b: &mut Backend| {
-            let ctx = Context::new(32, 32);
-            let w = ctx.new_tensor(types::I8, &[k, m]).as_input();
-            let sc = ctx.new_tensor(types::F32, &[m]).as_input();
-            let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
-            let y = if n > GEMV_MAX_N {
-                mul_mat_q(&ctx, w, x, sc)
-            } else {
-                ctx.external_with(&I8_MM, types::F32, [m, n, 1, 1], &[w, sc, x], &[MODE_F32])
-            }
-            .as_output();
-            let mut graph = ctx.new_graph(32);
-            graph.expand(y);
-            ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
-                .unwrap();
-            w.set_bytes(&codes);
-            sc.set_f32(&scales);
-            x.set_f32(&xs);
-            b.compute(&graph).unwrap();
-            y.to_f32()
-        };
-        let (g, c) = (run(&mut gpu), run(&mut cpu));
-        if n > GEMV_MAX_N {
-            assert!(
-                g.iter().zip(&c).all(|(a, b)| a.to_bits() == b.to_bits()),
-                "{k} x {m} x {n}: the GEMM's bits"
-            );
-        } else {
-            for (a, b) in g.iter().zip(&c) {
+    for g in ACT_GROUPS {
+        for &(k, m, n) in &[
+            (2048i64, 512i64, 1i64),
+            (2048, 512, 8),
+            (2048, 512, 9),
+            (2048, 384, 33),
+            (4096, 256, 64),
+            (2048, 640, 65),
+            (2048, 4096, 1000),
+            (2048, 8192, 4096),
+        ] {
+            let mut r = Rng(k as u64 * 31 + m as u64 * 7 + n as u64);
+            let codes = r.codes((k * m) as usize);
+            let scales: Vec<f32> = (0..m).map(|_| 0.001 + 0.01 * r.unit().abs()).collect();
+            let xs: Vec<f32> = (0..k * n).map(|_| r.unit()).collect();
+            let mut run = |b: &mut Backend| {
+                let ctx = Context::new(32, 32);
+                let w = ctx.new_tensor(types::I8, &[k, m]).as_input();
+                let sc = ctx.new_tensor(types::F32, &[m]).as_input();
+                let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+                let y = if n > GEMV_MAX_N {
+                    mul_mat_q_g(&ctx, w, x, sc, g)
+                } else {
+                    ctx.external_with(&I8_MM, types::F32, [m, n, 1, 1], &[w, sc, x], &[MODE_F32])
+                }
+                .as_output();
+                let mut graph = ctx.new_graph(32);
+                graph.expand(y);
+                ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                    .unwrap();
+                w.set_bytes(&codes);
+                sc.set_f32(&scales);
+                x.set_f32(&xs);
+                b.compute(&graph).unwrap();
+                y.to_f32()
+            };
+            let (gpu_out, c) = (run(&mut gpu), run(&mut cpu));
+            if n > GEMV_MAX_N {
                 assert!(
-                    (a - b).abs() <= 1e-4 * b.abs().max(1e-2),
-                    "{k} x {m} x {n}: {a} vs {b}"
+                    gpu_out
+                        .iter()
+                        .zip(&c)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{k} x {m} x {n}, groups {g}: the GEMM's bits"
                 );
+            } else {
+                for (a, b) in gpu_out.iter().zip(&c) {
+                    assert!(
+                        (a - b).abs() <= 1e-4 * b.abs().max(1e-2),
+                        "{k} x {m} x {n}: {a} vs {b}"
+                    );
+                }
             }
         }
     }
 }
 
 /// The gate op's bytes: `x` times `sigmoid(g)` read through a view of heads, quantized as
-/// [`quantize_token`] does.
+/// [`quantize_token`] does (or per K group, [`quantize_groups`]).
 #[test]
 fn gate_quantize_matches_the_reference() {
+    for group in ACT_GROUPS {
+        gate_case(group);
+    }
+}
+
+fn gate_case(group: i64) {
     let (k, n) = (256i64, 3i64);
     let mut r = Rng(7);
     let xs: Vec<f32> = (0..k * n).map(|_| r.unit() * 3.0).collect();
@@ -290,7 +352,7 @@ fn gate_quantize_matches_the_reference() {
         run: 128,
         stride: 256,
     };
-    let q = gate_quantize(&ctx, x, xr, g, gr, k, n).as_output();
+    let q = gate_quantize_g(&ctx, x, xr, g, gr, k, n, group).as_output();
     let mut graph = ctx.new_graph(16);
     graph.expand(q);
     let mut cpu = Backend::cpu().unwrap();
@@ -301,7 +363,7 @@ fn gate_quantize_matches_the_reference() {
     gfull.set_f32(&gs);
     cpu.compute(&graph).unwrap();
     let got = q.bytes();
-    let (codes, _) = layout(k, n);
+    let (codes, _) = layout(k, n, group);
     let (k, n) = (k as usize, n as usize);
     for t in 0..n {
         let mut v = xs[t * k..(t + 1) * k].to_vec();
@@ -309,11 +371,18 @@ fn gate_quantize_matches_the_reference() {
             let gv = gs[t * 512 + (i / 128) * 256 + i % 128];
             *a *= 1.0 / (1.0 + (-gv).exp());
         }
-        let (tq, ts) = quantize_token(&v);
+        let (tq, ts) = quantize_groups(&v, group as usize);
         let qb: Vec<u8> = tq.iter().map(|&c| c as u8).collect();
-        assert_eq!(&got[t * k..(t + 1) * k], &qb[..], "token {t}");
-        let s = f32::from_le_bytes(got[codes + 4 * t..][..4].try_into().unwrap());
-        assert_eq!(s, ts);
+        assert_eq!(
+            &got[t * k..(t + 1) * k],
+            &qb[..],
+            "token {t}, groups {group}"
+        );
+        for (i, &want) in ts.iter().enumerate() {
+            let at = codes + 4 * (i * n + t);
+            let s = f32::from_le_bytes(got[at..][..4].try_into().unwrap());
+            assert_eq!(s, want, "token {t}, scale {i}, groups {group}");
+        }
     }
 }
 

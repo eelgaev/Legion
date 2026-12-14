@@ -21,6 +21,12 @@
 //   (sm89/fp8_mm.cuh: fp8_gemm8_skinny, fp8_gemm8) with integer sums. Every output sums the
 //   whole k exactly in int32 and is scaled once, (float) sum * xs[t] * wscale[j] (Basalt's
 //   epilogue order), so its bits depend neither on the token count nor on the tile.
+// - K-group activations (#1392 part 5, `legion serve --i8-act-group 32|64|128`, opt-in): the
+//   quantizations give every group of G values of a token its own scale (group g of token t at
+//   xs[g * n + t]); the GEMMs stage each K step's scales in shared memory with its codes and fold
+//   each output's exact int32 sum over min(G, 64) bytes of K into F32 sums with that fold's group
+//   scale, in K order, then scale by the row's at the end (as the CPU reference does, so the
+//   bits again depend on neither the token count nor the tile).
 
 #include <cstdint>
 
@@ -40,6 +46,9 @@ struct legion_i8_mm {
     const int8_t * w_more[2];
     const float *  wscale_more[2];
     int64_t        m_more[2];
+    // The quantization and the grouped GEMMs (#1392 part 5, `legion serve --i8-act-group`): the
+    // activations' K-group size, 32, 64 or 128 (0: one scale a token).
+    int64_t        group;
 };
 
 // `GateParams` in src/model/i8_mm.rs: value i of token t of an operand at
@@ -51,6 +60,7 @@ struct legion_i8_gate {
     float *       s;
     int64_t       k, n;
     int64_t       x_ld, x_run, x_stride, g_ld, g_run, g_stride;
+    int64_t       group;    // as legion_i8_mm's
 };
 
 }  // extern "C"
@@ -60,6 +70,42 @@ namespace {
 // ---- activations ----
 
 constexpr int QT = 256;
+
+// K-group rows (#1392 part 5, group G of 32, 64 or 128 values): each group of a token's k values
+// gets its own scale amax / 127 and codes as i8_quant's, the scale of group g of token t at
+// xs[g * n + t]. Warp w of the token's CTA takes groups w, w + 8, ..., each lane G / 32
+// consecutive values of v (global or shared memory).
+__device__ __forceinline__ void quant_groups(const float * v, int8_t * q, float * xs, int64_t k, int64_t n,
+                                             int64_t t, int G) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int per = G / 32;
+    for (int64_t g = warp; g < k / G; g += QT / 32) {
+        const int64_t i0 = g * G + lane * per;
+        float vals[4];
+        float a = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if (r < per) {
+                vals[r] = v[i0 + r];
+                a = fmaxf(a, fabsf(vals[r]));
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+        }
+        const float inv = a > 0.0f ? __fdiv_rn(127.0f, a) : 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if (r < per) {
+                q[i0 + r] = (int8_t) max(-127, min(127, __float2int_rn(__fmul_rn(vals[r], inv))));
+            }
+        }
+        if (lane == 0) {
+            xs[g * n + t] = __fdiv_rn(a, 127.0f);
+        }
+    }
+}
 
 // One CTA per token: pass 1 the amax (max is exact, any order), pass 2 the codes, 4 a step.
 // DOT (#1392, i8_quant_dot: a MoE layer's shared-expert gate logit from the same read of x): first
@@ -105,6 +151,10 @@ template <bool DOT = false> __global__ void __launch_bounds__(QT) i8_quant(const
                 p.dst[t] = acc;
             }
         }
+    }
+    if (p.group > 0) {
+        quant_groups(x, q, const_cast<float *>(p.xs), p.k, p.n, t, (int) p.group);
+        return;
     }
     float a = 0.0f;
     for (int64_t i = threadIdx.x; i < p.k; i += QT) {
@@ -157,6 +207,11 @@ __global__ void __launch_bounds__(QT) i8_gate(const legion_i8_gate p) {
                         (1.0f / (1.0f + expf(-g[at_run(i, p.g_run, p.g_stride)])));
         v[i] = y;
         a = fmaxf(a, fabsf(y));
+    }
+    if (p.group > 0) {
+        __syncthreads();
+        quant_groups(v, p.q + t * p.k, p.s, p.k, p.n, t, (int) p.group);
+        return;
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -281,12 +336,58 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+
+__device__ __forceinline__ void cp_async4(void * smem, const void * gmem, bool valid) {
+    const uint32_t s = (uint32_t) __cvta_generic_to_shared(smem);
+    const int n = valid ? 4 : 0;  // 0: fill with zeros
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(gmem), "r"(n));
+}
+
+// K-group activations (#1392 part 5): each output's exact int32 sum over FW bytes of K (one fold,
+// FW = min(G, 64): 1 or 2 mmas), folded into F32 sums in K order, acc = fmaf((float) sum, s, acc)
+// with s the fold's group scale of the output's token. The int sums start from the bits of
+// 1.5 * 2^23, so each read as a float is 1.5 * 2^23 + sum exactly (|sum| <= 64 * 127 * 127 <
+// 2^22) and one exact subtraction gives (float) sum without an int-to-float conversion (the trick
+// of src/cuda/q40_mm.cu).
+constexpr int MAGIC_I = 0x4B400000;
+constexpr float MAGIC_F = 12582912.0f;
+
+__device__ __forceinline__ void fold(float (&acc)[4], int (&d)[4], float s0, float s1) {
+    acc[0] = fmaf(__int_as_float(d[0]) - MAGIC_F, s0, acc[0]);
+    acc[1] = fmaf(__int_as_float(d[1]) - MAGIC_F, s1, acc[1]);
+    acc[2] = fmaf(__int_as_float(d[2]) - MAGIC_F, s0, acc[2]);
+    acc[3] = fmaf(__int_as_float(d[3]) - MAGIC_F, s1, acc[3]);
+    d[0] = d[1] = d[2] = d[3] = MAGIC_I;
+}
 #endif
+
+// The fold width of K groups of g values.
+constexpr int fold_width(int g) {
+    return g < 64 ? g : 64;
+}
 
 // One output: the exact int32 sum times the token's scale, then the row's.
 __device__ __forceinline__ float i8_out(const legion_i8_mm & p, int sum, int64_t row, int64_t tok) {
     return (float) sum * p.xs[tok] * p.wscale[row];
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// A K step's group scales into shared memory with its codes (K-group activations): sc[f * BN + t]
+// the scale of fold f of the step (K bytes k0 + f * FW ..) of token n0 + t, 0 past the tokens.
+template <int BN, int BK, int FW, int T>
+__device__ __forceinline__ void load_scales(const legion_i8_mm & p, float * sc, int64_t k0, int64_t n0, int lg) {
+#pragma unroll
+    for (int i = 0; i < (BN * (BK / FW) + T - 1) / T; i++) {
+        const int c = threadIdx.x + i * T;
+        if (c < BN * (BK / FW)) {
+            const int f = c / BN, t = c % BN;
+            const int64_t tok = n0 + t;
+            const float * src = p.xs + ((k0 + f * FW) >> lg) * p.n + (tok < p.n ? tok : 0);
+            cp_async4(sc + c, src, tok < p.n);
+        }
+    }
+}
+#endif
 
 // The tile order of fp8_mm.cu's GEMMs (sm80/fp8_mm.cuh, grouped_tile): plain where the
 // activations fit L2, else groups of 8 row tiles that share their token tiles.
@@ -310,12 +411,13 @@ __device__ __forceinline__ void grouped_tile(int64_t x_bytes, int64_t & row_tile
 // through STAGES cp.async stages (fp8_gemm8_skinny's loop).
 namespace sk {
 constexpr int BK = 128, LD = BK + 16, W = 4, STAGES = 4;
-template <int BN> constexpr int smem() {
-    return STAGES * (16 * W + BN) * LD;
+// FW: K-group activations' fold width (0: per-token scales), whose scales follow the stages.
+template <int BN, int FW = 0> constexpr int smem() {
+    return STAGES * (16 * W + BN) * LD + (FW ? STAGES * BN * (BK / FW) * 4 : 0);
 }
 }  // namespace sk
 
-template <int BN>
+template <int BN, int FW = 0>
 __global__ void __launch_bounds__(32 * sk::W) i8_gemm_skinny(const legion_i8_mm p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace sk;
@@ -326,6 +428,8 @@ __global__ void __launch_bounds__(32 * sk::W) i8_gemm_skinny(const legion_i8_mm 
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int64_t m0 = (int64_t) blockIdx.x * BM, n0 = (int64_t) blockIdx.y * BN;
     const int64_t steps = p.k / BK;
+    float * scales = (float *) (smem + STAGES * STAGE);
+    const int lg = FW ? __ffs((int) p.group) - 1 : 0;
 
     auto load = [&](int64_t step, int stage) {
         unsigned char * ws = smem + stage * STAGE;
@@ -347,12 +451,19 @@ __global__ void __launch_bounds__(32 * sk::W) i8_gemm_skinny(const legion_i8_mm 
                 cp_async16(xs + t * LD + col, p.xq + (tok < p.n ? tok : 0) * p.k + k0 + col, tok < p.n);
             }
         }
+        if constexpr (FW > 0) {
+            load_scales<BN, BK, FW, T>(p, scales + stage * BN * (BK / FW), k0, n0, lg);
+        }
     };
 
+    // FW: acc holds the current fold's int sums (from MAGIC_I), facc the F32 sums.
+    constexpr int A0 = FW ? MAGIC_I : 0;
     int acc[NT][4];
+    float facc[NT][4];
 #pragma unroll
     for (int j = 0; j < NT; j++) {
-        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0;
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = A0;
+        facc[j][0] = facc[j][1] = facc[j][2] = facc[j][3] = 0.0f;
     }
 #pragma unroll
     for (int s = 0; s < STAGES - 1; s++) {
@@ -391,6 +502,16 @@ __global__ void __launch_bounds__(32 * sk::W) i8_gemm_skinny(const legion_i8_mm 
                     : "r"(addr));
                 mma_s8(acc[j], a, b[0], b[1]);
             }
+            if constexpr (FW > 0) {
+                if ((kk + 32) % FW == 0) {
+                    const float * sc = scales + (step % STAGES) * BN * (BK / FW) + kk / FW * BN;
+#pragma unroll
+                    for (int j = 0; j < NT; j++) {
+                        const int t = j * 8 + (lane % 4) * 2;
+                        fold(facc[j], acc[j], sc[t], sc[t + 1]);
+                    }
+                }
+            }
         }
     }
     asm volatile("cp.async.wait_group 0;\n" ::);
@@ -403,7 +524,7 @@ __global__ void __launch_bounds__(32 * sk::W) i8_gemm_skinny(const legion_i8_mm 
         for (int e = 0; e < 4; e++) {
             const int64_t row = r0 + (e / 2) * 8, tok = t0 + e % 2;
             if (row < p.m && tok < p.n) {
-                p.dst[tok * p.m + row] = i8_out(p, acc[j][e], row, tok);
+                p.dst[tok * p.m + row] = FW ? facc[j][e] * p.wscale[row] : i8_out(p, acc[j][e], row, tok);
             }
         }
     }
@@ -419,6 +540,8 @@ template <int WM_, int STAGES_, int BK_> struct Cfg {
     static constexpr int WM = WM_, STAGES = STAGES_, BK = BK_, WN = 8 / WM, BN = 128;
     static constexpr int TM = 64 * WM, CH = BK / 16, LD = BK;
     static constexpr int TSTAGE = (TM + BN) * LD, SMEM = STAGES * TSTAGE;
+    // With K-group activations of fold width FW: their scales after the stages.
+    static constexpr int smem(int fw) { return SMEM + (fw ? STAGES * BN * (BK / fw) * 4 : 0); }
     static __device__ __forceinline__ int off(int row, int chunk) {
         return row * LD + (chunk ^ (row / (128 / BK) % CH)) * 16;
     }
@@ -426,7 +549,7 @@ template <int WM_, int STAGES_, int BK_> struct Cfg {
 using Narrow = Cfg<2, 3, 64>;  // 128 x 128, 48 KiB
 using Wide = Cfg<4, 2, 128>;   // 256 x 128, 96 KiB
 
-template <class C>
+template <class C, int FW = 0>
 __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int BN = C::BN, BK = C::BK, LD = C::LD, STAGES = C::STAGES, CH = C::CH;
@@ -439,6 +562,8 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
     grouped_tile(p.n * p.k, tm, tn);
     const int64_t m0 = tm * TM, n0 = tn * BN;
     const int64_t steps = p.k / BK;
+    float * scales = (float *) (smem + STAGES * TSTAGE);
+    const int lg = FW ? __ffs((int) p.group) - 1 : 0;
 
     auto load = [&](int64_t step, int stage) {
         unsigned char * ws = smem + stage * TSTAGE;
@@ -457,15 +582,24 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
                 cp_async16(xs + C::off(t, ch), p.xq + (tok < p.n ? tok : 0) * p.k + k0 + ch * 16, tok < p.n);
             }
         }
+        if constexpr (FW > 0) {
+            load_scales<BN, BK, FW, 256>(p, scales + stage * BN * (BK / FW), k0, n0, lg);
+        }
     };
 
+    // FW: acc holds the current fold's int sums (from MAGIC_I), facc the F32 sums.
+    constexpr int A0 = FW ? MAGIC_I : 0;
     int acc[4][NJ][4];
+    float facc[4][NJ][4];
 #pragma unroll
     for (int i = 0; i < 4; i++)
 #pragma unroll
         for (int j = 0; j < NJ; j++)
 #pragma unroll
-            for (int e = 0; e < 4; e++) acc[i][j][e] = 0;
+            for (int e = 0; e < 4; e++) {
+                acc[i][j][e] = A0;
+                facc[i][j][e] = 0.0f;
+            }
 
 #pragma unroll
     for (int s = 0; s < STAGES - 1; s++) {
@@ -508,6 +642,18 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
             for (int i = 0; i < 4; i++)
 #pragma unroll
                 for (int j = 0; j < NJ; j++) mma_s8(acc[i][j], a[i], b[j][0], b[j][1]);
+            if constexpr (FW > 0) {
+                if ((kk + 32) % FW == 0) {
+                    const float * sc = scales + (step % STAGES) * BN * (BK / FW) + kk / FW * BN;
+#pragma unroll
+                    for (int j = 0; j < NJ; j++) {
+                        const int t = wn * NJ * 8 + j * 8 + (lane % 4) * 2;
+                        const float s0 = sc[t], s1 = sc[t + 1];
+#pragma unroll
+                        for (int i = 0; i < 4; i++) fold(facc[i][j], acc[i][j], s0, s1);
+                    }
+                }
+            }
         }
     }
     asm volatile("cp.async.wait_group 0;\n" ::);
@@ -522,7 +668,8 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
             for (int e = 0; e < 4; e++) {
                 const int64_t row = r0 + (e / 2) * 8, tok = t0 + e % 2;
                 if (row < p.m && tok < p.n) {
-                    p.dst[tok * p.m + row] = i8_out(p, acc[i][j][e], row, tok);
+                    p.dst[tok * p.m + row] =
+                        FW ? facc[i][j][e] * p.wscale[row] : i8_out(p, acc[i][j][e], row, tok);
                 }
             }
         }
@@ -537,8 +684,10 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel
 // (src/model/i8_mm.rs, `K_*`): the quantization, the GEMV for 1-8 tokens, the skinny GEMM for
 // 16, 32 and 64 tokens a CTA, the 128 x 128 and 256 x 128 GEMMs, the gate's quantization and the
-// quantization with the gate logit (#1392).
-extern "C" const void * const legion_i8_mm_kernels[16] = {
+// quantization with the gate logit (#1392), then the skinny and 128 x 128 GEMMs on K-group
+// activations folded every 32 bytes (groups of 32), then every 64 (groups of 64 and 128) (#1392
+// part 5, `--i8-act-group`; the 256 x 128 tile's F32 sums spill there).
+extern "C" const void * const legion_i8_mm_kernels[24] = {
     reinterpret_cast<const void *>(&i8_quant<false>),
     reinterpret_cast<const void *>(&i8_gemv<1>),
     reinterpret_cast<const void *>(&i8_gemv<2>),
@@ -555,9 +704,19 @@ extern "C" const void * const legion_i8_mm_kernels[16] = {
     reinterpret_cast<const void *>(&i8_gemm<Wide>),
     reinterpret_cast<const void *>(&i8_gate),
     reinterpret_cast<const void *>(&i8_quant<true>),
+    reinterpret_cast<const void *>(&i8_gemm_skinny<16, 32>),
+    reinterpret_cast<const void *>(&i8_gemm_skinny<32, 32>),
+    reinterpret_cast<const void *>(&i8_gemm_skinny<64, 32>),
+    reinterpret_cast<const void *>(&i8_gemm<Narrow, 32>),
+    reinterpret_cast<const void *>(&i8_gemm_skinny<16, 64>),
+    reinterpret_cast<const void *>(&i8_gemm_skinny<32, 64>),
+    reinterpret_cast<const void *>(&i8_gemm_skinny<64, 64>),
+    reinterpret_cast<const void *>(&i8_gemm<Narrow, 64>),
 };
 
 // Dynamic shared memory of the GEMMs (the same order, from the skinny ones).
-extern "C" const int legion_i8_mm_smem[5] = {
-    sk::smem<16>(), sk::smem<32>(), sk::smem<64>(), Narrow::SMEM, Wide::SMEM,
+extern "C" const int legion_i8_mm_smem[13] = {
+    sk::smem<16>(),     sk::smem<32>(),     sk::smem<64>(),     Narrow::SMEM,       Wide::SMEM,
+    sk::smem<16, 32>(), sk::smem<32, 32>(), sk::smem<64, 32>(), Narrow::smem(32),
+    sk::smem<16, 64>(), sk::smem<32, 64>(), sk::smem<64, 64>(), Narrow::smem(64),
 };

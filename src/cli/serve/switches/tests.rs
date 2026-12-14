@@ -40,6 +40,8 @@ fn flags_set_their_switches() {
         "--gdn-prompt-ggml",
         "--no-gdn-ahead",
         "--no-gdn-conv-fold",
+        "--i8-act-group",
+        "32",
         "--gdn-ggml",
         "--gdn-decode-ggml",
         "--gdn-replay-smem",
@@ -281,6 +283,7 @@ fn flags_set_their_switches() {
             gdn_staged: Some(false),
             gdn_ahead: Some(false),
             gdn_conv_fold: Some(false),
+            i8_act_group: Some(32),
             gdn: Some(false),
             gdn_decode: Some(false),
             gdn_replay_staged: Some(true),
@@ -620,6 +623,19 @@ fn expert_mv_ptx_side_needs_the_ptx_kernels() {
     );
     let argv = ["legion", "serve", "--expert-mv-ptx-side"];
     assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn i8_act_group_takes_the_group_sizes() {
+    assert_eq!(switches(&[]).i8_act_group, None);
+    for g in [0i64, 32, 64, 128] {
+        let v = g.to_string();
+        assert_eq!(switches(&["--i8-act-group", &v]).i8_act_group, Some(g));
+    }
+    for bad in ["16", "48", "256", "-32"] {
+        let argv = ["legion", "serve", "--i8-act-group", bad];
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
+    }
 }
 
 #[test]

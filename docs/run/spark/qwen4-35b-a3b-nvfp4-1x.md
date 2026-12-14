@@ -145,6 +145,13 @@ first token further from unrounded activations than `Q8_0`'s 32-value blocks do 
 weights with F32 activations: top-1 96% vs 100%, mean KL 0.034 vs 0.025; 8 prompts of 2-8K tokens: 62% vs 88%,
 KL 0.11 vs 0.06); the decode positions agree as closely (98.2% vs 98.1%).
 
+`--i8-act-group 32|64|128` (opt-in) gives the prompt GEMMs one activation scale per group of that many values of
+a token, like `Q8_0`'s blocks, instead of one per token. It costs prefill: with the prefill flags above, 32 runs
+about 6% slower at 8K-123K and 64 about 3%. In my runs the first-token KL on 23 prompts of 2-8K tokens came out
+0.04-0.06 for the group settings, 0.085 per token and 0.057 for `Q8_0`. But changing only the order of 64's F32
+sums moved its number from 0.044 to 0.136, so with this prompt set the settings are not clearly apart. The default
+stays one scale per token.
+
 Against the safetensors checkpoint (#413's binary; 23 prompts, the first token's top 20 log-probabilities, then 64
 greedy tokens):
 first-token top-1 agreement 83% (mean KL 0.17 nats), decode positions 96.6% (mean KL 0.03); both tokenizers give the
