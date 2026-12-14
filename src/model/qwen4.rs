@@ -72,6 +72,7 @@ pub use qsa_attn::PromptKernel;
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
 pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
+pub use qsa_attn::{AttnHalf as QsaAttnHalf, set_attn_half as set_qsa_attn_half};
 #[cfg(test)]
 mod tests;
 pub mod tiny;
@@ -3261,11 +3262,14 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
-        let depth = pass.groups().nth(gi).map_or(0, |(_, sh)| sh.depth);
+        let (depth, verify) = pass
+            .groups()
+            .nth(gi)
+            .map_or((0, false), |(_, sh)| (sh.depth, sh.verify));
         let span = depth as i64 * qsa_attn::pass_positions() as i64;
         let span = span.min(i32::MAX as i64) as i32;
         Ok(qsa_attn::attention_within(
-            pass.ctx, q, k, v, table, sel, span,
+            pass.ctx, q, k, v, table, sel, span, verify,
         ))
     }
 
