@@ -52,7 +52,15 @@
           <p class="post-meta">2026-12-14</p>
           <h3>Muse Glimmer 30B: two drafts each at 12 and 16 users</h3>
           <p>On one DGX Spark, the DFlash drafter now drafts two tokens per user past the batch gate instead of none:
-          12 users +20%, 16 users +17%.</p>
+          12 users +24%, 16 users +11%.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-14-prompt-logprobs.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Prompt log probabilities: perplexity and KL from the serving path</h3>
+          <p>/v1/completions can score a prompt's own tokens. Over 22,016 positions, the Basalt pack's per-group int8
+          activation scales cut KL by 23%, while perplexity stays the same for every setting.</p>
         </a>
       </li>
       <li>
