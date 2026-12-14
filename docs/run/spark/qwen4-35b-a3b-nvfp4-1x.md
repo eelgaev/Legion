@@ -118,6 +118,7 @@ One Spark, 2026-12-14, one server each, the same binary and client as the measur
 |--|--|--:|--:|--:|
 | RadixArk safetensors | 37.8 / 38.3 / 38.6 | 113.1 | 4,413 | 4,642 |
 | Basalt pack | 56.2 / 56.1 / 56.2 | 140.5 | 4,209 | 4,019 |
+| Basalt pack, `--spec dflash` | 70.1 / 120.5 / 77.3 | 148.4 | 4,190 | 4,054 |
 
 1 user is 47% faster and 4 users 24% (decode reads the 8-bit dense weights and head instead of BF16); prefill is 5%
 slower at 8K and 13% at 32K (the `Q8_0` prompt-step matmuls; not profiled yet).
