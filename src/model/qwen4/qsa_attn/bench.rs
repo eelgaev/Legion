@@ -663,6 +663,238 @@ pub fn scores_prompt_ms(
     }
 }
 
+/// The prompt chunks of `legion qsa-bench --score-topk` (#1392).
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreTopkData {
+    /// Noise queries and keys, a causal chunk's visibility, every 7th token seeing 300 pools
+    /// (fewer than its picks: -inf picks).
+    Plain,
+    /// Queries and keys on a few levels (scores tied all over), no bias, every 5th token's
+    /// query zero (every visible pool tied at 0).
+    Ties,
+    /// [`Self::Plain`] with the keys of one window of `n_pool / 64` pools four times larger: the
+    /// top of every row there, where the sample sees least well.
+    Cluster,
+}
+
+/// [`score_topk_ms`]'s result.
+#[cfg(feature = "cuda")]
+pub struct ScoreTopk {
+    /// Best ms of the scores alone, the scores then [`top_k`] (before #1392), and
+    /// [`score_top_k`].
+    pub scores_ms: f64,
+    pub unfused_ms: f64,
+    pub fused_ms: f64,
+    /// Rows whose picks differ: fused against unfused, unfused against the CPU rule on its
+    /// scores; score entries whose bits differ (fused against unfused); selection rows that
+    /// differ (fused against unfused).
+    pub top_differ: usize,
+    pub cpu_differ: usize,
+    pub score_differ: usize,
+    pub select_differ: usize,
+    /// Rows the top-k took from the whole row (no candidates, too few or too many), and the
+    /// mean candidates of the others.
+    pub fallback_rows: usize,
+    pub cand_mean: f64,
+}
+
+/// [`score_top_k`] against [`scores_exact`] then [`top_k`] for a prompt chunk of `ng` tokens
+/// over `n_pool` pools, `k` picks (`legion qsa-bench --score-topk`, #1392): the keys in an
+/// indexer-cache layout read in place (scrambled blocks, as [`scores_prompt_ms`]), `data` as
+/// [`ScoreTopkData`] says. Times both (and the scores alone) over `reps` calls, checks the
+/// picks, scores and selections bit for bit against each other and the picks against the CPU
+/// rule.
+#[cfg(feature = "cuda")]
+pub fn score_topk_ms(
+    backend: &mut Backend,
+    n_pool: usize,
+    ng: usize,
+    k: usize,
+    data: ScoreTopkData,
+    reps: usize,
+) -> ScoreTopk {
+    use crate::ggml::ComputeAllocator;
+    let (d, nh, kpool) = (128usize, 4usize, 4usize);
+    let blocks = (4 * n_pool).div_ceil(64) + 1;
+    let rows = blocks * 64;
+    let mult = block_mult(blocks);
+    let cells: Vec<i32> = (0..n_pool)
+        .map(|j| {
+            let p = 4 * j + 3;
+            (((p / 64) * mult) % blocks * 64 + p % 64) as i32
+        })
+        .collect();
+    let ties = data == ScoreTopkData::Ties;
+    let mut cache = noise(2 * d * rows, 41);
+    let mut q: Vec<f32> = noise(d * nh * ng, 42).iter().map(|x| 3.0 * x).collect();
+    if ties {
+        cache.iter_mut().for_each(|x| *x = (2.0 * *x).round() / 2.0);
+        q.iter_mut().for_each(|x| *x = x.round());
+        for t in (0..ng).step_by(5) {
+            q[t * d * nh..(t + 1) * d * nh].fill(0.0);
+        }
+    }
+    if data == ScoreTopkData::Cluster {
+        let w = (n_pool / 64).max(1);
+        for &c in &cells[n_pool / 3..n_pool / 3 + w] {
+            let at = c as usize * 2 * d + d;
+            cache[at..at + d].iter_mut().for_each(|x| *x *= 4.0);
+        }
+    }
+    let cache = f16_bytes(&cache);
+    let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
+    let before = n_pool.saturating_sub(ng / 4);
+    let vis: Vec<i32> = (0..ng)
+        .flat_map(|t| {
+            if t % 7 == 3 {
+                let a = (t % 13).min(n_pool);
+                [a as i32, (a + 300).min(n_pool) as i32]
+            } else {
+                [0, (before + t / 4 + 1).min(n_pool) as i32]
+            }
+        })
+        .collect();
+    let bias: Vec<f32> = (0..n_pool)
+        .map(|j| if ties { 0.0 } else { j as f32 * 1e-30 })
+        .collect();
+    let members: Vec<i32> = (0..n_pool)
+        .flat_map(|j| (0..kpool).map(move |c| (kpool * j + c) as i32))
+        .collect();
+    let pos_v: Vec<i32> = (0..ng).map(|r| (kpool * n_pool + r) as i32).collect();
+    let tail_v: Vec<i32> = pos_v
+        .iter()
+        .flat_map(|&p| [p, p - 1, p - 2 - 4 * n_pool as i32])
+        .collect();
+    // (ms of the scores alone, ms of scores and picks, scores node, picks, selections)
+    struct Run {
+        scores_ms: f64,
+        ms: f64,
+        rows: Vec<f32>,
+        top: Vec<i32>,
+        sel: Vec<i32>,
+    }
+    let run = |backend: &mut Backend, fused: bool| -> Run {
+        let ctx = Context::new(64, 128);
+        let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+        let idx = input(types::F16, &[2 * d as i64, rows as i64]);
+        let pooled = ctx.view_2d(idx, [d as i64, rows as i64], idx.nb()[1], d * 2);
+        let qt = input(types::F32, &[d as i64, nh as i64, ng as i64]);
+        let ct = input(types::I32, &[n_pool as i64]);
+        let wt = input(types::F32, &[nh as i64, ng as i64]);
+        let vt = input(types::I32, &[2, ng as i64]);
+        let bt = input(types::F32, &[n_pool as i64]);
+        let pidx = input(types::I32, &[kpool as i64, n_pool as i64]);
+        let tail = input(types::I32, &[kpool as i64 - 1, ng as i64]);
+        let pos = input(types::I32, &[ng as i64]);
+        let plain = scores_exact(&ctx, qt, pooled, Some(ct), wt, vt, bt, true);
+        let (out, score, top) = if fused {
+            score_top_k_rows(&ctx, qt, pooled, ct, wt, vt, bt, k as i64)
+        } else {
+            (plain, plain, top_k(&ctx, plain, k as i64))
+        };
+        let (out, top) = (out.as_output(), top.as_output());
+        let sel = select(&ctx, top, score, pidx, tail, pos).as_output();
+        let mut g_scores = ctx.new_graph(16);
+        g_scores.expand(plain.as_output());
+        let mut g_top = ctx.new_graph(16);
+        g_top.expand(top);
+        let mut g_all = ctx.new_graph(32);
+        g_all.expand(plain);
+        g_all.expand(sel);
+        g_all.expand(out);
+        ctx.alloc_graph(&g_all, ComputeAllocator::new(backend.buffer_type()))
+            .unwrap();
+        idx.set_bytes(&cache);
+        qt.set_f32(&q);
+        ct.set_i32(&cells);
+        wt.set_f32(&w);
+        vt.set_i32(&vis);
+        bt.set_f32(&bias);
+        pidx.set_i32(&members);
+        tail.set_i32(&tail_v);
+        pos.set_i32(&pos_v);
+        backend.compute(&g_all).unwrap();
+        let mut time = |g: &crate::ggml::Graph<'_>| {
+            let mut ms = f64::INFINITY;
+            for _ in 0..reps.max(1) {
+                let t0 = std::time::Instant::now();
+                backend.compute(g).unwrap();
+                ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ms
+        };
+        let ms = time(&g_top);
+        let scores_ms = time(&g_scores);
+        Run {
+            scores_ms,
+            ms,
+            rows: out.to_f32(),
+            top: top.to_i32(),
+            sel: sel.to_i32(),
+        }
+    };
+    let unfused = run(backend, false);
+    let fused = run(backend, true);
+    let (hdr, cap) = cand_header(n_pool);
+    let row_f = fused.rows.len() / ng;
+    let (mut score_differ, mut fallback_rows, mut cands) = (0usize, 0usize, 0usize);
+    for t in 0..ng {
+        let (a, b) = (
+            &unfused.rows[t * n_pool..][..n_pool],
+            &fused.rows[t * row_f..][..n_pool],
+        );
+        score_differ += a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        let c = fused.rows[t * row_f + hdr + 1].to_bits() as i32;
+        if c < k as i32 || c > cap as i32 {
+            fallback_rows += 1;
+        } else {
+            cands += c as usize;
+        }
+    }
+    let rows_differ = |a: &[i32], b: &[i32], len: usize| {
+        (0..ng)
+            .filter(|&t| a[t * len..(t + 1) * len] != b[t * len..(t + 1) * len])
+            .count()
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = ng.div_ceil(threads);
+    let cpu_differ = std::thread::scope(|sc| {
+        let jobs: Vec<_> = (0..ng)
+            .step_by(per)
+            .map(|r0| {
+                let u = &unfused;
+                sc.spawn(move || {
+                    let mut want = vec![0i32; k];
+                    (r0..(r0 + per).min(ng))
+                        .filter(|&r| {
+                            top_k_row(&u.rows[r * n_pool..(r + 1) * n_pool], &mut want);
+                            want[..] != u.top[r * k..(r + 1) * k]
+                        })
+                        .count()
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).sum()
+    });
+    let sel_len = unfused.sel.len() / ng;
+    ScoreTopk {
+        scores_ms: unfused.scores_ms.min(fused.scores_ms),
+        unfused_ms: unfused.ms,
+        fused_ms: fused.ms,
+        top_differ: rows_differ(&unfused.top, &fused.top, k),
+        cpu_differ,
+        score_differ,
+        select_differ: rows_differ(&unfused.sel, &fused.sel, sel_len),
+        fallback_rows,
+        cand_mean: cands as f64 / (ng - fallback_rows).max(1) as f64,
+    }
+}
+
 /// The listed-pool tables of `n_seqs` sequences of about `n_ctx` positions each (#1247), written
 /// as a step's packed inputs are: built on the host and copied through the pinned buffer (the
 /// old way, `--no-qsa-pool-gen`), and built on the device from the block tables

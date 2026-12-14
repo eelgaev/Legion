@@ -1513,3 +1513,89 @@ fn scores_exact_mma_only_for_prompts() {
     let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
     assert_eq!((mma(decode), mma(prompt), mma(off)), (0, 1, 0));
 }
+
+/// [`score_top_k`] (#1392) on the CPU: the scores and picks of [`scores_exact`] then [`top_k`],
+/// the same selections, and every row's candidates marked absent (the top-k reads the row; on
+/// CUDA: `legion qsa-bench --score-topk`).
+#[test]
+fn cpu_score_top_k_is_scores_then_top_k() {
+    let (d, nh, ng, n_pool, rows, k) = (128i64, 4i64, 24i64, 70i64, 300i64, 9i64);
+    let ctx = Context::new(64, 64);
+    let idx = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+    let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+    let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+    let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+    let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+    let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+    let pidx = ctx.new_tensor(types::I32, &[4, n_pool]).as_input();
+    let tail = ctx.new_tensor(types::I32, &[3, ng]).as_input();
+    let pos = ctx.new_tensor(types::I32, &[ng]).as_input();
+    let a = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true).as_output();
+    let ta = top_k(&ctx, a, k).as_output();
+    let (rows_b, b, tb) = score_top_k_rows(&ctx, q, pooled, cells, w, vis, bias, k);
+    let (rows_b, tb) = (rows_b.as_output(), tb.as_output());
+    let sa = select(&ctx, ta, a, pidx, tail, pos).as_output();
+    let sb = select(&ctx, tb, b, pidx, tail, pos).as_output();
+    let mut g = ctx.new_graph(64);
+    for t in [a, ta, rows_b, tb, sa, sb] {
+        g.expand(t);
+    }
+    let mut backend = cpu();
+    ctx.alloc_graph(&g, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    idx.set_bytes(&f16_bytes(&noise((2 * d * rows) as usize, 17)));
+    q.set_f32(&noise((d * nh * ng) as usize, 18));
+    let c: Vec<i32> = (0..n_pool).map(|j| ((j * 37 + 11) % rows) as i32).collect();
+    cells.set_bytes(&bytes(&c));
+    w.set_f32(&vec![1.0 / (d as f32).sqrt(); (nh * ng) as usize]);
+    // Some tokens see fewer pools than they pick (-inf picks).
+    let v: Vec<i32> = (0..ng)
+        .flat_map(|t| [(t % 5) as i32, (n_pool - 3 * t) as i32])
+        .collect();
+    vis.set_bytes(&bytes(&v));
+    bias.set_f32(&(0..n_pool).map(|j| j as f32 * 1e-30).collect::<Vec<_>>());
+    let m: Vec<i32> = (0..4 * n_pool as i32).collect();
+    pidx.set_bytes(&bytes(&m));
+    let tl: Vec<i32> = (0..ng as i32)
+        .flat_map(|t| [4 * n_pool as i32 + t, 4 * n_pool as i32 + t - 1, -1])
+        .collect();
+    tail.set_bytes(&bytes(&tl));
+    let p: Vec<i32> = (0..ng as i32).map(|t| 4 * n_pool as i32 + t).collect();
+    pos.set_bytes(&bytes(&p));
+    backend.compute(&g).unwrap();
+    let (n, nu) = (n_pool as usize, ng as usize);
+    let (a, rb) = (a.to_f32(), rows_b.to_f32());
+    let row = rb.len() / nu;
+    let (hdr, cap) = cand_header(n);
+    assert_eq!(row, hdr + 4 + 2 * cap);
+    for t in 0..nu {
+        assert!(
+            same_row(&a[t * n..][..n], &rb[t * row..][..n]),
+            "scores of token {t}"
+        );
+        assert_eq!(
+            rb[t * row + hdr + 1].to_bits() as i32,
+            -1,
+            "token {t}'s count"
+        );
+    }
+    assert_eq!(ta.to_i32(), tb.to_i32(), "picks");
+    assert_eq!(sa.to_i32(), sb.to_i32(), "selections");
+}
+
+fn same_row(a: &[f32], b: &[f32]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// [`score_top_k`]'s shapes: from 8192 pools to the bitmaps' 131072, up to half the
+/// candidates' room in picks.
+#[test]
+fn score_top_k_shapes() {
+    assert!(cand_shape(8192, 512));
+    assert!(cand_shape(131_072, 1024));
+    assert!(!cand_shape(8191, 512));
+    assert!(!cand_shape(131_073, 512));
+    assert!(!cand_shape(8192, 1025));
+    assert!(!cand_shape(8192, 0));
+}

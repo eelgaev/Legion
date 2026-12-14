@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-14-indexer-topk-candidates.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Qwen4-35B-A3B: the indexer's top-k reads candidates, not the whole row</h3>
+          <p>The scores kernel keeps each token's candidates for the top 512, so the top-k no longer reads every score
+          back: 22% less indexer time per call at 123K, same picks, +1.9% prefill at 123K on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-14-basalt-indexer-scores.html">
           <p class="post-meta">2026-12-14</p>
           <h3>Qwen4-35B-A3B: the indexer's exact scores 18% faster on sm_80+</h3>

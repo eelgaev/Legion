@@ -196,6 +196,9 @@ struct legion_qsa_topk {
     int32_t * dst;        // [k][rows]
     int64_t dst_nb1;
     int32_t n, k, rows;
+    // Rows with candidates (#1392; 0: none): legion_qsa_scores_exact's `cand_cap` (see there).
+    // Rows whose candidates hold the top k take topk_cand_rows_kernel; the others the full row.
+    int32_t cand_cap;
 };
 
 int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream);
@@ -228,6 +231,16 @@ struct legion_qsa_scores_exact {
     int32_t n_pool, ng;
     const int32_t * cells;  // [n_pool], or null (F32 keys, one row a pool)
     int32_t mma;
+    // Top-k candidates (#1392; 0: off): each dst row then holds, after its n_pool scores (from
+    // float CAND_HDR(n_pool) on), a header (threshold key, count) and cand_cap keys then cand_cap
+    // indexes. The launcher first scores a sample of every row's pools (CAND_S of them, spread
+    // evenly) and takes the sample's r-th largest key (r from cand_k, the picks to come) as the
+    // row's threshold guess; the scores kernel then appends every entry whose key (qsa_topk's
+    // order) is at or above it. When the count is at least cand_k and at most cand_cap, the
+    // candidates hold every entry at or above the row's cand_k-th largest key, so qsa_topk takes
+    // its picks from them (the same picks) instead of reading the row; otherwise (count -1: no
+    // candidates on this device or kernel) from the row. The scores are written as without.
+    int32_t cand_cap, cand_k;
 };
 
 int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * stream);
@@ -1768,6 +1781,30 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
 constexpr int TK_T = 512;
 constexpr int TK_BINS = 2048;
 
+// Top-k candidates (#1392, legion_qsa_scores_exact::cand_cap): a row of n scores is followed by
+// its header at float cand_hdr(n) (threshold key, count, 2 unused), then CAND_CAP keys, then
+// CAND_CAP indexes. CAND_S pools of each row (half as many in rows of fewer than 16K) are
+// sampled for the threshold guess.
+constexpr int CAND_CAP = 2048;
+constexpr int CAND_S = 1024;
+constexpr int CAND_PER = CAND_CAP / TK_T;  // candidates a thread in topk_cand_rows_kernel
+// Most pools a candidate row may list (topk_cand_rows_kernel's two bitmaps in shared memory).
+constexpr int CAND_MAX_N = 131072;
+static_assert(CAND_CAP % TK_T == 0 && CAND_S % (2 * TK_T) == 0, "candidate shapes");
+
+__host__ __device__ __forceinline__ int cand_hdr(int n) {
+    return (n + 3) & ~3;
+}
+
+// Whether a row's candidates hold its top k (count k .. cap).
+__device__ __forceinline__ bool cand_ok(const float * row, int n, int k, int cap) {
+    if (cap <= 0) {
+        return false;
+    }
+    const int c = reinterpret_cast<const int *>(row)[cand_hdr(n) + 1];
+    return c >= k && c <= cap;
+}
+
 __device__ __forceinline__ uint32_t topk_key(float v) {
     // ggml's top_k_float_to_ordered.
     const uint32_t bits = __float_as_uint(v);
@@ -1815,6 +1852,9 @@ __global__ void __launch_bounds__(TK_T) topk_kernel(legion_qsa_topk p) {
 
     const int row = blockIdx.x, t = threadIdx.x, lane = t % 32;
     const float * src = (const float *) ((const char *) p.score + row * p.score_nb1);
+    if (cand_ok(src, p.n, p.k, p.cand_cap)) {
+        return;  // topk_cand_rows_kernel's row
+    }
     const int per = (p.n + TK_T - 1) / TK_T;
     const int i0 = t * per, i1 = min(p.n, i0 + per);
 
@@ -2093,6 +2133,9 @@ __global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
     __shared__ int sw[TK_T / 32];
     __shared__ uint32_t s_digit;
     __shared__ int s_need;
+    if (cand_ok((const float *) ((const char *) p.score + blockIdx.x * p.score_nb1), p.n, p.k, p.cand_cap)) {
+        return;  // topk_cand_rows_kernel's row
+    }
     topk_wide_row(p, hist, sw, s_digit, s_need);
 }
 
@@ -2195,6 +2238,9 @@ __global__ void __launch_bounds__(TK_T, 3) topk_cand_kernel(legion_qsa_topk p, i
     const int row = blockIdx.x, t = threadIdx.x, lane = t % 32;
     const float * src = (const float *) ((const char *) p.score + row * p.score_nb1);
     const bool vec = ((uintptr_t) src & 15) == 0;
+    if (cand_ok(src, p.n, p.k, p.cand_cap)) {
+        return;  // topk_cand_rows_kernel's row
+    }
 
     // The sample: chunk c = t / 4 starts at c (n - 32) / (TC_CH - 1), rounded down to 8 entries.
     uint32_t thr;
@@ -2308,6 +2354,76 @@ __global__ void __launch_bounds__(TK_T, 3) topk_cand_kernel(legion_qsa_topk p, i
     int32_t * dst = (int32_t *) ((char *) p.dst + row * p.dst_nb1);
     for (int j = t; j < p.k; j += TK_T) {
         dst[j] = (int32_t) (buf[j] & 0x7fffffffu);
+    }
+}
+
+// ---- qsa_topk from a row's candidates (#1392, legion_qsa_scores_exact::cand_cap): the rows
+// whose count is k .. CAND_CAP; the others are left to the full-row kernels (which skip these).
+// The candidates are every entry of the row at or above a key that at least k of them reach,
+// so they hold every entry at or above the row's k-th largest key: tk_select over them gives
+// the row's threshold and `need` (a histogram does not depend on the order). The entries above
+// it and those at it are marked in two bitmaps over the row's indexes (shared memory), whose
+// set bits in index order give topk_kernel's output to the bit: the ones above, then the first
+// `need` at it. One read of the candidates (about 2 k entries) instead of the row.
+__global__ void __launch_bounds__(TK_T) topk_cand_rows_kernel(legion_qsa_topk p) {
+    extern __shared__ uint32_t cr_bits[];  // 2 * words
+    __shared__ int hist[TK_BINS];
+    __shared__ int sw[TK_T / 32];
+    __shared__ uint32_t s_digit;
+    __shared__ int s_need;
+
+    const int row = blockIdx.x, t = threadIdx.x;
+    const float * src = (const float *) ((const char *) p.score + row * p.score_nb1);
+    if (!cand_ok(src, p.n, p.k, p.cand_cap)) {
+        return;
+    }
+    const int hdr = cand_hdr(p.n);
+    const int cnt = reinterpret_cast<const int *>(src)[hdr + 1];
+    const uint32_t * ck = reinterpret_cast<const uint32_t *>(src + hdr + 4);
+    const int32_t * ci = reinterpret_cast<const int32_t *>(src + hdr + 4 + p.cand_cap);
+    const int per = (cnt + TK_T - 1) / TK_T;
+    const int j0 = t * per, nv = max(0, min(per, cnt - j0));
+    uint32_t reg[CAND_PER];
+    int idx[CAND_PER];
+#pragma unroll
+    for (int j = 0; j < CAND_PER; j++) {
+        reg[j] = j < nv ? ck[j0 + j] : 0;
+        idx[j] = j < nv ? ci[j0 + j] : 0;
+    }
+    const int words = (p.n + 31) / 32;
+    uint32_t * above = cr_bits;
+    uint32_t * at = cr_bits + words;
+    for (int i = t; i < 2 * words; i += TK_T) {
+        cr_bits[i] = 0;
+    }
+    int need;
+    const uint32_t prefix = tk_select<CAND_PER>(reg, nv, p.k, hist, sw, s_digit, s_need, &need);
+#pragma unroll
+    for (int j = 0; j < CAND_PER; j++) {
+        if (j < nv && reg[j] >= prefix) {
+            atomicOr((reg[j] > prefix ? above : at) + (idx[j] >> 5), 1u << (idx[j] & 31));
+        }
+    }
+    __syncthreads();
+    // Thread t takes words [t * wpt, t * wpt + wpt) of each bitmap.
+    const int wpt = (words + TK_T - 1) / TK_T;
+    const int w0 = min(words, t * wpt), w1 = min(words, w0 + wpt);
+    int na = 0, ne = 0;
+    for (int w = w0; w < w1; w++) {
+        na += __popc(above[w]);
+        ne += __popc(at[w]);
+    }
+    int n_above, n_at;
+    int a = topk_scan(na, sw, &n_above);
+    int e = topk_scan(ne, sw, &n_at);
+    int32_t * dst = (int32_t *) ((char *) p.dst + row * p.dst_nb1);
+    for (int w = w0; w < w1; w++) {
+        for (uint32_t b = above[w]; b != 0; b &= b - 1) {
+            dst[a++] = w * 32 + __ffs(b) - 1;
+        }
+        for (uint32_t b = at[w]; b != 0 && e < need; b &= b - 1) {
+            dst[n_above + e++] = w * 32 + __ffs(b) - 1;
+        }
     }
 }
 
@@ -2521,19 +2637,35 @@ __device__ __forceinline__ void cp_async8_zfill(void * smem, const void * gmem, 
 #endif
 }
 
-__global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_exact p) {
+// MODE (#1392, legion_qsa_scores_exact::cand_cap): SY_PLAIN the scores; SY_SAMPLE the sampled
+// pools' scores of each row (ns of them, cand_samples; CTA x: samples x * SY_P .. + SY_P - 1,
+// sample s pool s * n_pool / ns) as keys to the row's candidate keys (scratch for cand_thr_kernel); SY_CAND the scores
+// and every entry at or above its row's threshold appended to the row's candidates. A pool's
+// value is the same FMA chain in every mode.
+constexpr int SY_PLAIN = 0, SY_SAMPLE = 1, SY_CAND = 2;
+
+template <int MODE>
+__global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_exact p, int ns) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) ScoresYSmem S;
     __shared__ int s_any;
     const int t0 = blockIdx.y * SY_T, j0 = blockIdx.x * SY_P;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    // The pool of the tile's local pool r.
+    auto pool_of = [&](int r) -> int {
+        if constexpr (MODE == SY_SAMPLE) {
+            return (int) ((int64_t) (j0 + r) * p.n_pool / ns);
+        } else {
+            return j0 + r;
+        }
+    };
 
     // Tiles no token of which sees any of the pools: -inf (+ bias) without the products.
     if (tid == 0) {
-        s_any = 0;
+        s_any = MODE == SY_SAMPLE;
     }
     __syncthreads();
-    if (tid < SY_T && t0 + tid < p.ng) {
+    if (MODE != SY_SAMPLE && tid < SY_T && t0 + tid < p.ng) {
         const int32_t * v = p.vis + 2 * (t0 + tid);
         if (v[0] < min(j0 + SY_P, p.n_pool) && v[1] > j0 && v[0] < v[1]) {
             s_any = 1;
@@ -2559,8 +2691,9 @@ __global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_
         const char * krow = nullptr;
         {
             const int r = tid / 2;
-            if (j0 + r < p.n_pool) {
-                krow = (const char *) p.keys + (int64_t) __ldg(p.cells + j0 + r) * p.k_nb + (tid % 2) * 8 * sizeof(__half);
+            if (pool_of(r) < p.n_pool) {
+                krow = (const char *) p.keys + (int64_t) __ldg(p.cells + pool_of(r)) * p.k_nb +
+                       (tid % 2) * 8 * sizeof(__half);
             }
         }
         auto stage = [&](int c0, int b) {
@@ -2631,9 +2764,17 @@ __global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_
         const int first = v[0], end = v[1];
         const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
         float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+        float * hdr = out + cand_hdr(p.n_pool);
+        uint32_t key[4];
+        int c = 0;
+        uint32_t thr = 0;
+        if constexpr (MODE == SY_CAND) {
+            thr = reinterpret_cast<const uint32_t *>(hdr)[0];
+        }
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            const int jj = j0 + lane + 32 * j;
+            const int jj = pool_of(lane + 32 * j);
+            key[j] = 0;
             if (jj >= p.n_pool) {
                 continue;
             }
@@ -2643,13 +2784,82 @@ __global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_
                 score = fmaf(fmaxf(qk[i][j][h], 0.0f), w[h], score);
             }
             const float m = jj >= first && jj < end ? 0.0f : -INFINITY;
-            out[jj] = (score + m) + p.bias[jj];
+            const float s = (score + m) + p.bias[jj];
+            if constexpr (MODE == SY_SAMPLE) {
+                reinterpret_cast<uint32_t *>(hdr + 4)[j0 + lane + 32 * j] = topk_key(s);
+            } else {
+                out[jj] = s;
+            }
+            if constexpr (MODE == SY_CAND) {
+                key[j] = topk_key(s);
+                c += key[j] >= thr;
+            }
+        }
+        if constexpr (MODE == SY_CAND) {
+            // The warp's candidates of token t: one atomic for their places, then the writes
+            // (those past the cap are dropped; the count still says how many there were).
+            int v = c;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffff, v, o);
+                v += lane >= o ? y : 0;
+            }
+            const int total = __shfl_sync(0xffffffff, v, 31);
+            if (total > 0) {
+                int base = 0;
+                if (lane == 31) {
+                    base = atomicAdd(reinterpret_cast<int *>(hdr) + 1, total);
+                }
+                int pos = __shfl_sync(0xffffffff, base, 31) + v - c;
+                uint32_t * ck = reinterpret_cast<uint32_t *>(hdr + 4);
+                int32_t * ci = reinterpret_cast<int32_t *>(hdr + 4 + p.cand_cap);
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int jj = j0 + lane + 32 * j;
+                    if (jj < p.n_pool && key[j] >= thr) {
+                        if (pos < p.cand_cap) {
+                            ck[pos] = key[j];
+                            ci[pos] = jj;
+                        }
+                        pos++;
+                    }
+                }
+            }
         }
     }
 #else
     (void) p;
     __trap();
 #endif
+}
+
+// The threshold guess of each row (one CTA a row) from its PER * TK_T sampled keys: their r-th
+// largest (r 0: no candidates, count -1); the count starts at 0.
+template <int PER>
+__global__ void __launch_bounds__(TK_T) cand_thr_kernel(legion_qsa_scores_exact p, int r) {
+    __shared__ int hist[TK_BINS];
+    __shared__ int sw[TK_T / 32];
+    __shared__ uint32_t s_digit;
+    __shared__ int s_need;
+    uint32_t * hdr = reinterpret_cast<uint32_t *>((char *) p.dst + (int64_t) blockIdx.x * p.dst_nb1) +
+                     cand_hdr(p.n_pool);
+    if (r <= 0) {
+        if (threadIdx.x == 0) {
+            hdr[1] = 0xffffffffu;
+        }
+        return;
+    }
+    uint32_t reg[PER];
+#pragma unroll
+    for (int j = 0; j < PER; j++) {
+        reg[j] = hdr[4 + threadIdx.x * PER + j];
+    }
+    int need;
+    const uint32_t thr = tk_select<PER>(reg, PER, r, hist, sw, s_digit, s_need, &need);
+    if (threadIdx.x == 0) {
+        hdr[0] = thr;
+        hdr[1] = 0;
+    }
 }
 
 // Whether device `dev` takes qsa_scores_y_kernel: compute capability 8.0 or newer and sm_80+ code
@@ -2666,7 +2876,7 @@ bool scores_y_on(int dev) {
         int cur = -1;
         const bool moved = cudaGetDevice(&cur) == cudaSuccess && cur != dev && cudaSetDevice(dev) == cudaSuccess;
         cudaFuncAttributes a{};
-        const bool ok = major >= 8 && cudaFuncGetAttributes(&a, qsa_scores_y_kernel) == cudaSuccess &&
+        const bool ok = major >= 8 && cudaFuncGetAttributes(&a, qsa_scores_y_kernel<SY_PLAIN>) == cudaSuccess &&
                         a.binaryVersion >= 80 && a.ptxVersion >= 80;
         if (moved) {
             cudaSetDevice(cur);
@@ -3181,6 +3391,14 @@ int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream) {
     }
     const int per = (p->n + TK_T - 1) / TK_T;
     const cudaStream_t st = (cudaStream_t) stream;
+    if (p->cand_cap > 0) {
+        // Rows with their candidates first (#1392); the kernels below skip those rows.
+        if (p->cand_cap != CAND_CAP || p->n > CAND_MAX_N || p->score_nb1 % 16 != 0) {
+            return 1;
+        }
+        const int bytes = 2 * ((p->n + 31) / 32) * (int) sizeof(uint32_t);
+        topk_cand_rows_kernel<<<p->rows, TK_T, bytes, st>>>(*p);
+    }
     if (per <= 8) {
         topk_kernel<8><<<p->rows, TK_T, 0, st>>>(*p);
     } else if (per <= 16) {
@@ -3213,28 +3431,57 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
         p->k_nb % 16 != 0 || (p->ng + SX_T - 1) / SX_T > 65535) {
         return 1;
     }
+    const bool cand = p->cand_cap > 0;
+    if (cand && (p->cand_cap != CAND_CAP || p->n_pool < CAND_S || p->n_pool > CAND_MAX_N || p->cand_k <= 0 ||
+                 p->cand_k > CAND_CAP / 2 || p->dst_nb1 % 16 != 0 ||
+                 p->dst_nb1 < (int64_t) (cand_hdr(p->n_pool) + 4 + 2 * CAND_CAP) * 4)) {
+        return 1;
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    // Rows without candidates (count -1), where the scores kernel makes none.
+    const auto no_cand = [&]() {
+        if (cand) {
+            cand_thr_kernel<1><<<p->ng, TK_T, 0, st>>>(*p, 0);
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    };
     int dev = -1;
     if (p->mma && p->cells != nullptr && cudaGetDevice(&dev) == cudaSuccess && scores_mma_on(dev)) {
         const int token_tiles = (p->ng + SM_T - 1) / SM_T, pool_tiles = (p->n_pool + SM_P - 1) / SM_P;
         const dim3 grid(scores_mma_splits(dev, token_tiles, pool_tiles), token_tiles);
-        qsa_scores_mma_kernel<<<grid, 256, sizeof(ScoresMmaSmem), (cudaStream_t) stream>>>(*p);
-        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+        qsa_scores_mma_kernel<<<grid, 256, sizeof(ScoresMmaSmem), st>>>(*p);
+        return cudaGetLastError() == cudaSuccess ? no_cand() : 2;
     }
     (void) cudaGetLastError();
     // sm_80+ (#1392): the same bits with fewer shared-memory reads a product.
     if (p->cells != nullptr && (dev >= 0 || cudaGetDevice(&dev) == cudaSuccess) && scores_y_on(dev)) {
         const dim3 grid((p->n_pool + SY_P - 1) / SY_P, (p->ng + SY_T - 1) / SY_T);
-        qsa_scores_y_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+        if (!cand) {
+            qsa_scores_y_kernel<SY_PLAIN><<<grid, 256, 0, st>>>(*p, 0);
+            return cudaGetLastError() == cudaSuccess ? 0 : 2;
+        }
+        // The sample: ns pools a row, half as many below 16K pools (the sample's scores cost
+        // ns / n of the row's). Its r-th largest key: the sample holds k ns / n of the row's top
+        // k on average; r is twice that + 6, so about 2 k + 6 n / ns entries reach it.
+        const int ns = p->n_pool < 16384 ? CAND_S / 2 : CAND_S;
+        const int r = min(ns, (int) ceil(2.0 * p->cand_k * ns / p->n_pool) + 6);
+        qsa_scores_y_kernel<SY_SAMPLE><<<dim3(ns / SY_P, grid.y), 256, 0, st>>>(*p, ns);
+        if (ns == CAND_S) {
+            cand_thr_kernel<CAND_S / TK_T><<<p->ng, TK_T, 0, st>>>(*p, r);
+        } else {
+            cand_thr_kernel<CAND_S / 2 / TK_T><<<p->ng, TK_T, 0, st>>>(*p, r);
+        }
+        qsa_scores_y_kernel<SY_CAND><<<grid, 256, 0, st>>>(*p, 0);
         return cudaGetLastError() == cudaSuccess ? 0 : 2;
     }
     (void) cudaGetLastError();
     const dim3 grid((p->n_pool + SX_P - 1) / SX_P, (p->ng + SX_T - 1) / SX_T);
     if (p->cells != nullptr) {
-        qsa_scores_exact_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+        qsa_scores_exact_kernel<true><<<grid, 256, 0, st>>>(*p);
     } else {
-        qsa_scores_exact_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+        qsa_scores_exact_kernel<false><<<grid, 256, 0, st>>>(*p);
     }
-    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    return cudaGetLastError() == cudaSuccess ? no_cand() : 2;
 }
 
 int legion_qsa_scores_mma_ok(int dev) {
