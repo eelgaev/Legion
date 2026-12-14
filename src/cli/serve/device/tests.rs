@@ -41,12 +41,10 @@ fn this_build_without_cuda_defaults_to_cpu() {
 
 #[test]
 fn device_flag_is_optional() {
-    use clap::Parser as _;
-
-    use crate::cli::{Cli, Command};
+    use crate::cli::Command;
     let flag = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-        match Cli::try_parse_from(argv).unwrap().command {
+        match crate::cli::try_parse(argv).unwrap().command {
             Command::Serve(args) => args.engine.model.device_flag,
             _ => unreachable!("the parser returned a command other than serve"),
         }

@@ -20,6 +20,19 @@ use crate::model::core::{
 
 use super::Qwen4Params;
 
+/// Whether the head's `hnorm` norms each hyper-connection stream of `h` on its own, as
+/// llama.cpp's `graph_mtp` does, rather than all `e · hc` values of a token's streams together.
+///
+/// The checkpoints' `pre_fc_norm_hidden` is one norm of width `hc · hidden_size`, and vLLM's and
+/// SGLang's Qwen4-Exp MTP (Apache-2.0) run it over the flattened streams. Qwen4-35B-A3B's head
+/// drafts better that way (#1375: accepted length 2.45 -> 2.54, code +13%), but Flash-Next's
+/// drafts worse (acceptance 0.828 -> 0.790 on two Sparks, the same drop on one), so Flash-Next
+/// (512 routed experts of a 2,560-wide trunk) keeps the per-stream norm. Only the drafts
+/// change: every token is verified by the full model.
+pub(super) fn hnorm_per_stream(hp: &Hparams) -> bool {
+    hp.n_expert == 512 && hp.n_embd == 2560
+}
+
 impl Qwen4Params {
     /// Checks that `gguf` is an MTP head for a model of `hp` and returns the parameters as
     /// they run with it: the head layer's attention type comes from the head's file.
@@ -138,6 +151,7 @@ impl Model {
             n,
             exclusive: false,
             split,
+            mtp: false,
         };
         let w = |name: &str| self.lw(il, name);
 
@@ -149,17 +163,19 @@ impl Model {
             None => tok,
         };
         let (ge, gh) = (w("nextn.enorm.weight")?, w("nextn.hnorm.weight")?);
+        let per_stream = hnorm_per_stream(hp);
         // A prompt's take-in under `--dense-fp8-prompt` (#1183): the norms, the repeat and the
         // concat as one op with their bits ([`super::mtp_in`]); other passes keep the chain.
         // The take-in's pieces are the passes without output rows (the drafter takes a long
         // take-in in pieces without logits, then the last rows with the first drafts), here
         // those of more than 64 tokens: a pass after a decode or verify step outputs drafts,
         // and its pieces (rows past the last 8 accepted) are over 64 tokens only where a
-        // verify kept over 72. Not asked for without --dense-fp8-prompt (not logged: the
-        // reasons logged are of take-ins that asked).
+        // verify kept over 72. Asked for under --dense-fp8-prompt and by default on a
+        // compute capability 12.x GPU (#1375, [`super::mtp_in::by_default`]); not logged
+        // elsewhere (the reasons logged are of take-ins that asked).
         let asked = n_out == 0
             && !crate::model::core::dense_twins::takes_step(n)
-            && self.dense_fp8_mode() == 3;
+            && (self.dense_fp8_mode() == 3 || super::mtp_in::by_default());
         let fused = asked && {
             let why = super::mtp_in::why_not(tok, h, ge, gh, hc);
             if let Some(why) = &why {
@@ -186,16 +202,26 @@ impl Model {
         // `ne[2] = n`) ggml ran a quantized mat-vec per token, which read the whole weight again
         // for each and took 92% of a prompt's take-in (17 ms for 1,024 tokens).
         let proj = if q8 {
-            let xq = super::mtp_in::input_q8(ctx, tok, h, ge, gh, hc, hp.rms_eps);
+            let xq = super::mtp_in::input_q8(ctx, tok, h, ge, gh, hc, hp.rms_eps, per_stream);
             crate::model::core::mmq_preq::mul_mat_cols(ctx, eh, xq, hc * n)
         } else {
             let cat = if fused {
-                super::mtp_in::input(ctx, tok, h, ge, gh, hc, hp.rms_eps)
+                super::mtp_in::input(ctx, tok, h, ge, gh, hc, hp.rms_eps, per_stream)
             } else {
-                let hn = ctx.mul(
-                    ctx.rms_norm(ctx.reshape_3d(h, e, hc, n), hp.rms_eps),
-                    ctx.reshape_2d(gh, e, hc),
-                );
+                // One norm per stream or over all of them ([`hnorm_per_stream`]).
+                let hn = if per_stream {
+                    ctx.mul(
+                        ctx.rms_norm(ctx.reshape_3d(h, e, hc, n), hp.rms_eps),
+                        ctx.reshape_2d(gh, e, hc),
+                    )
+                } else {
+                    ctx.reshape_3d(
+                        ctx.mul(ctx.rms_norm(h, hp.rms_eps), ctx.reshape_1d(gh, e * hc)),
+                        e,
+                        hc,
+                        n,
+                    )
+                };
                 let en = ctx.mul(ctx.rms_norm(tok, hp.rms_eps), ge);
                 let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, hc, n, 1]);
                 ctx.concat(en, hn, 0)
@@ -318,6 +344,18 @@ impl Model {
         graph.expand(h_out);
         graph.expand(argmax);
         graph.expand(pmax);
+        // A copy of picked rows (`--spec-draft-vocab-list`, #1394; Basalt's draft vocabulary):
+        // the pick is a row of the copy, mapped to its token id after the pick's nodes.
+        let argmax = match self.draft_head_ids() {
+            Some(ids) => {
+                let rows = ids.ne()[0];
+                let tok = ctx.get_rows(ctx.reshape_2d(ids, 1, rows), argmax);
+                let tok = ctx.reshape_1d(tok, n_out).as_output();
+                graph.expand(tok);
+                tok
+            }
+            None => argmax,
+        };
         inputs.logits = Some(logits);
         inputs.argmax = Some(argmax);
         Ok((

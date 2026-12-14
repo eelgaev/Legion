@@ -132,6 +132,21 @@ struct legion_qsa_attn {
     int32_t qn_imrope;       // 1: GGML_ROPE_TYPE_IMROPE, 0: MROPE
     float qn_freq_base, qn_freq_scale, qn_attn_factor;
     float qn_theta_scale;    // set by the launcher (as ggml-cuda's host code computes it)
+    // Prompt steps through attn_gw_kernel without codes (#1237; pass_r 0: off): the kernel
+    // runs in position passes of pass_r positions, every CTA of a pass reading K / V rows of
+    // that range only, so a deep step's reads stay in L2 (one pass over a 110K context spreads
+    // each token's picks over the whole pool, ~16 DRAM reads of every row a step). A token's
+    // chunks of 32 keep their order and boundaries: pass k takes the chunks from the first
+    // whose first position is at least k pass_r up to the first at least (k + 1) pass_r, and
+    // carries the running max and sum (pass_ml, F32 [kv heads * tokens][2 * ROWS]) and the
+    // unscaled output (in dst) to the next pass exactly, so the output has the one-pass bits.
+    // pass_k is set by the launcher per launch.
+    float * pass_ml;
+    int32_t pass_r;
+    int32_t pass_k;
+    // The positions the step's keys all lie below (#1375; 0: the block table's width): the
+    // passes cover that many, so a step one pass covers runs as one (and writes its codes).
+    int32_t pass_end;
 };
 
 int legion_qsa_pool_mask_launch(const legion_qsa_pool_mask * p, void * stream);
@@ -1535,9 +1550,22 @@ __global__ void __launch_bounds__(128) qsa_scores_kernel(const legion_qsa_scores
 
 // attn_gw_kernel<HD, VAR> (sm80/qsa_attn_gb10.cuh): ~39 KB at HD 256, under the 48 KB default,
 // two CTAs per SM with the largest shared-memory carveout (GW_ONE: 64 KB, one CTA per SM).
-template <int HD, int VAR, bool CODES = false, bool QN = false>
+// PASS (#1237): position passes of p.pass_r positions over the sequences' block tables (the
+// last pass the one that holds position gw_span(p) - 1), one launch each; passes past the
+// deepest selected position find nothing and end at once. At most GW_MAX_PASSES: wider passes
+// past that.
+constexpr int GW_MAX_PASSES = 64;
+
+// The positions the passes cover: the step's own bound where the caller gave one (#1375,
+// pass_end: every key of the step lies below it), else the block table's width (the context
+// size, whatever the step's depth).
+inline long long gw_span(const legion_qsa_attn & p) {
+    const long long w = (long long) p.table_width * BLK;
+    return p.pass_end > 0 && p.pass_end < w ? (long long) p.pass_end : w;
+}
+template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
 int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
-    void (*kern)(legion_qsa_attn) = attn_gw_kernel<HD, VAR, CODES, QN>;
+    void (*kern)(legion_qsa_attn) = attn_gw_kernel<HD, VAR, CODES, QN, PASS>;
     int bytes = (int) sizeof(GbSmem<HD>);
     if constexpr ((VAR & GW_ONE) != 0) {
         bytes = 64 * 1024;  // over half of the SM's shared memory
@@ -1550,8 +1578,34 @@ int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
                              cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
         return 2;
     }
-    kern<<<dim3(p.grid[0], p.grid[1]), THREADS, bytes, st>>>(p);
+    if constexpr (PASS) {
+        const long long span = gw_span(p);
+        long long r = p.pass_r;
+        if ((span + r - 1) / r > GW_MAX_PASSES) {
+            r = (span + GW_MAX_PASSES - 1) / GW_MAX_PASSES;
+        }
+        const int passes = (int) ((span + r - 1) / r);
+        legion_qsa_attn q = p;
+        q.pass_r = (int) r;
+        for (int k = 0; k < passes; ++k) {
+            q.pass_k = k;
+            kern<<<dim3(p.grid[0], p.grid[1]), THREADS, bytes, st>>>(q);
+        }
+    } else {
+        kern<<<dim3(p.grid[0], p.grid[1]), THREADS, bytes, st>>>(p);
+    }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+// Whether a prompt launch takes the position passes (#1237): asked for (pass_r and its
+// scratch), on the launcher's own pick, a context of more than one pass, and at least
+// GW_PASS_MIN_CTAS CTAs (each pass is a launch with its own tail; a 301-token step ran 1.3x
+// slower in passes of 4,096 positions on a GB10, 4,096-token steps 0.77x at 110K).
+constexpr long long GW_PASS_MIN_CTAS = 2048;
+inline bool gw_passes(const legion_qsa_attn & p) {
+    return p.pass_r > 0 && p.pass_ml != nullptr && p.mma_kernel == 0 && p.gw_cg == 0 &&
+           gw_span(p) > p.pass_r &&
+           (long long) p.grid[0] * p.grid[1] >= GW_PASS_MIN_CTAS;
 }
 
 template <int HD>
@@ -1567,8 +1621,12 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 legion_qsa_attn q = p;
                 // As ggml-cuda's rope_multi_cuda (host side).
                 q.qn_theta_scale = powf(p.qn_freq_base, -2.0f / p.qn_rot);
-                if (p.codes == nullptr) {
-                    return launch_gw_variant<HD, GW_CA, false, true>(q, st);
+                // With codes asked for at a depth that takes the passes (#1375), the passes
+                // write the output and the caller gates and quantizes it (fp8_act.cu's gate
+                // kind of the same values: the codes the kernel writes in one pass).
+                if (p.codes == nullptr || gw_passes(q)) {
+                    return gw_passes(q) ? launch_gw_variant<HD, GW_CA, false, true, true>(q, st)
+                                        : launch_gw_variant<HD, GW_CA, false, true>(q, st);
                 }
                 const int r = launch_gw_variant<HD, GW_CA, true, true>(q, st);
                 return r == 0 ? CODES_WRITTEN : r;
@@ -1603,15 +1661,26 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
             case 8: return launch_gw_variant<HD, GW_CAK>(p, st);
             case 9: return launch_gw_variant<HD, GW_CAV>(p, st);
             case 10: return launch_gw_variant<HD, GW_ONE | GW_CA>(p, st);
+            case 11:
+                // `legion qsa-bench`'s gw-pass: the passes however deep the context.
+                if (p.pass_r <= 0 || p.pass_ml == nullptr) {
+                    return 1;
+                }
+                return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
             default: break;
         }
         const int gb = p.mma_kernel == 1 ? 0 : use_gb<HD>(p.mma_kernel);
         if (gb == 3) {
             // Codes only on the auto pick: a forced kernel (--qsa-mma-kernel) keeps the
             // standalone gate, so A/B runs of the variants compare like with like.
-            if (p.codes != nullptr && !p.gw_cg && p.mma_kernel == 0) {
+            // (Codes at a depth that takes the passes: the passes, then the caller's gate, as
+            // above.)
+            if (p.codes != nullptr && !p.gw_cg && p.mma_kernel == 0 && !gw_passes(p)) {
                 const int r = launch_gw_variant<HD, GW_CA, true>(p, st);
                 return r == 0 ? CODES_WRITTEN : r;
+            }
+            if (gw_passes(p)) {
+                return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
             }
             return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_variant<HD, GW_CA>(p, st);
         }
