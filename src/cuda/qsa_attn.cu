@@ -97,10 +97,11 @@ struct legion_qsa_attn {
     // reference the fast kernel matches bit for bit.
     int32_t hgroups;
     // The F16 prompt kernel on sm_80+ (#828): 0 the launcher's choice (attn_gw_kernel on compute
-    // capability 12.x, attn_gb_kernel on Ampere and Ada, attn_mma_kernel on the others),
+    // capability 12.x, attn_gt_kernel there at up to 8 heads per kv head without codes in one
+    // pass, attn_gb_kernel on Ampere and Ada, attn_mma_kernel on the others),
     // 1 attn_mma_kernel, 2 attn_gb_kernel, 3 attn_gw_kernel (#1183); 4-10 attn_gw_kernel's
     // variants for `legion qsa-bench` (#1176 round 42, launch_gw_variant; 4 its cp.async.cg
-    // copies). All give the same bits.
+    // copies), 11 its passes, 12 attn_gt_kernel (#1392). All give the same bits.
     int32_t mma_kernel;
     // attn_gw_kernel copies K and V with cp.async.cg (L2 only) instead of cp.async.ca (through
     // L1, the default): LEGION_DEBUG_QSA_GW_L1=0, for A/B runs.
@@ -551,6 +552,10 @@ __device__ __forceinline__ void qrun_unpack(const char * row, int W, __half * ds
 // The GB10 prompt kernels: attn_mma_kernel's bits, two CTAs per SM (attn_gb_kernel,
 // attn_gw_kernel).
 #include "sm80/qsa_attn_gb10.cuh"
+
+// The GB10 prompt kernel at up to 8 query heads per kv head: attn_gw_kernel's bits with the
+// heads as the MMA's N (attn_gt_kernel, #1392).
+#include "sm80/qsa_attn_gt.cuh"
 
 // --qsa-attn-chain on a GPU running attn_mma_kernel: said once per process.
 std::atomic<bool> chain_notice_said{false};
@@ -1594,6 +1599,50 @@ int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
+// The launcher's attn_gt_kernel stages (GtSmem).
+constexpr int GT_ST = 2;
+
+// attn_gt_kernel<HD, ST, QN, PASS> with the largest shared-memory carveout (ST 1: ~39 KB at HD
+// 256, two CTAs per SM; 2: ~73 KB, one); PASS: one launch per position pass, as
+// launch_gw_variant.
+template <int HD, bool QN, bool PASS = false, int ST = GT_ST>
+int launch_gt(const legion_qsa_attn & p, cudaStream_t st) {
+    void (*kern)(legion_qsa_attn) = attn_gt_kernel<HD, ST, QN, PASS>;
+    const int bytes = (int) sizeof(GtSmem<HD, ST>);
+    if (bytes > 48 * 1024 &&
+        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+            cudaSuccess) {
+        return 2;
+    }
+    if (cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+        return 2;
+    }
+    if constexpr (PASS) {
+        const long long span = gw_span(p);
+        long long r = p.pass_r;
+        if ((span + r - 1) / r > GW_MAX_PASSES) {
+            r = (span + GW_MAX_PASSES - 1) / GW_MAX_PASSES;
+        }
+        const int passes = (int) ((span + r - 1) / r);
+        legion_qsa_attn q = p;
+        q.pass_r = (int) r;
+        for (int k = 0; k < passes; ++k) {
+            q.pass_k = k;
+            kern<<<dim3(p.grid[0], p.grid[1]), THREADS, bytes, st>>>(q);
+        }
+    } else {
+        kern<<<dim3(p.grid[0], p.grid[1]), THREADS, bytes, st>>>(p);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+// Whether a launch may take attn_gt_kernel: at most GT_H query heads per kv head. It writes the
+// output only: the gated FP8 codes of one pass stay attn_gw_kernel's (the callers' check).
+inline bool gt_fits(const legion_qsa_attn & p) {
+    return p.n_head_kv > 0 && p.n_head % p.n_head_kv == 0 && p.n_head / p.n_head_kv <= GT_H;
+}
+
 // Whether a prompt launch takes the position passes (#1237): asked for (pass_r and its
 // scratch), on the launcher's own pick, a context of more than one pass, and at least
 // GW_PASS_MIN_CTAS CTAs (each pass is a launch with its own tail; a 301-token step ran 1.3x
@@ -1621,9 +1670,14 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 // With codes asked for at a depth that takes the passes (#1375), the passes
                 // write the output and the caller gates and quantizes it (fp8_act.cu's gate
                 // kind of the same values: the codes the kernel writes in one pass).
+                // At up to 8 heads per kv head attn_gt_kernel (#1392) writes the output.
                 if (p.codes == nullptr || gw_passes(q)) {
-                    return gw_passes(q) ? launch_gw_variant<HD, GW_CA, false, true, true>(q, st)
-                                        : launch_gw_variant<HD, GW_CA, false, true>(q, st);
+                    if (gw_passes(q)) {
+                        return gt_fits(q) ? launch_gt<HD, true, true>(q, st)
+                                          : launch_gw_variant<HD, GW_CA, false, true, true>(q, st);
+                    }
+                    return gt_fits(q) ? launch_gt<HD, true>(q, st)
+                                      : launch_gw_variant<HD, GW_CA, false, true>(q, st);
                 }
                 const int r = launch_gw_variant<HD, GW_CA, true, true>(q, st);
                 return r == 0 ? CODES_WRITTEN : r;
@@ -1664,6 +1718,12 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                     return 1;
                 }
                 return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
+            case 12:
+                // `legion qsa-bench`'s gt1 / gt2: attn_gt_kernel's one or two stages wherever
+                // it fits.
+                return gt_fits(p) ? launch_gt<HD, false, false, 1>(p, st) : 1;
+            case 13:
+                return gt_fits(p) ? launch_gt<HD, false, false, 2>(p, st) : 1;
             default: break;
         }
         const int gb = p.mma_kernel == 1 ? 0 : use_gb<HD>(p.mma_kernel);
@@ -1676,8 +1736,15 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 const int r = launch_gw_variant<HD, GW_CA, true>(p, st);
                 return r == 0 ? CODES_WRITTEN : r;
             }
+            // The launcher's own pick at up to 8 heads per kv head: attn_gt_kernel, the same
+            // bits from half the tensor-core work (#1392).
+            const bool gt = p.mma_kernel == 0 && !p.gw_cg && gt_fits(p);
             if (gw_passes(p)) {
-                return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
+                return gt ? launch_gt<HD, false, true>(p, st)
+                          : launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
+            }
+            if (gt) {
+                return launch_gt<HD, false>(p, st);
             }
             return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_variant<HD, GW_CA>(p, st);
         }

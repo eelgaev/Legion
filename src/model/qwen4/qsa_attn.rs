@@ -1191,7 +1191,8 @@ static CHAIN_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PromptKernel {
-    /// The launcher's choice: [`PromptKernel::Gw`] on compute capability 12.x (the GB10),
+    /// The launcher's choice: [`PromptKernel::Gw`] on compute capability 12.x (the GB10;
+    /// [`PromptKernel::Gt2`] there at up to 8 query heads per kv head, without codes),
     /// [`PromptKernel::Gb`] on Ampere (8.0 to 8.7, #1212) and Ada (8.9, #1213 round 30),
     /// [`PromptKernel::Mma`] on the others. `LEGION_DEBUG_QSA_PROMPT_KERNEL` overrides it
     /// ([`prompt_kernel_named`]).
@@ -1223,6 +1224,14 @@ pub enum PromptKernel {
     /// `attn_gw_kernel` in position passes of [`pass_positions`] positions (#1237) at any
     /// context, where [`PromptKernel::Auto`] takes them only past one pass.
     GwPass = 11,
+    /// `attn_gt_kernel` (#1392): the query heads as the MMA's N instead of its M (Basalt's
+    /// `union_attn_kernel` layout), so at up to 8 heads per kv head no product is padding;
+    /// two score warps run a chunk ahead of two p.v warps. One K / V stage, two CTAs per SM.
+    /// Other shapes and codes: nothing runs (the launcher's error).
+    Gt1 = 12,
+    /// [`PromptKernel::Gt1`] with two K / V stages (each warp's copies two chunks ahead), one
+    /// CTA per SM.
+    Gt2 = 13,
 }
 
 /// Positions a position pass of the GB10 prompt kernel reads (#1237; 0: one pass over the
@@ -2006,8 +2015,8 @@ mod cuda {
         /// the reference kernel).
         pub hgroups: i32,
         /// The F16 prompt kernel on sm_80+ ([`super::PromptKernel`] as i32): 0 the launcher's
-        /// choice, 1 `attn_mma_kernel`, 2 `attn_gb_kernel`, 3 `attn_gw_kernel`, 4-10 its
-        /// variants for `legion qsa-bench`.
+        /// choice, 1 `attn_mma_kernel`, 2 `attn_gb_kernel`, 3 `attn_gw_kernel`, 4-11 its
+        /// variants for `legion qsa-bench`, 12 `attn_gt_kernel`.
         pub mma_kernel: i32,
         /// 1: `attn_gw_kernel` copies with `cp.async.cg` (`LEGION_DEBUG_QSA_GW_L1=0`), 0
         /// through L1.

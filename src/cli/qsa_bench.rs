@@ -29,8 +29,10 @@ pub struct QsaBenchArgs {
     /// and gw's variants (same bits): gw-cg (K / V copies with cp.async.cg, L2 only, as
     /// LEGION_DEBUG_QSA_GW_L1=0), gw-l1k / gw-l1v (only K / only V through L1), gw-one /
     /// gw-one-l1 (one CTA per SM), gw-far / gw-far-l1 (consecutive CTAs take tokens far apart),
-    /// gw-pass (gw in position passes at any context). `auto` and `gw-pass` take the positions
-    /// of a pass after a colon (auto:0 runs one pass; without one, the default 32768).
+    /// gw-pass (gw in position passes at any context); gt1 / gt2 (the query heads as the MMA's
+    /// N, at most 8 heads per kv head, one or two K / V stages; #1392). `auto` and `gw-pass`
+    /// take the positions of a pass after a colon (auto:0 runs one pass; without one, the
+    /// default 32768).
     #[arg(long, value_delimiter = ',', default_values_t = ["mma".to_string(), "gw".to_string(), "auto".to_string()])]
     kernels: Vec<String>,
     /// Pool layouts, comma separated: local (neighbouring tokens share most pools, as in a
@@ -258,6 +260,8 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                     "gw-l1v" => PromptKernel::GwL1V,
                     "gw-one-l1" => PromptKernel::GwOneL1,
                     "gw-pass" => PromptKernel::GwPass,
+                    "gt1" => PromptKernel::Gt1,
+                    "gt2" => PromptKernel::Gt2,
                     "auto" => PromptKernel::Auto,
                     _ => anyhow::bail!("--kernels: unknown kernel {k} (see --help)"),
                 },
