@@ -1764,7 +1764,8 @@ struct EngineArgs {
     spec_k: Option<usize>,
     /// Model engine: drafter weights, for `--spec draft|eagle3|dflash|dspark` (and `mtp` when
     /// the MTP head is a GGUF of its own; without it, `--spec mtp` on a Qwen3.8-Flash-Next
-    /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped).
+    /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped). A Basalt
+    /// pack holds its own DFlash 2 drafter: with the pack as `--model`, `--spec dflash` reads it.
     #[arg(long)]
     spec_draft: Option<PathBuf>,
     #[command(flatten)]
@@ -1935,8 +1936,14 @@ impl EngineArgs {
             return Ok(SpecConfig::default());
         }
         anyhow::ensure!(self.spec_k != Some(0), "--spec-k must be at least 1");
+        // A Basalt pack carries its DFlash 2 drafter: the pack itself is the default drafter.
+        let pack_drafter = (kind == SpecKind::Dflash && self.spec_draft.is_none())
+            .then(|| self.model.model.clone())
+            .flatten()
+            .filter(|m| m.is_file() && legion::basalt::is_pack(m));
+        let spec_draft = self.spec_draft.clone().or(pack_drafter);
         anyhow::ensure!(
-            !kind.needs_weights() || self.spec_draft.is_some(),
+            !kind.needs_weights() || spec_draft.is_some(),
             "--spec {} needs --spec-draft <weights>",
             kind.name()
         );
@@ -1959,7 +1966,7 @@ impl EngineArgs {
             pad_longest: self.adaptive_settings.spec_pad_longest,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
-            draft: self.spec_draft.clone(),
+            draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
             min_confidence: self.draft_settings.spec_min_confidence,
             // 0: the drafter's default

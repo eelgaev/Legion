@@ -2856,6 +2856,9 @@ impl Model {
         names: &[&str],
         x: Tensor<'a>,
     ) -> Option<Vec<Tensor<'a>>> {
+        if let Some(out) = self.lmm_dense_i8(ctx, il, names, x) {
+            return Some(out);
+        }
         let ws = self.dense_weights(il, names)?;
         if dense_mv::takes_all(&ws, x) {
             return Some(dense_mv::mul_mat(ctx, &ws, x));
@@ -2886,6 +2889,34 @@ impl Model {
             }
         }
         q8_group::takes(&ws, x).then(|| q8_group::mul_mat(ctx, &ws, x))
+    }
+
+    /// [`Self::lmm_dense`] for 2-3 int8-row weights (a Basalt pack's, [`crate::model::i8_mm`])
+    /// of one input in a step of at most [`crate::model::i8_mm::GEMV_MAX_N`] tokens: one GEMV
+    /// launch for all of them, the values one launch each gives.
+    fn lmm_dense_i8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: &[&str],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        use crate::model::i8_mm;
+        let n: i64 = x.ne()[1..].iter().product();
+        if !(2..=3).contains(&names.len()) || n > i8_mm::GEMV_MAX_N || i8_mm::debug_unfused("many")
+        {
+            return None;
+        }
+        let mut ws = Vec::with_capacity(names.len());
+        for name in names {
+            let name = format!("blk.{il}.{name}");
+            let w = self.w(&name).ok()?;
+            if !self.linear.is_int8(&name, w) || w.ne()[0] != x.ne()[0] {
+                return None;
+            }
+            ws.push((w, self.w(&linear::scale_name(&name)?).ok()?));
+        }
+        Some(i8_mm::mul_mat_many(ctx, &ws, x))
     }
 
     /// Layer `il`'s weights `names` (2 or more), if every one is a plain weight (no scales) that
@@ -3191,10 +3222,56 @@ impl Model {
     ) -> Option<Tensor<'a>> {
         let name = format!("blk.{il}.{name}");
         let w = self.w(&name).ok()?;
+        if self.linear.is_int8(&name, w) {
+            // The norm stays ggml's (the caller's second call, on the normed rows): folded
+            // into the op it moved a prompt step's logits (first-token KL 0.08 against the
+            // unfused op) for a reason not found yet.
+            return norm
+                .is_none()
+                .then(|| self.lmm_gated_i8(ctx, &name, w, x, g, n))
+                .flatten();
+        }
         let plain = linear::scale_name(&name).is_none_or(|s| self.w(&s).is_err());
         let norm_ok = norm.is_none_or(|m| gate_q8::norm_fits(x, m.w));
         (plain && norm_ok && gate_q8::fits(w, x, g, n))
             .then(|| gate_q8::mul_mat(ctx, w, x, g, norm, n))
+    }
+
+    /// [`Self::lmm_gated`] for int8 rows (a Basalt pack's, [`crate::model::i8_mm`]) in a
+    /// prompt step on int8 tensor cores: the gate and the per-token quantization as one op
+    /// ([`crate::model::i8_mm::gate_quantize`]), then the W8A8 GEMM. `None`: ggml's ops.
+    #[allow(clippy::too_many_arguments)]
+    fn lmm_gated_i8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        name: &str,
+        w: Tensor<'a>,
+        x: Tensor<'a>,
+        g: Tensor<'a>,
+        n: i64,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let k = w.ne()[0];
+        let scale = self.w(&linear::scale_name(name)?).ok()?;
+        let rows = |t: Tensor<'_>| {
+            gate_q8::rows_of(t.ty(), t.ne(), t.nb(), k, n).map(|r| i8_mm::Rows {
+                ld: r.ld,
+                run: r.run,
+                stride: r.stride,
+            })
+        };
+        let (xr, gr) = (rows(x)?, rows(g)?);
+        let fits = i8_mm::takes_gemm(n)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::takes_k(k)
+            && k <= i8_mm::GATE_MAX_K
+            && [xr.ld, xr.stride, gr.ld, gr.stride, n * k]
+                .iter()
+                .all(|&v| v <= i32::MAX as i64);
+        fits.then(|| {
+            let xq = i8_mm::gate_quantize(ctx, x, xr, g, gr, k, n);
+            i8_mm::mul_mat_xq(ctx, w, scale, xq, n)
+        })
     }
 
     /// Layer `il`'s Q8_0 weight `name` if [`shared_q8::Shared::mul_mat`] takes it for `n`

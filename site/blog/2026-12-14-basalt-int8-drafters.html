@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basalt packs on int8 kernels, with their own drafters · Legion</title>
+  <meta name="description" content="A Basalt pack's int8 projections now run on int8 kernels (32K prefill 4,756 tok/s, +16%), and its MTP layer and DFlash 2 drafter load from the pack: 72-111 tok/s for one user on a DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Basalt packs on int8 kernels, with their own drafters · Legion">
+  <meta property="og:description" content="A Basalt pack's int8 projections now run on int8 kernels (32K prefill 4,756 tok/s, +16%), and its MTP layer and DFlash 2 drafter load from the pack: 72-111 tok/s for one user on a DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Basalt packs on int8 kernels, with their own drafters</h1>
+      <p class="lede">Legion has loaded <a href="https://github.com/jesdga95/basalt">Basalt</a>'s single-file
+      <code>.basalt</code> pack of Qwen4-35B-A3B since <a href="2026-12-14-basalt-packs.html">earlier today</a>,
+      but it turned the pack's int8 projections into <code>Q8_0</code> and ignored the drafters inside it. Now the
+      int8 rows run on int8 kernels the way Basalt runs them, and <code>--spec mtp</code> and
+      <code>--spec dflash</code> read the pack's own MTP layer and DFlash 2 drafter.</p>
+      <div class="stats">
+        <div class="stat"><b>4,756</b><span>tok/s prefill at 32K (was 4,101)</span></div>
+        <div class="stat"><b>72-111</b><span>tok/s, 1 user, the pack's DFlash 2 drafter</span></div>
+        <div class="stat"><b>147</b><span>tok/s on structured answers with it</span></div>
+      </div>
+      <h2>Int8 the way the pack stores it</h2>
+      <p>Basalt quantizes the attention, DeltaNet and shared-expert projections to int8 codes with one FP32 scale
+      per row. In prompt steps Basalt rounds each token's activations to int8 as well and multiplies on the int8
+      tensor cores, so Legion does the same now: W8A8 GEMMs on <code>mma.sync</code> with exact integer sums and the
+      two scales applied once at the end, in Basalt's order. Decode steps keep the activations in F32 and read the
+      codes with a byte-permute trick that turns four of them into floats in a few instructions; a layer's two or
+      three projections of the same input share one launch. The sigmoid output gate in front of the attention and
+      DeltaNet output projections is computed in the same kernel that quantizes the activations, so the gated
+      values are never written out.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">tok/s; the same client, the pack read as <code>Q8_0</code> (#413) vs on int8 kernels with the
+        pack's drafter.</p>
+        <div class="legend"><span><i></i>#413</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">32K prefill<small>one prompt</small></div>
+            <div class="track">
+              <div class="b"><i style="width:86.2%"></i><span>4,101</span></div>
+              <div class="b after"><i style="width:100%"></i><span>4,756 (+16%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">1 user<small>mean of 3 chats</small></div>
+            <div class="track">
+              <div class="b"><i style="width:60.7%"></i><span>55.9</span></div>
+              <div class="b after"><i style="width:100%"></i><span>92.2 (pack's DFlash 2)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Prefill gains 4-16% (4,530 vs 4,365 tok/s at 8K, 4,756 vs 4,101 at 32K), and 5,981 at 32K with the
+      experts' prefill flags. Basalt itself does about 7,000 at both lengths: the int8 GEMMs are now about 30%
+      faster than the <code>Q8_0</code> ones, but the hyper-connection mixes, the experts and the sparse attention
+      still cost what they did. Decode without drafts is unchanged at 56 tok/s.</p>
+      <h2>The pack's drafters</h2>
+      <p>The pack carries an MTP layer and a DFlash 2 drafter of its own. The MTP layer's dense tensors are
+      <code>Q8_0</code> already; its experts are 2-bit blobs that repack into ggml's <code>Q2_0</code> blocks
+      without changing a bit, and the mixer matrices are FP8 rows read as BF16. With <code>--spec mtp</code> the
+      three chats run at 72 / 98 / 82 tok/s. <code>--spec dflash</code> on a pack now takes the pack's drafter when
+      no <code>--spec-draft</code> is given: 72 / 111 / 93, and 147 on structured answers (RadixArk's separate
+      DFlash 2 drafter, #413: 70 / 121 / 77). Basalt drafts further still (94 / 144 / 105, 208 structured): its
+      restricted draft vocabulary is the next piece, and it is a separate job.</p>
+      <h2>What it costs</h2>
+      <p>One int8 scale per token is coarser than <code>Q8_0</code>'s one per 32 values. Against the same weights
+      with unrounded activations, the first token's top choice agrees on 96% of 23 short prompts (<code>Q8_0</code>:
+      100%, mean KL 0.034 vs 0.025 nats) and on 5 of 8 long ones (<code>Q8_0</code>: 7 of 8); the decode positions
+      agree as closely as before, and the answers are clean, with thinking split from the reply. Folding the DeltaNet
+      output norm into the gate kernel as well moved the logits further for a reason not found yet, so that norm
+      stays ggml's for now. Thanks to Jesús Gulfo's Basalt (MIT) for the pack format, the int8 recipe and the
+      drafters it ships.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

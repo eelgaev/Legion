@@ -5033,6 +5033,10 @@ impl LmEngine {
                     };
                     crate::hf::open_mtp(&cfg.model_path, &hf)?
                 }
+                // A Basalt pack's own MTP layer.
+                None if crate::basalt::is_pack(&cfg.model_path) => {
+                    crate::basalt::open_mtp(&cfg.model_path, cfg.mtp_sparse_head)?
+                }
                 None => {
                     return Err(LoadError::Device(
                         "the model has no MTP head: pass its GGUF with --spec-draft".into(),
