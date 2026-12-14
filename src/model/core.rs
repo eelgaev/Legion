@@ -106,7 +106,9 @@ pub mod stage_ops;
 pub use stable_fusions::set_stable_fusions;
 pub(crate) mod legion_router;
 pub mod route_rec;
-pub use legion_router::{on as legion_router_on, set_legion_router};
+pub use legion_router::{
+    Math as RouterMath, on as legion_router_on, set_legion_router, set_router_math,
+};
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
 pub mod router_cells;

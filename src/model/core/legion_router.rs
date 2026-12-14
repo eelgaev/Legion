@@ -16,7 +16,7 @@
 //!
 //! The CPU implementation is the reference: F32 sums in K order.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -36,19 +36,71 @@ static LEGION_ROUTER: ExternalOp = ExternalOp {
 /// its own kernels (`mul_mat_vec_f`, `mul_mat_f`) and bigger ones on cuBLAS.
 pub const MIN_TOKENS: i64 = 17;
 
-/// Whether graphs built from now on take the op ([`set_legion_router`]).
-static ON: AtomicBool = AtomicBool::new(false);
+/// The sum the kernel computes (`legion serve --router-kernel`, #1375). Every one is a fixed
+/// chain per logit, so a token's logits have the same bits in a step of any size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Math {
+    /// Exact BF16 products of the weight and a two-part BF16 split of x (~16 bits of each
+    /// value), F32 sums per 16-deep slice of K in K order (#1183, `--legion-router`).
+    Split,
+    /// cuBLAS's own arithmetic for these GEMMs: x rounded to TF32 (half away from zero), one
+    /// TF32 MMA per 8-deep slice of K chained through the F32 accumulator.
+    Tf32,
+    /// x rounded to BF16 once, one BF16 MMA per 16-deep slice of K chained through the F32
+    /// accumulator: Basalt's router product (github.com/jesdga95/basalt, MIT), on F32 x.
+    Bf16,
+    /// TF32 with x's low mantissa bits dropped instead of rounded (tests: which rounding cuBLAS
+    /// does).
+    #[value(skip)]
+    Tf32Trunc,
+}
+
+impl Math {
+    /// The kernel's `mode` (`LR_*` in `src/cuda/legion_router.cu`).
+    fn mode(self) -> i32 {
+        match self {
+            Math::Split => 0,
+            Math::Tf32 => 1,
+            Math::Bf16 => 2,
+            Math::Tf32Trunc => 3,
+        }
+    }
+
+    fn from_mode(mode: u8) -> Option<Math> {
+        [Math::Split, Math::Tf32, Math::Bf16, Math::Tf32Trunc]
+            .into_iter()
+            .find(|m| m.mode() == i32::from(mode))
+    }
+}
+
+/// [`Math::mode`] + 1 of the sum graphs built from now on take the op with, 0: off
+/// ([`set_router_math`]).
+static MODE: AtomicU8 = AtomicU8::new(0);
 
 /// Whether graphs built from now on compute the MoE routers' logits of steps over 16 tokens in
 /// Legion's kernel instead of ggml-cuda's cuBLAS GEMM (`legion serve --legion-router`, off by
-/// default: other bits than cuBLAS's).
+/// default: other bits than cuBLAS's), with [`Math::Split`].
 pub fn set_legion_router(on: bool) {
-    ON.store(on, Ordering::Relaxed);
+    set_router_math(on.then_some(Math::Split));
 }
 
-/// See [`set_legion_router`].
+/// Graphs built from now on compute the MoE routers' logits of steps over 16 tokens in Legion's
+/// kernel with `math` instead of ggml-cuda's cuBLAS GEMM (`legion serve --router-kernel`);
+/// `None`: cuBLAS (the default).
+pub fn set_router_math(math: Option<Math>) {
+    MODE.store(math.map_or(0, |m| m.mode() as u8 + 1), Ordering::Relaxed);
+}
+
+/// The sum the op computes in graphs built from now on; `None` where it is off.
+pub fn math() -> Option<Math> {
+    MODE.load(Ordering::Relaxed)
+        .checked_sub(1)
+        .and_then(Math::from_mode)
+}
+
+/// Whether graphs built from now on take the op ([`set_router_math`]).
 pub fn on() -> bool {
-    ON.load(Ordering::Relaxed)
+    math().is_some()
 }
 
 /// Whether the router's BF16 copy `w` over `x` takes the op: switched on, a CUDA build on a GPU
@@ -128,15 +180,50 @@ pub fn device_supported() -> bool {
 }
 
 /// The router logits `w @ x` (F32 `[n_expert, n]`) of the BF16 router copy `w` over `x` (see
-/// [`fits`]), as `ctx.mul_mat(w, x)` shapes them.
+/// [`fits`]), as `ctx.mul_mat(w, x)` shapes them, with the switched-on [`Math`].
 pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
-    assert!(fits(w, x), "legion_router: shapes");
-    let (n_expert, n) = (w.ne()[1], x.ne()[1]);
-    ctx.external(&LEGION_ROUTER, types::F32, [n_expert, n, 1, 1], &[w, x])
+    mul_mat_as(ctx, w, x, math().unwrap_or(Math::Split), 0)
 }
 
-/// The matmul on the CPU: F32 sums in K order of the widened BF16 weights.
+/// [`mul_mat`] with `math`, and on CUDA one tile `shape` of the kernel's for every step (0: the
+/// kernel picks one from the step's tokens; tests).
+pub fn mul_mat_as<'a>(
+    ctx: &'a Context,
+    w: Tensor<'a>,
+    x: Tensor<'a>,
+    math: Math,
+    shape: i32,
+) -> Tensor<'a> {
+    assert!(fits(w, x), "legion_router: shapes");
+    let (n_expert, n) = (w.ne()[1], x.ne()[1]);
+    ctx.external_with(
+        &LEGION_ROUTER,
+        types::F32,
+        [n_expert, n, 1, 1],
+        &[w, x],
+        &[math.mode(), shape],
+    )
+}
+
+/// `x` as the kernel's `math` reads it: rounded to TF32 half away from zero, its TF32 bits, or
+/// rounded to BF16 (to nearest, ties to even); the split carries it as it is.
+fn operand(math: Math, x: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    let b = x.to_bits();
+    f32::from_bits(match math {
+        Math::Split => b,
+        Math::Tf32 => b.wrapping_add(0x1000) & 0xffff_e000,
+        Math::Tf32Trunc => b & 0xffff_e000,
+        Math::Bf16 => b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000,
+    })
+}
+
+/// The matmul on the CPU: F32 sums in K order of the widened BF16 weights and x as the node's
+/// [`Math`] reads it ([`operand`]).
 unsafe fn cpu_router(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    let math = Math::from_mode(crate::ggml::external_params(dst)[0] as u8).unwrap_or(Math::Split);
     // SAFETY: the node of `mul_mat`, host tensors laid out as `fits` checks.
     unsafe {
         let (w, x) = (&*dst.src[0], &*dst.src[1]);
@@ -154,7 +241,7 @@ unsafe fn cpu_router(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                     k_embd,
                 );
                 *v = row.iter().zip(xt).fold(0f32, |s, (&wv, &xv)| {
-                    s + f32::from_bits(u32::from(wv) << 16) * xv
+                    s + f32::from_bits(u32::from(wv) << 16) * operand(math, xv)
                 });
             }
         }
@@ -172,6 +259,8 @@ struct RouterMm {
     k_embd: i32,
     n_expert: i32,
     n_tok: i32,
+    mode: i32,
+    shape: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -196,6 +285,8 @@ unsafe fn cuda_router(
             k_embd: w.ne[0] as i32,
             n_expert: w.ne[1] as i32,
             n_tok: x.ne[1] as i32,
+            mode: crate::ggml::external_params(dst)[0],
+            shape: crate::ggml::external_params(dst)[1],
         };
         match legion_router_mm_launch(&p, stream) {
             0 => Ok(()),

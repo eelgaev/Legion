@@ -323,6 +323,7 @@ fn flags_set_their_switches() {
             router_join: Some(false),
             router_bf16: Some(false),
             legion_router: Some(true),
+            router_kernel: None,
             ple_early_reads: Some(false),
             nvfp4_mmvq_glu: Some(true),
             fp8_small_batch_gemv: Some(true),
@@ -861,6 +862,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-router-join",
         "--no-router-bf16",
         "--legion-router",
+        "--router-kernel",
         "--no-ple-early-reads",
         "--nvfp4-mmvq-glu",
         "--q8-group",
@@ -1091,4 +1093,29 @@ fn qsa_attn_pass_is_the_default_unless_given() {
         32768,
         "the --help text states 32768"
     );
+}
+
+#[test]
+fn router_kernel_picks_the_sum_and_excludes_legion_router() {
+    use legion::model::core::RouterMath;
+    assert_eq!(switches(&[]).router_kernel, None);
+    for (v, m) in [
+        ("split", RouterMath::Split),
+        ("tf32", RouterMath::Tf32),
+        ("bf16", RouterMath::Bf16),
+    ] {
+        let s = switches(&["--router-kernel", v]);
+        assert_eq!(s.router_kernel, Some(m));
+        assert_eq!(s.legion_router, None);
+    }
+    let argv = [
+        "legion",
+        "serve",
+        "--router-kernel",
+        "tf32",
+        "--legion-router",
+    ];
+    assert!(crate::cli::try_parse(argv).is_err());
+    let argv = ["legion", "serve", "--router-kernel", "tf32-trunc"];
+    assert!(crate::cli::try_parse(argv).is_err());
 }

@@ -161,6 +161,9 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// The sum of Legion's router kernel for those steps
+    /// ([`crate::model::core::set_router_math`]; implies `legion_router`).
+    pub router_kernel: Option<crate::model::core::RouterMath>,
     /// Late n-gram rows' reads issued by the step's fill
     /// ([`crate::model::qwen4::set_ple_early_reads`]).
     pub ple_early_reads: Option<bool>,
@@ -738,6 +741,9 @@ impl Switches {
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        if let Some(m) = self.router_kernel {
+            core::set_router_math(Some(m));
+        }
         set(
             self.ple_early_reads,
             crate::model::qwen4::set_ple_early_reads,

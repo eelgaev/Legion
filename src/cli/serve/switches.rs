@@ -431,6 +431,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// moves the output (other bits than cuBLAS's).
     #[arg(long, help_heading = HEADING)]
     legion_router: bool,
+    /// The sum of Legion's router kernel (as --legion-router, which is `split`) for the MoE
+    /// routers' logits in steps of 17 or more tokens, instead of ggml-cuda's cuBLAS F32 GEMM
+    /// (#1375). `split`: --legion-router's. `tf32`: cuBLAS's arithmetic (x rounded to TF32, one
+    /// TF32 tensor-core product per 8 values of K chained in K order), as one chain whatever the
+    /// step's size. `bf16`: x rounded to BF16 once, one BF16 tensor-core product per 16 values of
+    /// K chained in K order (Basalt's router product, github.com/jesdga95/basalt). Each logit is
+    /// the same bits in a step of any size. Off by default (cuBLAS); moves the output.
+    #[arg(long, value_enum, value_name = "MATH", help_heading = HEADING, conflicts_with = "legion_router")]
+    router_kernel: Option<legion::model::core::RouterMath>,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
     /// step that leaves its n-gram rows to its compute: issue the rows' reads only when the
     /// step writes them, after its first layers are launched. By default the step's input fill
@@ -1835,6 +1844,7 @@ impl SwitchArgs {
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),
+            router_kernel: self.router_kernel,
             ple_early_reads: self.no_ple_early_reads.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
