@@ -202,6 +202,37 @@ pub const QSA_SCRATCH: usize = 256;
 /// A tiered cache tensor: name, type, values per cell and pad cells past the pool's.
 type CacheTensor = (String, crate::ggml::ffi::ggml_type, i64, i64);
 
+/// The tensors of a pool's `ctx` in allocation order as a [`crate::residency::ring_plan`]: the
+/// caches of the ring layers (`ring_layers`) with their `sets` rings, `hot`'s whole.
+fn ring_plan_of(
+    ctx: &Context,
+    ring_layers: &[bool],
+    sets: usize,
+    hot: &[usize],
+) -> crate::residency::ring_plan::RingPlan {
+    use crate::ggml::ffi;
+    let mut tensors = Vec::new();
+    // SAFETY: walks a live context's tensors; their names are NUL-terminated.
+    unsafe {
+        let mut t = ffi::ggml_get_first_tensor(ctx.raw());
+        while !t.is_null() {
+            let name = std::ffi::CStr::from_ptr((*t).name.as_ptr()).to_string_lossy();
+            let il = name
+                .strip_prefix("cache_k-")
+                .or_else(|| name.strip_prefix("cache_v-"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&il| ring_layers.get(il).copied().unwrap_or(false));
+            tensors.push(crate::residency::ring_plan::PlanTensor {
+                bytes: ffi::ggml_nbytes(t),
+                rings: if il.is_some() { sets } else { 0 },
+                hot: il.is_some_and(|il| hot.contains(&il)),
+            });
+            t = ffi::ggml_get_next_tensor(ctx.raw(), t);
+        }
+    }
+    crate::residency::ring_plan::RingPlan { tensors }
+}
+
 /// Cells past a compact cache's last (`row` values per cell, `r` rotated values per head) for
 /// its V alias ([`KvPool`]): the alias ends `r` values past the cells, and CUDA zeroes a
 /// placed quantized tensor's row padding after its end (under 512 values, ggml-cuda's
@@ -393,8 +424,19 @@ impl KvPool {
                     .named("stage_v");
             }
         }
-        // Nothing to allocate (every cache tiered): 0 bytes, no buffer.
-        ctx.alloc_tensors(buft)?;
+        // Nothing to allocate (every cache tiered): 0 bytes, no buffer. With rings, a decode
+        // state that spills into host memory keeps its VRAM for the first rings (#1131).
+        if let Some(r) = ring {
+            let hot = if hp.arch.mtp_shares_kv() {
+                hp.arch.mtp_kv_layers(hp)
+            } else {
+                Vec::new()
+            };
+            crate::residency::ring_plan::set(ring_plan_of(&ctx, &ring_layers, r.sets, &hot));
+        }
+        let allocated = ctx.alloc_tensors(buft);
+        crate::residency::ring_plan::clear();
+        allocated?;
         let (tiers, arena) = match tier {
             Some(KvTier {
                 split: Some(split), ..
