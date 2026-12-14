@@ -147,6 +147,10 @@ struct legion_qsa_attn {
     // The positions the step's keys all lie below (#1375; 0: the block table's width): the
     // passes cover that many, so a step one pass covers runs as one (and writes its codes).
     int32_t pass_end;
+    // --qsa-attn-half (#1375; 0: off, the exact bits): attn_gw_kernel at head size 256, where
+    // the launcher picks it, takes p (1), or q and p (2), as one F16 value each (one MMA per
+    // product instead of hi + lo). Every other kernel ignores it.
+    int32_t gw_half;
 };
 
 int legion_qsa_pool_mask_launch(const legion_qsa_pool_mask * p, void * stream);
@@ -1597,6 +1601,20 @@ int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
+// launch_gw_variant with --qsa-attn-half's bits (p.gw_half, #1375) added at head size 256.
+template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
+int launch_gw_half(const legion_qsa_attn & p, cudaStream_t st) {
+    if constexpr (HD == 256) {
+        if (p.gw_half == 1) {
+            return launch_gw_variant<HD, VAR | GW_P1, CODES, QN, PASS>(p, st);
+        }
+        if (p.gw_half == 2) {
+            return launch_gw_variant<HD, VAR | GW_P1 | GW_Q1, CODES, QN, PASS>(p, st);
+        }
+    }
+    return launch_gw_variant<HD, VAR, CODES, QN, PASS>(p, st);
+}
+
 // Whether a prompt launch takes the position passes (#1237): asked for (pass_r and its
 // scratch), on the launcher's own pick, a context of more than one pass, and at least
 // GW_PASS_MIN_CTAS CTAs (each pass is a launch with its own tail; a 301-token step ran 1.3x
@@ -1625,10 +1643,10 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 // write the output and the caller gates and quantizes it (fp8_act.cu's gate
                 // kind of the same values: the codes the kernel writes in one pass).
                 if (p.codes == nullptr || gw_passes(q)) {
-                    return gw_passes(q) ? launch_gw_variant<HD, GW_CA, false, true, true>(q, st)
-                                        : launch_gw_variant<HD, GW_CA, false, true>(q, st);
+                    return gw_passes(q) ? launch_gw_half<HD, GW_CA, false, true, true>(q, st)
+                                        : launch_gw_half<HD, GW_CA, false, true>(q, st);
                 }
-                const int r = launch_gw_variant<HD, GW_CA, true, true>(q, st);
+                const int r = launch_gw_half<HD, GW_CA, true, true>(q, st);
                 return r == 0 ? CODES_WRITTEN : r;
             }
         }
@@ -1666,7 +1684,7 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                 if (p.pass_r <= 0 || p.pass_ml == nullptr) {
                     return 1;
                 }
-                return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
+                return launch_gw_half<HD, GW_CA, false, false, true>(p, st);
             default: break;
         }
         const int gb = p.mma_kernel == 1 ? 0 : use_gb<HD>(p.mma_kernel);
@@ -1676,13 +1694,13 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
             // (Codes at a depth that takes the passes: the passes, then the caller's gate, as
             // above.)
             if (p.codes != nullptr && !p.gw_cg && p.mma_kernel == 0 && !gw_passes(p)) {
-                const int r = launch_gw_variant<HD, GW_CA, true>(p, st);
+                const int r = launch_gw_half<HD, GW_CA, true>(p, st);
                 return r == 0 ? CODES_WRITTEN : r;
             }
             if (gw_passes(p)) {
-                return launch_gw_variant<HD, GW_CA, false, false, true>(p, st);
+                return launch_gw_half<HD, GW_CA, false, false, true>(p, st);
             }
-            return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_variant<HD, GW_CA>(p, st);
+            return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_half<HD, GW_CA>(p, st);
         }
         if (gb != 0) {
             // ~39 KB at HD 256: under the 48 KB default, two CTAs per SM with the largest

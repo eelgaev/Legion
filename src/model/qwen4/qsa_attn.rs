@@ -1358,6 +1358,58 @@ fn gw_cg() -> bool {
     *CG.get_or_init(|| std::env::var_os("LEGION_DEBUG_QSA_GW_L1").is_some_and(|v| v == "0"))
 }
 
+/// `legion serve --qsa-attn-half` (#1375; opt-in, not the exact bits): the GB10 prompt kernel
+/// (`attn_gw_kernel` at head size 256, where the launcher picks it) keeps p, or q and p, as one
+/// F16 value each instead of a hi + lo pair, so its p.v (and q.k) products take one
+/// mma.m16n8k16 instead of two. F16 q and P with F32 accumulators is what FlashAttention-style
+/// kernels do, Basalt's `union_attn` among them (jesdga95/basalt, MIT, Jesus Gulfo). K and V are
+/// the cache's F16 either way; decode and verify steps and every other GPU are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum AttnHalf {
+    /// The exact products (q and p as hi + lo halves): the default.
+    #[default]
+    Off,
+    /// p as one F16 value: one MMA per p.v product.
+    P,
+    /// q and p as one F16 value each: one MMA per q.k and per p.v product.
+    Qp,
+}
+
+impl AttnHalf {
+    /// The launch parameter's value ([`cuda::Attn::gw_half`]).
+    pub fn code(self) -> i32 {
+        match self {
+            AttnHalf::Off => 0,
+            AttnHalf::P => 1,
+            AttnHalf::Qp => 2,
+        }
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    fn from_code(c: u8) -> Self {
+        match c {
+            1 => AttnHalf::P,
+            2 => AttnHalf::Qp,
+            _ => AttnHalf::Off,
+        }
+    }
+}
+
+/// [`set_attn_half`]'s choice ([`AttnHalf::code`]).
+static ATTN_HALF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`AttnHalf`] for prompt launches from now on (`legion serve --qsa-attn-half`, `legion
+/// qsa-bench`'s `+p` / `+qp` kernels).
+pub fn set_attn_half(h: AttnHalf) {
+    ATTN_HALF.store(h.code() as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_attn_half`]'s value.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn attn_half() -> AttnHalf {
+    AttnHalf::from_code(ATTN_HALF.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The decode kernel's head groups ([`cuda::Attn::hgroups`]): 0, the launcher's choice, except
 /// in tests ([`DECODE_HG_OVERRIDE`]).
 #[cfg(feature = "cuda")]
@@ -2069,6 +2121,9 @@ mod cuda {
         /// The positions the step's keys all lie below (#1375, [`super::attention_within`]);
         /// the passes cover that many rather than the table's width. 0: the table's width.
         pub pass_end: i32,
+        /// [`super::AttnHalf::code`] (`legion serve --qsa-attn-half`, #1375): 0 the exact
+        /// hi + lo products, 1 p as one F16 value, 2 q and p.
+        pub gw_half: i32,
     }
 
     #[repr(C)]
@@ -2583,6 +2638,7 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_r: 0,
         pass_k: 0,
         pass_end: 0,
+        gw_half: attn_half().code(),
     };
     Ok(p)
 }
