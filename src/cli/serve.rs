@@ -1814,9 +1814,11 @@ struct EngineArgs {
     /// instead of all 248,320. `builtin` is the shipped list (Basalt's Qwen4 MTP draft
     /// vocabulary: the 24,000 tokens the model generates most); a FILE holds token ids
     /// separated by white space, `#` starting a comment. With --spec-draft-vocab N the head
-    /// scores the list's tokens and the vocabulary's first N. Drafts only: every token is verified by the full model, so the output
-    /// does not change; a token outside the list is never drafted, and the head's probability
-    /// is then over the list's tokens, which --spec-p-min and the depth policy see. One machine
+    /// scores the list's tokens and the vocabulary's first N. Drafts only: every token is verified
+    /// by the full model, but the drafts and their probabilities (over the list's tokens, which
+    /// --spec-p-min and the depth policy see) change the draft depth and the verify steps'
+    /// width, so the text can differ, also with --deterministic (byte-identical only at a fixed
+    /// width: --spec-fixed --spec-p-min 0); a token outside the list is never drafted. One machine
     /// only (not with --tp-rank or a model split over nodes).
     #[arg(long, value_name = "builtin|FILE")]
     spec_draft_vocab_list: Option<String>,

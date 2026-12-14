@@ -52,8 +52,22 @@ fn load_reads_a_file() {
 }
 
 #[test]
-fn with_first_adds_the_first_tokens() {
-    assert_eq!(with_first(vec![2, 5, 9], 0), vec![2, 5, 9]);
-    assert_eq!(with_first(vec![2, 5, 9], 4), vec![0, 1, 2, 3, 5, 9]);
-    assert_eq!(with_first(vec![2, 5], 10), (0..10).collect::<Vec<_>>());
+fn rows_adds_the_first_tokens() {
+    assert_eq!(rows(vec![2, 5, 9], 0, 12), Some(vec![2, 5, 9]));
+    assert_eq!(rows(vec![2, 5, 9], 4, 12), Some(vec![0, 1, 2, 3, 5, 9]));
+}
+
+#[test]
+fn rows_of_the_whole_vocabulary_are_none() {
+    // The first tokens at or past the vocabulary: none, without building them (a count past
+    // u32 must not wrap to an empty list).
+    assert_eq!(rows(vec![2, 5], 10, 10), None);
+    assert_eq!(rows(vec![2, 5], usize::MAX, 10), None);
+    assert_eq!(rows(vec![2, 5], 1 << 32, 10), None);
+    // The list and the first tokens together cover every token.
+    assert_eq!(rows((4..10).collect(), 4, 10), None);
+    assert_eq!(
+        rows((4..10).collect(), 3, 10),
+        Some(vec![0, 1, 2, 4, 5, 6, 7, 8, 9])
+    );
 }

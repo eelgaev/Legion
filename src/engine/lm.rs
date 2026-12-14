@@ -5030,47 +5030,50 @@ impl LmEngine {
                     let n_vocab = model.hp.n_vocab as usize;
                     let ids = crate::spec::draft_vocab::load(list, n_vocab)
                         .map_err(|e| LoadError::Device(format!("--spec-draft-vocab-list: {e}")))?;
-                    let ids = crate::spec::draft_vocab::with_first(ids, cfg.draft_vocab);
-                    if ids.len() >= n_vocab {
-                        tracing::warn!(
+                    match crate::spec::draft_vocab::rows(ids, cfg.draft_vocab, n_vocab) {
+                        None => tracing::warn!(
                             list,
                             draft_vocab = cfg.draft_vocab,
                             "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
                              vocabulary: no effect"
-                        );
-                    } else {
-                        tracing::info!(
-                            list,
-                            first = cfg.draft_vocab,
-                            rows = ids.len(),
-                            "MTP drafts over a token list"
-                        );
-                        model.set_draft_ids(ids);
+                        ),
+                        Some(ids) => {
+                            tracing::info!(
+                                list,
+                                first = cfg.draft_vocab,
+                                rows = ids.len(),
+                                "MTP drafts over a token list"
+                            );
+                            model.set_draft_ids(ids);
+                        }
                     }
                     vocab_list = true;
                 }
             }
         }
         // The rows of the target's head a DFlash drafter scores its drafts with (0: all).
+        // With a list, --spec-draft-vocab only joins it (above): no first-rows limit of its
+        // own, also where the two cover the whole vocabulary.
+        let draft_vocab = if vocab_list { 0 } else { cfg.draft_vocab };
         let mut dflash_vocab = 0;
         match draft_vocab_unused(
-            if vocab_list { 0 } else { cfg.draft_vocab },
+            draft_vocab,
             mtp,
             dflash,
             model.hp.arch.name(),
             model.hp.n_vocab,
         ) {
-            Some(why) => tracing::warn!(draft_vocab = cfg.draft_vocab, "{why}"),
-            None if dflash => dflash_vocab = cfg.draft_vocab,
+            Some(why) => tracing::warn!(draft_vocab, "{why}"),
+            None if dflash => dflash_vocab = draft_vocab,
             None => {
-                model.set_draft_vocab(cfg.draft_vocab);
+                model.set_draft_vocab(draft_vocab);
                 // GLM-5.3-Flash: the number tokens too, which its vocabulary keeps far past
                 // the first rows (#1172).
                 if model.hp.arch.name() == "glm5-next"
                     && let Some(ids) = model.glm_draft_ids(|i| tokenizer.token_to_piece(i))
                 {
                     tracing::info!(
-                        draft_vocab = cfg.draft_vocab,
+                        draft_vocab,
                         rows = ids.len(),
                         "MTP drafts over the first tokens and the number tokens"
                     );

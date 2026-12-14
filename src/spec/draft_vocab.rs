@@ -1,8 +1,10 @@
 //! A fixed list of token ids an MTP head drafts over (`--spec-draft-vocab-list`, #1394): a
 //! draft pass then scores only those rows of the output head (a copy of them, made at load)
 //! instead of all of them, so it reads a tenth of the head on Qwen4 (24,000 of 248,320 rows).
-//! Every draft is still verified by the target with its whole head, so the output does not
-//! depend on the list; a token outside it is never drafted.
+//! Every draft is still verified by the target with its whole head, but the drafts and their
+//! probabilities change, and with them the draft depth and the verify steps' width, which can
+//! change the text (byte-identical to the full head's only at a fixed width:
+//! `--spec-fixed --spec-p-min 0`); a token outside the list is never drafted.
 //!
 //! Same idea as Basalt's MTP draft vocabulary (github.com/jesdga95/basalt, MIT): its converter
 //! writes the list into the pack and its drafter scores those rows. The list shipped here
@@ -56,15 +58,22 @@ pub fn load(list: &str, n_vocab: usize) -> Result<Vec<u32>, String> {
     check(ids, n_vocab)
 }
 
-/// `ids` (ascending) and the vocabulary's first `n` tokens (`--spec-draft-vocab n` beside the
-/// list; 0: none), ascending, each once.
-pub fn with_first(ids: Vec<u32>, n: usize) -> Vec<u32> {
-    if n == 0 {
-        return ids;
+/// The rows a list's head drafts over: `ids` (ascending, each below `n_vocab`) and the
+/// vocabulary's first `n` tokens (`--spec-draft-vocab n` beside the list; 0: none), ascending,
+/// each once. `None` when they cover the whole `n_vocab`-token vocabulary (then the head drafts
+/// over all of it), `n` at or past it included, which is checked before anything is built.
+pub fn rows(ids: Vec<u32>, n: usize, n_vocab: usize) -> Option<Vec<u32>> {
+    if n >= n_vocab {
+        return None;
     }
-    let mut out: Vec<u32> = (0..n as u32).collect();
-    out.extend(ids.into_iter().filter(|&i| i as usize >= n));
-    out
+    let out = if n == 0 {
+        ids
+    } else {
+        let mut out: Vec<u32> = (0..n as u32).collect();
+        out.extend(ids.into_iter().filter(|&i| i as usize >= n));
+        out
+    };
+    (out.len() < n_vocab).then_some(out)
 }
 
 /// `ids` (ascending) if they fit a vocabulary of `n_vocab` tokens and leave some out.
