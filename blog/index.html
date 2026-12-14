@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-14-union-prompt-attention.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Sparse prompt attention over 8 tokens at once</h3>
+          <p>--qsa-attn-half union: 8 neighbouring tokens read the union of their selected keys once (Basalt's
+          union_attn idea). 8K prefill 3-5% faster on a DGX Spark, KL at the step-size noise floor.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-14-w4a4-4k-warmup.html">
           <p class="post-meta">2026-12-14</p>
           <h3>The first 8K prompt after start, 55 ms sooner with --nvfp4-a4</h3>
