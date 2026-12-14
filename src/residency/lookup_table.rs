@@ -492,6 +492,11 @@ pub struct Ticket {
     missed: Vec<(usize, u32)>,
     /// A [`LookupTable::prefetch`]: its rows are asked for later (their first hit is that ask).
     prefetch: bool,
+    /// Arrival read-aheads still reading rows of this one ([`LookupTable::prefetch_arrival`]):
+    /// its collect waits for them instead of its issue.
+    after: Vec<Ticket>,
+    /// Rows those read (not this ticket): (index in `rows`, row).
+    deferred: Vec<(usize, u32)>,
 }
 
 impl Ticket {
@@ -729,13 +734,22 @@ impl LookupTable {
                 pending: None,
                 missed: Vec::new(),
                 prefetch: false,
+                after: Vec::new(),
+                deferred: Vec::new(),
             },
             Tier::Direct(d) => {
                 let t0 = Instant::now();
                 self.take_prefetched(d);
-                self.take_arrived(d, rows);
+                // Arrival read-aheads of these rows: waited for by the collect, not here, so a
+                // late fill's step starts while they finish.
+                let (done, after) = self.split_arrived(rows);
+                for t in done {
+                    // A failed prefetch only leaves rows uncached: their own read reports it.
+                    let _ = d.collect(t, self.row_bytes);
+                }
                 add_wait(0, t0.elapsed().as_nanos() as u64);
-                let t = d.issue(&self.parts, rows, Ask::Fetch);
+                let mut t = d.issue(&self.parts, rows, Ask::Fetch, &after);
+                t.after = after;
                 add_wait(1, t.missed.len() as u64);
                 t
             }
@@ -772,14 +786,19 @@ impl LookupTable {
                 pending: None,
                 missed: Vec::new(),
                 prefetch: false,
+                after: Vec::new(),
+                deferred: Vec::new(),
             }),
             Tier::Direct(d) => {
                 if urgent {
                     self.take_prefetched_of(d, rows);
-                    self.take_arrived(d, rows);
+                    let (done, wanted) = self.split_arrived(rows);
+                    for t in done.into_iter().chain(wanted) {
+                        let _ = d.collect(t, self.row_bytes);
+                    }
                 }
                 d.collect(
-                    d.issue(&self.parts, rows, Ask::Peer { urgent }),
+                    d.issue(&self.parts, rows, Ask::Peer { urgent }, &[]),
                     self.row_bytes,
                 )
             }
@@ -813,9 +832,11 @@ impl LookupTable {
 
     /// [`Self::prefetch`] of a new prompt's first rows as it reaches a busy engine (#1375): the
     /// issues of the steps before the prompt's own (other sequences' decode steps) do not wait
-    /// for these reads; an issue waits for them only when they hold many of its rows
-    /// ([`ARRIVAL_WAIT_MIN`]), its prompt's first step, so it does not read them again. Reads
-    /// that came in meanwhile go to the cache at the next issue. A hint, as [`Self::prefetch`].
+    /// for these reads. An issue whose rows they hold many of ([`ARRIVAL_WAIT_MIN`]: its
+    /// prompt's first step) does not read those rows again: its collect waits for these reads
+    /// and takes them from here, so a fill that leaves its rows to the step's compute does not
+    /// wait. Read-aheads already done go to the cache at the next issue. A hint, as
+    /// [`Self::prefetch`].
     pub fn prefetch_arrival(&self, rows: &[u32]) {
         self.prefetch_into(rows, &self.arrived);
     }
@@ -844,7 +865,7 @@ impl LookupTable {
             .collect();
         rows.sort_unstable();
         rows.dedup();
-        let t = d.issue(&self.parts, &rows, Ask::Prefetch);
+        let t = d.issue(&self.parts, &rows, Ask::Prefetch, &[]);
         into.lock().unwrap_or_else(|e| e.into_inner()).push(t);
     }
 
@@ -879,24 +900,25 @@ impl LookupTable {
         }
     }
 
-    /// Takes the [`Self::prefetch_arrival`]s into the cache that are done or that hold many of
-    /// `rows` (waiting for those); the others stay in flight.
-    fn take_arrived(&self, d: &Direct, rows: &[u32]) {
-        let taken: Vec<Ticket> = {
-            let mut a = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
-            if a.is_empty() {
-                return;
-            }
-            let (take, keep) = std::mem::take(&mut *a)
-                .into_iter()
-                .partition(|t: &Ticket| t.is_done() || arrival_wanted(t, rows));
-            *a = keep;
-            take
-        };
-        for t in taken {
-            // A failed prefetch only leaves rows uncached: their own read reports the error.
-            let _ = d.collect(t, self.row_bytes);
+    /// Takes the [`Self::prefetch_arrival`]s out that are done (first) and those still
+    /// reading that hold many of `rows` ([`arrival_wanted`], second); the others stay.
+    fn split_arrived(&self, rows: &[u32]) -> (Vec<Ticket>, Vec<Ticket>) {
+        let mut a = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+        if a.is_empty() {
+            return (Vec::new(), Vec::new());
         }
+        let (mut done, mut wanted, mut keep) = (Vec::new(), Vec::new(), Vec::new());
+        for t in std::mem::take(&mut *a) {
+            if t.is_done() {
+                done.push(t);
+            } else if arrival_wanted(&t, rows) {
+                wanted.push(t);
+            } else {
+                keep.push(t);
+            }
+        }
+        *a = keep;
+        (done, wanted)
     }
 
     /// Waits for `t`'s rows: their bytes, row after row (`rows.len() × row_bytes`).
@@ -1711,8 +1733,10 @@ impl Direct {
     }
 
     /// `ask`: who wants the rows. Only a fetch counts for the hot set: a prefetch's rows are
-    /// asked for later ([`LookupTable::prefetch`]), and a peer's by this rank too.
-    fn issue(&self, parts: &Parts, rows: &[u32], ask: Ask) -> Ticket {
+    /// asked for later ([`LookupTable::prefetch`]), and a peer's by this rank too. Missed rows
+    /// that a ticket of `after` (arrival read-aheads still reading) holds are not read again:
+    /// they are the ticket's `deferred`, taken from those at its collect.
+    fn issue(&self, parts: &Parts, rows: &[u32], ask: Ask, after: &[Ticket]) -> Ticket {
         let prefetch = ask != Ask::Fetch;
         let rb = parts.row_bytes as usize;
         let mut out = vec![0u8; rows.len() * rb];
@@ -1725,6 +1749,16 @@ impl Direct {
                     None => missed.push((i, r)),
                 }
             }
+        }
+        let mut deferred = Vec::new();
+        if !after.is_empty() {
+            missed.retain(|&(i, r)| {
+                let held = after.iter().any(|t| t.rows.binary_search(&r).is_ok());
+                if held {
+                    deferred.push((i, r));
+                }
+                !held
+            });
         }
         // One read per page run a row needs (two pages when it straddles a boundary), each page
         // read once per batch, in file order (file by file).
@@ -1760,7 +1794,7 @@ impl Direct {
         {
             let mut s = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             s.rows += rows.len() as u64;
-            s.cache_hits += (rows.len() - missed.len()) as u64;
+            s.cache_hits += (rows.len() - missed.len() - deferred.len()) as u64;
             if peer.is_some() {
                 s.peer_rows += asked.len() as u64;
             } else {
@@ -1813,6 +1847,8 @@ impl Direct {
                 pending: Some(pending),
                 missed,
                 prefetch,
+                after: Vec::new(),
+                deferred,
             };
         }
         // What AIO does not take (no free slots) goes to the threads.
@@ -1826,6 +1862,8 @@ impl Direct {
             pending: Some(pending),
             missed,
             prefetch,
+            after: Vec::new(),
+            deferred,
         }
     }
 
@@ -1844,17 +1882,29 @@ impl Direct {
                 _ => st = pending.done.wait(st).unwrap_or_else(|e| e.into_inner()),
             }
         }
-        if let Some(t0) = t0 {
-            add_wait(2, t0.elapsed().as_nanos() as u64);
-        }
         if let Some(e) = st.error.take() {
             return Err(io::Error::other(e));
         }
-        let out = std::mem::take(&mut st.out);
+        let mut out = std::mem::take(&mut st.out);
         drop(st);
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        for &(i, r) in &t.missed {
-            cache.insert(r, &out[i * rb..][..rb], t.prefetch);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for &(i, r) in &t.missed {
+                cache.insert(r, &out[i * rb..][..rb], t.prefetch);
+            }
+        }
+        // The rows arrival read-aheads read for this ticket (each holds them ascending).
+        for a in t.after {
+            let rows = a.rows.clone();
+            let bytes = self.collect(a, rb)?;
+            for &(i, r) in &t.deferred {
+                if let Ok(k) = rows.binary_search(&r) {
+                    out[i * rb..][..rb].copy_from_slice(&bytes[k * rb..][..rb]);
+                }
+            }
+        }
+        if let Some(t0) = t0 {
+            add_wait(2, t0.elapsed().as_nanos() as u64);
         }
         Ok(out)
     }

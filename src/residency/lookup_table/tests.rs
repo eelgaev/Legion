@@ -170,8 +170,9 @@ fn settled_prefetches_are_cached_and_next_ones_stay_out() {
     assert!(t.fetch(&later).unwrap() == want(&rows, &later));
 }
 
-/// Arrival read-ahead (#1375): an issue of other rows leaves it in flight unless it is done,
-/// the prompt's own issue takes it (waiting) and serves every row from the cache, exactly.
+/// Arrival read-ahead (#1375): an issue of other rows leaves it in flight unless it is done;
+/// the prompt's own issue takes it without waiting, and its collect returns every row exactly
+/// with no read of its own (from the cache, or from the read-ahead once it is in).
 #[test]
 fn arrival_rows_wait_only_for_their_own_issue() {
     let base = std::env::var_os("CARGO_TARGET_DIR")
@@ -202,10 +203,15 @@ fn arrival_rows_wait_only_for_their_own_issue() {
     // A decode step's rows: exact, read by its own issue (the arrival's reads are not theirs).
     assert!(t.fetch(&other).unwrap() == want(&rows, &other));
     assert_eq!(t.stats().cache_hits, 0);
-    // The prompt's step: every row from the cache, nothing left out.
+    // The prompt's step: no read of its own, every row exact, nothing left out.
+    let reads = t.stats().reads;
     assert!(t.fetch(&picks).unwrap() == want(&rows, &picks));
-    assert_eq!(t.stats().cache_hits, picks.len() as u64);
+    assert_eq!(t.stats().reads, reads);
     assert!(t.arrived.lock().unwrap().is_empty());
+    // Again: all from the cache now.
+    let hits = t.stats().cache_hits;
+    assert!(t.fetch(&picks).unwrap() == want(&rows, &picks));
+    assert_eq!(t.stats().cache_hits, hits + picks.len() as u64);
 }
 
 /// An issue waits for an arrival read-ahead only when it holds many of the issue's sampled rows
@@ -217,6 +223,8 @@ fn arrival_wait_needs_many_of_the_rows() {
         pending: None,
         missed: Vec::new(),
         prefetch: true,
+        after: Vec::new(),
+        deferred: Vec::new(),
     };
     let prompt = ticket((0..1000u32).collect());
     // The prompt's own step, alone or with a few decode rows.

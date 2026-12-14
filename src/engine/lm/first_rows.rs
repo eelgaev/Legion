@@ -11,7 +11,8 @@
 //!
 //! A busy engine starts them on arrival too (#1375), into the n-gram store's arrival
 //! read-ahead (`LookupTable::prefetch_arrival`): the other sequences' steps meanwhile do not
-//! wait for those reads, only the step that takes the prompt's first chunk does, so the reads
+//! wait for those reads, only the step that takes the prompt's first chunk does (where it
+//! needs the rows, at the table's layer, when its fill leaves them to the compute), so the reads
 //! run while the engine decodes or computes another prompt's steps instead of inside that
 //! step's fill (130-190 ms of a new 2K-8K prompt on a DGX Spark with its table over NFS, the
 //! GPU idle for it).
