@@ -399,6 +399,8 @@ pub struct LookupTable {
     prefetched: Mutex<Vec<Ticket>>,
     /// [`Self::prefetch_next`]es that the next [`Self::issue`] leaves for the one after.
     next: Mutex<Vec<Ticket>>,
+    /// [`Self::prefetch_arrival`]s: an issue waits only for those holding many of its rows.
+    arrived: Mutex<Vec<Ticket>>,
 }
 
 enum Tier {
@@ -462,6 +464,26 @@ impl Parts {
     }
 }
 
+/// Of `rows`' every 8th (`asked`), how many a prefetch's ticket `t` holds (`held`): its rows
+/// are ascending and each once ([`LookupTable::prefetch`]).
+fn sampled_held(t: &Ticket, rows: &[u32]) -> (usize, usize) {
+    rows.iter().step_by(8).fold((0, 0), |(a, h), r| {
+        (a + 1, h + usize::from(t.rows.binary_search(r).is_ok()))
+    })
+}
+
+/// An issue waits for a [`LookupTable::prefetch_arrival`] holding at least this many of its
+/// sampled rows (every 8th: ~64 rows, four tokens of a 16-row n-gram table) and an eighth of
+/// them: the prompt's own first step. A decode step whose few rows a prompt happens to share
+/// reads them itself instead of waiting behind that prompt's whole first chunk.
+pub(crate) const ARRIVAL_WAIT_MIN: usize = 8;
+
+/// Whether an issue of `rows` waits for the arrival read-ahead `t` ([`ARRIVAL_WAIT_MIN`]).
+fn arrival_wanted(t: &Ticket, rows: &[u32]) -> bool {
+    let (asked, held) = sampled_held(t, rows);
+    held >= ARRIVAL_WAIT_MIN && 8 * held >= asked
+}
+
 /// A batch of rows being fetched ([`LookupTable::issue`]).
 pub struct Ticket {
     rows: Vec<u32>,
@@ -470,6 +492,15 @@ pub struct Ticket {
     missed: Vec<(usize, u32)>,
     /// A [`LookupTable::prefetch`]: its rows are asked for later (their first hit is that ask).
     prefetch: bool,
+}
+
+impl Ticket {
+    /// Whether every read is in (a mapped tier's ticket reads nothing ahead).
+    fn is_done(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_none_or(|p| p.state.lock().unwrap_or_else(|e| e.into_inner()).jobs == 0)
+    }
 }
 
 impl LookupTable {
@@ -650,6 +681,7 @@ impl LookupTable {
             cpus,
             prefetched: Mutex::new(Vec::new()),
             next: Mutex::new(Vec::new()),
+            arrived: Mutex::new(Vec::new()),
         })
     }
 
@@ -701,6 +733,7 @@ impl LookupTable {
             Tier::Direct(d) => {
                 let t0 = Instant::now();
                 self.take_prefetched(d);
+                self.take_arrived(d, rows);
                 add_wait(0, t0.elapsed().as_nanos() as u64);
                 let t = d.issue(&self.parts, rows, Ask::Fetch);
                 add_wait(1, t.missed.len() as u64);
@@ -743,6 +776,7 @@ impl LookupTable {
             Tier::Direct(d) => {
                 if urgent {
                     self.take_prefetched_of(d, rows);
+                    self.take_arrived(d, rows);
                 }
                 d.collect(
                     d.issue(&self.parts, rows, Ask::Peer { urgent }),
@@ -759,10 +793,7 @@ impl LookupTable {
         let taken: Vec<Ticket> = {
             let mut p = self.prefetched.lock().unwrap_or_else(|e| e.into_inner());
             let (take, keep) = std::mem::take(&mut *p).into_iter().partition(|t: &Ticket| {
-                // A prefetch's rows are ascending and each once (`prefetch_into`).
-                let (asked, held) = rows.iter().step_by(8).fold((0, 0), |(a, h), r| {
-                    (a + 1, h + usize::from(t.rows.binary_search(r).is_ok()))
-                });
+                let (asked, held) = sampled_held(t, rows);
                 asked > 0 && 2 * held >= asked
             });
             *p = keep;
@@ -778,6 +809,15 @@ impl LookupTable {
     /// direct tier without a cache ignore it.
     pub fn prefetch(&self, rows: &[u32]) {
         self.prefetch_into(rows, &self.prefetched);
+    }
+
+    /// [`Self::prefetch`] of a new prompt's first rows as it reaches a busy engine (#1375): the
+    /// issues of the steps before the prompt's own (other sequences' decode steps) do not wait
+    /// for these reads; an issue waits for them only when they hold many of its rows
+    /// ([`ARRIVAL_WAIT_MIN`]), its prompt's first step, so it does not read them again. Reads
+    /// that came in meanwhile go to the cache at the next issue. A hint, as [`Self::prefetch`].
+    pub fn prefetch_arrival(&self, rows: &[u32]) {
+        self.prefetch_into(rows, &self.arrived);
     }
 
     /// [`Self::prefetch`] of rows that the issue after the next one asks for (the next prompt
@@ -834,6 +874,26 @@ impl LookupTable {
             next,
         );
         for t in tickets {
+            // A failed prefetch only leaves rows uncached: their own read reports the error.
+            let _ = d.collect(t, self.row_bytes);
+        }
+    }
+
+    /// Takes the [`Self::prefetch_arrival`]s into the cache that are done or that hold many of
+    /// `rows` (waiting for those); the others stay in flight.
+    fn take_arrived(&self, d: &Direct, rows: &[u32]) {
+        let taken: Vec<Ticket> = {
+            let mut a = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+            if a.is_empty() {
+                return;
+            }
+            let (take, keep) = std::mem::take(&mut *a)
+                .into_iter()
+                .partition(|t: &Ticket| t.is_done() || arrival_wanted(t, rows));
+            *a = keep;
+            take
+        };
+        for t in taken {
             // A failed prefetch only leaves rows uncached: their own read reports the error.
             let _ = d.collect(t, self.row_bytes);
         }

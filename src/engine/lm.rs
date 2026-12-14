@@ -7907,10 +7907,18 @@ impl Worker {
                 }
             }
             let mut at = Instant::now();
+            // Requests that reached a busy engine: their first chunk's n-gram rows are read
+            // while the steps before theirs run ([`first_rows`]).
             loop {
                 match rx.try_recv() {
-                    Ok(job) if self.gather.is_some() => held.push(job),
-                    Ok(job) => queue(&mut waiting, job),
+                    Ok(job) if self.gather.is_some() => {
+                        self.prefetch_first_busy(&job.prompt);
+                        held.push(job);
+                    }
+                    Ok(job) => {
+                        self.prefetch_first_busy(&job.prompt);
+                        queue(&mut waiting, job);
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         open = false;
@@ -7983,6 +7991,7 @@ impl Worker {
                     break;
                 }
                 for job in arrived {
+                    self.prefetch_first_busy(&job.prompt);
                     queue(&mut waiting, job);
                 }
                 waiting.retain(|w| w.keep(&mut self.outbox));
@@ -7999,8 +8008,14 @@ impl Worker {
                 if !waiting.is_empty() {
                     self.outbox.flush();
                     match rx.recv() {
-                        Ok(job) if self.gather.is_some() => held.push(job),
-                        Ok(job) => queue(&mut waiting, job),
+                        Ok(job) if self.gather.is_some() => {
+                            self.prefetch_first_busy(&job.prompt);
+                            held.push(job);
+                        }
+                        Ok(job) => {
+                            self.prefetch_first_busy(&job.prompt);
+                            queue(&mut waiting, job);
+                        }
                         Err(_) => open = false,
                     }
                 }

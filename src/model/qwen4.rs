@@ -127,6 +127,18 @@ pub struct HcParams {
     pub low_rank: i64,
 }
 
+/// Which read-ahead of the n-gram store a prefetch goes to ([`Model::prefetch_ngram`] and
+/// its kin).
+#[derive(Debug, Clone, Copy)]
+enum NgramAhead {
+    /// The next issue's.
+    Plain,
+    /// The issue after the next one's.
+    Next,
+    /// A new prompt's first step's, at a busy engine.
+    Arrival,
+}
+
 /// The per-layer n-gram embedding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PleParams {
@@ -2145,14 +2157,21 @@ impl Model {
     /// prompt so far; empty at its start), so that their step finds them read: the next step's
     /// tokens. A hint (see [`crate::residency::lookup_table::LookupTable::prefetch`]).
     pub fn prefetch_ngram(&self, before: &[u32], tokens: &[u32]) {
-        self.prefetch_ngram_for(before, tokens, false);
+        self.prefetch_ngram_for(before, tokens, NgramAhead::Plain);
+    }
+
+    /// [`Self::prefetch_ngram`] of a new prompt's first tokens as it reaches a busy engine:
+    /// the other sequences' steps do not wait for these reads, only the prompt's own first step
+    /// does (see [`crate::residency::lookup_table::LookupTable::prefetch_arrival`]).
+    pub fn prefetch_ngram_arrival(&self, tokens: &[u32]) {
+        self.prefetch_ngram_for(&[], tokens, NgramAhead::Arrival);
     }
 
     /// [`Self::prefetch_ngram`] of a prompt's next chunk, before the step of its current one:
     /// that step's fill does not wait for these reads, they run while it computes (see
     /// [`crate::residency::lookup_table::LookupTable::prefetch_next`]).
     pub fn prefetch_ngram_next(&self, before: &[u32], tokens: &[u32]) {
-        self.prefetch_ngram_for(before, tokens, true);
+        self.prefetch_ngram_for(before, tokens, NgramAhead::Next);
     }
 
     /// [`Self::prefetch_ngram`] of several sequences' tokens at once (`(before, tokens)` each):
@@ -2183,7 +2202,7 @@ impl Model {
         }
     }
 
-    fn prefetch_ngram_for(&self, before: &[u32], tokens: &[u32], next: bool) {
+    fn prefetch_ngram_for(&self, before: &[u32], tokens: &[u32], ahead: NgramAhead) {
         let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
         let (Some(ple), Some(store)) = (ple, &self.ngram) else {
             return;
@@ -2191,10 +2210,10 @@ impl Model {
         let mut rows = Vec::new();
         ngram_rows_after(ple, before, tokens, &mut rows);
         let rows: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
-        if next {
-            store.prefetch_next(&rows);
-        } else {
-            store.prefetch(&rows);
+        match ahead {
+            NgramAhead::Plain => store.prefetch(&rows),
+            NgramAhead::Next => store.prefetch_next(&rows),
+            NgramAhead::Arrival => store.prefetch_arrival(&rows),
         }
     }
 

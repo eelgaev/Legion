@@ -170,6 +170,67 @@ fn settled_prefetches_are_cached_and_next_ones_stay_out() {
     assert!(t.fetch(&later).unwrap() == want(&rows, &later));
 }
 
+/// Arrival read-ahead (#1375): an issue of other rows leaves it in flight unless it is done,
+/// the prompt's own issue takes it (waiting) and serves every row from the cache, exactly.
+#[test]
+fn arrival_rows_wait_only_for_their_own_issue() {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let (file, rows) = table(dir.path(), 5000);
+    let t = LookupTable::open(
+        file,
+        &TableOptions {
+            io: TableIo::Direct,
+            ram: Default::default(),
+            ram_cache_bytes: Some(4 << 20),
+            inflight: 4,
+            aio_max: 0,
+            keep_awake_ms: 0,
+            node: None,
+            unified: false,
+        },
+        None,
+    )
+    .unwrap();
+    let picks: Vec<u32> = (0..500u32).map(|i| i * 7 % 4000).collect();
+    let other = [4999u32, 4321];
+    t.prefetch_arrival(&picks);
+    assert_eq!(t.arrived.lock().unwrap().len(), 1);
+    // A decode step's rows: exact, read by its own issue (the arrival's reads are not theirs).
+    assert!(t.fetch(&other).unwrap() == want(&rows, &other));
+    assert_eq!(t.stats().cache_hits, 0);
+    // The prompt's step: every row from the cache, nothing left out.
+    assert!(t.fetch(&picks).unwrap() == want(&rows, &picks));
+    assert_eq!(t.stats().cache_hits, picks.len() as u64);
+    assert!(t.arrived.lock().unwrap().is_empty());
+}
+
+/// An issue waits for an arrival read-ahead only when it holds many of the issue's sampled rows
+/// and an eighth of them.
+#[test]
+fn arrival_wait_needs_many_of_the_rows() {
+    let ticket = |rows: Vec<u32>| Ticket {
+        rows,
+        pending: None,
+        missed: Vec::new(),
+        prefetch: true,
+    };
+    let prompt = ticket((0..1000u32).collect());
+    // The prompt's own step, alone or with a few decode rows.
+    assert!(arrival_wanted(&prompt, &(0..1000u32).collect::<Vec<_>>()));
+    let mixed: Vec<u32> = (2000..2064u32).chain(0..1000).collect();
+    assert!(arrival_wanted(&prompt, &mixed));
+    // A decode step sharing a few of its rows: reads them itself.
+    assert!(!arrival_wanted(&prompt, &(0..48u32).collect::<Vec<_>>()));
+    // A step holding a little of it among much more: not its step.
+    let big: Vec<u32> = (0..64u32).chain(5000..10_000).collect();
+    assert!(!arrival_wanted(&prompt, &big));
+    assert!(prompt.is_done());
+}
+
 /// Rows prefetched for the issue after the next one: the next issue leaves them in flight, the
 /// one after takes them into the cache and serves them from it, exactly.
 #[test]
