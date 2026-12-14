@@ -77,6 +77,7 @@ fn tier(e: &mut Executor, slots_per_layer: u64, cfg: &ResidencyConfig) {
         hp.n_expert as usize,
         hp.n_expert_used as usize,
         |n| model.tensor(n),
+        |_| None,
         |_| Some(LayerPlace { cuda: None, buft }),
         |_| slots_per_layer * per * (hp.n_layer as u64 + 1),
         cfg,
