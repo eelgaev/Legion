@@ -2224,7 +2224,12 @@ impl Model {
             && late.0
             && store.reads_disk()
         {
-            late.1 = Some(LateRows::new(rows, store));
+            // A step of prompt chunks only (no verify rows, no decoding rows) leaves waiting
+            // for its read-ahead to the write ([`LateRows::new`]).
+            let prompt = groups
+                .iter()
+                .all(|g| !g.verify && g.seqs.iter().all(|s| s.tokens.len() > 1));
+            late.1 = Some(LateRows::new(rows, store, prompt));
             return;
         }
         drop(late);

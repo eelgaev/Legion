@@ -1463,6 +1463,17 @@ struct EngineArgs {
     /// prompt it holds, which can move the output. --prefill-even keeps its own step sizes.
     #[arg(long, value_name = "TOKENS", default_value_t = 0)]
     prompt_step_grid: usize,
+    /// Model engine, on a step grid whose last part can join the whole cells' step (the GB10's
+    /// default big steps, where every MoE router gives a token the same bits in any step): the
+    /// fewest tokens of a prompt's last part past the cells that run in their step instead of
+    /// a step of their own (default 2048, the same output as the grid's steps). Lower, e.g.
+    /// 1, an 8,253-token prompt runs as 4,096 + 4,157 tokens instead of 4,096 + 4,096 + 61:
+    /// one step fewer, which for a MoE skips a step that reads nearly every routed expert for
+    /// a few tokens. Those last tokens then take the big steps' kernels, so greedy output can
+    /// move. No effect without the fold.
+    #[arg(long, value_name = "TOKENS", default_value_t = legion::engine::lm::PROMPT_FOLD_MIN,
+          value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..), |v| v as usize))]
+    prompt_fold_min: usize,
     /// Model engine: before taking requests, run one prompt of about this many tokens (greedy,
     /// one output token). A step larger than any before it grows its buffers: the step's compute
     /// buffer, ggml-cuda's pool and, under --tp-rank, the pinned exchange buffers (registered
@@ -2455,6 +2466,7 @@ pub async fn run(
                 prefill_chunk,
                 prefill_even: e.prefill_even,
                 prompt_grid: e.prompt_step_grid,
+                prompt_fold_min: e.prompt_fold_min,
                 prompt_steps_auto: e.max_batch_tokens.is_none()
                     && e.prefill_chunk.is_none()
                     && e.prompt_step_grid == 0,

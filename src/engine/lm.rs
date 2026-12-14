@@ -884,6 +884,9 @@ pub const PREFILL_SLOTS: usize = 4;
 /// [`LmConfig::stream_thread_seqs`]'s default.
 pub const STREAM_THREAD_SEQS: usize = 8;
 
+/// [`LmConfig::prompt_fold_min`]'s default ([`grid::FOLD_MIN_TOKENS`]).
+pub const PROMPT_FOLD_MIN: usize = grid::FOLD_MIN_TOKENS;
+
 /// Device memory left free for compute buffers when the KV pool is sized automatically.
 const COMPUTE_HEADROOM: usize = 2 << 30;
 
@@ -1463,6 +1466,10 @@ pub struct LmConfig {
     /// part past them runs alone, as in steps of this size (`--prompt-step-grid`, [`grid`]); 0
     /// for none (the default).
     pub prompt_grid: usize,
+    /// On a grid where the fold runs: the fewest tokens of a prompt's last part past the
+    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`];
+    /// default [`grid::FOLD_MIN_TOKENS`], the same output as the grid's steps).
+    pub prompt_fold_min: usize,
     /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
     /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
     /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
@@ -1937,6 +1944,7 @@ impl LmConfig {
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
+            prompt_fold_min: PROMPT_FOLD_MIN,
             prompt_steps_auto: false,
             prompt_first_cell: 0,
             ring_step: None,
@@ -6882,7 +6890,10 @@ impl LmEngine {
         let router_miss = (cfg.prompt_grid > 0)
             .then(|| grid::router_miss(exec.model().grid_router_miss(), &peer_router_miss))
             .flatten();
-        let prompt_grid_fold = grid::fold_min(cfg.prompt_grid > 0 && router_miss.is_none());
+        let prompt_grid_fold = grid::fold_min_with(
+            cfg.prompt_grid > 0 && router_miss.is_none(),
+            cfg.prompt_fold_min,
+        );
         if prompt_grid_fold > 0 {
             tracing::info!(
                 grid = cfg.prompt_grid,

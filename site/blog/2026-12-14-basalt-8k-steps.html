@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basalt packs at 8K: no idle fill, and an opt-in fold for short tails · Legion</title>
+  <meta name="description" content="A prompt step no longer waits for its n-gram rows before starting its first layers, and --prompt-fold-min runs a prompt's short last part in the step before it. 8K prefill on Basalt's Qwen4-35B-A3B pack: 5,590 to 5,715 tok/s with the same bits, 5,928 with the opt-in.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Basalt packs at 8K: no idle fill, and an opt-in fold for short tails · Legion">
+  <meta property="og:description" content="A prompt step no longer waits for its n-gram rows before starting its first layers, and --prompt-fold-min runs a prompt's short last part in the step before it. 8K prefill on Basalt's Qwen4-35B-A3B pack: 5,590 to 5,715 tok/s with the same bits, 5,928 with the opt-in.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Basalt packs at 8K: no idle fill, and an opt-in fold for short tails</h1>
+      <p class="lede">At 32K and 128K Legion already prefills <a href="https://github.com/jesdga95/basalt">Basalt</a>'s own
+      Qwen4-35B-A3B pack faster than Basalt does on a DGX Spark. 8K was the gap left: 5,590 tok/s against Basalt's 6,608. A
+      timeline of one 8K prompt showed two things that are not GPU work: the first step's input fill sat waiting for the
+      n-gram table's rows from the SSD with the GPU idle, and the prompt's last 61 tokens ran as a step of their own.</p>
+      <div class="stats">
+        <div class="stat"><b>5,715</b><span>tok/s at 8K, same bits (was 5,590)</span></div>
+        <div class="stat"><b>5,928</b><span>tok/s at 8K with <code>--prompt-fold-min 1</code></span></div>
+        <div class="stat"><b>0.5 ms</b><span>input fill of a prompt step (was 7-70 ms)</span></div>
+      </div>
+      <h2>The fill no longer waits for the read-ahead</h2>
+      <p>Qwen4-35B-A3B adds per-layer n-gram embeddings, and on a Spark the 11.5 GB table stays on the SSD. Legion reads a
+      new prompt's first chunk of rows as the request arrives, and each later chunk's rows while the step before computes.
+      The step's input fill then asked the table for its rows, and that ask first waited for the read-ahead. For a new 8K
+      prompt that was 37 ms with the GPU doing nothing, for a 2K prompt 70 ms, and 5-14 ms on every later chunk (taking the
+      read rows into the cache). The n-gram rows are only needed a layer into the step, and Legion already writes them late
+      for verify steps (#836). Now a step of prompt chunks leaves the whole wait to that late write too, so the first layer
+      runs while the rows land. The same rows, so the same bits: the 3 chats and the 8K and 32K long answers hash as
+      before.</p>
+      <h2>An opt-in fold for short tails</h2>
+      <p>On the GB10 Legion runs prompts in big steps on a 4,096-token grid, so the output matches plain 4K steps: an
+      8,253-token prompt runs as 4,096 + 4,096 + 61. That 61-token step still reads nearly every routed expert. A tail of
+      2,048 tokens or more already joins the step before it. <code>--prompt-fold-min 1</code> lowers that floor, so 8,253
+      tokens run as 4,096 + 4,157. The tail's tokens then go through the big-step kernels instead of the small-step
+      ones, which moves their bits, so it stays opt-in. 32K and 123K don't change: their tails fold already or follow a full
+      step.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">prefill tok/s, the docs' prefill flags, one request each, one session; "now" is the same-bits
+        default, the opt-in row adds <code>--prompt-fold-min 1</code>.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,253 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:86.5%"></i><span>5,590</span></div>
+              <div class="b after"><i style="width:88.5%"></i><span>5,715 (+2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K, opt-in<small>8,253 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:86.5%"></i><span>5,590</span></div>
+              <div class="b after"><i style="width:91.8%"></i><span>5,928 (+6%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,730 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:99.7%"></i><span>6,441</span></div>
+              <div class="b after"><i style="width:100.0%"></i><span>6,459 (+0%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>A second 8K prompt (its rows mostly cached) reaches 6,241 with the opt-in. Basalt's 6,608 comes from one request of
+      its own fixture. What's left at 8K is GPU time: the sparse attention, the int8 GEMMs and the DeltaNet kernel are
+      each a bit slower than Basalt's at 4K-token steps. 123K stays at 5,839-5,861, and decode doesn't change.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

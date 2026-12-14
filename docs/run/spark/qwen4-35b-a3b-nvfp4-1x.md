@@ -126,6 +126,8 @@ binary, the rest from this one):
 | Basalt pack | 56.1 / 56.0 / 55.9 | 137.6 | 4,428 | 4,530 | 4,756 |
 | Basalt pack, the prefill flags below | 55.1 / 57.2 / 57.1 | 138.3 | 4,775 | 5,537 | 5,981 |
 | Basalt pack, the prefill flags below (#1392: the DeltaNet norm in the delta rule) | 56.0 / 56.0 / 55.9 | | 4,604 | 5,451 | 6,203 |
+| Basalt pack, the prefill flags below (#1392: the conv in the delta rule, the n-gram fill) | 56.6 / 56.6 / 56.3 | | 4,760 | 5,715 | 6,459 |
+| Basalt pack, the prefill flags below + `--prompt-fold-min 1` | 56.8 / 56.9 / 56.7 | | 4,782 | 5,928 | 6,420 |
 | Basalt pack, `--spec mtp` | 72.4 / 97.6 / 82.1 | 157.8 | | | |
 | Basalt pack, `--spec dflash` (the pack's drafter) | 72.5 / 110.7 / 93.4 | 150.3 | | | |
 | Basalt pack, `--spec dflash --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2` (#413) | 70.1 / 120.5 / 77.3 | 148.4 | | 4,190 | 4,054 |
@@ -144,6 +146,12 @@ what it did with `Q8_0`. Rounding each token's activations to int8 with one scal
 first token further from unrounded activations than `Q8_0`'s 32-value blocks do (23 prompts, against the same
 weights with F32 activations: top-1 96% vs 100%, mean KL 0.034 vs 0.025; 8 prompts of 2-8K tokens: 62% vs 88%,
 KL 0.11 vs 0.06); the decode positions agree as closely (98.2% vs 98.1%).
+
+A prompt step's fill no longer waits for the chunk's n-gram rows read ahead from the SSD; the step's first layers run
+meanwhile (the same bits; 8K 5,590 -> 5,715 in one session, 32K and 123K within noise). `--prompt-fold-min 1`
+(output-moving, opt-in) runs a short last part of a prompt in the step before it: 8,253 tokens as 4,096 + 4,157 instead of
+4,096 + 4,096 + 61, 8K 5,928 (6,241 for a second 8K prompt, Basalt's 6,608 is one request of its own fixture), 32K and
+123K unchanged; it changes the last 61 tokens' bits, so the 8K long answer's text differs.
 
 Against the safetensors checkpoint (#413's binary; 23 prompts, the first token's top 20 log-probabilities, then 64
 greedy tokens):
