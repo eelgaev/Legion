@@ -5,6 +5,7 @@ use legion::engine::switches::Switches;
 use legion::model::core::expert_mv::Dot;
 use legion::model::core::expert_mv::peer::Share;
 use legion::model::moe_ffn::PairOut;
+use legion::model::qwen4::QsaAttnHalf;
 use legion::model::qwen4::hc::L2Prefetch;
 
 use crate::cli::{Cli, Command};
@@ -160,6 +161,8 @@ fn flags_set_their_switches() {
         "--qsa-scores-mma",
         "--qsa-always-score",
         "--qsa-attn-chain",
+        "--qsa-attn-half",
+        "qp",
         "--qsa-attn-pass",
         "8192",
         "--hc-mix-ggml",
@@ -386,6 +389,7 @@ fn flags_set_their_switches() {
             qsa_scores_tc: Some(true),
             qsa_scores_mma: Some(true),
             qsa_attn_chain: Some(true),
+            qsa_attn_half: Some(QsaAttnHalf::Qp),
             qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
             hc_mix: Some(false),
@@ -887,6 +891,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--qsa-scores-tc",
         "--qsa-scores-mma",
         "--qsa-attn-chain",
+        "--qsa-attn-half",
         "--qsa-attn-pass",
         "--qsa-always-score",
         "--hc-mix-ggml",
@@ -1079,6 +1084,33 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
         assert!(crate::cli::try_parse(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_attn_half_is_off_unless_given() {
+    // No flag: the exact products (#1375); each mode by name.
+    assert_eq!(switches(&[]).qsa_attn_half, None);
+    for (v, m) in [
+        ("off", QsaAttnHalf::Off),
+        ("p", QsaAttnHalf::P),
+        ("qp", QsaAttnHalf::Qp),
+        ("union", QsaAttnHalf::Union),
+    ] {
+        assert_eq!(switches(&["--qsa-attn-half", v]).qsa_attn_half, Some(m));
+    }
+    assert!(crate::cli::try_parse(["legion", "serve", "--qsa-attn-half", "q"]).is_err());
+    assert_eq!(QsaAttnHalf::default(), QsaAttnHalf::Off);
+    assert_eq!(
+        [
+            QsaAttnHalf::Off,
+            QsaAttnHalf::P,
+            QsaAttnHalf::Qp,
+            QsaAttnHalf::Union
+        ]
+        .map(QsaAttnHalf::code),
+        [0, 1, 2, 3],
+        "the launcher's gw_half values"
+    );
 }
 
 #[test]

@@ -367,6 +367,93 @@ pub(super) fn run_typed_with(
 /// See paged attention's tests: ggml's CPU matmuls on aarch64 accumulate F16 products in F16.
 pub(super) const GATHER_TOLERANCE: f32 = 2e-3;
 
+#[test]
+fn attn_half_codes_round_trip() {
+    for h in [AttnHalf::Off, AttnHalf::P, AttnHalf::Qp, AttnHalf::Union] {
+        assert_eq!(AttnHalf::from_code(h.code() as u8), h);
+    }
+    assert_eq!(AttnHalf::from_code(7), AttnHalf::Off);
+    assert_eq!(
+        AttnHalf::default(),
+        AttnHalf::Off,
+        "the default is the exact products"
+    );
+}
+
+/// `--qsa-attn-half` (#1375) reaches prompt steps only: a verify group's node is marked
+/// (however many rows it has, e.g. 16 sequences x 8 rows or one sequence of 65), and its launch
+/// keeps the exact products; a prompt step's runs the chosen mode.
+#[test]
+fn attn_half_skips_verify_groups() {
+    let ctx = Context::new(64, 0);
+    let (d, nh) = (256i64, 16i64);
+    let k = ctx.new_tensor(types::F16, &[d * 2, 4096]);
+    let v = ctx.new_tensor(types::F16, &[d * 2, 4096]);
+    let table = ctx.new_tensor(types::I32, &[64, 16]);
+    // SAFETY: nodes of this live context.
+    let mark = |t: Tensor<'_>| unsafe { crate::ggml::external_params(&*t.raw())[P_VERIFY] };
+    for (n_tok, n_seqs) in [(8i64, 16i64), (65, 1), (4096, 1)] {
+        let q = ctx.new_tensor(types::F32, &[d, nh, n_tok, n_seqs]);
+        let sel = ctx.new_tensor(types::I32, &[1 + 2048, n_tok * n_seqs]);
+        for verify in [false, true] {
+            let a = attention_within(&ctx, q, k, v, table, sel, 0, verify);
+            assert_eq!(
+                mark(a),
+                verify as i32,
+                "{n_tok} x {n_seqs}, verify {verify}"
+            );
+            assert_eq!(
+                launch_half(mark(a) != 0) == attn_half(),
+                !verify || attn_half() == AttnHalf::Off
+            );
+        }
+        assert_eq!(mark(attention(&ctx, q, k, v, table, sel)), 0);
+    }
+    assert_eq!(launch_half(true), AttnHalf::Off);
+}
+
+/// `--qsa-attn-half` (#1375): on a GB10 the F16 q / p kernels stay within F16 rounding of the
+/// exact kernel (elsewhere the launcher ignores the mode: the same bits); the exact kernel's
+/// bits do not depend on the other kernels having run.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_attn_half_stays_near_the_exact_output() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let pass = super::DEFAULT_PASS_POSITIONS;
+    let t = super::bench::prompt_ms(
+        &mut backend,
+        KvTypes::default(),
+        (16, 2),
+        16384,
+        512,
+        1,
+        1,
+        super::bench::Layout::Spread,
+        &[
+            (PromptKernel::Auto, pass, AttnHalf::Off),
+            (PromptKernel::Auto, pass, AttnHalf::P),
+            (PromptKernel::Auto, pass, AttnHalf::Qp),
+            (PromptKernel::Auto, pass, AttnHalf::Off),
+            (PromptKernel::Auto, pass, AttnHalf::Union),
+        ],
+    );
+    assert_eq!(t[3].bits, t[0].bits, "the exact kernel after the half ones");
+    for r in [&t[1], &t[2], &t[4]] {
+        assert!(
+            r.err_rel < 2e-3,
+            "{:?}: relative RMS error {}",
+            r.half,
+            r.err_rel
+        );
+    }
+}
+
 pub(super) fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
     b.set_threads(4);
@@ -626,7 +713,11 @@ pub(super) fn attention_ms(
         reps,
         1,
         super::bench::Layout::Spread,
-        &[(PromptKernel::Auto, super::DEFAULT_PASS_POSITIONS)],
+        &[(
+            PromptKernel::Auto,
+            super::DEFAULT_PASS_POSITIONS,
+            super::AttnHalf::Off,
+        )],
     );
     (t[0].ms, t[0].bits)
 }
