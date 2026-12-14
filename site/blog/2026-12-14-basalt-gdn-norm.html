@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basalt packs: the DeltaNet output norm moves into the delta rule · Legion</title>
+  <meta name="description" content="On a Basalt pack, the DeltaNet output norm now runs inside the delta rule kernel and feeds the int8 GEMM: prefill about 4% faster on a DGX Spark (32K 6,203 tok/s), same output bits.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Basalt packs: the DeltaNet output norm moves into the delta rule · Legion">
+  <meta property="og:description" content="On a Basalt pack, the DeltaNet output norm now runs inside the delta rule kernel and feeds the int8 GEMM: prefill about 4% faster on a DGX Spark (32K 6,203 tok/s), same output bits.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Basalt packs: the DeltaNet output norm moves into the delta rule</h1>
+      <p class="lede">I profiled Legion against <a href="https://github.com/jesdga95/basalt">Basalt</a> on the same
+      Qwen4-35B-A3B pack and the same DGX Spark. The DeltaNet layers came out as the biggest gap. On a pack, the
+      output norm and gate now come straight out of the delta rule kernel and go into the int8 GEMM. Prompts are
+      about 4% faster, with the same output bits.</p>
+      <div class="stats">
+        <div class="stat"><b>6,203</b><span>tok/s prefill at 32K (was 5,960)</span></div>
+        <div class="stat"><b>5,655</b><span>tok/s at 123K (was 5,418)</span></div>
+        <div class="stat"><b>same bits</b><span>chats and long answers hash the same</span></div>
+      </div>
+      <h2>Where the time goes</h2>
+      <p>A 32K prompt under nsys, with the docs' prefill flags. GPU time per class of op, in ms:</p>
+      <table>
+        <thead><tr><th>op class</th><th>Legion</th><th>Basalt</th></tr></thead>
+        <tbody>
+          <tr><td>hyper-connection mixes</td><td>1,307</td><td>1,272</td></tr>
+          <tr><td>int8 dense GEMMs + quantize</td><td>1,005</td><td>1,013</td></tr>
+          <tr><td>experts</td><td>740</td><td>776</td></tr>
+          <tr><td>sparse attention</td><td>970</td><td>996</td></tr>
+          <tr><td>DeltaNet</td><td>984</td><td>367</td></tr>
+          <tr><td>router</td><td>183</td><td>5</td></tr>
+          <tr><td>other</td><td>211</td><td>101</td></tr>
+          <tr><td>total</td><td>5,400</td><td>4,528</td></tr>
+        </tbody>
+      </table>
+      <p>Most classes are even. The DeltaNet layers are not. Basalt runs a prepare kernel, a chunk kernel and an
+      output norm. Legion ran the convolution, the delta rule, ggml's <code>rms_norm</code> and <code>mul</code>,
+      and then the gate-and-quantize kernel, and each of those read and wrote every token's row once more. Even so,
+      Legion is ahead at 32K on the wall clock (5,960 vs Basalt's 5,506), because Basalt reads its n-gram table
+      from the SSD in the middle of the prompt. At 8K Basalt is ahead: 6,608 vs 5,248.</p>
+      <h2>The norm in the delta rule's epilogue</h2>
+      <p>The delta rule kernel already had a form that applies the gated norm in its epilogue and writes BF16 for
+      the safetensors checkpoint. It now has an F32 mode for a pack's int8 <code>ssm_out</code>. The kernel writes
+      <code>rms_norm(o) * w * sigmoid(z)</code> over the tokens' rows, in ggml's block-reduce order, and the int8
+      path quantizes each token straight from those rows. The codes and scales are the ones the old chain made, so
+      the 3 chats and the 8K and 32K long answers give the same hashes as before. A GPU test compares the rows with
+      ggml's chain bit for bit.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, Basalt's pack, one DGX Spark</h3>
+        <p class="note">prefill tok/s, the docs' prefill flags, one request each.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,253 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:84.6%"></i><span>5,248</span></div>
+              <div class="b after"><i style="width:87.9%"></i><span>5,451 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,730 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:96.1%"></i><span>5,960</span></div>
+              <div class="b after"><i style="width:100%"></i><span>6,203 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>122,966 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:87.3%"></i><span>5,418</span></div>
+              <div class="b after"><i style="width:91.2%"></i><span>5,655 (+4%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Decode is unchanged at 55-56 tok/s for one user. Basalt still leads at 8K. What is left of the DeltaNet
+      gap is mostly the convolution pass (Basalt does it inside its prepare and chunk kernels), along with
+      Legion's router and the 61-token tail of an 8K prompt, which runs as a step of its own. Thanks to Jesús
+      Gulfo's Basalt (MIT): the profile against it showed where to look.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

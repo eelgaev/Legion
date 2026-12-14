@@ -207,6 +207,7 @@ fn staged_needs_aligned_rows() {
         eps: 1e-6,
         silu: 1,
         head_v: 128,
+        f32_out: 0,
         codes: std::ptr::null_mut(),
         scales: std::ptr::null_mut(),
         slots: std::ptr::null_mut(),
@@ -277,6 +278,7 @@ fn launch_sizes_match_the_kernels() {
     assert_eq!(std::mem::offset_of!(Args, z), 184);
     assert_eq!(std::mem::offset_of!(Args, eps), 216);
     assert_eq!(std::mem::offset_of!(Args, head_v), 224);
+    assert_eq!(std::mem::offset_of!(Args, f32_out), 228);
     assert_eq!(std::mem::offset_of!(Args, codes), 232);
     assert_eq!(std::mem::offset_of!(Args, slots), 248);
     // The codes kernel: `codes_shared` after the two-buffer kernel's, under the 99 KiB a block
@@ -502,7 +504,7 @@ fn cuda_codes_match_norm_then_fp8_act() {
 /// [`codes_case`] down the fallbacks, each checked to be the path taken (#1183, the default on
 /// a GPU with fewer SMs than heads): [`GN_KERNEL`] writing the BF16 rows, then `fp8_act`'s
 /// kernel over them (more heads than [`CODES_HEADS`] on [`Schedule::WideTwo`], forced so on any
-/// GPU); the plain kernel, `gated_norm_bf16_rows` and `fp8_act`'s kernel writing the codes over
+/// GPU); the plain kernel, `gated_norm_rows` and `fp8_act`'s kernel writing the codes over
 /// the F32 rows the norm read ([`Schedule::Heads`] forced); and more heads than
 /// [`CODES_HEADS`] under the schedule rule (either of the two). The slots' memset runs in each.
 /// The force is reset after, also when a case fails.
@@ -523,6 +525,112 @@ fn cuda_codes_fallbacks_match_norm_then_fp8_act() {
     force_schedule(Some(Schedule::Heads));
     for c in [(8, 48, 777), (8, 48, 4096 + 5), (8, 24, 300), (8, 56, 64)] {
         assert_eq!(codes_case(&mut gpu, c), Ran::Plain as i8, "{c:?}");
+    }
+}
+
+/// #1392 (a Basalt pack's int8 `ssm_out`): a [`gdn_mma_gn`] node of `n_k` key and `n_v` value
+/// heads and `nt` tokens switched to F32 values ([`norm_f32_on`]) against ggml's chain over a
+/// plain node's outputs, `mul(rms_norm(o), w) * sigmoid(z)` (the values `i8_mm::gate_quantize`
+/// quantizes), bit for bit, on `gpu` under the switches as they are.
+#[cfg(feature = "cuda")]
+fn f32_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64)) {
+    let s = HEAD;
+    let row = 2 * s * n_k + s * n_v;
+    let ctx = Context::new(64, 64);
+    let conv = ctx.new_tensor(types::F32, &[row, nt, 1]).as_input();
+    let g = ctx.new_tensor(types::F32, &[1, n_v, nt, 1]).as_input();
+    let beta = ctx.new_tensor(types::F32, &[1, n_v, nt, 1]).as_input();
+    let state = ctx.new_tensor(types::F32, &[s, s, n_v, 1]).as_input();
+    let z = ctx.new_tensor(types::F32, &[s * n_v, nt]).as_input();
+    let norm_w = ctx.new_tensor(types::F32, &[s]).as_input();
+    let es = 4usize;
+    let nb = [s as usize * es, row as usize * es, (row * nt) as usize * es];
+    let q = ctx.view_4d(conv, [s, n_k, nt, 1], nb, 0);
+    let k = ctx.view_4d(conv, [s, n_k, nt, 1], nb, (s * n_k) as usize * es);
+    let v = ctx.view_4d(conv, [s, n_v, nt, 1], nb, (2 * s * n_k) as usize * es);
+    let qkv = [q, k, v, g, beta];
+    // The tokens' rows of a node, as heads.
+    let rows = |node| {
+        let nb = [
+            s as usize * es,
+            (s * n_v) as usize * es,
+            (s * n_v * nt) as usize * es,
+        ];
+        ctx.view_4d(node, [s, n_v, nt, 1], nb, 0)
+    };
+    let (plain, _) = gdn_mma_gn(&ctx, qkv, state, z, norm_w, 1e-6, false);
+    let normed = ctx.mul(ctx.rms_norm(rows(plain), 1e-6), norm_w);
+    let gate = ctx.sigmoid(ctx.reshape_4d(z, [s, n_v, nt, 1]));
+    let want = ctx.mul(normed, gate).as_output();
+    let (node, _) = gdn_mma_gn(&ctx, qkv, state, z, norm_w, 1e-6, false);
+    norm_f32_on(node);
+    let got = ctx.cont(rows(node)).as_output();
+    let mut graph = ctx.new_graph(64);
+    graph.expand(want);
+    graph.expand(got);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+        .unwrap();
+    let mut x = noise((row * nt) as usize, 1);
+    for tok in x.chunks_mut(row as usize) {
+        for head in tok[..(2 * s * n_k) as usize].chunks_mut(s as usize) {
+            let n = head.iter().map(|v| v * v).sum::<f32>().sqrt();
+            head.iter_mut().for_each(|v| *v /= n);
+        }
+    }
+    conv.set_f32(&x);
+    let gb = (n_v * nt) as usize;
+    let map = |seed, f: fn(f32) -> f32| noise(gb, seed).into_iter().map(f).collect::<Vec<_>>();
+    g.set_f32(&map(2, |v| 0.5 * (v - 1.0)));
+    beta.set_f32(&map(3, |v| 0.5 * (v + 1.0)));
+    let s0: Vec<f32> = noise((s * s * n_v) as usize, 4)
+        .iter()
+        .map(|v| 0.1 * v)
+        .collect();
+    state.set_f32(&s0);
+    let zs: Vec<f32> = noise((s * n_v * nt) as usize, 5)
+        .iter()
+        .map(|v| 3.0 * v)
+        .collect();
+    z.set_f32(&zs);
+    norm_w.set_f32(
+        &noise(s as usize, 6)
+            .iter()
+            .map(|v| 1.0 + 0.5 * v)
+            .collect::<Vec<_>>(),
+    );
+    gpu.compute(&graph).unwrap();
+    let (want, got) = (want.to_f32(), got.to_f32());
+    assert_eq!(want.len(), got.len());
+    let kk = (s * n_v) as usize;
+    let i = want
+        .iter()
+        .zip(&got)
+        .position(|(a, b)| a.to_bits() != b.to_bits());
+    let at = i.map(|i| (i / kk, i % kk, want[i], got[i]));
+    assert_eq!(
+        at,
+        None,
+        "{:?}: (token, column, ggml, node)",
+        (n_k, n_v, nt)
+    );
+}
+
+/// [`f32_case`] at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value) and fewer, token
+/// counts off the chunk: the fused kernel where the schedule rule takes it, then the plain
+/// kernel and the norm's own kernel in place ([`Schedule::Heads`] forced).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU of compute capability 8.0+"]
+fn cuda_f32_norm_matches_ggml_chain() {
+    let _lock = lock();
+    let mut gpu = codes_gpu();
+    let _unforce = Unforce;
+    for c in [(16, 32, 777), (16, 32, 4096 + 5), (8, 24, 300)] {
+        f32_case(&mut gpu, c);
+    }
+    force_schedule(Some(Schedule::Heads));
+    for c in [(16, 32, 777), (8, 24, 300)] {
+        f32_case(&mut gpu, c);
     }
 }
 

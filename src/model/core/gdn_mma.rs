@@ -433,7 +433,8 @@ pub(super) fn gdn_mma<'a>(
 /// * h, n_tokens * n_seqs]`. The norm (one sequence, [`GN_KERNEL`] only): token t's z row at `z
 /// + t * z_ld`, `norm_w` `head_v` floats, BF16 rows `[128 * h, n_tokens]` to `gout`; with
 /// [`CODES_KERNEL`] instead the rows' FP8 codes and scales to `codes` and `scales`, `slots`
-/// (`[h, n_tokens]` words, zeroed) the CTAs' amaxes ([`codes_layout`]).
+/// (`[h, n_tokens]` words, zeroed) the CTAs' amaxes ([`codes_layout`]); with `f32_out`
+/// nonzero the norm's F32 values to `dst` instead of `gout` ([`norm_f32_on`]).
 #[cfg(any(feature = "cuda", test))]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[repr(C)]
@@ -462,6 +463,7 @@ pub(super) struct Args {
     eps: f32,
     silu: i32,
     head_v: i32,
+    f32_out: i32,
     codes: *mut u8,
     scales: *mut f32,
     slots: *mut u32,
@@ -748,11 +750,13 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         let [q, k, v, g, beta, s0] = [0, 1, 2, 3, 4, 5].map(|i| &*dst.src[i]);
         let (s_v, h, nt, ns) = (v.ne[0], v.ne[1], v.ne[2], v.ne[3]);
         let out = dst.data as *mut f32;
-        // A node of `gdn_mma_gn` whose norm `norm_on` (or `codes_on`) switched on: z and the
-        // norm's weight.
+        // A node of `gdn_mma_gn` whose norm `norm_on` (or `codes_on`, `norm_f32_on`) switched
+        // on: z and the norm's weight.
         let params = crate::ggml::external_params(dst);
         let mode = if dst.src[6].is_null() { 0 } else { params[0] };
-        let gn = (mode == NORM_ROWS || mode == NORM_CODES).then(|| (&*dst.src[6], &*dst.src[7]));
+        let gn =
+            matches!(mode, NORM_ROWS | NORM_CODES | NORM_F32).then(|| (&*dst.src[6], &*dst.src[7]));
+        let f32_out = mode == NORM_F32;
         let (silu, eps) = (params[1] != 0, f32::from_bits(params[2] as u32));
         let gout = out.add((s_v * h * nt * ns + s_v * s_v * h * ns) as usize);
         // `codes_on`: the packed activations and the slots in the tokens' F32 rows, which the
@@ -803,6 +807,7 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             eps,
             silu: i32::from(silu),
             head_v: s_v as i32,
+            f32_out: i32::from(f32_out),
             codes: codes.map_or(std::ptr::null_mut(), |c| c.0),
             scales: codes.map_or(std::ptr::null_mut(), |c| c.1),
             slots: codes.map_or(std::ptr::null_mut(), |c| c.2),
@@ -815,15 +820,18 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         if let Some((z, w)) = gn
             && ran == Ran::Plain
         {
-            // The norm from the tokens' F32 outputs, as `fused::gated_norm_bf16`.
-            super::fused::gated_norm_bf16_rows(
+            // The norm from the tokens' F32 outputs, as `fused::gated_norm_bf16`; with
+            // `norm_f32_on` its F32 values over those outputs in place (each thread reads its
+            // value before it writes it).
+            super::fused::gated_norm_rows(
                 (out, s_v * h),
                 (z.data as *const f32, (z.nb[1] / 4) as i64),
                 w.data as *const f32,
-                gout.cast(),
+                if f32_out { out.cast() } else { gout.cast() },
                 (s_v as i32, h as i32, nt as i32),
                 silu,
                 eps,
+                !f32_out,
                 stream,
             )?;
         }
@@ -915,15 +923,27 @@ pub(super) fn gdn_mma_gn<'a>(
     (out, ctx.view_2d(bf, [s_v * h, nt], bf.nb()[1], 0))
 }
 
-/// Parameter 0 of a [`gdn_mma_gn`] node: the norm off (0), its BF16 rows ([`norm_on`]), or its
-/// FP8 codes ([`codes_on`]).
+/// Parameter 0 of a [`gdn_mma_gn`] node: the norm off (0), its BF16 rows ([`norm_on`]), its
+/// FP8 codes ([`codes_on`]), or its F32 values in the tokens' rows ([`norm_f32_on`]).
 const NORM_ROWS: i32 = 1;
 const NORM_CODES: i32 = 2;
+const NORM_F32: i32 = 3;
 
 /// Switches the norm of a [`gdn_mma_gn`] node on: a reader takes its BF16 rows.
 pub(super) fn norm_on(node: Tensor<'_>) {
     // SAFETY: an external op node of `gdn_mma_gn`; parameter 0 is its norm switch.
     unsafe { crate::ggml::set_external_param(node.raw(), 0, NORM_ROWS) };
+}
+
+/// Switches the norm of a [`gdn_mma_gn`] node on as F32 values (#1392, a Basalt pack's int8
+/// `ssm_out`): the tokens' F32 rows (the node's first `[128 * h, n_tokens]` floats, where the
+/// delta rule's outputs would be) then hold the norm's values, `y * g` of
+/// `fused::gated_norm`, the bits of ggml's `mul(rms_norm(o), w)` times `sigmoid(z)` (or SiLU)
+/// that `i8_mm::gate_quantize` computes. Nothing may read the delta rule's outputs then; the
+/// BF16 rows are not written.
+pub(super) fn norm_f32_on(node: Tensor<'_>) {
+    // SAFETY: an external op node of `gdn_mma_gn`; parameter 0 is its norm switch.
+    unsafe { crate::ggml::set_external_param(node.raw(), 0, NORM_F32) };
 }
 
 /// `--dense-fp8-prompt` (#1183): switches the norm of a [`gdn_mma_gn`] node on as the packed

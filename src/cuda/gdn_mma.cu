@@ -94,6 +94,10 @@ struct legion_gdn_mma_args {
     float         eps;
     int32_t       silu;
     int32_t       head_v;
+    // Nonzero (#1392, a Basalt pack's int8 ssm_out): the GN form writes the norm's F32 values
+    // (y * g before gout's BF16 rounding) to dst, the tokens' own rows, instead of gout; the
+    // projection's per-token int8 quantization reads them there.
+    int32_t       f32_out;
 
     // The norm's rows as the ssm_out projection's FP8 codes (--dense-fp8-prompt, #1183;
     // gdn_split's GN form with CODES only): instead of gout, `codes` (E4M3 [head_v * H,
@@ -110,7 +114,8 @@ struct legion_gdn_mma_args {
 static_assert(sizeof(legion_gdn_mma_args) == 256 && offsetof(legion_gdn_mma_args, H) == 64 &&
                   offsetof(legion_gdn_mma_args, sq1) == 104 && offsetof(legion_gdn_mma_args, scale) == 176 &&
                   offsetof(legion_gdn_mma_args, z) == 184 && offsetof(legion_gdn_mma_args, eps) == 216 &&
-                  offsetof(legion_gdn_mma_args, head_v) == 224 && offsetof(legion_gdn_mma_args, codes) == 232 &&
+                  offsetof(legion_gdn_mma_args, head_v) == 224 && offsetof(legion_gdn_mma_args, f32_out) == 228 &&
+                  offsetof(legion_gdn_mma_args, codes) == 232 &&
                   offsetof(legion_gdn_mma_args, slots) == 248,
               "gdn_mma.rs's Args has this layout");
 
@@ -953,7 +958,8 @@ __device__ __noinline__ uint32_t wait_slot(const uint32_t * p) {
 // instead of dst, and its z rows land in its k stage (cp.async, issued once the stages are
 // converted); after a block barrier warp t norms token t as fused.cu's gated_norm_w128_kernel
 // does (lane l holds columns l, 32 + l, 64 + l, 96 + l: gated_norm_kernel's sums and values)
-// and writes the BF16 row. The next chunk's inputs are issued after the top barrier, once every
+// and writes the BF16 row (with f32_out, #1392: the row's F32 values to dst, the token's own
+// row, which the GN form leaves unwritten otherwise). The next chunk's inputs are issued after the top barrier, once every
 // warp has read the stages of the chunk before. With CODES (codes_shared above) the row goes to
 // the warp's ring instead, its amax to the slots, and the warp writes the codes of its token
 // CODES_LAG chunks back (after the loop: of the last chunks), with fp8_act_row.cuh's
@@ -1328,6 +1334,8 @@ static __global__ __launch_bounds__(32 * WARPS, MINB) void gdn_split(legion_gdn_
                         // fp8_act's amax: fmaxf over |value| from 0.
                         cs.ring[chunk % (CODES_LAG + 1)][t][32 * j + lane] = b;
                         amax = fmaxf(amax, fabsf(__bfloat162float(b)));
+                    } else if (a.f32_out) {
+                        __stcs(a.dst + row + 32 * j + lane, y * g);
                     } else {
                         __stcs((__nv_bfloat16 *) a.gout + row + 32 * j + lane, b);
                     }
@@ -1767,6 +1775,8 @@ template <bool CODES> static __global__ __launch_bounds__(512, 1) void gdn_ahead
                         // fp8_act's amax: fmaxf over |value| from 0.
                         cs.ring[chunk % (CODES_LAG + 1)][t][32 * j + lane] = b;
                         amax = fmaxf(amax, fabsf(__bfloat162float(b)));
+                    } else if (a.f32_out) {
+                        __stcs(a.dst + row + 32 * j + lane, y * g);
                     } else {
                         __stcs((__nv_bfloat16 *) a.gout + row + 32 * j + lane, b);
                     }

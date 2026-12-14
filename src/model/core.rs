@@ -3237,6 +3237,41 @@ impl Model {
             .then(|| gate_q8::mul_mat(ctx, w, x, g, norm, n))
     }
 
+    /// Layer `il`'s int8-row weight `name` (a Basalt pack's `ssm_out`, [`crate::model::i8_mm`])
+    /// over a DeltaNet layer's gated output norm made by the delta rule's kernel (#1392): `node`
+    /// switched to F32 values ([`gdn_mma::norm_f32_on`]) over its tokens' rows `o` (`[k, n]`),
+    /// which [`crate::model::i8_mm::quantize`] rounds per token for the W8A8 GEMM: the codes
+    /// [`Self::lmm_gated_i8`] makes from ggml's norm, without the norm's and the gate op's
+    /// passes. `None` (the node left as it is): not an int8 weight or not a GEMM step.
+    fn lmm_i8_gn<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        name: &str,
+        node: Tensor<'a>,
+        o: Tensor<'a>,
+        n: i64,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let name = format!("blk.{il}.{name}");
+        let w = self.w(&name).ok()?;
+        if !self.linear.is_int8(&name, w) {
+            return None;
+        }
+        let scale = self.w(&linear::scale_name(&name)?).ok()?;
+        let k = w.ne()[0];
+        let fits = o.ne()[..2] == [k, n]
+            && i8_mm::takes_gemm(n)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::takes_k(k)
+            && n * k <= i32::MAX as i64;
+        fits.then(|| {
+            gdn_mma::norm_f32_on(node);
+            let xq = i8_mm::quantize(ctx, o);
+            i8_mm::mul_mat_xq(ctx, w, scale, xq, n)
+        })
+    }
+
     /// [`Self::lmm_gated`] for int8 rows (a Basalt pack's, [`crate::model::i8_mm`]) in a
     /// prompt step on int8 tensor cores: the gate and the per-token quantization as one op
     /// ([`crate::model::i8_mm::gate_quantize`]), then the W8A8 GEMM. `None`: ggml's ops.
@@ -4765,6 +4800,17 @@ impl Model {
         // GPU one op (`--gated-norm`).
         let norm_w = self.lw(il, "ssm_norm.weight")?;
         let o2 = ctx.reshape_2d(o, head_v * n_v, n);
+        // A Basalt pack's int8 `ssm_out` in a prompt step whose delta rule can run the gated
+        // norm in its kernel (#1392): the kernel writes the norm's F32 values over the tokens'
+        // rows and the W8A8 GEMM's per-token quantization reads them there. The codes of ggml's
+        // norm and the gate op below, without their two passes over the rows.
+        if !tap.on
+            && hp.arch.sigmoid_gate()
+            && let Some((node, _)) = gn_node
+            && let Some(out) = self.lmm_i8_gn(ctx, il, "ssm_out.weight", node, o2, n)
+        {
+            return Ok(plus_res(out));
+        }
         // `--fp8-act a8-dynamic` prefill: the projection's per-token FP8 codes from one op
         // ([`fp8_act::gated_norm`], the norm's bits), for either output below.
         let fp8_codes = |o: Tensor<'a>| {

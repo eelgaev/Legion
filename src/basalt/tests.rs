@@ -344,9 +344,9 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
     );
     assert_eq!(ty("blk.0.attn_gate.scale"), Some((types::F32, vec![2])));
     assert!(g_file.tensor("blk.0.attn_qkv.scale").is_none());
-    let listed: Vec<String> = g_file
-        .get(crate::model::i8_mm::KEY)
-        .and_then(|v| v.as_array())
+    let listed = g_file.get(crate::model::i8_mm::KEY).unwrap();
+    let listed: Vec<String> = listed
+        .as_array()
         .unwrap()
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))

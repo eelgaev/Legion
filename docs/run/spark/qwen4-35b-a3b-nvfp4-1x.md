@@ -125,6 +125,7 @@ binary, the rest from this one):
 | Basalt pack, dense as `Q8_0` (#413) | 55.9 / 55.8 / 55.9 | 140.3 | 4,157 | 4,365 | 4,101 |
 | Basalt pack | 56.1 / 56.0 / 55.9 | 137.6 | 4,428 | 4,530 | 4,756 |
 | Basalt pack, the prefill flags below | 55.1 / 57.2 / 57.1 | 138.3 | 4,775 | 5,537 | 5,981 |
+| Basalt pack, the prefill flags below (#1392: the DeltaNet norm in the delta rule) | 56.0 / 56.0 / 55.9 | | 4,604 | 5,451 | 6,203 |
 | Basalt pack, `--spec mtp` | 72.4 / 97.6 / 82.1 | 157.8 | | | |
 | Basalt pack, `--spec dflash` (the pack's drafter) | 72.5 / 110.7 / 93.4 | 150.3 | | | |
 | Basalt pack, `--spec dflash --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2` (#413) | 70.1 / 120.5 / 77.3 | 148.4 | | 4,190 | 4,054 |
@@ -134,8 +135,12 @@ The prefill flags are `--nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-ex
 answers (2 prompts each, 256 tokens): `--spec mtp` 109.8 / 99.8 / 67.9, the pack's DFlash 2 147.2 / 113.7 / 64.8.
 16 users: 285-294 without drafts, 332-342 with `--spec mtp`, 314-335 with the pack's DFlash 2.
 
-The int8 prompt GEMMs take prefill 4-16% above `Q8_0`; the rest of a prompt step (the hyper-connection mixes, the
-experts, the sparse attention) is unchanged. Rounding each token's activations to int8 with one scale moves the
+The int8 prompt GEMMs take prefill 4-16% above `Q8_0`. On a pack, the DeltaNet output norm and gate run inside the
+delta rule kernel, and its F32 rows go straight to the int8 quantization. That gives the same bits and about 4% more
+prefill: in one session against the binary before it, 8K 5,451 vs 5,248, 32K 6,203 vs 5,960, 123K 5,655 vs 5,418.
+Basalt v0.7.3 on the same box: 6,608 / 5,506 / 4,993 (128K). Basalt's 32K and 128K include its n-gram table reads
+from the SSD. The rest of a prompt step (the hyper-connection mixes, the experts, the sparse attention) costs
+what it did with `Q8_0`. Rounding each token's activations to int8 with one scale moves the
 first token further from unrounded activations than `Q8_0`'s 32-value blocks do (23 prompts, against the same
 weights with F32 activations: top-1 96% vs 100%, mean KL 0.034 vs 0.025; 8 prompts of 2-8K tokens: 62% vs 88%,
 KL 0.11 vs 0.06); the decode positions agree as closely (98.2% vs 98.1%).

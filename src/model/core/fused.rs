@@ -1509,13 +1509,15 @@ unsafe fn cuda_gated_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
 
 /// [`gated_norm_bf16`]'s kernel on raw device rows (`super::gdn_mma`'s gated output norm when
 /// its fused kernel does not run): `o` and `z` rows of `head_v * n_v` floats `o_ld` and `z_ld`
-/// floats apart, `w` `head_v` floats, `out` `n_tok` contiguous BF16 rows.
+/// floats apart, `w` `head_v` floats, `out` `n_tok` contiguous BF16 rows (`bf16`), else F32
+/// rows (which may be `o` itself when `o_ld` is `head_v * n_v`: each thread reads its value
+/// before it writes it).
 ///
 /// # Safety
 /// Device memory of the stream's device, of those sizes.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn gated_norm_bf16_rows(
+pub(super) unsafe fn gated_norm_rows(
     (o, o_ld): (*const f32, i64),
     (z, z_ld): (*const f32, i64),
     w: *const f32,
@@ -1523,6 +1525,7 @@ pub(super) unsafe fn gated_norm_bf16_rows(
     (head_v, n_v, n_tok): (i32, i32, i32),
     silu: bool,
     eps: f32,
+    bf16: bool,
     stream: *mut c_void,
 ) -> Result<(), String> {
     let g = GatedNorm {
@@ -1537,7 +1540,7 @@ pub(super) unsafe fn gated_norm_bf16_rows(
         n_tok,
         silu: i32::from(silu),
         eps,
-        out_bf16: 1,
+        out_bf16: i32::from(bf16),
     };
     stream_hints();
     // SAFETY: the caller's.
