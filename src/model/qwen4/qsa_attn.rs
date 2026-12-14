@@ -379,12 +379,25 @@ pub fn set_score_top_k(on: bool) {
 }
 
 /// Whether [`score_top_k`] takes the scores and the best `k` of `n_pool` pools read in place
-/// (`cells`): on ([`set_score_top_k`]), the own `top_k`, not the tensor-core scores, and a
-/// shape its kernels take (it gains from 8192 pools on, 32K of context; below, the row's top-k is
-/// cheap and the sample costs more than it saves).
+/// (`cells`): on ([`set_score_top_k`]), the own `top_k`, not the tensor-core scores, every CUDA
+/// device of compute capability 8.0 or newer (only those keep candidates; elsewhere the rows
+/// would cost room and launches for nothing) and a shape its kernels take (it gains from 8192
+/// pools on, 32K of context; below, the row's top-k is cheap and the sample costs more than it
+/// saves).
 pub fn score_top_k_fit(n_pool: i64, k: i64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    SCORE_TOPK.load(Relaxed) && own_top_k() && !SCORES_MMA.load(Relaxed) && cand_shape(n_pool, k)
+    static DEVICES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    SCORE_TOPK.load(Relaxed)
+        && own_top_k()
+        && !SCORES_MMA.load(Relaxed)
+        && cand_shape(n_pool, k)
+        && *DEVICES.get_or_init(|| {
+            let n = crate::ggml::cuda_device_count();
+            n > 0
+                && (0..n).all(|d| {
+                    crate::hw::per_device::compute_capability(d).is_some_and(|cc| cc >= 80)
+                })
+        })
 }
 
 /// The shapes [`score_top_k`]'s kernels take.

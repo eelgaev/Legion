@@ -169,7 +169,10 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         use qsa_bench::ScoreTopkData;
         let mut differ = 0;
         for &n in &args.score_topk {
-            anyhow::ensure!(n >= 4096, "--score-topk {n}: at least 4096 pools");
+            anyhow::ensure!(
+                (4096..=131_072).contains(&n),
+                "--score-topk {n}: 4096 to 131072 pools"
+            );
             for data in [
                 ScoreTopkData::Plain,
                 ScoreTopkData::Ties,
