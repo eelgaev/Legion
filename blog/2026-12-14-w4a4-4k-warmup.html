@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The first 8K prompt after start, 55 ms sooner with --nvfp4-a4 · Legion</title>
+  <meta name="description" content="With the W4A4 prompt kernels on, the server now warms one 4,096-token step before it takes requests: the first 8K prompt after start 3% sooner on a DGX Spark, same output.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="The first 8K prompt after start, 55 ms sooner with --nvfp4-a4 · Legion">
+  <meta property="og:description" content="With the W4A4 prompt kernels on, the server now warms one 4,096-token step before it takes requests: the first 8K prompt after start 3% sooner on a DGX Spark, same output.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>The first 8K prompt after start, 55 ms sooner with --nvfp4-a4</h1>
+      <p class="lede">With <code>--nvfp4-a4</code> (the W4A4 prompt kernels of the NVFP4 prefill flags), the first
+      4,096-token prompt step after a start was 50-60 ms slower than every later one: kernels only that step size
+      uses load then, and the pool grows. <code>--warmup-shapes</code> now adds one 4,096-token step to its default
+      when <code>--nvfp4-a4</code> is on, so that cost is paid before the server takes requests. Greedy output is
+      unchanged.</p>
+      <div class="stats">
+        <div class="stat"><b>-3.4%</b><span>TTFT of the first 8K prompt after start</span></div>
+        <div class="stat"><b>0</b><span>change for every later request, and without --nvfp4-a4</span></div>
+        <div class="stat"><b>+2-3 s</b><span>server startup</span></div>
+      </div>
+      <h2>How to use it</h2>
+      <p>Nothing to turn on: run the NVFP4 prefill flags as the docs give them (<code>--nvfp4-a4 experts</code> and
+      friends) and the warmup includes the 4K step. The default without <code>--nvfp4-a4</code> stays
+      <code>1024,256,128</code>, since there the first 4K step costs nothing extra. An explicit
+      <code>--warmup-shapes</code> list replaces the default as before, and <code>--warmup-shapes 0</code> turns it
+      off. Sizes above half the context are still skipped.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4, one DGX Spark, docs command + NVFP4 prefill flags</h3>
+        <p class="note">Time to first token of the first prompt after start, seconds (lower is better), mean of two
+        servers per binary (ABBA).</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K prompt<small>8,253 tokens, first request</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>1.64</span></div>
+              <div class="b after"><i style="width:96.6%"></i><span>1.585 (-3.4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">2K prompt<small>1,972 tokens, first request</small></div>
+            <div class="track">
+              <div class="b"><i style="width:34.8%"></i><span>0.57</span></div>
+              <div class="b after"><i style="width:33.5%"></i><span>0.55 (-3.5%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Repeated and new 2K, 8K and 32K prompts after that first one run at the same speed as before (8K 1.46-1.54 s,
+      32K 5.44-5.60 s on both binaries), and so does decode (35.6-36.4 tok/s for one user). Three chats and the
+      fixed greedy prompts at depths 0, 1,536 and 4,096 give the same text hashes with and without the change.</p>
+      <h2>What's left of the first-request cost</h2>
+      <p>The rest of a new prompt's extra time is reading its n-gram rows from the checkpoint file: 130-190 ms for a new
+      8K prompt in my runs, the same on every new prompt, not just the first. I also tried leaving that wait to the
+      prompt step instead of its input fill (the deferral idea from the Basalt pack work), but the n-gram rows are an
+      input of the first layer, about 80 nodes into a 3,800-node step graph, so there is nothing to overlap the read
+      with and the time didn't move. <code>--ngram-ram all</code> keeps the table in RAM where it fits, and then a new
+      prompt runs at repeat speed.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>
