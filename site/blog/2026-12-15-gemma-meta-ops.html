@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemma 4 31B on two V100s: the small kernels spread out · Legion</title>
+  <meta name="description" content="The greedy pick and the post-norms of Gemma 4 31B's decode steps now run as Legion kernels on the tensor-parallel device: argmax 50-90 us to 7-10 us, the norms 7.4 to 3.3 us, one user 3% faster, same output.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Gemma 4 31B on two V100s: the small kernels spread out · Legion">
+  <meta property="og:description" content="The greedy pick and the post-norms of Gemma 4 31B's decode steps now run as Legion kernels on the tensor-parallel device: argmax 50-90 us to 7-10 us, the norms 7.4 to 3.3 us, one user 3% faster, same output.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Gemma 4 31B on two V100s: the small kernels spread out</h1>
+      <p class="lede">Gemma 4 31B on an AC922 with two V100s runs tensor parallel through ggml's meta device, where every
+      op was a ggml-cuda kernel. Two of them used only a few of the GPU's 80 SMs on a decode step: the greedy pick over the
+      262,144-token vocabulary and the norms right after each all-reduce. Both now run as Legion kernels that spread each
+      row over many blocks, with the same bits: one user decodes 3% faster, with byte-identical output.</p>
+
+      <h2>Legion ops on the meta device</h2>
+      <p>The meta device hands each GPU its piece of every subgraph (the nodes between two all-reduces) and that GPU's
+      ggml-cuda backend runs it. ggml-cuda can't run our ops, so they never appeared in tensor-parallel graphs. Now, when a
+      model asks for them, each GPU backend's graph compute goes through a small wrapper: a piece with Legion ops runs as
+      ggml-cuda segments around the ops' kernels, in order on the GPU's stream, and every segment keeps the piece's graph
+      id so ggml-cuda still replays its captured CUDA graphs. No ggml changes.</p>
+
+      <h2>The two kernels</h2>
+      <p><strong>Argmax.</strong> ggml's argmax runs one block a row: ~50 us for a 4-row verify step and ~90 us in each
+      MTP draft pass, about 0.3 ms of a 27 ms step. Legion's split argmax (each row over up to 64 blocks, then joined in
+      order with ggml's tie rule) does the same picks in 7-10 us.</p>
+      <p><strong>Post-norm and residual add.</strong> The post-attention and post-FFN norms come right after the
+      all-reduces, as ggml's fused rms_norm + mul + add, one block a row: 7.4 us for 4 rows, 120 times a step. The new
+      kernel spreads every row over six blocks. Each block sums the whole row exactly the way ggml's block does (the same
+      threads over the same columns, the same warp reductions), so all of them get the same scale, and then writes its own
+      slice: 3.3 us, the same bits. Since the norm is the first node of its piece, it costs one extra launch and no extra
+      graph launch.</p>
+
+      <figure class="chart">
+        <h3>Gemma 4 31B QAT UD-Q4_K_XL, AC922 2x V100, --tp 2 + MTP</h3>
+        <p class="note">tok/s total, fixed prompts at temperature 0 with --deterministic; main vs --meta-argmax --meta-norm-add. Every text hash identical.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>per request 112.1 &rarr; 115.7</small></div>
+            <div class="track">
+              <div class="b"><i style="width:52.4%"></i><span>96.7</span></div>
+              <div class="b after"><i style="width:54.0%"></i><span>99.5 (+2.9%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">1 user at 1.5K<small>per request 99.0 &rarr; 104.5</small></div>
+            <div class="track">
+              <div class="b"><i style="width:33.5%"></i><span>61.7</span></div>
+              <div class="b after"><i style="width:34.2%"></i><span>63.1 (+2.3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users</div>
+            <div class="track">
+              <div class="b"><i style="width:90.4%"></i><span>166.7</span></div>
+              <div class="b after"><i style="width:91.3%"></i><span>168.4 (+1.0%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">16 users<small>4 sequences, queued</small></div>
+            <div class="track">
+              <div class="b"><i style="width:98.2%"></i><span>181.1</span></div>
+              <div class="b after"><i style="width:100%"></i><span>184.4 (+1.8%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Prefill is unchanged (8K ~1,055 tok/s, 32K ~860 either way): prompt steps keep ggml's kernels. Both are opt-in
+      for now: <code>legion serve --meta-argmax --meta-norm-add</code>.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

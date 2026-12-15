@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-15-gemma-meta-ops.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Gemma 4 31B on two V100s: the small kernels spread out</h3>
+          <p>The greedy pick and the post-norms of Gemma 4 31B's decode steps as Legion kernels on the tensor-parallel
+          device: argmax 50-90 &rarr; 7-10 us, one user 3% faster, same output.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-14-qsa-indexer-rows.html">
           <p class="post-meta">2026-12-14</p>
           <h3>Qwen4-35B-A3B: the indexer stops writing its scores</h3>
