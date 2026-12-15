@@ -1094,7 +1094,8 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     hc_quant_ggml: bool,
     /// Q4_K and Q5_1 expert matmuls of 9-63 tokens (multi-sequence decode, MTP verify) on
-    /// compute capability 12.x GPUs (GB10) and V100s (no effect elsewhere): run them on Legion's
+    /// compute capability 12.x GPUs (GB10) and V100s (no effect elsewhere), and Q5_K and Q6_K
+    /// ones on V100s: run them on Legion's
     /// expert-grid kernel instead of ggml's MMQ, also over a VRAM expert cache. The same bits
     /// as MMQ on that GPU (`legion mmq-ids-bench` checks them). Off by default.
     #[arg(long, help_heading = HEADING)]

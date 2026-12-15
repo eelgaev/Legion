@@ -23,6 +23,10 @@ pub struct MmqIdsBenchArgs {
     /// token; Q5_K and Q6_K on a V100 only) instead of Qwen3.8-Flash-Next's.
     #[arg(long)]
     qwen4: bool,
+    /// Tokens of one sequence (a token and its MTP drafts) in a step; they share half their
+    /// experts.
+    #[arg(long, default_value_t = 4)]
+    group: usize,
 }
 
 pub fn run(args: MmqIdsBenchArgs) -> anyhow::Result<()> {
@@ -32,6 +36,7 @@ pub fn run(args: MmqIdsBenchArgs) -> anyhow::Result<()> {
         layers: args.layers,
         toks: args.tokens,
         rounds: args.rounds,
+        group: args.group.max(1),
         ..Config::default()
     };
     if args.qwen4 {

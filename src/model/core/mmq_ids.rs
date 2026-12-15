@@ -15,7 +15,10 @@
 //! the op 8-19% slower than MMQ on gate/up (Q4_K) and 21-46% slower on down (Q5_1) at 9-63 tokens
 //! (#836), so ggml's MMQ stays the default. On a V100 ggml's MMQ has no int8 tensor cores and
 //! takes its dp4a path, a different chain, which the kernel computes there instead (#814); the
-//! expert-cache path (tiered experts, `--experts cache`) takes the op too. The CPU implementation
+//! expert-cache path (tiered experts, `--experts cache`) takes the op too. Qwen4-35B-A3B
+//! Q4_K_M's Q5_K and Q6_K experts are on that chain only (#1210): on one V100, 9-16 token steps,
+//! every output equal to ggml's MMQ and the op at 0.70-0.92 of its time (`mmq-ids-bench
+//! --qwen4 --experts 256`). The CPU implementation
 //! is a plain f32 reference, for tests of the wiring.
 //!
 //! The node has `mul_mat_id`'s shape and sources (weights, activations, ids) and nothing else:

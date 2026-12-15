@@ -73,6 +73,8 @@ pub const QWEN4_CASES: [Case; 4] = [
 #[derive(Clone, Debug)]
 pub struct Config {
     pub cases: Vec<Case>,
+    /// Tokens of one sequence (a token and its drafts) in a step.
+    pub group: usize,
     pub n_expert: usize,
     pub n_used: usize,
     /// Distinct experts quantized (the stack repeats them; the addresses differ).
@@ -89,6 +91,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             cases: CASES.to_vec(),
+            group: 4,
             n_expert: 512,
             n_used: 10,
             distinct: 32,
@@ -130,16 +133,16 @@ impl Rng {
     }
 }
 
-/// Distinct ids per token; tokens of one sequence (groups of 4: a token and its drafts) share
-/// half of theirs.
-fn ids(n_used: usize, n_tok: usize, n_expert: usize, seed: u64) -> Vec<i32> {
+/// Distinct ids per token; tokens of one sequence (groups of `group`: a token and its drafts)
+/// share half of theirs.
+fn ids(n_used: usize, n_tok: usize, n_expert: usize, group: usize, seed: u64) -> Vec<i32> {
     let mut rng = Rng(seed | 1);
     let mut out: Vec<i32> = Vec::new();
     for t in 0..n_tok {
         let mut chosen: Vec<i32> = Vec::new();
         while chosen.len() < n_used {
-            let e = if t % 4 > 0 && chosen.len() < n_used / 2 {
-                out[(t - t % 4) * n_used + chosen.len()]
+            let e = if t % group > 0 && chosen.len() < n_used / 2 {
+                out[(t - t % group) * n_used + chosen.len()]
             } else {
                 (rng.next() % n_expert as u64) as i32
             };
@@ -241,7 +244,7 @@ fn case(
     let sets: Vec<Vec<Vec<i32>>> = (0..cfg.sets as u64)
         .map(|i| {
             (0..layers as u64)
-                .map(|l| ids(n_used, n_tok, n_expert, 100 + 16 * i + l))
+                .map(|l| ids(n_used, n_tok, n_expert, cfg.group, 100 + 16 * i + l))
                 .collect()
         })
         .collect();
