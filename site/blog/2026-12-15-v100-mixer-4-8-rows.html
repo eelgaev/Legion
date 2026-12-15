@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>V100 verify steps of 4-8 rows: the mixer kernels take them too · Legion</title>
+  <meta name="description" content="On two V100s, Qwen4-35B-A3B verify steps of 4-8 tokens run the hyper-connection mixers on Legion kernels: a 4-token step 17.9 to 16.4 ms, --spec-k 3 one user 6-7% faster, same output.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="V100 verify steps of 4-8 rows: the mixer kernels take them too · Legion">
+  <meta property="og:description" content="On two V100s, Qwen4-35B-A3B verify steps of 4-8 tokens run the hyper-connection mixers on Legion kernels: a 4-token step 17.9 to 16.4 ms, --spec-k 3 one user 6-7% faster, same output.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>V100 verify steps of 4-8 rows: the mixer kernels take them too</h1>
+      <p class="lede">On an AC922 with two V100s, a Qwen4-35B-A3B MTP verify step of 4 tokens cost 3.4 ms more than one
+      of 3, where every other added row costs about 1.8 ms. The hyper-connection mixers were going back to ggml's
+      quantize + matvec chain above 3 tokens. They now stay on Legion's mixer kernels up to 8 tokens: a 4-token step
+      takes 16.4 ms instead of 17.9, <code>--spec-k 3</code> decodes 6-7% faster for one user, and the output is
+      byte-identical.</p>
+
+      <h2>Where the jump came from</h2>
+      <p>Verify step times by rows (fixed draft width, one user, main): 10.9, 12.6, 14.5, 17.9, 20.1, 21.9, 23.3, 25.1
+      and 37.7 ms for 1-9 rows. A per-op GPU profile at 3 and 4 rows showed the same kernels for attention, DeltaNet,
+      the experts and the dense projections, except the mixers. Qwen4-35B-A3B has two of them per layer (80 a step),
+      each a down matvec over the merged down/inject weight, the gate's scale and SiLU, an up matvec and the gated
+      mix. Up to 3 tokens the two Legion ops of <a href="https://github.com/eelgaev/Legion/pull/417">#417</a> run all of that (about 42 us a mixer); from 4 tokens it was
+      ggml's chain again, seven launches and two activation quantizations (about 60 us), for ~1.5 ms a step.</p>
+      <p>The 3-token limit came from reading ggml's V100 rule as "Q8_0 goes to MMQ above 3 columns". It doesn't:
+      <code>ggml_cuda_should_use_mmvq</code> keeps Q8_0 on its vector kernel up to 8 columns on a V100, with the warps
+      and rows per block of the generic table that the mixer kernels already reproduce on a DGX Spark and an RTX 40.
+      So the limit is gone (<a href="https://github.com/eelgaev/Legion/pull/441">#441</a>), and the kernels give
+      ggml's bits at 4-8 tokens on a V100 too.</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Q4_K_M, AC922 (2x V100), production flags, --spec-k 3 --deterministic</h3>
+        <p class="note">tok/s for one user, 256 tokens per class prompt (384 per chat) at temperature 0; before = main, after = this change. Same text on every prompt.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">count<small>structured</small></div>
+            <div class="track">
+              <div class="b"><i style="width:93%"></i><span>168.3</span></div>
+              <div class="b after"><i style="width:100%"></i><span>180.5 (+7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">json<small>structured</small></div>
+            <div class="track">
+              <div class="b"><i style="width:73%"></i><span>131.1</span></div>
+              <div class="b after"><i style="width:78%"></i><span>140.4 (+7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">lru<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:65%"></i><span>117.8</span></div>
+              <div class="b after"><i style="width:70%"></i><span>126.5 (+7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">story<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:50%"></i><span>91.1</span></div>
+              <div class="b after"><i style="width:53%"></i><span>96.2 (+6%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">3 chats<small>384 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:62%"></i><span>112.3</span></div>
+              <div class="b after"><i style="width:66%"></i><span>120.0 (+7%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <p>With the production <code>--spec-k 2</code> a one-user step has 3 rows, which already took the kernels, so
+      nothing changes there (same speed, same hashes); 4 and 16 users are flat too, and prompt chunks (more than 8
+      tokens) never take these kernels. At 8 rows a step is
+      25.3 -&gt; 23.8 ms. The 8 -&gt; 9 row jump (+12.6 ms) stays: there every expert matmul leaves Legion's expert
+      matvec and every Q8_0 projection leaves ggml's vector kernel for MMQ, whose sums no small-step kernel has.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>
