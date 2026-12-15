@@ -52,12 +52,19 @@ pub struct GdnBenchArgs {
     tokens: Vec<i64>,
     /// A layer's BF16 alpha and beta gate projections of 1-8 tokens (#689): ggml's two
     /// `mul_mat_vec_f` launches against the one-launch op, for bits and time per layer (--layers
-    /// layers, row length --ab-k, 48 rows each).
+    /// layers, row length --ab-k, --ab-rows rows).
     #[arg(long, conflicts_with_all = ["commit", "replay", "prompt"])]
     ab: bool,
     /// Row lengths of --ab, comma separated.
     #[arg(long, value_delimiter = ',', default_values_t = [5120])]
     ab_k: Vec<usize>,
+    /// Rows of each weight of an --ab layer, comma separated (one weight: one matmul a layer,
+    /// e.g. `2048` with `--ab-k 4096` for an attention output projection).
+    #[arg(long, value_delimiter = ',', default_values_t = [48, 48])]
+    ab_rows: Vec<usize>,
+    /// Tokens of --ab, comma separated (1-8; full 32-row tiles only at 1).
+    #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 3, 4, 5, 6, 7, 8])]
+    ab_tokens: Vec<usize>,
 }
 
 #[cfg(feature = "cuda")]
@@ -65,9 +72,10 @@ fn run_ab(gpu: &mut legion::ggml::Backend, args: &GdnBenchArgs) -> anyhow::Resul
     use legion::model::core::mvf_bf16::bench::{self, Config};
     let cfg = Config {
         ks: args.ab_k.clone(),
+        rows: args.ab_rows.clone(),
+        tokens: args.ab_tokens.clone(),
         layers: args.layers,
         rounds: args.rounds,
-        ..Config::default()
     };
     let rows = bench::run(gpu, &cfg).map_err(anyhow::Error::msg)?;
     println!(

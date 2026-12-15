@@ -69,7 +69,8 @@ pub fn takes(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
 
 /// Whether the op computes `w @ x` for every weight `w` of `ws` (1 to [`MAX_WEIGHTS`]) as
 /// ggml-cuda's `mul_mat_vec_f` does: BF16 matrices (`[k, m]`, rows contiguous and 4-byte
-/// aligned, `k` even) whose `m` is not a multiple of 32 (ggml's `mul_mat_f` takes those), and
+/// aligned, `k` even) whose `m` is not a multiple of 32 (ggml's `mul_mat_f` takes those from 2
+/// tokens; at one token any `m`), and
 /// an F32 `x` (`[k, n]`, values contiguous, columns 8-byte aligned) of 1 to [`MAX_TOKENS`]
 /// tokens.
 pub fn fits(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
@@ -91,7 +92,9 @@ pub fn fits(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
                 && k == xk
                 && w2 == 1
                 && w3 == 1
-                && m % 32 != 0
+                // ggml takes full 32-row tiles to `mul_mat_f` from 2 tokens; one token of a
+                // single matrix stays on `mul_mat_vec_f` at any row count.
+                && (m % 32 != 0 || n == 1)
                 && wnb[0] == 2
                 && wnb[1..].iter().all(|b| b % 4 == 0)
         })

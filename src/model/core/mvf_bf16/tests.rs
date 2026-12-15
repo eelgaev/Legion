@@ -95,6 +95,8 @@ fn fits_takes_mul_mat_vec_f_shapes_only() {
         &[ctx.new_tensor(types::BF16, &[5120, 64]), w()],
         x(4)
     ));
+    // ... but one token stays on mul_mat_vec_f at any row count.
+    assert!(fits(&[ctx.new_tensor(types::BF16, &[5120, 64])], x(1)));
     // an F16 or F32 weight, a mismatched input, an odd row, too many weights
     assert!(!fits(&[ctx.new_tensor(types::F16, &[5120, 48])], x(1)));
     assert!(!fits(&[ctx.new_tensor(types::F32, &[5120, 48])], x(1)));
@@ -131,6 +133,18 @@ fn cuda_mvf_bf16_has_ggmls_bits() {
             let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
             assert_eq!(differ, 0, "k {k}, rows {rows:?}, {n} tokens");
         }
+    }
+    // One token of full 32-row tiles (decode projections, hyper-connection mixers).
+    for (k, rows) in [
+        (4096, &[2048][..]),
+        (2048, &[512][..]),
+        (256, &[8192][..]),
+        (8192, &[256][..]),
+        (512, &[2048][..]),
+    ] {
+        let (got, want) = case(&mut gpu, k, rows, 1, false);
+        let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "k {k}, rows {rows:?}, 1 token");
     }
 }
 
