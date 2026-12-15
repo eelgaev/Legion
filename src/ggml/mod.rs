@@ -11,6 +11,7 @@ pub mod input_audit;
 mod keep;
 mod leaf_plan;
 pub mod meta;
+pub mod meta_ext;
 pub mod model_bytes;
 #[cfg(feature = "cuda")]
 mod op_profile;

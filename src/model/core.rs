@@ -3902,7 +3902,7 @@ impl Model {
                         _ => {
                             let logits = self.mm(ctx, head, x)?;
                             let logits = arch.logits(ctx, logits);
-                            let argmax = crate::model::cluster_select::argmax_of(ctx, logits, w);
+                            let argmax = arch.head_argmax(ctx, logits, w);
                             (logits, argmax)
                         }
                     }

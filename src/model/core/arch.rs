@@ -457,6 +457,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         logits
     }
 
+    /// Each row's argmax of `logits` made with the head weight `w` on the core's head:
+    /// [`crate::model::cluster_select::argmax_of`] (the default); Gemma 4 takes Legion's split
+    /// argmax on a meta device with `--meta-argmax` (#1131).
+    fn head_argmax<'a>(&self, ctx: &'a Context, logits: Tensor<'a>, w: Tensor<'_>) -> Tensor<'a> {
+        crate::model::cluster_select::argmax_of(ctx, logits, w)
+    }
+
     /// `Some(c)` when [`Self::logits`] is exactly the soft-cap `c · tanh(logits / c)` built as
     /// `scale(tanh(scale(logits, 1 / c)), c)` (`c` 0: the logits as they are), so the BF16 head
     /// of verify steps may run on [`crate::model::core::head_mm`]; `None` (the default) keeps

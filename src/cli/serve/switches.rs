@@ -1407,6 +1407,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// The same graphs and memory, so the same output. Off by default.
     #[arg(long, help_heading = HEADING)]
     meta_co_init: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the greedy picks of
+    /// the verify step and of the MTP draft passes as Legion's split argmax (each row over up to
+    /// 64 blocks, then joined in order) instead of ggml's one block a row (#1131). The same
+    /// picks, ties included, so the same output. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    meta_argmax: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the post-attention
+    /// and post-FFN norms of steps of up to 64 rows (decode, verify, short prompts) with their
+    /// residual add as one Legion kernel that spreads each row over several blocks, instead of
+    /// ggml's fused norm on one block a row (#1131). Every block sums the row in ggml's order, so
+    /// the same bits. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    meta_norm_add: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -1993,6 +2006,8 @@ impl SwitchArgs {
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
             meta_co_init: self.meta_co_init.then_some(true),
+            meta_argmax: self.meta_argmax.then_some(true),
+            meta_norm_add: self.meta_norm_add.then_some(true),
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
             mtp_moe_fused_rows: self.mtp_moe_fused_rows,

@@ -25,6 +25,7 @@
 //! flash attention off.
 
 mod assistant;
+pub mod meta_ops;
 mod parts;
 pub mod tiny;
 
@@ -514,6 +515,11 @@ impl Arch for Gemma4Params {
         Some(self.softcap.max(0.0))
     }
 
+    /// On a meta device with `--meta-argmax`: Legion's split argmax ([`meta_ops`], #1131).
+    fn head_argmax<'a>(&self, ctx: &'a Context, logits: Tensor<'a>, w: Tensor<'_>) -> Tensor<'a> {
+        meta_ops::argmax_of(ctx, logits, w)
+    }
+
     /// The final logit soft-cap, `c · tanh(logits / c)`, if the model has one.
     fn logits<'a>(&self, ctx: &'a Context, logits: Tensor<'a>) -> Tensor<'a> {
         match self.softcap {
@@ -643,6 +649,17 @@ impl Model {
         let norm = |t: Tensor<'a>, il: usize, name: &str| -> Result<Tensor<'a>, ModelError> {
             Ok(ctx.mul(ctx.rms_norm(t, eps), self.lw(il, name)?))
         };
+        // `add(norm(t), res)` as one Legion op on a meta device (`--meta-norm-add`, #1131); `None`
+        // keeps ggml's nodes (and with them a tap of the norm).
+        let norm_add = |t: Tensor<'a>,
+                        il: usize,
+                        name: &str,
+                        res: Tensor<'a>|
+         -> Result<Option<Tensor<'a>>, ModelError> {
+            let w = self.lw(il, name)?;
+            Ok((!tap.on && meta_ops::takes_norm_add(t, w, res))
+                .then(|| meta_ops::norm_add(ctx, t, w, res, eps)))
+        };
         // With `--head-rope-fused`: the positions as one view for every layer's RoPE, in the
         // graph ahead of the layers (else each RoPE makes its own, [`Model::gemma4_rope`]).
         let pos = HEAD_ROPE_FUSED.load(Ordering::Relaxed).then(|| {
@@ -660,9 +677,14 @@ impl Model {
             tap.tap("attn_norm", il, h);
             let pre = (x, self.lw(il, "attn_norm.weight")?, eps);
             let o = self.gemma4_attention(pass, il, h, pre, pos)?;
-            let o = norm(o, il, "post_attention_norm.weight")?;
-            tap.tap("attn_post_norm", il, o);
-            let attn_out = ctx.add(o, x);
+            let attn_out = match norm_add(o, il, "post_attention_norm.weight", x)? {
+                Some(t) => t,
+                None => {
+                    let o = norm(o, il, "post_attention_norm.weight")?;
+                    tap.tap("attn_post_norm", il, o);
+                    ctx.add(o, x)
+                }
+            };
             tap.tap("attn_out", il, attn_out);
 
             let ffn = if self.w(&format!("blk.{il}.ffn_gate_inp.weight")).is_ok() {
@@ -684,9 +706,14 @@ impl Model {
                 };
                 self.tp_sum_ahead(ctx, down, n, &next, false)
             };
-            let ffn = norm(ffn, il, "post_ffw_norm.weight")?;
-            tap.tap("ffn_post_norm", il, ffn);
-            let mut cur = ctx.add(ffn, attn_out);
+            let mut cur = match norm_add(ffn, il, "post_ffw_norm.weight", attn_out)? {
+                Some(t) => t,
+                None => {
+                    let ffn = norm(ffn, il, "post_ffw_norm.weight")?;
+                    tap.tap("ffn_post_norm", il, ffn);
+                    ctx.add(ffn, attn_out)
+                }
+            };
 
             if let Some(pl) = per_layer {
                 // Per-layer embedding: gate the residual, scale by this layer's input, project
