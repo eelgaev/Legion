@@ -80,11 +80,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// same order, so the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_ahead: bool,
-    /// CUDA, compute capability 12.x, gated DeltaNet layers of MoE models whose value heads leave
-    /// 8 or more SMs idle (Qwen4-35B-A3B on a GB10), prompt steps: the causal conv as its own pass over the qkv projection's rows, instead of the default, where
-    /// the delta rule's kernel runs the conv, its SiLU and the q and k norms from those rows
-    /// itself (the same arithmetic, so the same bits; one pass over the rows less). For
-    /// comparisons.
+    /// CUDA, compute capability 12.x, gated DeltaNet layers of MoE models (Qwen4-35B-A3B and
+    /// Qwen3.8-Flash-Next on a GB10), prompt steps: the causal conv as its own pass over the qkv
+    /// projection's rows, instead of the default, where the delta rule's kernel runs the conv,
+    /// its SiLU and the q and k norms from those rows itself (the same arithmetic, so the same
+    /// bits; one pass over the rows less). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_conv_fold: bool,
     /// CUDA, compute capability 12.x, gated DeltaNet layers, prompt steps with the conv folded
