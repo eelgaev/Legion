@@ -109,7 +109,7 @@ fn fits_takes_mul_mat_vec_f_shapes_only() {
         assert!(fits(w, x(n), 10), "{n} tokens");
     }
     // ggml runs 4 tokens on mul_mat_f<float>, other bits.
-    assert!(!fits(w, x(MAX_TOKENS + 1), 10));
+    assert!(!fits_up_to(w, x(MAX_TOKENS + 1), 10, MAX_TOKENS));
     // top k of the experts there are
     assert!(!fits(w, x(1), 0));
     assert!(!fits(w, x(1), 513));
@@ -128,7 +128,7 @@ fn fits_takes_mul_mat_vec_f_shapes_only() {
     for n in 1..=MAX_TOKENS {
         assert!(fits(wb, x(n), 10), "BF16, {n} tokens");
     }
-    assert!(!fits(wb, x(MAX_TOKENS + 1), 10));
+    assert!(!fits_up_to(wb, x(MAX_TOKENS + 1), 10, MAX_TOKENS));
     assert!(!fits(
         ctx.new_tensor(types::BF16, &[63, 64]),
         ctx.new_tensor(types::F32, &[63, 1]),
@@ -282,4 +282,186 @@ fn side_stream_on_an_rtx_40_only() {
         assert!(!side_cc(Some(cc)), "cc {cc}");
     }
     assert!(!side_cc(None));
+}
+
+/// `f32_mv` on the CPU: plain F32 sums in row order, as ggml's CPU matmul of exact values.
+#[test]
+fn f32_mv_is_the_matmul_on_the_cpu() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    let (k_embd, m, n) = (64, 3, 6);
+    let ctx = Context::new(16, 64);
+    let w = ctx.new_tensor(types::F32, &[k_embd, m]).as_input();
+    let x = ctx.new_tensor(types::F32, &[k_embd, n]).as_input();
+    let out = f32_mv(&ctx, w, x).as_output();
+    let want = ctx.mul_mat(w, x).as_output();
+    let mut graph = ctx.new_graph(16);
+    graph.expand(out);
+    graph.expand(want);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let wv: Vec<f32> = noise((k_embd * m) as usize, 31)
+        .iter()
+        .map(|v| (v * 8.0).round())
+        .collect();
+    let xv: Vec<f32> = noise((k_embd * n) as usize, 32)
+        .iter()
+        .map(|v| (v * 4.0).round() / 2.0)
+        .collect();
+    w.set_f32(&wv);
+    x.set_f32(&xv);
+    backend.compute(&graph).unwrap();
+    assert_eq!(out.to_f32(), want.to_f32());
+}
+
+/// Up to 8 tokens with `--exact-f32-rows`, 3 without; `f32_mv` only from 4 tokens on and only
+/// with it (never without CUDA).
+#[test]
+fn exact_rows_widen_the_op_to_8_tokens() {
+    let ctx = Context::new(16, 16);
+    let w = ctx.new_tensor(types::F32, &[2048, 256]);
+    let g = ctx.new_tensor(types::F32, &[2048, 1]);
+    let x = |n: i64| ctx.new_tensor(types::F32, &[2048, n]);
+    for n in 1..=EXACT_MAX_TOKENS {
+        assert!(fits_up_to(w, x(n), 8, EXACT_MAX_TOKENS), "{n} tokens");
+        assert_eq!(fits_up_to(w, x(n), 8, MAX_TOKENS), n <= MAX_TOKENS);
+    }
+    assert!(!fits_up_to(w, x(9), 8, EXACT_MAX_TOKENS));
+    assert!(!fits_up_to(w, x(9), 8, 64));
+    if !cfg!(feature = "cuda") {
+        assert!(!exact_rows());
+        assert_eq!(max_tokens(), MAX_TOKENS);
+        assert!(!f32_mv_takes(g, x(4)));
+    }
+    assert!(exact_cc(Some(89)));
+    for cc in [70, 75, 80, 86, 90, 100, 121] {
+        assert!(!exact_cc(Some(cc)), "cc {cc}");
+    }
+    assert!(!exact_cc(None));
+}
+
+/// Columns of an `n`-token step that differ from the same token's 1-token step, by output bits:
+/// `mul_mat(w, x)` on ggml (`ours` false) or the op's matvec (`f32_mv` / `router_mv` logits, F32
+/// weights only), for a `ty` weight of `m` rows over `k` values.
+#[cfg(feature = "cuda")]
+fn row_count_diffs(
+    backend: &mut Backend,
+    ty: crate::ggml::ffi::ggml_type,
+    k: i64,
+    m: i64,
+    n: i64,
+    ours: bool,
+) -> usize {
+    let ctx = Context::new(64, 64);
+    let w = ctx.new_tensor(ty, &[k, m]).as_input();
+    let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+    let ones: Vec<_> = (0..n)
+        .map(|_| ctx.new_tensor(types::F32, &[k, 1]).as_input())
+        .collect();
+    let mm = |x| {
+        if ours && x_tokens(x) > MAX_TOKENS {
+            f32_mv(&ctx, w, x)
+        } else {
+            // ggml's matmul (with `ours`, one to three tokens: mul_mat_vec_f, the op's bits).
+            ctx.mul_mat(w, x)
+        }
+    };
+    let all = mm(x).as_output();
+    let each: Vec<_> = ones.iter().map(|&o| mm(o).as_output()).collect();
+    let mut graph = ctx.new_graph(64);
+    graph.expand(all);
+    for &e in &each {
+        graph.expand(e);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let wv: Vec<f32> = noise((k * m) as usize, 41)
+        .iter()
+        .map(|v| v * 0.05)
+        .collect();
+    if ty == types::F32 {
+        w.set_f32(&wv);
+    } else {
+        w.set_bytes(&crate::ggml::quantize(ty, &wv, k as usize));
+    }
+    let xv = noise((k * n) as usize, 42);
+    x.set_f32(&xv);
+    for (j, o) in ones.iter().enumerate() {
+        o.set_f32(&xv[j * k as usize..(j + 1) * k as usize]);
+    }
+    backend.compute(&graph).unwrap();
+    let a: Vec<u32> = all.to_f32().iter().map(|f| f.to_bits()).collect();
+    (0..n as usize)
+        .filter(|&j| {
+            let e: Vec<u32> = each[j].to_f32().iter().map(|f| f.to_bits()).collect();
+            a[j * m as usize..(j + 1) * m as usize] != e[..]
+        })
+        .count()
+}
+
+/// Tokens of a matmul input `x` (`[k, n]`).
+#[cfg(feature = "cuda")]
+fn x_tokens(x: Tensor<'_>) -> i64 {
+    x.ne()[1]
+}
+
+/// #1371: which matmuls give a token of an `n`-token step (a verify step of `n` rows) other bits
+/// than its 1-token step, on this GPU. Prints ggml's table (F32: `mul_mat_vec_f` up to 3 tokens,
+/// then `mul_mat_f` / cuBLAS; the quants: MMVQ's warps per row change from 4 to 2 at 5 tokens on
+/// compute capability 8.0+ and 7.0-7.5), and checks the op's matvec keeps a 1-token step's bits
+/// at 4-8 tokens. Run with `--nocapture` for the table.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rows_of_4_to_8_keep_one_token_bits() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (name, ty, k, m) in [
+        ("F32 router 2048 x 256", types::F32, 2048, 256),
+        ("F32 gate 2048 x 1", types::F32, 2048, 1),
+        ("Q8_0 2048 x 512", types::Q8_0, 2048, 512),
+        ("Q5_K 2048 x 512", types::Q5_K, 2048, 512),
+        ("Q6_K 512 x 2048", types::Q6_K, 512, 2048),
+    ] {
+        let diffs: Vec<String> = (1..=EXACT_MAX_TOKENS)
+            .map(|n| format!("{n}:{}", row_count_diffs(&mut gpu, ty, k, m, n, false)))
+            .collect();
+        eprintln!(
+            "ggml {name}: tokens:columns off 1-token bits {}",
+            diffs.join(" ")
+        );
+    }
+    if !device_supported() {
+        return;
+    }
+    set_exact_rows(true);
+    for (k, m) in [(2048, 256), (2048, 1), (2560, 512), (96, 33)] {
+        for n in 1..=EXACT_MAX_TOKENS {
+            let off = row_count_diffs(&mut gpu, types::F32, k, m, n, true);
+            assert_eq!(off, 0, "f32_mv {k} x {m}, {n} tokens");
+        }
+    }
+    // The router op at 4-8 tokens: token 0's logits, ids and weights as its 1-token step's
+    // (`case`'s x is one noise stream, so token 0 is the same input at every step size; the
+    // other tokens' sums are the same code on their own inputs, checked above).
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    for (k_embd, n_expert, kk) in [(2048, 256, 8), (2560, 512, 10)] {
+        let c1 = case(&mut gpu, k_embd, n_expert, kk, 1, false);
+        let e = n_expert as usize;
+        for n in 4..=EXACT_MAX_TOKENS {
+            let c = case(&mut gpu, k_embd, n_expert, kk, n, false);
+            assert_eq!(bits(&c.logits[..e]), bits(&c1.logits), "{n} tokens: logits");
+            assert_eq!(c.ids[..kk as usize], c1.ids[..], "{n} tokens: ids");
+            assert_eq!(
+                bits(&c.w[..kk as usize]),
+                bits(&c1.w),
+                "{n} tokens: weights"
+            );
+        }
+    }
+    set_exact_rows(false);
 }

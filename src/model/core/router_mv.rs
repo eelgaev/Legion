@@ -58,6 +58,53 @@ static ROUTER_MV: ExternalOp = ExternalOp {
 /// GPUs (from 4 on it runs `mul_mat_f<float>`).
 pub const MAX_TOKENS: i64 = 3;
 
+/// Most tokens the op and [`f32_mv`] take with [`exact_rows`] (#1371): the kernel sums each
+/// token's logits on their own in a 1-token step's order, so steps of 4-8 tokens (MTP and DFlash
+/// verify steps of 4-8 rows, 4-8 sequences decoding) get a 1-token step's bits, where ggml-cuda
+/// runs `mul_mat_f<float>` (TF32 tensor cores) or cuBLAS and rounds otherwise.
+pub const EXACT_MAX_TOKENS: i64 = 8;
+
+/// Whether steps of 4 to [`EXACT_MAX_TOKENS`] tokens take the op ([`set_exact_rows`]):
+/// [`EXACT_AUTO`], or forced on or off.
+static EXACT: AtomicU8 = AtomicU8::new(EXACT_AUTO);
+const EXACT_AUTO: u8 = 0;
+const EXACT_ON: u8 = 1;
+const EXACT_OFF: u8 = 2;
+
+/// Forces whether graphs built from now on compute the F32 matmuls of steps of 4 to
+/// [`EXACT_MAX_TOKENS`] tokens (a MoE layer's router and its shared expert's gate) with a
+/// 1-token step's bits (`legion serve --exact-f32-rows` / `--no-exact-f32-rows`, #1371): the
+/// router on the op, the gate on [`f32_mv`]. Automatic (unforced): on an RTX 40 ([`exact_cc`]).
+pub fn set_exact_rows(on: bool) {
+    EXACT.store(if on { EXACT_ON } else { EXACT_OFF }, Ordering::Relaxed);
+}
+
+/// Whether a GPU of compute capability `cc` takes [`set_exact_rows`] unless forced: an RTX 40
+/// (8.9), where it was measured (#1371).
+pub fn exact_cc(cc: Option<i32>) -> bool {
+    cc == Some(89)
+}
+
+/// Whether graphs built now take steps of 4 to [`EXACT_MAX_TOKENS`] tokens on the op and
+/// [`f32_mv`] ([`set_exact_rows`]).
+pub fn exact_rows() -> bool {
+    match EXACT.load(Ordering::Relaxed) {
+        EXACT_ON => true,
+        EXACT_OFF => false,
+        _ => cfg!(feature = "cuda") && exact_cc(crate::model::dense_mv::compute_capability()),
+    }
+}
+
+/// Most tokens a step that takes the op has now: [`EXACT_MAX_TOKENS`] with [`exact_rows`],
+/// else [`MAX_TOKENS`].
+pub fn max_tokens() -> i64 {
+    if exact_rows() {
+        EXACT_MAX_TOKENS
+    } else {
+        MAX_TOKENS
+    }
+}
+
 /// Completion counters of the CUDA kernel (`SLOTS` in `router_mv.cu`): one per layer.
 pub const SLOTS: usize = 1024;
 
@@ -139,10 +186,24 @@ pub fn takes(w: Tensor<'_>, x: Tensor<'_>, k: i64, il: usize) -> bool {
 /// Whether the op computes these as ggml-cuda's `mul_mat_vec_f` and the fused router would:
 /// an F32 matrix `w` (`[k_embd, n_expert]`, `k_embd` even, rows contiguous and 8-byte aligned,
 /// at most [`super::fused::ROUTER_MAX_EXPERTS`] of them) and an F32 `x` (`[k_embd, n]`, values
-/// contiguous, columns 8-byte aligned) of 1 to [`MAX_TOKENS`] tokens, `1 <= k <= n_expert`.
+/// contiguous, columns 8-byte aligned) of 1 to [`max_tokens`] tokens, `1 <= k <= n_expert`.
 /// Or a BF16 `w` (rows 4-byte aligned): the BF16 copy of an F32 router whose values are all
 /// exact in BF16 ([`super::router_bf16`]), which the op widens back to those F32 values.
 pub fn fits(w: Tensor<'_>, x: Tensor<'_>, k: i64) -> bool {
+    fits_up_to(w, x, k, max_tokens())
+}
+
+/// [`fits`] for steps of at most `max_n` tokens (at most [`EXACT_MAX_TOKENS`]).
+pub(crate) fn fits_up_to(w: Tensor<'_>, x: Tensor<'_>, k: i64, max_n: i64) -> bool {
+    let n_expert = w.ne()[1];
+    n_expert <= super::fused::ROUTER_MAX_EXPERTS
+        && (1..=n_expert).contains(&k)
+        && mv_shapes(w, x, max_n.min(EXACT_MAX_TOKENS))
+}
+
+/// Whether the kernel's matvec takes `w` (F32, or the BF16 copy of [`fits`]) and `x` of 1 to
+/// `max_n` tokens.
+fn mv_shapes(w: Tensor<'_>, x: Tensor<'_>, max_n: i64) -> bool {
     let [k_embd, n_expert, w2, w3] = w.ne();
     let [xk, n, x2, x3] = x.ne();
     let (wnb, xnb) = (w.nb(), x.nb());
@@ -158,13 +219,51 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>, k: i64) -> bool {
         && x3 == 1
         && xk == k_embd
         && k_embd % 2 == 0
-        && n_expert <= super::fused::ROUTER_MAX_EXPERTS
-        && (1..=n_expert).contains(&k)
+        && n_expert >= 1
+        && n_expert <= i64::from(i32::MAX)
         && wnb[0] == elem
         && wnb[1..].iter().all(|b| b % (2 * elem) == 0)
         && xnb[0] == 4
         && xnb[1] % 8 == 0
-        && (1..=MAX_TOKENS).contains(&n)
+        && (1..=max_n).contains(&n)
+}
+
+/// A plain F32 matmul `w @ x` on the op's kernel, without the selection (#1371): `w` F32
+/// `[k_embd, m]`, `x` F32 `[k_embd, n]` of 4 to [`EXACT_MAX_TOKENS`] tokens, each output summed
+/// as ggml-cuda's `mul_mat_vec_f` sums a 1-token step's. A MoE layer's shared-expert gate
+/// (`ffn_gate_inp_shexp`, one row) in such steps under [`exact_rows`], where ggml-cuda runs
+/// cuBLAS. Whether it takes them: [`f32_mv_takes`].
+static F32_MV: ExternalOp = ExternalOp {
+    name: "f32_mv",
+    cpu: cpu_logits,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_f32_mv),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// Whether [`f32_mv`] takes `w @ x`: [`exact_rows`] on, a CUDA build on a GPU that runs the op,
+/// the F32 weight in its memory, 4 to [`EXACT_MAX_TOKENS`] tokens (fewer stay on ggml's
+/// `mul_mat_vec_f`, which has these bits).
+pub fn f32_mv_takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    ON.load(Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && exact_rows()
+        && w.ty() == types::F32
+        && !w.is_host()
+        && !w.is_meta()
+        && x.ne()[1] > MAX_TOKENS
+        && mv_shapes(w, x, EXACT_MAX_TOKENS)
+        && device_supported()
+}
+
+/// `w @ x` (F32 `[m, n]`) on the op's kernel without the selection ([`F32_MV`]).
+pub fn f32_mv<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    assert!(
+        w.ty() == types::F32 && mv_shapes(w, x, EXACT_MAX_TOKENS),
+        "f32_mv: shapes"
+    );
+    ctx.external(&F32_MV, types::F32, [w.ne()[1], x.ne()[1], 1, 1], &[w, x])
 }
 
 /// A value of row `e` of the router weight `w` (F32, or the BF16 copy [`fits`] takes) at `c`.
@@ -398,6 +497,37 @@ unsafe fn cuda_router_mv(
             super::l2_prefetch::on_side(stream, launch)
         } else {
             launch(stream)
+        }
+    }
+}
+
+/// [`f32_mv`] on CUDA: the kernel with `k` = 0 (the logits only, no completion counter).
+#[cfg(feature = "cuda")]
+unsafe fn cuda_f32_mv(
+    dst: &ffi::ggml_tensor,
+    stream: *mut std::os::raw::c_void,
+) -> Result<(), String> {
+    // SAFETY: the node of `f32_mv` (sources: w, x), device tensors of the stream's device.
+    unsafe {
+        let (w, x) = (&*dst.src[0], &*dst.src[1]);
+        let p = RouterMv {
+            w: w.data as *const f32,
+            w_ld: (w.nb[1] / 4) as i64,
+            x: x.data as *const f32,
+            x_ld: (x.nb[1] / 4) as i64,
+            logits: dst.data as *mut f32,
+            ids: std::ptr::null_mut(),
+            wts: std::ptr::null_mut(),
+            k_embd: w.ne[0] as i32,
+            n_expert: w.ne[1] as i32,
+            k: 0,
+            n_tok: x.ne[1] as i32,
+            slot: 0,
+            wb: 0,
+        };
+        match legion_router_mv_launch(&p, stream) {
+            0 => Ok(()),
+            e => Err(format!("f32_mv: error {e}")),
         }
     }
 }
