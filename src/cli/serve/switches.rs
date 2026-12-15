@@ -1148,12 +1148,13 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, hide = true, conflicts_with = "q8_mmq_ggml")]
     q8_mmq: bool,
     /// Q8_0 matmuls of 9-255 tokens (multi-sequence decode, MTP verify) on compute capability
-    /// 12.x GPUs (GB10; no effect elsewhere) inside stage graphs: all on ggml's MMQ (quantize,
-    /// tiles, stream-k fixup: three launches), instead of the shapes Legion's op runs faster
-    /// (the default since #858: ggml's own tile code on ggml's grid, the split tiles' pieces
-    /// added in ggml's fixup order, the input quantized once for the matmuls that read it;
-    /// today a 10240-value weight of 320 rows at 9-16 tokens, `legion q8-mmq-check`) on the
-    /// op. The same output either way; for comparisons.
+    /// 12.x GPUs (GB10) and V100s (no effect elsewhere) inside stage graphs: all on ggml's MMQ
+    /// (quantize, tiles, stream-k fixup: three launches), instead of the shapes Legion's op runs
+    /// faster (the default since #858: ggml's own tile code on ggml's grid, the split tiles'
+    /// pieces added in ggml's fixup order, the input quantized once for the matmuls that read
+    /// it; today on a GB10 a 10240-value weight of 320 rows at 9-16 tokens, on a V100 weights of
+    /// up to 640 rows at 9-16 tokens, `legion q8-mmq-check`) on the op. The same output either
+    /// way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q8_mmq_ggml: bool,
     /// Q8_0 matmuls on Legion's op (see --q8-mmq-ggml): run the op's matmul on Legion's
