@@ -8,6 +8,10 @@ use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::nvfp4_mm::bf16_bits;
 use crate::model::qwen4::hc_norm;
 
+/// Held by every test that forces the pipeline (`FORCE_PIPE` is process-wide), so a parallel
+/// test can't overwrite it between a store and the load that checks it.
+static PIPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Deterministic values in [-1, 1).
 fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -210,6 +214,7 @@ fn token_tile_by_step_size() {
 /// Forcing a pipeline and going back to the default (#1392).
 #[test]
 fn pipeline_forced_and_back() {
+    let _pipe = PIPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!((0..PIPES).contains(&DEFAULT_PIPE));
     for p in 0..PIPES {
         force_pipe(p);
@@ -295,6 +300,7 @@ fn shapes_the_kernel_takes() {
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_rebuilt_down_reads_xnb() {
+    let _pipe = PIPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))

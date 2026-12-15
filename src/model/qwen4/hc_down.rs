@@ -63,8 +63,8 @@ static FORCE_NT: AtomicI32 = AtomicI32::new(0);
 /// `__syncthreads`), two weights and two streams stages, where that fits in 99 KiB (else as 2);
 /// 2: steps of 32, three weights stages and three streams stages of two steps (128 bytes of
 /// each token row; two stages where three do not fit). The same products in the same order in
-/// each: the same bits. Pipelines 1 and 2 need `k` a multiple of [`K_ALIGN`]; other shapes
-/// take 0.
+/// each: the same bits. Pipelines 1 and 2 need `k` a multiple of [`K_ALIGN`] and each stream a
+/// multiple of 64 values (no stage spans two streams' scales); other shapes take 0.
 pub const PIPES: i32 = 3;
 
 /// The `k` multiple pipelines 1 and 2 take (4 steps of [`BK`]).
@@ -551,7 +551,9 @@ mod cuda {
             };
             let sms = crate::hw::per_device::current().map_or(0, crate::hw::per_device::sm_count);
             let nt = super::pick_nt(n, i64::from(sms));
-            let pipe = if k % super::K_ALIGN == 0 {
+            // Pipelines 1 and 2 stage 64 k values a step or a streams stage, which must not span
+            // two streams (each stream has its own scale): e a multiple of 64 too.
+            let pipe = if k % super::K_ALIGN == 0 && e % (2 * BK) == 0 {
                 super::pipe()
             } else {
                 0
