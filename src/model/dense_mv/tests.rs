@@ -588,3 +588,13 @@ fn qwen4_35b_wide_chain_orders() {
         assert!(!wide_chain_bitwise(4096, 2048, n), "out proj at {n}");
     }
 }
+
+/// The bitwise wide chains follow ggml's cuBLAS compute type: only its BF16 default.
+#[test]
+fn wide_chain_needs_cublas_bf16_compute() {
+    assert!(cublas_type_bf16(None));
+    assert!(cublas_type_bf16(Some("auto")));
+    assert!(cublas_type_bf16(Some("BF16")));
+    assert!(!cublas_type_bf16(Some("f32")));
+    assert!(!cublas_type_bf16(Some("f16")));
+}

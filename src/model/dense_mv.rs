@@ -373,6 +373,27 @@ pub fn takes_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && !w.is_meta()
         && device_supported()
         && (mode == WIDE_ALL || compute_capability() == Some(WIDE_CHAIN_CC))
+        && (mode == WIDE_ALL || cublas_computes_bf16())
+}
+
+/// Whether ggml-cuda's cuBLAS computes BF16 matmuls in BF16, the compute type
+/// [`WIDE_CHAIN_BITWISE`] was matched against: `GGML_CUDA_CUBLAS_COMPUTE_TYPE` unset, `auto` or
+/// `bf16` (read once). Set to F32 or F16, cuBLAS's bits differ from the chain's, so its shapes
+/// stay on cuBLAS.
+fn cublas_computes_bf16() -> bool {
+    static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BF16.get_or_init(|| {
+        cublas_type_bf16(
+            std::env::var("GGML_CUDA_CUBLAS_COMPUTE_TYPE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// [`cublas_computes_bf16`] for the variable's value `v`.
+fn cublas_type_bf16(v: Option<&str>) -> bool {
+    v.is_none_or(|v| matches!(v.to_lowercase().as_str(), "auto" | "bf16"))
 }
 
 /// The current device's compute capability (10 * major + minor), read once per device; `None`
