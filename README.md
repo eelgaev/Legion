@@ -340,8 +340,9 @@ drafts accepted). Legion 2026-12-15 (main `1e65d154`, the mean of two servers ea
 the drafter scores its drafts with a 4-bit copy of the BF16 output head and keeps drafting past 8 users where the
 depth policy finds it pays (#1373, qwen4exp targets' defaults). Mean accepted length 3.3 at 1 user (up to 7
 drafts), 2.0-2.1 at 4 and 16 users. Greedy text differs from the row without drafting after 200-250 characters (the verify
-steps round differently) and is the same with the adaptive depth, and (measured before #1373) `--deterministic` and
-`--deterministic --spec-k 3`. vLLM cannot run this drafter for this model yet.
+steps round differently). With the adaptive depth it can also differ from run to run, since the depth follows measured
+step times (2026-12-15: one of three servers differed on one of the three chats); `--deterministic` fixes the depth at
+`--spec-k` and the text repeats. vLLM cannot run this drafter for this model yet.
 
 Measured 2026-10-20 to 2026-12-11. Each new speed record is added here.
 
