@@ -25,7 +25,7 @@ use crate::model::core::{
     GroupShape, Hparams, KvPool, Model, ModelError, MtpGraph, Pass, StatePool,
 };
 
-use super::Gemma4Params;
+use super::{Gemma4Params, meta_ops};
 
 /// The assistant's shapes.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +186,7 @@ impl Model {
             exclusive: !hp.arch.mtp_sees_own_position(),
             split: None,
             mtp: false,
+            final_norm: Default::default(),
         };
         // It writes no cache: keep the cell inputs in the graph so they get memory.
         pass.graph.borrow_mut().expand(inputs.cells);
@@ -196,6 +197,23 @@ impl Model {
         let norm = |t: Tensor<'a>, name: &str| -> Result<Tensor<'a>, ModelError> {
             Ok(ctx.mul(ctx.rms_norm(t, eps), self.aw(name)?))
         };
+        // `r = add(norm(t), res) [* s]` and `h = mul(rms_norm(r), w2)` (the norm that reads the
+        // new residual next): one Legion op on a meta device with `--meta-norm-add` (#1131,
+        // [`super::meta_ops::norm_add_norm`], the same bits), else ggml's nodes.
+        let norm_add_norm = |t: Tensor<'a>,
+                             name: &str,
+                             res: Tensor<'a>,
+                             s: Option<Tensor<'a>>,
+                             w2: Tensor<'a>|
+         -> Result<(Tensor<'a>, Tensor<'a>), ModelError> {
+            let w = self.aw(name)?;
+            if meta_ops::takes_norm_add(t, w, res) && meta_ops::takes_norm_add_norm(t, s, w2) {
+                return Ok(meta_ops::norm_add_norm(ctx, t, w, res, s, w2, eps));
+            }
+            let r = ctx.add(ctx.mul(ctx.rms_norm(t, eps), w), res);
+            let r = s.map_or(r, |s| ctx.mul(r, s));
+            Ok((r, ctx.mul(ctx.rms_norm(r, eps), w2)))
+        };
         // The target's embedding of the token, next to the residual.
         let x = self.gemma4_embed(
             ctx,
@@ -204,12 +222,18 @@ impl Model {
         let xh = ctx.concat(x, h, 0);
         let mut cur = ctx.mul_mat(self.aw("nextn.pre_projection.weight")?, xh);
         let pos = ctx.view_1d(pass.pos, n, 0);
+        // The norm of `cur` the next layer's attention (or the final norm) reads, made by the
+        // layer before.
+        let mut normed: Option<Tensor<'a>> = None;
         for il in 0..a.n_layer {
             let blk = |s: &str| format!("blk.{il}.{s}");
             let swa = a.swa[il];
             let kv_layer = if swa { hp.n_layer - 2 } else { hp.n_layer - 1 };
             let (d, _) = hp.kv_dims(kv_layer);
-            let x = norm(cur, &blk("attn_norm.weight"))?;
+            let x = match normed.take() {
+                Some(h) => h,
+                None => norm(cur, &blk("attn_norm.weight"))?,
+            };
             let q = ctx.mul_mat(self.aw(&blk("attn_q.weight"))?, x);
             let q = ctx.reshape_3d(q, d, a.n_head, n);
             let q = norm(q, &blk("attn_q_norm.weight"))?;
@@ -240,22 +264,38 @@ impl Model {
             // Over machines (#619) each rank has its share of the heads and FFN rows: the
             // projections back to the residual are partial sums (no-ops otherwise).
             let o = self.tp_sum(ctx, ctx.mul_mat(self.aw(&blk("attn_output.weight"))?, o));
-            let o = norm(o, &blk("post_attention_norm.weight"))?;
-            let attn_out = ctx.add(o, cur);
-            let f = norm(attn_out, &blk("ffn_norm.weight"))?;
+            let (attn_out, f) = norm_add_norm(
+                o,
+                &blk("post_attention_norm.weight"),
+                cur,
+                None,
+                self.aw(&blk("ffn_norm.weight"))?,
+            )?;
             let up = ctx.mul_mat(self.aw(&blk("ffn_up.weight"))?, f);
             let gate = ctx.mul_mat(self.aw(&blk("ffn_gate.weight"))?, f);
             let f = self.tp_sum(
                 ctx,
                 ctx.mul_mat(self.aw(&blk("ffn_down.weight"))?, ctx.geglu_split(gate, up)),
             );
-            let f = norm(f, &blk("post_ffw_norm.weight"))?;
-            cur = ctx.mul(
-                ctx.add(f, attn_out),
-                self.aw(&blk("layer_output_scale.weight"))?,
-            );
+            let next = if il + 1 < a.n_layer {
+                format!("blk.{}.attn_norm.weight", il + 1)
+            } else {
+                "output_norm.weight".into()
+            };
+            let (r, h) = norm_add_norm(
+                f,
+                &blk("post_ffw_norm.weight"),
+                attn_out,
+                Some(self.aw(&blk("layer_output_scale.weight"))?),
+                self.aw(&next)?,
+            )?;
+            cur = r;
+            normed = Some(h);
         }
-        let cur = norm(cur, "output_norm.weight")?;
+        let cur = match normed {
+            Some(h) => h,
+            None => norm(cur, "output_norm.weight")?,
+        };
 
         let mut graph = pass.graph.into_inner();
         if n_out == 0 {

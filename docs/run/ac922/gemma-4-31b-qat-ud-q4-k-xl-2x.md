@@ -41,7 +41,8 @@ The README row is the MTP command.
 
 - `--meta-argmax --meta-norm-add` run the greedy picks and the norms of steps of up to 64 rows (decode, verify,
   short prompts) as Legion kernels that spread each row over many blocks, instead of ggml's one block a row: each
-  post-norm with its residual add and the pre-norm that follows it in one kernel. Same output.
+  post-norm with its residual add and the pre-norm (or final norm) that follows it in one kernel, in the MTP
+  assistant's draft passes too. Same output.
 
 - `--max-seqs 16 --ctx-size 262144` gives each of the 16 sequences its own context of up to 262,144 tokens.
   That is 4,194,304 tokens of KV cache in all.

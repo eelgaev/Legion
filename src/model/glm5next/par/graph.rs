@@ -83,6 +83,7 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: false,
+            final_norm: Default::default(),
         };
         let e = hp.n_embd;
         // The exchanges take contiguous tensors: a copy only where one is not.

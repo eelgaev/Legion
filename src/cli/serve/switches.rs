@@ -1417,9 +1417,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// and post-FFN norms of steps of up to 64 rows (decode, verify, short prompts) with their
     /// residual add as one Legion kernel that spreads each row over several blocks, instead of
     /// ggml's fused norm on one block a row (#1131). The norm that reads the new residual next
-    /// (the FFN's pre-norm, or the next layer's attention pre-norm behind the layer scale) runs
-    /// in the same kernel. Every block sums each row in ggml's order, so the same bits. Off by
-    /// default.
+    /// (the FFN's pre-norm, the next layer's attention pre-norm behind the layer scale, or the
+    /// final norm) runs in the same kernel; the MTP assistant's layers too. Every block sums each
+    /// row in ggml's order, so the same bits. Off by default.
     #[arg(long, help_heading = HEADING)]
     meta_norm_add: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks

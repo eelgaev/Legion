@@ -73,6 +73,7 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: false,
+            final_norm: Default::default(),
         };
         let w = |name: &str| self.lw(il, name);
         let tok = ctx.reshape_2d(
