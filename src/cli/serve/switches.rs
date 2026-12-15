@@ -1408,7 +1408,7 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     meta_co_init: bool,
     /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the greedy picks of
-    /// the verify step and of the MTP draft passes as Legion's split argmax (each row over up to
+    /// the verify step and of the MTP draft passes as Legion's split argmax (each row over 32 to
     /// 64 blocks, then joined in order) instead of ggml's one block a row (#1131). The same
     /// picks, ties included, so the same output. Off by default.
     #[arg(long, help_heading = HEADING)]
@@ -1416,8 +1416,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the post-attention
     /// and post-FFN norms of steps of up to 64 rows (decode, verify, short prompts) with their
     /// residual add as one Legion kernel that spreads each row over several blocks, instead of
-    /// ggml's fused norm on one block a row (#1131). Every block sums the row in ggml's order, so
-    /// the same bits. Off by default.
+    /// ggml's fused norm on one block a row (#1131). The norm that reads the new residual next
+    /// (the FFN's pre-norm, or the next layer's attention pre-norm behind the layer scale) runs
+    /// in the same kernel. Every block sums each row in ggml's order, so the same bits. Off by
+    /// default.
     #[arg(long, help_heading = HEADING)]
     meta_norm_add: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
