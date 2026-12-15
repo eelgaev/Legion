@@ -344,7 +344,7 @@ steps round differently). With the adaptive depth it can also differ from run to
 step times (2026-12-15: one of three servers differed on one of the three chats); `--deterministic` fixes the depth at
 `--spec-k` and the text repeats. vLLM cannot run this drafter for this model yet.
 
-Measured 2026-10-20 to 2026-12-11. Each new speed record is added here.
+Measured 2026-10-20 to 2026-12-15. Each new speed record is added here.
 
 ## Roadmap
 
