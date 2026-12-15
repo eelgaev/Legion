@@ -29,7 +29,7 @@
 //! Taken where [`down_fits`]: CUDA, 1 to [`MAX_TOKENS`] tokens, Q8_0 weights in the memory of
 //! one GPU that is a GB10 (compute capability 12.1, ggml's GB10 mmvq table) or an RTX 40 (8.9,
 //! its generic table: 4 warps for one column; #1371) or a V100 (7.0, ggml's Turing table, the
-//! generic one for Q8_0; 1 to [`VOLTA_MAX_TOKENS`] tokens, where ggml runs Q8_0 on mmvq; #1369),
+//! generic one for Q8_0, which ggml runs on mmvq up to 8 columns there too; #1369, #1394),
 //! where they were measured (the weight's own device, [`on_taking_gpu`]). On by default there; `legion serve --hc-mv1-ggml` keeps ggml's
 //! matvecs ([`set_hc_mv1`]), and so does `--hc-chain-ggml`, which asks for ggml's scale and SiLU
 //! of the gate. The CPU
@@ -92,12 +92,9 @@ const GB10_CC: i32 = 121;
 const ADA_CC: i32 = 89;
 
 /// A V100's (Volta, sm_70; #1369): ggml's Turing mmvq table, whose Q8_0 warps and rows per CTA
-/// are the generic table's, and Q8_0 on mmvq up to [`VOLTA_MAX_TOKENS`] columns only.
+/// are the generic table's at every column count (`ggml_cuda_should_use_mmvq` keeps Q8_0 on mmvq
+/// up to 8 columns there, #1394).
 const VOLTA_CC: i32 = 70;
-
-/// Most columns ggml-cuda runs a Q8_0 matmul on mmvq on a V100 (`ggml_cuda_should_use_mmvq`:
-/// more go to MMQ, whose sums the ops do not have).
-pub const VOLTA_MAX_TOKENS: i64 = 3;
 
 /// Whether the ops run on compute capability `cc` by default: a GB10, an RTX 40 and a V100,
 /// where they were measured against ggml's bits.
@@ -105,17 +102,8 @@ pub fn cc_takes(cc: i32) -> bool {
     cc == GB10_CC || cc == ADA_CC || cc == VOLTA_CC
 }
 
-/// Most tokens a step the ops take on compute capability `cc`: as many as ggml-cuda runs a Q8_0
-/// matmul on mmvq there ([`VOLTA_MAX_TOKENS`] on a V100, else [`MAX_TOKENS`]).
-pub fn cc_max_tokens(cc: i32) -> i64 {
-    if cc == VOLTA_CC {
-        VOLTA_MAX_TOKENS
-    } else {
-        MAX_TOKENS
-    }
-}
-
-/// Whether the weight `w`'s GPU runs `n` columns on ggml's mmvq ([`cc_max_tokens`]).
+/// Whether the weight `w`'s GPU is known and `n` columns are a step the ops take (1 to
+/// [`MAX_TOKENS`], where ggml-cuda runs a Q8_0 matmul on mmvq on every GPU of [`cc_takes`]).
 fn takes_cols(w: Tensor<'_>, n: i64) -> bool {
     cols_by(
         w.cuda_device(),
@@ -126,8 +114,7 @@ fn takes_cols(w: Tensor<'_>, n: i64) -> bool {
 
 /// [`takes_cols`] of the device `dev` with the compute capabilities `cc_of` gives.
 fn cols_by(dev: Option<usize>, cc_of: impl FnOnce(usize) -> Option<i32>, n: i64) -> bool {
-    dev.and_then(cc_of)
-        .is_some_and(|cc| (1..=cc_max_tokens(cc)).contains(&n))
+    dev.and_then(cc_of).is_some() && (1..=MAX_TOKENS).contains(&n)
 }
 
 /// Whether graphs built from now on may take the ops (on by default).

@@ -123,18 +123,15 @@ fn taking_gpu_is_the_weights_device() {
     }
 }
 
-/// A V100 takes as many columns as ggml runs a Q8_0 matmul on mmvq there (3; MMQ above), the
-/// others up to [`MAX_TOKENS`]; the bound goes by the weight's own device.
+/// Every GPU the ops run on takes 1 to [`MAX_TOKENS`] columns (a V100 too: ggml runs Q8_0 on
+/// mmvq up to 8 columns there, #1394); the bound needs the weight's own device.
 #[test]
 fn columns_by_device() {
-    assert_eq!(cc_max_tokens(70), VOLTA_MAX_TOKENS);
-    assert_eq!(cc_max_tokens(89), MAX_TOKENS);
-    assert_eq!(cc_max_tokens(121), MAX_TOKENS);
     let cc = |d| crate::hw::per_device::test_cc(d).map(|(major, minor)| 10 * major + minor);
     for n in 1..=MAX_TOKENS {
         assert!(cols_by(Some(0), cc, n), "{n}");
         assert!(cols_by(Some(1), cc, n), "{n}");
-        assert_eq!(cols_by(Some(2), cc, n), n <= VOLTA_MAX_TOKENS, "{n}");
+        assert!(cols_by(Some(2), cc, n), "{n}");
     }
     assert!(!cols_by(Some(0), cc, 0));
     assert!(!cols_by(Some(0), cc, MAX_TOKENS + 1));

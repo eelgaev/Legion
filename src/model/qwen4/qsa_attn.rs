@@ -319,18 +319,150 @@ pub fn scores_exact<'a>(
     bias: Tensor<'a>,
     prompt: bool,
 ) -> Tensor<'a> {
+    scores_exact_rows(ctx, q, keys, cells, w, vis, bias, prompt, None)
+}
+
+/// [`scores_exact`]'s node; with `cand` (`k`, #1392) each row is followed by the top-k
+/// candidates' header and room ([`score_top_k`]).
+#[allow(clippy::too_many_arguments)]
+fn scores_exact_rows<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    keys: Tensor<'a>,
+    cells: Option<Tensor<'a>>,
+    w: Tensor<'a>,
+    vis: Tensor<'a>,
+    bias: Tensor<'a>,
+    prompt: bool,
+    cand: Option<i64>,
+) -> Tensor<'a> {
     let n_pool = cells.map_or(keys.ne()[2], |c| c.ne()[0]);
     let ng = q.ne()[2];
     let mut args = vec![q, keys, w, vis, bias];
     args.extend(cells);
     let mma = prompt && cells.is_some() && SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed);
+    let (row, cap, k) = match cand {
+        Some(k) => (cand_row(n_pool), CAND_CAP, k),
+        None => (n_pool, 0, 0),
+    };
     ctx.external_with(
         &SCORES_EXACT,
         types::F32,
-        [n_pool, ng, 1, 1],
+        [row, ng, 1, 1],
         &args,
-        &[cells.is_some() as i32, mma as i32],
+        &[cells.is_some() as i32, mma as i32, cap as i32, k as i32],
     )
+}
+
+/// Candidates a row of [`score_top_k`] holds at most (the CUDA kernels' `CAND_CAP`).
+const CAND_CAP: i64 = 2048;
+/// Pools [`score_top_k`]'s rows may list: at least the CUDA kernels' sample (`CAND_S`, 1024)
+/// and the fewest where it gains, at most their bitmaps' `CAND_MAX_N`.
+const CAND_MIN_N: i64 = 5120;
+const CAND_MAX_N: i64 = 131_072;
+
+/// Floats a row of [`score_top_k`]'s scores node takes: the scores, the candidates' header
+/// (from the scores rounded up to 4 floats: threshold key, count, 2 for the CUDA kernels'
+/// list of rows to fill), `CAND_CAP` keys and `CAND_CAP` indexes.
+fn cand_row(n_pool: i64) -> i64 {
+    (n_pool as usize).next_multiple_of(4) as i64 + 4 + 2 * CAND_CAP
+}
+
+/// Whether [`score_top_k`] stands in for [`scores_exact`] and [`top_k`] (on by default; `legion
+/// serve --qsa-topk-unfused` turns it off).
+static SCORE_TOPK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Lets [`score_top_k`] take a prompt chunk's scores and picks where it fits, for every model
+/// from now on.
+pub fn set_score_top_k(on: bool) {
+    SCORE_TOPK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`score_top_k`] takes the scores and the best `k` of `n_pool` pools read in place
+/// (`cells`): on ([`set_score_top_k`]), the own `top_k`, not the tensor-core scores, every CUDA
+/// device of compute capability 8.0 or newer (only those keep candidates; elsewhere the rows
+/// would cost room and launches for nothing) and a shape its kernels take (with the select after
+/// it, it gains from about 4096 pools on, 16K of context, and is on from 5120; below, the row's
+/// top-k is cheap and the sample and candidates cost more than they save).
+pub fn score_top_k_fit(n_pool: i64, k: i64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static DEVICES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    SCORE_TOPK.load(Relaxed)
+        && own_top_k()
+        && !SCORES_MMA.load(Relaxed)
+        && cand_shape(n_pool, k)
+        && *DEVICES.get_or_init(|| {
+            let n = crate::ggml::cuda_device_count();
+            n > 0
+                && (0..n).all(|d| {
+                    crate::hw::per_device::compute_capability(d).is_some_and(|cc| cc >= 80)
+                })
+        })
+}
+
+/// The shapes [`score_top_k`]'s kernels take.
+fn cand_shape(n_pool: i64, k: i64) -> bool {
+    (CAND_MIN_N..=CAND_MAX_N).contains(&n_pool) && (1..=CAND_CAP / 2).contains(&k)
+}
+
+/// [`scores_exact`] and [`top_k`] of its rows (#1392) for F16 keys read in place (`cells`), where
+/// [`score_top_k_fit`] holds: returns the scores (a view of F32 `[n_pool, tokens]`, rows
+/// further apart) and the picks (I32 `[k, tokens]`), the same bits as the two ops. On CUDA
+/// (sm_80+) the scores kernel also keeps each row's candidates: every entry at or above a
+/// threshold guessed from a sample of the row's pools; where at least `k` and at most
+/// `CAND_CAP` reach it, they hold the row's top `k`, so the top-k reads them (about `2 k`
+/// entries) instead of the row, and the row itself is never written but for the picks'
+/// scores, which the top-k writes from their keys (the select and the mask read no other
+/// entry). Other rows are scored again (the same FMA chains) and written whole for the top-k,
+/// and other devices write every row.
+#[allow(clippy::too_many_arguments)]
+pub fn score_top_k<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    keys: Tensor<'a>,
+    cells: Tensor<'a>,
+    w: Tensor<'a>,
+    vis: Tensor<'a>,
+    bias: Tensor<'a>,
+    k: i64,
+) -> (Tensor<'a>, Tensor<'a>) {
+    let (_, score, top) = score_top_k_rows(ctx, q, keys, cells, w, vis, bias, k);
+    (score, top)
+}
+
+/// [`score_top_k`], with the scores node itself first (F32 `[cand_row(n_pool), tokens]`: each
+/// row's scores, the candidates' header (threshold key, count: -1 where none were kept) and
+/// room), for `legion qsa-bench`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_top_k_rows<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    keys: Tensor<'a>,
+    cells: Tensor<'a>,
+    w: Tensor<'a>,
+    vis: Tensor<'a>,
+    bias: Tensor<'a>,
+    k: i64,
+) -> (Tensor<'a>, Tensor<'a>, Tensor<'a>) {
+    let n_pool = cells.ne()[0];
+    let rows = scores_exact_rows(ctx, q, keys, Some(cells), w, vis, bias, true, Some(k));
+    let ng = rows.ne()[1];
+    let score = ctx.view_2d(rows, [n_pool, ng], rows.nb()[1], 0);
+    let top = ctx.external_with(
+        &TOPK,
+        types::I32,
+        [k, ng, 1, 1],
+        &[score],
+        &[CAND_CAP as i32],
+    );
+    (rows, score, top)
+}
+
+/// Where the candidates' header of a [`score_top_k_rows`] row of `n_pool` scores starts
+/// (floats), and the room after it.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn cand_header(n_pool: usize) -> (usize, usize) {
+    (n_pool.next_multiple_of(4), CAND_CAP as usize)
 }
 
 unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -338,10 +470,10 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
-        let [has_cells, ..] = crate::ggml::external_params(dst);
+        let [has_cells, _, cap, ..] = crate::ggml::external_params(dst);
         let cells = (has_cells != 0).then(|| src(5));
         let (d, n_head, ng) = (q.ne[0] as usize, q.ne[1] as usize, q.ne[2] as usize);
-        let n_pool = dst.ne[0] as usize;
+        let n_pool = cells.map_or(keys.ne[2], |c| c.ne[0]) as usize;
         let row = |base: *const u8, off: usize, n: usize| {
             std::slice::from_raw_parts(base.add(off) as *const f32, n)
         };
@@ -380,6 +512,11 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 };
                 *o = (score + m) + bias[j];
             }
+            if cap > 0 {
+                // score_top_k's rows: no candidates (count -1), the top-k reads the row.
+                let hdr = (dst.data as *mut u8).add(t * dst.nb[1] + 4 * n_pool.next_multiple_of(4));
+                *(hdr as *mut i32).add(1) = -1;
+            }
         }
     }
 }
@@ -390,8 +527,9 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
-        let [has_cells, mma, ..] = crate::ggml::external_params(dst);
+        let [has_cells, mma, cand_cap, cand_k, ..] = crate::ggml::external_params(dst);
         let cells = (has_cells != 0).then(|| src(5));
+        let n_pool = cells.map_or(keys.ne[2], |c| c.ne[0]) as i32;
         let key_nb0 = if cells.is_some() { 2 } else { 4 };
         if q.ne[0] != SCORE_DIM
             || q.ne[1] != SCORE_HEADS
@@ -420,10 +558,12 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             bias: bias.data as *const f32,
             dst: dst.data as *mut f32,
             dst_nb1: dst.nb[1] as i64,
-            n_pool: dst.ne[0] as i32,
+            n_pool,
             ng: dst.ne[1] as i32,
             cells: cells.map_or(std::ptr::null(), |c| c.data as *const i32),
             mma,
+            cand_cap,
+            cand_k,
         };
         launched(
             "qsa_scores_exact",
@@ -1761,6 +1901,7 @@ pub(crate) unsafe fn cuda_topk(dst: &ffi::ggml_tensor, stream: *mut c_void) -> R
             n: score.ne[0] as i32,
             k: dst.ne[0] as i32,
             rows: dst.ne[1] as i32,
+            cand_cap: crate::ggml::external_params(dst)[0],
         };
         launched("qsa_topk", cuda::legion_qsa_topk_launch(&p, stream))
     }
@@ -2078,6 +2219,11 @@ mod cuda {
         /// for [`super::select`].
         pub vis: *const i32,
         pub vis_nb1: i64,
+        /// [`super::score_top_k`]'s picks (`cand_cap` 0: plain score rows): where a score row's
+        /// candidates' header starts (floats) and their room; rows whose picks are all live
+        /// hold no scores.
+        pub score_hdr: i32,
+        pub cand_cap: i32,
     }
 
     #[repr(C)]
@@ -2197,6 +2343,10 @@ mod cuda {
         pub ng: i32,
         pub cells: *const i32,
         pub mma: i32,
+        /// [`super::score_top_k`]'s candidates (0: none): room for this many a row, for the
+        /// top `cand_k`.
+        pub cand_cap: i32,
+        pub cand_k: i32,
     }
 
     #[repr(C)]
@@ -2227,6 +2377,8 @@ mod cuda {
         pub n: i32,
         pub k: i32,
         pub rows: i32,
+        /// [`super::score_top_k`]'s rows: their candidates' room (0: plain rows).
+        pub cand_cap: i32,
     }
 
     unsafe extern "C" {
@@ -2332,6 +2484,20 @@ unsafe fn cuda_select_at(
                 "qsa_select: {n_top} pools per token (at most {CUDA_MAX_TOP})"
             ));
         }
+        // Picks from score_top_k's candidates (#1392 rows): its score rows hold the candidates'
+        // header, and those whose picks are all live no scores.
+        let (score_hdr, cand_cap) = if crate::ggml::op_of(top)
+            .is_some_and(|op| std::ptr::eq(op, &TOPK))
+            && std::ptr::eq(top.src[0], score)
+            && crate::ggml::external_params(top)[0] > 0
+        {
+            (
+                cand_header(score.ne[0] as usize).0 as i32,
+                crate::ggml::external_params(top)[0],
+            )
+        } else {
+            (0, 0)
+        };
         let p = cuda::Select {
             top: top.data as *const i32,
             top_nb1: top.nb[1] as i64,
@@ -2353,6 +2519,8 @@ unsafe fn cuda_select_at(
             block: 256,
             vis: std::ptr::null(),
             vis_nb1: 0,
+            score_hdr,
+            cand_cap,
         };
         launched("qsa_select", cuda::legion_qsa_select_launch(&p, stream))
     }
@@ -2393,6 +2561,8 @@ unsafe fn cuda_select_all(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             block: 256,
             vis: vis.data as *const i32,
             vis_nb1: vis.nb[1] as i64,
+            score_hdr: 0,
+            cand_cap: 0,
         };
         launched("qsa_select_all", cuda::legion_qsa_select_launch(&p, stream))
     }
@@ -2433,6 +2603,8 @@ unsafe fn cuda_select_vis(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             block: 256,
             vis: vis.data as *const i32,
             vis_nb1: vis.nb[1] as i64,
+            score_hdr: 0,
+            cand_cap: 0,
         };
         launched("qsa_select_vis", cuda::legion_qsa_select_launch(&p, stream))
     }
