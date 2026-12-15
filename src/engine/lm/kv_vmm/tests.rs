@@ -373,3 +373,21 @@ fn the_default_host_budget_is_an_eighth_of_available_memory_at_most_the_tail() {
     // Unreadable meminfo (0): nothing.
     assert_eq!(default_host_budget(3 * gib, 0), 0);
 }
+
+#[test]
+fn cached_chats_never_make_a_mapped_tier_tail_grow() {
+    // #1232: the tail is mapped and the last batch's cached replies hold its blocks; the next
+    // batch's 4 x 17 blocks fit once they are evicted: evict, map nothing more.
+    assert!(tier_evicts(true, 68, 0, 70));
+    assert!(tier_evicts(true, 68, 30, 38));
+    // Room already (the caller only asks when short): nothing to lose either way.
+    assert!(tier_evicts(true, 4, 10, 0));
+    // The sequences need more than the cached chats free: the tail grows, nothing evicted.
+    assert!(!tier_evicts(true, 68, 10, 57));
+    // A reply without max_tokens asks for the whole context: never evicts the cache for it.
+    assert!(!tier_evicts(true, 256, 0, 200));
+    // Nothing mapped yet: the first mapping keeps the cached chats, as before.
+    assert!(!tier_evicts(false, 68, 0, 70));
+    // No overflow.
+    assert!(tier_evicts(true, usize::MAX, usize::MAX, 1));
+}

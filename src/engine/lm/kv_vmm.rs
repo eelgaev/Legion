@@ -177,6 +177,19 @@ pub(super) fn tier_holds(tier: bool, in_use: bool, idle: std::time::Duration) ->
     tier && in_use && idle < TIER_HOLD
 }
 
+/// Whether the bounded host tier's lend makes room for `need` more blocks by evicting cached
+/// chats rather than mapping more of the KV pools' tail (#1232): once part of the tail is
+/// mapped (`grown`), when the blocks only cached chats hold (`cached`) and the `allocatable`
+/// ones cover `need`. Cached chats then keep the mapped tail but never make it grow: on a
+/// 4090, batches of new 4K prompts each mapped more of it for the last batch's cached
+/// replies, until all of it was (1.4 GB of the expert cache) and C=4 decode fell from ~300
+/// to ~160-230 tok/s. When the tail must grow anyway (the sequences need more than the
+/// cached chats free) or nothing is mapped yet, nothing is evicted, as before: reading a
+/// chat again costs seconds.
+pub(super) fn tier_evicts(grown: bool, need: usize, allocatable: usize, cached: usize) -> bool {
+    grown && need <= allocatable.saturating_add(cached)
+}
+
 /// The blocks the running sequences will still take for the bounded host tier's lend: per
 /// sequence `(need, held)`, the blocks its whole length needs (prompt and `max_tokens`) and
 /// those it holds. More than the kept blocks free: the KV pool's tail is mapped when the
