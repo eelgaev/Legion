@@ -574,3 +574,18 @@ fn cuda_wide_chains_are_each_weights_chain() {
         wide_chains_case(&mut gpu, 256, &[80, 48, 16], n);
     }
 }
+
+/// Qwen4-35B-A3B's BF16 matmuls of 17-48 tokens (#1375): the orders probed on a GB10.
+#[test]
+fn qwen4_35b_wide_chain_orders() {
+    let kslice = |k, m, n| wide_chain_order(k, m, n).map(|o| o.kslice);
+    for n in [17, 32, 33, 48] {
+        assert_eq!(kslice(2048, 8192, n), Some(0), "qkv at {n}");
+    }
+    assert_eq!(kslice(2048, 4096, 17), Some(256));
+    assert_eq!(kslice(2048, 4096, 32), Some(256));
+    assert_eq!(kslice(2048, 4096, 33), Some(0));
+    assert_eq!(kslice(4096, 2048, 32), None, "out proj stays on cuBLAS");
+    assert_eq!(kslice(4096, 2048, 33), Some(512));
+    assert_eq!(kslice(4096, 2048, 48), Some(512));
+}

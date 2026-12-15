@@ -117,8 +117,8 @@ pub const WIDE_CHAIN_CC: i32 = 121;
 /// tokens sums `k` = 6,144 in 8 slices of 768, [`WideOrder::kslice`]). A shape may be listed
 /// more than once, with other steps. Measured with `legion dense-mv-bench --check --tokens
 /// 17,18,...,48` (random weights and inputs, every output's bits compared; `--wide-probe` finds
-/// the order); the shapes are Qwen3.8-Flash-Next's (NVFP4 checkpoint) BF16 matmuls of 16 MiB and
-/// more. cuBLAS picks its kernel by shape, so a cuBLAS that picks others needs that check again.
+/// the order); the shapes are Qwen3.8-Flash-Next's and Qwen4-35B-A3B's (NVFP4 checkpoints) BF16
+/// matmuls of 16 MiB and more. cuBLAS picks its kernel by shape, so a cuBLAS that picks others needs that check again.
 /// The output projections (`k` = 6,144) at 17-25 tokens run an nvjet kernel of 64 x 32 tiles
 /// whose order no probed one matches, so they stay on cuBLAS. The LM head (`[2560, 248320]`)
 /// has cuBLAS's bits at every step too but reads no faster (1-4% slower from 20 tokens), so it
@@ -133,6 +133,14 @@ pub const WIDE_CHAIN_BITWISE: &[(i64, i64, u32, i32)] = &[
     // DeltaNet out_proj, attention o_proj: 26-32 tokens one chain, 33-48 slices of 768.
     (6144, 2560, 0x0000_FE00, 0),
     (6144, 2560, 0xFFFF_0000, 768),
+    // Qwen4-35B-A3B (#1375): DeltaNet in_proj_qkv and attention q_proj (gated).
+    (2048, 8192, u32::MAX, 0),
+    // DeltaNet in_proj_z: 17-32 tokens slices of 256, 33-48 one chain.
+    (2048, 4096, 0x0000_FFFF, 256),
+    (2048, 4096, 0xFFFF_0000, 0),
+    // DeltaNet out_proj, attention o_proj: 33-48 tokens slices of 512; at 17-32 cuBLAS runs a
+    // kernel whose order no probed one matches, so they stay on cuBLAS.
+    (4096, 2048, 0xFFFF_0000, 512),
 ];
 
 /// The order in which a wide chain gives cuBLAS's bits for `[k, m]` weights at `n` tokens on a
