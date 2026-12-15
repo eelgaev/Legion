@@ -1489,7 +1489,8 @@ constexpr int CONV_ROWS = 16 + CONV_TAPS - 1;
 // gdn_ahead's CONV form (#1392 part 4): ahead_shared's matrices, then one buffer of a chunk's raw
 // q, k and v rows with the 3 inputs before it (q_in, k_in, v_in; row r is input t0 + r of
 // [conv_state | rows]), g and beta, the chunk's conv'd v values (vc; then its outputs), two z
-// buffers and the CTA's taps (w[q, k or v][tap][column]).
+// buffers and the CTA's taps (w[q, k or v][column][tap], conv_w's layout: a column's 4 taps one
+// 16-byte load, #1375).
 struct alignas(128) ahead_conv_shared {
     matrix<16, D>  q, k;
     matrix<16, 16> p, inverse;
@@ -1500,7 +1501,7 @@ struct alignas(128) ahead_conv_shared {
 
     float q_in[CONV_ROWS * D], k_in[CONV_ROWS * D], v_in[CONV_ROWS * D], g_in[16], beta_in[16];
     float vc[16 * D], z_in[2][16 * D];
-    float w[3][CONV_TAPS][D];
+    float w[3][D][CONV_TAPS];
 };
 
 // gdn_mma.rs's AHEAD_CONV_SMEM.
@@ -1544,7 +1545,7 @@ static __global__ __launch_bounds__(512, 1) void gdn_ahead(legion_gdn_mma_args a
         // key heads' q and k from the CTAs of the first H_k value heads, which read them).
         for (int i = tid; i < 3 * CONV_TAPS * D; i += THREADS) {
             const int m = i / (CONV_TAPS * D), k = (i / D) % CONV_TAPS, c = i % D;
-            s.w[m][k][c] = a.conv_w[k + CONV_TAPS * (ch[m] + c)];
+            s.w[m][c][k] = a.conv_w[k + CONV_TAPS * (ch[m] + c)];
         }
         const float * rows[3] = { a.q + qoff, a.k + qoff, a.v + voff };
         for (int i = tid; i < 3 * (CONV_TAPS - 1) * D; i += THREADS) {
@@ -1696,11 +1697,12 @@ static __global__ __launch_bounds__(512, 1) void gdn_ahead(legion_gdn_mma_args a
 #pragma unroll
                 for (int j = 0; j < 4; j++) {
                     const int c = 32 * j + lane;
-                    float     win[conv_math::MAX_D], w[conv_math::MAX_D];
+                    const float4 w4 = *reinterpret_cast<const float4 *>(s.w[m][c]);
+                    float        win[conv_math::MAX_D], w[conv_math::MAX_D];
 #pragma unroll
                     for (int k = 0; k < conv_math::MAX_D; k++) {
                         win[k] = k < CONV_TAPS ? in[(t + k) * D + c] : 0.0f;
-                        w[k]   = k < CONV_TAPS ? s.w[m][k][c] : 0.0f;
+                        w[k]   = k == 0 ? w4.x : (k == 1 ? w4.y : (k == 2 ? w4.z : (k == 3 ? w4.w : 0.0f)));
                     }
                     y[m][j] = conv_math::silu_dot(win, w, CONV_TAPS);
                 }

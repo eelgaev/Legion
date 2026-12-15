@@ -80,6 +80,62 @@
         </a>
       </li>
       <li>
+        <a class="card" href="2026-12-15-flash-next-conv-fold.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark</h3>
+          <p>The conv fold now runs on Flash-Next's 48 value heads too: GDN per 8K prompt 210 &rarr; 156 ms,
+          prefill about 2% faster on one DGX Spark, same output.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-15-gdn-conv-fold-pipe.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B NVFP4: the DeltaNet conv folded in, the prompt kernel split in two</h3>
+          <p>The Basalt-pack GDN prompt kernels now run on the RadixArk checkpoint: GDN per 8K prompt 174 &rarr; 111 ms,
+          prefill 3-5% faster on one DGX Spark, same output.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-15-hc-down-stages-main.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces</h3>
+          <p>The hyper-connection down GEMM of prompt steps (--hc-bf16) fetches each token's streams 128 bytes at a
+          time: same bits, 0.83x GEMM time, +0.5-1.7% prefill on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-15-v100-q8-verify-mmq.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B on two V100s: wider verify steps without the fixup launch</h3>
+          <p>The narrow Q8_0 projections of 9-16-token verify steps on Legion's MMQ op on a V100 too: ggml's bits,
+          2.2 ms less a step, 4 users 4% faster, same output.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-15-gemma-meta-norms.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Gemma 4 31B on two V100s: one kernel per norm pair</h3>
+          <p>Gemma 4 31B's pre-norms ride along in the post-norm kernel on the tensor-parallel device: three ggml
+          launches become one, one user 2.4% faster again, same output.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-15-v100-mixer-4-8-rows.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>V100 verify steps of 4-8 rows: the mixer kernels take them too</h3>
+          <p>Qwen4-35B-A3B on two V100s: a 4-token verify step 17.9 &rarr; 16.4 ms, --spec-k 3 one user 6-7%
+          faster, same output.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-15-gemma-meta-ops.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Gemma 4 31B on two V100s: the small kernels spread out</h3>
+          <p>The greedy pick and the post-norms of Gemma 4 31B's decode steps as Legion kernels on the tensor-parallel
+          device: argmax 50-90 &rarr; 7-10 us, one user 3% faster, same output.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-14-qsa-indexer-rows.html">
           <p class="post-meta">2026-12-14</p>
           <h3>Qwen4-35B-A3B: the indexer stops writing its scores</h3>

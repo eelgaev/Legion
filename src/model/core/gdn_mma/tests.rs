@@ -1104,15 +1104,22 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm,
 }
 
 /// #1392 part 4: the conv folded into `gdn_ahead` against the conv's own op then the delta
-/// rule, bit for bit, at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value) and fewer,
-/// token counts on and off the chunk, each norm form.
+/// rule, bit for bit, at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value), Qwen3.8-Flash-
+/// Next's (16 key, 48 value; #1375) and fewer, token counts on and off the chunk, each norm form.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU of compute capability 12.x"]
 fn cuda_conv_fold_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
-    for c in [(16, 32, 4096), (16, 32, 777), (8, 24, 300), (16, 32, 64)] {
+    for c in [
+        (16, 32, 4096),
+        (16, 32, 777),
+        (8, 24, 300),
+        (16, 32, 64),
+        (16, 48, 4096),
+        (16, 48, 777),
+    ] {
         for norm in [ConvNorm::F32, ConvNorm::Rows, ConvNorm::Off] {
             conv_case(&mut gpu, c, norm, false);
         }
@@ -1135,8 +1142,10 @@ impl Drop for KeepPipe {
 /// a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value: two value heads a key head) at a prompt
 /// step (4096), the ring wrapped many times over with a short last chunk (777), the fewest
 /// tokens the op takes (64: four chunks, fewer than the ring's slots) and a one-token last chunk
-/// (65); 8 key and 24 value heads (three a key head; 300); each norm form. Needs a GPU of 40 SMs
-/// or more (a GB10: 48).
+/// (65); 8 key and 24 value heads (three a key head; 300); each norm form. A case the device
+/// would not run `gdn_pipe` for ([`launch::pipe_runs`]: too few SMs past the heads, no
+/// cooperative launch or no room for the grid) is reported unsupported and skipped; the others
+/// must run it.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU of compute capability 12.x"]
@@ -1150,6 +1159,11 @@ fn cuda_pipe_matches_conv_then_delta_rule() {
         (16, 32, 64),
         (16, 32, 65),
     ] {
+        let (n_k, n_v, _) = c;
+        if !launch::pipe_runs(n_v, n_k) {
+            eprintln!("gdn_pipe unsupported on this GPU for {n_k}x{n_v} heads: case {c:?} skipped");
+            continue;
+        }
         for norm in [ConvNorm::F32, ConvNorm::Rows, ConvNorm::Off] {
             conv_case(&mut gpu, c, norm, true);
         }
@@ -1164,6 +1178,10 @@ fn cuda_pipe_matches_conv_then_delta_rule() {
 fn pipe_bench_case(gpu: &mut Backend, nt: i64, rounds: usize, reps: usize) {
     let _keep = KeepPipe(PIPE.load(Ordering::Relaxed));
     let (n_k, n_v, s) = (16, 32, HEAD);
+    if !launch::pipe_runs(n_v, n_k) {
+        eprintln!("gdn_pipe unsupported on this GPU for {n_k}x{n_v} heads: bench skipped");
+        return;
+    }
     let row = 2 * s * n_k + s * n_v;
     // One graph each: the switch is read when the node is built.
     let ctxs = [Context::new(64, 64), Context::new(64, 64)];

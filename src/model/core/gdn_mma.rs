@@ -789,6 +789,21 @@ mod launch {
         }
     }
 
+    /// Whether the current device would run [`PIPE_KERNEL`] for `h` value and `h_k` key heads
+    /// ([`run`]'s gate, given the node's scratch and aligned taps): at least
+    /// [`PIPE_MIN_PRODUCERS`] SMs past the heads, its shared memory opted in and the grid
+    /// co-resident under a cooperative launch. The GPU tests skip pipe-only cases elsewhere.
+    #[cfg(test)]
+    pub(super) fn pipe_runs(h: i64, h_k: i64) -> bool {
+        let Ok((dev, sms)) = device() else {
+            return false;
+        };
+        let ctas = h + (sms - h).min(4 * h_k);
+        h + PIPE_MIN_PRODUCERS <= sms
+            && opt_in(dev, Schedule::WideTwo, PIPE_KERNEL)
+            && ctas <= pipe_resident(dev, sms)
+    }
+
     /// Launches `a` on `stream` with ggml's schedule for the current device; whole heads on
     /// [`Schedule::WideTwo`] where [`STAGED`] is on, on a device [`staged_for`] picks, and
     /// [`Args::staged_aligned`]. With `gn` (a gated output norm in `a`), [`GN_KERNEL`] where
@@ -1210,7 +1225,7 @@ fn pipe_rows(h: i64, h_k: i64, width: i64) -> i64 {
     (ring + flags + 256).div_ceil(4 * width as usize) as i64
 }
 
-/// Whether graphs built from now on fold a Basalt pack's gated DeltaNet conv into the delta
+/// Whether graphs built from now on fold a gated DeltaNet layer's conv into the delta
 /// rule ([`gdn_mma_gn_conv`]; on by default, `legion serve --no-gdn-conv-fold` turns it off).
 static CONV_FOLD: AtomicBool = AtomicBool::new(true);
 

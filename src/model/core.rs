@@ -4032,7 +4032,7 @@ impl Model {
                         _ => {
                             let logits = self.mm(ctx, head, x)?;
                             let logits = arch.logits(ctx, logits);
-                            let argmax = crate::model::cluster_select::argmax_of(ctx, logits, w);
+                            let argmax = arch.head_argmax(ctx, logits, w);
                             (logits, argmax)
                         }
                     }
@@ -4464,16 +4464,21 @@ impl Model {
             let prep_eps = hp.rms_eps / head_k as f32;
             let conv_norm =
                 chain.is_none() && nt > 1 && fused::conv_norm_fits(heads, ng, sh.verify);
-            // A Basalt pack's prompt step of one group whose delta rule runs the gated norm in
-            // its kernel (#1392 part 4): that kernel runs the conv too, from the projection's
-            // rows (`gdn_mma::gdn_mma_gn_conv`, the bits of the conv's own op then the delta
-            // rule), and writes the next history; the conv's pass over the rows is gone.
+            // A prompt step of one group whose delta rule runs the gated norm in its kernel
+            // (#1392 part 4, #1375): that kernel runs the conv too, from the projection's rows
+            // (`gdn_mma::gdn_mma_gn_conv`, the bits of the conv's own op then the delta rule),
+            // and writes the next history; the conv's pass over the rows is gone. Also where the
+            // value heads fill the GPU (#1375: Qwen3.8-Flash-Next's 48 on a GB10's 48 SMs, GDN
+            // per 8K prompt 206 -> 162 ms). Not where a `--dense-fp8-prompt` GEMM reads qkv or
+            // the norm (the qkv GEMM's conv epilogue and the norm's FP8 codes are the unfolded
+            // nodes').
             if let Some(w) = gn_w
                 && conv_norm
                 && nt == n
                 && ns == 1
                 && sh.captures.is_empty()
-                && self.int8_weight(il, "ssm_out.weight")
+                && !self.twin_prompt_reads(il, "attn_qkv.weight", h)
+                && !self.twin_prompt_reads(il, "ssm_out.weight", qkv)
             {
                 let es = qkv.element_size();
                 let row = qkv_dim as usize * es;

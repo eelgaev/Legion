@@ -80,18 +80,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// same order, so the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_ahead: bool,
-    /// CUDA, a Basalt pack's gated DeltaNet layers, prompt steps: the causal conv as its own
-    /// pass over the projection's rows, instead of the default, where the delta rule's kernel
-    /// runs the conv, its SiLU and the q and k norms from those rows itself (the same
-    /// arithmetic, so the same bits; one pass over the rows less). For comparisons.
+    /// CUDA, compute capability 12.x, gated DeltaNet layers of MoE models (Qwen4-35B-A3B and
+    /// Qwen3.8-Flash-Next on a GB10), prompt steps: the causal conv as its own pass over the qkv
+    /// projection's rows, instead of the default, where the delta rule's kernel runs the conv,
+    /// its SiLU and the q and k norms from those rows itself (the same arithmetic, so the same
+    /// bits; one pass over the rows less). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_conv_fold: bool,
-    /// CUDA, compute capability 12.x, a Basalt pack's gated DeltaNet layers, prompt steps with
-    /// the conv folded in: that kernel as one CTA a value head doing every step of a chunk,
-    /// instead of the default, where the SMs the heads leave idle run the parts that do not
-    /// depend on the recurrent state (the conv, norms, gates, the chunk's Gram, its inverse and
-    /// P) a few chunks ahead, and the heads' CTAs only the state's recurrence and the output
-    /// norm (the same arithmetic, so the same bits). For comparisons.
+    /// CUDA, compute capability 12.x, gated DeltaNet layers, prompt steps with the conv folded
+    /// in: that kernel as one CTA a value head doing every step of a chunk, instead of the
+    /// default, where the SMs the heads leave idle run the parts that do not depend on the
+    /// recurrent state (the conv, norms, gates, the chunk's Gram, its inverse and P) a few
+    /// chunks ahead, and the heads' CTAs only the state's recurrence and the output norm (the
+    /// same arithmetic, so the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_pipe: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
@@ -1162,12 +1163,13 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, hide = true, conflicts_with = "q8_mmq_ggml")]
     q8_mmq: bool,
     /// Q8_0 matmuls of 9-255 tokens (multi-sequence decode, MTP verify) on compute capability
-    /// 12.x GPUs (GB10; no effect elsewhere) inside stage graphs: all on ggml's MMQ (quantize,
-    /// tiles, stream-k fixup: three launches), instead of the shapes Legion's op runs faster
-    /// (the default since #858: ggml's own tile code on ggml's grid, the split tiles' pieces
-    /// added in ggml's fixup order, the input quantized once for the matmuls that read it;
-    /// today a 10240-value weight of 320 rows at 9-16 tokens, `legion q8-mmq-check`) on the
-    /// op. The same output either way; for comparisons.
+    /// 12.x GPUs (GB10) and V100s (no effect elsewhere) inside stage graphs: all on ggml's MMQ
+    /// (quantize, tiles, stream-k fixup: three launches), instead of the shapes Legion's op runs
+    /// faster (the default since #858: ggml's own tile code on ggml's grid, the split tiles'
+    /// pieces added in ggml's fixup order, the input quantized once for the matmuls that read
+    /// it; today on a GB10 a 10240-value weight of 320 rows at 9-16 tokens, on a V100 weights of
+    /// up to 640 rows at 9-16 tokens, `legion q8-mmq-check`) on the op. The same output either
+    /// way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q8_mmq_ggml: bool,
     /// Q8_0 matmuls on Legion's op (see --q8-mmq-ggml): run the op's matmul on Legion's
@@ -1434,6 +1436,21 @@ pub(in crate::cli) struct SwitchArgs {
     /// The same graphs and memory, so the same output. Off by default.
     #[arg(long, help_heading = HEADING)]
     meta_co_init: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the greedy picks of
+    /// the verify step and of the MTP draft passes as Legion's split argmax (each row over 32 to
+    /// 64 blocks, then joined in order) instead of ggml's one block a row (#1131). The same
+    /// picks, ties included, so the same output. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    meta_argmax: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the post-attention
+    /// and post-FFN norms of steps of up to 64 rows (decode, verify, short prompts) with their
+    /// residual add as one Legion kernel that spreads each row over several blocks, instead of
+    /// ggml's fused norm on one block a row (#1131). The norm that reads the new residual next
+    /// (the FFN's pre-norm, or the next layer's attention pre-norm behind the layer scale) runs
+    /// in the same kernel. Every block sums each row in ggml's order, so the same bits. Off by
+    /// default.
+    #[arg(long, help_heading = HEADING)]
+    meta_norm_add: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -2024,6 +2041,8 @@ impl SwitchArgs {
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
             meta_co_init: self.meta_co_init.then_some(true),
+            meta_argmax: self.meta_argmax.then_some(true),
+            meta_norm_add: self.meta_norm_add.then_some(true),
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
             mtp_moe_fused_rows: self.mtp_moe_fused_rows,
