@@ -140,3 +140,128 @@ fn off_by_default() {
     assert!(!ARGMAX.load(Ordering::Relaxed));
     assert!(!NORM_ADD.load(Ordering::Relaxed));
 }
+
+/// `norm_add_norm` and ggml's nodes for the same thing on `backend`: (op's r and h, the
+/// chain's r and h), with the layer scale `s` or without.
+fn case2(backend: &mut Backend, ncols: i64, n: i64, scaled: bool) -> [Vec<f32>; 4] {
+    let eps = 1e-6f32;
+    let ctx = Context::new(48, 48);
+    let x = ctx.new_tensor(types::F32, &[ncols, n]).as_input();
+    let w = ctx.new_tensor(types::F32, &[ncols]).as_input();
+    let a = ctx.new_tensor(types::F32, &[ncols, n]).as_input();
+    let s = ctx.new_tensor(types::F32, &[1]).as_input();
+    let w2 = ctx.new_tensor(types::F32, &[ncols]).as_input();
+    let sc = scaled.then_some(s);
+    let (r, h) = norm_add_norm(&ctx, x, w, a, sc, w2, eps);
+    let (r, h) = (r.as_output(), h.as_output());
+    let mut cr = ctx.add(ctx.mul(ctx.rms_norm(x, eps), w), a);
+    if scaled {
+        cr = ctx.mul(cr, s);
+    }
+    let ch = ctx.mul(ctx.rms_norm(cr, eps), w2).as_output();
+    let cr = cr.as_output();
+    let mut graph = ctx.new_graph(48);
+    for t in [r, h, cr, ch] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let xs: Vec<f32> = noise((ncols * n) as usize, 17)
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v * 10f32.powi((i / ncols as usize % 5) as i32 - 2))
+        .collect();
+    x.set_f32(&xs);
+    w.set_f32(&noise(ncols as usize, 18));
+    a.set_f32(&noise((ncols * n) as usize, 19));
+    if scaled {
+        s.set_f32(&[0.37]);
+    }
+    w2.set_f32(&noise(ncols as usize, 20));
+    backend.compute(&graph).unwrap();
+    [r.to_f32(), h.to_f32(), cr.to_f32(), ch.to_f32()]
+}
+
+#[test]
+fn norm_add_norm_matches_the_chain() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    for (ncols, n) in CASES {
+        for scaled in [false, true] {
+            let [r, h, cr, ch] = case2(&mut backend, ncols, n, scaled);
+            for (op, chain) in [(&r, &cr), (&h, &ch)] {
+                assert_eq!(op.len(), (ncols * n) as usize);
+                for (i, (p, q)) in op.iter().zip(chain).enumerate() {
+                    assert!(
+                        (p - q).abs() <= 1e-4 * (1.0 + q.abs()),
+                        "{ncols}x{n} scaled {scaled} at {i}: {p} vs {q}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// On a GPU both outputs are ggml-cuda's kernels' bits (fused rms_norm + mul + add, the
+/// broadcast mul, fused rms_norm + mul).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_norm_add_norm_is_the_chain() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (ncols, n) in CASES {
+        for scaled in [false, true] {
+            let [r, h, cr, ch] = case2(&mut gpu, ncols, n, scaled);
+            let same =
+                |p: &[f32], q: &[f32]| p.iter().zip(q).all(|(p, q)| p.to_bits() == q.to_bits());
+            assert!(same(&r, &cr), "{ncols}x{n} scaled {scaled}: r differs");
+            assert!(same(&h, &ch), "{ncols}x{n} scaled {scaled}: h differs");
+        }
+    }
+}
+
+#[test]
+fn norm_add_norm_fits_rows_in_registers() {
+    let f = types::F32;
+    let w2 = |c: i64| (f, [c, 1, 1, 1], true);
+    let s = Some((f, [1, 1, 1, 1], true));
+    assert!(norm_add_norm_fits([5376, 4, 1, 1], None, w2(5376)));
+    assert!(norm_add_norm_fits([5376, 4, 1, 1], s, w2(5376)));
+    assert!(norm_add_norm_fits([8192, 1, 1, 1], s, w2(8192)));
+    assert!(!norm_add_norm_fits([8193, 1, 1, 1], s, w2(8193)));
+    assert!(!norm_add_norm_fits([5376, 4, 1, 1], s, w2(5375)));
+    assert!(!norm_add_norm_fits(
+        [5376, 4, 1, 1],
+        s,
+        (f, [5376, 1, 1, 1], false)
+    ));
+    assert!(!norm_add_norm_fits(
+        [5376, 4, 1, 1],
+        Some((f, [2, 1, 1, 1], true)),
+        w2(5376)
+    ));
+    assert!(!norm_add_norm_fits(
+        [5376, 4, 1, 1],
+        Some((types::F16, [1, 1, 1, 1], true)),
+        w2(5376)
+    ));
+}
+
+#[test]
+fn fused_parts_and_argmax_parts() {
+    assert_eq!(norm_add_norm_parts(1), 6);
+    assert_eq!(norm_add_norm_parts(4), 6);
+    assert_eq!(norm_add_norm_parts(8), 4);
+    assert_eq!(norm_add_norm_parts(16), 2);
+    assert_eq!(norm_add_norm_parts(63), 1);
+    assert_eq!(argmax_parts(1), 64);
+    assert_eq!(argmax_parts(2), 64);
+    assert_eq!(argmax_parts(3), 42);
+    assert_eq!(argmax_parts(4), 32);
+    assert_eq!(argmax_parts(16), 32);
+}
