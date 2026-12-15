@@ -25,3 +25,16 @@ fn a_prompt_keeps_its_rows_to_its_end_within_the_budget() {
     assert_eq!(stash_budget(5 << 30), 1 << 30);
     assert_eq!(stash_budget(40 << 30), 5 << 30);
 }
+
+#[test]
+fn a_reserved_buffer_counts_as_free_in_the_re_check() {
+    let w = 4 * 2048;
+    // A 123K-token prompt's rows: ~3.75 GiB. With 31 GiB free it fits (budget 3.875 GiB) ...
+    let free = 31usize << 30;
+    let rows = 122_966 * w * 4;
+    assert!(keeps(122_966, 0, w, free, 0));
+    // ... and once its step allocated the buffer, the same check with the buffer counted still
+    // does, where free memory alone (budget ~3.41 GiB) no longer would.
+    assert!(!fits(122_966, 0, w, stash_budget(free - rows)));
+    assert!(keeps(122_966, 0, w, free - rows, rows));
+}

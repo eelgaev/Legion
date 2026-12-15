@@ -63,9 +63,12 @@ impl Executor {
         }
     }
 
-    /// A stash buffer of `rows` rows of `width` floats in place of the one held (allocated
-    /// first, then the old one goes). False if the allocation failed (the old one stays).
+    /// A stash buffer of `rows` rows of `width` floats in place of the one held, which holds no
+    /// rows (the stash is empty whenever it allocates) and goes first, so the two never take
+    /// memory together. False if the allocation failed (then there is none).
     fn mtp_stash_alloc(&mut self, width: usize, rows: usize) -> bool {
+        debug_assert_eq!(self.take_in_stash.used, 0);
+        self.take_in_stash.ctx = None;
         let t = std::time::Instant::now();
         let ctx = Context::new(1, 0);
         ctx.new_tensor(types::F32, &[width as i64, rows as i64])
@@ -122,6 +125,15 @@ impl Executor {
     /// Whether the stash holds no prompt's rows.
     pub fn mtp_stash_free(&self) -> bool {
         self.take_in_stash.used == 0
+    }
+
+    /// The bytes of the stash buffer while it holds no prompt's rows (a step's reservation,
+    /// [`Self::mtp_stash_reserve`]); 0 when it holds rows or there is none.
+    pub fn mtp_stash_idle_bytes(&self) -> usize {
+        match self.take_in_stash.used {
+            0 => self.take_in_stash.rows().map_or(0, |r| r.nbytes()),
+            _ => 0,
+        }
     }
 
     /// The free bytes of the device the stash is on (the last stage's).

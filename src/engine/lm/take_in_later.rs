@@ -70,6 +70,14 @@ pub(super) fn fits(prompt: usize, start: usize, w: usize, budget: usize) -> bool
         <= budget
 }
 
+/// [`fits`] against the budget of `free` bytes plus the `held` bytes of an empty stash buffer
+/// (one the step reserved for this chunk, [`Worker::reserve_stash`]): the buffer the chunk's
+/// rows go into counts as free, so a chunk that fit when its step reserved the buffer still
+/// fits after the allocation took those bytes.
+pub(super) fn keeps(prompt: usize, start: usize, w: usize, free: usize, held: usize) -> bool {
+    fits(prompt, start, w, stash_budget(free.saturating_add(held)))
+}
+
 /// A prompt chunk whose take-in waits for the prompt's first token.
 pub(super) struct StashedTakeIn {
     /// The chunk's first position, and its length.
@@ -101,11 +109,12 @@ impl Worker {
         }
         let w = self.exec.mtp_width();
         self.exec.mtp_stash_free()
-            && fits(
+            && keeps(
                 seq.prompt.len(),
                 start,
                 w,
-                stash_budget(self.exec.mtp_stash_device_free()),
+                self.exec.mtp_stash_device_free(),
+                self.exec.mtp_stash_idle_bytes(),
             )
     }
 

@@ -8682,6 +8682,9 @@ impl Worker {
                 if !seq.stashed.is_empty() {
                     seq.stashed.clear();
                     self.exec.mtp_stash_done();
+                } else {
+                    // A buffer a step reserved that no chunk's rows went into.
+                    self.exec.mtp_stash_drop_idle();
                 }
                 // The head's drafter on node rank 1 (#560).
                 self.exec.release_remote_drafts(seq.id);
