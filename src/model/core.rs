@@ -42,7 +42,7 @@ pub use gdn::set_gdn_decode;
 pub use gdn::set_gdn_pad_skip;
 pub use gdn::set_gdn_replay_few;
 pub use gdn::set_gdn_replay_staged;
-pub use gdn_mma::{set_gdn_ahead, set_gdn_mma, set_gdn_staged};
+pub use gdn_mma::{set_gdn_ahead, set_gdn_conv_fold, set_gdn_mma, set_gdn_pipe, set_gdn_staged};
 pub use gdn_scan::set_gdn_scan;
 pub(crate) use graph_size::graph_size;
 pub use norm_rope::{set_kv_append, set_norm_rope};
@@ -4334,6 +4334,80 @@ impl Model {
             let prep_eps = hp.rms_eps / head_k as f32;
             let conv_norm =
                 chain.is_none() && nt > 1 && fused::conv_norm_fits(heads, ng, sh.verify);
+            // A prompt step of one group whose delta rule runs the gated norm in its kernel
+            // (#1392 part 4, #1375): that kernel runs the conv too, from the projection's rows
+            // (`gdn_mma::gdn_mma_gn_conv`, the bits of the conv's own op then the delta rule),
+            // and writes the next history; the conv's pass over the rows is gone. Only where the
+            // value heads leave SMs idle (`gdn_mma::spare_sms`). Not where a
+            // `--dense-fp8-prompt` GEMM reads qkv or the norm (the qkv GEMM's conv epilogue and
+            // the norm's FP8 codes are the unfolded nodes').
+            if let Some(w) = gn_w
+                && conv_norm
+                && nt == n
+                && ns == 1
+                && sh.captures.is_empty()
+                && !self.twin_prompt_reads(il, "attn_qkv.weight", h)
+                && !self.twin_prompt_reads(il, "ssm_out.weight", qkv)
+            {
+                let es = qkv.element_size();
+                let row = qkv_dim as usize * es;
+                let nb = [head_k as usize * es, row, row * nt as usize];
+                let q = ctx.view_4d(qkv, [head_k, n_k, nt, ns], nb, 0);
+                let k = ctx.view_4d(qkv, [head_k, n_k, nt, ns], nb, (head_k * n_k) as usize * es);
+                let v = ctx.view_4d(
+                    qkv,
+                    [head_v, n_v, nt, ns],
+                    [head_v as usize * es, row, row * nt as usize],
+                    (2 * head_k * n_k) as usize * es,
+                );
+                // g and beta only: the op does not read its first source's values.
+                let [g, beta] = fused::delta_gates(
+                    ctx,
+                    qkv,
+                    cols(ctx, alpha_raw, off, ng),
+                    cols(ctx, beta_raw, off, ng),
+                    dt_bias,
+                    ssm_a,
+                    heads,
+                    prep_eps,
+                );
+                let ssm_state = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
+                let parts = [q, k, v, g, beta];
+                if !gdn_scan::fits(q, v, g, ssm_state, nt, true)
+                    && gdn_mma::spare_sms(ssm_state, n_v)
+                    && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, ssm_state, z, w)
+                {
+                    let silu = !hp.arch.sigmoid_gate();
+                    let (out, ob, history) = gdn_mma::gdn_mma_gn_conv(
+                        ctx,
+                        qkv,
+                        conv_w,
+                        conv_state,
+                        parts,
+                        ssm_state,
+                        z,
+                        w,
+                        (hp.rms_eps, silu, prep_eps),
+                    );
+                    gn_node = Some((out, ob));
+                    let es = out.element_size();
+                    let final_state = ctx.view_4d(
+                        out,
+                        ssm_state.ne(),
+                        [
+                            head_v as usize * es,
+                            (head_v * head_v) as usize * es,
+                            (head_v * head_v * n_v) as usize * es,
+                        ],
+                        (head_v * n_v * ng) as usize * es,
+                    );
+                    let mut graph = pass.graph.borrow_mut();
+                    graph.expand(ctx.cpy(history, conv_state));
+                    graph.expand(ctx.cpy(final_state, ssm_state));
+                    outs.push(ctx.view_2d(out, [head_v * n_v, ng], out.nb()[1], 0));
+                    continue;
+                }
+            }
             let (conv, history) = if sh.verify {
                 // The whole window [history | chunk] for the replay, from the same op.
                 let keep = conv_w.ne()[0] - 1 + nt;
@@ -4781,6 +4855,7 @@ impl Model {
                 // else to read). MoE models only: a dense one's codes come from `fp8_codes`.
                 Some((node, ob))
                     if hp.moe
+                        && !gdn_mma::is_conv(node)
                         && fp8_act::plain_bf16_fits(ob)
                         && self.twin_prompt_reads(il, "ssm_out.weight", o) =>
                 {
