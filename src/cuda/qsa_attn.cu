@@ -2738,7 +2738,7 @@ constexpr int SY_KR = SY_DC / 4 + 1;              // uint2 a staged key row (4 h
 // issue a register outer product of 8 x 8 about twice as fast as one of 16 x 4, #1237's probe).
 // The same FMA chain per (token, pool, head) either way, so the same bits.
 // The layout qsa_scores_exact_launch takes (1 <4, 4>, 2 <2, 8>; legion_qsa_scores_y_layout).
-constexpr int SCORES_Y_DEFAULT = 1;
+constexpr int SCORES_Y_DEFAULT = 2;
 
 template <int TPW, int JP>
 struct ScoresYShape {
