@@ -14,8 +14,9 @@
 //!   ggml's order (the same bits) and write a slice of it.
 //!
 //! The ops run on the meta device through [`crate::ggml::meta_ext`] (each GPU runs them on its
-//! own mirrored copy of the inputs). Prompt steps keep ggml's kernels (rows above
-//! [`NORM_ADD_MAX_ROWS`] and [`crate::model::cluster_select::MAX_ARGMAX_ROWS`]).
+//! own mirrored copy of the inputs). Steps of more rows than [`NORM_ADD_MAX_ROWS`] and
+//! [`crate::model::cluster_select::MAX_ARGMAX_ROWS`] keep ggml's kernels: prompt steps, except
+//! prompts that short, which take the ops too (the same bits either way).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,7 +62,8 @@ pub(crate) fn argmax_of<'a>(ctx: &'a Context, x: Tensor<'a>, w: Tensor<'_>) -> T
 }
 
 /// Most rows [`norm_add`] takes: decode and verify steps (up to 63 rows with
-/// `--spec-max-rows 63`); prompt steps keep ggml's kernel.
+/// `--spec-max-rows 63`) and prompts of up to 64 tokens; longer prompt steps keep ggml's kernel
+/// (one block a row already fills the GPU there).
 pub const NORM_ADD_MAX_ROWS: i64 = 64;
 
 /// Whether [`norm_add`] takes `add(mul(rms_norm(x), w), a)`: `--meta-norm-add`, `w` on a meta
