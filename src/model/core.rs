@@ -141,7 +141,10 @@ pub use spec::{
     set_state_defer_min_seqs, set_state_defer_rows, set_tp_commit_in_verify_min_seqs,
     tp_commit_in_verify_min_seqs,
 };
-pub use state::{KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a};
+pub use state::{
+    KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a, set_gdn_state_bf16,
+    ssm_state_type,
+};
 
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,
@@ -4047,6 +4050,8 @@ impl Model {
             && fp8(users[1])
             && self.dense_weights(il, &users[..2]).is_none()
             && !users[1..].iter().any(twin)
+            // Not a BF16 state (`--gdn-state bf16`): the whole layer's path takes those.
+            && ssm_state.ty() == types::F32
             && sizes
                 .iter()
                 .all(|&c| gdn_scan::fits_heads([head_k, n_k], [head_v, n_v], ssm_state, c, true))
@@ -4373,9 +4378,12 @@ impl Model {
                     prep_eps,
                 );
                 let ssm_state = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
+                // A BF16 state (`--gdn-state bf16`) as F32: the kernel reads F32 states, and its
+                // final states are copied (rounded) back below.
+                let state_in = gdn::f32_state(ctx, ssm_state);
                 let parts = [q, k, v, g, beta];
-                if !gdn_scan::fits(q, v, g, ssm_state, nt, true)
-                    && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, ssm_state, z, w)
+                if !gdn_scan::fits(q, v, g, state_in, nt, true)
+                    && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, state_in, z, w)
                 {
                     let silu = !hp.arch.sigmoid_gate();
                     let (out, ob, history) = gdn_mma::gdn_mma_gn_conv(
@@ -4384,7 +4392,7 @@ impl Model {
                         conv_w,
                         conv_state,
                         parts,
-                        ssm_state,
+                        state_in,
                         z,
                         w,
                         (hp.rms_eps, silu, prep_eps),
@@ -4526,7 +4534,8 @@ impl Model {
                 } else if gdn::fits(q, k, v, g, beta, ssm_state) {
                     gdn::rows(ctx, q, k, v, g, beta, ssm_state)
                 } else {
-                    let out = ctx.gated_delta_net(q, k, v, g, beta, ssm_state, 1);
+                    let state_in = gdn::f32_state(ctx, ssm_state);
+                    let out = ctx.gated_delta_net(q, k, v, g, beta, state_in, 1);
                     ctx.view_2d(out, [head_v * n_v, ng], out.nb()[1], 0)
                 };
                 let conv_in = conv_in.expect("a verify group's conv input");
@@ -4557,6 +4566,11 @@ impl Model {
                     ctx.gated_delta_net(q, k, v, g, beta, state, 1)
                 }
             };
+            // A BF16 state (`--gdn-state bf16`, #1375) as F32 for the ops that read F32 states
+            // only (made once, where one needs it); their final states are copied (rounded)
+            // back. `ssm_state` itself when it is F32.
+            let widened = std::cell::OnceCell::new();
+            let state_in = || *widened.get_or_init(|| gdn::f32_state(ctx, ssm_state));
             let state_of = |out: Tensor<'a>, ng: i64| {
                 let es = out.element_size();
                 ctx.view_4d(
@@ -4578,7 +4592,7 @@ impl Model {
                     .saved
                     .expect("a step with captures has the saved states");
                 let d_conv = conv_w.ne()[0];
-                let mut state = ssm_state;
+                let mut state = state_in();
                 let mut rows = Vec::new();
                 for c in &sh.captures {
                     let to = saved.conv_slots(ctx, il, c.saved, 1);
@@ -4616,7 +4630,7 @@ impl Model {
                     && pf_join.get().is_none()
                     && sizes
                         .iter()
-                        .all(|&c| gdn_scan::fits(q, v, g, ssm_state, c, true))
+                        .all(|&c| gdn_scan::fits(q, v, g, state_in(), c, true))
                     && sizes
                         .iter()
                         .all(|&c| self.fp8_dense(il, "ssm_out.weight", c))
@@ -4629,7 +4643,7 @@ impl Model {
                     let [q, k, v, g, beta] = parts.map(|t| capture::tokens(ctx, t, at, len));
                     gdn_scan::gdn_scan(ctx, q, k, v, g, beta, state)
                 };
-                let a = scan(0, n0, ssm_state);
+                let a = scan(0, n0, state_in());
                 let b = scan(n0, n1, state_of(a, n0));
                 let rows = |out: Tensor<'a>, len: i64| {
                     ctx.view_2d(out, [head_v * n_v, len], out.nb()[1], 0)
@@ -4645,16 +4659,25 @@ impl Model {
             let out = match gn_w {
                 Some(w)
                     if nt == n
-                        && !gdn_scan::fits(q, v, g, ssm_state, nt, true)
-                        && gdn_mma::gn_fits(parts, ssm_state, z, w) =>
+                        && !gdn_scan::fits(q, v, g, state_in(), nt, true)
+                        && gdn_mma::gn_fits(parts, state_in(), z, w) =>
                 {
                     let silu = !hp.arch.sigmoid_gate();
                     let (out, ob) =
-                        gdn_mma::gdn_mma_gn(ctx, parts, ssm_state, z, w, hp.rms_eps, silu);
+                        gdn_mma::gdn_mma_gn(ctx, parts, state_in(), z, w, hp.rms_eps, silu);
                     gn_node = Some((out, ob));
                     out
                 }
-                _ => delta_rule(parts, ssm_state, nt),
+                // A BF16 state's one-token steps (#1375): advanced in place, the node is the
+                // rows alone.
+                _ if ssm_state.ty() != types::F32
+                    && nt == 1
+                    && gdn::decode_fits(q, k, v, g, beta, ssm_state) =>
+                {
+                    outs.push(gdn::decode(ctx, q, k, v, g, beta, ssm_state));
+                    continue;
+                }
+                _ => delta_rule(parts, state_in(), nt),
             };
             let final_state = state_of(out, ng);
             // A decode step's states are updated in place; others are copied back.

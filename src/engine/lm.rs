@@ -4440,6 +4440,13 @@ impl LmEngine {
             tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
+        // BF16 delta-rule states (#1375) are measured on one GPU's pool; tensor parallel ranks
+        // keep F32.
+        if cfg.switches.gdn_state_bf16 == Some(true) && (cfg.tp > 1 || cfg.tp_per_gpu) {
+            return Err(LoadError::Device(
+                "--gdn-state bf16 is not supported with tensor parallelism".into(),
+            ));
+        }
         // `--tp-per-gpu`: rank 1 loads on a thread of its own, this call goes on as rank 0.
         if cfg.tp_per_gpu {
             return tp_pair::load(cfg);

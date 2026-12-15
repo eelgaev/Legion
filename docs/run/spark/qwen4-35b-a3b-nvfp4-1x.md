@@ -96,6 +96,39 @@ The first token comes from a prompt step, the decode positions from decode steps
 W4A4 prompt experts (`--nvfp4-a4 experts`, the two `-stationary` flags need it) are most of the prefill gain and most
 of the first token's KL: without them (the second row) prefill is 6,043 / 6,175 / 5,402.
 
+## Legion, BF16 DeltaNet states (opt-in, output-moving)
+
+Any of the commands above plus:
+
+```sh
+  --gdn-state bf16
+```
+
+The DeltaNet layers' recurrent states are kept in BF16 between steps instead of F32 (the same idea as vLLM's
+`mamba_ssm_cache_dtype`, which keeps them in the model's dtype). The kernels still compute in F32: a decode or verify
+step rounds the state to BF16 when it stores it, a prompt step once at its end. A decode step's delta rule reads and
+writes half the bytes: at 16 users its kernel time per step went from 8.4 ms to 4.1 ms (55.3 -> 51.0 ms of GPU work a
+step), and the MTP verify steps' from 9.5 to 5.6 ms. The states of the 16 decode and 4 prompt slots take 0.65 GiB
+instead of 1.23 GiB.
+
+One Spark, 2026-12-15, the client of the measurements below, two servers per side (ABBA), the same binary:
+
+| | 3 chats | 4 users | 16 users | 1,972-token prefill |
+|--|--|--:|--:|--:|
+| no drafting, F32 states | 38.6 / 38.6 / 38.8 | 113.2 | 273.3 | 4,533 |
+| no drafting, `--gdn-state bf16` | 38.6 / 38.9 / 39.2 | 117.0 | 296.2 | 4,520 |
+| `--spec mtp`, F32 states | 62.0 / 73.9 / 69.2 | 151.4 | 320.0 | 4,481 |
+| `--spec mtp`, `--gdn-state bf16` | 63.1 / 73.4 / 65.8 | 149.7 | 341.3 | 4,462 |
+
+16 users +8.4% without drafting (vLLM's row: 283.1) and +6.7% with MTP; 4 users +3.4% without drafting, flat with
+MTP; 1 user and prefill unchanged. Quality, teacher-forced against the F32 states over the 43-document corpus of
+the int8 study (22,016 scored positions, top 100): in 4,096-token prompt steps KL 0.0049 nats [0.0030, 0.0068], below
+what cutting the same prompts into 2,048-token steps moves with F32 states (0.0075 [0.0051, 0.0101]); with the
+prompts read one token a step (every token rounds the state, as decode does; 26 short documents, 9,984 positions)
+KL 0.017 [0.012, 0.022], top-1 agreement 95.9%. Perplexity does not move in either case (2.3777 -> 2.3760, 3.778 ->
+3.772; the paired NLL differences' CIs include 0). A 30K-token prompt with a passphrase in the middle: both find
+it and summarize the first document correctly.
+
 ## Legion, Basalt's pack
 
 `--model` can also be Basalt's single-file pack of this model, `Qwen4-35B-A3B-NVFP4.basalt` from
@@ -254,4 +287,5 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--nvfp4-a4 experts` (fast command): prompt steps run the routed experts W4A4 on the block-scaled FP4 tensor cores (activations quantized to NVFP4).
 - `--nvfp4-expert-rows-bf16` (fast command): prompt steps store the experts' down-projection rows as BF16 instead of F32.
 - `--nvfp4-a4-expert-stationary`, `--nvfp4-a4-gateup-stationary` (fast command, with `--nvfp4-a4 experts`): the W4A4 down and gate/up GEMMs keep each token tile in shared memory and walk the expert's row tiles over it. Same output as without them.
+- `--gdn-state bf16`: the DeltaNet layers' recurrent states in BF16 between steps (computed in F32, rounded on store); half the state traffic of decode and verify steps. Output-moving. Not with tensor parallelism.
 - `--qsa-scores-mma`: the sparse-attention indexer's prompt-step scores on the tensor cores (F16 high and low parts). Output-moving (FP32-level).

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users · Legion</title>
+  <meta name="description" content="Opt-in --gdn-state bf16 keeps the DeltaNet recurrent states in BF16 between steps: half the state traffic, +8.4% at 16 users without drafting, +6.7% with MTP.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users · Legion">
+  <meta property="og:description" content="Opt-in --gdn-state bf16 keeps the DeltaNet recurrent states in BF16 between steps: half the state traffic, +8.4% at 16 users without drafting, +6.7% with MTP.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users</h1>
+      <p class="lede">Every decode step of a DeltaNet model reads and writes each sequence's whole recurrent state: on
+      Qwen4-35B-A3B that's 2 MiB per layer and sequence in F32, 8.4 ms of a 55 ms step at 16 users, and the kernel
+      already streams at what a GB10 sustains. The new opt-in <code>--gdn-state bf16</code> keeps those states in BF16
+      between steps, the same idea as vLLM's <code>mamba_ssm_cache_dtype</code> (which keeps them in the model's
+      dtype). The math stays F32: the kernels widen the state on load and round it to nearest even when they store it.
+      Half the bytes, half the time.</p>
+      <div class="stats">
+        <div class="stat"><b>8.4 &rarr; 4.1 ms</b><span>DeltaNet decode kernel time per 16-user step (verify steps with MTP: 9.5 &rarr; 5.6 ms)</span></div>
+        <div class="stat"><b>+8.4% / +6.7%</b><span>16 users without drafting / with MTP; 296 tok/s beats vLLM's 283</span></div>
+        <div class="stat"><b>0.005 nats</b><span>teacher-forced KL against F32 states, below what a step-size change moves (0.0075)</span></div>
+      </div>
+      <h2>How to turn it on</h2>
+      <p>Add <code>--gdn-state bf16</code> to any <code>legion serve</code> command of a gated DeltaNet model (Qwen3.5+,
+      Qwen4-35B-A3B, Qwen3.8-Flash-Next). The default stays F32 and gives the same bits as before. It changes the
+      output, so it's opt-in; it doesn't work with tensor parallelism yet.</p>
+      <p>Decode and verify steps run their own kernels on the BF16 state: the decode kernel moves it in 16-byte
+      vectors of 8 BF16 values through shared memory and writes it back in place. Prompt steps widen the state to F32
+      once, run the prompt kernels unchanged and round once at the end. Saved prefix states are BF16 too. The 16 decode
+      and 4 prompt slots' states take 0.65 GiB instead of 1.23 GiB.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4 (RadixArk safetensors), one DGX Spark, docs command</h3>
+        <p class="note">total tok/s, 256 tokens per request, mean of 4 rounds over 2 servers per side (ABBA), same binary.</p>
+        <div class="legend"><span><i></i>F32 states</span><span><i class="after"></i>--gdn-state bf16</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">16 users<small>no drafting</small></div>
+            <div class="track">
+              <div class="b"><i style="width:80.1%"></i><span>273.3</span></div>
+              <div class="b after"><i style="width:86.8%"></i><span>296.2 (+8.4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">16 users<small>--spec mtp</small></div>
+            <div class="track">
+              <div class="b"><i style="width:93.8%"></i><span>320.0</span></div>
+              <div class="b after"><i style="width:100.0%"></i><span>341.3 (+6.7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>no drafting</small></div>
+            <div class="track">
+              <div class="b"><i style="width:33.2%"></i><span>113.2</span></div>
+              <div class="b after"><i style="width:34.3%"></i><span>117.0 (+3.4%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>4 users with MTP (151.4 vs 149.7), 1 user and prefill (about 4,500 tok/s at 2K) don't move: there the state
+      is a small part of the step.</p>
+      <h2>What it costs</h2>
+      <p>I checked it teacher-forced against the F32 states on the 43-document corpus from the int8 study (prose, code,
+      docs, changelogs, forum posts; the last 512 tokens of each scored against the top 100 tokens). With normal
+      4,096-token prompt steps the KL is 0.0049 nats [0.0030, 0.0068]; just cutting the same prompts into 2,048-token
+      steps with F32 states moves it more (0.0075). To see the per-token rounding decode does, I also read short
+      documents one token per step: KL 0.017 [0.012, 0.022], 95.9% top-1 agreement. Perplexity doesn't move in either
+      run (the paired NLL differences include 0). A 30K-token prompt with a passphrase in the middle comes back right,
+      with a clean summary.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

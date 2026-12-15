@@ -53,6 +53,9 @@ pub struct Switches {
     /// Gated DeltaNet replaying verify steps skipping their padding rows
     /// ([`crate::model::core::set_gdn_pad_skip`]).
     pub gdn_pad_skip: Option<bool>,
+    /// Gated DeltaNet layers' delta-rule states in BF16 instead of F32
+    /// ([`crate::model::core::set_gdn_state_bf16`], #1375).
+    pub gdn_state_bf16: Option<bool>,
     /// Gated DeltaNet replay commits as one graph for every slot
     /// ([`crate::model::core::set_commit_slots`]).
     pub gdn_commit_slots: Option<bool>,
@@ -687,6 +690,7 @@ impl Switches {
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);
         set(self.gdn_replay_few, core::set_gdn_replay_few);
         set(self.gdn_pad_skip, core::set_gdn_pad_skip);
+        set(self.gdn_state_bf16, core::set_gdn_state_bf16);
         set(self.gdn_commit_slots, core::set_commit_slots);
         set(self.gdn_commit_in_verify, core::set_commit_in_verify);
         if self.gdn_state_defer.is_some() {

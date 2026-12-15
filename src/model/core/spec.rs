@@ -1385,8 +1385,9 @@ impl SpecPool {
         runs: Vec<(usize, usize, usize)>,
         model: &Model,
     ) -> Result<(), GgmlError> {
-        // Up to 17 nodes per layer and run (a run of several slots copies g and beta to
-        // contiguous memory), and the per-layer embedding's few.
+        // Up to 18 nodes per layer and run (a run of several slots copies g and beta to
+        // contiguous memory; a BF16 state is widened for ggml's op), and the per-layer
+        // embedding's few.
         let n_nodes = (self.layers.len() + 1) * runs.len() * 24 + 16;
         let ctx = Context::new(n_nodes, n_nodes);
         let mut graph = ctx.new_graph(n_nodes);
@@ -1486,7 +1487,10 @@ impl SpecPool {
                     graph.expand(super::gdn::commit(&ctx, q, k, v, g, beta, state));
                     continue;
                 }
-                let out = ctx.gated_delta_net(q, k, v, g, beta, state, 1);
+                // ggml's op reads F32 states: a BF16 one (`--gdn-state bf16`) widened, and its
+                // final states rounded back by the copy below.
+                let state_in = super::gdn::f32_state(&ctx, state);
+                let out = ctx.gated_delta_net(q, k, v, g, beta, state_in, 1);
                 let es = out.element_size();
                 let final_state = ctx.view_4d(
                     out,

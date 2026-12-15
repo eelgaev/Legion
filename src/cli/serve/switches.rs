@@ -13,6 +13,13 @@ use legion::model::qwen4::hc::L2Prefetch;
 /// the flags after the flattened struct).
 const HEADING: &str = "Kernel and load switches";
 
+/// `--gdn-state`'s types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(in crate::cli) enum GdnState {
+    F32,
+    Bf16,
+}
+
 #[derive(clap::Args)]
 pub(in crate::cli) struct SwitchArgs {
     /// CUDA, gated DeltaNet layers (Qwen3.5 / 3.6, Qwen3.8-Flash-Next): the output norm and its
@@ -128,6 +135,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// rows are the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_pad_skip: bool,
+    /// Gated DeltaNet layers (Qwen3.5+, Qwen4-35B-A3B, Qwen3.8-Flash-Next): the type the
+    /// recurrent (delta-rule) states are kept in between steps, `f32` (default) or `bf16` (the
+    /// same idea as vLLM's mamba_ssm_cache_dtype set to the model's dtype). BF16 halves the state
+    /// bytes a decode or verify step reads and writes per layer and sequence and the state memory
+    /// per sequence (saved prefix states too); the kernels still compute in F32 and round the
+    /// state to nearest even when they store it (decode and verify steps per token, prompt steps
+    /// once at their end). Output-moving. Not with tensor parallelism.
+    #[arg(long, value_enum, help_heading = HEADING, value_name = "TYPE")]
+    gdn_state: Option<GdnState>,
     /// CUDA, gated DeltaNet layers, MTP replay commits: a commit graph per set of runs of slots
     /// keeping the same count, with a delta-rule launch and a conv window copy per run and
     /// layer, instead of the default one graph for every slot (one launch of each per layer,
@@ -1818,6 +1834,7 @@ impl SwitchArgs {
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
             gdn_replay_few: self.no_gdn_replay_few.then_some(false),
             gdn_pad_skip: self.no_gdn_pad_skip.then_some(false),
+            gdn_state_bf16: self.gdn_state.map(|t| t == GdnState::Bf16),
             gdn_commit_slots: self.gdn_commit_runs.then_some(false),
             gdn_commit_in_verify: if self.no_gdn_commit_in_verify {
                 Some(false)

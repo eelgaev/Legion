@@ -1486,6 +1486,33 @@ pub struct StatePool {
 /// A missing predecessor in [`StatePool`]'s token history (before the sequence start).
 pub const NO_TOKEN: u32 = u32::MAX;
 
+/// Whether pools made from now on keep gated DeltaNet layers' delta-rule states in BF16.
+static GDN_STATE_BF16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether pools made from now on (and the sizes [`StatePool::slot_bytes`] gives) keep the
+/// delta-rule states of gated DeltaNet layers in BF16 instead of F32 (`legion serve --gdn-state
+/// bf16`, #1375; the same idea as vLLM's `mamba_ssm_cache_dtype`, which keeps the state in the
+/// model's dtype). Half the bytes a decode step reads and writes per layer and sequence. The
+/// kernels widen it to F32, run the same arithmetic and round it to nearest even when they store
+/// it: a decode or verify step rounds per token, a prompt step once at its end (it runs on an F32
+/// copy). Output-moving; off by default (F32, the same bits as before). Mamba-2 and KDA states
+/// stay F32. Set before the model loads.
+pub fn set_gdn_state_bf16(on: bool) {
+    GDN_STATE_BF16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The type of `hp`'s delta-rule states in pools made now: BF16 for gated DeltaNet layers with
+/// [`set_gdn_state_bf16`], else F32.
+pub fn ssm_state_type(hp: &Hparams) -> crate::ggml::ffi::ggml_type {
+    if GDN_STATE_BF16.load(std::sync::atomic::Ordering::Relaxed)
+        && hp.arch.recurrent() == super::Recurrent::DeltaNet
+    {
+        types::BF16
+    } else {
+        types::F32
+    }
+}
+
 impl StatePool {
     pub fn new(hp: &Hparams, buft: BufferType, n_slots: usize) -> Result<Self, GgmlError> {
         Self::new_layers(hp, buft, n_slots, 0..hp.n_layer)
@@ -1509,10 +1536,18 @@ impl StatePool {
         let conv_dim = hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state;
         let [a, b, c] = hp.ssm_state_ne();
         let s = n_slots as i64;
+        let state_ty = ssm_state_type(hp);
         for &il in &rec {
             // Slots in dim 3, as for the delta-rule state.
             ctx.new_tensor(types::F32, &[hp.ssm_d_conv - 1, conv_dim, 1, s])
                 .named(&format!("conv_state-{il}"));
+            if state_ty != types::F32 {
+                // BF16 states (#1375): decode steps advance them in place (`gdn::decode`), so
+                // no landing room for their rows.
+                ctx.new_tensor(state_ty, &[a, b, c, s])
+                    .named(&format!("ssm_state-{il}"));
+                continue;
+            }
             // The delta-rule (or SSM) states sit right after room for `n_slots` output rows of
             // gated_delta_net (ssm_scan), so a decode step's output can be placed with its
             // final states landing on slots 0.. (see `decode_output`).
@@ -1567,7 +1602,8 @@ impl StatePool {
             .iter()
             .map(|&il| {
                 let landing = self.ctx.tensor(&format!("ssm_landing-{il}"));
-                self.conv(il).nbytes() + landing.map_or(0, |t| t.nbytes())
+                self.conv(il).nbytes()
+                    + landing.map_or_else(|| self.ssm(il).nbytes(), |t| t.nbytes())
             })
             .sum::<usize>()
             + self.ple_layer.map_or(0, |il| self.ple(il).nbytes())
@@ -1590,7 +1626,13 @@ impl StatePool {
             Some(c) if layers.contains(&c.layer) => 4 * (c.history * c.width) as usize,
             _ => 0,
         };
-        n_rec * 4 * ((hp.ssm_d_conv - 1) * conv_dim + state) as usize + ple
+        // The delta-rule state in its type ([`ssm_state_type`]); the conv history F32.
+        let state_es = if ssm_state_type(hp) == types::BF16 {
+            2
+        } else {
+            4
+        };
+        n_rec * (4 * ((hp.ssm_d_conv - 1) * conv_dim) as usize + state_es * state as usize) + ple
     }
 
     pub fn n_slots(&self) -> usize {
@@ -1706,11 +1748,17 @@ impl StatePool {
     /// The op then reads and writes the same state memory. That is sound for ggml's CUDA
     /// kernel, where every thread loads its part of the state before the token loop and stores
     /// the same part after it.
+    ///
+    /// False for BF16 states (#1375), which have no landing room: their one-token steps advance
+    /// them in place (`gdn::decode`), and other ops' F32 states are copied (rounded) back.
     pub fn decode_output(&self, il: usize, out: Tensor<'_>, n_rows: usize) -> bool {
-        let landing = self
-            .ctx
-            .tensor(&format!("ssm_landing-{il}"))
-            .unwrap_or_else(|| panic!("layer {il} has no recurrent state"));
+        let Some(landing) = self.ctx.tensor(&format!("ssm_landing-{il}")) else {
+            assert!(
+                self.layers.contains(&il),
+                "layer {il} has no recurrent state"
+            );
+            return false;
+        };
         if landing.is_host() || n_rows > self.n_slots {
             return false;
         }

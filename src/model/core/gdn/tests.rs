@@ -976,3 +976,170 @@ fn each_gpu_of_a_mixed_box_answers_for_itself() {
         assert_eq!(gpu_for_by(None, engine, test_cc), engine);
     }
 }
+
+/// BF16 bits of `x`, rounded to nearest even.
+fn bf16_bits(x: &[f32]) -> Vec<u16> {
+    x.iter()
+        .map(|&v| crate::hf::nvfp4::f32_to_bf16(v))
+        .collect()
+}
+
+/// `b` widened to F32.
+fn widen(b: &[u16]) -> Vec<f32> {
+    b.iter()
+        .map(|&h| f32::from_bits(u32::from(h) << 16))
+        .collect()
+}
+
+fn set_bf16(t: Tensor<'_>, b: &[u16]) {
+    let bytes: Vec<u8> = b.iter().flat_map(|h| h.to_le_bytes()).collect();
+    t.set_bytes(&bytes);
+}
+
+fn get_bf16(t: Tensor<'_>) -> Vec<u16> {
+    t.bytes_at(0, t.nbytes())
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+/// What [`run_bf16`] returns: per op over a BF16 state and over the same state widened to F32,
+/// the rows and the final states (the F32 run's rounded to BF16).
+struct Bf16Out {
+    rows: (Vec<f32>, Vec<f32>),
+    commit: (Vec<u16>, Vec<u16>),
+    /// One token only: [`decode`]'s rows and states.
+    decode: Option<((Vec<f32>, Vec<f32>), (Vec<u16>, Vec<u16>))>,
+}
+
+/// [`rows`], [`commit`] and (one token) [`decode`] over a BF16 state (`--gdn-state bf16`, #1375)
+/// and over the F32 state of the same values, on `backend`: each op on its own copy of the state.
+fn run_bf16(backend: &mut Backend, c: Case) -> Bf16Out {
+    let Case { h, nk, nt, ns } = c;
+    let ctx = Context::new(64, 64);
+    let t = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+    let f = |ne: &[i64]| t(types::F32, ne);
+    let (q, k, v) = (f(&[S, nk, nt, ns]), f(&[S, nk, nt, ns]), f(&[S, h, nt, ns]));
+    let (g, beta) = (f(&[1, h, nt, ns]), f(&[1, h, nt, ns]));
+    let st = [S, S, h, ns];
+    let (rows_b, rows_f) = (t(types::BF16, &st), f(&st));
+    let (commit_b, commit_f) = (t(types::BF16, &st), f(&st));
+    let (dec_b, dec_f) = (t(types::BF16, &st), f(&st));
+    let mut graph = ctx.new_graph(64);
+    let r_b = rows(&ctx, q, k, v, g, beta, rows_b).as_output();
+    let r_f = rows(&ctx, q, k, v, g, beta, rows_f).as_output();
+    for x in [
+        r_b,
+        r_f,
+        commit(&ctx, q, k, v, g, beta, commit_b).as_output(),
+        commit(&ctx, q, k, v, g, beta, commit_f).as_output(),
+    ] {
+        graph.expand(x);
+    }
+    let dec = (nt == 1).then(|| {
+        let b = decode(&ctx, q, k, v, g, beta, dec_b).as_output();
+        let f = decode(&ctx, q, k, v, g, beta, dec_f).as_output();
+        graph.expand(b);
+        graph.expand(f);
+        (b, f)
+    });
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let scaled = |n: usize, seed: u64, a: f32| -> Vec<f32> {
+        noise(n, seed).iter().map(|x| x * a).collect()
+    };
+    q.set_f32(&scaled(q.elements(), 1, 0.15));
+    k.set_f32(&scaled(k.elements(), 2, 0.15));
+    v.set_f32(&noise(v.elements(), 3));
+    g.set_f32(
+        &noise(g.elements(), 4)
+            .iter()
+            .map(|x| -0.5 * (x + 1.0))
+            .collect::<Vec<_>>(),
+    );
+    beta.set_f32(
+        &noise(beta.elements(), 5)
+            .iter()
+            .map(|x| 0.5 * (x + 1.0))
+            .collect::<Vec<_>>(),
+    );
+    let s0 = bf16_bits(&scaled(rows_b.elements(), 6, 0.1));
+    for b in [rows_b, commit_b, dec_b] {
+        set_bf16(b, &s0);
+    }
+    for x in [rows_f, commit_f, dec_f] {
+        x.set_f32(&widen(&s0));
+    }
+    backend.compute(&graph).unwrap();
+    // The rows read the states only.
+    assert_eq!(get_bf16(rows_b), s0);
+    let n_rows = (S * h * ns) as usize;
+    Bf16Out {
+        rows: (r_b.to_f32(), r_f.to_f32()),
+        commit: (get_bf16(commit_b), bf16_bits(&commit_f.to_f32())),
+        decode: dec.map(|(b, f)| {
+            let f = f.to_f32();
+            (
+                (b.to_f32(), f[..n_rows].to_vec()),
+                (get_bf16(dec_b), bf16_bits(&f[n_rows..])),
+            )
+        }),
+    }
+}
+
+/// Every op over a BF16 state is the F32 op over the widened state, its final states rounded to
+/// nearest even: the same rows and states bit for bit.
+fn check_bf16(backend: &mut Backend, cases: Vec<Case>) {
+    for c in cases {
+        let out = run_bf16(backend, c);
+        let same = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        assert!(same(&out.rows.0, &out.rows.1), "rows {c:?}");
+        assert_eq!(out.commit.0, out.commit.1, "commit states {c:?}");
+        if let Some((r, s)) = out.decode {
+            assert!(same(&r.0, &r.1), "decode rows {c:?}");
+            assert_eq!(s.0, s.1, "decode states {c:?}");
+        }
+    }
+}
+
+#[test]
+fn cpu_bf16_state_is_the_f32_op_rounded() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    check_bf16(&mut backend, cases(4, 2));
+}
+
+#[test]
+fn bf16_states_fit_and_f32_state_widens_them() {
+    let ctx = Context::new(32, 0);
+    let t = |ty, ne: &[i64]| ctx.new_tensor(ty, ne);
+    let f = |ne: &[i64]| t(types::F32, ne);
+    let (q, k, v) = (f(&[S, 2, 3, 1]), f(&[S, 2, 3, 1]), f(&[S, 4, 3, 1]));
+    let (g, beta) = (f(&[1, 4, 3, 1]), f(&[1, 4, 3, 1]));
+    let state = t(types::BF16, &[S, S, 4, 1]);
+    assert!(shapes_fit(q, k, v, g, beta, state));
+    assert!(!shapes_fit(q, k, v, g, beta, t(types::F16, &[S, S, 4, 1])));
+    let wide = f32_state(&ctx, state);
+    assert_eq!((wide.ty(), wide.ne()), (types::F32, state.ne()));
+    let s32 = f(&[S, S, 4, 1]);
+    assert_eq!(f32_state(&ctx, s32).raw(), s32.raw());
+}
+
+/// On the GPU: the rows, commit and decode kernels over a BF16 state against the same kernels
+/// over its F32 widening (every decode variant but cp.async, which a BF16 state does not take).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_bf16_state_is_the_f32_op_rounded() {
+    let mut gpu = gpu();
+    for (variant, _) in bench::VARIANTS {
+        set_decode_variant(variant);
+        check_bf16(
+            &mut gpu,
+            cases(32, 16).into_iter().chain(cases(4, 2)).collect(),
+        );
+    }
+    set_decode_variant(-1);
+}
