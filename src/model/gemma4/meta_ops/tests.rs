@@ -174,7 +174,9 @@ fn case2(backend: &mut Backend, ncols: i64, n: i64, scaled: bool) -> [Vec<f32>; 
     x.set_f32(&xs);
     w.set_f32(&noise(ncols as usize, 18));
     a.set_f32(&noise((ncols * n) as usize, 19));
-    s.set_f32(&[0.37]);
+    if scaled {
+        s.set_f32(&[0.37]);
+    }
     w2.set_f32(&noise(ncols as usize, 20));
     backend.compute(&graph).unwrap();
     [r.to_f32(), h.to_f32(), cr.to_f32(), ch.to_f32()]
