@@ -207,6 +207,21 @@ fn token_tile_by_step_size() {
     assert_eq!(pick_nt(1, 0), 2);
 }
 
+/// Forcing a pipeline and going back to the default (#1392).
+#[test]
+fn pipeline_forced_and_back() {
+    assert!((0..PIPES).contains(&DEFAULT_PIPE));
+    for p in 0..PIPES {
+        force_pipe(p);
+        assert_eq!(pipe(), p);
+    }
+    force_pipe(PIPES);
+    assert_eq!(pipe(), DEFAULT_PIPE);
+    force_pipe(1);
+    force_pipe(-1);
+    assert_eq!(pipe(), DEFAULT_PIPE);
+}
+
 /// The shapes the kernel takes: qwen4exp's BF16 10240 x 320 weight (Qwen3.8-Flash-Next) or
 /// 8192 x 256 (Qwen4-35B-A3B, #1375) and 4 BF16 streams.
 #[test]
@@ -290,13 +305,18 @@ fn cuda_rebuilt_down_reads_xnb() {
         println!("no sm_80+ kernel here: skipped");
         return;
     }
-    for nt in [0, 2, 3, 4] {
-        force_nt(nt);
-        check(&mut gpu, 2560, M, &[1, 33, 300, 4096]);
-        // Qwen4-35B-A3B's shape (#1375).
-        check(&mut gpu, 2048, 256, &[1, 33, 300, 4096]);
+    // Every pipeline (#1392) with every token tile.
+    for pipe in 0..PIPES {
+        force_pipe(pipe);
+        for nt in [0, 2, 3, 4] {
+            force_nt(nt);
+            check(&mut gpu, 2560, M, &[1, 33, 300, 4096]);
+            // Qwen4-35B-A3B's shape (#1375).
+            check(&mut gpu, 2048, 256, &[1, 33, 300, 4096]);
+        }
     }
     force_nt(0);
+    force_pipe(-1);
 }
 
 /// The mixer's tail of a `--hc-bf16` prompt step as qwen4exp builds it: [`mul_mat`] of the
