@@ -250,15 +250,6 @@ __device__ __forceinline__ void chunk(
 // Q5_1 blocks) of each of the warp's 32 rows per stage, loaded with coalesced 16-byte cp.async
 // copies (a row's piece is contiguous) one stage ahead of the compute; each lane then reads its own
 // row's piece. Rows are padded in shared memory so the lanes' 16-byte reads do not conflict.
-// Which experts a launch takes (`sel`): 0 all, 1 those with at most SPLIT tokens, 2 the others.
-// The V100 chain runs two launches, 4 token sums a thread for the few-token experts and 16 for
-// the rest (one sequence's verify step: its tokens share experts, and 4 sums a pass read such an
-// expert's rows up to 4 times). Each output's chain is the same either way.
-constexpr int SPLIT = 4;
-__device__ __forceinline__ bool takes(const int sel, const int c) {
-    return sel == 0 || (sel == 1) == (c <= SPLIT);
-}
-
 template <ggml_type type> struct fmt;
 template <> struct fmt<GGML_TYPE_Q4_K> {
     static constexpr int PIECE  = sizeof(block_q4_K);  // 144 bytes, 256 values
@@ -522,7 +513,7 @@ __device__ __forceinline__ void compute_piece(
 // thread keeps (NT on the tensor-core chain, 4 on the V100's; more tokens pass over the rows
 // again, each output's sum unchanged).
 template <ggml_type type, bool DP4A, int NTT>
-__global__ void __launch_bounds__(THREADS) mmq_ids_mm(const legion_mmq_ids p, const int sel) {
+__global__ void __launch_bounds__(THREADS) mmq_ids_mm(const legion_mmq_ids p) {
     static_assert(DP4A || NTT == NT, "the tensor-core chain's chunk() sums NT tokens");
     using F = fmt<type>;
     constexpr int NL = F::PIECE / 16;  // 16-byte loads of a row's piece
@@ -540,9 +531,6 @@ __global__ void __launch_bounds__(THREADS) mmq_ids_mm(const legion_mmq_ids p, co
     const int e   = act_e[a];
     const int beg = act_off[a];
     const int end = act_off[a + 1];
-    if (!takes(sel, end - beg)) {
-        return;
-    }
 
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
@@ -660,7 +648,7 @@ __global__ void __launch_bounds__(THREADS) mmq_ids_mm(const legion_mmq_ids p, co
 // in K order, four impl_mmq calls per 256-value block: ggml's tile of one CTA (its grid of a CTA
 // per tile at these steps), so no partial sums.
 template <ggml_type T, int NTT>
-__global__ void __launch_bounds__(THREADS) mmq_ids_mk(const legion_mmq_ids p, const int sel) {
+__global__ void __launch_bounds__(THREADS) mmq_ids_mk(const legion_mmq_ids p) {
 #ifdef LEGION_MMQ_IDS_K
     const int * plan = (const int *) (p.scratch + p.plan_off);
     const int P = p.n_used * p.n_tok;
@@ -674,9 +662,6 @@ __global__ void __launch_bounds__(THREADS) mmq_ids_mk(const legion_mmq_ids p, co
     const int e   = act_e[a];
     const int beg = act_off[a];
     const int end = act_off[a + 1];
-    if (!takes(sel, end - beg)) {
-        return;
-    }
 
     const int r = blockIdx.x * THREADS + threadIdx.x;
     const char * wrow = p.w + e * p.w_nb2 + (int64_t) r * p.w_nb1;
@@ -748,31 +733,26 @@ extern "C" int legion_mmq_ids_launch(int type, const legion_mmq_ids * pp, void *
             // staged copies; short ones (down, k = 512: 4 row blocks of 128 threads per expert,
             // 0.70-0.75 of ggml's time on one V100) are read by their own thread.
             if (p.k >= 1024 && p.w_nb1 % 16 == 0 && p.w_nb2 % 16 == 0 && ((uintptr_t) p.w) % 16 == 0) {
-                mmq_ids_mm<GGML_TYPE_Q5_K, true, SPLIT><<<grid_mm, THREADS, 0, s>>>(p, 1);
-                mmq_ids_mm<GGML_TYPE_Q5_K, true, NT><<<grid_mm, THREADS, 0, s>>>(p, 2);
+                mmq_ids_mm<GGML_TYPE_Q5_K, true, 4><<<grid_mm, THREADS, 0, s>>>(p);
             } else {
-                mmq_ids_mk<GGML_TYPE_Q5_K, SPLIT><<<grid_mm, THREADS, 0, s>>>(p, 1);
-                mmq_ids_mk<GGML_TYPE_Q5_K, NT><<<grid_mm, THREADS, 0, s>>>(p, 2);
+                mmq_ids_mk<GGML_TYPE_Q5_K, 4><<<grid_mm, THREADS, 0, s>>>(p);
             }
             break;
         case GGML_TYPE_Q6_K:
-            mmq_ids_mk<GGML_TYPE_Q6_K, SPLIT><<<grid_mm, THREADS, 0, s>>>(p, 1);
-            mmq_ids_mk<GGML_TYPE_Q6_K, NT><<<grid_mm, THREADS, 0, s>>>(p, 2);
+            mmq_ids_mk<GGML_TYPE_Q6_K, 4><<<grid_mm, THREADS, 0, s>>>(p);
             break;
         case GGML_TYPE_Q4_K:
             if (dp4a) {
-                mmq_ids_mm<GGML_TYPE_Q4_K, true, SPLIT><<<grid_mm, THREADS, 0, s>>>(p, 1);
-                mmq_ids_mm<GGML_TYPE_Q4_K, true, NT><<<grid_mm, THREADS, 0, s>>>(p, 2);
+                mmq_ids_mm<GGML_TYPE_Q4_K, true, 4><<<grid_mm, THREADS, 0, s>>>(p);
             } else {
-                mmq_ids_mm<GGML_TYPE_Q4_K, false, NT><<<grid_mm, THREADS, 0, s>>>(p, 0);
+                mmq_ids_mm<GGML_TYPE_Q4_K, false, NT><<<grid_mm, THREADS, 0, s>>>(p);
             }
             break;
         case GGML_TYPE_Q5_1:
             if (dp4a) {
-                mmq_ids_mm<GGML_TYPE_Q5_1, true, SPLIT><<<grid_mm, THREADS, 0, s>>>(p, 1);
-                mmq_ids_mm<GGML_TYPE_Q5_1, true, NT><<<grid_mm, THREADS, 0, s>>>(p, 2);
+                mmq_ids_mm<GGML_TYPE_Q5_1, true, 4><<<grid_mm, THREADS, 0, s>>>(p);
             } else {
-                mmq_ids_mm<GGML_TYPE_Q5_1, false, NT><<<grid_mm, THREADS, 0, s>>>(p, 0);
+                mmq_ids_mm<GGML_TYPE_Q5_1, false, NT><<<grid_mm, THREADS, 0, s>>>(p);
             }
             break;
         default: return cudaErrorInvalidValue;
