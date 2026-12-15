@@ -4948,7 +4948,7 @@ impl LmEngine {
         crate::model::core::nvfp4_once::set_gpu(cc);
         crate::model::core::nvfp4_mvq::set_gpu(cc);
         crate::model::qwen4::set_up_mix_gpu(cc_major, caps.map_or(0, |c| c.2));
-        crate::model::q8_mmq::set_gpu(cc_major, caps.map_or(0, |c| c.2));
+        crate::model::q8_mmq::set_gpu(cc, caps.map_or(0, |c| c.2));
         // #1214: a GTX 16xx's prompt matmuls on dp4a (no tensor cores to run MMQ's MMA on).
         let tu11x = device
             .and_then(cuda_index)
