@@ -1125,7 +1125,12 @@ impl Model {
                 return Ok((mixed, Some(inj)));
             }
             let inject = if inject {
-                Some(ctx.mul_mat(w("inject")?, xn))
+                // Steps of 9-16 tokens on a V100: ggml's MMQ bits, no fixup launch (#1210).
+                Some(if q8_mmq::takes_volta(w("inject")?, xn) {
+                    q8_mmq::mul_mat(ctx, w("inject")?, xn)
+                } else {
+                    ctx.mul_mat(w("inject")?, xn)
+                })
             } else {
                 None
             };
