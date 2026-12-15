@@ -434,10 +434,14 @@ constexpr int mmf_smem(int nw) {
 // BF16, all of them exact there; each is widened to its F32 bits (`bf16 << 16`) as it is staged,
 // so the staged words, and so every product and sum, are the F32 kernel's. Half the bytes: a lane
 // loads one 32-bit word (two values) of one of two rows per load, R / 2 loads per chunk.
-template <int NTB, int NTA, int D, bool F = false, int S = 1, bool WB = false>
+// W8 (BF16, f32 = 3, #1392): the weights' BF16 values stored as E4M3 codes with F32 row scales;
+// a lane loads its pair's two codes (16 bits) and stages the BF16 pair bf16_rn(code * scale), the
+// BF16 copies' word.
+template <int NTB, int NTA, int D, bool F = false, int S = 1, bool WB = false, bool W8 = false>
 __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(!WB || (F && S == 1), "WB widens F32 values stored as BF16");
+    static_assert(!W8 || (!F && !WB), "W8 stores BF16 values as FP8");
 #if __CUDA_ARCH__ < 900
     if constexpr (S > 1) {
         __trap();
@@ -468,6 +472,8 @@ __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
     // WB: words of BF16 pairs; lane l reads word l % 16 of a chunk (16 words) of row l / 16 of
     // each row pair.
     const int64_t ld2 = F && !WB ? p.w_ld[wi] : p.w_ld[wi] / 2;
+    // W8: a row's pairs of codes (16 bits each), lane l's of a chunk the word l of the BF16 path.
+    const uint16_t * xw8 = (const uint16_t *) p.w[wi] + row0 * ld2 + lane;
     const int64_t y_ld2 = F ? p.x_ld : p.x_ld / 2;
     const uint32_t * xw = WB ? (const uint32_t *) p.w[wi] + (row0 + lane / 16) * ld2 + lane % 16
                              : (const uint32_t *) p.w[wi] + row0 * ld2 + lane;
@@ -495,10 +501,22 @@ __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
         if (c < nc) {
 #pragma unroll
             for (int i = 0; i < LR; ++i) {
-                r[i] = WB ? ldg_nc(xw + 2 * i * ld2 + c * 16) : ldg_nc(xw + i * ld2 + c * 32);
+                if constexpr (W8) {
+                    r[i] = __ldg(xw8 + i * ld2 + c * 32);
+                } else {
+                    r[i] = WB ? ldg_nc(xw + 2 * i * ld2 + c * 16) : ldg_nc(xw + i * ld2 + c * 32);
+                }
             }
         }
     };
+    // W8: the tile's row scales.
+    float sc[W8 ? R : 1];
+    if constexpr (W8) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            sc[i] = __ldg(p.w_scale[wi] + row0 + i);
+        }
+    }
 #pragma unroll
     for (int d = 0; d < D; ++d) {
         load(ar[d], c0 + d * nw);
@@ -518,6 +536,15 @@ __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
                     const uint32_t v = ar[d][i];
                     *(uint2 *) ((uint32_t *) As + (2 * i + lane / 16) * PAD + 2 * (lane % 16)) =
                         make_uint2(v << 16, v & 0xffff0000u);
+                }
+            } else if constexpr (W8) {
+                // The loader's BF16 pair of the two codes (the low byte the even column).
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    const __half2_raw h =
+                        __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (uint16_t) ar[d][i], __NV_E4M3);
+                    const float2 f = __half22float2(*(const __half2 *) &h);
+                    As[i * PAD + lane] = __floats2bfloat162_rn(f.x * sc[i], f.y * sc[i]);
                 }
             } else {
 #pragma unroll

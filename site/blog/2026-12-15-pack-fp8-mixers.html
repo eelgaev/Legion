@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B packs: the mixers read their FP8 rows at decode · Legion</title>
+  <meta name="description" content="The Basalt pack&#39;s hyper-connection mixers now read their FP8 rows as stored at decode, with the bits of the BF16 path: +8% 1-user decode on one DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B packs: the mixers read their FP8 rows at decode · Legion">
+  <meta property="og:description" content="The Basalt pack&#39;s hyper-connection mixers now read their FP8 rows as stored at decode, with the bits of the BF16 path: +8% 1-user decode on one DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B packs: the mixers read their FP8 rows at decode</h1>
+      <p class="lede">A Basalt pack stores Qwen4-35B-A3B's hyper-connection mixer matrices as FP8 (E4M3 codes,
+      one scale per row). Legion widened them to BF16 at load, so every decode step read 8 MiB per mixer instead of
+      4. Decode steps now read the FP8 rows as stored and rebuild the same BF16 values in registers, with the same
+      sums in the same order: the output keeps every bit, the mixers take 1.25 ms less per token, and 1-user decode
+      on one DGX Spark goes from 55.8 to 60.4 tok/s (+8%).</p>
+
+      <h2>Same bits from half the bytes</h2>
+      <p>The BF16 copy of each weight is <code>bf16(e4m3(code) × scale)</code>: the product is exact in F32 and is
+      rounded once. A kernel can make exactly that value from the code (FP8 to half is exact on the GPU), so it can
+      read 1 byte per weight and still feed the arithmetic the same numbers. The rest is keeping the order of every
+      sum:</p>
+      <ul>
+        <li><b>One token</b> (plain decode): the BF16 path ran four kernels per mixer, ggml-cuda's
+        <code>mul_mat_vec_f</code> for the down matrix, the gate's scale and SiLU, <code>mul_mat_vec_f</code> for the
+        up matrix, and the gated mix. A new op runs two: the down matvec with ggml's per-thread FMA order and its
+        warp and block reductions (the rows' codes staged with 16-byte loads), the activation in its epilogue; then
+        the up matvec, one warp per output value replaying ggml's 128-thread block, and the gated mix of the four
+        streams in the same expressions.</li>
+        <li><b>2-16 tokens</b> (MTP verify steps, several users): Legion's copy of ggml's <code>mul_mat_f</code>
+        tensor-core kernel gets an FP8 mode. Each lane loads its two codes and stages the BF16 pair the loader would
+        have made, so the shared-memory words, and so every MMA, are the BF16 path's.</li>
+      </ul>
+      <p>GPU tests compare both against the BF16 path at Qwen4-35B-A3B's shape (and at 10,240 x 320) bit for bit.
+      End to end on the Spark, chats, class prompts, deterministic decode at 0, 1.5K and 4K of context, decode after
+      8K and 32K prompts, MTP runs, and the top-20 logprobs of 64 greedy tokens on 31 prompts all match the previous
+      build exactly. The idea of running the mixers from FP8 is Basalt's (its pack keeps them that way); Basalt
+      quantizes the activations too, which Legion's default does not do because it moves the output.</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Basalt pack, one DGX Spark</h3>
+        <p class="note">Decode tok/s, docs command, before (PR #447) vs after, from one session each (1 user: the mean of three chats or six class prompts; 4 users: the mean of two rounds). MTP rows with
+        <code>--spec mtp --deterministic</code> (same tokens and accepted lengths in both).</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">3 chats<small>1 user, mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:37%"></i><span>55.8</span></div>
+              <div class="b after"><i style="width:40%"></i><span>60.4 (+8%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">6 class prompts<small>1 user, mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:37%"></i><span>55.9</span></div>
+              <div class="b after"><i style="width:40%"></i><span>59.6 (+7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>total</small></div>
+            <div class="track">
+              <div class="b"><i style="width:91%"></i><span>136.8</span></div>
+              <div class="b after"><i style="width:95%"></i><span>142.7 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">3 chats<small>--spec mtp, mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:50%"></i><span>75.6</span></div>
+              <div class="b after"><i style="width:52%"></i><span>77.3 (+2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">6 class prompts<small>--spec mtp, mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:66%"></i><span>98.8</span></div>
+              <div class="b after"><i style="width:67%"></i><span>100.2 (+1%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <h2>Where the time went</h2>
+      <p>An nsys trace of a 256-token chat puts the mixers at 3.77 ms of a 17.3 ms GPU step before and 2.52 ms
+      after; the step goes from 18.7 to 17.3 ms and 197 fewer kernels run per token. In a microbenchmark with 40
+      mixers' own weights per graph (so they come from DRAM, as in a real step), one mixer at one token takes 27.6
+      µs instead of 49.5, and the down and up matmuls at 2-8 tokens take 29-31 µs instead of 46-47. With <code>--spec mtp</code> the gain is smaller, 1-2%: fewer
+      steps run per token, and the mixers are a smaller share of a 5-token verify step.</p>
+
+      <h2>What it costs</h2>
+      <p>The FP8 rows load next to the BF16 copies, which prompt steps still read: about 0.33 GiB more memory.
+      Prefill does not change. <code>legion serve --hc-pack-bf16</code> keeps the BF16 path, for comparisons.
+      Safetensors checkpoints and GGUF files are not affected.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -1312,6 +1312,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// For comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_pre_ggml: bool,
+    /// Basalt .basalt packs: decode and verify steps of 1-16 tokens run each hyper-connection
+    /// mixer's down and up matmuls on the BF16 copies the loader makes of the pack's FP8 mixer
+    /// rows (ggml-cuda's kernels) instead of kernels that read the FP8 rows as stored and rebuild
+    /// those BF16 values in registers (the default: the same arithmetic in the same order, so the
+    /// same output, from half the weight bytes). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    hc_pack_bf16: bool,
     /// Prompt steps of 256+ tokens on compute capability 12.x GPUs (GB10; no effect elsewhere)
     /// with Q8_0 output projections behind a sigmoid gate (gated attention's attn_output, a
     /// sigmoid-gated DeltaNet layer's ssm_out): ggml's gate (writing the gated values) and the
@@ -2001,6 +2008,7 @@ impl SwitchArgs {
             hc_chain: self.hc_chain_ggml.then_some(false),
             hc_inject_mv: self.hc_inject_mv.then_some(true),
             hc_pre: self.hc_pre_ggml.then_some(false),
+            hc_pack8: self.hc_pack_bf16.then_some(false),
             gate_q8: self.gate_quant_ggml.then_some(false),
             gate_norm: self.gate_norm_ggml.then_some(false),
             shared_quant: self.shared_quant_ggml.then_some(false),

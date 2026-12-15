@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-15-pack-fp8-mixers.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B packs: the mixers read their FP8 rows at decode</h3>
+          <p>The Basalt pack's hyper-connection mixers read their FP8 rows as stored at decode, with the BF16 path's
+          bits: 1.25 ms less per token, +8% 1-user decode on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-15-pack-glue.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B: fewer BF16 conversions in the prompt</h3>

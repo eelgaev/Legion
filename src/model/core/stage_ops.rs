@@ -38,6 +38,8 @@ pub(crate) const PURE: &[&str] = &[
     "hc_combine_rms",
     // The inject matmul of decode steps (`--hc-inject-mv`, #1375): one kernel.
     "hc_inject_mv",
+    // A Basalt pack's one-token mixer from its FP8 rows (#1392): two kernels on the stream.
+    "hc_pack8",
     // One-token Q8_0 mixer matvecs on a GB10 (#1228): one kernel each, picked by the node's
     // shapes and parameters. Left out, each cut a decode step's capture (C=1 3% slower).
     "hc_mv1_down",
@@ -105,6 +107,8 @@ pub(crate) const PURE: &[&str] = &[
     // the shapes and by settings fixed at startup, an expert op's plan kept in its own node
     // (#836). Left out, each one cut a decode step's capture in two (~2 us a cut on a GB10).
     "dense_mv",
+    // The same on BF16 values stored as FP8 (a Basalt pack's mixers, #1392).
+    "dense_mv_w8",
     // Q8_0 matvecs of one input quantized once (#819): the quantization and the matvec (with
     // or without the SwiGLU), kernels picked by the shapes.
     "q8_group",

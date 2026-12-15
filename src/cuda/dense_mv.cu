@@ -36,12 +36,20 @@
 // warp's registers (chain_wide<NT, true>), the same reads. By default src/model/dense_mv.rs routes
 // only the shapes and step sizes measured to give cuBLAS's bits here, in their order.
 //
+// BF16 values stored as FP8 (f32 = 3, #1392: a Basalt pack's hyper-connection mixer rows, E4M3
+// codes with one scale per row, whose BF16 copies are bf16_rn(e4m3(code) * scale)): each lane
+// loads its pair's two codes instead of the BF16 pair and stages the BF16 pair the loader made
+// (code -> half exact, times the row's F32-widened scale exact in F32, one round to nearest
+// even), so the staged words, and so every product and sum, are the BF16 copies'. Half the bytes.
+//
 // Shapes are checked here and in src/model/dense_mv.rs, which decides where the op runs.
 
 #include "device_cache.cuh"
 #include "hc_lo_act.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
 
 extern "C" {
@@ -58,7 +66,8 @@ struct legion_dense_mv {
     // 1: the weights are F32 (w holds float rows, w_ld in floats; ggml's mul_mat_f<float>
     // with TF32 products, from 4 tokens, k a multiple of 32). 2: F32 weights whose values are
     // stored as BF16 (w holds BF16 rows, w_ld in values, even), computed as 1 computes their F32
-    // bits. 0: BF16 weights (ggml's mul_mat_f<nv_bfloat162>).
+    // bits. 0: BF16 weights (ggml's mul_mat_f<nv_bfloat162>). 3: BF16 values stored as E4M3
+    // codes with F32 row scales (w_scale), computed as 0 computes the BF16 values.
     int32_t f32;
     // The last `nchain` weights are chain weights (BF16, rows a multiple of 16, 9-16 tokens):
     // cuBLAS's order, one CTA per 16 rows, launched ahead of the others' tiles.
@@ -87,6 +96,8 @@ struct legion_dense_mv {
     int32_t act;
     float act_scale;
     float act_bias;
+    // f32 = 3 only: each weight's F32 row scales (w holds its E4M3 codes, w_ld in codes).
+    const float * w_scale[4];
 };
 
 // Enqueues dst[i] = w[i] . x for every weight on `stream`. 0 on success; 1 for a shape the
@@ -170,7 +181,7 @@ std::atomic<int> forced{0};
 
 // Whether mmf<NTB, NTA, D, false, S> launches on the current device: sm_90+ code and its
 // cluster width S set (once per device).
-template <int NTB, int NTA, int D, int S>
+template <int NTB, int NTA, int D, int S, bool W8 = false>
 bool cluster_ready() {
     static std::atomic<int8_t> state[GGML_CUDA_MAX_DEVICES];  // 0 not yet, 1 yes, 2 no
     const int dev = legion_device::current();
@@ -179,7 +190,7 @@ bool cluster_ready() {
     }
     int8_t st = state[dev].load(std::memory_order_relaxed);
     if (st == 0) {
-        const auto k = mmf<NTB, NTA, D, false, S>;
+        const auto k = mmf<NTB, NTA, D, false, S, false, W8>;
         cudaFuncAttributes fa{};
         const cudaError_t before = cudaPeekAtLastError();
         const bool ok = legion_device::compute_capability() >= 90 && cudaFuncGetAttributes(&fa, k) == cudaSuccess &&
@@ -207,13 +218,13 @@ int split_of(int64_t tiles, int nw) {
     return s;
 }
 
-template <int NTB, int NTA, int D, bool F, int S = 1, bool WB = false>
+template <int NTB, int NTA, int D, bool F, int S = 1, bool WB = false, bool W8 = false>
 int launch_mmf(const legion_dense_mv & p, cudaStream_t s) {
     static std::atomic<int8_t> opt[GGML_CUDA_MAX_DEVICES];
     constexpr int R = NTA * 16;
     // ggml counts a row's columns in its element type (pairs for BF16, floats for F32).
     const int nw = mmf_warps(F ? 2 * p.k : p.k);
-    if (!legion_device::smem_opt_in(opt, mmf<NTB, NTA, D, F, S, WB>, mmf_smem<NTB, NTA>(MAX_THREADS / 32))) {
+    if (!legion_device::smem_opt_in(opt, mmf<NTB, NTA, D, F, S, WB, W8>, mmf_smem<NTB, NTA>(MAX_THREADS / 32))) {
         return 1;
     }
     // Only the kernel of two token tiles (9-16 tokens) has the chain tiles.
@@ -225,20 +236,20 @@ int launch_mmf(const legion_dense_mv & p, cudaStream_t s) {
         tiles += p.rows[i] / R;
     }
     if constexpr (S == 1) {
-        mmf<NTB, NTA, D, F, 1, WB><<<(unsigned) tiles, dim3(32, nw), mmf_smem<NTB, NTA>(nw), s>>>(p);
+        mmf<NTB, NTA, D, F, 1, WB, W8><<<(unsigned) tiles, dim3(32, nw), mmf_smem<NTB, NTA>(nw), s>>>(p);
     } else {
         static_assert(!F && !WB, "clusters for BF16 weights only");
         legion_dense_mv q = p;
         q.warps = nw;
         const int nwl = (nw + S - 1) / S;
-        mmf<NTB, NTA, D, F, S><<<(unsigned) (tiles * S), dim3(32, nwl), mmf_smem<NTB, NTA>(nwl), s>>>(q);
+        mmf<NTB, NTA, D, F, S, false, W8><<<(unsigned) (tiles * S), dim3(32, nwl), mmf_smem<NTB, NTA>(nwl), s>>>(q);
     }
     return 0;
 }
 
 // The default kernel of `NTB` token tiles, BF16: on a cluster of S CTAs per tile where
 // split_of says so and the device takes it, else one CTA per tile.
-template <int NTB, int NTA, int D>
+template <int NTB, int NTA, int D, bool W8 = false>
 int launch_bf16(const legion_dense_mv & p, cudaStream_t s) {
     if (p.split != 0 && p.nchain == 0) {
         int64_t tiles = 0;
@@ -247,25 +258,25 @@ int launch_bf16(const legion_dense_mv & p, cudaStream_t s) {
         }
         switch (split_of(tiles, mmf_warps(p.k))) {
             case 2:
-                if (cluster_ready<NTB, NTA, D, 2>()) {
-                    return launch_mmf<NTB, NTA, D, false, 2>(p, s);
+                if (cluster_ready<NTB, NTA, D, 2, W8>()) {
+                    return launch_mmf<NTB, NTA, D, false, 2, false, W8>(p, s);
                 }
                 break;
             case 4:
-                if (cluster_ready<NTB, NTA, D, 4>()) {
-                    return launch_mmf<NTB, NTA, D, false, 4>(p, s);
+                if (cluster_ready<NTB, NTA, D, 4, W8>()) {
+                    return launch_mmf<NTB, NTA, D, false, 4, false, W8>(p, s);
                 }
                 break;
             case 8:
-                if (cluster_ready<NTB, NTA, D, 8>()) {
-                    return launch_mmf<NTB, NTA, D, false, 8>(p, s);
+                if (cluster_ready<NTB, NTA, D, 8, W8>()) {
+                    return launch_mmf<NTB, NTA, D, false, 8, false, W8>(p, s);
                 }
                 break;
             default:
                 break;
         }
     }
-    return launch_mmf<NTB, NTA, D, false>(p, s);
+    return launch_mmf<NTB, NTA, D, false, 1, false, W8>(p, s);
 }
 
 // The kernel of `NTB` token tiles with `nta` row tiles and `d` chunks in flight.
@@ -392,22 +403,30 @@ int legion_dense_mv_supported(void) {
 
 int legion_dense_mv_launch(const legion_dense_mv * p, void * stream) {
     const cudaStream_t s = (cudaStream_t) stream;
-    // The activation epilogue is mmf's: BF16 weights, no chain or wide-chain tiles.
-    if (p->act != 0 && (p->n > MAX_N || p->f32 != 0 || p->nchain != 0)) {
+    // The activation epilogue is mmf's: BF16 weights (or stored as FP8), no chain or wide-chain
+    // tiles.
+    if (p->act != 0 && (p->n > MAX_N || (p->f32 != 0 && p->f32 != 3) || p->nchain != 0)) {
         return 1;
     }
     if (p->n > MAX_N) {
         return launch_wide(*p, s);
     }
-    const bool f32 = p->f32 != 0;
+    const bool w8 = p->f32 == 3;
+    const bool f32 = p->f32 != 0 && !w8;
     const bool wb = p->f32 == 2;
-    if (p->f32 < 0 || p->f32 > 2 || p->nw < 1 || p->nw > MAX_W || p->n < (f32 ? 4 : 2) || p->n > MAX_N || p->k <= 0 ||
+    if (p->f32 < 0 || p->f32 > 3 || p->nw < 1 || p->nw > MAX_W || p->n < (f32 ? 4 : 2) || p->n > MAX_N || p->k <= 0 ||
         p->k % (f32 ? 32 : 64) != 0 || p->x_ld % 2 != 0) {
         return 1;
     }
     // Chain weights: BF16 of 9-16 tokens, after at least one other weight.
-    if (p->nchain < 0 || p->nchain >= p->nw || (p->nchain > 0 && (f32 || p->n <= 8))) {
+    if (p->nchain < 0 || p->nchain >= p->nw || (p->nchain > 0 && (f32 || w8 || p->n <= 8))) {
         return 1;
+    }
+    // FP8-stored weights: a row scale array each, the default variant (not forced).
+    for (int i = 0; w8 && i < p->nw; i++) {
+        if (p->w_scale[i] == nullptr) {
+            return 1;
+        }
     }
     int64_t rows = 0;
     for (int i = 0; i < p->nw; i++) {
@@ -424,7 +443,8 @@ int legion_dense_mv_launch(const legion_dense_mv * p, void * stream) {
         return 1;
     }
     const int f = forced.load(std::memory_order_relaxed);
-    const int r = wb ? launch_typed<true, true>(*p, s, f) :
+    const int r = w8 ? (p->n <= 8 ? launch_bf16<1, 1, 4, true>(*p, s) : launch_bf16<2, 2, 2, true>(*p, s)) :
+                  wb ? launch_typed<true, true>(*p, s, f) :
                   f32 ? launch_typed<true>(*p, s, f) :
                         launch_typed<false>(*p, s, f);
     if (r != 0) {

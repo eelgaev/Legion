@@ -27,6 +27,7 @@ pub mod hc;
 mod hc_chain;
 pub mod hc_down;
 pub mod hc_fp8;
+pub mod hc_pack8;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
 mod hc_mix16;
@@ -1244,6 +1245,34 @@ impl Model {
         {
             return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale));
         }
+        // A Basalt pack (#1392), one-token steps with the gated mix: the mixer after its norm
+        // from the pack's FP8 rows as stored, one op with the bits of the BF16 copies' chain
+        // below (ggml's matvecs, the activation, the matvec and Legion's gated hc_pre).
+        if lo.is_none()
+            && fused
+            && let Some(down) = self.hc_pack8_rows(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.hc_pack8_rows(&format!("{prefix}_up.weight"))
+            && hc_pack8::fits(down, up, xn, hc.n)
+        {
+            return Ok(hc_pack8::mix(ctx, down, up, xn, hc.n, scale));
+        }
+        // And steps of 2-16 tokens (verify steps, several sequences): the down and up matmuls on
+        // the FP8 rows with the bits ggml's mul_mat_f (and Legion's copy of it, `dense_mv`) gives
+        // the BF16 copies, the activation in the down's epilogue, then the gated mix as below.
+        if lo.is_none()
+            && hc_pack8::on()
+            && let Some(down) = self.hc_pack8_rows(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.hc_pack8_rows(&format!("{prefix}_up.weight"))
+            && dense_mv::takes_w8(down.0, down.1, xn)
+            && dense_mv::takes_w8_shape(up.0.ne()[0], up.0.ne()[1], n)
+            && hc_chain::lo_act_on_gpu(hc_chain::on_gpu(w("up")?))
+        {
+            let lo = dense_mv::mul_mat_w8(ctx, down.0, down.1, xn, Some(scale));
+            if dense_mv::takes_w8(up.0, up.1, lo) {
+                let gate = dense_mv::mul_mat_w8(ctx, up.0, up.1, lo, None);
+                return Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, true));
+            }
+        }
         let lo = match lo {
             Some(lo) => hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?)),
             // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860), with
@@ -1287,7 +1316,6 @@ impl Model {
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
         let hc = &self.qwen4().hc;
-        let e = self.hp.n_embd;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // On a GB10, the up matmul and the gated mix as one op: ggml's bits (#526).
         if fused && hc_up_mix::fits(w("up")?, lo, xn, hc.n) {
@@ -1299,13 +1327,30 @@ impl Model {
         } else {
             ctx.mul_mat(w("up")?, lo)
         };
-        let mixed = if fused {
+        Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, !w("up")?.is_host()))
+    }
+
+    /// The mixer's gated mix of the streams `xn` (`[n_embd · hc, n]`) by the up projection's
+    /// `gate` (same shape) into `[n_embd, n]`: `fused`, ggml's gated hc_pre (Legion's op on a GPU,
+    /// `on_gpu`: the same bits); else the sigmoid, products and sum as separate ops.
+    fn hc_mix_gated<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        gate: Tensor<'a>,
+        fused: bool,
+        n: i64,
+        on_gpu: bool,
+    ) -> Tensor<'a> {
+        let hc = &self.qwen4().hc;
+        let e = self.hp.n_embd;
+        if fused {
             let (x3, g3) = (
                 ctx.reshape_3d(xn, e, hc.n, n),
                 ctx.reshape_3d(gate, e, hc.n, n),
             );
             // On a GPU, ggml's gated hc_pre as Legion's op: the same bits (#836).
-            if hc_mix16::pre_fits(x3, g3, !w("up")?.is_host()) {
+            if hc_mix16::pre_fits(x3, g3, on_gpu) {
                 hc_mix16::hc_pre(ctx, x3, g3, 1.0 / hc.n as f32)
             } else {
                 ctx.hc_pre_gated(x3, g3, 1.0 / hc.n as f32)
@@ -1319,8 +1364,7 @@ impl Model {
                 m = ctx.add(m, stream(c));
             }
             ctx.scale(m, 1.0 / hc.n as f32)
-        };
-        Ok(mixed)
+        }
     }
 
     /// [`Self::hc_combine`] of `pending` (the previous block's output and inject, if any) into

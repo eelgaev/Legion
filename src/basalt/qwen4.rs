@@ -20,7 +20,9 @@
 //!   (only the last token's row reaches it in a prompt step; decode keeps its MMVQ paths).
 //! - `hc_fp8`: the hyper-connection mixers' down and up matrices as E4M3 rows with one BF16 scale
 //!   per row, their only copy. Read as BF16 (the BF16 checkpoints' form, whose mixer kernels take
-//!   it): code times scale is exact in F32 and is rounded once to BF16.
+//!   it): code times scale is exact in F32 and is rounded once to BF16. The layers' mixers are
+//!   also read as stored (the codes in place, the scales widened to F32) for one-token steps,
+//!   whose mixer op rebuilds those BF16 values in registers ([`crate::model::qwen4::hc_pack8`]).
 //! - `dense` + `dense.index`: the small tensors (norms, routers, convolutions, the DeltaNet decay
 //!   and gates, the PLE projections), F32 / BF16 / F16 already in the converter's forms (`+ 1`
 //!   norms, `-exp(A_log)`, the GGUF value-head order). Read in place, except where the
@@ -231,7 +233,7 @@ pub(super) fn build(pack: &Arc<Pack>, meta: &Json) -> Result<Model, String> {
             .map_err(|e| e.to_string())?;
     }
     head_i8(pack, meta, &mut t)?;
-    let mixers = hc_fp8(pack, meta, &mut t)?;
+    let (mixers, mixer_codes) = hc_fp8(pack, meta, &mut t)?;
     let layers = experts(pack, &mut t, n_embd, ff)?;
     for need in [
         "token_embd.weight",
@@ -251,7 +253,7 @@ pub(super) fn build(pack: &Arc<Pack>, meta: &Json) -> Result<Model, String> {
     tracing::info!(
         "Basalt pack: {} tensors; {i8_native} of {i8_rows} int8-row projections in place (FP32 \
          row scales), the rest and the head as Q8_0 (row scales as F16), {mixers} FP8 mixer \
-         matrices as BF16, NVFP4 experts of {layers} layers in place (the MTP layer and the DFlash \
+         matrices as BF16 ({mixer_codes} also as stored, for one-token steps), NVFP4 experts of {layers} layers in place (the MTP layer and the DFlash \
          2 drafter load with --spec mtp|dflash); not read: {}",
         t.list.len(),
         if skipped.is_empty() {
@@ -597,17 +599,20 @@ pub fn e4m3_rows_bf16(codes: &[u8], scales: &[u8], cols: usize) -> Vec<u8> {
 }
 
 /// The mixers' FP8 matrices (`hc_fp8`, the model's own: the MTP layer's are skipped) as BF16;
-/// their count.
-fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, String> {
+/// their count. The layers' mixer matrices ([`hc_pack8::takes_name`]) also as their E4M3 codes
+/// in place (`I8`) and their row scales widened to F32 (exact), under [`hc_pack8::names`], for
+/// one-token steps' mixer op (#1392); their count is the second value.
+fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<(usize, usize), String> {
+    use crate::model::qwen4::hc_pack8;
     let Some(h) = meta.get("hc_fp8") else {
-        return Ok(0);
+        return Ok((0, 0));
     };
     let sec = pack.need("hc_fp8")?.clone();
     let list = h
         .get("tensors")
         .and_then(Json::as_object)
         .ok_or("meta.hc_fp8: no tensors")?;
-    let mut n = 0;
+    let (mut n, mut n_codes) = (0, 0);
     for (name, e) in list {
         if name.starts_with("mtp.") || t.has(name) {
             continue;
@@ -637,8 +642,24 @@ fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, Strin
             Ok(e4m3_rows_bf16(&c, &s, cols as usize))
         })?;
         n += 1;
+        if hc_pack8::takes_name(name) && cols % 16 == 0 {
+            let (codes_name, scale_name) = hc_pack8::names(name);
+            t.range(&codes_name, types::I8, vec![cols, rows], codes, rows * cols)?;
+            let p = pack.clone();
+            t.computed(&scale_name, types::F32, vec![rows], move || {
+                let s = p.read_at(scales, 2 * rows)?;
+                Ok(s.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|b| {
+                        f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16).to_le_bytes()
+                    })
+                    .collect())
+            })?;
+            n_codes += 1;
+        }
     }
-    Ok(n)
+    Ok((n, n_codes))
 }
 
 /// One layer of `experts.layout`.
