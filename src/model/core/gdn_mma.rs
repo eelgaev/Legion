@@ -86,7 +86,7 @@ pub(super) enum Schedule {
 
 /// Kernels in `legion_gdn_mma_kernels`.
 #[cfg(feature = "cuda")]
-const KERNELS: usize = 13;
+const KERNELS: usize = 14;
 
 /// The table's [`Schedule::WideTwo`] with the gated output norm (`gdn_split<128, 16, 1, 1, 2,
 /// true>`, the same shared memory; [`gdn_mma_gn`]).
@@ -142,6 +142,68 @@ const AHEAD_CONV_SMEM: usize = 4 * 4 * 16 * 128
     + 2 * 4 * 16 * 16
     + 4 * (16 * 16 + 2 * 16)
     + 4 * (3 * 19 * 128 + 2 * 16 + 3 * 16 * 128 + 3 * 4 * 128);
+
+/// [`AHEAD_CONV_KERNEL`] split into producers and consumers over one co-resident grid
+/// (`gdn_pipe`, #1392; [`set_gdn_pipe`]): the same bits.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_KERNEL: usize = 13;
+
+/// [`PIPE_KERNEL`]'s dynamic shared memory, the larger of `gdn_mma.cu`'s `pipe_prod_shared` (a
+/// producer: q and k as BF16 halves, 4 value heads' P, inverse, Gram, prefix and beta, the raw
+/// rows of q, k and 4 v heads, 19 x 128 each, their gates and conv taps) and `pipe_cons_shared`
+/// (static_asserted there).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_SMEM: usize = 100352;
+
+/// [`PIPE_KERNEL`]'s warps a CTA: 16 compute warps and a loader warp (a consumer) or a
+/// publisher warp (a producer).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_WARPS: u32 = 17;
+
+/// Chunk slots in [`PIPE_KERNEL`]'s ring (`PIPE_RING`): how far its producers may run ahead.
+const PIPE_RING: usize = 8;
+
+/// Bytes of a ring slot's part for a key head (`pipe_qk`: q and k, BF16 halves, 16 x 128) and
+/// for a value head (`pipe_head`: P and the inverse as BF16 halves, prefix, beta, and the
+/// conv's v values, 16 x 128 F32).
+const PIPE_QK: usize = 16384;
+const PIPE_HEAD: usize = 10368;
+
+/// Most value heads a key head [`PIPE_KERNEL`] takes (`PIPE_R`).
+const PIPE_R: i64 = 4;
+
+/// Fewest producer CTAs (SMs past the value heads) [`PIPE_KERNEL`] runs with; fewer and the
+/// prepare side would hold the consumers back, so [`AHEAD_CONV_KERNEL`] runs instead.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_MIN_PRODUCERS: i64 = 8;
+
+/// [`PIPE_KERNEL`]'s scratch for `h` value and `h_k` key heads: the ring's bytes, then the
+/// flags' (zeroed before each launch).
+pub(super) fn pipe_bytes(h: i64, h_k: i64) -> (usize, usize) {
+    let slot = h_k as usize * PIPE_QK + h as usize * PIPE_HEAD;
+    (
+        PIPE_RING * slot,
+        4 * (PIPE_RING * h_k as usize + h as usize),
+    )
+}
+
+/// Whether [`gdn_mma_gn_conv`] nodes made from now on carry [`PIPE_KERNEL`]'s scratch and run
+/// it where the GPU has the SMs (on by default, `legion serve --no-gdn-pipe` turns it off).
+static PIPE: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether the folded conv's delta rule runs split into producers (the conv, norms, gates,
+/// Gram, inverse and P of the chunks, on the SMs the heads leave idle) and consumers (the state's
+/// recurrence), `gdn_pipe` (#1392: the same bits; `legion serve --no-gdn-pipe` turns it off for
+/// comparisons). For graphs built from now on.
+pub fn set_gdn_pipe(on: bool) {
+    PIPE.store(on, Ordering::Relaxed);
+}
+
+/// Whether a folded conv's node of `h` value and `h_k` key heads takes [`PIPE_KERNEL`]'s
+/// scratch: switched on, whole value heads a key head, at most [`PIPE_R`] of them.
+pub(super) fn pipe_fits(h: i64, h_k: i64) -> bool {
+    PIPE.load(Ordering::Relaxed) && h_k > 0 && h % h_k == 0 && h / h_k <= PIPE_R
+}
 
 /// Most value heads [`CODES_KERNEL`] takes (`CODES_HEADS` in `gdn_mma.cu`): one GPU's heads of
 /// Qwen3.8-Flash-Next.
@@ -492,6 +554,7 @@ pub(super) struct Args {
     conv_vc: i32,
     conv_eps: f32,
     conv_scale: f32,
+    pipe: *mut c_void,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -520,7 +583,8 @@ mod launch {
     use super::{
         AHEAD, AHEAD_CODES_KERNEL, AHEAD_CODES_SMEM, AHEAD_CONV_KERNEL, AHEAD_CONV_SMEM,
         AHEAD_GN_KERNEL, AHEAD_SMEM, Args, CODES_HEADS, CODES_KERNEL, CODES_SMEM, FORCE, GN_KERNEL,
-        KERNELS, Ran, STAGED, Schedule, staged_for,
+        KERNELS, PIPE_KERNEL, PIPE_MIN_PRODUCERS, PIPE_SMEM, PIPE_WARPS, Ran, STAGED, Schedule,
+        staged_for,
     };
 
     /// `dim3`.
@@ -607,6 +671,7 @@ mod launch {
             AHEAD_GN_KERNEL => AHEAD_SMEM,
             AHEAD_CODES_KERNEL => AHEAD_CODES_SMEM,
             AHEAD_CONV_KERNEL => AHEAD_CONV_SMEM,
+            PIPE_KERNEL => PIPE_SMEM,
             _ => s.smem(),
         }
     }
@@ -659,7 +724,9 @@ mod launch {
     /// scales and zeroed slots) [`CODES_KERNEL`] where its grid is co-resident: at most
     /// [`CODES_HEADS`] heads, one CTA an SM; their gdn_ahead forms where [`AHEAD`] is on.
     /// With `conv` (`a`'s q, k and v the conv's raw input, [`super::gdn_mma_gn_conv`]) always
-    /// [`AHEAD_CONV_KERNEL`] on whole heads: nothing else reads those rows. Returns which ran.
+    /// [`AHEAD_CONV_KERNEL`] on whole heads (nothing else reads those rows), or with `a.pipe`
+    /// (its scratch, flags zeroed) [`PIPE_KERNEL`] over all SMs where they leave at least
+    /// [`PIPE_MIN_PRODUCERS`] producers. Returns which ran.
     pub(super) fn run(
         a: &mut Args,
         stream: *mut c_void,
@@ -675,6 +742,16 @@ mod launch {
                 return Err(
                     "gdn_mma: the folded conv needs aligned rows and the norm's rows".into(),
                 );
+            }
+            if !a.pipe.is_null()
+                && a.h + PIPE_MIN_PRODUCERS <= sms
+                && (a.conv_w as usize).is_multiple_of(16)
+                && opt_in(dev, s, PIPE_KERNEL)
+            {
+                // At most 4 producers a key head: a producer's next item is then fewer chunks
+                // ahead than the ring's slots (the kernel's waits cannot close a cycle).
+                let producers = (sms - a.h).min(4 * a.h_k);
+                return launch_pipe(a, stream, a.h + producers).map(|()| Ran::Norm);
             }
             if !opt_in(dev, s, k) {
                 return Err(format!(
@@ -732,6 +809,38 @@ mod launch {
             (true, false) => Ran::Norm,
             (false, false) => Ran::Plain,
         })
+    }
+
+    /// Launches [`PIPE_KERNEL`] on `a` (opted in already) with `ctas` CTAs, at most one an SM:
+    /// the first `a.h` the consumers, the rest producers.
+    fn launch_pipe(a: &mut Args, stream: *mut c_void, ctas: i64) -> Result<(), String> {
+        let grid = Dim3 {
+            x: ctas as u32,
+            y: 1,
+            z: 1,
+        };
+        let block = Dim3 {
+            x: 32,
+            y: PIPE_WARPS,
+            z: 1,
+        };
+        #[cfg(test)]
+        super::LAST_KERNEL.store(PIPE_KERNEL as i8, Ordering::Relaxed);
+        let mut argv = [(a as *mut Args).cast::<c_void>()];
+        // SAFETY: as `launch`'s; the scratch is the node's own rows.
+        match unsafe {
+            cudaLaunchKernel(
+                legion_gdn_mma_kernels[PIPE_KERNEL],
+                grid,
+                block,
+                argv.as_mut_ptr(),
+                PIPE_SMEM,
+                stream,
+            )
+        } {
+            0 => Ok(()),
+            e => Err(format!("gdn_mma: CUDA error {e}")),
+        }
     }
 
     /// Launches kernel `k` of the table on `a` with schedule `s`'s grid, block and the kernel's
@@ -872,6 +981,7 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             conv_vc: 0,
             conv_eps: 0.0,
             conv_scale: 0.0,
+            pipe: std::ptr::null_mut(),
         };
         let ran = launch::run(&mut a, stream, gn.is_some(), codes.is_some(), false)?;
         #[cfg(test)]
@@ -935,6 +1045,22 @@ unsafe fn cuda_gdn_mma_conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
         let (rows, half) = (nt + s_v, (nt + 1) / 2);
         let width = (s_v * h) as usize;
         let x_ld = (x.nb[1] / 4) as i64;
+        // `gdn_mma_gn_conv`'s scratch rows for the pipe kernel (parameter 6), after the
+        // history's: the ring at the first 256-byte boundary, then the flags, zeroed.
+        let pipe = if params[PIPE_PARAM] != 0 {
+            let hist = ((CONV_TAPS - 1) * x.ne[0]) as usize;
+            let at =
+                out.add((rows + half) as usize * width + hist.div_ceil(width) * width) as *mut u8;
+            let at = at.add(at.align_offset(256));
+            let (ring, flags) = pipe_bytes(h, n_k);
+            let e = cudaMemsetAsync(at.add(ring).cast(), 0, flags, stream);
+            if e != 0 {
+                return Err(format!("gdn_mma: cudaMemsetAsync failed ({e})"));
+            }
+            at.cast::<c_void>()
+        } else {
+            std::ptr::null_mut()
+        };
         let mut a = Args {
             q: x.data as *const f32,
             k: (x.data as *const f32).add((HEAD * n_k) as usize),
@@ -977,6 +1103,7 @@ unsafe fn cuda_gdn_mma_conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             conv_eps: f32::from_bits(params[5] as u32),
             // delta_prep's scale: 1 / sqrt(head_k).
             conv_scale: 1.0 / (HEAD as f32).sqrt(),
+            pipe,
         };
         launch::run(&mut a, stream, true, false, true).map(|_| ())
     }
@@ -984,6 +1111,17 @@ unsafe fn cuda_gdn_mma_conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
 
 /// The source slot of a [`gdn_mma_gn_conv`] node's conv state (null in other nodes).
 const CONV_SRC: usize = 8;
+
+/// The parameter of a [`gdn_mma_gn_conv`] node that says it carries [`PIPE_KERNEL`]'s scratch.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_PARAM: usize = 6;
+
+/// Rows of `width` floats a [`gdn_mma_gn_conv`] node of `h` value and `h_k` key heads adds for
+/// [`PIPE_KERNEL`]'s scratch: the ring and flags of [`pipe_bytes`] and 256 bytes to align them.
+fn pipe_rows(h: i64, h_k: i64, width: i64) -> i64 {
+    let (ring, flags) = pipe_bytes(h, h_k);
+    (ring + flags + 256).div_ceil(4 * width as usize) as i64
+}
 
 /// Whether graphs built from now on fold a Basalt pack's gated DeltaNet conv into the delta
 /// rule ([`gdn_mma_gn_conv`]; on by default, `legion serve --no-gdn-conv-fold` turns it off).
@@ -1070,21 +1208,31 @@ pub(super) fn gdn_mma_gn_conv<'a>(
     let [s_v, h, nt, _] = v.ne();
     let c = x.ne()[0];
     let width = s_v * h;
-    // F32 rows: the tokens', the states', the BF16 rows two to a row, then the history.
+    // F32 rows: the tokens', the states', the BF16 rows two to a row, the history, then (where
+    // `pipe_fits`) the pipe kernel's scratch.
     let (rows, half) = (nt + s_v, (nt + 1) / 2);
     let hist = (CONV_TAPS - 1) * c;
+    let n_k = q.ne()[1];
+    let pipe = pipe_fits(h, n_k);
+    let scratch = if pipe { pipe_rows(h, n_k, width) } else { 0 };
     let out = ctx.external_with(
         &GDN_MMA,
         types::F32,
-        [width, rows + half + (hist + width - 1) / width, 1, 1],
+        [
+            width,
+            rows + half + (hist + width - 1) / width + scratch,
+            1,
+            1,
+        ],
         &[x, conv_w, v, g, beta, state, z, norm_w, conv_state],
         &[
             0,
             i32::from(silu),
             eps.to_bits() as i32,
             1,
-            q.ne()[1] as i32,
+            n_k as i32,
             conv_eps.to_bits() as i32,
+            i32::from(pipe),
         ],
     );
     let es = out.element_size();

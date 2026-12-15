@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B: the prompt DeltaNet kernel splits in two · Legion</title>
+  <meta name="description" content="Chunk preparation moves to the GPU's spare SMs and hands over through L2: same bits, GDN 30% faster per prompt, +2-4% prefill on one DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B: the prompt DeltaNet kernel splits in two · Legion">
+  <meta property="og:description" content="Chunk preparation moves to the GPU's spare SMs and hands over through L2: same bits, GDN 30% faster per prompt, +2-4% prefill on one DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B: the prompt DeltaNet kernel splits in two</h1>
+      <p class="lede">On a Basalt pack the Gated DeltaNet prompt kernel no longer prepares each chunk inside the
+      CTA that runs its delta rule. Producer CTAs on the GPU's spare SMs make the chunk inputs and hand them to one
+      consumer CTA per value head through a ring in L2. The output bits do not change, the GDN layers take 30% less
+      time per prompt, and prefill on one DGX Spark goes up 2-4%.</p>
+
+      <h2>Where the time went</h2>
+      <p>Qwen4-35B-A3B has 16 key and 32 value heads in each DeltaNet layer. The prompt kernel ran one CTA per value
+      head, so 32 of the GB10's 48 SMs did all the work. Each CTA made every 16-token chunk's causal conv, q/k norms,
+      decays, Gram matrix and triangular inverse, and only then ran that chunk's delta rule and gated norm. Basalt
+      splits this into <code>gdn_prepare</code> and <code>gdn_chunk</code> kernels. The preparation does not depend
+      on the recurrent state, so it can run ahead.</p>
+
+      <h2>Producers and consumers in one grid</h2>
+      <p><code>gdn_pipe</code> keeps the work in one launch. CTAs 0 to 31 are consumers: 16 warps run the delta rule
+      and the norm, and a loader warp copies the next chunk's prepared inputs in one chunk ahead. The remaining CTAs
+      (up to 4 per key head) are producers. Each makes a chunk's inputs for a key head and its two value heads, with
+      the conv taps kept in shared memory, and writes them into an 8-slot ring in L2. A ready flag per slot (with
+      release/acquire) tells consumers when a slot is filled. A progress word per value head tells producers when a
+      slot is free again. A publisher warp posts the flags and waits for free slots, so the compute warps never
+      spin. The arithmetic and its order are the same as before, and the chat and long-prompt hashes match.
+      <code>--no-gdn-pipe</code> keeps the old kernel.</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Basalt pack, one DGX Spark</h3>
+        <p class="note">Prefill tok/s, #438 (before) vs this change (after). GDN per 6,340-token prompt: 128.9 ms → 90.7 ms.
+        Decode unchanged.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>docs flags</small></div>
+            <div class="track">
+              <div class="b"><i style="width:77%"></i><span>5,442</span></div>
+              <div class="b after"><i style="width:78%"></i><span>5,566 (+2.3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>docs flags</small></div>
+            <div class="track">
+              <div class="b"><i style="width:94%"></i><span>6,647</span></div>
+              <div class="b after"><i style="width:97%"></i><span>6,884 (+3.6%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>docs flags</small></div>
+            <div class="track">
+              <div class="b"><i style="width:87%"></i><span>6,184</span></div>
+              <div class="b after"><i style="width:90%"></i><span>6,388 (+3.3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K<small>union + fold-min 1</small></div>
+            <div class="track">
+              <div class="b"><i style="width:80%"></i><span>5,673</span></div>
+              <div class="b after"><i style="width:86%"></i><span>6,085 (+7.3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>union + fold-min 1</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95%"></i><span>6,766</span></div>
+              <div class="b after"><i style="width:99%"></i><span>7,007 (+3.6%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <h2>Credit</h2>
+      <p>The prepare/chunk split comes from <a href="https://github.com/jesdga95/basalt">Basalt</a>'s
+      <code>gdn_prompt.cu</code> (MIT), which adapts Infernix (Apache-2.0). The producers are still the slower side.
+      With 16 spare SMs, one chunk item takes about 5.7 µs, while the consumers alone would finish the layer about
+      20% sooner.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-15-gdn-pipe.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B: the prompt DeltaNet kernel splits in two</h3>
+          <p>Chunk preparation moves to the spare SMs and hands over through L2: same bits, GDN 30% faster per
+          prompt, +2-4% prefill on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-14-qsa-indexer-rows.html">
           <p class="post-meta">2026-12-14</p>
           <h3>Qwen4-35B-A3B: the indexer stops writing its scores</h3>
