@@ -603,6 +603,10 @@ struct NormXnb {
     xnb: Vec<u8>,
     lo: Vec<u32>,
     lob: Vec<u32>,
+    /// [`hc_norm_rebuilt`]'s: xn rebuilt from its scales as the up-mix does it,
+    /// `(x · scale) · gamma`, its inject and its BF16 xn's bytes.
+    rebuilt: [Vec<u32>; 2],
+    rebuilt_xnb: Vec<u8>,
 }
 
 fn norm_xnb_case(backend: &mut Backend, e: i64, hc: i64, n_inj: i64, n: i64, m: i64) -> NormXnb {
@@ -616,18 +620,27 @@ fn norm_xnb_case(backend: &mut Backend, e: i64, hc: i64, n_inj: i64, n: i64, m: 
     let (qxn, qinj, xb) = hc_norm(&ctx, x, g, w, 1e-6, true);
     let xb = xb.expect("xnb");
     assert_eq!((xb.ty(), xb.ne()), (types::BF16, [e * hc, n, 1, 1]));
+    let (rsc, rinj, rxb) = hc_norm_rebuilt(&ctx, x, g, w, 1e-6);
+    assert_eq!((rsc.ty(), rsc.ne()), (types::F32, [hc, n, 1, 1]));
+    let rsc = ctx.cont(rsc).as_output();
+    let rinj = ctx.cont(rinj).as_output();
+    let rxb = ctx.cont(rxb).as_output();
     let lo = ctx.mul_mat(down, xn).as_output();
     let lob = ctx.mul_mat(down, xb).as_output();
     let outs = [xn, inj, qxn, qinj].map(|t| ctx.cont(t).as_output());
     let xb = ctx.cont(xb).as_output();
     let mut graph = ctx.new_graph(64);
-    for t in outs.iter().chain([&lo, &lob, &xb]) {
+    for t in outs.iter().chain([&lo, &lob, &xb, &rsc, &rinj, &rxb]) {
         graph.expand(*t);
     }
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
-    x.set_f32(&noise((e * hc * n) as usize, 61));
-    g.set_f32(&noise((e * hc) as usize, 62));
+    let (xv, gv) = (
+        noise((e * hc * n) as usize, 61),
+        noise((e * hc) as usize, 62),
+    );
+    x.set_f32(&xv);
+    g.set_f32(&gv);
     w.set_f32(&noise((e * hc * n_inj) as usize, 63));
     let d: Vec<u8> = noise((e * hc * m) as usize, 64)
         .iter()
@@ -643,6 +656,21 @@ fn norm_xnb_case(backend: &mut Backend, e: i64, hc: i64, n_inj: i64, n: i64, m: 
         xnb: xb.bytes(),
         lo: bits(lo),
         lob: bits(lob),
+        rebuilt: [
+            {
+                let sc = rsc.to_f32();
+                let k = (e * hc) as usize;
+                (0..k * n as usize)
+                    .map(|at| {
+                        let (t, kk) = (at / k, at % k);
+                        let h = kk / e as usize;
+                        ((xv[at] * sc[t * hc as usize + h]) * gv[kk]).to_bits()
+                    })
+                    .collect()
+            },
+            bits(rinj),
+        ],
+        rebuilt_xnb: rxb.bytes(),
     }
 }
 
@@ -657,6 +685,8 @@ fn hc_norm_xnb_is_xn_rounded_on_the_cpu() {
         assert!(c.plain == c.with, "{e}x{hc}x{n}: outputs moved");
         assert!(c.xnb == bf16_bytes(&c.xn), "{e}x{hc}x{n}: xnb");
         assert!(c.lo == c.lob, "{e}x{hc}x{n}: down projection moved");
+        assert!(c.rebuilt == c.plain, "{e}x{hc}x{n}: rebuilt xn or inject");
+        assert!(c.rebuilt_xnb == c.xnb, "{e}x{hc}x{n}: rebuilt's xnb");
     }
 }
 
@@ -683,6 +713,11 @@ fn cuda_hc_norm_xnb_gives_ggmls_down_projection() {
             assert!(c.plain == c.with, "{e}, {n} tokens: outputs moved");
             assert!(c.xnb == bf16_bytes(&c.xn), "{e}, {n} tokens: xnb");
             assert!(c.lo == c.lob, "{e}, {n} tokens: the down projection moved");
+            assert!(
+                c.rebuilt == c.plain,
+                "{e}, {n} tokens: rebuilt xn or inject"
+            );
+            assert!(c.rebuilt_xnb == c.xnb, "{e}, {n} tokens: rebuilt's xnb");
         }
     }
 }

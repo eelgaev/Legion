@@ -3390,17 +3390,22 @@ impl Model {
         names: &[&str],
         x: Tensor<'a>,
     ) {
+        if self.shares_bf16(tap, il, names, x) {
+            let _ = ctx.cast_shared(x, types::BF16);
+        }
+    }
+
+    /// Whether [`Self::share_bf16`] makes the one BF16 cast of `x` for layer `il`'s `names`.
+    pub(crate) fn shares_bf16(&self, tap: bool, il: usize, names: &[&str], x: Tensor<'_>) -> bool {
         if tap || x.ne()[1] < SHARE_BF16_MIN_N {
-            return;
+            return false;
         }
         let users = names
             .iter()
             .filter_map(|name| self.w(&format!("blk.{il}.{name}")).ok())
             .filter(|&w| linear::bf16_join_fits(w, x))
             .count();
-        if users >= 2 {
-            let _ = ctx.cast_shared(x, types::BF16);
-        }
+        users >= 2
     }
 
     /// [`Self::lmm`] of `x`, from its shared quantization `q` ([`Self::share_q8`]) where it
@@ -5026,10 +5031,24 @@ impl Model {
             res.is_none() || !pass.tap.on,
             "a fused residual in a tapped pass"
         );
-        let (q, gate) = self.attention_in(pass, il, h)?;
         // Sparse attention: the indexer query of every token, and this step's raw indexer keys
-        // cached.
-        let iq = self.hp.arch.index_query(self, pass, il, h)?;
+        // cached; first where the arch asks (its query expanded then, so both its projections
+        // run before the attention's).
+        let first = self.hp.arch.index_first(self, pass, il, h);
+        let early = if first {
+            let iq = self.hp.arch.index_query(self, pass, il, h)?;
+            if let Some(t) = iq {
+                pass.graph.borrow_mut().expand(t);
+            }
+            Some(iq)
+        } else {
+            None
+        };
+        let (q, gate) = self.attention_in(pass, il, h)?;
+        let iq = match early {
+            Some(iq) => iq,
+            None => self.hp.arch.index_query(self, pass, il, h)?,
+        };
         let o = self.attend(pass, il, q, iq)?;
         pass.tap.tap("attn_pregate", il, o);
         self.attention_out(pass, il, o, gate, pass.n, res)

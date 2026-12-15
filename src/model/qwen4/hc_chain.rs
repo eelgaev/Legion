@@ -220,6 +220,34 @@ pub(super) fn combine<'a>(
     )
 }
 
+/// Makes `node` (ggml's `hc_post` of `out`, the streams widened from `res` and the scaled
+/// sigmoid of `inject`, scales `scale` then `scale2`, in an allocated graph) [`combine`]'s op
+/// reading the BF16 streams `res` (`[e, hc, n]`, rows contiguous) as they are: each value
+/// widened to F32 exactly, as ggml's cast wrote them, so the same bits without the F32 copy of
+/// the streams (#1392). The caller retires the cast and the scales.
+///
+/// # Safety
+/// Valid tensors of a graph not run yet; `node` F32 `[e, hc, n]` contiguous, `out` F32
+/// `[e, n]` and `inject` F32 `[hc, n]` with contiguous rows.
+pub(crate) unsafe fn combine_bf16_node(
+    node: *mut ffi::ggml_tensor,
+    out: *mut ffi::ggml_tensor,
+    res: *mut ffi::ggml_tensor,
+    inject: *mut ffi::ggml_tensor,
+    scale: f32,
+    scale2: f32,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        crate::ggml::make_external(
+            node,
+            &HC_COMBINE,
+            &[out, res, inject],
+            &[scale.to_bits() as i32, scale2.to_bits() as i32],
+        );
+    }
+}
+
 /// Whether [`rms_mul`] takes `x` (F32 `[e, hc, n]`, rows contiguous) and `gamma` (F32, `e · hc`
 /// values, contiguous).
 pub(super) fn rms_mul_fits(x: Tensor<'_>, gamma: Tensor<'_>, on_gpu: bool) -> bool {
@@ -499,6 +527,7 @@ unsafe fn cpu_combine(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (out, res, inj) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
         let (s1, s2) = (param(dst, 0), param(dst, 1));
         let (e, hc, n) = (res.ne[0] as usize, res.ne[1] as usize, res.ne[2] as usize);
+        let bf16 = res.type_ == ffi::ggml_type_GGML_TYPE_BF16;
         let y = dst.data as *mut f32;
         for t in (ith..n).step_by(nth) {
             for h in 0..hc {
@@ -506,7 +535,13 @@ unsafe fn cpu_combine(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let post = s2 * (1.0 / (1.0 + (-a).exp()));
                 for i in 0..e {
                     let x = at(out, i * 4 + t * out.nb[1]);
-                    let r = at(res, i * 4 + h * res.nb[1] + t * res.nb[2]);
+                    let r = if bf16 {
+                        let off = i * 2 + h * res.nb[1] + t * res.nb[2];
+                        let b = *((res.data as *const u8).add(off) as *const u16);
+                        f32::from_bits(u32::from(b) << 16)
+                    } else {
+                        at(res, i * 4 + h * res.nb[1] + t * res.nb[2])
+                    };
                     *y.add(i + h * e + t * e * hc) = x.mul_add(post, r);
                 }
             }
@@ -615,6 +650,7 @@ struct HcChain {
     pf: [*const c_void; 2],
     pf_bytes: [i64; 2],
     pf_ctas: i32,
+    res_b: *const u16,
 }
 
 #[cfg(feature = "cuda")]
@@ -643,6 +679,7 @@ impl HcChain {
             pf: [std::ptr::null(); 2],
             pf_bytes: [0; 2],
             pf_ctas: 0,
+            res_b: std::ptr::null(),
         }
     }
 }
@@ -687,11 +724,18 @@ unsafe fn cuda_combine(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         let (out, res, inj) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
         let mut p = HcChain::empty(dst.data as *mut f32);
         p.x = out.data as *const f32;
-        p.res = res.data as *const f32;
         p.inj = inj.data as *const f32;
         (p.e, p.hc, p.n) = (res.ne[0], res.ne[1], res.ne[2]);
         p.x1 = (out.nb[1] / 4) as i64;
-        (p.r1, p.r2) = ((res.nb[1] / 4) as i64, (res.nb[2] / 4) as i64);
+        // BF16 streams ([`combine_bf16_node`]): their bits, widened in the kernel.
+        let size = if res.type_ == ffi::ggml_type_GGML_TYPE_BF16 {
+            p.res_b = res.data as *const u16;
+            2
+        } else {
+            p.res = res.data as *const f32;
+            4
+        };
+        (p.r1, p.r2) = ((res.nb[1] / size) as i64, (res.nb[2] / size) as i64);
         p.i1 = (inj.nb[1] / 4) as i64;
         (p.scale, p.scale2) = (param(dst, 0), param(dst, 1));
         launched("hc_combine", legion_hc_combine_launch(&p, stream))

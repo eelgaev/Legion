@@ -68,6 +68,40 @@ pub(super) fn hc_norm<'a>(
     eps: f32,
     xnb: bool,
 ) -> (Tensor<'a>, Tensor<'a>, Option<Tensor<'a>>) {
+    hc_norm_node(ctx, x, gamma, w, eps, xnb, false)
+}
+
+/// [`hc_norm`] with the BF16 `xn` for a reader that rebuilds the F32 `xn` itself from `x`
+/// ([`super::hc_up_mix::up_mix_rebuilt`]): each stream's norm scale (F32 `[hc, n]`, at the
+/// start of the F32 `xn`'s place) instead of `xn`, as [`hc_post_norm_rebuilt_xnb`] does for
+/// the later mixers. `xn = (x · scale) · gamma` there is this kernel's own two rounded
+/// multiplies, so the same bits (#1392: the first layer's mixer and the one after the PLE no
+/// longer write and read back `hc · n_embd` F32 values a token). The node keeps its size and
+/// every other part its place, so ggml's allocator plans the graph as with `xn` written.
+/// Returns the scales, `inject` and the BF16 `xn`.
+pub(super) fn hc_norm_rebuilt<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    gamma: Tensor<'a>,
+    w: Tensor<'a>,
+    eps: f32,
+) -> (Tensor<'a>, Tensor<'a>, Tensor<'a>) {
+    let (scales, inject, xnb) = hc_norm_node(ctx, x, gamma, w, eps, true, true);
+    (scales, inject, xnb.expect("the BF16 xn"))
+}
+
+/// [`hc_norm`]'s node; `rebuild` ([`hc_norm_rebuilt`], with `xnb`): the scales in `xn`'s place,
+/// returned first.
+fn hc_norm_node<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    gamma: Tensor<'a>,
+    w: Tensor<'a>,
+    eps: f32,
+    xnb: bool,
+    rebuild: bool,
+) -> (Tensor<'a>, Tensor<'a>, Option<Tensor<'a>>) {
+    assert!(!rebuild || xnb, "hc_norm: the scales with the BF16 xn only");
     let [e, hc, n, _] = x.ne();
     let [k, n_inj, _, _] = w.ne();
     assert!(!xnb || k % 2 == 0, "hc_norm: an odd row for the BF16 xn");
@@ -92,9 +126,13 @@ pub(super) fn hc_norm<'a>(
         types::F32,
         [k * n + n_inj * n + xnb_floats, 1, 1, 1],
         &[x, gamma, w],
-        &[eps.to_bits() as i32, i32::from(xnb)],
+        &[eps.to_bits() as i32, i32::from(xnb), i32::from(rebuild)],
     );
-    let xn = ctx.view_2d(node, [e * hc, n], (e * hc) as usize * 4, 0);
+    let xn = if rebuild {
+        ctx.view_2d(node, [hc, n], hc as usize * 4, 0)
+    } else {
+        ctx.view_2d(node, [e * hc, n], (e * hc) as usize * 4, 0)
+    };
     let inject = ctx.view_2d(
         node,
         [n_inj, n],
@@ -1781,6 +1819,8 @@ unsafe fn cpu_hc_norm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let xn = dst.data as *mut f32;
         let inject = xn.add(k * n);
         let xnb = (params[1] != 0).then(|| inject.add(n_inj * n) as *mut u16);
+        // [`hc_norm_rebuilt`]: the scales in xn's place, xn not written.
+        let rebuild = params[2] != 0;
         for t in (ith..n).step_by(nth) {
             let xr = (x.data as *const u8).add(t * x.nb[2]) as *const f32;
             let mut acc = vec![0f32; n_inj];
@@ -1788,10 +1828,15 @@ unsafe fn cpu_hc_norm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let row = std::slice::from_raw_parts(xr.add(h * e), e);
                 let ss: f32 = row.iter().map(|v| v * v).sum();
                 let scale = 1.0 / (ss / e as f32 + eps).sqrt();
+                if rebuild {
+                    *xn.add(t * hc + h) = scale;
+                }
                 for (i, v) in row.iter().enumerate() {
                     let at = h * e + i;
                     let y = (v * scale) * *gp.add(at);
-                    *xn.add(t * k + at) = y;
+                    if !rebuild {
+                        *xn.add(t * k + at) = y;
+                    }
                     if let Some(xb) = xnb {
                         *xb.add(t * k + at) = crate::model::nvfp4_mm::bf16_bits(y);
                     }
@@ -1822,6 +1867,7 @@ struct HcNorm {
     n_tok: i32,
     eps: f32,
     xnb: *mut u16,
+    scales: *mut f32,
 }
 
 #[cfg(feature = "cuda")]
@@ -1865,12 +1911,14 @@ unsafe fn cuda_hc_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         let xn = dst.data as *mut f32;
         let params = crate::ggml::external_params(dst);
         let inject = xn.add((e * hc * n) as usize);
+        // [`hc_norm_rebuilt`]: the scales in xn's place, xn not written.
+        let rebuild = params[2] != 0;
         let p = HcNorm {
             x: x.data as *const f32,
             x_ld: (x.nb[2] / 4) as i64,
             g: g.data as *const f32,
             w: w.data as *const f32,
-            xn,
+            xn: if rebuild { std::ptr::null_mut() } else { xn },
             inject,
             e: e as i32,
             hc: hc as i32,
@@ -1882,6 +1930,7 @@ unsafe fn cuda_hc_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             } else {
                 std::ptr::null_mut()
             },
+            scales: if rebuild { xn } else { std::ptr::null_mut() },
         };
         match legion_hc_norm_launch(&p, stream) {
             0 => Ok(()),

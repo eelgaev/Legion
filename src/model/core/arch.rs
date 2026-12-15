@@ -308,6 +308,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         Ok(None)
     }
 
+    /// Whether layer `il`'s indexer runs before the attention's own projections of `h`
+    /// ([`Self::index_query`] built first, its query expanded at once): only the order of the
+    /// graph's nodes changes, so the bits do not.
+    fn index_first(&self, _m: &Model, _pass: &Pass<'_>, _il: usize, _h: Tensor<'_>) -> bool {
+        false
+    }
+
     /// Sparse attention of group `gi` read in place (paged): the queries `q` over the pools
     /// `k`, `v` through the block `table`, selected with the indexer queries `iq`.
     #[allow(clippy::too_many_arguments)]

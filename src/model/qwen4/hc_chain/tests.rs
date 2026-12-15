@@ -15,6 +15,8 @@ fn chain_defaults_on() {
 enum Op {
     LoAct,
     Combine,
+    /// [`combine`] of BF16 streams (ggml's: the streams cast to F32 first; #1392).
+    CombineBf16,
     RmsMul,
     /// [`combine_rms`]'s normed streams (ggml's: the combine, then the norm of its result).
     CombineRms,
@@ -23,9 +25,10 @@ enum Op {
 }
 
 /// Every op [`case`] builds.
-const OPS: [Op; 5] = [
+const OPS: [Op; 6] = [
     Op::LoAct,
     Op::Combine,
+    Op::CombineBf16,
     Op::RmsMul,
     Op::CombineRms,
     Op::CombineRmsStreams,
@@ -37,10 +40,18 @@ const OPS: [Op; 5] = [
 fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
     let hc = 4i64;
     let ctx = Context::new(32, 32);
-    let a = ctx.new_tensor(types::F32, &[e, hc, 2 * n]).as_input();
-    let b = ctx.new_tensor(types::F32, &[e, n]).as_input();
-    let c = ctx.new_tensor(types::F32, &[hc, n]).as_input();
-    let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
+    let a = ctx
+        .new_tensor(types::F32, &[e, hc, 2 * n])
+        .as_input()
+        .named("a");
+    let b = ctx.new_tensor(types::F32, &[e, n]).as_input().named("b");
+    let c = ctx.new_tensor(types::F32, &[hc, n]).as_input().named("c");
+    let g = ctx.new_tensor(types::F32, &[e * hc]).as_input().named("g");
+    // BF16 streams ([`Op::CombineBf16`]).
+    let rb = ctx
+        .new_tensor(types::BF16, &[e, hc, n])
+        .as_input()
+        .named("rb");
     let y = match op {
         Op::LoAct => {
             // A plain node to act on, as the down matmul's result is.
@@ -59,6 +70,15 @@ fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
             } else {
                 let w = ctx.scale(ctx.sigmoid(ctx.scale(inj, 1.0 / hc as f32)), 2.0);
                 ctx.hc_post(b, res, w)
+            }
+        }
+        Op::CombineBf16 => {
+            let inj = ctx.cont(c);
+            if ours {
+                combine(&ctx, b, rb, inj)
+            } else {
+                let w = ctx.scale(ctx.sigmoid(ctx.scale(inj, 1.0 / hc as f32)), 2.0);
+                ctx.hc_post(b, ctx.cast(rb, types::F32), w)
             }
         }
         Op::RmsMul => {
@@ -101,8 +121,11 @@ fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
     let (uses_a, uses_b, uses_c, uses_g) = match op {
         Op::LoAct => (false, true, false, false),
         Op::Combine => (true, true, true, false),
+        Op::CombineBf16 => (false, true, true, false),
         Op::RmsMul => (true, false, false, true),
-        Op::CombineRms | Op::CombineRmsStreams => (true, true, true, true),
+        Op::CombineRms => (true, true, true, true),
+        // ggml's streams are the combine's alone (its norm, reading gamma, is not built).
+        Op::CombineRmsStreams => (true, true, true, ours),
     };
     if uses_a {
         a.set_f32(&noise((e * hc * 2 * n) as usize, 71));
@@ -125,6 +148,13 @@ fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
     }
     if uses_g {
         g.set_f32(&noise((e * hc) as usize, 74));
+    }
+    if matches!(op, Op::CombineBf16) {
+        let v: Vec<u8> = noise((e * hc * n) as usize, 75)
+            .iter()
+            .flat_map(|&v| crate::model::nvfp4_mm::bf16_bits(v).to_ne_bytes())
+            .collect();
+        rb.set_bytes(&v);
     }
     backend.compute(&graph).unwrap();
     out.bytes()

@@ -108,6 +108,7 @@ pub(crate) unsafe fn rewrite(
             match Chain::find(&nodes, &named_in, out) {
                 Ok(c) => {
                     c.apply(saved);
+                    combine_bf16(&nodes, c.res, saved);
                     done += 1;
                 }
                 Err(why) => {
@@ -120,6 +121,123 @@ pub(crate) unsafe fn rewrite(
             }
         }
         done
+    }
+}
+
+/// The nodes of `nodes` that read `t` (not `t` itself: ggml's cast lists itself as a source).
+///
+/// # Safety
+/// Valid tensors.
+unsafe fn readers(nodes: &[Node], t: Node) -> Vec<Node> {
+    // SAFETY: the caller's.
+    unsafe {
+        nodes
+            .iter()
+            .copied()
+            .filter(|&u| u != t && (*u).src.contains(&t))
+            .collect()
+    }
+}
+
+/// ggml's `scale` node's scale where its bias is 0.
+///
+/// # Safety
+/// A valid tensor.
+unsafe fn scale_of(t: Node) -> Option<f32> {
+    // SAFETY: the caller's.
+    unsafe {
+        let p = &(*t).op_params;
+        ((*t).op == ffi::ggml_op_GGML_OP_SCALE && f32::from_bits(p[1] as u32) == 0.0)
+            .then(|| f32::from_bits(p[0] as u32))
+    }
+}
+
+/// With BF16 streams between the mixers (`--hc-bf16`), the PLE's input streams `res` are
+/// ggml's `hc_post` of the block output, the streams cast to F32 and the inject weights'
+/// `scale(sigmoid(scale(inject)))`: that node becomes the mixer chain's combine reading the
+/// BF16 streams themselves ([`crate::model::qwen4::hc_chain::combine_bf16_node`]: ggml's
+/// expressions, each value widened exactly as the cast wrote it, so the same bits), and the
+/// cast and the scales, read by nothing else, read nothing and get no memory (#1392: the F32
+/// copy of the streams, 32 KB a token, is neither written nor read). Saves the nodes it changes
+/// to `saved` first. Whether it did.
+///
+/// # Safety
+/// Valid tensors of an allocated graph not run yet, `nodes` its nodes.
+unsafe fn combine_bf16(
+    nodes: &[Node],
+    res: Node,
+    saved: &mut Vec<(Node, ffi::ggml_tensor)>,
+) -> bool {
+    // SAFETY: the caller's; sources are valid tensors.
+    unsafe {
+        let p = &*res;
+        if p.op != ffi::ggml_op_GGML_OP_DSV4_HC_POST || !p.src[3].is_null() {
+            return false;
+        }
+        let (out, cast, post) = (p.src[0], p.src[1], p.src[2]);
+        if out.is_null() || cast.is_null() || post.is_null() {
+            return false;
+        }
+        let [e, hc, n, _] = p.ne;
+        let sig = (*post).src[0];
+        if sig.is_null()
+            || (*sig).op != ffi::ggml_op_GGML_OP_UNARY
+            || ffi::ggml_get_unary_op(sig) != ffi::ggml_unary_op_GGML_UNARY_OP_SIGMOID
+        {
+            return false;
+        }
+        let pre = (*sig).src[0];
+        let (Some(s1), Some(s2)) = (
+            (!pre.is_null()).then(|| scale_of(pre)).flatten(),
+            scale_of(post),
+        ) else {
+            return false;
+        };
+        let inject = (*pre).src[0];
+        let b = (*cast).src[0];
+        let fits = f32_rows(res, [e, hc, n, 1])
+            && ffi::ggml_is_contiguous(res)
+            && f32_rows(out, [e, n, 1, 1])
+            && !inject.is_null()
+            && f32_rows(inject, [hc, n, 1, 1])
+            && (*cast).op == ffi::ggml_op_GGML_OP_CPY
+            && f32_rows(cast, [e, hc, n, 1])
+            && !b.is_null()
+            && (*b).type_ == ffi::ggml_type_GGML_TYPE_BF16
+            && (*b).ne == [e, hc, n, 1]
+            && (*b).nb[0] == 2
+            && [post, sig, pre]
+                .iter()
+                .all(|&t| f32_rows(t, [hc, n, 1, 1]) && ffi::ggml_is_contiguous(t));
+        let output = ffi::ggml_tensor_flag_GGML_TENSOR_FLAG_OUTPUT as i32;
+        let only = |t: Node, by: Node| readers(nodes, t) == [by] && (*t).flags & output == 0;
+        if !fits || !only(cast, res) || !only(post, res) || !only(sig, post) || !only(pre, sig) {
+            return false;
+        }
+        for t in [res, cast, post, sig, pre] {
+            if !saved.iter().any(|&(s, _)| s == t) {
+                saved.push((t, std::ptr::read(t)));
+            }
+        }
+        crate::model::qwen4::hc_chain::combine_bf16_node(res, out, b, inject, s1, s2);
+        // Read by nothing now: one value's view of the BF16 streams, nothing kept alive.
+        let (root, offs) = if (*b).view_src.is_null() {
+            (b, 0)
+        } else {
+            ((*b).view_src, (*b).view_offs)
+        };
+        for t in [cast, post, sig, pre] {
+            let t = &mut *t;
+            t.op = ffi::ggml_op_GGML_OP_NONE;
+            t.src = [std::ptr::null_mut(); ffi::GGML_MAX_SRC as usize];
+            t.op_params = [0; ffi::GGML_MAX_OP_PARAMS as usize / 4];
+            t.type_ = ffi::ggml_type_GGML_TYPE_BF16;
+            t.ne = [1, 1, 1, 1];
+            t.nb = [2, 2, 2, 2];
+            t.view_src = root;
+            t.view_offs = offs;
+        }
+        true
     }
 }
 

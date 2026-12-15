@@ -56,6 +56,10 @@ struct legion_hc_norm {
     // for a BF16 weight's cuBLAS GEMM), for the mixer's BF16 down matmul (#1392); null: not
     // written.
     __nv_bfloat16 * xnb;
+    // [hc, n_tok] contiguous: each stream's norm scale, for a reader that rebuilds xn from x
+    // ((x * scale) * gamma, the same two rounded multiplies; hc_up_mix's rebuild, #1392); null:
+    // not written. With it, xn may be null (not written).
+    float * scales;
 };
 
 int legion_hc_norm_launch(const legion_hc_norm * p, void * stream);
@@ -567,6 +571,9 @@ __global__ void __launch_bounds__(HC_THREADS) hc_norm_kernel(legion_hc_norm p) {
         if (h < p.hc) {
             const float s = block_sum(sq[h], red);
             scale[h] = 1.0f / sqrtf(s / p.e + p.eps);
+            if (p.scales && threadIdx.x == 0) {
+                p.scales[t * p.hc + h] = scale[h];
+            }
         }
     }
     float acc[HC_INJ_MAX];
@@ -586,7 +593,9 @@ __global__ void __launch_bounds__(HC_THREADS) hc_norm_kernel(legion_hc_norm p) {
         }
         if constexpr (FMA) {
             const float y = __fmul_rn(__fmul_rn(x[k], sc), p.g[k]);
-            xn[k] = y;
+            if (p.xn) {
+                xn[k] = y;
+            }
             if (p.xnb) {
                 p.xnb[t * n + k] = __float2bfloat16(y);
             }
@@ -598,7 +607,9 @@ __global__ void __launch_bounds__(HC_THREADS) hc_norm_kernel(legion_hc_norm p) {
             }
         } else {
             const float y = (x[k] * sc) * p.g[k];
-            xn[k] = y;
+            if (p.xn) {
+                xn[k] = y;
+            }
             if (p.xnb) {
                 p.xnb[t * n + k] = __float2bfloat16(y);
             }

@@ -50,6 +50,9 @@ struct legion_hc_chain {
     const void * pf[2];
     int64_t      pf_bytes[2];
     int32_t      pf_ctas;  // combine_rms: CTAs after the streams' that only prefetch (0: none)
+    // combine: null, or the streams as BF16 bits (`res` then null), each widened to F32
+    // exactly, as ggml's cast to F32 before dsv4_hc_post writes it (#1392)
+    const uint16_t * res_b;
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -92,8 +95,11 @@ __global__ void combine_kernel(const legion_hc_chain p, const float bias) {
     const float   sg   = 1.0f / (1.0f + expf(-a));
     const float   post = p.scale2 * sg + bias;
 
-    float sum = p.x[i0 + it * p.x1] * post;
-    sum += p.res[i0 + idst * p.r1 + it * p.r2];
+    // ggml's `sum = x * post; sum += res` is one FFMA in its SASS; pinned here, as fused.cu's
+    // combines pin it (a select between the two loads left the product rounded on its own).
+    const int64_t ires = i0 + idst * p.r1 + it * p.r2;
+    const float r = p.res_b ? __uint_as_float((uint32_t) p.res_b[ires] << 16) : p.res[ires];
+    const float sum = __fmaf_rn(p.x[i0 + it * p.x1], post, r);
 
     p.dst[i0 + idst * p.e + it * p.e * p.hc] = sum;
 }

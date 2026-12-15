@@ -1093,6 +1093,26 @@ impl Model {
             // as `hc_post_norm` hands the later mixers' down matmul its BF16 xn (#469).
             let down = w("down")?;
             let xnb = hc_norm::xnb_fits(down, n);
+            // And where the BF16 up-mix follows (the GB10), the norm writes each stream's scale
+            // instead of the F32 xn, which the up-mix rebuilds from x with the norm's own two
+            // multiplies (#1392): the same bits, as the later mixers' `hc_post_norm_rebuilt_xnb`
+            // and up-mix do; xn is neither written nor read back (8 KB x hc a token).
+            let up = w("up")?;
+            if xnb
+                && fused
+                && hc_up_mix::rebuild()
+                && hc_up_mix::fits_up_bf16(up, n, hc.n)
+                && hc_chain::lo_act_on_gpu(hc_chain::on_gpu(up))
+                && x.is_contiguous()
+            {
+                let (scales, inj, xnb) =
+                    hc_norm::hc_norm_rebuilt(ctx, x, w("norm")?, w("inject")?, hp.rms_eps);
+                let scale = 1.0 / hc.n as f32;
+                let lo = hc_chain::lo_act(ctx, ctx.mul_mat(down, xnb), scale, hc_chain::on_gpu(up));
+                let mixed =
+                    hc_up_mix::up_mix_rebuilt(ctx, up, lo, x, scales, w("norm")?, hc.n, scale);
+                return Ok((mixed, Some(inj)));
+            }
             let (xn, inj, xnb) =
                 hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps, xnb);
             if let Some(xnb) = xnb {
@@ -2432,6 +2452,9 @@ impl Model {
     }
 }
 
+/// The indexer's projections that may share one BF16 cast of the layer input (#1392).
+const QSA_INDEXER_BF16: [&str; 2] = ["indexer.k_proj.weight", "indexer.q_proj.weight"];
+
 /// `w` times `h` as the indexer's projections take it: ggml's matmuls; from the F16 copy of
 /// `h` the mixer wrote, where it did (#774), or the BF16 cast of `h` the step's projections
 /// share, where there is one (#1176: a BF16 all-gather of `h`, so the widened `h` need not be
@@ -2505,8 +2528,7 @@ impl Model {
         // conversion of h inside each matmul (two a layer, ~0.2 ms each at 4,096 tokens on a
         // GB10); the same bits (`share_bf16`). Where h is the hyper-connection mix, the mix
         // writes the cast itself (node fusion's mix cast).
-        let names = ["indexer.k_proj.weight", "indexer.q_proj.weight"];
-        self.share_bf16(ctx, pass.tap.on, il, &names, h);
+        self.share_bf16(ctx, pass.tap.on, il, &QSA_INDEXER_BF16, h);
         self.qsa_raw_keys(pass, il, h)?;
         let qi = qsa_mm(ctx, self.lw(il, "indexer.q_proj.weight")?, h);
         let qi = ctx.reshape_3d(qi, d, q.n_head, n);
@@ -3282,6 +3304,15 @@ impl Arch for Qwen4Params {
         h: Tensor<'a>,
     ) -> Result<Option<Tensor<'a>>, ModelError> {
         m.qsa_prepare(pass, il, h)
+    }
+
+    /// Where the indexer's two BF16 projections share one cast of `h` (a Basalt pack's prompt
+    /// steps, #1392): the hyper-connection mix writes that cast, and the projections right
+    /// after it read it from L2 instead of from DRAM after the attention's projections
+    /// (the 32-CTA k GEMM at 4,096 tokens on a GB10: 115 -> ~40 us).
+    fn index_first(&self, m: &Model, pass: &Pass<'_>, il: usize, h: Tensor<'_>) -> bool {
+        self.qsa.as_ref().is_some_and(|q| q.layer(il))
+            && m.shares_bf16(pass.tap.on, il, &QSA_INDEXER_BF16, h)
     }
 
     fn sparse_paged<'a>(
