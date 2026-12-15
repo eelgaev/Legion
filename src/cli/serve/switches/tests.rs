@@ -270,6 +270,7 @@ fn flags_set_their_switches() {
         "512",
         "--no-mtp-take-in-sort",
         "--mtp-take-in-now",
+        "--mtp-take-in-later",
         "--mtp-in-ggml",
         "--qsa-pool-pad-steps",
         "64",
@@ -492,6 +493,7 @@ fn flags_set_their_switches() {
             verify_kept_mib: Some(512),
             mtp_take_in_sort: Some(false),
             mtp_take_in_now: Some(true),
+            mtp_take_in_later: Some(true),
             mtp_in_ggml: Some(true),
             qsa_pool_pad_steps: Some(64),
             kv_vmm: Some(true),
@@ -613,6 +615,26 @@ fn mtp_take_in_now_forced_either_way() {
         "serve",
         "--mtp-take-in-now",
         "--no-mtp-take-in-now",
+    ];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn mtp_take_in_later_forced_either_way() {
+    assert_eq!(switches(&[]).mtp_take_in_later, None);
+    assert_eq!(
+        switches(&["--mtp-take-in-later"]).mtp_take_in_later,
+        Some(true)
+    );
+    assert_eq!(
+        switches(&["--no-mtp-take-in-later"]).mtp_take_in_later,
+        Some(false)
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--mtp-take-in-later",
+        "--no-mtp-take-in-later",
     ];
     assert!(crate::cli::try_parse(argv).is_err());
 }
@@ -839,6 +861,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-mtp-take-in-sort",
         "--mtp-take-in-now",
         "--no-mtp-take-in-now",
+        "--mtp-take-in-later",
+        "--no-mtp-take-in-later",
         "--mtp-in-ggml",
         "--gated-norm",
         "--moe-combine",

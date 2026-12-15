@@ -1731,6 +1731,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// --mtp-take-in-now; the default on V100s). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mtp_take_in_now: bool,
+    /// Take a prompt's earlier chunks into the MTP head after the prompt's first token instead
+    /// of right after each chunk's step: a step of one prompt's chunk alone copies its rows
+    /// into a buffer on the GPU (up to an eighth of the free memory per prompt), and the head
+    /// runs the same passes on them before its first drafts. The default on an integrated GPU
+    /// (a GB10: an 8K-token prompt's first token ~20 ms sooner, a 123K one's ~0.3 s); the same
+    /// drafts and output. A prompt that ends at its first token skips them where no later
+    /// prompt can reuse its blocks (no prefix cache).
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_mtp_take_in_later")]
+    mtp_take_in_later: bool,
+    /// Take every chunk of a prompt into the MTP head right after its step, before the prompt's
+    /// first token (see --mtp-take-in-later; the default on discrete GPUs). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_mtp_take_in_later: bool,
     /// qwen4exp MTP head, CUDA: its prompt take-ins build the head's input (the normed embedding
     /// per stream beside the normed streams) with ggml's six nodes and quantize it for the
     /// input matmul in a pass of their own, instead of one Legion op that writes the matmul's
@@ -2089,6 +2102,11 @@ impl SwitchArgs {
                 Some(true)
             } else {
                 self.no_mtp_take_in_now.then_some(false)
+            },
+            mtp_take_in_later: if self.mtp_take_in_later {
+                Some(true)
+            } else {
+                self.no_mtp_take_in_later.then_some(false)
             },
             mtp_in_ggml: self.mtp_in_ggml.then_some(true),
             qsa_pool_pad_steps: self.qsa_pool_pad_steps.map(usize::from),

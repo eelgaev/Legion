@@ -202,6 +202,13 @@ pub(super) fn take_in_host_from(ran: usize) -> usize {
     ran.saturating_sub(TAKE_IN_TAIL + 1)
 }
 
+/// Request rows `j..ran` of `hidden`, a request's residual rows of `ran` positions (`w` floats
+/// each) or only its last ones (a take-in from the device, [`MtpDrafter::step_rows`]).
+fn rows_from(hidden: &[f32], ran: usize, w: usize, j: usize) -> &[f32] {
+    let first = ran - hidden.len() / w;
+    &hidden[(j - first) * w..]
+}
+
 /// Whether a step of one prompt's chunk alone (`len` tokens from `n_past`, of a `prompt`-token
 /// prompt) leaves its rows on the device for the MTP head's take-in (#1183), and if so the
 /// tokens the prompt's block table must hold before the step: a chunk that ends the prompt
@@ -444,7 +451,9 @@ impl MtpDrafter {
     /// `i`'s rows from `dev.first[i]` on, valid until the executor runs a step again, #1183):
     /// a long take-in's pieces copy their rows from there into the head's input
     /// ([`Executor::mtp_step_rows`]), and each request's `hidden` needs to hold only its last
-    /// [`TAKE_IN_TAIL`] + 1 rows ([`take_in_host_from`]). The same rows, so the same passes.
+    /// [`TAKE_IN_TAIL`] + 1 rows ([`take_in_host_from`]); it may also be only those rows
+    /// ([`rows_from`]: a take-in after the prompt's first token, #1375). The same rows, so
+    /// the same passes.
     pub(super) fn step_rows(
         &mut self,
         exec: &mut Executor,
@@ -458,9 +467,9 @@ impl MtpDrafter {
         }
         let w = exec.mtp_width();
         for r in batch.iter() {
-            assert_eq!(
-                r.hidden[0].len(),
-                r.ran * w,
+            let n = r.hidden[0].len();
+            assert!(
+                n % w == 0 && n <= r.ran * w && (n == r.ran * w || dev.is_some()),
                 "one residual row per position taken in"
             );
         }
@@ -473,6 +482,11 @@ impl MtpDrafter {
             let on_dev = dev
                 .and_then(|d| Some((d.layers.first()?, *d.first.get(i)?)))
                 .filter(|(rows, first)| rows.width == w && first + r.ran <= rows.rows);
+            if on_dev.is_none() && hidden.len() != r.ran * w {
+                return Err(
+                    "an MTP take-in's last rows alone, without its rows on the device".into(),
+                );
+            }
             if let Some((rows, first)) = on_dev {
                 while r.ran - skip[i] > TAKE_IN_TAIL {
                     let at = skip[i];
@@ -511,7 +525,7 @@ impl MtpDrafter {
                 if skip[i] > 0 {
                     let at = skip[i];
                     self.pending
-                        .insert(r.seq, hidden[(at - 1) * w..at * w].to_vec());
+                        .insert(r.seq, rows_from(hidden, r.ran, w, at - 1)[..w].to_vec());
                 }
                 continue;
             }
@@ -601,8 +615,7 @@ impl MtpDrafter {
             let rows = rows_of(i);
             let tokens = r.tokens;
             fed.push(&tokens[start..start + rows]);
-            let hidden: &[f32] = r.hidden[0];
-            let hidden = &hidden[skip[i] * w..];
+            let hidden = rows_from(r.hidden[0], r.ran, w, skip[i]);
             match self.pending.get(&r.seq) {
                 Some(p) => h.extend_from_slice(p),
                 // A new sequence (or one resumed from the prefix cache): nothing before.
@@ -657,9 +670,10 @@ impl MtpDrafter {
         let mut passes = 1;
         drop(groups);
         for r in batch.iter() {
-            let hidden = r.hidden[0];
-            self.pending
-                .insert(r.seq, hidden[(r.ran - 1) * w..r.ran * w].to_vec());
+            self.pending.insert(
+                r.seq,
+                rows_from(r.hidden[0], r.ran, w, r.ran - 1)[..w].to_vec(),
+            );
         }
         // Each drafting request's output row of the pass (the rows of the groups with logits, in
         // the pass's order).
@@ -839,9 +853,10 @@ impl MtpDrafter {
             )
             .map_err(|e| e.to_string())?;
         for r in batch.iter() {
-            let hidden = r.hidden[0];
-            self.pending
-                .insert(r.seq, hidden[(r.ran - 1) * w..r.ran * w].to_vec());
+            self.pending.insert(
+                r.seq,
+                rows_from(r.hidden[0], r.ran, w, r.ran - 1)[..w].to_vec(),
+            );
         }
         for (k, &i) in drafting.iter().enumerate() {
             let r = &mut batch[i];

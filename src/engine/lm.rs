@@ -56,6 +56,7 @@ mod slot_backing;
 mod spec;
 mod ssd_tier;
 mod stream;
+mod take_in_later;
 mod think_budget;
 mod tp_node;
 pub mod tp_pair;
@@ -105,6 +106,7 @@ pub use slo::SloTargets;
 pub use spec::set_take_in_now as set_mtp_take_in_now;
 pub use spec::set_take_in_sorted as set_mtp_take_in_sorted;
 use spec::{Drafting, SeqTarget, draft_cap};
+pub use take_in_later::set_take_in_later as set_mtp_take_in_later;
 
 /// Default [`LmConfig::pipeline_prompt`]: eight 512-token micro-chunks per step.
 pub const PIPELINE_PROMPT: usize = 4096;
@@ -4473,6 +4475,12 @@ impl LmEngine {
             matches!(cfg.device, DeviceChoice::Cuda)
                 && spec::take_in_now_default(integrated_gpu(), any_volta(&crate::ggml::devices())),
         );
+        // A prompt's earlier chunks go into the MTP head after its first token on an integrated
+        // GPU (#1375): the same passes, out of the time to the first token.
+        take_in_later::set_take_in_later(
+            matches!(cfg.device, DeviceChoice::Cuda)
+                && take_in_later::take_in_later_default(integrated_gpu()),
+        );
         cfg.switches.apply();
         node::check_config(&cfg)?;
         tp_node::check_config(&cfg)?;
@@ -7729,6 +7737,8 @@ struct Seq<'t> {
     resuming: bool,
     /// A prompt chunk the MTP head has yet to take in ([`DeferredTakeIn`]).
     take_in: Option<DeferredTakeIn>,
+    /// Its earlier chunks the MTP head takes in after its first token ([`take_in_later`]).
+    stashed: Vec<take_in_later::StashedTakeIn>,
     /// A step took a chunk of its prompt ([`grid::first_take`]).
     stepped: bool,
 }
@@ -8197,6 +8207,7 @@ impl Worker {
             need,
             resuming: false,
             take_in: None,
+            stashed: Vec::new(),
             stepped: false,
             prompt: job.prompt,
             media: job.media,
@@ -8667,6 +8678,11 @@ impl Worker {
             }
             Drafting::Mtp(d) => {
                 d.release(seq.id);
+                // Its chunks still waiting for the head go with it.
+                if !seq.stashed.is_empty() {
+                    seq.stashed.clear();
+                    self.exec.mtp_stash_done();
+                }
                 // The head's drafter on node rank 1 (#560).
                 self.exec.release_remote_drafts(seq.id);
             }
@@ -9290,8 +9306,11 @@ impl Worker {
             }
             _ => None,
         };
-        if let Some((i, _, n, _)) = mtp_device {
+        if let Some((i, len, n, _)) = mtp_device {
             self.grow(&mut prefilling[i], n)?;
+            // Rows that go into the MTP take-in stash: its buffer, allocated while the step
+            // computes ([`take_in_later`]).
+            self.reserve_stash(&prefilling[i], len);
         }
         let asked = self.ask_captures(prefilling, &plan.chunks);
         let fed = fed_tokens(decoding, &plan);
@@ -10223,6 +10242,34 @@ impl Worker {
                     })
                     .collect()
             };
+            // A prompt's earlier chunks whose take-in waits for its first token
+            // ([`take_in_later`], #1375): a step of one prompt's chunk alone (not its last) adds
+            // the chunk where it may; any other step takes the stashed chunks in first, but a
+            // prompt that ended at its first token drops them unless its blocks outlive it.
+            let mut stashed_now = None;
+            if let (&[(i, len)], Some(dev)) = (&chunks[..], hidden_dev.first())
+                && decoding.is_empty()
+                && !joined.contains(&i)
+                && !ended.contains(&i)
+                && self.stash_take_in(
+                    &mut prefilling[i],
+                    len,
+                    &dev.slice(0, len),
+                    rows_of(0, len)[0],
+                )
+            {
+                stashed_now = Some(i);
+            }
+            let reuse = self.blocks_outlive_prompts();
+            for (j, seq) in prefilling.iter_mut().enumerate() {
+                if seq.stashed.is_empty()
+                    || stashed_now == Some(j)
+                    || (ended.contains(&j) && !reuse)
+                {
+                    continue;
+                }
+                self.take_in_stashed(seq)?;
+            }
             // The take-ins the step before left (#477): the prompts' first tokens are out, and
             // each goes before its prompt's chunk of this step.
             if let Drafting::Mtp(d) = &mut self.drafting {
@@ -10315,6 +10362,12 @@ impl Worker {
                 let (Some((off, len)), false) = (chunk_of[i], ended.contains(&i)) else {
                     continue;
                 };
+                // Its rows kept for after its first token (above).
+                if stashed_now == Some(i) {
+                    seq.draft = Draft::default();
+                    seq.draft_cap = 0;
+                    continue;
+                }
                 // Not with its rows left on the device: those are gone by the next step.
                 if defer
                     && hidden_dev.is_empty()

@@ -640,6 +640,9 @@ pub struct Switches {
     /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
     /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
     pub mtp_take_in_now: Option<bool>,
+    /// A prompt's earlier chunks go into the MTP head after its first token
+    /// ([`crate::engine::lm::set_mtp_take_in_later`]; on by default on an integrated GPU).
+    pub mtp_take_in_later: Option<bool>,
     /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
     /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
     pub mtp_in_ggml: Option<bool>,
@@ -1062,6 +1065,9 @@ impl Switches {
         }
         if let Some(on) = self.mtp_take_in_now {
             crate::engine::lm::set_mtp_take_in_now(on);
+        }
+        if let Some(on) = self.mtp_take_in_later {
+            crate::engine::lm::set_mtp_take_in_later(on);
         }
         if let Some(on) = self.mtp_in_ggml {
             crate::model::qwen4::mtp_in::set_ggml_chain(on);
