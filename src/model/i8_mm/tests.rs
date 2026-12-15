@@ -496,3 +496,174 @@ fn tma_route_picks_the_tile() {
     assert_eq!(tma_route(8192, 4096, 2000, 48, Gemm::Auto), None);
     assert_eq!(tma_route(8000, 4096, 2048, 48, Gemm::Auto), None);
 }
+
+/// The register-fed GEMM's routing (#1394): 2 token tiles up to 16 tokens, 4 up to
+/// [`FEW_MAX_N`]; a warp a tile from 2 tiles per SM (4 above 16 tokens), else 4; forced or off;
+/// none past [`FEW_MAX_N`] tokens or for rows off its 16-row tiles.
+#[test]
+fn few_route_by_rows() {
+    // 48 SMs: 8,192 rows are 512 tiles, 2,048 are 128, 1,536 are 96, 512 are 32.
+    assert_eq!(few_route(&[8192], 9, 48, 0), Some((2, 1)));
+    assert_eq!(few_route(&[8192, 4096], 16, 48, 0), Some((2, 1)));
+    assert_eq!(few_route(&[2048], 16, 48, 0), Some((2, 1)));
+    assert_eq!(few_route(&[1024, 512], 9, 48, 0), Some((2, 1)));
+    assert_eq!(few_route(&[1024, 256], 9, 48, 0), Some((2, 4)));
+    assert_eq!(few_route(&[512], 9, 48, 0), Some((2, 4)));
+    assert_eq!(few_route(&[8192], 17, 48, 0), Some((4, 1)));
+    assert_eq!(few_route(&[2048], FEW_MAX_N, 48, 0), Some((4, 4)));
+    assert_eq!(few_route(&[4096], FEW_MAX_N, 48, 0), Some((4, 1)));
+    // Forced.
+    assert_eq!(few_route(&[8192], 9, 48, 4), Some((2, 4)));
+    assert_eq!(few_route(&[512], 9, 48, 1), Some((2, 1)));
+    assert_eq!(few_route(&[8192], 9, 48, FEW_OFF), None);
+    // Not taken.
+    assert_eq!(few_route(&[8192], FEW_MAX_N + 1, 48, 0), None);
+    assert_eq!(few_route(&[8192], 0, 48, 0), None);
+    assert_eq!(few_route(&[8200], 9, 48, 0), None);
+    assert_eq!(few_route(&[4096, 24], 9, 48, 0), None);
+    assert_eq!(few_route(&[], 9, 48, 0), None);
+    // The GEMV's tokens always; on the CPU (no tensor cores) only those.
+    assert!(takes_many(GEMV_MAX_N, &[24, 8]));
+    assert!(!takes_many(GEMV_MAX_N + 1, &[8192, 4096]));
+}
+
+/// Several weights of one input in one W8A8 node (the register-fed GEMM's, #1394): each result
+/// has the bits its own [`mul_mat_q`] gives it.
+#[test]
+fn many_weights_w8a8_match_one_each() {
+    let (k, n) = (256i64, 12i64);
+    let ms = [32i64, 16, 48];
+    let mut r = Rng(13);
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+    let ws: Vec<_> = ms
+        .iter()
+        .map(|&m| {
+            (
+                ctx.new_tensor(types::I8, &[k, m]).as_input(),
+                ctx.new_tensor(types::F32, &[m]).as_input(),
+            )
+        })
+        .collect();
+    let many = many_node(&ctx, &ws, x, true);
+    let one: Vec<_> = ws.iter().map(|&(w, s)| mul_mat_q(&ctx, w, x, s)).collect();
+    // SAFETY: nodes of the live context.
+    unsafe {
+        let p = crate::ggml::external_params(&*(*many[0].raw()).view_src);
+        assert_eq!(p[..2], [MODE_Q, n as i32]);
+        assert_eq!(
+            (*(*many[0].raw()).view_src).src[2],
+            (*one[0].raw()).src[2],
+            "one quantization"
+        );
+    }
+    let mut graph = ctx.new_graph(32);
+    for t in many.iter().chain(&one) {
+        graph.expand(t.as_output());
+    }
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(2);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(cpu.buffer_type()))
+        .unwrap();
+    x.set_f32(&(0..k * n).map(|_| r.unit()).collect::<Vec<_>>());
+    for (&(w, s), &m) in ws.iter().zip(&ms) {
+        w.set_bytes(&r.codes((k * m) as usize));
+        s.set_f32(&(0..m).map(|_| 0.01 + r.unit().abs()).collect::<Vec<_>>());
+    }
+    cpu.compute(&graph).unwrap();
+    for (i, (a, b)) in many.iter().zip(&one).enumerate() {
+        assert_eq!(a.ne(), b.ne(), "weight {i}");
+        let (a, b) = (a.to_f32(), b.to_f32());
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "weight {i}"
+        );
+    }
+}
+
+/// #1394: the register-fed GEMM at 1-32 tokens on a GPU, with 1, 2 and 4 warps a tile and its
+/// pick, gives the CPU's bits (as the skinny GEMM does), for one weight and for 2-3 weights in
+/// one node.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU with int8 tensor cores"]
+fn cuda_few_matches_the_cpu() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(8);
+    for &(k, ms, n) in &[
+        (2048i64, &[512i64][..], 9i64),
+        (2048, &[8192], 16),
+        (4096, &[2048], 12),
+        (512, &[2048], 11),
+        (2048, &[4096], 1),
+        (2048, &[1024], 24),
+        (2048, &[256], 32),
+        (2048, &[8192, 4096], 13),
+        (2048, &[4096, 512, 512], 10),
+        (2048, &[1024, 512], 20),
+    ] {
+        let mut r = Rng(k as u64 * 17 + ms[0] as u64 * 5 + n as u64);
+        let data: Vec<_> = ms
+            .iter()
+            .map(|&m| {
+                (
+                    r.codes((k * m) as usize),
+                    (0..m)
+                        .map(|_| 0.001 + 0.01 * r.unit().abs())
+                        .collect::<Vec<f32>>(),
+                )
+            })
+            .collect();
+        let xs: Vec<f32> = (0..k * n).map(|_| r.unit()).collect();
+        let run = |b: &mut Backend| {
+            let ctx = Context::new(32, 32);
+            let ws: Vec<_> = ms
+                .iter()
+                .map(|&m| {
+                    (
+                        ctx.new_tensor(types::I8, &[k, m]).as_input(),
+                        ctx.new_tensor(types::F32, &[m]).as_input(),
+                    )
+                })
+                .collect();
+            let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+            let ys = if ws.len() > 1 {
+                many_node(&ctx, &ws, x, true)
+            } else {
+                vec![mul_mat_q(&ctx, ws[0].0, x, ws[0].1)]
+            };
+            let mut graph = ctx.new_graph(32);
+            for y in &ys {
+                graph.expand(y.as_output());
+            }
+            ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                .unwrap();
+            for ((w, s), (codes, scales)) in ws.iter().zip(&data) {
+                w.set_bytes(codes);
+                s.set_f32(scales);
+            }
+            x.set_f32(&xs);
+            b.compute(&graph).unwrap();
+            ys.iter().flat_map(|y| y.to_f32()).collect::<Vec<f32>>()
+        };
+        let c = run(&mut cpu);
+        for f in [0u8, 1, 2, 4, FEW_OFF] {
+            if f == FEW_OFF && ms.len() > 1 {
+                continue;
+            }
+            force_few(f);
+            let g = run(&mut gpu);
+            force_few(0);
+            assert!(
+                g.iter().zip(&c).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{k} x {ms:?} x {n}, forced {f}: the GEMM's bits"
+            );
+        }
+    }
+}

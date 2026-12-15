@@ -7,7 +7,10 @@
 //! for bit with the cp.async GEMMs'. Used by the hidden `legion i8-mm-bench` subcommand (a build
 //! tree's binary on the GPU box).
 
-use super::{GEMV_MAX_N, Gemm, force_gemm, force_gemv_rows, mul_mat, mul_mat_xq, quantize};
+use super::{
+    FEW_MAX_N, FEW_OFF, GEMV_MAX_N, Gemm, force_few, force_gemm, force_gemv_rows, mul_mat,
+    mul_mat_xq, quantize,
+};
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 
 /// What [`run`] measures.
@@ -298,5 +301,103 @@ pub fn gemv(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
         Ok(())
     })();
     force_gemv_rows(0);
+    result.map(|()| rows)
+}
+
+/// The W8A8 GEMM's variants [`few`] times at up to [`FEW_MAX_N`] tokens, in order: the skinny
+/// cp.async GEMM (the reference for the bits), the register-fed one with 1, 2 and 4 warps a
+/// tile, and its automatic pick.
+pub const FEW_VARIANTS: [(&str, u8); 5] = [
+    ("skinny", FEW_OFF),
+    ("few_k1", 1),
+    ("few_k2", 2),
+    ("few_k4", 4),
+    ("few", 0),
+];
+
+/// The W8A8 GEMMs of verify steps (9-32 tokens, #1394): the skinny cp.async GEMM against the
+/// register-fed one ([`force_few`]) over the shapes and token counts of `cfg` (tokens past
+/// [`FEW_MAX_N`] are skipped). Each timed graph quantizes the activations once and runs
+/// [`Config::copies`] GEMMs with weights of their own; a graph with the quantization alone is
+/// subtracted. Every variant's outputs are compared bit for bit with the skinny GEMM's. The
+/// pick is back afterwards.
+pub fn few(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
+    if cfg.copies == 0 || cfg.rounds == 0 || cfg.tokens.iter().any(|&n| n < 1) {
+        return Err(format!("copies > 0, rounds > 0, tokens > 0: {cfg:?}"));
+    }
+    let mut rows = Vec::new();
+    let result = (|| {
+        for &(m, k) in &cfg.shapes {
+            if k % 128 != 0 {
+                return Err(format!("{m} x {k}: k a multiple of 128"));
+            }
+            let wctx = Context::new(2 * cfg.copies + 4, 0);
+            let w = weights(&wctx, gpu, m, k, cfg.copies)?;
+            for &n in cfg.tokens.iter().filter(|&&n| n <= FEW_MAX_N) {
+                let mut r = Rng(0x51ED_270B + n as u64);
+                let xs: Vec<f32> = (0..k * n).map(|_| r.unit()).collect();
+                let ctxs: Vec<Context> = (0..2)
+                    .map(|_| Context::new(4 * cfg.copies + 16, 4 * cfg.copies + 16))
+                    .collect();
+                let mut graphs = Vec::new();
+                let mut outs = Vec::new();
+                for (i, ctx) in ctxs.iter().enumerate() {
+                    let x = ctx.new_tensor(types::F32, &[k, n]).as_input().as_output();
+                    let (graph, o) = build(ctx, &w, x, n, i == 0);
+                    ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+                        .map_err(|e| e.to_string())?;
+                    x.set_f32(&xs);
+                    graphs.push(graph);
+                    outs = o;
+                }
+                let mut quant = f64::MAX;
+                let mut best = [f64::MAX; FEW_VARIANTS.len()];
+                let mut bits: Vec<Vec<u32>> = Vec::new();
+                for round in 0..=cfg.rounds {
+                    let t = std::time::Instant::now();
+                    gpu.compute(&graphs[0])
+                        .map_err(|e| format!("{m} x {k} x {n}: {e}"))?;
+                    if round > 0 {
+                        quant = quant.min(t.elapsed().as_secs_f64());
+                    }
+                    for (vi, &(_, f)) in FEW_VARIANTS.iter().enumerate() {
+                        force_few(f);
+                        let t = std::time::Instant::now();
+                        let res = gpu.compute(&graphs[1]);
+                        let secs = t.elapsed().as_secs_f64();
+                        force_few(0);
+                        res.map_err(|e| format!("{m} x {k} x {n}: {e}"))?;
+                        if round > 0 {
+                            best[vi] = best[vi].min(secs);
+                        }
+                        if round == cfg.rounds {
+                            bits.push(
+                                outs.iter()
+                                    .flat_map(|y| y.to_f32())
+                                    .map(f32::to_bits)
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                for (vi, (name, _)) in FEW_VARIANTS.iter().enumerate() {
+                    rows.push(Row {
+                        m,
+                        k,
+                        tokens: n,
+                        variant: name,
+                        secs: (best[vi] - quant) / cfg.copies as f64,
+                        differing: bits[vi]
+                            .iter()
+                            .zip(&bits[0])
+                            .filter(|(a, b)| a != b)
+                            .count(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+    force_few(0);
     result.map(|()| rows)
 }

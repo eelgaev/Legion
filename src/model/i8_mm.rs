@@ -18,7 +18,9 @@
 //!   for all the matmuls that read it, [`Context::shared_node`]); the GEMMs sum each output over
 //!   the whole `k` exactly in int32 on `mma.sync m16n8k32` s8 and scale it once,
 //!   `(f32) sum · s_t · s_j`. Those bits depend neither on the token count nor on the GEMM's
-//!   tile, so the CPU implementation has them too.
+//!   tile, so the CPU implementation has them too. Up to [`FEW_MAX_N`] tokens (verify steps
+//!   of 9-16 rows) a GEMM feeds the tensor cores from registers, a warp per 16 rows
+//!   ([`few_route`], #1394), and takes [`mul_mat_many`]'s 2-3 weights in one launch.
 //!
 //! On compute capability 12.x (GB10) the GEMMs of 128+ tokens are fed by TMA
 //! (`src/cuda/sm90/i8_gemm_tma.cuh`, a port of Basalt's i8 gemm_kernel; [`tma_route`]), with the
@@ -269,9 +271,10 @@ pub fn mul_mat<'a>(
     }
 }
 
-/// `w_i · x` for 2 or 3 int8-row weights `ws` (`(weight, scale)`, one `k`) and at most
-/// [`GEMV_MAX_N`] tokens of `x`, in one GEMV launch (a decode step's projections of one input):
-/// each result F32 `[m_i, n]`, contiguous, the values [`mul_mat`]'s GEMV gives.
+/// `w_i · x` for 2 or 3 int8-row weights `ws` (`(weight, scale)`, one `k`) and `n` tokens of
+/// `x` that [`takes_many`], in one launch (a decode or verify step's projections of one input):
+/// each result F32 `[m_i, n]`, contiguous, the values [`mul_mat`] gives it (the GEMV up to
+/// [`GEMV_MAX_N`] tokens, above the register-fed W8A8 GEMM over `x`'s shared [`quantize`]).
 pub fn mul_mat_many<'a>(
     ctx: &'a Context,
     ws: &[(Tensor<'a>, Tensor<'a>)],
@@ -294,15 +297,37 @@ pub fn mul_mat_many<'a>(
         );
     }
     assert!(takes_k(k) && x.ne()[0] == k, "int8 rows: k {k}");
-    let x = f32_rows(ctx, x);
     let n: i64 = x.ne()[1..].iter().product();
-    assert!(n <= GEMV_MAX_N, "int8 rows: {n} tokens in one GEMV");
+    let ms: Vec<i64> = ws.iter().map(|w| w.0.ne()[1]).collect();
+    assert!(
+        takes_many(n, &ms),
+        "int8 rows: {n} tokens of {ms:?} rows in one launch"
+    );
+    many_node(ctx, ws, x, n > GEMV_MAX_N)
+}
+
+/// [`mul_mat_many`]'s node: the GEMV's (`q` false) or the W8A8 GEMM's over `x`'s shared
+/// [`quantize`] (the register-fed GEMM on a GPU, which alone takes several weights there).
+pub(crate) fn many_node<'a>(
+    ctx: &'a Context,
+    ws: &[(Tensor<'a>, Tensor<'a>)],
+    x: Tensor<'a>,
+    q: bool,
+) -> Vec<Tensor<'a>> {
+    let n: i64 = x.ne()[1..].iter().product();
+    let ms: Vec<i64> = ws.iter().map(|w| w.0.ne()[1]).collect();
+    let (x, params) = if q {
+        let xq = ctx.shared_node(x, QUANT_KEY, || quantize(ctx, x));
+        (xq, [MODE_Q, i32::try_from(n).expect("int8 rows: tokens")])
+    } else {
+        (f32_rows(ctx, x), [MODE_F32, 0])
+    };
     let mut args = vec![ws[0].0, ws[0].1, x];
     for &(w, s) in &ws[1..] {
         args.extend([w, s]);
     }
-    let total: i64 = ws.iter().map(|w| w.0.ne()[1]).sum();
-    let node = ctx.external_with(&I8_MM, types::F32, [total * n, 1, 1, 1], &args, &[MODE_F32]);
+    let total: i64 = ms.iter().sum();
+    let node = ctx.external_with(&I8_MM, types::F32, [total * n, 1, 1, 1], &args, &params);
     let mut off = 0;
     ws.iter()
         .map(|&(w, _)| {
@@ -508,6 +533,61 @@ pub fn gemv_rows(n: i64, forced: u8) -> i64 {
     }
 }
 
+/// Most tokens the register-fed W8A8 GEMM takes ([`few_route`], #1394): verify steps of 9-16
+/// rows on a Basalt pack.
+pub const FEW_MAX_N: i64 = 32;
+
+/// Rows of its tiles: it takes weights whose rows are a multiple of this.
+pub const FEW_ROWS: i64 = 16;
+
+/// [`force_few`]'s value that keeps the skinny cp.async GEMM for one weight.
+pub const FEW_OFF: u8 = 255;
+
+static FEW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Forces the register-fed GEMM's warps a tile (1, 2 or 4) or [`FEW_OFF`] (the skinny GEMM; 0:
+/// [`few_route`] picks) for later launches of one weight (a development knob of `legion
+/// i8-mm-bench`). Every choice gives the same bits.
+pub fn force_few(v: u8) {
+    FEW.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn forced_few() -> u8 {
+    FEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The register-fed GEMM's launch for `n` tokens of weights of `ms` rows over `sms` SMs: its
+/// token tiles of 8 (2 up to 16 tokens, else 4) and its warps a 16-row tile, unless `forced`
+/// says (1, 2 or 4; [`FEW_OFF`]: none). One warp a tile from 2 tiles per SM (4 above 16
+/// tokens), else 4 splitting `k`. On a GB10 (48 SMs, k 2,048, 9-16 tokens) one warp a tile
+/// ran 8,192 rows in 67 µs against 97 for the skinny GEMM and 80 with 4 warps; 512 rows ran
+/// 4.0 µs with 4 warps against 6.0 (skinny) and 6.0 with one (#1394).
+/// `None` where it doesn't take them: more than [`FEW_MAX_N`] tokens, rows not a multiple of
+/// [`FEW_ROWS`].
+pub fn few_route(ms: &[i64], n: i64, sms: i64, forced: u8) -> Option<(i64, i64)> {
+    if forced == FEW_OFF
+        || !(1..=FEW_MAX_N).contains(&n)
+        || ms.is_empty()
+        || ms.iter().any(|&m| m <= 0 || m % FEW_ROWS != 0)
+    {
+        return None;
+    }
+    let tiles = ms.iter().sum::<i64>() / FEW_ROWS;
+    let per_sm = if n <= 16 { 2 } else { 4 };
+    let ks = match forced {
+        1 | 2 | 4 => i64::from(forced),
+        _ if tiles >= per_sm * sms => 1,
+        _ => 4,
+    };
+    Some((if n <= 16 { 2 } else { 4 }, ks))
+}
+
+/// Whether [`mul_mat_many`] takes `n` tokens of weights of `ms` rows: the GEMV's up to
+/// [`GEMV_MAX_N`], the register-fed GEMM's above on GPUs with int8 tensor cores.
+pub fn takes_many(n: i64, ms: &[i64]) -> bool {
+    n <= GEMV_MAX_N || (takes_gemm(n) && few_route(ms, n, 1, 0).is_some())
+}
+
 /// A TMA GEMM launch ([`tma_route`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TmaLaunch {
@@ -623,47 +703,54 @@ unsafe fn cpu_quant(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 }
 
 unsafe fn cpu_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
-    // SAFETY: a node made by `mul_mat`, host tensors.
+    // SAFETY: a node made by `mul_mat`, `mul_mat_q`, `mul_mat_xq` or `many_node`, host tensors.
     unsafe {
-        let (w, sc, x) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
-        let (k, m) = (w.ne[0] as usize, w.ne[1] as usize);
-        let n = (dst.ne[1] * dst.ne[2] * dst.ne[3]) as usize;
-        let wb = std::slice::from_raw_parts(w.data as *const i8, k * m);
-        let ws = std::slice::from_raw_parts(sc.data as *const f32, m);
-        let out = dst.data as *mut f32;
-        if crate::ggml::external_params(dst)[0] == MODE_Q {
+        let (w, x) = (&*dst.src[0], &*dst.src[2]);
+        let k = w.ne[0] as usize;
+        let params = crate::ggml::external_params(dst);
+        let q = params[0] == MODE_Q;
+        // One weight, or several (`many_node`): each output after the one before.
+        let mut weights = Vec::new();
+        for i in std::iter::once(0).chain((3..dst.src.len() - 1).step_by(2)) {
+            let (Some(w), Some(s)) = (dst.src[i].as_ref(), dst.src[i + 1].as_ref()) else {
+                break;
+            };
+            let m = w.ne[1] as usize;
+            weights.push((
+                std::slice::from_raw_parts(w.data as *const i8, k * m),
+                std::slice::from_raw_parts(s.data as *const f32, m),
+                m,
+            ));
+        }
+        let mut out = dst.data as *mut f32;
+        if q {
+            // A many node's tokens are its parameter; one weight's, its shape.
+            let n = if params[1] > 0 {
+                params[1] as usize
+            } else {
+                (dst.ne[1] * dst.ne[2] * dst.ne[3]) as usize
+            };
             let xq = std::slice::from_raw_parts(x.data as *const i8, k * n);
             let (codes, _) = layout(k as i64, n as i64);
             let xs = (x.data as *const u8).add(codes) as *const f32;
-            for j in (ith..m).step_by(nth) {
-                let row = &wb[j * k..(j + 1) * k];
-                for t in 0..n {
-                    let col = &xq[t * k..(t + 1) * k];
-                    let sum: i32 = row
-                        .iter()
-                        .zip(col)
-                        .map(|(&a, &b)| i32::from(a) * i32::from(b))
-                        .sum();
-                    *out.add(t * m + j) = sum as f32 * xs.add(t).read_unaligned() * ws[j];
+            for (wb, ws, m) in weights {
+                for j in (ith..m).step_by(nth) {
+                    let row = &wb[j * k..(j + 1) * k];
+                    for t in 0..n {
+                        let col = &xq[t * k..(t + 1) * k];
+                        let sum: i32 = row
+                            .iter()
+                            .zip(col)
+                            .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                            .sum();
+                        *out.add(t * m + j) = sum as f32 * xs.add(t).read_unaligned() * ws[j];
+                    }
                 }
+                out = out.add(m * n);
             }
         } else {
-            // One weight, or several (`mul_mat_many`): each output after the one before.
             let n = (x.ne[1] * x.ne[2] * x.ne[3]) as usize;
             let ld = x.nb[1] / 4;
-            let mut out = out;
-            let mut weights = vec![(wb, ws, m)];
-            for i in (3..dst.src.len() - 1).step_by(2) {
-                let (Some(w), Some(s)) = (dst.src[i].as_ref(), dst.src[i + 1].as_ref()) else {
-                    break;
-                };
-                let m = w.ne[1] as usize;
-                weights.push((
-                    std::slice::from_raw_parts(w.data as *const i8, k * m),
-                    std::slice::from_raw_parts(s.data as *const f32, m),
-                    m,
-                ));
-            }
             for (wb, ws, m) in weights {
                 for j in (ith..m).step_by(nth) {
                     let row = &wb[j * k..(j + 1) * k];
@@ -685,8 +772,8 @@ mod cuda {
     use std::sync::atomic::{AtomicI8, Ordering};
 
     use super::{
-        GEMV_MAX_N, Gemm, K_ALIGN, MODE_Q, forced_gemm, forced_gemv_rows, gemv_rows, layout,
-        tma_route,
+        FEW_ROWS, GEMV_MAX_N, Gemm, K_ALIGN, MODE_Q, few_route, forced_few, forced_gemm,
+        forced_gemv_rows, gemv_rows, layout, tma_route,
     };
     use crate::ggml::ffi;
     use crate::model::wgmma_gemm::launch::{TensorMap, map_2d};
@@ -719,7 +806,8 @@ mod cuda {
 
     /// Indices into `legion_i8_mm_kernels`: the quantization, the GEMV for 1 token (+ n - 1 for
     /// n tokens), the skinny GEMMs for 16 / 32 / 64 tokens a CTA, the 128 x 128 and 256 x 128
-    /// GEMMs, then the GEMV for 2 tokens (+ n - 2 for n) with 2 and with 4 rows a warp.
+    /// GEMMs, then the GEMV for 2 tokens (+ n - 2 for n) with 2 and with 4 rows a warp, then the
+    /// register-fed GEMM for 2 and 4 token tiles with 1, 2 and 4 warps a tile.
     /// `legion_i8_mm_smem` holds the GEMMs' shared memory from `K_SKINNY` on.
     const K_QUANT: usize = 0;
     const K_GEMV: usize = 1;
@@ -730,7 +818,8 @@ mod cuda {
     const K_QUANT_DOT: usize = 15;
     const K_GEMV_R2: usize = 16;
     const K_GEMV_R4: usize = 23;
-    const KERNELS: usize = 30;
+    const K_FEW: usize = 30;
+    const KERNELS: usize = 36;
 
     /// The 256-row tile where its tiles make at least this many waves of one CTA per SM (as
     /// the FP8 GEMM picks, src/cuda/fp8_mm.cu `GEMM8_WIDE_WAVES`), else the 128-row tile.
@@ -1094,12 +1183,15 @@ mod cuda {
         let p = unsafe {
             let (w, sc, x) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
             let (k, m) = (w.ne[0], w.ne[1]);
-            // The GEMV's node may hold several weights' outputs (`mul_mat_many`): its tokens
-            // are its activations'.
-            let n = if q {
-                dst.ne[1] * dst.ne[2] * dst.ne[3]
-            } else {
+            // A node may hold several weights' outputs (`many_node`): its tokens are its
+            // activations' (the GEMV) or its parameter (the GEMM).
+            let many_n = i64::from(crate::ggml::external_params(dst)[1]);
+            let n = if !q {
                 x.ne[1] * x.ne[2] * x.ne[3]
+            } else if many_n > 0 {
+                many_n
+            } else {
+                dst.ne[1] * dst.ne[2] * dst.ne[3]
             };
             let (codes, _) = layout(k, n);
             let more = |j: usize| dst.src[3 + 2 * j].as_ref().zip(dst.src[4 + 2 * j].as_ref());
@@ -1146,8 +1238,8 @@ mod cuda {
         if p.k % K_ALIGN != 0 {
             return Err(format!("i8_mm: k {} is not a multiple of {K_ALIGN}", p.k));
         }
+        let rows = p.m + p.m_more[0] + p.m_more[1];
         if !q {
-            let rows = p.m + p.m_more[0] + p.m_more[1];
             if rows != p.m && p.n > GEMV_MAX_N {
                 return Err(format!("i8_mm: several weights over {} tokens", p.n));
             }
@@ -1172,6 +1264,25 @@ mod cuda {
                 t0 += c;
             }
             return Ok(());
+        }
+        // Few tokens (verify steps, #1394): the register-fed GEMM, the only one of several
+        // weights; for one weight a forced prompt GEMM ([`force_gemm`]) or [`force_few`] says.
+        let ms: Vec<i64> = std::iter::once(p.m)
+            .chain(p.m_more.iter().copied().filter(|&m| m > 0))
+            .collect();
+        let forced = if ms.len() > 1 {
+            0
+        } else if forced_gemm() != Gemm::Auto {
+            super::FEW_OFF
+        } else {
+            forced_few()
+        };
+        if let Some((nt, ks)) = few_route(&ms, p.n, sm_count(device()?), forced) {
+            let i = K_FEW + if nt == 2 { 0 } else { 3 } + ks.trailing_zeros() as usize;
+            return launch(i, (blocks(rows / FEW_ROWS, 4 / ks)?, 1), 128, p, 0, stream);
+        }
+        if ms.len() > 1 {
+            return Err(format!("i8_mm: weights of {ms:?} rows over {} tokens", p.n));
         }
         if mm_tma(&p, forced_gemm(), stream)? {
             return Ok(());

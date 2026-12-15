@@ -25,6 +25,11 @@ pub struct I8MmBenchArgs {
     /// warp instead (#1394), its bits compared with one row a warp's.
     #[arg(long)]
     gemv: bool,
+    /// Time the W8A8 GEMM of 1-32 tokens (verify steps of 9-16 rows) instead: the skinny
+    /// cp.async GEMM against the register-fed one with 1, 2 and 4 warps a tile and its pick
+    /// (#1394), its bits compared with the skinny GEMM's.
+    #[arg(long, conflicts_with = "gemv")]
+    few: bool,
 }
 
 pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
@@ -51,12 +56,20 @@ pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
     }
     let rows = if args.gemv {
         bench::gemv(&mut gpu, &cfg)
+    } else if args.few {
+        bench::few(&mut gpu, &cfg)
     } else {
         bench::run(&mut gpu, &cfg)
     }
     .map_err(anyhow::Error::msg)?;
     // The reference each variant is timed and compared against.
-    let base = if args.gemv { "rows1" } else { "cpasync" };
+    let base = if args.gemv {
+        "rows1"
+    } else if args.few {
+        "skinny"
+    } else {
+        "cpasync"
+    };
     println!(
         "{:>6} {:>6} {:>6} {:<8} {:>9} {:>7} {:>8} {:>9}",
         "m", "k", "tokens", "variant", "µs", "TOPS", "vs ref", "differ"

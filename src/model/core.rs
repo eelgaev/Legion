@@ -2923,8 +2923,9 @@ impl Model {
     }
 
     /// [`Self::lmm_dense`] for 2-3 int8-row weights (a Basalt pack's, [`crate::model::i8_mm`])
-    /// of one input in a step of at most [`crate::model::i8_mm::GEMV_MAX_N`] tokens: one GEMV
-    /// launch for all of them, the values one launch each gives.
+    /// of one input in a step of tokens [`crate::model::i8_mm::takes_many`] takes (decode, and
+    /// verify steps up to [`crate::model::i8_mm::FEW_MAX_N`] rows): one launch for all of them,
+    /// the values one launch each gives.
     fn lmm_dense_i8<'a>(
         &'a self,
         ctx: &'a Context,
@@ -2934,8 +2935,7 @@ impl Model {
     ) -> Option<Vec<Tensor<'a>>> {
         use crate::model::i8_mm;
         let n: i64 = x.ne()[1..].iter().product();
-        if !(2..=3).contains(&names.len()) || n > i8_mm::GEMV_MAX_N || i8_mm::debug_unfused("many")
-        {
+        if !(2..=3).contains(&names.len()) || n > i8_mm::FEW_MAX_N || i8_mm::debug_unfused("many") {
             return None;
         }
         let mut ws = Vec::with_capacity(names.len());
@@ -2947,7 +2947,8 @@ impl Model {
             }
             ws.push((w, self.w(&linear::scale_name(&name)?).ok()?));
         }
-        Some(i8_mm::mul_mat_many(ctx, &ws, x))
+        let ms: Vec<i64> = ws.iter().map(|w| w.0.ne()[1]).collect();
+        i8_mm::takes_many(n, &ms).then(|| i8_mm::mul_mat_many(ctx, &ws, x))
     }
 
     /// Layer `il`'s weights `names` (2 or more), if every one is a plain weight (no scales) that
