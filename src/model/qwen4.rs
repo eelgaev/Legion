@@ -26,6 +26,7 @@
 pub mod hc;
 mod hc_chain;
 pub mod hc_down;
+pub mod hc_down_fp8;
 pub mod hc_fp8;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
@@ -1470,6 +1471,29 @@ impl Model {
                 // GEMM's sums in another order than cuBLAS's.
                 let [e, _, _, _] = res.ne();
                 if streams16 && hc_down::takes(down, norm, [e, hc_n, n, 1]) {
+                    // `--hc-down-fp8` (#1392, a Basalt pack's FP8 down codes loaded): the norm
+                    // writes xn's FP8 image and the down matmul runs W8A8 on the codes as
+                    // Basalt runs it. Moves output (FP8 activations).
+                    if let Some(codes) = self.hc_down_codes(&format!("{prefix}_down.weight"))
+                        && hc_down_fp8::fits(codes.0, codes.1, e * hc_n, n)
+                    {
+                        let (p, xq) = hc_norm::hc_post_norm_b16_fp8(
+                            ctx,
+                            res,
+                            out,
+                            inject,
+                            norm,
+                            inj,
+                            self.hp.rms_eps,
+                            down,
+                        );
+                        let lo = hc_down_fp8::mul_mat(ctx, codes, xq, e * hc_n, n);
+                        let lo = hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(up));
+                        let mixed = hc_up_mix::up_mix_rebuilt(
+                            ctx, up, lo, p.res, p.scales, norm, hc_n, scale,
+                        );
+                        return Ok((p.res, mixed, p.inject));
+                    }
                     let p = hc_norm::hc_post_norm_b16_streams(
                         ctx,
                         res,

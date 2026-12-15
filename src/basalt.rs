@@ -154,6 +154,13 @@ impl Pack {
 
 /// Opens the pack at `path` as a synthetic GGUF model.
 pub fn open(path: &Path) -> Result<GgufFile, GgufError> {
+    open_with(path, false)
+}
+
+/// [`open`]; `hc_down_fp8` (`--hc-down-fp8`, #1392): the mixers' down matrices also map their
+/// FP8 codes as stored and their row scales as F32
+/// ([`crate::model::qwen4::hc_down_fp8::names`]).
+pub fn open_with(path: &Path, hc_down_fp8: bool) -> Result<GgufFile, GgufError> {
     let err = |reason: String| GgufError::Checkpoint {
         path: path.to_path_buf(),
         reason,
@@ -166,7 +173,7 @@ pub fn open(path: &Path) -> Result<GgufFile, GgufError> {
         .and_then(Json::as_str)
         .unwrap_or_default();
     let model = match arch {
-        "qwen4exp" => qwen4::build(&pack, &meta).map_err(err)?,
+        "qwen4exp" => qwen4::build(&pack, &meta, hc_down_fp8).map_err(err)?,
         other => {
             return Err(err(format!(
                 "a `{other}` pack: Legion reads Basalt packs of qwen4exp (Qwen4-35B-A3B) so far"

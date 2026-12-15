@@ -1860,3 +1860,104 @@ fn lazy_streams_read_elsewhere_stay_written() {
     assert_eq!(compact, 2 * (layers - 1), "norm nodes laid out compactly");
     assert!(got == want, "the outputs moved");
 }
+
+/// `--hc-down-fp8` (#1392): the BF16-stream norm that writes xn's FP8 image
+/// ([`hc_post_norm_b16_fp8`]) next to the one that does not ([`hc_post_norm_b16_streams`]) on
+/// `n` tokens of `e`-wide streams: the image is every token's `(v · scale) · g` (from the
+/// node's own streams and scales) quantized as `quantize_token` does, bit for bit, and the
+/// streams, scales and inject weights do not move.
+fn check_b16_fp8(backend: &mut Backend, e: i64, ns: &[i64]) {
+    let (hc, n_inj, m) = (4i64, 4i64, 32i64);
+    for &n in ns {
+        let ctx = Context::new(64, 64);
+        let res = ctx.new_tensor(types::BF16, &[e, hc, n]).as_input();
+        let out = ctx.new_tensor(types::F32, &[e, n]).as_input();
+        let inj = ctx.new_tensor(types::F32, &[hc, n]).as_input();
+        let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
+        let w = ctx.new_tensor(types::F32, &[e * hc, n_inj]).as_input();
+        let down = ctx.new_tensor(types::BF16, &[e * hc, m]).as_input();
+        let a = hc_post_norm_b16_streams(&ctx, res, out, inj, g, w, 1e-6, down);
+        let (b, xq) = hc_post_norm_b16_fp8(&ctx, res, out, inj, g, w, 1e-6, down);
+        assert_eq!(xq.ty(), types::I8);
+        let f32_of = |t| ctx.cont(ctx.cast(t, types::F32)).as_output();
+        let pa = [a.res, a.scales, a.inject].map(f32_of);
+        let pb = [b.res, b.scales, b.inject].map(f32_of);
+        let xq = ctx.cont(xq).as_output();
+        let mut graph = ctx.new_graph(64);
+        for t in pa.iter().chain(&pb).chain([&xq]) {
+            graph.expand(*t);
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+            .unwrap();
+        let r: Vec<f32> = noise((e * hc * n) as usize, 71)
+            .into_iter()
+            .map(|v| 3.0 * v)
+            .collect();
+        res.set_bytes(&bf16_bytes(&r));
+        out.set_f32(&noise((e * n) as usize, 72));
+        inj.set_f32(&noise((hc * n) as usize, 73));
+        let gamma: Vec<f32> = noise((e * hc) as usize, 74)
+            .into_iter()
+            .map(|v| 1.0 + 0.5 * v)
+            .collect();
+        g.set_f32(&gamma);
+        w.set_f32(&noise((e * hc * n_inj) as usize, 75));
+        down.set_bytes(&bf16_bytes(&noise((e * hc * m) as usize, 76)));
+        backend.compute(&graph).unwrap();
+        for (i, name) in ["streams", "scales", "inject"].iter().enumerate() {
+            let (x, y) = (pa[i].to_f32(), pb[i].to_f32());
+            assert!(
+                x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits()),
+                "{n} tokens: {name} moved"
+            );
+        }
+        let (streams, scales) = (pb[0].to_f32(), pb[1].to_f32());
+        let k = (e * hc) as usize;
+        let bytes = xq.bytes();
+        let (codes_end, total) = crate::model::fp8::dynamic_layout(k as i64, n);
+        assert_eq!(bytes.len(), total);
+        for t in 0..n as usize {
+            let y: Vec<f32> = (0..k)
+                .map(|i| {
+                    let c = i / e as usize;
+                    (streams[t * k + i] * scales[t * hc as usize + c]) * gamma[i]
+                })
+                .collect();
+            let (q, s) = crate::model::fp8::quantize_token(&y);
+            assert!(
+                q == bytes[t * k..(t + 1) * k],
+                "{n} tokens: token {t}'s codes"
+            );
+            let got = f32::from_ne_bytes(bytes[codes_end + 4 * t..][..4].try_into().unwrap());
+            assert_eq!(got.to_bits(), s.to_bits(), "{n} tokens: token {t}'s scale");
+            assert!(s > 0.0);
+        }
+    }
+}
+
+/// [`check_b16_fp8`] on the CPU (the reference).
+#[test]
+fn hc_post_norm_b16_fp8_image_on_the_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    check_b16_fp8(&mut cpu, 256, &[1, 9]);
+}
+
+/// [`check_b16_fp8`] on CUDA (sm_80+) at qwen4exp's widths: `hc_post_norm_b16_kernel`'s image.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_hc_post_norm_b16_fp8_image() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    if !crate::model::fp8::bf16_mma() {
+        println!("no BF16 tensor cores: skipped");
+        return;
+    }
+    check_b16_fp8(&mut gpu, 2048, &[1, 9, 300]);
+    check_b16_fp8(&mut gpu, 2560, &[9]);
+}

@@ -2241,6 +2241,18 @@ impl Model {
             .then_some((codes, scale))
     }
 
+    /// `--hc-down-fp8` (#1392): a Basalt pack's FP8 codes (I8 `[k, m]`) and F32 row scales
+    /// (`[m]`) of the mixer down matrix `name`, which the loader maps only with the flag
+    /// ([`crate::model::qwen4::hc_down_fp8::names`]); `None` without them.
+    pub(crate) fn hc_down_codes(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        let (codes, scale) = crate::model::qwen4::hc_down_fp8::names(name);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
     /// Which kernels run NVFP4 matmuls on CUDA ([`Nvfp4Mm`]); graphs built after this call use
     /// it.
     pub fn set_nvfp4_mm(&mut self, m: Nvfp4Mm) {

@@ -422,6 +422,40 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
             "{name}"
         );
     }
+
+    // `--hc-down-fp8` (#1392): only then the down matrix's FP8 codes in place (the MTP
+    // layer's not) and its BF16 row scales as F32.
+    let (codes, scale) = crate::model::qwen4::hc_down_fp8::names("output_hc_down.weight");
+    assert!(g_file.tensor(&codes).is_none() && g_file.tensor(&scale).is_none());
+    let with = open_with(&p, true).unwrap();
+    let wty = |n: &str| with.tensor(n).map(|t| (t.ggml_type, t.shape));
+    assert_eq!(wty(&codes), Some((types::I8, vec![E, 2])));
+    assert_eq!(wty(&scale), Some((types::F32, vec![2])));
+    assert!(with.tensor("mtp.x.hcf8.weight").is_none());
+    let t = with.tensor(&codes).unwrap();
+    assert!(with.recipe(&codes).is_none(), "codes in place");
+    assert_eq!(
+        &bytes[t.offset as usize..][..t.size as usize],
+        &vec![0x38u8; 2 * E as usize][..]
+    );
+    match with.recipe(&scale) {
+        Some(Recipe::Computed(f)) => {
+            let s = f().unwrap();
+            assert_eq!(
+                s,
+                [0.5f32, 0.5]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        with.tensor("output_hc_down.weight").map(|t| t.ggml_type),
+        Some(types::BF16),
+        "the BF16 copy stays"
+    );
 }
 
 /// Why a pack of an empty pool, `meta` merged into a `qwen4exp` meta (n_embd = ff = 64) and

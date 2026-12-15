@@ -269,7 +269,7 @@ impl GgufFile {
         let path = path.as_ref();
         match crate::model_file::detect(path) {
             crate::model_file::Format::Safetensors => crate::hf::open(path, hf),
-            crate::model_file::Format::Basalt => crate::basalt::open(path),
+            crate::model_file::Format::Basalt => crate::basalt::open_with(path, hf.hc_down_fp8),
             crate::model_file::Format::Gguf => {
                 unmerge::apply(companion::attach(split::open(path)?)?)
             }

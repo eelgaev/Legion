@@ -337,6 +337,15 @@ pub(super) struct ModelArgs {
     /// 70 MB more memory. Other models ignore it.
     #[arg(long)]
     pub glm_hc_f32: bool,
+    /// Basalt .basalt packs (Qwen4-35B-A3B) only: the hyper-connection mixers' down matmul of
+    /// prompt steps of 2,048 or more tokens runs on FP8 tensor cores from the pack's own FP8
+    /// down weights (as stored, one scale per row), with the normed streams quantized to FP8
+    /// with one scale per token, as Basalt runs it (needs --hc-bf16 and a GPU with FP8 tensor
+    /// cores; elsewhere ignored). The codes load next to the BF16 copies (~0.16 GiB more
+    /// memory). Faster prefill; moves the output (8-bit activations in that matmul). Other
+    /// models and formats ignore it.
+    #[arg(long)]
+    pub hc_down_fp8: bool,
     /// Where a MoE model's routed experts live with --device cuda: `auto` (VRAM if they fit,
     /// else pinned host memory on the GPU's NUMA node with the hottest cached in VRAM, or read
     /// in place where VRAM is the same memory), `device`, `host` (read in place, no cache) or
@@ -2475,6 +2484,7 @@ pub async fn run(
                 hc_fp8: e.model.hc_fp8,
                 dense_nvfp4: e.model.dense_nvfp4,
                 glm_hc_f32: e.model.glm_hc_f32,
+                hc_down_fp8: e.model.hc_down_fp8,
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,
@@ -2875,6 +2885,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     }
     if cfg.dense_nvfp4 {
         moving.push("--dense-nvfp4".into());
+    }
+    if cfg.hc_down_fp8 {
+        moving.push("--hc-down-fp8".into());
     }
     if !moving.is_empty() {
         lines.push(format!(

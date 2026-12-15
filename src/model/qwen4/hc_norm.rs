@@ -289,7 +289,7 @@ pub(super) fn hc_post_norm_rebuilt_xnb<'a>(
     down: Tensor<'a>,
     bf16: bool,
 ) -> PostNormRebuiltXnb<'a> {
-    rebuilt_xnb_node(ctx, res, out, inj, gamma, w, eps, down, bf16, true)
+    rebuilt_xnb_node(ctx, res, out, inj, gamma, w, eps, down, bf16, 1)
 }
 
 /// [`hc_post_norm_rebuilt_xnb`] with BF16 streams (`bf16` on) that does not write the BF16
@@ -308,7 +308,18 @@ pub(super) fn hc_post_norm_b16_streams<'a>(
     eps: f32,
     down: Tensor<'a>,
 ) -> PostNormStreams<'a> {
-    let p = rebuilt_xnb_node(ctx, res, out, inj, gamma, w, eps, down, true, false);
+    let p = rebuilt_xnb_node(
+        ctx,
+        res,
+        out,
+        inj,
+        gamma,
+        w,
+        eps,
+        down,
+        true,
+        STREAMS16_NO_XNB,
+    );
     PostNormStreams {
         res: p.res,
         scales: p.scales,
@@ -316,15 +327,63 @@ pub(super) fn hc_post_norm_b16_streams<'a>(
     }
 }
 
+/// [`hc_post_norm_b16_streams`] that also writes `xn` as FP8 E4M3 with one scale per token
+/// (`legion serve --hc-down-fp8`, #1392): the F32 values `(v · scale) · g` the norm rounds to
+/// BF16 elsewhere, quantized as [`crate::model::fp8::quantize_dynamic`] quantizes a token
+/// (amax / 448, [`crate::model::fp8::quantize_token`]'s bits), into the BF16 `xn`'s place
+/// (unwritten otherwise; `k · n + 4 · n` of its `2 · k · n` bytes): no extra memory. The image
+/// (`xq`, I8 in [`crate::model::fp8::dynamic_layout`]) is what the W8A8 GEMM
+/// ([`crate::model::fp8::mul_mat_a8_dynamic`]) reads, as Basalt's FP8 down GEMM reads the image
+/// its `hc_read_kernel<F8>` writes (jesdga95/basalt, MIT). The same streams, scales and inject
+/// weights as [`hc_post_norm_b16_streams`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hc_post_norm_b16_fp8<'a>(
+    ctx: &'a Context,
+    res: Tensor<'a>,
+    out: Tensor<'a>,
+    inj: Tensor<'a>,
+    gamma: Tensor<'a>,
+    w: Tensor<'a>,
+    eps: f32,
+    down: Tensor<'a>,
+) -> (PostNormStreams<'a>, Tensor<'a>) {
+    let p = rebuilt_xnb_node(ctx, res, out, inj, gamma, w, eps, down, true, STREAMS16_FP8);
+    let xq = p.xf8.expect("the FP8 image");
+    let s = PostNormStreams {
+        res: p.res,
+        scales: p.scales,
+        inject: p.inject,
+    };
+    (s, xq)
+}
+
 /// [`PARAM_STREAMS16`] of a node with BF16 streams that does not write the BF16 `xn`
 /// ([`hc_post_norm_b16_streams`]); 1 is BF16 streams with it written.
 const STREAMS16_NO_XNB: i32 = 2;
 
-/// The parameter holding [`PostNormKind::streams16`] (and [`STREAMS16_NO_XNB`]).
+/// [`PARAM_STREAMS16`] of a node with BF16 streams that writes `xn`'s FP8 image in the BF16
+/// `xn`'s place instead of it ([`hc_post_norm_b16_fp8`], #1392).
+const STREAMS16_FP8: i32 = 3;
+
+/// The parameter holding [`PostNormKind::streams16`] (and [`STREAMS16_NO_XNB`],
+/// [`STREAMS16_FP8`]).
 const PARAM_STREAMS16: usize = 5;
 
-/// [`hc_post_norm_rebuilt_xnb`]'s node; `xnb` false: the BF16 `xn` not written (BF16 streams
-/// only).
+/// Whether a node of [`PARAM_STREAMS16`] `mode` leaves the BF16 `xn` unwritten.
+fn xnb_unwritten(mode: i32) -> bool {
+    mode == STREAMS16_NO_XNB || mode == STREAMS16_FP8
+}
+
+/// Where a [`STREAMS16_FP8`] node of layout `at` puts `xn`'s FP8 image of `k` values a token
+/// and `n` tokens: the codes' and the scales' byte offsets in the node (the BF16 `xn`'s place,
+/// as [`crate::model::fp8::dynamic_layout`] packs them).
+fn fp8_image(at: &PostNormLayout, k: usize, n: usize) -> (usize, usize) {
+    let (scales, _) = crate::model::fp8::dynamic_layout(k as i64, n as i64);
+    (at.xn16 * 4, at.xn16 * 4 + scales)
+}
+
+/// [`hc_post_norm_rebuilt_xnb`]'s node; `mode` [`STREAMS16_NO_XNB`] or [`STREAMS16_FP8`]: the
+/// BF16 `xn` not written (BF16 streams only); any other value: written.
 #[allow(clippy::too_many_arguments)]
 fn rebuilt_xnb_node<'a>(
     ctx: &'a Context,
@@ -336,10 +395,11 @@ fn rebuilt_xnb_node<'a>(
     eps: f32,
     down: Tensor<'a>,
     bf16: bool,
-    xnb: bool,
+    mode: i32,
 ) -> PostNormRebuiltXnb<'a> {
     let [e, hc, n, _] = res.ne();
     let [k, n_inj, _, _] = w.ne();
+    let xnb = !xnb_unwritten(mode);
     assert!(
         xnb || bf16,
         "hc_post_norm: xn unwritten with BF16 streams only"
@@ -368,7 +428,7 @@ fn rebuilt_xnb_node<'a>(
     );
     if !xnb {
         // SAFETY: the node just made, an external op node.
-        unsafe { crate::ggml::set_external_param(node.raw(), PARAM_STREAMS16, STREAMS16_NO_XNB) };
+        unsafe { crate::ggml::set_external_param(node.raw(), PARAM_STREAMS16, mode) };
     }
     // `out` the reduce-scatter of a `--tp-seq-par` step with BF16 partials (#1176): the norm
     // adds the two ranks' partials itself, as the exchange's sum kernel adds them, so the sum
@@ -388,11 +448,23 @@ fn rebuilt_xnb_node<'a>(
     } else {
         ctx.view_3d(node, [e, hc, n], [e as usize * 4, k as usize * 4], 0)
     };
+    // `--hc-down-fp8`: the FP8 image's codes and scales as one I8 tensor (`fp8_image`).
+    let xf8 = (mode == STREAMS16_FP8).then(|| {
+        let (codes, end) = fp8_image(&at, k as usize, n as usize);
+        let bytes = crate::model::fp8::dynamic_layout(k, n).1;
+        debug_assert_eq!(end - codes, (k * n) as usize);
+        ctx.reinterpret(
+            ctx.view_1d(node, bytes as i64 / 4, codes),
+            types::I8,
+            [bytes as i64, 1, 1, 1],
+        )
+    });
     PostNormRebuiltXnb {
         res: res_new,
         scales: ctx.view_2d(node, [hc, n], hc as usize * 4, at.xn * 4),
         xnb: ctx.reinterpret(xnb, types::BF16, [k, n, 1, 1]),
         inject: ctx.view_2d(node, [n_inj, n], n_inj as usize * 4, at.inject * 4),
+        xf8,
     }
 }
 
@@ -406,6 +478,8 @@ pub(super) struct PostNormRebuiltXnb<'a> {
     pub xnb: Tensor<'a>,
     /// The per-stream weights, F32 `[n_inj, n]`.
     pub inject: Tensor<'a>,
+    /// [`STREAMS16_FP8`] nodes: `xn`'s FP8 image (I8, [`crate::model::fp8::dynamic_layout`]).
+    pub xf8: Option<Tensor<'a>>,
 }
 
 /// [`hc_post_norm_b16_streams`]'s outputs.
@@ -746,8 +820,14 @@ unsafe fn cpu_hc_post_norm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         // A BF16 down weight: `xn` as BF16 (#469), unless the down matmul rebuilds it
         // (`hc_post_norm_b16_streams`); a Q8_0 one: `xn` and the weight as F16.
         let xnb = down
-            .filter(|d| d.type_ == types::BF16 && params[PARAM_STREAMS16] != STREAMS16_NO_XNB)
+            .filter(|d| d.type_ == types::BF16 && !xnb_unwritten(params[PARAM_STREAMS16]))
             .map(|_| rn.add(at.xn16) as *mut u16);
+        // `--hc-down-fp8` (#1392): xn's FP8 image in the BF16 xn's place.
+        let xf8 = (streams16 && params[PARAM_STREAMS16] == STREAMS16_FP8).then(|| {
+            let (codes, scales) = fp8_image(&at, k, n);
+            let base = dst.data as *mut u8;
+            (base.add(codes), base.add(scales))
+        });
         let down = down.filter(|d| d.type_ == types::Q8_0);
         let xn16 = down.map(|_| rn.add(at.xn16) as *mut u16);
         let inject = rn.add(at.inject);
@@ -852,6 +932,12 @@ unsafe fn cpu_hc_post_norm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             for (j, a) in acc.iter().enumerate() {
                 *inject.add(t * n_inj + j) = *a;
             }
+            // `--hc-down-fp8` (#1392): the token's xn as FP8 codes and one scale.
+            if let Some((codes, scales)) = xf8 {
+                let (q, s) = crate::model::fp8::quantize_token(&row);
+                std::ptr::copy_nonoverlapping(q.as_ptr(), codes.add(t * k), k);
+                (scales.add(4 * t) as *mut f32).write_unaligned(s);
+            }
             // hc_post_norm_q: the token's xn quantized too, into its column of every block row.
             if quant {
                 let mut col = vec![0u8; k / mmq_preq::BLOCK as usize * mmq_preq::BLOCK_BYTES];
@@ -904,6 +990,10 @@ struct HcPostNorm {
     pre_inj_ld: i64,
     /// Nonzero: the new streams are not written ([`set_no_res`], #1183).
     no_res: i32,
+    /// Null, or (`--hc-down-fp8`, [`hc_post_norm_b16_fp8`], #1392) where `xn`'s FP8 E4M3 codes
+    /// go (`[k, n]`), and its per-token scales.
+    xf8: *mut u8,
+    xf8_scale: *mut f32,
 }
 
 /// `legion_moe_fold` (src/cuda/fused.cu): a folded MoE tail's inputs ([`fold_moe`]).
@@ -1023,7 +1113,7 @@ pub(crate) unsafe fn fold_target(node: *const ffi::ggml_tensor, cuda: bool) -> b
         // eps, down, quant, rebuild, moe, streams16, padded, fold; BF16 streams (`--hc-bf16`,
         // #1183, with or without the BF16 xn written) or not
         if p[1..5] != [1, 0, 1, 0]
-            || !(0..=STREAMS16_NO_XNB).contains(&p[PARAM_STREAMS16])
+            || !(0..=STREAMS16_FP8).contains(&p[PARAM_STREAMS16])
             || p[6..8] != [1, 0]
             || p[P_NO_RES] != 0
             || p[P_RS] != 0
@@ -1672,7 +1762,7 @@ unsafe fn cuda_hc_post_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             },
             // Null where the down matmul rebuilds it (`hc_post_norm_b16_streams`, #1183): the
             // BF16 streams' kernel then skips it.
-            xnb: if bf16 && params[PARAM_STREAMS16] != STREAMS16_NO_XNB {
+            xnb: if bf16 && !xnb_unwritten(params[PARAM_STREAMS16]) {
                 rn.add(at.xn16) as *mut u16
             } else {
                 std::ptr::null_mut()
@@ -1684,7 +1774,15 @@ unsafe fn cuda_hc_post_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             pre_inj_ld: 0,
             // Lazy streams (#1183): an unfolded node's new streams not written.
             no_res: i32::from(params[7] == 0 && params[P_NO_RES] != 0),
+            xf8: std::ptr::null_mut(),
+            xf8_scale: std::ptr::null_mut(),
         };
+        // `--hc-down-fp8` (#1392): xn's FP8 image in the BF16 xn's place.
+        if bf16 && params[PARAM_STREAMS16] == STREAMS16_FP8 {
+            let (codes, scales) = fp8_image(&at, (e * hc) as usize, n as usize);
+            p.xf8 = (dst.data as *mut u8).add(codes);
+            p.xf8_scale = (dst.data as *mut u8).add(scales) as *mut f32;
+        }
         if params[7] != 0 && !dst.src[PRE_OUT_SRC].is_null() {
             // Lazy streams (#1183): `res` the streams before the previous block's combine.
             let o = &*dst.src[PRE_OUT_SRC];

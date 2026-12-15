@@ -41,8 +41,10 @@ impl Default for Config {
     }
 }
 
-/// The graphs [`run`] times besides the rebuilt GEMM's ([`gemm_variants`]).
-const VARIANTS: [&str; 3] = ["main", "norm_xnb", "norm"];
+/// The graphs [`run`] times besides the rebuilt GEMM's ([`gemm_variants`]): `fp8` is the
+/// norm writing xn's FP8 image and the W8A8 down GEMM (`--hc-down-fp8`, #1392), `norm_fp8` that
+/// norm alone (GPUs with FP8 tensor cores only).
+const VARIANTS: [&str; 5] = ["main", "norm_xnb", "norm", "fp8", "norm_fp8"];
 
 /// The rebuilt GEMM's variants: `p<pipe>` (token tile by step size) and `p<pipe>nt<NT>` for
 /// every pipeline, with the pipeline and token tile each forces.
@@ -99,9 +101,11 @@ fn bf16_bytes(x: impl Iterator<Item = f32>) -> Vec<u8> {
     x.flat_map(|v| bf16_bits(v).to_ne_bytes()).collect()
 }
 
-/// A mixer's weights: gamma, inject weights and down weight.
+/// A mixer's weights: gamma, inject weights and down weight; and the down weight's FP8 codes
+/// and row scales (`--hc-down-fp8`).
 struct Weights<'a> {
     sets: Vec<[Tensor<'a>; 3]>,
+    fp8: Vec<(Tensor<'a>, Tensor<'a>)>,
 }
 
 fn weights<'a>(ctx: &'a Context, gpu: &Backend, cfg: &Config) -> Result<Weights<'a>, String> {
@@ -115,8 +119,26 @@ fn weights<'a>(ctx: &'a Context, gpu: &Backend, cfg: &Config) -> Result<Weights<
             ]
         })
         .collect();
+    let fp8: Vec<(Tensor<'a>, Tensor<'a>)> = (0..cfg.copies)
+        .map(|_| {
+            (
+                ctx.new_tensor(types::I8, &[k, cfg.rank]),
+                ctx.new_tensor(types::F32, &[cfg.rank]),
+            )
+        })
+        .collect();
     ctx.alloc_tensors(gpu.buffer_type())
         .map_err(|e| e.to_string())?;
+    for (i, (codes, scale)) in fp8.iter().enumerate() {
+        let s = 10 * i as u64;
+        codes.set_bytes(
+            &noise((k * cfg.rank) as usize, s + 3)
+                .into_iter()
+                .map(|v| crate::model::fp8::f32_to_e4m3(224.0 * v))
+                .collect::<Vec<_>>(),
+        );
+        scale.set_f32(&vec![0.02 / 224.0; cfg.rank as usize]);
+    }
     for (i, [g, w, down]) in sets.iter().enumerate() {
         let s = 10 * i as u64;
         g.set_f32(
@@ -137,7 +159,7 @@ fn weights<'a>(ctx: &'a Context, gpu: &Backend, cfg: &Config) -> Result<Weights<
                 .map(|v| 0.02 * v),
         ));
     }
-    Ok(Weights { sets })
+    Ok(Weights { sets, fp8 })
 }
 
 /// A step's inputs: the BF16 streams, the block output and its inject weights.
@@ -177,9 +199,16 @@ fn fill(i: &Inputs<'_>, cfg: &Config, n: i64) {
 fn build<'a>(ctx: &'a Context, w: &Weights<'a>, i: &Inputs<'a>, variant: &str) -> Graph<'a> {
     let mut graph = ctx.new_graph(16 * w.sets.len() + 16);
     let mut res = i.res;
-    for &[g, inj_w, down] in &w.sets {
+    for (&[g, inj_w, down], &codes) in w.sets.iter().zip(&w.fp8) {
         let xnb = matches!(variant, "main" | "norm_xnb");
-        let (next, lo) = if xnb {
+        let (next, lo) = if matches!(variant, "fp8" | "norm_fp8") {
+            let (p, xq) =
+                hc_norm::hc_post_norm_b16_fp8(ctx, res, i.out, i.inj, g, inj_w, 1e-6, down);
+            let [e, hc, n, _] = p.res.ne();
+            let lo = (variant == "fp8")
+                .then(|| super::super::hc_down_fp8::mul_mat(ctx, codes, xq, e * hc, n));
+            (p.res, lo.unwrap_or(xq))
+        } else if xnb {
             let p = hc_norm::hc_post_norm_rebuilt_xnb(
                 ctx, res, i.out, i.inj, g, inj_w, 1e-6, down, true,
             );
@@ -216,11 +245,13 @@ fn check_config(cfg: &Config) -> Result<(), String> {
 /// afterwards.
 pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     check_config(cfg)?;
-    let wctx = Context::new(3 * cfg.copies + 4, 0);
+    let wctx = Context::new(5 * cfg.copies + 4, 0);
     let w = weights(&wctx, gpu, cfg)?;
     // (name, graph variant, pipeline, token tile)
+    let fp8 = crate::model::fp8::fp8_mma();
     let mut variants: Vec<(String, &str, i32, i32)> = VARIANTS
         .iter()
+        .filter(|v| fp8 || !v.contains("fp8"))
         .map(|v| (v.to_string(), *v, -1, 0))
         .collect();
     for (name, p, nt) in gemm_variants() {
@@ -302,6 +333,27 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
         h.set_bytes(&bf16_bytes(v.into_iter()));
     }
     let [g, inj_w, down] = w.sets[0];
+    // `--hc-down-fp8` (#1392): the down weight as FP8 codes with one scale per row (amax / 448).
+    let fp8 = crate::model::fp8::fp8_mma().then(|| {
+        let (codes, scale) = w.fp8[0];
+        let vals: Vec<f32> = down
+            .bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f32::from_bits(u32::from(u16::from_ne_bytes(*b)) << 16))
+            .collect();
+        let mut q = vec![0u8; vals.len()];
+        let mut scales = Vec::new();
+        for (row, out) in vals.chunks(k as usize).zip(q.chunks_mut(k as usize)) {
+            let s = crate::hf::dense_fp8::row_scale(row).expect("finite weights");
+            crate::hf::dense_fp8::quantize_row(row, s, out);
+            scales.push(s);
+        }
+        codes.set_bytes(&q);
+        scale.set_f32(&scales);
+        (codes, scale)
+    });
     let mut out = Vec::new();
     for &n in &cfg.tokens {
         let ctx = Context::new(4 * hot_n + 64, 4 * hot_n + 64);
@@ -323,7 +375,17 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
             .collect();
         let lo = mul_mat(&ctx, down, b.res, b.scales, g).as_output();
         let lo_ref = ctx.mul_mat(down, a.xnb).as_output();
+        let lo8 = fp8.filter(|_| n > 64).map(|codes| {
+            let (_, xq) =
+                hc_norm::hc_post_norm_b16_fp8(&ctx, i.res, i.out, i.inj, g, inj_w, 1e-6, down);
+            let lo = super::super::hc_down_fp8::mul_mat(&ctx, codes, xq, k, n).as_output();
+            (lo, ctx.cont(xq).as_output())
+        });
         let mut graph = ctx.new_graph(4 * hot_n + 64);
+        if let Some((t, xq)) = lo8 {
+            graph.expand(t);
+            graph.expand(xq);
+        }
         for (_, x, y) in &parts {
             graph.expand(*x);
             graph.expand(*y);
@@ -372,6 +434,50 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
                     differing: x.iter().zip(&y).filter(|(p, q)| p != q).count(),
                     rel: (num / den.max(f64::MIN_POSITIVE)).sqrt(),
                 });
+                // The FP8 down matmul's distance to cuBLAS's (8-bit weights and xn: ~3%).
+                if let Some((t, xq)) = lo8 {
+                    // The image: every token's (v · scale) · g from the norm's own streams and
+                    // scales, quantized as quantize_token does, bit for bit.
+                    let (streams, scales, gamma) =
+                        (parts[0].2.to_f32(), parts[1].2.to_f32(), g.to_f32());
+                    let bytes = xq.bytes();
+                    let (ku, nu, e) = (k as usize, n as usize, cfg.e as usize);
+                    let mut differing = 0;
+                    for tok in 0..nu {
+                        let y: Vec<f32> = (0..ku)
+                            .map(|v| (streams[tok * ku + v] * scales[tok * 4 + v / e]) * gamma[v])
+                            .collect();
+                        let (q, sc) = crate::model::fp8::quantize_token(&y);
+                        differing += q
+                            .iter()
+                            .zip(&bytes[tok * ku..(tok + 1) * ku])
+                            .filter(|(a, b)| a != b)
+                            .count();
+                        let at = ku * nu + 4 * tok;
+                        let got =
+                            f32::from_ne_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+                        differing += usize::from(got.to_bits() != sc.to_bits());
+                    }
+                    out.push(Check {
+                        tokens: n,
+                        what: "fp8_image".into(),
+                        values: (ku + 1) * nu,
+                        differing,
+                        rel: 0.0,
+                    });
+                    let x = t.to_f32();
+                    let (num, den) = x.iter().zip(&y).fold((0f64, 0f64), |(s, d), (&p, &q)| {
+                        let diff = f64::from(p) - f64::from(q);
+                        (s + diff * diff, d + f64::from(q) * f64::from(q))
+                    });
+                    out.push(Check {
+                        tokens: n,
+                        what: "fp8_vs_cublas".into(),
+                        values: x.len(),
+                        differing: x.iter().zip(&y).filter(|(p, q)| p != q).count(),
+                        rel: (num / den.max(f64::MIN_POSITIVE)).sqrt(),
+                    });
+                }
                 lo_first = Some(lo.bytes());
             } else if let Some(first) = &lo_first {
                 let x = lo.bytes();

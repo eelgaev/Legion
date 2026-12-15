@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include "conv_silu.cuh"
+#include "fp8_act_row.cuh"
 #include "nvfp4_plan.cuh"
 #include "router_select.cuh"
 
@@ -120,6 +121,13 @@ struct legion_hc_post_norm {
     // makes them from this launch's res, out and inj, see pre_out). legion_hc_post_norm_launch's
     // rebuilt BF16-xn form only.
     int32_t no_res;
+    // legion_hc_post_norm_b16_launch only (--hc-down-fp8, #1392): null, or the normed streams
+    // xn = (res' * scale) * g of each token (the F32 values the kernel rounds into xnb) quantized
+    // to FP8 E4M3 with one scale per token, fp8_quant_dyn's arithmetic (fp8_act_row.cuh): codes
+    // [e * hc, n_tok] contiguous at xf8, scales [n_tok] at xf8_scale. After Basalt's hc_read
+    // F8 image (jesdga95/basalt, MIT), for the FP8 down GEMM of the pack's FP8 hc weights.
+    uint8_t * xf8;
+    float * xf8_scale;
 };
 
 int legion_hc_post_norm_launch(const legion_hc_post_norm * p, void * stream);
@@ -1879,6 +1887,7 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_b16_kernel(legion_
     // (Null where the down matmul rebuilds xnb itself, src/cuda/hc_down.cu, #1183.)
     __nv_bfloat162 * xnb =
         p.xnb != nullptr ? (__nv_bfloat162 *) ((__nv_bfloat16 *) p.xnb + t * n) : nullptr;
+    float amax = 0.0f;  // (--hc-down-fp8: max |y| of the token's values)
 #pragma unroll
     for (int i = 0; i < PAIRS; i++) {
         const int k = threadIdx.x + i * HC_THREADS;
@@ -1889,6 +1898,9 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_b16_kernel(legion_
         const float y1 = __fmul_rn(__fmul_rn(v.y, scale[i / PS]), gk.y);
         if (xnb != nullptr) {
             xnb[k] = __floats2bfloat162_rn(y0, y1);
+        }
+        if (p.xf8 != nullptr) {
+            amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
         }
 #pragma unroll
         for (int j = 0; j < NINJ; j++) {
@@ -1904,6 +1916,41 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_b16_kernel(legion_
             if (j == (int) threadIdx.x) {
                 p.inject[t * NINJ + j] = acc[j];
             }
+        }
+    }
+    if (p.xf8 != nullptr) {
+        // --hc-down-fp8 (#1392): the token's xn as FP8 E4M3 with one scale, fp8_quant_dyn's
+        // arithmetic (max is exact in any order), as Basalt's hc_read_kernel<F8> writes its
+        // image for the FP8 down GEMM (jesdga95/basalt, MIT). The values recomputed from the
+        // rounded streams with the same two multiplies: y0 / y1 above, bit for bit.
+#pragma unroll
+        for (int m = 16; m >= 1; m /= 2) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        }
+        __syncthreads();  // (block_sums' last reads of red)
+        if (threadIdx.x % 32 == 0) {
+            red[0][threadIdx.x / 32] = amax;
+        }
+        __syncthreads();
+        amax = red[0][0];
+#pragma unroll
+        for (int w = 1; w < HC_THREADS / 32; w++) {
+            amax = fmaxf(amax, red[0][w]);
+        }
+        const float s = fp8_row_scale(amax);
+        const float inv = fp8_row_inv(s);
+        uint16_t * xf = (uint16_t *) (p.xf8 + t * n);
+#pragma unroll
+        for (int i = 0; i < PAIRS; i++) {
+            const int k = threadIdx.x + i * HC_THREADS;
+            const float2 v = __bfloat1622float2(vb[i]);
+            const float2 gk = g[k];
+            const float y0 = __fmul_rn(__fmul_rn(v.x, scale[i / PS]), gk.x);
+            const float y1 = __fmul_rn(__fmul_rn(v.y, scale[i / PS]), gk.y);
+            xf[k] = (uint16_t) fp8_code(y0, inv) | (uint16_t) ((uint16_t) fp8_code(y1, inv) << 8);
+        }
+        if (threadIdx.x == 0) {
+            p.xf8_scale[t] = s;
         }
     }
 }
@@ -2312,7 +2359,9 @@ int legion_hc_post_norm_b16_launch(const legion_hc_post_norm * p, const legion_m
     // The pair layout's 4- and 8-byte accesses: every row starts on a pair.
     const bool aligned = (uintptr_t) p->res % (in16 ? 4 : 8) == 0 && p->res_ld % 2 == 0 &&
                          (uintptr_t) p->res_new % 4 == 0 && (uintptr_t) p->xnb % 4 == 0 &&
-                         (uintptr_t) p->g % 8 == 0 && (uintptr_t) p->w % 8 == 0;
+                         (uintptr_t) p->g % 8 == 0 && (uintptr_t) p->w % 8 == 0 &&
+                         (uintptr_t) p->xf8 % 2 == 0 && (uintptr_t) p->xf8_scale % 4 == 0 &&
+                         (p->xf8 == nullptr) == (p->xf8_scale == nullptr);
     if (major < 8 || p->hc != B16_HC || p->n_inj != 4 || ps == 0 || p->scale_at == 0 ||
         p->xq != nullptr || p->xn16 != nullptr || p->rs != nullptr || p->n_tok < 1 || !aligned) {
         return -1;

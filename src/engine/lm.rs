@@ -771,6 +771,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         dense_nvfp4: cfg.dense_nvfp4,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
+        hc_down_fp8: cfg.hc_down_fp8,
     }
 }
 
@@ -1469,6 +1470,10 @@ pub struct LmConfig {
     /// `--glm-hc-f32`: a GLM-5.3-Flash checkpoint's hyper-connection mixer rows widened to F32
     /// at load ([`crate::hf::OpenOptions::glm_hc_f32`]).
     pub glm_hc_f32: bool,
+    /// `--hc-down-fp8`: a Basalt pack's mixer down matrices also load their FP8 codes, for the
+    /// FP8 down matmul of prompt steps ([`crate::hf::OpenOptions::hc_down_fp8`],
+    /// [`crate::model::qwen4::hc_down_fp8`]).
+    pub hc_down_fp8: bool,
     /// Where the routed experts live and the VRAM expert cache (see [`crate::residency`]).
     pub residency: crate::residency::ResidencyConfig,
     /// GPUs to split the layers over (CUDA0, CUDA1, ...; one pipeline stage each).
@@ -1966,6 +1971,7 @@ impl LmConfig {
             hc_fp8: false,
             dense_nvfp4: false,
             glm_hc_f32: false,
+            hc_down_fp8: false,
             residency: Default::default(),
             gpus: 1,
             tp: 1,

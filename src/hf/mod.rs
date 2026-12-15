@@ -92,6 +92,10 @@ pub struct OpenOptions {
     /// as shipped) widened to F32 at load, exactly ([`glm5next`]). Other architectures ignore
     /// it.
     pub glm_hc_f32: bool,
+    /// `--hc-down-fp8` (#1392): a Basalt pack's mixer down matrices also map their FP8 codes as
+    /// stored and their row scales as F32 ([`crate::model::qwen4::hc_down_fp8`]), for prompt
+    /// steps' FP8 down matmul. Safetensors checkpoints and GGUF files ignore it.
+    pub hc_down_fp8: bool,
 }
 
 /// Opens the checkpoint in `dir` as a synthetic GGUF model.

@@ -58,9 +58,16 @@ pub fn run(args: HcDownBenchArgs) -> anyhow::Result<()> {
             );
         }
         // Below MIN_TOKENS cuBLAS may split k, so only its rel counts there.
+        // The FP8 down matmul (--hc-down-fp8) only within its 8-bit rounding of cuBLAS's.
         let bad = checks
             .iter()
-            .filter(|c| c.differing > 0 && (c.what != "vs_cublas" || c.tokens >= MIN_TOKENS))
+            .filter(|c| {
+                if c.what == "fp8_vs_cublas" {
+                    !(c.rel < 0.1)
+                } else {
+                    c.differing > 0 && (c.what != "vs_cublas" || c.tokens >= MIN_TOKENS)
+                }
+            })
             .count();
         anyhow::ensure!(bad == 0, "{bad} checks differ");
         println!("rebuilt values equal the BF16 xn; streams, scales and inject unmoved");
@@ -102,6 +109,19 @@ pub fn run(args: HcDownBenchArgs) -> anyhow::Result<()> {
             "{n:>6} norm xnb bytes {:>9.1} µs",
             (of("norm_xnb") - of("norm")) * 1e6
         );
+        // --hc-down-fp8 (#1392): the FP8 image's cost in the norm and the W8A8 GEMM.
+        if rows.iter().any(|r| r.tokens == *n && r.variant == "fp8") {
+            let g = of("fp8") - of("norm_fp8");
+            println!(
+                "{n:>6} gemm fp8    {:>9.1} µs {:>8.3} of cuBLAS",
+                g * 1e6,
+                g / cublas
+            );
+            println!(
+                "{n:>6} norm fp8 image {:>9.1} µs",
+                (of("norm_fp8") - of("norm")) * 1e6
+            );
+        }
     }
     Ok(())
 }
