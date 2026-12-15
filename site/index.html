@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-15-pack-fp8-mixers-2.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B packs: the last mixers from FP8, one launch less each</h3>
+          <p>The final and MTP mixers read their FP8 rows too, and the inject matvec joins the mixer op: same bits,
+          0.27 ms less mixer time per token, +1.5% 1-user decode on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-15-pack-fp8-mixers.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B packs: the mixers read their FP8 rows at decode</h3>

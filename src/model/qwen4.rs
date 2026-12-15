@@ -1127,6 +1127,14 @@ impl Model {
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
+            // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op
+            // (#1392).
+            if inject
+                && let Some((mixed, inj)) =
+                    self.hc_pack8_inject(ctx, xn, prefix, fused, w("inject")?)
+            {
+                return Ok((mixed, Some(inj)));
+            }
             // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
             // matmul of the weight they were split from, each part's rows with its own bits.
             // (Not where ggml's chain would read the parts' strided rows, `--hc-chain-ggml`.)
@@ -1245,16 +1253,16 @@ impl Model {
         {
             return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale));
         }
-        // A Basalt pack (#1392), one-token steps with the gated mix: the mixer after its norm
-        // from the pack's FP8 rows as stored, one op with the bits of the BF16 copies' chain
-        // below (ggml's matvecs, the activation, the matvec and Legion's gated hc_pre).
+        // A Basalt pack (#1392), one-token steps: the mixer after its norm from the pack's FP8
+        // rows as stored, one op with the bits of the BF16 copies' chain below (ggml's matvecs,
+        // the activation, the matvec and Legion's gated hc_pre, or for the final mixers ggml's
+        // plain mix).
         if lo.is_none()
-            && fused
             && let Some(down) = self.hc_pack8_rows(&format!("{prefix}_down.weight"))
             && let Some(up) = self.hc_pack8_rows(&format!("{prefix}_up.weight"))
-            && hc_pack8::fits(down, up, xn, hc.n)
+            && hc_pack8::fits(down, up, xn, hc.n, None)
         {
-            return Ok(hc_pack8::mix(ctx, down, up, xn, hc.n, scale));
+            return Ok(hc_pack8::mix(ctx, down, up, xn, hc.n, scale, fused, None).0);
         }
         // And steps of 2-16 tokens (verify steps, several sequences): the down and up matmuls on
         // the FP8 rows with the bits ggml's mul_mat_f (and Legion's copy of it, `dense_mv`) gives
@@ -1302,6 +1310,33 @@ impl Model {
             ),
         };
         self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
+    }
+
+    /// The mixer `prefix` after its norm at a one-token step from a Basalt pack's FP8 rows with
+    /// its inject matvec `inj @ xn` in the same op (#1392): `(mixed, inject)` with the bits of
+    /// [`Self::hc_mix_tail`] and ggml's matvec of `inj`, where the op takes them (not with
+    /// `--hc-fp8`'s FP8 twins, which that path reads first).
+    fn hc_pack8_inject<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        prefix: &str,
+        fused: bool,
+        inj: Tensor<'a>,
+    ) -> Option<(Tensor<'a>, Tensor<'a>)> {
+        let hc = self.qwen4().hc.n;
+        let name = |s: &str| format!("{prefix}_{s}.weight");
+        if self.mixer_twin(&name("down")).is_some() {
+            return None;
+        }
+        let down = self.hc_pack8_rows(&name("down"))?;
+        let up = self.hc_pack8_rows(&name("up"))?;
+        if !hc_pack8::fits(down, up, xn, hc, Some(inj)) {
+            return None;
+        }
+        let (mixed, inject) =
+            hc_pack8::mix(ctx, down, up, xn, hc, 1.0 / hc as f32, fused, Some(inj));
+        Some((mixed, inject?))
     }
 
     /// The mixer after its low-rank gate's activation `lo` (`silu(down · xn / hc)`): the up
@@ -1649,6 +1684,10 @@ impl Model {
             }
             let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
             let xn = ctx.reshape_2d(xn, e * hc_n, n);
+            // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op.
+            if let Some((mixed, inject)) = self.hc_pack8_inject(ctx, xn, prefix, true, inj) {
+                return Ok((res, mixed, inject));
+            }
             // (`--hc-inject-mv`: the inject matmul on Legion's kernel, ggml's mmvf arithmetic.)
             let inject = if hc_chain::inject_mv_fits(inj, xn, hc_chain::on_gpu(inj)) {
                 hc_chain::inject_mv(ctx, inj, xn)

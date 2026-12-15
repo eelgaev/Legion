@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B packs: the last mixers from FP8, one launch less each · Legion</title>
+  <meta name="description" content="The final and MTP mixers of a Basalt pack also read their FP8 rows at decode, and the inject matvec joins the mixer op: same bits, 1.1% less time per token on one DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B packs: the last mixers from FP8, one launch less each · Legion">
+  <meta property="og:description" content="The final and MTP mixers of a Basalt pack also read their FP8 rows at decode, and the inject matvec joins the mixer op: same bits, 1.1% less time per token on one DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B packs: the last mixers from FP8, one launch less each</h1>
+      <p class="lede">The <a href="2026-12-15-pack-fp8-mixers.html">first round</a> moved the layers'
+      hyper-connection mixers of a Basalt pack onto their FP8 rows at decode. This round does the same for the two
+      mixers that were left (the final one before the LM head and the MTP layer's), and folds each layer mixer's
+      small inject matvec into the mixer op. The output keeps every bit; the mixers take 0.27 ms less per token and
+      1-user decode on one DGX Spark goes from 60.5 to 61.5 tok/s (+1.5%).</p>
+
+      <h2>What changed</h2>
+      <ul>
+        <li><strong>The final mixer and the MTP layer's mixers</strong> now load their FP8 rows as stored too, so
+        they take the same FP8 op as the layers. The final mixers mix the four streams with ggml's plain ops
+        (sigmoid, multiply, three adds, scale) instead of the gated mix, so the op's second kernel now has a mode
+        that replays those ops' roundings: each product rounded on its own, the adds in stream order, then the
+        scale.</li>
+        <li><strong>The inject matvec</strong> (each layer mixer's four F32 rows times the normed streams, which
+        weight the block's output when it is added back) was a launch of its own, ~4 µs each, 80 per token. It is
+        now one more CTA of the mixer's down kernel, with ggml-cuda's <code>mul_mat_vec_f</code> order for one
+        token; the down rows and the inject rows have the same length, so the block size is the same too.</li>
+      </ul>
+      <p>GPU tests compare the op against the BF16 path bit for bit for both kinds of mix, with and without the
+      inject rows. On the Spark, chats, class prompts, deterministic decode at 0, 1.5K and 4K of context and the
+      top-20 logprobs of 64 greedy tokens on 31 prompts match the previous build exactly, with and without
+      <code>--spec mtp --deterministic</code>.</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Basalt pack, one DGX Spark</h3>
+        <p class="note">Decode tok/s, docs command, before (PR #451) vs after. 1 user and 4 users: the mean of two
+        runs of each in one session (ABBA). MTP row: <code>--spec mtp --deterministic</code>, six class prompts
+        (same tokens and accepted lengths in both).</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">3 chats<small>1 user, mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:40%"></i><span>60.5</span></div>
+              <div class="b after"><i style="width:41%"></i><span>61.5 (+1.5%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>total</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95%"></i><span>142.5</span></div>
+              <div class="b after"><i style="width:95%"></i><span>143.2 (+0.5%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">6 class prompts<small>--spec mtp, mean</small></div>
+            <div class="track">
+              <div class="b"><i style="width:67%"></i><span>100.5</span></div>
+              <div class="b after"><i style="width:68%"></i><span>101.6 (+1.1%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <h2>Where the time went</h2>
+      <p>An nsys trace of a 256-token chat: the mixers take 2.26 ms of a decode step instead of 2.52, the GPU is
+      busy 15.67 ms instead of 15.96, a step takes 16.92 ms instead of 17.11, and 85 fewer kernels run per token.
+      The down kernel gets 61 µs slower per step with the inject rows in it, against 311 µs for the matvec
+      launches it replaces. The 4-user and MTP gains are within a percent: their steps run more tokens, and the
+      mixers are a smaller share of them.</p>
+
+      <h2>What it costs</h2>
+      <p>A few MiB more for the final and MTP mixers' FP8 rows. Prefill does not change. As before,
+      <code>legion serve --hc-pack-bf16</code> keeps the BF16 path for comparisons; safetensors checkpoints and GGUF
+      files are not affected.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -197,8 +197,9 @@ pub(super) fn combine_fits(
         && f32_rows(out)
         && f32_rows(res)
         && f32_rows(inject)
-        // (Or the inject part of a merged down + inject matmul, #1228, which it reads in place.)
-        && (plain_node(inject) || merged_rows(inject))
+        // (Or the inject part of a merged down + inject matmul, #1228, or of a pack's FP8 mixer
+        // op, #1392, which it reads in place.)
+        && (plain_node(inject) || merged_rows(inject) || super::hc_pack8::is_inject(inject))
 }
 
 /// `hc_post(out, res, scale(sigmoid(scale(inject, 1/hc)), 2))`, ggml's combine of the block

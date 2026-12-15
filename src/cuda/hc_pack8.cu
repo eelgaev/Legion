@@ -19,6 +19,13 @@
 //   warps' threads: lane l holds threads l + 32 j, and reduces each warp's sums and then the
 //   CTA's as ggml does), the gates kept in registers; then hc_mix16.cu's hc_pre_x4_kernel's
 //   gated mix of the streams: scale * sum_c xn[c * e + i] * sigmoid(g_c), its expressions.
+//   With `plain` (the final mixers, which run ggml's separate ops: sigmoid, mul, the adds of the
+//   streams, scale), those ops' expressions instead: each product rounded, the streams summed in
+//   order, then ggml_scale's `scale * x + bias`.
+// - With `inj` (#1392 round 2): one more CTA of the down kernel makes the block's inject weights
+//   `inj @ xn` (F32 rows, HC of them), as ggml-cuda's mul_mat_vec_f<float, float, 1> computes
+//   them at one token (the same block size as the down rows: both have k values): one launch
+//   less a mixer.
 
 #include "device_cache.cuh"
 #include "hc_lo_act.cuh"
@@ -46,6 +53,10 @@ struct legion_hc_pack8 {
     float           lo_bias;   // ggml_scale's bias (0)
     float           scale;     // the mix's scale (1 / hc)
     int32_t         down_rows; // rows a CTA of the down kernel: 0 the default, or 1, 2, 4 (tests)
+    const float *   inj;       // F32 [HC][k], the inject weights, or null
+    float *         inj_out;   // F32 [HC], inj @ xn
+    int32_t         plain;     // 1: the final mixer's plain mix (ggml's ops), 0: the gated hc_pre
+    float           mix_bias;  // plain: ggml_scale's bias (0)
 };
 
 // Launch both kernels on `stream`; return a cudaError_t.
@@ -87,11 +98,74 @@ __device__ __forceinline__ float2 pack8_widen(const uint16_t two, const float s)
     return __bfloat1622float2(b);
 }
 
+// The inject weights' HC rows times xn, ggml-cuda's mul_mat_vec_f<float, float, 1> for each row
+// (its float2 loop over col2 = tid, tid + bs, ..., the warp sums, then the block's), the block
+// the down rows' (k values both).
+__device__ __forceinline__ void pack8_inject(const legion_hc_pack8 & p) {
+    __shared__ float ib[HC * 32];
+    const int tid = threadIdx.x;
+    const int bs = blockDim.x;
+    for (int i = tid; i < HC * 32; i += bs) {
+        ib[i] = 0.0f;
+    }
+    __syncthreads();
+    const int ncols2 = p.k / 2;
+    const float2 * y2 = (const float2 *) p.xn;
+    float sumf[HC];
+#pragma unroll
+    for (int c = 0; c < HC; c++) {
+        sumf[c] = 0.0f;
+    }
+    for (int col2 = tid; col2 < ncols2; col2 += bs) {
+        const float2 tmpy = y2[col2];
+#pragma unroll
+        for (int c = 0; c < HC; c++) {
+            const float2 tmpx = __ldg((const float2 *) (p.inj + (int64_t) c * p.k) + col2);
+            ggml_cuda_mad(sumf[c], tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf[c], tmpx.y, tmpy.y);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < HC; c++) {
+        sumf[c] = warp_reduce_sum<32>(sumf[c]);
+    }
+    if (bs == 32) {
+        if (tid == 0) {
+#pragma unroll
+            for (int c = 0; c < HC; c++) {
+                p.inj_out[c] = sumf[c];
+            }
+        }
+        return;
+    }
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    if (lane == 0) {
+#pragma unroll
+        for (int c = 0; c < HC; c++) {
+            ib[c * 32 + warp] = sumf[c];
+        }
+    }
+    __syncthreads();
+    const int nwarps = bs / 32;
+    for (int c = warp; c < HC; c += nwarps) {
+        const float v = warp_reduce_sum<32>(ib[c * 32 + lane]);
+        if (lane == 0) {
+            p.inj_out[c] = v;
+        }
+    }
+}
+
 template <int RPC>
 __global__ void __launch_bounds__(256) hc_pack8_down(const legion_hc_pack8 p) {
     extern __shared__ __align__(16) uint8_t sw[];
     const int tid = threadIdx.x;
     const int bs = blockDim.x;
+    // The last CTA, with inject weights: their rows instead.
+    if (p.inj != nullptr && blockIdx.x == gridDim.x - 1) {
+        pack8_inject(p);
+        return;
+    }
     const int r0 = blockIdx.x * RPC;
     const int k16 = p.k / 16;
 #pragma unroll
@@ -227,7 +301,17 @@ __global__ void __launch_bounds__(UP_WARPS * 32) hc_pack8_up_mix(const legion_hc
             g[c] = warp_reduce_sum<32>(v);
         }
     }
-    if (lane == 0) {
+    if (lane == 0 && p.plain) {
+        // ggml's sigmoid, mul (each product rounded), the adds in stream order, then its scale.
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float wv = 1.0f / (1.0f + expf(-g[c]));
+            const float t = __fmul_rn(p.xn[(int64_t) c * p.e + i], wv);
+            s = c == 0 ? t : __fadd_rn(s, t);
+        }
+        p.dst[i] = p.scale * s + p.mix_bias;
+    } else if (lane == 0) {
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -241,7 +325,8 @@ __global__ void __launch_bounds__(UP_WARPS * 32) hc_pack8_up_mix(const legion_hc
 template <int RPC>
 cudaError_t launch_down(const legion_hc_pack8 & p, cudaStream_t st) {
     const int smem = RPC * p.k;
-    hc_pack8_down<RPC><<<(p.rank + RPC - 1) / RPC, ggml_block_size(p.k), smem, st>>>(p);
+    const int ctas = (p.rank + RPC - 1) / RPC + (p.inj != nullptr ? 1 : 0);
+    hc_pack8_down<RPC><<<ctas, ggml_block_size(p.k), smem, st>>>(p);
     return cudaGetLastError();
 }
 
@@ -256,7 +341,8 @@ extern "C" int legion_hc_pack8_launch(const legion_hc_pack8 * p, void * stream) 
     const int ubs = ggml_block_size(p->rank);
     if (p->k < 16 || p->k % 16 != 0 || p->k != HC * p->e || p->rank < 2 || p->rank % 2 != 0 ||
         p->k > DOWN_SMEM || p->rank > UP_ITER * 2 * ubs || ((uintptr_t) p->down) % 16 != 0 ||
-        ((uintptr_t) p->up) % 2 != 0 || ((uintptr_t) p->xn) % 8 != 0 || ((uintptr_t) p->lo) % 8 != 0) {
+        ((uintptr_t) p->up) % 2 != 0 || ((uintptr_t) p->xn) % 8 != 0 || ((uintptr_t) p->lo) % 8 != 0 ||
+        (p->inj != nullptr && (((uintptr_t) p->inj) % 8 != 0 || p->inj_out == nullptr))) {
         return (int) cudaErrorInvalidValue;
     }
     const auto st = (cudaStream_t) stream;

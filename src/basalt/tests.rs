@@ -377,7 +377,7 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
         Some((types::NVFP4, vec![E, E, N_EXP]))
     );
     assert!(g_file.tensor("mtp.x.weight").is_none());
-    // A layer's mixer matrix also as stored, for one-token steps (#1392); not the final mixer's.
+    // A layer's mixer matrix also as stored, for one-token steps (#1392); the final mixer's too.
     use crate::model::qwen4::hc_pack8;
     let (codes, scale) = hc_pack8::names("blk.0.hc_attn_down.weight");
     assert_eq!(
@@ -387,8 +387,9 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
     assert_eq!(ty(codes.as_str()), Some((types::I8, vec![E, 2])));
     assert_eq!(ty(scale.as_str()), Some((types::F32, vec![2])));
     assert!(g_file.recipe(&codes).is_none(), "codes in place");
-    let (out_codes, _) = hc_pack8::names("output_hc_down.weight");
-    assert!(g_file.tensor(&out_codes).is_none());
+    let (out_codes, out_scale) = hc_pack8::names("output_hc_down.weight");
+    assert_eq!(ty(out_codes.as_str()), Some((types::I8, vec![E, 2])));
+    assert_eq!(ty(out_scale.as_str()), Some((types::F32, vec![2])));
     assert!(g_file.tensor("mtp.x.hcf8.weight").is_none());
 
     let computed = |n: &str| match g_file.recipe(n) {

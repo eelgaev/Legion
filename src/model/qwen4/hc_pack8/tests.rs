@@ -102,7 +102,7 @@ fn cpu_reference_matches_the_chain_on_bf16_copies() {
         let scale = 1.0 / hc as f32;
         let mixed = if ours {
             assert!(shape_fits((down, down_s), (up, up_s), xn, hc, true));
-            mix(&ctx, (down, down_s), (up, up_s), xn, hc, scale)
+            mix(&ctx, (down, down_s), (up, up_s), xn, hc, scale, true, None).0
         } else {
             let lo = ctx.silu(ctx.scale(ctx.mul_mat(down_b, xn), scale));
             let gate = ctx.mul_mat(up_b, lo);
@@ -147,12 +147,16 @@ fn names_and_matrices() {
         "blk.39.hc_attn_up.weight",
         "blk.12.hc_ffn_down.weight",
         "blk.7.hc_ffn_up.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        "blk.40.nextn.hc_head_down.weight",
+        "blk.40.nextn.hc_head_up.weight",
     ] {
         assert!(takes_name(n), "{n}");
     }
     for n in [
-        "output_hc_down.weight",
-        "output_hc_up.weight",
+        "output_hc_inject.weight",
+        "blk.40.nextn.hc_head_norm.weight",
         "blk.3.hc_attn_inject.weight",
         "blk.x.hc_ffn_up.weight",
         "blk..hc_ffn_up.weight",
@@ -176,6 +180,13 @@ fn shapes() {
         let up_s = ctx.new_tensor(types::F32, &[k]);
         let xn = ctx.new_tensor(types::F32, &[k, 1]);
         assert!(fits((down, down_s), (up, up_s), xn, 4), "{k} x {rank}");
+        // The inject weights: F32 [k, 4] only.
+        let inj = ctx.new_tensor(types::F32, &[k, 4]);
+        assert!(inject_fits(inj, k, 4, true), "inject {k}");
+        let inj16 = ctx.new_tensor(types::BF16, &[k, 4]);
+        assert!(!inject_fits(inj16, k, 4, true), "BF16 inject");
+        let inj3 = ctx.new_tensor(types::F32, &[k, 3]);
+        assert!(!inject_fits(inj3, k, 4, true), "3 inject rows");
         assert!(!fits((down, down_s), (up, up_s), xn, 2), "2 streams");
         let xn2 = ctx.new_tensor(types::F32, &[k, 2]);
         assert!(!fits((down, down_s), (up, up_s), xn2, 4), "2 tokens");
@@ -185,7 +196,7 @@ fn shapes() {
         assert!(!fits((down, short), (up, up_s), xn, 4), "scales");
         // Never without CUDA.
         if !cfg!(feature = "cuda") {
-            assert!(!super::fits((down, down_s), (up, up_s), xn, 4));
+            assert!(!super::fits((down, down_s), (up, up_s), xn, 4, None));
         }
     }
     let k = 8192i64;
@@ -225,11 +236,20 @@ fn noise(n: usize, seed: u64) -> Vec<f32> {
 
 /// One mixer of `e` values a stream and rank `rank` on `backend`: the op (`ours`) or the
 /// one-token BF16 path it replaces (ggml's matmul of the BF16 down copy, the gate activation,
-/// ggml's matmul of the BF16 up copy, Legion's gated `hc_pre`): the mix's bytes.
+/// ggml's matmul of the BF16 up copy, then Legion's gated `hc_pre` (`gated`) or the final
+/// mixer's plain ggml ops: sigmoid, mul, the streams' adds, scale): the mix's bytes, then with
+/// `inject` those of the F32 inject matvec (the op's, or ggml's matmul).
 #[cfg(feature = "cuda")]
-fn gpu_case(backend: &mut Backend, ours: bool, e: i64, rank: i64) -> Vec<u8> {
+fn gpu_case(
+    backend: &mut Backend,
+    ours: bool,
+    e: i64,
+    rank: i64,
+    gated: bool,
+    inject: bool,
+) -> Vec<u8> {
     let k = e * HC;
-    let ctx = Context::new(32, 32);
+    let ctx = Context::new(48, 48);
     let xn = ctx.new_tensor(types::F32, &[k, 1]).as_input();
     let dc = ctx.new_tensor(types::I8, &[k, rank]).as_input();
     let ds = ctx.new_tensor(types::F32, &[rank]).as_input();
@@ -237,25 +257,56 @@ fn gpu_case(backend: &mut Backend, ours: bool, e: i64, rank: i64) -> Vec<u8> {
     let us = ctx.new_tensor(types::F32, &[k]).as_input();
     let db = ctx.new_tensor(types::BF16, &[k, rank]).as_input();
     let ub = ctx.new_tensor(types::BF16, &[rank, k]).as_input();
+    let iw = ctx.new_tensor(types::F32, &[k, HC]).as_input();
     let scale = 1.0 / HC as f32;
-    let mixed = if ours {
-        mix(&ctx, (dc, ds), (uc, us), xn, HC, scale)
+    let (mixed, inj) = if ours {
+        mix(
+            &ctx,
+            (dc, ds),
+            (uc, us),
+            xn,
+            HC,
+            scale,
+            gated,
+            inject.then_some(iw),
+        )
     } else {
         let lo = super::super::hc_chain::lo_act(&ctx, ctx.mul_mat(db, xn), scale, true);
         let gate = ctx.mul_mat(ub, lo);
-        super::super::hc_mix16::hc_pre(
-            &ctx,
-            ctx.reshape_3d(xn, e, HC, 1),
-            ctx.reshape_3d(gate, e, HC, 1),
-            scale,
-        )
+        let mixed = if gated {
+            super::super::hc_mix16::hc_pre(
+                &ctx,
+                ctx.reshape_3d(xn, e, HC, 1),
+                ctx.reshape_3d(gate, e, HC, 1),
+                scale,
+            )
+        } else {
+            // As `Model::hc_mix_gated` builds the final mixer's mix.
+            let g = ctx.reshape_3d(ctx.mul(xn, ctx.sigmoid(gate)), e, HC, 1);
+            let row = g.nb()[1];
+            let stream = |c: usize| ctx.view_2d(g, [e, 1], row * HC as usize, c * row);
+            let mut m = ctx.cont(stream(0));
+            for c in 1..HC as usize {
+                m = ctx.add(m, stream(c));
+            }
+            ctx.scale(m, scale)
+        };
+        (mixed, inject.then(|| ctx.mul_mat(iw, xn)))
     };
+    assert_eq!(inj.is_some(), inject);
     let out = ctx.cont(mixed).as_output();
-    let mut graph = ctx.new_graph(32);
+    let out_inj = inj.map(|t| ctx.cont(t).as_output());
+    let mut graph = ctx.new_graph(48);
     graph.expand(out);
+    if let Some(t) = out_inj {
+        graph.expand(t);
+    }
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     xn.set_f32(&noise(k as usize, 7));
+    if inject {
+        iw.set_f32(&noise((k * HC) as usize, 17));
+    }
     // The pack's rows: codes over the finite range, BF16 row scales near the pack's.
     let rows = |n: usize, k: usize, seed: u64| -> (Vec<u8>, Vec<f32>, Vec<u8>) {
         let codes: Vec<u8> = noise(n * k, seed)
@@ -289,11 +340,16 @@ fn gpu_case(backend: &mut Backend, ours: bool, e: i64, rank: i64) -> Vec<u8> {
         ub.set_bytes(&u_bf16);
     }
     backend.compute(&graph).unwrap();
-    out.bytes()
+    let mut bytes = out.bytes();
+    if let Some(t) = out_inj {
+        bytes.extend(t.bytes());
+    }
+    bytes
 }
 
 /// On a GPU the op gives the one-token BF16 path's bits at Qwen4-35B-A3B's mixer shape (8,192 x
-/// 256) and qwen4exp's (10,240 x 320).
+/// 256) and qwen4exp's (10,240 x 320): the layers' gated mix and the final mixers' plain one,
+/// with and without the inject matvec.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -305,19 +361,26 @@ fn cuda_mix_is_the_bf16_path_bit_for_bit() {
         .init()
         .unwrap();
     for (e, rank) in [(2048, 256), (2560, 320)] {
-        let bf16 = gpu_case(&mut gpu, false, e, rank);
-        for rows in [0, 1, 2, 4] {
-            force_down_rows(rows);
-            let ours = gpu_case(&mut gpu, true, e, rank);
-            assert_eq!(ours.len(), e as usize * 4);
-            let diff = ours
-                .chunks(4)
-                .zip(bf16.chunks(4))
-                .filter(|(a, b)| a != b)
-                .count();
-            assert_eq!(diff, 0, "{e} x {rank}, {rows} rows: {diff} values moved");
+        for (gated, inject) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bf16 = gpu_case(&mut gpu, false, e, rank, gated, inject);
+            for rows in [0, 1, 2, 4] {
+                force_down_rows(rows);
+                let ours = gpu_case(&mut gpu, true, e, rank, gated, inject);
+                let n_inj = if inject { HC as usize } else { 0 };
+                assert_eq!(ours.len(), (e as usize + n_inj) * 4);
+                let diff = ours
+                    .chunks(4)
+                    .zip(bf16.chunks(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    diff, 0,
+                    "{e} x {rank}, gated {gated}, inject {inject}, {rows} rows: {diff} values \
+                     moved"
+                );
+            }
+            force_down_rows(0);
         }
-        force_down_rows(0);
     }
 }
 
@@ -365,7 +428,7 @@ fn cuda_speed_one_token_mixer() {
                 let uc = ctx.new_tensor(types::I8, &[rank, k]).as_input();
                 let us = ctx.new_tensor(types::F32, &[k]).as_input();
                 scales.push((ds, us));
-                mix(&ctx, (dc, ds), (uc, us), xn, HC, scale)
+                mix(&ctx, (dc, ds), (uc, us), xn, HC, scale, true, None).0
             };
             graph.expand(m.as_output());
         }

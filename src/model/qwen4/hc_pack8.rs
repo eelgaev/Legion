@@ -9,6 +9,12 @@
 //! - the up matvec for the `hc` rows of each value (`c · e + i`) and the gated mix of the
 //!   streams, the gates in registers.
 //!
+//! The final mixers (`output_hc`, the MTP head's `nextn.hc_head`) run ggml's plain ops after the
+//! up matvec instead of the gated `hc_pre` (sigmoid, mul, the streams' adds, scale): the op's
+//! second kernel then replays those. Where the mixer has inject weights (the layers' mixers, F32
+//! `[hc · e, hc]`), one more CTA of the down kernel makes `inject @ xn` with ggml's one-token
+//! `mul_mat_vec_f` arithmetic, in place of that matvec's own launch (#1392 round 2).
+//!
 //! Steps of 2-16 tokens (verify steps, several sequences) read the same rows through
 //! [`crate::model::dense_mv::mul_mat_w8`]: ggml's `mul_mat_f` bits of the BF16 copies, which that
 //! path runs, then the same gated mix.
@@ -82,10 +88,15 @@ pub fn names(name: &str) -> (String, String) {
     (format!("{base}.hcf8.weight"), format!("{base}.hcf8.scale"))
 }
 
-/// Whether `name` is a matrix of a layer's mixer the op reads, whose codes the loader maps: the
-/// attention or FFN mixer's down or up matrix (`blk.<il>.hc_{attn,ffn}_{down,up}.weight`). Not
-/// the final mixer's (`output_hc_*`: its plain mix is not the gated `hc_pre`).
+/// Whether `name` is a mixer matrix the ops read, whose codes the loader maps: a layer's
+/// attention or FFN mixer's down or up matrix (`blk.<il>.hc_{attn,ffn}_{down,up}.weight`, the
+/// MTP layer's too), the final mixer's (`output_hc_{down,up}.weight`) or the MTP head's output
+/// mixer's (`blk.<il>.nextn.hc_head_{down,up}.weight`; those two mix the streams with ggml's
+/// plain ops, which the op replays too).
 pub fn takes_name(name: &str) -> bool {
+    if matches!(name, "output_hc_down.weight" | "output_hc_up.weight") {
+        return true;
+    }
     name.strip_prefix("blk.").is_some_and(|r| {
         r.split_once('.').is_some_and(|(il, rest)| {
             !il.is_empty()
@@ -96,6 +107,8 @@ pub fn takes_name(name: &str) -> bool {
                         | "hc_attn_up.weight"
                         | "hc_ffn_down.weight"
                         | "hc_ffn_up.weight"
+                        | "nextn.hc_head_down.weight"
+                        | "nextn.hc_head_up.weight"
                 )
         })
     })
@@ -124,14 +137,30 @@ fn scales(t: Tensor<'_>, rows: i64, host: bool) -> bool {
 /// Whether [`mix`] takes the mixer with the down rows `down` (codes `[hc · e, rank]` and row
 /// scales), the up rows `up` (codes `[rank, hc · e]` and row scales) and the normed streams `xn`
 /// (one F32 column of `hc · e` values): the op on ([`set_on`]), CUDA, [`HC`] streams, rows of
-/// whole 16-byte chunks up to [`MAX_K`], an even rank up to [`MAX_RANK`].
+/// whole 16-byte chunks up to [`MAX_K`], an even rank up to [`MAX_RANK`]; and the inject
+/// weights `inject` if given ([`inject_fits`]).
 pub fn fits(
     down: (Tensor<'_>, Tensor<'_>),
     up: (Tensor<'_>, Tensor<'_>),
     xn: Tensor<'_>,
     hc: i64,
+    inject: Option<Tensor<'_>>,
 ) -> bool {
-    cfg!(feature = "cuda") && ON.load(Ordering::Relaxed) && shape_fits(down, up, xn, hc, false)
+    cfg!(feature = "cuda")
+        && ON.load(Ordering::Relaxed)
+        && shape_fits(down, up, xn, hc, false)
+        && inject.is_none_or(|w| inject_fits(w, xn.ne()[0], hc, false))
+}
+
+/// Whether the op also takes the mixer's inject weights `w` (`inject @ xn`, the per-stream
+/// weights of the block's combine): F32 `[k, hc]`, contiguous, in the memory of one GPU (`host`:
+/// or host memory, for tests).
+fn inject_fits(w: Tensor<'_>, k: i64, hc: i64, host: bool) -> bool {
+    w.ty() == types::F32
+        && (host || !w.is_host())
+        && !w.is_meta()
+        && w.is_contiguous()
+        && w.ne() == [k, hc, 1, 1]
 }
 
 /// [`fits`] whatever the build and the switch: the shapes and types the kernels take, in GPU
@@ -166,7 +195,11 @@ fn shape_fits(
 
 /// The mixed block input `scale · Σ_c xn_c · sigmoid(up · silu(down · xn / hc))` (`[e, 1]` F32)
 /// of the normed streams `xn` (`[hc · e, 1]`) with the mixer's FP8 rows `down` and `up` (codes,
-/// row scales). Needs [`fits`]. The node holds the low-rank gate after the mix.
+/// row scales): `gated`, with the bits of the layers' gated `hc_pre`; else with those of the
+/// final mixers' plain ops (sigmoid, mul, the streams' adds, scale). With `inject` (F32
+/// `[hc · e, hc]`), also `inject @ xn` (`[hc, 1]`, ggml's one-token matvec bits). Needs
+/// [`fits`]. The node holds the low-rank gate after the mix, then the inject weights.
+#[allow(clippy::too_many_arguments)]
 pub fn mix<'a>(
     ctx: &'a Context,
     down: (Tensor<'a>, Tensor<'a>),
@@ -174,17 +207,41 @@ pub fn mix<'a>(
     xn: Tensor<'a>,
     hc: i64,
     scale: f32,
-) -> Tensor<'a> {
+    gated: bool,
+    inject: Option<Tensor<'a>>,
+) -> (Tensor<'a>, Option<Tensor<'a>>) {
     let k = xn.ne()[0];
     let (e, rank) = (k / hc, down.0.ne()[1]);
+    let n_inj = if inject.is_some() { hc } else { 0 };
+    let mut srcs = vec![down.0, down.1, up.0, up.1, xn];
+    srcs.extend(inject);
     let node = ctx.external_with(
         &HC_PACK8,
         types::F32,
-        [e + rank, 1, 1, 1],
-        &[down.0, down.1, up.0, up.1, xn],
-        &[hc as i32, scale.to_bits() as i32, e as i32],
+        [e + rank + n_inj, 1, 1, 1],
+        &srcs,
+        &[
+            hc as i32,
+            scale.to_bits() as i32,
+            e as i32,
+            i32::from(!gated),
+        ],
     );
-    ctx.view_2d(node, [e, 1], e as usize * 4, 0)
+    let mixed = ctx.view_2d(node, [e, 1], e as usize * 4, 0);
+    let inj = inject.map(|_| ctx.view_2d(node, [hc, 1], hc as usize * 4, (e + rank) as usize * 4));
+    (mixed, inj)
+}
+
+/// Whether `t` is the inject part of a [`mix`] node (a view of its tail), which the block's
+/// combine reads in place.
+pub(crate) fn is_inject(t: Tensor<'_>) -> bool {
+    // SAFETY: a live tensor and its view source; the fields are read only.
+    unsafe {
+        let src = (*t.raw()).view_src;
+        !src.is_null()
+            && crate::ggml::op_of(src).is_some_and(|op| std::ptr::eq(op, &HC_PACK8))
+            && !(*src).src[5].is_null()
+    }
 }
 
 fn param(dst: &ffi::ggml_tensor, i: usize) -> i32 {
@@ -237,6 +294,7 @@ unsafe fn cpu_mix(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
                 super::hc_fp8::lo_act(v, 1.0 / hc as f32)
             })
             .collect();
+        // (The gated and the plain mix are the same sum; only their roundings differ.)
         for i in 0..e {
             let mut sum = 0f32;
             for c in 0..hc {
@@ -251,6 +309,16 @@ unsafe fn cpu_mix(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
         }
         for (j, v) in lo.iter().enumerate() {
             *out.add(e + j) = *v;
+        }
+        if !dst.src[5].is_null() {
+            let w = &*dst.src[5];
+            for c in 0..hc {
+                let r = std::slice::from_raw_parts(
+                    (w.data as *const u8).add(c * w.nb[1]) as *const f32,
+                    k,
+                );
+                *out.add(e + rank + c) = r.iter().zip(x).map(|(a, b)| a * b).sum();
+            }
         }
     }
 }
@@ -273,6 +341,10 @@ struct Params {
     lo_bias: f32,
     scale: f32,
     down_rows: i32,
+    inj: *const f32,
+    inj_out: *mut f32,
+    plain: i32,
+    mix_bias: f32,
 }
 
 #[cfg(feature = "cuda")]
@@ -294,6 +366,8 @@ unsafe fn cuda_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
         );
         let hc = param(dst, 0);
         let e = param(dst, 2);
+        let rank = dw.ne[1] as i32;
+        let inj = dst.src[5];
         let p = Params {
             down: dw.data as *const u8,
             down_s: ds.data as *const f32,
@@ -303,13 +377,26 @@ unsafe fn cuda_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             lo: (dst.data as *mut f32).add(e as usize),
             dst: dst.data as *mut f32,
             k: e * hc,
-            rank: dw.ne[1] as i32,
+            rank,
             e,
             lo_scale: 1.0 / hc as f32,
             // ggml_scale's bias, a kernel argument there too.
             lo_bias: 0.0,
             scale: f32::from_bits(param(dst, 1) as u32),
             down_rows: DOWN_ROWS.load(Ordering::Relaxed),
+            inj: if inj.is_null() {
+                std::ptr::null()
+            } else {
+                (*inj).data as *const f32
+            },
+            inj_out: if inj.is_null() {
+                std::ptr::null_mut()
+            } else {
+                (dst.data as *mut f32).add((e + rank) as usize)
+            },
+            plain: param(dst, 3),
+            // ggml_scale's bias, a kernel argument there too.
+            mix_bias: 0.0,
         };
         match legion_hc_pack8_launch(&p, stream) {
             0 => Ok(()),

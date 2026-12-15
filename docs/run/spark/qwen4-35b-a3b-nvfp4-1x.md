@@ -140,6 +140,7 @@ binary, the rest from this one):
 | Basalt pack, the prefill flags below (#1392: the conv in the delta rule, the n-gram fill) | 56.6 / 56.6 / 56.3 | | 4,760 | 5,715 | 6,459 |
 | Basalt pack, the prefill flags below + `--prompt-fold-min 1` | 56.8 / 56.9 / 56.7 | | 4,782 | 5,928 | 6,420 |
 | Basalt pack (#1392: the mixers from their FP8 rows at decode; 2026-12-15) | 60.2 / 60.1 / 60.0 | 142.7 | | | |
+| Basalt pack (#1392: the final and MTP mixers too, the inject matvec in the mixer op) | 61.0 / 61.9 / 61.5 | 143.2 | | | |
 | Basalt pack, `--spec mtp` | 72.4 / 97.6 / 82.1 | 157.8 | | | |
 | Basalt pack, `--spec dflash` (the pack's drafter) | 72.5 / 110.7 / 93.4 | 150.3 | | | |
 | Basalt pack, `--spec dflash --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2` (#413) | 70.1 / 120.5 / 77.3 | 148.4 | | 4,190 | 4,054 |

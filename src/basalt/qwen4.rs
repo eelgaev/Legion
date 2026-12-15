@@ -20,9 +20,10 @@
 //!   (only the last token's row reaches it in a prompt step; decode keeps its MMVQ paths).
 //! - `hc_fp8`: the hyper-connection mixers' down and up matrices as E4M3 rows with one BF16 scale
 //!   per row, their only copy. Read as BF16 (the BF16 checkpoints' form, whose mixer kernels take
-//!   it): code times scale is exact in F32 and is rounded once to BF16. The layers' mixers are
-//!   also read as stored (the codes in place, the scales widened to F32) for one-token steps,
-//!   whose mixer op rebuilds those BF16 values in registers ([`crate::model::qwen4::hc_pack8`]).
+//!   it): code times scale is exact in F32 and is rounded once to BF16. The mixers (the layers',
+//!   the final one, the MTP layer's) are also read as stored (the codes in place, the scales
+//!   widened to F32) for decode and verify steps, whose mixer ops rebuild those BF16 values in
+//!   registers ([`crate::model::qwen4::hc_pack8`]).
 //! - `dense` + `dense.index`: the small tensors (norms, routers, convolutions, the DeltaNet decay
 //!   and gates, the PLE projections), F32 / BF16 / F16 already in the converter's forms (`+ 1`
 //!   norms, `-exp(A_log)`, the GGUF value-head order). Read in place, except where the
@@ -599,11 +600,9 @@ pub fn e4m3_rows_bf16(codes: &[u8], scales: &[u8], cols: usize) -> Vec<u8> {
 }
 
 /// The mixers' FP8 matrices (`hc_fp8`, the model's own: the MTP layer's are skipped) as BF16;
-/// their count. The layers' mixer matrices ([`hc_pack8::takes_name`]) also as their E4M3 codes
-/// in place (`I8`) and their row scales widened to F32 (exact), under [`hc_pack8::names`], for
-/// one-token steps' mixer op (#1392); their count is the second value.
+/// their count. The mixer matrices the FP8 mixer ops read also as stored ([`hc_codes`], #1392);
+/// their count is the second value.
 fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<(usize, usize), String> {
-    use crate::model::qwen4::hc_pack8;
     let Some(h) = meta.get("hc_fp8") else {
         return Ok((0, 0));
     };
@@ -642,24 +641,44 @@ fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<(usize, usiz
             Ok(e4m3_rows_bf16(&c, &s, cols as usize))
         })?;
         n += 1;
-        if hc_pack8::takes_name(name) && cols % 16 == 0 {
-            let (codes_name, scale_name) = hc_pack8::names(name);
-            t.range(&codes_name, types::I8, vec![cols, rows], codes, rows * cols)?;
-            let p = pack.clone();
-            t.computed(&scale_name, types::F32, vec![rows], move || {
-                let s = p.read_at(scales, 2 * rows)?;
-                Ok(s.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .flat_map(|b| {
-                        f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16).to_le_bytes()
-                    })
-                    .collect())
-            })?;
+        if hc_codes(pack, t, name, rows, cols, codes, scales)? {
             n_codes += 1;
         }
     }
     Ok((n, n_codes))
+}
+
+/// The FP8 mixer matrix `name` (`rows` x `cols`, E4M3 codes at the file offset `codes`, BF16
+/// row scales at `scales`) also as stored, for the mixer ops that read it
+/// ([`crate::model::qwen4::hc_pack8`], #1392): the codes in place (`I8`) and the scales widened
+/// to F32 (exact) under [`hc_pack8::names`](crate::model::qwen4::hc_pack8::names), if
+/// [`takes_name`](crate::model::qwen4::hc_pack8::takes_name) and the rows are whole 16-byte
+/// chunks. Whether it mapped them.
+fn hc_codes(
+    pack: &Arc<Pack>,
+    t: &mut Tensors,
+    name: &str,
+    rows: u64,
+    cols: u64,
+    codes: u64,
+    scales: u64,
+) -> Result<bool, String> {
+    use crate::model::qwen4::hc_pack8;
+    if !hc_pack8::takes_name(name) || !cols.is_multiple_of(16) {
+        return Ok(false);
+    }
+    let (codes_name, scale_name) = hc_pack8::names(name);
+    t.range(&codes_name, types::I8, vec![cols, rows], codes, rows * cols)?;
+    let p = pack.clone();
+    t.computed(&scale_name, types::F32, vec![rows], move || {
+        let s = p.read_at(scales, 2 * rows)?;
+        Ok(s.as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16).to_le_bytes())
+            .collect())
+    })?;
+    Ok(true)
 }
 
 /// One layer of `experts.layout`.
