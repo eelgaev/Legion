@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-15-ngram-gather-decode.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads</h3>
+          <p>A locked n-gram table copies a decode step's rows on the engine thread (1.15 ms &rarr; 47 us of idle GPU a step),
+          and verify steps' qkv matmuls take a wide chain: +1.7% at 16 users, +1.2% with MTP, same output.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-15-flash-next-conv-fold.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark</h3>
