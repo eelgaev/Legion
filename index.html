@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-15-mtp-take-in-later.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B MTP: the head's prompt take-in moves past the first token</h3>
+          <p>The MTP head's take-in of earlier prompt chunks (~2.5 us a token) now runs after the first token:
+          MTP prefill on a DGX Spark +1.8% at 8K, +0.9% at 123K, byte-identical outputs.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-15-gdn-bf16-state.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users</h3>
