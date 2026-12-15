@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-15-gdn-bf16-state.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users</h3>
+          <p>Opt-in <code>--gdn-state bf16</code> keeps the recurrent states in BF16 between steps (vLLM's
+          mamba_ssm_cache_dtype idea): half the state traffic, 16 users +8.4% without drafting and +6.7% with MTP.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-15-ngram-gather-decode.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads</h3>
