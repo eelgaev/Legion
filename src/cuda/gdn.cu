@@ -242,6 +242,20 @@ __device__ __forceinline__ void gdn_state_store(const float (&s)[GDN_ROWS_PER_LA
     }
 }
 
+// gdn_state_store, and then (a BF16 state) `s` rounded as stored, so the rows a replaying verify step
+// computes after its commit start from the state the slot now holds: the bits of a separate commit
+// and verify step. F32: the store alone.
+__device__ __forceinline__ void gdn_state_store_round(float (&s)[GDN_ROWS_PER_LANE], const legion_gdn & p,
+                                                      float * state, int64_t off, int lane_in_col) {
+    gdn_state_store(s, p, state, off, lane_in_col);
+    if (p.state_bf16) {
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS_PER_LANE; r++) {
+            s[r] = __bfloat162float(__float2bfloat16_rn(s[r]));
+        }
+    }
+}
+
 // One lane's rows `s` of column `col` of head h_idx of sequence `sequence`, advanced over the
 // first n_tokens tokens of `in` (ROWS: their attention rows to p.rows).
 // T > 0: exactly T tokens (the loop unrolled); T == 0: n_tokens of them.
@@ -523,7 +537,7 @@ __global__ void __launch_bounds__(128, 2) gdn_replay_rows_kernel(const legion_gd
             default: gdn_steps<0, false>(p, r, s, h_idx, sequence, keep, lane_in_col, col); break;
         }
         if (!leave) {
-            gdn_state_store(s, p, p.state_out, state_off, lane_in_col);
+            gdn_state_store_round(s, p, p.state_out, state_off, lane_in_col);
         }
     }
     const int at = leave ? start + keep : 0;
@@ -746,7 +760,7 @@ __global__ void __launch_bounds__(GDN_SMEM_WARPS * 32, GDN_SMEM_MIN_CTAS) gdn_re
             gdn_steps_smem<COLS, false>(p, tok, n, s, rows, lane_in_col, ccol, col);
         }
         if (!leave) {
-            gdn_state_store(s, p, p.state_out, state_off, lane_in_col);
+            gdn_state_store_round(s, p, p.state_out, state_off, lane_in_col);
         }
     }
     const int at = leave ? start + keep : 0;
@@ -928,7 +942,7 @@ __global__ void __launch_bounds__(GDN_FEW_WARPS * 32, GDN_FEW_MIN_CTAS) gdn_repl
             gdn_steps_smem<COLS, false>(p, rt, n, s, rows, lane_in_col, ccol, col);
         }
         if (!leave) {
-            gdn_state_store(s, p, p.state_out, state_off, lane_in_col);
+            gdn_state_store_round(s, p, p.state_out, state_off, lane_in_col);
         }
     }
     const int at = leave ? start + keep : 0;

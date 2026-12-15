@@ -140,8 +140,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// same idea as vLLM's mamba_ssm_cache_dtype set to the model's dtype). BF16 halves the state
     /// bytes a decode or verify step reads and writes per layer and sequence and the state memory
     /// per sequence (saved prefix states too); the kernels still compute in F32 and round the
-    /// state to nearest even when they store it (decode and verify steps per token, prompt steps
-    /// once at their end). Output-moving. Not with tensor parallelism.
+    /// state to nearest even when they store it (once a step: a decode step per token, an MTP
+    /// commit after its kept tokens, a prompt step at its end). Output-moving. Not with tensor parallelism.
     #[arg(long, value_enum, help_heading = HEADING, value_name = "TYPE")]
     gdn_state: Option<GdnState>,
     /// CUDA, gated DeltaNet layers, MTP replay commits: a commit graph per set of runs of slots

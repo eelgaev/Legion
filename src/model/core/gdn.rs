@@ -760,6 +760,9 @@ unsafe fn cpu_gdn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                         cpu_steps(&mut s, n, &r, (h, seq, at.2, seq), kp, scale, None);
                         if !leave {
                             store(state, st, &s);
+                            // The rows go on from the state as stored (a BF16 one rounded): the
+                            // bits of a separate commit and verify step.
+                            load(state, st, &mut s);
                         }
                     }
                     let mut row = |t: usize| rows.add(((seq * a.n_tokens + t) * a.h + h) * n);

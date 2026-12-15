@@ -4441,8 +4441,10 @@ impl LmEngine {
             cfg.tp_per_gpu = true;
         }
         // BF16 delta-rule states (#1375) are measured on one GPU's pool; tensor parallel ranks
-        // keep F32.
-        if cfg.switches.gdn_state_bf16 == Some(true) && (cfg.tp > 1 || cfg.tp_per_gpu) {
+        // (one machine's GPUs or several machines') keep F32.
+        if cfg.switches.gdn_state_bf16 == Some(true)
+            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some())
+        {
             return Err(LoadError::Device(
                 "--gdn-state bf16 is not supported with tensor parallelism".into(),
             ));

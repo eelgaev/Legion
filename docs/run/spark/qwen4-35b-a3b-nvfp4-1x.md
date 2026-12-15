@@ -105,8 +105,9 @@ Any of the commands above plus:
 ```
 
 The DeltaNet layers' recurrent states are kept in BF16 between steps instead of F32 (the same idea as vLLM's
-`mamba_ssm_cache_dtype`, which keeps them in the model's dtype). The kernels still compute in F32: a decode or verify
-step rounds the state to BF16 when it stores it, a prompt step once at its end. A decode step's delta rule reads and
+`mamba_ssm_cache_dtype`, which keeps them in the model's dtype). The kernels still compute in F32 and round the
+state to BF16 when they store it: a decode step per token, an MTP commit after its kept tokens (the verify rows run
+the window in F32 from the stored state), a prompt step once at its end. A decode step's delta rule reads and
 writes half the bytes: at 16 users its kernel time per step went from 8.4 ms to 4.1 ms (55.3 -> 51.0 ms of GPU work a
 step), and the MTP verify steps' from 9.5 to 5.6 ms. The states of the 16 decode and 4 prompt slots take 0.65 GiB
 instead of 1.23 GiB.

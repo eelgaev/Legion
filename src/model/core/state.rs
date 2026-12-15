@@ -1494,8 +1494,9 @@ static GDN_STATE_BF16: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// bf16`, #1375; the same idea as vLLM's `mamba_ssm_cache_dtype`, which keeps the state in the
 /// model's dtype). Half the bytes a decode step reads and writes per layer and sequence. The
 /// kernels widen it to F32, run the same arithmetic and round it to nearest even when they store
-/// it: a decode or verify step rounds per token, a prompt step once at its end (it runs on an F32
-/// copy). Output-moving; off by default (F32, the same bits as before). Mamba-2 and KDA states
+/// it, once per stored state: a decode step after its token, an MTP commit after its kept tokens
+/// (its verify rows run the window in F32 from the stored state, as the commit does), a prompt step
+/// at its end (it runs on an F32 copy). Output-moving; off by default (F32, the same bits as before). Mamba-2 and KDA states
 /// stay F32. Set before the model loads.
 pub fn set_gdn_state_bf16(on: bool) {
     GDN_STATE_BF16.store(on, std::sync::atomic::Ordering::Relaxed);

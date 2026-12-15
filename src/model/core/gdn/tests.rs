@@ -321,6 +321,28 @@ fn run_replay_pad(
     leave: bool,
     real: &[usize],
 ) -> ReplayOut {
+    run_replay_ty(
+        backend,
+        (h, nk, nt, nt2),
+        keep,
+        start,
+        leave,
+        real,
+        types::F32,
+    )
+}
+
+/// [`run_replay_pad`] with the states in `state_ty` (F32, or BF16 for `--gdn-state bf16`): the
+/// states come back widened to F32.
+fn run_replay_ty(
+    backend: &mut Backend,
+    (h, nk, nt, nt2): (i64, i64, i64, i64),
+    keep: &[i32],
+    start: i64,
+    leave: bool,
+    real: &[usize],
+    state_ty: crate::ggml::ffi::ggml_type,
+) -> ReplayOut {
     let ns = keep.len() as i64;
     assert!(real.is_empty() || real.len() == keep.len());
     let live = |s: usize| real.get(s).map_or(nt2 as usize, |&r| r.min(nt2 as usize));
@@ -344,7 +366,16 @@ fn run_replay_pad(
     ];
     let row = replay_row(nk, h);
     let replay = t(&[row, room, ns]);
-    let states = [t(&[S, S, h, ns]), t(&[S, S, h, ns]), t(&[S, S, h, ns])];
+    let st = |ne: &[i64]| data.new_tensor(state_ty, ne);
+    let states = [st(&[S, S, h, ns]), st(&[S, S, h, ns]), st(&[S, S, h, ns])];
+    let bf16 = state_ty == types::BF16;
+    let read = |t: Tensor<'_>| {
+        if bf16 {
+            widen(&get_bf16(t))
+        } else {
+            t.to_f32()
+        }
+    };
     let keep_t = data.new_tensor(types::I32, &[ns]);
     let words_t = data.new_tensor(types::I32, &[ns]);
     let map_t = data.new_tensor(types::I32, &[nt2 * ns]);
@@ -411,9 +442,17 @@ fn run_replay_pad(
         }
     }
     arrive.set_i32(&vec![0; arrive.elements()]);
-    let s0 = scaled(states[0].elements(), 6, 0.1);
-    for s in states {
-        s.set_f32(&s0);
+    let mut s0 = scaled(states[0].elements(), 6, 0.1);
+    if bf16 {
+        let b = bf16_bits(&s0);
+        s0 = widen(&b);
+        for s in states {
+            set_bf16(s, &b);
+        }
+    } else {
+        for s in states {
+            s.set_f32(&s0);
+        }
     }
     keep_t.set_i32(keep);
     let words: Vec<i32> = keep
@@ -465,7 +504,7 @@ fn run_replay_pad(
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     backend.compute(&graph).unwrap();
-    let states = st_ref.to_f32();
+    let states = read(st_ref);
     let per = (S * S * h) as usize;
     let mut left = states.clone();
     for s in (0..ns as usize).filter(|&s| leaves(s)) {
@@ -483,8 +522,8 @@ fn run_replay_pad(
         rows,
         states,
         fused_rows: fused.to_f32(),
-        fused_states: st_fused.to_f32(),
-        flushed: st_flush.to_f32(),
+        fused_states: read(st_fused),
+        flushed: read(st_flush),
         packed: replay.to_f32(),
         stored,
         arrive: arrive.to_i32(),
@@ -1064,10 +1103,12 @@ fn run_bf16(backend: &mut Backend, c: Case) -> Bf16Out {
             .collect::<Vec<_>>(),
     );
     let s0 = bf16_bits(&scaled(rows_b.elements(), 6, 0.1));
-    for b in [rows_b, commit_b, dec_b] {
+    // The decode copies are in the graph (allocated) for one token only.
+    let used = if nt == 1 { 3 } else { 2 };
+    for b in [rows_b, commit_b, dec_b].into_iter().take(used) {
         set_bf16(b, &s0);
     }
-    for x in [rows_f, commit_f, dec_f] {
+    for x in [rows_f, commit_f, dec_f].into_iter().take(used) {
         x.set_f32(&widen(&s0));
     }
     backend.compute(&graph).unwrap();
@@ -1111,6 +1152,33 @@ fn cpu_bf16_state_is_the_f32_op_rounded() {
     check_bf16(&mut backend, cases(4, 2));
 }
 
+/// With a BF16 state the fused verify is still the commit (rounded as stored) and then the rows
+/// from that stored state, bit for bit, and the deferred commit on its own gives the same state.
+#[test]
+fn cpu_bf16_rows_replay_is_commit_then_rows() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    for keep in SLOT_KEEPS {
+        for nt2 in [1, 4] {
+            let o = run_replay_ty(
+                &mut backend,
+                (4, 2, 9, nt2),
+                keep,
+                0,
+                false,
+                &[],
+                types::BF16,
+            );
+            let same = |a: &[f32], b: &[f32]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            };
+            assert!(same(&o.fused_rows, &o.rows), "{keep:?} x {nt2}: rows");
+            assert!(same(&o.fused_states, &o.states), "{keep:?} x {nt2}: states");
+            assert!(same(&o.flushed, &o.states), "{keep:?} x {nt2}: flush");
+        }
+    }
+}
+
 #[test]
 fn bf16_states_fit_and_f32_state_widens_them() {
     let ctx = Context::new(32, 0);
@@ -1142,4 +1210,28 @@ fn cuda_bf16_state_is_the_f32_op_rounded() {
         );
     }
     set_decode_variant(-1);
+}
+
+/// [`cpu_bf16_rows_replay_is_commit_then_rows`] on the GPU, over the replay kernel variants.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_bf16_rows_replay_is_commit_then_rows() {
+    let mut gpu = gpu();
+    for warps in [0, 1, 2, 4] {
+        force_warps(warps);
+        for (h, nk) in [(48, 16), (4, 2)] {
+            for keep in SLOT_KEEPS {
+                for nt2 in [1, 4, 9] {
+                    let o =
+                        run_replay_ty(&mut gpu, (h, nk, 9, nt2), keep, 0, false, &[], types::BF16);
+                    let at = format!("warps {warps}, {h} heads, keep {keep:?} x {nt2}");
+                    assert!(same_bits(&o.fused_rows, &o.rows), "{at}: rows");
+                    assert!(same_bits(&o.fused_states, &o.states), "{at}: states");
+                    assert!(same_bits(&o.flushed, &o.states), "{at}: flush");
+                }
+            }
+        }
+    }
+    force_warps(0);
 }
