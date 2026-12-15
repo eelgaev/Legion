@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B NVFP4: decode experts at 2-8 users on BF16 activations (opt-in) · Legion</title>
+  <meta name="description" content="--nvfp4-mm experts runs the routed experts of 2-8-token steps on Legion's grouped W4A16 kernels: closer to the BF16-activation reference (KL -16%, top-1 95.8 to 96.4%), same decode speed on one DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B NVFP4: decode experts at 2-8 users on BF16 activations (opt-in) · Legion">
+  <meta property="og:description" content="--nvfp4-mm experts runs the routed experts of 2-8-token steps on Legion's grouped W4A16 kernels: closer to the BF16-activation reference (KL -16%, top-1 95.8 to 96.4%), same decode speed on one DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B NVFP4: decode experts at 2-8 users on BF16 activations (opt-in)</h1>
+      <p class="lede">With 2-8 users decoding (or a short MTP verify step), Legion runs an NVFP4 model's routed
+      experts on ggml's MMVQ, which quantizes the activations to Q8_1 first. Prefill and steps of 9+ tokens already
+      use Legion's grouped W4A16 kernels (BF16 activations). <code>--nvfp4-mm experts</code> now sends the 2-8-token
+      expert steps to those W4A16 kernels too. On one DGX Spark with Qwen4-35B-A3B NVFP4 the output gets measurably
+      closer to the BF16-activation reference, and decode speed doesn't change. The default stays as it was.</p>
+
+      <h2>How to turn it on</h2>
+      <p><code>legion serve ... --nvfp4-mm experts</code>. This needs CUDA with compute capability 8.0 or newer and
+      NVFP4 routed experts. Steps of one token keep the MMVQ-order one-token kernel, and dense NVFP4 matmuls keep
+      <code>auto</code>'s choice. Greedy text can differ from the default wherever a step has 2-8 tokens.</p>
+
+      <h2>What it does</h2>
+      <p>The grouped kernel groups a step's (token, expert) pairs by expert on the device and reads each used
+      expert's weights once. It decodes E2M1 values times their UE4M3 block scales to BF16 in registers and
+      multiplies them by BF16 activations on the tensor cores, with F32 sums. That's the same design as Marlin's W4A16
+      grouped GEMM (IST-DASLab, Apache-2.0). Legion's kernel (<code>nvfp4_mvs</code>) was already doing this for 9+
+      tokens. The gate and up projections and the SwiGLU run as one launch, and the down projection reuses its
+      routing plan.</p>
+
+      <h2>Quality</h2>
+      <p>I ran a teacher-forced test over 43 documents (prose, code, docs, changelogs, forum threads), cut to about 1.1K
+      tokens each, scoring the last 512 tokens of each one (22,016 positions, top 100 log probabilities). Both arms
+      read the prompt in 8-token steps, so every scored position comes from an 8-row step, like a decode step at 8
+      users. The reference is the default server reading the same documents in its normal prompt steps (W4A16
+      everywhere).</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4 (RadixArk), one DGX Spark</h3>
+        <p class="note">KL to the reference (lower is better), mean over 22,016 positions; before = default (MMVQ, Q8_1
+        activations), after = <code>--nvfp4-mm experts</code>.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">KL<small>all docs</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>0.0148</span></div>
+              <div class="b after"><i style="width:83%"></i><span>0.0123 (-16%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">KL<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>0.0315</span></div>
+              <div class="b after"><i style="width:84%"></i><span>0.0265</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">KL<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:26%"></i><span>0.0081</span></div>
+              <div class="b after"><i style="width:21%"></i><span>0.0066</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Paired over the same documents, the difference is -0.0024 (95% bootstrap CI -0.0033 to -0.0016), and top-1
+      agreement with the reference goes from 95.75% to 96.39%. Perplexity is the same within noise (3.521 vs 3.525,
+      reference 3.525).</p>
+
+      <h2>Speed</h2>
+      <p>I ran two servers per side, alternating (ABBA), with the docs command plus <code>--ngram-ram all</code>,
+      decoding 256-token essays. Without drafting: 4 users 114.4 vs 114.6 tok/s, 16 users 271.3 vs 271.1, one user
+      38.9 vs 38.9 (same text, since one-token steps don't change). With <code>--spec mtp</code>: 4 users 148.8 vs
+      148.9, 16 users 316.0 vs 314.8, one user 68.8 vs 69.2. Prefill (1,972 tokens) is 4,500-4,600 tok/s in both arms.
+      At 4 users the routed experts are already close to the GB10's stream rate on either path: in the kernel bench
+      the W4A16 kernel is 2-4% faster than MMVQ at 4 tokens (12% at 8 tokens with shared experts), and a plain read
+      of the same bytes is only another 8-10% faster. So there's no speed lever here, just the numerics.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -38,6 +38,19 @@ pub struct Nvfp4MvBenchArgs {
     /// records come after them).
     #[arg(long, default_value_t = 48)]
     routing_layers: usize,
+    /// The experts' shape and routing: values per row of gate and up (the down's rows), and
+    /// their rows. Qwen3.8-Flash-Next's by default; Qwen4-35B-A3B: 2048 / 512 / 256 / 8.
+    #[arg(long, default_value_t = 2560)]
+    k: usize,
+    /// See --k.
+    #[arg(long, default_value_t = 640)]
+    m: usize,
+    /// Experts of a layer (see --k).
+    #[arg(long, default_value_t = 512)]
+    experts: usize,
+    /// Experts per token (see --k).
+    #[arg(long, default_value_t = 10)]
+    used: usize,
     /// Dense weights instead of the expert FFN: `K:M` shapes, comma separated (Gemma 4 31B's
     /// `5376:8192,5376:4096,8192:5376,5376:21504,21504:5376`), each times every --tokens in the
     /// mv kernel's variants, checked against the default kernel's bits.
@@ -141,12 +154,14 @@ pub fn run(args: Nvfp4MvBenchArgs) -> anyhow::Result<()> {
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let defaults = Config::default();
     let routing = match &args.routing {
-        Some(p) => {
-            bench::recorded_routings(&std::fs::read(p)?, args.routing_layers, defaults.n_used)
-        }
+        Some(p) => bench::recorded_routings(&std::fs::read(p)?, args.routing_layers, args.used),
         None => Vec::new(),
     };
     let cfg = Config {
+        k: args.k,
+        m: args.m,
+        n_expert: args.experts,
+        n_used: args.used,
         toks: args.tokens,
         pools: args.pools,
         rounds: args.rounds,
