@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-15-pack-glue.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B: fewer BF16 conversions in the prompt</h3>
+          <p>Producers write the BF16 inputs of the prompt's BF16 matmuls themselves: same bits, 11 ms less GPU
+          time per 8K prompt, +0.3-1% prefill on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-15-gdn-pipe.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B: the prompt DeltaNet kernel splits in two</h3>

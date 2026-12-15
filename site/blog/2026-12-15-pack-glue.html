@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B: fewer BF16 conversions in the prompt · Legion</title>
+  <meta name="description" content="On a Basalt pack, the producers of the BF16 inputs write them directly: same bits, 11 ms less GPU time per 8K prompt.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B: fewer BF16 conversions in the prompt · Legion">
+  <meta property="og:description" content="On a Basalt pack, the producers of the BF16 inputs write them directly: same bits, 11 ms less GPU time per 8K prompt.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B: fewer BF16 conversions in the prompt</h1>
+      <p class="lede">A per-kernel profile of an 8K prompt on a Basalt pack showed 13 ms in ggml's F32-to-BF16
+      conversions: the BF16 matmuls each converted their F32 input on their own. Legion now has the producer of
+      each such input write it as BF16 itself. The bits are the same, the conversions drop to 0.4 ms, and
+      prefill on one DGX Spark goes up 0.3-1%.</p>
+
+      <h2>Where the conversions were</h2>
+      <p>On a GB10, ggml runs a BF16 weight's matmul of a prompt step on cuBLAS. It first rounds the F32
+      activations to BF16, and it does this for every matmul, even when two read the same input. In
+      Qwen4-35B-A3B that happened in three places:</p>
+      <ul>
+        <li>The sparse-attention indexer's <code>q_proj</code> and <code>k_proj</code> both converted the
+        layer input, about 0.2 ms each per 4,096-token step. Now both read one shared BF16 cast. Because that
+        input is the hyper-connection mix, the mix kernel writes the cast directly.</li>
+        <li>The first layer's mixer, and the one after the per-layer embedding, normalize the four 2,048-wide
+        streams with <code>hc_norm</code>. The down matmul then converted all 8,192 values a token, about
+        0.86 ms per step. <code>hc_norm</code> now writes the BF16 copy in the same pass, as the later
+        layers' combine-and-norm already did.</li>
+        <li>The n-gram embedding's BF16 key and value projections share one cast.</li>
+      </ul>
+      <p>ggml-cuda rounds to BF16 the same way the casts do (<code>__float2bfloat16</code>), and it hands
+      cuBLAS a BF16 input unchanged. So every GEMM gets the same operands, and the chats and long-prompt
+      answers keep their hashes. A teacher-forced pass over 22,016 positions also gives logprobs identical to
+      the previous build's.</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Basalt pack, one DGX Spark</h3>
+        <p class="note">Prefill tok/s, before vs after this change (before: the mean of two runs, after: the mean of
+        two runs; union rows from one run each). GPU time per 8K prompt: 1,230 ms → 1,220 ms. Decode
+        unchanged.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>docs flags</small></div>
+            <div class="track">
+              <div class="b"><i style="width:86%"></i><span>6,211</span></div>
+              <div class="b after"><i style="width:87%"></i><span>6,249 (+0.6%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>docs flags</small></div>
+            <div class="track">
+              <div class="b"><i style="width:96%"></i><span>6,912</span></div>
+              <div class="b after"><i style="width:97%"></i><span>6,980 (+1.0%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>docs flags</small></div>
+            <div class="track">
+              <div class="b"><i style="width:89%"></i><span>6,398</span></div>
+              <div class="b after"><i style="width:89%"></i><span>6,419 (+0.3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K<small>union + fold-min 1</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95%"></i><span>6,870</span></div>
+              <div class="b after"><i style="width:96%"></i><span>6,919 (+0.7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>union + fold-min 1</small></div>
+            <div class="track">
+              <div class="b"><i style="width:98%"></i><span>7,029</span></div>
+              <div class="b after"><i style="width:99%"></i><span>7,097 (+1.0%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <h2>The router: no win</h2>
+      <p>The MoE router is 21 ms of cuBLAS TF32 GEMM per 8K prompt. Basalt's router costs less because it
+      computes its product from BF16 activations. Legion's opt-in <code>--legion-router</code> kernel was slower
+      than cuBLAS at this 2,048 x 256 shape on the GB10, because its 128 x 128 tiles gave only 64 blocks for the
+      48 SMs. It now picks 64 x 64 tiles there: 0.21 ms per call instead of 0.25 ms, against 0.24 ms for cuBLAS.
+      The bits do not change. A Basalt-style variant that rounds the activations to BF16 once was no faster end
+      to end, and teacher-forced KL showed no difference, so it was not kept. Neither router option changes
+      prefill speed in a measurable way.</p>
+
+      <h2>Credit</h2>
+      <p>The per-op comparison is against <a href="https://github.com/jesdga95/basalt">Basalt</a> v0.7.3 (MIT).
+      Basalt avoids these conversions by keeping BF16 copies of the activations its BF16 GEMMs read.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

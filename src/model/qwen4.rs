@@ -1086,7 +1086,20 @@ impl Model {
             } else {
                 ctx.cont(x)
             };
-            let (xn, inj) = hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps);
+            // sm_80+, a BF16 down matrix (the NVFP4 checkpoints, Basalt packs), 128+ tokens: the
+            // norm also writes xn as BF16, which ggml's cuBLAS GEMM of the down matrix reads as
+            // it is instead of converting the F32 xn itself (#1392: the first layer's mixer and
+            // the one after the PLE, ~0.9 ms a 4,096-token step each on a GB10). The same bits,
+            // as `hc_post_norm` hands the later mixers' down matmul its BF16 xn (#469).
+            let down = w("down")?;
+            let xnb = hc_norm::xnb_fits(down, n);
+            let (xn, inj, xnb) =
+                hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps, xnb);
+            if let Some(xnb) = xnb {
+                let lo = ctx.mul_mat(down, xnb);
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, Some(inj)));
+            }
             (xn, Some(inj))
         } else {
             // 1-8 tokens on a GB10 or an RTX 40, Q8_0 mixer weights: Legion's matvecs, ggml's
@@ -1930,8 +1943,16 @@ impl Model {
         let hc_dim = hc * e;
         let emb = pass.ple.expect("per-layer embedding input");
 
-        let key = ctx.mul_mat(self.lw(il, "ple_key.weight")?, emb);
-        let value = ctx.mul_mat(self.lw(il, "ple_value.weight")?, emb);
+        // BF16 key and value (a Basalt pack's) from one BF16 cast of the n-gram rows, not one
+        // conversion inside each matmul: the same bits (`share_bf16`, #1392).
+        let names = ["ple_key.weight", "ple_value.weight"];
+        self.share_bf16(ctx, tap.on, il, &names, emb);
+        let mm = |w: Tensor<'a>| match crate::model::core::bf16_cast_joined(ctx, w, emb) {
+            Some(b) => ctx.mul_mat(w, b),
+            None => ctx.mul_mat(w, emb),
+        };
+        let key = mm(self.lw(il, names[0])?);
+        let value = mm(self.lw(il, names[1])?);
         // Marked: the chain's nodes become the PLE ops once the graph is allocated as built.
         let mark = self.ple_ops(pass, il, res, key, value)?;
         let named = |t: Tensor<'a>, name: &str| if mark { t.named(name) } else { t };
@@ -2480,6 +2501,12 @@ impl Model {
         };
         let (ctx, n) = (pass.ctx, pass.n);
         let d = q.head_dim;
+        // Both BF16 indexer projections (a Basalt pack's) from one BF16 cast of h (#1392), not a
+        // conversion of h inside each matmul (two a layer, ~0.2 ms each at 4,096 tokens on a
+        // GB10); the same bits (`share_bf16`). Where h is the hyper-connection mix, the mix
+        // writes the cast itself (node fusion's mix cast).
+        let names = ["indexer.k_proj.weight", "indexer.q_proj.weight"];
+        self.share_bf16(ctx, pass.tap.on, il, &names, h);
         self.qsa_raw_keys(pass, il, h)?;
         let qi = qsa_mm(ctx, self.lw(il, "indexer.q_proj.weight")?, h);
         let qi = ctx.reshape_3d(qi, d, q.n_head, n);
