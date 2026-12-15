@@ -799,6 +799,21 @@ mod launch {
     /// [`AHEAD_CONV_KERNEL`] on whole heads (nothing else reads those rows), or with `a.pipe`
     /// (its scratch, flags zeroed) [`PIPE_KERNEL`] over all SMs where they leave at least
     /// [`PIPE_MIN_PRODUCERS`] producers. Returns which ran.
+    /// Whether the current device would run [`PIPE_KERNEL`] for `h` value and `h_k` key heads
+    /// ([`run`]'s gate, given the node's scratch and aligned taps): at least
+    /// [`PIPE_MIN_PRODUCERS`] SMs past the heads, its shared memory opted in and the grid
+    /// co-resident under a cooperative launch. The GPU tests skip pipe-only cases elsewhere.
+    #[cfg(test)]
+    pub(super) fn pipe_runs(h: i64, h_k: i64) -> bool {
+        let Ok((dev, sms)) = device() else {
+            return false;
+        };
+        let ctas = h + (sms - h).min(4 * h_k);
+        h + PIPE_MIN_PRODUCERS <= sms
+            && opt_in(dev, Schedule::WideTwo, PIPE_KERNEL)
+            && ctas <= pipe_resident(dev, sms)
+    }
+
     pub(super) fn run(
         a: &mut Args,
         stream: *mut c_void,
