@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-15-hc-down-longer-reads.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B: the mixer's down matmul reads its streams in longer pieces</h3>
+          <p>The hyper-connection down GEMM of prompt steps fetches each token's streams 128 bytes at a time instead
+          of 64: same bits, 0.88x GEMM time, +1-2% prefill on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-14-qsa-indexer-rows.html">
           <p class="post-meta">2026-12-14</p>
           <h3>Qwen4-35B-A3B: the indexer stops writing its scores</h3>

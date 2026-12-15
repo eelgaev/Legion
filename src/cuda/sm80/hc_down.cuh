@@ -2,15 +2,18 @@
 // streams (cp.async staging, ldmatrix, m16n8k16 BF16 products with F32 sums).
 // - one CTA of 16 warps per 32 * NT tokens and all HM rows (HD_M or HD_M2): warp w takes rows
 //   (w % 4) * HM / 4 and tokens (w / 4) * 8 * NT;
-// - the weights' rows, the streams' token rows (rows past n repeat the last token's, never
-//   stored) and gamma go through HD_STAGES shared-memory stages of HD_BK k values (64-byte
-//   rows, 16-byte chunks swizzled by hd_swz);
+// - a k step is WW * HD_BK k values, one __syncthreads (#1392: WW 2 halves them); the weights'
+//   rows with gamma go through SW shared-memory stages of a k step (WW * 64-byte rows, 16-byte
+//   chunks swizzled by hd_swz_x), fetched SW - 1 steps ahead;
+// - the streams' token rows (rows past n repeat the last token's, never stored) go through SX
+//   stages of XW k steps, one stage every XW k steps, fetched SX - 1 stages ahead
+//   (#1392): XW * WW * 64 contiguous bytes of each token row at a time (hd_swz_x);
 // - B fragments rebuilt after ldmatrix as hc_post_norm_b16_kernel makes xnb:
 //   __floats2bfloat162_rn(__fmul_rn(__fmul_rn(v, scale), g)) per value;
 // - every output is one chain of m16n8k16 over k = 0, 16, 32, ... from a zero sum.
 //
 // Not a standalone header: hc_down.cu includes it inside its anonymous namespace, after
-// legion_hc_down, the HD_* constants, hd_smem and hd_swz. The kernel body is built only where
+// legion_hc_down, the HD_* constants, hd_smem, hd_swz and hd_swz_x. The kernel body is built only where
 // __CUDA_ARCH__ >= 800 and traps elsewhere; hc_down.rs checks at run time that this binary has
 // it (cudaFuncGetAttributes' binaryVersion).
 
@@ -59,51 +62,63 @@ __device__ __forceinline__ uint32_t hd_rebuild(uint32_t v, float s, float2 g) {
 }
 #endif
 
-// Grid ceil(n / (32 * NT)), HD_THREADS threads, hd_smem(NT, HM) bytes of dynamic shared memory.
-// m == HM, k a multiple of HD_BK, e a multiple of HD_BK dividing k.
-template <int NT, int HM = HD_M>
+// Grid ceil(n / (32 * NT)), HD_THREADS threads, hd_smem(NT, HM, SW, SX, XW, WW) bytes of dynamic
+// shared memory. A k step is WW * HD_BK values (one __syncthreads each); m == HM, k a multiple of
+// XW k steps, e a multiple of a k step dividing k. SW, SX, XW and WW change only when and how
+// each stage's bytes arrive, never the products or their order: every (NT, SW, SX, XW, WW)
+// gives the same bits.
+template <int NT, int HM = HD_M, int SW = HD_STAGES, int SX = HD_STAGES, int XW = 1, int WW = 1>
 __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_down p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int CPR = HD_BK / 8;               // 16-byte chunks a row (4: hd_swz's rows)
     constexpr int MI = HM / 64;                  // 16-row tiles of a warp (HM / 4 rows)
     constexpr int NC = 32 * NT;                  // tokens of the CTA
-    constexpr int A_CH = HM * CPR;               // the weights' chunks a stage
-    constexpr int B_CH = NC * CPR;               // the streams' chunks a stage
-    constexpr int G_CH = HD_BK / 4;              // gamma's chunks a stage
-    constexpr int STAGE = A_CH + B_CH + G_CH;    // 16-byte chunks a stage
+    constexpr int WC = CPR * WW;                 // 16-byte chunks of a k step's row
+    constexpr int A_CH = HM * WC;                // the weights' chunks a stage
+    constexpr int B_CH = NC * WC * XW;           // the streams' chunks a stage
+    constexpr int G_CH = HD_BK * WW / 4;         // gamma's chunks a stage
+    constexpr int W_STAGE = A_CH + G_CH;         // 16-byte chunks of a weights stage
     static_assert(HM % 64 == 0 && CPR == 4, "tile");
+    static_assert(SW >= 2 && SX >= 2 && XW >= 1 && (SX - 1) * XW >= SW - 1, "rings");
     extern __shared__ __align__(16) uint4 hd_sm[];
     const int t = threadIdx.x, lane = t % 32, warp = t / 32;
     const int wm = warp % 4, wn = warp / 4;
     const int g = lane / 4, q = lane % 4;
     const int n0 = blockIdx.x * NC;
-    const int nk = p.k / HD_BK;
-    const int steps = p.e / HD_BK;  // stages a stream
+    const int nk = p.k / (HD_BK * WW);
+    const int nx = nk / XW;                // streams stages
+    const int steps = p.e / (HD_BK * WW);  // k steps a stream
+    uint4 * const w_ring = hd_sm;                 // SW weights stages (rows, then gamma)
+    uint4 * const x_ring = hd_sm + SW * W_STAGE;  // SX streams stages
 
-    auto load = [&](int stage, int kt) {
-        uint4 * ws = hd_sm + stage * STAGE;
-        uint4 * xs = ws + A_CH;
-        uint4 * gs = xs + B_CH;
-        const int64_t k0 = (int64_t) kt * HD_BK;
+    auto load_w = [&](int kt) {
+        uint4 * ws = w_ring + (kt % SW) * W_STAGE;
+        uint4 * gs = ws + A_CH;
+        const int64_t k0 = (int64_t) kt * HD_BK * WW;
 #pragma unroll
         for (int i = 0; i < (A_CH + HD_THREADS - 1) / HD_THREADS; i++) {
             const int u = t + i * HD_THREADS;
             if (u < A_CH) {
-                const int r = u / CPR, c = u % CPR;
-                hd_cp16(ws + hd_swz(r, c), p.w + r * p.w_ld + k0 + c * 8);
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < (B_CH + HD_THREADS - 1) / HD_THREADS; i++) {
-            const int u = t + i * HD_THREADS;
-            if (u < B_CH) {
-                const int r = u / CPR, c = u % CPR;
-                const int64_t tok = min(n0 + r, p.n - 1);
-                hd_cp16(xs + hd_swz(r, c), p.x + tok * p.x_ld + k0 + c * 8);
+                const int r = u / WC, c = u % WC;
+                hd_cp16(ws + hd_swz_x<WW>(r, c), p.w + r * p.w_ld + k0 + c * 8);
             }
         }
         if (t < G_CH) {
             hd_cp16(gs + t, p.g + k0 + t * 4);
+        }
+    };
+    // Streams stage xt: k values xt * XW * HD_BK and on.
+    auto load_x = [&](int xt) {
+        uint4 * xs = x_ring + (xt % SX) * B_CH;
+        const int64_t k0 = (int64_t) xt * XW * HD_BK * WW;
+#pragma unroll
+        for (int i = 0; i < (B_CH + HD_THREADS - 1) / HD_THREADS; i++) {
+            const int u = t + i * HD_THREADS;
+            if (u < B_CH) {
+                const int r = u / (WC * XW), c = u % (WC * XW);
+                const int64_t tok = min(n0 + r, p.n - 1);
+                hd_cp16(xs + hd_swz_x<XW * WW>(r, c), p.x + tok * p.x_ld + k0 + c * 8);
+            }
         }
     };
 
@@ -122,11 +137,26 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
     // stage's k values belong to.
     float scl[NT];
 
+    // Commit groups: first one of streams stages 0 .. SX - 2, then two a k step, the weights'
+    // then the streams': step j's hold weights stage j + SW - 1 and, when j is a multiple of XW,
+    // streams stage j / XW + SX - 1 (else none). The prologue's are steps -SW + 1 .. -1.
+    // cp.async.wait_group N leaves only the N newest groups pending. At step kt weights stage
+    // kt's group has 2 SW - 3 newer ones; the streams stage step kt reads came from step
+    // (kt / XW - SX + 1) * XW, before step kt - SW + 1 when (SX - 1) * XW > SW - 1 (an older
+    // group), else from the same step (the next group: 2 SW - 4 newer ones). So the streams
+    // stages after step kt's stay in flight while it computes.
+    constexpr int PENDING = (SX - 1) * XW > SW - 1 ? 2 * SW - 3 : 2 * SW - 4;
+#pragma unroll 1
+    for (int j = 0; j < SX - 1 && j < nx; j++) {
+        load_x(j);
+    }
+    hd_commit();
 #pragma unroll
-    for (int s = 0; s < HD_STAGES - 1; s++) {
+    for (int s = 0; s < SW - 1; s++) {
         if (s < nk) {
-            load(s, s);
+            load_w(s);
         }
+        hd_commit();
         hd_commit();
     }
     for (int kt = 0; kt < nk; kt++) {
@@ -138,18 +168,24 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
                 scl[j] = p.sc[tok * p.sc_ld + h];
             }
         }
-        hd_wait<HD_STAGES - 2>();
+        hd_wait<PENDING>();
         __syncthreads();
-        // The stage read in the step before is free for the step HD_STAGES - 1 ahead.
-        if (kt + HD_STAGES - 1 < nk) {
-            load((kt + HD_STAGES - 1) % HD_STAGES, kt + HD_STAGES - 1);
+        // The stages read in the steps before are free for the weights stage SW - 1 steps
+        // ahead and the streams stage SX - 1 stages ahead.
+        if (kt + SW - 1 < nk) {
+            load_w(kt + SW - 1);
         }
         hd_commit();
-        const uint4 * ws = hd_sm + (kt % HD_STAGES) * STAGE;
-        const uint4 * xs = ws + A_CH;
-        const float2 * gs = reinterpret_cast<const float2 *>(xs + B_CH);
+        if (kt % XW == 0 && kt / XW + SX - 1 < nx) {
+            load_x(kt / XW + SX - 1);
+        }
+        hd_commit();
+        const uint4 * ws = w_ring + (kt % SW) * W_STAGE;
+        const uint4 * xs = x_ring + ((kt / XW) % SX) * B_CH;
+        const int xc = (kt % XW) * WC;  // the step's first chunk in a streams row
+        const float2 * gs = reinterpret_cast<const float2 *>(ws + A_CH);
 #pragma unroll
-        for (int kk = 0; kk < HD_BK / 16; kk++) {
+        for (int kk = 0; kk < HD_BK * WW / 16; kk++) {
             // gamma at the lane's k values: kk * 16 + 2q, + 1 (b[.][0]) and + 8, + 9 (b[.][1])
             const float2 g0 = gs[kk * 8 + q];
             const float2 g1 = gs[kk * 8 + 4 + q];
@@ -158,7 +194,7 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
             for (int j = 0; j + 1 < NT; j += 2) {
                 uint32_t r4[4];
                 const int r = wn * 8 * NT + j * 8 + (lane / 16) * 8 + lane % 8;
-                hd_ldsm_x4(r4, xs + hd_swz(r, kk * 2 + (lane / 8) % 2));
+                hd_ldsm_x4(r4, xs + hd_swz_x<XW * WW>(r, xc + kk * 2 + (lane / 8) % 2));
                 b[j][0] = r4[0];
                 b[j][1] = r4[1];
                 b[j + 1][0] = r4[2];
@@ -167,7 +203,7 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
             if constexpr (NT % 2 == 1) {
                 uint32_t r2[2];
                 const int r = wn * 8 * NT + (NT - 1) * 8 + lane % 8;
-                hd_ldsm_x2(r2, xs + hd_swz(r, kk * 2 + (lane / 8) % 2));
+                hd_ldsm_x2(r2, xs + hd_swz_x<XW * WW>(r, xc + kk * 2 + (lane / 8) % 2));
                 b[NT - 1][0] = r2[0];
                 b[NT - 1][1] = r2[1];
             }
@@ -181,7 +217,7 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
             for (int i = 0; i < MI; i++) {
                 uint32_t a[4];
                 const int r = wm * (HM / 4) + i * 16 + lane % 16;
-                hd_ldsm_x4(a, ws + hd_swz(r, kk * 2 + lane / 16));
+                hd_ldsm_x4(a, ws + hd_swz_x<WW>(r, kk * 2 + lane / 16));
 #pragma unroll
                 for (int j = 0; j < NT; j++) {
                     hd_mma(acc[i][j], a, b[j][0], b[j][1]);

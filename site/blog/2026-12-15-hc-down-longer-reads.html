@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B: the mixer's down matmul reads its streams in longer pieces · Legion</title>
+  <meta name="description" content="The hyper-connection down matmul of prompt steps fetches each token's streams 128 bytes at a time instead of 64: same bits, about 12% less GEMM time, +1-2% prefill on one DGX Spark.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B: the mixer's down matmul reads its streams in longer pieces · Legion">
+  <meta property="og:description" content="The hyper-connection down matmul of prompt steps fetches each token's streams 128 bytes at a time instead of 64: same bits, about 12% less GEMM time, +1-2% prefill on one DGX Spark.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B: the mixer's down matmul reads its streams in longer pieces</h1>
+      <p class="lede">In a prompt step, each hyper-connection mixer multiplies the normed streams (8,192 values a token on
+      Qwen4-35B-A3B) by its 256-row down matrix. Legion's kernel rebuilds the normed values from the BF16 streams as it
+      goes, so the norm never writes them. It used to fetch each token's streams 64 bytes at a time, one 32-value k step
+      per shared-memory stage. Now the streams come in stages of two k steps (128 contiguous bytes a token row), three
+      of them in flight, while the weights keep their own ring of one-step stages. Same products in the same order, so
+      the same bits; nothing to turn on.</p>
+      <div class="stats">
+        <div class="stat"><b>77 → 68 ms</b><span>the down GEMM's GPU time in an 8K prompt (156 calls, 0.88x)</span></div>
+        <div class="stat"><b>+0.7 to +1.1%</b><span>prefill with the docs' prefill flags; +1.9 to +2.2% with union attention and <code>--prompt-fold-min 1</code></span></div>
+        <div class="stat"><b>0</b><span>output bits changed: chats and the long 8K / 32K answers hash as before</span></div>
+      </div>
+      <h2>Why this one</h2>
+      <p>Next to Basalt v0.7.3 on the same pack and the same DGX Spark, the down step was one of the bigger single
+      gaps: about 78 ms of an 8K prompt here against 43 ms for Basalt, which quantizes the normed streams to FP8 in
+      its read kernel and runs the product on FP8 tensor cores (its <code>hc_read_kernel</code> and
+      <code>fp8_a8_tma_mma_kernel</code>; Basalt is MIT, by jesdga95 and contributors). That moves output, so this
+      change stays on Legion's exact BF16 path and only changes how the operands arrive.</p>
+      <h2>What changed</h2>
+      <ul>
+        <li>The weights (from L2: every CTA reads the same 4 MiB) and the streams (from DRAM) now have separate
+        shared-memory rings, so their stage widths and depths can differ.</li>
+        <li>The default reads streams stages of two k steps, three deep. A deeper ring of one-step stages bought
+        nothing, and four-step stages were slower, so the gain is the longer contiguous reads, not more of them in
+        flight.</li>
+        <li>In the bench the GEMM alone takes 0.87x the time at 4,096 tokens and 0.85x at 8,192.</li>
+        <li><code>legion hc-down-bench</code> takes <code>--e</code> and <code>--rank</code> and times and checks every
+        pipeline and token tile; <code>--check</code> found no differing value against the previous kernel, the norm's
+        BF16 values or cuBLAS.</li>
+      </ul>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4 (Basalt pack), one DGX Spark, the docs' prefill flags</h3>
+        <p class="note">prefill tok/s, one request each, mean of two runs per side.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,253 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:87.9%"></i><span>6,073</span></div>
+              <div class="b after"><i style="width:88.5%"></i><span>6,113 (+0.7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,730 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:96.9%"></i><span>6,697</span></div>
+              <div class="b after"><i style="width:97.8%"></i><span>6,756 (+0.9%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>122,966 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:89.9%"></i><span>6,213</span></div>
+              <div class="b after"><i style="width:90.9%"></i><span>6,278 (+1.0%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <figure class="chart">
+        <h3>The same, plus <code>--qsa-attn-half union --prompt-fold-min 1</code></h3>
+        <p class="note">prefill tok/s, one request each, one run per side.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,253 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:96.0%"></i><span>6,631</span></div>
+              <div class="b after"><i style="width:97.8%"></i><span>6,757 (+1.9%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,730 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:97.8%"></i><span>6,759</span></div>
+              <div class="b after"><i style="width:100.0%"></i><span>6,909 (+2.2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>122,966 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:90.8%"></i><span>6,271</span></div>
+              <div class="b after"><i style="width:92.5%"></i><span>6,391 (+1.9%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>A small step: the down GEMM is about 6% of an 8K prompt's GPU time. Decode doesn't take this path (it runs
+      from 2,048-token steps up) and stays at 56 tok/s. Qwen3.8-Flash-Next's mixer (rank 320) uses the same kernel
+      with <code>--hc-bf16</code>: 0.92x GEMM time there in the same bench.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>
