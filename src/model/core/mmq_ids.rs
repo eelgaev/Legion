@@ -1,5 +1,5 @@
 //! Expert-grid matmuls with ggml's MMQ bits (#836): `mul_mat_id` of Q4_K and Q5_1 expert stacks
-//! for steps of [`MIN_TOKENS`]..[`MAX_TOKENS`] tokens on a GB10, as an external op running
+//! (and Q5_K, Q6_K on a V100, #1210) for steps of [`MIN_TOKENS`]..[`MAX_TOKENS`] tokens on a GB10, as an external op running
 //! `src/cuda/mmq_ids.cu` in place of ggml-cuda's MMQ.
 //!
 //! In those steps (16-sequence decode with MTP drafts) ggml's MMQ streams the experts at about
@@ -106,14 +106,24 @@ fn chain_on_by(
 /// Whether the op takes `mul_mat_id(w, x, ids)`: switched on, the experts on a GPU whose MMQ
 /// chain it knows (12.x or 7.0, [`chain_on`]), and [`fits_shape`].
 pub fn usable(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
-    ON.load(Ordering::Relaxed)
-        && cfg!(feature = "cuda")
-        && fits_shape(w, x, ids)
-        && chain_on(w.cuda_device()) != CHAIN_NONE
+    if !(ON.load(Ordering::Relaxed) && cfg!(feature = "cuda") && fits_shape(w, x, ids)) {
+        return false;
+    }
+    match chain_on(w.cuda_device()) {
+        CHAIN_NONE => false,
+        // Q5_K and Q6_K: only MMQ's dp4a chain (V100) is written (#1210).
+        CHAIN_MMA => !k_dp4a_only(w.ty()),
+        _ => true,
+    }
 }
 
-/// Whether the op can compute `mul_mat_id(w, x, ids)`: a Q4_K or Q5_1 expert stack in one
-/// device's memory (rows of a multiple of 256 or 128 values, a multiple of 128 rows), F32
+/// Types the op computes on MMQ's dp4a chain (a V100) only.
+fn k_dp4a_only(ty: u32) -> bool {
+    ty == types::Q5_K || ty == types::Q6_K
+}
+
+/// Whether the op can compute `mul_mat_id(w, x, ids)`: a Q4_K, Q5_K, Q6_K or Q5_1 expert stack in
+/// one device's memory (rows of a multiple of 256 or 128 values, a multiple of 128 rows), F32
 /// activations shared by the slots (`[k, 1, n]`) or one per slot (`[k, n_used, n]`) with 16-byte
 /// aligned rows, I32 ids `[n_used, n]`, [`MIN_TOKENS`] <= n < [`MAX_TOKENS`], and a scratch of at
 /// most [`SCRATCH_BYTES`].
@@ -123,9 +133,12 @@ pub fn fits_shape(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
     let [n_used, n_ids, i2, i3] = ids.ne();
     let wnb = w.nb();
     let xnb = x.nb();
-    let row_mult = match w.ty() {
-        t if t == types::Q4_K => 256,
-        t if t == types::Q5_1 => 128,
+    // Row alignment: Q4_K and Q5_1 rows are staged with 16-byte copies; Q5_K and Q6_K rows are
+    // read a block at a time by their own thread (a 512-value Q6_K row is 420 bytes).
+    let (row_mult, row_align) = match w.ty() {
+        t if t == types::Q4_K => (256, 16),
+        t if t == types::Q5_1 => (128, 16),
+        t if k_dp4a_only(t) => (256, 4),
         _ => return false,
     };
     k > 0
@@ -146,8 +159,8 @@ pub fn fits_shape(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
         && xnb[0] == 4
         && xnb[1].is_multiple_of(16)
         && xnb[2].is_multiple_of(16)
-        && wnb[1].is_multiple_of(16)
-        && wnb[2].is_multiple_of(16)
+        && wnb[1].is_multiple_of(row_align)
+        && wnb[2].is_multiple_of(row_align)
         && !w.is_host()
         && !w.is_meta()
         && scratch_layout(k as usize, n_x as usize, n_used as usize, n as usize).2 <= SCRATCH_BYTES

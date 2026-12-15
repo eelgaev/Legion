@@ -36,9 +36,43 @@ pub const CASES: [Case; 2] = [
     },
 ];
 
+/// Qwen4-35B-A3B Q4_K_M's routed experts (#1210): gate/up Q4_K or Q5_K, down Q5_K or Q6_K, 256
+/// experts of 512 x 2048, 8 a token.
+pub const QWEN4_CASES: [Case; 4] = [
+    Case {
+        name: "gate/up Q4_K",
+        ty: types::Q4_K,
+        k: 2048,
+        rows: 512,
+        shared_x: true,
+    },
+    Case {
+        name: "gate/up Q5_K",
+        ty: types::Q5_K,
+        k: 2048,
+        rows: 512,
+        shared_x: true,
+    },
+    Case {
+        name: "down Q5_K",
+        ty: types::Q5_K,
+        k: 512,
+        rows: 2048,
+        shared_x: false,
+    },
+    Case {
+        name: "down Q6_K",
+        ty: types::Q6_K,
+        k: 512,
+        rows: 2048,
+        shared_x: false,
+    },
+];
+
 /// What [`run`] measures.
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub cases: Vec<Case>,
     pub n_expert: usize,
     pub n_used: usize,
     /// Distinct experts quantized (the stack repeats them; the addresses differ).
@@ -54,6 +88,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            cases: CASES.to_vec(),
             n_expert: 512,
             n_used: 10,
             distinct: 32,
@@ -125,7 +160,7 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     super::set_gpu(crate::residency::cuda::caps(0).map(|c| (c.cc_major, c.cc_minor)));
     crate::model::core::expert_mv::set_enabled(true);
     let mut rows = Vec::new();
-    for c in CASES {
+    for &c in &cfg.cases {
         let mut rng = Rng(7);
         let w: Vec<f32> = (0..c.k * c.rows * cfg.distinct)
             .map(|_| rng.f32() * 0.05)

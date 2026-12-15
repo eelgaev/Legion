@@ -37,6 +37,25 @@ fn fits_shape_takes_the_expert_grid_steps() {
     assert!(!usable(gate, x(2560, 1, 16), ids(16)));
 }
 
+/// Qwen4-35B-A3B Q4_K_M's experts (#1210): Q5_K gate/up and Q6_K down with 420-byte rows fit the
+/// shape check, and only MMQ's dp4a chain (a V100) takes them.
+#[test]
+fn fits_shape_takes_qwen4_k_quants_on_the_dp4a_chain_only() {
+    let ctx = Context::new(64, 0);
+    let gate = ctx.new_tensor(types::Q5_K, &[2048, 512, 256]);
+    let down = ctx.new_tensor(types::Q6_K, &[512, 2048, 256]);
+    let x = |k, n_x, n| ctx.new_tensor(types::F32, &[k, n_x, n]);
+    let ids = |n| ctx.new_tensor(types::I32, &[8, n]);
+    assert_eq!(down.nb()[1], 420);
+    for n in [9, 12, 16, 63] {
+        assert!(fits_shape(gate, x(2048, 1, n), ids(n)), "gate at {n}");
+        assert!(fits_shape(down, x(512, 8, n), ids(n)), "down at {n}");
+    }
+    assert!(!fits_shape(down, x(512, 8, 8), ids(8)));
+    assert!(k_dp4a_only(types::Q5_K) && k_dp4a_only(types::Q6_K));
+    assert!(!k_dp4a_only(types::Q4_K) && !k_dp4a_only(types::Q5_1));
+}
+
 /// The node has `mul_mat_id`'s shape and sources and nothing else (a scratch tensor in the graph
 /// moved the graph's layout, and with it ggml-cuda's fusions, #814).
 #[test]

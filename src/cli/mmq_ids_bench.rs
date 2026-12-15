@@ -19,17 +19,25 @@ pub struct MmqIdsBenchArgs {
     /// Copies of the expert stacks a graph holds, one op each.
     #[arg(long, default_value_t = 4)]
     layers: usize,
+    /// Qwen4-35B-A3B Q4_K_M's expert shapes and types (Q4_K, Q5_K, Q6_K; 256 experts, 8 a
+    /// token; Q5_K and Q6_K on a V100 only) instead of Qwen3.8-Flash-Next's.
+    #[arg(long)]
+    qwen4: bool,
 }
 
 pub fn run(args: MmqIdsBenchArgs) -> anyhow::Result<()> {
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
-    let cfg = Config {
+    let mut cfg = Config {
         n_expert: args.experts,
         layers: args.layers,
         toks: args.tokens,
         rounds: args.rounds,
         ..Config::default()
     };
+    if args.qwen4 {
+        cfg.cases = bench::QWEN4_CASES.to_vec();
+        cfg.n_used = 8;
+    }
     let rows = bench::run(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;
     // GB/s: the distinct experts' bytes over each kernel's time (the floor is the GPU's HBM rate).
     println!(
