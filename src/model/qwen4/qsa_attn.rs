@@ -293,7 +293,7 @@ pub fn scores_mma_ok(dev: i32) -> bool {
 
 /// The warp layout of [`scores_exact`]'s sm_80+ kernels from now on (#1375, `legion qsa-bench
 /// --scores-y-layout`): 0 the default, 1 four tokens by 128 pools a warp (#1392), 2 two tokens
-/// by 256 pools a warp. The same bits in every layout.
+/// by 256 pools a warp, 3 as 2 with the queries in registers. The same bits in every layout.
 #[cfg(feature = "cuda")]
 pub fn set_scores_y_layout(layout: i32) {
     // SAFETY: stores a launcher setting.

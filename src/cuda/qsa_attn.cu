@@ -266,7 +266,8 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
 int legion_qsa_scores_mma_ok(int dev);
 
 // The warp layout of the exact prompt scores' y kernels from now on (#1375, `legion qsa-bench`):
-// 0 the default, 1 4 tokens x 128 pools a warp, 2 2 tokens x 256 pools a warp. The same bits.
+// 0 the default, 1 4 tokens x 128 pools a warp, 2 2 tokens x 256 pools a warp, 3 as 2 with the
+// queries in registers. The same bits.
 void legion_qsa_scores_y_layout(int layout);
 
 // qsa_scores_dec (#1245): a decode step's pool scores (fewer tokens than ggml's 8-token tile)
@@ -2781,8 +2782,9 @@ __device__ __forceinline__ int * cand_list(const legion_qsa_scores_exact & p, in
 }
 
 // One tile of qsa_scores_y_kernel: pools j0 .. j0 + P - 1 of tokens t0 .. t0 + T - 1 of nt
-// (SY_FILL: of its list), in the warp layout <TPW, JP> (ScoresYShape).
-template <int MODE, int TPW = 4, int JP = 4>
+// (SY_FILL: of its list), in the warp layout <TPW, JP> (ScoresYShape). QR: each 4 dims' queries
+// held in registers and the pools' keys converted one at a time (fewer registers live).
+template <int MODE, int TPW = 4, int JP = 4, bool QR = false>
 __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p, int ns, ScoresYSmem<TPW, JP> & S,
                                               int & s_any, int t0, int j0, int nt) {
     constexpr int T = ScoresYShape<TPW, JP>::T, P = ScoresYShape<TPW, JP>::P;
@@ -2887,6 +2889,34 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
             __syncthreads();
 #pragma unroll
             for (int s = 0; s < SY_DC / 4; s++) {
+                if constexpr (QR) {
+                    // The queries of the 4 dims in registers, one pool's key at a time.
+                    float4 qv[TPW][SX_H];
+#pragma unroll
+                    for (int i = 0; i < TPW; i++) {
+#pragma unroll
+                        for (int h = 0; h < SX_H; h++) {
+                            qv[i][h] = S.q[b][warp * TPW + i][h][s];
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < JP; j++) {
+                        const uint2 raw = S.k[b][lane + 32 * j][s];
+                        const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+                        const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+#pragma unroll
+                        for (int i = 0; i < TPW; i++) {
+#pragma unroll
+                            for (int h = 0; h < SX_H; h++) {
+                                qk[i][j][h] = fmaf(lo.x, qv[i][h].x, qk[i][j][h]);
+                                qk[i][j][h] = fmaf(lo.y, qv[i][h].y, qk[i][j][h]);
+                                qk[i][j][h] = fmaf(hi.x, qv[i][h].z, qk[i][j][h]);
+                                qk[i][j][h] = fmaf(hi.y, qv[i][h].w, qk[i][j][h]);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 float4 kf[JP];
 #pragma unroll
                 for (int j = 0; j < JP; j++) {
@@ -2989,7 +3019,7 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
     }
 }
 
-template <int MODE, int TPW = 4, int JP = 4>
+template <int MODE, int TPW = 4, int JP = 4, bool QR = false>
 __global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_exact p, int ns) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int T = ScoresYShape<TPW, JP>::T, P = ScoresYShape<TPW, JP>::P;
@@ -2999,12 +3029,12 @@ __global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_
     if constexpr (MODE == SY_FILL) {
         const int nt = *(cand_list(p, 0) + 1);
         for (int t0 = blockIdx.y * T; t0 < nt; t0 += gridDim.y * T) {
-            scores_y_tile<MODE, TPW, JP>(p, ns, S, s_any, t0, j0, nt);
+            scores_y_tile<MODE, TPW, JP, QR>(p, ns, S, s_any, t0, j0, nt);
             // The next tile's s_any and stages.
             __syncthreads();
         }
     } else {
-        scores_y_tile<MODE, TPW, JP>(p, ns, S, s_any, blockIdx.y * T, j0, p.ng);
+        scores_y_tile<MODE, TPW, JP, QR>(p, ns, S, s_any, blockIdx.y * T, j0, p.ng);
     }
 #else
     (void) p;
@@ -3061,7 +3091,7 @@ __global__ void __launch_bounds__(TK_T) cand_thr_kernel(legion_qsa_scores_exact 
 // legion_qsa_scores_y_layout's choice; 0: the default layout.
 std::atomic<int> g_scores_y_layout{0};
 
-// The y kernels' warp layout (ScoresYShape): 1 <4, 4>, 2 <2, 8>.
+// The y kernels' warp layout (ScoresYShape): 1 <4, 4>, 2 <2, 8>, 3 <2, 8> with QR.
 int scores_y_layout() {
     const int l = g_scores_y_layout.load(std::memory_order_relaxed);
     return l == 0 ? SCORES_Y_DEFAULT : l;
@@ -3524,12 +3554,12 @@ __global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_sc
 
 // The y kernels of one warp layout (ScoresYShape) for a launch: the scores, or with cand the
 // sample, the threshold guesses, the candidates and the rows the guess missed (#1392).
-template <int TPW, int JP>
+template <int TPW, int JP, bool QR = false>
 int launch_scores_y(const legion_qsa_scores_exact & p, bool cand, cudaStream_t st) {
     constexpr int T = ScoresYShape<TPW, JP>::T, P = ScoresYShape<TPW, JP>::P;
     const dim3 grid((p.n_pool + P - 1) / P, (p.ng + T - 1) / T);
     if (!cand) {
-        qsa_scores_y_kernel<SY_PLAIN, TPW, JP><<<grid, 256, 0, st>>>(p, 0);
+        qsa_scores_y_kernel<SY_PLAIN, TPW, JP, QR><<<grid, 256, 0, st>>>(p, 0);
         return cudaGetLastError() == cudaSuccess ? 0 : 2;
     }
     // The sample: ns pools a row, half as many below 16K pools (the sample's scores cost
@@ -3538,16 +3568,16 @@ int launch_scores_y(const legion_qsa_scores_exact & p, bool cand, cudaStream_t s
     const int ns = p.n_pool < 16384 ? CAND_S / 2 : CAND_S;
     static_assert(CAND_S / 2 % P == 0, "whole sample tiles");
     const int r = min(ns, (int) ceil(2.0 * p.cand_k * ns / p.n_pool) + 6);
-    qsa_scores_y_kernel<SY_SAMPLE, TPW, JP><<<dim3(ns / P, grid.y), 256, 0, st>>>(p, ns);
+    qsa_scores_y_kernel<SY_SAMPLE, TPW, JP, QR><<<dim3(ns / P, grid.y), 256, 0, st>>>(p, ns);
     if (ns == CAND_S) {
         cand_thr_kernel<CAND_S / TK_T><<<p.ng, TK_T, 0, st>>>(p, r);
     } else {
         cand_thr_kernel<CAND_S / 2 / TK_T><<<p.ng, TK_T, 0, st>>>(p, r);
     }
-    qsa_scores_y_kernel<SY_CAND, TPW, JP><<<grid, 256, 0, st>>>(p, 0);
+    qsa_scores_y_kernel<SY_CAND, TPW, JP, QR><<<grid, 256, 0, st>>>(p, 0);
     // The rows the guess missed (too few or too many at it): their scores again, whole.
     cand_miss_kernel<<<(p.ng + 255) / 256, 256, 0, st>>>(p);
-    qsa_scores_y_kernel<SY_FILL, TPW, JP><<<dim3(grid.x, min((int) grid.y, SY_FILL_Y * SY_T / T)), 256, 0, st>>>(p, 0);
+    qsa_scores_y_kernel<SY_FILL, TPW, JP, QR><<<dim3(grid.x, min((int) grid.y, SY_FILL_Y * SY_T / T)), 256, 0, st>>>(p, 0);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
@@ -3691,6 +3721,9 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
     if (p->cells != nullptr && (dev >= 0 || cudaGetDevice(&dev) == cudaSuccess) && scores_y_on(dev)) {
         if (scores_y_layout() == 2) {
             return launch_scores_y<2, 8>(*p, cand, st);
+        }
+        if (scores_y_layout() == 3) {
+            return launch_scores_y<2, 8, true>(*p, cand, st);
         }
         return launch_scores_y<4, 4>(*p, cand, st);
     }

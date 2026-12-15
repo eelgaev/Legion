@@ -91,7 +91,8 @@ pub struct QsaBenchArgs {
     score_topk: Vec<usize>,
     /// --score-topk and --scores-prompt once per warp layout of the exact scores' sm_80+
     /// kernels (comma separated; #1375): 0 the default, 1 four tokens by 128 pools a warp, 2
-    /// two tokens by 256 pools a warp. The same bits in every layout.
+    /// two tokens by 256 pools a warp, 3 as 2 with the queries in registers. The same bits in
+    /// every layout.
     #[arg(long, value_delimiter = ',', default_values_t = [0])]
     scores_y_layout: Vec<i32>,
     /// Caches of their own --scores-dec reads, one op each in a graph (as the model's layers:
