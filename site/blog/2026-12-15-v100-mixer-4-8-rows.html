@@ -57,12 +57,13 @@
       and 37.7 ms for 1-9 rows. A per-op GPU profile at 3 and 4 rows showed the same kernels for attention, DeltaNet,
       the experts and the dense projections, except the mixers. Qwen4-35B-A3B has two of them per layer (80 a step),
       each a down matvec over the merged down/inject weight, the gate's scale and SiLU, an up matvec and the gated
-      mix. Up to 3 tokens the two Legion ops of #1369 run all of that (about 42 us a mixer); from 4 tokens it was
+      mix. Up to 3 tokens the two Legion ops of <a href="https://github.com/eelgaev/Legion/pull/417">#417</a> run all of that (about 42 us a mixer); from 4 tokens it was
       ggml's chain again, seven launches and two activation quantizations (about 60 us), for ~1.5 ms a step.</p>
       <p>The 3-token limit came from reading ggml's V100 rule as "Q8_0 goes to MMQ above 3 columns". It doesn't:
       <code>ggml_cuda_should_use_mmvq</code> keeps Q8_0 on its vector kernel up to 8 columns on a V100, with the warps
       and rows per block of the generic table that the mixer kernels already reproduce on a DGX Spark and an RTX 40.
-      So the limit is gone, and the kernels give ggml's bits at 4-8 tokens on a V100 too.</p>
+      So the limit is gone (<a href="https://github.com/eelgaev/Legion/pull/441">#441</a>), and the kernels give
+      ggml's bits at 4-8 tokens on a V100 too.</p>
 
       <figure class="chart">
         <h3>Qwen4-35B-A3B Q4_K_M, AC922 (2x V100), production flags, --spec-k 3 --deterministic</h3>
