@@ -642,6 +642,116 @@ __global__ void __launch_bounds__(THREADS) mmq_ids_mm(const legion_mmq_ids p) {
 #define LEGION_MMQ_IDS_K 1
 #endif
 
+// MMQ's dp4a chain (V100), staged weights read once per expert (#1210): `mmq_ids_mm`'s V100 loop
+// with the passes of 4 tokens inside the piece loop, the token sums of up to TOK tokens kept in
+// shared memory (each thread its own slots) between pieces. A verify step of one sequence gives
+// an expert most of its tokens, which the pass-outer loop read the rows for again per 4. Each
+// output's chain is unchanged.
+constexpr int TOK = 16;
+template <ggml_type type>
+__global__ void __launch_bounds__(THREADS) mmq_ids_m1(const legion_mmq_ids p) {
+#ifdef LEGION_MMQ_IDS_K
+    using F = fmt<type>;
+    constexpr int NL = F::PIECE / 16;
+    __shared__ int4 stage[THREADS/WARP_SIZE][WARP_SIZE*F::STRIDE/16];
+    __shared__ float acc[TOK][THREADS];
+
+    const int * plan = (const int *) (p.scratch + p.plan_off);
+    const int P = p.n_used * p.n_tok;
+    const int a = blockIdx.y;
+    if (a >= plan[0]) {
+        return;
+    }
+    const int * act_e   = plan + 1;
+    const int * act_off = act_e + P;
+    const int * pairs   = act_off + P + 1;
+    const int e   = act_e[a];
+    const int beg = act_off[a];
+    const int end = act_off[a + 1];
+
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int r0   = blockIdx.x * THREADS + warp * WARP_SIZE;
+    const int r    = r0 + lane;
+    const char  * wexp = p.w + e * p.w_nb2 + r0 * p.w_nb1;
+    const char  * qs   = p.scratch;
+    const half2 * ds   = (const half2 *) (p.scratch + p.ds_off);
+    const int npc = p.k / F::VALUES;
+    char * buf = (char *) stage[warp];
+
+    for (int g0 = beg; g0 < end; g0 += TOK) {
+        const int na = min(TOK, end - g0);
+        int col[TOK];
+#pragma unroll
+        for (int jj = 0; jj < TOK; ++jj) {
+            const int i = jj < na ? pairs[g0 + jj] : 0;
+            col[jj] = p.n_x == 1 ? i / p.n_used : i;
+            acc[jj][threadIdx.x] = 0.0f;
+        }
+        int4 nxt[NL];
+#pragma unroll
+        for (int i = 0; i < NL; ++i) {
+            const int idx = i * WARP_SIZE + lane;
+            nxt[i] = __ldg((const int4 *) (wexp + (idx / NL) * p.w_nb1 + (idx % NL) * 16));
+        }
+        for (int pc = 0; pc < npc; ++pc) {
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < NL; ++i) {
+                const int idx = i * WARP_SIZE + lane;
+                *(int4 *) (buf + (idx / NL) * F::STRIDE + (idx % NL) * 16) = nxt[i];
+            }
+            __syncwarp();
+            if (pc + 1 < npc) {
+#pragma unroll
+                for (int i = 0; i < NL; ++i) {
+                    const int idx = i * WARP_SIZE + lane;
+                    nxt[i] = __ldg((const int4 *) (wexp + (idx / NL) * p.w_nb1 + (pc + 1) * F::PIECE + (idx % NL) * 16));
+                }
+            }
+            int b[F::PIECE / 4];
+            const int4 * src = (const int4 *) (buf + lane * F::STRIDE);
+#pragma unroll
+            for (int l = 0; l < NL; ++l) {
+                const int4 v = src[l];
+                b[4*l + 0] = v.x;
+                b[4*l + 1] = v.y;
+                b[4*l + 2] = v.z;
+                b[4*l + 3] = v.w;
+            }
+#pragma unroll
+            for (int g = 0; g < TOK; g += 4) {
+                if (g < na) {
+                    const int nt = min(4, na - g);
+                    float sum[4];
+#pragma unroll
+                    for (int jj = 0; jj < 4; ++jj) {
+                        sum[jj] = jj < nt ? acc[g + jj][threadIdx.x] : 0.0f;
+                    }
+                    compute_piece_dp4a<type, 4>(b, pc, sum, nt, col + g, qs, ds, p.k);
+#pragma unroll
+                    for (int jj = 0; jj < 4; ++jj) {
+                        if (jj < nt) {
+                            acc[g + jj][threadIdx.x] = sum[jj];
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int jj = 0; jj < TOK; ++jj) {
+            if (jj < na) {
+                const int i = pairs[g0 + jj];
+                float * out = (float *) ((char *) p.dst + (i / p.n_used) * p.dst_nb2 + (i % p.n_used) * p.dst_nb1);
+                out[r] = acc[jj][threadIdx.x];
+            }
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
 // MMQ's dp4a chain (V100) for Q5_K and Q6_K experts (#1210): grid (rows / THREADS, active experts
 // at most), a thread per weight row reading its own row's blocks (a Q6_K row of 512 values is
 // 420 bytes, so rows are not 16-byte aligned for the staged copies of `mmq_ids_mm`). Per token,
@@ -733,7 +843,7 @@ extern "C" int legion_mmq_ids_launch(int type, const legion_mmq_ids * pp, void *
             // staged copies; short ones (down, k = 512: 4 row blocks of 128 threads per expert,
             // 0.70-0.75 of ggml's time on one V100) are read by their own thread.
             if (p.k >= 1024 && p.w_nb1 % 16 == 0 && p.w_nb2 % 16 == 0 && ((uintptr_t) p.w) % 16 == 0) {
-                mmq_ids_mm<GGML_TYPE_Q5_K, true, 4><<<grid_mm, THREADS, 0, s>>>(p);
+                mmq_ids_m1<GGML_TYPE_Q5_K><<<grid_mm, THREADS, 0, s>>>(p);
             } else {
                 mmq_ids_mk<GGML_TYPE_Q5_K, 4><<<grid_mm, THREADS, 0, s>>>(p);
             }
@@ -743,7 +853,7 @@ extern "C" int legion_mmq_ids_launch(int type, const legion_mmq_ids * pp, void *
             break;
         case GGML_TYPE_Q4_K:
             if (dp4a) {
-                mmq_ids_mm<GGML_TYPE_Q4_K, true, 4><<<grid_mm, THREADS, 0, s>>>(p);
+                mmq_ids_m1<GGML_TYPE_Q4_K><<<grid_mm, THREADS, 0, s>>>(p);
             } else {
                 mmq_ids_mm<GGML_TYPE_Q4_K, false, NT><<<grid_mm, THREADS, 0, s>>>(p);
             }
