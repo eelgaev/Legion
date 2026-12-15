@@ -98,3 +98,13 @@ fn a_side_node_and_its_join() {
     assert!(std::ptr::eq(src[0], out.raw()));
     assert!(std::ptr::eq(src[1], node.raw()));
 }
+
+#[test]
+fn z_goes_early_only_in_one_token_moe_steps() {
+    assert!(!z_early(2, true));
+    assert!(!z_early(8, true));
+    assert!(!z_early(1, false));
+    set_gdn_z_early(false);
+    assert!(!z_early(1, true));
+    set_gdn_z_early(true);
+}

@@ -158,6 +158,9 @@ pub struct Switches {
     /// A DeltaNet layer's BF16 alpha and beta matmuls of 1-8 tokens as one op
     /// ([`crate::model::core::set_mvf_ab`]).
     pub mvf_ab: Option<bool>,
+    /// A MoE DeltaNet layer's z projection right after its qkv projection in one-token steps
+    /// ([`crate::model::core::l2_prefetch::set_gdn_z_early`]).
+    pub gdn_z_early: Option<bool>,
     /// The router's top-k and weights as one CUDA launch
     /// ([`crate::model::core::set_router_join`]).
     pub router_join: Option<bool>,
@@ -761,6 +764,7 @@ impl Switches {
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
         set(self.mvf_ab, core::set_mvf_ab);
+        set(self.gdn_z_early, core::l2_prefetch::set_gdn_z_early);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);

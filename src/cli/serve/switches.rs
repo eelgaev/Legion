@@ -418,6 +418,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// at once (#689). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mvf_ab: bool,
+    /// Keep ggml's graph order for a MoE model's DeltaNet layer in one-token steps: the z
+    /// projection after the delta rule, right before the output gate and the output
+    /// projection. By default (CUDA, compute capability 12.x) z runs right after the qkv
+    /// projection, so the output projection follows the delta rule's small kernels: the same
+    /// kernels on the same inputs, the same bits, and the output projection runs at its full
+    /// streaming speed on a GB10 (#1375). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_gdn_z_early: bool,
     /// Run a MoE layer's expert selection as two CUDA launches, the top-k and then the
     /// weights. By default (CUDA, routers outside the one-op router above and without
     /// `--nvfp4-once`'s routing plan or `--decode-fuse`) one launch picks the experts and makes
@@ -1878,6 +1886,7 @@ impl SwitchArgs {
                 self.no_router_side.then_some(false)
             },
             mvf_ab: self.no_mvf_ab.then_some(false),
+            gdn_z_early: self.no_gdn_z_early.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),

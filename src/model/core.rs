@@ -4254,6 +4254,13 @@ impl Model {
             let x = ctx.wrap(unsafe { (*zm.raw()).src[1] });
             z_join = Some([zm, x]);
         }
+        // MoE models' one-token steps on a GB10 (#1375): z right behind qkv, so the output
+        // projection runs after the small kernels instead of right after z
+        // ([`l2_prefetch::z_early`]). Same kernels, same inputs.
+        if z_join.is_none() && !tap.on && l2_prefetch::z_early(n, hp.moe) {
+            pass.graph.borrow_mut().expand(qkv);
+            pass.graph.borrow_mut().expand(z);
+        }
         // Dense models' steps of a few users on a GB10 (#689): z's first rows read into L2 on a
         // side stream while the small kernels between the two projections run
         // ([`l2_prefetch`]). Expanded here, so the node forks right after qkv; nothing reads

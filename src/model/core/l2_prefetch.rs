@@ -162,6 +162,33 @@ pub fn z_side_from(v: Option<&str>) -> bool {
     !v.is_some_and(|v| v.trim() == "0")
 }
 
+/// Whether graphs built from now on run a MoE DeltaNet layer's z projection right after its
+/// qkv projection in one-token steps on a GB10 ([`z_early`]): on by default; `legion serve
+/// --no-gdn-z-early` keeps ggml's order (z after the delta rule, just before the output gate).
+static Z_EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets [`Z_EARLY`] for graphs built from now on.
+pub fn set_gdn_z_early(on: bool) {
+    Z_EARLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a DeltaNet layer of a MoE model (`moe`) puts its z projection in the graph right
+/// after its qkv projection in a step of `n` tokens (#1375): switched on ([`set_gdn_z_early`]),
+/// a CUDA build, one token, a GPU of compute capability 12.x. ggml's graph order runs z after
+/// the delta rule's small kernels, right before the output gate and the output projection, and
+/// in Qwen4-35B-A3B's one-user decode step on a GB10 the 4096-wide BF16 output projection then
+/// ran ~11 us over its speed after small kernels (82 vs 71 us, a node trace: the attention
+/// layers' one, behind the sparse attention's small kernels, takes 71). Moved, z streams right
+/// behind qkv and the output projection follows the small kernels. The same kernels on the
+/// same inputs, so no output changes.
+pub fn z_early(n: i64, moe: bool) -> bool {
+    Z_EARLY.load(std::sync::atomic::Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && moe
+        && n == 1
+        && super::q8_group::sm12x()
+}
+
 /// Whether the prefetch runs on the forked side stream, joined after the layer's output
 /// projection (see the module doc): yes unless `LEGION_DEBUG_GDN_PF_FORK=0` (an A/B probe: the
 /// compute stream, unpaced); read once.
