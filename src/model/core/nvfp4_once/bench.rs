@@ -10,6 +10,7 @@
 //! tokens share few. Used by the hidden `legion nvfp4-once-bench` subcommand (a build tree's binary
 //! on the GPU box).
 
+use super::ffn::{Ffn, default_ffn, ffn_id, ffns, force_ffn};
 use super::{
     Family, Hybrid, One, QK, TILES, Warp, force_family, force_iters, force_matmul_family,
     force_one, force_own_plan, force_tile, mul_mat_id, swiglu_id,
@@ -47,6 +48,12 @@ pub struct Config {
     /// graphs, as served; the ops' graph with the routing plan written by the top-k kernel,
     /// #836), instead of set as an input.
     pub router: bool,
+    /// Only these variants (by name; ggml always runs). Empty: all.
+    pub only: Vec<String>,
+    /// Served routings (`legion serve --moe-route-record`, read with
+    /// [`crate::model::nvfp4_mm::bench::recorded_routings`]): each step size's layers take
+    /// these in file order instead of random pools (reported as pool 0).
+    pub routing: Vec<Vec<i32>>,
 }
 
 impl Default for Config {
@@ -64,6 +71,8 @@ impl Default for Config {
             scale: true,
             input_once: false,
             router: true,
+            only: Vec::new(),
+            routing: Vec::new(),
         }
     }
 }
@@ -247,7 +256,7 @@ fn expert<'a>(
 #[allow(clippy::type_complexity)]
 fn build<'a>(
     ctx: &'a Context,
-    (once, scale, router): (bool, bool, bool),
+    (kind, scale, router): (Kind, bool, bool),
     w: &[[Tensor<'a>; 6]],
     k: usize,
     n_used: usize,
@@ -272,13 +281,16 @@ fn build<'a>(
         .iter()
         .zip(w)
         .map(|(&route, &[wg, wu, wd, sg, su, sd])| {
+            let once = kind == Kind::Once;
             let id = if router {
                 crate::model::core::fused::router_planned(ctx, route, n_used as i64, once, false).0
             } else {
                 route
             };
-            let y = if once {
-                let s = |t: Tensor<'a>| scale.then_some(t);
+            let s = |t: Tensor<'a>| scale.then_some(t);
+            let y = if kind == Kind::Ffn {
+                ffn_id(ctx, (wg, s(sg)), (wu, s(su)), (wd, s(sd)), x, id)
+            } else if once {
                 let act = swiglu_id(ctx, (wg, s(sg)), (wu, s(su)), x, id);
                 mul_mat_id(ctx, wd, act, id, s(sd))
             } else {
@@ -295,6 +307,15 @@ fn build<'a>(
     (x, routes, graph, outs)
 }
 
+/// The graph a variant runs: ggml's chain, the `--nvfp4-once` ops, or the fused FFN op.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kind {
+    Ggml,
+    #[default]
+    Once,
+    Ffn,
+}
+
 /// A variant's forced choices: the tile, the K steps, the kernel family ([`force_family`]) and
 /// the down projection's own ([`force_matmul_family`]), then whether the ops build their
 /// own routing plan ([`force_own_plan`]).
@@ -307,6 +328,9 @@ struct Forced {
     own_plan: bool,
     /// One-token steps: the SwiGLU op's and the down matmul's [`One`] kernels.
     one: (Option<One>, Option<One>),
+    /// The fused FFN's kernel (with [`Kind::Ffn`]).
+    ffn: Option<Ffn>,
+    kind: Kind,
 }
 
 const fn families(family: Option<Family>, matmul: Option<Family>) -> Forced {
@@ -317,6 +341,8 @@ const fn families(family: Option<Family>, matmul: Option<Family>) -> Forced {
         matmul,
         own_plan: false,
         one: (None, None),
+        ffn: None,
+        kind: Kind::Once,
     }
 }
 
@@ -430,6 +456,19 @@ fn variants(n_tok: usize, k: usize, m: usize) -> Vec<(String, Forced)> {
             families(Some(g), Some(d)),
         )
     }));
+    // The fused FFN (#1375): its default, then each kernel launched on experts m wide once.
+    let ffn = |f: Ffn| Forced {
+        ffn: Some(f),
+        kind: Kind::Ffn,
+        ..def
+    };
+    v.push(("ffn def".to_string(), ffn(default_ffn())));
+    for f in ffns() {
+        let name = f.launched(m).name();
+        if v.iter().all(|(n, _)| *n != name) {
+            v.push((name, ffn(f)));
+        }
+    }
     v
 }
 
@@ -442,12 +481,51 @@ fn force(f: Option<Forced>) {
     force_matmul_family(f.matmul);
     force_own_plan(f.own_plan);
     force_one(f.one.0, f.one.1);
+    force_ffn(f.ffn);
 }
 
 /// The variants' names of steps of `n_tok` tokens on a model `k` wide with experts `m` wide,
 /// ggml first, the ops' defaults second.
 pub fn variant_names(n_tok: usize, k: usize, m: usize) -> Vec<String> {
     variants(n_tok, k, m).into_iter().map(|v| v.0).collect()
+}
+
+/// [`variants`] with ggml first and, when `only` names any, only those after it.
+fn chosen(n_tok: usize, k: usize, m: usize, only: &[String]) -> Vec<(String, Forced)> {
+    let mut v = variants(n_tok, k, m);
+    if !only.is_empty() {
+        let mut i = 0;
+        v.retain(|(name, _)| {
+            i += 1;
+            i == 1 || only.contains(name)
+        });
+    }
+    let ggml = Forced {
+        kind: Kind::Ggml,
+        ..v[0].1
+    };
+    v[0].1 = ggml;
+    v
+}
+
+/// Up to `sets` routing sets of `layers` routings of `n_tok` tokens each from `recorded`, in
+/// file order (none when there are fewer than `layers` such routings).
+fn recorded_sets(
+    recorded: &[Vec<i32>],
+    n_used: usize,
+    n_tok: usize,
+    layers: usize,
+    sets: usize,
+) -> Vec<Vec<Vec<i32>>> {
+    let of_size: Vec<&Vec<i32>> = recorded
+        .iter()
+        .filter(|ids| ids.len() == n_used * n_tok)
+        .collect();
+    of_size
+        .chunks_exact(layers.max(1))
+        .take(sets)
+        .map(|c| c.iter().map(|&ids| ids.clone()).collect())
+        .collect()
 }
 
 /// ggml and every tile at every step size and pool of `cfg` on `gpu`; the variants take turns
@@ -493,32 +571,53 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     }
     let mut rows = Vec::new();
     for &n_tok in &cfg.toks {
-        let names = variant_names(n_tok, k, m);
-        let forced = variants(n_tok, k, m);
-        for &pool in &cfg.pools {
-            let sets: Vec<Vec<Vec<i32>>> = (0..cfg.sets as u64)
-                .map(|i| {
-                    (0..cfg.layers as u64)
-                        .map(|l| routing(cfg.n_used, n_tok, n_expert, pool, 1 + 64 * i + l))
-                        .collect()
-                })
-                .collect();
+        let forced = chosen(n_tok, k, m, &cfg.only);
+        let names: Vec<String> = forced.iter().map(|v| v.0.clone()).collect();
+        let pools = if cfg.routing.is_empty() {
+            cfg.pools.clone()
+        } else {
+            vec![0]
+        };
+        for &pool in &pools {
+            let sets: Vec<Vec<Vec<i32>>> = if pool == 0 {
+                recorded_sets(&cfg.routing, cfg.n_used, n_tok, cfg.layers, cfg.sets)
+            } else {
+                (0..cfg.sets as u64)
+                    .map(|i| {
+                        (0..cfg.layers as u64)
+                            .map(|l| routing(cfg.n_used, n_tok, n_expert, pool, 1 + 64 * i + l))
+                            .collect()
+                    })
+                    .collect()
+            };
+            if sets.is_empty() {
+                eprintln!(
+                    "toks {n_tok}: fewer than {} recorded routings, skipped",
+                    cfg.layers
+                );
+                continue;
+            }
             let used: f64 = sets
                 .iter()
                 .flatten()
                 .map(|ids| ids.iter().collect::<std::collections::HashSet<_>>().len() as f64)
                 .sum::<f64>()
-                / (cfg.sets * cfg.layers) as f64;
-            let ctxs =
-                [false, true].map(|_| Context::new(8 + 32 * cfg.layers, 32 * cfg.layers + 16));
-            let graphs: Vec<_> = [false, true]
+                / (sets.len() * cfg.layers) as f64;
+            let kinds = [Kind::Ggml, Kind::Once, Kind::Ffn];
+            let ctxs = kinds.map(|_| Context::new(8 + 32 * cfg.layers, 32 * cfg.layers + 16));
+            let graphs: Vec<_> = kinds
                 .into_iter()
                 .zip(&ctxs)
-                .map(|(once, ctx)| {
-                    let modes = (once, cfg.scale, cfg.router);
+                .map(|(kind, ctx)| {
+                    let modes = (kind, cfg.scale, cfg.router);
                     build(ctx, modes, &w, k, cfg.n_used, n_tok)
                 })
                 .collect();
+            let graph_of = |vi: usize| match forced[vi].1.kind {
+                Kind::Ggml => 0,
+                Kind::Once => 1,
+                Kind::Ffn => 2,
+            };
             // With the router: per layer, logits that rank each token's experts first in
             // routing order (2.0, 1.99, ...), every other expert below (distinct values).
             let logits = |ids: &[i32]| {
@@ -578,7 +677,7 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             let mut reference: Vec<Vec<f32>> = Vec::new();
             let mut outputs = 0;
             for (i, &vi) in order.iter().enumerate() {
-                let (x, ids, graph, outs) = &graphs[(vi > 0) as usize];
+                let (x, ids, graph, outs) = &graphs[graph_of(vi)];
                 force(Some(forced[vi].1));
                 let mut total = 0.0;
                 for (si, set) in sets.iter().enumerate() {
@@ -669,7 +768,7 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                     outputs,
                     ref_err: ref_err[vi],
                     warm_ref_err: (vi == 0).then_some(warm_ref_err).flatten(),
-                    over_input: over[(vi > 0) as usize].clone(),
+                    over_input: over[graph_of(vi)].clone(),
                 });
             }
         }

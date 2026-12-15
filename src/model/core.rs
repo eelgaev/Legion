@@ -3342,6 +3342,29 @@ impl Model {
             .then(|| nvfp4_once::swiglu_id(ctx, gate, up, x, ids)))
     }
 
+    /// Layer `il`'s routed experts' whole SwiGLU FFN of `x` on [`nvfp4_once::ffn::ffn_id`] (one
+    /// launch, `--nvfp4-ffn`, #1375), when it takes them: the bits of ggml's chain.
+    fn once_ffn<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        x: Tensor<'a>,
+        ids: Tensor<'a>,
+    ) -> Result<Option<Tensor<'a>>, ModelError> {
+        let weight = |name: &str| -> Result<_, ModelError> {
+            let name = format!("blk.{il}.{name}");
+            let scale = linear::scale_name(&name).and_then(|s| self.w(&s).ok());
+            Ok((self.w(&name)?, scale))
+        };
+        let (gate, up, down) = (
+            weight("ffn_gate_exps.weight")?,
+            weight("ffn_up_exps.weight")?,
+            weight("ffn_down_exps.weight")?,
+        );
+        Ok(nvfp4_once::ffn::ffn_usable(gate, up, down, x, ids)
+            .then(|| nvfp4_once::ffn::ffn_id(ctx, gate, up, down, x, ids)))
+    }
+
     /// An empty decode state for up to `max_ctx` tokens, in buffers of `buft` (use the
     /// buffer type of the backend that will run [`Self::forward`]).
     pub fn new_state(&self, buft: BufferType, max_ctx: usize) -> Result<SeqState, ModelError> {
@@ -6187,6 +6210,10 @@ impl Model {
                         .swiglu_ffn_id(ctx, g, u, d, x, selected, rows, bf16)
                 }
             } {
+                Some(out)
+            } else if let Some(out) = self.once_ffn(ctx, il, x, selected)? {
+                // Steps of 2-8 tokens on a GB10 with `--nvfp4-ffn` (#1375): gate, up, the
+                // SwiGLU and down with their scales in one launch, the bits of the ops below.
                 Some(out)
             } else if let Some(act) = self.once_glu(ctx, il, x, selected)? {
                 // Verify steps on a GB10 with `--nvfp4-once`, and decode steps there (#1241, rows

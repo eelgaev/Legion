@@ -47,6 +47,14 @@ pub struct Nvfp4OnceBenchArgs {
     /// top-k kernel writes, #836).
     #[arg(long)]
     no_router: bool,
+    /// Only these variants, by name, comma separated (ggml always runs): e.g. "once def,ffn def".
+    #[arg(long, value_delimiter = ',')]
+    variants: Vec<String>,
+    /// A `legion serve --moe-route-record` file: each step size's layers take its served
+    /// routings of that many tokens (layers below `--layers`, in file order) instead of the
+    /// random pools (reported as pool 0).
+    #[arg(long)]
+    routing: Option<std::path::PathBuf>,
 }
 
 pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
@@ -63,8 +71,21 @@ pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
         scale: !args.no_scale,
         input_once: args.input_once,
         router: !args.no_router,
+        only: args.variants.clone(),
         ..Config::default()
     };
+    if let Some(path) = &args.routing {
+        let bytes = std::fs::read(path)?;
+        // The records of every layer of the served model, as many as the bench's layers.
+        cfg.routing =
+            legion::model::nvfp4_mm::bench::recorded_routings(&bytes, usize::MAX, args.used);
+        anyhow::ensure!(
+            !cfg.routing.is_empty(),
+            "{}: no routings of --used {}",
+            path.display(),
+            args.used
+        );
+    }
     if !args.toks.is_empty() {
         cfg.toks = args.toks;
     }

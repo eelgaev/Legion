@@ -1149,6 +1149,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// either way). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_nvfp4_mv1: bool,
+    /// NVFP4 routed-expert FFNs of 2-8 tokens (MTP verify steps, decode of 2-8 users) on compute
+    /// capability 12.x (GB10; RTX 50, whose bits want a `legion nvfp4-once-bench` run first; no
+    /// effect elsewhere): gate and up, their per-expert scales, the SwiGLU, its quantization
+    /// and the down matmul in one launch, each down item starting as soon as its expert's
+    /// SwiGLU outputs are done, instead of ggml's quantize + MMVQ launches. MMVQ's bits, with
+    /// the scales too.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_nvfp4_ffn")]
+    nvfp4_ffn: bool,
+    /// Keep the routed-expert FFNs of 2-8 tokens on their separate launches (see --nvfp4-ffn;
+    /// the same output either way). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_nvfp4_ffn: bool,
     /// The default since #1133 round 2; accepted for older command lines (see --no-nvfp4-mvq).
     #[arg(long, hide = true, conflicts_with = "no_nvfp4_mvq")]
     nvfp4_mvq: bool,
@@ -1983,6 +1995,11 @@ impl SwitchArgs {
                 Some(false)
             } else {
                 self.nvfp4_mv1.then_some(true)
+            },
+            nvfp4_ffn: if self.no_nvfp4_ffn {
+                Some(false)
+            } else {
+                self.nvfp4_ffn.then_some(true)
             },
             nvfp4_mvq: if self.no_nvfp4_mvq {
                 Some(false)

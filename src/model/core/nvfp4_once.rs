@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use crate::ggml::{Context, ExternalOp, Tensor, external_params, ffi, types};
 
 pub mod bench;
+pub mod ffn;
 #[cfg(test)]
 mod tests;
 
@@ -1040,6 +1041,8 @@ mod launch {
         /// warp-item matvecs ([`super::Warp::kernel`]), then the hybrid ones
         /// ([`super::Hybrid::kernel`]).
         static legion_nvfp4_once_kernels: [*const c_void; KERNELS];
+        /// The fused FFN kernels of `src/cuda/nvfp4_ffn.cu` ([`super::ffn::Ffn::kernel`]).
+        static legion_nvfp4_ffn_kernels: [*const c_void; FFN_KERNELS];
         fn cudaLaunchKernelExC(
             config: *const LaunchConfig,
             func: *const c_void,
@@ -1055,6 +1058,90 @@ mod launch {
         ) -> c_int;
         fn cudaGetLastError() -> c_int;
         fn legion_nvfp4_once_plan(ptr: *mut *mut c_void) -> c_int;
+    }
+
+    /// Kernels of the fused FFN table.
+    const FFN_KERNELS: usize = super::ffn::FFN_KERNELS;
+
+    /// Each device's resident CTAs of each fused FFN kernel per step size (0..=8 tokens); 0 not
+    /// yet read.
+    static RESIDENT_FFN: [[[AtomicI32; 9]; FFN_KERNELS]; DEVICES] =
+        [const { [const { [const { AtomicI32::new(0) }; 9] }; FFN_KERNELS] }; DEVICES];
+
+    /// CTAs of `threads` threads and `smem` bytes of shared memory (a step of `n_tok` tokens)
+    /// of fused FFN kernel `kernel` the current device holds at once, read once per device,
+    /// kernel and step size (a model's steps of one size ask for the same `smem`); 48 if
+    /// unknown.
+    pub(super) fn resident_ffn(kernel: usize, threads: u32, smem: usize, n_tok: usize) -> usize {
+        let Some(dev) = device() else {
+            return 48;
+        };
+        let slot = &RESIDENT_FFN[dev][kernel][n_tok.min(8)];
+        let mut n = slot.load(Ordering::Relaxed);
+        if n == 0 {
+            let (mut sms, mut per_sm) = (0, 0);
+            // SAFETY: plain queries of the current device and of a kernel of the table.
+            n = unsafe {
+                if cudaDeviceGetAttribute(&mut sms, DEV_ATTR_SM_COUNT, dev as c_int) == 0
+                    && cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &mut per_sm,
+                        legion_nvfp4_ffn_kernels[kernel],
+                        threads as c_int,
+                        smem,
+                    ) == 0
+                {
+                    (sms * per_sm).max(1)
+                } else {
+                    cudaGetLastError();
+                    48
+                }
+            };
+            slot.store(n, Ordering::Relaxed);
+        }
+        n as usize
+    }
+
+    /// Launches fused FFN kernel `kernel` on `p` with `smem` bytes of dynamic shared memory, a
+    /// flat block of `threads`, as [`launch`] launches the others.
+    pub(super) fn launch_ffn(
+        kernel: usize,
+        grid: u32,
+        threads: u32,
+        smem: usize,
+        p: &mut super::ffn::Params,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let mut argv = [(p as *mut super::ffn::Params).cast::<c_void>()];
+        let mut attr = LaunchAttribute {
+            id: ATTR_PROGRAMMATIC_STREAM_SERIALIZATION,
+            pad: [0; 4],
+            val: [0; 16],
+        };
+        attr.val[0] = 1;
+        let config = LaunchConfig {
+            grid: Dim3 {
+                x: grid,
+                y: 1,
+                z: 1,
+            },
+            block: Dim3 {
+                x: threads,
+                y: 1,
+                z: 1,
+            },
+            dynamic_smem: smem,
+            stream,
+            attrs: &mut attr,
+            num_attrs: u32::from(compute_capability().is_some_and(|cc| cc / 10 == 12)),
+        };
+        // SAFETY: a kernel of the table taking `legion_nvfp4_ffn` by value, from the launch's
+        // copy of `p`; its pointers are device memory of the stream's device (the node's).
+        match unsafe {
+            cudaLaunchKernelExC(&config, legion_nvfp4_ffn_kernels[kernel], argv.as_mut_ptr())
+        } {
+            0 => Ok(()),
+            e => Err(format!("nvfp4_ffn: CUDA error {e}")),
+        }
     }
 
     /// Each device's routing plan address; 0 not yet read.

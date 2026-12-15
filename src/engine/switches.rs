@@ -425,6 +425,9 @@ pub struct Switches {
     /// row length (`true`) or none (`false`); unset: the rows that fill the kernel's warps
     /// (#1241, [`crate::model::core::set_nvfp4_mv1`]).
     pub nvfp4_mv1: Option<bool>,
+    /// The routed experts' whole SwiGLU FFN of 2-8 token steps in one launch with ggml's MMVQ
+    /// bits (#1375, [`crate::model::core::nvfp4_once::ffn::set_nvfp4_ffn`]).
+    pub nvfp4_ffn: Option<bool>,
     /// NVFP4 dense matmuls of 5-8 tokens on Legion's tensor-core op with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_mvq`]).
     pub nvfp4_mvq: Option<bool>,
@@ -962,6 +965,7 @@ impl Switches {
         set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
         set(self.nvfp4_mv1, core::set_nvfp4_mv1);
+        set(self.nvfp4_ffn, core::nvfp4_once::ffn::set_nvfp4_ffn);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
         set(self.q8_mmq, crate::model::q8_mmq::set_q8_mmq);
         set(self.q8_mmq_stream, |on| {

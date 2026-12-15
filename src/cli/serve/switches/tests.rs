@@ -189,6 +189,7 @@ fn flags_set_their_switches() {
         "--expert-grouped",
         "--nvfp4-once",
         "--nvfp4-mv1",
+        "--nvfp4-ffn",
         "--nvfp4-mvq",
         "--q8-mmq",
         "--q8-mmq-stream",
@@ -419,6 +420,7 @@ fn flags_set_their_switches() {
             mmid_group: Some(true),
             nvfp4_once: Some(true),
             nvfp4_mv1: Some(true),
+            nvfp4_ffn: Some(true),
             nvfp4_mvq: Some(true),
             q8_mmq: Some(true),
             q8_mmq_stream: Some(true),
@@ -658,6 +660,16 @@ fn nvfp4_mv1_either_way() {
     assert_eq!(switches(&["--nvfp4-mv1"]).nvfp4_mv1, Some(true));
     assert_eq!(switches(&["--no-nvfp4-mv1"]).nvfp4_mv1, Some(false));
     let argv = ["legion", "serve", "--nvfp4-mv1", "--no-nvfp4-mv1"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn nvfp4_ffn_either_way() {
+    // No flag: the default.
+    assert_eq!(switches(&[]).nvfp4_ffn, None);
+    assert_eq!(switches(&["--nvfp4-ffn"]).nvfp4_ffn, Some(true));
+    assert_eq!(switches(&["--no-nvfp4-ffn"]).nvfp4_ffn, Some(false));
+    let argv = ["legion", "serve", "--nvfp4-ffn", "--no-nvfp4-ffn"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
@@ -925,6 +937,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--nvfp4-once",
         "--nvfp4-mv1",
         "--no-nvfp4-mv1",
+        "--nvfp4-ffn",
+        "--no-nvfp4-ffn",
         // --nvfp4-mvq is hidden since it became the default (#1133).
         "--no-nvfp4-mvq",
         // --q8-mmq is hidden since it became the default (#858).
