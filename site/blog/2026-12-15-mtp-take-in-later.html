@@ -66,7 +66,8 @@
       touches the head between a chunk and its take-in. The pieces are the same size and see the same rows, so the
       drafts and the output are byte-identical to main. A prompt that ends at its first token skips them entirely,
       unless the prefix cache or warm sequences could reuse its blocks. The stash is allocated while the first
-      chunk computes and is capped at an eighth of free memory. It is on by default on integrated GPUs, and
+      chunk computes. It takes at most an eighth of free memory, never leaves less than 4 GiB free, and goes back as
+      soon as the take-ins have run. It is on by default on integrated GPUs, and
       <code>--no-mtp-take-in-later</code> turns it off.</p>
 
       <p>The work doesn't disappear for requests that generate text. It moves from the time to the first token to

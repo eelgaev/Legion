@@ -10260,6 +10260,9 @@ impl Worker {
             {
                 stashed_now = Some(i);
             }
+            if stashed_now.is_none() && prefilling.iter().all(|s| s.stashed.is_empty()) {
+                self.exec.mtp_stash_drop_idle();
+            }
             let reuse = self.blocks_outlive_prompts();
             for (j, seq) in prefilling.iter_mut().enumerate() {
                 if seq.stashed.is_empty()

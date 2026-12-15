@@ -15,10 +15,6 @@ use crate::ggml::{Context, RowsAt, types};
 
 use super::Executor;
 
-/// A stash buffer kept after its prompt above this many bytes is freed instead (the next
-/// prompt that stashes allocates one again).
-pub(super) const KEEP_BYTES: usize = 1 << 30;
-
 /// The stash buffer and its rows.
 #[derive(Default)]
 pub(super) struct TakeInStash {
@@ -140,20 +136,26 @@ impl Executor {
         self.tp.is_none() && self.remote.is_none() && self.mtp_rows_device().is_some()
     }
 
-    /// The stash's prompt is done with it (taken in or dropped): free for the next one. A big
-    /// buffer ([`KEEP_BYTES`]) goes back to the device.
+    /// The stash's prompt is done with it (taken in or dropped): its buffer goes back to the
+    /// device, so between prompts the stash holds no memory the load-time sizing did not plan
+    /// for.
     pub fn mtp_stash_done(&mut self) {
         self.take_in_stash.used = 0;
         self.take_in_stash.want = None;
-        if self
-            .take_in_stash
-            .rows()
-            .is_some_and(|r| r.nbytes() > KEEP_BYTES)
-        {
+        if self.take_in_stash.ctx.is_some() {
             // Its copies and readers are queued on the stage's stream: done before it goes.
             (self.stages.last_mut().expect("at least one stage"))
                 .backend
                 .synchronize();
+            self.take_in_stash.ctx = None;
+        }
+    }
+
+    /// A buffer a step allocated ([`Self::mtp_stash_reserve`]) that no chunk's rows went into
+    /// (nothing was queued on it): back to the device.
+    pub fn mtp_stash_drop_idle(&mut self) {
+        if self.take_in_stash.used == 0 {
+            self.take_in_stash.want = None;
             self.take_in_stash.ctx = None;
         }
     }

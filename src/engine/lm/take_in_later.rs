@@ -45,12 +45,19 @@ fn take_in_later() -> bool {
     TAKE_IN_LATER.load(Ordering::Relaxed)
 }
 
-/// The bytes of rows one prompt may keep in the stash, of the device's `free` bytes: an eighth
-/// (a 123K-token prompt's rows on Qwen4-35B-A3B are 4 GB, a GB10 has ~90 GB free with it
-/// loaded). A prompt longer than that keeps only the chunks of its last part, the earlier ones
-/// are taken in at once.
+/// Free bytes the stash never takes: the runtime's own on-demand allocations (prompt and
+/// verify graph buffers, KV slot backing, the host's share of a unified memory) were sized at
+/// load against the free memory then, with [`crate::residency::CACHE_RESERVE`] spare; the
+/// stash stays well clear of that.
+pub(super) const STASH_FLOOR: usize = 4 << 30;
+
+/// The bytes of rows one prompt may keep in the stash, of the device's `free` bytes now: an
+/// eighth, and never below [`STASH_FLOOR`] free after it (a 123K-token prompt's rows on
+/// Qwen4-35B-A3B are 4 GB; a GB10 has ~47 GB free with the docs command loaded). A prompt
+/// longer than that keeps only the chunks of its last part, the earlier ones are taken in at
+/// once; with too little free memory nothing is kept (the take-in runs as before).
 pub(super) fn stash_budget(free: usize) -> usize {
-    free / 8
+    (free / 8).min(free.saturating_sub(STASH_FLOOR))
 }
 
 /// Whether a chunk of `len` positions from `start` (of a `prompt`-token prompt) keeps its rows
