@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B: the indexer stops writing its scores · Legion</title>
+  <meta name="description" content="When the scores kernel's candidates hold a row's top 512, Legion no longer writes that row's scores (about half a gigabyte per 4K chunk at 123K), and the select gets liveness from the candidates: same bits, indexer + select 9% faster per call at 123K, +0.5% prefill.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B: the indexer stops writing its scores · Legion">
+  <meta property="og:description" content="When the scores kernel's candidates hold a row's top 512, Legion no longer writes that row's scores (about half a gigabyte per 4K chunk at 123K), and the select gets liveness from the candidates: same bits, indexer + select 9% faster per call at 123K, +0.5% prefill.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Qwen4-35B-A3B: the indexer stops writing its scores</h1>
+      <p class="lede">Since the <a href="2026-12-14-qsa-indexer-exact-faster.html">last indexer change</a>, the
+      top 512 pools of a prompt token come from candidates the scores kernel keeps, not from a second pass over every
+      score. The scores themselves were still written, though: at 123K that is about half a gigabyte per 4,096-token
+      chunk, kept only for the select after the top-k and for the rows whose candidates missed. Now rows whose
+      candidates hold their top 512 are never written at all. Same bits, nothing to turn on.</p>
+      <div class="stats">
+        <div class="stat"><b>0.91x</b><span>indexer + select time per 4,096-token call at 30,720 pools (123K)</span></div>
+        <div class="stat"><b>+0.5%</b><span>prefill at 123K (8K and 32K within noise)</span></div>
+        <div class="stat"><b>0</b><span>picks, selections or output bits changed: chats, long prompts and depth runs hash as before</span></div>
+      </div>
+      <h2>What the scores were still for</h2>
+      <p>After the top-k, the select turns each token's picked pools into positions. It read one score per pick, only
+      to drop picks scoring -inf (pools the token can't see, when it sees fewer than 512). And a row whose threshold
+      guess missed (fewer than 512 or more than 2,048 entries reached it) took its top-k from the whole row. So every
+      row got written in full, and the select did 512 scattered reads per token on top.</p>
+      <h2>What changed</h2>
+      <ul>
+        <li>The candidate pass of the scores kernel writes only the candidates (key and pool index), not the row.</li>
+        <li>The top-k from candidates knows every pick's key, which is the score's bits in sortable order. If every
+        pick is live it marks the row as such, and the select skips the score reads for that token. If any pick is
+        dead, it writes those picks' scores back from their keys (the key-to-float map is one to one, so they're
+        the same bits) and the select reads them as before.</li>
+        <li>Rows whose guess missed are listed after the candidate pass and scored again by the same kernel: the same
+        FMA chain per (token, pool, head), so the same bits, packed 32 listed rows to a tile instead of 32 neighbours.
+        On real prompts this is rare; it costs time only where it happens.</li>
+        <li>With the select's reads gone, the fused path now pays off from 5,120 listed pools (about 20K of context)
+        instead of 8,192.</li>
+      </ul>
+      <p><code>legion qsa-bench --score-topk 6144,8192,30720 --tokens 4096</code> checks picks, selections and every score the select reads against
+      the two-pass path, and the picks against the CPU rule, on noise, tied, clustered and long-context data: no bit
+      differs. Per 4,096-token call with every token deep in its context, scores + top-k + select went from 11.9 ms
+      (two passes) and about 9.5 ms (the candidate top-k with the rows written) to 8.6 ms at 30,720 pools, and from
+      2.57 to 2.14 ms at 6,144 pools. The select alone went from about 0.75 to 0.3 ms.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4 (RadixArk safetensors), one DGX Spark</h3>
+        <p class="note">prefill tok/s, the docs' prefill flags, one request each, mean of five interleaved runs per side.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>now</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,210 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:89.8%"></i><span>6,323</span></div>
+              <div class="b after"><i style="width:89.9%"></i><span>6,327 (+0.1%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,708 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100.0%"></i><span>7,038</span></div>
+              <div class="b after"><i style="width:99.8%"></i><span>7,026 (-0.2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>122,498 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:92.5%"></i><span>6,508</span></div>
+              <div class="b after"><i style="width:93.0%"></i><span>6,542 (+0.5%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>A small step: the indexer is a modest share of a 123K prompt, and the scores kernel's FMAs, not its writes,
+      are most of the indexer. 8K and 32K are within run-to-run noise. Decode is unchanged (62-64 tok/s both), and the
+      chats, the 32-token replies after 8K, 32K and 123K prompts and the depth 0 / 1,536 / 4,096 runs all hash the
+      same as before.</p>
+    </article>
+  </main>
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

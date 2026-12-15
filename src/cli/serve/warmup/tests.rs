@@ -45,3 +45,14 @@ async fn shapes_run_one_prompt_per_size() {
     assert_eq!(engine.stats().running, 0);
     assert_eq!(engine.stats().prompt_tokens, 96);
 }
+
+#[test]
+fn default_shapes_add_a_4k_step_for_w4a4_prompt_kernels() {
+    assert_eq!(default_shapes(false), vec![1024, 256, 128]);
+    assert_eq!(default_shapes(true), vec![1024, 256, 128, 4096]);
+    // A small context drops it with the other sizes above half of it.
+    assert_eq!(
+        shape_plan(&default_shapes(true), Some(4096)),
+        vec![1024, 256, 128]
+    );
+}

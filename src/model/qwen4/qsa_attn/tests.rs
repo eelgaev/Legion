@@ -268,7 +268,7 @@ pub(super) fn run_typed_with(
     let tail = input(types::I32, &[c.kpool as i64 - 1, ng as i64]);
     let pos = input(types::I32, &[ng as i64]);
     let mask_op = pool_mask(&ctx, vis, tb.n_pool as i64).as_output();
-    let sel = select(&ctx, top, score, pidx, tail, pos).as_output();
+    let sel = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
     let att = attention(&ctx, q, kp, vp, table, sel).as_output();
 
     let blocks = input(types::I32, &[(n_kv / KV_BLOCK * ns) as i64]);
@@ -367,6 +367,93 @@ pub(super) fn run_typed_with(
 /// See paged attention's tests: ggml's CPU matmuls on aarch64 accumulate F16 products in F16.
 pub(super) const GATHER_TOLERANCE: f32 = 2e-3;
 
+#[test]
+fn attn_half_codes_round_trip() {
+    for h in [AttnHalf::Off, AttnHalf::P, AttnHalf::Qp, AttnHalf::Union] {
+        assert_eq!(AttnHalf::from_code(h.code() as u8), h);
+    }
+    assert_eq!(AttnHalf::from_code(7), AttnHalf::Off);
+    assert_eq!(
+        AttnHalf::default(),
+        AttnHalf::Off,
+        "the default is the exact products"
+    );
+}
+
+/// `--qsa-attn-half` (#1375) reaches prompt steps only: a verify group's node is marked
+/// (however many rows it has, e.g. 16 sequences x 8 rows or one sequence of 65), and its launch
+/// keeps the exact products; a prompt step's runs the chosen mode.
+#[test]
+fn attn_half_skips_verify_groups() {
+    let ctx = Context::new(64, 0);
+    let (d, nh) = (256i64, 16i64);
+    let k = ctx.new_tensor(types::F16, &[d * 2, 4096]);
+    let v = ctx.new_tensor(types::F16, &[d * 2, 4096]);
+    let table = ctx.new_tensor(types::I32, &[64, 16]);
+    // SAFETY: nodes of this live context.
+    let mark = |t: Tensor<'_>| unsafe { crate::ggml::external_params(&*t.raw())[P_VERIFY] };
+    for (n_tok, n_seqs) in [(8i64, 16i64), (65, 1), (4096, 1)] {
+        let q = ctx.new_tensor(types::F32, &[d, nh, n_tok, n_seqs]);
+        let sel = ctx.new_tensor(types::I32, &[1 + 2048, n_tok * n_seqs]);
+        for verify in [false, true] {
+            let a = attention_within(&ctx, q, k, v, table, sel, 0, verify);
+            assert_eq!(
+                mark(a),
+                verify as i32,
+                "{n_tok} x {n_seqs}, verify {verify}"
+            );
+            assert_eq!(
+                launch_half(mark(a) != 0) == attn_half(),
+                !verify || attn_half() == AttnHalf::Off
+            );
+        }
+        assert_eq!(mark(attention(&ctx, q, k, v, table, sel)), 0);
+    }
+    assert_eq!(launch_half(true), AttnHalf::Off);
+}
+
+/// `--qsa-attn-half` (#1375): on a GB10 the F16 q / p kernels stay within F16 rounding of the
+/// exact kernel (elsewhere the launcher ignores the mode: the same bits); the exact kernel's
+/// bits do not depend on the other kernels having run.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_attn_half_stays_near_the_exact_output() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let pass = super::DEFAULT_PASS_POSITIONS;
+    let t = super::bench::prompt_ms(
+        &mut backend,
+        KvTypes::default(),
+        (16, 2),
+        16384,
+        512,
+        1,
+        1,
+        super::bench::Layout::Spread,
+        &[
+            (PromptKernel::Auto, pass, AttnHalf::Off),
+            (PromptKernel::Auto, pass, AttnHalf::P),
+            (PromptKernel::Auto, pass, AttnHalf::Qp),
+            (PromptKernel::Auto, pass, AttnHalf::Off),
+            (PromptKernel::Auto, pass, AttnHalf::Union),
+        ],
+    );
+    assert_eq!(t[3].bits, t[0].bits, "the exact kernel after the half ones");
+    for r in [&t[1], &t[2], &t[4]] {
+        assert!(
+            r.err_rel < 2e-3,
+            "{:?}: relative RMS error {}",
+            r.half,
+            r.err_rel
+        );
+    }
+}
+
 pub(super) fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
     b.set_threads(4);
@@ -395,13 +482,55 @@ fn select_row_sorts_pools_and_drops_dead_entries() {
         members,
         4,
         &[17, 16, i32::MAX],
-        17,
+        Some(17),
         &mut out,
     );
     assert_eq!(
         out,
         [10, 0, 1, 2, 3, 12, 13, 14, 15, 16, 17, -1, -1, -1, -1, -1]
     );
+}
+
+/// #1370: without positions every tail entry but the sentinel (and negatives) is live, so a
+/// token whose M-RoPE position is below its index (an image's tokens, the text after an
+/// image) still sees its own key and the keys before it in its incomplete pool.
+#[test]
+fn select_row_without_pos_keeps_the_whole_tail() {
+    let members = |j: usize, k: usize| (j * 4 + k) as i32;
+    let score = |j: usize| if j < 4 { 1.0 } else { f32::NEG_INFINITY };
+    let want = [10, 0, 1, 2, 3, 12, 13, 14, 15, 16, 17, -1, -1, -1, -1, -1];
+    let mut out = vec![0; 1 + 3 * 4 + 3];
+    select_row(
+        &[3, 4, 0],
+        score,
+        members,
+        4,
+        &[17, 16, i32::MAX],
+        None,
+        &mut out,
+    );
+    assert_eq!(out, want);
+    // The same text-only tables at the token's index give the same row.
+    let mut at_index = vec![0; out.len()];
+    let tail = [17, 16, i32::MAX];
+    select_row(
+        &[3, 4, 0],
+        score,
+        members,
+        4,
+        &tail,
+        Some(17),
+        &mut at_index,
+    );
+    assert_eq!(at_index, out);
+    // A position below the index (an M-RoPE position after an image) dropped the tail.
+    let mut mrope = vec![0; out.len()];
+    select_row(&[3, 4, 0], score, members, 4, &tail, Some(9), &mut mrope);
+    assert_eq!(mrope[0], 8);
+    // Negative entries stay dead without positions too.
+    let mut neg = vec![0; out.len()];
+    select_row(&[0], score, members, 4, &[1, 0, -1], None, &mut neg);
+    assert_eq!(&neg[..8], &[6, 0, 1, 2, 3, 0, 1, -1]);
 }
 
 #[test]
@@ -584,7 +713,11 @@ pub(super) fn attention_ms(
         reps,
         1,
         super::bench::Layout::Spread,
-        &[(PromptKernel::Auto, super::DEFAULT_PASS_POSITIONS)],
+        &[(
+            PromptKernel::Auto,
+            super::DEFAULT_PASS_POSITIONS,
+            super::AttnHalf::Off,
+        )],
     );
     (t[0].ms, t[0].bits)
 }
@@ -1165,19 +1298,20 @@ fn pick_all_case(
     let mask = pool_mask(&ctx, vis, n_pool as i64);
     let score = ctx.add(ctx.lightning_indexer(q, keys, w, mask), bias);
     let top = top_k(&ctx, score, n_top as i64);
-    let chain = select(&ctx, top, score, pidx, tail, pos).as_output();
-    let all = select_all(&ctx, vis, n_top as i64, pidx, tail, pos).as_output();
+    let chain = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
+    let all = select_all(&ctx, vis, n_top as i64, pidx, tail, Some(pos)).as_output();
     // The same selection in three chunks of tokens (#1183): `select_rows` of the first, then
-    // `select_into` of the others in place.
+    // `select_into` of the others in place. Without positions (qwen4exp's, #1370): the tails
+    // are causal, so the same rows.
     let ngi = ng as i64;
     let mut rows = None;
     for (a, b) in [(0, ngi / 3), (ngi / 3, 2 * ngi / 3), (2 * ngi / 3, ngi)] {
         let m = b - a;
         let (top, score) = (cols(&ctx, top, a, m), cols(&ctx, score, a, m));
-        let (tail, pos) = (cols(&ctx, tail, a, m), ctx.view_1d(pos, m, a as usize * 4));
+        let tail = cols(&ctx, tail, a, m);
         rows = Some(match rows {
-            None => select_rows(&ctx, top, score, pidx, tail, pos, ngi),
-            Some(r) => select_into(&ctx, r, a, top, score, pidx, tail, pos),
+            None => select_rows(&ctx, top, score, pidx, tail, None, ngi),
+            Some(r) => select_into(&ctx, r, a, top, score, pidx, tail, None),
         });
     }
     let chunked = rows.unwrap().as_output();
@@ -1311,8 +1445,8 @@ fn pick_vis_case(
         .add(ctx.lightning_indexer(q, keys, w, mask), bias)
         .as_output();
     let top = top_k(&ctx, score, n_top as i64);
-    let chain = select(&ctx, top, score, pidx, tail, pos).as_output();
-    let picks = select_vis(&ctx, top, vis, pidx, tail, pos).as_output();
+    let chain = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
+    let picks = select_vis(&ctx, top, vis, pidx, tail, Some(pos)).as_output();
     let mut g = ctx.new_graph(64);
     g.expand(chain);
     g.expand(picks);
@@ -1381,7 +1515,7 @@ fn cpu_pick_from(
     let tail = ctx.new_tensor(types::I32, &[kpool - 1, ng]).as_input();
     let pos = ctx.new_tensor(types::I32, &[ng]).as_input();
     let top = top_k(&ctx, score, n_top as i64);
-    let chain = select(&ctx, top, score, pidx, tail, pos).as_output();
+    let chain = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
     let mut g = ctx.new_graph(16);
     g.expand(chain);
     let mut backend = cpu();
@@ -1512,4 +1646,90 @@ fn scores_exact_mma_only_for_prompts() {
     set_scores_mma(false);
     let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
     assert_eq!((mma(decode), mma(prompt), mma(off)), (0, 1, 0));
+}
+
+/// [`score_top_k`] (#1392) on the CPU: the scores and picks of [`scores_exact`] then [`top_k`],
+/// the same selections, and every row's candidates marked absent (the top-k reads the row; on
+/// CUDA: `legion qsa-bench --score-topk`).
+#[test]
+fn cpu_score_top_k_is_scores_then_top_k() {
+    let (d, nh, ng, n_pool, rows, k) = (128i64, 4i64, 24i64, 70i64, 300i64, 9i64);
+    let ctx = Context::new(64, 64);
+    let idx = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+    let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+    let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+    let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+    let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+    let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+    let pidx = ctx.new_tensor(types::I32, &[4, n_pool]).as_input();
+    let tail = ctx.new_tensor(types::I32, &[3, ng]).as_input();
+    let pos = ctx.new_tensor(types::I32, &[ng]).as_input();
+    let a = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true).as_output();
+    let ta = top_k(&ctx, a, k).as_output();
+    let (rows_b, b, tb) = score_top_k_rows(&ctx, q, pooled, cells, w, vis, bias, k);
+    let (rows_b, tb) = (rows_b.as_output(), tb.as_output());
+    let sa = select(&ctx, ta, a, pidx, tail, Some(pos)).as_output();
+    let sb = select(&ctx, tb, b, pidx, tail, Some(pos)).as_output();
+    let mut g = ctx.new_graph(64);
+    for t in [a, ta, rows_b, tb, sa, sb] {
+        g.expand(t);
+    }
+    let mut backend = cpu();
+    ctx.alloc_graph(&g, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    idx.set_bytes(&f16_bytes(&noise((2 * d * rows) as usize, 17)));
+    q.set_f32(&noise((d * nh * ng) as usize, 18));
+    let c: Vec<i32> = (0..n_pool).map(|j| ((j * 37 + 11) % rows) as i32).collect();
+    cells.set_bytes(&bytes(&c));
+    w.set_f32(&vec![1.0 / (d as f32).sqrt(); (nh * ng) as usize]);
+    // Some tokens see fewer pools than they pick (-inf picks).
+    let v: Vec<i32> = (0..ng)
+        .flat_map(|t| [(t % 5) as i32, (n_pool - 3 * t) as i32])
+        .collect();
+    vis.set_bytes(&bytes(&v));
+    bias.set_f32(&(0..n_pool).map(|j| j as f32 * 1e-30).collect::<Vec<_>>());
+    let m: Vec<i32> = (0..4 * n_pool as i32).collect();
+    pidx.set_bytes(&bytes(&m));
+    let tl: Vec<i32> = (0..ng as i32)
+        .flat_map(|t| [4 * n_pool as i32 + t, 4 * n_pool as i32 + t - 1, -1])
+        .collect();
+    tail.set_bytes(&bytes(&tl));
+    let p: Vec<i32> = (0..ng as i32).map(|t| 4 * n_pool as i32 + t).collect();
+    pos.set_bytes(&bytes(&p));
+    backend.compute(&g).unwrap();
+    let (n, nu) = (n_pool as usize, ng as usize);
+    let (a, rb) = (a.to_f32(), rows_b.to_f32());
+    let row = rb.len() / nu;
+    let (hdr, cap) = cand_header(n);
+    assert_eq!(row, hdr + 4 + 2 * cap);
+    for t in 0..nu {
+        assert!(
+            same_row(&a[t * n..][..n], &rb[t * row..][..n]),
+            "scores of token {t}"
+        );
+        assert_eq!(
+            rb[t * row + hdr + 1].to_bits() as i32,
+            -1,
+            "token {t}'s count"
+        );
+    }
+    assert_eq!(ta.to_i32(), tb.to_i32(), "picks");
+    assert_eq!(sa.to_i32(), sb.to_i32(), "selections");
+}
+
+fn same_row(a: &[f32], b: &[f32]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// [`score_top_k`]'s shapes: from 5120 pools to the bitmaps' 131072, up to half the
+/// candidates' room in picks.
+#[test]
+fn score_top_k_shapes() {
+    assert!(cand_shape(5120, 512));
+    assert!(cand_shape(131_072, 1024));
+    assert!(!cand_shape(5119, 512));
+    assert!(!cand_shape(131_073, 512));
+    assert!(!cand_shape(8192, 1025));
+    assert!(!cand_shape(8192, 0));
 }

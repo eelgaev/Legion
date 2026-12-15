@@ -73,6 +73,7 @@ pub use qsa_attn::PromptKernel;
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
 pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
+pub use qsa_attn::{AttnHalf as QsaAttnHalf, set_attn_half as set_qsa_attn_half};
 #[cfg(test)]
 mod tests;
 pub mod tiny;
@@ -458,6 +459,19 @@ const PROMPT_POOL_TOKENS: usize = 512;
 /// reused rather than rebuilt (and its compute buffer reallocated a few KB bigger) every chunk,
 /// at the price of scoring up to that many masked pools per query.
 const PROMPT_POOL_PAD: usize = 4096;
+
+/// The rotary position of a pool whose first member is token `first` of a sequence with images
+/// `media`, per section: that token's M-RoPE `[t, row, col]` and `t` again in the fourth, as
+/// llama.cpp's `set_input_kpool` rotates a pooled key (`[p, p, p, p]` for text, #1370).
+fn pool_rope(media: Option<&crate::model::core::Media>, first: usize) -> [i32; 4] {
+    match media {
+        Some(m) => {
+            let [t, y, x, _] = m.rope(first);
+            [t, y, x, t]
+        }
+        None => [first as i32; 4],
+    }
+}
 
 /// Pools a group lists: every complete pool of its sequences, padded (as llama.cpp pads them,
 /// to at least one spare entry and a multiple of 64; prompt chunks coarser, see
@@ -936,7 +950,8 @@ impl<'a> QsaInputs<'a> {
             |blocks: &[u32], p: usize| (blocks[p / block] as usize * block + p % block) as i32;
         let mut new_idxs = Vec::with_capacity(sh.n_new * kpool);
         let mut new_rep: Vec<i64> = Vec::with_capacity(sh.n_new);
-        let mut new_first = Vec::with_capacity(sh.n_new);
+        // Each computed pool's rotary position: its first member's, per section.
+        let mut new_first: Vec<[i32; 4]> = Vec::with_capacity(sh.n_new);
         // Per sequence: its first listed pool; and its listed pools (all its complete ones).
         let mut first_pool = Vec::with_capacity(g.seqs.len());
         let mut listed = Vec::with_capacity(g.seqs.len());
@@ -955,7 +970,7 @@ impl<'a> QsaInputs<'a> {
                 if last >= s.n_past {
                     new_idxs.extend((0..kpool).map(|k| cell(s.blocks, b * kpool + k)));
                     new_rep.push(cell(s.blocks, last) as i64);
-                    new_first.push((b * kpool) as i32);
+                    new_first.push(pool_rope(s.media, b * kpool));
                 }
             }
         }
@@ -988,11 +1003,11 @@ impl<'a> QsaInputs<'a> {
             let c = kv.scratch_cell(j + 1);
             new_idxs.extend(std::iter::repeat_n(c as i32, kpool));
             new_rep.push(c as i64);
-            new_first.push(0);
+            new_first.push([0; 4]);
         }
         let mut new_pos = Vec::with_capacity(4 * sh.n_new);
-        for _ in 0..4 {
-            new_pos.extend(&new_first);
+        for k in 0..4 {
+            new_pos.extend(new_first.iter().map(|r| r[k]));
         }
 
         let mut vis = Vec::with_capacity(2 * sh.tokens());
@@ -2638,6 +2653,29 @@ impl Model {
             ctx.new_tensor(types::F32, &[q.n_head, ng]),
             1.0 / (d as f32).sqrt(),
         );
+        let n_top = n_pool.min(q.top_k as i64 / kpool);
+        if own_top
+            && prompt
+            && !pass.tap.on
+            && ng > crate::model::cluster_select::MAX_TOPK_ROWS
+            && !qsa_attn::scores_fit(q.n_head, d, ng)
+            && qsa_attn::scores_exact_fit(q.n_head, d, ng)
+            && qsa_attn::own_top_k()
+            && qsa_attn::scores_keys_in_place(pooled)
+            && qsa_attn::score_top_k_fit(n_pool, n_top)
+        {
+            // The scores and their picks in one pass over the rows (#1392): the same bits.
+            return Ok(qsa_attn::score_top_k(
+                ctx,
+                qg,
+                pooled,
+                inp.pool_cells,
+                w,
+                inp.pool_vis,
+                inp.pool_bias,
+                n_top,
+            ));
+        }
         let score = if qsa_attn::scores_fit(q.n_head, d, ng) {
             // On Volta's tensor cores (from Strata-AC922 52a35fe): the key gather, mask and
             // bias in the op.
@@ -2675,7 +2713,6 @@ impl Model {
         };
         pass.tap.tap("indexer_score", il, score);
 
-        let n_top = n_pool.min(q.top_k as i64 / kpool);
         let top = if own_top && qsa_attn::own_top_k() {
             if crate::model::cluster_select::takes_top_k(score, n_top) {
                 // Decode steps: the same picks on thread-block clusters (#554).
@@ -2698,14 +2735,14 @@ impl Model {
         gi: usize,
         iq: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
-        let (off, sh) = pass.groups().nth(gi).expect("group index");
+        let (_, sh) = pass.groups().nth(gi).expect("group index");
         let inp = QsaInputs::from_slice(&pass.group[gi]);
-        let es = pass.pos.element_size();
-        // The first section of the positions is the token's position.
         let ng = sh.tokens();
-        let pos = pass
-            .ctx
-            .view_2d(pass.pos, [ng as i64, 1], ng * es, off as usize * es);
+        // No positions for the tail: the tables list each token's incomplete pool up to
+        // itself in sequence order (`QsaInputs::fill`), which is what it sees, as llama.cpp's
+        // causal mask in token order. The first section of `pass.pos` is the M-RoPE position,
+        // below the token's index for an image's tokens and the text after it (#1370).
+        let pos = None;
         if sh.pick_all && !pass.tap.on {
             // Every token attends to every pool it sees: no indexer query, scores or top_k
             // (the same selection; the pool keys are still cached for later steps).
@@ -2819,7 +2856,7 @@ impl Model {
             let keys = ctx.reshape_3d(ctx.get_rows(pooled, inp.pool_cells), d, 1, n_pool);
             (keys, None)
         };
-        let (qnb, es) = (iq.nb(), pass.pos.element_size());
+        let qnb = iq.nb();
         let ng = chunks.iter().map(|c| c.0 + c.1).max().unwrap_or(0) as i64;
         // As in qsa_top: the tensor-core scores for prompt groups only.
         let prompt = sh.n_tok > 1 && !sh.verify;
@@ -2835,10 +2872,20 @@ impl Model {
                 1.0 / (d as f32).sqrt(),
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, m);
-            let score = qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
-            let top = qsa_attn::top_k(ctx, score, n_top);
+            let (score, top) = match cells {
+                // The scores and their picks in one pass over the rows (#1392): the same bits.
+                Some(c) if prompt && qsa_attn::score_top_k_fit(n_pool, n_top) => {
+                    qsa_attn::score_top_k(ctx, qg, keys, c, w, vis, inp.pool_bias, n_top)
+                }
+                _ => {
+                    let score =
+                        qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
+                    (score, qsa_attn::top_k(ctx, score, n_top))
+                }
+            };
             let tail = crate::model::core::cols(ctx, inp.tail_idxs, a, m);
-            let pos = ctx.view_2d(pass.pos, [m, 1], m as usize * es, first * es);
+            // No positions for the tail, as in `qsa_select` (#1370).
+            let pos = None;
             let pidx = inp.pool_idxs;
             rows = Some(match rows {
                 None => qsa_attn::select_rows(ctx, top, score, pidx, tail, pos, ng),
@@ -3221,11 +3268,14 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
-        let depth = pass.groups().nth(gi).map_or(0, |(_, sh)| sh.depth);
+        let (depth, verify) = pass
+            .groups()
+            .nth(gi)
+            .map_or((0, false), |(_, sh)| (sh.depth, sh.verify));
         let span = depth as i64 * qsa_attn::pass_positions() as i64;
         let span = span.min(i32::MAX as i64) as i32;
         Ok(qsa_attn::attention_within(
-            pass.ctx, q, k, v, table, sel, span,
+            pass.ctx, q, k, v, table, sel, span, verify,
         ))
     }
 
