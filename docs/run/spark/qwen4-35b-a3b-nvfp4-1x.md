@@ -209,7 +209,17 @@ requests: temperature 0, thinking off (`chat_template_kwargs {"enable_thinking":
 - **Long context:** text from four public-domain novels with a passphrase inserted at 40-60% depth and a question
   about it at the end, 256 tokens out; prefill as above, decode the 255 tokens after the first.
 
-Rerun 2026-12-11 (the README rows): three servers of each Legion command, the median per cell, each with
+Rerun 2026-12-15 on main `1e65d154` (the README rows, after the GDN conv fold, the hc down pipeline and the
+16-user decode changes): three servers of each Legion command, the median per cell, each with `--ngram-ram all`
+because the test box reads the model over NFS. Text without drafting is the same as on 2026-12-11.
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| no drafting | 38.4 / 38.3 / 38.4 | 113.2 | 273.4 | 4,657 | 4,963 | 4,680 | |
+| `--spec mtp` | 62.4 / 72.3 / 70.1 | 150.7 | 323.7 | 4,556 | 4,901 | 4,610 | 2.4 / 2.0 / 1.7-1.9 |
+| `--spec dflash` | 62.2 / 112.3 / 83.8 | 141.9 | 306.0 | 4,619 | 4,944 | 4,642 | 3.3 / 2.0-2.1 / 2.1 |
+
+Rerun 2026-12-11: three servers of each Legion command, the median per cell, each with
 `--ngram-ram all` because the test box reads the model over NFS (with the n-gram table read from the file there, 1 user
 is 7% slower). Text without drafting is the same as on 2026-12-09.
 
@@ -235,7 +245,7 @@ MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the
 | vLLM, 2 draft tokens | 54.3 / 65.8 / 60.4 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 | about 2.0 |
 
 - On 2026-12-09, with 8 or more sequences decoding, the adaptive depth stopped drafting, so 16 users ran at the speed
-  without it. On one GB10 it now keeps drafting there (#1374): 299.4 in the rerun above.
+  without it. On one GB10 it now keeps drafting there (#1374): 323.7 in the 2026-12-15 rerun above.
 - The head's prompt take-in costs 1-4% of prefill. `--deterministic` adds its ~200 ms admission hold to every first
   token, which is most of its lower 8K number.
 - Greedy text with drafting differs from the text without it. With the adaptive depth it also differs from run to

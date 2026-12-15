@@ -58,6 +58,15 @@ Both engines got the same requests: temperature 0, thinking off, OpenAI chat API
 - **Prefill:** a 2K warm-up, then one request each of 8,037, 32,001 and 119,729 tokens; prompt tokens over the time
   to the first token.
 
+Legion (2026-12-15, main `1e65d154`, the README rows; the mean of two servers each):
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| no drafting | 56.8 / 57.4 / 57.8 | 119.8 | 224.1 | 3,196 | 3,123 | 3,032 | |
+| `--spec mtp` | 64.3 / 77.2 / 66.6 | 144.1 | 285.5 | 3,176 | 3,076 | 3,003 | 1.7-2.1 / 1.8 / 1.8-2.1 |
+
+With MTP, 16 users now keep drafting (on 2026-12-09 they ran at the speed without it).
+
 Legion (2026-12-09; two servers with MTP, one without):
 
 | | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
