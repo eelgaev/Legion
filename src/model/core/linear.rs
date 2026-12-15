@@ -48,6 +48,12 @@ pub enum Nvfp4Mm {
     /// experts grouped by expert. ggml's MMVQ (Q8_1 activations) below that.
     #[default]
     Auto,
+    /// As [`Nvfp4Mm::Auto`], and routed experts' grouped matmuls of 2-8 tokens (decode steps of
+    /// 2-8 sequences, short verify steps) on Legion's grouped W4A16 kernels too (#1375): each
+    /// used expert's weights read once per step, its rows decoded to BF16 in registers, F32
+    /// sums. Outputs move (BF16 instead of Q8_1 activations in those steps). One-token steps and
+    /// dense matmuls keep `auto`'s kernels.
+    Experts,
     /// Legion's W4A16 kernels at every batch size: one numeric mode for a whole request, at
     /// some cost in decode steps of up to 8 sequences.
     Legion,
@@ -324,6 +330,17 @@ impl Linear {
         self.fp8_act == Fp8Act::A8Dynamic && n > NVFP4_A4_MIN_N && !self.fp8.is_empty()
     }
 
+    /// Whether [`Nvfp4Mm`] gives a batch of `n` tokens Legion's W4A16 kernels (`grouped`: a
+    /// stack of routed experts), before the weight's own checks.
+    fn w4a16_batch(&self, n: i64, grouped: bool) -> bool {
+        match self.nvfp4_mm {
+            Nvfp4Mm::Auto => n > NVFP4_GGML_MAX_N,
+            Nvfp4Mm::Experts => n > NVFP4_GGML_MAX_N || (grouped && n >= 2),
+            Nvfp4Mm::Legion => true,
+            Nvfp4Mm::Ggml => false,
+        }
+    }
+
     /// Whether a matmul of `w` that runs on Legion's NVFP4 kernels for a batch of `n` tokens
     /// takes the W4A4 kernels: [`Self::a4_batch`] on a GPU that has them.
     fn w4a4(&self, w: Tensor<'_>, n: i64, grouped: bool) -> bool {
@@ -374,12 +391,7 @@ impl Linear {
     /// ([`crate::model::nvfp4_mm`]): an NVFP4 weight on a GPU that keeps 8-bit or wider
     /// activations, a batch [`Nvfp4Mm`] gives to them and a per-tensor (or per-expert) scale.
     fn w4a16(&self, name: &str, w: Tensor<'_>, scale: Option<Tensor<'_>>, n: i64) -> bool {
-        let batch = match self.nvfp4_mm {
-            Nvfp4Mm::Auto => n > NVFP4_GGML_MAX_N,
-            Nvfp4Mm::Legion => true,
-            Nvfp4Mm::Ggml => false,
-        };
-        batch
+        self.w4a16_batch(n, w.ne()[2] > 1)
             && w.ty() == types::NVFP4
             && !w.is_host()
             && self.keeps_a8(name)

@@ -244,8 +244,9 @@ pub(super) struct ModelArgs {
     pub fp8_act: Fp8Act,
     /// NVFP4 matmuls on CUDA (weights that keep 8-bit or wider activations): `auto` runs
     /// Legion's W4A16 kernels (BF16 activations) for batches of more than 8 tokens and ggml's
-    /// MMVQ (Q8_1 activations) below, `legion` W4A16 at every size (one numeric mode), `ggml`
-    /// ggml's kernels everywhere.
+    /// MMVQ (Q8_1 activations) below, `experts` as `auto` plus W4A16 for routed experts in
+    /// steps of 2-8 tokens (decode at 2-8 users, short verify steps; outputs move slightly),
+    /// `legion` W4A16 at every size (one numeric mode), `ggml` ggml's kernels everywhere.
     #[arg(long, value_enum, env = "LEGION_NVFP4_MM", default_value_t = Nvfp4Mm::Auto)]
     pub nvfp4_mm: Nvfp4Mm,
     /// FP16 load mode (opt-in, outputs shift slightly): `load` converts BF16 weights to F16 as

@@ -198,6 +198,42 @@ fn nvfp4_a4_batches() {
     assert!(!l.w4a4(w, 4096, false));
 }
 
+/// `--nvfp4-mm`: which batches take Legion's W4A16 kernels, before the weight's checks.
+/// `experts` adds the routed experts' steps of 2-8 tokens to `auto`'s and leaves one-token steps
+/// and dense matmuls as `auto` has them.
+#[test]
+fn nvfp4_mm_batches() {
+    let mut l = Linear::default();
+    let d = NVFP4_GGML_MAX_N;
+    let sizes = [1, 2, d, d + 1];
+    for (mm, dense, grouped) in [
+        (
+            Nvfp4Mm::Auto,
+            [false, false, false, true],
+            [false, false, false, true],
+        ),
+        (
+            Nvfp4Mm::Experts,
+            [false, false, false, true],
+            [false, true, true, true],
+        ),
+        (Nvfp4Mm::Legion, [true; 4], [true; 4]),
+        (Nvfp4Mm::Ggml, [false; 4], [false; 4]),
+    ] {
+        l.set_nvfp4_mm(mm);
+        assert_eq!(
+            sizes.map(|n| l.w4a16_batch(n, false)),
+            dense,
+            "{mm:?} dense"
+        );
+        assert_eq!(
+            sizes.map(|n| l.w4a16_batch(n, true)),
+            grouped,
+            "{mm:?} grouped"
+        );
+    }
+}
+
 /// `first_rows_scale`: a per-tensor scale as it is, a per-row one cut to the first rows, and the
 /// FP8 matmul of the first rows with it gives exactly those rows of the whole product (the
 /// channel-wise FP8 output head under `--spec-draft-vocab`). Other layouts: `None`.
