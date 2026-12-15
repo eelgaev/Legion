@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-15-gemma-meta-norms.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Gemma 4 31B on two V100s: one kernel per norm pair</h3>
+          <p>Gemma 4 31B's pre-norms ride along in the post-norm kernel on the tensor-parallel device: three ggml
+          launches become one, one user 2.4% faster again, same output.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-15-v100-mixer-4-8-rows.html">
           <p class="post-meta">2026-12-15</p>
           <h3>V100 verify steps of 4-8 rows: the mixer kernels take them too</h3>
