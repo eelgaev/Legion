@@ -256,6 +256,11 @@ template <> struct fmt<GGML_TYPE_Q4_K> {
     static constexpr int VALUES = QK_K;
     static constexpr int STRIDE = 144;
 };
+template <> struct fmt<GGML_TYPE_Q5_K> {
+    static constexpr int PIECE  = sizeof(block_q5_K);  // 176 bytes, 256 values
+    static constexpr int VALUES = QK_K;
+    static constexpr int STRIDE = 176;
+};
 template <> struct fmt<GGML_TYPE_Q5_1> {
     static constexpr int PIECE  = 4 * sizeof(block_q5_1);  // 96 bytes, 128 values
     static constexpr int VALUES = 4 * QK5_1;
@@ -283,12 +288,99 @@ __device__ __forceinline__ void copy_wait_prev() {
 #endif
 }
 
+// One 256-value block of a Q5_K / Q6_K weight row as MMQ's dp4a tile loader leaves it, and the
+// 64-value impl_mmq call of step h for one token (vec_dot_<type>_q8_1_dp4a, mmq-vec-dot.cuh;
+// the same loads as src/cuda/mmid_group.cu's `mq_block`, ggml-cuda/mmq-load-tiles.cuh, MIT).
+template <ggml_type T> struct kblock;
+
+template <> struct kblock<GGML_TYPE_Q5_K> {
+    static constexpr int BYTES = sizeof(block_q5_K);
+    int q[64];      // x_qs: 5-bit values in K order, 4 per int
+    half2 dm;       // x_dm: the raw (d, dmin)
+    int sc[4];      // x_sc: scales of sub-blocks 0-7, then their mins
+    __device__ __forceinline__ void load(const char * b) {
+        const block_q5_K * bq = (const block_q5_K *) b;
+        dm = bq->dm;
+        const int * scales = (const int *) bq->scales;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sc[i] = unpack_scales_q45_K(scales, i);
+        }
+        // ggml_cuda_mmq_load_tiles_q5_K, dp4a layout, txi = 0 .. 31.
+#pragma unroll
+        for (int txi = 0; txi < 32; ++txi) {
+            const int ky = QR5_K*txi;
+            const int ql = get_int_b4(bq->qs, txi);
+            const int ql0 = (ql >> 0) & 0x0F0F0F0F;
+            const int ql1 = (ql >> 4) & 0x0F0F0F0F;
+            const int qh = get_int_b4(bq->qh, txi % (QI5_K/4));
+            const int qh0 = ((qh >> (2 * (txi / (QI5_K/4)) + 0)) << 4) & 0x10101010;
+            const int qh1 = ((qh >> (2 * (txi / (QI5_K/4)) + 1)) << 4) & 0x10101010;
+            const int kq0 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + 0;
+            const int kq1 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + QI5_K/4;
+            q[kq0] = ql0 | qh0;
+            q[kq1] = ql1 | qh1;
+        }
+    }
+    __device__ __forceinline__ float dot(const int h, const int * u, const void * d) const {
+        const uint8_t * sc8 = (const uint8_t *) sc;
+        return vec_dot_q5_K_q8_1_impl_mmq(q + 16*h, u, sc8 + 2*h, sc8 + 8 + 2*h, dm, (const half2 *) d + 2*h);
+    }
+};
+
+template <> struct kblock<GGML_TYPE_Q6_K> {
+    static constexpr int BYTES = sizeof(block_q6_K);
+    int q[64];      // x_qs: 6-bit values - 32 in K order, 4 per int
+    float df;       // x_df: d
+    int sc[4];      // x_sc: the 16 int8 scales
+    __device__ __forceinline__ void load(const char * b) {
+        const block_q6_K * bq = (const block_q6_K *) b;
+        df = bq->d;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sc[i] = get_int_b2(bq->scales, i);
+        }
+        // ggml_cuda_mmq_load_tiles_q6_K, dp4a layout, txi = 0 .. 31.
+#pragma unroll
+        for (int txi = 0; txi < 32; ++txi) {
+            const int ql = get_int_b2(bq->ql, txi);
+            const int ql0 = (ql >> 0) & 0x0F0F0F0F;
+            const int ql1 = (ql >> 4) & 0x0F0F0F0F;
+            const int qh = get_int_b2(bq->qh, (QI6_K/4) * (txi / (QI6_K/2)) + txi % (QI6_K/4));
+            const int qh0 = ((qh >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
+            const int qh1 =  (qh >> ((txi & 0x08) >> 2))       & 0x30303030;
+            const int kq0 = 2*txi - txi % (QI6_K/2) + 0;
+            const int kq1 = 2*txi - txi % (QI6_K/2) + QI6_K/2;
+            q[kq0] = __vsub4(ql0 | qh0, 0x20202020);
+            q[kq1] = __vsub4(ql1 | qh1, 0x20202020);
+        }
+    }
+    __device__ __forceinline__ float dot(const int h, const int * u, const void * d) const {
+        return vec_dot_q6_K_q8_1_impl_mmq(q + 16*h, u, (const int8_t *) (sc + h), df, (const float *) d + 2*h);
+    }
+};
+
 // MMQ's dp4a chain (V100) for one piece, every token of the pass (at most NTT).
 template <ggml_type type, int NTT>
 __device__ __forceinline__ void compute_piece_dp4a(
         const int * b, const int pc, float * sum, const int nt, const int * col,
         const char * qs, const half2 * ds, const int k) {
-    if constexpr (type == GGML_TYPE_Q4_K) {
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        // The staged superblock as the dp4a tile loader leaves it (`kblock`), four 64-value steps.
+        kblock<GGML_TYPE_Q5_K> blk;
+        blk.load((const char *) b);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+#pragma unroll
+            for (int jj = 0; jj < NTT; ++jj) {
+                if (jj < nt) {
+                    const int * u = (const int *) (qs + (int64_t) col[jj] * k + 256*pc + 64*h);
+                    const half2 * d8 = ds + (int64_t) col[jj] * (k/32) + 8*pc;
+                    sum[jj] += blk.dot(h, u, d8);
+                }
+            }
+        }
+    } else if constexpr (type == GGML_TYPE_Q4_K) {
         // The dp4a tile loader's x_dm (the raw d, dmin) and x_sc (scales of sub-blocks 0-7,
         // then their mins, one byte each); vec_dot_q4_K_q8_1_dp4a's 64-value steps.
         const half2 dm4 = *(const half2 *) &b[0];
@@ -550,78 +642,6 @@ __global__ void __launch_bounds__(THREADS) mmq_ids_mm(const legion_mmq_ids p) {
 #define LEGION_MMQ_IDS_K 1
 #endif
 
-// One 256-value block of a Q5_K / Q6_K weight row as MMQ's dp4a tile loader leaves it, and the
-// 64-value impl_mmq call of step h for one token (vec_dot_<type>_q8_1_dp4a, mmq-vec-dot.cuh;
-// the same loads as src/cuda/mmid_group.cu's `mq_block`, ggml-cuda/mmq-load-tiles.cuh, MIT).
-template <ggml_type T> struct kblock;
-
-template <> struct kblock<GGML_TYPE_Q5_K> {
-    static constexpr int BYTES = sizeof(block_q5_K);
-    int q[64];      // x_qs: 5-bit values in K order, 4 per int
-    half2 dm;       // x_dm: the raw (d, dmin)
-    int sc[4];      // x_sc: scales of sub-blocks 0-7, then their mins
-    __device__ __forceinline__ void load(const char * b) {
-        const block_q5_K * bq = (const block_q5_K *) b;
-        dm = bq->dm;
-        const int * scales = (const int *) bq->scales;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            sc[i] = unpack_scales_q45_K(scales, i);
-        }
-        // ggml_cuda_mmq_load_tiles_q5_K, dp4a layout, txi = 0 .. 31.
-#pragma unroll
-        for (int txi = 0; txi < 32; ++txi) {
-            const int ky = QR5_K*txi;
-            const int ql = get_int_b4(bq->qs, txi);
-            const int ql0 = (ql >> 0) & 0x0F0F0F0F;
-            const int ql1 = (ql >> 4) & 0x0F0F0F0F;
-            const int qh = get_int_b4(bq->qh, txi % (QI5_K/4));
-            const int qh0 = ((qh >> (2 * (txi / (QI5_K/4)) + 0)) << 4) & 0x10101010;
-            const int qh1 = ((qh >> (2 * (txi / (QI5_K/4)) + 1)) << 4) & 0x10101010;
-            const int kq0 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + 0;
-            const int kq1 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + QI5_K/4;
-            q[kq0] = ql0 | qh0;
-            q[kq1] = ql1 | qh1;
-        }
-    }
-    __device__ __forceinline__ float dot(const int h, const int * u, const void * d) const {
-        const uint8_t * sc8 = (const uint8_t *) sc;
-        return vec_dot_q5_K_q8_1_impl_mmq(q + 16*h, u, sc8 + 2*h, sc8 + 8 + 2*h, dm, (const half2 *) d + 2*h);
-    }
-};
-
-template <> struct kblock<GGML_TYPE_Q6_K> {
-    static constexpr int BYTES = sizeof(block_q6_K);
-    int q[64];      // x_qs: 6-bit values - 32 in K order, 4 per int
-    float df;       // x_df: d
-    int sc[4];      // x_sc: the 16 int8 scales
-    __device__ __forceinline__ void load(const char * b) {
-        const block_q6_K * bq = (const block_q6_K *) b;
-        df = bq->d;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            sc[i] = get_int_b2(bq->scales, i);
-        }
-        // ggml_cuda_mmq_load_tiles_q6_K, dp4a layout, txi = 0 .. 31.
-#pragma unroll
-        for (int txi = 0; txi < 32; ++txi) {
-            const int ql = get_int_b2(bq->ql, txi);
-            const int ql0 = (ql >> 0) & 0x0F0F0F0F;
-            const int ql1 = (ql >> 4) & 0x0F0F0F0F;
-            const int qh = get_int_b2(bq->qh, (QI6_K/4) * (txi / (QI6_K/2)) + txi % (QI6_K/4));
-            const int qh0 = ((qh >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
-            const int qh1 =  (qh >> ((txi & 0x08) >> 2))       & 0x30303030;
-            const int kq0 = 2*txi - txi % (QI6_K/2) + 0;
-            const int kq1 = 2*txi - txi % (QI6_K/2) + QI6_K/2;
-            q[kq0] = __vsub4(ql0 | qh0, 0x20202020);
-            q[kq1] = __vsub4(ql1 | qh1, 0x20202020);
-        }
-    }
-    __device__ __forceinline__ float dot(const int h, const int * u, const void * d) const {
-        return vec_dot_q6_K_q8_1_impl_mmq(q + 16*h, u, (const int8_t *) (sc + h), df, (const float *) d + 2*h);
-    }
-};
-
 // MMQ's dp4a chain (V100) for Q5_K and Q6_K experts (#1210): grid (rows / THREADS, active experts
 // at most), a thread per weight row reading its own row's blocks (a Q6_K row of 512 values is
 // 420 bytes, so rows are not 16-byte aligned for the staged copies of `mmq_ids_mm`). Per token,
@@ -709,7 +729,14 @@ extern "C" int legion_mmq_ids_launch(int type, const legion_mmq_ids * pp, void *
     // occupancy. One V100, 9-48 token steps: the reads 260-300 GB/s at 16 sums, 370-550 at 4.
     switch (type) {
         case GGML_TYPE_Q5_K:
-            mmq_ids_mk<GGML_TYPE_Q5_K, 4><<<grid_mm, THREADS, 0, s>>>(p);
+            // Long rows of whole 16-byte units (gate/up, k = 2048: 1408 bytes) go through the
+            // staged copies; short ones (down, k = 512: 4 row blocks of 128 threads per expert,
+            // 0.70-0.75 of ggml's time on one V100) are read by their own thread.
+            if (p.k >= 1024 && p.w_nb1 % 16 == 0 && p.w_nb2 % 16 == 0 && ((uintptr_t) p.w) % 16 == 0) {
+                mmq_ids_mm<GGML_TYPE_Q5_K, true, 4><<<grid_mm, THREADS, 0, s>>>(p);
+            } else {
+                mmq_ids_mk<GGML_TYPE_Q5_K, 4><<<grid_mm, THREADS, 0, s>>>(p);
+            }
             break;
         case GGML_TYPE_Q6_K:
             mmq_ids_mk<GGML_TYPE_Q6_K, 4><<<grid_mm, THREADS, 0, s>>>(p);
