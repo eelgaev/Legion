@@ -1558,6 +1558,9 @@ pub struct Pass<'a> {
     /// the last layer is what that head reads, not a draft model's tap (qwen4exp's
     /// hyper-connection streams against a block input).
     pub(crate) mtp: bool,
+    /// The final norm of the layers' output, when the architecture's last layer already made
+    /// it (Gemma 4 with `--meta-norm-add`, the same bits as the norm here); taken by the step.
+    pub(crate) final_norm: std::cell::Cell<Option<Tensor<'a>>>,
 }
 
 impl<'a> Pass<'a> {
@@ -3749,6 +3752,7 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: opts.mtp,
+            final_norm: Default::default(),
         };
         let arch = &hp.arch;
         let x = match inputs.res_in {
@@ -3785,11 +3789,14 @@ impl Model {
         let (x, mut hidden) = arch.layers(self, &pass, x, opts.hidden, layers.clone())?;
         // Some architectures' MTP heads read the last layer's output after the final norm
         // (llama.cpp's `h_nextn`), so that is what a capture of the last layer returns; logits
-        // reuse it.
-        let mut final_norm = None;
+        // reuse it. The layers may have made it already ([`Pass::final_norm`]).
+        let mut final_norm = pass.final_norm.take().filter(|_| last);
         let normed = arch.capture_normed() || (opts.mtp && arch.mtp_capture_normed());
         if normed && last && opts.hidden.contains(&(hp.n_layer - 1)) {
-            let normed = ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?);
+            let normed = match final_norm {
+                Some(t) => t,
+                None => ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?),
+            };
             for (il, t) in hidden.iter_mut() {
                 if *il + 1 == hp.n_layer {
                     *t = normed;
