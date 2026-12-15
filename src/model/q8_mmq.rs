@@ -112,13 +112,17 @@ static FAST: AtomicI32 = AtomicI32::new(0);
 /// Values per K stage of the streaming kernel's split (`k` a multiple of it).
 const FAST_K: i64 = 256;
 
-/// Sets the op's matmul kernel for graphs built from now on: `warps` 8 or 4 the streaming
+/// Sets the op's matmul kernel for graphs built from now on: `warps` 8 or 4 (2 or 1 for tiles of up to 16 columns) the streaming
 /// kernel (`src/cuda/sm80/q8_mmq_fast.cuh`, ggml's bits from a pipelined main loop, #858) with
 /// that many warps of 16 rows per CTA, 0 ggml's MMQ tile code. Shapes the streaming kernel does
 /// not take ([`fast_fits`]) run ggml's tile code (the same bits).
 pub fn set_q8_mmq_fast(warps: i32) {
     FAST.store(
-        if matches!(warps, 4 | 8) { warps } else { 0 },
+        if matches!(warps, 1 | 2 | 4 | 8) {
+            warps
+        } else {
+            0
+        },
         Ordering::Relaxed,
     );
 }
@@ -433,7 +437,7 @@ pub fn fast_quant_bytes(k: i64, p: &Plan) -> usize {
 /// points), `w_ld` a multiple of 8 (a row's stage is 272 bytes, 16-byte aligned), its counters
 /// and quantized input within the scratch. Others run ggml's MMQ.
 pub fn fast_fits(p: &Plan, k: i64, w_ld: i64, warps: i64) -> bool {
-    matches!(warps, 4 | 8)
+    (matches!(warps, 4 | 8) || (matches!(warps, 1 | 2) && p.j <= 16))
         && k % FAST_K == 0
         && w_ld % 8 == 0
         && p.tiles() * fast_slices(warps) <= 2 * MAX_TILES
@@ -764,7 +768,7 @@ mod cuda {
 
     /// Kernels in `legion_q8_fast_kernels`: the quantization, then the matmul by tile width
     /// (`J / 8`) with 8 warps, then with 4.
-    const FAST_KERNELS: usize = 33;
+    const FAST_KERNELS: usize = 37;
 
     /// `dim3`.
     #[repr(C)]
@@ -1134,7 +1138,12 @@ mod cuda {
             };
             let quant_block = Dim3 { x: 64, y: 1, z: 1 };
             launch_fast(0, quant_grid, quant_block, 0, &mut a, stream)?;
-            let kernel = (p.j / 8) as usize + if fast == 8 { 0 } else { 16 };
+            let kernel = match fast {
+                8 => (p.j / 8) as usize,
+                4 => (p.j / 8) as usize + 16,
+                2 => 32 + (p.j / 8) as usize,
+                _ => 34 + (p.j / 8) as usize,
+            };
             let grid = Dim3 {
                 x: p.ctas as u32,
                 y: slices as u32,

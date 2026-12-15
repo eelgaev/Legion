@@ -563,8 +563,14 @@ extern "C" const void * const legion_q8_mmq_kernels[80] = {
     reinterpret_cast<const void *>(&fast<120, nw>),                 \
     reinterpret_cast<const void *>(&fast<128, nw>)
 
-extern "C" const void * const legion_q8_fast_kernels[33] = {
+// ... then `fast<8, NW>`, `fast<16, NW>` for NW = 2 and 1 (4 and 8 CTAs per ggml CTA, tiles of
+// up to 16 columns: a V100's verify steps, #1210).
+extern "C" const void * const legion_q8_fast_kernels[37] = {
     reinterpret_cast<const void *>(&fquant),
     LEGION_Q8_FAST_KERNELS(8),
     LEGION_Q8_FAST_KERNELS(4),
+    reinterpret_cast<const void *>(&fast<8, 2>),
+    reinterpret_cast<const void *>(&fast<16, 2>),
+    reinterpret_cast<const void *>(&fast<8, 1>),
+    reinterpret_cast<const void *>(&fast<16, 1>),
 };
