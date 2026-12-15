@@ -530,10 +530,8 @@ pub fn fits(
 
 /// `w @ x` (see [`takes`]) on the op: F32 `[rows, n]`, ggml's `mul_mat`'s shape, with its bits.
 pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
-    let (sms, volta) = gpu_for(w);
-    // The streaming kernel is sm_80+ (cp.async): a V100 runs ggml's tile code.
-    let fast = if volta { 0 } else { q8_mmq_fast() };
-    mul_mat_fast(ctx, w, x, sms as i64, fast, q8_mmq_fixup())
+    let sms = gpu_for(w).0;
+    mul_mat_fast(ctx, w, x, sms as i64, q8_mmq_fast(), q8_mmq_fixup())
 }
 
 /// [`mul_mat`] planned for `sms` SMs on ggml's tile code (tests and the check).
@@ -557,6 +555,12 @@ pub fn mul_mat_fast<'a>(
     );
     let rows = w.ne()[1];
     let n = x.ne()[1];
+    // A V100's streaming kernel (dp4a, sm70/q8_mmq_fast.cuh) has tiles of 8 and 16 columns.
+    let fast = if gpu_for(w).1 && plan(rows, w.ne()[0], n, sms).j > 16 {
+        0
+    } else {
+        fast
+    };
     ctx.external_with(
         &Q8_MMQ,
         types::F32,

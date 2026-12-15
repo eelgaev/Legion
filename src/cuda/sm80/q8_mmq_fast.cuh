@@ -4,8 +4,8 @@
 //
 // Not a standalone header: q8_mmq.cu includes it inside its anonymous namespace, after
 // `kstart` and the `legion_q8_fast` struct. The kernel bodies are built only where
-// __CUDA_ARCH__ >= 800 (a trap elsewhere); src/model/q8_mmq.rs takes them on compute
-// capability 12.x only.
+// __CUDA_ARCH__ >= 800, on 7.x the dp4a body of sm70/q8_mmq_fast.cuh for J <= 16 (a trap
+// elsewhere); src/model/q8_mmq.rs takes them on compute capability 12.x and on a V100.
 //
 // The bits. ggml's MMQ (mmq-vec-dot.cuh, ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma) sums, for every
 // output, `sum += C * dA * dB` over the Q8_0 blocks of K in order, C the block's exact integer
@@ -146,6 +146,9 @@ __global__ void __launch_bounds__(64) fquant(const legion_q8_fast p) {
         p.yd[at] = d;
     }
 }
+
+// The V100 kernel body (dp4a, tiles of 8 or 16 columns, #1210).
+#include "../sm70/q8_mmq_fast.cuh"
 
 // CTA b's work of ggml's grid (gridDim.x = ggml's CTAs), rows blockIdx.y * 16 NW .. of each tile.
 template <int J, int NW>
@@ -334,6 +337,12 @@ __global__ void __launch_bounds__(NW * 32) fast(const legion_q8_fast p) {
             fixup_add<J, RB, THREADS>(p.part, list + 4, be - bf, p.dst, p.rows, p.n, it, jt, sub * RB);
         }
         __syncthreads();  // the list read before the next tile's stages overwrite it
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if constexpr (J <= 16) {
+        fast70<J, NW>(p);
+    } else {
+        NO_DEVICE_CODE;
     }
 #else
     NO_DEVICE_CODE;
