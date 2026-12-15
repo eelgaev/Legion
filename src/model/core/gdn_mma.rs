@@ -611,6 +611,78 @@ mod launch {
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int) -> c_int;
         fn cudaGetLastError() -> c_int;
+        fn cudaLaunchKernelExC(
+            config: *const LaunchConfig,
+            func: *const c_void,
+            args: *mut *mut c_void,
+        ) -> c_int;
+        fn cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            blocks: *mut c_int,
+            func: *const c_void,
+            block_size: c_int,
+            smem: usize,
+        ) -> c_int;
+    }
+
+    /// `cudaLaunchAttribute`: the id, padding to 8 bytes, a 64-byte value union.
+    #[repr(C, align(8))]
+    struct LaunchAttribute {
+        id: c_int,
+        pad: [u8; 4],
+        val: [u32; 16],
+    }
+
+    /// `cudaLaunchConfig_t`.
+    #[repr(C)]
+    struct LaunchConfig {
+        grid: Dim3,
+        block: Dim3,
+        dynamic_smem: usize,
+        stream: *mut c_void,
+        attrs: *mut LaunchAttribute,
+        num_attrs: u32,
+    }
+
+    // The runtime's layouts (CUDA 12+): a 72-byte attribute, a 56-byte config.
+    const _: () = assert!(std::mem::size_of::<LaunchAttribute>() == 72);
+    const _: () = assert!(std::mem::size_of::<LaunchConfig>() == 56);
+
+    /// `cudaLaunchAttributeCooperative`.
+    const LAUNCH_ATTR_COOPERATIVE: c_int = 2;
+    /// `cudaDevAttrCooperativeLaunch`.
+    const DEV_ATTR_COOPERATIVE: c_int = 95;
+
+    /// Each device's co-resident [`PIPE_KERNEL`] CTAs (its blocks an SM at [`PIPE_SMEM`] times
+    /// its SMs): 0 not yet read, -1 none (no cooperative launch, or the queries failed).
+    static PIPE_RESIDENT: [AtomicI32; DEVICES] = [const { AtomicI32::new(0) }; DEVICES];
+
+    /// [`PIPE_RESIDENT`] of device `dev` (opted in already), read once.
+    fn pipe_resident(dev: usize, sms: i64) -> i64 {
+        let slot = &PIPE_RESIDENT[dev];
+        let mut n = slot.load(Ordering::Relaxed);
+        if n == 0 {
+            let (mut coop, mut per_sm) = (0, 0);
+            // SAFETY: plain queries of a kernel of the table and the current device.
+            n = unsafe {
+                if cudaDeviceGetAttribute(&mut coop, DEV_ATTR_COOPERATIVE, dev as c_int) == 0
+                    && coop != 0
+                    && cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &mut per_sm,
+                        legion_gdn_mma_kernels[PIPE_KERNEL],
+                        32 * PIPE_WARPS as c_int,
+                        PIPE_SMEM,
+                    ) == 0
+                    && per_sm > 0
+                {
+                    (per_sm as i64 * sms).min(i32::MAX as i64) as i32
+                } else {
+                    cudaGetLastError();
+                    -1
+                }
+            };
+            slot.store(n, Ordering::Relaxed);
+        }
+        n as i64
     }
 
     const DEV_ATTR_SMS: c_int = 16;
@@ -743,15 +815,18 @@ mod launch {
                     "gdn_mma: the folded conv needs aligned rows and the norm's rows".into(),
                 );
             }
+            // At most 4 producers a key head: a producer's next item is then fewer chunks ahead
+            // than the ring's slots (the kernel's waits cannot close a cycle). The CTAs spin on
+            // each other's flags, so the launch is cooperative (all of them resident at once, or
+            // no launch) and only where the device admits that many co-resident CTAs.
+            let ctas = a.h + (sms - a.h).min(4 * a.h_k);
             if !a.pipe.is_null()
                 && a.h + PIPE_MIN_PRODUCERS <= sms
                 && (a.conv_w as usize).is_multiple_of(16)
                 && opt_in(dev, s, PIPE_KERNEL)
+                && ctas <= pipe_resident(dev, sms)
             {
-                // At most 4 producers a key head: a producer's next item is then fewer chunks
-                // ahead than the ring's slots (the kernel's waits cannot close a cycle).
-                let producers = (sms - a.h).min(4 * a.h_k);
-                return launch_pipe(a, stream, a.h + producers).map(|()| Ran::Norm);
+                return launch_pipe(a, stream, ctas).map(|()| Ran::Norm);
             }
             if !opt_in(dev, s, k) {
                 return Err(format!(
@@ -811,31 +886,43 @@ mod launch {
         })
     }
 
-    /// Launches [`PIPE_KERNEL`] on `a` (opted in already) with `ctas` CTAs, at most one an SM:
-    /// the first `a.h` the consumers, the rest producers.
+    /// Launches [`PIPE_KERNEL`] on `a` (opted in already) with `ctas` CTAs (at most
+    /// [`pipe_resident`]) as a cooperative kernel, so they are all resident at once (the
+    /// runtime refuses the launch otherwise; it never starts a part of the grid): the first
+    /// `a.h` the consumers, the rest producers.
     fn launch_pipe(a: &mut Args, stream: *mut c_void, ctas: i64) -> Result<(), String> {
-        let grid = Dim3 {
-            x: ctas as u32,
-            y: 1,
-            z: 1,
+        let mut coop = LaunchAttribute {
+            id: LAUNCH_ATTR_COOPERATIVE,
+            pad: [0; 4],
+            val: [0; 16],
         };
-        let block = Dim3 {
-            x: 32,
-            y: PIPE_WARPS,
-            z: 1,
+        coop.val[0] = 1;
+        let config = LaunchConfig {
+            grid: Dim3 {
+                x: ctas as u32,
+                y: 1,
+                z: 1,
+            },
+            block: Dim3 {
+                x: 32,
+                y: PIPE_WARPS,
+                z: 1,
+            },
+            dynamic_smem: PIPE_SMEM,
+            stream,
+            attrs: &mut coop,
+            num_attrs: 1,
         };
         #[cfg(test)]
         super::LAST_KERNEL.store(PIPE_KERNEL as i8, Ordering::Relaxed);
         let mut argv = [(a as *mut Args).cast::<c_void>()];
-        // SAFETY: as `launch`'s; the scratch is the node's own rows.
+        // SAFETY: as `launch`'s; the scratch is the node's own rows; the config and its
+        // attribute outlive the call.
         match unsafe {
-            cudaLaunchKernel(
+            cudaLaunchKernelExC(
+                &config,
                 legion_gdn_mma_kernels[PIPE_KERNEL],
-                grid,
-                block,
                 argv.as_mut_ptr(),
-                PIPE_SMEM,
-                stream,
             )
         } {
             0 => Ok(()),
