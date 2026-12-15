@@ -403,3 +403,39 @@ fn beats_ggml_is_the_narrow_deep_split_plans() {
         }
     }
 }
+
+#[test]
+fn beats_ggml_volta_is_the_narrow_split_plans() {
+    // Qwen4-35B-A3B's Q8_0 weights (`k x rows`) on a V100's 80 SMs (#1210): the weights of at
+    // most 5 tiles at 9-16 columns (J 16, each tile split over 16+ CTAs), none from 17 columns.
+    let shapes = [
+        (2048, 8192),
+        (2048, 4096),
+        (2048, 512),
+        (512, 2048),
+        (4096, 2048),
+        (8192, 256),
+        (8192, 4),
+        (8192, 260),
+        (256, 8192),
+        (2048, 32),
+    ];
+    let narrow = [(2048, 512), (8192, 256), (8192, 4), (8192, 260), (2048, 32)];
+    for (k, rows) in shapes {
+        for n in MIN_TOKENS..=MAX_TOKENS {
+            let want = narrow.contains(&(k, rows)) && n <= 16;
+            let p = plan(rows, k, n, 80);
+            assert_eq!(beats_ggml_volta(&p), want, "{k}x{rows} at {n}: {p:?}");
+        }
+    }
+}
+
+#[test]
+fn gpu_sms_split_keeps_gb10_apart_from_volta() {
+    // A V100 engine leaves `gpu_sms` (the GB10 ops' answer, q40_mm's too) at 0.
+    assert_eq!(gpu_sms_split(Some((7, 0)), 80), (0, 80));
+    assert_eq!(gpu_sms_split(Some((12, 1)), 48), (48, 0));
+    assert_eq!(gpu_sms_split(Some((7, 5)), 40), (0, 0));
+    assert_eq!(gpu_sms_split(Some((8, 9)), 128), (0, 0));
+    assert_eq!(gpu_sms_split(None, 80), (0, 0));
+}

@@ -25,7 +25,11 @@
 //! Taken on compute capability 12.x ([`set_gpu`]: the GB10, whose ggml MMQ config for Q8_0 the
 //! kernels copy) inside stage graphs (between ggml's CUDA graphs each op would split one), for
 //! the plans it runs faster than ggml's three launches on a DGX Spark ([`beats_ggml`]; on by
-//! default since #858, `legion serve --q8-mmq-ggml` keeps ggml's MMQ for all). Consecutive op
+//! default since #858, `legion serve --q8-mmq-ggml` keeps ggml's MMQ for all). Also on a V100
+//! (compute capability 7.0, #1210): ggml takes the same Q8_0 config there (`mmq-config-ampere`)
+//! and its tile code, compiled for sm_70, runs on dp4a, so the op's kernels (ggml's tile code
+//! too) give ggml's bits; taken for the plans it runs faster there ([`beats_ggml_volta`]: the
+//! narrow weights of verify steps of 9-16 tokens). Consecutive op
 //! nodes on the same input quantize it once ([`quant_run`]). The CPU implementation is a
 //! reference for the tests (the pieces summed in the same order, not the GPU's bits).
 
@@ -98,6 +102,9 @@ static ON: AtomicBool = AtomicBool::new(true);
 /// The engine GPU's SMs where it is one the op runs on (compute capability 12.x), else 0.
 static GPU_SMS: AtomicI32 = AtomicI32::new(0);
 
+/// The engine GPU's SMs where it is a V100 (compute capability 7.0), else 0 ([`set_gpu`]).
+static VOLTA_SMS: AtomicI32 = AtomicI32::new(0);
+
 /// The op's matmul kernel for graphs built from now on ([`set_q8_mmq_fast`]): 0 ggml's tile
 /// code, 8 or 4 the streaming kernel with that many warps per CTA.
 static FAST: AtomicI32 = AtomicI32::new(0);
@@ -128,13 +135,22 @@ pub fn set_q8_mmq(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
-/// The engine's GPU: the op runs on compute capability 12.x (`cc_major`: GB10) with `sms`
-/// streaming multiprocessors (ggml's stream-k split depends on them).
-pub fn set_gpu(cc_major: Option<i32>, sms: i32) {
-    GPU_SMS.store(
-        if cc_major == Some(12) { sms.max(0) } else { 0 },
-        Ordering::Relaxed,
-    );
+/// The engine's GPU: the op runs on compute capability 12.x (GB10) and 7.0 (V100, [`VOLTA_SMS`])
+/// with `sms` streaming multiprocessors (ggml's stream-k split depends on them).
+pub fn set_gpu(cc: Option<(i32, i32)>, sms: i32) {
+    let (gb10, volta) = gpu_sms_split(cc, sms);
+    GPU_SMS.store(gb10, Ordering::Relaxed);
+    VOLTA_SMS.store(volta, Ordering::Relaxed);
+}
+
+/// What [`set_gpu`] stores: `(GB10 SMs, V100 SMs)`, the one for compute capability `cc`'s kind
+/// `sms`, the other 0 (both 0 on other GPUs).
+pub fn gpu_sms_split(cc: Option<(i32, i32)>, sms: i32) -> (i32, i32) {
+    match cc {
+        Some((12, _)) => (sms.max(0), 0),
+        Some((7, 0)) => (0, sms.max(0)),
+        _ => (0, 0),
+    }
 }
 
 /// The SMs [`set_gpu`] stored (0: the op is off on this GPU).
@@ -142,11 +158,25 @@ pub fn gpu_sms() -> i32 {
     GPU_SMS.load(Ordering::Relaxed)
 }
 
-/// The SMs of `w`'s GPU where the op runs there (compute capability 12.x), else 0: asked once
-/// per device (a box may hold GPUs of different architectures, #1201), whose SM count ggml's
-/// split is planned for; the engine's GPU's ([`gpu_sms`]) where the weight names no device.
-fn sms_for(w: Tensor<'_>) -> i32 {
-    crate::hw::per_device::sms_if_cc12_on(w.cuda_device(), gpu_sms())
+/// `w`'s GPU where the op runs there (compute capability 12.x, or 7.0: a V100, #1210, whose MMQ
+/// runs the same Q8_0 config on dp4a instead of the int8 MMA): its SMs, whose count ggml's split
+/// is planned for, and whether it is a V100; `(0, false)` elsewhere. Asked once per device (a
+/// box may hold GPUs of different architectures, #1201); the engine's GPU's ([`gpu_sms`],
+/// [`VOLTA_SMS`]) where the weight names no device.
+fn gpu_for(w: Tensor<'_>) -> (i32, bool) {
+    use crate::hw::per_device;
+    match w.cuda_device() {
+        Some(dev) => match per_device::cc(dev) {
+            Some((12, _)) => (per_device::sm_count(dev).max(0), false),
+            Some((7, 0)) => (per_device::sm_count(dev).max(0), true),
+            _ => (0, false),
+        },
+        None if gpu_sms() > 0 => (gpu_sms(), false),
+        None => {
+            let v = VOLTA_SMS.load(Ordering::Relaxed);
+            (v, v > 0)
+        }
+    }
 }
 
 /// ggml-cuda's MMQ tile width for a Q8_0 weight of `rows` rows times `n` columns
@@ -411,11 +441,14 @@ pub fn fast_fits(p: &Plan, k: i64, w_ld: i64, warps: i64) -> bool {
         && fast_quant_bytes(k, p) <= MAX_QUANT_BYTES
 }
 
-/// Whether `w @ x` takes the op: switched on, a 12.x GPU ([`set_gpu`]), inside stage graphs, a
-/// weight in one GPU's memory, shapes the op takes ([`fits`]) and a plan it runs faster than
-/// ggml's MMQ ([`beats_ggml`]; the others stay on ggml's, shared quantization included).
+/// Whether `w @ x` takes the op: switched on, a 12.x GPU or a V100 ([`set_gpu`]), inside stage
+/// graphs, a weight in one GPU's memory, shapes the op takes ([`fits`]) and a plan it runs
+/// faster than ggml's MMQ ([`beats_ggml`], [`beats_ggml_volta`]; the others stay on ggml's,
+/// shared quantization included).
 pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
-    let sms = sms_for(w) as i64;
+    let (sms, volta) = gpu_for(w);
+    let sms = sms as i64;
+    let p = || plan(w.ne()[1], w.ne()[0], x.ne()[1], sms);
     ON.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
         && sms > 0
@@ -423,7 +456,11 @@ pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && !w.is_host()
         && !w.is_meta()
         && fits((w.ty(), w.ne(), w.nb()), (x.ty(), x.ne(), x.nb()), sms)
-        && beats_ggml(&plan(w.ne()[1], w.ne()[0], x.ne()[1], sms))
+        && if volta {
+            beats_ggml_volta(&p())
+        } else {
+            beats_ggml(&p())
+        }
 }
 
 /// The plans the op (ggml's tile code, [`Fixup::Auto`]) runs faster than ggml's three launches,
@@ -434,6 +471,23 @@ pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
 /// 1.00-1.06 of ggml's time (noise to slower), so it stays on ggml's MMQ.
 pub fn beats_ggml(p: &Plan) -> bool {
     p.split() && p.ctas >= 4 * p.tiles() && p.j <= 16 && p.bpt >= 128
+}
+
+/// [`takes`] where `w`'s GPU is a V100 (the hyper-connection mixers' inject matmul, which a
+/// GB10 runs elsewhere).
+pub fn takes_volta(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    gpu_for(w).1 && takes(w, x)
+}
+
+/// [`beats_ggml`] on a V100 (80 SMs; ggml's MMQ there is the same Q8_0 config, Q8_1 input and
+/// stream-k split, its tiles on dp4a), from `legion q8-mmq-check --fast 0` on Qwen4-35B-A3B's
+/// Q8_0 shapes at 9-16 columns (#1210): the plans of at most 5 tiles 16 columns wide, each
+/// split over 16+ CTAs, i.e. the weights of 2-640 rows (`k x rows`: 2048x512 0.87 of ggml's
+/// time, 8192x256 0.79, 8192x260 0.88, 8192x4 0.61, 2048x32 0.55). Wider grids of tiles
+/// (2048x8192 1.02, 2048x4096 1.02, 4096x2048 1.00, 512x2048 1.06, 256x8192 0.98) stay on
+/// ggml's MMQ.
+pub fn beats_ggml_volta(p: &Plan) -> bool {
+    p.split() && p.j <= 16 && p.ctas >= 16 * p.tiles()
 }
 
 /// [`takes`] on shapes: a Q8_0 weight `[k, rows]` with contiguous rows (`k` a multiple of 32);
@@ -476,8 +530,10 @@ pub fn fits(
 
 /// `w @ x` (see [`takes`]) on the op: F32 `[rows, n]`, ggml's `mul_mat`'s shape, with its bits.
 pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
-    let sms = sms_for(w) as i64;
-    mul_mat_fast(ctx, w, x, sms, q8_mmq_fast(), q8_mmq_fixup())
+    let (sms, volta) = gpu_for(w);
+    // The streaming kernel is sm_80+ (cp.async): a V100 runs ggml's tile code.
+    let fast = if volta { 0 } else { q8_mmq_fast() };
+    mul_mat_fast(ctx, w, x, sms as i64, fast, q8_mmq_fixup())
 }
 
 /// [`mul_mat`] planned for `sms` SMs on ggml's tile code (tests and the check).
