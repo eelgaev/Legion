@@ -789,16 +789,6 @@ mod launch {
         }
     }
 
-    /// Launches `a` on `stream` with ggml's schedule for the current device; whole heads on
-    /// [`Schedule::WideTwo`] where [`STAGED`] is on, on a device [`staged_for`] picks, and
-    /// [`Args::staged_aligned`]. With `gn` (a gated output norm in `a`), [`GN_KERNEL`] where
-    /// that schedule is picked and [`Args::gn_aligned`], and with `codes` too (`a`'s codes,
-    /// scales and zeroed slots) [`CODES_KERNEL`] where its grid is co-resident: at most
-    /// [`CODES_HEADS`] heads, one CTA an SM; their gdn_ahead forms where [`AHEAD`] is on.
-    /// With `conv` (`a`'s q, k and v the conv's raw input, [`super::gdn_mma_gn_conv`]) always
-    /// [`AHEAD_CONV_KERNEL`] on whole heads (nothing else reads those rows), or with `a.pipe`
-    /// (its scratch, flags zeroed) [`PIPE_KERNEL`] over all SMs where they leave at least
-    /// [`PIPE_MIN_PRODUCERS`] producers. Returns which ran.
     /// Whether the current device would run [`PIPE_KERNEL`] for `h` value and `h_k` key heads
     /// ([`run`]'s gate, given the node's scratch and aligned taps): at least
     /// [`PIPE_MIN_PRODUCERS`] SMs past the heads, its shared memory opted in and the grid
@@ -814,6 +804,16 @@ mod launch {
             && ctas <= pipe_resident(dev, sms)
     }
 
+    /// Launches `a` on `stream` with ggml's schedule for the current device; whole heads on
+    /// [`Schedule::WideTwo`] where [`STAGED`] is on, on a device [`staged_for`] picks, and
+    /// [`Args::staged_aligned`]. With `gn` (a gated output norm in `a`), [`GN_KERNEL`] where
+    /// that schedule is picked and [`Args::gn_aligned`], and with `codes` too (`a`'s codes,
+    /// scales and zeroed slots) [`CODES_KERNEL`] where its grid is co-resident: at most
+    /// [`CODES_HEADS`] heads, one CTA an SM; their gdn_ahead forms where [`AHEAD`] is on.
+    /// With `conv` (`a`'s q, k and v the conv's raw input, [`super::gdn_mma_gn_conv`]) always
+    /// [`AHEAD_CONV_KERNEL`] on whole heads (nothing else reads those rows), or with `a.pipe`
+    /// (its scratch, flags zeroed) [`PIPE_KERNEL`] over all SMs where they leave at least
+    /// [`PIPE_MIN_PRODUCERS`] producers. Returns which ran.
     pub(super) fn run(
         a: &mut Args,
         stream: *mut c_void,
