@@ -89,6 +89,11 @@ pub struct QsaBenchArgs {
     /// which sees the pools before it.
     #[arg(long, value_delimiter = ',')]
     score_topk: Vec<usize>,
+    /// --score-topk and --scores-prompt once per warp layout of the exact scores' sm_80+
+    /// kernels (comma separated; #1375): 0 the default, 1 four tokens by 128 pools a warp, 2
+    /// two tokens by 256 pools a warp. The same bits in every layout.
+    #[arg(long, value_delimiter = ',', default_values_t = [0])]
+    scores_y_layout: Vec<i32>,
     /// Caches of their own --scores-dec reads, one op each in a graph (as the model's layers:
     /// the keys come from DRAM, not L2).
     #[arg(long, default_value_t = 8)]
@@ -175,11 +180,16 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         );
         use qsa_bench::ScoreTopkData;
         let mut differ = 0;
-        for &n in &args.score_topk {
+        for (&layout, &n) in args
+            .scores_y_layout
+            .iter()
+            .flat_map(|l| args.score_topk.iter().map(move |n| (l, n)))
+        {
             anyhow::ensure!(
                 (2048..=131_072).contains(&n),
                 "--score-topk {n}: 2048 to 131072 pools"
             );
+            legion::model::qwen4::set_qsa_scores_y_layout(layout);
             for data in [
                 ScoreTopkData::Plain,
                 ScoreTopkData::Ties,
@@ -188,7 +198,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             ] {
                 let r = qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
                 println!(
-                    "score top-k ({data:?}): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
+                    "layout {layout}: score top-k ({data:?}): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
                      scores + top-k {:.3} ms (top-k {:.3}), fused {:.3} ms (top-k {:.3}); \
                      with the select {:.3} / fused {:.3} ms; \
                      {} rows from the whole row, {:.0} candidates a row, {} rows with dead picks; \
@@ -222,8 +232,13 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             "--scores-prompt needs --tokens of at least 1"
         );
         let mut differ = 0;
-        for &n in &args.scores_prompt {
+        for (&layout, &n) in args
+            .scores_y_layout
+            .iter()
+            .flat_map(|l| args.scores_prompt.iter().map(move |n| (l, n)))
+        {
             anyhow::ensure!(n >= 512, "--scores-prompt {n}: at least 512 pools");
+            legion::model::qwen4::set_qsa_scores_y_layout(layout);
             let r = qsa_bench::scores_prompt_ms(
                 &mut gpu,
                 n,
@@ -233,7 +248,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 n * args.tokens <= 1 << 22,
             );
             println!(
-                "prompt scores: {n} pools x {} tokens: ggml chain {:.3} ms, exact on F32 copy \
+                "layout {layout}: prompt scores: {n} pools x {} tokens: ggml chain {:.3} ms, exact on F32 copy \
                  {:.3} ms, exact in place {:.3} ms, mma {:.3} ms{}; bits: copy vs chain {} \
                  differ, in place vs copy {} differ, CPU vs CUDA {}; mma: {} entries differ, \
                  error max {:.2e} mean {:.2e} of the row's largest |score|, top-512 overlap \
