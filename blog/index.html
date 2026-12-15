@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-15-hc-down-stages-main.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces</h3>
+          <p>The hyper-connection down GEMM of prompt steps (--hc-bf16) fetches each token's streams 128 bytes at a
+          time: same bits, 0.83x GEMM time, +0.5-1.7% prefill on one DGX Spark.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-15-v100-q8-verify-mmq.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B on two V100s: wider verify steps without the fixup launch</h3>
