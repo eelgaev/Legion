@@ -1104,15 +1104,22 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm,
 }
 
 /// #1392 part 4: the conv folded into `gdn_ahead` against the conv's own op then the delta
-/// rule, bit for bit, at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value) and fewer,
-/// token counts on and off the chunk, each norm form.
+/// rule, bit for bit, at a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value), Qwen3.8-Flash-
+/// Next's (16 key, 48 value; #1375) and fewer, token counts on and off the chunk, each norm form.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU of compute capability 12.x"]
 fn cuda_conv_fold_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
-    for c in [(16, 32, 4096), (16, 32, 777), (8, 24, 300), (16, 32, 64)] {
+    for c in [
+        (16, 32, 4096),
+        (16, 32, 777),
+        (8, 24, 300),
+        (16, 32, 64),
+        (16, 48, 4096),
+        (16, 48, 777),
+    ] {
         for norm in [ConvNorm::F32, ConvNorm::Rows, ConvNorm::Off] {
             conv_case(&mut gpu, c, norm, false);
         }

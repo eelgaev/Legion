@@ -1281,20 +1281,6 @@ pub(super) fn conv_fits(
         && nt >= CONV_TAPS
 }
 
-/// Whether the GPU of `state` (or the current one) leaves at least [`PIPE_MIN_PRODUCERS`] SMs
-/// idle past `h` value heads, one CTA each (#1375): where the delta rule's kernel has room for
-/// the conv it folds in (and [`PIPE_KERNEL`] for its producers), as Qwen4-35B-A3B's 32 heads on
-/// a GB10's 48 SMs. Where the heads fill the GPU (Qwen3.8-Flash-Next's 48) the conv's own kernel
-/// keeps every SM busy, and the folded one was not measured faster there.
-pub(super) fn spare_sms(state: Tensor<'_>, h: i64) -> bool {
-    use crate::hw::per_device::{current, sms_if_cc12};
-    let sms = match state.cuda_device() {
-        Some(dev) => sms_if_cc12(dev),
-        None => current().map_or(0, sms_if_cc12),
-    };
-    h + PIPE_MIN_PRODUCERS <= sms as i64
-}
-
 /// [`gdn_mma_gn`] over the conv's raw input `x` (the qkv projection's rows, F32 `[C, nt, 1]`):
 /// the delta rule's kernel runs the layer's causal conv (kernel `conv_w`, history
 /// `conv_state`), its SiLU and the q and k heads' l2 norm (`conv_eps`) itself, the bits of

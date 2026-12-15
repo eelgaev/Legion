@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark · Legion</title>
+  <meta name="description" content="The conv fold that Qwen4-35B-A3B got in #449 now runs on Qwen3.8-Flash-Next too: GDN time per 8K prompt 210 to 156 ms, prefill about 2% faster on one DGX Spark, same output.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark · Legion">
+  <meta property="og:description" content="The conv fold that Qwen4-35B-A3B got in #449 now runs on Qwen3.8-Flash-Next too: GDN time per 8K prompt 210 to 156 ms, prefill about 2% faster on one DGX Spark, same output.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <h1>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark</h1>
+      <p class="lede">The conv fold that Qwen4-35B-A3B got in
+      <a href="https://github.com/eelgaev/Legion/pull/449">#449</a> now runs on Qwen3.8-Flash-Next too. Its Gated
+      DeltaNet layers take 156 ms per 8K prompt instead of 210, prefill goes up about 2%, and the output is
+      byte-identical.</p>
+
+      <h2>What changed</h2>
+      <p>#449 moved the causal conv of a GDN layer into the delta rule's prompt kernel (the idea comes from Basalt's
+      <code>gdn_prepare_kernel</code>, itself adapted from Infernix), but only where the value heads leave at least 8
+      SMs idle. Flash-Next has 48 value heads, one CTA each, on a GB10's 48 SMs, so it kept the separate
+      <code>conv_silu</code> pass. The reasoning was that the separate pass keeps every SM busy, and one early A/B
+      looked 3% slower with the fold. Measured again with nsys and in a microbench, the fold wins there as well:
+      a 4,096-token layer step drops from 3.0 ms (conv pass, then the delta rule) to 2.1 ms. So the gate is gone and every
+      MoE GDN layer on compute capability 12.x folds the conv. The split <code>gdn_pipe</code> kernel still needs
+      spare SMs for its producers, so Flash-Next runs the single folded kernel.</p>
+      <p>The folded kernel also reads its conv taps differently. They now sit column-major in shared memory (the
+      checkpoint's own layout), so a column's 4 taps come in as one 16-byte load instead of four. Same values, same
+      order, same bits; the 4,096-token step goes from 2.12 to 2.00 ms. <code>--no-gdn-conv-fold</code> still turns
+      the fold off for comparisons.</p>
+
+      <figure class="chart">
+        <h3>Qwen3.8-Flash-Next UD-Q4_K_XL, one DGX Spark</h3>
+        <p class="note">Prefill tok/s, one request each, mean of 2 servers per side (ABBA), docs command without
+        drafting. Before = #449 (main's kernels for this model), after = this change. GDN per 8K prompt (nsys) 210 &rarr;
+        156 ms. Chats, long 8K/32K answers and det C=1 at depth 0/1.5K/4K: every hash identical. Decode unchanged
+        (29 tok/s both).</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>8,242 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:91%"></i><span>2,102</span></div>
+              <div class="b after"><i style="width:93%"></i><span>2,150 (+2.3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K'<small>8,262 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95%"></i><span>2,188</span></div>
+              <div class="b after"><i style="width:97%"></i><span>2,236 (+2.2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>32,719 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95%"></i><span>2,178</span></div>
+              <div class="b after"><i style="width:96%"></i><span>2,213 (+1.6%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>122,955 tokens, each server from cold</small></div>
+            <div class="track">
+              <div class="b"><i style="width:92%"></i><span>2,122</span></div>
+              <div class="b after"><i style="width:94%"></i><span>2,161 (+1.9%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>What it costs: nothing at run time. The fold is exact, so a model that already ran it (Qwen4-35B-A3B on
+      <code>gdn_pipe</code>) is untouched: same kernels, same hashes, same prefill. In my runs I also tried to speed up
+      <code>gdn_pipe</code>'s producers for Qwen4-35B-A3B (L2 prefetch of the next items' rows, one token pair per
+      warp in the conv). The prefetch made it slower and the remap was within noise, so neither is in.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

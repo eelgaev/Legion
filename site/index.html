@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-15-flash-next-conv-fold.html">
+          <p class="post-meta">2026-12-15</p>
+          <h3>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark</h3>
+          <p>The conv fold now runs on Flash-Next's 48 value heads too: GDN per 8K prompt 210 &rarr; 156 ms,
+          prefill about 2% faster on one DGX Spark, same output.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-15-gdn-conv-fold-pipe.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B NVFP4: the DeltaNet conv folded in, the prompt kernel split in two</h3>

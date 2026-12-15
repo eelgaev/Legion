@@ -4337,10 +4337,11 @@ impl Model {
             // A prompt step of one group whose delta rule runs the gated norm in its kernel
             // (#1392 part 4, #1375): that kernel runs the conv too, from the projection's rows
             // (`gdn_mma::gdn_mma_gn_conv`, the bits of the conv's own op then the delta rule),
-            // and writes the next history; the conv's pass over the rows is gone. Only where the
-            // value heads leave SMs idle (`gdn_mma::spare_sms`). Not where a
-            // `--dense-fp8-prompt` GEMM reads qkv or the norm (the qkv GEMM's conv epilogue and
-            // the norm's FP8 codes are the unfolded nodes').
+            // and writes the next history; the conv's pass over the rows is gone. Also where the
+            // value heads fill the GPU (#1375: Qwen3.8-Flash-Next's 48 on a GB10's 48 SMs, GDN
+            // per 8K prompt 206 -> 162 ms). Not where a `--dense-fp8-prompt` GEMM reads qkv or
+            // the norm (the qkv GEMM's conv epilogue and the norm's FP8 codes are the unfolded
+            // nodes').
             if let Some(w) = gn_w
                 && conv_norm
                 && nt == n
@@ -4374,7 +4375,6 @@ impl Model {
                 let ssm_state = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
                 let parts = [q, k, v, g, beta];
                 if !gdn_scan::fits(q, v, g, ssm_state, nt, true)
-                    && gdn_mma::spare_sms(ssm_state, n_v)
                     && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, ssm_state, z, w)
                 {
                     let silu = !hp.arch.sigmoid_gate();
