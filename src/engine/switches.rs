@@ -527,6 +527,13 @@ pub struct Switches {
     /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
     /// off by default, `--meta-co-init`).
     pub meta_co_init: Option<bool>,
+    /// Gemma 4's greedy picks on a meta device as Legion's split argmax
+    /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; off by default, `--meta-argmax`).
+    pub meta_argmax: Option<bool>,
+    /// Gemma 4's post norms with their residual add on a meta device as one Legion kernel
+    /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; off by default,
+    /// `--meta-norm-add`).
+    pub meta_norm_add: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -728,6 +735,14 @@ impl Switches {
             crate::model::cluster_select::set_cluster_select,
         );
         set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
+        set(
+            self.meta_argmax,
+            crate::model::gemma4::meta_ops::set_meta_argmax,
+        );
+        set(
+            self.meta_norm_add,
+            crate::model::gemma4::meta_ops::set_meta_norm_add,
+        );
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
         set(self.dense_mv_split, crate::model::dense_mv::set_split);

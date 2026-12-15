@@ -305,6 +305,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/nvfp4_mm/mvg_nt2.cu")
         .file("src/cuda/nvfp4_mm/dispatch.cu")
         .file("src/cuda/fused.cu")
+        .file("src/cuda/norm_add.cu")
         .file("src/cuda/router_mv.cu")
         .file("src/cuda/legion_router.cu")
         .file("src/cuda/mvf_bf16.cu")

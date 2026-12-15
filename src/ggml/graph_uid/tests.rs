@@ -37,6 +37,33 @@ fn mirror_matches_ggml_cgraph() {
     }
 }
 
+/// A view is ggml_graph_view's piece of the graph and keeps the graph's id.
+#[test]
+fn view_keeps_the_nodes_and_the_id() {
+    let ctx = Context::new(8, 32);
+    let x = ctx.new_tensor(types::F32, &[4]);
+    let mut graph = ctx.new_graph(32);
+    graph.expand(ctx.scale(ctx.add(ctx.sqr(x), x), 2.0));
+    let g = graph.raw();
+    // SAFETY: a live graph ggml made; the views live within this block.
+    unsafe {
+        set_uid(g, 77);
+        let mut v = View::of(g, 1, 3);
+        let r = v.raw();
+        assert_eq!(ffi::ggml_graph_n_nodes(r), 2);
+        assert_eq!(ffi::ggml_graph_node(r, 0), ffi::ggml_graph_node(g, 1));
+        assert_eq!(ffi::ggml_graph_node(r, 1), ffi::ggml_graph_node(g, 2));
+        assert_eq!(uid(r), 77);
+        let m = &*(r as *const CGraph);
+        let whole = &*(g as *const CGraph);
+        assert_eq!(m.use_counts, whole.use_counts);
+        assert_eq!(m.visited_hash_set.keys, whole.visited_hash_set.keys);
+        assert_eq!(m.n_leafs, 0);
+        let mut empty = View::of(g, 3, 3);
+        assert_eq!(ffi::ggml_graph_n_nodes(empty.raw()), 0);
+    }
+}
+
 #[test]
 fn ids_are_new_and_apart_from_ggml_s() {
     let (a, b) = (next_uid(), next_uid());

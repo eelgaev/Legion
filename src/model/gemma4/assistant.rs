@@ -276,7 +276,7 @@ impl Model {
         };
         let embd = self.aw("token_embd.weight")?;
         let logits = ctx.mul_mat(embd, cur);
-        let argmax = crate::model::cluster_select::argmax_of(ctx, logits, embd).as_output();
+        let argmax = super::meta_ops::argmax_of(ctx, logits, embd).as_output();
         let probs = ctx.soft_max(logits);
         let pmax = ctx.get_rows(
             ctx.reshape_3d(probs, 1, hp.n_vocab, n_out),
