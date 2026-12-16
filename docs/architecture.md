@@ -44,6 +44,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/dashboard/client.rs` | `legion top`'s two server-sent-event streams, reconnecting with backoff. |
 | `src/engine/` | The engine boundary. Front ends translate their wire formats into a `GenerateRequest`; an `Engine` turns it into a stream of `TokenEvent`s. |
 | `src/engine/mock.rs` | A GPU-free engine for tests and API work. |
+| `src/engine/model_meta.rs` | What a checkpoint says about itself (native context, vocabulary, width, parameters, size, file type, name, chat template) for `/v1/models` and `/props` (#1395). |
 | `src/engine/replicas.rs` | `--tp-replicas`: several `--tp` copies of one model behind one `Engine`; routes each new request by load (or to the replica holding its prefix) and keeps it there. Knows replicas only through the `Replica` trait (`LmEngine` implements it). |
 | `src/engine/queue.rs` | The waiting queue both engines admit from: `--scheduling-policy` (FCFS or lowest `priority` first) and the per-key fair share. |
 | `src/engine/lm.rs` | `LmEngine`, the model-neutral real engine, for every architecture in `src/model`: Qwen3.5 / 3.6 GGUF models (`qwen35`, `qwen35moe`), Qwen3.8-Flash-Next (Qwen4 architecture, `qwen4exp`), Nemotron-H (`nemotron_h`, `nemotron_h_moe`, incl. Nemotron 3.5 Bolt 74B-A9B), Gemma 4 (`gemma4`, incl. Nemotron 3.5 Bolt E4B) and Muse Glimmer (`muse-glimmer`) on the CPU or GPUs. |
@@ -238,6 +239,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/server/routes/messages.rs` | `POST /v1/messages` |
 | `src/server/routes/metrics.rs` | `GET /metrics`: Prometheus text exposition format. |
 | `src/server/routes/models.rs` | `GET /v1/models` (also at `/models`) |
+| `src/server/routes/props.rs` | llama.cpp's `GET /props` and `GET /slots` (#1395). |
 | `src/server/routes/responses.rs` | `POST /v1/responses` (stateless subset) |
 | `src/server/routes/stats.rs` | `GET /v1/stats`, `/v1/stats/stream` and `/v1/logs/stream`: the dashboard's snapshot and logs (#1198). |
 | `src/server/routes/webui.rs` | The built-in web UI. |

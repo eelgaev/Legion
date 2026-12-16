@@ -6,6 +6,7 @@
 
 pub mod lm;
 pub mod mock;
+pub mod model_meta;
 pub mod queue;
 pub mod reasoning;
 pub mod replicas;
@@ -36,6 +37,13 @@ pub struct ModelInfo {
     /// The sampling defaults the model declares (see [`sampling_defaults`]).
     #[serde(skip)]
     pub sampling: sampling_defaults::ModelSampling,
+    /// Sequences served at once (`--max-seqs`, all replicas'): `/props`' `total_slots` and
+    /// `/slots`' entries. `None` when the engine does not say.
+    pub max_seqs: Option<u32>,
+    /// What the checkpoint says about itself (`/v1/models`' `meta`, `/props`; #1395), shared:
+    /// `models()` runs on every request.
+    #[serde(skip)]
+    pub meta: std::sync::Arc<model_meta::ModelMeta>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -76,6 +76,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
+use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
 use super::sampling::Sampler;
@@ -4505,6 +4506,8 @@ impl LmEngine {
             );
         }
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
+        let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
@@ -4535,6 +4538,8 @@ impl LmEngine {
             })?),
             None => gguf.get_str("tokenizer.chat_template"),
         };
+        model_meta.n_vocab = Some(tokenizer.vocab_size() as u64).filter(|&n| n > 0);
+        model_meta.chat_template = template_src.clone();
         let effort_switch = template_src
             .as_deref()
             .map_or(think_budget::Switch::None, think_budget::Switch::of);
@@ -7143,6 +7148,8 @@ impl LmEngine {
                 context_length: Some(cfg.ctx_size as u32),
                 sampling,
                 vision: vision.is_some(),
+                max_seqs: Some(cfg.max_seqs.max(1) as u32),
+                meta: Arc::new(model_meta),
             },
             tokenizer,
             vision,

@@ -530,8 +530,9 @@ impl StreamTiming {
     fn observe(&mut self, ev: &TokenEvent) {
         match ev {
             TokenEvent::Started { prompt_tokens } => {
-                if let Some((_, r)) = &self.live {
+                if let Some((hub, r)) = &self.live {
                     r.started(*prompt_tokens);
+                    hub.admit(r, *prompt_tokens);
                 }
             }
             TokenEvent::Text(_) | TokenEvent::Reasoning(_) => {

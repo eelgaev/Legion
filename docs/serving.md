@@ -590,9 +590,11 @@ same batch unconstrained) has not been measured yet.
 | `GET` | `/` | Built-in web UI |
 | `GET` | `/health` | Server health check |
 | `GET` | `/metrics` | Prometheus metrics |
-| `GET` | `/v1/models` | List available models |
+| `GET` | `/v1/models` | List available models, with their context (`max_model_len`, `context_length`) and llama.cpp `meta` ([api.md](api.md#v1models)) |
 | `GET` | `/models` | The same list as `/v1/models` (llama.cpp's path; LLM proxies discover models here) |
 | `GET` | `/v1/models/{id}` | Get information for a specific model |
+| `GET` | `/props` | llama.cpp's server info: context, sampling defaults, slots, template ([api.md](api.md#props)) |
+| `GET` | `/slots` | llama.cpp's per-slot state: `is_processing`, `n_prompt_tokens` per `--max-seqs` slot |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions |
 | `POST` | `/v1/completions` | OpenAI-compatible completions |
 | `POST` | `/v1/messages` | Anthropic-compatible messages |
