@@ -61,6 +61,8 @@ pub use joined::{
     set_prompt_min_tokens as set_joined_prompt_min_tokens, set_prompt_qkv as set_joined_prompt_qkv,
     set_prompt_z as set_joined_prompt_z,
 };
+pub mod decode_prefetch;
+pub use decode_prefetch::set_decode_l2_prefetch;
 pub mod kv_type;
 pub mod l2_prefetch;
 mod linear;

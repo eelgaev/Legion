@@ -206,6 +206,9 @@ pub struct Switches {
     /// Programmatic dependent launch on compute capability 9.0 too, untested on hardware
     /// (`model::core::router_mv::set_hopper_pdl`).
     pub hopper_pdl: Option<bool>,
+    /// KiB of the next ggml matvec's weights the small decode kernels ask into L2
+    /// (`model::core::set_decode_l2_prefetch`).
+    pub decode_l2_prefetch: Option<usize>,
     /// Dense NVFP4 matmuls of 33-64 tokens on the mv kernel
     /// ([`crate::model::nvfp4_mm::set_wide_mv`]).
     pub nvfp4_wide_mv: Option<bool>,
@@ -804,6 +807,9 @@ impl Switches {
             self.hopper_pdl,
             crate::model::core::router_mv::set_hopper_pdl,
         );
+        if let Some(kib) = self.decode_l2_prefetch {
+            crate::model::core::set_decode_l2_prefetch(kib);
+        }
         set(self.nvfp4_wide_mv, crate::model::nvfp4_mm::set_wide_mv);
         set(
             self.nvfp4_expert_pdl,

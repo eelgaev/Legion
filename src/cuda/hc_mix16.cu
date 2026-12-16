@@ -34,6 +34,10 @@ struct legion_hc_mix16 {
     __half *      mixed16;  // F16 [n][e], or null (F32 only)
     int64_t       e, hc, n;
     float         scale;
+    // null, or the weights of the ggml matvec after the mix, whose first next_bytes the kernel
+    // asks into L2 before its wait (#1375, pdl_enter_pf)
+    const void *  next;
+    int64_t       next_bytes;
 };
 
 // Launches the kernel on `stream`; returns a cudaError_t.
@@ -45,7 +49,7 @@ namespace {
 
 template <bool RB, bool W16>
 __global__ void hc_mix16_kernel(const legion_hc_mix16 p) {
-    pdl_enter();
+    pdl_enter_pf(p.next, p.next_bytes);
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (ir >= p.e * p.n) {
         return;
@@ -76,7 +80,7 @@ __global__ void hc_mix16_kernel(const legion_hc_mix16 p) {
 // float4 loads and stores, each value's sum the kernel's above (the same expressions in the same
 // order, so the same bits), a quarter of the threads.
 __global__ void hc_pre_x4_kernel(const legion_hc_mix16 p) {
-    pdl_enter();
+    pdl_enter_pf(p.next, p.next_bytes);
     const int64_t e4 = p.e / 4;
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (ir >= e4 * p.n) {

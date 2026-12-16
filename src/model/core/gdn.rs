@@ -897,6 +897,8 @@ struct LegionGdn {
     replay_variant: i32,
     pad: *const i32,
     state_bf16: i32,
+    next: *const c_void,
+    next_bytes: i64,
 }
 
 #[cfg(feature = "cuda")]
@@ -1015,6 +1017,8 @@ unsafe fn cuda_gdn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             replay_variant: 0,
             pad: std::ptr::null(),
             state_bf16: i32::from((*dst.src[5]).type_ == types::BF16),
+            next: std::ptr::null(),
+            next_bytes: 0,
         };
         if mode & MODE_REPLAY != 0 {
             let r = &*dst.src[7];
@@ -1033,6 +1037,8 @@ unsafe fn cuda_gdn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             }
         }
         let r = if mode & (MODE_TAIL | MODE_DECODE) != 0 {
+            // The next matvec's weights into L2 first (#1375).
+            (p.next, p.next_bytes) = crate::model::core::decode_prefetch::target(dst);
             legion_gdn_decode_launch(&p, DECODE_VARIANT.load(Ordering::Relaxed), stream)
         } else {
             legion_gdn_launch(&p, stream)

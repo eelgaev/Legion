@@ -211,6 +211,10 @@ pub unsafe fn rewrite(graph: *mut ffi::ggml_cgraph) {
         // Last: the matmuls a TP all-reduce sends straight from (#1133), as the graph runs.
         #[cfg(feature = "cuda")]
         crate::tp_net::micro::send_gemm::take(graph);
+        // The small decode kernels' L2 prefetch of the next matvec's weights (#1375), from the
+        // graph as it runs: it only adds a source to the ops that take one.
+        #[cfg(feature = "cuda")]
+        super::decode_prefetch::plan(graph);
     }
 }
 
@@ -1770,7 +1774,37 @@ unsafe extern "C" {
         shared: usize,
         stream: *mut c_void,
     ) -> i32;
+    fn cudaLaunchKernelExC(
+        config: *const LaunchConfig,
+        func: *const c_void,
+        args: *mut *mut c_void,
+    ) -> i32;
 }
+
+/// `cudaLaunchAttribute`: the id, padding to 8 bytes, a 64-byte value union.
+#[cfg(feature = "cuda")]
+#[repr(C, align(8))]
+struct LaunchAttribute {
+    id: i32,
+    pad: [u8; 4],
+    val: [u32; 16],
+}
+
+/// `cudaLaunchConfig_t`.
+#[cfg(feature = "cuda")]
+#[repr(C)]
+struct LaunchConfig {
+    grid: Dim3,
+    block: Dim3,
+    dynamic_smem: usize,
+    stream: *mut c_void,
+    attrs: *mut LaunchAttribute,
+    num_attrs: u32,
+}
+
+/// `cudaLaunchAttributeProgrammaticStreamSerialization`.
+#[cfg(feature = "cuda")]
+const ATTR_PROGRAMMATIC_STREAM_SERIALIZATION: i32 = 6;
 
 /// Threads per CTA: one column (or id) each.
 #[cfg(feature = "cuda")]
@@ -1913,7 +1947,26 @@ unsafe fn launch_sum_gate(
             z: 1,
         };
         let mut args = [(&raw mut p).cast::<c_void>()];
-        match cudaLaunchKernel(kernel, grid, block, args.as_mut_ptr(), 0, stream) {
+        // On compute capability 12.x (and 9.0 under --hopper-pdl) a programmatic dependent
+        // launch (#1375): the kernels wait for the kernel ahead before their first read
+        // (`pdl_enter`), so the same values in the same order.
+        let mut attr = LaunchAttribute {
+            id: ATTR_PROGRAMMATIC_STREAM_SERIALIZATION,
+            pad: [0; 4],
+            val: [0; 16],
+        };
+        attr.val[0] = 1;
+        let pdl =
+            crate::model::dense_mv::compute_capability().is_some_and(super::router_mv::pdl_cc);
+        let config = LaunchConfig {
+            grid,
+            block,
+            dynamic_smem: 0,
+            stream,
+            attrs: &mut attr,
+            num_attrs: u32::from(pdl),
+        };
+        match cudaLaunchKernelExC(&config, kernel, args.as_mut_ptr()) {
             0 => Ok(()),
             e => Err(format!("moe_sum_gate: CUDA error {e}")),
         }

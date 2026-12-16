@@ -615,6 +615,8 @@ struct HcChain {
     pf: [*const c_void; 2],
     pf_bytes: [i64; 2],
     pf_ctas: i32,
+    next: *const c_void,
+    next_bytes: i64,
 }
 
 #[cfg(feature = "cuda")]
@@ -643,6 +645,8 @@ impl HcChain {
             pf: [std::ptr::null(); 2],
             pf_bytes: [0; 2],
             pf_ctas: 0,
+            next: std::ptr::null(),
+            next_bytes: 0,
         }
     }
 }
@@ -676,6 +680,8 @@ unsafe fn cuda_lo_act(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
             (p.e, p.x1) = (dst.ne[0], (dst.nb[1] / 4) as i64);
         }
         p.scale = param(dst, 0);
+        // The next matvec's weights into L2 first (#1375).
+        (p.next, p.next_bytes) = crate::model::core::decode_prefetch::target(dst);
         launched("hc_lo_act", legion_hc_lo_act_launch(&p, stream))
     }
 }
@@ -762,6 +768,8 @@ unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resul
             }
         }
         p.pf_ctas = prefetch_ctas(p.pf_bytes[0] + p.pf_bytes[1], p.e);
+        // The next matvec's weights into L2 first (#1375).
+        (p.next, p.next_bytes) = crate::model::core::decode_prefetch::target(dst);
         launched("hc_combine_rms", legion_hc_combine_rms_launch(&p, stream))
     }
 }

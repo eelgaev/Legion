@@ -340,6 +340,8 @@ struct HcMix16 {
     hc: i64,
     n: i64,
     scale: f32,
+    next: *const c_void,
+    next_bytes: i64,
 }
 
 #[cfg(feature = "cuda")]
@@ -366,6 +368,8 @@ unsafe fn cuda_hc_mix16(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             ),
             None => (xn.data as *const f32, null, null, null),
         };
+        // The next matvec's weights into L2 first (#1375).
+        let (next, next_bytes) = crate::model::core::decode_prefetch::target(dst);
         let p = HcMix16 {
             gate: gate.data as *const f32,
             xn: x,
@@ -382,6 +386,8 @@ unsafe fn cuda_hc_mix16(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             hc,
             n,
             scale: f32::from_bits(params[0] as u32),
+            next,
+            next_bytes,
         };
         match legion_hc_mix16_launch(&p, stream) {
             0 => Ok(()),

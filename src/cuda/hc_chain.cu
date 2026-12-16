@@ -51,6 +51,10 @@ struct legion_hc_chain {
     const void * pf[2];
     int64_t      pf_bytes[2];
     int32_t      pf_ctas;  // combine_rms: CTAs after the streams' that only prefetch (0: none)
+    // combine_rms, lo_act: null, or the weights of the ggml matvec after the node, whose first
+    // next_bytes the kernel asks into L2 before its wait (#1375, pdl_enter_pf)
+    const void * next;
+    int64_t      next_bytes;
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -69,8 +73,9 @@ constexpr int WARP = 32;
 // thread (in place: x may be dst). Rows of `e` values `x1` floats apart (x1 == e: contiguous;
 // x1 > e: the rows of a merged down + inject matmul's down part, #1228).
 __global__ void lo_act_kernel(const float * x, float * dst, const float scale, const float bias,
-                              const int64_t n, const int64_t e, const int64_t x1) {
-    pdl_enter();
+                              const int64_t n, const int64_t e, const int64_t x1, const void * next,
+                              const int64_t next_bytes) {
+    pdl_enter_pf(next, next_bytes);
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
@@ -206,7 +211,7 @@ __device__ __forceinline__ void prefetch_mixer(const legion_hc_chain & p) {
 // row (dst + e * hc * n) from the values it wrote. So both outputs have the two kernels' bits.
 template <int block_size>
 __global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc_chain p, const float bias) {
-    pdl_enter();
+    pdl_enter_pf(p.next, p.next_bytes);
     __shared__ float s_sum[WARP];
     if (blockIdx.x >= p.hc) {
         prefetch_mixer(p);
@@ -342,7 +347,7 @@ extern "C" int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream)
     constexpr int threads = 256;
     const int64_t blocks = (p->n + threads - 1) / threads;
     launch_pdl(lo_act_kernel, dim3((unsigned) blocks), threads, 0, (cudaStream_t) stream, p->x, p->dst, p->scale,
-               p->bias, p->n, e, x1);
+               p->bias, p->n, e, x1, p->next, p->next_bytes);
     return (int) cudaGetLastError();
 }
 

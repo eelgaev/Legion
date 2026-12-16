@@ -43,4 +43,52 @@ __device__ __forceinline__ void pdl_enter() {
 #endif
 }
 
+// Bytes of one thread's bulk L2 prefetch in pdl_enter_pf.
+constexpr int64_t PDL_PF_CHUNK = 4096;
+
+// pdl_enter that first asks the first `bytes` of `pf` into L2 (#1375): the weights of the ggml
+// matvec the graph runs next (src/model/core/decode_prefetch.rs picks them; null: none). Issued
+// before the wait, so while the kernel ahead ends and this one runs, DRAM already streams the
+// rows the matvec reads first. `cp.async.bulk.prefetch.L2` is a hint: it reads nothing back and
+// writes nothing, so every value keeps its bits. 4 KiB a thread over the whole grid (`pf`
+// 16-byte aligned, `bytes` a multiple of 16: the host rounds it down).
+// How pdl_enter_pf issues its prefetch, in bits 60-61 of `bytes` (an A/B probe of the host side,
+// LEGION_DEBUG_DECODE_PF_MODE): 0 bulk prefetches before the wait, 1 one 128-byte
+// prefetch.global.L2 line at a time before the wait, 2 bulk prefetches after the wait.
+__device__ __forceinline__ void pdl_prefetch_issue(const void * pf, int64_t bytes, int mode) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const int64_t block = (int64_t) blockDim.x * blockDim.y * blockDim.z;
+    const int64_t cta   = blockIdx.x + (int64_t) gridDim.x * (blockIdx.y + (int64_t) gridDim.y * blockIdx.z);
+    const int64_t t     = cta * block + threadIdx.x + (int64_t) blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+    const int64_t all   = block * gridDim.x * gridDim.y * gridDim.z;
+    if (mode == 1) {
+        for (int64_t off = t * 128; off < bytes; off += all * 128) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"((const char *) pf + off));
+        }
+        return;
+    }
+    for (int64_t off = t * PDL_PF_CHUNK; off < bytes; off += all * PDL_PF_CHUNK) {
+        const int64_t  left = bytes - off;
+        const uint32_t n    = (uint32_t) (left < PDL_PF_CHUNK ? left : PDL_PF_CHUNK);
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"((const char *) pf + off), "r"(n) : "memory");
+    }
+#else
+    (void) pf;
+    (void) bytes;
+    (void) mode;
+#endif
+}
+
+__device__ __forceinline__ void pdl_enter_pf(const void * pf, int64_t bytes) {
+    const int     mode = (int) ((bytes >> 60) & 3);
+    const int64_t n    = bytes & ((int64_t(1) << 60) - 1);
+    if (pf != nullptr && mode != 2) {
+        pdl_prefetch_issue(pf, n, mode);
+    }
+    pdl_enter();
+    if (pf != nullptr && mode == 2) {
+        pdl_prefetch_issue(pf, n, mode);
+    }
+}
+
 }  // namespace

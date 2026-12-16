@@ -1,6 +1,7 @@
 // The kernels of the post-allocation node fusions (src/model/core/node_fuse.rs, #814): chains
 // of ggml-cuda's small kernels as one launch each, with ggml's arithmetic. The Rust side
-// launches them itself (cudaLaunchKernel).
+// launches them itself (cudaLaunchKernelExC; moe_sum_gate and the tails as programmatic dependent
+// launches on compute capability 12.x, #1375, so each starts with pdl_enter: launch_pdl.cuh).
 //
 //   moe_sum_gate   a MoE layer's weighted expert sum as ggml's unfused chain rounds it (the mul
 //                  by the router weights, then one add per expert, in expert order, each
@@ -19,6 +20,8 @@
 
 #include <cstdint>
 #include <cuda_bf16.h>
+
+#include "launch_pdl.cuh"
 
 extern "C" {
 
@@ -61,6 +64,7 @@ namespace {
 
 // Blocks (token, column block), one column per thread.
 __global__ void moe_sum_gate_kernel(const legion_moe_sum_gate p) {
+    pdl_enter();
     const int64_t t   = blockIdx.x;
     const int64_t col = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= p.n_embd) {
@@ -134,6 +138,7 @@ template <int V> __device__ __forceinline__ void load_cols(const uint16_t * src,
 // over BF16 rows whose sum ggml-cuda does not fuse; p.skip_zero is 0 there.
 template <int V, bool X16, bool PLAIN = false>
 __global__ void moe_tail_fma_kernel(const legion_moe_sum_gate p) {
+    pdl_enter();
     const int64_t t   = blockIdx.x;
     const int64_t col = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * V;
     if (col >= p.n_embd) {

@@ -559,6 +559,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// never run or measured on a Hopper GPU. Elsewhere it does nothing. Off by default.
     #[arg(long, help_heading = HEADING)]
     hopper_pdl: bool,
+    /// CUDA, compute capability 12.x (GB10, RTX 50), decode and verify steps: how many KiB of
+    /// the next ggml matvec's weights the small Legion kernel ahead of it (the hyper-connection
+    /// combine and norm, the low-rank gate's activation, the mix, the DeltaNet decode) asks into
+    /// L2 before it waits for the kernel ahead, so DRAM already streams them while the small
+    /// kernels run. 0 (default): none. It only warms L2, so every value gives the same bits.
+    /// Measured on a GB10 (Qwen4-35B-A3B NVFP4, one user): 1 MiB -0.4%, 2 MiB -1.2%, 4 MiB
+    /// -4.5% decode; an experiment, off.
+    #[arg(long, help_heading = HEADING, value_name = "KIB")]
+    decode_l2_prefetch: Option<u32>,
     /// CUDA, compute capability 8.0+, dense NVFP4 weights on Legion's W4A16 kernels
     /// (--nvfp4-mm auto or legion; e.g. the MLPs of unsloth's Qwen3.8-27B-NVFP4): matmuls and
     /// fused SwiGLUs of 33-64 tokens (MTP or DFlash verify steps at 4-8 users, short prompt
@@ -1923,6 +1932,7 @@ impl SwitchArgs {
             hopper_attn: self.hopper_attn.then_some(true),
             paged_prefill_qm: self.no_paged_prefill_qm.then_some(false),
             hopper_pdl: self.hopper_pdl.then_some(true),
+            decode_l2_prefetch: self.decode_l2_prefetch.map(|k| k as usize),
             nvfp4_wide_mv: self.nvfp4_wide_mv.then_some(true),
             nvfp4_expert_pdl: self.no_nvfp4_expert_pdl.then_some(false),
             nvfp4_expert_tile_prefetch: self.no_nvfp4_expert_tile_prefetch.then_some(false),

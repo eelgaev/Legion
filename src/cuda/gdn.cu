@@ -76,6 +76,10 @@ struct legion_gdn {
     // runs the same F32 arithmetic and rounds them to nearest even on store; offsets stay in
     // elements.
     int32_t state_bf16;
+    // Decode kernel: null, or the weights of the ggml matvec after the node, whose first
+    // next_bytes it asks into L2 before its wait (#1375, pdl_enter_pf).
+    const void * next;
+    int64_t      next_bytes;
 };
 
 // A commit's conv window copy for every slot at once: for each slot s with keep[s] > 0 and each
@@ -1089,7 +1093,7 @@ __global__ void __launch_bounds__(WARPS * 32) gdn_decode_kernel(const legion_gdn
         }
     }
 #endif
-    pdl_enter();
+    pdl_enter_pf(p.next, p.next_bytes);
 
     // The state into shared memory, column c at c * GDN_LD.
     if (BF16) {
