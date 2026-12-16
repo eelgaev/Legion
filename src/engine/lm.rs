@@ -4590,6 +4590,13 @@ impl LmEngine {
         #[cfg(feature = "cuda")]
         check_gpu_code(&layout)?;
         let mode = layout.mode;
+        // Gemma 4's split argmax and norm ops on a meta device unless told otherwise (#1361):
+        // set before the meta backend is made, which takes the external ops then.
+        crate::model::gemma4::meta_ops::apply_defaults(
+            gguf.architecture().as_deref().unwrap_or_default(),
+            cfg.switches.meta_argmax,
+            cfg.switches.meta_norm_add,
+        );
         let mut backends = layout.backends()?;
         for b in &mut backends {
             b.set_threads(cfg.threads);

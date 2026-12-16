@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-16-gemma-meta-defaults.html">
+          <p class="post-meta">2026-12-16</p>
+          <h3>Gemma 4 31B on two V100s: the fast small kernels by default</h3>
+          <p>The split argmax and the fused norms are on by default for Gemma 4 under --tp, and each MTP draft pass
+          reads its outputs back with one wait: one user 7% faster with no flags, same output.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-15-mtp-take-in-later.html">
           <p class="post-meta">2026-12-15</p>
           <h3>Qwen4-35B-A3B MTP: the head's prompt take-in moves past the first token</h3>

@@ -537,11 +537,12 @@ pub struct Switches {
     /// off by default, `--meta-co-init`).
     pub meta_co_init: Option<bool>,
     /// Gemma 4's greedy picks on a meta device as Legion's split argmax
-    /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; off by default, `--meta-argmax`).
+    /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; on for Gemma 4 when not given,
+    /// [`crate::model::gemma4::meta_ops::default_on`], `--meta-argmax` / `--no-meta-argmax`).
     pub meta_argmax: Option<bool>,
     /// Gemma 4's post norms with their residual add on a meta device as one Legion kernel
-    /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; off by default,
-    /// `--meta-norm-add`).
+    /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
+    /// `--meta-norm-add` / `--no-meta-norm-add`).
     pub meta_norm_add: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).

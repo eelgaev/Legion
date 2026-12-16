@@ -711,6 +711,21 @@ fn q8_group_either_way() {
 }
 
 #[test]
+fn meta_ops_either_way() {
+    // No flag: Gemma 4's default (meta_ops::default_on).
+    assert_eq!(switches(&[]).meta_argmax, None);
+    assert_eq!(switches(&[]).meta_norm_add, None);
+    assert_eq!(switches(&["--no-meta-argmax"]).meta_argmax, Some(false));
+    assert_eq!(switches(&["--no-meta-norm-add"]).meta_norm_add, Some(false));
+    assert_eq!(switches(&["--meta-argmax"]).meta_argmax, Some(true));
+    assert_eq!(switches(&["--meta-norm-add"]).meta_norm_add, Some(true));
+    let argv = ["legion", "serve", "--meta-argmax", "--no-meta-argmax"];
+    assert!(crate::cli::try_parse(argv).is_err());
+    let argv = ["legion", "serve", "--meta-norm-add", "--no-meta-norm-add"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn gdn_commit_in_verify_either_way() {
     // No flag: the default (on since #836 part 38); the old opt-in flag is still accepted.
     assert_eq!(switches(&[]).gdn_commit_in_verify, None);
@@ -990,7 +1005,9 @@ fn help_lists_the_switches_under_their_heading() {
         "--commit-capture",
         "--meta-co-init",
         "--meta-argmax",
+        "--no-meta-argmax",
         "--meta-norm-add",
+        "--no-meta-norm-add",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",

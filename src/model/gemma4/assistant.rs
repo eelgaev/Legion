@@ -278,11 +278,14 @@ impl Model {
         let logits = ctx.mul_mat(embd, cur);
         let argmax = super::meta_ops::argmax_of(ctx, logits, embd).as_output();
         let probs = ctx.soft_max(logits);
-        let pmax = ctx.get_rows(
-            ctx.reshape_3d(probs, 1, hp.n_vocab, n_out),
-            ctx.reshape_2d(argmax, 1, n_out),
-        );
-        let pmax = ctx.reshape_1d(pmax, n_out).as_output();
+        // `[1, 1, n_out]`, the same floats as a vector: kept the op's own tensor (not a
+        // reshaped view of it), so a meta backend queues its read behind the pass (#1361).
+        let pmax = ctx
+            .get_rows(
+                ctx.reshape_3d(probs, 1, hp.n_vocab, n_out),
+                ctx.reshape_2d(argmax, 1, n_out),
+            )
+            .as_output();
         let h_out = ctx
             .mul_mat(self.aw("nextn.post_projection.weight")?, cur)
             .as_output();

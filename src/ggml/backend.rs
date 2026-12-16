@@ -786,6 +786,36 @@ impl Backend {
         }
     }
 
+    /// Whether [`Self::get_async`] queues a read of `t` on this backend's stream(s): what
+    /// [`Self::queues_copies_of`] queues, and on a meta backend over GPUs (tensor parallelism)
+    /// a graph output, i.e. a contiguous tensor made by an op (not a view) in a compute buffer
+    /// of the backend's own buffer type. ggml then queues the copy of each device's part (one
+    /// device's for a mirrored tensor) on that device's stream, behind the graph. The
+    /// synchronous read it replaces was a copy plus a wait per output, three per MTP pass on
+    /// Gemma 4 31B over two V100s, with the GPUs idle between the passes. The same bytes either
+    /// way.
+    pub(crate) fn queues_reads_of(&self, t: Tensor<'_>) -> bool {
+        if self.queues_copies_of(t) {
+            return true;
+        }
+        let Some(buft) = self.meta_buft else {
+            return false;
+        };
+        // SAFETY: a live tensor; its buffer is a live buffer if set; the calls read them.
+        unsafe {
+            let raw = t.raw();
+            let buf = (*raw).buffer;
+            (*raw).view_src.is_null()
+                && (*raw).op != ffi::ggml_op_GGML_OP_NONE
+                && !(*raw).data.is_null()
+                && !buf.is_null()
+                && ffi::ggml_backend_buffer_get_type(buf) == buft.as_ptr()
+                && ffi::ggml_backend_buffer_get_usage(buf)
+                    == ffi::ggml_backend_buffer_usage_GGML_BACKEND_BUFFER_USAGE_COMPUTE
+                && ffi::ggml_is_contiguous(raw)
+        }
+    }
+
     /// Queues a copy of `len` bytes from host memory at `src` into the start of `t` on this
     /// backend's stream: ordered with its computes, done by its next [`Self::synchronize`].
     ///
@@ -805,7 +835,7 @@ impl Backend {
     /// [`Self::synchronize`].
     ///
     /// # Safety
-    /// [`Self::queues_copies_of`] holds for `t`; `dst` points to `len` writable bytes that
+    /// [`Self::queues_reads_of`] holds for `t`; `dst` points to `len` writable bytes that
     /// nothing reads or writes until the backend is synchronized; `len` fits in `t`.
     pub(crate) unsafe fn get_async(&mut self, t: Tensor<'_>, dst: *mut u8, len: usize) {
         // SAFETY: the caller's contract; ggml asserts the range.

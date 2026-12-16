@@ -2782,14 +2782,21 @@ impl Executor {
             mtp_io.begin_packed(backend, mtp_window::PINNED_MAX);
         }
         if !staged {
-            inputs.fill_into(
-                groups,
-                &shape,
-                &mut mtp_window::Queued {
-                    io: mtp_io,
-                    backend,
-                },
-            );
+            let mut queued = mtp_window::Queued {
+                io: mtp_io,
+                backend,
+            };
+            if shares {
+                // A head that writes no cache reads none of its cell inputs.
+                let ring = inputs.ring_cells.map_or(std::ptr::null_mut(), |t| t.raw());
+                let mut sink = mtp_window::Unread {
+                    inner: queued,
+                    skip: [inputs.cells.raw(), ring],
+                };
+                inputs.fill_into(groups, &shape, &mut sink);
+            } else {
+                inputs.fill_into(groups, &shape, &mut queued);
+            }
             if n_group > 0 {
                 self.model.fill_extra(
                     &inputs,

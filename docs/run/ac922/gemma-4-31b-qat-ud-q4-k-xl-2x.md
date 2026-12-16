@@ -39,9 +39,10 @@ The README row is the MTP command.
 - `--mmproj mmproj-F16.gguf` (the file in the same Hugging Face repo) lets requests carry images; the tower runs
   on the first GPU. Not measured on the AC922 yet; see [one Spark's numbers](../spark/gemma-4-31b-qat-ud-q4-k-xl-1x.md#images).
 
-- `--meta-argmax --meta-norm-add` run the greedy picks and the norms of steps of up to 64 rows (decode, verify,
-  short prompts) as Legion kernels that spread each row over many blocks, instead of ggml's one block a row: each
-  post-norm with its residual add and the pre-norm that follows it in one kernel. Same output.
+- The greedy picks and the norms of steps of up to 64 rows (decode, verify, short prompts) run as Legion kernels
+  that spread each row over many blocks, instead of ggml's one block a row: each post-norm with its residual add
+  and the pre-norm that follows it in one kernel. Same output; on by default for Gemma 4 under `--tp`.
+  `--no-meta-argmax --no-meta-norm-add` keep ggml's kernels.
 
 - `--max-seqs 16 --ctx-size 262144` gives each of the 16 sequences its own context of up to 262,144 tokens.
   That is 4,194,304 tokens of KV cache in all.
