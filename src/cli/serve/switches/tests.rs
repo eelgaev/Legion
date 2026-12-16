@@ -164,6 +164,8 @@ fn flags_set_their_switches() {
         "--qsa-scores-tc",
         "--qsa-scores-mma",
         "--qsa-always-score",
+        "--qsa-index-keys",
+        "fp8",
         "--qsa-attn-chain",
         "--qsa-attn-half",
         "qp",
@@ -402,6 +404,7 @@ fn flags_set_their_switches() {
             qsa_attn_half: Some(QsaAttnHalf::Qp),
             qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
+            qsa_index_fp8: Some(true),
             hc_mix: Some(false),
             hc_mix_bf16: Some(true),
             hc_mv1: Some(false),
@@ -930,6 +933,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--qsa-attn-half",
         "--qsa-attn-pass",
         "--qsa-always-score",
+        "--qsa-index-keys",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
         "--hc-mv1-ggml",
@@ -1122,6 +1126,21 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
         assert!(crate::cli::try_parse(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_index_keys_stay_f16_unless_given() {
+    // No flag: the F16 pool keys (#1378); each type by name.
+    assert_eq!(switches(&[]).qsa_index_fp8, None);
+    assert_eq!(
+        switches(&["--qsa-index-keys", "f16"]).qsa_index_fp8,
+        Some(false)
+    );
+    assert_eq!(
+        switches(&["--qsa-index-keys", "fp8"]).qsa_index_fp8,
+        Some(true)
+    );
+    assert!(crate::cli::try_parse(["legion", "serve", "--qsa-index-keys", "int8"]).is_err());
 }
 
 #[test]

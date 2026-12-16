@@ -258,6 +258,14 @@ struct legion_qsa_scores_exact {
     // the select reads); the other rows are scored again, the same FMA chains, and written
     // whole for the top-k to read.
     int32_t cand_cap, cand_k;
+    // FP8 index keys (#1378, legion_qsa_key_fp8; null: off): with cells, on a device that runs
+    // qsa_scores_mma_kernel, the scores read pool j's E4M3 key at k8 + cells[j] * k8_nb (bytes)
+    // and its scale at ks[cells[j] / kpool] instead of the F16 key (not with candidates); other
+    // devices read the F16 keys.
+    const uint8_t * k8;
+    int64_t k8_nb;
+    const float * ks;
+    int32_t kpool;
 };
 
 int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * stream);
@@ -289,9 +297,32 @@ struct legion_qsa_scores_dec {
     // Tokens a CTA takes (#1251; same bits for any): 0 picks (all of them from 4096 pools, one
     // below, where few CTAs would leave the GPU idle).
     int32_t tpc;
+    // FP8 index keys (#1378; null: the F16 keys): pool j's E4M3 key at k8 + cells[j] * k8_nb1
+    // (bytes), its scale at ks[cells[j] / kpool]; the score is the F16 kernel's sums over the
+    // codes, times the scale.
+    const uint8_t * k8;
+    int64_t k8_nb1;
+    const float * ks;
+    int32_t kpool;
 };
 
 int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream);
+
+// qsa_key_fp8 (#1378, `legion serve --qsa-index-keys fp8`): the E4M3 copies of the pool keys at
+// rows rows[0..n) of the F16 keys (128 dims, row r at keys + r * k_nb1 bytes): per key one
+// scale s = amax / 448 (0 for an all-zero key) to ks[r / kpool], and the codes e4m3(x * (1 / s)),
+// saturated, to k8 + r * k8_nb1 (128 bytes).
+struct legion_qsa_key_fp8 {
+    const uint16_t * keys;
+    int64_t k_nb1;
+    const int64_t * rows;
+    uint8_t * k8;
+    int64_t k8_nb1;
+    float * ks;
+    int32_t kpool, n;
+};
+
+int legion_qsa_key_fp8_launch(const legion_qsa_key_fp8 * p, void * stream);
 
 // 1 when every visible CUDA device has compute capability 7.x (7.0, 7.2 or 7.5: the scores
 // kernel's target).
@@ -3056,6 +3087,12 @@ bool scores_y_on(int dev) {
     return s == 1;
 }
 
+// Two E4M3 codes (the low byte first) as the F16 pair they are exactly, packed as a half2.
+__device__ __forceinline__ uint32_t fp8x2_h2(uint32_t two) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (two & 0xffffu), __NV_E4M3);
+    return (uint32_t) h.x | ((uint32_t) h.y << 16);
+}
+
 // ---- qsa_scores_mma_kernel (#1238; legion_qsa_scores_exact with mma, see the declaration).
 // A CTA: 32 tokens, their queries (all 4 heads, all 128 dims) staged once in shared memory as F16
 // hi + lo halves of the row times a power of two that puts its largest value near 2^14 (exact;
@@ -3072,19 +3109,32 @@ bool scores_y_on(int dev) {
 constexpr int SM_T = 32, SM_P = 128, SM_DC = 32;  // tokens, pools a tile, dims a key stage
 constexpr int SM_QR = SX_D + 8, SM_KR = SM_DC + 8;  // halves a staged row (banks spread)
 
-struct ScoresMmaSmem {
+// Bytes a staged FP8 key row (#1378: SM_DC codes, banks spread).
+constexpr int SM_KR8 = SM_DC + 16;
+
+template <bool FP8> struct ScoresMmaKeys {
+    using T = __half[2][SM_P][SM_KR];
+};
+template <> struct ScoresMmaKeys<true> {
+    using T = uint8_t[2][SM_P][SM_KR8];
+};
+
+template <bool FP8> struct ScoresMmaSmemT {
     __half qh[SX_H][SM_T][SM_QR];
     __half ql[SX_H][SM_T][SM_QR];
-    __half k[2][SM_P][SM_KR];
+    typename ScoresMmaKeys<FP8>::T k;
     float qdown[SM_T][SX_H];
     float w[SM_T][SX_H];
     int first[SM_T], end[SM_T];
     int lo, hi;  // pools any of the CTA's tokens can see: [lo, hi)
 };
 
-__global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_exact p) {
+// FP8 (#1378): the keys' E4M3 codes (32 bytes a stage) widened to F16 as the fragments load
+// them (exact), the queries' hi halves only (their lo halves are far below the codes' rounding:
+// one MMA a product instead of two), and each pool's score times its key's scale.
+template <bool FP8> __global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_exact p) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    ScoresMmaSmem & S = *reinterpret_cast<ScoresMmaSmem *>(smem_raw);
+    ScoresMmaSmemT<FP8> & S = *reinterpret_cast<ScoresMmaSmemT<FP8> *>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int gid = lane >> 2, tig = lane & 3, tw = warp & 1, pw = warp >> 1;
     const int t0 = blockIdx.y * SM_T;
@@ -3178,16 +3228,30 @@ __global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_e
     const int n_it = nv * (SX_D / SM_DC);
     auto issue = [&](int it, int st) {
         const int ti = v0 + (it / (SX_D / SM_DC)) * step, c0 = (it % (SX_D / SM_DC)) * SM_DC;
-        const int pc = tid & 3;
+        if constexpr (FP8) {
+            const int pc = tid & 1;
 #pragma unroll
-        for (int r = tid >> 2; r < SM_P; r += 64) {
-            const int j = ti * SM_P + r;
-            const bool valid = j < p.n_pool;
-            const char * src = (const char *) p.keys;
-            if (valid) {
-                src += (int64_t) __ldg(p.cells + j) * p.k_nb + (c0 + pc * 8) * sizeof(__half);
+            for (int r = tid >> 1; r < SM_P; r += 128) {
+                const int j = ti * SM_P + r;
+                const bool valid = j < p.n_pool;
+                const uint8_t * src = p.k8;
+                if (valid) {
+                    src += (int64_t) __ldg(p.cells + j) * p.k8_nb + c0 + pc * 16;
+                }
+                cp_async16(&S.k[st][r][pc * 16], src, valid);
             }
-            cp_async16(&S.k[st][r][pc * 8], src, valid);
+        } else {
+            const int pc = tid & 3;
+#pragma unroll
+            for (int r = tid >> 2; r < SM_P; r += 64) {
+                const int j = ti * SM_P + r;
+                const bool valid = j < p.n_pool;
+                const char * src = (const char *) p.keys;
+                if (valid) {
+                    src += (int64_t) __ldg(p.cells + j) * p.k_nb + (c0 + pc * 8) * sizeof(__half);
+                }
+                cp_async16(&S.k[st][r][pc * 8], src, valid);
+            }
         }
         cp_async_commit();
     };
@@ -3219,9 +3283,15 @@ __global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_e
             uint32_t b[4][2];
 #pragma unroll
             for (int nt = 0; nt < 4; nt++) {
-                const __half * kr = &S.k[st][pw * 32 + nt * 8 + gid][ks + 2 * tig];
-                b[nt][0] = *reinterpret_cast<const uint32_t *>(kr);
-                b[nt][1] = *reinterpret_cast<const uint32_t *>(kr + 8);
+                if constexpr (FP8) {
+                    const uint8_t * kr = &S.k[st][pw * 32 + nt * 8 + gid][ks + 2 * tig];
+                    b[nt][0] = fp8x2_h2(*reinterpret_cast<const uint16_t *>(kr));
+                    b[nt][1] = fp8x2_h2(*reinterpret_cast<const uint16_t *>(kr + 8));
+                } else {
+                    const __half * kr = &S.k[st][pw * 32 + nt * 8 + gid][ks + 2 * tig];
+                    b[nt][0] = *reinterpret_cast<const uint32_t *>(kr);
+                    b[nt][1] = *reinterpret_cast<const uint32_t *>(kr + 8);
+                }
             }
             const int kd = c0 + ks + 2 * tig;
 #pragma unroll
@@ -3232,15 +3302,19 @@ __global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_e
                 ah[1] = *reinterpret_cast<const uint32_t *>(&S.qh[h][r0 + 8][kd]);
                 ah[2] = *reinterpret_cast<const uint32_t *>(&S.qh[h][r0][kd + 8]);
                 ah[3] = *reinterpret_cast<const uint32_t *>(&S.qh[h][r0 + 8][kd + 8]);
-                al[0] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0][kd]);
-                al[1] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0 + 8][kd]);
-                al[2] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0][kd + 8]);
-                al[3] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0 + 8][kd + 8]);
+                if constexpr (!FP8) {
+                    al[0] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0][kd]);
+                    al[1] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0 + 8][kd]);
+                    al[2] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0][kd + 8]);
+                    al[3] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0 + 8][kd + 8]);
+                }
 #pragma unroll
                 for (int nt = 0; nt < 4; nt++) {
                     float tg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     mma16816(tg, ah, b[nt]);
-                    mma16816(tg, al, b[nt]);
+                    if constexpr (!FP8) {
+                        mma16816(tg, al, b[nt]);
+                    }
 #pragma unroll
                     for (int e = 0; e < 4; e++) {
                         acc[h][nt][e] += tg[e];
@@ -3273,6 +3347,9 @@ __global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_e
                         for (int h = 0; h < SX_H; h++) {
                             score = fmaf(fmaxf(acc[h][nt][2 * half + e] * S.qdown[tt][h], 0.0f), S.w[tt][h], score);
                         }
+                        if constexpr (FP8) {
+                            score *= p.ks[__ldg(p.cells + j) / p.kpool];
+                        }
                         const float m = j >= first && j < end ? 0.0f : -INFINITY;
                         out[j] = (score + m) + p.bias[j];
                     }
@@ -3284,8 +3361,8 @@ __global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_e
 
 // Whether device `dev` takes qsa_scores_mma_kernel: compute capability 8.0 or newer and sm_80+
 // code for the kernel in the binary (its MMA is a trap elsewhere). Sets its shared memory limit.
-// Decided once per device.
-bool scores_mma_on(int dev) {
+// Decided once per device (and FP8 keys, #1378).
+template <bool FP8> bool scores_mma_on_t(int dev) {
     static std::atomic<int> state[64];  // per device: 0 unknown, 1 yes, 2 no
     if (dev < 0 || dev >= 64) {
         return false;
@@ -3298,10 +3375,10 @@ bool scores_mma_on(int dev) {
         const bool moved = cudaGetDevice(&cur) == cudaSuccess && cur != dev &&
                            cudaSetDevice(dev) == cudaSuccess;
         cudaFuncAttributes a{};
-        bool ok = major >= 8 && cudaFuncGetAttributes(&a, qsa_scores_mma_kernel) == cudaSuccess &&
+        bool ok = major >= 8 && cudaFuncGetAttributes(&a, qsa_scores_mma_kernel<FP8>) == cudaSuccess &&
                   a.binaryVersion >= 80 && a.ptxVersion >= 80;
-        ok = ok && cudaFuncSetAttribute(qsa_scores_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        (int) sizeof(ScoresMmaSmem)) == cudaSuccess;
+        ok = ok && cudaFuncSetAttribute(qsa_scores_mma_kernel<FP8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        (int) sizeof(ScoresMmaSmemT<FP8>)) == cudaSuccess;
         if (moved) {
             cudaSetDevice(cur);
         }
@@ -3312,17 +3389,22 @@ bool scores_mma_on(int dev) {
     return s == 1;
 }
 
+bool scores_mma_on(int dev) {
+    return scores_mma_on_t<false>(dev);
+}
+
 // qsa_scores_mma_kernel's grid: token tiles x splits of the pool tiles. A split re-stages its
 // tokens' queries; more splits even out the waves. Picks the splits (1-16, at most the pool
 // tiles) with the fewest waves of CTAs per split, i.e. the least time if every CTA's work is
 // 1 / splits of its tokens' row.
-int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
+template <bool FP8> int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
     static std::atomic<int> slots_of[64];  // per device: CTAs resident at once, +1
     int slots = dev >= 0 && dev < 64 ? slots_of[dev].load(std::memory_order_acquire) - 1 : -1;
     if (slots < 0) {
         int sms = 1, per = 1;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, qsa_scores_mma_kernel, 256, sizeof(ScoresMmaSmem));
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, qsa_scores_mma_kernel<FP8>, 256,
+                                                      sizeof(ScoresMmaSmemT<FP8>));
         (void) cudaGetLastError();
         slots = max(sms * max(per, 1), 1);
         if (dev >= 0 && dev < 64) {
@@ -3408,6 +3490,17 @@ __device__ __forceinline__ float sd_score8(const float4 (&kf)[SD_K], const char 
     return score;
 }
 
+// A lane's raw key words: 4 F16 dims (8 bytes), or with FP8 keys 4 E4M3 codes (4 bytes).
+template <bool FP8> struct SdRaw {
+    using T = uint2;
+};
+template <> struct SdRaw<true> {
+    using T = uint32_t;
+};
+
+// FP8 (#1378): the E4M3 keys (k8, half the bytes) widened to F16 values, then the same sums, and
+// the score times the key's scale.
+template <bool FP8>
 __global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_scores_dec p, int tpc) {
     constexpr int NP = SD_K * SD_G;  // pools a warp
     static_assert(NP <= 32, "a lane holds one pool's cell");
@@ -3419,10 +3512,13 @@ __global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_sc
     }
     const int jn = min(j0 + NP, p.n_pool);
     int32_t cell = 0;
-    float bias = 0.0f;
+    float bias = 0.0f, ksc = 0.0f;
     if (lane < NP && j0 + lane < jn) {
         cell = p.cells[j0 + lane];
         bias = p.bias[j0 + lane];
+        if constexpr (FP8) {
+            ksc = p.ks[cell / p.kpool];
+        }
     }
     // The warp's pools any of its tokens sees (bit k: pool j0 + k); the others are never read.
     unsigned need = 0;
@@ -3445,14 +3541,21 @@ __global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_sc
     if (need == 0) {
         return;
     }
-    uint2 kr[NP];
+    typename SdRaw<FP8>::T kr[NP];
 #pragma unroll
     for (int k = 0; k < NP; k++) {
         const int32_t c = __shfl_sync(0xffffffff, cell, k, 32);
-        kr[k] = make_uint2(0, 0);
-        if (need >> k & 1) {
-            const uint2 * at = (const uint2 *) ((const char *) p.keys + (int64_t) c * p.k_nb1 + lane * 8);
-            kr[k] = __ldcs(at);
+        if constexpr (FP8) {
+            kr[k] = 0;
+            if (need >> k & 1) {
+                kr[k] = __ldcs((const unsigned int *) (p.k8 + (int64_t) c * p.k8_nb1 + lane * 4));
+            }
+        } else {
+            kr[k] = make_uint2(0, 0);
+            if (need >> k & 1) {
+                const uint2 * at = (const uint2 *) ((const char *) p.keys + (int64_t) c * p.k_nb1 + lane * 8);
+                kr[k] = __ldcs(at);
+            }
         }
     }
     const int kl = (lane >> 2) & 7;
@@ -3472,16 +3575,48 @@ __global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_sc
             float4 kf[SD_K];
 #pragma unroll
             for (int k = 0; k < SD_K; k++) {
-                const uint2 raw = kr[g * SD_K + k];
+                uint2 raw;
+                if constexpr (FP8) {
+                    raw = make_uint2(fp8x2_h2(kr[g * SD_K + k]), fp8x2_h2(kr[g * SD_K + k] >> 16));
+                } else {
+                    raw = kr[g * SD_K + k];
+                }
                 const float2 a = __half22float2(*(const half2 *) &raw.x), c = __half22float2(*(const half2 *) &raw.y);
                 kf[k] = make_float4(a.x, a.y, c.x, c.y);
             }
-            const float score = sd_score8(kf, q, p.q_nb1, w, lane);
+            float score = sd_score8(kf, q, p.q_nb1, w, lane);
+            if constexpr (FP8) {
+                score *= __shfl_sync(0xffffffff, ksc, g * SD_K + kl, 32);
+            }
             const int j = g0 + kl;
             if ((lane & 3) == 0 && j >= first && j < end) {
                 out[j] = (score + 0.0f) + b;
             }
         }
+    }
+}
+
+// ---- qsa_key_fp8 (see the declaration): a warp a key, lane l dims 4l..4l+3. fp8_act_row.cuh's
+// scale, multiplier and codes (one scale for the key's 128 dims, as DeepSeek V3.2's indexer keys).
+__global__ void __launch_bounds__(256) key_fp8_kernel(const legion_qsa_key_fp8 p) {
+    const int i = (int) ((blockIdx.x * blockDim.x + threadIdx.x) / 32), lane = threadIdx.x % 32;
+    if (i >= p.n) {
+        return;
+    }
+    const int64_t r = p.rows[i];
+    const uint2 raw = *(const uint2 *) ((const char *) p.keys + r * p.k_nb1 + lane * 8);
+    const float2 a = __half22float2(*(const half2 *) &raw.x), b = __half22float2(*(const half2 *) &raw.y);
+    float m = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    }
+    const float s = fp8_row_scale(m), inv = fp8_row_inv(s);
+    const uint32_t code = (uint32_t) fp8_code(a.x, inv) | ((uint32_t) fp8_code(a.y, inv) << 8) |
+                          ((uint32_t) fp8_code(b.x, inv) << 16) | ((uint32_t) fp8_code(b.y, inv) << 24);
+    *(uint32_t *) (p.k8 + r * p.k8_nb1 + lane * 4) = code;
+    if (lane == 0) {
+        p.ks[r / p.kpool] = s;
     }
 }
 
@@ -3614,10 +3749,23 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
         return cudaGetLastError() == cudaSuccess ? 0 : 2;
     };
     int dev = -1;
-    if (p->mma && p->cells != nullptr && cudaGetDevice(&dev) == cudaSuccess && scores_mma_on(dev)) {
+    if (p->k8 != nullptr) {
+        // FP8 keys (#1378): on the tensor cores where the device runs them, else the F16 keys.
+        if (cand || p->ks == nullptr || p->kpool < 1 || (uintptr_t) p->k8 % 16 != 0 || p->k8_nb % 16 != 0) {
+            return 1;
+        }
+        if (p->cells != nullptr && cudaGetDevice(&dev) == cudaSuccess && scores_mma_on_t<true>(dev)) {
+            const int token_tiles = (p->ng + SM_T - 1) / SM_T, pool_tiles = (p->n_pool + SM_P - 1) / SM_P;
+            const dim3 grid(scores_mma_splits<true>(dev, token_tiles, pool_tiles), token_tiles);
+            qsa_scores_mma_kernel<true><<<grid, 256, sizeof(ScoresMmaSmemT<true>), st>>>(*p);
+            return cudaGetLastError() == cudaSuccess ? 0 : 2;
+        }
+        (void) cudaGetLastError();
+    }
+    if (p->mma && p->cells != nullptr && (dev >= 0 || cudaGetDevice(&dev) == cudaSuccess) && scores_mma_on(dev)) {
         const int token_tiles = (p->ng + SM_T - 1) / SM_T, pool_tiles = (p->n_pool + SM_P - 1) / SM_P;
-        const dim3 grid(scores_mma_splits(dev, token_tiles, pool_tiles), token_tiles);
-        qsa_scores_mma_kernel<<<grid, 256, sizeof(ScoresMmaSmem), st>>>(*p);
+        const dim3 grid(scores_mma_splits<false>(dev, token_tiles, pool_tiles), token_tiles);
+        qsa_scores_mma_kernel<false><<<grid, 256, sizeof(ScoresMmaSmemT<false>), st>>>(*p);
         return cudaGetLastError() == cudaSuccess ? no_cand() : 2;
     }
     (void) cudaGetLastError();
@@ -3667,10 +3815,29 @@ int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream)
         p->k_nb1 % 8 != 0 || p->ng > 65535) {
         return 1;
     }
+    if (p->k8 != nullptr && ((uintptr_t) p->k8 % 4 != 0 || p->k8_nb1 % 4 != 0 || p->ks == nullptr || p->kpool < 1)) {
+        return 1;
+    }
     const int per = SD_W * SD_K * SD_G;
     const int tpc = p->tpc > 0 ? min(p->tpc, p->ng) : p->n_pool >= SD_TPC_POOLS ? p->ng : 1;
     const dim3 grid((p->n_pool + per - 1) / per, (p->ng + tpc - 1) / tpc);
-    qsa_scores_dec_kernel<<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p, tpc);
+    if (p->k8 != nullptr) {
+        qsa_scores_dec_kernel<true><<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p, tpc);
+    } else {
+        qsa_scores_dec_kernel<false><<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p, tpc);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+int legion_qsa_key_fp8_launch(const legion_qsa_key_fp8 * p, void * stream) {
+    if (p->n <= 0) {
+        return 0;
+    }
+    if ((uintptr_t) p->keys % 8 != 0 || p->k_nb1 % 8 != 0 || (uintptr_t) p->k8 % 4 != 0 || p->k8_nb1 % 4 != 0 ||
+        p->kpool < 1) {
+        return 1;
+    }
+    key_fp8_kernel<<<(p->n + 7) / 8, 256, 0, (cudaStream_t) stream>>>(*p);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

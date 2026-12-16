@@ -2577,7 +2577,27 @@ impl Model {
                 pass.kv.set_pool_keys(ctx, il, pk, new_rep)
             };
         pass.graph.borrow_mut().expand(written);
+        if let Some(f) = Self::qsa_fp8_keys(pass, il, pooled) {
+            // Their FP8 copies for the indexer scores (--qsa-index-keys fp8, #1378).
+            let node = qsa_attn::key_fp8(ctx, f, written, pooled, new_rep);
+            pass.graph.borrow_mut().expand(node);
+        }
         Ok(pooled)
+    }
+
+    /// Layer `il`'s FP8 index keys (`legion serve --qsa-index-keys fp8`, #1378) where the pool
+    /// keeps them and the scores read the F16 pool keys `pooled` in place.
+    fn qsa_fp8_keys<'a>(
+        pass: &Pass<'a>,
+        il: usize,
+        pooled: Tensor<'a>,
+    ) -> Option<qsa_attn::Fp8Keys<'a>> {
+        let (codes, scales, kpool) = pass.kv.pool_key_fp8(il)?;
+        qsa_attn::scores_keys_in_place(pooled).then_some(qsa_attn::Fp8Keys {
+            codes,
+            scales,
+            kpool,
+        })
     }
 
     /// Group `gi`'s pool selection in sparse-attention layer `il`: computes and caches the pool
@@ -2606,6 +2626,8 @@ impl Model {
         let (d, kpool) = (q.head_dim, q.kpool as i64);
         let n_pool = sh.n_pool as i64;
         let pooled = self.qsa_pool_keys(pass, il, gi)?;
+        // --qsa-index-keys fp8 (#1378): every step's scores read the keys' FP8 copies.
+        let fp8 = Self::qsa_fp8_keys(pass, il, pooled);
         // Only prompt groups may take the tensor-core scores (--qsa-scores-mma); decode and
         // verify steps keep the exact ones.
         let prompt = sh.n_tok > 1 && !sh.verify;
@@ -2634,7 +2656,8 @@ impl Model {
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, ng);
             let (k, c) = exact_keys();
-            let score = qsa_attn::scores_exact(ctx, qg, k, c, w, vis, inp.pool_bias, prompt);
+            let score =
+                qsa_attn::scores_exact_keys(ctx, qg, k, c, w, vis, inp.pool_bias, prompt, fp8);
             let n_top = n_pool.min(q.top_k as i64 / kpool);
             return Ok((score, qsa_attn::top_k(ctx, score, n_top)));
         }
@@ -2661,6 +2684,7 @@ impl Model {
             && qsa_attn::scores_exact_fit(q.n_head, d, ng)
             && qsa_attn::own_top_k()
             && qsa_attn::scores_keys_in_place(pooled)
+            && fp8.is_none()
             && qsa_attn::score_top_k_fit(n_pool, n_top)
         {
             // The scores and their picks in one pass over the rows (#1392): the same bits.
@@ -2690,14 +2714,15 @@ impl Model {
         } else if own_top && qsa_attn::scores_exact_fit(q.n_head, d, ng) {
             // ggml's CUDA scores, mask and bias, bit for bit, in one op.
             let (k, c) = exact_keys();
-            qsa_attn::scores_exact(ctx, qg, k, c, w, inp.pool_vis, inp.pool_bias, prompt)
+            let (vis, bias) = (inp.pool_vis, inp.pool_bias);
+            qsa_attn::scores_exact_keys(ctx, qg, k, c, w, vis, bias, prompt, fp8)
         } else if own_top
             && crate::model::cluster_select::on_cuda()
             && qsa_attn::scores_dec_fit(q.n_head, d, ng, pooled)
         {
             // Decode steps (#1245): ggml's chain bit for bit in one op that reads the F16 pool
             // keys in place (the chain's F32 copy of every listed key grew with the context).
-            qsa_attn::scores_dec(
+            qsa_attn::scores_dec_keys(
                 ctx,
                 qg,
                 pooled,
@@ -2705,6 +2730,7 @@ impl Model {
                 w,
                 inp.pool_vis,
                 inp.pool_bias,
+                fp8,
             )
         } else {
             let mask = qsa_attn::pool_mask(ctx, inp.pool_vis, n_pool);
@@ -2847,6 +2873,8 @@ impl Model {
         let n_pool = sh.n_pool as i64;
         let n_top = n_pool.min(q.top_k as i64 / kpool);
         let pooled = self.qsa_pool_keys(pass, il, gi)?;
+        // --qsa-index-keys fp8 (#1378): the keys' FP8 copies.
+        let fp8 = Self::qsa_fp8_keys(pass, il, pooled);
         // The F16 pool keys in place where they can be (#1248), else one F32 copy for every
         // chunk.
         let (keys, cells) = if qsa_attn::scores_keys_in_place(pooled) {
@@ -2873,12 +2901,14 @@ impl Model {
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, m);
             let (score, top) = match cells {
                 // The scores and their picks in one pass over the rows (#1392): the same bits.
-                Some(c) if prompt && qsa_attn::score_top_k_fit(n_pool, n_top) => {
+                Some(c) if prompt && fp8.is_none() && qsa_attn::score_top_k_fit(n_pool, n_top) => {
                     qsa_attn::score_top_k(ctx, qg, keys, c, w, vis, inp.pool_bias, n_top)
                 }
                 _ => {
-                    let score =
-                        qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
+                    let bias = inp.pool_bias;
+                    let score = qsa_attn::scores_exact_keys(
+                        ctx, qg, keys, cells, w, vis, bias, prompt, fp8,
+                    );
                     (score, qsa_attn::top_k(ctx, score, n_top))
                 }
             };

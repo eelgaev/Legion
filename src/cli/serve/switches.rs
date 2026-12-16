@@ -20,6 +20,13 @@ pub(in crate::cli) enum GdnState {
     Bf16,
 }
 
+/// `--qsa-index-keys`' types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(in crate::cli) enum IndexKeys {
+    F16,
+    Fp8,
+}
+
 #[derive(clap::Args)]
 pub(in crate::cli) struct SwitchArgs {
     /// CUDA, gated DeltaNet layers (Qwen3.5 / 3.6, Qwen3.8-Flash-Next): the output norm and its
@@ -997,6 +1004,16 @@ pub(in crate::cli) struct SwitchArgs {
     /// indexer query, scores or top_k (the default: the same selection). For comparisons.
     #[arg(long, help_heading = HEADING)]
     qsa_always_score: bool,
+    /// qwen4exp, CUDA (Qwen4-35B-A3B, Qwen3.8-Flash-Next): the type the sparse-attention
+    /// indexer's pool keys are scored from, `f16` (default) or `fp8`: an E4M3 copy of every pool
+    /// key with one F32 scale a key (amax / 448), next to the F16 key, as DeepSeek V3.2's
+    /// lightning indexer keeps its keys. Every step's indexer scores then read the copies,
+    /// about half the bytes, which at long context is most of what grows with depth (decode
+    /// steps: the one-pass scores kernel on the codes; steps of 8+ tokens on compute capability
+    /// 8.0+: the --qsa-scores-mma tensor-core kernel on the codes). 33 more bytes a cell per
+    /// sparse-attention layer. Output-moving (the pools picked can shift), so opt-in.
+    #[arg(long, value_enum, help_heading = HEADING, value_name = "TYPE")]
+    qsa_index_keys: Option<IndexKeys>,
     /// qwen4exp, CUDA: steps of up to 8 tokens build the hyper-connection mixer from ggml's
     /// nodes instead of Legion's one op (the default; the two agree to rounding). For
     /// comparisons. Replaces LEGION_QWEN4_HC=0.
@@ -1985,6 +2002,7 @@ impl SwitchArgs {
             qsa_attn_half: self.qsa_attn_half,
             qsa_attn_pass: self.qsa_attn_pass,
             qsa_pick_all: self.qsa_always_score.then_some(false),
+            qsa_index_fp8: self.qsa_index_keys.map(|t| t == IndexKeys::Fp8),
             hc_mix: self.hc_mix_ggml.then_some(false),
             hc_mix_bf16: self.hc_mix_bf16.then_some(true),
             hc_mv1: self.hc_mv1_ggml.then_some(false),

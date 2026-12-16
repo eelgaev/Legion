@@ -51,6 +51,8 @@ pub(crate) const PURE: &[&str] = &[
     "qsa_scores",
     "qsa_scores_exact",
     "qsa_scores_dec",
+    // --qsa-index-keys fp8 (#1378): the pool keys' FP8 copies, one kernel.
+    "qsa_key_fp8",
     "qsa_topk",
     "qsa_attn",
     // The shared blocks: gated DeltaNet, the fused norms and gates, the MoE router and tail.
