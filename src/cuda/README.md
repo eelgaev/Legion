@@ -95,7 +95,9 @@ older fallback. The launchers then pick a path per device, decided once per devi
   binary without sm_80 code never takes a path that would JIT to a trap: `use_mma16()`
   (moe_gemm), `use_mma<HD>()` (qsa_attn), `legion_device::sm12x_device()` (`device_cache.cuh`,
   together with compute capability 12.x: qwen4_hc's and glm5next's GB10 kernels and
-  `launch_pdl`'s programmatic dependent launch; `legion_device::ampere_device()`, together with
+  `launch_pdl`'s programmatic dependent launch, also taken by the decode chain's small kernels in
+  hc_chain.cu, hc_mix16.cu, gdn.cu, fused.cu and qsa_attn.cu, which wait first (`pdl_enter`,
+  #1375); `legion_device::ampere_device()`, together with
   compute capability 8.0-8.7: the GB10 kernels that also measured faster on Ampere, #1212).
 - `legion_device::hopper_pdl_device()` (`binaryVersion` and `ptxVersion` >= 90, compute capability
   9.0): `launch_pdl` takes Hopper too, only under `--hopper-pdl` (`legion_device::pdl_device()`,

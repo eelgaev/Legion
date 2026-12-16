@@ -30,6 +30,7 @@
 #include <cstdlib>
 
 #include "fp8_act_row.cuh"
+#include "launch_pdl.cuh"
 
 extern "C" {
 
@@ -321,6 +322,7 @@ __global__ void pool_mask_kernel(legion_qsa_pool_mask p) {
 // One CTA per token: the live pools (finite score) sorted by first member, ties by pool index
 // (a bitonic sort of (first, pool) pairs in shared memory), their members, then the tail.
 __global__ void select_kernel(legion_qsa_select p) {
+    pdl_enter();
     __shared__ long long key[1024];
     __shared__ long long merged[1024];
     __shared__ int n_live;
@@ -1021,6 +1023,7 @@ __device__ __forceinline__ void cell_scores(const legion_qsa_attn & p, int kvh, 
 
 template <int HD, bool QUANT, int GM>
 __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
+    pdl_enter();
     constexpr int RC = HD;                // cells per round
     constexpr int NCH = RC / DCH;         // chunks per round
     constexpr int PS = (GM + 3) / 4 * 4;  // weights per cell, padded for float4 reads
@@ -1217,6 +1220,7 @@ constexpr int CMAXS = 16;
 
 template <int HD>
 __global__ void __launch_bounds__(HD) combine_fast_kernel(legion_qsa_attn p) {
+    pdl_enter();
     const int tt = blockIdx.x, kvh = blockIdx.y, g = blockIdx.z, d = threadIdx.x;
     const int G = p.n_head / p.n_head_kv;
     const float * base = p.part + ((int64_t) tt * p.n_head_kv + kvh) * p.splits * G * (2 + HD);
@@ -1290,15 +1294,15 @@ void launch_decode_fast(const legion_qsa_attn & p, int hgroups, cudaStream_t st)
     const int gh = (G + hgroups - 1) / hgroups;
     const dim3 grid(p.grid[0], p.grid[1], p.splits * hgroups);
     if (gh <= 4) {
-        decode_fast_kernel<HD, QUANT, 4><<<grid, HD, 0, st>>>(p);
+        launch_pdl(decode_fast_kernel<HD, QUANT, 4>, grid, HD, 0, st, p);
     } else if (gh <= 6) {
-        decode_fast_kernel<HD, QUANT, 6><<<grid, HD, 0, st>>>(p);
+        launch_pdl(decode_fast_kernel<HD, QUANT, 6>, grid, HD, 0, st, p);
     } else if (gh <= 8) {
-        decode_fast_kernel<HD, QUANT, 8><<<grid, HD, 0, st>>>(p);
+        launch_pdl(decode_fast_kernel<HD, QUANT, 8>, grid, HD, 0, st, p);
     } else if (gh <= 12) {
-        decode_fast_kernel<HD, QUANT, 12><<<grid, HD, 0, st>>>(p);
+        launch_pdl(decode_fast_kernel<HD, QUANT, 12>, grid, HD, 0, st, p);
     } else {
-        decode_fast_kernel<HD, QUANT, 16><<<grid, HD, 0, st>>>(p);
+        launch_pdl(decode_fast_kernel<HD, QUANT, 16>, grid, HD, 0, st, p);
     }
 }
 
@@ -1322,7 +1326,7 @@ int launch_decode(const legion_qsa_attn & p, cudaStream_t st) {
         return 2;
     }
     if (p.hgroups >= 0 && p.splits <= CMAXS) {
-        combine_fast_kernel<HD><<<dim3(p.grid[0], p.grid[1], p.n_head / p.n_head_kv), HD, 0, st>>>(p);
+        launch_pdl(combine_fast_kernel<HD>, dim3(p.grid[0], p.grid[1], p.n_head / p.n_head_kv), HD, 0, st, p);
     } else {
         combine_kernel<HD><<<dim3(p.grid[0], p.grid[1]), HD, 0, st>>>(p);
     }
@@ -3500,7 +3504,7 @@ int legion_qsa_select_launch(const legion_qsa_select * p, void * stream) {
     if (p->n_tok == 0) {
         return 0;
     }
-    select_kernel<<<p->n_tok, p->block, 0, (cudaStream_t) stream>>>(*p);
+    launch_pdl(select_kernel, dim3(p->n_tok), p->block, 0, (cudaStream_t) stream, *p);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
