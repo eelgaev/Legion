@@ -144,8 +144,9 @@ With this flag every pool key also gets an E4M3 copy with one F32 scale (amax / 
 the indexer reads that instead: 128 bytes a key, the scores times each key's scale. That's DeepSeek V3.2's
 lightning indexer recipe (FP8 keys, one scale a key). The decode kernel reads the codes 4 bytes a lane; prompt steps
 run the tensor-core scores kernel (`--qsa-scores-mma`'s, sm_80+) on the codes widened to F16 with the queries' F16
-high halves. The F16 keys stay (every other path reads them), so the KV pool takes 33 more bytes a cell in each of
-the 10 indexer layers (0.3 GiB at 1M tokens).
+high halves, and prompt chunks of 5,120+ pools the fused scores + top-k (#1392) on that kernel. The F16 keys stay
+(every other path reads them), so the KV pool takes 33 more bytes a cell in each of the 10 indexer layers
+(`kv_bytes_per_token` 23,680 -> 24,010, 0.3 GiB at 1M tokens).
 
 One Spark, 2026-12-16, the long-context command (`--ctx-size 1048576`), one request, 256 tokens out:
 
@@ -155,12 +156,15 @@ One Spark, 2026-12-16, the long-context command (`--ctx-size 1048576`), one requ
 | indexer decode kernel, 131,072 pools (524K context) | 149 us | 88.5 us |
 | decode at 111,559 tokens deep | 36.08 / 35.88 / 36.53 | 36.15 / 36.32 |
 | decode at 509,539 tokens deep | 34.02 / 33.89 | 34.52 |
-| prefill 8K / 32K / 123K (ABBA) | 4,712 / 4,959 / 4,663 | 4,713 / 4,969 / 4,655 |
+| prefill 8K / 32K / 123K (docs command, ABBA, two prompts) | 4,523 / 4,974 / 4,758 | 4,523 / 5,000 / 4,859 |
+| prefill of the 111,559-token prompt | 4,042 | 4,196 |
 
 The kernel rows are `legion qsa-bench --scores-dec ... --scores-dec-fp8` on a scrambled indexer cache (one token,
 best of 60); the FP8 results match the CPU rule on the same codes bit for bit. At 524K the indexer is 1.5 ms of a
-29 ms decode step and the FP8 keys take 0.6 ms off it (+1.5%); at 128K it's too small to see. Prefill doesn't move:
-the default prompt path's fused scores + top-k (#1392) costs about what the tensor-core scores and a full top-k do.
+29 ms decode step and the FP8 keys take 0.6 ms off it (+1.5%); at 128K it's too small to see. Prefill gains with
+the length (8K flat, 123K +2%, the 111K prompt +4%), as the indexer's share of a prompt chunk grows with the pools
+before it. The decode rows ran on one Spark, the prefill rows on another (8K-123K with the command at the top,
+`--ctx-size 131072`).
 
 Quality, teacher-forced against the F16 keys (last 512 tokens of each document, top 100): the 43-document corpus
 of the int8 study KL 0.0071 nats [0.0048, 0.0096] (top-1 97.7%, perplexity 2.3777 -> 2.3770), about what cutting
