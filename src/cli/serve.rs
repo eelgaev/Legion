@@ -1448,16 +1448,18 @@ struct EngineArgs {
     /// parallelism, elsewhere the default stays. To free more VRAM, lower --max-batch-tokens;
     /// auto follows it (a different step size can change greedy text, see
     /// --max-batch-tokens). On a GPU that shares memory with the host (GB10) a size replaces
-    /// the fixed 2 GiB part, beside --uma-free-gib and the step buffers' share. The headroom
-    /// itself has no effect on the output.
+    /// the fixed 2 GiB part, beside --uma-free-gib and the step buffers' share. Omitted, the
+    /// load is as before. Set, the kernels and their numbers stay the same, but the step shapes
+    /// can change (GB10 sliding-window rings shorten to fit) and so can where experts go.
     #[arg(long, value_name = "auto|SIZE", value_parser = compute_headroom_arg)]
     compute_headroom: Option<HeadroomArg>,
     /// Model engine: VRAM left free on every discrete GPU for other programs (a video encoder,
     /// a desktop), a size such as 512M or 1G (default 0). Taken off each GPU's free memory
     /// before the KV pool, the expert cache and its lends are sized, apart from
     /// --compute-headroom. Ignored on a GPU that shares memory with the host (GB10), where
-    /// --uma-free-gib is that share. No effect on the output.
-    #[arg(long, value_name = "SIZE", value_parser = byte_size)]
+    /// --uma-free-gib is that share. A --ctx-size that would need the reserve is refused.
+    /// Omitted, the load is as before; set, it can change where experts go.
+    #[arg(long, value_name = "SIZE", value_parser = vram_size)]
     reserve_vram: Option<usize>,
     /// Model engine: prompts read at once, each in a recurrent-state slot of its own above the
     /// --max-seqs decode slots (states sized for --max-seqs plus this). A burst of requests
@@ -2916,8 +2918,21 @@ fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
     if value.trim().eq_ignore_ascii_case("auto") {
         Ok(HeadroomArg::Auto)
     } else {
-        byte_size(value).map(HeadroomArg::Bytes)
+        vram_size(value).map(HeadroomArg::Bytes)
     }
+}
+
+/// The most `--compute-headroom` and `--reserve-vram` take: 1 TiB, far past any GPU, so the
+/// engine's sums of them stay well within range.
+const VRAM_SIZE_MAX: usize = 1 << 40;
+
+/// A [`byte_size`] of at most [`VRAM_SIZE_MAX`] (clap names the flag in the error).
+fn vram_size(value: &str) -> Result<usize, String> {
+    let b = byte_size(value)?;
+    if b > VRAM_SIZE_MAX {
+        return Err(format!("{value:?} is more than any GPU has: at most 1T"));
+    }
+    Ok(b)
 }
 
 /// A memory size: plain bytes, or a number (decimals allowed) with a binary unit, `K`, `M`,

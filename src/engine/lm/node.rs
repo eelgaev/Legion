@@ -179,7 +179,7 @@ impl Share {
         };
         let (b0, b1) = rank_bytes(&bytes, first, last, split);
         let need = if node.rank == 0 { b0 } else { b1 };
-        let headroom = (compute_headroom * n_stages) as u64;
+        let headroom = compute_headroom.saturating_mul(n_stages) as u64;
         if need + headroom > free {
             let room = free.saturating_sub(headroom);
             let hint = match fitting_split(&bytes, first, last, room) {

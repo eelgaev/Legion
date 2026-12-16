@@ -234,7 +234,12 @@ impl Layout {
                     &tensors,
                     free,
                     n_stages,
-                    cfg.compute_headroom + cfg.reserve_vram,
+                    cfg.compute_headroom.saturating_add(
+                        devs.iter()
+                            .flatten()
+                            .next()
+                            .map_or(0, |d| super::reserve_on(d.kind(), cfg.reserve_vram)),
+                    ),
                     mtp,
                 )?)
             }
@@ -264,13 +269,21 @@ impl Layout {
             let reserve: usize = (devs.iter().flatten())
                 .map(|d| super::reserve_on(d.kind(), cfg.reserve_vram))
                 .sum();
-            // `--compute-headroom auto` measures after the weights: until then the margin.
-            let compute = if cfg.compute_headroom_auto {
+            // `--compute-headroom auto` measures after the weights: until then the margin, where
+            // the load will measure. Placing every expert in VRAM by it means no expert cache,
+            // so the load does measure; a load that will not measure (an explicit pool, a GPU
+            // sharing the host's memory, ...) keeps the fixed headroom here as well.
+            let discrete = devs
+                .iter()
+                .all(|d| d.is_some_and(|d| d.kind() == DeviceKind::Gpu));
+            let compute = if cfg.compute_headroom_auto
+                && super::auto_headroom_applies(cfg, false, discrete)
+            {
                 super::COMPUTE_MARGIN
             } else {
                 cfg.compute_headroom
             };
-            let headroom = (compute * n_stages + reserve) as u64;
+            let headroom = compute.saturating_mul(n_stages).saturating_add(reserve) as u64;
             mode = mode.resolve(all + headroom <= free, platform);
             if node.is_some() && mode != ExpertMode::Device {
                 return Err(LoadError::Device(format!(

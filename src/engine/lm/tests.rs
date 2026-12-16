@@ -485,6 +485,14 @@ fn reserve_vram_only_on_discrete_gpus() {
 }
 
 #[test]
+fn reserve_vram_is_never_spent_by_the_context_floor() {
+    // Without a reserve the floor raises a short pool as before; with one the load refuses.
+    assert!(!reserve_spent(0, 100, 200));
+    assert!(reserve_spent(1 << 30, 100, 200));
+    assert!(!reserve_spent(1 << 30, 200, 200));
+}
+
+#[test]
 fn auto_headroom_only_where_measured() {
     let mut cfg = LmConfig::new("m.gguf", DeviceChoice::Cuda);
     // Not asked for: never.
@@ -505,6 +513,25 @@ fn auto_headroom_only_where_measured() {
     assert!(with(&|c| c.kv_host_tokens = Some(0)));
     assert!(!with(&|c| c.kv_memory = KvMemory::Managed));
     assert!(!with(&|c| c.tp = 2));
+    // Where it would measure, asked for or not.
+    let mut plain = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    assert!(auto_headroom_applies(&plain, false, true));
+    plain.kv_cache_tokens = Some(65536);
+    assert!(!auto_headroom_applies(&plain, false, true));
+}
+
+#[test]
+fn headroom_sums_saturate() {
+    use crate::ggml::DeviceKind;
+    assert_eq!(
+        kv_headroom(usize::MAX, DeviceKind::IntegratedGpu, 4096, usize::MAX),
+        usize::MAX
+    );
+    assert_eq!(auto_headroom_bytes(usize::MAX, 1, 1, 1, 1), usize::MAX);
+    assert_eq!(
+        auto_headroom_blocks(&[(1 << 30, usize::MAX, 1 << 20)], usize::MAX, 100, 1),
+        None
+    );
 }
 
 #[test]
@@ -562,6 +589,20 @@ fn auto_headroom_finds_the_largest_fitting_context() {
     assert_eq!(
         largest_fitting(65_536, 1024, |_| Err::<bool, _>("x")),
         Err("x")
+    );
+    // An unaligned asked context: the last aligned one below it is tried too.
+    assert_eq!(
+        largest_fitting(2_500, 1024, |c| Ok::<_, ()>(c <= 2_048)),
+        Ok(2_048)
+    );
+    assert_eq!(
+        largest_fitting(2_048, 1024, |c| Ok::<_, ()>(c <= 2_048)),
+        Ok(1_024)
+    );
+    let e = auto_no_room(135_168, 0, 0, 0);
+    assert!(
+        e.contains("more than could be allocated") && e.contains("fits is 0"),
+        "{e}"
     );
     // The error names the largest context and the measured need.
     let e = auto_no_room(135_168, 45_056, 11_498 * mib, 1024 * mib);

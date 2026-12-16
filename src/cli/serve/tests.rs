@@ -974,6 +974,17 @@ fn compute_headroom_flag() {
         Some(512 << 20)
     );
     assert!(parse(&["--reserve-vram", "auto"]).is_err());
+    // Absurd sizes are refused, naming the flag.
+    for flag in ["--reserve-vram", "--compute-headroom"] {
+        assert!(parse(&[flag, "1T"]).is_ok(), "{flag}");
+        let e = parse(&[flag, "18446744073709551615"])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(flag), "{e}");
+        assert!(parse(&[flag, "2T"]).is_err(), "{flag}");
+    }
+    assert_eq!(vram_size("1T"), Ok(1 << 40));
+    assert!(vram_size("1025G").is_err());
 }
 
 #[test]

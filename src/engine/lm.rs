@@ -1076,14 +1076,25 @@ pub(crate) fn reserve_on(kind: crate::ggml::DeviceKind, reserve: usize) -> usize
     }
 }
 
+/// Whether the KV fit's `fit` blocks (beside `--reserve-vram`, `reserve`) fall short of the
+/// `need`ed context, which the context floor ([`kv_floor`]) would then take out of the reserve:
+/// with a reserve the load refuses instead. Without one the floor stays as it was.
+pub(crate) fn reserve_spent(reserve: usize, fit: usize, need: usize) -> bool {
+    reserve > 0 && fit < need
+}
+
 /// Whether `--compute-headroom auto` measures this load's headroom ([`fit_auto_headroom`]):
 /// one process on discrete GPUs only (`discrete`), the KV pool sized automatically in VRAM
 /// (no `--kv-cache-tokens`, no host tier given, no managed memory), no expert cache (`cache`:
 /// the cache measures its own steps and takes what they leave) and no tensor parallelism
 /// (whose fit measures its steps already). Elsewhere the fixed headroom stays.
 pub(crate) fn auto_headroom_fit(cfg: &LmConfig, cache: bool, discrete: bool) -> bool {
-    cfg.compute_headroom_auto
-        && discrete
+    cfg.compute_headroom_auto && auto_headroom_applies(cfg, cache, discrete)
+}
+
+/// [`auto_headroom_fit`] whether or not `auto` was asked for: where it would be measured.
+pub(crate) fn auto_headroom_applies(cfg: &LmConfig, cache: bool, discrete: bool) -> bool {
+    discrete
         && !cache
         && cfg.tp <= 1
         && cfg.tp_pair.is_none()
@@ -1106,7 +1117,13 @@ pub(crate) fn auto_headroom_bytes(
     mtp: usize,
     vision: usize,
 ) -> usize {
-    2 * prompt + decode + verify + mtp + vision + AUTO_MARGIN
+    prompt
+        .saturating_mul(2)
+        .saturating_add(decode)
+        .saturating_add(verify)
+        .saturating_add(mtp)
+        .saturating_add(vision)
+        .saturating_add(AUTO_MARGIN)
 }
 
 /// `--compute-headroom auto`'s margin over the measured buffers, for what grows outside them
@@ -1128,13 +1145,13 @@ pub(crate) fn auto_headroom_blocks(
 ) -> Option<usize> {
     let fit = stages
         .iter()
-        .map(|&(free, need, per)| free.saturating_sub(need + reserve) / per.max(1))
+        .map(|&(free, need, per)| free.saturating_sub(need.saturating_add(reserve)) / per.max(1))
         .min()
         .unwrap_or(0);
     (fit >= ctx_blocks).then(|| fit.min(want.max(ctx_blocks)))
 }
 
-/// The largest multiple of `step` in `step..hi` for which `fits` holds, assuming it holds for
+/// The largest multiple of `step` below `hi` for which `fits` holds, assuming it holds for
 /// every smaller one (the step buffers and the KV cache both grow with the context); 0 when
 /// none does. About log2(hi / step) calls.
 pub(crate) fn largest_fitting<E>(
@@ -1143,7 +1160,7 @@ pub(crate) fn largest_fitting<E>(
     mut fits: impl FnMut(usize) -> Result<bool, E>,
 ) -> Result<usize, E> {
     let step = step.max(1);
-    let (mut lo, mut hi) = (0usize, hi / step);
+    let (mut lo, mut hi) = (0usize, hi.div_ceil(step));
     // `lo` fits (0: nothing yet), `hi` does not.
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -1159,12 +1176,16 @@ pub(crate) fn largest_fitting<E>(
 /// `--compute-headroom auto`'s error for an `asked` context that does not fit: the largest that
 /// does (`most`) and what the asked one's steps need (`need`, the largest stage's).
 pub(crate) fn auto_no_room(asked: usize, most: usize, need: usize, reserve: usize) -> String {
+    let need = if need > 0 {
+        format!("{} MiB, measured", need >> 20)
+    } else {
+        "more than could be allocated".into()
+    };
     format!(
         "a {asked}-token context does not fit in GPU memory beside the compute headroom its \
-         steps need ({} MiB, measured) and --reserve-vram ({} MiB): the largest --ctx-size that \
-         fits is {most}. Lower --ctx-size, --max-batch-tokens (smaller steps need less) or \
-         --reserve-vram, or quantize the cache",
-        need >> 20,
+         steps need ({need}) and --reserve-vram ({} MiB): the largest --ctx-size (a multiple \
+         of 1024) that fits is {most}. Lower --ctx-size, --max-batch-tokens (smaller steps \
+         need less) or --reserve-vram, or quantize the cache",
         reserve >> 20,
     )
 }
@@ -1221,7 +1242,10 @@ pub(crate) fn kv_headroom_step(
                 };
                 k.saturating_mul(per_1k)
             };
-            fixed + uma_free + UMA_STEP_FIXED + steps
+            fixed
+                .saturating_add(uma_free)
+                .saturating_add(UMA_STEP_FIXED)
+                .saturating_add(steps)
         }
         _ => fixed,
     }
@@ -3066,7 +3090,7 @@ fn auto_host_tokens(
     stage_bytes: &[usize],
     (fit, fit_full): (Option<usize>, Option<usize>),
     (ctx_blocks, n_blocks): (usize, usize),
-    (want, shared): (usize, bool),
+    (want, shared, spec_k, auto_ok): (usize, bool, usize, bool),
 ) -> Result<(usize, usize), LoadError> {
     let (Some(_), Some(full)) = (fit, fit_full) else {
         return Ok((0, 0));
@@ -3105,11 +3129,16 @@ fn auto_host_tokens(
             // What fits in VRAM alone, with the headroom and reserve this load keeps (#1396).
             LoadError::NoRoom(format!(
                 "{e}. In GPU memory alone the largest --ctx-size that fits is about {} with \
-                 --compute-headroom {} MiB and --reserve-vram {} MiB (a smaller headroom, or \
-                 --compute-headroom auto, leaves more)",
-                full * KV_BLOCK,
+                 --compute-headroom {} MiB and --reserve-vram {} MiB (a smaller headroom{} \
+                 leaves more)",
+                (full * KV_BLOCK).saturating_sub(spec_k),
                 cfg.compute_headroom >> 20,
-                cfg.reserve_vram >> 20
+                cfg.reserve_vram >> 20,
+                if auto_ok {
+                    ", or --compute-headroom auto,"
+                } else {
+                    ""
+                }
             ))
         })?;
     Ok((
@@ -4490,12 +4519,18 @@ fn fit_auto_headroom(
     per: &[usize],
     (want, ctx_blocks): (usize, usize),
 ) -> Result<(usize, usize), LoadError> {
+    // A graph that cannot be built is an error; one that cannot be allocated is a context
+    // that does not fit (`NoRoom`: the search below goes on at smaller contexts).
     let measure_err = |what: String| {
         move |e: crate::model::core::ModelError| {
-            LoadError::NoRoom(format!(
-                "--compute-headroom auto: cannot allocate {what} with the KV pool at one block: \
-                 {e}"
-            ))
+            use crate::model::core::ModelError as E;
+            let msg = format!("--compute-headroom auto: cannot measure {what}: {e}");
+            match e {
+                E::Layout(_) | E::Unsupported(_) | E::Architecture(_) | E::Metadata(_) => {
+                    LoadError::Device(msg)
+                }
+                _ => LoadError::NoRoom(msg),
+            }
         }
     };
     // Per stage: what the steps of a `ctx`-token context need ([`auto_headroom_bytes`]), and
@@ -4505,7 +4540,9 @@ fn fit_auto_headroom(
         let n_past = ctx.saturating_sub(tokens);
         // Decode and verify batches with every sequence at the full context.
         let past = ctx.saturating_sub(s.spec_k + 1);
-        let (prompt, decode, verify, mtp) = exec.measuring_seq_tokens(ctx + s.spec_k, |exec| {
+        // The block tables as wide as a context, or an MTP take-in pass if wider.
+        let width = (ctx + s.spec_k).max(spec::TAKE_IN_TAIL + s.spec_k + 1);
+        let (prompt, decode, verify, mtp) = exec.measuring_seq_tokens(width, |exec| {
             let prompt = exec
                 .measure_prompt_step(tokens, n_past)
                 .map_err(measure_err(format!("a {tokens}-token prompt step")))?;
@@ -4569,7 +4606,33 @@ fn fit_auto_headroom(
             })
             .collect()
     };
-    let (need, [prompt, decode, verify, mtp]) = measure(exec, s.ctx)?;
+    // The steps' buffers grow with the context too: the largest context whose own steps and KV
+    // cache fit, measured, for the error when the asked one does not.
+    let no_room = |exec: &mut Executor, need: usize| -> LoadError {
+        let blocks_of = |ctx: usize| kv_fit::context_blocks(ctx, s.spec_k);
+        let most = largest_fitting(s.ctx, 1024, |ctx| match measure(exec, ctx) {
+            Ok((need, _)) => {
+                Ok(
+                    auto_headroom_blocks(&stages_with(&need), cfg.reserve_vram, 0, blocks_of(ctx))
+                        .is_some(),
+                )
+            }
+            Err(LoadError::NoRoom(_)) => Ok(false),
+            Err(e) => Err(e),
+        });
+        match most {
+            Ok(most) => LoadError::NoRoom(auto_no_room(s.ctx, most, need, cfg.reserve_vram)),
+            Err(e) => e,
+        }
+    };
+    let (need, [prompt, decode, verify, mtp]) = match measure(exec, s.ctx) {
+        Ok(m) => m,
+        Err(LoadError::NoRoom(msg)) => {
+            tracing::warn!("{msg}");
+            return Err(no_room(exec, 0));
+        }
+        Err(e) => return Err(e),
+    };
     let mib = |v: &[usize]| v.iter().map(|&b| b >> 20).collect::<Vec<_>>();
     tracing::info!(
         tokens = s.tokens.min(s.ctx),
@@ -4587,22 +4650,7 @@ fn fit_auto_headroom(
     let Some(n_blocks) =
         auto_headroom_blocks(&stages_with(&need), cfg.reserve_vram, want, ctx_blocks)
     else {
-        // The steps' buffers grow with the context too: the largest context whose own steps and
-        // KV cache fit, measured.
-        let blocks_of = |ctx: usize| kv_fit::context_blocks(ctx, s.spec_k);
-        let most = largest_fitting(s.ctx, 1024, |ctx| {
-            let (need, _) = measure(exec, ctx)?;
-            Ok::<_, LoadError>(
-                auto_headroom_blocks(&stages_with(&need), cfg.reserve_vram, 0, blocks_of(ctx))
-                    .is_some(),
-            )
-        })?;
-        return Err(LoadError::NoRoom(auto_no_room(
-            s.ctx,
-            most,
-            need.iter().copied().max().unwrap_or(0),
-            cfg.reserve_vram,
-        )));
+        return Err(no_room(exec, need.iter().copied().max().unwrap_or(0)));
     };
     exec.resize_kv(n_blocks)
         .map_err(|e| LoadError::NoRoom(format!("cannot allocate {n_blocks} KV blocks: {e}")))?;
@@ -4612,8 +4660,9 @@ fn fit_auto_headroom(
 }
 
 /// `--compute-headroom` (#1396): measures the compute buffer of a `tokens`-token prompt step
-/// after `n_past` (the longest the load plans: a full chunk at the end of the context) on each
-/// stage, logs it beside the headroom and warns on each discrete GPU whose headroom is below it
+/// after `n_past` (the scheduler's biggest: `--max-batch-tokens` or a whole image, at the end
+/// of the context) on each stage, logs it beside the headroom and warns on each discrete GPU
+/// whose headroom is below it
 /// (or where it could not be allocated at all): a prompt that long may then fail to allocate.
 /// Logging only; the buffer is dropped again.
 fn check_compute_headroom(
@@ -5820,14 +5869,12 @@ impl LmEngine {
         // `--compute-headroom auto` (#1396): the pool starts at one block, the steps' buffers
         // are measured beside it and the pool is then sized to what they leave
         // ([`fit_auto_headroom`]). Until then the fits below keep only the margin free.
-        let auto_fit = auto_headroom_fit(
-            &cfg,
-            mode == ExpertMode::Cache,
-            layout
-                .stages
-                .iter()
-                .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu)),
-        );
+        let all_discrete = layout
+            .stages
+            .iter()
+            .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu));
+        let auto_applies = auto_headroom_applies(&cfg, mode == ExpertMode::Cache, all_discrete);
+        let auto_fit = auto_headroom_fit(&cfg, mode == ExpertMode::Cache, all_discrete);
         if cfg.compute_headroom_auto && !auto_fit {
             tracing::warn!(
                 headroom_mib = cfg.compute_headroom >> 20,
@@ -6054,6 +6101,8 @@ impl LmEngine {
                 (
                     auto_kv_want(max_seqs, seq_blocks, cache_split, shared),
                     shared,
+                    spec_k,
+                    auto_applies,
                 ),
             )?,
         };
@@ -6068,6 +6117,21 @@ impl LmEngine {
         } else {
             // A host tier (below) holds the rest of a context.
             let host_blocks = host_tokens.div_ceil(KV_BLOCK);
+            // `--reserve-vram`: the context floor below raises a pool that does not fit to a
+            // context, into the room the fit kept free; not into the reserve (#1396).
+            if let Some(f) = fit_full
+                && reserve_spent(cfg.reserve_vram, f, ctx_blocks.saturating_sub(host_blocks))
+            {
+                return Err(LoadError::NoRoom(format!(
+                    "a {}-token context does not fit in GPU memory beside --compute-headroom \
+                     ({} MiB) and --reserve-vram ({} MiB): the largest --ctx-size that fits is \
+                     about {}. Lower --ctx-size or either reserve",
+                    cfg.ctx_size,
+                    cfg.compute_headroom >> 20,
+                    cfg.reserve_vram >> 20,
+                    (f * KV_BLOCK).saturating_sub(spec_k)
+                )));
+            }
             n_blocks = kv_floor(
                 n_blocks,
                 ctx_blocks.saturating_sub(host_blocks).max(1),
@@ -6381,7 +6445,12 @@ impl LmEngine {
                 // A step's prompt tokens: up to --max-batch-tokens (several prompts' chunks
                 // batched, `--prefill-slots`), counted as one prompt's at the end of the
                 // context, the most a step's buffers take. Smaller steps, a smaller headroom.
-                tokens: cfg.max_batch_tokens.min(cfg.ctx_size).max(1),
+                // An image whose tokens see each other runs whole, past it.
+                tokens: cfg
+                    .max_batch_tokens
+                    .max(image_step)
+                    .min(cfg.ctx_size)
+                    .max(1),
                 ctx: cfg.ctx_size,
                 max_seqs,
                 spec_k,
@@ -7003,7 +7072,19 @@ impl LmEngine {
                 .iter()
                 .any(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu));
             if cfg.compute_headroom_given && mode != ExpertMode::Cache && discrete {
-                check_compute_headroom(&mut exec, &layout, cfg.compute_headroom, tokens, n_past);
+                // The scheduler's biggest prompt step (`--max-batch-tokens`, or a whole image).
+                let step = cfg
+                    .max_batch_tokens
+                    .max(image_step)
+                    .min(cfg.ctx_size)
+                    .max(1);
+                check_compute_headroom(
+                    &mut exec,
+                    &layout,
+                    cfg.compute_headroom,
+                    step,
+                    cfg.ctx_size.saturating_sub(step),
+                );
             }
         }
         // Where the KV fit charged two shared prompt buffers that did not form (too little
