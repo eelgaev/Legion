@@ -112,3 +112,16 @@ fn clear_slot_zeroes_that_slot_only() {
         assert_eq!(new[*off + *n..], old[*off + *n..]);
     }
 }
+
+/// #1378: an indexed layer's bytes a cell with 128-wide indexer keys and pools of 4 cells: the
+/// 512-byte F16 row unpacked; packed, the 256-byte raw key and the cell's share of the F16 pool
+/// keys (64 bytes), plus with FP8 pool keys 32 codes and a byte of the scale (33 bytes).
+#[test]
+fn fp8_pool_keys_add_33_bytes_a_cell() {
+    assert_eq!(KvPool::idx_cell_bytes_of(128, 0, false), 512);
+    assert_eq!(KvPool::idx_cell_bytes_of(128, 0, true), 512);
+    assert_eq!(KvPool::idx_cell_bytes_of(128, 4, false), 256 + 64);
+    assert_eq!(KvPool::idx_cell_bytes_of(128, 4, true), 256 + 64 + 33);
+    // Codes rows that are not 16-byte aligned: no FP8 copies.
+    assert_eq!(KvPool::idx_cell_bytes_of(96, 4, true), 192 + 48);
+}

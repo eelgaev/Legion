@@ -104,6 +104,15 @@ static SCORES_DEC: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+static KEY_FP8: ExternalOp = ExternalOp {
+    name: "qsa_key_fp8",
+    cpu: cpu_key_fp8,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_key_fp8),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 static TOPK: ExternalOp = ExternalOp {
     name: "qsa_topk",
     cpu: cpu_topk,
@@ -319,7 +328,132 @@ pub fn scores_exact<'a>(
     bias: Tensor<'a>,
     prompt: bool,
 ) -> Tensor<'a> {
-    scores_exact_rows(ctx, q, keys, cells, w, vis, bias, prompt, None)
+    scores_exact_rows(ctx, q, keys, cells, w, vis, bias, prompt, None, None)
+}
+
+/// [`scores_exact`] with the pool keys' FP8 copies where given (`fp8`, with `cells`, #1378):
+/// on CUDA devices that run the tensor-core scores (compute capability 8.0+, any step) the
+/// scores read the E4M3 codes and scales instead of the F16 keys ([`set_scores_mma`]'s kernel
+/// on the codes widened to F16 with the queries' F16 high halves only, each pool's score times
+/// its key's scale); elsewhere the F16 keys as without. The CPU op computes the FP8 keys' scores with the exact kernel's sums.
+#[allow(clippy::too_many_arguments)]
+pub fn scores_exact_keys<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    keys: Tensor<'a>,
+    cells: Option<Tensor<'a>>,
+    w: Tensor<'a>,
+    vis: Tensor<'a>,
+    bias: Tensor<'a>,
+    prompt: bool,
+    fp8: Option<Fp8Keys<'a>>,
+) -> Tensor<'a> {
+    let fp8 = fp8.filter(|_| cells.is_some());
+    scores_exact_rows(ctx, q, keys, cells, w, vis, bias, prompt, None, fp8)
+}
+
+/// A layer's FP8 index keys (`legion serve --qsa-index-keys fp8`, #1378; see
+/// [`crate::model::core::state::KvPool::pool_key_fp8`]): E4M3 copies of its packed F16 pool keys,
+/// one F32 scale a key (DeepSeek V3.2's lightning indexer keeps its keys so).
+#[derive(Clone, Copy)]
+pub struct Fp8Keys<'a> {
+    /// I8 `[128 / kpool, rows]`: pool key `c`'s 128 codes from row `c`.
+    pub codes: Tensor<'a>,
+    /// F32 `[rows / kpool]`: pool key `c`'s scale at `c / kpool`.
+    pub scales: Tensor<'a>,
+    pub kpool: usize,
+}
+
+/// One pool key's FP8 copy: its scale `amax / 448` (0 for an all-zero key) and the codes
+/// `e4m3(x · (1 / scale))`, saturated (`src/cuda/fp8_act_row.cuh`'s arithmetic).
+pub(crate) fn key_fp8_row(key: &[f32], codes: &mut [u8]) -> f32 {
+    let m = key.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let s = if m > 0.0 { m / 448.0 } else { 0.0 };
+    let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+    for (c, &x) in codes.iter_mut().zip(key) {
+        *c = crate::model::fp8::f32_to_e4m3(x * inv);
+    }
+    s
+}
+
+/// Writes the FP8 copies (#1378) of the pool keys at rows `rows` (I64 `[n]`) of `pooled` (F16
+/// `[128, rows]`) into `keys` ([`key_fp8_row`]). `written` is the node that wrote the F16 keys
+/// (read for its order only). In place: returns the node writing the codes (the scales are
+/// written with them).
+pub fn key_fp8<'a>(
+    ctx: &'a Context,
+    keys: Fp8Keys<'a>,
+    written: Tensor<'a>,
+    pooled: Tensor<'a>,
+    rows: Tensor<'a>,
+) -> Tensor<'a> {
+    ctx.external_inplace(
+        &KEY_FP8,
+        keys.codes,
+        &[written, pooled, rows, keys.scales],
+        &[keys.kpool as i32],
+    )
+}
+
+unsafe fn cpu_key_fp8(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `key_fp8`, host tensors.
+    unsafe {
+        let (keys, rows, scales) = (&*dst.src[2], &*dst.src[3], &*dst.src[4]);
+        let kpool = crate::ggml::external_params(dst)[0] as usize;
+        let d = keys.ne[0] as usize;
+        let mut key = vec![0f32; d];
+        for i in (ith..rows.ne[0] as usize).step_by(nth) {
+            let c = *(rows.data as *const i64).add(i) as usize;
+            let at = (keys.data as *const u8).add(c * keys.nb[1]) as *const u16;
+            ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+            let out = std::slice::from_raw_parts_mut((dst.data as *mut u8).add(c * dst.nb[1]), d);
+            *(scales.data as *mut f32).add(c / kpool) = key_fp8_row(&key, out);
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_key_fp8(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `key_fp8`, device tensors of the stream's device.
+    unsafe {
+        let (keys, rows, scales) = (&*dst.src[2], &*dst.src[3], &*dst.src[4]);
+        if keys.ne[0] != SCORE_DIM || keys.nb[0] != 2 {
+            return Err(format!("qsa_key_fp8: keys of {} dims", keys.ne[0]));
+        }
+        let p = cuda::KeyFp8 {
+            keys: keys.data as *const u16,
+            k_nb1: keys.nb[1] as i64,
+            rows: rows.data as *const i64,
+            k8: dst.data as *mut u8,
+            k8_nb1: dst.nb[1] as i64,
+            ks: scales.data as *mut f32,
+            kpool: crate::ggml::external_params(dst)[0],
+            n: rows.ne[0] as i32,
+        };
+        launched("qsa_key_fp8", cuda::legion_qsa_key_fp8_launch(&p, stream))
+    }
+}
+
+/// Pool key `c`'s FP8 copy as F32 values (exact) and its scale, from a scores node's sources
+/// `codes`, `scales` (see [`Fp8Keys`]).
+///
+/// # Safety
+/// Host tensors of an [`Fp8Keys`] whose rows hold `c`.
+unsafe fn fp8_key_at(
+    codes: &ffi::ggml_tensor,
+    scales: &ffi::ggml_tensor,
+    kpool: usize,
+    c: usize,
+    key: &mut [f32],
+) -> f32 {
+    // SAFETY: the caller's.
+    unsafe {
+        let at = (codes.data as *const u8).add(c * codes.nb[1]);
+        for (i, k) in key.iter_mut().enumerate() {
+            *k = crate::model::fp8::e4m3_to_f32(*at.add(i));
+        }
+        *(scales.data as *const f32).add(c / kpool)
+    }
 }
 
 /// [`scores_exact`]'s node; with `cand` (`k`, #1392) each row is followed by the top-k
@@ -335,6 +469,7 @@ fn scores_exact_rows<'a>(
     bias: Tensor<'a>,
     prompt: bool,
     cand: Option<i64>,
+    fp8: Option<Fp8Keys<'a>>,
 ) -> Tensor<'a> {
     let n_pool = cells.map_or(keys.ne()[2], |c| c.ne()[0]);
     let ng = q.ne()[2];
@@ -345,13 +480,13 @@ fn scores_exact_rows<'a>(
         Some(k) => (cand_row(n_pool), CAND_CAP, k),
         None => (n_pool, 0, 0),
     };
-    ctx.external_with(
-        &SCORES_EXACT,
-        types::F32,
-        [row, ng, 1, 1],
-        &args,
-        &[cells.is_some() as i32, mma as i32, cap as i32, k as i32],
-    )
+    let mut params = vec![cells.is_some() as i32, mma as i32, cap as i32, k as i32];
+    if let Some(f) = fp8 {
+        assert!(cells.is_some(), "qsa_scores_exact: FP8 keys need cells");
+        args.extend([f.codes, f.scales]);
+        params.push(f.kpool as i32);
+    }
+    ctx.external_with(&SCORES_EXACT, types::F32, [row, ng, 1, 1], &args, &params)
 }
 
 /// Candidates a row of [`score_top_k`] holds at most (the CUDA kernels' `CAND_CAP`).
@@ -415,6 +550,9 @@ fn cand_shape(n_pool: i64, k: i64) -> bool {
 /// scores, which the top-k writes from their keys (the select and the mask read no other
 /// entry). Other rows are scored again (the same FMA chains) and written whole for the top-k,
 /// and other devices write every row.
+/// With `fp8` (#1378) the scores read the pool keys' FP8 copies: [`scores_exact_keys`]' scores
+/// (on CUDA devices that run the tensor-core scores, the sample, candidates and missed rows all
+/// on the tensor cores over the codes), and the picks their top `k`.
 #[allow(clippy::too_many_arguments)]
 pub fn score_top_k<'a>(
     ctx: &'a Context,
@@ -425,8 +563,9 @@ pub fn score_top_k<'a>(
     vis: Tensor<'a>,
     bias: Tensor<'a>,
     k: i64,
+    fp8: Option<Fp8Keys<'a>>,
 ) -> (Tensor<'a>, Tensor<'a>) {
-    let (_, score, top) = score_top_k_rows(ctx, q, keys, cells, w, vis, bias, k);
+    let (_, score, top) = score_top_k_rows(ctx, q, keys, cells, w, vis, bias, k, fp8);
     (score, top)
 }
 
@@ -443,9 +582,10 @@ pub(crate) fn score_top_k_rows<'a>(
     vis: Tensor<'a>,
     bias: Tensor<'a>,
     k: i64,
+    fp8: Option<Fp8Keys<'a>>,
 ) -> (Tensor<'a>, Tensor<'a>, Tensor<'a>) {
     let n_pool = cells.ne()[0];
-    let rows = scores_exact_rows(ctx, q, keys, Some(cells), w, vis, bias, true, Some(k));
+    let rows = scores_exact_rows(ctx, q, keys, Some(cells), w, vis, bias, true, Some(k), fp8);
     let ng = rows.ne()[1];
     let score = ctx.view_2d(rows, [n_pool, ng], rows.nb()[1], 0);
     let top = ctx.external_with(
@@ -470,8 +610,10 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
-        let [has_cells, _, cap, ..] = crate::ggml::external_params(dst);
+        let [has_cells, _, cap, _, kpool, ..] = crate::ggml::external_params(dst);
         let cells = (has_cells != 0).then(|| src(5));
+        // FP8 keys (#1378): their codes and scales after the cells.
+        let fp8 = (kpool > 0).then(|| (src(6), src(7), kpool as usize));
         let (d, n_head, ng) = (q.ne[0] as usize, q.ne[1] as usize, q.ne[2] as usize);
         let n_pool = cells.map_or(keys.ne[2], |c| c.ne[0]) as usize;
         let row = |base: *const u8, off: usize, n: usize| {
@@ -488,10 +630,15 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 n_pool,
             );
             for (j, o) in out.iter_mut().enumerate() {
+                let mut scale = None;
                 if let Some(c) = cells {
                     let r = at_i32(c.data as *const u8, j) as usize;
-                    let at = (keys.data as *const u8).add(r * keys.nb[1]) as *const u16;
-                    ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+                    if let Some((codes, scales, kpool)) = fp8 {
+                        scale = Some(fp8_key_at(codes, scales, kpool, r, &mut key));
+                    } else {
+                        let at = (keys.data as *const u8).add(r * keys.nb[1]) as *const u16;
+                        ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+                    }
                 } else {
                     key.copy_from_slice(row(keys.data as *const u8, j * keys.nb[2], d));
                     round_f16(&mut key);
@@ -504,6 +651,9 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                         .zip(&key)
                         .fold(0f32, |acc, (a, b)| b.mul_add(*a, acc));
                     score = qk.max(0.0).mul_add(wh, score);
+                }
+                if let Some(s) = scale {
+                    score *= s;
                 }
                 let m = if j >= first && j < end {
                     0.0
@@ -527,8 +677,9 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
-        let [has_cells, mma, cand_cap, cand_k, ..] = crate::ggml::external_params(dst);
+        let [has_cells, mma, cand_cap, cand_k, kpool, ..] = crate::ggml::external_params(dst);
         let cells = (has_cells != 0).then(|| src(5));
+        let fp8 = (kpool > 0).then(|| (src(6), src(7)));
         let n_pool = cells.map_or(keys.ne[2], |c| c.ne[0]) as i32;
         let key_nb0 = if cells.is_some() { 2 } else { 4 };
         if q.ne[0] != SCORE_DIM
@@ -564,6 +715,10 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             mma,
             cand_cap,
             cand_k,
+            k8: fp8.map_or(std::ptr::null(), |f| f.0.data as *const u8),
+            k8_nb: fp8.map_or(0, |f| f.0.nb[1] as i64),
+            ks: fp8.map_or(std::ptr::null(), |f| f.1.data as *const f32),
+            kpool,
         };
         launched(
             "qsa_scores_exact",
@@ -603,13 +758,51 @@ pub fn scores_dec<'a>(
     vis: Tensor<'a>,
     bias: Tensor<'a>,
 ) -> Tensor<'a> {
+    scores_dec_keys(ctx, q, keys, cells, w, vis, bias, None)
+}
+
+/// [`scores_dec`], with `fp8` (#1378) reading the pool keys' FP8 copies instead of the F16 keys:
+/// the same sums over the codes widened to F16, each pool's score times its key's scale (not
+/// ggml's bits then).
+#[allow(clippy::too_many_arguments)]
+pub fn scores_dec_keys<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    keys: Tensor<'a>,
+    cells: Tensor<'a>,
+    w: Tensor<'a>,
+    vis: Tensor<'a>,
+    bias: Tensor<'a>,
+    fp8: Option<Fp8Keys<'a>>,
+) -> Tensor<'a> {
     let (n_pool, ng) = (cells.ne()[0], q.ne()[2]);
-    ctx.external(
-        &SCORES_DEC,
-        types::F32,
-        [n_pool, ng, 1, 1],
-        &[q, keys, cells, w, vis, bias],
-    )
+    let ne = [n_pool, ng, 1, 1];
+    match fp8 {
+        None => ctx.external(&SCORES_DEC, types::F32, ne, &[q, keys, cells, w, vis, bias]),
+        Some(f) => ctx.external_with(
+            &SCORES_DEC,
+            types::F32,
+            ne,
+            &[q, keys, cells, w, vis, bias, f.codes, f.scales],
+            &[f.kpool as i32],
+        ),
+    }
+}
+
+/// A [`scores_dec`] node's FP8 keys (codes, scales, kpool), if it reads them.
+///
+/// # Safety
+/// `dst` is a node made by [`scores_dec_keys`].
+unsafe fn scores_dec_fp8(
+    dst: &ffi::ggml_tensor,
+) -> Option<(&ffi::ggml_tensor, &ffi::ggml_tensor, usize)> {
+    // SAFETY: the node's sources; the FP8 ones follow the six others when there.
+    unsafe {
+        (!dst.src[6].is_null()).then(|| {
+            let kpool = crate::ggml::external_params(dst)[0] as usize;
+            (&*dst.src[6], &*dst.src[7], kpool)
+        })
+    }
 }
 
 /// One pool's [`scores_dec`] score for token `t` as the GPU sums it: lane `l` of a warp holds
@@ -644,6 +837,7 @@ unsafe fn cpu_scores_dec(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, cells, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4), src(5));
+        let fp8 = scores_dec_fp8(dst);
         let (d, n_head, ng) = (q.ne[0] as usize, q.ne[1] as usize, q.ne[2] as usize);
         let n_pool = dst.ne[0] as usize;
         let mut key = vec![0f32; d];
@@ -669,9 +863,14 @@ unsafe fn cpu_scores_dec(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                     continue;
                 }
                 let c = at_i32(cells.data as *const u8, j) as usize;
-                let at = (keys.data as *const u8).add(c * keys.nb[1]) as *const u16;
-                ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
-                let s = score_dec_row(&qt, &key, wt);
+                let s = if let Some((codes, scales, kpool)) = fp8 {
+                    let scale = fp8_key_at(codes, scales, kpool, c, &mut key);
+                    score_dec_row(&qt, &key, wt) * scale
+                } else {
+                    let at = (keys.data as *const u8).add(c * keys.nb[1]) as *const u16;
+                    ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+                    score_dec_row(&qt, &key, wt)
+                };
                 *o = (s + 0.0) + *(bias.data as *const f32).add(j);
             }
         }
@@ -684,6 +883,7 @@ unsafe fn cuda_scores_dec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, cells, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4), src(5));
+        let fp8 = scores_dec_fp8(dst);
         if q.ne[0] != SCORE_DIM || q.ne[1] != SCORE_HEADS || q.nb[0] != 4 || keys.nb[0] != 2 {
             return Err(format!(
                 "qsa_scores_dec: {} heads of {} dims (the kernel takes {SCORE_HEADS} of {SCORE_DIM})",
@@ -706,6 +906,10 @@ unsafe fn cuda_scores_dec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             n_pool: dst.ne[0] as i32,
             ng: dst.ne[1] as i32,
             tpc: SCORES_DEC_TPC.load(std::sync::atomic::Ordering::Relaxed),
+            k8: fp8.map_or(std::ptr::null(), |f| f.0.data as *const u8),
+            k8_nb1: fp8.map_or(0, |f| f.0.nb[1] as i64),
+            ks: fp8.map_or(std::ptr::null(), |f| f.1.data as *const f32),
+            kpool: fp8.map_or(0, |f| f.2 as i32),
         };
         launched(
             "qsa_scores_dec",
@@ -2347,6 +2551,11 @@ mod cuda {
         /// top `cand_k`.
         pub cand_cap: i32,
         pub cand_k: i32,
+        /// FP8 keys ([`super::Fp8Keys`], #1378; null: none).
+        pub k8: *const u8,
+        pub k8_nb: i64,
+        pub ks: *const f32,
+        pub kpool: i32,
     }
 
     #[repr(C)]
@@ -2366,6 +2575,23 @@ mod cuda {
         pub n_pool: i32,
         pub ng: i32,
         pub tpc: i32,
+        /// FP8 keys ([`super::Fp8Keys`], #1378; null: none).
+        pub k8: *const u8,
+        pub k8_nb1: i64,
+        pub ks: *const f32,
+        pub kpool: i32,
+    }
+
+    #[repr(C)]
+    pub struct KeyFp8 {
+        pub keys: *const u16,
+        pub k_nb1: i64,
+        pub rows: *const i64,
+        pub k8: *mut u8,
+        pub k8_nb1: i64,
+        pub ks: *mut f32,
+        pub kpool: i32,
+        pub n: i32,
     }
 
     #[repr(C)]
@@ -2385,6 +2611,7 @@ mod cuda {
         pub fn legion_qsa_topk_launch(p: *const TopK, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_exact_launch(p: *const ScoresExact, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_dec_launch(p: *const ScoresDec, stream: *mut c_void) -> i32;
+        pub fn legion_qsa_key_fp8_launch(p: *const KeyFp8, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_launch(p: *const Scores, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_sm7x() -> i32;
         pub fn legion_qsa_attn_mma256(dev: i32) -> i32;
@@ -2856,6 +3083,8 @@ mod codes_tests;
 mod decode_tests;
 #[cfg(test)]
 mod fold_tests;
+#[cfg(test)]
+mod fp8_key_tests;
 #[cfg(test)]
 mod quant_tests;
 pub mod sel_dump;

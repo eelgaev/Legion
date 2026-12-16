@@ -255,8 +255,9 @@ pub enum DecLayout {
 }
 
 /// One layout of [`scores_dec`] in [`scores_dec_ms`]: tokens a CTA takes (0: the launcher's
-/// pick), best ms per call, entries whose bits differ from ggml's chain, from the CPU rule, and
-/// from the first run.
+/// pick, -1: the launcher's pick on the keys' FP8 copies, #1378), best ms per call, entries whose
+/// bits differ from ggml's chain, from the CPU rule (for FP8 keys the CPU rule on the same
+/// codes), and from the first run (0 for FP8 keys).
 #[cfg(feature = "cuda")]
 pub struct ScoresDecRun {
     pub tpc: i32,
@@ -274,8 +275,9 @@ pub struct ScoresDecRun {
 /// from DRAM and not from L2; a call's time is the graph's divided by `layers`. The chain and
 /// each of `tpcs` (tokens a CTA; the first should be 1) are run over `reps` graphs, in rounds
 /// that put each of them in every position once (round r runs them rotated by r), so clock ramp
-/// or heat favours none; each one's time is its best graph. Returns the chain's best ms per call
-/// and the op's runs.
+/// or heat favours none; each one's time is its best graph. A `tpc` of -1 runs
+/// [`scores_dec_keys`] on FP8 copies of the keys (#1378: 128 codes a row, one scale a row).
+/// Returns the chain's best ms per call and the op's runs.
 #[cfg(feature = "cuda")]
 pub fn scores_dec_ms(
     backend: &mut Backend,
@@ -308,6 +310,25 @@ pub fn scores_dec_ms(
         })
         .collect();
     let cache = f16_bytes(&noise(row * rows, 21));
+    // FP8 copies of the keys (only read with a tpc of -1): row r's from the F16 key at `off`.
+    let fp8 = tpcs.contains(&-1);
+    let (mut codes, mut scales) = (Vec::new(), Vec::new());
+    if fp8 {
+        codes = vec![0u8; d * rows];
+        let mut keyf = vec![0f32; d];
+        for r in 0..rows {
+            let at = (r * row + off) * 2;
+            // SAFETY: d F16 values from `at` (the row holds `row` >= off + d).
+            unsafe {
+                ffi::ggml_fp16_to_fp32_row(
+                    cache[at..].as_ptr() as *const u16,
+                    keyf.as_mut_ptr(),
+                    d as i64,
+                )
+            };
+            scales.push(key_fp8_row(&keyf, &mut codes[r * d..(r + 1) * d]));
+        }
+    }
     let q = noise(d * nh * ng, 22);
     let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
     let vis: Vec<i32> = (0..ng)
@@ -320,9 +341,17 @@ pub fn scores_dec_ms(
         .collect();
     let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
     // The inputs, in a buffer of their own.
-    let ins = Context::new(2 * layers + 4, 0);
+    let ins = Context::new(4 * layers + 4, 0);
     let idx: Vec<_> = (0..layers)
         .map(|_| ins.new_tensor(types::F16, &[row as i64, rows as i64]))
+        .collect();
+    let k8: Vec<_> = (0..if fp8 { layers } else { 0 })
+        .map(|_| {
+            (
+                ins.new_tensor(types::I8, &[d as i64, rows as i64]),
+                ins.new_tensor(types::F32, &[rows as i64]),
+            )
+        })
         .collect();
     let ct: Vec<_> = (0..layers)
         .map(|_| ins.new_tensor(types::I32, &[n_pool as i64]))
@@ -336,18 +365,32 @@ pub fn scores_dec_ms(
         i.set_bytes(&cache);
         c.set_i32(&cells);
     }
+    for (c, sc) in &k8 {
+        c.set_bytes(&codes);
+        sc.set_f32(&scales);
+    }
     qt.set_f32(&q);
     wt.set_f32(&w);
     vt.set_i32(&vis);
     bt.set_f32(&bias);
-    let run = |backend: &mut Backend, fused: bool, reps: usize| -> (f64, Vec<f32>) {
+    // way None: ggml's chain; Some(-1): the op on the FP8 copies; Some(_): the op.
+    let run = |backend: &mut Backend, way: Option<i32>, reps: usize| -> (f64, Vec<f32>) {
         let ctx = Context::new(16 * layers, 16 * layers);
         let outs: Vec<_> = idx
             .iter()
             .zip(&ct)
-            .map(|(&ix, &c)| {
+            .enumerate()
+            .map(|(l, (&ix, &c))| {
                 let pooled = ctx.view_2d(ix, [d as i64, rows as i64], ix.nb()[1], off * 2);
-                if fused {
+                if way == Some(-1) {
+                    let (codes, scales) = k8[l];
+                    let f = Fp8Keys {
+                        codes,
+                        scales,
+                        kpool: 1,
+                    };
+                    scores_dec_keys(&ctx, qt, pooled, c, wt, vt, bt, Some(f))
+                } else if way.is_some() {
                     scores_dec(&ctx, qt, pooled, c, wt, vt, bt)
                 } else {
                     let keys = ctx.reshape_3d(ctx.get_rows(pooled, c), d as i64, 1, n_pool as i64);
@@ -394,9 +437,9 @@ pub fn scores_dec_ms(
         for k in 0..n {
             let v = (r + k) % n;
             if let Some(tpc) = ways[v] {
-                set_scores_dec_tpc(tpc);
+                set_scores_dec_tpc(tpc.max(0));
             }
-            let (ms, got) = run(backend, ways[v].is_some(), reps.max(1).div_ceil(n));
+            let (ms, got) = run(backend, ways[v], reps.max(1).div_ceil(n));
             set_scores_dec_tpc(0);
             best[v] = best[v].min(ms);
             outs[v].get_or_insert(got);
@@ -413,9 +456,27 @@ pub fn scores_dec_ms(
     // The CPU rule from the same F16 keys.
     let mut keyf = vec![0f32; d];
     let mut cpu = vec![0f32; ng * n_pool];
+    // The same on the FP8 codes: each score times its key's scale.
+    let mut cpu8 = vec![0f32; if fp8 { ng * n_pool } else { 0 }];
     for t in 0..ng {
         let (first, end) = (vis[2 * t] as usize, vis[2 * t + 1] as usize);
         for j in 0..n_pool {
+            if fp8 {
+                cpu8[t * n_pool + j] = if j < first || j >= end {
+                    f32::NEG_INFINITY
+                } else {
+                    let c = cells[j] as usize;
+                    for (i, k) in keyf.iter_mut().enumerate() {
+                        *k = crate::model::fp8::e4m3_to_f32(codes[c * d + i]);
+                    }
+                    let s = score_dec_row(
+                        &q[t * d * nh..(t + 1) * d * nh],
+                        &keyf,
+                        &w[t * nh..(t + 1) * nh],
+                    ) * scales[c];
+                    (s + 0.0) + bias[j]
+                };
+            }
             let want = if j < first || j >= end {
                 f32::NEG_INFINITY
             } else {
@@ -438,6 +499,16 @@ pub fn scores_dec_ms(
     let mut out = Vec::new();
     let mut first: Option<Vec<f32>> = None;
     for ((&tpc, op), &ms) in tpcs.iter().zip(outs).zip(&best[1..]) {
+        if tpc == -1 {
+            out.push(ScoresDecRun {
+                tpc,
+                ms,
+                differ_chain: differ(&chain, &op),
+                differ_cpu: differ(&cpu8, &op),
+                differ_first: 0,
+            });
+            continue;
+        }
         let differ_first = first.as_deref().map_or(0, |f| differ(f, &op));
         out.push(ScoresDecRun {
             tpc,
@@ -480,14 +551,23 @@ pub struct ScoresPrompt {
     pub overlap_mean: f64,
     pub overlap_min: f64,
     pub rows_same: usize,
+    /// The tensor-core kernel on FP8 copies of the keys (#1378, --qsa-index-keys fp8): best ms,
+    /// and the same error and top-`n_top` measures against the exact scores.
+    pub fp8_ms: f64,
+    pub fp8_max_rel: f64,
+    pub fp8_mean_rel: f64,
+    pub fp8_overlap_mean: f64,
+    pub fp8_overlap_min: f64,
+    pub fp8_rows_same: usize,
 }
 
 /// A prompt chunk's indexer scores (`legion qsa-bench --scores-prompt`, #1238 / #1248): `ng`
 /// tokens over `n_pool` listed pools, F16 keys in an indexer-cache layout (as
 /// [`scores_dec_ms`]), a causal chunk's visibility (every pool before the chunk, then one more
-/// pool every 4 tokens). Times ggml's chain, [`scores_exact`] on an F32 copy, in place, and on
-/// the tensor cores; checks the bits of the exact ones and measures the tensor-core shift (score
-/// error and the top `n_top` picks of each row).
+/// pool every 4 tokens). Times ggml's chain, [`scores_exact`] on an F32 copy, in place, on the
+/// tensor cores and on the tensor cores from FP8 copies of the keys (#1378); checks the bits of
+/// the exact ones and measures the tensor-core shifts (score error and the top `n_top` picks of
+/// each row).
 #[cfg(feature = "cuda")]
 pub fn scores_prompt_ms(
     backend: &mut Backend,
@@ -516,12 +596,29 @@ pub fn scores_prompt_ms(
         .flat_map(|t| [0, (before + t / 4 + 1).min(n_pool) as i32])
         .collect();
     let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
+    // Every row's FP8 copy (one scale a row) of its pooled-half key.
+    let mut codes = vec![0u8; d * rows];
+    let mut scales = Vec::with_capacity(rows);
+    let mut keyf = vec![0f32; d];
+    for r in 0..rows {
+        let at = (2 * r + 1) * d * 2;
+        // SAFETY: d F16 values from `at`, inside row r.
+        unsafe {
+            ffi::ggml_fp16_to_fp32_row(
+                cache[at..].as_ptr() as *const u16,
+                keyf.as_mut_ptr(),
+                d as i64,
+            )
+        };
+        scales.push(key_fp8_row(&keyf, &mut codes[r * d..(r + 1) * d]));
+    }
     #[derive(Clone, Copy, PartialEq)]
     enum Way {
         Chain,
         Copy,
         InPlace,
         Mma,
+        Mma8,
     }
     let run = |backend: &mut Backend, way: Way| -> (f64, Vec<f32>) {
         let ctx = Context::new(16, 16);
@@ -551,8 +648,16 @@ pub fn scores_prompt_ms(
             .new_tensor(types::F32, &[n_pool as i64])
             .as_input()
             .as_output();
+        let k8 = ctx
+            .new_tensor(types::I8, &[d as i64, rows as i64])
+            .as_input()
+            .as_output();
+        let k8s = ctx
+            .new_tensor(types::F32, &[rows as i64])
+            .as_input()
+            .as_output();
         let copy = || ctx.reshape_3d(ctx.get_rows(pooled, ct), d as i64, 1, n_pool as i64);
-        set_scores_mma(way == Way::Mma);
+        set_scores_mma(way == Way::Mma || way == Way::Mma8);
         let out = match way {
             Way::Chain => {
                 let mask = pool_mask(&ctx, vt, n_pool as i64);
@@ -560,6 +665,14 @@ pub fn scores_prompt_ms(
             }
             Way::Copy => scores_exact(&ctx, qt, copy(), None, wt, vt, bt, true),
             Way::InPlace | Way::Mma => scores_exact(&ctx, qt, pooled, Some(ct), wt, vt, bt, true),
+            Way::Mma8 => {
+                let f = Fp8Keys {
+                    codes: k8,
+                    scales: k8s,
+                    kpool: 1,
+                };
+                scores_exact_keys(&ctx, qt, pooled, Some(ct), wt, vt, bt, true, Some(f))
+            }
         }
         .as_output();
         set_scores_mma(false);
@@ -573,6 +686,11 @@ pub fn scores_prompt_ms(
         wt.set_f32(&w);
         vt.set_i32(&vis);
         bt.set_f32(&bias);
+        // Only in the graph (allocated) for the FP8 way.
+        if way == Way::Mma8 {
+            k8.set_bytes(&codes);
+            k8s.set_f32(&scales);
+        }
         backend.compute(&graph).unwrap();
         // The first call's output (see scores_dec_ms: the cache is only seen through a view).
         let got = out.to_f32();
@@ -594,6 +712,7 @@ pub fn scores_prompt_ms(
     let (copy_ms, copy) = run(backend, Way::Copy);
     let (in_place_ms, in_place) = run(backend, Way::InPlace);
     let (mma_ms, mma) = run(backend, Way::Mma);
+    let (fp8_ms, fp8) = run(backend, Way::Mma8);
     let cpu_differ = cpu_check.then(|| {
         let mut cpu = Backend::cpu().unwrap();
         cpu.set_threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -604,47 +723,54 @@ pub fn scores_prompt_ms(
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let per = ng.div_ceil(threads);
     let k = n_top.min(n_pool);
-    let stats: Vec<(f64, f64, usize, usize, f64, f64, usize)> = std::thread::scope(|sc| {
-        let jobs: Vec<_> = (0..ng)
-            .step_by(per)
-            .map(|r0| {
-                let (exact, mma) = (&in_place, &mma);
-                sc.spawn(move || {
-                    let (mut max_rel, mut sum_rel, mut n, mut bad) = (0f64, 0f64, 0usize, 0usize);
-                    let (mut ov_sum, mut ov_min, mut same) = (0f64, 1f64, 0usize);
-                    let (mut a, mut b) = (vec![0i32; k], vec![0i32; k]);
-                    for r in r0..(r0 + per).min(ng) {
-                        let (x, y) = (&exact[r * n_pool..][..n_pool], &mma[r * n_pool..][..n_pool]);
-                        let top = x
-                            .iter()
-                            .filter(|v| v.is_finite())
-                            .fold(0f64, |m, v| m.max(v.abs() as f64));
-                        for (u, v) in x.iter().zip(y) {
-                            bad += (u.to_bits() != v.to_bits()) as usize;
-                            if u.is_finite() && top > 0.0 {
-                                let e = (*u as f64 - *v as f64).abs() / top;
-                                max_rel = max_rel.max(e);
-                                sum_rel += e;
-                                n += 1;
+    let shift = |mma: &[f32]| -> Vec<(f64, f64, usize, usize, f64, f64, usize)> {
+        std::thread::scope(|sc| {
+            let jobs: Vec<_> = (0..ng)
+                .step_by(per)
+                .map(|r0| {
+                    let exact = &in_place;
+                    sc.spawn(move || {
+                        let (mut max_rel, mut sum_rel, mut n, mut bad) =
+                            (0f64, 0f64, 0usize, 0usize);
+                        let (mut ov_sum, mut ov_min, mut same) = (0f64, 1f64, 0usize);
+                        let (mut a, mut b) = (vec![0i32; k], vec![0i32; k]);
+                        for r in r0..(r0 + per).min(ng) {
+                            let (x, y) =
+                                (&exact[r * n_pool..][..n_pool], &mma[r * n_pool..][..n_pool]);
+                            let top = x
+                                .iter()
+                                .filter(|v| v.is_finite())
+                                .fold(0f64, |m, v| m.max(v.abs() as f64));
+                            for (u, v) in x.iter().zip(y) {
+                                bad += (u.to_bits() != v.to_bits()) as usize;
+                                if u.is_finite() && top > 0.0 {
+                                    let e = (*u as f64 - *v as f64).abs() / top;
+                                    max_rel = max_rel.max(e);
+                                    sum_rel += e;
+                                    n += 1;
+                                }
                             }
+                            top_k_row(x, &mut a);
+                            top_k_row(y, &mut b);
+                            a.sort_unstable();
+                            b.sort_unstable();
+                            let common = a.iter().filter(|i| b.binary_search(i).is_ok()).count();
+                            let ov = common as f64 / k as f64;
+                            ov_sum += ov;
+                            ov_min = ov_min.min(ov);
+                            same += (common == k) as usize;
                         }
-                        top_k_row(x, &mut a);
-                        top_k_row(y, &mut b);
-                        a.sort_unstable();
-                        b.sort_unstable();
-                        let common = a.iter().filter(|i| b.binary_search(i).is_ok()).count();
-                        let ov = common as f64 / k as f64;
-                        ov_sum += ov;
-                        ov_min = ov_min.min(ov);
-                        same += (common == k) as usize;
-                    }
-                    (max_rel, sum_rel, n, bad, ov_sum, ov_min, same)
+                        (max_rel, sum_rel, n, bad, ov_sum, ov_min, same)
+                    })
                 })
-            })
-            .collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
-    });
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        })
+    };
+    let stats = shift(&mma);
     let n_rel: usize = stats.iter().map(|s| s.2).sum();
+    let st8 = shift(&fp8);
+    let n_rel8: usize = st8.iter().map(|s| s.2).sum();
     ScoresPrompt {
         chain_ms,
         copy_ms,
@@ -660,6 +786,12 @@ pub fn scores_prompt_ms(
         overlap_mean: stats.iter().map(|s| s.4).sum::<f64>() / ng.max(1) as f64,
         overlap_min: stats.iter().map(|s| s.5).fold(1.0, f64::min),
         rows_same: stats.iter().map(|s| s.6).sum(),
+        fp8_ms,
+        fp8_max_rel: st8.iter().map(|s| s.0).fold(0.0, f64::max),
+        fp8_mean_rel: st8.iter().map(|s| s.1).sum::<f64>() / n_rel8.max(1) as f64,
+        fp8_overlap_mean: st8.iter().map(|s| s.4).sum::<f64>() / ng.max(1) as f64,
+        fp8_overlap_min: st8.iter().map(|s| s.5).fold(1.0, f64::min),
+        fp8_rows_same: st8.iter().map(|s| s.6).sum(),
     }
 }
 
@@ -713,7 +845,9 @@ pub struct ScoreTopk {
 /// indexer-cache layout read in place (scrambled blocks, as [`scores_prompt_ms`]), `data` as
 /// [`ScoreTopkData`] says. Times both (and the scores alone) over `reps` calls, checks the
 /// picks, the scores the select reads and selections bit for bit against each other and the
-/// picks against the CPU rule.
+/// picks against the CPU rule. With `fp8` (#1378, `--qsa-index-keys fp8`) both read FP8 copies
+/// of the keys (one scale a key): [`scores_exact_keys`] then [`top_k`] against
+/// [`score_top_k`].
 #[cfg(feature = "cuda")]
 pub fn score_topk_ms(
     backend: &mut Backend,
@@ -722,6 +856,7 @@ pub fn score_topk_ms(
     k: usize,
     data: ScoreTopkData,
     reps: usize,
+    fp8: bool,
 ) -> ScoreTopk {
     use crate::ggml::ComputeAllocator;
     let (d, nh, kpool) = (128usize, 4usize, 4usize);
@@ -752,6 +887,24 @@ pub fn score_topk_ms(
         }
     }
     let cache = f16_bytes(&cache);
+    // With fp8: every row's FP8 copy (one scale a row) of its pooled-half key.
+    let mut codes = vec![0u8; if fp8 { d * rows } else { 0 }];
+    let mut scales = Vec::new();
+    if fp8 {
+        let mut keyf = vec![0f32; d];
+        for r in 0..rows {
+            let at = (2 * r + 1) * d * 2;
+            // SAFETY: d F16 values from `at`, inside row r.
+            unsafe {
+                ffi::ggml_fp16_to_fp32_row(
+                    cache[at..].as_ptr() as *const u16,
+                    keyf.as_mut_ptr(),
+                    d as i64,
+                )
+            };
+            scales.push(key_fp8_row(&keyf, &mut codes[r * d..(r + 1) * d]));
+        }
+    }
     let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
     let before = n_pool.saturating_sub(ng / 4);
     let vis: Vec<i32> = (0..ng)
@@ -797,9 +950,14 @@ pub fn score_topk_ms(
         let pidx = input(types::I32, &[kpool as i64, n_pool as i64]);
         let tail = input(types::I32, &[kpool as i64 - 1, ng as i64]);
         let pos = input(types::I32, &[ng as i64]);
-        let plain = scores_exact(&ctx, qt, pooled, Some(ct), wt, vt, bt, true);
+        let f8 = fp8.then(|| Fp8Keys {
+            codes: input(types::I8, &[d as i64, rows as i64]),
+            scales: input(types::F32, &[rows as i64]),
+            kpool: 1,
+        });
+        let plain = scores_exact_keys(&ctx, qt, pooled, Some(ct), wt, vt, bt, true, f8);
         let (out, score, top) = if fused {
-            score_top_k_rows(&ctx, qt, pooled, ct, wt, vt, bt, k as i64)
+            score_top_k_rows(&ctx, qt, pooled, ct, wt, vt, bt, k as i64, f8)
         } else {
             (plain, plain, top_k(&ctx, plain, k as i64))
         };
@@ -826,6 +984,10 @@ pub fn score_topk_ms(
         pidx.set_i32(&members);
         tail.set_i32(&tail_v);
         pos.set_i32(&pos_v);
+        if let Some(f) = f8 {
+            f.codes.set_bytes(&codes);
+            f.scales.set_f32(&scales);
+        }
         backend.compute(&g_all).unwrap();
         let mut time = |g: &crate::ggml::Graph<'_>| {
             let mut ms = f64::INFINITY;
