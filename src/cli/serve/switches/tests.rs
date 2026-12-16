@@ -677,6 +677,16 @@ fn nvfp4_mvq_either_way() {
 }
 
 #[test]
+fn expert_grouped_either_way() {
+    // No flag: the default (on, V100 prompt steps); the old opt-in flag is still accepted.
+    assert_eq!(switches(&[]).mmid_group, None);
+    assert_eq!(switches(&["--expert-grouped"]).mmid_group, Some(true));
+    assert_eq!(switches(&["--no-expert-grouped"]).mmid_group, Some(false));
+    let argv = ["legion", "serve", "--expert-grouped", "--no-expert-grouped"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn nvfp4_mv1_either_way() {
     // No flag: the default (rows that fill the kernel's warps, on 12.x).
     assert_eq!(switches(&[]).nvfp4_mv1, None);
@@ -964,7 +974,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-xn-f32",
         "--hc-quant-ggml",
         "--expert-mmq",
-        "--expert-grouped",
+        // --expert-grouped is hidden since it became the default (#1369).
+        "--no-expert-grouped",
         "--nvfp4-once",
         "--nvfp4-mv1",
         "--no-nvfp4-mv1",

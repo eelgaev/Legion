@@ -5034,6 +5034,16 @@ impl Executor {
         }
     }
 
+    /// Makes the next [`Self::lend_experts`] let a refill under way run to its end
+    /// ([`ExpertResidency::set_lend_finishes_refill`], #1369). Nothing without an expert cache.
+    ///
+    /// [`ExpertResidency::set_lend_finishes_refill`]: crate::residency::experts::ExpertResidency::set_lend_finishes_refill
+    pub fn set_lend_finishes_refill(&mut self) {
+        if let Some(r) = self.model.experts_mut() {
+            r.set_lend_finishes_refill();
+        }
+    }
+
     /// Per CUDA device, the bytes of the slot tails a lean lend left mapped
     /// ([`ExpertResidency::lean_left_bytes`]).
     ///
