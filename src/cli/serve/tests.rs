@@ -905,6 +905,78 @@ fn prefix_debug_flags_default_off() {
 }
 
 #[test]
+fn byte_size_parses_units() {
+    let mib = 1usize << 20;
+    let gib = 1usize << 30;
+    for (s, want) in [
+        ("128M", 128 * mib),
+        ("512M", 512 * mib),
+        ("1G", gib),
+        ("3G", 3 * gib),
+        ("2147483648", 2 * gib),
+        ("0", 0),
+        ("512MiB", 512 * mib),
+        ("1GiB", gib),
+        ("1gib", gib),
+        ("256mb", 256 * mib),
+        ("64k", 64 << 10),
+        ("1T", 1 << 40),
+        ("1.5G", 3 * gib / 2),
+        ("0.5GiB", 512 * mib),
+        ("100B", 100),
+        (" 1G ", gib),
+        ("1 G", gib),
+    ] {
+        assert_eq!(byte_size(s), Ok(want), "{s}");
+    }
+    for bad in [
+        "", "G", "-1G", "1X", "1GG", "1.2.3G", "abc", ".", "1e9", "nan", "inf",
+    ] {
+        assert!(byte_size(bad).is_err(), "{bad:?}");
+    }
+    assert!(byte_size("99999999999999999999").is_err());
+    assert!(byte_size("20000000000T").is_err());
+}
+
+#[test]
+fn compute_headroom_flag() {
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        crate::cli::try_parse(argv).map(|c| match c.command {
+            Command::Serve(args) => (args.engine.compute_headroom, args.engine.reserve_vram),
+            _ => unreachable!("the parser returned a command other than serve"),
+        })
+    };
+    // Not given: the engine's 2 GiB and no reserve.
+    assert_eq!(parse(&[]).unwrap(), (None, None));
+    for (s, want) in [
+        ("auto", HeadroomArg::Auto),
+        ("AUTO", HeadroomArg::Auto),
+        ("128M", HeadroomArg::Bytes(128 << 20)),
+        ("1G", HeadroomArg::Bytes(1 << 30)),
+        ("1GiB", HeadroomArg::Bytes(1 << 30)),
+        ("536870912", HeadroomArg::Bytes(512 << 20)),
+    ] {
+        assert_eq!(
+            parse(&["--compute-headroom", s]).unwrap().0,
+            Some(want),
+            "{s}"
+        );
+    }
+    assert!(parse(&["--compute-headroom", "lots"]).is_err());
+    assert!(parse(&["--compute-headroom", "autox"]).is_err());
+    assert_eq!(
+        parse(&["--compute-headroom", "auto", "--reserve-vram", "1G"]).unwrap(),
+        (Some(HeadroomArg::Auto), Some(1 << 30))
+    );
+    assert_eq!(
+        parse(&["--reserve-vram", "512MiB"]).unwrap().1,
+        Some(512 << 20)
+    );
+    assert!(parse(&["--reserve-vram", "auto"]).is_err());
+}
+
+#[test]
 fn uma_free_gib_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());

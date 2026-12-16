@@ -16,7 +16,7 @@
 
 use std::ops::Range;
 
-use super::{COMPUTE_HEADROOM, LmConfig, LoadError};
+use super::{LmConfig, LoadError};
 use crate::ggml::{Backend, BufferType, Device, DeviceKind, device_by_kind, devices};
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::model::core::{Hparams, Model, Placement};
@@ -229,7 +229,13 @@ impl Layout {
                 let free = devs.iter().flatten().map(|d| d.memory().0 as u64).sum();
                 let mtp = super::drafts_with_mtp_head(&cfg.spec);
                 Some(super::node::Share::plan(
-                    n, &hp, &tensors, free, n_stages, mtp,
+                    n,
+                    &hp,
+                    &tensors,
+                    free,
+                    n_stages,
+                    cfg.compute_headroom + cfg.reserve_vram,
+                    mtp,
                 )?)
             }
             None => None,
@@ -254,7 +260,17 @@ impl Layout {
                 .map(|t| t.size)
                 .sum();
             let platform = crate::residency::Platform::of(&crate::hw::HardwareInfo::detect());
-            let headroom = (COMPUTE_HEADROOM * n_stages) as u64;
+            // `--reserve-vram` stays free for other programs on each discrete GPU.
+            let reserve: usize = (devs.iter().flatten())
+                .map(|d| super::reserve_on(d.kind(), cfg.reserve_vram))
+                .sum();
+            // `--compute-headroom auto` measures after the weights: until then the margin.
+            let compute = if cfg.compute_headroom_auto {
+                super::COMPUTE_MARGIN
+            } else {
+                cfg.compute_headroom
+            };
+            let headroom = (compute * n_stages + reserve) as u64;
             mode = mode.resolve(all + headroom <= free, platform);
             if node.is_some() && mode != ExpertMode::Device {
                 return Err(LoadError::Device(format!(

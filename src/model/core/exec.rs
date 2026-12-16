@@ -1970,6 +1970,18 @@ impl Executor {
         self.max_seq_blocks = tokens.div_ceil(KV_BLOCK).clamp(1, self.kv_blocks());
     }
 
+    /// Runs `f` (measurements only: [`Self::measure_step`], [`Self::measure_mtp`]) with paged
+    /// attention's block tables `tokens` positions wide, past the pool's own blocks: for
+    /// measuring the steps of a context beside a smaller pool, before the pool is sized to it
+    /// (`--compute-headroom auto`, #1396). The width is put back after.
+    pub fn measuring_seq_tokens<T>(&mut self, tokens: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = self.max_seq_blocks;
+        self.max_seq_blocks = tokens.div_ceil(KV_BLOCK).max(1);
+        let out = f(self);
+        self.max_seq_blocks = was;
+        out
+    }
+
     /// Switches how attention reads the KV cache (see [`super::Attention`]); the next steps
     /// build new graphs.
     pub fn set_attention(&mut self, a: super::Attention) {
