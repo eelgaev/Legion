@@ -15,7 +15,7 @@ Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unifie
 It is Rust first: the host side is Rust, kernels are PTX where we can, and C/C++ only where there
 is no other choice (ggml reads the GGUF files).
 
-**Website:** [eelgaev.github.io/Legion](https://eelgaev.github.io/Legion/): features, models with every engine's numbers, dashboard screenshots and the [blog](https://eelgaev.github.io/Legion/blog/).
+**Website:** [eelgaev.github.io/Legion](https://eelgaev.github.io/Legion/): features, models with every engine's numbers, dashboard screenshots and the [blog](https://eelgaev.github.io/Legion/blog/). Its source lives on the [`website`](https://github.com/eelgaev/Legion/tree/website) branch.
 
 - **Models.** First-class: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (Qwen4 architecture),
   [GLM5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) and [DeepSeek4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
