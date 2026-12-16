@@ -1028,3 +1028,20 @@ fn paged_quant_decode_flag() {
             .paged_quant_decode
     );
 }
+
+#[test]
+fn paged_quant_prefill_flag() {
+    let model = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        match crate::cli::try_parse(argv).unwrap().command {
+            Command::Serve(args) => args.engine.model.paged_quant_prefill,
+            _ => unreachable!("the parser returned a command other than serve"),
+        }
+    };
+    assert!(!model(&[]));
+    assert!(model(&["--paged-quant-prefill"]));
+    assert!(
+        !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
+            .paged_quant_prefill
+    );
+}

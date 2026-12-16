@@ -109,6 +109,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.paged_prefill_m884 = m.paged_prefill_m884;
     cfg.tu_attn_ffma = m.tu_attn_ffma;
     cfg.paged_quant_decode = m.paged_quant_decode;
+    cfg.paged_quant_prefill = m.paged_quant_prefill;
     cfg.glm_route_bias = m.glm_route_bias;
     cfg.qsa_topk_unfused = m.qsa_topk_unfused;
     cfg.glm_prune = m.glm_prune()?;

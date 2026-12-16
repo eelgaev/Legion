@@ -45,7 +45,9 @@ constexpr size_t SMEM = (size_t) (ROWS + BLK) * LD * sizeof(float);
 static_assert(BLK == 64, "lanes take keys lane and lane + 32");
 static_assert(SMEM <= 48 * 1024, "no shared memory opt-in needed");
 
-template <int D, int G, bool C = false>
+// Q (#1398): over a q8_0 / q4_0 cache (K and V each, or F16 for one), each 8-value piece
+// dequantized to F16 as it is loaded (load8_f16), then converted to F32 as F16 pieces are.
+template <int D, int G, bool C = false, bool Q = false>
 __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_ffma(const legion_paged_attn p) {
     constexpr int NC = D / CH;      // chunks of K, and of V, per key block
     constexpr int QT = ROWS / G;    // tokens per CTA
@@ -85,13 +87,27 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_ffma(const legion_pa
         const int wi = wk.i0 + j / (2 * NC), part = j % (2 * NC);
         const int b = wk.block(wi);
         const bool is_k = part < NC;
-        const half * src = (const half *) (is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell)) +
-                           head_at<D, C>(p, kvh) + (part % NC) * CH;
+        if constexpr (Q) {
+            // q8_0 / q4_0 (#1398): dequantized to F16 as they are loaded (load8_f16).
+            const char * cells = is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell);
+            const int64_t cell = is_k ? p.k_cell : p.v_cell;
+            const int ty = is_k ? p.k_type : p.v_type;
+            const int e0 = head_at<D, C>(p, kvh) + (part % NC) * CH;
 #pragma unroll
-        for (int l = 0; l < KLOADS; l++) {
-            const int i = threadIdx.x + l * NW * 32;
-            const int r = i / (CH / 8), u = i % (CH / 8);
-            pre[l] = b * BLK + r < k_end ? *(const uint4 *) (src + (int64_t) r * p.kv_row + u * 8) : make_uint4(0, 0, 0, 0);
+            for (int l = 0; l < KLOADS; l++) {
+                const int i = threadIdx.x + l * NW * 32;
+                const int r = i / (CH / 8), u = i % (CH / 8);
+                pre[l] = b * BLK + r < k_end ? load8_f16(cells + r * cell, ty, e0 + u * 8) : make_uint4(0, 0, 0, 0);
+            }
+        } else {
+            const half * src = (const half *) (is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell)) +
+                               head_at<D, C>(p, kvh) + (part % NC) * CH;
+#pragma unroll
+            for (int l = 0; l < KLOADS; l++) {
+                const int i = threadIdx.x + l * NW * 32;
+                const int r = i / (CH / 8), u = i % (CH / 8);
+                pre[l] = b * BLK + r < k_end ? *(const uint4 *) (src + (int64_t) r * p.kv_row + u * 8) : make_uint4(0, 0, 0, 0);
+            }
         }
         if (is_k) {
 #pragma unroll
@@ -289,14 +305,15 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_ffma(const legion_pa
 
 // 0 or 2 as legion_paged_attn_launch; -1 when Q's rows are not 16-byte aligned (its float4
 // loads; the caller falls back to the default kernels).
-template <int D, int G, bool C = false>
+template <int D, int G, bool C = false, bool Q = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
     if ((((uintptr_t) p.q) | (uintptr_t) p.q_nb1 | (uintptr_t) p.q_nb2 | (uintptr_t) p.q_nb3) % 16 != 0) {
         return -1;
     }
     constexpr int QT = ROWS / G;
-    paged_prefill_ffma<D, G, C><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), NW * 32, SMEM, st>>>(p);
+    paged_prefill_ffma<D, G, C, Q><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), NW * 32, SMEM, st>>>(p);
     t_ffma_launches++;
+    t_wq_launches += Q;
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

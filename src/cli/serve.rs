@@ -637,8 +637,8 @@ pub(super) struct ModelArgs {
     /// one-pass kernel on FP32 FMAs instead of the WMMA kernel, whose matrix instructions these
     /// GPUs emulate slowly (a GTX 1660 Ti: attention 3.3x faster, an 8K-token Qwen3.5-4B prompt
     /// 15.3 -> 10.7 s). Not the default's bits: greedy output can differ from it (no F16
-    /// rounding of Q and P, one pass, a different summation order). F16 caches only; other GPUs
-    /// ignore it.
+    /// rounding of Q and P, one pass, a different summation order). F16 caches, and q8_0 / q4_0
+    /// with --paged-quant-prefill; other GPUs ignore it.
     #[arg(long)]
     pub tu_attn_ffma: bool,
     /// On GPUs before sm_80 (GTX 16xx, RTX 20xx, V100) with a q8_0 / q4_0 cache: decode steps
@@ -650,6 +650,15 @@ pub(super) struct ModelArgs {
     /// matmuls). F16 caches and sm_80+ GPUs page every step already and ignore it.
     #[arg(long)]
     pub paged_quant_decode: bool,
+    /// On GPUs before sm_80 (V100, RTX 20xx, GTX 16xx) with a q8_0 / q4_0 cache: every step
+    /// reads the cache in place, prompt steps included (each key block's K and V dequantized to
+    /// F16 in shared memory by the prefill kernel), as sm_80+ GPUs do. The gather path instead
+    /// copies every sequence's span to F16 each prompt step, a buffer that grows with the
+    /// context (a 6 GB GTX 1660 Ti runs out of memory at ~16K). Implies --paged-quant-decode.
+    /// Not the default's bits: greedy output can differ from it (another summation order). F16
+    /// caches and sm_80+ GPUs page every step already and ignore it.
+    #[arg(long)]
+    pub paged_quant_prefill: bool,
     /// qwen4exp prompt and decode steps: score the sparse-attention indexer's pools with ggml's
     /// ops (key gather, pool mask, lightning indexer, bias add) instead of Legion's one-op
     /// kernels, which compute the same bits faster. For comparisons.
@@ -2532,6 +2541,7 @@ pub async fn run(
                 paged_prefill_m884: e.model.paged_prefill_m884,
                 tu_attn_ffma: e.model.tu_attn_ffma,
                 paged_quant_decode: e.model.paged_quant_decode,
+                paged_quant_prefill: e.model.paged_quant_prefill,
                 qsa_scores_ggml: e.model.qsa_scores_ggml,
                 qsa_topk_ggml: e.model.qsa_topk_ggml,
                 qsa_topk_unfused: e.model.qsa_topk_unfused,

@@ -308,6 +308,34 @@ manages the GPU(s), performs continuous batching (chunked prefill and decode und
 | DGX Spark | GB10 (sm_121), 128 GB unified LPDDR5X | Clusters over RoCE (ConnectX-7) |
 | IBM AC922 | 4x V100-SXM2 16 GB (sm_70), POWER9 ppc64le | NVLink 2.0 to the CPUs, unified memory via ATS; GPU pairs on two NUMA nodes; build with gcc-toolset-12 |
 
+### Attention and KV cache features by GPU generation
+
+Audit of #1398 (main at the time: 553e55dd): every attention / KV cache feature gated on a compute capability,
+and what Volta (sm_70), Turing (sm_75; the GTX 16xx have no tensor cores) and Ampere (sm_80/86) run instead.
+"sm_80+" code runs on Ampere as on Ada, Hopper and Blackwell.
+
+| Feature | sm_70 / sm_75 | sm_80 / sm_86 | Newer | Why not older |
+|---|---|---|---|---|
+| Paged decode kernel, F16 / q8_0 / q4_0 caches | yes (quantized: `--paged-quant-decode` or `--paged-quant-prefill`, else gather) | yes, default | yes | — (F32 math, any GPU) |
+| Paged prompt attention, F16 cache | WMMA two-pass (default); m8n8k4 one-pass on sm_70 (`--paged-prefill-m884`); FP32 FMA one-pass on GTX 16xx (`--tu-attn-ffma`) | `paged_prefill_mma` (mma.sync m16n8k16 + cp.async, one pass) | same | m16n8k16 and cp.async are sm_80 instructions |
+| Paged prompt attention, q8_0 / q4_0 cache | WMMA staged variant / FMA kernel, opt-in `--paged-quant-prefill` (#1398); else the gather path | `paged_prefill_mma`, default | same | was F16-only; now ported |
+| Small multi-token groups split over the keys (`--paged-verify-split`, `--paged-verify-split-keys`) | own split of the WMMA kernel (`--paged-verify-split-wmma`; last-token split for MTP take-in passes, default) | yes | yes | built on the sm_80 kernel |
+| Wide-grid verify kernels (heads of 256 at 6 query heads a kv head), warp-pair kernel (heads of 512) | no (WMMA kernel) | yes | yes | built on m16n8k16 |
+| Queries-as-M prompt kernel (`paged_prefill_qm`) | no | code runs (sm_80 instructions), picked only on 12.x by its grid model | 12.x | not an ISA limit: measured on the GB10 only; worth a check on an A100 / RTX 30 |
+| Hopper wgmma prompt kernel (`--hopper-attn`) | no | no | sm_90a | wgmma exists on sm_90a only; Ampere keeps `paged_prefill_mma` |
+| TMA (bulk tensor copies) | no | no | sm_90+ | hardware; Ampere's kernels use cp.async |
+| Programmatic dependent launch (PDL) | no | no | 12.x default, Hopper opt-in (`--hopper-pdl`) | griddepcontrol is sm_90+ |
+| Bulk L2 prefetch (`l2_prefetch.cu`) | no | no | sm_90+ | cp.async.bulk.prefetch is sm_90+; the paged kernels' `prefetch.global.L2` (any GPU) is what older GPUs get |
+| FP8 matmuls on E4M3 tensor cores | no | no (FP8 weights take the BF16 tensor-core path) | sm_89+ | no FP8 tensor cores before Ada |
+| FP8 KV cache | — | — | — | no FP8 KV type in Legion on any GPU (`--cache-type-k/v` take F16, BF16, ggml types, tq3/tq4); were one added, Ampere and older would dequantize tiles to F16 in shared memory as the staged q8_0 / q4_0 kernel does |
+| TurboQuant caches (tq3 / tq4) | yes | yes | yes | — |
+| qwen4exp sparse attention over q8_0 / q4_0 (K and V both) | yes (Volta prompt kernel) | yes (mma prompt kernel) | yes; folded `Gw` kernel on 12.x | the 12.x pick is a measured choice of sm_80 code |
+| qwen4exp tensor-core indexer scores, candidate keep | no (exact FP32 kernel) | yes | yes | sm_80 instructions |
+| GLM-5.3-Flash sparse MLA prompt kernel (`mla_gb`) | no (`mla_tiled`) | yes (#1212) | 12.x | needs sm_80's 99 KB shared memory a block |
+| Fused Q4_0 output quantization of the attention (Gemma 4 QAT o-proj) | quantized after the kernel (same bytes) | in the kernel | in the kernel | written by the sm_80 kernels |
+| Host KV tier (staged pieces), Gemma 4 compact KV, sliding-window rings | yes | yes | yes | — |
+| BF16 and other ggml KV types (q4_1, q5_0, q5_1, iq4_nl) | gather path | gather path | gather path | the paged kernels read F16, q8_0, q4_0 and tq only |
+
 An RTX 50 (sm_120) is not a benchmarked target, but it builds (`CMAKE_CUDA_ARCHITECTURES=120`, see
 [building.md](building.md)) and takes the GB10's compute-shaped kernel picks: compute capability 12.x is one
 SM, so those gates are `cc / 10 == 12`, and only memory-tuned choices key on the GB10 itself (#1200).

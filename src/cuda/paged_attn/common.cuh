@@ -36,7 +36,9 @@
 //   last token's rows of the same kernel come split over the key blocks instead, the same bits
 //   (sm70/paged_split.cuh); given one for all rows (vsplit_chunk > 0: speculative verify steps
 //   and other groups of 2 to 16 tokens per sequence), every row of the same kernel split over the
-//   key blocks, the same bits (sm70/paged_vsplit.cuh, #1211).
+//   key blocks, the same bits (sm70/paged_vsplit.cuh, #1211). Over a q8_0 / q4_0 cache
+//   (--paged-quant-prefill, #1398) its staged variant: each key block's K and V dequantized to
+//   F16 in shared memory 128 dims at a time, then the same WMMA steps (launch_staged).
 //
 // Both prefill kernels round Q and P to F16 for the MMA (as cuBLAS does for the plain mul_mat
 // path); scores, softmax and the output accumulate in F32. On Volta, Turing and consumer
@@ -165,8 +167,9 @@ struct legion_paged_attn {
 
 enum { LEGION_KV_F16 = 0, LEGION_KV_Q8_0 = 1, LEGION_KV_Q4_0 = 2 };
 
-// Whether the current device's paged kernels read quantized caches (the sm_80+ prefill kernel;
-// the WMMA one reads F16 only).
+// Whether the current device's paged kernels read quantized caches by default (the sm_80+
+// prefill kernel; on sm_70 / sm_75 the WMMA kernel's staged variant reads them, opt-in:
+// legion_paged_attn_wmma_quant_ok).
 int legion_paged_attn_quant_ok(void);
 
 // Prefill kernel choice: LEGION_PREFILL_AUTO (sm_80+: paged_prefill_mma; sm_70/75: the WMMA
@@ -178,8 +181,20 @@ int legion_paged_attn_quant_ok(void);
 // 1, tests), it applies on any GPU from sm_70. `this_thread` 2 (tests of the all-threads
 // choice): the calling thread reads `kernel` in place of the all-threads choice, with its
 // per-architecture limits, and the other threads keep theirs (-1 ends it).
-enum { LEGION_PREFILL_AUTO = 0, LEGION_PREFILL_M884 = 1, LEGION_PREFILL_FFMA = 2 };
+//
+// LEGION_PREFILL_WMMA (tests and the LEGION_DEBUG_PAGED_WMMA debug switch): sm_70 / sm_75's
+// default kernels (the WMMA kernel, and for q8_0 / q4_0 caches its staged variant) on any GPU
+// from sm_70, so their code can be checked on newer GPUs; for all threads too.
+enum { LEGION_PREFILL_AUTO = 0, LEGION_PREFILL_M884 = 1, LEGION_PREFILL_FFMA = 2, LEGION_PREFILL_WMMA = 3 };
 void legion_paged_attn_set_prefill(int kernel, int this_thread);
+
+// Whether the current device runs the WMMA prefill kernel's variant over q8_0 / q4_0 caches
+// (sm_70+; #1398): it stages each key block's K and V dequantized to F16 in shared memory.
+int legion_paged_attn_wmma_quant_ok(void);
+
+// Prefill launches over a q8_0 / q4_0 cache through the WMMA kernel's staged variant or the
+// FP32 FMA kernel (#1398) from the calling thread so far (tests).
+int64_t legion_paged_attn_wq_launches(void);
 
 // Prefill launches of the m8n8k4 kernel from the calling thread so far (tests).
 int64_t legion_paged_attn_m884_launches(void);
@@ -268,6 +283,7 @@ extern thread_local int t_prefill_all;
 extern thread_local int64_t t_m884_launches;
 extern thread_local int64_t t_ffma_launches;
 extern thread_local int64_t t_vsplit_launches;
+extern thread_local int64_t t_wq_launches;
 extern int g_qm;
 extern thread_local int t_qm;
 extern thread_local int64_t t_qm_launches;
@@ -286,6 +302,7 @@ using legion_paged::t_prefill_all;
 using legion_paged::t_m884_launches;
 using legion_paged::t_ffma_launches;
 using legion_paged::t_vsplit_launches;
+using legion_paged::t_wq_launches;
 using legion_paged::t_qm_launches;
 using legion_paged::t_oq_launches;
 using legion_paged::t_part_launches;
@@ -333,6 +350,15 @@ bool use_ffma() {
         return t_prefill == LEGION_PREFILL_FFMA;
     }
     return prefill_for_all() == LEGION_PREFILL_FFMA && legion_device::compute_capability() == 75;
+}
+
+// Whether prefill launches take sm_70 / sm_75's default kernels on a GPU that has the sm_80+
+// one (LEGION_PREFILL_WMMA, see legion_paged_attn_set_prefill).
+bool use_wmma() {
+    if (t_prefill >= 0) {
+        return t_prefill == LEGION_PREFILL_WMMA;
+    }
+    return prefill_for_all() == LEGION_PREFILL_WMMA;
 }
 
 // The first cell of the block holding positions b * BLK .. of a sequence whose table is `tab`.
@@ -519,6 +545,40 @@ __device__ __forceinline__ void load_row(const char * row, int ty, int e, float 
     } else {
         load_quant<N>(row, ty, e, out);
     }
+}
+
+// Values e .. e + 7 (e a multiple of 8) of the row at `row` (bytes) of a cache of type `ty` as
+// eight F16 values: an F16 row's as stored (one 16-byte load), a q8_0 / q4_0 row's dequantized
+// (d * q in F32, rounded to F16 once: the values an F16 copy of the cache holds). The quantized
+// blocks are 2-byte aligned only, so their 8 quants come in four 2-byte loads. The staged
+// prefill kernels (#1398) read quantized caches through this.
+__device__ __forceinline__ uint4 load8_f16(const char * row, int ty, int e) {
+    if (ty == LEGION_KV_F16) {
+        return *(const uint4 *) ((const half *) row + e);
+    }
+    const bool q8 = ty == LEGION_KV_Q8_0;
+    const char * blk = row + (e / QK) * (q8 ? 34 : 18);
+    const float d = __half2float(*(const half *) blk);
+    const int i0 = e % QK;
+    const uint16_t * q = (const uint16_t *) (blk + 2 + (q8 ? i0 : i0 % 16));
+    const int shift = i0 < 16 ? 0 : 4;
+    uint4 r;
+    uint32_t * w = (uint32_t *) &r;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint16_t x = q[i];
+        float a, b;
+        if (q8) {
+            a = (float) (int8_t) (x & 0xff);
+            b = (float) (int8_t) (x >> 8);
+        } else {
+            a = (float) ((int) ((x >> shift) & 15) - 8);
+            b = (float) ((int) ((x >> (8 + shift)) & 15) - 8);
+        }
+        const half2 h = __floats2half2_rn(d * a, d * b);
+        w[i] = *(const uint32_t *) &h;
+    }
+    return r;
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -801,26 +861,57 @@ __device__ __forceinline__ void mma_acc(AccFrag & acc, const FA & a, const FB & 
 
 // ROWS query rows a CTA: 64, or 32 where 64 rows' tiles do not fit the device's shared memory
 // (head size 512 on Turing's 64 KB a block: 93,184 bytes against 46,592).
-template <int D, int ROWS = 64>
+// With Q (the staged variant over q8_0 / q4_0 caches, #1398): a tile of BLK keys x QDC dims of
+// K or V, dequantized to F16, after P.
+constexpr int QDC = 128;  // dims a staged tile holds (every head size is a multiple)
+
+template <int D, int ROWS = 64, bool STAGED = false>
 struct PrefillSmem {
     static constexpr int QLD = D + 8;    // halves
     static constexpr int SLD = BLK + 4;  // floats
     static constexpr int PLD = BLK + 8;  // halves
+    static constexpr int TLD = QDC + 8;  // halves (STAGED)
     static constexpr size_t Q    = 0;
     static constexpr size_t S    = Q + ROWS * QLD * sizeof(half);
     static constexpr size_t P    = S + ROWS * SLD * sizeof(float);
-    static constexpr size_t SIZE = P + ROWS * PLD * sizeof(half);
+    static constexpr size_t T    = P + ROWS * PLD * sizeof(half);
+    static constexpr size_t SIZE = T + (STAGED ? BLK * TLD * sizeof(half) : 0);
 };
+
+// The staged variant (#1398): keys [0, BLK) x dims [e0, e0 + QDC) of the block whose cells start
+// at `cells` (bytes, `cell` bytes a key) of a cache of type `ty`, as F16 into `ts` (TLD halves a
+// key); keys at or past `kend` (positions b * BLK ..) as zeros, since the pool may hold anything
+// there and a zero weight times a NaN would spread. 256 threads, 16 bytes of F16 each per load.
+template <int TLD>
+__device__ __forceinline__ void stage_tile(half * ts, const char * cells, int64_t cell, int ty, int e0, int k0,
+                                           int kend) {
+    constexpr int PER_KEY = QDC / 8;
+#pragma unroll
+    for (int l = 0; l < BLK * PER_KEY / 256; l++) {
+        const int i = threadIdx.x + l * 256;
+        const int r = i / PER_KEY, u = i % PER_KEY;
+        const uint4 x = k0 + r < kend ? load8_f16(cells + r * cell, ty, e0 + u * 8) : make_uint4(0, 0, 0, 0);
+        *(uint4 *) (ts + r * TLD + u * 8) = x;
+    }
+}
 
 // ROWS (64 or 32) query rows of one kv head a CTA, 8 warps: RT row tiles of 16 rows, each split
 // over 8 / RT warps by key columns (S) and output dims (P V). Every 16 x 16 tile of S and of
 // the output sums the same products in the same order whatever warp computes it, and the
 // softmax keeps four threads a row (the threads past ROWS rows idle there), so 32 rows give
 // the 64-row kernel's bits: a CTA's extra masked key blocks add exact zeros.
-template <int D, int G, bool C = false, int ROWS = 64>
+//
+// Q (#1398): the variant over q8_0 / q4_0 caches (K and V each, or F16 for one). Each key
+// block's K, then its V, is staged in shared memory QDC dims at a time, dequantized to F16
+// (stage_tile), and the WMMA loads read the tile instead of the pool: the same products in the
+// same order as over an F16 copy of the cache, so prefill no longer needs one (the gather path's
+// span of every sequence, whose size grows with the context). Idea from llama.cpp's flash
+// attention kernels for Volta / Turing (ggml-cuda/fattn-*.cuh, MIT), which dequantize K/V tiles
+// in shared memory as well; the code is Legion's.
+template <int D, int G, bool C = false, int ROWS = 64, bool Q = false>
 __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) {
     static_assert(ROWS == 64 || ROWS == 32, "64 or 32 query rows a CTA");
-    using L = PrefillSmem<D, ROWS>;
+    using L = PrefillSmem<D, ROWS, Q>;
     constexpr int QT = ROWS / G;     // tokens per CTA
     constexpr int RT = ROWS / 16;    // row tiles
     constexpr int CW = 8 / RT;       // warps a row tile
@@ -860,24 +951,50 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
     }
     __syncthreads();
 
+    // Q: the staged tile, and the end of the CTA's visible keys (stage_tile).
+    [[maybe_unused]] half * ts = (half *) (smem + L::T);
+    [[maybe_unused]] const int kend = span_limit(p, seq, t_last, n_past + t_last) + 1;
+
     // S = Q K^T for walk entry i: this warp's 16 rows x SW key columns, into ss.
     auto scores = [&](int i) {
-        const half * kblk = (const half *) wk.cells(p.k, p.k_stage, i, p.k_cell) + head_at<D, C>(p, kvh);
         AccFrag acc[SW / 16];
 #pragma unroll
         for (int n = 0; n < SW / 16; n++) {
             wmma::fill_fragment(acc[n], 0.0f);
         }
+        if constexpr (Q) {
+            const char * kc = wk.cells(p.k, p.k_stage, i, p.k_cell);
+            const int k0 = wk.block(i) * BLK;
+            for (int dc = 0; dc < D; dc += QDC) {
+                __syncthreads();  // the tile's earlier readers are done
+                stage_tile<L::TLD>(ts, kc, p.k_cell, p.k_type, head_at<D, C>(p, kvh) + dc, k0, kend);
+                __syncthreads();
 #pragma unroll 4
-        for (int k = 0; k < D / 16; k++) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
-            wmma::load_matrix_sync(a, qs + rw * 16 * L::QLD + k * 16, L::QLD);
+                for (int k = 0; k < QDC / 16; k++) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+                    wmma::load_matrix_sync(a, qs + rw * 16 * L::QLD + dc + k * 16, L::QLD);
 #pragma unroll
-            for (int n = 0; n < SW / 16; n++) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
-                const int col = dh * SW + n * 16;
-                wmma::load_matrix_sync(kb, kblk + (int64_t) col * p.kv_row + k * 16, p.kv_row);
-                mma_acc(acc[n], a, kb);
+                    for (int n = 0; n < SW / 16; n++) {
+                        wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
+                        const int col = dh * SW + n * 16;
+                        wmma::load_matrix_sync(kb, ts + col * L::TLD + k * 16, L::TLD);
+                        mma_acc(acc[n], a, kb);
+                    }
+                }
+            }
+        } else {
+            const half * kblk = (const half *) wk.cells(p.k, p.k_stage, i, p.k_cell) + head_at<D, C>(p, kvh);
+#pragma unroll 4
+            for (int k = 0; k < D / 16; k++) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+                wmma::load_matrix_sync(a, qs + rw * 16 * L::QLD + k * 16, L::QLD);
+#pragma unroll
+                for (int n = 0; n < SW / 16; n++) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
+                    const int col = dh * SW + n * 16;
+                    wmma::load_matrix_sync(kb, kblk + (int64_t) col * p.kv_row + k * 16, p.kv_row);
+                    mma_acc(acc[n], a, kb);
+                }
             }
         }
 #pragma unroll
@@ -938,7 +1055,6 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
     }
     for (int i = wk.i0; i < wk.i1; i++) {
         const int b = wk.block(i);
-        const half * vblk = (const half *) wk.cells(p.v, p.v_stage, i, p.v_cell) + head_at<D, C>(p, kvh);
         scores(i);
         __syncthreads();
         if (row_on) {
@@ -951,15 +1067,46 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
             }
         }
         __syncthreads();
+        if constexpr (Q) {
+            // V's tile QDC dims at a time; a warp's output dims lie in one tile or span several
+            // (each 16-dim fragment in one), and every fragment adds its 16-key steps in order.
+            const char * vc = wk.cells(p.v, p.v_stage, i, p.v_cell);
+            for (int dc = 0; dc < D; dc += QDC) {
+                if (dc > 0) {
+                    __syncthreads();  // the previous tile read
+                }
+                stage_tile<L::TLD>(ts, vc, p.v_cell, p.v_type, head_at<D, C>(p, kvh) + dc, b * BLK, kend);
+                __syncthreads();
+                if (dh * DH + DH <= dc || dh * DH >= dc + QDC) {
+                    continue;  // none of this warp's dims
+                }
 #pragma unroll
-        for (int kk = 0; kk < BLK / 16; kk++) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
-            wmma::load_matrix_sync(a, ps + rw * 16 * L::PLD + kk * 16, L::PLD);
+                for (int kk = 0; kk < BLK / 16; kk++) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+                    wmma::load_matrix_sync(a, ps + rw * 16 * L::PLD + kk * 16, L::PLD);
 #pragma unroll
-            for (int n = 0; n < DH / 16; n++) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb;
-                wmma::load_matrix_sync(vb, vblk + (int64_t) (kk * 16) * p.kv_row + dh * DH + n * 16, p.kv_row);
-                mma_acc(o[n], a, vb);
+                    for (int n = 0; n < DH / 16; n++) {
+                        const int col = dh * DH + n * 16 - dc;
+                        if (col >= 0 && col < QDC) {
+                            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb;
+                            wmma::load_matrix_sync(vb, ts + kk * 16 * L::TLD + col, L::TLD);
+                            mma_acc(o[n], a, vb);
+                        }
+                    }
+                }
+            }
+        } else {
+            const half * vblk = (const half *) wk.cells(p.v, p.v_stage, i, p.v_cell) + head_at<D, C>(p, kvh);
+#pragma unroll
+            for (int kk = 0; kk < BLK / 16; kk++) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+                wmma::load_matrix_sync(a, ps + rw * 16 * L::PLD + kk * 16, L::PLD);
+#pragma unroll
+                for (int n = 0; n < DH / 16; n++) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb;
+                    wmma::load_matrix_sync(vb, vblk + (int64_t) (kk * 16) * p.kv_row + dh * DH + n * 16, p.kv_row);
+                    mma_acc(o[n], a, vb);
+                }
             }
         }
     }
@@ -1029,6 +1176,30 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
 // The WMMA kernel's rows of a 2-16-token group split over the key blocks, namespace vsplit (#1211).
 #include "../sm70/paged_vsplit.cuh"
 
+// A prefill group over a q8_0 / q4_0 cache on the WMMA kernel's staged variant (#1398): 64 query
+// rows a CTA where their tiles fit the device's shared memory, else 32 (heads of 256 on Turing's
+// 64 KB a block: 77,824 bytes against 47,616; heads of 512 everywhere).
+template <int D, int G, bool C = false>
+int launch_staged(const legion_paged_attn & p, cudaStream_t st) {
+    constexpr size_t smem = PrefillSmem<D, 64, true>::SIZE;
+    static std::atomic<int8_t> opted_in[GGML_CUDA_MAX_DEVICES];
+    if (legion_device::smem_opt_in(opted_in, paged_prefill<D, G, C, 64, true>, (int) smem)) {
+        constexpr int QT = 64 / G;
+        paged_prefill<D, G, C, 64, true><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), 256, smem, st>>>(p);
+    } else {
+        constexpr size_t smem32 = PrefillSmem<D, 32, true>::SIZE;
+        static std::atomic<int8_t> opted_in32[GGML_CUDA_MAX_DEVICES];
+        if (!legion_device::smem_opt_in(opted_in32, paged_prefill<D, G, C, 32, true>, (int) smem32)) {
+            return 2;
+        }
+        constexpr int QT32 = 32 / G;
+        paged_prefill<D, G, C, 32, true>
+            <<<dim3((p.n_tok + QT32 - 1) / QT32, p.n_head_kv, p.n_seqs), 256, smem32, st>>>(p);
+    }
+    t_wq_launches++;
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
 template <int D, int G, bool C = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
     if (p.n_tok == 1) {
@@ -1041,12 +1212,13 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
                                   : -1;
                rc >= 0) {
         return rc;
-    } else if (const int rc = use_ffma() && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 && !p.split && !p.span
-                                  ? tu75::launch<D, G, C>(p, st)
+    } else if (const int rc = use_ffma() && !p.split && !p.span
+                                  ? (p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 ? tu75::launch<D, G, C>(p, st)
+                                                                                            : tu75::launch<D, G, C, true>(p, st))
                                   : -1;
                rc >= 0) {
         return rc;  // -1: Q's rows unaligned, the default kernels instead
-    } else if (fa::available()) {
+    } else if (fa::available() && !use_wmma()) {
         // A split scratch (--paged-verify-split): small groups split over the key blocks.
         if (p.max_split > 1 && !p.piece_blk && !p.ml && !p.span) {
             // The fixed split (--paged-verify-split-keys, #1133): on the quad kernel where
@@ -1093,7 +1265,9 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
         }
         return fa::launch<D, G, C>(p, st);
     } else if (p.k_type != LEGION_KV_F16 || p.v_type != LEGION_KV_F16) {
-        return 1;  // the WMMA kernel reads F16 only (legion_paged_attn_quant_ok)
+        // q8_0 / q4_0 (#1398): the WMMA kernel's staged variant; it computes every row (a split
+        // scratch's rows included, whose other rows nothing reads).
+        return launch_staged<D, G, C>(p, st);
     } else if (p.split && p.split_seqs > 0 && !p.piece_blk && p.vsplit_chunk == 0 && !p.span) {
         return split::launch<D, G, C>(p, st);
     } else if (const int rc = p.split && p.split_seqs > 0 && !p.piece_blk && !p.ml && p.vsplit_chunk > 0 && !p.span
@@ -1145,7 +1319,7 @@ int launch_part(const legion_paged_attn & p, int n0, int part, cudaStream_t st) 
                     : p.n_tok <= 1        ? LEGION_PART_ONE_TOKEN
                     : p.n_seqs != 1       ? LEGION_PART_SEQS
                     : p.q_off != 0        ? LEGION_PART_Q_OFF
-                    : !fa::available()    ? LEGION_PART_NO_MMA
+                    : !fa::available() || use_wmma() ? LEGION_PART_NO_MMA
                     : use_m884()          ? LEGION_PART_M884
                     : use_ffma()          ? LEGION_PART_FFMA
                     : p.max_split > 1     ? LEGION_PART_KV_SPLIT

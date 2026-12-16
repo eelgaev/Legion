@@ -10,6 +10,7 @@ thread_local int t_prefill_all = -1;
 thread_local int64_t t_m884_launches = 0;
 thread_local int64_t t_ffma_launches = 0;
 thread_local int64_t t_vsplit_launches = 0;
+thread_local int64_t t_wq_launches = 0;
 int g_qm = 1;
 thread_local int t_qm = -1;
 thread_local int64_t t_qm_launches = 0;
@@ -134,7 +135,15 @@ int legion_paged_attn_quant_ok(void) {
 }
 
 int legion_paged_attn_split_ok(void) {
-    return !fa::available() && !use_m884() ? 1 : 0;
+    return (!fa::available() || use_wmma()) && !use_m884() ? 1 : 0;
+}
+
+int legion_paged_attn_wmma_quant_ok(void) {
+    return legion_device::compute_capability() >= 70 ? 1 : 0;
+}
+
+int64_t legion_paged_attn_wq_launches(void) {
+    return t_wq_launches;
 }
 
 int64_t legion_paged_attn_m884_launches(void) {
