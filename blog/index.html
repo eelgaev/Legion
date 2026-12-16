@@ -48,6 +48,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-16-indexer-cache-half.html">
+          <p class="post-meta">2026-12-16</p>
+          <h3>Qwen4-35B-A3B: 10% fewer KV bytes per token</h3>
+          <p>The sparse-attention indexer cache no longer keeps a half nobody reads: 2,560 bytes less per context
+          token, 2.5 GiB less at a 1M context, same output and speed.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-16-gemma-meta-defaults.html">
           <p class="post-meta">2026-12-16</p>
           <h3>Gemma 4 31B on two V100s: the fast small kernels by default</h3>
