@@ -482,10 +482,7 @@ fn scores_exact_rows<'a>(
     };
     let mut params = vec![cells.is_some() as i32, mma as i32, cap as i32, k as i32];
     if let Some(f) = fp8 {
-        assert!(
-            cells.is_some() && cand.is_none(),
-            "qsa_scores_exact: FP8 keys need cells"
-        );
+        assert!(cells.is_some(), "qsa_scores_exact: FP8 keys need cells");
         args.extend([f.codes, f.scales]);
         params.push(f.kpool as i32);
     }
@@ -553,6 +550,9 @@ fn cand_shape(n_pool: i64, k: i64) -> bool {
 /// scores, which the top-k writes from their keys (the select and the mask read no other
 /// entry). Other rows are scored again (the same FMA chains) and written whole for the top-k,
 /// and other devices write every row.
+/// With `fp8` (#1378) the scores read the pool keys' FP8 copies: [`scores_exact_keys`]' scores
+/// (on CUDA devices that run the tensor-core scores, the sample, candidates and missed rows all
+/// on the tensor cores over the codes), and the picks their top `k`.
 #[allow(clippy::too_many_arguments)]
 pub fn score_top_k<'a>(
     ctx: &'a Context,
@@ -563,8 +563,9 @@ pub fn score_top_k<'a>(
     vis: Tensor<'a>,
     bias: Tensor<'a>,
     k: i64,
+    fp8: Option<Fp8Keys<'a>>,
 ) -> (Tensor<'a>, Tensor<'a>) {
-    let (_, score, top) = score_top_k_rows(ctx, q, keys, cells, w, vis, bias, k);
+    let (_, score, top) = score_top_k_rows(ctx, q, keys, cells, w, vis, bias, k, fp8);
     (score, top)
 }
 
@@ -581,9 +582,10 @@ pub(crate) fn score_top_k_rows<'a>(
     vis: Tensor<'a>,
     bias: Tensor<'a>,
     k: i64,
+    fp8: Option<Fp8Keys<'a>>,
 ) -> (Tensor<'a>, Tensor<'a>, Tensor<'a>) {
     let n_pool = cells.ne()[0];
-    let rows = scores_exact_rows(ctx, q, keys, Some(cells), w, vis, bias, true, Some(k), None);
+    let rows = scores_exact_rows(ctx, q, keys, Some(cells), w, vis, bias, true, Some(k), fp8);
     let ng = rows.ne()[1];
     let score = ctx.view_2d(rows, [n_pool, ng], rows.nb()[1], 0);
     let top = ctx.external_with(

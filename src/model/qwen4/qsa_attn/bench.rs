@@ -845,7 +845,9 @@ pub struct ScoreTopk {
 /// indexer-cache layout read in place (scrambled blocks, as [`scores_prompt_ms`]), `data` as
 /// [`ScoreTopkData`] says. Times both (and the scores alone) over `reps` calls, checks the
 /// picks, the scores the select reads and selections bit for bit against each other and the
-/// picks against the CPU rule.
+/// picks against the CPU rule. With `fp8` (#1378, `--qsa-index-keys fp8`) both read FP8 copies
+/// of the keys (one scale a key): [`scores_exact_keys`] then [`top_k`] against
+/// [`score_top_k`].
 #[cfg(feature = "cuda")]
 pub fn score_topk_ms(
     backend: &mut Backend,
@@ -854,6 +856,7 @@ pub fn score_topk_ms(
     k: usize,
     data: ScoreTopkData,
     reps: usize,
+    fp8: bool,
 ) -> ScoreTopk {
     use crate::ggml::ComputeAllocator;
     let (d, nh, kpool) = (128usize, 4usize, 4usize);
@@ -884,6 +887,24 @@ pub fn score_topk_ms(
         }
     }
     let cache = f16_bytes(&cache);
+    // With fp8: every row's FP8 copy (one scale a row) of its pooled-half key.
+    let mut codes = vec![0u8; if fp8 { d * rows } else { 0 }];
+    let mut scales = Vec::new();
+    if fp8 {
+        let mut keyf = vec![0f32; d];
+        for r in 0..rows {
+            let at = (2 * r + 1) * d * 2;
+            // SAFETY: d F16 values from `at`, inside row r.
+            unsafe {
+                ffi::ggml_fp16_to_fp32_row(
+                    cache[at..].as_ptr() as *const u16,
+                    keyf.as_mut_ptr(),
+                    d as i64,
+                )
+            };
+            scales.push(key_fp8_row(&keyf, &mut codes[r * d..(r + 1) * d]));
+        }
+    }
     let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
     let before = n_pool.saturating_sub(ng / 4);
     let vis: Vec<i32> = (0..ng)
@@ -929,9 +950,14 @@ pub fn score_topk_ms(
         let pidx = input(types::I32, &[kpool as i64, n_pool as i64]);
         let tail = input(types::I32, &[kpool as i64 - 1, ng as i64]);
         let pos = input(types::I32, &[ng as i64]);
-        let plain = scores_exact(&ctx, qt, pooled, Some(ct), wt, vt, bt, true);
+        let f8 = fp8.then(|| Fp8Keys {
+            codes: input(types::I8, &[d as i64, rows as i64]),
+            scales: input(types::F32, &[rows as i64]),
+            kpool: 1,
+        });
+        let plain = scores_exact_keys(&ctx, qt, pooled, Some(ct), wt, vt, bt, true, f8);
         let (out, score, top) = if fused {
-            score_top_k_rows(&ctx, qt, pooled, ct, wt, vt, bt, k as i64)
+            score_top_k_rows(&ctx, qt, pooled, ct, wt, vt, bt, k as i64, f8)
         } else {
             (plain, plain, top_k(&ctx, plain, k as i64))
         };
@@ -958,6 +984,10 @@ pub fn score_topk_ms(
         pidx.set_i32(&members);
         tail.set_i32(&tail_v);
         pos.set_i32(&pos_v);
+        if let Some(f) = f8 {
+            f.codes.set_bytes(&codes);
+            f.scales.set_f32(&scales);
+        }
         backend.compute(&g_all).unwrap();
         let mut time = |g: &crate::ggml::Graph<'_>| {
             let mut ms = f64::INFINITY;

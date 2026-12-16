@@ -111,9 +111,11 @@ impl KvRing {
 /// GB10 slowed every later kernel's weight reads by ~5% at that depth. The scratch cells are
 /// then the last of `kpool` cells each, so every pool key written keeps its own rows. The
 /// pooled half of the indexer cache stays (unused). With `--qsa-index-keys fp8` (#1378,
-/// [`set_pool_key_fp8`]) each packed key also has an E4M3 copy, `cache_pk8-{il}` (I8 rows of
-/// `indexer dim / kpool` bytes laid out as the F16 rows) and its F32 scale in `cache_pks-{il}`
-/// (pool key `c`'s at `c / kpool`), which the indexer scores read instead.
+/// [`set_pool_key_fp8`]) the packed keys are E4M3 instead, `cache_pk8-{il}` (I8 rows of
+/// `indexer dim / kpool` bytes laid out as the F16 rows) with an F32 scale a key in
+/// `cache_pks-{il}` (pool key `c`'s at `c / kpool`), which the indexer scores read; there is no
+/// `cache_pkey-{il}` then, and the F16 pool keys they are made from go to the indexer cache's
+/// pooled half, as without packing (read only by the paths that have no FP8 kernel).
 pub struct KvPool {
     /// The tiered caches again, in the alias meta buffer over the same memory
     /// ([`KvTier::alias`]); the MTP head's slot views read them. Dropped before `tiers`.
@@ -423,17 +425,19 @@ impl KvPool {
                     .named(&format!("cache_idx-{il}"));
                 if pkey > 0 {
                     // The last scratch key reaches `kpool - 1` rows past the scratch cells.
-                    let width = idx_dim / pkey as i64;
-                    ctx.new_tensor(types::F16, &[width, cells + scratch + pkey as i64])
-                        .named(&format!("cache_pkey-{il}"));
+                    let rows = cells + scratch + pkey as i64;
                     if let Some(w8) = Self::pkey_fp8_width(idx_dim, pkey) {
-                        // The same rows: the codes of pool key `c` from row `c`, its scale at
-                        // `c / kpool`.
-                        let rows = cells + scratch + pkey as i64;
+                        // FP8 keys instead of the packed F16 ones, the same rows: the codes of
+                        // pool key `c` from row `c`, its scale at `c / kpool`. The F16 keys go
+                        // to the indexer cache's pooled half, which the FP8 copies are made from.
                         ctx.new_tensor(types::I8, &[w8, rows])
                             .named(&format!("cache_pk8-{il}"));
                         ctx.new_tensor(types::F32, &[rows / pkey as i64])
                             .named(&format!("cache_pks-{il}"));
+                    } else {
+                        let width = idx_dim / pkey as i64;
+                        ctx.new_tensor(types::F16, &[width, rows])
+                            .named(&format!("cache_pkey-{il}"));
                     }
                 }
             }
@@ -967,25 +971,38 @@ impl KvPool {
     /// Bytes per cell of an indexed layer's caches: the indexer cache row and, with the packed
     /// pool keys, the cell's share of them.
     fn idx_cell_bytes(hp: &Hparams) -> usize {
-        let row = 2 * hp.arch.index_dim() as usize * 2;
-        let d = hp.arch.index_dim();
-        match Self::pkey_pool(hp) {
+        let fp8 = POOL_KEY_FP8.load(std::sync::atomic::Ordering::Relaxed);
+        Self::idx_cell_bytes_of(hp.arch.index_dim(), Self::pkey_pool(hp), fp8)
+    }
+
+    /// [`Self::idx_cell_bytes`] of `d`-wide indexer keys, `kpool` cells a packed pool key (0:
+    /// not packed) and FP8 pool keys or not: the `2 d` F16 row, and the cell's share of the
+    /// packed keys, F16 (`2 d / kpool` bytes) or with `fp8` E4M3 instead (`d / kpool` codes and
+    /// a scale's share, [`Self::fp8_width`]).
+    pub(crate) fn idx_cell_bytes_of(d: i64, kpool: usize, fp8: bool) -> usize {
+        let row = 2 * d as usize * 2;
+        match kpool {
             0 => row,
-            k => {
-                row + d as usize * 2 / k
-                    + Self::pkey_fp8_width(d, k).map_or(0, |w| w as usize + (4 / k).max(1))
-            }
+            k => match Self::fp8_width(d, k).filter(|_| fp8) {
+                Some(w) => row + w as usize + (4 / k).max(1),
+                None => row + d as usize * 2 / k,
+            },
         }
     }
 
     /// Bytes per cell of the FP8 pool-key copies (`cache_pk8-{il}`) of `d`-wide keys with
-    /// `kpool` cells a pool, if pools keep them ([`set_pool_key_fp8`]): `d / kpool` codes (a
-    /// cell's share of a key, rows 16-byte aligned for the scores' loads); the scales
-    /// (`cache_pks-{il}`) add 4 bytes a pool.
+    /// `kpool` cells a pool, if pools keep them ([`set_pool_key_fp8`]): see [`Self::fp8_width`].
     fn pkey_fp8_width(d: i64, kpool: usize) -> Option<i64> {
         let on = POOL_KEY_FP8.load(std::sync::atomic::Ordering::Relaxed);
+        Self::fp8_width(d, kpool).filter(|_| on)
+    }
+
+    /// Bytes per cell of FP8 pool keys of `d` dims, `kpool` cells a pool, where they can be:
+    /// `d / kpool` codes (a cell's share of a key, rows 16-byte aligned for the scores' loads);
+    /// the scales (`cache_pks-{il}`) add 4 bytes a pool.
+    fn fp8_width(d: i64, kpool: usize) -> Option<i64> {
         let k = kpool as i64;
-        (on && k > 0 && d % k == 0 && (d / k) % 16 == 0).then_some(d / k)
+        (k > 0 && d % k == 0 && (d / k) % 16 == 0).then_some(d / k)
     }
 
     /// Bytes per cell of this pool's FP8 pool-key copies and their scales.
@@ -1003,9 +1020,16 @@ impl KvPool {
         Some((k8, ks, self.pkey))
     }
 
+    /// Whether layer `il` keeps its F16 pool keys packed in `cache_pkey-{il}` (see [`KvPool`]);
+    /// not with FP8 keys (#1378), whose F16 keys are the indexer cache's pooled half.
+    fn packed_f16(&self, il: usize) -> bool {
+        self.pkey > 0 && self.ctx.tensor(&format!("cache_pkey-{il}")).is_some()
+    }
+
     /// Layer `il`'s indexer cache as (raw keys, pool keys), both `[indexer dim, rows]` views: the
     /// pool keys the packed `cache_pkey-{il}` where there is one (row `c` the key of the pool
-    /// whose last cell is `c`, rows overlapping: see [`KvPool`]), else the cache's other half.
+    /// whose last cell is `c`, rows overlapping: see [`KvPool`]), else the cache's other half
+    /// (row `c` the key of the pool whose last cell is `c`).
     pub fn idx_rows<'a>(&'a self, ctx: &'a Context, il: usize) -> (Tensor<'a>, Tensor<'a>) {
         let t = self.tensor("idx", il);
         let [w, rows, ..] = t.ne();
@@ -1013,7 +1037,7 @@ impl KvPool {
         let nb1 = t.nb()[1];
         let half = d as usize * t.element_size();
         let raw = ctx.view_2d(t, [d, rows], nb1, 0);
-        if self.pkey > 0 {
+        if self.packed_f16(il) {
             let (view, rows) = self.pkey_view(ctx, il);
             // SAFETY: a view in `ctx` no graph has read yet; its rows stay inside the cache.
             unsafe { (*view.raw()).ne[1] = rows };
@@ -1049,7 +1073,7 @@ impl KvPool {
         keys: Tensor<'a>,
         cells: Tensor<'a>,
     ) -> Tensor<'a> {
-        if self.pkey == 0 {
+        if !self.packed_f16(il) {
             return ctx.set_rows(self.idx_rows(ctx, il).1, keys, cells);
         }
         let (view, rows) = self.pkey_view(ctx, il);

@@ -2684,10 +2684,10 @@ impl Model {
             && qsa_attn::scores_exact_fit(q.n_head, d, ng)
             && qsa_attn::own_top_k()
             && qsa_attn::scores_keys_in_place(pooled)
-            && fp8.is_none()
             && qsa_attn::score_top_k_fit(n_pool, n_top)
         {
-            // The scores and their picks in one pass over the rows (#1392): the same bits.
+            // The scores and their picks in one pass over the rows (#1392): the same bits (with
+            // FP8 keys, #1378: those of the FP8 scores).
             return Ok(qsa_attn::score_top_k(
                 ctx,
                 qg,
@@ -2697,6 +2697,7 @@ impl Model {
                 inp.pool_vis,
                 inp.pool_bias,
                 n_top,
+                fp8,
             ));
         }
         let score = if qsa_attn::scores_fit(q.n_head, d, ng) {
@@ -2901,8 +2902,9 @@ impl Model {
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, m);
             let (score, top) = match cells {
                 // The scores and their picks in one pass over the rows (#1392): the same bits.
-                Some(c) if prompt && fp8.is_none() && qsa_attn::score_top_k_fit(n_pool, n_top) => {
-                    qsa_attn::score_top_k(ctx, qg, keys, c, w, vis, inp.pool_bias, n_top)
+                Some(c) if prompt && qsa_attn::score_top_k_fit(n_pool, n_top) => {
+                    let bias = inp.pool_bias;
+                    qsa_attn::score_top_k(ctx, qg, keys, c, w, vis, bias, n_top, fp8)
                 }
                 _ => {
                     let bias = inp.pool_bias;

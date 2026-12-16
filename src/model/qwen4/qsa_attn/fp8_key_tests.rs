@@ -66,11 +66,18 @@ fn cpu_fp8_keys_score_their_codes() {
     let dec = scores_dec_keys(&ctx, q, pooled, cells, w, vis, bias, Some(f)).as_output();
     let ex = scores_exact_keys(&ctx, q, pooled, Some(cells), w, vis, bias, true, Some(f));
     let ex = ex.as_output();
+    let ex_top = top_k(&ctx, ex, 8).as_output();
+    // The fused scores + top-k with the FP8 keys (#1378): the same scores, the same picks.
+    let (fs, _, ft) = score_top_k_rows(&ctx, q, pooled, cells, w, vis, bias, 8, Some(f));
+    let (fs, ft) = (fs.as_output(), ft.as_output());
     let plain = scores_dec(&ctx, q, pooled, cells, w, vis, bias).as_output();
     let mut g = ctx.new_graph(32);
     g.expand(write);
     g.expand(dec);
     g.expand(ex);
+    g.expand(ex_top);
+    g.expand(fs);
+    g.expand(ft);
     g.expand(plain);
     let mut be = cpu();
     ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
@@ -99,6 +106,25 @@ fn cpu_fp8_keys_score_their_codes() {
     bias.set_f32(&vec![0.0; n_pool as usize]);
     be.compute(&g).unwrap();
     let (got, exact, f16) = (dec.to_f32(), ex.to_f32(), plain.to_f32());
+    let (fused_rows, row) = (fs.to_f32(), fs.ne()[0] as usize);
+    let fused: Vec<f32> = (0..ng as usize)
+        .flat_map(|t| fused_rows[t * row..][..n_pool as usize].to_vec())
+        .collect();
+    assert_eq!(
+        fused.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        exact.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+    let sorted = |t: Tensor<'_>| -> Vec<Vec<i32>> {
+        let v = t.to_i32();
+        v.chunks(8)
+            .map(|c| {
+                let mut c = c.to_vec();
+                c.sort();
+                c
+            })
+            .collect()
+    };
+    assert_eq!(sorted(ft), sorted(ex_top));
     let code_bytes = codes.bytes();
     let sc = scales.to_f32();
     let (d, nh) = (d as usize, nh as usize);

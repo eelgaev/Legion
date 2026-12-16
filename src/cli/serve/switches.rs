@@ -1005,13 +1005,14 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     qsa_always_score: bool,
     /// qwen4exp, CUDA (Qwen4-35B-A3B, Qwen3.8-Flash-Next): the type the sparse-attention
-    /// indexer's pool keys are scored from, `f16` (default) or `fp8`: an E4M3 copy of every pool
-    /// key with one F32 scale a key (amax / 448), next to the F16 key, as DeepSeek V3.2's
-    /// lightning indexer keeps its keys. Every step's indexer scores then read the copies,
-    /// about half the bytes, which at long context is most of what grows with depth (decode
-    /// steps: the one-pass scores kernel on the codes; steps of 8+ tokens on compute capability
-    /// 8.0+: the --qsa-scores-mma tensor-core kernel on the codes). 33 more bytes a cell per
-    /// sparse-attention layer. Output-moving (the pools picked can shift), so opt-in.
+    /// indexer's pool keys are scored from, `f16` (default) or `fp8`: the packed pool keys kept
+    /// as E4M3 with one F32 scale a key (amax / 448) instead of F16, as DeepSeek V3.2's
+    /// lightning indexer keeps its keys. Every step's indexer scores then read the codes, about
+    /// half the bytes, which at long context is most of what grows with depth (decode steps:
+    /// the one-pass scores kernel on the codes; steps of 8+ tokens on compute capability 8.0+:
+    /// tensor-core scores on the codes, prompt chunks with the fused scores + top-k). 31 fewer
+    /// bytes a cell per sparse-attention layer. Output-moving (the pools picked can shift), so
+    /// opt-in.
     #[arg(long, value_enum, help_heading = HEADING, value_name = "TYPE")]
     qsa_index_keys: Option<IndexKeys>,
     /// qwen4exp, CUDA: steps of up to 8 tokens build the hyper-connection mixer from ggml's

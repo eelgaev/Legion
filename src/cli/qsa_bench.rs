@@ -102,6 +102,10 @@ pub struct QsaBenchArgs {
     /// same codes.
     #[arg(long)]
     scores_dec_fp8: bool,
+    /// With --score-topk: also both ways on FP8 copies of the keys (#1378, --qsa-index-keys fp8),
+    /// the FP8 scores then the top-k against the fused scores + top-k on the tensor cores.
+    #[arg(long)]
+    score_topk_fp8: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -202,15 +206,25 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 (2048..=131_072).contains(&n),
                 "--score-topk {n}: 2048 to 131072 pools"
             );
-            for data in [
+            let keys: &[bool] = if args.score_topk_fp8 {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for (data, fp8) in [
                 ScoreTopkData::Plain,
                 ScoreTopkData::Ties,
                 ScoreTopkData::Cluster,
                 ScoreTopkData::Long,
-            ] {
-                let r = qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
+            ]
+            .into_iter()
+            .flat_map(|d| keys.iter().map(move |&f| (d, f)))
+            {
+                let r =
+                    qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps, fp8);
+                let ty = if fp8 { "fp8" } else { "f16" };
                 println!(
-                    "score top-k ({data:?}): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
+                    "score top-k ({data:?}, {ty} keys): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
                      scores + top-k {:.3} ms (top-k {:.3}), fused {:.3} ms (top-k {:.3}); \
                      with the select {:.3} / fused {:.3} ms; \
                      {} rows from the whole row, {:.0} candidates a row, {} rows with dead picks; \
