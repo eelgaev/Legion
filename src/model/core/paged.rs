@@ -1455,7 +1455,7 @@ const PREFILL_WMMA: i32 = 3;
 
 /// Debug switch (`LEGION_DEBUG_PAGED_WMMA=1`): prefill launches on every GPU from sm_70 take
 /// sm_70 / sm_75's default kernels (the WMMA kernel, and over q8_0 / q4_0 caches its staged
-/// variant, [`set_quant_prefill`]) instead of the sm_80+ ones, so their code can be checked on
+/// variant, [`super::Model::set_quant_prefill`]) instead of the sm_80+ ones, so their code can be checked on
 /// a newer GPU. For every thread; overrides [`set_m884_prefill`] and [`set_ffma_prefill`].
 pub fn force_wmma_prefill() {
     #[cfg(feature = "cuda")]
@@ -1827,13 +1827,15 @@ fn staged(o: &Operands) -> bool {
 }
 
 /// Whether the CUDA paged kernels read caches of `types` on the current device: F16 always;
-/// q8_0 and q4_0 (K and V each) with the sm_80+ prefill kernel, and on sm_70 / sm_75 with
-/// `--paged-quant-prefill` ([`set_quant_prefill`]).
-pub fn reads_types(types: super::KvTypes) -> bool {
-    reads_types_on(
-        types,
-        quant_ok() || (QUANT_PREFILL.load(Ordering::Relaxed) && wmma_quant_ok()),
-    ) || tq::reads(types)
+/// q8_0 and q4_0 (K and V each) with the sm_80+ prefill kernel, and on sm_70 / sm_75 with the
+/// model's `--paged-quant-prefill` (`quant_prefill`, [`super::Model::set_quant_prefill`], #1398):
+/// every step over such a cache then reads it in place, prompt steps through the WMMA prefill
+/// kernel's staged variant (each key block's K and V dequantized to F16 in shared memory; with
+/// `--tu-attn-ffma` the FP32 FMA kernel, which dequantizes as it loads), decode steps through
+/// the decode kernel, instead of the gather path, whose F16 span of every sequence grows with
+/// the context. Not the gather path's bits.
+pub fn reads_types(types: super::KvTypes, quant_prefill: bool) -> bool {
+    reads_types_on(types, quant_ok() || (quant_prefill && wmma_quant_ok())) || tq::reads(types)
 }
 
 /// [`reads_types`] but for the TurboQuant types, on a device whose prefill kernels read
@@ -1846,21 +1848,6 @@ fn reads_types_on(types: super::KvTypes, quant: bool) -> bool {
             && matches!(types.v, F16 | Q8_0 | Q4_0)
             && (quantized(types.k) || quantized(types.v))
             && quant)
-}
-
-/// Whether graphs built from now on page over q8_0 / q4_0 caches on sm_70 / sm_75 GPUs too
-/// ([`set_quant_prefill`]).
-static QUANT_PREFILL: AtomicBool = AtomicBool::new(false);
-
-/// `legion serve --paged-quant-prefill` (#1398): on GPUs before sm_80 (V100, RTX 20xx, GTX 16xx)
-/// every step over a q8_0 / q4_0 cache (K and V each, or F16 for one) reads it in place, as on
-/// sm_80+: prompt steps through the WMMA prefill kernel's staged variant (each key block's K and
-/// V dequantized to F16 in shared memory; with `--tu-attn-ffma` the FP32 FMA kernel, which
-/// dequantizes as it loads), decode steps through the decode kernel. Instead of the gather path,
-/// whose F16 span of every sequence grows with the context. Off by default: not the gather path's
-/// bits. sm_80+ GPUs read these caches in place already.
-pub fn set_quant_prefill(on: bool) {
-    QUANT_PREFILL.store(on, Ordering::Relaxed);
 }
 
 /// Whether the device runs the WMMA prefill kernel's staged variant (sm_70+).
@@ -1892,16 +1879,17 @@ pub fn decode_reads_types(types: super::KvTypes, on: bool) -> bool {
         && !types.is_f16()
         && matches!(types.k, F16 | Q8_0 | Q4_0)
         && matches!(types.v, F16 | Q8_0 | Q4_0)
-        && !reads_types(types)
+        && !reads_types(types, false)
 }
 
 /// The cache types of an MTP head's own pool (its dense attention layer) next to a target cache
 /// of `types`, on a GPU (`gpu`) for a model with sparse attention (`sparse`, whose kernels read
 /// q8_0 / q4_0 on every GPU, #263): F16 where the paged kernels do not read `types` on this
 /// device (sm_70), so the head pages: one layer's cache, against a gather over the context per
-/// draft. Otherwise `types`.
+/// draft. Otherwise `types`. (`--paged-quant-prefill` does not apply to sparse-attention
+/// models.)
 pub fn mtp_head_types(types: super::KvTypes, gpu: bool, sparse: bool) -> super::KvTypes {
-    if gpu && sparse && !reads_types(types) {
+    if gpu && sparse && !reads_types(types, false) {
         super::KvTypes::default()
     } else {
         types

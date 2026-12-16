@@ -122,6 +122,13 @@ fn quant_case(
     // The prefill kernel rounds dequantized values to F16 for its MMAs; the oracle takes them
     // as they are, so the tolerance carries one F16 rounding of K and V too.
     let want = oracle(&sh, &qv, &k, &v, &[n_past], std::slice::from_ref(&table));
+    // f32::max skips NaN: every output must be finite before the max error means anything.
+    let bad = got.iter().filter(|x| !x.is_finite()).count();
+    assert_eq!(
+        bad, 0,
+        "{kt:?}/{vt:?}, d {d}, heads {n_head}/{n_head_kv}, window {window}, n_past {n_past}, \
+         {n_tok} tokens: {bad} outputs not finite"
+    );
     let diff = got
         .iter()
         .zip(&want)
@@ -223,7 +230,7 @@ fn mtp_head_keeps_its_types_but_where_the_target_pages_and_it_cannot() {
         KvTypes::default()
     );
     // On a GPU next to sparse attention: what the paged kernels read on it, else F16.
-    let want = if reads_types(q8) {
+    let want = if reads_types(q8, false) {
         q8
     } else {
         KvTypes::default()
@@ -253,7 +260,7 @@ fn reads_quantized_types_only_where_the_prefill_kernels_do() {
     }
     // Off by default: without the switch only sm_80+ GPUs read them.
     if !quant_ok() {
-        assert!(!reads_types(t(Q8_0, Q4_0)));
+        assert!(!reads_types(t(Q8_0, Q4_0), false));
     }
 }
 

@@ -1618,7 +1618,7 @@ pub struct LmConfig {
     /// unchanged ([`crate::model::core::Model::set_quant_decode`]). Not the default's bits.
     pub paged_quant_decode: bool,
     /// Every step over a q8_0 / q4_0 cache on GPUs before sm_80 reads it in place, prompt
-    /// steps included, as on sm_80+ ([`crate::model::core::paged::set_quant_prefill`], #1398).
+    /// steps included, as on sm_80+ ([`crate::model::core::Model::set_quant_prefill`], #1398).
     /// Not the default's bits.
     pub paged_quant_prefill: bool,
     /// qwen4exp prompt steps: ggml's indexer chain (pool mask, lightning indexer, bias add)
@@ -4493,8 +4493,6 @@ impl LmEngine {
         check_dense_fp8(&cfg).map_err(LoadError::Device)?;
         slo::check(cfg.slo, cfg.pipeline_groups, cfg.node.is_some()).map_err(LoadError::Device)?;
         crate::model::core::paged::set_m884_prefill(cfg.paged_prefill_m884);
-        // Before anything asks paged::reads_types (#1398).
-        crate::model::core::paged::set_quant_prefill(cfg.paged_quant_prefill);
         crate::model::qwen4::qsa_attn::set_ggml_paths(cfg.qsa_scores_ggml, cfg.qsa_topk_ggml);
         crate::model::qwen4::qsa_attn::set_score_top_k(!cfg.qsa_topk_unfused);
         crate::model::qwen4::set_generic_post_norm(cfg.hc_post_norm_generic);
@@ -4998,6 +4996,7 @@ impl LmEngine {
         // #1214: decode steps over a quantized cache page where only the decode kernel reads it.
         if device.is_some() {
             model.set_quant_decode(cfg.paged_quant_decode);
+            model.set_quant_prefill(cfg.paged_quant_prefill);
             if cfg.paged_quant_decode {
                 let on = crate::model::core::paged::decode_reads_types(cfg.cache_types, true);
                 tracing::info!(
@@ -5007,7 +5006,7 @@ impl LmEngine {
             }
             if cfg.paged_quant_prefill {
                 let on = !cfg.cache_types.is_f16()
-                    && crate::model::core::paged::reads_types(cfg.cache_types);
+                    && crate::model::core::paged::reads_types(cfg.cache_types, true);
                 tracing::info!(
                     on,
                     "--paged-quant-prefill: every step reads the quantized cache in place"
@@ -5339,7 +5338,7 @@ impl LmEngine {
             || if sparse {
                 hp.arch.sparse_reads(&hp, types)
             } else {
-                crate::model::core::paged::reads_types(types)
+                crate::model::core::paged::reads_types(types, cfg.paged_quant_prefill)
             };
         if !types.is_f16() {
             if sparse && cfg.attention != crate::model::core::Attention::Gather && !gpu_reads {

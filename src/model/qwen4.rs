@@ -3194,7 +3194,8 @@ impl Arch for Qwen4Params {
         let dense = (0..hp.n_layer)
             .filter(|&il| hp.is_attention(il))
             .any(|il| !self.qsa.as_ref().is_some_and(|q| q.layer(il)));
-        qsa_attn::reads_types(types) && (!dense || crate::model::core::paged::reads_types(types))
+        qsa_attn::reads_types(types)
+            && (!dense || crate::model::core::paged::reads_types(types, false))
     }
 
     fn sparse_keys(&self) -> Option<(usize, usize)> {
@@ -3231,7 +3232,7 @@ impl Arch for Qwen4Params {
                             hp.head_dim,
                             hp.n_head,
                             hp.n_head_kv,
-                        ) && crate::model::core::paged::reads_types(kv.types()))
+                        ) && crate::model::core::paged::reads_types(kv.types(), false))
                 });
                 cfg!(feature = "cuda")
                     && !kv.is_host()
