@@ -12,6 +12,7 @@ the web UI (`web/`): the same palette, mark and type, light and dark from the sy
 | `blog/index.html` | The list of posts; posts are `blog/YYYY-MM-DD-slug.html` |
 | `screens/*.html` | Dashboard captures as coloured text, shown in frames on `dashboard.html` |
 | `assets/style.css` | The one stylesheet |
+| `assets/local-time.js` | Shows each post's `<time>` in the reader's time zone (the only script, our own) |
 | `tools/ansi2html.py` | Turns a terminal capture into a `screens/` page (Python standard library only) |
 | `tools/contributors.py` | Fills the home page's contributors strip from the GitHub API at publish time (`gh api`, else the public REST API; bots skipped; on failure only the Contribute link stays) |
 | `tools/readme_tables.py` | Fills the Models page's markers from the README's per-machine tables (standard library only) |
@@ -59,7 +60,11 @@ branch > `gh-pages`, `/ (root)`**. The site is then at `https://eelgaev.github.i
 1. Copy `blog/_template.html` to `blog/YYYY-MM-DD-slug.html` and write it. Charts are before/after bars: each bar's
    `width` is its value over the chart's largest value.
 2. Add it at the top of the list in `blog/index.html`, and in "From the blog" on `index.html`.
-3. Numbers come from measured runs (the README's tables, the run docs or a pull request), never estimates.
+3. Date and time: every post (and its two list entries) carries `<time datetime="YYYY-MM-DDTHH:MMZ">YYYY-MM-DD HH:MM UTC</time>`
+   in UTC, the time the post's pull request merges. `assets/local-time.js` shows it in the reader's own time zone;
+   without JavaScript the UTC text stays.
+4. Link the pull request(s) the post is about, like `<a href="https://github.com/eelgaev/Legion/pull/1">#1</a>`.
+5. Numbers come from measured runs (the README's tables, the run docs or a pull request), never estimates.
 
 ## A new dashboard screenshot
 
