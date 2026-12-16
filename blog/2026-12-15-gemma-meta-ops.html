@@ -44,7 +44,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-15T03:16Z">2026-12-15 03:16 UTC</time> · <a href="./">all posts</a></p>
       <h1>Gemma 4 31B on two V100s: the small kernels spread out</h1>
       <p class="lede">Gemma 4 31B on an AC922 with two V100s runs tensor parallel through ggml's meta device, where every
       op was a ggml-cuda kernel. Two of them used only a few of the GPU's 80 SMs on a decode step: the greedy pick over the
@@ -112,5 +112,6 @@
   <footer class="site-footer">
     Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
   </footer>
+  <script src="../assets/local-time.js" defer></script>
 </body>
 </html>

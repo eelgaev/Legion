@@ -43,7 +43,7 @@
   </header>
   <main>
     <article class="post">
-      <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-15T11:16Z">2026-12-15 11:16 UTC</time> · <a href="./">all posts</a></p>
       <h1>Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces</h1>
       <p class="lede">With <code>--hc-bf16</code>, every hyper-connection mixer of a prompt step multiplies the normed
       BF16 streams (8,192 values a token on Qwen4-35B-A3B) by its 256-row down matrix in one Legion kernel that
@@ -126,5 +126,6 @@
   <footer class="site-footer">
     Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
   </footer>
+  <script src="../assets/local-time.js" defer></script>
 </body>
 </html>
