@@ -17,6 +17,7 @@
 // the rows nor copy the state from the op's tail into the cache).
 
 #include "device_cache.cuh"
+#include "launch_pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -389,6 +390,7 @@ __device__ __forceinline__ void gdn_run(const legion_gdn & p, const int64_t h_id
 // T > 0: exactly T tokens (the loop unrolled); T == 0: n_tokens of them.
 template <int T, bool ROWS, bool STATE>
 __global__ void __launch_bounds__(128, 2) gdn_kernel(const legion_gdn p) {
+    pdl_enter();
     gdn_run<T, ROWS, STATE>(p, blockIdx.x, blockIdx.y, T > 0 ? T : (int) p.n_tokens);
 }
 
@@ -988,15 +990,15 @@ cudaError_t gdn_replay_few_launch(const legion_gdn & p, cudaStream_t st) {
 template <bool ROWS, bool STATE>
 cudaError_t gdn_dispatch(const legion_gdn & p, dim3 grid, dim3 block, cudaStream_t st) {
     switch (p.n_tokens) {
-        case 1: gdn_kernel<1, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 2: gdn_kernel<2, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 3: gdn_kernel<3, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 4: gdn_kernel<4, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 5: gdn_kernel<5, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 6: gdn_kernel<6, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 7: gdn_kernel<7, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 8: gdn_kernel<8, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        default: gdn_kernel<0, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
+        case 1: launch_pdl(gdn_kernel<1, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 2: launch_pdl(gdn_kernel<2, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 3: launch_pdl(gdn_kernel<3, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 4: launch_pdl(gdn_kernel<4, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 5: launch_pdl(gdn_kernel<5, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 6: launch_pdl(gdn_kernel<6, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 7: launch_pdl(gdn_kernel<7, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 8: launch_pdl(gdn_kernel<8, ROWS, STATE>, grid, block, 0, st, p); break;
+        default: launch_pdl(gdn_kernel<0, ROWS, STATE>, grid, block, 0, st, p); break;
     }
     return cudaGetLastError();
 }
@@ -1074,6 +1076,20 @@ __global__ void __launch_bounds__(WARPS * 32) gdn_decode_kernel(const legion_gdn
 
     const int64_t base = (sequence * p.H + h_idx) * GDN_S * GDN_S + (int64_t) chunk * COLS * GDN_S;
     const float * src = p.state + base;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Launched early (launch_pdl, #1375): the CTA's slice of the state (written by this layer's
+    // last step, not by the kernels just ahead) is asked into L2 while the kernel ahead ends. A
+    // hint only: it reads nothing back and writes nothing; the loads below come after the wait.
+    {
+        constexpr int BYTES = COLS * GDN_S * (BF16 ? 2 : 4);
+        const char * pf = BF16 ? (const char *) ((const __nv_bfloat16 *) p.state + base) : (const char *) src;
+        for (int o = tid * 128; o < BYTES; o += THREADS * 128) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + o));
+        }
+    }
+#endif
+    pdl_enter();
 
     // The state into shared memory, column c at c * GDN_LD.
     if (BF16) {
@@ -1201,16 +1217,16 @@ cudaError_t gdn_decode_go(const legion_gdn & p, cudaStream_t st) {
             return cudaErrorInvalidConfiguration;
         }
         if (p.state_bf16) {
-            gdn_decode_kernel<WARPS, LINEAR, false, STREAM, true><<<dim3((unsigned) n), block, 0, st>>>(p);
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, false, STREAM, true>, dim3((unsigned) n), block, 0, st, p);
         } else {
-            gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM><<<dim3((unsigned) n), block, 0, st>>>(p);
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM>, dim3((unsigned) n), block, 0, st, p);
         }
     } else {
         const dim3 grid((unsigned) p.H, (unsigned) p.n_seqs, CHUNKS);
         if (p.state_bf16) {
-            gdn_decode_kernel<WARPS, LINEAR, false, STREAM, true><<<grid, block, 0, st>>>(p);
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, false, STREAM, true>, grid, block, 0, st, p);
         } else {
-            gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM><<<grid, block, 0, st>>>(p);
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM>, grid, block, 0, st, p);
         }
     }
     return cudaGetLastError();

@@ -29,6 +29,7 @@
 #include <cstdint>
 
 #include "hc_lo_act.cuh"
+#include "launch_pdl.cuh"
 
 extern "C" {
 
@@ -69,6 +70,7 @@ constexpr int WARP = 32;
 // x1 > e: the rows of a merged down + inject matmul's down part, #1228).
 __global__ void lo_act_kernel(const float * x, float * dst, const float scale, const float bias,
                               const int64_t n, const int64_t e, const int64_t x1) {
+    pdl_enter();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
@@ -81,6 +83,7 @@ __global__ void lo_act_kernel(const float * x, float * dst, const float scale, c
 // same values here in registers), then dsv4_hc_post_f32<false>: one value a thread in ggml's
 // order (i0 fastest, then the stream, then the token).
 __global__ void combine_kernel(const legion_hc_chain p, const float bias) {
+    pdl_enter();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (ir >= p.e * p.hc * p.n) {
         return;
@@ -111,6 +114,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 // `blockIdx.y`), dst contiguous.
 template <int block_size>
 __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_chain p) {
+    pdl_enter();
     __shared__ float s_sum[WARP];
     const int     tid   = threadIdx.x;
     const int     ncols = (int) p.e;
@@ -202,6 +206,7 @@ __device__ __forceinline__ void prefetch_mixer(const legion_hc_chain & p) {
 // row (dst + e * hc * n) from the values it wrote. So both outputs have the two kernels' bits.
 template <int block_size>
 __global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc_chain p, const float bias) {
+    pdl_enter();
     __shared__ float s_sum[WARP];
     if (blockIdx.x >= p.hc) {
         prefetch_mixer(p);
@@ -279,6 +284,7 @@ __global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc
 // every output has the bits ggml-cuda's mmvf gives it at 1-3 tokens; from 4 tokens ggml-cuda runs
 // cuBLAS (TF32 split-K) instead, so there the bits move. The loads of 8 pairs are issued ahead.
 __global__ void __launch_bounds__(256) inject_mv_kernel(const legion_hc_chain p) {
+    pdl_enter();
     __shared__ float buf_iw[WARP];
     const int     tid  = threadIdx.x;
     const int64_t row  = blockIdx.x;
@@ -319,7 +325,7 @@ extern "C" int legion_hc_inject_mv_launch(const legion_hc_chain * p, void * stre
         return (int) cudaErrorInvalidValue;
     }
     const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);
-    inject_mv_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    launch_pdl(inject_mv_kernel, grid, 256, 0, (cudaStream_t) stream, *p);
     return (int) cudaGetLastError();
 }
 
@@ -335,8 +341,8 @@ extern "C" int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream)
     }
     constexpr int threads = 256;
     const int64_t blocks = (p->n + threads - 1) / threads;
-    lo_act_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(p->x, p->dst, p->scale,
-                                                                            p->bias, p->n, e, x1);
+    launch_pdl(lo_act_kernel, dim3((unsigned) blocks), threads, 0, (cudaStream_t) stream, p->x, p->dst, p->scale,
+               p->bias, p->n, e, x1);
     return (int) cudaGetLastError();
 }
 
@@ -346,7 +352,7 @@ extern "C" int legion_hc_combine_launch(const legion_hc_chain * p, void * stream
     }
     constexpr int threads = 256;
     const int64_t blocks = (p->e * p->hc * p->n + threads - 1) / threads;
-    combine_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(*p, p->bias);
+    launch_pdl(combine_kernel, dim3((unsigned) blocks), threads, 0, (cudaStream_t) stream, *p, p->bias);
     return (int) cudaGetLastError();
 }
 
@@ -359,9 +365,9 @@ extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream
     const auto st = (cudaStream_t) stream;
     // ggml's choice (rms_norm_f32_cuda / rms_norm_mul_f32_cuda): 256 threads under 1024 columns.
     if (p->e < 1024) {
-        rms_mul_kernel<256><<<grid, 256, 0, st>>>(*p);
+        launch_pdl(rms_mul_kernel<256>, grid, 256, 0, st, *p);
     } else {
-        rms_mul_kernel<1024><<<grid, 1024, 0, st>>>(*p);
+        launch_pdl(rms_mul_kernel<1024>, grid, 1024, 0, st, *p);
     }
     return (int) cudaGetLastError();
 }
@@ -376,9 +382,9 @@ extern "C" int legion_hc_combine_rms_launch(const legion_hc_chain * p, void * st
     const auto st = (cudaStream_t) stream;
     // rms_mul's block size.
     if (p->e < 1024) {
-        combine_rms_kernel<256><<<grid, 256, 0, st>>>(*p, p->bias);
+        launch_pdl(combine_rms_kernel<256>, grid, 256, 0, st, *p, p->bias);
     } else {
-        combine_rms_kernel<1024><<<grid, 1024, 0, st>>>(*p, p->bias);
+        launch_pdl(combine_rms_kernel<1024>, grid, 1024, 0, st, *p, p->bias);
     }
     return (int) cudaGetLastError();
 }
