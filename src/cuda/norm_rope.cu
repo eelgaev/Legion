@@ -90,14 +90,16 @@ struct legion_kv_append {
 int legion_kv_append_launch(const legion_kv_append * p, void * stream);
 
 // idx_append: qwen4exp's indexer cache rows of a step, the raw key then a zero pool-key half
-// (ggml's fill, concat and set_rows), in one launch.
+// (ggml's fill, concat and set_rows), in one launch; the raw key alone where the cache has no
+// pool-key half (packed pool keys, cols == d).
 struct legion_idx_append {
     const float * raw;      // [d, n_tok]: token t's key at raw + t * raw_s1
     int64_t raw_s1;
-    __half * cache;         // cell c's row (2 d halves) at cache + c * ld
+    __half * cache;         // cell c's row (cols halves) at cache + c * ld
     int64_t ld;
     const int32_t * cells;  // [n_tok]
     int32_t d, n_tok;
+    int32_t cols;           // 2 d (raw key, zeros) or d (raw key)
 };
 
 int legion_idx_append_launch(const legion_idx_append * p, void * stream);
@@ -285,7 +287,7 @@ __global__ void idx_append_kernel(const legion_idx_append p) {
     const int t = blockIdx.x;
     const float * raw = p.raw + t * p.raw_s1;
     __half * dst = p.cache + (int64_t) p.cells[t] * p.ld;
-    for (int col = threadIdx.x; col < 2 * p.d; col += blockDim.x) {
+    for (int col = threadIdx.x; col < p.cols; col += blockDim.x) {
         dst[col] = __float2half(col < p.d ? raw[col] : 0.0f);
     }
 }
@@ -338,7 +340,7 @@ extern "C" int legion_kv_append_launch(const legion_kv_append * p, void * stream
 }
 
 extern "C" int legion_idx_append_launch(const legion_idx_append * p, void * stream) {
-    if (p->d < 1 || p->n_tok < 1 || p->n_tok > 2147483647) {
+    if (p->d < 1 || p->n_tok < 1 || p->n_tok > 2147483647 || (p->cols != p->d && p->cols != 2 * p->d)) {
         return -1;
     }
     idx_append_kernel<<<p->n_tok, 256, 0, (cudaStream_t) stream>>>(*p);

@@ -110,7 +110,8 @@ impl KvRing {
 /// layer instead of ~268 MB, and the GPU's address translation no longer thrashes, which on a
 /// GB10 slowed every later kernel's weight reads by ~5% at that depth. The scratch cells are
 /// then the last of `kpool` cells each, so every pool key written keeps its own rows. The
-/// pooled half of the indexer cache stays (unused).
+/// indexer cache then holds the raw keys alone, `[indexer dim, cells + scratch]` (its pooled
+/// half would go unused: half its bytes, 256 a cell and layer for 128-wide keys).
 pub struct KvPool {
     /// The tiered caches again, in the alias meta buffer over the same memory
     /// ([`KvTier::alias`]); the MTP head's slot views read them. Dropped before `tiers`.
@@ -405,7 +406,9 @@ impl KvPool {
             }
             if hp.arch.indexed(il) {
                 let scratch = (QSA_SCRATCH * pkey.max(1)) as i64;
-                ctx.new_tensor(types::F16, &[2 * idx_dim, cells + scratch])
+                // With packed pool keys the raw keys alone: the pooled half would go unused.
+                let idx_row = if pkey > 0 { idx_dim } else { 2 * idx_dim };
+                ctx.new_tensor(types::F16, &[idx_row, cells + scratch])
                     .named(&format!("cache_idx-{il}"));
                 if pkey > 0 {
                     // The last scratch key reaches `kpool - 1` rows past the scratch cells.
@@ -801,7 +804,7 @@ impl KvPool {
                 let idx = self
                     .ctx
                     .tensor(&format!("cache_idx-{il}"))
-                    .map_or(0, |_| 2 * self.idx_dim as usize * 2)
+                    .map_or(0, |t| t.nb()[1])
                     + self
                         .ctx
                         .tensor(&format!("cache_pkey-{il}"))
@@ -828,8 +831,8 @@ impl KvPool {
                 }
                 r => out.push(self.types.v.bytes(dim + r as usize, row)),
             }
-            if self.ctx.tensor(&format!("cache_idx-{il}")).is_some() {
-                out.push(2 * self.idx_dim as usize * 2);
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                out.push(t.nb()[1]);
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
                 out.push(t.nb()[1]);
@@ -937,13 +940,13 @@ impl KvPool {
         }
     }
 
-    /// Bytes per cell of an indexed layer's caches: the indexer cache row and, with the packed
-    /// pool keys, the cell's share of them.
+    /// Bytes per cell of an indexed layer's caches: the indexer cache row (raw and pool key)
+    /// or, with the packed pool keys, the raw key and the cell's share of the pool keys.
     fn idx_cell_bytes(hp: &Hparams) -> usize {
-        let row = 2 * hp.arch.index_dim() as usize * 2;
+        let key = hp.arch.index_dim() as usize * 2;
         match Self::pkey_pool(hp) {
-            0 => row,
-            k => row + hp.arch.index_dim() as usize * 2 / k,
+            0 => 2 * key,
+            k => key + key / k,
         }
     }
 
@@ -952,8 +955,8 @@ impl KvPool {
     /// whose last cell is `c`, rows overlapping: see [`KvPool`]), else the cache's other half.
     pub fn idx_rows<'a>(&'a self, ctx: &'a Context, il: usize) -> (Tensor<'a>, Tensor<'a>) {
         let t = self.tensor("idx", il);
-        let [w, rows, ..] = t.ne();
-        let d = w / 2;
+        let rows = t.ne()[1];
+        let d = self.idx_dim;
         let nb1 = t.nb()[1];
         let half = d as usize * t.element_size();
         let raw = ctx.view_2d(t, [d, rows], nb1, 0);
@@ -1015,24 +1018,34 @@ impl KvPool {
         plain.then(|| (self.tensor("k", il), self.tensor("v", il)))
     }
 
-    /// Layer `il`'s indexer cache (`[2 × indexer dim, rows]` F16) for a kernel that writes it
-    /// directly: `None` in host memory or with a host tier.
+    /// Layer `il`'s indexer cache (F16 `[2 × indexer dim, rows]`, or `[indexer dim, rows]` with
+    /// packed pool keys) for a kernel that writes it directly: `None` in host memory or with a
+    /// host tier.
     pub fn direct_idx(&self, il: usize) -> Option<Tensor<'_>> {
         (!self.host && self.tiers.is_empty()).then(|| self.tensor("idx", il))
     }
 
-    /// Writes `rows` (F32 `[2 × indexer dim, n]`: raw key | zeros) to cells `cells` of layer
-    /// `il`'s indexer cache.
+    /// Writes the raw keys `raw` (F32 `[indexer dim, n]`) to cells `cells` of layer `il`'s
+    /// indexer cache: with a zero pool-key half (ggml's `fill` and `concat`, as llama.cpp writes
+    /// the rows) where the cache has one, alone with packed pool keys.
     pub fn idx_write<'a>(
         &'a self,
         ctx: &'a Context,
         graph: &mut Graph<'a>,
         il: usize,
-        rows: Tensor<'a>,
+        raw: Tensor<'a>,
         cells: Tensor<'a>,
     ) {
-        debug_assert_eq!(rows.ne()[0], 2 * self.idx_dim);
-        graph.expand(ctx.set_rows(self.tensor("idx", il), rows, cells));
+        let [d, n, ..] = raw.ne();
+        debug_assert_eq!(d, self.idx_dim);
+        let cache = self.tensor("idx", il);
+        let rows = if cache.ne()[0] == 2 * d {
+            let zeros = ctx.fill(ctx.new_tensor(types::F32, &[d, n]), 0.0);
+            ctx.concat(raw, zeros, 0)
+        } else {
+            raw
+        };
+        graph.expand(ctx.set_rows(cache, rows, cells));
     }
 
     pub fn n_blocks(&self) -> usize {
@@ -1051,7 +1064,8 @@ impl KvPool {
         (self.tensor("k", src), self.tensor("v", src))
     }
 
-    /// Layer `il`'s indexer cache (`[2 × index_dim, cells + scratch]`).
+    /// Layer `il`'s indexer cache (`[2 × index_dim, cells + scratch]`; `[index_dim, ...]` with
+    /// packed pool keys).
     pub fn idx_cache(&self, il: usize) -> Tensor<'_> {
         self.tensor("idx", il)
     }

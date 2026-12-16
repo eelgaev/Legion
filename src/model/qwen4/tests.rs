@@ -450,6 +450,13 @@ fn packed_pool_keys_do_not_overlap() {
     assert_eq!(raw.ne()[0], 128);
     assert_eq!(pooled.ne()[0], 128);
     assert_eq!(pooled.nb()[1], 64);
+    // The indexer cache holds the raw keys alone (no unused pooled half): 256 bytes a cell,
+    // plus the cell's 64 of the packed pool keys.
+    assert_eq!(pool.idx_cache(il).ne()[0], 128);
+    assert_eq!(raw.nb()[1], 256);
+    let kv = KvPool::layer_block_bytes(&hp, il, KvTypes::default()) / KV_BLOCK;
+    assert_eq!(pool.cell_tensor_bytes().iter().sum::<usize>(), kv);
+    assert!(pool.cell_tensor_bytes().ends_with(&[256, 64]));
     let key = 128 * 2;
     let mut cells: Vec<usize> = (0..n_blocks * KV_BLOCK / kpool)
         .map(|p| p * kpool + kpool - 1)
@@ -530,6 +537,56 @@ fn packed_pool_keys_round_trip_through_set_rows() {
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     keys.set_f32(&vals);
+    let at_bytes: Vec<u8> = cells
+        .iter()
+        .flat_map(|&c| (c as i64).to_ne_bytes())
+        .collect();
+    at.set_bytes(&at_bytes);
+    ids.set_i32(&cells.iter().map(|&c| c as i32).collect::<Vec<_>>());
+    backend.compute(&graph).unwrap();
+    assert_eq!(read.to_f32(), vals);
+}
+
+/// #1378: with packed pool keys [`KvPool::idx_write`] (the path without `--kv-append`) writes
+/// the raw keys alone into the indexer cache, which [`KvPool::idx_rows`]'s raw view reads
+/// back whole (no zero pool-key half to append).
+#[test]
+fn raw_keys_alone_round_trip_with_packed_pool_keys() {
+    use crate::model::core::{Hparams, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let mut backend = Backend::cpu().unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let pool = KvPool::new_ring(
+        &hp,
+        backend.buffer_type(),
+        1,
+        &[il],
+        None,
+        KvTypes::default(),
+    )
+    .unwrap();
+    let ctx = Context::new(16, 16);
+    let cells = [0usize, 5, 63, pool.scratch_cell(0)];
+    let (d, n) = (128usize, cells.len());
+    // Exact in F16: quarters below 64.
+    let vals: Vec<f32> = (0..d * n)
+        .map(|i| (i * 53 % 241) as f32 * 0.25 - 29.0)
+        .collect();
+    let raw_keys = ctx.new_tensor(types::F32, &[d as i64, n as i64]).as_input();
+    let at = ctx.new_tensor(types::I64, &[n as i64]).as_input();
+    let ids = ctx.new_tensor(types::I32, &[n as i64]).as_input();
+    let mut graph = ctx.new_graph(16);
+    pool.idx_write(&ctx, &mut graph, il, raw_keys, at);
+    let read = ctx.get_rows(pool.idx_rows(&ctx, il).0, ids).as_output();
+    graph.expand(read);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    raw_keys.set_f32(&vals);
     let at_bytes: Vec<u8> = cells
         .iter()
         .flat_map(|&c| (c as i64).to_ne_bytes())

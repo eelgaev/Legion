@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-16-indexer-cache-half.html">
+          <p class="post-meta">2026-12-16</p>
+          <h3>Qwen4-35B-A3B: 10% fewer KV bytes per token</h3>
+          <p>The sparse-attention indexer cache no longer keeps a half nobody reads: 2,560 bytes less per context
+          token, 2.5 GiB less at a 1M context, same output and speed.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-16-decode-pdl.html">
           <p class="post-meta">2026-12-16</p>
           <h3>Qwen4-35B-A3B: decode kernels launched early, +1.7% for one user</h3>

@@ -2465,8 +2465,8 @@ fn ngram_rows(
 }
 
 impl Model {
-    /// For a sparse-attention layer: caches this step's raw indexer keys (with a zero pool-key
-    /// slot, as llama.cpp writes them) and returns every token's indexer query
+    /// For a sparse-attention layer: caches this step's raw indexer keys
+    /// ([`Self::qsa_raw_keys`]) and returns every token's indexer query
     /// `[d, heads, n]`, normed and rotated. None for dense layers.
     fn qsa_prepare<'a>(
         &'a self,
@@ -2487,17 +2487,15 @@ impl Model {
     }
 
     /// For sparse-attention layer `il`: caches this step's raw indexer keys of `h`'s tokens
-    /// (with a zero pool-key slot, as llama.cpp writes them), [`Self::qsa_prepare`] without
-    /// the query.
+    /// (with a zero pool-key slot, as llama.cpp writes them, where the cache has one: not with
+    /// packed pool keys), [`Self::qsa_prepare`] without the query.
     fn qsa_raw_keys<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
         h: Tensor<'a>,
     ) -> Result<(), ModelError> {
-        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
-        let (ctx, n) = (pass.ctx, pass.n);
-        let d = q.head_dim;
+        let ctx = pass.ctx;
         let k_raw = qsa_mm(ctx, self.lw(il, "indexer.k_proj.weight")?, h);
         let direct = pass
             .kv
@@ -2508,10 +2506,8 @@ impl Model {
             let node = norm_rope::idx_append(ctx, k_raw, cache, pass.cells);
             pass.graph.borrow_mut().expand(node);
         } else {
-            let zeros = ctx.fill(ctx.new_tensor(types::F32, &[d, n]), 0.0);
-            let rows = ctx.concat(k_raw, zeros, 0);
             pass.kv
-                .idx_write(ctx, &mut pass.graph.borrow_mut(), il, rows, pass.cells);
+                .idx_write(ctx, &mut pass.graph.borrow_mut(), il, k_raw, pass.cells);
         }
         Ok(())
     }
