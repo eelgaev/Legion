@@ -513,6 +513,18 @@ fn reserve_most_ctx_counts_the_host_tier() {
 }
 
 #[test]
+fn lent_micro_cap_never_runs_the_full_step_into_the_reserve() {
+    // As before without a reserve: the full step fits, a cap, or too small for one.
+    assert_eq!(lent_micro_cap(4096, 4096, false), 0);
+    assert_eq!(lent_micro_cap(4096, 1280, false), 1280);
+    assert_eq!(lent_micro_cap(4096, 256, false), 0);
+    // #1399: with --reserve-vram short of the smallest chunk, the smallest, not the full one.
+    assert_eq!(lent_micro_cap(4096, 256, true), MIN_LENT_MICRO);
+    assert_eq!(lent_micro_cap(4096, 1280, true), 1280);
+    assert_eq!(lent_micro_cap(MIN_LENT_MICRO, 256, true), 0);
+}
+
+#[test]
 fn lend_free_never_counts_the_reserve_vram() {
     use crate::ggml::DeviceKind;
     let gib = 1usize << 30;

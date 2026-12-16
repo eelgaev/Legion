@@ -384,3 +384,26 @@ fn grow_never_maps_into_the_reserve_vram() {
     assert_eq!(grow_bounds(false, 5 * MIB, 0), (None, 0));
     assert_eq!(grow_bounds(false, 5 * MIB, 3 * MIB), (None, 3 * MIB));
 }
+
+/// #1399: a grow with no host fallback checks `--reserve-vram` for all of it up front.
+#[test]
+fn floor_short_names_the_device_that_cannot_keep_its_reserve() {
+    let free = |d: usize| Some(if d == 0 { 10 * MIB } else { 4 * MIB });
+    // Fits beside the reserve on both.
+    assert_eq!(
+        floor_short(&[(0, 6 * MIB, 4 * MIB), (1, MIB, 3 * MIB)], free),
+        None
+    );
+    // Device 1 would map into its reserve.
+    assert_eq!(
+        floor_short(&[(0, 6 * MIB, 4 * MIB), (1, 2 * MIB, 3 * MIB)], free),
+        Some((1, 2 * MIB, 4 * MIB))
+    );
+    // No reserve, or nothing to map: never refused here.
+    assert_eq!(
+        floor_short(&[(1, 8 * MIB, 0), (0, 0, 20 * MIB)], free),
+        None
+    );
+    // Unknown free VRAM counts as none.
+    assert_eq!(floor_short(&[(2, MIB, MIB)], |_| None), Some((2, MIB, 0)));
+}

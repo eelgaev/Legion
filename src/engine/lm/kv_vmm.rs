@@ -102,6 +102,21 @@ pub(super) struct KvLend {
     vram_reserve: Vec<usize>,
 }
 
+/// The first device of `need` (`(CUDA index, bytes to map, --reserve-vram)`) whose free VRAM
+/// (`free`; unknown: none) cannot take its bytes beside its reserve, with those bytes and its
+/// free VRAM (#1399). `None`: every one can, or needs nothing.
+pub(super) fn floor_short(
+    need: &[(usize, usize, usize)],
+    free: impl Fn(usize) -> Option<usize>,
+) -> Option<(usize, usize, usize)> {
+    need.iter()
+        .filter(|x| x.1 > 0 && x.2 > 0)
+        .find_map(|&(device, n, floor)| {
+            let f = free(device).unwrap_or(0);
+            (f < n.saturating_add(floor)).then_some((device, n, f))
+        })
+}
+
 /// How a grow of the KV pools' tail on a stage maps its pieces (#1399): `(host_below, floor)`
 /// for [`remap`]. Where the GPUs can map host memory (`host_ok`), a piece takes VRAM only while
 /// the step buffers' `step_reserve` and the stage's `--reserve-vram` (`vram_reserve`) stay free,
@@ -520,17 +535,43 @@ impl KvLend {
         } else {
             self.n_blocks
         };
+        let n_blocks = self.n_blocks;
+        let upto_of = |t: crate::ggml::Tensor<'_>| {
+            if blocks >= n_blocks {
+                usize::MAX
+            } else {
+                blocks * KV_BLOCK * t.nb()[1]
+            }
+        };
+        // Where a grow has no host fallback, `--reserve-vram` is checked for the whole grow
+        // first (#1399): it fails before mapping anything rather than part way.
+        if !self.host_ok && self.vram_reserve.iter().any(|&r| r > 0) {
+            let mut need: Vec<(usize, usize, usize)> = Vec::new();
+            for (s, tensors) in exec.kv_block_tensors().into_iter().enumerate() {
+                let floor = self.vram_reserve.get(s).copied().unwrap_or(0);
+                let Some(device) = self.stages.get(s).and_then(|st| st.0) else {
+                    continue;
+                };
+                let n: usize = tensors.into_iter().map(|t| unbacked(t, upto_of(t))).sum();
+                match need.iter_mut().find(|x| x.0 == device) {
+                    Some(x) => (x.1, x.2) = (x.1 + n, x.2.max(floor)),
+                    None => need.push((device, n, floor)),
+                }
+            }
+            if let Some((device, n, free)) = floor_short(&need, free_vram) {
+                return Err(format!(
+                    "no VRAM for the KV pools' tail beside --reserve-vram on CUDA{device}: it                      needs {} MiB, {} MiB are free",
+                    n >> 20,
+                    free >> 20
+                ));
+            }
+        }
         let (mut bytes, mut restored, mut host) = (0, 0, 0);
         for (s, tensors) in exec.kv_block_tensors().into_iter().enumerate() {
             let vram_reserve = self.vram_reserve.get(s).copied().unwrap_or(0);
             let (fallback, floor) = grow_bounds(self.host_ok, reserve, vram_reserve);
             for t in tensors {
-                let upto = if blocks >= self.n_blocks {
-                    usize::MAX
-                } else {
-                    blocks * KV_BLOCK * t.nb()[1]
-                };
-                let (b, r, h) = remap(t, fallback, upto, floor)?;
+                let (b, r, h) = remap(t, fallback, upto_of(t), floor)?;
                 bytes += b;
                 restored += r;
                 host += h;
@@ -611,6 +652,26 @@ fn remap(
 #[cfg(feature = "cuda")]
 fn host_ok(t: crate::ggml::Tensor<'_>) -> bool {
     crate::residency::cuda::kv_vmm_host_ok(t)
+}
+
+#[cfg(feature = "cuda")]
+fn unbacked(t: crate::ggml::Tensor<'_>, upto: usize) -> usize {
+    crate::residency::cuda::kv_vmm_unbacked(t, upto)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn unbacked(_: crate::ggml::Tensor<'_>, _: usize) -> usize {
+    0
+}
+
+#[cfg(feature = "cuda")]
+fn free_vram(device: usize) -> Option<usize> {
+    crate::residency::cuda::free_vram(device).ok()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn free_vram(_: usize) -> Option<usize> {
+    None
 }
 
 #[cfg(not(feature = "cuda"))]

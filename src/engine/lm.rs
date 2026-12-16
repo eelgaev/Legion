@@ -1099,6 +1099,23 @@ pub(crate) fn reserve_most_ctx(fit: usize, host_blocks: usize, spec_k: usize) ->
     (fit.saturating_add(host_blocks) * KV_BLOCK).saturating_sub(spec_k)
 }
 
+/// A lend's micro-chunk cap (#1216) from the longest that fits (`cap`, whole KV blocks) of the
+/// full `micro`: 0 (no cap) when the full one fits, or when not even [`MIN_LENT_MICRO`] does
+/// (the step then spills as before). With `--reserve-vram` on the stage that falls short
+/// (`reserve_short`, #1399), [`MIN_LENT_MICRO`] instead: the smallest step, never the full
+/// one, beside the reserve.
+pub(crate) fn lent_micro_cap(micro: usize, cap: usize, reserve_short: bool) -> usize {
+    if cap >= micro {
+        0
+    } else if cap >= MIN_LENT_MICRO {
+        cap
+    } else if reserve_short && MIN_LENT_MICRO < micro {
+        MIN_LENT_MICRO
+    } else {
+        0
+    }
+}
+
 /// What a lend's step buffers may take on a device of `kind` with `free` bytes free now: less
 /// `keep` (scratch and margin) and `--reserve-vram` (`reserve`, on discrete GPUs only, #1399),
 /// which is not the lend's to take.
@@ -6112,11 +6129,18 @@ impl LmEngine {
         let fit_full = fit.map(|f| f.1);
         let fit = fit.map(|f| f.0);
         let mut n_blocks = match cfg.kv_cache_tokens {
-            // `--reserve-vram` wins over a given pool (#1399): the fit kept it free.
+            // `--reserve-vram` wins over a given pool (#1399): the fit kept it free. Refused
+            // beside it, the pool is a capacity error, which a load with a GPU vision tower
+            // tries again with the tower on the CPU (the reserve still checked).
             Some(t) => {
                 let reserve = if discrete { cfg.reserve_vram } else { 0 };
-                kv_explicit(t.div_ceil(KV_BLOCK), fit, shared, reserve)
-                    .map_err(LoadError::Device)?
+                kv_explicit(t.div_ceil(KV_BLOCK), fit, shared, reserve).map_err(|e| {
+                    if shared {
+                        LoadError::Device(e)
+                    } else {
+                        LoadError::NoRoom(e)
+                    }
+                })?
             }
             None => {
                 let want = auto_kv_want(max_seqs, seq_blocks, cache_split, shared);
@@ -9812,6 +9836,8 @@ impl Worker {
     fn long_micro_cap(&self, end: usize, extra: &[(usize, u64)]) -> (usize, usize) {
         let micro = self.long.micro;
         let mut cap = micro;
+        // A stage with `--reserve-vram` where not even the smallest micro-chunk fits (#1399).
+        let mut reserve_short = false;
         let extra = |d: crate::ggml::Device| {
             let c = d.discrete_cuda();
             let mine = extra.iter().filter(|e| Some(e.0) == c);
@@ -9825,10 +9851,20 @@ impl Worker {
             let keep = crate::model::core::LENT_SCRATCH + LENT_MICRO_MARGIN;
             let free = lend_free(d.memory().0 + extra(d), keep, d.kind(), self.reserve_vram);
             let fits = (free as u128 * micro as u128 / bytes as u128) as usize;
-            cap = cap.min(fits / KV_BLOCK * KV_BLOCK);
+            let fits = fits / KV_BLOCK * KV_BLOCK;
+            reserve_short |= fits < MIN_LENT_MICRO && reserve_on(d.kind(), self.reserve_vram) > 0;
+            cap = cap.min(fits);
         }
-        if cap >= micro || cap < MIN_LENT_MICRO {
+        cap = lent_micro_cap(micro, cap, reserve_short);
+        if cap == 0 {
             return (0, 0);
+        }
+        if reserve_short {
+            tracing::warn!(
+                micro = cap,
+                reserve_vram_mib = self.reserve_vram >> 20,
+                "a long prompt's step does not fit beside --reserve-vram even at the smallest                  micro-chunk: it runs at that one (lower --reserve-vram or --max-batch-tokens)"
+            );
         }
         let step = (self.long_step.iter())
             .map(|s| (s.at(end, self.long_past) as u128 * cap as u128 / micro as u128) as usize)

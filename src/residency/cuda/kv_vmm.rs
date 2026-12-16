@@ -491,6 +491,9 @@ pub fn kv_vmm_remap(
     };
     let mut out = Remapped::default();
     let mut done: Vec<HostPiece> = Vec::new();
+    // Pieces this call backed with new VRAM where they had none: undone on an error (#1399),
+    // so a failed remap leaves no VRAM the lend does not count.
+    let mut fresh: Vec<usize> = Vec::new();
     let r = (|| {
         for i in 0..b.maps.len() {
             let p = &mut b.maps[i];
@@ -510,7 +513,10 @@ pub fn kv_vmm_remap(
                         ))
                     };
                     match vram {
-                        Ok(()) => out.vram += n,
+                        Ok(()) => {
+                            out.vram += n;
+                            fresh.push(i);
+                        }
                         // Mapped but not zeroed (or no fallback): an error, as before.
                         Err(e) if host_below.is_none() || !matches!(b.maps[i].back, Back::None) => {
                             return Err(e);
@@ -574,9 +580,35 @@ pub fn kv_vmm_remap(
     for hp in done {
         host_give(hp);
     }
+    if r.is_err() {
+        for i in fresh {
+            let p = &mut b.maps[i];
+            if let Back::Vram(h) = std::mem::replace(&mut p.back, Back::None) {
+                // SAFETY: a piece this call mapped, synchronized above and not yet in use (the
+                // lend's bookkeeping did not count it).
+                unsafe {
+                    cuMemUnmap(b.va + p.off as u64, p.n);
+                    cuMemRelease(h);
+                }
+            }
+        }
+    }
     r?;
     synced?;
     Ok(out)
+}
+
+/// The bytes of `--kv-vmm` tensor `t`'s pieces that start below `upto` bytes of it and have no
+/// VRAM now: what [`kv_vmm_remap`] would map there (#1399); 0 for another tensor.
+pub fn kv_vmm_unbacked(t: Tensor<'_>, upto: usize) -> usize {
+    let Some((b, at)) = vmm_of(t) else {
+        return 0;
+    };
+    let end = at + t.nbytes().min(upto);
+    (b.maps.iter())
+        .filter(|p| p.off >= at && p.off < end && !matches!(p.back, Back::Vram(_)))
+        .map(|p| p.n)
+        .sum()
 }
 
 fn vmm_type<'a>(buft: ffi::ggml_backend_buffer_type_t) -> &'a VmmType {
