@@ -407,3 +407,27 @@ fn floor_short_names_the_device_that_cannot_keep_its_reserve() {
     // Unknown free VRAM counts as none.
     assert_eq!(floor_short(&[(2, MIB, MIB)], |_| None), Some((2, MIB, 0)));
 }
+
+/// #1399: a grow whose third tensor fails takes back what the first two mapped new, the
+/// latest first; one that maps every tensor keeps it all and undoes nothing.
+#[test]
+fn remap_all_undoes_a_failed_grow() {
+    use std::cell::RefCell;
+    let undone = RefCell::new(Vec::new());
+    let map = |fail: usize| {
+        move |i: usize| {
+            if i == fail {
+                Err(format!("tensor {i}"))
+            } else {
+                Ok((i * 10, vec![i]))
+            }
+        }
+    };
+    let undo = |i: usize, fresh: &Vec<usize>| undone.borrow_mut().push((i, fresh.clone()));
+    let e = remap_all(&[0, 1, 2, 3], map(2), undo).unwrap_err();
+    assert_eq!(e, "tensor 2");
+    assert_eq!(*undone.borrow(), vec![(1, vec![1]), (0, vec![0])]);
+    undone.borrow_mut().clear();
+    assert_eq!(remap_all(&[0, 1, 2], map(9), undo), Ok(vec![0, 10, 20]));
+    assert!(undone.borrow().is_empty());
+}

@@ -9863,7 +9863,8 @@ impl Worker {
             tracing::warn!(
                 micro = cap,
                 reserve_vram_mib = self.reserve_vram >> 20,
-                "a long prompt's step does not fit beside --reserve-vram even at the smallest                  micro-chunk: it runs at that one (lower --reserve-vram or --max-batch-tokens)"
+                "a long prompt's step does not fit beside --reserve-vram even at the smallest \
+                 micro-chunk: it runs at that one (lower --reserve-vram or --max-batch-tokens)"
             );
         }
         let step = (self.long_step.iter())

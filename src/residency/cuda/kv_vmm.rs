@@ -430,11 +430,14 @@ pub fn kv_vmm_unmap(
 
 /// What [`kv_vmm_remap`] mapped: bytes backed by VRAM again, of them those copied back from
 /// host memory, and bytes left in (or backed by) host memory for want of VRAM (#1216).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// `fresh` (#1399): the pieces it backed with new VRAM where they had none, which
+/// [`kv_vmm_undo`] unmaps again when a later tensor of the same grow fails.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Remapped {
     pub vram: usize,
     pub restored: usize,
     pub host: usize,
+    pub fresh: Vec<usize>,
 }
 
 /// Backs every piece of `--kv-vmm` tensor `t` that [`kv_vmm_unmap`] left without memory with
@@ -581,21 +584,43 @@ pub fn kv_vmm_remap(
         host_give(hp);
     }
     if r.is_err() {
-        for i in fresh {
-            let p = &mut b.maps[i];
-            if let Back::Vram(h) = std::mem::replace(&mut p.back, Back::None) {
-                // SAFETY: a piece this call mapped, synchronized above and not yet in use (the
-                // lend's bookkeeping did not count it).
-                unsafe {
-                    cuMemUnmap(b.va + p.off as u64, p.n);
-                    cuMemRelease(h);
-                }
-            }
-        }
+        undo_fresh(b, &fresh);
     }
     r?;
     synced?;
+    out.fresh = fresh;
     Ok(out)
+}
+
+/// Unmaps and frees the pieces `fresh` of `b` ([`Remapped::fresh`]) that VRAM backs, leaving
+/// them without memory as before the remap that mapped them.
+fn undo_fresh(b: &mut VmmBuffer, fresh: &[usize]) {
+    for &i in fresh {
+        let Some(p) = b.maps.get_mut(i) else { continue };
+        if let Back::Vram(h) = std::mem::replace(&mut p.back, Back::None) {
+            // SAFETY: a piece a remap mapped that nothing reads yet (the lend's bookkeeping
+            // did not count it); the device finished the remap's zeroing.
+            unsafe {
+                cuMemUnmap(b.va + p.off as u64, p.n);
+                cuMemRelease(h);
+            }
+        }
+    }
+}
+
+/// Undoes a [`kv_vmm_remap`] of `--kv-vmm` tensor `t` that succeeded when a later tensor of the
+/// same grow failed (#1399): the pieces it backed with new VRAM (`fresh`) are without memory
+/// again; pieces mapped before it stay as they are.
+pub fn kv_vmm_undo(t: Tensor<'_>, fresh: &[usize]) -> Result<(), String> {
+    let (b, _) = vmm_of(t).ok_or("not a --kv-vmm tensor")?;
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    use_device(b.device)?;
+    // SAFETY: nothing queued may still use the pieces unmapped below.
+    rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+    undo_fresh(b, fresh);
+    Ok(())
 }
 
 /// The bytes of `--kv-vmm` tensor `t`'s pieces that start below `upto` bytes of it and have no

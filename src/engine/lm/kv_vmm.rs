@@ -117,6 +117,29 @@ pub(super) fn floor_short(
         })
 }
 
+/// Maps `items` in order with `map`, which returns what it mapped and the pieces it backed new
+/// (for `undo`). When one fails, `undo` takes back the new pieces of those before it, the
+/// latest first, and the error is returned (#1399): no partial grow is left mapped.
+pub(super) fn remap_all<T: Copy, R, F>(
+    items: &[T],
+    mut map: impl FnMut(T) -> Result<(R, F), String>,
+    mut undo: impl FnMut(T, &F),
+) -> Result<Vec<R>, String> {
+    let mut done: Vec<(R, F)> = Vec::with_capacity(items.len());
+    for &item in items {
+        match map(item) {
+            Ok(x) => done.push(x),
+            Err(e) => {
+                for (&item, (_, fresh)) in items.iter().zip(&done).rev() {
+                    undo(item, fresh);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(done.into_iter().map(|(r, _)| r).collect())
+}
+
 /// How a grow of the KV pools' tail on a stage maps its pieces (#1399): `(host_below, floor)`
 /// for [`remap`]. Where the GPUs can map host memory (`host_ok`), a piece takes VRAM only while
 /// the step buffers' `step_reserve` and the stage's `--reserve-vram` (`vram_reserve`) stay free,
@@ -560,24 +583,38 @@ impl KvLend {
             }
             if let Some((device, n, free)) = floor_short(&need, free_vram) {
                 return Err(format!(
-                    "no VRAM for the KV pools' tail beside --reserve-vram on CUDA{device}: it                      needs {} MiB, {} MiB are free",
+                    "no VRAM for the KV pools' tail beside --reserve-vram on CUDA{device}: it \
+                     needs {} MiB, {} MiB are free",
                     n >> 20,
                     free >> 20
                 ));
             }
         }
-        let (mut bytes, mut restored, mut host) = (0, 0, 0);
+        // Every tensor's pieces, stage by stage. A tensor that fails unmaps what the ones before
+        // it mapped new in this grow (#1399), so a failed grow leaves no VRAM the lend does
+        // not count; the bookkeeping below changes only once all of them are mapped.
+        let mut items = Vec::new();
         for (s, tensors) in exec.kv_block_tensors().into_iter().enumerate() {
             let vram_reserve = self.vram_reserve.get(s).copied().unwrap_or(0);
             let (fallback, floor) = grow_bounds(self.host_ok, reserve, vram_reserve);
-            for t in tensors {
-                let (b, r, h) = remap(t, fallback, upto_of(t), floor)?;
-                bytes += b;
-                restored += r;
-                host += h;
-                if let Some(st) = self.stages.get_mut(s) {
-                    st.2 += b;
+            items.extend(tensors.into_iter().map(|t| (s, t, fallback, floor)));
+        }
+        let done = remap_all(
+            &items,
+            |(_, t, fallback, floor)| remap(t, fallback, upto_of(t), floor),
+            |(_, t, _, _), fresh| {
+                if let Err(e) = undo(t, fresh) {
+                    tracing::warn!(error = %e, "could not unmap a failed grow's KV pieces");
                 }
+            },
+        )?;
+        let (mut bytes, mut restored, mut host) = (0, 0, 0);
+        for (&(s, ..), &(b, r, h)) in items.iter().zip(&done) {
+            bytes += b;
+            restored += r;
+            host += h;
+            if let Some(st) = self.stages.get_mut(s) {
+                st.2 += b;
             }
         }
         self.mapped = if blocks >= self.n_blocks {
@@ -634,9 +671,19 @@ fn remap(
     host_below: Option<usize>,
     upto: usize,
     floor: usize,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<((usize, usize, usize), Vec<usize>), String> {
     let r = crate::residency::cuda::kv_vmm_remap(t, host_below, upto, floor)?;
-    Ok((r.vram, r.restored, r.host))
+    Ok(((r.vram, r.restored, r.host), r.fresh))
+}
+
+#[cfg(feature = "cuda")]
+fn undo(t: crate::ggml::Tensor<'_>, fresh: &[usize]) -> Result<(), String> {
+    crate::residency::cuda::kv_vmm_undo(t, fresh)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn undo(_: crate::ggml::Tensor<'_>, _: &[usize]) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -645,8 +692,8 @@ fn remap(
     _: Option<usize>,
     _: usize,
     _: usize,
-) -> Result<(usize, usize, usize), String> {
-    Ok((0, 0, 0))
+) -> Result<((usize, usize, usize), Vec<usize>), String> {
+    Ok(((0, 0, 0), Vec::new()))
 }
 
 #[cfg(feature = "cuda")]
