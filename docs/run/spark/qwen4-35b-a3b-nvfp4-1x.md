@@ -130,6 +130,51 @@ KL 0.017 [0.012, 0.022], top-1 agreement 95.9%. Perplexity does not move in eith
 3.772; the paired NLL differences' CIs include 0). A 30K-token prompt with a passphrase in the middle: both find
 it and summarize the first document correctly.
 
+## Legion, FP8 indexer keys (opt-in, output-moving)
+
+Any of the commands above plus:
+
+```sh
+  --qsa-index-keys fp8
+```
+
+The sparse-attention indexer scores every earlier pool of 4 positions for every token, so it is the one op whose
+cost grows with the context: at 524K tokens it reads 131K pool keys of 256 bytes (F16) per layer and decode step.
+With this flag every pool key also gets an E4M3 copy with one F32 scale (amax / 448), written when the key is, and
+the indexer reads that instead: 128 bytes a key, the scores times each key's scale. That's DeepSeek V3.2's
+lightning indexer recipe (FP8 keys, one scale a key). The decode kernel reads the codes 4 bytes a lane; prompt steps
+run the tensor-core scores kernel (`--qsa-scores-mma`'s, sm_80+) on the codes widened to F16 with the queries' F16
+high halves, and prompt chunks of 5,120+ pools the fused scores + top-k (#1392) on that kernel. The F16 keys stay
+(every other path reads them), so the KV pool takes 33 more bytes a cell in each of the 10 indexer layers
+(`kv_bytes_per_token` 23,680 -> 24,010, 0.3 GiB at 1M tokens).
+
+One Spark, 2026-12-16, the long-context command (`--ctx-size 1048576`), one request, 256 tokens out:
+
+| | F16 keys (default) | `--qsa-index-keys fp8` |
+|--|--:|--:|
+| indexer decode kernel, 32,768 pools (128K context) | 40.7 us | 22.9 us |
+| indexer decode kernel, 131,072 pools (524K context) | 149 us | 88.5 us |
+| decode at 111,559 tokens deep | 36.08 / 35.88 / 36.53 | 36.15 / 36.32 |
+| decode at 509,539 tokens deep | 34.02 / 33.89 | 34.52 |
+| prefill 8K / 32K / 123K (docs command, ABBA, two prompts) | 4,523 / 4,974 / 4,758 | 4,523 / 5,000 / 4,859 |
+| prefill of the 111,559-token prompt | 4,042 | 4,196 |
+
+The kernel rows are `legion qsa-bench --scores-dec ... --scores-dec-fp8` on a scrambled indexer cache (one token,
+best of 60); the FP8 results match the CPU rule on the same codes bit for bit. At 524K the indexer is 1.5 ms of a
+29 ms decode step and the FP8 keys take 0.6 ms off it (+1.5%); at 128K it's too small to see. Prefill gains with
+the length (8K flat, 123K +2%, the 111K prompt +4%), as the indexer's share of a prompt chunk grows with the pools
+before it. The decode rows ran on one Spark, the prefill rows on another (8K-123K with the command at the top,
+`--ctx-size 131072`).
+
+Quality, teacher-forced against the F16 keys (last 512 tokens of each document, top 100): the 43-document corpus
+of the int8 study KL 0.0071 nats [0.0048, 0.0096] (top-1 97.7%, perplexity 2.3777 -> 2.3770), about what cutting
+the same prompts into 2,048-token steps moves (0.0075); 8 long pieces of 27K-106K tokens KL 0.0112 [0.0079, 0.0149]
+(top-1 96.9%, perplexity 3.157 -> 3.151). The indexer's picks against the F16 keys' over a prompt's last step
+(the 2,050 positions each token attends): in the first sparse layer, whose inputs are the same either way, 97.6% /
+97.2% / 97.0% agree at 27K / 112K / 510K tokens; over all 10 layers 92% / 90% / 86%, as the later layers also see
+what the earlier picks changed. A passphrase at 10%, 50% and 90% of 106K-112K tokens and at 50% of
+509,539 tokens comes back right in every case.
+
 ## Legion, Basalt's pack
 
 `--model` can also be Basalt's single-file pack of this model, `Qwen4-35B-A3B-NVFP4.basalt` from
@@ -300,3 +345,4 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--nvfp4-a4-expert-stationary`, `--nvfp4-a4-gateup-stationary` (fast command, with `--nvfp4-a4 experts`): the W4A4 down and gate/up GEMMs keep each token tile in shared memory and walk the expert's row tiles over it. Same output as without them.
 - `--gdn-state bf16`: the DeltaNet layers' recurrent states in BF16 between steps (computed in F32, rounded on store); half the state traffic of decode and verify steps. Output-moving. Not with tensor parallelism.
 - `--qsa-scores-mma`: the sparse-attention indexer's prompt-step scores on the tensor cores (F16 high and low parts). Output-moving (FP32-level).
+- `--qsa-index-keys fp8`: E4M3 copies (one F32 scale a key) of the sparse-attention indexer's pool keys, which its decode scores and (sm_80+) its prompt-step scores on the tensor cores read instead of the F16 keys: half the key bytes. Output-moving.

@@ -1667,7 +1667,7 @@ fn cpu_score_top_k_is_scores_then_top_k() {
     let pos = ctx.new_tensor(types::I32, &[ng]).as_input();
     let a = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true).as_output();
     let ta = top_k(&ctx, a, k).as_output();
-    let (rows_b, b, tb) = score_top_k_rows(&ctx, q, pooled, cells, w, vis, bias, k);
+    let (rows_b, b, tb) = score_top_k_rows(&ctx, q, pooled, cells, w, vis, bias, k, None);
     let (rows_b, tb) = (rows_b.as_output(), tb.as_output());
     let sa = select(&ctx, ta, a, pidx, tail, Some(pos)).as_output();
     let sb = select(&ctx, tb, b, pidx, tail, Some(pos)).as_output();

@@ -6,7 +6,9 @@
 //! (more than [`super::DECODE_TOKENS`] tokens) copies its selection rows to the host after the
 //! launch (a stream wait, so for measurements only) and prints one `qsa-sel` line of
 //! [`Overlap`]s; calls numbered in `keep` also go to `<prefix>-<call>.bin` (two I32s, the rows
-//! and the row length, then the rows as I32). A capture never holds the op while this is set.
+//! and the row length, then the rows as I32). With `kept-only` among the options (#1378) only the
+//! kept calls are copied and measured; the others print just their call number and rows, without
+//! the wait. A capture never holds the op while this is set.
 
 use std::sync::OnceLock;
 
@@ -18,6 +20,7 @@ mod tests;
 struct Config {
     prefix: String,
     keep: Vec<u64>,
+    kept_only: bool,
 }
 
 fn config() -> Option<&'static Config> {
@@ -28,15 +31,21 @@ fn config() -> Option<&'static Config> {
             let mut parts = v.split(',');
             let prefix = parts.next()?.to_string();
             let mut keep = Vec::new();
+            let mut kept_only = false;
             for p in parts {
                 match p.strip_prefix("keep=") {
                     Some(list) => {
                         keep.extend(list.split('.').filter_map(|x| x.parse::<u64>().ok()))
                     }
+                    None if p == "kept-only" => kept_only = true,
                     None => eprintln!("LEGION_DEBUG_QSA_SEL: ignored {p}"),
                 }
             }
-            Some(Config { prefix, keep })
+            Some(Config {
+                prefix,
+                keep,
+                kept_only,
+            })
         })
         .as_ref()
 }
@@ -251,6 +260,10 @@ mod cuda {
             return;
         };
         let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        if cfg.kept_only && !cfg.keep.contains(&call) {
+            eprintln!("qsa-sel call {call} rows {rows}");
+            return;
+        }
         let mut v = vec![0i32; rows * row];
         // SAFETY: the caller's; the stream is synchronized first.
         let e = unsafe {

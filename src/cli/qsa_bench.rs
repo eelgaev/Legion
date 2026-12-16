@@ -97,6 +97,15 @@ pub struct QsaBenchArgs {
     /// or compact (probe: the pool keys contiguous).
     #[arg(long, default_value = "scrambled")]
     scores_dec_layout: String,
+    /// With --scores-dec: also the op on FP8 copies of the keys (#1378, --qsa-index-keys fp8:
+    /// 128 E4M3 codes and one F32 scale a key), checked bit for bit against the CPU rule on the
+    /// same codes.
+    #[arg(long)]
+    scores_dec_fp8: bool,
+    /// With --score-topk: also both ways on FP8 copies of the keys (#1378, --qsa-index-keys fp8),
+    /// the FP8 scores then the top-k against the fused scores + top-k on the tensor cores.
+    #[arg(long)]
+    score_topk_fp8: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -131,6 +140,10 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             anyhow::ensure!(n >= 64, "--scores-dec {n}: at least 64 pools");
             for &ng in &args.scores_dec_tokens {
                 anyhow::ensure!((1..8).contains(&ng), "--scores-dec-tokens {ng}: 1 to 7");
+                let mut tpcs = vec![1, 0, ng as i32];
+                if args.scores_dec_fp8 {
+                    tpcs.push(-1);
+                }
                 let (chain, runs) = qsa_bench::scores_dec_ms(
                     &mut gpu,
                     n,
@@ -138,16 +151,29 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                     args.reps,
                     args.scores_dec_layers,
                     layout,
-                    &[1, 0, ng as i32],
+                    &tpcs,
                 );
                 // Effective bandwidth over the unique bytes: each listed key once (256), its cell
                 // and bias, and the writes. Layouts that take fewer tokens a CTA load a key once per
                 // CTA that sees it, so their real traffic is higher than this counts.
-                let gbs = |ms: f64| (n * (256 + 8 + 4 * ng)) as f64 / ms * 1e-6;
+                let gbs = |ms: f64, key: usize| (n * (key + 8 + 4 * ng)) as f64 / ms * 1e-6;
                 let mut line = format!(
                     "decode scores ({layout:?}): {n} pools x {ng} tokens: ggml chain {chain:.4} ms"
                 );
                 for r in &runs {
+                    if r.tpc == -1 {
+                        // Its own rounding: only the CPU rule on the same codes must match.
+                        line += &format!(
+                            ", fp8 keys {:.4} ms {:.0} GB/s unique ({} differ from the chain, {} \
+                             from the CPU rule on the codes)",
+                            r.ms,
+                            gbs(r.ms, 132),
+                            r.differ_chain,
+                            r.differ_cpu
+                        );
+                        differ += r.differ_cpu;
+                        continue;
+                    }
                     let name = match r.tpc {
                         0 => "auto".to_string(),
                         t => format!("{t} tok/CTA"),
@@ -155,7 +181,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                     line += &format!(
                         ", {name} {:.4} ms {:.0} GB/s unique ({}/{}/{} differ: chain/CPU/1 tok)",
                         r.ms,
-                        gbs(r.ms),
+                        gbs(r.ms, 256),
                         r.differ_chain,
                         r.differ_cpu,
                         r.differ_first
@@ -180,15 +206,25 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 (2048..=131_072).contains(&n),
                 "--score-topk {n}: 2048 to 131072 pools"
             );
-            for data in [
+            let keys: &[bool] = if args.score_topk_fp8 {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for (data, fp8) in [
                 ScoreTopkData::Plain,
                 ScoreTopkData::Ties,
                 ScoreTopkData::Cluster,
                 ScoreTopkData::Long,
-            ] {
-                let r = qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
+            ]
+            .into_iter()
+            .flat_map(|d| keys.iter().map(move |&f| (d, f)))
+            {
+                let r =
+                    qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps, fp8);
+                let ty = if fp8 { "fp8" } else { "f16" };
                 println!(
-                    "score top-k ({data:?}): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
+                    "score top-k ({data:?}, {ty} keys): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
                      scores + top-k {:.3} ms (top-k {:.3}), fused {:.3} ms (top-k {:.3}); \
                      with the select {:.3} / fused {:.3} ms; \
                      {} rows from the whole row, {:.0} candidates a row, {} rows with dead picks; \
@@ -237,7 +273,9 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                  {:.3} ms, exact in place {:.3} ms, mma {:.3} ms{}; bits: copy vs chain {} \
                  differ, in place vs copy {} differ, CPU vs CUDA {}; mma: {} entries differ, \
                  error max {:.2e} mean {:.2e} of the row's largest |score|, top-512 overlap \
-                 mean {:.5} min {:.4}, {} of {} rows the same picks",
+                 mean {:.5} min {:.4}, {} of {} rows the same picks; mma on FP8 keys {:.3} ms, \
+                 error max {:.2e} mean {:.2e}, top-512 overlap mean {:.5} min {:.4}, {} rows the \
+                 same",
                 args.tokens,
                 r.chain_ms,
                 r.copy_ms,
@@ -258,7 +296,13 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 r.overlap_mean,
                 r.overlap_min,
                 r.rows_same,
-                args.tokens
+                args.tokens,
+                r.fp8_ms,
+                r.fp8_max_rel,
+                r.fp8_mean_rel,
+                r.fp8_overlap_mean,
+                r.fp8_overlap_min,
+                r.fp8_rows_same
             );
             differ += r.copy_differ + r.in_place_differ + r.cpu_differ.unwrap_or(0);
         }
