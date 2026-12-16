@@ -607,6 +607,14 @@ impl Backend {
             // SAFETY: this backend is idle (&mut), so none of its kept graphs runs.
             let n = unsafe { super::co_init::co_init(&mut self.kept_state().co, kept)? };
             super::meta::count_reinit(t.elapsed());
+            if super::stage_graph::stats::logging() {
+                tracing::info!(
+                    serial = kept.serial(),
+                    tensors = n,
+                    us = t.elapsed().as_micros() as u64,
+                    "meta kept graph initialized again (--stage-graph-stats)"
+                );
+            }
             self.kept_state().reinits.0 += 1;
             self.kept_state().reinits.1 += n as u64;
             let epoch = self.kept_state().epoch;
