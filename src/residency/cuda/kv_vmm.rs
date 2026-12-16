@@ -450,10 +450,15 @@ pub struct Remapped {
 ///
 /// `upto` (#37): only the pieces that start below this many bytes of `t` are backed; the
 /// rest stay as they are (`usize::MAX`: every piece).
+///
+/// `floor` (#1399, `--reserve-vram`, with no fallback: `host_below` `None`): a new piece takes
+/// VRAM only while the device has its bytes and `floor` more free, else the remap fails (0:
+/// as before).
 pub fn kv_vmm_remap(
     t: Tensor<'_>,
     host_below: Option<usize>,
     upto: usize,
+    floor: usize,
 ) -> Result<Remapped, String> {
     let (b, at) = vmm_of(t).ok_or("not a --kv-vmm tensor")?;
     let end = at + t.nbytes().min(upto);
@@ -479,10 +484,10 @@ pub fn kv_vmm_remap(
         super::lent_pool::make_raw(device, need);
     }
     // Whether a piece of `n` bytes may take VRAM (always without a fallback or a reserve: it
-    // goes to host memory only once VRAM fails it).
-    let room = |n: usize| match host_below {
-        None | Some(0) => true,
-        Some(reserve) => free_vram(device).is_ok_and(|f| f >= n.saturating_add(reserve)),
+    // goes to host memory only once VRAM fails it). Without a fallback, `floor` stays free.
+    let room = |n: usize| match host_below.unwrap_or(floor) {
+        0 => true,
+        reserve => free_vram(device).is_ok_and(|f| f >= n.saturating_add(reserve)),
     };
     let mut out = Remapped::default();
     let mut done: Vec<HostPiece> = Vec::new();
@@ -499,7 +504,10 @@ pub fn kv_vmm_remap(
                     let vram = if room(n) {
                         b.back(i, true)
                     } else {
-                        Err(String::new())
+                        Err(format!(
+                            "no VRAM for the KV pools' tail beside --reserve-vram ({} MiB)",
+                            floor >> 20
+                        ))
                     };
                     match vram {
                         Ok(()) => out.vram += n,

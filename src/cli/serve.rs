@@ -1466,8 +1466,9 @@ struct EngineArgs {
     /// a desktop), a size such as 512M or 1G (default 0). Taken off each GPU's free memory
     /// before the KV pool, the expert cache and its lends are sized, apart from
     /// --compute-headroom. Ignored on a GPU that shares memory with the host (GB10), where
-    /// --uma-free-gib is that share. A --ctx-size that would need the reserve is refused.
-    /// Omitted, the load is as before; set, it can change where experts go.
+    /// --uma-free-gib is that share. A --ctx-size or --kv-cache-tokens that would need the
+    /// reserve is refused, and long prompts' lends never count it free. Omitted, the load is
+    /// as before; set, it can change where experts go.
     #[arg(long, value_name = "SIZE", value_parser = vram_size)]
     reserve_vram: Option<usize>,
     /// Model engine: prompts read at once, each in a recurrent-state slot of its own above the

@@ -485,6 +485,49 @@ fn reserve_vram_only_on_discrete_gpus() {
 }
 
 #[test]
+fn explicit_kv_pool_never_takes_the_reserve_vram() {
+    let gib = 1usize << 30;
+    // #1399: with --reserve-vram a given pool past the fit is refused, naming both.
+    assert_eq!(kv_explicit(200, Some(200), false, gib), Ok(200));
+    assert_eq!(kv_explicit(300, None, false, gib), Ok(300));
+    let e = kv_explicit(300, Some(200), false, gib).unwrap_err();
+    assert!(
+        e.contains(&format!("--kv-cache-tokens {}", 300 * KV_BLOCK)),
+        "{e}"
+    );
+    assert!(e.contains("--reserve-vram (1024 MiB)"), "{e}");
+    assert!(
+        e.contains(&format!("room for {} tokens", 200 * KV_BLOCK)),
+        "{e}"
+    );
+}
+
+#[test]
+fn reserve_most_ctx_counts_the_host_tier() {
+    // #1399: without a host tier the VRAM-only estimate, as before.
+    assert_eq!(reserve_most_ctx(100, 0, 0), 100 * KV_BLOCK);
+    assert_eq!(reserve_most_ctx(100, 0, 3), 100 * KV_BLOCK - 3);
+    // The host tier's blocks count with the fitting GPU blocks before the draft's tokens.
+    assert_eq!(reserve_most_ctx(100, 50, 3), 150 * KV_BLOCK - 3);
+    assert_eq!(reserve_most_ctx(0, 0, 3), 0);
+}
+
+#[test]
+fn lend_free_never_counts_the_reserve_vram() {
+    use crate::ggml::DeviceKind;
+    let gib = 1usize << 30;
+    // #1399: no reserve, as before.
+    assert_eq!(lend_free(8 * gib, gib, DeviceKind::Gpu, 0), 7 * gib);
+    assert_eq!(lend_free(8 * gib, gib, DeviceKind::Gpu, 2 * gib), 5 * gib);
+    // Only on discrete GPUs.
+    assert_eq!(
+        lend_free(8 * gib, gib, DeviceKind::IntegratedGpu, 2 * gib),
+        7 * gib
+    );
+    assert_eq!(lend_free(gib, gib, DeviceKind::Gpu, 2 * gib), 0);
+}
+
+#[test]
 fn reserve_vram_is_never_spent_by_the_context_floor() {
     // Without a reserve the floor raises a short pool as before; with one the load refuses.
     assert!(!reserve_spent(0, 100, 200));
@@ -830,11 +873,11 @@ mod stage_trim;
 
 #[test]
 fn explicit_kv_pool_respects_the_reserve_on_shared_memory() {
-    assert_eq!(kv_explicit(100, Some(200), true), Ok(100));
-    assert_eq!(kv_explicit(300, None, true), Ok(300));
+    assert_eq!(kv_explicit(100, Some(200), true, 0), Ok(100));
+    assert_eq!(kv_explicit(300, None, true, 0), Ok(300));
     // Discrete GPUs: the user's call.
-    assert_eq!(kv_explicit(300, Some(200), false), Ok(300));
-    let e = kv_explicit(300, Some(200), true).unwrap_err();
+    assert_eq!(kv_explicit(300, Some(200), false, 0), Ok(300));
+    let e = kv_explicit(300, Some(200), true, 0).unwrap_err();
     assert!(e.contains("room for"), "{e}");
     // The automatic path's hint no longer points at --kv-cache-tokens.
     assert!(

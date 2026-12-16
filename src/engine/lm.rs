@@ -966,18 +966,27 @@ pub(crate) fn auto_kv_want(max_seqs: usize, ctx_blocks: usize, cache: bool, shar
 
 /// A given KV pool (`--kv-cache-tokens`, `blocks`) against what fits next to the reserve
 /// (`fit`; `None`: no GPU). On a GPU sharing the host's memory a pool past the reserve is an
-/// error: the memory it takes is the OS's (#301). Elsewhere it is the user's call (a discrete
-/// GPU fails its allocation instead).
+/// error: the memory it takes is the OS's (#301). On discrete GPUs with `--reserve-vram`
+/// (`reserve`, bytes; #1399) too: the reserve wins over the given pool. Elsewhere it is the
+/// user's call (a discrete GPU fails its allocation instead).
 pub(crate) fn kv_explicit(
     blocks: usize,
     fit: Option<usize>,
     shared: bool,
+    reserve: usize,
 ) -> Result<usize, String> {
     match fit {
         Some(f) if shared && blocks > f => Err(format!(
             "--kv-cache-tokens {} does not fit next to the memory this GPU (it shares the host's \
              memory) keeps free for the OS and the prompt steps: room for {} tokens",
             blocks * KV_BLOCK,
+            f * KV_BLOCK
+        )),
+        Some(f) if reserve > 0 && blocks > f => Err(format!(
+            "--kv-cache-tokens {} does not fit beside --reserve-vram ({} MiB) and the compute \
+             headroom: room for {} tokens. Lower --kv-cache-tokens or --reserve-vram",
+            blocks * KV_BLOCK,
+            reserve >> 20,
             f * KV_BLOCK
         )),
         _ => Ok(blocks),
@@ -1081,6 +1090,25 @@ pub(crate) fn reserve_on(kind: crate::ggml::DeviceKind, reserve: usize) -> usize
 /// with a reserve the load refuses instead. Without one the floor stays as it was.
 pub(crate) fn reserve_spent(reserve: usize, fit: usize, need: usize) -> bool {
     reserve > 0 && fit < need
+}
+
+/// The largest context (tokens) that fits when [`reserve_spent`] refuses a load: the `fit`
+/// blocks in VRAM plus the host tier's `host_blocks`, less the draft's `spec_k` tokens. Without
+/// a host tier, the VRAM-only estimate.
+pub(crate) fn reserve_most_ctx(fit: usize, host_blocks: usize, spec_k: usize) -> usize {
+    (fit.saturating_add(host_blocks) * KV_BLOCK).saturating_sub(spec_k)
+}
+
+/// What a lend's step buffers may take on a device of `kind` with `free` bytes free now: less
+/// `keep` (scratch and margin) and `--reserve-vram` (`reserve`, on discrete GPUs only, #1399),
+/// which is not the lend's to take.
+pub(crate) fn lend_free(
+    free: usize,
+    keep: usize,
+    kind: crate::ggml::DeviceKind,
+    reserve: usize,
+) -> usize {
+    free.saturating_sub(keep.saturating_add(reserve_on(kind, reserve)))
 }
 
 /// Whether `--compute-headroom auto` measures this load's headroom ([`fit_auto_headroom`]):
@@ -6084,7 +6112,12 @@ impl LmEngine {
         let fit_full = fit.map(|f| f.1);
         let fit = fit.map(|f| f.0);
         let mut n_blocks = match cfg.kv_cache_tokens {
-            Some(t) => kv_explicit(t.div_ceil(KV_BLOCK), fit, shared).map_err(LoadError::Device)?,
+            // `--reserve-vram` wins over a given pool (#1399): the fit kept it free.
+            Some(t) => {
+                let reserve = if discrete { cfg.reserve_vram } else { 0 };
+                kv_explicit(t.div_ceil(KV_BLOCK), fit, shared, reserve)
+                    .map_err(LoadError::Device)?
+            }
             None => {
                 let want = auto_kv_want(max_seqs, seq_blocks, cache_split, shared);
                 fit.map_or(want, |f| want.min(f))
@@ -6149,7 +6182,7 @@ impl LmEngine {
                     cfg.ctx_size,
                     cfg.compute_headroom >> 20,
                     cfg.reserve_vram >> 20,
-                    (f * KV_BLOCK).saturating_sub(spec_k)
+                    reserve_most_ctx(f, host_blocks, spec_k)
                 )));
             }
             n_blocks = kv_floor(
@@ -6979,9 +7012,14 @@ impl LmEngine {
                     && (!long.is_empty() || (tier_whole && kv_tier));
                 if kv_vmm_all && plain {
                     let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
-                    if let Some((lend, bytes)) =
-                        kv_vmm::KvLend::at_load(&exec, &layout, keep, n_blocks, kv_tier)?
-                    {
+                    if let Some((lend, bytes)) = kv_vmm::KvLend::at_load(
+                        &exec,
+                        &layout,
+                        keep,
+                        n_blocks,
+                        kv_tier,
+                        cfg.reserve_vram,
+                    )? {
                         for (l, b) in long.iter_mut().zip(&bytes) {
                             *l += b;
                         }
@@ -7629,6 +7667,7 @@ impl LmEngine {
             long_past,
             long_cap: 0,
             long_reserve: 0,
+            reserve_vram: cfg.reserve_vram,
             kv_tier,
             kv_tail_used: Instant::now(),
             kv_use: kv_vmm::TierUse {
@@ -8171,6 +8210,9 @@ struct Worker {
     long_cap: usize,
     /// VRAM a KV tail mapped during the current lend leaves free for its step buffers.
     long_reserve: usize,
+    /// `--reserve-vram` (#1399): VRAM a lend's step buffers ([`Self::long_micro_cap`], the
+    /// host tier's passes) never count free on a discrete GPU.
+    reserve_vram: usize,
     /// The KV tail is lent with no flag for the bounded host tier ([`kv_vmm::tier_default`]).
     kv_tier: bool,
     /// When the tail was last mapped for, or held by, a decoding sequence
@@ -9665,7 +9707,7 @@ impl Worker {
         let Some(step) = self.tier_step else { return };
         let Some(d) = step.device else { return };
         let scratch = crate::model::core::LENT_SCRATCH;
-        let free = d.memory().0.saturating_sub(scratch);
+        let free = lend_free(d.memory().0, scratch, d.kind(), self.reserve_vram);
         let lend = self.kv_lend.as_ref();
         let unmapped = lend.map_or(0, kv_vmm::KvLend::unmapped_vram);
         self.tier_cap =
@@ -9781,7 +9823,7 @@ impl Worker {
                 continue;
             };
             let keep = crate::model::core::LENT_SCRATCH + LENT_MICRO_MARGIN;
-            let free = (d.memory().0 + extra(d)).saturating_sub(keep);
+            let free = lend_free(d.memory().0 + extra(d), keep, d.kind(), self.reserve_vram);
             let fits = (free as u128 * micro as u128 / bytes as u128) as usize;
             cap = cap.min(fits / KV_BLOCK * KV_BLOCK);
         }

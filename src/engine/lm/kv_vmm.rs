@@ -97,6 +97,27 @@ pub(super) struct KvLend {
     /// Per stage: its GPU's CUDA index, the bytes its whole tail takes, and those mapped in
     /// VRAM now.
     stages: Vec<(Option<usize>, usize, usize)>,
+    /// Per stage: `--reserve-vram` on its GPU (discrete GPUs only, else 0; #1399), which a
+    /// grow never maps the tail into ([`grow_bounds`]).
+    vram_reserve: Vec<usize>,
+}
+
+/// How a grow of the KV pools' tail on a stage maps its pieces (#1399): `(host_below, floor)`
+/// for [`remap`]. Where the GPUs can map host memory (`host_ok`), a piece takes VRAM only while
+/// the step buffers' `step_reserve` and the stage's `--reserve-vram` (`vram_reserve`) stay free,
+/// else it goes to host memory (`Some(0)`, both 0: VRAM until it fails, as before). Elsewhere
+/// there is no fallback: a piece that would take the reserve fails the grow instead (`floor`;
+/// 0: as before).
+pub(super) fn grow_bounds(
+    host_ok: bool,
+    step_reserve: usize,
+    vram_reserve: usize,
+) -> (Option<usize>, usize) {
+    if host_ok {
+        (Some(step_reserve.saturating_add(vram_reserve)), 0)
+    } else {
+        (None, vram_reserve)
+    }
 }
 
 /// Blocks below which every cache tensor of `tails` has memory once each one's pieces that
@@ -335,6 +356,7 @@ impl KvLend {
         keep: usize,
         n_blocks: usize,
         partial: bool,
+        reserve_vram: usize,
     ) -> Result<Option<(Self, Vec<usize>)>, LoadError> {
         if keep >= n_blocks {
             return Ok(None);
@@ -351,6 +373,9 @@ impl KvLend {
             partial,
             mapped: n_blocks,
             stages: Vec::new(),
+            vram_reserve: (layout.stages.iter())
+                .map(|(d, _)| d.map_or(0, |d| super::reserve_on(d.kind(), reserve_vram)))
+                .collect(),
         };
         let (bytes, tails) = lend
             .unmap(exec, None)
@@ -477,7 +502,9 @@ impl KvLend {
     /// instead of failing the request; the blocks keep their address either way). No step
     /// may have been built over the blocks without memory yet. `reserve`: VRAM a piece must
     /// leave free to be mapped there rather than in host memory (a lent cache's long prompt
-    /// step buffers); 0 maps as before wherever VRAM is not out.
+    /// step buffers); 0 maps as before wherever VRAM is not out. `--reserve-vram` stays free
+    /// beside it on discrete GPUs, or fails the grow where the GPUs cannot map host memory
+    /// (#1399, [`grow_bounds`]).
     ///
     /// `blocks` (`partial`, #37): only the pieces that start below block `blocks` are mapped
     /// (those mapped before stay); [`Self::mapped`] is then the first block some tensor has
@@ -494,15 +521,16 @@ impl KvLend {
             self.n_blocks
         };
         let (mut bytes, mut restored, mut host) = (0, 0, 0);
-        let fallback = self.host_ok.then_some(reserve);
         for (s, tensors) in exec.kv_block_tensors().into_iter().enumerate() {
+            let vram_reserve = self.vram_reserve.get(s).copied().unwrap_or(0);
+            let (fallback, floor) = grow_bounds(self.host_ok, reserve, vram_reserve);
             for t in tensors {
                 let upto = if blocks >= self.n_blocks {
                     usize::MAX
                 } else {
                     blocks * KV_BLOCK * t.nb()[1]
                 };
-                let (b, r, h) = remap(t, fallback, upto)?;
+                let (b, r, h) = remap(t, fallback, upto, floor)?;
                 bytes += b;
                 restored += r;
                 host += h;
@@ -564,8 +592,9 @@ fn remap(
     t: crate::ggml::Tensor<'_>,
     host_below: Option<usize>,
     upto: usize,
+    floor: usize,
 ) -> Result<(usize, usize, usize), String> {
-    let r = crate::residency::cuda::kv_vmm_remap(t, host_below, upto)?;
+    let r = crate::residency::cuda::kv_vmm_remap(t, host_below, upto, floor)?;
     Ok((r.vram, r.restored, r.host))
 }
 
@@ -573,6 +602,7 @@ fn remap(
 fn remap(
     _: crate::ggml::Tensor<'_>,
     _: Option<usize>,
+    _: usize,
     _: usize,
 ) -> Result<(usize, usize, usize), String> {
     Ok((0, 0, 0))

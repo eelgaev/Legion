@@ -373,3 +373,14 @@ fn the_default_host_budget_is_an_eighth_of_available_memory_at_most_the_tail() {
     // Unreadable meminfo (0): nothing.
     assert_eq!(default_host_budget(3 * gib, 0), 0);
 }
+
+/// #1399: a grow keeps `--reserve-vram` free. With host memory to fall back on it joins the
+/// step buffers' reserve; without, it is the floor that fails the grow. Both 0: as before.
+#[test]
+fn grow_never_maps_into_the_reserve_vram() {
+    assert_eq!(grow_bounds(true, 0, 0), (Some(0), 0));
+    assert_eq!(grow_bounds(true, 5 * MIB, 0), (Some(5 * MIB), 0));
+    assert_eq!(grow_bounds(true, 5 * MIB, 3 * MIB), (Some(8 * MIB), 0));
+    assert_eq!(grow_bounds(false, 5 * MIB, 0), (None, 0));
+    assert_eq!(grow_bounds(false, 5 * MIB, 3 * MIB), (None, 3 * MIB));
+}
