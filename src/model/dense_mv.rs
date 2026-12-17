@@ -380,7 +380,7 @@ pub fn takes_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
 /// [`WIDE_CHAIN_BITWISE`] was matched against: `GGML_CUDA_CUBLAS_COMPUTE_TYPE` unset, `auto` or
 /// `bf16` (read once). Set to F32 or F16, cuBLAS's bits differ from the chain's, so its shapes
 /// stay on cuBLAS.
-fn cublas_computes_bf16() -> bool {
+pub(crate) fn cublas_computes_bf16() -> bool {
     static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *BF16.get_or_init(|| {
         cublas_type_bf16(

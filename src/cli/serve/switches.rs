@@ -463,6 +463,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// moves the output (other bits than cuBLAS's).
     #[arg(long, help_heading = HEADING)]
     legion_router: bool,
+    /// Run Qwen4-35B-A3B's DeltaNet `in_proj_qkv` and attention query/key/value BF16 matmuls of a
+    /// prompt step bigger than the prompt-step grid's cell (qwen4exp's 16K steps on a 4K grid) as
+    /// one cuBLAS GEMM per cell, as ggml-cuda would run a step of the cell's size, instead of one
+    /// GEMM over the whole step. By default (a GB10, where cuBLAS runs these shapes on the same
+    /// kernel either way, so the bits are the same) it takes the cells: the big GEMM is slower
+    /// per token there (#1375). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_dense_cells: bool,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
     /// step that leaves its n-gram rows to its compute: issue the rows' reads only when the
     /// step writes them, after its first layers are launched. By default the step's input fill
@@ -1920,6 +1928,7 @@ impl SwitchArgs {
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),
+            dense_cells: self.no_dense_cells.then_some(false),
             ple_early_reads: self.no_ple_early_reads.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),

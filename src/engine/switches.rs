@@ -170,6 +170,9 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// Listed dense BF16 prompt matmuls once per grid cell
+    /// ([`crate::model::core::set_dense_cells`]).
+    pub dense_cells: Option<bool>,
     /// Late n-gram rows' reads issued by the step's fill
     /// ([`crate::model::qwen4::set_ple_early_reads`]).
     pub ple_early_reads: Option<bool>,
@@ -772,6 +775,7 @@ impl Switches {
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        set(self.dense_cells, core::set_dense_cells);
         set(
             self.ple_early_reads,
             crate::model::qwen4::set_ple_early_reads,

@@ -474,6 +474,13 @@ impl Linear {
             // BF16 weights in prompt steps on an H100/H200/GH200, opt-in (--hopper-gemm,
             // untested on hardware): the wgmma GEMM instead of cuBLAS (#1215).
             crate::model::wgmma_gemm::mul_mat_bf16(ctx, w, x)
+        } else if super::dense_cells::takes(w, x) {
+            // Listed BF16 weights in prompt steps bigger than the grid's cell on a GB10: the
+            // same cuBLAS GEMM once per cell, faster there and the same bits (#1375). It reads
+            // the BF16 cast ggml-cuda would make (the same rounding), shared with the step's
+            // other matmuls of `x`.
+            let xb = ctx.cast_shared(x, types::BF16);
+            super::dense_cells::mul_mat(ctx, w, xb, super::router_cells::cell())
         } else {
             let x = bf16_cast_joined(ctx, w, x).unwrap_or(x);
             let res = ctx.mul_mat(w, x);

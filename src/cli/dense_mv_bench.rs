@@ -29,6 +29,12 @@ pub struct DenseMvBenchArgs {
     /// shape and step (how cuBLAS's kernel sums).
     #[arg(long, conflicts_with = "check")]
     wide_probe: bool,
+    /// Prompt-sized steps (#1375): each group's first weight as ggml's `mul_mat` (one cuBLAS
+    /// GEMM) against the dense-cells op, one GEMM per this many tokens (the grid's cell), on
+    /// BF16 activations: the bits of every output and the time of each, for `--tokens` above
+    /// the cell.
+    #[arg(long, conflicts_with_all = ["check", "wide_probe"])]
+    cells: Option<usize>,
 }
 
 pub fn run(args: DenseMvBenchArgs) -> anyhow::Result<()> {
@@ -40,6 +46,32 @@ pub fn run(args: DenseMvBenchArgs) -> anyhow::Result<()> {
     };
     if !args.groups.is_empty() {
         cfg.groups = args.groups;
+    }
+    if let Some(cell) = args.cells {
+        let shapes: Vec<(usize, usize)> = cfg.groups.iter().map(|g| (g.k, g.ms[0])).collect();
+        let rows = legion::model::core::dense_cells::bench::run(
+            &mut gpu, &shapes, &cfg.toks, cell, cfg.rounds,
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!(
+            "{:<12} {:>6} {:>10} {:>10} {:>10} {:>7} {:>8} {:>8}",
+            "shape", "tokens", "differing", "whole µs", "cells µs", "ratio", "TF whole", "TF cells"
+        );
+        for r in &rows {
+            let flop = 2.0 * (r.k * r.m * r.n_tok) as f64;
+            println!(
+                "{:<12} {:>6} {:>10} {:>10.1} {:>10.1} {:>7.3} {:>8.1} {:>8.1}",
+                format!("{}:{}", r.k, r.m),
+                r.n_tok,
+                r.differing,
+                r.whole_secs * 1e6,
+                r.cells_secs * 1e6,
+                r.cells_secs / r.whole_secs,
+                flop / r.whole_secs / 1e12,
+                flop / r.cells_secs / 1e12,
+            );
+        }
+        return Ok(());
     }
     if args.wide_probe {
         println!(

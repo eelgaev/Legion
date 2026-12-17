@@ -90,6 +90,7 @@ fn flags_set_their_switches() {
         "--no-router-join",
         "--no-router-bf16",
         "--legion-router",
+        "--no-dense-cells",
         "--no-ple-early-reads",
         "--nvfp4-mmvq-glu",
         "--fp8-small-batch-gemv",
@@ -336,6 +337,7 @@ fn flags_set_their_switches() {
             router_join: Some(false),
             router_bf16: Some(false),
             legion_router: Some(true),
+            dense_cells: Some(false),
             ple_early_reads: Some(false),
             nvfp4_mmvq_glu: Some(true),
             fp8_small_batch_gemv: Some(true),
@@ -916,6 +918,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-router-join",
         "--no-router-bf16",
         "--legion-router",
+        "--no-dense-cells",
         "--no-ple-early-reads",
         "--nvfp4-mmvq-glu",
         "--q8-group",
@@ -1178,4 +1181,10 @@ fn qsa_attn_pass_is_the_default_unless_given() {
         32768,
         "the --help text states 32768"
     );
+}
+
+#[test]
+fn dense_cells_on_unless_turned_off() {
+    assert_eq!(switches(&[]).dense_cells, None);
+    assert_eq!(switches(&["--no-dense-cells"]).dense_cells, Some(false));
 }
