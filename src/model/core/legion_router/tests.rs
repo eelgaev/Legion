@@ -307,12 +307,31 @@ fn cuda_speed_next_to_cublas() {
     }
 }
 
+/// The router GPU tests that force a tile shape (process-wide), one at a time; the shape goes
+/// back to the launch's own pick when the guard drops, also on a panic.
+#[cfg(feature = "cuda")]
+struct ShapeGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(feature = "cuda")]
+impl Drop for ShapeGuard {
+    fn drop(&mut self) {
+        force_shape(0);
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn shape_guard() -> ShapeGuard {
+    static SHAPE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ShapeGuard(SHAPE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Every tile shape gives a token's logits the same bits, in steps of every size (Qwen4-35B-A3B's
 /// 2048 x 256 router, whose 4,096-token steps take 64 x 64 tiles on a GB10; #1392).
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_tiles_keep_the_bits() {
+    let _shape = shape_guard();
     let mut gpu = gpu();
     if !device_supported() {
         return;
@@ -346,6 +365,7 @@ fn cuda_tiles_keep_the_bits() {
 #[test]
 #[ignore = "needs a GPU; prints timings"]
 fn cuda_speed_small_router() {
+    let _shape = shape_guard();
     let mut gpu = gpu();
     if !device_supported() {
         return;

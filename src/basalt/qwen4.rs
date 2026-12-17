@@ -667,6 +667,21 @@ fn hc_codes(
     if !hc_pack8::takes_name(name) || !cols.is_multiple_of(16) {
         return Ok(false);
     }
+    // The kernels rebuild `code · scale` in F32 with subnormals flushed (fast math), where the
+    // BF16 copy keeps them: a matrix with a scale small enough for a product to be subnormal
+    // (below 2^-117, as the smallest E4M3 code is 2^-9) stays on the BF16 copy.
+    let tiny = pack
+        .read_at(scales, 2 * rows)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|b| {
+            let s = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16).abs();
+            s != 0.0 && s < (-117f32).exp2()
+        });
+    if tiny {
+        return Ok(false);
+    }
     let (codes_name, scale_name) = hc_pack8::names(name);
     t.range(&codes_name, types::I8, vec![cols, rows], codes, rows * cols)?;
     let p = pack.clone();

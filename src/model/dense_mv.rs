@@ -664,6 +664,18 @@ pub fn mul_mat_w8<'a>(
     x: Tensor<'a>,
     act: Option<f32>,
 ) -> Tensor<'a> {
+    // The rows the op reads lie in its operands: `k` codes a row, one scale a row.
+    assert!(
+        codes.ty() == types::I8
+            && codes.is_contiguous()
+            && codes.ne()[0] == x.ne()[0]
+            && scale.ty() == types::F32
+            && scale.elements() as i64 >= codes.ne()[1],
+        "dense_mv w8: codes {:?} / scale {:?} for x {:?}",
+        codes.ne(),
+        scale.ne(),
+        x.ne()
+    );
     let mut params = [0i32; ACT_PARAM + 2];
     if let Some(s) = act {
         params[ACT_PARAM] = 1;

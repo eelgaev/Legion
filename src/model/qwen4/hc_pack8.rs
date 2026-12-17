@@ -51,9 +51,10 @@ pub const HC: i64 = 4;
 /// each thread of `mul_mat_vec_f` one pair (the up kernel's replay holds one).
 pub const MAX_RANK: i64 = 512;
 
-/// Most values a down row may have: four rows' codes fit the down kernel's shared memory at
-/// 12,288, one row's at 49,152 (`DOWN_SMEM` in `src/cuda/hc_pack8.cu`).
-pub const MAX_K: i64 = 48 * 1024;
+/// Most values a down row may have: one row's codes and its 32 warp sums (128 bytes) fit the
+/// down kernel's 48 KiB of shared memory (`DOWN_SMEM` in `src/cuda/hc_pack8.cu`; four rows'
+/// fit up to 12,160 values, two rows' up to 24,448, and the kernel picks the most that fit).
+pub const MAX_K: i64 = 48 * 1024 - 128;
 
 static ON: AtomicBool = AtomicBool::new(true);
 
@@ -137,8 +138,9 @@ fn scales(t: Tensor<'_>, rows: i64, host: bool) -> bool {
 /// Whether [`mix`] takes the mixer with the down rows `down` (codes `[hc · e, rank]` and row
 /// scales), the up rows `up` (codes `[rank, hc · e]` and row scales) and the normed streams `xn`
 /// (one F32 column of `hc · e` values): the op on ([`set_on`]), CUDA, [`HC`] streams, rows of
-/// whole 16-byte chunks up to [`MAX_K`], an even rank up to [`MAX_RANK`]; and the inject
-/// weights `inject` if given ([`inject_fits`]).
+/// whole 16-byte chunks up to [`MAX_K`], an even rank up to [`MAX_RANK`], Legion's mixer chain
+/// and gated mix not switched off for comparisons; and the inject weights `inject` if given
+/// ([`inject_fits`]).
 pub fn fits(
     down: (Tensor<'_>, Tensor<'_>),
     up: (Tensor<'_>, Tensor<'_>),
@@ -148,6 +150,10 @@ pub fn fits(
 ) -> bool {
     cfg!(feature = "cuda")
         && ON.load(Ordering::Relaxed)
+        // `--hc-chain-ggml` / `--hc-pre-ggml` (comparisons): ggml's elementwise ops and gated
+        // mix, which this op would replace.
+        && super::hc_chain::on()
+        && super::hc_mix16::pre_on()
         && shape_fits(down, up, xn, hc, false)
         && inject.is_none_or(|w| inject_fits(w, xn.ne()[0], hc, false))
 }
