@@ -9114,9 +9114,17 @@ impl Worker {
                 0
             },
             if slots {
-                self.free_kv_slots
-                    .pop()
-                    .expect("a free KV slot per admitted sequence")
+                // The lowest free slot too: a step's graph reads its sequences' slots in place,
+                // so their slots are part of its shape (#1361). Freed slots taken last-in
+                // first-out gave every burst of requests a new order of slots and with it new
+                // verify, draft and decode graphs on a meta device (~20 ms of host time each,
+                // the GPUs idle); lowest first, a burst finds the slots, and the graphs, of
+                // the one before. Where a sequence's keys live never changes its outputs.
+                let i = (0..self.free_kv_slots.len())
+                    .min_by_key(|&i| self.free_kv_slots[i])
+                    .expect("a free KV slot per admitted sequence");
+                // In order: the backing's trims take the least recently freed first.
+                self.free_kv_slots.remove(i)
             } else {
                 0
             },
@@ -10158,9 +10166,17 @@ impl Worker {
                     .is_some_and(|n| prefilling.iter().any(|s| images(s) >= n)));
         // A restore's refill maps the slot VRAM a lend builds its staging on; a lend that
         // stops that thread at a layer boundary stages against a mix it cannot map
-        // (`refill_in_flight`). The prompt runs unstaged meanwhile - as when the cache cannot
-        // lend at all - and the next step's lend finds a settled cache.
-        let refilling = (long || short) && !self.lent && self.exec.expert_refill_in_flight();
+        // (`refill_in_flight`). A short prompt runs unstaged meanwhile - as when the cache
+        // cannot lend at all - and the next step's lend finds a settled cache. A long prompt
+        // (#1369) lends now and lets the refill finish first: its first step can take the
+        // whole prompt (up to `pipeline_prompt` tokens), so deferred, every step of a prompt
+        // right after another long one ran unstaged (~3.3K tokens on 2 V100s: 3.8 s, 0.9 s
+        // lent).
+        let in_flight = (long || short) && !self.lent && self.exec.expert_refill_in_flight();
+        if in_flight && long {
+            self.exec.set_lend_finishes_refill();
+        }
+        let refilling = in_flight && !long;
         if refilling {
             tracing::debug!("expert cache: a lend waits for the restore's slot refill");
         }
