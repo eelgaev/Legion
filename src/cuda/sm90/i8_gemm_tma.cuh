@@ -79,7 +79,9 @@ __device__ __forceinline__ void mb_expect(unsigned long long * b, unsigned bytes
 
 __device__ __forceinline__ void tma2d(void * dst, const void * map, int k, int row, unsigned long long * bar) {
     asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], "
+        // The `.shared::cluster` destination (PTX ISA 8.0, as `tma.cuh`'s `tma_2d`): still this
+        // CTA's shared memory; `.shared::cta` would need PTX ISA 8.6.
+        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], "
         "[%4];" ::"r"(su(dst)),
         "l"(map), "r"(k), "r"(row), "r"(su(bar))
         : "memory");

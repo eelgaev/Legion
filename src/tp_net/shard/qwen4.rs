@@ -330,6 +330,17 @@ pub fn copy_of(name: &str) -> Option<(String, bool)> {
     crate::hf::dense_fp8::takes(&weight).then_some((weight, scales))
 }
 
+/// A Basalt pack's native int8 projection (#1392): the weight whose F32 row scales the tensor
+/// `name` (`<base>.scale`) are, where `<base>.weight` is stored as I8 (`is_i8`); `None` for
+/// every other tensor (the `--dense-fp8` copies' `.fp8.scale` go by [`copy_of`]).
+pub fn native_scale_of(name: &str, is_i8: impl Fn(&str) -> bool) -> Option<String> {
+    if copy_of(name).is_some() {
+        return None;
+    }
+    let weight = format!("{}.weight", name.strip_suffix(".scale")?);
+    is_i8(&weight).then_some(weight)
+}
+
 /// How the `--dense-fp8` copy of a weight this rank cuts as `weight` is cut (#1183). Its codes
 /// (I8, the weight's shape) as the weight: the same rows or columns. Its row scales (F32, one
 /// per output row): the same rows where the weight's output rows are cut, so each rank's rows
@@ -484,6 +495,12 @@ pub fn view_with(
         .filter(|t| crate::hf::dense_fp8::takes(&t.name))
         .map(|t| (t.name.clone(), t.clone()))
         .collect();
+    // A Basalt pack's native int8 weights, which their `.scale` row scales are cut by (#1392).
+    let i8_weights: HashMap<String, TensorInfo> = tensors
+        .iter()
+        .filter(|t| t.ggml_type == ggml::types::I8 && t.name.ends_with(".weight"))
+        .map(|t| (t.name.clone(), t.clone()))
+        .collect();
     let paths: Vec<PathBuf> = gguf.shard_paths().map(|p| p.to_path_buf()).collect();
     let mut out = Vec::with_capacity(tensors.len());
     let mut recipes = HashMap::new();
@@ -503,7 +520,21 @@ pub fn view_with(
             (None, Some((weight, scales))) => {
                 copy_cut(&d, &t, copied.get(&weight), scales, &down, n, rank)?
             }
-            (None, None) => piece(&d, &t, &down, n, rank)?,
+            // A Basalt pack's native int8 row scales (#1392): cut with their weight's rows,
+            // whole where its columns are cut ([`copy_piece`]'s rule for row scales).
+            (None, None) => match native_scale_of(&t.name, |w| i8_weights.contains_key(w)) {
+                Some(weight) => {
+                    let w = &i8_weights[&weight];
+                    if t.shape.len() != 1 || w.shape.get(1) != t.shape.first() {
+                        return Err(format!(
+                            "{}: shape {:?} is not the row scales of {} {:?}",
+                            t.name, t.shape, w.name, w.shape
+                        ));
+                    }
+                    copy_piece(piece(&d, w, &down, n, rank)?, true)?
+                }
+                None => piece(&d, &t, &down, n, rank)?,
+            },
         };
         let recipe = gguf.recipe(&t.name);
         let mut s = t.clone();
