@@ -21,7 +21,8 @@ fn fits_shape_takes_the_prompt_steps() {
     assert!(!fits_shape(q8, x(2048, 1, 128), ids(128)));
     assert!(!fits_shape(down, x(512, 3, 128), ids(128)));
     assert!(!fits_shape(gate, x(2048, 1, 1025), ids(1025)));
-    // Off by default.
+    // On by default (#1369), but only for a V100's tensors: these have no device.
+    assert!(on());
     assert!(!usable(gate, x(2048, 1, 128), ids(128)));
 }
 

@@ -122,6 +122,21 @@ async fn models_without_v1_needs_the_key_too() {
 }
 
 #[tokio::test]
+async fn props_and_slots_need_the_key_like_models() {
+    for uri in ["/props", "/slots", "/v1/models/mock"] {
+        let (status, v) = json_to(
+            app_with_keys(&["sk-secret"]),
+            Request::get(uri).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_openai_unauthorized(status, &v);
+        let req = bearer(Request::get(uri).body(Body::empty()).unwrap(), "sk-secret");
+        let (status, v) = json_to(app_with_keys(&["sk-secret"]), req).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {v}");
+    }
+}
+
+#[tokio::test]
 async fn missing_key_is_401_in_anthropic_shape() {
     let (status, v) = json_to(
         app_with_keys(&["sk-secret"]),

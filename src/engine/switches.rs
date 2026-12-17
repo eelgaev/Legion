@@ -32,6 +32,12 @@ pub struct Switches {
     /// That kernel's gated-norm forms copying a chunk's z rows one chunk ahead
     /// ([`crate::model::core::set_gdn_ahead`]).
     pub gdn_ahead: Option<bool>,
+    /// A gated DeltaNet layer's conv folded into that kernel
+    /// ([`crate::model::core::set_gdn_conv_fold`]).
+    pub gdn_conv_fold: Option<bool>,
+    /// That folded kernel split into producers and consumers
+    /// ([`crate::model::core::set_gdn_pipe`]).
+    pub gdn_pipe: Option<bool>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -47,6 +53,9 @@ pub struct Switches {
     /// Gated DeltaNet replaying verify steps skipping their padding rows
     /// ([`crate::model::core::set_gdn_pad_skip`]).
     pub gdn_pad_skip: Option<bool>,
+    /// Gated DeltaNet layers' delta-rule states in BF16 instead of F32
+    /// ([`crate::model::core::set_gdn_state_bf16`], #1375).
+    pub gdn_state_bf16: Option<bool>,
     /// Gated DeltaNet replay commits as one graph for every slot
     /// ([`crate::model::core::set_commit_slots`]).
     pub gdn_commit_slots: Option<bool>,
@@ -351,6 +360,9 @@ pub struct Switches {
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
+    /// qwen4exp's GB10 prompt kernel with q and / or p as one F16 value
+    /// ([`crate::model::qwen4::qsa_attn::set_attn_half`]).
+    pub qsa_attn_half: Option<crate::model::qwen4::QsaAttnHalf>,
     /// qwen4exp's indexer early exit: steps whose tokens see at most its budget of pools select
     /// them all unscored ([`crate::model::qwen4::qsa_attn::set_pick_all`]).
     pub qsa_pick_all: Option<bool>,
@@ -524,6 +536,14 @@ pub struct Switches {
     /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
     /// off by default, `--meta-co-init`).
     pub meta_co_init: Option<bool>,
+    /// Gemma 4's greedy picks on a meta device as Legion's split argmax
+    /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; on for Gemma 4 when not given,
+    /// [`crate::model::gemma4::meta_ops::default_on`], `--meta-argmax` / `--no-meta-argmax`).
+    pub meta_argmax: Option<bool>,
+    /// Gemma 4's post norms with their residual add on a meta device as one Legion kernel
+    /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
+    /// `--meta-norm-add` / `--no-meta-norm-add`).
+    pub meta_norm_add: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -621,6 +641,9 @@ pub struct Switches {
     /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
     /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
     pub mtp_take_in_now: Option<bool>,
+    /// A prompt's earlier chunks go into the MTP head after its first token
+    /// ([`crate::engine::lm::set_mtp_take_in_later`]; on by default on an integrated GPU).
+    pub mtp_take_in_later: Option<bool>,
     /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
     /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
     pub mtp_in_ggml: Option<bool>,
@@ -664,11 +687,14 @@ impl Switches {
         set(self.gdn_mma, core::set_gdn_mma);
         set(self.gdn_staged, core::set_gdn_staged);
         set(self.gdn_ahead, core::set_gdn_ahead);
+        set(self.gdn_conv_fold, core::set_gdn_conv_fold);
+        set(self.gdn_pipe, core::set_gdn_pipe);
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);
         set(self.gdn_replay_few, core::set_gdn_replay_few);
         set(self.gdn_pad_skip, core::set_gdn_pad_skip);
+        set(self.gdn_state_bf16, core::set_gdn_state_bf16);
         set(self.gdn_commit_slots, core::set_commit_slots);
         set(self.gdn_commit_in_verify, core::set_commit_in_verify);
         if self.gdn_state_defer.is_some() {
@@ -725,6 +751,14 @@ impl Switches {
             crate::model::cluster_select::set_cluster_select,
         );
         set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
+        set(
+            self.meta_argmax,
+            crate::model::gemma4::meta_ops::set_meta_argmax,
+        );
+        set(
+            self.meta_norm_add,
+            crate::model::gemma4::meta_ops::set_meta_norm_add,
+        );
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
         set(self.dense_mv_split, crate::model::dense_mv::set_split);
@@ -903,6 +937,9 @@ impl Switches {
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
+        if let Some(h) = self.qsa_attn_half {
+            qsa_attn::set_attn_half(h);
+        }
         if let Some(n) = self.qsa_attn_pass {
             qsa_attn::set_pass_positions(n);
         }
@@ -1029,6 +1066,9 @@ impl Switches {
         }
         if let Some(on) = self.mtp_take_in_now {
             crate::engine::lm::set_mtp_take_in_now(on);
+        }
+        if let Some(on) = self.mtp_take_in_later {
+            crate::engine::lm::set_mtp_take_in_later(on);
         }
         if let Some(on) = self.mtp_in_ggml {
             crate::model::qwen4::mtp_in::set_ggml_chain(on);

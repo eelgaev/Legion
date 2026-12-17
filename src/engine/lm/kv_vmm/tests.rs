@@ -373,3 +373,61 @@ fn the_default_host_budget_is_an_eighth_of_available_memory_at_most_the_tail() {
     // Unreadable meminfo (0): nothing.
     assert_eq!(default_host_budget(3 * gib, 0), 0);
 }
+
+/// #1399: a grow keeps `--keep-vram-free` free. With host memory to fall back on it joins the
+/// step buffers' reserve; without, it is the floor that fails the grow. Both 0: as before.
+#[test]
+fn grow_never_maps_into_the_keep_vram_free() {
+    assert_eq!(grow_bounds(true, 0, 0), (Some(0), 0));
+    assert_eq!(grow_bounds(true, 5 * MIB, 0), (Some(5 * MIB), 0));
+    assert_eq!(grow_bounds(true, 5 * MIB, 3 * MIB), (Some(8 * MIB), 0));
+    assert_eq!(grow_bounds(false, 5 * MIB, 0), (None, 0));
+    assert_eq!(grow_bounds(false, 5 * MIB, 3 * MIB), (None, 3 * MIB));
+}
+
+/// #1399: a grow with no host fallback checks `--keep-vram-free` for all of it up front.
+#[test]
+fn floor_short_names_the_device_that_cannot_keep_its_reserve() {
+    let free = |d: usize| Some(if d == 0 { 10 * MIB } else { 4 * MIB });
+    // Fits beside the reserve on both.
+    assert_eq!(
+        floor_short(&[(0, 6 * MIB, 4 * MIB), (1, MIB, 3 * MIB)], free),
+        None
+    );
+    // Device 1 would map into its reserve.
+    assert_eq!(
+        floor_short(&[(0, 6 * MIB, 4 * MIB), (1, 2 * MIB, 3 * MIB)], free),
+        Some((1, 2 * MIB, 4 * MIB))
+    );
+    // No reserve, or nothing to map: never refused here.
+    assert_eq!(
+        floor_short(&[(1, 8 * MIB, 0), (0, 0, 20 * MIB)], free),
+        None
+    );
+    // Unknown free VRAM counts as none.
+    assert_eq!(floor_short(&[(2, MIB, MIB)], |_| None), Some((2, MIB, 0)));
+}
+
+/// #1399: a grow whose third tensor fails takes back what the first two mapped new, the
+/// latest first; one that maps every tensor keeps it all and undoes nothing.
+#[test]
+fn remap_all_undoes_a_failed_grow() {
+    use std::cell::RefCell;
+    let undone = RefCell::new(Vec::new());
+    let map = |fail: usize| {
+        move |i: usize| {
+            if i == fail {
+                Err(format!("tensor {i}"))
+            } else {
+                Ok((i * 10, vec![i]))
+            }
+        }
+    };
+    let undo = |i: usize, fresh: &Vec<usize>| undone.borrow_mut().push((i, fresh.clone()));
+    let e = remap_all(&[0, 1, 2, 3], map(2), undo).unwrap_err();
+    assert_eq!(e, "tensor 2");
+    assert_eq!(*undone.borrow(), vec![(1, vec![1]), (0, vec![0])]);
+    undone.borrow_mut().clear();
+    assert_eq!(remap_all(&[0, 1, 2], map(9), undo), Ok(vec![0, 10, 20]));
+    assert!(undone.borrow().is_empty());
+}

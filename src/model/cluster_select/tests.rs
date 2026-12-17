@@ -727,3 +727,19 @@ fn cuda_refused_clusters_use_bitwise_fallbacks() {
     let want: Vec<i32> = values.chunks(n).map(ggml_cuda_argmax).collect();
     assert_eq!(out.to_i32(), want);
 }
+
+#[test]
+fn split_parts_stay_in_the_buffer() {
+    let cap = MAX_ARGMAX_ROWS * MAX_ARGMAX_PARTS;
+    assert_eq!(split_parts(262_144, 4, 0), argmax_parts(262_144));
+    assert_eq!(split_parts(262_144, 1, 256), 256);
+    assert_eq!(split_parts(262_144, 4, 256), 256);
+    assert_eq!(split_parts(262_144, 16, 256), cap / 16);
+    assert_eq!(split_parts(262_144, 1, cap * 2), cap);
+    for rows in 1..=MAX_ARGMAX_ROWS {
+        for want in [1, 63, 64, 100, 128, 256, 1024, 5000] {
+            let p = split_parts(262_144, rows, want);
+            assert!(p >= 1 && p * rows <= cap, "{rows} rows, {want}: {p}");
+        }
+    }
+}

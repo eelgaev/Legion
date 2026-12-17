@@ -574,3 +574,27 @@ fn cuda_wide_chains_are_each_weights_chain() {
         wide_chains_case(&mut gpu, 256, &[80, 48, 16], n);
     }
 }
+
+/// Qwen4-35B-A3B's BF16 matmuls of 17-48 tokens (#1375): only qkv / q_proj take a wide chain.
+#[test]
+fn qwen4_35b_wide_chain_orders() {
+    for n in [17, 32, 33, 48] {
+        assert_eq!(
+            wide_chain_order(2048, 8192, n).map(|o| o.kslice),
+            Some(0),
+            "qkv at {n}"
+        );
+        assert!(!wide_chain_bitwise(2048, 4096, n), "z at {n}");
+        assert!(!wide_chain_bitwise(4096, 2048, n), "out proj at {n}");
+    }
+}
+
+/// The bitwise wide chains follow ggml's cuBLAS compute type: only its BF16 default.
+#[test]
+fn wide_chain_needs_cublas_bf16_compute() {
+    assert!(cublas_type_bf16(None));
+    assert!(cublas_type_bf16(Some("auto")));
+    assert!(cublas_type_bf16(Some("BF16")));
+    assert!(!cublas_type_bf16(Some("f32")));
+    assert!(!cublas_type_bf16(Some("f16")));
+}

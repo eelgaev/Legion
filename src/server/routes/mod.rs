@@ -5,6 +5,7 @@ pub mod health;
 pub mod messages;
 pub mod metrics;
 pub mod models;
+pub mod props;
 pub mod responses;
 pub mod stats;
 pub mod webui;
@@ -25,6 +26,9 @@ pub fn router(state: &AppState) -> Router<AppState> {
         // llama.cpp's alias; LLM proxies (simple-llm-proxy) discover models here.
         .route("/models", get(models::list))
         .route("/v1/models/{id}", get(models::get))
+        // llama.cpp's server info and per-slot state (#1395).
+        .route("/props", get(props::props))
+        .route("/slots", get(props::slots))
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
         .route("/v1/messages", post(messages::messages))

@@ -297,3 +297,39 @@ fn latencies_land_in_the_snapshot() {
     let p50 = s.latency.ttft_p50_ms.unwrap();
     assert!((200.0..=240.0).contains(&p50), "{p50}");
 }
+
+#[test]
+fn slots_number_admitted_requests_and_keep_the_last_prompt() {
+    let hub = StatsHub::new(None);
+    // Idle: padded up to max-seqs.
+    assert_eq!(hub.slots(2), vec![Slot::default(); 2]);
+    let a = hub.begin();
+    let b = hub.begin();
+    // Queued requests hold no slot.
+    assert_eq!(hub.slots(0), Vec::<Slot>::new());
+    hub.admit(&a, 100);
+    hub.admit(&b, 7);
+    let s = hub.slots(4);
+    assert_eq!(s.len(), 4);
+    assert_eq!((s[0].request, s[0].n_prompt_tokens), (Some(a.id), 100));
+    assert_eq!((s[1].request, s[1].n_prompt_tokens), (Some(b.id), 7));
+    assert_eq!(s[2], Slot::default());
+    // A finished request frees its slot and leaves its prompt size; the next takes it.
+    hub.end(&a);
+    assert_eq!(
+        hub.slots(0)[0],
+        Slot {
+            request: None,
+            n_prompt_tokens: 100
+        }
+    );
+    let c = hub.begin();
+    hub.admit(&c, 3);
+    assert_eq!(hub.slots(0)[0].request, Some(c.id));
+    // Ending twice, or a request never admitted, frees nothing else.
+    hub.end(&a);
+    let d = hub.begin();
+    hub.end(&d);
+    assert_eq!(hub.slots(0)[0].request, Some(c.id));
+    assert_eq!(hub.slots(0)[1].request, Some(b.id));
+}

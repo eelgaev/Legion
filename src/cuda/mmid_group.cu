@@ -72,8 +72,7 @@ namespace {
 #endif
 
 constexpr int MMQ_ROWS = 128;  // threads (rows) of an `mmq` CTA: ggml's MMQ tile height
-constexpr int NTT      = 4;    // tokens an `mmq` thread sums at once
-constexpr int MAX_BPR  = 16;   // K blocks a row (k <= 4096)
+constexpr int NTT      = 8;    // tokens an `mmq` thread sums at once
 
 __device__ __forceinline__ const float * x_row(const legion_mmid_group & p, const int r) {
     const int t = r / p.n_x;
@@ -178,7 +177,7 @@ template <> struct mv_type<GGML_TYPE_Q6_K> {
     }
 };
 
-constexpr int MV_RPB  = 2;  // rows a CTA (ggml's for 2-8 columns; the sums do not depend on it)
+constexpr int MV_RPB  = 4;  // rows a CTA (ggml: 1-2; the sums do not depend on it, #1369: fewer CTAs)
 constexpr int MV_COLS = 8;  // columns a CTA at most (ggml's MMVQ_MAX_BATCH_SIZE)
 
 // grid (ceil(rows / MV_RPB), items), block (32, G): item i = (expert, first pair, c <= 8 pairs)
@@ -292,9 +291,16 @@ template <> struct mq_block<GGML_TYPE_Q4_K> {
         for (int i = 0; i < 4; ++i) {
             sc[i] = unpack_scales_q45_K(scales, i);
         }
+        // The nibbles 16 bytes at a time (a block and its qs are 16-byte aligned: 144-byte
+        // blocks in rows of whole blocks).
+        const int4 * qs4 = (const int4 *) bq->qs;
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            q[i] = get_int_b4(bq->qs, i);
+        for (int i = 0; i < 8; ++i) {
+            const int4 t = qs4[i];
+            q[4*i + 0] = t.x;
+            q[4*i + 1] = t.y;
+            q[4*i + 2] = t.z;
+            q[4*i + 3] = t.w;
         }
     }
     __device__ __forceinline__ float dot(const int h, const int * u, const void * d) const {
@@ -316,14 +322,33 @@ template <> struct mq_block<GGML_TYPE_Q5_K> {
         for (int i = 0; i < 4; ++i) {
             sc[i] = unpack_scales_q45_K(scales, i);
         }
+        // qs and qh 16 bytes at a time (176-byte blocks: both 16-byte aligned).
+        int qsv[32];
+        int qhv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int4 t = ((const int4 *) bq->qs)[i];
+            qsv[4*i + 0] = t.x;
+            qsv[4*i + 1] = t.y;
+            qsv[4*i + 2] = t.z;
+            qsv[4*i + 3] = t.w;
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int4 t = ((const int4 *) bq->qh)[i];
+            qhv[4*i + 0] = t.x;
+            qhv[4*i + 1] = t.y;
+            qhv[4*i + 2] = t.z;
+            qhv[4*i + 3] = t.w;
+        }
         // ggml_cuda_mmq_load_tiles_q5_K, dp4a layout, txi = 0 .. 31.
 #pragma unroll
         for (int txi = 0; txi < 32; ++txi) {
             const int ky = QR5_K*txi;
-            const int ql = get_int_b4(bq->qs, txi);
+            const int ql = qsv[txi];
             const int ql0 = (ql >> 0) & 0x0F0F0F0F;
             const int ql1 = (ql >> 4) & 0x0F0F0F0F;
-            const int qh = get_int_b4(bq->qh, txi % (QI5_K/4));
+            const int qh = qhv[txi % (QI5_K/4)];
             const int qh0 = ((qh >> (2 * (txi / (QI5_K/4)) + 0)) << 4) & 0x10101010;
             const int qh1 = ((qh >> (2 * (txi / (QI5_K/4)) + 1)) << 4) & 0x10101010;
             const int kq0 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + 0;
@@ -379,6 +404,13 @@ __device__ __forceinline__ bool cta_starts(const int kbc, const int total, const
 
 // grid (rows / MMQ_ROWS, items), MMQ_ROWS threads, a thread per weight row: item i = (expert,
 // first pair, c pairs) of p.items, MMQ's stream-k chain (see the file comment).
+//
+// The pieces (a stream-k CTA's share of a tile's K blocks) are summed from the last one back
+// to the first: the last one is the stored partial, the others are added to the fixup's sum in
+// that order, which is the order the fixup adds them in, so no piece is kept (#1369: their
+// registers held the thread to 4 tokens a pass, each pass loading and unpacking the weights
+// again). Each piece is still summed from 0 over its K blocks in K order. The token rows'
+// quantized values are read 16 bytes at a time into registers before each impl_mmq call.
 template <ggml_type T>
 __global__ void __launch_bounds__(MMQ_ROWS) mmq(const legion_mmid_group p) {
 #ifdef LEGION_MMG_BODY
@@ -402,51 +434,70 @@ __global__ void __launch_bounds__(MMQ_ROWS) mmq(const legion_mmid_group p) {
             const int i = jj < nt ? p.pairs[g + jj] : p.pairs[g];
             xr[jj] = p.n_x == 1 ? i / p.n_used : i;
         }
-        float sum[NTT];
-        float piece[NTT][MAX_BPR];
-        int npiece = 0;
+        float out[NTT];
+        float fix[NTT];
 #pragma unroll
         for (int jj = 0; jj < NTT; ++jj) {
-            sum[jj] = 0.0f;
+            out[jj] = 0.0f;
+            fix[jj] = 0.0f;
         }
-        for (int kb = 0; kb < bpr; ++kb) {
-            if (kb > 0 && cta_starts(it * bpr + kb, total, p.sk_grid)) {
-#pragma unroll
-                for (int jj = 0; jj < NTT; ++jj) {
-                    piece[jj][npiece] = sum[jj];
-                    sum[jj] = 0.0f;
-                }
-                ++npiece;
+        bool last = true;
+        for (int hi = bpr; hi > 0;) {
+            int lo = hi - 1;
+            while (lo > 0 && !cta_starts(it * bpr + lo, total, p.sk_grid)) {
+                --lo;
             }
-            mq_block<T> blk;
-            blk.load(wrow + kb * mq_block<T>::BYTES);
+            float sum[NTT];
 #pragma unroll
-            for (int h = 0; h < 4; ++h) {
+            for (int jj = 0; jj < NTT; ++jj) {
+                sum[jj] = 0.0f;
+            }
+            for (int kb = lo; kb < hi; ++kb) {
+                mq_block<T> blk;
+                blk.load(wrow + kb * mq_block<T>::BYTES);
 #pragma unroll
-                for (int jj = 0; jj < NTT; ++jj) {
-                    if (jj < nt) {
-                        const int * u = (const int *) (p.qm + (int64_t) xr[jj] * p.k + QK_K*kb + 64*h);
-                        const char * d = p.qm_d + ((int64_t) xr[jj] * ds_per_row + 8*kb) * 4;
-                        sum[jj] += blk.dot(h, u, d);
+                for (int h = 0; h < 4; ++h) {
+#pragma unroll
+                    for (int jj = 0; jj < NTT; ++jj) {
+                        if (jj < nt) {
+                            const int4 * u4 = (const int4 *) (p.qm + (int64_t) xr[jj] * p.k + QK_K*kb + 64*h);
+                            int u[16];
+#pragma unroll
+                            for (int v = 0; v < 4; ++v) {
+                                const int4 t = u4[v];
+                                u[4*v + 0] = t.x;
+                                u[4*v + 1] = t.y;
+                                u[4*v + 2] = t.z;
+                                u[4*v + 3] = t.w;
+                            }
+                            const char * d = p.qm_d + ((int64_t) xr[jj] * ds_per_row + 8*kb) * 4;
+                            sum[jj] += blk.dot(h, u, d);
+                        }
                     }
                 }
             }
+#pragma unroll
+            for (int jj = 0; jj < NTT; ++jj) {
+                if (last) {
+                    out[jj] = sum[jj];
+                } else {
+                    // mul_mat_q_stream_k_fixup: sum = 0, the earlier pieces from the last back.
+                    fix[jj] += sum[jj];
+                }
+            }
+            if (lo > 0) {
+                last = false;
+            }
+            hi = lo;
         }
 #pragma unroll
         for (int jj = 0; jj < NTT; ++jj) {
             if (jj < nt) {
-                float out = sum[jj];
-                if (npiece > 0) {
-                    // mul_mat_q_stream_k_fixup: sum = 0, the earlier pieces from the last back.
-                    float f = 0.0f;
-                    for (int s = npiece - 1; s >= 0; --s) {
-                        f += piece[jj][s];
-                    }
-                    out += f;
-                }
+                // More than one piece: the fixup adds its sum to the stored last piece.
+                const float o_val = last ? out[jj] : out[jj] + fix[jj];
                 const int i = p.pairs[g + jj];
                 float * o = (float *) ((char *) p.dst + (i / p.n_used) * p.dst_nb2 + (i % p.n_used) * p.dst_nb1);
-                o[r] = out;
+                o[r] = o_val;
             }
         }
     }

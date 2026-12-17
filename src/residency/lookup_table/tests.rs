@@ -1290,3 +1290,17 @@ fn io_threads_stop_when_the_open_fails() {
     close_workers(&queue, &mut threads);
     assert_eq!(live.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn locked_tables_gather_decode_rows_on_the_calling_thread() {
+    // A 16-sequence decode step: 256 rows. Mapped (faults): four threads; locked: one.
+    assert_eq!(gather_threads(256, false), 4);
+    assert_eq!(gather_threads(256, true), 1);
+    // A 16-sequence verify step of 3 tokens each: 768 rows.
+    assert_eq!(gather_threads(768, true), 1);
+    assert_eq!(gather_threads(768, false), GATHER_THREADS);
+    // Prompt chunks still spread, up to the cap.
+    assert_eq!(gather_threads(8192, true), 2);
+    assert_eq!(gather_threads(1 << 20, true), GATHER_THREADS);
+    assert_eq!(gather_threads(0, true), 1);
+}

@@ -430,11 +430,14 @@ pub fn kv_vmm_unmap(
 
 /// What [`kv_vmm_remap`] mapped: bytes backed by VRAM again, of them those copied back from
 /// host memory, and bytes left in (or backed by) host memory for want of VRAM (#1216).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// `fresh` (#1399): the pieces it backed with new VRAM where they had none, which
+/// [`kv_vmm_undo`] unmaps again when a later tensor of the same grow fails.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Remapped {
     pub vram: usize,
     pub restored: usize,
     pub host: usize,
+    pub fresh: Vec<usize>,
 }
 
 /// Backs every piece of `--kv-vmm` tensor `t` that [`kv_vmm_unmap`] left without memory with
@@ -450,10 +453,15 @@ pub struct Remapped {
 ///
 /// `upto` (#37): only the pieces that start below this many bytes of `t` are backed; the
 /// rest stay as they are (`usize::MAX`: every piece).
+///
+/// `floor` (#1399, `--keep-vram-free`, with no fallback: `host_below` `None`): a new piece takes
+/// VRAM only while the device has its bytes and `floor` more free, else the remap fails (0:
+/// as before).
 pub fn kv_vmm_remap(
     t: Tensor<'_>,
     host_below: Option<usize>,
     upto: usize,
+    floor: usize,
 ) -> Result<Remapped, String> {
     let (b, at) = vmm_of(t).ok_or("not a --kv-vmm tensor")?;
     let end = at + t.nbytes().min(upto);
@@ -479,13 +487,16 @@ pub fn kv_vmm_remap(
         super::lent_pool::make_raw(device, need);
     }
     // Whether a piece of `n` bytes may take VRAM (always without a fallback or a reserve: it
-    // goes to host memory only once VRAM fails it).
-    let room = |n: usize| match host_below {
-        None | Some(0) => true,
-        Some(reserve) => free_vram(device).is_ok_and(|f| f >= n.saturating_add(reserve)),
+    // goes to host memory only once VRAM fails it). Without a fallback, `floor` stays free.
+    let room = |n: usize| match host_below.unwrap_or(floor) {
+        0 => true,
+        reserve => free_vram(device).is_ok_and(|f| f >= n.saturating_add(reserve)),
     };
     let mut out = Remapped::default();
     let mut done: Vec<HostPiece> = Vec::new();
+    // Pieces this call backed with new VRAM where they had none: undone on an error (#1399),
+    // so a failed remap leaves no VRAM the lend does not count.
+    let mut fresh: Vec<usize> = Vec::new();
     let r = (|| {
         for i in 0..b.maps.len() {
             let p = &mut b.maps[i];
@@ -499,10 +510,16 @@ pub fn kv_vmm_remap(
                     let vram = if room(n) {
                         b.back(i, true)
                     } else {
-                        Err(String::new())
+                        Err(format!(
+                            "no VRAM for the KV pools' tail beside --keep-vram-free ({} MiB)",
+                            floor >> 20
+                        ))
                     };
                     match vram {
-                        Ok(()) => out.vram += n,
+                        Ok(()) => {
+                            out.vram += n;
+                            fresh.push(i);
+                        }
                         // Mapped but not zeroed (or no fallback): an error, as before.
                         Err(e) if host_below.is_none() || !matches!(b.maps[i].back, Back::None) => {
                             return Err(e);
@@ -566,9 +583,57 @@ pub fn kv_vmm_remap(
     for hp in done {
         host_give(hp);
     }
+    if r.is_err() {
+        undo_fresh(b, &fresh);
+    }
     r?;
     synced?;
+    out.fresh = fresh;
     Ok(out)
+}
+
+/// Unmaps and frees the pieces `fresh` of `b` ([`Remapped::fresh`]) that VRAM backs, leaving
+/// them without memory as before the remap that mapped them.
+fn undo_fresh(b: &mut VmmBuffer, fresh: &[usize]) {
+    for &i in fresh {
+        let Some(p) = b.maps.get_mut(i) else { continue };
+        if let Back::Vram(h) = std::mem::replace(&mut p.back, Back::None) {
+            // SAFETY: a piece a remap mapped that nothing reads yet (the lend's bookkeeping
+            // did not count it); the device finished the remap's zeroing.
+            unsafe {
+                cuMemUnmap(b.va + p.off as u64, p.n);
+                cuMemRelease(h);
+            }
+        }
+    }
+}
+
+/// Undoes a [`kv_vmm_remap`] of `--kv-vmm` tensor `t` that succeeded when a later tensor of the
+/// same grow failed (#1399): the pieces it backed with new VRAM (`fresh`) are without memory
+/// again; pieces mapped before it stay as they are.
+pub fn kv_vmm_undo(t: Tensor<'_>, fresh: &[usize]) -> Result<(), String> {
+    let (b, _) = vmm_of(t).ok_or("not a --kv-vmm tensor")?;
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    use_device(b.device)?;
+    // SAFETY: nothing queued may still use the pieces unmapped below.
+    rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+    undo_fresh(b, fresh);
+    Ok(())
+}
+
+/// The bytes of `--kv-vmm` tensor `t`'s pieces that start below `upto` bytes of it and have no
+/// VRAM now: what [`kv_vmm_remap`] would map there (#1399); 0 for another tensor.
+pub fn kv_vmm_unbacked(t: Tensor<'_>, upto: usize) -> usize {
+    let Some((b, at)) = vmm_of(t) else {
+        return 0;
+    };
+    let end = at + t.nbytes().min(upto);
+    (b.maps.iter())
+        .filter(|p| p.off >= at && p.off < end && !matches!(p.back, Back::Vram(_)))
+        .map(|p| p.n)
+        .sum()
 }
 
 fn vmm_type<'a>(buft: ffi::ggml_backend_buffer_type_t) -> &'a VmmType {

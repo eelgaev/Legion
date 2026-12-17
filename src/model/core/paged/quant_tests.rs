@@ -7,9 +7,20 @@ use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::core::{KV_BLOCK, KvType};
 
-/// `d`-wide heads, one sequence at `n_past` with `n_tok` tokens, caches of `kt` / `vt`.
+/// One run of the op: what it computed, and K, V (as the cache holds them, dequantized), Q and
+/// the table it ran over.
+struct Run {
+    got: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    q: Vec<f32>,
+    table: Vec<u32>,
+}
+
+/// `d`-wide heads, one sequence at `n_past` with `n_tok` tokens, caches of `kt` / `vt` holding
+/// `kd` / `vd` (or the default noise).
 #[allow(clippy::too_many_arguments)]
-fn quant_case(
+fn run_op(
     backend: &mut Backend,
     d: usize,
     n_head: usize,
@@ -19,8 +30,8 @@ fn quant_case(
     n_tok: usize,
     kt: KvType,
     vt: KvType,
-    tol: f32,
-) {
+    kv: Option<(&[f32], &[f32])>,
+) -> Run {
     let row = d * n_head_kv;
     let len = n_past + n_tok;
     let n_blocks = len.div_ceil(KV_BLOCK) + 1;
@@ -29,8 +40,10 @@ fn quant_case(
     let table: Vec<u32> = (0..len.div_ceil(KV_BLOCK))
         .map(|i| (n_blocks - 1 - i) as u32)
         .collect();
-    let kd = noise(cells * row, 41);
-    let vd = noise(cells * row, 43);
+    let (kd, vd) = match kv {
+        Some((k, v)) => (k.to_vec(), v.to_vec()),
+        None => (noise(cells * row, 41), noise(cells * row, 43)),
+    };
     let ctx = Context::new(64, 64);
     let input = |ne: &[i64], ty| ctx.new_tensor(ty, ne).as_input();
     let q = input(&[d as i64, n_head as i64, n_tok as i64, 1], types::F32);
@@ -65,6 +78,39 @@ fn quant_case(
     tab.set_i32(&table.iter().map(|&b| b as i32).collect::<Vec<_>>());
     past.set_i32(&[n_past as i32]);
     backend.compute(&graph).unwrap();
+    Run {
+        got: out.to_f32(),
+        k,
+        v,
+        q: qv,
+        table,
+    }
+}
+
+/// [`run_op`] over the default noise against the f64 oracle, within `tol`.
+#[allow(clippy::too_many_arguments)]
+fn quant_case(
+    backend: &mut Backend,
+    d: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    window: usize,
+    n_past: usize,
+    n_tok: usize,
+    kt: KvType,
+    vt: KvType,
+    tol: f32,
+) {
+    let Run {
+        got,
+        k,
+        v,
+        q: qv,
+        table,
+    } = run_op(
+        backend, d, n_head, n_head_kv, window, n_past, n_tok, kt, vt, None,
+    );
+    let scale = 1.0 / (d as f32).sqrt();
     let sh = Shape {
         d,
         n_head,
@@ -76,7 +122,13 @@ fn quant_case(
     // The prefill kernel rounds dequantized values to F16 for its MMAs; the oracle takes them
     // as they are, so the tolerance carries one F16 rounding of K and V too.
     let want = oracle(&sh, &qv, &k, &v, &[n_past], std::slice::from_ref(&table));
-    let got = out.to_f32();
+    // f32::max skips NaN: every output must be finite before the max error means anything.
+    let bad = got.iter().filter(|x| !x.is_finite()).count();
+    assert_eq!(
+        bad, 0,
+        "{kt:?}/{vt:?}, d {d}, heads {n_head}/{n_head_kv}, window {window}, n_past {n_past}, \
+         {n_tok} tokens: {bad} outputs not finite"
+    );
     let diff = got
         .iter()
         .zip(&want)
@@ -178,7 +230,7 @@ fn mtp_head_keeps_its_types_but_where_the_target_pages_and_it_cannot() {
         KvTypes::default()
     );
     // On a GPU next to sparse attention: what the paged kernels read on it, else F16.
-    let want = if reads_types(q8) {
+    let want = if reads_types(q8, false) {
         q8
     } else {
         KvTypes::default()
@@ -189,4 +241,105 @@ fn mtp_head_keeps_its_types_but_where_the_target_pages_and_it_cannot() {
         v: KvType::Q5_1,
     };
     assert_eq!(mtp_head_types(q5, true, true), KvTypes::default());
+}
+
+/// Which caches the paged kernels read, on a device whose prefill kernels read q8_0 / q4_0
+/// (sm_80+, or sm_70 / sm_75 with `--paged-quant-prefill`, #1398) or not.
+#[test]
+fn reads_quantized_types_only_where_the_prefill_kernels_do() {
+    use crate::model::core::KvTypes;
+    use KvType::*;
+    let t = |k, v| KvTypes { k, v };
+    for quant in [false, true] {
+        assert!(reads_types_on(KvTypes::default(), quant));
+        assert_eq!(reads_types_on(t(Q8_0, Q8_0), quant), quant);
+        assert_eq!(reads_types_on(t(Q8_0, Q4_0), quant), quant);
+        assert_eq!(reads_types_on(t(F16, Q4_0), quant), quant);
+        assert!(!reads_types_on(t(Q5_1, Q5_1), quant));
+        assert!(!reads_types_on(t(Q8_0, Q5_1), quant));
+    }
+    // Off by default: without the switch only sm_80+ GPUs read them.
+    if !quant_ok() {
+        assert!(!reads_types(t(Q8_0, Q4_0), false));
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn gpu() -> Backend {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap()
+}
+
+/// sm_70 / sm_75's prefill kernels over quantized caches (#1398), on any GPU from sm_70: the
+/// WMMA kernel's staged variant and the FP32 FMA kernel against the f64 oracle, and the staged
+/// variant bit for bit the WMMA kernel over an F16 cache holding the dequantized values (the
+/// gather path's F16 copy of the cache): the same products in the same order.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_staged_prefill_over_quantized_caches() {
+    use KvType::*;
+    let mut backend = gpu();
+    if !wmma_quant_ok() {
+        eprintln!("skipped: needs sm_70+");
+        return;
+    }
+    force_wmma_prefill_here(true);
+    let before = wq_launches();
+    cases(&mut backend, 1e-3);
+    assert!(wq_launches() > before, "the staged variant did not run");
+    for (kt, vt) in [(Q8_0, Q8_0), (Q8_0, Q4_0), (Q4_0, Q4_0), (F16, Q4_0)] {
+        for (d, n_head, n_head_kv, window, n_tok) in [
+            (128, 8, 2, 0, 37),
+            (256, 16, 4, 0, 200),
+            (256, 16, 8, 100, 37),
+            (512, 16, 2, 0, 37),
+        ] {
+            let qr = run_op(
+                &mut backend,
+                d,
+                n_head,
+                n_head_kv,
+                window,
+                300,
+                n_tok,
+                kt,
+                vt,
+                None,
+            );
+            let fr = run_op(
+                &mut backend,
+                d,
+                n_head,
+                n_head_kv,
+                window,
+                300,
+                n_tok,
+                F16,
+                F16,
+                Some((qr.k.as_slice(), qr.v.as_slice())),
+            );
+            let differ = qr
+                .got
+                .iter()
+                .zip(&fr.got)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                differ, 0,
+                "{kt:?}/{vt:?}, d {d}, heads {n_head}/{n_head_kv}, window {window}, \
+                 {n_tok} tokens: {differ} values differ from the F16 cache's"
+            );
+        }
+    }
+    force_wmma_prefill_here(false);
+    set_ffma_prefill_here(true);
+    let before = wq_launches();
+    cases(&mut backend, 1e-3);
+    assert!(wq_launches() > before, "the FMA kernel did not run");
+    set_ffma_prefill_here(false);
 }

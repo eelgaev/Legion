@@ -17,7 +17,9 @@
 // the rows nor copy the state from the op's tail into the cache).
 
 #include "device_cache.cuh"
+#include "launch_pdl.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -69,6 +71,11 @@ struct legion_gdn {
     // inputs are not stored over the packed rows: nothing reads either (the commit keeps
     // accepted tokens only, never past the real ones).
     const int32_t * pad;
+    // Nonzero: state and state_out hold BF16 values, not F32 (`legion serve --gdn-state bf16`, #1375;
+    // the same idea as vLLM's mamba_ssm_cache_dtype). Each lane widens its rows to F32 on load,
+    // runs the same F32 arithmetic and rounds them to nearest even on store; offsets stay in
+    // elements.
+    int32_t state_bf16;
 };
 
 // A commit's conv window copy for every slot at once: for each slot s with keep[s] > 0 and each
@@ -202,19 +209,51 @@ __device__ __forceinline__ int64_t gdn_state_off(const legion_gdn & p, const int
     return (sequence * p.H + h_idx) * GDN_S * GDN_S + (int64_t) col * GDN_S;
 }
 
-__device__ __forceinline__ void gdn_state_load(float (&s)[GDN_ROWS_PER_LANE], const float * state, int64_t off,
-                                               int lane_in_col) {
+// A lane's rows of a state column, F32 or (p.state_bf16) BF16 widened to F32.
+__device__ __forceinline__ void gdn_state_load(float (&s)[GDN_ROWS_PER_LANE], const legion_gdn & p,
+                                               const float * state, int64_t off, int lane_in_col) {
+    if (p.state_bf16) {
+        const __nv_bfloat16 * b = (const __nv_bfloat16 *) state;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS_PER_LANE; r++) {
+            s[r] = __bfloat162float(b[off + r * GDN_LANES_PER_COL + lane_in_col]);
+        }
+        return;
+    }
 #pragma unroll
     for (int r = 0; r < GDN_ROWS_PER_LANE; r++) {
         s[r] = state[off + r * GDN_LANES_PER_COL + lane_in_col];
     }
 }
 
-__device__ __forceinline__ void gdn_state_store(const float (&s)[GDN_ROWS_PER_LANE], float * state, int64_t off,
-                                                int lane_in_col) {
+// gdn_state_load's store: F32, or (p.state_bf16) BF16 rounded to nearest even.
+__device__ __forceinline__ void gdn_state_store(const float (&s)[GDN_ROWS_PER_LANE], const legion_gdn & p,
+                                                float * state, int64_t off, int lane_in_col) {
+    if (p.state_bf16) {
+        __nv_bfloat16 * b = (__nv_bfloat16 *) state;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS_PER_LANE; r++) {
+            b[off + r * GDN_LANES_PER_COL + lane_in_col] = __float2bfloat16_rn(s[r]);
+        }
+        return;
+    }
 #pragma unroll
     for (int r = 0; r < GDN_ROWS_PER_LANE; r++) {
         state[off + r * GDN_LANES_PER_COL + lane_in_col] = s[r];
+    }
+}
+
+// gdn_state_store, and then (a BF16 state) `s` rounded as stored, so the rows a replaying verify step
+// computes after its commit start from the state the slot now holds: the bits of a separate commit
+// and verify step. F32: the store alone.
+__device__ __forceinline__ void gdn_state_store_round(float (&s)[GDN_ROWS_PER_LANE], const legion_gdn & p,
+                                                      float * state, int64_t off, int lane_in_col) {
+    gdn_state_store(s, p, state, off, lane_in_col);
+    if (p.state_bf16) {
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS_PER_LANE; r++) {
+            s[r] = __bfloat162float(__float2bfloat16_rn(s[r]));
+        }
     }
 }
 
@@ -341,16 +380,17 @@ __device__ __forceinline__ void gdn_run(const legion_gdn & p, const int64_t h_id
     gdn_lane(lane_in_col, col);
     const int64_t state_off = gdn_state_off(p, h_idx, sequence, col);
     float s[GDN_ROWS_PER_LANE];
-    gdn_state_load(s, p.state, state_off, lane_in_col);
+    gdn_state_load(s, p, p.state, state_off, lane_in_col);
     gdn_steps<T, ROWS>(p, gdn_src_from(gdn_src_of(p), start), s, h_idx, sequence, n_tokens, lane_in_col, col);
     if (STATE) {
-        gdn_state_store(s, p.state_out, state_off, lane_in_col);
+        gdn_state_store(s, p, p.state_out, state_off, lane_in_col);
     }
 }
 
 // T > 0: exactly T tokens (the loop unrolled); T == 0: n_tokens of them.
 template <int T, bool ROWS, bool STATE>
 __global__ void __launch_bounds__(128, 2) gdn_kernel(const legion_gdn p) {
+    pdl_enter();
     gdn_run<T, ROWS, STATE>(p, blockIdx.x, blockIdx.y, T > 0 ? T : (int) p.n_tokens);
 }
 
@@ -484,7 +524,7 @@ __global__ void __launch_bounds__(128, 2) gdn_replay_rows_kernel(const legion_gd
     gdn_lane(lane_in_col, col);
     const int64_t state_off = gdn_state_off(p, h_idx, sequence, col);
     float s[GDN_ROWS_PER_LANE];
-    gdn_state_load(s, p.state, state_off, lane_in_col);
+    gdn_state_load(s, p, p.state, state_off, lane_in_col);
     if (keep > 0) {
         const gdn_src r = gdn_src_from(gdn_src_replay(p), start);
         switch (keep) {
@@ -499,7 +539,7 @@ __global__ void __launch_bounds__(128, 2) gdn_replay_rows_kernel(const legion_gd
             default: gdn_steps<0, false>(p, r, s, h_idx, sequence, keep, lane_in_col, col); break;
         }
         if (!leave) {
-            gdn_state_store(s, p.state_out, state_off, lane_in_col);
+            gdn_state_store_round(s, p, p.state_out, state_off, lane_in_col);
         }
     }
     const int at = leave ? start + keep : 0;
@@ -706,7 +746,7 @@ __global__ void __launch_bounds__(GDN_SMEM_WARPS * 32, GDN_SMEM_MIN_CTAS) gdn_re
 
     const int64_t state_off = gdn_state_off(p, h_idx, sequence, col);
     float s[GDN_ROWS_PER_LANE];
-    gdn_state_load(s, p.state, state_off, lane_in_col);
+    gdn_state_load(s, p, p.state, state_off, lane_in_col);
     const int32_t w = p.keep[sequence];
     int keep, start;
     gdn_count(w, keep, start);
@@ -722,7 +762,7 @@ __global__ void __launch_bounds__(GDN_SMEM_WARPS * 32, GDN_SMEM_MIN_CTAS) gdn_re
             gdn_steps_smem<COLS, false>(p, tok, n, s, rows, lane_in_col, ccol, col);
         }
         if (!leave) {
-            gdn_state_store(s, p.state_out, state_off, lane_in_col);
+            gdn_state_store_round(s, p, p.state_out, state_off, lane_in_col);
         }
     }
     const int at = leave ? start + keep : 0;
@@ -799,7 +839,7 @@ __global__ void __launch_bounds__(GDN_FEW_WARPS * 32, GDN_FEW_MIN_CTAS) gdn_repl
     // (rq3 is 1 here, so q and k of sequence `sequence`).
     const int64_t state_off = gdn_state_off(p, h_idx, sequence, col);
     float s[GDN_ROWS_PER_LANE];
-    gdn_state_load(s, p.state, state_off, lane_in_col);
+    gdn_state_load(s, p, p.state, state_off, lane_in_col);
     const int32_t w = p.keep[sequence];
     const int64_t first = sequence * T;
     int32_t pw[T];
@@ -904,7 +944,7 @@ __global__ void __launch_bounds__(GDN_FEW_WARPS * 32, GDN_FEW_MIN_CTAS) gdn_repl
             gdn_steps_smem<COLS, false>(p, rt, n, s, rows, lane_in_col, ccol, col);
         }
         if (!leave) {
-            gdn_state_store(s, p.state_out, state_off, lane_in_col);
+            gdn_state_store_round(s, p, p.state_out, state_off, lane_in_col);
         }
     }
     const int at = leave ? start + keep : 0;
@@ -950,15 +990,15 @@ cudaError_t gdn_replay_few_launch(const legion_gdn & p, cudaStream_t st) {
 template <bool ROWS, bool STATE>
 cudaError_t gdn_dispatch(const legion_gdn & p, dim3 grid, dim3 block, cudaStream_t st) {
     switch (p.n_tokens) {
-        case 1: gdn_kernel<1, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 2: gdn_kernel<2, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 3: gdn_kernel<3, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 4: gdn_kernel<4, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 5: gdn_kernel<5, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 6: gdn_kernel<6, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 7: gdn_kernel<7, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        case 8: gdn_kernel<8, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
-        default: gdn_kernel<0, ROWS, STATE><<<grid, block, 0, st>>>(p); break;
+        case 1: launch_pdl(gdn_kernel<1, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 2: launch_pdl(gdn_kernel<2, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 3: launch_pdl(gdn_kernel<3, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 4: launch_pdl(gdn_kernel<4, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 5: launch_pdl(gdn_kernel<5, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 6: launch_pdl(gdn_kernel<6, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 7: launch_pdl(gdn_kernel<7, ROWS, STATE>, grid, block, 0, st, p); break;
+        case 8: launch_pdl(gdn_kernel<8, ROWS, STATE>, grid, block, 0, st, p); break;
+        default: launch_pdl(gdn_kernel<0, ROWS, STATE>, grid, block, 0, st, p); break;
     }
     return cudaGetLastError();
 }
@@ -1000,13 +1040,19 @@ __device__ __forceinline__ void gdn_cp_async_wait() {
 #endif
 }
 
-template <int WARPS, bool LINEAR, bool ASYNC, bool STREAM>
+// BF16 (#1375, p.state_bf16): the state is BF16 in global memory, 8 values per 16-byte vector,
+// widened to F32 on the way into shared memory and rounded to nearest even on the way out; the
+// arithmetic in between is the F32 kernel's. No cp.async there (it cannot widen).
+template <int WARPS, bool LINEAR, bool ASYNC, bool STREAM, bool BF16 = false>
 __global__ void __launch_bounds__(WARPS * 32) gdn_decode_kernel(const legion_gdn p) {
     constexpr int COLS = WARPS * GDN_COLS_PER_WARP;
     constexpr int CHUNKS = GDN_S / COLS;
     constexpr int THREADS = WARPS * 32;
     constexpr int N4 = COLS * GDN_S / 4;  // float4s of the CTA's state
     static_assert(N4 % THREADS == 0, "whole float4 rounds");
+    constexpr int N8 = COLS * GDN_S / 8;  // 16-byte vectors of a BF16 state
+    static_assert(N8 % THREADS == 0, "whole BF16 vector rounds");
+    static_assert(!(BF16 && ASYNC), "no cp.async for a BF16 state");
     __shared__ __align__(16) float sm[COLS * GDN_LD];
 
     int64_t h_idx, sequence;
@@ -1031,9 +1077,40 @@ __global__ void __launch_bounds__(WARPS * 32) gdn_decode_kernel(const legion_gdn
     const int64_t base = (sequence * p.H + h_idx) * GDN_S * GDN_S + (int64_t) chunk * COLS * GDN_S;
     const float * src = p.state + base;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Launched early (launch_pdl, #1375): the CTA's slice of the state (written by this layer's
+    // last step, not by the kernels just ahead) is asked into L2 while the kernel ahead ends. A
+    // hint only: it reads nothing back and writes nothing; the loads below come after the wait.
+    {
+        constexpr int BYTES = COLS * GDN_S * (BF16 ? 2 : 4);
+        const char * pf = BF16 ? (const char *) ((const __nv_bfloat16 *) p.state + base) : (const char *) src;
+        for (int o = tid * 128; o < BYTES; o += THREADS * 128) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + o));
+        }
+    }
+#endif
+    pdl_enter();
+
     // The state into shared memory, column c at c * GDN_LD.
+    if (BF16) {
+        const uint4 * bsrc = (const uint4 *) ((const __nv_bfloat16 *) p.state + base);
 #pragma unroll
-    for (int j = 0; j < N4 / THREADS; j++) {
+        for (int j = 0; j < N8 / THREADS; j++) {
+            const int i = tid + j * THREADS;
+            const int f = i * 8;  // within one column: 128 % 8 == 0
+            const uint4 x = STREAM ? __ldcs(bsrc + i) : bsrc[i];
+            const __nv_bfloat162 * h = (const __nv_bfloat162 *) &x;
+            float * d = sm + (f / GDN_S) * GDN_LD + f % GDN_S;
+            const float2 a = __bfloat1622float2(h[0]);
+            const float2 b = __bfloat1622float2(h[1]);
+            const float2 c = __bfloat1622float2(h[2]);
+            const float2 e = __bfloat1622float2(h[3]);
+            *(float4 *) d = make_float4(a.x, a.y, b.x, b.y);
+            *(float4 *) (d + 4) = make_float4(c.x, c.y, e.x, e.y);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < (BF16 ? 0 : N4 / THREADS); j++) {
         const int f = (tid + j * THREADS) * 4;
         float * d = sm + (f / GDN_S) * GDN_LD + f % GDN_S;
         if (ASYNC) {
@@ -1094,6 +1171,29 @@ __global__ void __launch_bounds__(WARPS * 32) gdn_decode_kernel(const legion_gdn
     }
     __syncthreads();
 
+    if (BF16) {
+        uint4 * bdst = (uint4 *) ((__nv_bfloat16 *) p.state_out + base);
+#pragma unroll
+        for (int j = 0; j < N8 / THREADS; j++) {
+            const int i = tid + j * THREADS;
+            const int f = i * 8;
+            const float * d = sm + (f / GDN_S) * GDN_LD + f % GDN_S;
+            const float4 a = *(const float4 *) d;
+            const float4 b = *(const float4 *) (d + 4);
+            uint4 x;
+            __nv_bfloat162 * h = (__nv_bfloat162 *) &x;
+            h[0] = __floats2bfloat162_rn(a.x, a.y);
+            h[1] = __floats2bfloat162_rn(a.z, a.w);
+            h[2] = __floats2bfloat162_rn(b.x, b.y);
+            h[3] = __floats2bfloat162_rn(b.z, b.w);
+            if (STREAM) {
+                __stcs(bdst + i, x);
+            } else {
+                bdst[i] = x;
+            }
+        }
+        return;
+    }
     float * dst = p.state_out + base;
 #pragma unroll
     for (int j = 0; j < N4 / THREADS; j++) {
@@ -1116,10 +1216,18 @@ cudaError_t gdn_decode_go(const legion_gdn & p, cudaStream_t st) {
         if (n > 0x7fffffff) {
             return cudaErrorInvalidConfiguration;
         }
-        gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM><<<dim3((unsigned) n), block, 0, st>>>(p);
+        if (p.state_bf16) {
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, false, STREAM, true>, dim3((unsigned) n), block, 0, st, p);
+        } else {
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM>, dim3((unsigned) n), block, 0, st, p);
+        }
     } else {
         const dim3 grid((unsigned) p.H, (unsigned) p.n_seqs, CHUNKS);
-        gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM><<<grid, block, 0, st>>>(p);
+        if (p.state_bf16) {
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, false, STREAM, true>, grid, block, 0, st, p);
+        } else {
+            launch_pdl(gdn_decode_kernel<WARPS, LINEAR, ASYNC, STREAM>, grid, block, 0, st, p);
+        }
     }
     return cudaGetLastError();
 }

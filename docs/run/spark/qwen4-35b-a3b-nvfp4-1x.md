@@ -96,6 +96,40 @@ The first token comes from a prompt step, the decode positions from decode steps
 W4A4 prompt experts (`--nvfp4-a4 experts`, the two `-stationary` flags need it) are most of the prefill gain and most
 of the first token's KL: without them (the second row) prefill is 6,043 / 6,175 / 5,402.
 
+## Legion, BF16 DeltaNet states (opt-in, output-moving)
+
+Any of the commands above plus:
+
+```sh
+  --gdn-state bf16
+```
+
+The DeltaNet layers' recurrent states are kept in BF16 between steps instead of F32 (the same idea as vLLM's
+`mamba_ssm_cache_dtype`, which keeps them in the model's dtype). The kernels still compute in F32 and round the
+state to BF16 when they store it: a decode step per token, an MTP commit after its kept tokens (the verify rows run
+the window in F32 from the stored state), a prompt step once at its end. A decode step's delta rule reads and
+writes half the bytes: at 16 users its kernel time per step went from 8.4 ms to 4.1 ms (55.3 -> 51.0 ms of GPU work a
+step), and the MTP verify steps' from 9.5 to 5.6 ms. The states of the 16 decode and 4 prompt slots take 0.65 GiB
+instead of 1.23 GiB.
+
+One Spark, 2026-12-15, the client of the measurements below, two servers per side (ABBA), the same binary:
+
+| | 3 chats | 4 users | 16 users | 1,972-token prefill |
+|--|--|--:|--:|--:|
+| no drafting, F32 states | 38.6 / 38.6 / 38.8 | 113.2 | 273.3 | 4,533 |
+| no drafting, `--gdn-state bf16` | 38.6 / 38.9 / 39.2 | 117.0 | 296.2 | 4,520 |
+| `--spec mtp`, F32 states | 62.0 / 73.9 / 69.2 | 151.4 | 320.0 | 4,481 |
+| `--spec mtp`, `--gdn-state bf16` | 63.1 / 73.4 / 65.8 | 149.7 | 341.3 | 4,462 |
+
+16 users +8.4% without drafting (vLLM's row: 283.1) and +6.7% with MTP; 4 users +3.4% without drafting, flat with
+MTP; 1 user and prefill unchanged. Quality, teacher-forced against the F32 states over the 43-document corpus of
+the int8 study (22,016 scored positions, top 100): in 4,096-token prompt steps KL 0.0049 nats [0.0030, 0.0068], below
+what cutting the same prompts into 2,048-token steps moves with F32 states (0.0075 [0.0051, 0.0101]); with the
+prompts read one token a step (every token rounds the state, as decode does; 26 short documents, 9,984 positions)
+KL 0.017 [0.012, 0.022], top-1 agreement 95.9%. Perplexity does not move in either case (2.3777 -> 2.3760, 3.778 ->
+3.772; the paired NLL differences' CIs include 0). A 30K-token prompt with a passphrase in the middle: both find
+it and summarize the first document correctly.
+
 ## Legion, Basalt's pack
 
 `--model` can also be Basalt's single-file pack of this model, `Qwen4-35B-A3B-NVFP4.basalt` from
@@ -175,7 +209,17 @@ requests: temperature 0, thinking off (`chat_template_kwargs {"enable_thinking":
 - **Long context:** text from four public-domain novels with a passphrase inserted at 40-60% depth and a question
   about it at the end, 256 tokens out; prefill as above, decode the 255 tokens after the first.
 
-Rerun 2026-12-11 (the README rows): three servers of each Legion command, the median per cell, each with
+Rerun 2026-12-15 on main `1e65d154` (the README rows, after the GDN conv fold, the hc down pipeline and the
+16-user decode changes): three servers of each Legion command, the median per cell, each with `--ngram-ram all`
+because the test box reads the model over NFS. Text without drafting is the same as on 2026-12-11.
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| no drafting | 38.4 / 38.3 / 38.4 | 113.2 | 273.4 | 4,657 | 4,963 | 4,680 | |
+| `--spec mtp` | 62.4 / 72.3 / 70.1 | 150.7 | 323.7 | 4,556 | 4,901 | 4,610 | 2.4 / 2.0 / 1.7-1.9 |
+| `--spec dflash` | 62.2 / 112.3 / 83.8 | 141.9 | 306.0 | 4,619 | 4,944 | 4,642 | 3.3 / 2.0-2.1 / 2.1 |
+
+Rerun 2026-12-11: three servers of each Legion command, the median per cell, each with
 `--ngram-ram all` because the test box reads the model over NFS (with the n-gram table read from the file there, 1 user
 is 7% slower). Text without drafting is the same as on 2026-12-09.
 
@@ -201,7 +245,7 @@ MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the
 | vLLM, 2 draft tokens | 54.3 / 65.8 / 60.4 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 | about 2.0 |
 
 - On 2026-12-09, with 8 or more sequences decoding, the adaptive depth stopped drafting, so 16 users ran at the speed
-  without it. On one GB10 it now keeps drafting there (#1374): 299.4 in the rerun above.
+  without it. On one GB10 it now keeps drafting there (#1374): 323.7 in the 2026-12-15 rerun above.
 - The head's prompt take-in costs 1-4% of prefill. `--deterministic` adds its ~200 ms admission hold to every first
   token, which is most of its lower 8K number.
 - Greedy text with drafting differs from the text without it. With the adaptive depth it also differs from run to
@@ -254,4 +298,5 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--nvfp4-a4 experts` (fast command): prompt steps run the routed experts W4A4 on the block-scaled FP4 tensor cores (activations quantized to NVFP4).
 - `--nvfp4-expert-rows-bf16` (fast command): prompt steps store the experts' down-projection rows as BF16 instead of F32.
 - `--nvfp4-a4-expert-stationary`, `--nvfp4-a4-gateup-stationary` (fast command, with `--nvfp4-a4 experts`): the W4A4 down and gate/up GEMMs keep each token tile in shared memory and walk the expert's row tiles over it. Same output as without them.
+- `--gdn-state bf16`: the DeltaNet layers' recurrent states in BF16 between steps (computed in F32, rounded on store); half the state traffic of decode and verify steps. Output-moving. Not with tensor parallelism.
 - `--qsa-scores-mma`: the sparse-attention indexer's prompt-step scores on the tensor cores (F16 high and low parts). Output-moving (FP32-level).

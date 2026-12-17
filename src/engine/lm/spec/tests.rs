@@ -203,6 +203,18 @@ fn device_take_in_room_now_keeps_the_chunk_before_a_short_rest() {
 }
 
 #[test]
+fn rows_from_reads_whole_or_last_rows_alike() {
+    let (w, ran) = (3, 12);
+    let whole: Vec<f32> = (0..ran * w).map(|x| x as f32).collect();
+    // The last TAKE_IN_TAIL + 1 rows alone, as a take-in after the first token keeps them.
+    let tail = &whole[take_in_host_from(ran) * w..];
+    for j in take_in_host_from(ran)..ran {
+        assert_eq!(rows_from(&whole, ran, w, j), rows_from(tail, ran, w, j));
+        assert_eq!(rows_from(tail, ran, w, j)[0], (j * w) as f32);
+    }
+}
+
+#[test]
 fn take_in_now_by_default_except_on_discrete_v100s() {
     // An integrated GPU (GB10) and a PCIe one (RTX 4090) take in now; an AC922's V100s defer.
     assert!(take_in_now_default(true, false));

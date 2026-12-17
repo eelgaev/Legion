@@ -25,6 +25,7 @@
 //! flash attention off.
 
 mod assistant;
+pub mod meta_ops;
 mod parts;
 pub mod tiny;
 
@@ -514,6 +515,11 @@ impl Arch for Gemma4Params {
         Some(self.softcap.max(0.0))
     }
 
+    /// On a meta device with `--meta-argmax`: Legion's split argmax ([`meta_ops`], #1131).
+    fn head_argmax<'a>(&self, ctx: &'a Context, logits: Tensor<'a>, w: Tensor<'_>) -> Tensor<'a> {
+        meta_ops::argmax_of(ctx, logits, w)
+    }
+
     /// The final logit soft-cap, `c · tanh(logits / c)`, if the model has one.
     fn logits<'a>(&self, ctx: &'a Context, logits: Tensor<'a>) -> Tensor<'a> {
         match self.softcap {
@@ -643,6 +649,29 @@ impl Model {
         let norm = |t: Tensor<'a>, il: usize, name: &str| -> Result<Tensor<'a>, ModelError> {
             Ok(ctx.mul(ctx.rms_norm(t, eps), self.lw(il, name)?))
         };
+        // `add(norm(t), res)` as one Legion op on a meta device (`--meta-norm-add`, #1131); `None`
+        // keeps ggml's nodes (and with them a tap of the norm). With `then` = (scale, weight)
+        // the op also scales the sum and norms it with the weight (the norm that reads the new
+        // residual next): `(residual, Some(normed))` when it does.
+        type Then<'t> = Option<(Option<Tensor<'t>>, Tensor<'t>)>;
+        let norm_add = |t: Tensor<'a>,
+                        il: usize,
+                        name: &str,
+                        res: Tensor<'a>,
+                        then: Then<'a>|
+         -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
+            let w = self.lw(il, name)?;
+            if tap.on || !meta_ops::takes_norm_add(t, w, res) {
+                return Ok(None);
+            }
+            Ok(Some(match then {
+                Some((s, w2)) if meta_ops::takes_norm_add_norm(t, s, w2) => {
+                    let (r, h) = meta_ops::norm_add_norm(ctx, t, w, res, s, w2, eps);
+                    (r, Some(h))
+                }
+                _ => (meta_ops::norm_add(ctx, t, w, res, eps), None),
+            }))
+        };
         // With `--head-rope-fused`: the positions as one view for every layer's RoPE, in the
         // graph ahead of the layers (else each RoPE makes its own, [`Model::gemma4_rope`]).
         let pos = HEAD_ROPE_FUSED.load(Ordering::Relaxed).then(|| {
@@ -655,17 +684,31 @@ impl Model {
         }
         let mut hidden = Vec::new();
         let end = layers.end;
+        // This layer's attn_norm when the previous layer's last op made it (`norm_add_norm`).
+        let mut next_h: Option<Tensor<'a>> = None;
         for il in layers {
-            let h = norm(x, il, "attn_norm.weight")?;
+            let h = match next_h.take() {
+                Some(h) => h,
+                None => norm(x, il, "attn_norm.weight")?,
+            };
             tap.tap("attn_norm", il, h);
             let pre = (x, self.lw(il, "attn_norm.weight")?, eps);
             let o = self.gemma4_attention(pass, il, h, pre, pos)?;
-            let o = norm(o, il, "post_attention_norm.weight")?;
-            tap.tap("attn_post_norm", il, o);
-            let attn_out = ctx.add(o, x);
+            let moe = self.w(&format!("blk.{il}.ffn_gate_inp.weight")).is_ok();
+            // The dense FFN's pre-norm reads the new residual first.
+            let then = (!moe).then(|| self.lw(il, "ffn_norm.weight").ok().map(|w2| (None, w2)));
+            let (attn_out, ffn_h) =
+                match norm_add(o, il, "post_attention_norm.weight", x, then.flatten())? {
+                    Some(t) => t,
+                    None => {
+                        let o = norm(o, il, "post_attention_norm.weight")?;
+                        tap.tap("attn_post_norm", il, o);
+                        (ctx.add(o, x), None)
+                    }
+                };
             tap.tap("attn_out", il, attn_out);
 
-            let ffn = if self.w(&format!("blk.{il}.ffn_gate_inp.weight")).is_ok() {
+            let ffn = if moe {
                 let mlp = self.gemma4_ffn(ctx, il, attn_out, eps)?;
                 let mlp = norm(mlp, il, "post_ffw_norm_1.weight")?;
                 tap.tap("ffn_mlp", il, mlp);
@@ -677,16 +720,36 @@ impl Model {
             } else {
                 // Over machines: the next layer's q, k and v read into L2 during the sum's
                 // wait (#1181; not with per-layer inputs, whose projection comes first).
-                let down = self.gemma4_ffn_partial(ctx, il, attn_out, eps)?;
+                let down = self.gemma4_ffn_partial(ctx, il, attn_out, ffn_h, eps)?;
                 let next = match per_layer {
                     None if il + 1 < end => self.gemma4_qkv_weights(il + 1),
                     _ => Vec::new(),
                 };
                 self.tp_sum_ahead(ctx, down, n, &next, false)
             };
-            let ffn = norm(ffn, il, "post_ffw_norm.weight")?;
-            tap.tap("ffn_post_norm", il, ffn);
-            let mut cur = ctx.add(ffn, attn_out);
+            // Without per-layer inputs the next layer's attn_norm reads this layer's output,
+            // behind the layer scale.
+            let scale = self.lw(il, "layer_output_scale.weight").ok();
+            let then = match per_layer {
+                None if il + 1 < end => self
+                    .lw(il + 1, "attn_norm.weight")
+                    .ok()
+                    .map(|w2| (scale, w2)),
+                _ => None,
+            };
+            let mut scaled = false;
+            let mut cur = match norm_add(ffn, il, "post_ffw_norm.weight", attn_out, then)? {
+                Some((t, h)) => {
+                    scaled = h.is_some();
+                    next_h = h;
+                    t
+                }
+                None => {
+                    let ffn = norm(ffn, il, "post_ffw_norm.weight")?;
+                    tap.tap("ffn_post_norm", il, ffn);
+                    ctx.add(ffn, attn_out)
+                }
+            };
 
             if let Some(pl) = per_layer {
                 // Per-layer embedding: gate the residual, scale by this layer's input, project
@@ -701,7 +764,7 @@ impl Model {
                 tap.tap("per_layer_embd_out", il, t);
                 cur = ctx.add(pe_in, t);
             }
-            if let Ok(s) = self.lw(il, "layer_output_scale.weight") {
+            if let Some(s) = scale.filter(|_| !scaled) {
                 cur = ctx.mul(cur, s);
             }
             tap.tap("l_out", il, cur);
@@ -909,13 +972,13 @@ impl Model {
             let a0 = a0.expect("half 0's attention sum");
             let so1 = started[last].take().expect("half 1's attention start");
             let attn_out0 = ctx.add(norm(a0, il, "post_attention_norm.weight")?, xs[0]);
-            let f0 = self.gemma4_ffn_partial(ctx, il, attn_out0, eps)?;
+            let f0 = self.gemma4_ffn_partial(ctx, il, attn_out0, None, eps)?;
             let sf0 = micro::all_reduce_start(ctx, comm, f0, whole);
             add(sf0.node);
             let a1 = micro::finish(ctx, so1, None);
             add(a1);
             let attn_out1 = ctx.add(norm(a1, il, "post_attention_norm.weight")?, xs[1]);
-            let f1 = self.gemma4_ffn_partial(ctx, il, attn_out1, eps)?;
+            let f1 = self.gemma4_ffn_partial(ctx, il, attn_out1, None, eps)?;
             let sf1 = micro::all_reduce_start(ctx, comm, f1, whole);
             add(sf1.node);
             let fin0 = micro::finish(ctx, sf0, None);
@@ -1157,7 +1220,7 @@ impl Model {
         x: Tensor<'a>,
         eps: f32,
     ) -> Result<Tensor<'a>, ModelError> {
-        let down = self.gemma4_ffn_partial(ctx, il, x, eps)?;
+        let down = self.gemma4_ffn_partial(ctx, il, x, None, eps)?;
         Ok(self.tp_sum(ctx, down))
     }
 
@@ -1168,10 +1231,12 @@ impl Model {
         ctx: &'a Context,
         il: usize,
         x: Tensor<'a>,
+        normed: Option<Tensor<'a>>,
         eps: f32,
     ) -> Result<Tensor<'a>, ModelError> {
         let nw = self.lw(il, "ffn_norm.weight")?;
-        let h = ctx.mul(ctx.rms_norm(x, eps), nw);
+        // `normed`: the norm already made (`--meta-norm-add`, the same bits).
+        let h = normed.unwrap_or_else(|| ctx.mul(ctx.rms_norm(x, eps), nw));
         // NVFP4 prompt and verify steps: gate, up and the GELU as one op (the same bits; under
         // `--nvfp4-a4` the W4A4 one, with the norm in its activations' quantization).
         if let Some(down) = self.geglu_ffn_fused(ctx, il, h, Some((x, nw, eps)))? {

@@ -42,7 +42,7 @@ pub use gdn::set_gdn_decode;
 pub use gdn::set_gdn_pad_skip;
 pub use gdn::set_gdn_replay_few;
 pub use gdn::set_gdn_replay_staged;
-pub use gdn_mma::{set_gdn_ahead, set_gdn_mma, set_gdn_staged};
+pub use gdn_mma::{set_gdn_ahead, set_gdn_conv_fold, set_gdn_mma, set_gdn_pipe, set_gdn_staged};
 pub use gdn_scan::set_gdn_scan;
 pub(crate) use graph_size::graph_size;
 pub use norm_rope::{set_kv_append, set_norm_rope};
@@ -141,7 +141,10 @@ pub use spec::{
     set_state_defer_min_seqs, set_state_defer_rows, set_tp_commit_in_verify_min_seqs,
     tp_commit_in_verify_min_seqs,
 };
-pub use state::{KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a};
+pub use state::{
+    KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a, set_gdn_state_bf16,
+    ssm_state_type,
+};
 
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,
@@ -409,6 +412,9 @@ pub struct Model {
     attention: Attention,
     /// Decode steps page over a quantized cache ([`Self::set_quant_decode`]).
     quant_decode: bool,
+    /// Every step pages over a q8_0 / q4_0 cache on sm_70 / sm_75 too
+    /// ([`Self::set_quant_prefill`]).
+    quant_prefill: bool,
     /// How routed experts run over a batch.
     moe_kernel: MoeKernel,
     /// How the fused expert op keeps per-pair outputs (see [`moe_ffn::PairOut`]).
@@ -1745,6 +1751,7 @@ impl Model {
             mtp: None,
             attention: Attention::Auto,
             quant_decode: false,
+            quant_prefill: false,
             moe_kernel: MoeKernel::Auto,
             moe_pair_out: moe_ffn::PairOut::configured(),
             draft_vocab: 0,
@@ -1800,6 +1807,7 @@ impl Model {
             mtp: None,
             attention: Attention::Auto,
             quant_decode: false,
+            quant_prefill: false,
             moe_kernel: MoeKernel::Auto,
             moe_pair_out: moe_ffn::PairOut::configured(),
             draft_vocab: 0,
@@ -2024,6 +2032,13 @@ impl Model {
         self.quant_decode = on;
     }
 
+    /// `--paged-quant-prefill` for this model (#1398, off by default): steps over a q8_0 / q4_0
+    /// cache page on sm_70 / sm_75 too ([`paged::reads_types`]). Per model, so another engine
+    /// loaded in the same process cannot change this one's attention path.
+    pub fn set_quant_prefill(&mut self, on: bool) {
+        self.quant_prefill = on;
+    }
+
     /// MTP drafts from now on over the first `n` tokens of the vocabulary only (0: all; see
     /// `--spec-draft-vocab`).
     pub fn set_draft_vocab(&mut self, n: usize) {
@@ -2130,7 +2145,7 @@ impl Model {
             Attention::Auto => {
                 cfg!(feature = "cuda")
                     && !kv.is_host()
-                    && paged::reads_types(kv.types())
+                    && paged::reads_types(kv.types(), self.quant_prefill)
                     && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
                         let (d, n_kv) = hp.kv_dims(il);
                         paged::supported(d, hp.n_head, n_kv)
@@ -3902,7 +3917,7 @@ impl Model {
                         _ => {
                             let logits = self.mm(ctx, head, x)?;
                             let logits = arch.logits(ctx, logits);
-                            let argmax = crate::model::cluster_select::argmax_of(ctx, logits, w);
+                            let argmax = arch.head_argmax(ctx, logits, w);
                             (logits, argmax)
                         }
                     }
@@ -4047,6 +4062,8 @@ impl Model {
             && fp8(users[1])
             && self.dense_weights(il, &users[..2]).is_none()
             && !users[1..].iter().any(twin)
+            // Not a BF16 state (`--gdn-state bf16`): the whole layer's path takes those.
+            && ssm_state.ty() == types::F32
             && sizes
                 .iter()
                 .all(|&c| gdn_scan::fits_heads([head_k, n_k], [head_v, n_v], ssm_state, c, true))
@@ -4334,6 +4351,83 @@ impl Model {
             let prep_eps = hp.rms_eps / head_k as f32;
             let conv_norm =
                 chain.is_none() && nt > 1 && fused::conv_norm_fits(heads, ng, sh.verify);
+            // A prompt step of one group whose delta rule runs the gated norm in its kernel
+            // (#1392 part 4, #1375): that kernel runs the conv too, from the projection's rows
+            // (`gdn_mma::gdn_mma_gn_conv`, the bits of the conv's own op then the delta rule),
+            // and writes the next history; the conv's pass over the rows is gone. Also where the
+            // value heads fill the GPU (#1375: Qwen3.8-Flash-Next's 48 on a GB10's 48 SMs, GDN
+            // per 8K prompt 206 -> 162 ms). Not where a `--dense-fp8-prompt` GEMM reads qkv or
+            // the norm (the qkv GEMM's conv epilogue and the norm's FP8 codes are the unfolded
+            // nodes').
+            if let Some(w) = gn_w
+                && conv_norm
+                && nt == n
+                && ns == 1
+                && sh.captures.is_empty()
+                && !self.twin_prompt_reads(il, "attn_qkv.weight", h)
+                && !self.twin_prompt_reads(il, "ssm_out.weight", qkv)
+            {
+                let es = qkv.element_size();
+                let row = qkv_dim as usize * es;
+                let nb = [head_k as usize * es, row, row * nt as usize];
+                let q = ctx.view_4d(qkv, [head_k, n_k, nt, ns], nb, 0);
+                let k = ctx.view_4d(qkv, [head_k, n_k, nt, ns], nb, (head_k * n_k) as usize * es);
+                let v = ctx.view_4d(
+                    qkv,
+                    [head_v, n_v, nt, ns],
+                    [head_v as usize * es, row, row * nt as usize],
+                    (2 * head_k * n_k) as usize * es,
+                );
+                // g and beta only: the op does not read its first source's values.
+                let [g, beta] = fused::delta_gates(
+                    ctx,
+                    qkv,
+                    cols(ctx, alpha_raw, off, ng),
+                    cols(ctx, beta_raw, off, ng),
+                    dt_bias,
+                    ssm_a,
+                    heads,
+                    prep_eps,
+                );
+                let ssm_state = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
+                // A BF16 state (`--gdn-state bf16`) as F32: the kernel reads F32 states, and its
+                // final states are copied (rounded) back below.
+                let state_in = gdn::f32_state(ctx, ssm_state);
+                let parts = [q, k, v, g, beta];
+                if !gdn_scan::fits(q, v, g, state_in, nt, true)
+                    && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, state_in, z, w)
+                {
+                    let silu = !hp.arch.sigmoid_gate();
+                    let (out, ob, history) = gdn_mma::gdn_mma_gn_conv(
+                        ctx,
+                        qkv,
+                        conv_w,
+                        conv_state,
+                        parts,
+                        state_in,
+                        z,
+                        w,
+                        (hp.rms_eps, silu, prep_eps),
+                    );
+                    gn_node = Some((out, ob));
+                    let es = out.element_size();
+                    let final_state = ctx.view_4d(
+                        out,
+                        ssm_state.ne(),
+                        [
+                            head_v as usize * es,
+                            (head_v * head_v) as usize * es,
+                            (head_v * head_v * n_v) as usize * es,
+                        ],
+                        (head_v * n_v * ng) as usize * es,
+                    );
+                    let mut graph = pass.graph.borrow_mut();
+                    graph.expand(ctx.cpy(history, conv_state));
+                    graph.expand(ctx.cpy(final_state, ssm_state));
+                    outs.push(ctx.view_2d(out, [head_v * n_v, ng], out.nb()[1], 0));
+                    continue;
+                }
+            }
             let (conv, history) = if sh.verify {
                 // The whole window [history | chunk] for the replay, from the same op.
                 let keep = conv_w.ne()[0] - 1 + nt;
@@ -4452,7 +4546,8 @@ impl Model {
                 } else if gdn::fits(q, k, v, g, beta, ssm_state) {
                     gdn::rows(ctx, q, k, v, g, beta, ssm_state)
                 } else {
-                    let out = ctx.gated_delta_net(q, k, v, g, beta, ssm_state, 1);
+                    let state_in = gdn::f32_state(ctx, ssm_state);
+                    let out = ctx.gated_delta_net(q, k, v, g, beta, state_in, 1);
                     ctx.view_2d(out, [head_v * n_v, ng], out.nb()[1], 0)
                 };
                 let conv_in = conv_in.expect("a verify group's conv input");
@@ -4483,6 +4578,11 @@ impl Model {
                     ctx.gated_delta_net(q, k, v, g, beta, state, 1)
                 }
             };
+            // A BF16 state (`--gdn-state bf16`, #1375) as F32 for the ops that read F32 states
+            // only (made once, where one needs it); their final states are copied (rounded)
+            // back. `ssm_state` itself when it is F32.
+            let widened = std::cell::OnceCell::new();
+            let state_in = || *widened.get_or_init(|| gdn::f32_state(ctx, ssm_state));
             let state_of = |out: Tensor<'a>, ng: i64| {
                 let es = out.element_size();
                 ctx.view_4d(
@@ -4504,7 +4604,7 @@ impl Model {
                     .saved
                     .expect("a step with captures has the saved states");
                 let d_conv = conv_w.ne()[0];
-                let mut state = ssm_state;
+                let mut state = state_in();
                 let mut rows = Vec::new();
                 for c in &sh.captures {
                     let to = saved.conv_slots(ctx, il, c.saved, 1);
@@ -4542,7 +4642,7 @@ impl Model {
                     && pf_join.get().is_none()
                     && sizes
                         .iter()
-                        .all(|&c| gdn_scan::fits(q, v, g, ssm_state, c, true))
+                        .all(|&c| gdn_scan::fits(q, v, g, state_in(), c, true))
                     && sizes
                         .iter()
                         .all(|&c| self.fp8_dense(il, "ssm_out.weight", c))
@@ -4555,7 +4655,7 @@ impl Model {
                     let [q, k, v, g, beta] = parts.map(|t| capture::tokens(ctx, t, at, len));
                     gdn_scan::gdn_scan(ctx, q, k, v, g, beta, state)
                 };
-                let a = scan(0, n0, ssm_state);
+                let a = scan(0, n0, state_in());
                 let b = scan(n0, n1, state_of(a, n0));
                 let rows = |out: Tensor<'a>, len: i64| {
                     ctx.view_2d(out, [head_v * n_v, len], out.nb()[1], 0)
@@ -4571,16 +4671,25 @@ impl Model {
             let out = match gn_w {
                 Some(w)
                     if nt == n
-                        && !gdn_scan::fits(q, v, g, ssm_state, nt, true)
-                        && gdn_mma::gn_fits(parts, ssm_state, z, w) =>
+                        && !gdn_scan::fits(q, v, g, state_in(), nt, true)
+                        && gdn_mma::gn_fits(parts, state_in(), z, w) =>
                 {
                     let silu = !hp.arch.sigmoid_gate();
                     let (out, ob) =
-                        gdn_mma::gdn_mma_gn(ctx, parts, ssm_state, z, w, hp.rms_eps, silu);
+                        gdn_mma::gdn_mma_gn(ctx, parts, state_in(), z, w, hp.rms_eps, silu);
                     gn_node = Some((out, ob));
                     out
                 }
-                _ => delta_rule(parts, ssm_state, nt),
+                // A BF16 state's one-token steps (#1375): advanced in place, the node is the
+                // rows alone.
+                _ if ssm_state.ty() != types::F32
+                    && nt == 1
+                    && gdn::decode_fits(q, k, v, g, beta, ssm_state) =>
+                {
+                    outs.push(gdn::decode(ctx, q, k, v, g, beta, ssm_state));
+                    continue;
+                }
+                _ => delta_rule(parts, state_in(), nt),
             };
             let final_state = state_of(out, ng);
             // A decode step's states are updated in place; others are copied back.
@@ -4781,6 +4890,7 @@ impl Model {
                 // else to read). MoE models only: a dense one's codes come from `fp8_codes`.
                 Some((node, ob))
                     if hp.moe
+                        && !gdn_mma::is_conv(node)
                         && fp8_act::plain_bf16_fits(ob)
                         && self.twin_prompt_reads(il, "ssm_out.weight", o) =>
                 {

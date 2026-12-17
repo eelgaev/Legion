@@ -441,18 +441,28 @@ fn managed_kv_memory_needs_ggml_unified_memory_set() {
 fn kv_pool_leaves_room_on_shared_memory() {
     use crate::ggml::DeviceKind;
     assert_eq!(
-        kv_headroom(DeviceKind::Gpu, 8192, UMA_HEADROOM),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::Gpu, 8192, UMA_HEADROOM),
         COMPUTE_HEADROOM
     );
     let gib = 1usize << 30;
     // 16 GiB for the OS beside the compute headroom, the fixed buffers and 1.5 GiB per 1K
     // step tokens.
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 1024, UMA_HEADROOM),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            1024,
+            UMA_HEADROOM
+        ),
         (2 + 16 + 2) * gib + gib * 3 / 2
     );
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 4096, UMA_HEADROOM),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            4096,
+            UMA_HEADROOM
+        ),
         (2 + 16 + 2 + 6) * gib
     );
     assert_eq!(
@@ -467,18 +477,257 @@ fn uma_free_moves_only_the_shared_memory_reserve() {
     let gib = 1usize << 30;
     // --uma-free-gib 8 (#1172): the OS's share drops by 8 GiB, the step buffers' stays.
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 4096, 8 * gib),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::IntegratedGpu, 4096, 8 * gib),
         (2 + 8 + 2 + 6) * gib
     );
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 4096, 0),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::IntegratedGpu, 4096, 0),
         (2 + 2 + 6) * gib
     );
     // Discrete GPUs keep only the compute headroom.
     assert_eq!(
-        kv_headroom(DeviceKind::Gpu, 4096, 8 * gib),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::Gpu, 4096, 8 * gib),
         COMPUTE_HEADROOM
     );
+}
+
+#[test]
+fn keep_vram_free_only_on_discrete_gpus() {
+    use crate::ggml::DeviceKind;
+    let gib = 1usize << 30;
+    assert_eq!(reserve_on(DeviceKind::Gpu, gib), gib);
+    assert_eq!(reserve_on(DeviceKind::IntegratedGpu, gib), 0);
+    assert_eq!(reserve_on(DeviceKind::Cpu, gib), 0);
+    let cfg = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    assert_eq!(cfg.keep_vram_free, 0);
+    assert!(!cfg.compute_headroom_auto);
+}
+
+#[test]
+fn explicit_kv_pool_never_takes_the_keep_vram_free() {
+    let gib = 1usize << 30;
+    // #1399: with --keep-vram-free a given pool past the fit is refused, naming both.
+    assert_eq!(kv_explicit(200, Some(200), false, gib), Ok(200));
+    assert_eq!(kv_explicit(300, None, false, gib), Ok(300));
+    let e = kv_explicit(300, Some(200), false, gib).unwrap_err();
+    assert!(
+        e.contains(&format!("--kv-cache-tokens {}", 300 * KV_BLOCK)),
+        "{e}"
+    );
+    assert!(e.contains("--keep-vram-free (1024 MiB)"), "{e}");
+    assert!(
+        e.contains(&format!("room for {} tokens", 200 * KV_BLOCK)),
+        "{e}"
+    );
+}
+
+#[test]
+fn reserve_most_ctx_counts_the_host_tier() {
+    // #1399: without a host tier the VRAM-only estimate, as before.
+    assert_eq!(reserve_most_ctx(100, 0, 0), 100 * KV_BLOCK);
+    assert_eq!(reserve_most_ctx(100, 0, 3), 100 * KV_BLOCK - 3);
+    // The host tier's blocks count with the fitting GPU blocks before the draft's tokens.
+    assert_eq!(reserve_most_ctx(100, 50, 3), 150 * KV_BLOCK - 3);
+    assert_eq!(reserve_most_ctx(0, 0, 3), 0);
+}
+
+#[test]
+fn lent_micro_cap_never_runs_the_full_step_into_the_reserve() {
+    // As before without a reserve: the full step fits, a cap, or too small for one.
+    assert_eq!(lent_micro_cap(4096, 4096, false), 0);
+    assert_eq!(lent_micro_cap(4096, 1280, false), 1280);
+    assert_eq!(lent_micro_cap(4096, 256, false), 0);
+    // #1399: with --keep-vram-free short of the smallest chunk, the smallest, not the full one.
+    assert_eq!(lent_micro_cap(4096, 256, true), MIN_LENT_MICRO);
+    assert_eq!(lent_micro_cap(4096, 1280, true), 1280);
+    assert_eq!(lent_micro_cap(MIN_LENT_MICRO, 256, true), 0);
+}
+
+#[test]
+fn lend_free_never_counts_the_keep_vram_free() {
+    use crate::ggml::DeviceKind;
+    let gib = 1usize << 30;
+    // #1399: no reserve, as before.
+    assert_eq!(lend_free(8 * gib, gib, DeviceKind::Gpu, 0), 7 * gib);
+    assert_eq!(lend_free(8 * gib, gib, DeviceKind::Gpu, 2 * gib), 5 * gib);
+    // Only on discrete GPUs.
+    assert_eq!(
+        lend_free(8 * gib, gib, DeviceKind::IntegratedGpu, 2 * gib),
+        7 * gib
+    );
+    assert_eq!(lend_free(gib, gib, DeviceKind::Gpu, 2 * gib), 0);
+}
+
+#[test]
+fn keep_vram_free_is_never_spent_by_the_context_floor() {
+    // Without a reserve the floor raises a short pool as before; with one the load refuses.
+    assert!(!reserve_spent(0, 100, 200));
+    assert!(reserve_spent(1 << 30, 100, 200));
+    assert!(!reserve_spent(1 << 30, 200, 200));
+}
+
+#[test]
+fn auto_headroom_only_where_measured() {
+    let mut cfg = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    // Not asked for: never.
+    assert!(!auto_headroom_fit(&cfg, false, true));
+    cfg.compute_headroom_auto = true;
+    assert!(auto_headroom_fit(&cfg, false, true));
+    // Not beside the expert cache, not on a GPU sharing the host's memory.
+    assert!(!auto_headroom_fit(&cfg, true, true));
+    assert!(!auto_headroom_fit(&cfg, false, false));
+    // Not with a given pool, a given host tier, managed memory or tensor parallelism.
+    let with = |f: &dyn Fn(&mut LmConfig)| {
+        let mut c = cfg.clone();
+        f(&mut c);
+        auto_headroom_fit(&c, false, true)
+    };
+    assert!(!with(&|c| c.kv_cache_tokens = Some(65536)));
+    assert!(!with(&|c| c.kv_host_tokens = Some(65536)));
+    assert!(with(&|c| c.kv_host_tokens = Some(0)));
+    assert!(!with(&|c| c.kv_memory = KvMemory::Managed));
+    assert!(!with(&|c| c.tp = 2));
+    // Where it would measure, asked for or not.
+    let mut plain = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    assert!(auto_headroom_applies(&plain, false, true));
+    plain.kv_cache_tokens = Some(65536);
+    assert!(!auto_headroom_applies(&plain, false, true));
+}
+
+#[test]
+fn headroom_sums_saturate() {
+    use crate::ggml::DeviceKind;
+    assert_eq!(
+        kv_headroom(usize::MAX, DeviceKind::IntegratedGpu, 4096, usize::MAX),
+        usize::MAX
+    );
+    assert_eq!(auto_headroom_bytes(usize::MAX, 1, 1, 1, 1), usize::MAX);
+    assert_eq!(
+        auto_headroom_blocks(&[(1 << 30, usize::MAX, 1 << 20)], usize::MAX, 100, 1),
+        None
+    );
+}
+
+#[test]
+fn auto_headroom_sizes_the_pool_to_what_the_steps_leave() {
+    let mib = 1usize << 20;
+    let gib = 1usize << 30;
+    // Two kept prompt graphs, a decode and a verify batch, the MTP head's passes, the vision
+    // tower's scratch and the margin.
+    assert_eq!(
+        auto_headroom_bytes(300 * mib, 50 * mib, 0, 0, 0),
+        650 * mib + AUTO_MARGIN
+    );
+    assert_eq!(
+        auto_headroom_bytes(300 * mib, 50 * mib, 80 * mib, 20 * mib, 100 * mib),
+        850 * mib + AUTO_MARGIN
+    );
+    // One GPU, 4 GiB free beside a 1 GiB headroom: 3 GiB of 1 MiB blocks.
+    let per = mib;
+    let one = [(4 * gib, gib, per)];
+    assert_eq!(auto_headroom_blocks(&one, 0, usize::MAX, 64), Some(3072));
+    // --keep-vram-free 1G takes another GiB.
+    assert_eq!(auto_headroom_blocks(&one, gib, usize::MAX, 64), Some(2048));
+    // At most the automatic pool, at least a context.
+    assert_eq!(auto_headroom_blocks(&one, 0, 1000, 64), Some(1000));
+    assert_eq!(auto_headroom_blocks(&one, 0, 10, 64), Some(64));
+    // The tightest stage decides; a context that does not fit: none.
+    let two = [(4 * gib, gib, per), (3 * gib, gib, per)];
+    assert_eq!(auto_headroom_blocks(&two, 0, usize::MAX, 64), Some(2048));
+    assert_eq!(auto_headroom_blocks(&one, gib, usize::MAX, 2049), None);
+    assert_eq!(
+        auto_headroom_blocks(&[(gib, gib, per)], 0, usize::MAX, 1),
+        None
+    );
+}
+
+#[test]
+fn auto_headroom_finds_the_largest_fitting_context() {
+    // Step buffers that grow with the context as the KV cache does (a gathered quantized
+    // cache on a 6 GB card): 5 GiB free, 1 MiB of KV and 0.5 MiB of buffers per 16 tokens.
+    let mib = 1usize << 20;
+    let fits = |ctx: usize| -> Result<bool, ()> {
+        let blocks = ctx.div_ceil(16);
+        Ok(blocks * mib + blocks * mib / 2 <= 5 * 1024 * mib)
+    };
+    let most = largest_fitting(135_168, 1024, fits).unwrap();
+    assert_eq!(most % 1024, 0);
+    assert!(fits(most).unwrap() && !fits(most + 1024).unwrap(), "{most}");
+    // None fits, or the search stops at the asked context (exclusive).
+    assert_eq!(largest_fitting(65_536, 1024, |_| Ok::<_, ()>(false)), Ok(0));
+    assert_eq!(
+        largest_fitting(65_536, 1024, |_| Ok::<_, ()>(true)),
+        Ok(64_512)
+    );
+    // Errors pass through.
+    assert_eq!(
+        largest_fitting(65_536, 1024, |_| Err::<bool, _>("x")),
+        Err("x")
+    );
+    // An unaligned asked context: the last aligned one below it is tried too.
+    assert_eq!(
+        largest_fitting(2_500, 1024, |c| Ok::<_, ()>(c <= 2_048)),
+        Ok(2_048)
+    );
+    assert_eq!(
+        largest_fitting(2_048, 1024, |c| Ok::<_, ()>(c <= 2_048)),
+        Ok(1_024)
+    );
+    let e = auto_no_room(135_168, 0, 0, 0);
+    assert!(
+        e.contains("more than could be allocated") && e.contains("fits is 0"),
+        "{e}"
+    );
+    // The error names the largest context and the measured need.
+    let e = auto_no_room(135_168, 45_056, 11_498 * mib, 1024 * mib);
+    assert!(
+        e.contains("135168-token") && e.contains("fits is 45056"),
+        "{e}"
+    );
+    assert!(e.contains("11498 MiB") && e.contains("(1024 MiB)"), "{e}");
+}
+
+#[test]
+fn compute_headroom_sizes_the_kv_reserve() {
+    use crate::ggml::DeviceKind;
+    let gib = 1usize << 30;
+    let mib = 1usize << 20;
+    // The default is the old fixed 2 GiB, so default loads size the pool as before.
+    assert_eq!(COMPUTE_HEADROOM, 2 * gib);
+    assert_eq!(
+        LmConfig::new("m.gguf", DeviceChoice::Cuda).compute_headroom,
+        COMPUTE_HEADROOM
+    );
+    // --compute-headroom on a discrete GPU: all of the reserve, whatever the step or kept
+    // graphs.
+    for h in [128 * mib, 512 * mib, gib, 3 * gib] {
+        assert_eq!(kv_headroom(h, DeviceKind::Gpu, 8192, UMA_HEADROOM), h);
+        assert_eq!(
+            kv_headroom_step(h, DeviceKind::Gpu, 16384, UMA_HEADROOM, 1, true),
+            h
+        );
+    }
+    // On a GPU sharing the host's memory it replaces only the fixed 2 GiB: the OS's share and
+    // the step charge stay.
+    assert_eq!(
+        kv_headroom(512 * mib, DeviceKind::IntegratedGpu, 4096, UMA_HEADROOM) + 2 * gib,
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            4096,
+            UMA_HEADROOM
+        ) + 512 * mib
+    );
+    assert_eq!(
+        kv_headroom(0, DeviceKind::IntegratedGpu, 4096, 0),
+        (2 + 6) * gib
+    );
+    // A smaller reserve leaves more of the same free memory to the pool: 1.5 GiB more room at
+    // 512 MiB on a discrete GPU; a reserve above the free memory leaves none.
+    let free = 6 * gib;
+    let room = |h: usize| free.saturating_sub(kv_headroom(h, DeviceKind::Gpu, 512, UMA_HEADROOM));
+    assert_eq!(room(512 * mib) - room(COMPUTE_HEADROOM), 3 * gib / 2);
+    assert_eq!(room(8 * gib), 0);
 }
 
 #[test]
@@ -655,11 +904,11 @@ mod stage_trim;
 
 #[test]
 fn explicit_kv_pool_respects_the_reserve_on_shared_memory() {
-    assert_eq!(kv_explicit(100, Some(200), true), Ok(100));
-    assert_eq!(kv_explicit(300, None, true), Ok(300));
+    assert_eq!(kv_explicit(100, Some(200), true, 0), Ok(100));
+    assert_eq!(kv_explicit(300, None, true, 0), Ok(300));
     // Discrete GPUs: the user's call.
-    assert_eq!(kv_explicit(300, Some(200), false), Ok(300));
-    let e = kv_explicit(300, Some(200), true).unwrap_err();
+    assert_eq!(kv_explicit(300, Some(200), false, 0), Ok(300));
+    let e = kv_explicit(300, Some(200), true, 0).unwrap_err();
     assert!(e.contains("room for"), "{e}");
     // The automatic path's hint no longer points at --kv-cache-tokens.
     assert!(
@@ -1311,35 +1560,81 @@ fn fewer_kept_prompt_graphs_leave_less_step_room() {
     assert_eq!(UMA_STEP_BYTES_PER_1K, 3 * gib / 2);
     for t in [1024, 4096, 8192, 16384] {
         assert_eq!(
-            kv_headroom_kept(DeviceKind::IntegratedGpu, t, UMA_HEADROOM, PROMPT_GRAPHS),
-            kv_headroom(DeviceKind::IntegratedGpu, t, UMA_HEADROOM)
+            kv_headroom_kept(
+                COMPUTE_HEADROOM,
+                DeviceKind::IntegratedGpu,
+                t,
+                UMA_HEADROOM,
+                PROMPT_GRAPHS
+            ),
+            kv_headroom(COMPUTE_HEADROOM, DeviceKind::IntegratedGpu, t, UMA_HEADROOM)
         );
     }
     // 8K steps: 12 GiB of step room with three kept graphs, 8 x (2 x 434 + 234) MiB with two,
     // 8 x (434 + 234) MiB with one.
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM
+        ),
         (2 + 16 + 2 + 12) * gib
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 2),
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            2
+        ),
         (2 + 16 + 2) * gib + 8 * 1102 * mib
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 1),
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            1
+        ),
         (2 + 16 + 2) * gib + 8 * 668 * mib
     );
     // Out of range counts clamp; other devices keep the compute headroom only.
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 0),
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 1)
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            0
+        ),
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            1
+        )
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 9),
-        kv_headroom(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM)
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            9
+        ),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM
+        )
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::Gpu, 8192, UMA_HEADROOM, 1),
+        kv_headroom_kept(COMPUTE_HEADROOM, DeviceKind::Gpu, 8192, UMA_HEADROOM, 1),
         COMPUTE_HEADROOM
     );
 }
@@ -1363,8 +1658,8 @@ fn chunked_scores_charge_less_only_past_a_chunk() {
     for t in [1, 1024, 3000, LEAN_STEP_TOKENS] {
         for kept in 0..=PROMPT_GRAPHS + 1 {
             assert_eq!(
-                kv_headroom_step(igpu, t, UMA_HEADROOM, kept, true),
-                kv_headroom_kept(igpu, t, UMA_HEADROOM, kept),
+                kv_headroom_step(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept, true),
+                kv_headroom_kept(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept),
                 "{t} tokens, {kept} kept"
             );
         }
@@ -1377,8 +1672,8 @@ fn chunked_scores_charge_less_only_past_a_chunk() {
     for t in [8192, 12288, 16384] {
         for kept in 1..=PROMPT_GRAPHS {
             assert_eq!(
-                kv_headroom_step(igpu, t, UMA_HEADROOM, kept, false),
-                kv_headroom_kept(igpu, t, UMA_HEADROOM, kept)
+                kv_headroom_step(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept, false),
+                kv_headroom_kept(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept)
             );
         }
         assert_eq!(uma_step_graph_bytes(t, false), t / 1024 * 434 * mib);
@@ -1393,28 +1688,35 @@ fn chunked_scores_charge_less_only_past_a_chunk() {
     // A partial 1K counts whole, as the unchunked charge does.
     assert_eq!(uma_step_graph_bytes(4097, true), (4 * 434 + 394) * mib);
     assert_eq!(
-        kv_headroom_step(igpu, 16384, UMA_HEADROOM, 1, true),
+        kv_headroom_step(COMPUTE_HEADROOM, igpu, 16384, UMA_HEADROOM, 1, true),
         (2 + 16 + 2) * gib + (4 * 434 + 12 * 394 + 16 * 234) * mib
     );
     assert_eq!(
-        kv_headroom_step(igpu, 8192, UMA_HEADROOM, 2, true),
+        kv_headroom_step(COMPUTE_HEADROOM, igpu, 8192, UMA_HEADROOM, 2, true),
         (2 + 16 + 2) * gib + (2 * (4 * 434 + 4 * 394) + 8 * 234) * mib
     );
     assert_eq!(
-        kv_headroom_step(igpu, 8192, UMA_HEADROOM, 3, true),
+        kv_headroom_step(COMPUTE_HEADROOM, igpu, 8192, UMA_HEADROOM, 3, true),
         (2 + 16 + 2) * gib + (3 * (4 * 434 + 4 * 394) + 8 * 234) * mib
     );
     for t in [8192, 12288, 16384] {
         for kept in 1..=PROMPT_GRAPHS {
             assert!(
-                kv_headroom_step(igpu, t, UMA_HEADROOM, kept, true)
-                    < kv_headroom_kept(igpu, t, UMA_HEADROOM, kept)
+                kv_headroom_step(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept, true)
+                    < kv_headroom_kept(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept)
             );
         }
     }
     // Other devices keep the compute headroom only.
     assert_eq!(
-        kv_headroom_step(DeviceKind::Gpu, 16384, UMA_HEADROOM, 1, true),
+        kv_headroom_step(
+            COMPUTE_HEADROOM,
+            DeviceKind::Gpu,
+            16384,
+            UMA_HEADROOM,
+            1,
+            true
+        ),
         COMPUTE_HEADROOM
     );
 }

@@ -79,7 +79,13 @@ pub fn keep(cfg: &LmConfig, hp: &Hparams, kind: DeviceKind) -> u64 {
     let shared = kind == DeviceKind::IntegratedGpu;
     let blocks = super::auto_kv_want(cfg.max_seqs.max(1), ctx_blocks, false, shared);
     let per = KvPool::block_bytes_paged(hp, 0..hp.n_layer, false, cfg.cache_types);
-    (super::kv_headroom(kind, cfg.max_batch_tokens, cfg.uma_free) + blocks * per) as u64
+    let headroom = super::kv_headroom(
+        cfg.compute_headroom,
+        kind,
+        cfg.max_batch_tokens,
+        cfg.uma_free,
+    );
+    (headroom + super::reserve_on(kind, cfg.keep_vram_free) + blocks * per) as u64
 }
 
 /// Drops the checkpoint's pages from the page cache (the load read them; the tier reads around

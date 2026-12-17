@@ -1154,6 +1154,9 @@ pub struct ExpertResidency {
     short_lend: bool,
     /// The next lend is lean ([`Self::set_lean_lend`], #1369).
     lean_next: bool,
+    /// The next lend lets a refill under way run to its end ([`Self::set_lend_finishes_refill`],
+    /// #1369).
+    finish_refill_next: bool,
     /// The current lend left slot tails mapped ([`Self::set_lean_lend`]) that
     /// [`Self::lend_rest`] can still lend.
     lean_left: bool,
@@ -2523,6 +2526,7 @@ impl ExpertResidency {
             stage_min: cfg.stage_min_tokens as i64,
             short_lend: false,
             lean_next: false,
+            finish_refill_next: false,
             lean_left: false,
             idle: Vec::new(),
             lend_keep: cfg.lend_keep.clone(),
@@ -4290,6 +4294,16 @@ impl ExpertResidency {
         self.lean_next = on;
     }
 
+    /// Makes the next [`Self::lend_for`] wait for a restore's refill that is still under way
+    /// to finish (#1369), as with `settle`, instead of stopping it at its next layer: a stopped
+    /// refill leaves a mix of slots the lend's staging cannot map ([`Self::refill_in_flight`]),
+    /// so the engine deferred such a lend, and a long prompt right after another one (nothing
+    /// stepped between them to take the refill in) ran all of its steps unstaged (an AC922 with
+    /// 2 GPUs, ~3.3K tokens: 3.8 s instead of 0.9 s). A finished refill is a settled cache.
+    pub fn set_lend_finishes_refill(&mut self) {
+        self.finish_refill_next = true;
+    }
+
     /// Whether the current lend left slot tails mapped ([`Self::set_lean_lend`]).
     pub fn lean_left(&self) -> bool {
         self.lean_left && self.lent.is_some()
@@ -4446,6 +4460,8 @@ impl ExpertResidency {
         // #1369: [`Self::set_lean_lend`] holds for this lend only.
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let lean = std::mem::take(&mut self.lean_next);
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let finish_refill = std::mem::take(&mut self.finish_refill_next);
         if self.lent.is_some() || !self.can_lend() {
             return Ok(());
         }
@@ -4458,8 +4474,8 @@ impl ExpertResidency {
         #[cfg(feature = "cuda")]
         let refilled = {
             // `settle` (#1165): the refill runs to its end, so the layers it gave back do not
-            // follow when the prompt came.
-            if !self.settle {
+            // follow when the prompt came. So does a lend that asked for it (#1369).
+            if !self.settle && !finish_refill {
                 self.stop_refill.store(true, Ordering::Relaxed);
             }
             self.refill_backed(None, true)?

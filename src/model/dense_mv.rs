@@ -117,8 +117,8 @@ pub const WIDE_CHAIN_CC: i32 = 121;
 /// tokens sums `k` = 6,144 in 8 slices of 768, [`WideOrder::kslice`]). A shape may be listed
 /// more than once, with other steps. Measured with `legion dense-mv-bench --check --tokens
 /// 17,18,...,48` (random weights and inputs, every output's bits compared; `--wide-probe` finds
-/// the order); the shapes are Qwen3.8-Flash-Next's (NVFP4 checkpoint) BF16 matmuls of 16 MiB and
-/// more. cuBLAS picks its kernel by shape, so a cuBLAS that picks others needs that check again.
+/// the order); the shapes are Qwen3.8-Flash-Next's and Qwen4-35B-A3B's (NVFP4 checkpoints) BF16
+/// matmuls of 16 MiB and more. cuBLAS picks its kernel by shape, so a cuBLAS that picks others needs that check again.
 /// The output projections (`k` = 6,144) at 17-25 tokens run an nvjet kernel of 64 x 32 tiles
 /// whose order no probed one matches, so they stay on cuBLAS. The LM head (`[2560, 248320]`)
 /// has cuBLAS's bits at every step too but reads no faster (1-4% slower from 20 tokens), so it
@@ -133,6 +133,11 @@ pub const WIDE_CHAIN_BITWISE: &[(i64, i64, u32, i32)] = &[
     // DeltaNet out_proj, attention o_proj: 26-32 tokens one chain, 33-48 slices of 768.
     (6144, 2560, 0x0000_FE00, 0),
     (6144, 2560, 0xFFFF_0000, 768),
+    // Qwen4-35B-A3B (#1375): DeltaNet in_proj_qkv and attention q_proj (gated), 0.53-0.63x
+    // cuBLAS's time alone. Its in_proj_z (`[2048, 4096]`, slices of 256 at 17-32 tokens, one
+    // chain at 33-48) and out_proj / o_proj (`[4096, 2048]`, slices of 512 at 33-48) also have
+    // cuBLAS's bits but read no faster (0.91-1.58x), so they stay on cuBLAS.
+    (2048, 8192, u32::MAX, 0),
 ];
 
 /// The order in which a wide chain gives cuBLAS's bits for `[k, m]` weights at `n` tokens on a
@@ -368,6 +373,27 @@ pub fn takes_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && !w.is_meta()
         && device_supported()
         && (mode == WIDE_ALL || compute_capability() == Some(WIDE_CHAIN_CC))
+        && (mode == WIDE_ALL || cublas_computes_bf16())
+}
+
+/// Whether ggml-cuda's cuBLAS computes BF16 matmuls in BF16, the compute type
+/// [`WIDE_CHAIN_BITWISE`] was matched against: `GGML_CUDA_CUBLAS_COMPUTE_TYPE` unset, `auto` or
+/// `bf16` (read once). Set to F32 or F16, cuBLAS's bits differ from the chain's, so its shapes
+/// stay on cuBLAS.
+fn cublas_computes_bf16() -> bool {
+    static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BF16.get_or_init(|| {
+        cublas_type_bf16(
+            std::env::var("GGML_CUDA_CUBLAS_COMPUTE_TYPE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// [`cublas_computes_bf16`] for the variable's value `v`.
+fn cublas_type_bf16(v: Option<&str>) -> bool {
+    v.is_none_or(|v| matches!(v.to_lowercase().as_str(), "auto" | "bf16"))
 }
 
 /// The current device's compute capability (10 * major + minor), read once per device; `None`

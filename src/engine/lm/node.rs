@@ -16,7 +16,7 @@ use std::net::TcpListener;
 use std::ops::Range;
 
 use super::spec::MtpDrafter;
-use super::{COMPUTE_HEADROOM, LmConfig, LoadError};
+use super::{LmConfig, LoadError};
 use crate::gguf::TensorInfo;
 use crate::model::core::{Executor, Hparams, Model, Placement, Pool};
 use crate::node::{NodeConfig, Reply, Request, WireDraft};
@@ -147,7 +147,8 @@ fn gib(b: u64) -> f64 {
 impl Share {
     /// This rank's share of the model's layers: at `--node-split`, else [`auto_split`] (from
     /// the model's tensors only, so both ranks pick the same one). Every tensor of the share
-    /// must fit in `free` bytes of device memory (no SSD or host tier over two nodes): if not,
+    /// must fit in `free` bytes of device memory beside `compute_headroom` per stage
+    /// (`--compute-headroom`) (no SSD or host tier over two nodes): if not,
     /// the error names a split that would fit. With `mtp` (the MTP head drafts) rank 1's share
     /// holds the head's layer and its copy of the embeddings.
     pub fn plan(
@@ -156,6 +157,7 @@ impl Share {
         tensors: &[TensorInfo],
         free: u64,
         n_stages: usize,
+        compute_headroom: usize,
         mtp: bool,
     ) -> Result<Self, LoadError> {
         let n = hp.n_layer;
@@ -177,7 +179,7 @@ impl Share {
         };
         let (b0, b1) = rank_bytes(&bytes, first, last, split);
         let need = if node.rank == 0 { b0 } else { b1 };
-        let headroom = (COMPUTE_HEADROOM * n_stages) as u64;
+        let headroom = compute_headroom.saturating_mul(n_stages) as u64;
         if need + headroom > free {
             let room = free.saturating_sub(headroom);
             let hint = match fitting_split(&bytes, first, last, room) {

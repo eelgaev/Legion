@@ -10,7 +10,9 @@
 //! anyway, waits for all of them. The bytes are the same either way.
 //!
 //! On a meta backend (tensor parallelism) only the writes of graph inputs are queued, one copy
-//! per device on its stream ([`Backend::queues_writes_of`], #1131); reads stay synchronous.
+//! per device on its stream ([`Backend::queues_writes_of`], #1131), and the reads of graph
+//! outputs that are not views ([`Backend::queues_reads_of`], #1361); other reads stay
+//! synchronous.
 //! Elsewhere (CPU, tensors outside the backend's own memory, or no pinned memory) every
 //! transfer falls back to the plain synchronous call. A fallback read runs at
 //! [`PinnedIo::take`], after the graph.
@@ -297,7 +299,7 @@ impl PinnedIo {
         let queued = if write {
             backend.queues_writes_of(t)
         } else {
-            backend.queues_copies_of(t)
+            backend.queues_reads_of(t)
         };
         if !queued {
             return None;
@@ -512,7 +514,7 @@ impl PinnedIo {
                 // SAFETY: a range claimed for this copy only; nothing reads it before `finish`
                 // (`take` asserts that).
                 let dst = unsafe { self.bytes_mut(at, len) }.as_mut_ptr();
-                // SAFETY: `queues_copies_of(t)` held (claim); see above for `dst`.
+                // SAFETY: `queues_reads_of(t)` held (claim); see above for `dst`.
                 unsafe { backend.get_async(t, dst, len) };
                 self.pending = true;
                 Read::Queued { at, len }
