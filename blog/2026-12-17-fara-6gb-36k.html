@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fara on a 6 GB card: 12K to 36K context with 1 GB left for ffmpeg · Legion</title>
+  <title>Fara on a 6GB card: 12K to 36K context and keeping free memory · Legion</title>
   <meta name="description" content="A GTX 1660 Ti that also transcodes video now runs Fara1.5-4B with three times the context, faster prompts, and 1 GB of VRAM kept free.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Fara on a 6 GB card: 12K to 36K context with 1 GB left for ffmpeg · Legion">
+  <meta property="og:title" content="Fara on a 6GB card: 12K to 36K context and keeping free memory · Legion">
   <meta property="og:description" content="A GTX 1660 Ti that also transcodes video now runs Fara1.5-4B with three times the context, faster prompts, and 1 GB of VRAM kept free.">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
@@ -45,7 +45,7 @@
   <main>
     <article class="post">
       <p class="post-meta"><time datetime="2026-12-17T00:09Z">2026-12-17 00:09 UTC</time> · <a href="./">all posts</a></p>
-      <h1>Fara on a 6 GB card: 12K to 36K context with 1 GB left for ffmpeg</h1>
+      <h1>Fara on a 6GB card: 12K to 36K context and keeping free memory</h1>
       <p class="lede">My NAS uses a GTX 1660 Ti 6GB. I run Fara1.5-4B through Legion for a browser agent. The same card runs ffmpeg for video, which needs about 1 GB of VRAM. I previously limited Fara to a 12,288-token context to avoid filling the card. With <a href="https://github.com/eelgaev/Legion/pull/467">#467</a> and <a href="https://github.com/eelgaev/Legion/pull/468">#468</a>, it now fits 35,840 tokens. Prompts are faster, and I still have over 1 GB free at peak usage.</p>
       <div class="stats">
         <div class="stat"><b>2.9x</b><span>context, 12,288 &rarr; 35,840 tokens (46,080 with smaller prompt steps)</span></div>
