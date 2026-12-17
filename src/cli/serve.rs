@@ -1454,7 +1454,10 @@ struct EngineArgs {
     /// vision tower's scratch) plus a 512 MiB margin, sizes the KV pool to the rest, and
     /// refuses a --ctx-size that does not fit (naming the largest that does); it is measured
     /// on discrete GPUs with an automatic KV pool in VRAM, no expert cache and no tensor
-    /// parallelism, elsewhere the default stays. To free more VRAM, lower --max-batch-tokens;
+    /// parallelism, elsewhere the default stays. Under --tp N the cache is always sized beside
+    /// the measured step buffers, and where the sequence slots share VRAM the load runs its
+    /// biggest steps once and lends every GPU's rest to them but --keep-vram-free (same
+    /// output); `auto` there logs the headroom per GPU. To free more VRAM, lower --max-batch-tokens;
     /// auto follows it (a different step size can change greedy text, see
     /// --max-batch-tokens). On a GPU that shares memory with the host (GB10) a size replaces
     /// the fixed 2 GiB part, beside --uma-free-gib and the step buffers' share. Omitted, the
