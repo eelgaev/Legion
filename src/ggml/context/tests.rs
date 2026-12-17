@@ -957,7 +957,7 @@ fn set_f32_strided_writes_runs_as_a_gather_would() {
 }
 
 #[test]
-fn half_precision_products_by_f32_take_pool_scratch() {
+fn f16_products_by_f32_take_pool_scratch() {
     let (f16, bf16, f32, q8) = (
         ffi::ggml_type_GGML_TYPE_F16,
         ffi::ggml_type_GGML_TYPE_BF16,
@@ -965,7 +965,8 @@ fn half_precision_products_by_f32_take_pool_scratch() {
         ffi::ggml_type_GGML_TYPE_Q8_0,
     );
     assert_eq!(mul_mat_pool_bytes(f16, f32, 32, 1000), 2000);
-    assert_eq!(mul_mat_pool_bytes(bf16, f32, 32, 1000), 2000);
+    // BF16 may compute in F32 (src0 converted): not counted.
+    assert_eq!(mul_mat_pool_bytes(bf16, f32, 32, 1000), 0);
     // Few columns: vector kernels, no scratch.
     assert_eq!(mul_mat_pool_bytes(f16, f32, 16, 1000), 0);
     assert_eq!(mul_mat_pool_bytes(f16, f16, 32, 1000), 0);

@@ -22,8 +22,14 @@
 #[cfg(test)]
 mod tests;
 
+/// The pool's mapping granule: ggml-cuda's virtual-memory pool maps physical memory in
+/// granule steps (2 MiB on these GPUs), so after a graph took `held` bytes the pool holds at
+/// least `held` rounded up to it.
+pub(crate) const GRANULE: usize = 2 << 20;
+
 /// Whether a graph taking `need` bytes of pool scratch at least can run on a device with
-/// `free` bytes free, whose pool already held `held` for a graph before.
+/// `free` bytes free, whose pool already held `held` for a graph before (the mapped part
+/// rounded up to [`GRANULE`]: room the pool reuses without growing).
 pub(crate) fn fits(need: usize, held: usize, free: usize) -> bool {
-    need <= held.saturating_add(free)
+    need <= held.next_multiple_of(GRANULE).saturating_add(free)
 }

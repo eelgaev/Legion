@@ -250,7 +250,7 @@ impl Device {
             kept_state: Default::default(),
             queued_buft,
             meta_buft,
-            pool_held: 0,
+            pool_held: Default::default(),
         })
     }
 }
@@ -325,9 +325,11 @@ pub struct Backend {
     /// the compute buffers whose graph inputs [`Self::queues_writes_of`] queues writes of.
     /// Fixed at init.
     meta_buft: Option<NonNull<ffi::ggml_backend_buffer_type>>,
-    /// The most pool scratch a kept graph that passed [`Self::check_pool`] takes
-    /// ([`super::KeptGraph::pool_floor`]): this backend's ggml-cuda pool holds at least that.
-    pool_held: usize,
+    /// The most pool scratch a kept graph that ran here takes
+    /// ([`super::KeptGraph::pool_floor`]), recorded once its run was launched (so its scratch
+    /// was taken): this backend's ggml-cuda pool holds at least that. Shared with its
+    /// launchers ([`Launcher`]), which record their runs from other threads.
+    pool_held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What a meta backend's computes did to its buffers' per-device tensors. A meta buffer keeps
@@ -465,7 +467,7 @@ impl Backend {
         sync: bool,
         late: Option<LateInput<'_>>,
     ) -> Result<(), GgmlError> {
-        self.prepare_kept(kept)?;
+        let need = self.prepare_kept(kept)?;
         // A prompt step's graph initialized alone (`--meta-co-init`): launched without waiting,
         // the step's other graphs initialized again while it computes, then waited for.
         let behind =
@@ -485,6 +487,9 @@ impl Backend {
         self.kept_state().plain = plain;
         self.kept_state().computed(Some(kept));
         self.co_computed(Some(kept));
+        if r.is_ok() {
+            self.record_pool(need);
+        }
         if behind {
             let t = std::time::Instant::now();
             // SAFETY: of this backend's kept graphs only `kept` runs (launched above, and
@@ -597,41 +602,81 @@ impl Backend {
         }
     }
 
-    fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
-        self.check_pool(kept)?;
-        self.ready_kept(kept)
+    /// [`Self::check_pool`], then [`Self::ready_kept`]; the pool scratch `kept` takes, for
+    /// [`Self::record_pool`] once it ran.
+    fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<usize, GgmlError> {
+        let need = self.check_pool(kept)?;
+        self.ready_kept(kept)?;
+        Ok(need)
+    }
+
+    /// A kept graph taking `need` bytes of pool scratch ran (was launched) here.
+    fn record_pool(&self, need: usize) {
+        self.pool_held
+            .fetch_max(need, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Free bytes on each GPU this backend computes on (a meta backend's, one by one).
+    fn free_per_gpu(&self) -> Vec<usize> {
+        if !self.is_meta() {
+            return vec![self.device.memory().0];
+        }
+        (0..self.n_devices())
+            .map(|j| {
+                let (mut free, mut total) = (0usize, 0usize);
+                // SAFETY: a live meta backend, `j` below its count; its simple backends and
+                // their devices live as long as it.
+                unsafe {
+                    let b = ffi::ggml_backend_meta_simple_backend(self.raw.as_ptr(), j);
+                    ffi::ggml_backend_dev_memory(
+                        ffi::ggml_backend_get_device(b),
+                        &mut free,
+                        &mut total,
+                    );
+                }
+                free
+            })
+            .collect()
     }
 
     /// On a discrete GPU (or a meta backend over GPUs): refuses `kept` when its scratch in
-    /// ggml-cuda's memory pool cannot fit ([`super::pool_room`]); a meta backend's scratch and
-    /// free memory are split over its GPUs.
-    fn check_pool(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
+    /// ggml-cuda's memory pool cannot fit ([`super::pool_room`]) on any of the GPUs, a meta
+    /// backend's scratch split evenly over them (its products split by heads or rows); returns
+    /// the scratch it takes.
+    fn check_pool(&mut self, kept: &super::KeptGraph) -> Result<usize, GgmlError> {
         let need = kept.pool_floor();
-        if need <= self.pool_held {
-            return Ok(());
+        let held = self.pool_held.load(std::sync::atomic::Ordering::Relaxed);
+        if need <= held {
+            return Ok(need);
         }
         let gpu = self.is_meta() || self.device.kind() == DeviceKind::Gpu;
         if cfg!(feature = "cuda") && gpu {
             let n = self.n_devices();
-            let free = self.device.memory().0 / n;
-            let (need_dev, held_dev) = (need / n, self.pool_held / n);
-            tracing::debug!(
-                device = %self.name(),
-                need_mib = need_dev >> 20,
-                held_mib = held_dev >> 20,
-                free_mib = free >> 20,
-                "kept graph's pool scratch checked"
-            );
-            if !super::pool_room::fits(need_dev, held_dev, free) {
-                return Err(GgmlError::PoolFull {
-                    device: self.name(),
-                    need_mib: need_dev.div_ceil(1 << 20),
-                    free_mib: free >> 20,
-                });
+            let (need_dev, held_dev) = (need / n, held / n);
+            for (j, free) in self.free_per_gpu().into_iter().enumerate() {
+                tracing::debug!(
+                    device = %self.name(),
+                    gpu = j,
+                    need_mib = need_dev >> 20,
+                    held_mib = held_dev >> 20,
+                    free_mib = free >> 20,
+                    "kept graph's pool scratch checked"
+                );
+                if !super::pool_room::fits(need_dev, held_dev, free) {
+                    let device = if n > 1 {
+                        format!("{} (GPU {j} of {n})", self.name())
+                    } else {
+                        self.name()
+                    };
+                    return Err(GgmlError::PoolFull {
+                        device,
+                        need_mib: need_dev.div_ceil(1 << 20),
+                        free_mib: free >> 20,
+                    });
+                }
             }
         }
-        self.pool_held = need;
-        Ok(())
+        Ok(need)
     }
 
     /// Makes `kept` ready for its inputs to be set and to run: on a meta backend, a kept graph
@@ -710,7 +755,7 @@ impl Backend {
     /// synchronize on the backend, no reading or writing `kept`'s tensors, no dropping or
     /// rebuilding `kept`.
     pub unsafe fn launcher(&mut self, kept: &super::KeptGraph) -> Result<Launcher, GgmlError> {
-        self.prepare_kept(kept)?;
+        let need = self.prepare_kept(kept)?;
         // What `compute_kept` records, in its order.
         let plain = self.kept_state().plain;
         self.kept_state().computed(None);
@@ -722,6 +767,7 @@ impl Backend {
             graph: NonNull::new(kept.graph().raw()).expect("a kept graph"),
             serial: kept.serial(),
             slot: NonNull::from(kept.kept_run().slot),
+            pool: (std::sync::Arc::clone(&self.pool_held), need),
         })
     }
 
@@ -898,6 +944,9 @@ pub struct Launcher {
     /// The kept graph's serial and stage-graph slot ([`super::KeptGraph::kept_run`]).
     serial: u64,
     slot: NonNull<super::stage_graph::kept_words::KeptSlot>,
+    /// Its backend's record of the pool scratch its runs took, and what this one takes
+    /// ([`Backend::record_pool`]): recorded once it ran, not if it is dropped unrun.
+    pool: (std::sync::Arc<std::sync::atomic::AtomicUsize>, usize),
 }
 
 // SAFETY: raw handles to a backend and a graph that nothing else uses until `run` returns
@@ -909,7 +958,7 @@ impl Launcher {
     pub fn run(self) -> Result<(), GgmlError> {
         // SAFETY: a live backend and its allocated kept graph, used by this thread only until
         // this returns (`Backend::launcher`'s contract).
-        unsafe {
+        let r = unsafe {
             run_graph(
                 self.raw.as_ptr(),
                 self.graph.as_ptr(),
@@ -917,6 +966,15 @@ impl Launcher {
                 None,
                 self.kept(),
             )
+        };
+        self.ran(&r);
+        r
+    }
+
+    /// Records the pool scratch of a run that was launched ([`Backend::record_pool`]).
+    fn ran(&self, r: &Result<(), GgmlError>) {
+        if r.is_ok() {
+            (self.pool.0).fetch_max(self.pool.1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -935,7 +993,7 @@ impl Launcher {
     /// inputs, and keeps the backend and the graph alive until then.
     pub fn start(self) -> Result<(), GgmlError> {
         // SAFETY: as in `run`; the owner waits for the queued work (above).
-        unsafe {
+        let r = unsafe {
             run_graph(
                 self.raw.as_ptr(),
                 self.graph.as_ptr(),
@@ -943,7 +1001,9 @@ impl Launcher {
                 None,
                 self.kept(),
             )
-        }
+        };
+        self.ran(&r);
+        r
     }
 
     /// The stream [`Self::start`] queues the graph on ([`Backend::cuda_stream`]).

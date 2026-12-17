@@ -1438,18 +1438,20 @@ fn graph_buffers(
 const POOL_FREE_COLS: i64 = 16;
 
 /// Bytes ggml-cuda takes from its memory pool for a matrix product of a `src0` of type `a` by a
-/// `src1` of type `b` with `cols` columns (`ne[1]`) and `src1_elems` elements, at least: a
-/// half-precision `src0` (F16, BF16) by an F32 `src1` of more than [`POOL_FREE_COLS`] columns
-/// goes through cuBLAS with `src1` converted to `src0`'s type in the pool (2 bytes an
-/// element). Other products: 0 counted.
+/// `src1` of type `b` with `cols` columns (`ne[1]`) and `src1_elems` elements, at least: an
+/// F16 `src0` by an F32 `src1` of more than [`POOL_FREE_COLS`] columns goes through cuBLAS
+/// with `src1` converted to F16 in the pool (2 bytes an element). Other products: 0 counted
+/// (a BF16 `src0` may be computed in F32 instead, converting `src0`, not `src1`).
 pub(crate) fn mul_mat_pool_bytes(
     a: ffi::ggml_type,
     b: ffi::ggml_type,
     cols: i64,
     src1_elems: usize,
 ) -> usize {
-    let half = a == ffi::ggml_type_GGML_TYPE_F16 || a == ffi::ggml_type_GGML_TYPE_BF16;
-    if half && b == ffi::ggml_type_GGML_TYPE_F32 && cols > POOL_FREE_COLS {
+    if a == ffi::ggml_type_GGML_TYPE_F16
+        && b == ffi::ggml_type_GGML_TYPE_F32
+        && cols > POOL_FREE_COLS
+    {
         2 * src1_elems
     } else {
         0
