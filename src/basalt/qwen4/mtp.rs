@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use serde_json::Value as Json;
 
-use super::{Model, Pack, Tensors, e4m3_rows_bf16, into_model, kv_value, widen};
+use super::{Model, Pack, Tensors, e4m3_rows_bf16, hc_codes, into_model, kv_value, widen};
 use crate::ggml::types;
 use crate::gguf::{FileRange, GgufWriter, Value};
 
@@ -245,7 +245,9 @@ pub(in crate::basalt) fn build_mtp(
             let c = p.read_at(codes, rows * cols)?;
             let s = p.read_at(scales, 2 * rows)?;
             Ok(e4m3_rows_bf16(&c, &s, cols as usize))
-        })
+        })?;
+        // Also as stored, for the decode and verify steps' mixer ops (#1392).
+        hc_codes(pack, t, name, rows, cols, codes, scales).map(|_| ())
     };
     for (g, h, inject) in [
         ("hc_attn", "attn_hyper_connection", true),

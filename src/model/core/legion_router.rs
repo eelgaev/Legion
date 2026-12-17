@@ -177,6 +177,16 @@ struct RouterMm {
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
     fn legion_router_mm_launch(p: *const RouterMm, stream: *mut std::os::raw::c_void) -> i32;
+    #[cfg(test)]
+    fn legion_router_mm_force_shape(shape: i32);
+}
+
+/// Tests: the tile shape the launches take from now on (0: chosen by the step, 1: 128 x 128,
+/// 2: 64 x 64, 3: 64 x 128); the speed changes, the bits do not.
+#[cfg(all(test, feature = "cuda"))]
+fn force_shape(shape: i32) {
+    // SAFETY: sets a flag the launches read.
+    unsafe { legion_router_mm_force_shape(shape) }
 }
 
 #[cfg(feature = "cuda")]

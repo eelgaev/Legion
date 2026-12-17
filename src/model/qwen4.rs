@@ -27,6 +27,7 @@ pub mod hc;
 mod hc_chain;
 pub mod hc_down;
 pub mod hc_fp8;
+pub mod hc_pack8;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
 mod hc_mix16;
@@ -1086,7 +1087,20 @@ impl Model {
             } else {
                 ctx.cont(x)
             };
-            let (xn, inj) = hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps);
+            // sm_80+, a BF16 down matrix (the NVFP4 checkpoints, Basalt packs), 128+ tokens: the
+            // norm also writes xn as BF16, which ggml's cuBLAS GEMM of the down matrix reads as
+            // it is instead of converting the F32 xn itself (#1392: the first layer's mixer and
+            // the one after the PLE, ~0.9 ms a 4,096-token step each on a GB10). The same bits,
+            // as `hc_post_norm` hands the later mixers' down matmul its BF16 xn (#469).
+            let down = w("down")?;
+            let xnb = hc_norm::xnb_fits(down, n);
+            let (xn, inj, xnb) =
+                hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps, xnb);
+            if let Some(xnb) = xnb {
+                let lo = ctx.mul_mat(down, xnb);
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, Some(inj)));
+            }
             (xn, Some(inj))
         } else {
             // 1-8 tokens on a GB10 or an RTX 40, Q8_0 mixer weights: Legion's matvecs, ggml's
@@ -1112,6 +1126,14 @@ impl Model {
                 && hc_mv1::down_fits(wd, w("down")?.ne()[1], xn)
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
+            }
+            // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op
+            // (#1392).
+            if inject
+                && let Some((mixed, inj)) =
+                    self.hc_pack8_inject(ctx, xn, prefix, fused, w("inject")?)
+            {
+                return Ok((mixed, Some(inj)));
             }
             // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
             // matmul of the weight they were split from, each part's rows with its own bits.
@@ -1236,6 +1258,34 @@ impl Model {
         {
             return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale));
         }
+        // A Basalt pack (#1392), one-token steps: the mixer after its norm from the pack's FP8
+        // rows as stored, one op with the bits of the BF16 copies' chain below (ggml's matvecs,
+        // the activation, the matvec and Legion's gated hc_pre, or for the final mixers ggml's
+        // plain mix).
+        if lo.is_none()
+            && let Some(down) = self.hc_pack8_rows(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.hc_pack8_rows(&format!("{prefix}_up.weight"))
+            && hc_pack8::fits(down, up, xn, hc.n, None)
+        {
+            return Ok(hc_pack8::mix(ctx, down, up, xn, hc.n, scale, fused, None).0);
+        }
+        // And steps of 2-16 tokens (verify steps, several sequences): the down and up matmuls on
+        // the FP8 rows with the bits ggml's mul_mat_f (and Legion's copy of it, `dense_mv`) gives
+        // the BF16 copies, the activation in the down's epilogue, then the gated mix as below.
+        if lo.is_none()
+            && hc_pack8::on()
+            && let Some(down) = self.hc_pack8_rows(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.hc_pack8_rows(&format!("{prefix}_up.weight"))
+            && dense_mv::takes_w8(down.0, down.1, xn)
+            && dense_mv::takes_w8_shape(up.0.ne()[0], up.0.ne()[1], n)
+            && hc_chain::lo_act_on_gpu(hc_chain::on_gpu(w("up")?))
+        {
+            let lo = dense_mv::mul_mat_w8(ctx, down.0, down.1, xn, Some(scale));
+            if dense_mv::takes_w8(up.0, up.1, lo) {
+                let gate = dense_mv::mul_mat_w8(ctx, up.0, up.1, lo, None);
+                return Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, true));
+            }
+        }
         let lo = match lo {
             Some(lo) => hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?)),
             // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860), with
@@ -1267,6 +1317,33 @@ impl Model {
         self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
     }
 
+    /// The mixer `prefix` after its norm at a one-token step from a Basalt pack's FP8 rows with
+    /// its inject matvec `inj @ xn` in the same op (#1392): `(mixed, inject)` with the bits of
+    /// [`Self::hc_mix_tail`] and ggml's matvec of `inj`, where the op takes them (not with
+    /// `--hc-fp8`'s FP8 twins, which that path reads first).
+    fn hc_pack8_inject<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        prefix: &str,
+        fused: bool,
+        inj: Tensor<'a>,
+    ) -> Option<(Tensor<'a>, Tensor<'a>)> {
+        let hc = self.qwen4().hc.n;
+        let name = |s: &str| format!("{prefix}_{s}.weight");
+        if self.mixer_twin(&name("down")).is_some() {
+            return None;
+        }
+        let down = self.hc_pack8_rows(&name("down"))?;
+        let up = self.hc_pack8_rows(&name("up"))?;
+        if !hc_pack8::fits(down, up, xn, hc, Some(inj)) {
+            return None;
+        }
+        let (mixed, inject) =
+            hc_pack8::mix(ctx, down, up, xn, hc, 1.0 / hc as f32, fused, Some(inj));
+        Some((mixed, inject?))
+    }
+
     /// The mixer after its low-rank gate's activation `lo` (`silu(down · xn / hc)`): the up
     /// projection and the gated mix of the streams `xn` into `[n_embd, n]`.
     fn hc_mix_up<'a>(
@@ -1279,7 +1356,6 @@ impl Model {
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
         let hc = &self.qwen4().hc;
-        let e = self.hp.n_embd;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // On a GB10, the up matmul and the gated mix as one op: ggml's bits (#526).
         if fused && hc_up_mix::fits(w("up")?, lo, xn, hc.n) {
@@ -1291,13 +1367,30 @@ impl Model {
         } else {
             ctx.mul_mat(w("up")?, lo)
         };
-        let mixed = if fused {
+        Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, !w("up")?.is_host()))
+    }
+
+    /// The mixer's gated mix of the streams `xn` (`[n_embd · hc, n]`) by the up projection's
+    /// `gate` (same shape) into `[n_embd, n]`: `fused`, ggml's gated hc_pre (Legion's op on a GPU,
+    /// `on_gpu`: the same bits); else the sigmoid, products and sum as separate ops.
+    fn hc_mix_gated<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        gate: Tensor<'a>,
+        fused: bool,
+        n: i64,
+        on_gpu: bool,
+    ) -> Tensor<'a> {
+        let hc = &self.qwen4().hc;
+        let e = self.hp.n_embd;
+        if fused {
             let (x3, g3) = (
                 ctx.reshape_3d(xn, e, hc.n, n),
                 ctx.reshape_3d(gate, e, hc.n, n),
             );
             // On a GPU, ggml's gated hc_pre as Legion's op: the same bits (#836).
-            if hc_mix16::pre_fits(x3, g3, !w("up")?.is_host()) {
+            if hc_mix16::pre_fits(x3, g3, on_gpu) {
                 hc_mix16::hc_pre(ctx, x3, g3, 1.0 / hc.n as f32)
             } else {
                 ctx.hc_pre_gated(x3, g3, 1.0 / hc.n as f32)
@@ -1311,8 +1404,7 @@ impl Model {
                 m = ctx.add(m, stream(c));
             }
             ctx.scale(m, 1.0 / hc.n as f32)
-        };
-        Ok(mixed)
+        }
     }
 
     /// [`Self::hc_combine`] of `pending` (the previous block's output and inject, if any) into
@@ -1597,6 +1689,10 @@ impl Model {
             }
             let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
             let xn = ctx.reshape_2d(xn, e * hc_n, n);
+            // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op.
+            if let Some((mixed, inject)) = self.hc_pack8_inject(ctx, xn, prefix, true, inj) {
+                return Ok((res, mixed, inject));
+            }
             // (`--hc-inject-mv`: the inject matmul on Legion's kernel, ggml's mmvf arithmetic.)
             let inject = if hc_chain::inject_mv_fits(inj, xn, hc_chain::on_gpu(inj)) {
                 hc_chain::inject_mv(ctx, inj, xn)
@@ -1935,8 +2031,16 @@ impl Model {
         let hc_dim = hc * e;
         let emb = pass.ple.expect("per-layer embedding input");
 
-        let key = ctx.mul_mat(self.lw(il, "ple_key.weight")?, emb);
-        let value = ctx.mul_mat(self.lw(il, "ple_value.weight")?, emb);
+        // BF16 key and value (a Basalt pack's) from one BF16 cast of the n-gram rows, not one
+        // conversion inside each matmul: the same bits (`share_bf16`, #1392).
+        let names = ["ple_key.weight", "ple_value.weight"];
+        self.share_bf16(ctx, tap.on, il, &names, emb);
+        let mm = |w: Tensor<'a>| match crate::model::core::bf16_cast_joined(ctx, w, emb) {
+            Some(b) => ctx.mul_mat(w, b),
+            None => ctx.mul_mat(w, emb),
+        };
+        let key = mm(self.lw(il, names[0])?);
+        let value = mm(self.lw(il, names[1])?);
         // Marked: the chain's nodes become the PLE ops once the graph is allocated as built.
         let mark = self.ple_ops(pass, il, res, key, value)?;
         let named = |t: Tensor<'a>, name: &str| if mark { t.named(name) } else { t };
@@ -2485,6 +2589,12 @@ impl Model {
         };
         let (ctx, n) = (pass.ctx, pass.n);
         let d = q.head_dim;
+        // Both BF16 indexer projections (a Basalt pack's) from one BF16 cast of h (#1392), not a
+        // conversion of h inside each matmul (two a layer, ~0.2 ms each at 4,096 tokens on a
+        // GB10); the same bits (`share_bf16`). Where h is the hyper-connection mix, the mix
+        // writes the cast itself (node fusion's mix cast).
+        let names = ["indexer.k_proj.weight", "indexer.q_proj.weight"];
+        self.share_bf16(ctx, pass.tap.on, il, &names, h);
         self.qsa_raw_keys(pass, il, h)?;
         let qi = qsa_mm(ctx, self.lw(il, "indexer.q_proj.weight")?, h);
         let qi = ctx.reshape_3d(qi, d, q.n_head, n);

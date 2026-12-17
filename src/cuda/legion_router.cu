@@ -38,6 +38,10 @@ int legion_router_mm_launch(const legion_router_mm * p, void * stream);
 // code for it).
 int legion_router_mm_supported(void);
 
+// Tests: the tile shape launches take from now on (0: chosen by the step, 1: 128 x 128, 2: 64 x 64,
+// 3: 64 x 128); the shape changes the speed only.
+void legion_router_mm_force_shape(int shape);
+
 }  // extern "C"
 
 namespace {
@@ -214,6 +218,8 @@ template <int BM, int BN, int BK, int S, int WM, int WN> bool launch(const legio
     return true;
 }
 
+std::atomic<int> g_force_shape{ 0 };
+
 }  // namespace
 
 int legion_router_mm_supported(void) {
@@ -243,11 +249,22 @@ int legion_router_mm_launch(const legion_router_mm * p, void * stream) {
     // The shape changes the speed only (see the top). Few tokens (verify steps, short prompts):
     // small row tiles, so more blocks read the weights at once; prompt steps: linear_tc's
     // 128 x 128 tiles of 8 warps (glm5next.cu).
+    // Above 1,024 tokens 128 x 128 tiles, unless they do not fill the GPU's SMs twice over (a
+    // GB10's 48 SMs and Qwen4-35B-A3B's 256 experts: 64 tiles for 4,096 tokens, one 92 KB block
+    // an SM): 64 x 64 tiles then, 0.208 against 0.247 ms a 4,096-token call there (#1392).
+    const int forced = g_force_shape.load(std::memory_order_relaxed);
+    int shape = forced;
+    if (shape == 0) {
+        const int64_t big = (int64_t) ((p->n_expert + 127) / 128) * ((p->n_tok + 127) / 128);
+        shape = p->n_tok <= 1024 || big < 2 * (int64_t) legion_device::sm_count() ? 2 : 1;
+    }
     bool ok;
-    if (p->n_tok <= 64) {
+    if (p->n_tok <= 64 && forced == 0) {
         ok = launch<16, 64, 64, 4, 16, 16>(*p, s);
-    } else if (p->n_tok <= 1024) {
+    } else if (shape == 2) {
         ok = launch<64, 64, 32, 3, 32, 32>(*p, s);
+    } else if (shape == 3) {
+        ok = launch<64, 128, 32, 3, 32, 64>(*p, s);
     } else {
         ok = launch<128, 128, 32, 3, 64, 32>(*p, s);
     }
@@ -255,4 +272,8 @@ int legion_router_mm_launch(const legion_router_mm * p, void * stream) {
         return -2;
     }
     return (int) cudaGetLastError();
+}
+
+void legion_router_mm_force_shape(int shape) {
+    g_force_shape.store(shape, std::memory_order_relaxed);
 }

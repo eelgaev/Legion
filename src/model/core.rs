@@ -2256,6 +2256,18 @@ impl Model {
             .then_some((codes, scale))
     }
 
+    /// A Basalt pack's FP8 codes (I8 `[k, m]`) and F32 row scales (`[m]`) of the mixer matrix
+    /// `name`, which the loader maps beside its BF16 copy
+    /// ([`crate::model::qwen4::hc_pack8::names`], #1392); `None` for other files.
+    pub(crate) fn hc_pack8_rows(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        let (codes, scale) = crate::model::qwen4::hc_pack8::names(name);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
     /// Which kernels run NVFP4 matmuls on CUDA ([`Nvfp4Mm`]); graphs built after this call use
     /// it.
     pub fn set_nvfp4_mm(&mut self, m: Nvfp4Mm) {
@@ -3397,7 +3409,7 @@ impl Model {
     /// ggml-cuda rounds `x` with the cast's `__float2bfloat16` and runs the same GEMM on it, so
     /// the results have the same bits. Other matmuls of `x` (a reshape of it too, the NVFP4
     /// experts' input) share the cast.
-    fn share_bf16<'a>(
+    pub(crate) fn share_bf16<'a>(
         &'a self,
         ctx: &'a Context,
         tap: bool,

@@ -53,6 +53,10 @@ struct legion_hc_norm {
     float * inject;     // [n_inj, n_tok] contiguous
     int32_t e, hc, n_inj, n_tok;
     float eps;
+    // [e * hc, n_tok] contiguous: xn rounded to BF16 (__float2bfloat16, as ggml-cuda rounds it
+    // for a BF16 weight's cuBLAS GEMM), for the mixer's BF16 down matmul (#1392); null: not
+    // written.
+    __nv_bfloat16 * xnb;
 };
 
 int legion_hc_norm_launch(const legion_hc_norm * p, void * stream);
@@ -585,6 +589,9 @@ __global__ void __launch_bounds__(HC_THREADS) hc_norm_kernel(legion_hc_norm p) {
         if constexpr (FMA) {
             const float y = __fmul_rn(__fmul_rn(x[k], sc), p.g[k]);
             xn[k] = y;
+            if (p.xnb) {
+                p.xnb[t * n + k] = __float2bfloat16(y);
+            }
 #pragma unroll
             for (int j = 0; j < HC_INJ_MAX; j++) {
                 if (j < p.n_inj) {
@@ -594,6 +601,9 @@ __global__ void __launch_bounds__(HC_THREADS) hc_norm_kernel(legion_hc_norm p) {
         } else {
             const float y = (x[k] * sc) * p.g[k];
             xn[k] = y;
+            if (p.xnb) {
+                p.xnb[t * n + k] = __float2bfloat16(y);
+            }
 #pragma unroll
             for (int j = 0; j < HC_INJ_MAX; j++) {
                 if (j < p.n_inj) {

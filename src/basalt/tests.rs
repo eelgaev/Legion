@@ -126,6 +126,21 @@ fn int8_rows_become_q8_0_blocks_with_f16_row_scales() {
     );
 }
 
+/// The one-token mixer op's weights (#1392) are the loader's BF16 values of every finite code.
+#[test]
+fn hc_pack8_weights_are_the_loader_bf16_values() {
+    let codes: Vec<u8> = (0..=255u8).filter(|c| c & 0x7f != 0x7f).collect();
+    for s in [0x3c49u16, 0x3f80, 0x39b8, 0x418a] {
+        let out = e4m3_rows_bf16(&codes, &s.to_le_bytes(), codes.len());
+        let sf = f32::from_bits(u32::from(s) << 16);
+        for (j, &c) in codes.iter().enumerate() {
+            let want = u16::from_le_bytes([out[2 * j], out[2 * j + 1]]);
+            let got = crate::model::qwen4::hc_pack8::weight(c, sf).to_bits();
+            assert_eq!(got, u32::from(want) << 16, "code {c:#x}, scale {s:#x}");
+        }
+    }
+}
+
 #[test]
 fn e4m3_rows_times_bf16_scales_round_once_to_bf16() {
     // 0x38 = 1.0, 0x40 = 2.0, 0xb8 = -1.0, 0x01 = 2^-9 (smallest subnormal).
@@ -305,6 +320,8 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
         "head_i8": {"in": E, "out": VOCAB, "scales_offset": VOCAB * E},
         "hc_fp8": {"tensors": {"output_hc_down.weight": {"rows": 2, "cols": E, "codes": 0,
                     "scales": 2 * E},
+                    "blk.0.hc_attn_down.weight": {"rows": 2, "cols": E, "codes": 0,
+                    "scales": 2 * E},
                     "mtp.x.weight": {"rows": 2, "cols": E, "codes": 0, "scales": 2 * E}}},
     });
     write_pack(
@@ -360,6 +377,20 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
         Some((types::NVFP4, vec![E, E, N_EXP]))
     );
     assert!(g_file.tensor("mtp.x.weight").is_none());
+    // A layer's mixer matrix also as stored, for one-token steps (#1392); the final mixer's too.
+    use crate::model::qwen4::hc_pack8;
+    let (codes, scale) = hc_pack8::names("blk.0.hc_attn_down.weight");
+    assert_eq!(
+        ty("blk.0.hc_attn_down.weight"),
+        Some((types::BF16, vec![E, 2]))
+    );
+    assert_eq!(ty(codes.as_str()), Some((types::I8, vec![E, 2])));
+    assert_eq!(ty(scale.as_str()), Some((types::F32, vec![2])));
+    assert!(g_file.recipe(&codes).is_none(), "codes in place");
+    let (out_codes, out_scale) = hc_pack8::names("output_hc_down.weight");
+    assert_eq!(ty(out_codes.as_str()), Some((types::I8, vec![E, 2])));
+    assert_eq!(ty(out_scale.as_str()), Some((types::F32, vec![2])));
+    assert!(g_file.tensor("mtp.x.hcf8.weight").is_none());
 
     let computed = |n: &str| match g_file.recipe(n) {
         Some(Recipe::Computed(f)) => f().unwrap(),
@@ -375,6 +406,13 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
     );
     let down = computed("output_hc_down.weight");
     assert_eq!(&down[..2], &[0x00, 0x3f], "1.0 x 0.5 as BF16");
+    assert_eq!(
+        computed(scale.as_str()),
+        [0.5f32, 0.5]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect::<Vec<u8>>()
+    );
     let scales: Vec<f32> = computed("blk.0.ffn_gate_exps.scale")
         .as_chunks::<4>()
         .0

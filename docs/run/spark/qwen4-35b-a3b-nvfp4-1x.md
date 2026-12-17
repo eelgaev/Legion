@@ -154,7 +154,8 @@ How each part is read: the NVFP4 experts in place (with their per-expert scales)
 place, on Legion's int8 kernels (prompt steps: W8A8 tensor-core GEMMs with each token's activations quantized to
 int8, as Basalt runs them; decode: a GEMV over F32 activations), each row's FP32 scale applied in the epilogue; the
 head as `Q8_0` (the codes as stored, each row's scale rounded to F16, at most 0.06% on this pack); the FP8 mixer
-matrices as BF16; the rest in place. The load takes 18 s and 20.1 GiB (the safetensors checkpoint: 18 s, 22.2 GiB).
+matrices as BF16 for prompt steps and as stored for decode and verify steps (the same values rebuilt in registers,
+the same bits); the rest in place. The load takes 18 s and 20.1 GiB (the safetensors checkpoint: 18 s, 22.2 GiB).
 
 The pack's own drafters load too: `--spec mtp` reads its MTP layer (the dense part as `Q8_0`, the 2-bit experts
 repacked as `Q2_0` without loss), and `--spec dflash` without `--spec-draft` reads its DFlash 2 drafter. Its
@@ -172,6 +173,8 @@ binary, the rest from this one):
 | Basalt pack, the prefill flags below (#1392: the DeltaNet norm in the delta rule) | 56.0 / 56.0 / 55.9 | | 4,604 | 5,451 | 6,203 |
 | Basalt pack, the prefill flags below (#1392: the conv in the delta rule, the n-gram fill) | 56.6 / 56.6 / 56.3 | | 4,760 | 5,715 | 6,459 |
 | Basalt pack, the prefill flags below + `--prompt-fold-min 1` | 56.8 / 56.9 / 56.7 | | 4,782 | 5,928 | 6,420 |
+| Basalt pack (#1392: the mixers from their FP8 rows at decode; 2026-12-15) | 60.2 / 60.1 / 60.0 | 142.7 | | | |
+| Basalt pack (#1392: the final and MTP mixers too, the inject matvec in the mixer op) | 61.0 / 61.9 / 61.5 | 143.2 | | | |
 | Basalt pack, `--spec mtp` | 72.4 / 97.6 / 82.1 | 157.8 | | | |
 | Basalt pack, `--spec dflash` (the pack's drafter) | 72.5 / 110.7 / 93.4 | 150.3 | | | |
 | Basalt pack, `--spec dflash --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2` (#413) | 70.1 / 120.5 / 77.3 | 148.4 | | 4,190 | 4,054 |

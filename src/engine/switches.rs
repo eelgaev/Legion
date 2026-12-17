@@ -489,6 +489,9 @@ pub struct Switches {
     /// qwen4exp's mixer gated mix on a GPU as Legion's kernel instead of ggml-cuda's hc_pre
     /// ([`crate::model::qwen4::set_hc_pre`]).
     pub hc_pre: Option<bool>,
+    /// A Basalt pack's one-token mixers from its FP8 rows as stored, the BF16 copies' bits
+    /// ([`crate::model::qwen4::hc_pack8::set_on`], on by default).
+    pub hc_pack8: Option<bool>,
     /// A sigmoid-gated output projection's gate and input quantization as one op
     /// ([`crate::model::core::set_gate_q8`]).
     pub gate_q8: Option<bool>,
@@ -997,6 +1000,7 @@ impl Switches {
         set(self.hc_chain, qwen4::set_hc_chain);
         set(self.hc_inject_mv, qwen4::set_hc_inject_mv);
         set(self.hc_pre, qwen4::set_hc_pre);
+        set(self.hc_pack8, qwen4::hc_pack8::set_on);
         set(self.gate_q8, core::set_gate_q8);
         set(self.gate_norm, core::set_gate_norm);
         set(self.shared_quant, core::set_shared_q8);
