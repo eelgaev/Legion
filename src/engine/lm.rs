@@ -10015,6 +10015,7 @@ impl Worker {
             _ => None,
         };
         self.exec.set_prompt_next(hint);
+        self.exec.set_prompt_cuts(plan.cuts.clone());
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
         // most the tokens the drafter's request will name (`finish_step` may add the first
@@ -10383,6 +10384,7 @@ impl Worker {
             budget = KV_BLOCK;
         }
         let mut chunks = Vec::new();
+        let mut cuts = Vec::new();
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
         for (i, seq) in prefilling.iter_mut().enumerate() {
             let take = if riders && !chunks.is_empty() {
@@ -10425,6 +10427,15 @@ impl Worker {
                 Some(m) if bidir => m.uncut(seq.n_past, end, room.max(self.image_step)),
                 _ => end,
             };
+            // A prompt alone over several stages whose step ends at an anchor (#1369): the
+            // steps after it in this one, pipelined (`anchor_cuts`).
+            let end = if alone && !tier_pass {
+                let (end, c) = self.anchor_cuts(seq, end, room);
+                cuts = c;
+                end
+            } else {
+                end
+            };
             let len = end - seq.n_past;
             if len == 0 {
                 continue;
@@ -10460,6 +10471,7 @@ impl Worker {
             verify,
             depths,
             chunks,
+            cuts,
         }))
     }
 
@@ -10483,6 +10495,7 @@ impl Worker {
             verify,
             mut depths,
             chunks,
+            ..
         } = plan;
         let mut at = Instant::now();
         let sampling = at;
@@ -11309,6 +11322,9 @@ struct StepPlan {
     depths: adaptive::StepDepth,
     /// Prompt chunks: (index in `prefilling`, tokens).
     chunks: Vec<(usize, usize)>,
+    /// A lone prompt chunk's ends of the steps it stands for ([`Worker::anchor_cuts`]): offsets
+    /// into the chunk, for [`Executor::set_prompt_cuts`].
+    cuts: Vec<usize>,
 }
 
 /// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`

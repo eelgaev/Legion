@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::Executor;
 use crate::model::core::capture::{self, Capture};
-use crate::model::core::{Group, GroupShape};
+use crate::model::core::{Group, GroupShape, ModelError};
 
 /// The state of the sequence in `slot` after its first `at` tokens, into saved slot `saved`
 /// ([`super::Pool::Saved`]).
@@ -112,3 +112,91 @@ impl Executor {
 
 #[cfg(test)]
 mod tests;
+
+/// A saved state taken at a cut of a prompt chunk ([`Executor::set_prompt_cuts`]): once a
+/// stage is done with the micro-chunk before `micro`, its states of `slot` are copied into
+/// saved slot `saved`, as the copy after a step that ended there did.
+#[derive(Debug, Clone)]
+pub(super) struct CutCopy {
+    /// The first micro-chunk after the cut.
+    pub(super) micro: usize,
+    pub(super) slot: usize,
+    pub(super) saved: usize,
+    /// Each stage's token history of `slot` before the step.
+    pub(super) before: Vec<Vec<u32>>,
+    /// The step's tokens up to the cut.
+    pub(super) tokens: Vec<u32>,
+}
+
+impl Executor {
+    /// The asked captures (`set_state_captures`) at a cut of the step's prompt chunk
+    /// (`set_prompt_cuts`), taken out of the captures and listed as taken: each one a copy of
+    /// the states at the start of the micro-chunk after the cut ([`Self::cut_copy`]), not a
+    /// capture in the graph, so every graph is the one the separate steps ran.
+    pub(super) fn cut_copies(&mut self, micros: &[Vec<Group<'_>>]) -> Vec<CutCopy> {
+        if self.prompt_cuts.is_empty() || self.captures.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut toks: HashMap<usize, Vec<u32>> = HashMap::new();
+        for (k, groups) in micros.iter().enumerate() {
+            let [g] = &groups[..] else { return Vec::new() };
+            let [seq] = &g.seqs[..] else {
+                return Vec::new();
+            };
+            let start = seq.n_past;
+            let before = toks.entry(g.slot).or_default().clone();
+            toks.entry(g.slot)
+                .or_default()
+                .extend_from_slice(seq.tokens);
+            if k == 0 {
+                continue;
+            }
+            let Some(i) = self
+                .captures
+                .iter()
+                .position(|c| c.slot == g.slot && c.at == start)
+            else {
+                continue;
+            };
+            let c = self.captures.remove(i);
+            out.push(CutCopy {
+                micro: k,
+                slot: c.slot,
+                saved: c.saved,
+                before: self
+                    .stages
+                    .iter()
+                    .map(|s| s.rec.peek_tokens(c.slot))
+                    .collect(),
+                tokens: before,
+            });
+            self.applied.retain(|x| x.saved != c.saved);
+            self.applied.push(c);
+        }
+        out
+    }
+
+    /// Stage `s` starts micro-chunk `micro` of the step: the cut copies due before it
+    /// ([`Self::cut_copies`]). The stage is done with the micro-chunks before (its rounds
+    /// waited for it); the copy waits for the work queued on its stream.
+    pub(super) fn cut_copy(
+        &mut self,
+        s: usize,
+        micro: usize,
+        copies: &[CutCopy],
+    ) -> Result<(), ModelError> {
+        for c in copies.iter().filter(|c| c.micro == micro) {
+            let super::Stage {
+                backend,
+                rec,
+                saved,
+                ..
+            } = &mut self.stages[s];
+            super::StatePool::copy_slots(backend, &[(&*rec, c.slot, &*saved, c.saved)])
+                .map_err(ModelError::Ggml)?;
+            saved.set_tokens(c.saved, &c.before[s], &c.tokens);
+        }
+        Ok(())
+    }
+}

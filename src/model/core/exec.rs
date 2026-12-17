@@ -771,6 +771,8 @@ pub struct Executor {
     image_step: usize,
     /// See [`Self::set_micro_taper`].
     micro_taper: usize,
+    /// See [`Self::set_prompt_cuts`]; the next step only.
+    prompt_cuts: Vec<usize>,
     /// Per stage: its KV pool's host tier, if any ([`Self::set_kv_tiers`]).
     kv_tiers: Vec<Option<KvTier>>,
     /// Per stage: the buffer type its KV pool goes in when it has no host tier, in place of
@@ -1127,6 +1129,7 @@ impl Executor {
             pipeline_riders: false,
             image_step: 0,
             micro_taper: 0,
+            prompt_cuts: Vec::new(),
             kv_tiers: Vec::new(),
             kv_bufts: Vec::new(),
             mixed_kept: MIXED_KEPT,
@@ -3285,6 +3288,24 @@ impl Executor {
         self.pipeline_micro = tokens;
     }
 
+    /// The next step's single prompt chunk is the engine's consecutive steps ending at `cuts`
+    /// (offsets into the chunk): over several stages it runs as the micro-chunks those steps
+    /// would ([`taper::cut_sizes`]), pipelined, where a step of each would wait for the one
+    /// before it on every stage. Each micro-chunk is the graph such a step runs, so the bits
+    /// are those of the separate steps. Only the next step reads it.
+    pub fn set_prompt_cuts(&mut self, cuts: Vec<usize>) {
+        self.prompt_cuts = cuts;
+    }
+
+    /// Whether a prompt chunk alone over this executor's stages may take
+    /// [`Self::set_prompt_cuts`]: several stages on this machine, pipelined micro-chunks.
+    pub fn takes_prompt_cuts(&self) -> bool {
+        self.stages.len() > 1
+            && self.pipeline_micro > 0
+            && self.tp.is_none()
+            && self.remote.is_none()
+    }
+
     /// The most tokens one image takes, when the model's image tokens see each other (#1217,
     /// [`super::Arch::image_tokens_bidirectional`]): such an image runs in one micro-chunk of
     /// up to this many tokens, even past the micro-chunk (the sliding-window rings hold it,
@@ -3423,6 +3444,7 @@ impl Executor {
                 self.hidden_dev_from = None;
             }
             self.captures.clear();
+            self.prompt_cuts.clear();
             let out = self.tp_step(groups);
             self.hidden_from = 0;
             self.hidden_on_device = None;
@@ -3430,6 +3452,7 @@ impl Executor {
             return out;
         }
         let out = self.step_here(groups);
+        self.prompt_cuts.clear();
         self.hidden_from = 0;
         self.hidden_on_device = None;
         self.hidden_dev_from = None;
@@ -3613,6 +3636,12 @@ impl Executor {
             .iter()
             .map(|g| with_kv(batch_shape(g, table, Some(arch)), g, &self.stages[0].kv))
             .collect();
+        // Saves at the prompt chunk's cuts: copies between rounds (`cut_copies`).
+        let cut_copies = if self.dataflow_for(micros.len()) {
+            Vec::new()
+        } else {
+            self.cut_copies(&micros)
+        };
         self.annotate_captures(&micros, &mut shapes);
         let n_stages = self.stages.len();
         let n_micro = micros.len();
@@ -3768,6 +3797,12 @@ impl Executor {
             let t_inputs = t0.elapsed() - t_prepare;
             let mut stage_done: Vec<f64> = Vec::new();
             let t_go = t0.elapsed().as_secs_f64() * 1e3;
+            // A cut's saved state, once the stage is done with the micro-chunk before it.
+            if !cut_copies.is_empty() {
+                for &(s, k) in &active {
+                    self.cut_copy(s, k, &cut_copies)?;
+                }
+            }
             // Stage GPUs that run nothing this round lend their link to their pair's staging
             // (`--prefill-peer-stage`; a stage's index is its CUDA device's, as for the expert
             // peer fetch).
@@ -4216,15 +4251,28 @@ impl Executor {
         }
         let [seq] = &g.seqs[..] else { return whole };
         let n = seq.tokens.len();
-        if self.stages.len() < 2
-            || micro == 0
-            || n <= micro
-            || g.verify
-            || !taper::splits(seq.logits)
+        // The engine's consecutive steps as one (`set_prompt_cuts`).
+        let cut = (!self.prompt_cuts.is_empty()
+            && self.stages.len() > 1
+            && micro > 0
+            && !g.verify
+            && seq.media.is_none()
+            && seq.logits.last_only())
+        .then(|| taper::cut_sizes(n, &self.prompt_cuts, micro, self.micro_taper))
+        .flatten();
+        if cut.is_none()
+            && (self.stages.len() < 2
+                || micro == 0
+                || n <= micro
+                || g.verify
+                || !taper::splits(seq.logits))
         {
             return whole;
         }
-        let mut sizes = taper::micro_sizes(n, micro, self.micro_taper);
+        let mut sizes = match cut {
+            Some(sizes) => sizes,
+            None => taper::micro_sizes(n, micro, self.micro_taper),
+        };
         // An image whose tokens see each other stays in one micro-chunk (#1217): the planner's
         // `Media::uncut` keeps it in one step, this in one piece of it (of up to the
         // micro-chunk or the largest image, which the rings hold).
