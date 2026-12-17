@@ -336,6 +336,9 @@ pub fn few(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     let mut rows = Vec::new();
     let result = (|| {
         for &(m, k) in &cfg.shapes {
+            if m <= 0 || m % FEW_ROWS != 0 {
+                return Err(format!("{m} x {k}: m a positive multiple of {FEW_ROWS}"));
+            }
             if k % 128 != 0 {
                 return Err(format!("{m} x {k}: k a multiple of 128"));
             }
