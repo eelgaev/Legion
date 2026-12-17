@@ -90,5 +90,117 @@ fn check(ids: Vec<u32>, n_vocab: usize) -> Result<Vec<u32>, String> {
     }
 }
 
+/// `--spec-draft-vocab-conv on`: the conversation tokens each drafting sequence scores beside
+/// the list. Basalt keeps 1,024 context rows; on one GB10 with Qwen4-35B-A3B, 256 drafted the
+/// json answer as well (+10%) and cost each draft pass half as much (+0.03 ms, 1,024: +0.06).
+pub const CONV_ON: usize = 256;
+
+/// The `--spec-draft-vocab-conv` value: `off` (0), `on` ([`CONV_ON`]) or a number of rows.
+pub fn parse_conv(s: &str) -> Result<usize, String> {
+    match s {
+        "off" => Ok(0),
+        "on" => Ok(CONV_ON),
+        _ => s
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n <= 65_536)
+            .ok_or_else(|| format!("{s:?}: expected off, on or a number of rows up to 65536")),
+    }
+}
+
+/// The tokens of each sequence's conversation the draft list lacks (`--spec-draft-vocab-conv`,
+/// #1394): the head scores them beside the list's rows, so a token outside the list stays
+/// draftable once the prompt or the answer has used it. Basalt's MTP draft vocabulary keeps
+/// such context rows the same way (github.com/jesdga95/basalt, MIT, jesdga95: "the tokens the
+/// list lacks that the conversation used").
+///
+/// Per sequence, the last `k` distinct such tokens it took in, least recently used first.
+pub struct ConvVocab {
+    k: usize,
+    /// Per token id: in the list (never a conversation row).
+    listed: Vec<bool>,
+    seqs: std::collections::HashMap<u64, SeqConv>,
+}
+
+#[derive(Default)]
+struct SeqConv {
+    /// The sequence's tokens taken in so far.
+    seen: usize,
+    /// Distinct tokens outside the list, least recently used first, at most `k`.
+    rows: Vec<u32>,
+}
+
+impl ConvVocab {
+    /// `k` rows per sequence over a vocabulary of `n_vocab` tokens, `listed` (ascending, each
+    /// below `n_vocab`) being the rows the head scores anyway.
+    pub fn new(k: usize, listed: &[u32], n_vocab: usize) -> Self {
+        let mut l = vec![false; n_vocab];
+        for &i in listed {
+            if let Some(b) = l.get_mut(i as usize) {
+                *b = true;
+            }
+        }
+        Self {
+            k,
+            listed: l,
+            seqs: Default::default(),
+        }
+    }
+
+    /// Takes in sequence `seq`'s tokens up to `tokens`' end (its whole conversation so far: the
+    /// ones past what it took in before are new; a shorter one starts it again) and returns
+    /// its rows, least recently used first.
+    pub fn update(&mut self, seq: u64, tokens: &[u32]) -> &[u32] {
+        let (k, listed) = (self.k, &self.listed);
+        let s = self.seqs.entry(seq).or_default();
+        if tokens.len() < s.seen {
+            *s = SeqConv::default();
+        }
+        let new = &tokens[s.seen..];
+        s.seen = tokens.len();
+        // The new tokens' last `k` distinct ones outside the list, newest first.
+        let mut fresh: Vec<u32> = Vec::new();
+        let mut set = std::collections::HashSet::new();
+        for &t in new.iter().rev() {
+            let out = listed.get(t as usize).is_some_and(|&l| !l);
+            if out && set.insert(t) {
+                fresh.push(t);
+                if fresh.len() == k {
+                    break;
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            s.rows.retain(|t| !set.contains(t));
+            s.rows.extend(fresh.iter().rev());
+            let over = s.rows.len().saturating_sub(k);
+            s.rows.drain(..over);
+        }
+        &s.rows
+    }
+
+    /// Forgets `seq`.
+    pub fn release(&mut self, seq: u64) {
+        self.seqs.remove(&seq);
+    }
+}
+
+/// A pass's conversation inputs for `rows` (per output row, up to `k` token ids; rows past
+/// `rows` have none) over `n_out` output rows: the ids (padding 0), the ids as F32, and the
+/// mask added to their logits (0, or -inf for padding).
+pub fn conv_inputs(rows: &[Vec<u32>], k: usize, n_out: usize) -> (Vec<i32>, Vec<f32>, Vec<f32>) {
+    let mut ids = vec![0i32; k * n_out];
+    let mut tok = vec![0f32; k * n_out];
+    let mut mask = vec![f32::NEG_INFINITY; k * n_out];
+    for (r, row) in rows.iter().take(n_out).enumerate() {
+        for (j, &t) in row.iter().take(k).enumerate() {
+            ids[r * k + j] = t as i32;
+            tok[r * k + j] = t as f32;
+            mask[r * k + j] = 0.0;
+        }
+    }
+    (ids, tok, mask)
+}
+
 #[cfg(test)]
 mod tests;

@@ -21,6 +21,8 @@
 //   (sm89/fp8_mm.cuh: fp8_gemm8_skinny, fp8_gemm8) with integer sums. Every output sums the
 //   whole k exactly in int32 and is scaled once, (float) sum * xs[t] * wscale[j] (Basalt's
 //   epilogue order), so its bits depend neither on the token count nor on the tile.
+// - i8_gemm_few<NT, KS> (up to 32 tokens, #1394): the same W8A8 sums, mma.sync fed from registers,
+//   a warp per 16 rows, no shared memory (verify steps).
 
 #include <cstdint>
 
@@ -285,6 +287,114 @@ __global__ void __launch_bounds__(128) i8_gemv(const legion_i8_mm p) {
     }
 }
 
+// i8_gemv<N> with R rows a warp (2-8 tokens, #1394): the activations each lane loads serve R rows
+// instead of one, so their re-reads through L1 (N float4 loads per 16 codes a row) drop R times.
+// Each row's lanes visit the same codes in the same order (codes lane * 16 + j * 512, j up) and
+// sum each token's products with i8_gemv's expression, then the same warp reduction: the same
+// bits as i8_gemv<N>, and as i8_gemv<1> for each token alone.
+template <int N, int R>
+__global__ void __launch_bounds__(128) i8_gemv_rows(const legion_i8_mm p) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t first = ((int64_t) blockIdx.x * 4 + warp) * R;
+    const int8_t * w[R];
+    const float * sc[R];
+    float * out[R];
+    int64_t row[R], m[R];
+    bool ok[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        // The weight this row is of, its row, scale and outputs (as i8_gemv).
+        int64_t at = first + r;
+        const int8_t * wb = p.w;
+        const float * s = p.wscale;
+        float * o = p.dst;
+        int64_t mm = p.m;
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            if (at >= mm) {
+                at -= mm;
+                o += mm * p.n;
+                wb = p.w_more[j];
+                s = p.wscale_more[j];
+                mm = p.m_more[j];
+            }
+        }
+        ok[r] = at < mm;
+        w[r] = ok[r] ? wb + at * p.k : p.w;
+        sc[r] = s;
+        out[r] = o;
+        row[r] = at;
+        m[r] = mm;
+    }
+    if (!ok[0]) {
+        return;
+    }
+    float acc[R][N];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+#pragma unroll
+        for (int t = 0; t < N; t++) {
+            acc[r][t] = 0.0f;
+        }
+    }
+    constexpr int GU = R >= 4 ? 2 : 4;
+    for (int64_t g0 = (int64_t) lane * 16; g0 < p.k; g0 += GU * 32 * 16) {
+        uint4 raw[R][GU];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+#pragma unroll
+            for (int u = 0; u < GU; u++) {
+                const int64_t k0 = g0 + u * 32 * 16;
+                raw[r][u] = ok[r] && k0 < p.k ? __ldg((const uint4 *) (w[r] + k0)) : make_uint4(0, 0, 0, 0);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < GU; u++) {
+            const int64_t k0 = g0 + u * 32 * 16;
+            if (k0 >= p.k) {
+                break;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                // Codes 4i .. 4i + 3 of every row's chunk, as floats.
+                float wf[R][4];
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    const uint32_t word = (i == 0 ? raw[r][u].x : i == 1 ? raw[r][u].y : i == 2 ? raw[r][u].z : raw[r][u].w) ^
+                                          0x80808080u;
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        wf[r][c] = s8(word, c);
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < N; t++) {
+                    const float4 v = __ldg((const float4 *) (p.x + t * p.x_ld + k0) + i);
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        acc[r][t] += wf[r][0] * v.x + wf[r][1] * v.y + wf[r][2] * v.z + wf[r][3] * v.w;
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        const float ws = ok[r] ? sc[r][row[r]] : 0.0f;
+#pragma unroll
+        for (int t = 0; t < N; t++) {
+            float s = acc[r][t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                s += __shfl_xor_sync(0xffffffff, s, o);
+            }
+            if (lane == 0 && ok[r]) {
+                out[r][t * m[r] + row[r]] = s * ws;
+            }
+        }
+    }
+}
+
 // ---- tensor cores (sm_80+) ----
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -431,6 +541,143 @@ __global__ void __launch_bounds__(32 * sk::W) i8_gemm_skinny(const legion_i8_mm 
 #endif
 }
 
+// 1-32 tokens (verify steps of 9-16 rows, #1394): W8A8 with no shared memory. i8_gemm_skinny<16>
+// gives each CTA 64 rows, so a 512-row weight runs on 8 CTAs and a 2,048-row one on 32 of a
+// GB10's 48 SMs, each streaming its rows through one cp.async ring: a step of 9 rows spent 8.25
+// ms in it against 5.97 ms for the one-token GEMV over the same weights. Here a warp owns 16
+// rows and feeds its mma.sync m16n8k32 straight from registers: lane (g, t) loads 16 bytes of
+// rows g and g + 8 and of tokens g, 8 + g, .. at byte c * 64 + t * 16 of every 64-byte chunk c
+// and hands bytes 0-7 to one mma and 8-15 to the next. The mma's k slots of a lane are the same
+// for its A rows and its B columns, so each mma sums 32 distinct bytes of k, and the chunk's
+// two sum all 64: any assignment of k to the slots gives the same int32 sums. KS warps of a
+// CTA split one tile's chunks (c = KS * i + their index) and add their sums through shared
+// memory (int32, exact), for weights with few rows. NT token tiles of 8 (tokens past n read
+// token n - 1, their outputs dropped). The epilogue is i8_out's, so the bits are every other
+// GEMM's. Up to two more weights after w (w_more, as i8_gemv's): each 16-row tile lies in one
+// weight (their rows multiples of 16).
+__device__ __forceinline__ uint4 ld_stream(const int8_t * p) {
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p));
+    return v;
+}
+
+template <int NT, int KS>
+__global__ void __launch_bounds__(128) i8_gemm_few(const legion_i8_mm p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(KS == 1 || KS == 2 || KS == 4, "4 warps a CTA");
+    constexpr int RT = 4 / KS;          // 16-row tiles a CTA
+    constexpr int U = NT <= 2 ? 4 : 2;  // chunks a lane loads ahead
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int g = lane / 4, t4 = lane % 4, ks = warp % KS;
+    int64_t row = ((int64_t) blockIdx.x * RT + warp / KS) * 16;
+    // The weight this tile is of, its first row, scales and outputs (as i8_gemv).
+    const int8_t * wb = p.w;
+    const float * sc = p.wscale;
+    float * out = p.dst;
+    int64_t m = p.m;
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        if (row >= m) {
+            row -= m;
+            out += m * p.n;
+            wb = p.w_more[j];
+            sc = p.wscale_more[j];
+            m = p.m_more[j];
+        }
+    }
+    const bool live = row < m;
+    int acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0;
+    }
+    if (live) {
+        const int8_t * w0 = wb + (row + g) * p.k + t4 * 16;
+        const int8_t * w1 = w0 + 8 * p.k;
+        const int8_t * xr[NT];
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            const int64_t tok = min((int64_t) (j * 8 + g), p.n - 1);
+            xr[j] = p.xq + tok * p.k + t4 * 16;
+        }
+        const int64_t chunks = p.k / 64;
+        for (int64_t c0 = ks; c0 < chunks; c0 += (int64_t) KS * U) {
+            uint4 a0[U], a1[U], b[U][NT];
+#pragma unroll
+            for (int u = 0; u < U; u++) {
+                const int64_t c = c0 + (int64_t) u * KS;
+                if (c < chunks) {
+                    a0[u] = ld_stream(w0 + c * 64);
+                    a1[u] = ld_stream(w1 + c * 64);
+#pragma unroll
+                    for (int j = 0; j < NT; j++) {
+                        b[u][j] = __ldg((const uint4 *) (xr[j] + c * 64));
+                    }
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < U; u++) {
+                if (c0 + (int64_t) u * KS >= chunks) {
+                    break;
+                }
+                // Bytes 0-7 of the lane's 16, then 8-15: A rows g, g + 8 and B token columns.
+                const uint32_t lo[4] = { a0[u].x, a1[u].x, a0[u].y, a1[u].y };
+                const uint32_t hi[4] = { a0[u].z, a1[u].z, a0[u].w, a1[u].w };
+#pragma unroll
+                for (int j = 0; j < NT; j++) {
+                    mma_s8(acc[j], lo, b[u][j].x, b[u][j].y);
+                }
+#pragma unroll
+                for (int j = 0; j < NT; j++) {
+                    mma_s8(acc[j], hi, b[u][j].z, b[u][j].w);
+                }
+            }
+        }
+    }
+    if constexpr (KS > 1) {
+        __shared__ int red[4][NT * 4][32];
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                red[warp][j * 4 + e][lane] = acc[j][e];
+            }
+        }
+        __syncthreads();
+        if (ks != 0) {
+            return;
+        }
+#pragma unroll
+        for (int s = 1; s < KS; s++) {
+#pragma unroll
+            for (int j = 0; j < NT; j++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    acc[j][e] += red[warp + s][j * 4 + e][lane];
+                }
+            }
+        }
+    }
+    if (!live) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int64_t r = row + g + (e / 2) * 8, tok = j * 8 + t4 * 2 + e % 2;
+            if (tok < p.n) {
+                out[tok * m + r] = (float) acc[j][e] * p.xs[tok] * sc[r];
+            }
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
 // More tokens: 64 * WM rows x 128 tokens per CTA, 8 warps as WM x (8 / WM) of 64 rows x
 // 128 / (8 / WM) tokens, K steps of BK bytes through STAGES cp.async stages, each row's 16-byte
 // chunks XOR-swizzled (fp8_mm.cu's a8::Cfg with SWZ, fp8_gemm8's loop).
@@ -558,8 +805,10 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel
 // (src/model/i8_mm.rs, `K_*`): the quantization, the GEMV for 1-8 tokens, the skinny GEMM for
 // 16, 32 and 64 tokens a CTA, the 128 x 128 and 256 x 128 GEMMs, the gate's quantization and the
-// quantization with the gate logit (#1392).
-extern "C" const void * const legion_i8_mm_kernels[16] = {
+// quantization with the gate logit (#1392), then the GEMV for 2-8 tokens with 2 and with 4 rows a
+// warp (#1394), then the GEMM of 1-32 tokens with registers for 2 and for 4 token tiles, each
+// with 1, 2 and 4 warps a tile (#1394).
+extern "C" const void * const legion_i8_mm_kernels[36] = {
     reinterpret_cast<const void *>(&i8_quant<false>),
     reinterpret_cast<const void *>(&i8_gemv<1>),
     reinterpret_cast<const void *>(&i8_gemv<2>),
@@ -576,6 +825,26 @@ extern "C" const void * const legion_i8_mm_kernels[16] = {
     reinterpret_cast<const void *>(&i8_gemm<Wide>),
     reinterpret_cast<const void *>(&i8_gate),
     reinterpret_cast<const void *>(&i8_quant<true>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<2, 2>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<3, 2>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<4, 2>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<5, 2>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<6, 2>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<7, 2>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<8, 2>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<2, 4>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<3, 4>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<4, 4>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<5, 4>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<6, 4>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<7, 4>),
+    reinterpret_cast<const void *>(&i8_gemv_rows<8, 4>),
+    reinterpret_cast<const void *>(&i8_gemm_few<2, 1>),
+    reinterpret_cast<const void *>(&i8_gemm_few<2, 2>),
+    reinterpret_cast<const void *>(&i8_gemm_few<2, 4>),
+    reinterpret_cast<const void *>(&i8_gemm_few<4, 1>),
+    reinterpret_cast<const void *>(&i8_gemm_few<4, 2>),
+    reinterpret_cast<const void *>(&i8_gemm_few<4, 4>),
 };
 
 // Dynamic shared memory of the GEMMs (the same order, from the skinny ones).

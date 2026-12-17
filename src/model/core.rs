@@ -436,6 +436,9 @@ pub struct Model {
     /// The token ids the MTP head drafts over when they are not the vocabulary's first
     /// [`Self::draft_vocab`] ([`Self::set_draft_ids`]): ascending.
     draft_ids: Option<Vec<u32>>,
+    /// Per drafting sequence, the head also scores this many of the tokens its conversation
+    /// used that [`Self::draft_ids`] lacks (`--spec-draft-vocab-conv`, #1394; 0: none).
+    draft_conv: usize,
     /// Where the per-layer n-gram table's rows come from when it is read through a store
     /// ([`crate::residency::lookup_table`]: RAM, page cache or direct SSD reads); `None`: from
     /// the weights' own host memory.
@@ -1761,6 +1764,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -1817,6 +1821,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -2072,6 +2077,24 @@ impl Model {
             "draft ids not ascending"
         );
         self.draft_ids = Some(ids);
+    }
+
+    /// Each drafting sequence's head pass also scores up to `n` rows of the output head for
+    /// tokens of its own conversation that [`Self::draft_ids`] leaves out (0: none;
+    /// `--spec-draft-vocab-conv`, #1394): the executor fills them per pass
+    /// (`Executor::set_mtp_conv`).
+    pub fn set_draft_conv(&mut self, n: usize) {
+        self.draft_conv = n;
+    }
+
+    /// The rows per sequence set by [`Self::set_draft_conv`], once the head drafts over a copy
+    /// of picked rows with their ids' table (0 otherwise).
+    pub(crate) fn draft_conv(&self) -> usize {
+        if self.draft_head_ids_f32().is_some() {
+            self.draft_conv
+        } else {
+            0
+        }
     }
 
     /// The token ids set by [`Self::set_draft_ids`], if any.
@@ -2927,8 +2950,9 @@ impl Model {
     }
 
     /// [`Self::lmm_dense`] for 2-3 int8-row weights (a Basalt pack's, [`crate::model::i8_mm`])
-    /// of one input in a step of at most [`crate::model::i8_mm::GEMV_MAX_N`] tokens: one GEMV
-    /// launch for all of them, the values one launch each gives.
+    /// of one input in a step of tokens [`crate::model::i8_mm::takes_many`] takes (decode, and
+    /// verify steps up to [`crate::model::i8_mm::FEW_MAX_N`] rows): one launch for all of them,
+    /// the values one launch each gives.
     fn lmm_dense_i8<'a>(
         &'a self,
         ctx: &'a Context,
@@ -2938,8 +2962,7 @@ impl Model {
     ) -> Option<Vec<Tensor<'a>>> {
         use crate::model::i8_mm;
         let n: i64 = x.ne()[1..].iter().product();
-        if !(2..=3).contains(&names.len()) || n > i8_mm::GEMV_MAX_N || i8_mm::debug_unfused("many")
-        {
+        if !(2..=3).contains(&names.len()) || n > i8_mm::FEW_MAX_N || i8_mm::debug_unfused("many") {
             return None;
         }
         let mut ws = Vec::with_capacity(names.len());
@@ -2951,7 +2974,8 @@ impl Model {
             }
             ws.push((w, self.w(&linear::scale_name(&name)?).ok()?));
         }
-        Some(i8_mm::mul_mat_many(ctx, &ws, x))
+        let ms: Vec<i64> = ws.iter().map(|w| w.0.ne()[1]).collect();
+        i8_mm::takes_many(n, &ms).then(|| i8_mm::mul_mat_many(ctx, &ws, x))
     }
 
     /// Layer `il`'s weights `names` (2 or more), if every one is a plain weight (no scales) that

@@ -55,6 +55,29 @@ pub(super) struct AdaptiveSettings {
     #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_pad_longest: bool,
+    /// `--spec mtp` without --spec-fixed: stop a sequence's drafts where the chance of its
+    /// chain being accepted through the next draft (the product of each draft's measured
+    /// acceptance at the head's confidence for it) falls below what that draft costs (its share
+    /// of the draft pass and its verify row, in tokens), as Basalt's MTP drafter stops a wide
+    /// window on the head's confidence. Default `off`. Try it with --spec-pad-longest on and
+    /// --spec-draft-vocab-list builtin: one GB10 with Qwen4-35B-A3B on a Basalt pack, one user,
+    /// count 182-213 -> 228, ipv4 138-144 -> 139-153, chats 98-101 -> 103-106 tok/s, json and
+    /// story the same, lru -2%, cache prose -5%; 4 users the same (without the list: mixed).
+    /// Drafts only: greedy text moves as with any depth change; --deterministic and
+    /// --spec-fixed ignore it.
+    #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_chain_stop: bool,
+    /// `--spec mtp` without --spec-fixed: one request's depth climbs after two steps whose
+    /// drafts were all accepted, instead of after four or five steps at each depth (the climb
+    /// is still priced from measured step times). Default `off`. One GB10 with Qwen4-35B-A3B on
+    /// a Basalt pack and --spec-draft-vocab-list builtin: the count prompt 212-214 tok/s in every
+    /// server instead of 182 or 213, the other prompts unchanged. With --spec-pad-longest on one
+    /// request drafts up to --spec-k anyway. Greedy text moves as with any depth change;
+    /// --deterministic and --spec-fixed ignore it.
+    #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_fast_climb: bool,
     /// `--spec mtp` and block drafters without --spec-fixed: the most rows a verify step takes
     /// (each drafting sequence's token and its drafts). The depth policy drafts less at large
     /// batches to stay within it, and nothing once a row per sequence fills it. 0 (default): no

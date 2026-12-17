@@ -138,6 +138,46 @@ impl Calibration {
         }
         b as f32 / BUCKETS as f32
     }
+
+    /// Each bucket's acceptance.
+    fn rates(&self) -> [f32; BUCKETS] {
+        std::array::from_fn(|b| self.accepted[b] / self.judged[b])
+    }
+}
+
+/// The chain stop (`--spec-chain-stop`, [`DepthModel::chain_stop`]): a head drafts on while the
+/// chance that its chain is accepted through the next draft, the product of each draft's
+/// acceptance at its confidence ([`Calibration`]), pays for that draft. A draft only gains a
+/// token where every draft before it was accepted, but costs its pass and its verify row
+/// either way; the confidence floor ([`DepthModel::confidence_floor`]) prices each draft on its
+/// own and lets a long chain of middling drafts through. Basalt's MTP drafter (v0.7.3,
+/// github.com/jesdga95/basalt, MIT) stops a wide window on the head's confidence the same way;
+/// here the stop is priced from the measured costs and acceptance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChainStop {
+    /// Acceptance by confidence bucket of the head's first drafts, and of all its drafts (for
+    /// the further ones).
+    first: [f32; BUCKETS],
+    later: [f32; BUCKETS],
+    /// The least chance of the chain being accepted through a draft that pays for the draft:
+    /// what a draft costs (its share of the pass, its verify row), in tokens.
+    pub floor: f32,
+}
+
+impl ChainStop {
+    /// The chance that a draft at `confidence` is accepted where every draft before it was:
+    /// from the head's first drafts for the `first`, from its further ones otherwise.
+    pub fn acceptance(&self, first: bool, confidence: f32) -> f32 {
+        let table = if first { &self.first } else { &self.later };
+        table[Calibration::bucket(confidence)]
+    }
+
+    /// The chain's chance after a draft at `confidence` (`chance`: before it, 1 for the first
+    /// draft), and whether it still pays for the draft.
+    pub fn next(&self, chance: f32, first: bool, confidence: f32) -> (f32, bool) {
+        let chance = chance * self.acceptance(first, confidence);
+        (chance, chance >= self.floor)
+    }
 }
 
 /// Per step that reached a draft position, the weight [`DraftLength`] keeps of what it knew.
@@ -203,6 +243,12 @@ const HOLD_MIN_CHAINS: f32 = 8.0;
 /// Chains (decayed) one sequence ran under its current cap before a climb from it is priced
 /// from them ([`DepthModel::climb_pays`]); fewer: no climb yet.
 const SOLO_MIN_CHAINS: f32 = 4.0;
+/// With `--spec-fast-climb` ([`DepthModel::fast_climb`]): chains (decayed) one sequence ran
+/// under its current cap, every one accepted through all its drafts, before it may climb: two
+/// (decayed by [`FULL_DECAY`], 1.95).
+const FAST_CLIMB_CHAINS: f32 = 1.9;
+/// The share of those chains accepted through all their drafts that counts as every one.
+const FAST_CLIMB_FULL: f32 = 0.99;
 /// Choices a batch of several sequences runs at a depth before it probes the depth above, while
 /// its chains under a cap that allows the further draft are not measured yet
 /// ([`DepthModel::choose`]).
@@ -467,6 +513,9 @@ pub struct DepthModel {
     pure: bool,
     /// When [`Self::tick`] last ran.
     ticked: Option<Instant>,
+    /// One sequence climbs after [`FAST_CLIMB_CHAINS`] chains under its cap when every one was
+    /// accepted through all its drafts ([`Self::fast_climb`]).
+    fast_climb: bool,
     /// What one sequence's whole cycle, from one choice to the next, took more than its
     /// modelled step cost ([`Self::record_cycle`]).
     host: Mean,
@@ -505,7 +554,18 @@ impl DepthModel {
             pure: false,
             host: Mean::default(),
             ticked: None,
+            fast_climb: false,
         }
+    }
+
+    /// `--spec-fast-climb`: one sequence's depth climbs after [`FAST_CLIMB_CHAINS`] chains
+    /// under its cap instead of [`SOLO_MIN_CHAINS`] where every one of them was accepted
+    /// through all its drafts (the climb is still priced, [`Self::climb_pays`]). A reply that
+    /// copies or counts fills each cap it gets, and climbing a depth per ~5 steps from depth 2
+    /// took some 30 of its ~35 steps to reach 8 (a GB10 with Qwen4-35B-A3B on a Basalt pack).
+    pub fn fast_climb(mut self, on: bool) -> Self {
+        self.fast_climb = on;
+        self
     }
 
     /// The next [`Self::choose`] is for sequence `id` drafting alone. A sequence other than the
@@ -862,21 +922,39 @@ impl DepthModel {
         k: usize,
         ceiling: f32,
     ) -> f32 {
-        let b = gains.len().max(1);
-        let floor = match (self.pass_ms(b), self.throughput(gains, k)) {
-            // Per sequence: its share of the pass, and its own row, in the batch's time.
-            (Some(pass), Some(tokens_per_ms)) => {
-                let row = if self.pad_longest && b == 1 {
-                    self.added_row_ms(b, k)
-                } else {
-                    self.row_ms(b * (1 + k))
-                }
-                .unwrap_or(0.0);
-                calibration.floor((pass * tokens_per_ms / b as f64 + row * tokens_per_ms) as f32)
-            }
-            _ => ceiling,
+        let floor = match self.draft_cost(gains, k) {
+            Some(cost) => calibration.floor(cost),
+            None => ceiling,
         };
         floor.clamp(MIN_CONFIDENCE.min(ceiling), ceiling)
+    }
+
+    /// What a further draft costs a sequence at depth `k`, in tokens of the batch's time: its
+    /// share of the pass and its own verify row. `None` until a pass and a step are measured.
+    fn draft_cost(&self, gains: &[Vec<f32>], k: usize) -> Option<f32> {
+        let b = gains.len().max(1);
+        let pass = self.pass_ms(b)?;
+        let tokens_per_ms = self.throughput(gains, k)?;
+        let row = if self.pad_longest && b == 1 {
+            self.added_row_ms(b, k)
+        } else {
+            self.row_ms(b * (1 + k))
+        }
+        .unwrap_or(0.0);
+        Some((pass * tokens_per_ms / b as f64 + row * tokens_per_ms) as f32)
+    }
+
+    /// The chain stop at depth `k` ([`ChainStop`], `--spec-chain-stop`): the head's measured
+    /// acceptance by confidence, and a draft's cost ([`Self::confidence_floor`]'s, at most
+    /// `ceiling`, `--spec-p-min`) as the least chance of its chain being accepted through it.
+    /// `None` until a pass and a step are measured (the confidence floors alone stop drafts).
+    pub fn chain_stop(&self, gains: &[Vec<f32>], k: usize, ceiling: f32) -> Option<ChainStop> {
+        let cost = self.draft_cost(gains, k)?;
+        Some(ChainStop {
+            first: self.first.rates(),
+            later: self.calibration.rates(),
+            floor: cost.min(ceiling),
+        })
     }
 
     /// The depth for the next step, at most `k_max`, of the batch whose sequences gain
@@ -1198,7 +1276,8 @@ impl DepthModel {
     /// [`Self::climb_pays`] for one sequence at depth `cur`.
     fn solo_climb_pays(&self, cur: usize, probe: bool) -> bool {
         let s = self.solo[cur.min(MAX_GAIN_DEPTH)];
-        if s.n < SOLO_MIN_CHAINS {
+        let all_full = self.fast_climb && s.n >= FAST_CLIMB_CHAINS && s.full >= FAST_CLIMB_FULL;
+        if s.n < SOLO_MIN_CHAINS && !all_full {
             return false;
         }
         let own = self.own[(cur + 1).min(MAX_GAIN_DEPTH)] >= SOLO_MIN_CHAINS;

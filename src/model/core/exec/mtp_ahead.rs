@@ -376,6 +376,16 @@ impl Executor {
             && !arch.mtp_shares_kv()
             && !arch.mtp_sparse()
             && !self.last().backend.is_meta()
+            // Each pass's conversation rows are filled with its own rows (#1394).
+            && self.model.draft_conv() == 0
+    }
+
+    /// The conversation tokens each output row of the next MTP pass also scores, in the
+    /// pass's row order (`--spec-draft-vocab-conv`, #1394; at most the model's `draft_conv`
+    /// each, ids the picked rows lack). Taken by that pass; a pass without them scores its
+    /// picked rows alone.
+    pub fn set_mtp_conv(&mut self, rows: Vec<Vec<u32>>) {
+        self.mtp_conv = rows;
     }
 
     /// See [`Self::mtp_ahead`].

@@ -435,6 +435,14 @@ pub struct SpecConfig {
     /// Verify steps pad every sequence's rows only to the step's longest draft, not to
     /// `1 + k` or the depth policy's depth (`--spec-pad-longest`; default false).
     pub pad_longest: bool,
+    /// MTP heads under the depth policy: a sequence also stops drafting where the chance of
+    /// its chain being accepted through the next draft no longer pays for the draft
+    /// ([`depth::ChainStop`], `--spec-chain-stop`; default false).
+    pub chain_stop: bool,
+    /// MTP heads under the depth policy: one sequence climbs a depth after two chains under its
+    /// cap where both were accepted through every draft ([`depth::DepthModel::fast_climb`],
+    /// `--spec-fast-climb`; default false).
+    pub fast_climb: bool,
     /// Drafters under the depth policy: the most rows a verify step takes (each drafting
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
@@ -500,6 +508,8 @@ impl std::fmt::Debug for SpecConfig {
             .field("gate_until", &self.gate_until)
             .field("row_cost", &self.row_cost)
             .field("pad_longest", &self.pad_longest)
+            .field("chain_stop", &self.chain_stop)
+            .field("fast_climb", &self.fast_climb)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)

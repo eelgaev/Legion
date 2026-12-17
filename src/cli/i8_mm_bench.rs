@@ -21,6 +21,15 @@ pub struct I8MmBenchArgs {
     /// Timed rounds (the best counts; the variants take turns within a round).
     #[arg(long, default_value_t = 10)]
     rounds: usize,
+    /// Time the F32 GEMV of 1-8 tokens (decode and verify steps) at one, two and four rows a
+    /// warp instead (#1394), its bits compared with one row a warp's.
+    #[arg(long)]
+    gemv: bool,
+    /// Time the W8A8 GEMM of 1-32 tokens (verify steps of 9-16 rows) instead: the skinny
+    /// cp.async GEMM against the register-fed one with 1, 2 and 4 warps a tile and its pick
+    /// (#1394), its bits compared with the skinny GEMM's.
+    #[arg(long, conflicts_with = "gemv")]
+    few: bool,
 }
 
 pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
@@ -45,16 +54,31 @@ pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
             })
             .collect::<anyhow::Result<_>>()?;
     }
-    let rows = bench::run(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;
+    let rows = if args.gemv {
+        bench::gemv(&mut gpu, &cfg)
+    } else if args.few {
+        bench::few(&mut gpu, &cfg)
+    } else {
+        bench::run(&mut gpu, &cfg)
+    }
+    .map_err(anyhow::Error::msg)?;
+    // The reference each variant is timed and compared against.
+    let base = if args.gemv {
+        "rows1"
+    } else if args.few {
+        "skinny"
+    } else {
+        "cpasync"
+    };
     println!(
         "{:>6} {:>6} {:>6} {:<8} {:>9} {:>7} {:>8} {:>9}",
-        "m", "k", "tokens", "variant", "µs", "TOPS", "vs cp", "differ"
+        "m", "k", "tokens", "variant", "µs", "TOPS", "vs ref", "differ"
     );
     let mut bad = 0;
     for r in &rows {
         let cp = rows
             .iter()
-            .find(|c| c.m == r.m && c.k == r.k && c.tokens == r.tokens && c.variant == "cpasync")
+            .find(|c| c.m == r.m && c.k == r.k && c.tokens == r.tokens && c.variant == base)
             .map_or(f64::NAN, |c| c.secs);
         let ops = 2.0 * (r.m * r.k * r.tokens) as f64;
         println!(
@@ -70,7 +94,7 @@ pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
         );
         bad += r.differing;
     }
-    anyhow::ensure!(bad == 0, "{bad} outputs differ from the cp.async GEMMs'");
-    println!("every variant gives the cp.async GEMMs' bits");
+    anyhow::ensure!(bad == 0, "{bad} outputs differ from the {base} variant's");
+    println!("every variant gives the {base} variant's bits");
     Ok(())
 }

@@ -1315,3 +1315,80 @@ fn a_probe_up_is_not_skipped_on_a_shape_timed_once() {
     assert!(m.settled(4));
     assert_eq!(picks.last(), Some(&3), "{picks:?}");
 }
+
+/// The chain stop (#1394) prices a draft by the chance of the whole chain being accepted
+/// through it: drafts at 0.9, 0.7 and 0.7 confidence pass the per-draft floor one by one, but
+/// their chain's chance (calibrated: 0.95, then 0.95 x 0.75, ...) falls under the cost of a
+/// draft on the third.
+#[test]
+fn the_chain_stop_prices_a_draft_by_its_chains_chance() {
+    let gains = geo(0.8, 4);
+    let mut m = DepthModel::new(false);
+    // Nothing measured: no chain stop.
+    assert_eq!(m.chain_stop(&gains, 2, 0.5), None);
+    m.record_step(3, 20.0);
+    m.record_passes(1, 1, 8.0);
+    // 2.44 tokens per 36 ms: a pass costs 0.542 of a token, clamped to the ceiling.
+    let stop = m.chain_stop(&gains, 2, 0.5).unwrap();
+    assert_eq!(stop.floor, 0.5);
+    let lower = m.chain_stop(&gains, 2, 0.6).unwrap();
+    assert!((lower.floor - 0.5424).abs() < 1e-3);
+    // Calibrated at first: acceptance is each bucket's middle.
+    assert!((stop.acceptance(true, 0.92) - 0.95).abs() < 1e-6);
+    let (chance, pays) = stop.next(1.0, true, 0.92);
+    assert!(pays);
+    let (chance, pays) = stop.next(chance, false, 0.72);
+    assert!((chance - 0.7125).abs() < 1e-6);
+    assert!(pays);
+    let (chance, pays) = stop.next(chance, false, 0.72);
+    assert!((chance - 0.534_375).abs() < 1e-6);
+    assert!(pays);
+    let (_, pays) = stop.next(chance, false, 0.72);
+    assert!(!pays);
+    // First drafts and further ones are calibrated apart: first drafts at 0.6-0.7 that are
+    // always accepted lift only the first table.
+    for _ in 0..200 {
+        m.record_drafts(1, 1, &[0.65], 1);
+    }
+    let stop = m.chain_stop(&gains, 2, 0.5).unwrap();
+    assert!(stop.acceptance(true, 0.65) > 0.9);
+    assert!(stop.acceptance(false, 0.65) > 0.9);
+    for _ in 0..400 {
+        m.record_drafts(2, 2, &[0.95, 0.65], 1);
+    }
+    let stop = m.chain_stop(&gains, 2, 0.5).unwrap();
+    assert!(stop.acceptance(true, 0.65) > 0.9);
+    assert!(stop.acceptance(false, 0.65) < 0.5);
+}
+
+/// `--spec-fast-climb` (#1394): one sequence whose chains fill its cap climbs after two of them
+/// instead of five, and one whose chains do not waits for its four as before.
+#[test]
+fn a_fast_climb_needs_two_full_chains() {
+    let flat = |m: &mut DepthModel| {
+        for r in 1..=9 {
+            steady(m, r, 26.0);
+        }
+        m.record_passes(1, 1, 1.0);
+    };
+    let gains = geo(0.95, 8);
+    let mut slow = DepthModel::new(true);
+    let mut fast = DepthModel::new(true).fast_climb(true);
+    for m in [&mut slow, &mut fast] {
+        flat(m);
+        m.one_sequence(1);
+        assert_eq!(m.choose(&gains, 8), FIRST_DEPTH);
+        m.record_drafts(2, 2, &[], 2);
+        m.record_drafts(2, 2, &[], 2);
+    }
+    assert_eq!(slow.choose(&gains, 8), FIRST_DEPTH);
+    assert_eq!(fast.choose(&gains, 8), FIRST_DEPTH + 1);
+    // One of the two chains short of the cap: no fast climb.
+    let mut mixed = DepthModel::new(true).fast_climb(true);
+    flat(&mut mixed);
+    mixed.one_sequence(1);
+    mixed.choose(&gains, 8);
+    mixed.record_drafts(2, 2, &[], 2);
+    mixed.record_drafts(2, 2, &[], 1);
+    assert_eq!(mixed.choose(&gains, 8), FIRST_DEPTH);
+}

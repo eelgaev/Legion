@@ -1620,6 +1620,9 @@ pub struct LmConfig {
     /// `--spec mtp` on qwen4exp: the head drafts over this list's tokens only
     /// (`--spec-draft-vocab-list`: `builtin` or a file, [`crate::spec::draft_vocab::load`]).
     pub draft_vocab_list: Option<String>,
+    /// With [`Self::draft_vocab_list`]: per sequence, the head also drafts over this many of
+    /// its conversation's tokens the list lacks (`--spec-draft-vocab-conv`; 0: none).
+    pub draft_vocab_conv: usize,
     /// `--spec mtp`: the head attends to the last this many positions only (0: all; `None`: the
     /// default for the model and device, [`default_mtp_window`]).
     pub mtp_window: Option<usize>,
@@ -2155,6 +2158,7 @@ impl LmConfig {
             spec: SpecConfig::default(),
             draft_vocab: 0,
             draft_vocab_list: None,
+            draft_vocab_conv: 0,
             mtp_window: None,
             mtp_sparse_head: false,
             draft_head_type: Default::default(),
@@ -5559,11 +5563,26 @@ impl LmEngine {
                                 "MTP drafts over a token list"
                             );
                             model.set_draft_ids(ids);
+                            // `--spec-draft-vocab-conv`: each sequence's conversation tokens
+                            // the list lacks too (Basalt's context rows).
+                            if cfg.draft_vocab_conv > 0 {
+                                tracing::info!(
+                                    rows = cfg.draft_vocab_conv,
+                                    "MTP drafts over the list and each conversation's own \
+                                     tokens outside it"
+                                );
+                                model.set_draft_conv(cfg.draft_vocab_conv);
+                            }
                         }
                     }
                     vocab_list = true;
                 }
             }
+        }
+        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() {
+            tracing::warn!(
+                "--spec-draft-vocab-conv adds rows to a --spec-draft-vocab-list head: ignored"
+            );
         }
         // The rows of the target's head a DFlash drafter scores its drafts with (0: all).
         // With a list, --spec-draft-vocab only joins it (above): no first-rows limit of its
@@ -7464,6 +7483,7 @@ impl LmEngine {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
                         .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
                         .steady_prices(exec.meta_co_init())
+                        .fast_climb(cfg.spec.fast_climb)
                 }
             });
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
@@ -10835,7 +10855,7 @@ impl Worker {
                 if crate::spec::adaptive::cost_model_gated(draft_batch, &self.spec_config)
                     || !groups_drafts(piped_remote)
                 {
-                    return (0, self.spec_config.p_min, self.spec_config.p_min);
+                    return (0, self.spec_config.p_min, self.spec_config.p_min, None);
                 }
                 // The head's ceiling (`--spec-k`; `k` may be the n-gram's deeper one).
                 let k_max = (self.spec_config.k.min(k)).min(crate::spec::adaptive::MAX_GAIN_DEPTH);
@@ -10864,13 +10884,27 @@ impl Worker {
                     c,
                     d.confidence_floor(&gains, c, p_min),
                     d.first_floor(&gains, c, p_min),
+                    // `--spec-chain-stop`: the chain's chance prices each further draft too.
+                    if self.spec_config.chain_stop {
+                        d.chain_stop(&gains, c, p_min)
+                    } else {
+                        None
+                    },
                 )
             });
-            let chosen = chosen.map(|(c, p_min, first_p_min)| {
+            let chosen = chosen.map(|(c, p_min, first_p_min, chain)| {
+                tracing::debug!(
+                    depth = c,
+                    p_min,
+                    first_p_min,
+                    chain_floor = chain.map(|s| s.floor),
+                    "mtp depth"
+                );
                 self.mtp_k = c;
                 if let Drafting::Mtp(d) = &mut self.drafting {
                     d.set_p_min(p_min);
                     d.set_first_p_min(first_p_min);
+                    d.set_chain_stop(chain);
                 }
                 c
             });
