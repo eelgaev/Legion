@@ -576,6 +576,49 @@ fn auto_headroom_only_where_measured() {
 }
 
 #[test]
+fn auto_headroom_under_tensor_parallelism() {
+    let mut cfg = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    cfg.tp = 2;
+    // Not asked for: the fit measures as before, with the default safety.
+    assert!(!auto_headroom_tp(&cfg));
+    assert_eq!(lend_safety(auto_headroom_tp(&cfg)), LEND_SAFETY);
+    cfg.compute_headroom_auto = true;
+    assert!(auto_headroom_tp(&cfg));
+    assert_eq!(lend_safety(auto_headroom_tp(&cfg)), AUTO_LEND_SAFETY);
+    assert!(AUTO_LEND_SAFETY < LEND_SAFETY);
+    // The single-GPU measurement stays off: the tensor-parallel fit is the one that measures.
+    assert!(!auto_headroom_fit(&cfg, false, true));
+    // A host tier does not stop it (the fit sizes the GPUs' share beside the buffers).
+    let mut tier = cfg.clone();
+    tier.kv_host_tokens = Some(65536);
+    assert!(auto_headroom_tp(&tier));
+    // A managed cache of a given size measures nothing.
+    let mut managed = cfg.clone();
+    managed.kv_memory = KvMemory::Managed;
+    assert!(auto_headroom_tp(&managed));
+    managed.kv_cache_tokens = Some(65536);
+    assert!(!auto_headroom_tp(&managed));
+    // One GPU: not this path.
+    cfg.tp = 1;
+    assert!(!auto_headroom_tp(&cfg));
+}
+
+#[test]
+fn tp_headroom_is_buffers_and_margin_without_the_reserve() {
+    let mib = 1usize << 20;
+    let f = TpFitted {
+        device: 448,
+        host: 16640,
+        compute: 982 * mib,
+        margin: 512 * mib + 256 * mib,
+    };
+    assert_eq!(f.headroom(0), 1750 * mib);
+    // --keep-vram-free is in the margin the fit kept, not in the compute headroom.
+    assert_eq!(f.headroom(256 * mib), 1494 * mib);
+    assert_eq!(f.headroom(usize::MAX), 0);
+}
+
+#[test]
 fn headroom_sums_saturate() {
     use crate::ggml::DeviceKind;
     assert_eq!(

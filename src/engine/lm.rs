@@ -410,6 +410,20 @@ pub(crate) const LAZY_CHUNK_BLOCKS: usize = 4096 / KV_BLOCK;
 /// VRAM per GPU kept free past the steps' measured buffers and their margin when the slots'
 /// shared chunks take what the load left (#1159).
 const LEND_SAFETY: usize = 512 << 20;
+
+/// [`LEND_SAFETY`] with `--compute-headroom auto` under tensor parallelism (#1401). Gemma 4 31B
+/// over two V100s (262K context, 4 sequences, F16 cache, MTP) peaked ~280 MiB past the
+/// measured buffers (982 MiB, extrapolated to 262K) and their 512 MiB margin, ~345 MiB of the
+/// GPU still free: this covers that with ~100 MiB to spare, and the top-up takes one more
+/// 4,096-token chunk (160 MiB per GPU there).
+pub(crate) const AUTO_LEND_SAFETY: usize = 384 << 20;
+
+/// What the slots' shared VRAM keeps free past the steps' buffers and their margin when the
+/// load tops it up (#1159): [`AUTO_LEND_SAFETY`] with `--compute-headroom auto` under tensor
+/// parallelism (`auto`, [`auto_headroom_tp`]), else [`LEND_SAFETY`].
+pub(crate) fn lend_safety(auto: bool) -> usize {
+    if auto { AUTO_LEND_SAFETY } else { LEND_SAFETY }
+}
 #[cfg(feature = "cuda")]
 const _: () = assert!(LAZY_CHUNK_BLOCKS * KV_BLOCK == crate::residency::cuda::LAZY_CHUNK_ROWS);
 
@@ -1135,6 +1149,17 @@ pub(crate) fn lend_free(
 /// (whose fit measures its steps already). Elsewhere the fixed headroom stays.
 pub(crate) fn auto_headroom_fit(cfg: &LmConfig, cache: bool, discrete: bool) -> bool {
     cfg.compute_headroom_auto && auto_headroom_applies(cfg, cache, discrete)
+}
+
+/// Whether `--compute-headroom auto` is tensor parallelism's own measurement (#1401): `--tp N`
+/// sizes its cache beside the steps' measured buffers ([`fit_tp_cache`]) with or without the
+/// flag; `auto` logs that headroom per GPU and lets the slots' shared VRAM keep
+/// [`AUTO_LEND_SAFETY`] instead of [`LEND_SAFETY`] past it. Not for a managed cache of a given
+/// size, which measures nothing.
+pub(crate) fn auto_headroom_tp(cfg: &LmConfig) -> bool {
+    cfg.compute_headroom_auto
+        && cfg.tp > 1
+        && !(cfg.kv_memory == KvMemory::Managed && cfg.kv_cache_tokens.is_some())
 }
 
 /// [`auto_headroom_fit`] whether or not `auto` was asked for: where it would be measured.
@@ -2375,7 +2400,8 @@ fn tp_margin(max_batch_tokens: usize) -> usize {
 /// error naming what it needs and the largest one whose own buffers leave room for its cache
 /// ([`fit::fit_context`]); `native`: the context is the model's own (no --ctx-size).
 /// `head_pool`: ggml's pool copy of the mirrored LM head that steps of 64+ rows on a V100 take
-/// (`vram::head_pool_bytes`), kept free with the margin. Returns the KV blocks.
+/// (`vram::head_pool_bytes`), kept free with the margin. Returns the KV blocks in the GPUs and
+/// in the host tier, with the compute buffers measured per GPU.
 #[allow(clippy::too_many_arguments)]
 fn fit_tp_cache(
     exec: &mut Executor,
@@ -2387,7 +2413,7 @@ fn fit_tp_cache(
     tier: TpTier,
     head_pool: usize,
     vision_scratch: usize,
-) -> Result<(usize, usize), LoadError> {
+) -> Result<TpFitted, LoadError> {
     if head_pool > 0 {
         tracing::info!(
             head_pool_mib = head_pool >> 20,
@@ -2664,7 +2690,34 @@ fn fit_tp_cache(
         host_tier_tokens = host * KV_BLOCK,
         "tensor-parallel cache fitted"
     );
-    Ok((n_blocks, host))
+    Ok(TpFitted {
+        device: n_blocks,
+        host,
+        compute: fitted.compute - margin,
+        margin,
+    })
+}
+
+/// What [`fit_tp_cache`] fitted: the KV blocks in the GPUs (`device`) and in the host tier
+/// (`host`), the compute buffers measured (or extrapolated, see [`fit_tp_slots`]) per GPU at
+/// the context it fitted (`compute`), and what it kept free beside them per GPU (`margin`:
+/// [`tp_margin`], the LM head's pool copy, the vision tower's scratch and `--keep-vram-free`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TpFitted {
+    pub device: usize,
+    pub host: usize,
+    pub compute: usize,
+    pub margin: usize,
+}
+
+impl TpFitted {
+    /// `--compute-headroom auto`'s headroom under tensor parallelism (#1401): the measured
+    /// buffers and the margin, without `--keep-vram-free` (`reserve`), which is not compute's.
+    pub fn headroom(&self, reserve: usize) -> usize {
+        self.compute
+            .saturating_add(self.margin)
+            .saturating_sub(reserve)
+    }
 }
 
 /// Tensor-parallel compute buffers measured at two contexts `c0 < c1`: their sum at `c0`, its
@@ -2688,7 +2741,7 @@ fn fit_tp_slots(
     margin: usize,
     (c0, c1): (usize, usize),
     mut line: impl FnMut(&mut Executor) -> Result<Line, LoadError>,
-) -> Result<(usize, usize), LoadError> {
+) -> Result<TpFitted, LoadError> {
     const ROUND: usize = 64;
     let spec_k = sched.spec_k;
     let asked = cfg.ctx_size;
@@ -2832,7 +2885,12 @@ fn fit_tp_slots(
         host_backed_tokens = exec.kv_slot_host_budget().unwrap_or(host) * KV_BLOCK,
         "tensor-parallel cache fitted in per-sequence slots"
     );
-    Ok((dev, host))
+    Ok(TpFitted {
+        device: dev,
+        host,
+        compute,
+        margin,
+    })
 }
 
 /// Whether the sequence slots of a tensor-parallel cache can share VRAM in chunks (#1159):
@@ -5941,7 +5999,7 @@ impl LmEngine {
             .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu));
         let auto_applies = auto_headroom_applies(&cfg, mode == ExpertMode::Cache, all_discrete);
         let auto_fit = auto_headroom_fit(&cfg, mode == ExpertMode::Cache, all_discrete);
-        if cfg.compute_headroom_auto && !auto_fit {
+        if cfg.compute_headroom_auto && !auto_fit && !auto_headroom_tp(&cfg) {
             tracing::warn!(
                 headroom_mib = cfg.compute_headroom >> 20,
                 "--compute-headroom auto: measured only on discrete GPUs with an automatic KV \
@@ -6551,6 +6609,11 @@ impl LmEngine {
             n_blocks = blocks;
             cfg.compute_headroom = headroom;
         }
+        // `--compute-headroom auto` under tensor parallelism (#1401): the fit below measures the
+        // steps' buffers with or without it; `auto` logs that headroom per GPU, shows it in the
+        // memory plan and keeps less safety free past it when the slots share VRAM.
+        let tp_auto = auto_headroom_tp(&cfg);
+        let mut tp_headroom: Option<usize> = None;
         if tp_fit {
             let mtp = matches!(drafting, Drafting::Mtp(_));
             let sched = fit::Sched {
@@ -6575,7 +6638,7 @@ impl LmEngine {
                     if let TpTier::Auto(nodes) = &tier {
                         tp_tier_nodes = nodes.clone();
                     }
-                    let (device, host) = fit_tp_cache(
+                    let fitted = fit_tp_cache(
                         &mut exec,
                         &layout,
                         &mut cfg,
@@ -6586,8 +6649,24 @@ impl LmEngine {
                         head_pool,
                         early_scratch,
                     )?;
-                    host_tokens = host * KV_BLOCK;
-                    device
+                    host_tokens = fitted.host * KV_BLOCK;
+                    if tp_auto {
+                        let headroom = fitted.headroom(cfg.keep_vram_free);
+                        for d in &layout.tp_devices {
+                            let (free, total) = d.memory();
+                            tracing::info!(
+                                device = %d.name(),
+                                buffers_mib = fitted.compute >> 20,
+                                margin_mib = headroom.saturating_sub(fitted.compute) >> 20,
+                                headroom_mib = headroom >> 20,
+                                free_mib = free >> 20,
+                                total_mib = total >> 20,
+                                "compute headroom auto: measured (tensor parallelism)"
+                            );
+                        }
+                        tp_headroom = Some(headroom);
+                    }
+                    fitted.device
                 }
             };
         }
@@ -7357,13 +7436,13 @@ impl LmEngine {
 
         // #1159: VRAM the fit could not see free (it measured the steps' buffers next to
         // what the load held then) goes to the slots' shared chunks too, the steps' buffers,
-        // their margin and LEND_SAFETY left free.
+        // their margin and LEND_SAFETY (less with `--compute-headroom auto`) left free.
         if exec.kv_slot_lend() > 0 {
             let least = (layout.tp_devices.iter())
                 .map(|d| d.memory().0)
                 .min()
                 .unwrap_or(0);
-            let keep = exec.kv_slot_lend_keep() + LEND_SAFETY;
+            let keep = exec.kv_slot_lend_keep() + lend_safety(tp_auto);
             let n_dev = layout.tp_devices.len().max(1);
             let chunk = (LAZY_CHUNK_BLOCKS * exec.kv_block_bytes() / n_dev).max(1);
             let most = (max_seqs * exec.kv_slot_blocks()).saturating_sub(exec.kv_slot_lend());
@@ -7420,7 +7499,7 @@ impl LmEngine {
                 kv_lent_bytes: &kv_lent_bytes,
                 planned_compute: &planned_compute,
                 compute_spill: &compute_spill,
-                compute_headroom: cfg.compute_headroom,
+                compute_headroom: tp_headroom.unwrap_or(cfg.compute_headroom),
             },
         );
 
