@@ -117,7 +117,8 @@ CMAKE_CUDA_ARCHITECTURES="120;121" cargo build --release --features cuda
   15.3 -> 10.7 s; not the default's bits, so opt-in).
 - Quantized KV caches (q8_0, q4_0) take the gather path by default, as on the V100: each step
   copies the cache to F16 first, so its scratch grows with the context. `--paged-quant-prefill`
-  reads them in place for prompt steps (#468) and `--paged-quant-decode` for decode steps (a GTX
+  reads them in place for every step, prompt and decode (#468), and `--paged-quant-decode` for
+  decode steps only (a GTX
   1660 Ti, Qwen3.5-4B, q8_0: 40.4 -> 62.1 tok/s at an 8K context); both are opt-in, since their
   bits differ from the default's.
 
@@ -155,7 +156,17 @@ grep -o -w 'avx512vbmi\|avx512_vnni\|avx512_bf16\|avx512f\|avx2\|fma\|bmi2\|f16c
 | znver4 (v4 + AVX-512 VBMI, VNNI, BF16) | AMD Zen 4, Zen 5 (also Intel Sapphire Rapids and newer) | `GGML_NATIVE=OFF GGML_AVX512=ON GGML_AVX512_VBMI=ON GGML_AVX512_VNNI=ON GGML_AVX512_BF16=ON` |
 
 The znver4 line is the same instruction-set list as ggml's own `zen4` CPU variant. Add the target's
-GPU in `CMAKE_CUDA_ARCHITECTURES` as usual. Build on the target itself, or on another machine and copy
+GPU in `CMAKE_CUDA_ARCHITECTURES` as usual.
+
+Two things to watch:
+
+- Give each CPU target its own build directory (`CARGO_TARGET_DIR=target-v2` and so on). CMake keeps
+  the switches of the previous build in its cache, and a switch you leave out of the next command
+  keeps its old value. (`build.rs` resets the AVX-512 and AVX-VNNI switches to OFF when unset, but
+  not the ones ggml turns on by default.)
+- With `SOURCE_DATE_EPOCH` set (reproducible-build environments), ggml turns SSE4.2, AVX, AVX2, FMA,
+  F16C and BMI2 off unless they are given, so name the ones you want `ON` explicitly there, e.g.
+  `GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON` for x86-64-v3. Build on the target itself, or on another machine and copy
 the binary over (the build machine's glibc must be the same or older than the target's).
 
 ```sh
