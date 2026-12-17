@@ -20,8 +20,9 @@
 //! dequantization, arguments, handle settings and workspace size), so each output has the bits
 //! of ggml's loop.
 //!
-//! Opt-in (`legion serve --expert-grouped`, [`set_mmid_group`]) on compute capability 7.0 only:
-//! the chains are those of ggml's V100 paths. The model takes it for the tiered experts' prompt
+//! On by default since #1369 (`legion serve --no-expert-grouped` keeps ggml's loop,
+//! [`set_mmid_group`]) on compute capability 7.0 only: the chains are those of ggml's V100
+//! paths. The model takes it for the tiered experts' prompt
 //! steps where the expert cache holds every expert (with host-resident experts VRAM is tight and
 //! the op's scratch cost more than it saved). `legion mmid-group-bench` checks the bits against
 //! ggml's `mul_mat_id` and times both. The CPU implementation is a plain F32 reference, for tests
@@ -67,10 +68,11 @@ pub fn mmvq_max(ty: ffi::ggml_type) -> usize {
 /// The most pairs an expert has for ggml to run it on MMQ (`MMQ_DP4A_MAX_BATCH_SIZE` - 1).
 pub const MMQ_MAX: usize = 63;
 
-static ON: AtomicBool = AtomicBool::new(false);
+static ON: AtomicBool = AtomicBool::new(true);
 static ENGINE_V100: AtomicU8 = AtomicU8::new(0);
 
-/// Whether graphs built from now on take the op where it fits (`legion serve --expert-grouped`).
+/// Whether graphs built from now on take the op where it fits (on by default;
+/// `legion serve --no-expert-grouped` turns it off).
 pub fn set_mmid_group(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }

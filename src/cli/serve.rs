@@ -2025,6 +2025,8 @@ impl EngineArgs {
             max_batch_given: self.adaptive_settings.spec_max_batch.is_some(),
             gate_cost_model: self.adaptive_settings.spec_gate_cost_model.unwrap_or(true),
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
+            gate_queued: self.adaptive_settings.spec_gate_queued,
+            gated_depth: self.adaptive_settings.spec_gated_depth,
             row_cost: self.adaptive_settings.spec_row_cost,
             pad_longest: self.adaptive_settings.spec_pad_longest,
             max_rows: self.adaptive_settings.spec_max_rows,

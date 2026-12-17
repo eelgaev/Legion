@@ -16,13 +16,16 @@ mod cuda_wrap;
 mod stb;
 
 /// ggml's x86 instruction-set switches, passed to its CMake build when set in the environment.
-const X86_ISA_OPTIONS: [&str; 8] = [
+const X86_ISA_OPTIONS: [&str; 11] = [
     "GGML_SSE42",
     "GGML_AVX",
     "GGML_AVX_VNNI",
     "GGML_AVX2",
     "GGML_BMI2",
     "GGML_AVX512",
+    "GGML_AVX512_VBMI",
+    "GGML_AVX512_VNNI",
+    "GGML_AVX512_BF16",
     "GGML_FMA",
     "GGML_F16C",
 ];
@@ -101,6 +104,17 @@ fn main() {
     // AVX-only CPU (Sandy/Ivy Bridge) cannot run. Its instruction-set switches pass through when
     // set (e.g. GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF for such a CPU, plus GGML_F16C=OFF on
     // Sandy Bridge, which has no F16C).
+    // The switches ggml leaves OFF by default are set OFF when unset, so an ON cached by an
+    // earlier build in the same target directory (e.g. a znver4 build before an x86-64-v4 one)
+    // does not leak into this one. The ones ggml turns on stay unset: their default depends on
+    // GGML_NATIVE and SOURCE_DATE_EPOCH.
+    const OFF_BY_DEFAULT: [&str; 5] = [
+        "GGML_AVX_VNNI",
+        "GGML_AVX512",
+        "GGML_AVX512_VBMI",
+        "GGML_AVX512_VNNI",
+        "GGML_AVX512_BF16",
+    ];
     for var in X86_ISA_OPTIONS {
         if let Some(v) = env::var_os(var).filter(|v| !v.is_empty()) {
             let v = v.to_string_lossy();
@@ -108,6 +122,8 @@ fn main() {
                 var,
                 cmake_env::cmake_bool(&v).unwrap_or_else(|e| panic!("{var}: {e}")),
             );
+        } else if OFF_BY_DEFAULT.contains(&var) {
+            cfg.define(var, "OFF");
         }
     }
     // A newer host toolchain (e.g. a gcc-toolset on RHEL) is selected with CC/CXX/CUDAHOSTCXX.

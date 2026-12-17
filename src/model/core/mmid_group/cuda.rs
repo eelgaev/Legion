@@ -57,6 +57,9 @@ const K_SCATTER: usize = 2;
 
 const CUBLAS_WORKSPACE: usize = 4 << 20;
 
+/// Weight rows an `mmvq` CTA computes (`MV_RPB` of `src/cuda/mmid_group.cu`).
+const MV_RPB: usize = 4;
+
 unsafe extern "C" {
     static legion_mmid_group_kernels: [*const c_void; KERNELS];
     fn cudaLaunchKernel(
@@ -296,6 +299,11 @@ pub(super) unsafe fn run(o: &Operands, stream: *mut c_void) -> Result<(), String
     if !o.ids_nb1.is_multiple_of(4) {
         return Err("mmid_group: ids rows not int aligned".into());
     }
+    // `mmq` reads Q4_K / Q5_K blocks 16 bytes at a time (rows and experts are whole 16-byte
+    // multiples, [`super::fits_shape`]).
+    if !(o.w as usize).is_multiple_of(16) {
+        return Err("mmid_group: expert stack not 16-byte aligned".into());
+    }
     let mut dev = 0;
     // SAFETY: a plain query.
     check(unsafe { cudaGetDevice(&mut dev) }, "current device")?;
@@ -407,7 +415,7 @@ pub(super) unsafe fn run(o: &Operands, stream: *mut c_void) -> Result<(), String
         let warps = if i == 0 { 4 } else { 2 };
         launch(
             kbase + i,
-            dim(o.rows / 2, list.len()),
+            dim(o.rows.div_ceil(MV_RPB), list.len()),
             dim(32, warps),
             &mut [pp(&mut p)],
             stream,

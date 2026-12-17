@@ -1371,6 +1371,8 @@ pub struct KeptGraph {
     /// and those holding its own per-device tensors: intermediates, inputs and views.
     used: Vec<usize>,
     resident: Vec<usize>,
+    /// What a run of it takes from ggml-cuda's memory pool at least ([`pool_floor`]).
+    pool_floor: usize,
     /// Owns the graph and tensor metadata above and the intermediates' memory.
     ctx: Context,
     /// What a run of the graph must read of the weights ([`Self::set_model_bytes`]).
@@ -1431,6 +1433,59 @@ fn graph_buffers(
     (used, resident)
 }
 
+/// Products of at most this many `src1` columns ggml-cuda runs with kernels that take no pool
+/// scratch (`mmvf`, `mmf`); [`mul_mat_pool_bytes`] counts none for them.
+const POOL_FREE_COLS: i64 = 16;
+
+/// Bytes ggml-cuda takes from its memory pool for a matrix product of a `src0` of type `a` by a
+/// `src1` of type `b` with `cols` columns (`ne[1]`) and `src1_elems` elements, at least: an
+/// F16 `src0` by an F32 `src1` of more than [`POOL_FREE_COLS`] columns goes through cuBLAS
+/// with `src1` converted to F16 in the pool (2 bytes an element). Other products: 0 counted
+/// (a BF16 `src0` may be computed in F32 instead, converting `src0`, not `src1`).
+pub(crate) fn mul_mat_pool_bytes(
+    a: ffi::ggml_type,
+    b: ffi::ggml_type,
+    cols: i64,
+    src1_elems: usize,
+) -> usize {
+    if a == ffi::ggml_type_GGML_TYPE_F16
+        && b == ffi::ggml_type_GGML_TYPE_F32
+        && cols > POOL_FREE_COLS
+    {
+        2 * src1_elems
+    } else {
+        0
+    }
+}
+
+/// What a run of `graph` takes from ggml-cuda's memory pool at least: the most any one of its
+/// matrix products takes ([`mul_mat_pool_bytes`]; the pool's scratch is freed after each op).
+/// Gather attention over a long context makes it big: the scores (`[n_kv, n_tok, n_head]`,
+/// F32) are converted to F16 for the product with V (#1400: a 32K-token prompt of Gemma 4 31B
+/// with a q8_0 cache on two V100s, where the pool could not grow and ggml aborted).
+///
+/// # Safety
+/// `graph` is a live graph.
+unsafe fn pool_floor(graph: *mut ffi::ggml_cgraph) -> usize {
+    let mut most = 0;
+    // SAFETY: the caller's; nodes of a live graph, srcs null-checked.
+    unsafe {
+        for i in 0..ffi::ggml_graph_n_nodes(graph) {
+            let node = ffi::ggml_graph_node(graph, i);
+            if (*node).op != ffi::ggml_op_GGML_OP_MUL_MAT {
+                continue;
+            }
+            let (a, b) = ((*node).src[0], (*node).src[1]);
+            if a.is_null() || b.is_null() {
+                continue;
+            }
+            let n = ffi::ggml_nelements(b) as usize;
+            most = most.max(mul_mat_pool_bytes((*a).type_, (*b).type_, (*b).ne[1], n));
+        }
+    }
+    most
+}
+
 /// What [`KeptGraph::new`] keeps of a graph, without borrowing its context (so the context
 /// can then move into the [`KeptGraph`]).
 pub struct KeptParts {
@@ -1467,6 +1522,8 @@ impl KeptGraph {
         );
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (used, resident) = graph_buffers(parts.graph.as_ptr(), &parts.tensors);
+        // SAFETY: an allocated graph of live tensors (the caller's contract).
+        let pool_floor = unsafe { pool_floor(parts.graph.as_ptr()) };
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut audit = super::input_audit::Registration::default();
         if super::input_audit::enabled() {
@@ -1488,6 +1545,7 @@ impl KeptGraph {
             serial,
             used,
             resident,
+            pool_floor,
             ctx,
             model_bytes: Default::default(),
             stage: Default::default(),
@@ -1531,6 +1589,11 @@ impl KeptGraph {
     /// The buffers a compute of this graph uses (sorted, as addresses).
     pub fn used_buffers(&self) -> &[usize] {
         &self.used
+    }
+
+    /// Bytes a run of it takes from ggml-cuda's memory pool at least ([`pool_floor`]).
+    pub fn pool_floor(&self) -> usize {
+        self.pool_floor
     }
 
     /// The buffers holding this graph's own per-device tensors on a meta backend:

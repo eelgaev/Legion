@@ -23,6 +23,7 @@ mod ops_vision;
 mod padded;
 pub mod pinned_io;
 mod plan_peak;
+mod pool_room;
 pub mod post_alloc;
 mod rows_at;
 pub mod stage_graph;
@@ -104,6 +105,16 @@ pub enum GgmlError {
     Init(String),
     #[error("could not allocate {bytes} bytes in `{buffer}`")]
     Alloc { bytes: usize, buffer: String },
+    /// A kept graph whose scratch in ggml-cuda's memory pool cannot fit (`pool_room`).
+    #[error(
+        "out of GPU memory on {device}: the step needs at least {need_mib} MiB of scratch \
+         and {free_mib} MiB are free; a shorter prompt or context fits"
+    )]
+    PoolFull {
+        device: String,
+        need_mib: usize,
+        free_mib: usize,
+    },
     #[error("could not map the file: {0}")]
     Map(String),
     #[error("graph compute failed (ggml status {0})")]

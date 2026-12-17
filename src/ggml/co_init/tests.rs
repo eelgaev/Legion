@@ -227,3 +227,32 @@ fn forgetting_a_solo_graph_drops_its_wait() {
     assert!(!s.behind(PROMPT));
     assert!(!s.solo.contains(&PROMPT));
 }
+
+#[test]
+fn a_companion_can_drop_the_graph_made_ready_which_is_initialized_again() {
+    // #1400: two target graphs in the target's shared compute buffer (a decode graph and a
+    // verify graph of another shape), the step's last compute the verify graph's.
+    const DECODE: u64 = 7;
+    let mut s = State::default();
+    s.init(VERIFY, resident(VERIFY));
+    s.init(DECODE, resident(VERIFY));
+    s.computed(Some((VERIFY, used(VERIFY))));
+    // A head graph built since: the pool switched, the target's buffer only has a rebuild
+    // pending.
+    s.init(DRAFT, resident(DRAFT));
+    assert_eq!(s.stale(VERIFY, resident(VERIFY)), vec![POOL]);
+    // `co_init` of the verify graph: its stale buffer, then the decode graph as a companion.
+    s.init(VERIFY, &[POOL]);
+    assert!(s.valid(VERIFY));
+    // Stale in the pool; its nodes in the target's buffer read the pool's views, so that
+    // buffer is initialized again whole too (`KeptGraph::reinit_raw`).
+    assert_eq!(s.stale(DECODE, resident(VERIFY)), vec![POOL]);
+    s.init(DECODE, &[POOL, TARGET]);
+    // The companion switched the target's buffer: the verify graph's tensors there are gone,
+    // and only that buffer is initialized again (`init_again`), with no switch.
+    assert!(!s.valid(VERIFY));
+    assert_eq!(s.stale(VERIFY, resident(VERIFY)), vec![TARGET]);
+    s.init(VERIFY, &[TARGET]);
+    assert!(s.valid(VERIFY));
+    assert!(s.valid(DECODE));
+}

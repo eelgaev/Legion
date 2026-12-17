@@ -1,4 +1,5 @@
-use super::slot_stage_copies;
+use super::{slot_output_copied, slot_stage_copies};
+use crate::model::core::{KvType, KvTypes};
 
 const ALL: usize = usize::MAX;
 
@@ -33,4 +34,13 @@ fn spans_past_the_room_read_in_place() {
     assert!(slot_stage_copies((64, 0, 196_608), 512, 196_608));
     assert!(!slot_stage_copies((64, 0, 196_608), 512, 196_672));
     assert!(!slot_stage_copies((64, 0, 0), 512, 64));
+}
+
+#[test]
+fn only_quantized_slot_outputs_are_copied() {
+    let kv = |k, v| KvTypes { k, v };
+    assert!(!slot_output_copied(kv(KvType::F16, KvType::F16)));
+    assert!(slot_output_copied(kv(KvType::Q8_0, KvType::Q8_0)));
+    assert!(slot_output_copied(kv(KvType::Q4_0, KvType::Q4_0)));
+    assert!(slot_output_copied(kv(KvType::Q8_0, KvType::F16)));
 }
