@@ -80,15 +80,21 @@ pub(super) fn build(pack: &Arc<Pack>, meta: &Json) -> Result<Drafter, String> {
         while shape.len() > 1 && shape.last() == Some(&1) {
             shape.pop();
         }
+        if shape.len() > 4 {
+            return Err(format!(
+                "meta.dflash2.{src}: shape {shape:?} has more than ggml's 4 dimensions"
+            ));
+        }
         if by_name.insert(name.clone(), tensors.len()).is_some() {
             return Err(format!("meta.dflash2: `{name}` twice"));
         }
-        // Norms and the convolutions' base kernels multiply F32 activations: widened to F32,
-        // as the safetensors drafter path loads them.
-        if ty == types::BF16 && (shape.len() == 1 || name.ends_with("_conv_base")) {
-            let (p, at) = (pack.clone(), sec.offset + off);
+        // Norms and the convolutions' base kernels multiply F32 activations: widened to F32
+        // (BF16 or F16), as the safetensors drafter path loads them.
+        let half = ty == types::BF16 || ty == types::F16;
+        if half && (shape.len() == 1 || name.ends_with("_conv_base")) {
+            let (p, at, bf16) = (pack.clone(), sec.offset + off, ty == types::BF16);
             let compute: Compute =
-                Arc::new(move || Ok(super::qwen4::widen(&p.read_at(at, bytes)?, true)));
+                Arc::new(move || Ok(super::qwen4::widen(&p.read_at(at, bytes)?, bf16)));
             recipes.insert(name.clone(), Recipe::Computed(compute));
             tensors.push(TensorInfo {
                 name,

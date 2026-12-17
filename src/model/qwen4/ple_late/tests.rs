@@ -43,8 +43,12 @@ fn build_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(&base).unwrap()
 }
 
+/// The tests that read or set the global early-read switch, one at a time.
+static EARLY_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn early_reads_give_the_rows_of_late_ones() {
+    let _switch = EARLY_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     let dir = build_tempdir();
     let (table, bytes) = direct_table(dir.path(), 3000, 0);
     let rows: Vec<i32> = [7, 2999, 45, 45, 0, 1234].to_vec();
@@ -70,6 +74,7 @@ fn early_reads_give_the_rows_of_late_ones() {
 /// read-ahead out, or for other steps, the fill issues them as before.
 #[test]
 fn a_prompt_fill_leaves_the_read_ahead_to_the_write() {
+    let _switch = EARLY_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     let dir = build_tempdir();
     let (table, bytes) = direct_table(dir.path(), 3000, 1 << 20);
     let rows: Vec<i32> = [7, 2999, 45, 45, 0, 1234].to_vec();

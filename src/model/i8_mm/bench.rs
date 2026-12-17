@@ -146,6 +146,9 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     if cfg.copies == 0 || cfg.rounds == 0 || cfg.tokens.iter().any(|&n| n < 1) {
         return Err(format!("copies > 0, rounds > 0, tokens > 0: {cfg:?}"));
     }
+    if !super::tensor_cores() {
+        return Err("i8-mm-bench: the W8A8 GEMMs need compute capability 8.0+".into());
+    }
     let mut rows = Vec::new();
     let result = (|| {
         for &(m, k) in &cfg.shapes {
