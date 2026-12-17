@@ -943,7 +943,7 @@ fn compute_headroom_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
         crate::cli::try_parse(argv).map(|c| match c.command {
-            Command::Serve(args) => (args.engine.compute_headroom, args.engine.reserve_vram),
+            Command::Serve(args) => (args.engine.compute_headroom, args.engine.keep_vram_free),
             _ => unreachable!("the parser returned a command other than serve"),
         })
     };
@@ -966,16 +966,16 @@ fn compute_headroom_flag() {
     assert!(parse(&["--compute-headroom", "lots"]).is_err());
     assert!(parse(&["--compute-headroom", "autox"]).is_err());
     assert_eq!(
-        parse(&["--compute-headroom", "auto", "--reserve-vram", "1G"]).unwrap(),
+        parse(&["--compute-headroom", "auto", "--keep-vram-free", "1G"]).unwrap(),
         (Some(HeadroomArg::Auto), Some(1 << 30))
     );
     assert_eq!(
-        parse(&["--reserve-vram", "512MiB"]).unwrap().1,
+        parse(&["--keep-vram-free", "512MiB"]).unwrap().1,
         Some(512 << 20)
     );
-    assert!(parse(&["--reserve-vram", "auto"]).is_err());
+    assert!(parse(&["--keep-vram-free", "auto"]).is_err());
     // Absurd sizes are refused, naming the flag.
-    for flag in ["--reserve-vram", "--compute-headroom"] {
+    for flag in ["--keep-vram-free", "--compute-headroom"] {
         assert!(parse(&[flag, "1T"]).is_ok(), "{flag}");
         let e = parse(&[flag, "18446744073709551615"])
             .unwrap_err()

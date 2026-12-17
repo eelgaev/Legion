@@ -85,7 +85,7 @@ pub fn keep(cfg: &LmConfig, hp: &Hparams, kind: DeviceKind) -> u64 {
         cfg.max_batch_tokens,
         cfg.uma_free,
     );
-    (headroom + super::reserve_on(kind, cfg.reserve_vram) + blocks * per) as u64
+    (headroom + super::reserve_on(kind, cfg.keep_vram_free) + blocks * per) as u64
 }
 
 /// Drops the checkpoint's pages from the page cache (the load read them; the tier reads around

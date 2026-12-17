@@ -966,7 +966,7 @@ pub(crate) fn auto_kv_want(max_seqs: usize, ctx_blocks: usize, cache: bool, shar
 
 /// A given KV pool (`--kv-cache-tokens`, `blocks`) against what fits next to the reserve
 /// (`fit`; `None`: no GPU). On a GPU sharing the host's memory a pool past the reserve is an
-/// error: the memory it takes is the OS's (#301). On discrete GPUs with `--reserve-vram`
+/// error: the memory it takes is the OS's (#301). On discrete GPUs with `--keep-vram-free`
 /// (`reserve`, bytes; #1399) too: the reserve wins over the given pool. Elsewhere it is the
 /// user's call (a discrete GPU fails its allocation instead).
 pub(crate) fn kv_explicit(
@@ -983,8 +983,8 @@ pub(crate) fn kv_explicit(
             f * KV_BLOCK
         )),
         Some(f) if reserve > 0 && blocks > f => Err(format!(
-            "--kv-cache-tokens {} does not fit beside --reserve-vram ({} MiB) and the compute \
-             headroom: room for {} tokens. Lower --kv-cache-tokens or --reserve-vram",
+            "--kv-cache-tokens {} does not fit beside --keep-vram-free ({} MiB) and the compute \
+             headroom: room for {} tokens. Lower --kv-cache-tokens or --keep-vram-free",
             blocks * KV_BLOCK,
             reserve >> 20,
             f * KV_BLOCK
@@ -1075,7 +1075,7 @@ pub(crate) fn kv_headroom(
     kv_headroom_kept(fixed, kind, max_batch_tokens, uma_free, PROMPT_GRAPHS)
 }
 
-/// `--reserve-vram` (`reserve`) on a device of `kind`: all of it on a discrete GPU, nothing
+/// `--keep-vram-free` (`reserve`) on a device of `kind`: all of it on a discrete GPU, nothing
 /// elsewhere (a GPU sharing the host's memory leaves `--uma-free-gib` for other programs).
 pub(crate) fn reserve_on(kind: crate::ggml::DeviceKind, reserve: usize) -> usize {
     if kind == crate::ggml::DeviceKind::Gpu {
@@ -1085,7 +1085,7 @@ pub(crate) fn reserve_on(kind: crate::ggml::DeviceKind, reserve: usize) -> usize
     }
 }
 
-/// Whether the KV fit's `fit` blocks (beside `--reserve-vram`, `reserve`) fall short of the
+/// Whether the KV fit's `fit` blocks (beside `--keep-vram-free`, `reserve`) fall short of the
 /// `need`ed context, which the context floor ([`kv_floor`]) would then take out of the reserve:
 /// with a reserve the load refuses instead. Without one the floor stays as it was.
 pub(crate) fn reserve_spent(reserve: usize, fit: usize, need: usize) -> bool {
@@ -1101,7 +1101,7 @@ pub(crate) fn reserve_most_ctx(fit: usize, host_blocks: usize, spec_k: usize) ->
 
 /// A lend's micro-chunk cap (#1216) from the longest that fits (`cap`, whole KV blocks) of the
 /// full `micro`: 0 (no cap) when the full one fits, or when not even [`MIN_LENT_MICRO`] does
-/// (the step then spills as before). With `--reserve-vram` on the stage that falls short
+/// (the step then spills as before). With `--keep-vram-free` on the stage that falls short
 /// (`reserve_short`, #1399), [`MIN_LENT_MICRO`] instead: the smallest step, never the full
 /// one, beside the reserve.
 pub(crate) fn lent_micro_cap(micro: usize, cap: usize, reserve_short: bool) -> usize {
@@ -1117,7 +1117,7 @@ pub(crate) fn lent_micro_cap(micro: usize, cap: usize, reserve_short: bool) -> u
 }
 
 /// What a lend's step buffers may take on a device of `kind` with `free` bytes free now: less
-/// `keep` (scratch and margin) and `--reserve-vram` (`reserve`, on discrete GPUs only, #1399),
+/// `keep` (scratch and margin) and `--keep-vram-free` (`reserve`, on discrete GPUs only, #1399),
 /// which is not the lend's to take.
 pub(crate) fn lend_free(
     free: usize,
@@ -1180,7 +1180,7 @@ pub(crate) const AUTO_MARGIN: usize = 512 << 20;
 
 /// The KV blocks `--compute-headroom auto` sizes the pool to: on each stage what its `free`
 /// bytes (with a one-block pool) hold of blocks of `per` bytes beside its measured `need` and
-/// `reserve` (`--reserve-vram`), the tightest stage's, at most `want`. `None` when that is
+/// `reserve` (`--keep-vram-free`), the tightest stage's, at most `want`. `None` when that is
 /// less than `ctx_blocks` (one context).
 pub(crate) fn auto_headroom_blocks(
     stages: &[(usize, usize, usize)],
@@ -1228,9 +1228,9 @@ pub(crate) fn auto_no_room(asked: usize, most: usize, need: usize, reserve: usiz
     };
     format!(
         "a {asked}-token context does not fit in GPU memory beside the compute headroom its \
-         steps need ({need}) and --reserve-vram ({} MiB): the largest --ctx-size (a multiple \
+         steps need ({need}) and --keep-vram-free ({} MiB): the largest --ctx-size (a multiple \
          of 1024) that fits is {most}. Lower --ctx-size, --max-batch-tokens (smaller steps \
-         need less) or --reserve-vram, or quantize the cache",
+         need less) or --keep-vram-free, or quantize the cache",
         reserve >> 20,
     )
 }
@@ -1536,10 +1536,10 @@ pub struct LmConfig {
     /// the biggest steps' compute buffers and [`AUTO_MARGIN`] per GPU. Where it cannot be
     /// measured, `compute_headroom` (the default) as without it.
     pub compute_headroom_auto: bool,
-    /// `--reserve-vram`: bytes of every discrete GPU left free for other programs, taken off
+    /// `--keep-vram-free`: bytes of every discrete GPU left free for other programs, taken off
     /// its free memory before every automatic budget (KV pool, expert cache, lends). 0 by
     /// default. Not on a GPU sharing the host's memory (`uma_free` is that share there).
-    pub reserve_vram: usize,
+    pub keep_vram_free: usize,
     /// Where the KV cache lives ([`KvMemory`]).
     pub kv_memory: KvMemory,
     /// KV cache tokens past what fits in device memory, in a host tier (#352): pinned memory on
@@ -2122,7 +2122,7 @@ impl LmConfig {
             compute_headroom: COMPUTE_HEADROOM,
             compute_headroom_given: false,
             compute_headroom_auto: false,
-            reserve_vram: 0,
+            keep_vram_free: 0,
             kv_memory: KvMemory::Device,
             kv_host_tokens: None,
             kv_stage_tokens: 16384,
@@ -2397,8 +2397,8 @@ fn fit_tp_cache(
     }
     // The GPU tower's largest image (#1217) runs on the first GPU beside the steps: its scratch
     // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower).
-    // `--reserve-vram` stays free on every GPU beside them.
-    let margin = tp_margin(sched.max_batch) + head_pool + vision_scratch + cfg.reserve_vram;
+    // `--keep-vram-free` stays free on every GPU beside them.
+    let margin = tp_margin(sched.max_batch) + head_pool + vision_scratch + cfg.keep_vram_free;
     let spec_k = sched.spec_k;
     let err = |what: String| {
         move |e: crate::model::core::ModelError| {
@@ -3179,11 +3179,11 @@ fn auto_host_tokens(
             // What fits in VRAM alone, with the headroom and reserve this load keeps (#1396).
             LoadError::NoRoom(format!(
                 "{e}. In GPU memory alone the largest --ctx-size that fits is about {} with \
-                 --compute-headroom {} MiB and --reserve-vram {} MiB (a smaller headroom{} \
+                 --compute-headroom {} MiB and --keep-vram-free {} MiB (a smaller headroom{} \
                  leaves more)",
                 (full * KV_BLOCK).saturating_sub(spec_k),
                 cfg.compute_headroom >> 20,
-                cfg.reserve_vram >> 20,
+                cfg.keep_vram_free >> 20,
                 if auto_ok {
                     ", or --compute-headroom auto,"
                 } else {
@@ -3957,8 +3957,8 @@ fn open_lookup_table(
 /// `compute`: per stage, the compute buffers its kept graphs take at most (two prompt or verify
 /// steps and a decode step, measured); empty for the fixed `headroom` (`--compute-headroom`,
 /// [`COMPUTE_HEADROOM`] by default). `cfg.cache_reserve` is kept free on top for
-/// the decode and verify graphs, ggml's pools and cuBLAS, and `reserve_vram`
-/// (`--reserve-vram`) for other programs on discrete GPUs. `long`: per stage, a long prompt
+/// the decode and verify graphs, ggml's pools and cuBLAS, and `keep_vram_free`
+/// (`--keep-vram-free`) for other programs on discrete GPUs. `long`: per stage, a long prompt
 /// step's compute buffer, measured, for what a lend must free (empty: lends every slot).
 /// `pinned`: per stage, what of `compute` stays allocated once taken (ggml's pool copy of the
 /// LM head, `vram::head_pool_bytes`), which a lend does not find free.
@@ -3967,7 +3967,7 @@ fn build_expert_cache(
     layout: &layout::Layout,
     cfg: &crate::residency::ResidencyConfig,
     headroom: usize,
-    reserve_vram: usize,
+    keep_vram_free: usize,
     compute: &[usize],
     long: &[usize],
     pinned: &[usize],
@@ -3988,7 +3988,7 @@ fn build_expert_cache(
                 vram::cache_budget(
                     cfg.cache_bytes,
                     dev.memory().0,
-                    compute + cfg.cache_reserve as usize + reserve_on(dev.kind(), reserve_vram),
+                    compute + cfg.cache_reserve as usize + reserve_on(dev.kind(), keep_vram_free),
                     &dev.name(),
                 )
             })
@@ -4025,11 +4025,11 @@ fn build_expert_cache(
             .iter()
             .enumerate()
             .map(|(i, (d, _))| {
-                // `--reserve-vram` is not the cache's to lend.
+                // `--keep-vram-free` is not the cache's to lend.
                 let free = d.map_or(0, |dev| {
                     dev.memory()
                         .0
-                        .saturating_sub(reserve_on(dev.kind(), reserve_vram))
+                        .saturating_sub(reserve_on(dev.kind(), keep_vram_free))
                 }) as u64;
                 let beside = free.saturating_sub(budgets[i]);
                 let need = long.get(i).copied().unwrap_or(0)
@@ -4393,7 +4393,7 @@ fn load_report(
                     prompt_graphs,
                     chunked,
                 ) + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
-                    + reserve_on(d.kind(), cfg.reserve_vram);
+                    + reserve_on(d.kind(), cfg.keep_vram_free);
                 s.kv_reserve_bytes = Some(kv_reserve as u64);
                 if f.mode == ExpertMode::Cache && cfg.residency.cache_bytes.is_none() {
                     // As `build_expert_cache`'s budget: the measured buffers and a margin, or
@@ -4403,7 +4403,7 @@ fn load_report(
                         .get(si)
                         .map_or(cfg.compute_headroom, |&b| b + COMPUTE_MARGIN);
                     s.expert_reserve_bytes = Some(
-                        (compute + reserve_on(d.kind(), cfg.reserve_vram)) as u64
+                        (compute + reserve_on(d.kind(), cfg.keep_vram_free)) as u64
                             + cfg.residency.cache_reserve,
                     );
                 }
@@ -4557,7 +4557,7 @@ struct AutoSteps {
 /// `--compute-headroom auto` (#1396), as vLLM's profile run or llama.cpp's graph reserve: with
 /// the KV pool at one block, measures on each stage the compute buffers of the biggest steps
 /// the server runs ([`auto_headroom_bytes`]), then sizes the pool to what they, the margin and
-/// `--reserve-vram` leave (`per`: each stage's bytes per block; `want`: the automatic pool's
+/// `--keep-vram-free` leave (`per`: each stage's bytes per block; `want`: the automatic pool's
 /// blocks; `ctx_blocks`: one context's) and allocates it. A context that does not fit is an
 /// error naming the largest `--ctx-size` that does (`NoRoom`: a GPU vision tower then moves
 /// to the CPU and the load retries). Returns the blocks and the headroom, the largest stage's.
@@ -4661,17 +4661,18 @@ fn fit_auto_headroom(
     let no_room = |exec: &mut Executor, need: usize| -> LoadError {
         let blocks_of = |ctx: usize| kv_fit::context_blocks(ctx, s.spec_k);
         let most = largest_fitting(s.ctx, 1024, |ctx| match measure(exec, ctx) {
-            Ok((need, _)) => {
-                Ok(
-                    auto_headroom_blocks(&stages_with(&need), cfg.reserve_vram, 0, blocks_of(ctx))
-                        .is_some(),
-                )
-            }
+            Ok((need, _)) => Ok(auto_headroom_blocks(
+                &stages_with(&need),
+                cfg.keep_vram_free,
+                0,
+                blocks_of(ctx),
+            )
+            .is_some()),
             Err(LoadError::NoRoom(_)) => Ok(false),
             Err(e) => Err(e),
         });
         match most {
-            Ok(most) => LoadError::NoRoom(auto_no_room(s.ctx, most, need, cfg.reserve_vram)),
+            Ok(most) => LoadError::NoRoom(auto_no_room(s.ctx, most, need, cfg.keep_vram_free)),
             Err(e) => e,
         }
     };
@@ -4694,11 +4695,11 @@ fn fit_auto_headroom(
         vision_mib = s.vision >> 20,
         margin_mib = AUTO_MARGIN >> 20,
         headroom_mib = ?mib(&need),
-        reserve_vram_mib = cfg.reserve_vram >> 20,
+        keep_vram_free_mib = cfg.keep_vram_free >> 20,
         "compute headroom auto: measured (2 x prompt + decode + verify + MTP + vision) + margin"
     );
     let Some(n_blocks) =
-        auto_headroom_blocks(&stages_with(&need), cfg.reserve_vram, want, ctx_blocks)
+        auto_headroom_blocks(&stages_with(&need), cfg.keep_vram_free, want, ctx_blocks)
     else {
         return Err(no_room(exec, need.iter().copied().max().unwrap_or(0)));
     };
@@ -5971,7 +5972,7 @@ impl LmEngine {
                         buffers,
                         chunked,
                     ) + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
-                        + reserve_on(dev.kind(), cfg.reserve_vram);
+                        + reserve_on(dev.kind(), cfg.keep_vram_free);
                     let free = layout.free_for_split(si, 0);
                     let room = layout
                         .free_for_split(si, reserve)
@@ -6129,11 +6130,11 @@ impl LmEngine {
         let fit_full = fit.map(|f| f.1);
         let fit = fit.map(|f| f.0);
         let mut n_blocks = match cfg.kv_cache_tokens {
-            // `--reserve-vram` wins over a given pool (#1399): the fit kept it free. Refused
+            // `--keep-vram-free` wins over a given pool (#1399): the fit kept it free. Refused
             // beside it, the pool is a capacity error, which a load with a GPU vision tower
             // tries again with the tower on the CPU (the reserve still checked).
             Some(t) => {
-                let reserve = if discrete { cfg.reserve_vram } else { 0 };
+                let reserve = if discrete { cfg.keep_vram_free } else { 0 };
                 kv_explicit(t.div_ceil(KV_BLOCK), fit, shared, reserve).map_err(|e| {
                     if shared {
                         LoadError::Device(e)
@@ -6194,18 +6195,22 @@ impl LmEngine {
         } else {
             // A host tier (below) holds the rest of a context.
             let host_blocks = host_tokens.div_ceil(KV_BLOCK);
-            // `--reserve-vram`: the context floor below raises a pool that does not fit to a
+            // `--keep-vram-free`: the context floor below raises a pool that does not fit to a
             // context, into the room the fit kept free; not into the reserve (#1396).
             if let Some(f) = fit_full
-                && reserve_spent(cfg.reserve_vram, f, ctx_blocks.saturating_sub(host_blocks))
+                && reserve_spent(
+                    cfg.keep_vram_free,
+                    f,
+                    ctx_blocks.saturating_sub(host_blocks),
+                )
             {
                 return Err(LoadError::NoRoom(format!(
                     "a {}-token context does not fit in GPU memory beside --compute-headroom \
-                     ({} MiB) and --reserve-vram ({} MiB): the largest --ctx-size that fits is \
+                     ({} MiB) and --keep-vram-free ({} MiB): the largest --ctx-size that fits is \
                      about {}. Lower --ctx-size or either reserve",
                     cfg.ctx_size,
                     cfg.compute_headroom >> 20,
-                    cfg.reserve_vram >> 20,
+                    cfg.keep_vram_free >> 20,
                     reserve_most_ctx(f, host_blocks, spec_k)
                 )));
             }
@@ -6270,7 +6275,7 @@ impl LmEngine {
                     charged(prompt_graphs),
                     chunked,
                 ) + pair_head_pool
-                    + reserve_on(dev.kind(), cfg.reserve_vram);
+                    + reserve_on(dev.kind(), cfg.keep_vram_free);
                 let spill = state_spill(
                     &layout,
                     &hp,
@@ -7042,7 +7047,7 @@ impl LmEngine {
                         keep,
                         n_blocks,
                         kv_tier,
-                        cfg.reserve_vram,
+                        cfg.keep_vram_free,
                     )? {
                         for (l, b) in long.iter_mut().zip(&bytes) {
                             *l += b;
@@ -7063,7 +7068,7 @@ impl LmEngine {
                 &layout,
                 &cfg.residency,
                 cfg.compute_headroom,
-                cfg.reserve_vram,
+                cfg.keep_vram_free,
                 &cache_compute,
                 &long,
                 &pinned,
@@ -7091,7 +7096,7 @@ impl LmEngine {
                             d.map_or(0, |d| d.memory().0),
                             cfg.residency.cache_reserve as usize
                                 + vision
-                                + d.map_or(0, |d| reserve_on(d.kind(), cfg.reserve_vram)),
+                                + d.map_or(0, |d| reserve_on(d.kind(), cfg.keep_vram_free)),
                         )
                     })
                     .collect();
@@ -7691,7 +7696,7 @@ impl LmEngine {
             long_past,
             long_cap: 0,
             long_reserve: 0,
-            reserve_vram: cfg.reserve_vram,
+            keep_vram_free: cfg.keep_vram_free,
             kv_tier,
             kv_tail_used: Instant::now(),
             kv_use: kv_vmm::TierUse {
@@ -8234,9 +8239,9 @@ struct Worker {
     long_cap: usize,
     /// VRAM a KV tail mapped during the current lend leaves free for its step buffers.
     long_reserve: usize,
-    /// `--reserve-vram` (#1399): VRAM a lend's step buffers ([`Self::long_micro_cap`], the
+    /// `--keep-vram-free` (#1399): VRAM a lend's step buffers ([`Self::long_micro_cap`], the
     /// host tier's passes) never count free on a discrete GPU.
-    reserve_vram: usize,
+    keep_vram_free: usize,
     /// The KV tail is lent with no flag for the bounded host tier ([`kv_vmm::tier_default`]).
     kv_tier: bool,
     /// When the tail was last mapped for, or held by, a decoding sequence
@@ -9731,7 +9736,7 @@ impl Worker {
         let Some(step) = self.tier_step else { return };
         let Some(d) = step.device else { return };
         let scratch = crate::model::core::LENT_SCRATCH;
-        let free = lend_free(d.memory().0, scratch, d.kind(), self.reserve_vram);
+        let free = lend_free(d.memory().0, scratch, d.kind(), self.keep_vram_free);
         let lend = self.kv_lend.as_ref();
         let unmapped = lend.map_or(0, kv_vmm::KvLend::unmapped_vram);
         self.tier_cap =
@@ -9836,7 +9841,7 @@ impl Worker {
     fn long_micro_cap(&self, end: usize, extra: &[(usize, u64)]) -> (usize, usize) {
         let micro = self.long.micro;
         let mut cap = micro;
-        // A stage with `--reserve-vram` where not even the smallest micro-chunk fits (#1399).
+        // A stage with `--keep-vram-free` where not even the smallest micro-chunk fits (#1399).
         let mut reserve_short = false;
         let extra = |d: crate::ggml::Device| {
             let c = d.discrete_cuda();
@@ -9849,10 +9854,10 @@ impl Worker {
                 continue;
             };
             let keep = crate::model::core::LENT_SCRATCH + LENT_MICRO_MARGIN;
-            let free = lend_free(d.memory().0 + extra(d), keep, d.kind(), self.reserve_vram);
+            let free = lend_free(d.memory().0 + extra(d), keep, d.kind(), self.keep_vram_free);
             let fits = (free as u128 * micro as u128 / bytes as u128) as usize;
             let fits = fits / KV_BLOCK * KV_BLOCK;
-            reserve_short |= fits < MIN_LENT_MICRO && reserve_on(d.kind(), self.reserve_vram) > 0;
+            reserve_short |= fits < MIN_LENT_MICRO && reserve_on(d.kind(), self.keep_vram_free) > 0;
             cap = cap.min(fits);
         }
         cap = lent_micro_cap(micro, cap, reserve_short);
@@ -9862,9 +9867,9 @@ impl Worker {
         if reserve_short {
             tracing::warn!(
                 micro = cap,
-                reserve_vram_mib = self.reserve_vram >> 20,
-                "a long prompt's step does not fit beside --reserve-vram even at the smallest \
-                 micro-chunk: it runs at that one (lower --reserve-vram or --max-batch-tokens)"
+                keep_vram_free_mib = self.keep_vram_free >> 20,
+                "a long prompt's step does not fit beside --keep-vram-free even at the smallest \
+                 micro-chunk: it runs at that one (lower --keep-vram-free or --max-batch-tokens)"
             );
         }
         let step = (self.long_step.iter())

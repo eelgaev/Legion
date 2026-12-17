@@ -454,7 +454,7 @@ pub struct Remapped {
 /// `upto` (#37): only the pieces that start below this many bytes of `t` are backed; the
 /// rest stay as they are (`usize::MAX`: every piece).
 ///
-/// `floor` (#1399, `--reserve-vram`, with no fallback: `host_below` `None`): a new piece takes
+/// `floor` (#1399, `--keep-vram-free`, with no fallback: `host_below` `None`): a new piece takes
 /// VRAM only while the device has its bytes and `floor` more free, else the remap fails (0:
 /// as before).
 pub fn kv_vmm_remap(
@@ -511,7 +511,7 @@ pub fn kv_vmm_remap(
                         b.back(i, true)
                     } else {
                         Err(format!(
-                            "no VRAM for the KV pools' tail beside --reserve-vram ({} MiB)",
+                            "no VRAM for the KV pools' tail beside --keep-vram-free ({} MiB)",
                             floor >> 20
                         ))
                     };

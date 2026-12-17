@@ -473,21 +473,21 @@ fn uma_free_moves_only_the_shared_memory_reserve() {
 }
 
 #[test]
-fn reserve_vram_only_on_discrete_gpus() {
+fn keep_vram_free_only_on_discrete_gpus() {
     use crate::ggml::DeviceKind;
     let gib = 1usize << 30;
     assert_eq!(reserve_on(DeviceKind::Gpu, gib), gib);
     assert_eq!(reserve_on(DeviceKind::IntegratedGpu, gib), 0);
     assert_eq!(reserve_on(DeviceKind::Cpu, gib), 0);
     let cfg = LmConfig::new("m.gguf", DeviceChoice::Cuda);
-    assert_eq!(cfg.reserve_vram, 0);
+    assert_eq!(cfg.keep_vram_free, 0);
     assert!(!cfg.compute_headroom_auto);
 }
 
 #[test]
-fn explicit_kv_pool_never_takes_the_reserve_vram() {
+fn explicit_kv_pool_never_takes_the_keep_vram_free() {
     let gib = 1usize << 30;
-    // #1399: with --reserve-vram a given pool past the fit is refused, naming both.
+    // #1399: with --keep-vram-free a given pool past the fit is refused, naming both.
     assert_eq!(kv_explicit(200, Some(200), false, gib), Ok(200));
     assert_eq!(kv_explicit(300, None, false, gib), Ok(300));
     let e = kv_explicit(300, Some(200), false, gib).unwrap_err();
@@ -495,7 +495,7 @@ fn explicit_kv_pool_never_takes_the_reserve_vram() {
         e.contains(&format!("--kv-cache-tokens {}", 300 * KV_BLOCK)),
         "{e}"
     );
-    assert!(e.contains("--reserve-vram (1024 MiB)"), "{e}");
+    assert!(e.contains("--keep-vram-free (1024 MiB)"), "{e}");
     assert!(
         e.contains(&format!("room for {} tokens", 200 * KV_BLOCK)),
         "{e}"
@@ -518,14 +518,14 @@ fn lent_micro_cap_never_runs_the_full_step_into_the_reserve() {
     assert_eq!(lent_micro_cap(4096, 4096, false), 0);
     assert_eq!(lent_micro_cap(4096, 1280, false), 1280);
     assert_eq!(lent_micro_cap(4096, 256, false), 0);
-    // #1399: with --reserve-vram short of the smallest chunk, the smallest, not the full one.
+    // #1399: with --keep-vram-free short of the smallest chunk, the smallest, not the full one.
     assert_eq!(lent_micro_cap(4096, 256, true), MIN_LENT_MICRO);
     assert_eq!(lent_micro_cap(4096, 1280, true), 1280);
     assert_eq!(lent_micro_cap(MIN_LENT_MICRO, 256, true), 0);
 }
 
 #[test]
-fn lend_free_never_counts_the_reserve_vram() {
+fn lend_free_never_counts_the_keep_vram_free() {
     use crate::ggml::DeviceKind;
     let gib = 1usize << 30;
     // #1399: no reserve, as before.
@@ -540,7 +540,7 @@ fn lend_free_never_counts_the_reserve_vram() {
 }
 
 #[test]
-fn reserve_vram_is_never_spent_by_the_context_floor() {
+fn keep_vram_free_is_never_spent_by_the_context_floor() {
     // Without a reserve the floor raises a short pool as before; with one the load refuses.
     assert!(!reserve_spent(0, 100, 200));
     assert!(reserve_spent(1 << 30, 100, 200));
@@ -607,7 +607,7 @@ fn auto_headroom_sizes_the_pool_to_what_the_steps_leave() {
     let per = mib;
     let one = [(4 * gib, gib, per)];
     assert_eq!(auto_headroom_blocks(&one, 0, usize::MAX, 64), Some(3072));
-    // --reserve-vram 1G takes another GiB.
+    // --keep-vram-free 1G takes another GiB.
     assert_eq!(auto_headroom_blocks(&one, gib, usize::MAX, 64), Some(2048));
     // At most the automatic pool, at least a context.
     assert_eq!(auto_headroom_blocks(&one, 0, 1000, 64), Some(1000));

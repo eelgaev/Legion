@@ -238,7 +238,7 @@ impl Layout {
                         devs.iter()
                             .flatten()
                             .next()
-                            .map_or(0, |d| super::reserve_on(d.kind(), cfg.reserve_vram)),
+                            .map_or(0, |d| super::reserve_on(d.kind(), cfg.keep_vram_free)),
                     ),
                     mtp,
                 )?)
@@ -265,9 +265,9 @@ impl Layout {
                 .map(|t| t.size)
                 .sum();
             let platform = crate::residency::Platform::of(&crate::hw::HardwareInfo::detect());
-            // `--reserve-vram` stays free for other programs on each discrete GPU.
+            // `--keep-vram-free` stays free for other programs on each discrete GPU.
             let reserve: usize = (devs.iter().flatten())
-                .map(|d| super::reserve_on(d.kind(), cfg.reserve_vram))
+                .map(|d| super::reserve_on(d.kind(), cfg.keep_vram_free))
                 .sum();
             // `--compute-headroom auto` measures after the weights: until then the margin, where
             // the load will measure. Placing every expert in VRAM by it means no expert cache,

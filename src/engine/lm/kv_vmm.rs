@@ -97,12 +97,12 @@ pub(super) struct KvLend {
     /// Per stage: its GPU's CUDA index, the bytes its whole tail takes, and those mapped in
     /// VRAM now.
     stages: Vec<(Option<usize>, usize, usize)>,
-    /// Per stage: `--reserve-vram` on its GPU (discrete GPUs only, else 0; #1399), which a
+    /// Per stage: `--keep-vram-free` on its GPU (discrete GPUs only, else 0; #1399), which a
     /// grow never maps the tail into ([`grow_bounds`]).
     vram_reserve: Vec<usize>,
 }
 
-/// The first device of `need` (`(CUDA index, bytes to map, --reserve-vram)`) whose free VRAM
+/// The first device of `need` (`(CUDA index, bytes to map, --keep-vram-free)`) whose free VRAM
 /// (`free`; unknown: none) cannot take its bytes beside its reserve, with those bytes and its
 /// free VRAM (#1399). `None`: every one can, or needs nothing.
 pub(super) fn floor_short(
@@ -142,7 +142,7 @@ pub(super) fn remap_all<T: Copy, R, F>(
 
 /// How a grow of the KV pools' tail on a stage maps its pieces (#1399): `(host_below, floor)`
 /// for [`remap`]. Where the GPUs can map host memory (`host_ok`), a piece takes VRAM only while
-/// the step buffers' `step_reserve` and the stage's `--reserve-vram` (`vram_reserve`) stay free,
+/// the step buffers' `step_reserve` and the stage's `--keep-vram-free` (`vram_reserve`) stay free,
 /// else it goes to host memory (`Some(0)`, both 0: VRAM until it fails, as before). Elsewhere
 /// there is no fallback: a piece that would take the reserve fails the grow instead (`floor`;
 /// 0: as before).
@@ -394,7 +394,7 @@ impl KvLend {
         keep: usize,
         n_blocks: usize,
         partial: bool,
-        reserve_vram: usize,
+        keep_vram_free: usize,
     ) -> Result<Option<(Self, Vec<usize>)>, LoadError> {
         if keep >= n_blocks {
             return Ok(None);
@@ -412,7 +412,7 @@ impl KvLend {
             mapped: n_blocks,
             stages: Vec::new(),
             vram_reserve: (layout.stages.iter())
-                .map(|(d, _)| d.map_or(0, |d| super::reserve_on(d.kind(), reserve_vram)))
+                .map(|(d, _)| d.map_or(0, |d| super::reserve_on(d.kind(), keep_vram_free)))
                 .collect(),
         };
         let (bytes, tails) = lend
@@ -540,7 +540,7 @@ impl KvLend {
     /// instead of failing the request; the blocks keep their address either way). No step
     /// may have been built over the blocks without memory yet. `reserve`: VRAM a piece must
     /// leave free to be mapped there rather than in host memory (a lent cache's long prompt
-    /// step buffers); 0 maps as before wherever VRAM is not out. `--reserve-vram` stays free
+    /// step buffers); 0 maps as before wherever VRAM is not out. `--keep-vram-free` stays free
     /// beside it on discrete GPUs, or fails the grow where the GPUs cannot map host memory
     /// (#1399, [`grow_bounds`]).
     ///
@@ -566,7 +566,7 @@ impl KvLend {
                 blocks * KV_BLOCK * t.nb()[1]
             }
         };
-        // Where a grow has no host fallback, `--reserve-vram` is checked for the whole grow
+        // Where a grow has no host fallback, `--keep-vram-free` is checked for the whole grow
         // first (#1399): it fails before mapping anything rather than part way.
         if !self.host_ok && self.vram_reserve.iter().any(|&r| r > 0) {
             let mut need: Vec<(usize, usize, usize)> = Vec::new();
@@ -583,7 +583,7 @@ impl KvLend {
             }
             if let Some((device, n, free)) = floor_short(&need, free_vram) {
                 return Err(format!(
-                    "no VRAM for the KV pools' tail beside --reserve-vram on CUDA{device}: it \
+                    "no VRAM for the KV pools' tail beside --keep-vram-free on CUDA{device}: it \
                      needs {} MiB, {} MiB are free",
                     n >> 20,
                     free >> 20

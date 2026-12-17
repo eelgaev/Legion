@@ -374,10 +374,10 @@ fn the_default_host_budget_is_an_eighth_of_available_memory_at_most_the_tail() {
     assert_eq!(default_host_budget(3 * gib, 0), 0);
 }
 
-/// #1399: a grow keeps `--reserve-vram` free. With host memory to fall back on it joins the
+/// #1399: a grow keeps `--keep-vram-free` free. With host memory to fall back on it joins the
 /// step buffers' reserve; without, it is the floor that fails the grow. Both 0: as before.
 #[test]
-fn grow_never_maps_into_the_reserve_vram() {
+fn grow_never_maps_into_the_keep_vram_free() {
     assert_eq!(grow_bounds(true, 0, 0), (Some(0), 0));
     assert_eq!(grow_bounds(true, 5 * MIB, 0), (Some(5 * MIB), 0));
     assert_eq!(grow_bounds(true, 5 * MIB, 3 * MIB), (Some(8 * MIB), 0));
@@ -385,7 +385,7 @@ fn grow_never_maps_into_the_reserve_vram() {
     assert_eq!(grow_bounds(false, 5 * MIB, 3 * MIB), (None, 3 * MIB));
 }
 
-/// #1399: a grow with no host fallback checks `--reserve-vram` for all of it up front.
+/// #1399: a grow with no host fallback checks `--keep-vram-free` for all of it up front.
 #[test]
 fn floor_short_names_the_device_that_cannot_keep_its_reserve() {
     let free = |d: usize| Some(if d == 0 { 10 * MIB } else { 4 * MIB });

@@ -1466,11 +1466,11 @@ struct EngineArgs {
     /// a desktop), a size such as 512M or 1G (default 0). Taken off each GPU's free memory
     /// before the KV pool, the expert cache and its lends are sized, apart from
     /// --compute-headroom. Ignored on a GPU that shares memory with the host (GB10), where
-    /// --uma-free-gib is that share. A --ctx-size or --kv-cache-tokens that would need the
-    /// reserve is refused, and long prompts' lends never count it free. Omitted, the load is
+    /// --uma-free-gib is that share. A --ctx-size or --kv-cache-tokens that would need that
+    /// memory is refused, and long prompts' lends never count it free. Omitted, the load is
     /// as before; set, it can change where experts go.
     #[arg(long, value_name = "SIZE", value_parser = vram_size)]
-    reserve_vram: Option<usize>,
+    keep_vram_free: Option<usize>,
     /// Model engine: prompts read at once, each in a recurrent-state slot of its own above the
     /// --max-seqs decode slots (states sized for --max-seqs plus this). A burst of requests
     /// with short prompts starts decoding in fewer steps with more slots: at 4, sixteen
@@ -2451,7 +2451,7 @@ pub async fn run(
                 },
                 compute_headroom_given: matches!(e.compute_headroom, Some(HeadroomArg::Bytes(_))),
                 compute_headroom_auto: e.compute_headroom == Some(HeadroomArg::Auto),
-                reserve_vram: e.reserve_vram.unwrap_or(0),
+                keep_vram_free: e.keep_vram_free.unwrap_or(0),
                 kv_memory: e.kv_memory,
                 kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,
@@ -2933,7 +2933,7 @@ fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
     }
 }
 
-/// The most `--compute-headroom` and `--reserve-vram` take: 1 TiB, far past any GPU, so the
+/// The most `--compute-headroom` and `--keep-vram-free` take: 1 TiB, far past any GPU, so the
 /// engine's sums of them stay well within range.
 const VRAM_SIZE_MAX: usize = 1 << 40;
 
