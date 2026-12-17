@@ -3298,12 +3298,15 @@ impl Executor {
     }
 
     /// Whether a prompt chunk alone over this executor's stages may take
-    /// [`Self::set_prompt_cuts`]: several stages on this machine, pipelined micro-chunks.
+    /// [`Self::set_prompt_cuts`]: several stages on this machine, pipelined micro-chunks, and
+    /// no dataflow step ([`Self::dataflow_for`]), which has no rounds to copy the states at a
+    /// cut between (the engine then keeps the anchor at the step's end, saved after it).
     pub fn takes_prompt_cuts(&self) -> bool {
         self.stages.len() > 1
             && self.pipeline_micro > 0
             && self.tp.is_none()
             && self.remote.is_none()
+            && !(self.dataflow && self.model.experts().is_none_or(|r| r.is_lent()))
     }
 
     /// The most tokens one image takes, when the model's image tokens see each other (#1217,
@@ -3636,12 +3639,10 @@ impl Executor {
             .iter()
             .map(|g| with_kv(batch_shape(g, table, Some(arch)), g, &self.stages[0].kv))
             .collect();
-        // Saves at the prompt chunk's cuts: copies between rounds (`cut_copies`).
-        let cut_copies = if self.dataflow_for(micros.len()) {
-            Vec::new()
-        } else {
-            self.cut_copies(&micros)
-        };
+        // Saves at the prompt chunk's cuts: copies between rounds (`cut_copies`). The engine
+        // gives cuts only without dataflow (`takes_prompt_cuts`); should the experts be lent
+        // since it planned, the step runs in rounds so the copies still happen.
+        let cut_copies = self.cut_copies(&micros);
         self.annotate_captures(&micros, &mut shapes);
         let n_stages = self.stages.len();
         let n_micro = micros.len();
@@ -3708,7 +3709,7 @@ impl Executor {
         let mut launched_at: Option<std::time::Instant> = None;
         let mut tail_output_ms = 0.0;
         front.lap("shapes");
-        if self.dataflow_for(n_micro) {
+        if self.dataflow_for(n_micro) && cut_copies.is_empty() {
             let flow = dataflow::Flow {
                 micros: &micros,
                 shapes: &shapes,

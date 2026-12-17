@@ -49,7 +49,9 @@ impl Worker {
     /// into the saved slot once it is done with that part, the copy the step's end made, so
     /// the output and the saved state keep their bits (the anchor goes to
     /// [`Self::ask_captures`] and the executor takes it as a cut copy). Only the plain cases: no grid, even or first-cell steps,
-    /// no images, prompt logprobs or SLO targets, and no `--prefix-capture-cut`.
+    /// no images, prompt logprobs or SLO targets, no `--prefix-capture-cut`, no step of
+    /// one token, and no step the executor would run as a dataflow step
+    /// ([`crate::model::core::Executor::takes_prompt_cuts`]).
     pub(super) fn anchor_cuts(
         &self,
         seq: &Seq<'_>,
@@ -68,8 +70,11 @@ impl Worker {
         if !plain {
             return (end, cuts);
         }
+        // Every folded step takes at least two tokens: a step of one is a decode step to the
+        // attention (`--paged-quant-decode` can page it where the prompt step gathers,
+        // [`crate::model::core::Model::paged_decode`]), which the folded step's graph is not.
         let (mut start, mut end) = (seq.n_past, end);
-        while end > start
+        while end >= start + 2
             && end < seq.prompt.len()
             && seq
                 .saves
@@ -86,7 +91,7 @@ impl Worker {
                 .collect();
             let limit = (end + room).min(seq.prompt.len());
             let next = chunk_end(&later, end, limit, self.captures_saves(seq));
-            if next <= end {
+            if next < end + 2 {
                 break;
             }
             cuts.push(end - seq.n_past);
