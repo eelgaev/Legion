@@ -457,6 +457,9 @@ pub struct Switches {
     /// That kernel staging each tile's mix operands in shared memory during its matmul
     /// ([`crate::model::qwen4::set_up_mix_stage`], on by default, the same bits).
     pub hc_up_mix_stage: Option<bool>,
+    /// That kernel writing the int8 rows of its values for a Basalt pack's int8 GEMMs
+    /// ([`crate::model::qwen4::set_up_mix_codes`], on by default, the same bits).
+    pub hc_up_mix_codes: Option<bool>,
     /// qwen4exp's `--hc-bf16` down matmul writing the gate's activation as the up-mix's BF16
     /// input itself ([`crate::model::qwen4::hc_down::set_down_lob`], on by default, the same
     /// bits).
@@ -984,6 +987,7 @@ impl Switches {
         set(self.hc_up_mix_bf16, qwen4::set_up_mix_bf16);
         set(self.hc_up_mix_ldmatrix, qwen4::set_up_mix_ldmatrix);
         set(self.hc_up_mix_stage, qwen4::set_up_mix_stage);
+        set(self.hc_up_mix_codes, qwen4::set_up_mix_codes);
         set(self.hc_down_lob, qwen4::hc_down::set_down_lob);
         set(self.hc_xn_rebuild, qwen4::set_up_mix_rebuild);
         set(self.hc_streams_bf16, qwen4::set_streams_bf16);

@@ -91,8 +91,20 @@ pub(crate) fn next_chunk_len(len: usize, chunk: usize, first_cell: usize) -> usi
 
 /// The fold's floor for [`grid_take_folded`]:[`FOLD_MIN_TOKENS`] where every MoE router of the
 /// main pass runs on Legion's kernel (`legion_router`), else 0 (no fold: the grid alone).
+/// (The engine takes `--prompt-fold-min` through [`fold_min_with`]; the tests use this one.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fold_min(legion_router: bool) -> usize {
-    if legion_router { FOLD_MIN_TOKENS } else { 0 }
+    fold_min_with(legion_router, FOLD_MIN_TOKENS)
+}
+
+/// [`fold_min`] with the floor `floor` (`legion serve --prompt-fold-min`, #1392 part 6) in
+/// place of [`FOLD_MIN_TOKENS`]. A floor below it folds a last part that alone would run on
+/// the small-step kernels (an 8,253-token prompt: 4,096 + 4,157, not 4,096 + 4,096 + 61), so
+/// that part's tokens get the big-step kernels' bits and the greedy output can move; the
+/// prompt skips a step that reads nearly every routed expert for a few tokens. The cells'
+/// tokens keep their bits.
+pub(crate) fn fold_min_with(legion_router: bool, floor: usize) -> usize {
+    if legion_router { floor.max(1) } else { 0 }
 }
 
 /// Why the fold is off where the model's MoE routers can sit on more than one rank: this

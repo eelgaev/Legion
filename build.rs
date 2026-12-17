@@ -290,6 +290,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/qwen4_hc.cu")
         .file("src/cuda/fp8_mm.cu")
         .file("src/cuda/fp8_act.cu")
+        .file("src/cuda/i8_mm.cu")
         .file("src/cuda/fp8_block.cu")
         .file("src/cuda/bf16_experts.cu")
         .file("src/cuda/nvfp4_mm/mvg_nt1.cu")

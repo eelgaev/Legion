@@ -1065,3 +1065,59 @@ fn cuda_up_mix_reg_options_microbench() {
         assert!(r.variant.ran_as(r.ran[1].0, r.ran[1].1), "{r:?}");
     }
 }
+
+/// The codes switch tests change one global switch: one at a time.
+static CODES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Qwen4-35B-A3B's BF16-stream mix (`e` values a token, rank 256) over `n` tokens and an int8
+/// quantize of its values, allocated on the CPU (nothing runs) and rewritten by the node fusion
+/// as for CUDA (#1392): what it did, and whether the mix then writes the quantize's values (the
+/// quantize turned off).
+fn mix_codes_case(e: i64, n: i64) -> (Counts, bool) {
+    let cpu = Backend::cpu().unwrap();
+    let (rank, hc) = (256i64, 4i64);
+    let ctx = Context::new(64, 64);
+    let kept = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+    let up = kept(types::BF16, &[rank, hc * e]);
+    let lo = kept(types::F32, &[rank, n]);
+    let res = kept(types::BF16, &[e, hc, n]);
+    let sc = kept(types::F32, &[hc, n]);
+    let g = kept(types::F32, &[hc * e]);
+    // `lo` made in the graph, as the down projection's output is.
+    let lo2 = ctx.scale(lo, 1.5);
+    let mixed = up_mix_rebuilt(&ctx, up, lo2, res, sc, g, hc, 0.25);
+    let q = crate::model::i8_mm::quantize(&ctx, mixed).as_output();
+    let mut graph = ctx.new_graph(64);
+    graph.expand(q);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(cpu.buffer_type()))
+        .unwrap();
+    // SAFETY: an allocated graph that has not run.
+    let c = unsafe { rewrite_graph(graph.raw(), true) };
+    // SAFETY: nodes of the graph.
+    let fused = unsafe {
+        mix_codes(mixed.raw()) == Some(q.raw()) && (*q.raw()).op == ffi::ggml_op_GGML_OP_NONE
+    };
+    (c, fused)
+}
+
+/// The node fusion has the mix write its quantize's int8 rows at Qwen4-35B-A3B's width from the
+/// 2,048 tokens on, and leaves the quantize alone at other widths, shorter steps and with
+/// `--no-hc-up-mix-codes`.
+#[test]
+fn mix_codes_where_the_kernel_writes_them() {
+    let _lock = CODES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_up_mix_codes(true);
+    let (c, fused) = mix_codes_case(2048, 2048);
+    assert_eq!(c.mix_codes, 1);
+    assert!(fused, "the mix writes the codes, the quantize is off");
+    for (e, n) in [(2048, 2047), (1024, 2048)] {
+        let (c, fused) = mix_codes_case(e, n);
+        assert_eq!(c.mix_codes, 0, "{e} x {n}");
+        assert!(!fused, "{e} x {n}");
+    }
+    set_up_mix_codes(false);
+    let (c, fused) = mix_codes_case(2048, 2048);
+    set_up_mix_codes(true);
+    assert_eq!(c.mix_codes, 0, "switched off");
+    assert!(!fused, "switched off");
+}

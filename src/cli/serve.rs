@@ -1504,6 +1504,17 @@ struct EngineArgs {
     /// prompt it holds, which can move the output. --prefill-even keeps its own step sizes.
     #[arg(long, value_name = "TOKENS", default_value_t = 0)]
     prompt_step_grid: usize,
+    /// Model engine, on a step grid whose last part can join the whole cells' step (the GB10's
+    /// default big steps, where every MoE router gives a token the same bits in any step): the
+    /// fewest tokens of a prompt's last part past the cells that run in their step instead of
+    /// a step of their own (default 2048, the same output as the grid's steps). Lower, e.g.
+    /// 1, an 8,253-token prompt runs as 4,096 + 4,157 tokens instead of 4,096 + 4,096 + 61:
+    /// one step fewer, which for a MoE skips a step that reads nearly every routed expert for
+    /// a few tokens. Those last tokens then take the big steps' kernels, so greedy output can
+    /// move. No effect without the fold.
+    #[arg(long, value_name = "TOKENS", default_value_t = legion::engine::lm::PROMPT_FOLD_MIN,
+          value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..), |v| v as usize))]
+    prompt_fold_min: usize,
     /// Model engine: before taking requests, run one prompt of about this many tokens (greedy,
     /// one output token). A step larger than any before it grows its buffers: the step's compute
     /// buffer, ggml-cuda's pool and, under --tp-rank, the pinned exchange buffers (registered
@@ -1802,7 +1813,8 @@ struct EngineArgs {
     spec_k: Option<usize>,
     /// Model engine: drafter weights, for `--spec draft|eagle3|dflash|dspark` (and `mtp` when
     /// the MTP head is a GGUF of its own; without it, `--spec mtp` on a Qwen3.8-Flash-Next
-    /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped).
+    /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped). A Basalt
+    /// pack holds its own DFlash 2 drafter: with the pack as `--model`, `--spec dflash` reads it.
     #[arg(long)]
     spec_draft: Option<PathBuf>,
     #[command(flatten)]
@@ -1987,8 +1999,14 @@ impl EngineArgs {
             return Ok(SpecConfig::default());
         }
         anyhow::ensure!(self.spec_k != Some(0), "--spec-k must be at least 1");
+        // A Basalt pack carries its DFlash 2 drafter: the pack itself is the default drafter.
+        let pack_drafter = (kind == SpecKind::Dflash && self.spec_draft.is_none())
+            .then(|| self.model.model.clone())
+            .flatten()
+            .filter(|m| m.is_file() && legion::basalt::is_pack(m));
+        let spec_draft = self.spec_draft.clone().or(pack_drafter);
         anyhow::ensure!(
-            !kind.needs_weights() || self.spec_draft.is_some(),
+            !kind.needs_weights() || spec_draft.is_some(),
             "--spec {} needs --spec-draft <weights>",
             kind.name()
         );
@@ -2011,7 +2029,7 @@ impl EngineArgs {
             pad_longest: self.adaptive_settings.spec_pad_longest,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
-            draft: self.spec_draft.clone(),
+            draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
             min_confidence: self.draft_settings.spec_min_confidence,
             // 0: the drafter's default
@@ -2508,6 +2526,7 @@ pub async fn run(
                 prefill_chunk,
                 prefill_even: e.prefill_even,
                 prompt_grid: e.prompt_step_grid,
+                prompt_fold_min: e.prompt_fold_min,
                 prompt_steps_auto: e.max_batch_tokens.is_none()
                     && e.prefill_chunk.is_none()
                     && e.prompt_step_grid == 0,

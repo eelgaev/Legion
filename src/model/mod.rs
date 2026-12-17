@@ -12,6 +12,7 @@ pub mod fp8_block;
 pub mod gemma4;
 pub mod glm5next;
 pub mod glm_dsa;
+pub mod i8_mm;
 pub mod inkling2;
 pub mod kimik3;
 pub mod moe_ffn;

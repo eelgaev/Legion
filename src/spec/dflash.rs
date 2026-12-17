@@ -66,14 +66,14 @@
 //! network, the block layout and the tensor names.
 
 mod cache;
-mod config;
+pub(crate) mod config;
 mod fused;
 mod head;
 mod model;
 pub mod tiny;
 mod tp_head;
 mod v2;
-mod weights;
+pub(crate) mod weights;
 
 #[cfg(test)]
 mod tests;

@@ -274,6 +274,10 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
     // dense_i8: attn_qkv, 3 rows of E codes, then 3 FP32 scales.
     let mut i8s: Vec<u8> = (0..3 * E).map(|i| i as u8).collect();
     i8s.extend([0.25f32, 0.5, 1.0].iter().flat_map(|s| s.to_le_bytes()));
+    // ... and attn_gate, 2 rows of 2E codes (a length the int8 matmuls take), then 2 scales.
+    let gate_at = i8s.len() as u64;
+    i8s.extend((0..4 * E).map(|i| (i * 3) as u8));
+    i8s.extend([0.125f32, 4.0].iter().flat_map(|s| s.to_le_bytes()));
     // head_i8: VOCAB rows of E codes, then the scales.
     let mut head: Vec<u8> = (0..VOCAB * E).map(|i| (i % 7) as u8).collect();
     head.extend((0..VOCAB).flat_map(|r| (r as f32 + 1.0).to_le_bytes()));
@@ -295,7 +299,9 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
         "tensors": {"token_embd.weight": {"type": "Q8_0", "type_id": 8, "shape": [E, VOCAB],
                     "bytes": emb.len(), "offset": 0}},
         "dense_i8": {"tensors": {"blk.0.attn_qkv.weight":
-            {"offset": 0, "in": E, "out": 3, "scales_offset": 3 * E, "scales_zero": 0}}},
+            {"offset": 0, "in": E, "out": 3, "scales_offset": 3 * E, "scales_zero": 0},
+            "blk.0.attn_gate.weight": {"offset": gate_at, "in": 2 * E, "out": 2,
+            "scales_offset": gate_at + 4 * E, "scales_zero": 0}}},
         "head_i8": {"in": E, "out": VOCAB, "scales_offset": VOCAB * E},
         "hc_fp8": {"tensors": {"output_hc_down.weight": {"rows": 2, "cols": E, "codes": 0,
                     "scales": 2 * E},
@@ -330,7 +336,22 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
         ty("blk.0.ssm_alpha.weight"),
         Some((types::BF16, vec![E, 2]))
     );
+    // 64 values a row: Q8_0; 128: int8 rows as stored, with their FP32 scales, listed.
     assert_eq!(ty("blk.0.attn_qkv.weight"), Some((types::Q8_0, vec![E, 3])));
+    assert_eq!(
+        ty("blk.0.attn_gate.weight"),
+        Some((types::I8, vec![2 * E, 2]))
+    );
+    assert_eq!(ty("blk.0.attn_gate.scale"), Some((types::F32, vec![2])));
+    assert!(g_file.tensor("blk.0.attn_qkv.scale").is_none());
+    let listed = g_file.get(crate::model::i8_mm::KEY).unwrap();
+    let listed: Vec<String> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(listed, ["blk.0.attn_gate.weight"]);
     assert_eq!(ty("output.weight"), Some((types::Q8_0, vec![E, VOCAB])));
     assert_eq!(ty("output_hc_down.weight"), Some((types::BF16, vec![E, 2])));
     assert_eq!(ty("token_embd.weight"), Some((types::Q8_0, vec![E, VOCAB])));
@@ -382,6 +403,25 @@ fn tiny_pack_opens_as_a_qwen4exp_model() {
         &bytes[alpha.offset as usize..alpha.offset as usize + 4],
         &[0x00, 0x40, 0x00, 0x40]
     );
+    // So are the int8 rows and their scales.
+    for (name, want) in [
+        (
+            "blk.0.attn_gate.weight",
+            &i8s[gate_at as usize..][..4 * E as usize],
+        ),
+        (
+            "blk.0.attn_gate.scale",
+            &i8s[(gate_at + 4 * E) as usize..][..8],
+        ),
+    ] {
+        let t = g_file.tensor(name).unwrap();
+        assert!(g_file.recipe(name).is_none(), "{name}");
+        assert_eq!(
+            &bytes[t.offset as usize..][..t.size as usize],
+            want,
+            "{name}"
+        );
+    }
 }
 
 /// Why a pack of an empty pool, `meta` merged into a `qwen4exp` meta (n_embd = ff = 64) and
@@ -517,4 +557,195 @@ fn checked_ranges_and_sizes() {
     assert_eq!(rows_bytes(types::Q8_0, 64, 3, "t"), Ok(3 * 68));
     assert!(rows_bytes(types::Q8_0, 33, 1, "t").is_err());
     assert!(rows_bytes(types::F32, 1 << 62, 8, "t").is_err());
+}
+
+#[test]
+fn mtp_index_parses_and_refuses_short_lines() {
+    use super::qwen4::mtp::{MtpRow, parse_mtp_index};
+    let rows = parse_mtp_index(
+        "# comment\nfc_embedding.weight q8_0 2048 2048 0 4456448\n\
+         self_attn.q_norm.weight f32 1 256 4456448 1024\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rows[1],
+        MtpRow {
+            name: "self_attn.q_norm.weight".into(),
+            kind: "f32".into(),
+            rows: 1,
+            cols: 256,
+            offset: 4456448,
+            bytes: 1024,
+        }
+    );
+    assert!(parse_mtp_index("x q8_0 1 2 3\n").is_err());
+    assert!(parse_mtp_index("x q8_0 1 2 3 y\n").is_err());
+}
+
+#[test]
+fn q2_blobs_become_ggml_q2_0_rows() {
+    use super::qwen4::mtp::Q2Blob;
+    // Qwen4-35B-A3B's experts: Basalt's q2_blob_bytes(2048, 512).
+    assert_eq!(
+        Q2Blob {
+            n_embd: 2048,
+            ff: 512
+        }
+        .bytes(),
+        884_736
+    );
+    let q = Q2Blob {
+        n_embd: 128,
+        ff: 64,
+    };
+    // Gate/up: 128 row slots of 32 code bytes (2 blocks); down: 128 rows of 16 (1 block); then
+    // the gate/up scales (2 a slot) and the down ones (1 a row), 2 bytes each.
+    let (gu_codes, d_codes, gu_sc, d_sc) = (128 * 32, 128 * 16, 128 * 2 * 2, 128 * 2);
+    assert_eq!(q.bytes() as usize, gu_codes + d_codes + gu_sc + d_sc);
+    let blob: Vec<u8> = (0..q.bytes()).map(|i| (i % 251) as u8).collect();
+    let block = |codes: usize, scale: usize| {
+        let mut b = blob[scale..scale + 2].to_vec();
+        b.extend_from_slice(&blob[codes..codes + 16]);
+        b
+    };
+    for (part, slot) in [(0usize, 2usize), (1, 3)] {
+        // Row 1 of gate (slot 2) and of up (slot 3), both blocks.
+        let mut out = Vec::new();
+        q.rows(&blob, part, &mut out);
+        assert_eq!(out.len(), 64 * 2 * 18);
+        let row1 = &out[2 * 18..4 * 18];
+        let want = [
+            block(slot * 32, gu_codes + d_codes + slot * 4),
+            block(slot * 32 + 16, gu_codes + d_codes + slot * 4 + 2),
+        ]
+        .concat();
+        assert_eq!(row1, &want[..], "part {part}");
+    }
+    let mut out = Vec::new();
+    q.rows(&blob, 2, &mut out);
+    assert_eq!(out.len(), 128 * 18);
+    assert_eq!(
+        &out[5 * 18..6 * 18],
+        &block(gu_codes + 5 * 16, gu_codes + d_codes + gu_sc + 5 * 2)[..]
+    );
+}
+
+#[test]
+fn pack_dflash2_opens_as_a_drafter_gguf() {
+    use crate::spec::dflash::config::{Config, Flavor};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("d.basalt");
+    let (e, ff, rank) = (64u64, 128u64, 32u64);
+    let mut tensors = serde_json::Map::new();
+    let mut at = 0u64;
+    let mut add = |name: &str, shape: Vec<u64>, ty: &str| {
+        let bytes = match ty {
+            "Q8_0" => {
+                shape[..shape.len() - 1].iter().product::<u64>() * shape[shape.len() - 1] / 32 * 34
+            }
+            _ => shape.iter().product::<u64>() * 2,
+        };
+        tensors.insert(
+            name.into(),
+            json!({"shape": shape, "offset": at, "bytes": bytes, "type": ty}),
+        );
+        at += bytes;
+    };
+    add("fc.weight", vec![e, 2 * e], "Q8_0");
+    add("hidden_norm.weight", vec![e], "BF16");
+    add("norm.weight", vec![e], "BF16");
+    add(
+        "candidate_selector.hidden_projection.weight",
+        vec![rank, e],
+        "BF16",
+    );
+    add(
+        "candidate_selector.predecessor_codebook",
+        vec![100, rank],
+        "BF16",
+    );
+    add(
+        "candidate_selector.successor_codebook",
+        vec![100, rank],
+        "BF16",
+    );
+    for (n, shape, ty) in [
+        ("attention_conv.base_kernel", vec![2, 2, e], "BF16"),
+        (
+            "attention_conv.kernel_projection.weight",
+            vec![rank, e],
+            "BF16",
+        ),
+        ("mlp_conv.base_kernel", vec![2, 2, e], "BF16"),
+        ("mlp_conv.kernel_projection.weight", vec![rank, e], "BF16"),
+        ("input_layernorm.weight", vec![e], "BF16"),
+        ("post_attention_layernorm.weight", vec![e], "BF16"),
+        ("self_attn.q_proj.weight", vec![e, e], "Q8_0"),
+        ("self_attn.k_proj.weight", vec![32, e], "Q8_0"),
+        ("self_attn.v_proj.weight", vec![32, e], "Q8_0"),
+        ("self_attn.o_proj.weight", vec![e, e], "Q8_0"),
+        ("self_attn.q_norm.weight", vec![32], "BF16"),
+        ("self_attn.k_norm.weight", vec![32], "BF16"),
+        ("mlp.gate_proj.weight", vec![ff, e], "Q8_0"),
+        ("mlp.up_proj.weight", vec![ff, e], "Q8_0"),
+        ("mlp.down_proj.weight", vec![e, ff], "Q8_0"),
+    ] {
+        add(&format!("layers.0.{n}"), shape, ty);
+    }
+    let meta = json!({
+        "format": "basalt", "version": 2,
+        "gguf_kv": {"general.architecture": "qwen4exp"},
+        "dflash2": {
+            "section": "dflash2", "layers": 1, "block": 8, "mask_token_id": 99,
+            "target_layers": [1, 3], "window": 2048, "causal": true, "heads": 2, "kv_heads": 1,
+            "head_dim": 32, "ff": ff, "rope_theta": 1e7, "eps": 1e-6, "conv_group": 16,
+            "rank": rank, "top_k": 4, "tensors": tensors,
+        },
+    });
+    write_pack(
+        &p,
+        &[
+            ("meta", serde_json::to_vec(&meta).unwrap()),
+            ("dflash2", vec![0; at as usize]),
+        ],
+    );
+    assert!(is_pack(&p));
+    let g = open_dflash2(&p).unwrap();
+    let c = Config::from_gguf(&g, Flavor::Dflash).unwrap();
+    assert_eq!(
+        (c.n_layer, c.n_embd, c.n_head, c.n_head_kv, c.head_dim),
+        (1, 64, 2, 1, 32)
+    );
+    assert_eq!((c.n_ff, c.block_size, c.mask_token), (128, 8, 99));
+    // The GGUF names the layers whose inputs are read; the config the checkpoint's ids.
+    assert_eq!(c.target_layers, vec![1, 3]);
+    assert!(c.causal);
+    assert_eq!(c.sliding_window, Some((2048, vec![true])));
+    let v2 = c.v2.unwrap();
+    assert_eq!(
+        (
+            v2.conv_kernel,
+            v2.conv_group,
+            v2.selector_rank,
+            v2.selector_top_k
+        ),
+        (2, 16, 32, 4)
+    );
+    let q = g.tensor("blk.0.attn_q.weight").unwrap();
+    assert_eq!((q.ggml_type, q.shape.clone()), (types::Q8_0, vec![64, 64]));
+    let base = g.tensor("blk.0.attn_conv_base").unwrap();
+    assert_eq!(
+        (base.ggml_type, base.shape.clone()),
+        (types::F32, vec![64, 2, 2])
+    );
+    // Norms widened to F32 (the activations' type), matrices as stored.
+    assert_eq!(
+        g.tensor("output_norm.weight").unwrap().ggml_type,
+        types::F32
+    );
+    assert_eq!(
+        g.tensor("blk.0.attn_conv_proj.weight").unwrap().ggml_type,
+        types::BF16
+    );
+    assert!(g.tensor("selector_predecessor.weight").is_some());
 }
