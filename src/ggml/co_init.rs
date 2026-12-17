@@ -335,6 +335,34 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
     state.co_at = state.computes;
     // SAFETY: the caller's.
     n += unsafe { init_all(state, companions)? };
+    // SAFETY: the caller's.
+    n += unsafe { init_again(state, kept)? };
+    Ok(n)
+}
+
+/// After the companions of `kept` were initialized ([`co_init`], [`co_init_behind`]): `kept`
+/// again where they dropped its tensors, in the containers they left current (#1400).
+///
+/// `kept` was initialized only in the buffers where its tensors were gone. A buffer where they
+/// were still filed but a rebuild has run since (the step's last compute: its own compute
+/// buffer) switches container at the next initialization there, a companion's, which drops
+/// them; filling its inputs then wrote through missing per-device tensors (a ggml abort in
+/// `ggml_backend_tensor_set_async`, Gemma 4 31B with `--tp 2` and gather attention once a new
+/// step shape was built). Initialized again now, nothing switches (no rebuild in between), so
+/// the companions stay filed too. Returns how many tensors it initialized.
+///
+/// # Safety
+/// `kept` is not running, or is the one launched graph of [`co_init_behind`].
+unsafe fn init_again(state: &mut State, kept: &KeptGraph) -> Result<usize, GgmlError> {
+    let serial = kept.serial();
+    let stale = state.stale(serial, kept.resident_buffers());
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let (n, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
+    // SAFETY: a live kept graph (the caller's).
+    unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
+    state.init(serial, &redone);
     Ok(n)
 }
 
@@ -361,14 +389,8 @@ pub(crate) unsafe fn co_init_behind(
     state.co_at = state.computes;
     // SAFETY: the caller's.
     let mut n = unsafe { init_all(state, companions)? };
-    let stale = state.stale(serial, kept.resident_buffers());
-    if !stale.is_empty() {
-        let (m, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
-        n += m;
-        // SAFETY: a live kept graph; its launch is done with its handle (the caller's).
-        unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
-        state.init(serial, &redone);
-    }
+    // SAFETY: the caller's; its launch is done with its handle.
+    n += unsafe { init_again(state, kept)? };
     Ok(n)
 }
 

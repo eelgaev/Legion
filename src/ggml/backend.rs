@@ -250,6 +250,7 @@ impl Device {
             kept_state: Default::default(),
             queued_buft,
             meta_buft,
+            pool_held: 0,
         })
     }
 }
@@ -324,6 +325,9 @@ pub struct Backend {
     /// the compute buffers whose graph inputs [`Self::queues_writes_of`] queues writes of.
     /// Fixed at init.
     meta_buft: Option<NonNull<ffi::ggml_backend_buffer_type>>,
+    /// The most pool scratch a kept graph that passed [`Self::check_pool`] takes
+    /// ([`super::KeptGraph::pool_floor`]): this backend's ggml-cuda pool holds at least that.
+    pool_held: usize,
 }
 
 /// What a meta backend's computes did to its buffers' per-device tensors. A meta buffer keeps
@@ -548,6 +552,15 @@ impl Backend {
         unsafe { ffi::ggml_backend_is_meta(self.raw.as_ptr()) }
     }
 
+    /// The devices it computes on: a meta backend's GPUs, else 1.
+    pub fn n_devices(&self) -> usize {
+        if !self.is_meta() {
+            return 1;
+        }
+        // SAFETY: a live meta backend; the call reads its context.
+        unsafe { ffi::ggml_backend_meta_n_backends(self.raw.as_ptr()) }.max(1)
+    }
+
     /// `--meta-co-init`'s record of a compute on a meta backend ([`super::co_init::State`]):
     /// a kept graph's, or a plain one (`None`).
     fn co_computed(&mut self, kept: Option<&super::KeptGraph>) {
@@ -585,7 +598,40 @@ impl Backend {
     }
 
     fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
+        self.check_pool(kept)?;
         self.ready_kept(kept)
+    }
+
+    /// On a discrete GPU (or a meta backend over GPUs): refuses `kept` when its scratch in
+    /// ggml-cuda's memory pool cannot fit ([`super::pool_room`]); a meta backend's scratch and
+    /// free memory are split over its GPUs.
+    fn check_pool(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
+        let need = kept.pool_floor();
+        if need <= self.pool_held {
+            return Ok(());
+        }
+        let gpu = self.is_meta() || self.device.kind() == DeviceKind::Gpu;
+        if cfg!(feature = "cuda") && gpu {
+            let n = self.n_devices();
+            let free = self.device.memory().0 / n;
+            let (need_dev, held_dev) = (need / n, self.pool_held / n);
+            tracing::debug!(
+                device = %self.name(),
+                need_mib = need_dev >> 20,
+                held_mib = held_dev >> 20,
+                free_mib = free >> 20,
+                "kept graph's pool scratch checked"
+            );
+            if !super::pool_room::fits(need_dev, held_dev, free) {
+                return Err(GgmlError::PoolFull {
+                    device: self.name(),
+                    need_mib: need_dev.div_ceil(1 << 20),
+                    free_mib: free >> 20,
+                });
+            }
+        }
+        self.pool_held = need;
+        Ok(())
     }
 
     /// Makes `kept` ready for its inputs to be set and to run: on a meta backend, a kept graph
