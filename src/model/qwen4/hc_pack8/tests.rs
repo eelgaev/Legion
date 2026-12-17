@@ -122,6 +122,10 @@ fn cpu_reference_matches_the_chain_on_bf16_copies() {
     };
     let (am, bm) = (run(true), run(false));
     assert_eq!(am.len(), e as usize);
+    assert!(
+        am.iter().chain(&bm).all(|v| v.is_finite()),
+        "mixed: non-finite values"
+    );
     let s = bm.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
     let rel = am
         .iter()
@@ -350,10 +354,29 @@ fn gpu_case(
 /// On a GPU the op gives the one-token BF16 path's bits at Qwen4-35B-A3B's mixer shape (8,192 x
 /// 256) and qwen4exp's (10,240 x 320): the layers' gated mix and the final mixers' plain one,
 /// with and without the inject matvec.
+/// The GPU tests that force the down kernel's rows a CTA (process-wide), one at a time; the
+/// launch's own pick comes back when the guard drops, also on a panic.
+#[cfg(feature = "cuda")]
+struct RowsGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(feature = "cuda")]
+impl Drop for RowsGuard {
+    fn drop(&mut self) {
+        force_down_rows(0);
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn rows_guard() -> RowsGuard {
+    static ROWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RowsGuard(ROWS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_mix_is_the_bf16_path_bit_for_bit() {
+    let _rows = rows_guard();
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
@@ -392,6 +415,7 @@ fn cuda_mix_is_the_bf16_path_bit_for_bit() {
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_speed_one_token_mixer() {
+    let _rows = rows_guard();
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))

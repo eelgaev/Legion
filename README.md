@@ -413,6 +413,9 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda  # GB10; 120 
 
 Requirements: Rust (the version pinned in `rust-toolchain.toml`), cmake, a C/C++ compiler, and libclang (for bindgen); CUDA builds require nvcc. V100 (sm_70) builds need CUDA 12.x (12.2+): CUDA 13 dropped sm_70.
 
+Per machine — IBM AC922 (POWER9, V100), DGX Spark, RTX 50, Turing (RTX 20 / GTX 16), x86 CPU levels (x86-64 to v4, znver4),
+Hopper — and every build switch: [docs/building.md](docs/building.md).
+
 ## Run
 
 ```sh

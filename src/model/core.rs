@@ -2284,7 +2284,13 @@ impl Model {
     /// ([`crate::model::qwen4::hc_pack8::names`], #1392); `None` for other files.
     pub(crate) fn hc_pack8_rows(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
         let (codes, scale) = crate::model::qwen4::hc_pack8::names(name);
-        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        // The model's own weights, then an MTP head's (`--spec mtp` loads a pack's head apart).
+        let get = |n: &str| {
+            self.weights
+                .get(n)
+                .or_else(|| self.mtp.as_ref().and_then(|m| m.get(n)))
+        };
+        let (codes, scale) = (get(&codes)?, get(&scale)?);
         (codes.ty() == types::I8
             && scale.ty() == types::F32
             && scale.elements() as i64 == codes.ne()[1])

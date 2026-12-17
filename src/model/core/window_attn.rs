@@ -135,6 +135,7 @@ impl Model {
                 // wherever it lives, by its own flash attention (split by heads as below).
                 let mask = ctx.cast(mask, crate::ggml::types::F16);
                 let (qnb, mnb) = (q.nb(), mask.nb());
+                let copy_out = slot_output_copied(pass.kv.types());
                 for (si, &slot) in sh.kv_slots.iter().enumerate() {
                     // The MTP head's passes (exclusive queries) through the alias buffer.
                     let (k, v) = pass
@@ -161,6 +162,7 @@ impl Model {
                         m,
                         scale,
                     );
+                    let o = if copy_out { ctx.cont(o) } else { o };
                     outs.push(ctx.reshape_2d(o, d * n_head, nt));
                 }
                 continue;
@@ -190,6 +192,19 @@ impl Model {
         }
         Ok(concat_cols(ctx, outs))
     }
+}
+
+/// Whether sequence-slot attention copies each sequence's flash attention output over a cache
+/// of `types` (#1400): a q8_0 / q4_0 cache. Where ggml-cuda's flash attention has no kernel
+/// that reads the type in place (head size 512 on every GPU; any head size past 2 query rows
+/// before Ada), it dequantizes the span to F16 in buffers placed after its output, which live
+/// as long as the output does: until the step concatenates every sequence's. The copy ends them
+/// before the next sequence's attention, so a step's buffers hold one sequence's F16 span instead
+/// of every sequence's (Gemma 4 31B under `--tp 2` on two V100s, q8_0: the decode buffers at a
+/// 32K context 517 -> 259 MiB, and the largest context that loads 64K -> 128K). The same bits
+/// (a copy). F16 caches have no such buffers, and no copy.
+pub(crate) fn slot_output_copied(types: super::KvTypes) -> bool {
+    !types.is_f16()
 }
 
 /// Whether sequence-slot attention copies a sequence's span of `n_kv` keys into the compute

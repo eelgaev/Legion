@@ -340,13 +340,15 @@ void launch_up(const legion_hc_pack8 & p, cudaStream_t st) {
 extern "C" int legion_hc_pack8_launch(const legion_hc_pack8 * p, void * stream) {
     const int ubs = ggml_block_size(p->rank);
     if (p->k < 16 || p->k % 16 != 0 || p->k != HC * p->e || p->rank < 2 || p->rank % 2 != 0 ||
-        p->k > DOWN_SMEM || p->rank > UP_ITER * 2 * ubs || ((uintptr_t) p->down) % 16 != 0 ||
+        p->k + 32 * (int) sizeof(float) > DOWN_SMEM || p->rank > UP_ITER * 2 * ubs || ((uintptr_t) p->down) % 16 != 0 ||
         ((uintptr_t) p->up) % 2 != 0 || ((uintptr_t) p->xn) % 8 != 0 || ((uintptr_t) p->lo) % 8 != 0 ||
         (p->inj != nullptr && (((uintptr_t) p->inj) % 8 != 0 || p->inj_out == nullptr))) {
         return (int) cudaErrorInvalidValue;
     }
     const auto st = (cudaStream_t) stream;
-    // Four rows a CTA where their codes fit the shared memory, else fewer (the same bits).
+    // Four rows a CTA where their codes and the static warp sums (`buf`, RPC x 32 floats) fit
+    // the shared memory, else fewer (the same bits).
+    const auto fits = [&](int rpc) { return rpc * (p->k + 32 * (int) sizeof(float)) <= DOWN_SMEM; };
     const int dr = p->down_rows;
     if (dr != 0 && dr != 1 && dr != 2 && dr != 4) {
         return (int) cudaErrorInvalidValue;
@@ -354,11 +356,11 @@ extern "C" int legion_hc_pack8_launch(const legion_hc_pack8 * p, void * stream) 
     cudaError_t err;
     if (dr == 1) {
         err = launch_down<1>(*p, st);
-    } else if (dr == 2 && 2 * p->k <= DOWN_SMEM) {
+    } else if (dr == 2 && fits(2)) {
         err = launch_down<2>(*p, st);
-    } else if ((dr == 0 || dr == 4) && 4 * p->k <= DOWN_SMEM) {
+    } else if ((dr == 0 || dr == 4) && fits(4)) {
         err = launch_down<4>(*p, st);
-    } else if (2 * p->k <= DOWN_SMEM) {
+    } else if (fits(2)) {
         err = launch_down<2>(*p, st);
     } else {
         err = launch_down<1>(*p, st);
