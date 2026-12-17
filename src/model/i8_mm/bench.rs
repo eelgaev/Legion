@@ -8,8 +8,8 @@
 //! tree's binary on the GPU box).
 
 use super::{
-    FEW_MAX_N, FEW_OFF, GEMV_MAX_N, Gemm, force_few, force_gemm, force_gemv_rows, mul_mat,
-    mul_mat_xq, quantize,
+    FEW_MAX_N, FEW_OFF, FEW_ROWS, GEMV_MAX_N, Gemm, force_few, force_gemm, force_gemv_rows,
+    mul_mat, mul_mat_xq, quantize,
 };
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 
