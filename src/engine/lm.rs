@@ -5781,6 +5781,13 @@ impl LmEngine {
                     .map_err(LoadError::Device)?
             }
         };
+        // `--spec-gated-depth` and `--spec-gate-queued` are for model drafters (#1377):
+        // model-free drafters (n-gram) and MTP heads keep the gate as it was, nothing past
+        // `--spec-max-batch` and only the decoding sequences counted.
+        if !gate_options_apply(&drafting) {
+            cfg.spec.gated_depth = None;
+            cfg.spec.gate_queued = false;
+        }
         // A block drafter drafts its whole block in one pass: up to all of it without `--spec-k`
         // (the depth policy picks less where verify rows cost).
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
@@ -10143,6 +10150,13 @@ impl Worker {
         let mut n_tok = 1;
         let mut depths = adaptive::StepDepth::default();
         let decode_batch = batch;
+        // What the gate of drafters following acceptance weighs: with the prompts still
+        // prefilling and the requests waiting (`--spec-gate-queued`, model drafters only).
+        let gate_batch = crate::spec::adaptive::gate_batch(
+            decode_batch,
+            prefilling.len() + self.waiting_now,
+            &self.spec_config,
+        );
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if seq.drafter.is_some() {
@@ -10151,12 +10165,14 @@ impl Worker {
                     // Model drafts were selected after the previous target step. Recheck
                     // load now without advancing the probe cadence a second time. The depth
                     // policy's drafters follow `--spec-gate-cost-model`.
-                    // Drafters following acceptance keep up to `--spec-gated-depth` there.
+                    // Drafters following acceptance keep up to `--spec-gated-depth` there, the
+                    // gate counting what is queued as their drafts' did: a draft made below it
+                    // is cut to that depth once the queue crosses it.
                     let gated = !self.spec_config.fixed
                         && if self.depth.is_some() {
                             crate::spec::adaptive::cost_model_gated(decode_batch, &self.spec_config)
                         } else {
-                            decode_batch >= self.spec_config.max_batch
+                            gate_batch >= self.spec_config.max_batch
                         };
                     draft_cap(
                         if seq.active.constrained() {
@@ -10196,11 +10212,7 @@ impl Worker {
                 // still queued (`--spec-gate-queued`).
                 gated_pad_k(
                     self.spec_k,
-                    crate::spec::adaptive::gate_batch(
-                        decode_batch,
-                        prefilling.len() + self.waiting_now,
-                        &self.spec_config,
-                    ),
+                    gate_batch,
                     &self.spec_config,
                     self.depth.is_some(),
                 )
@@ -11408,6 +11420,12 @@ fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) ->
     } else {
         0
     }
+}
+
+/// Whether `--spec-gated-depth` and `--spec-gate-queued` apply to `drafting` (#1377): a model
+/// drafter fed the step's hidden states (DFlash, `--spec draft`, eagle3), here or on rank 0.
+fn gate_options_apply(drafting: &Drafting) -> bool {
+    matches!(drafting, Drafting::Model(_) | Drafting::Rank0(_))
 }
 
 /// The drafts a verify step of `batch` decoding sequences pads each sequence to without the

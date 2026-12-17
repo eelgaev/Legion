@@ -1879,3 +1879,15 @@ fn gated_steps_pad_to_the_gated_depth() {
     };
     assert_eq!(gated_pad_k(15, 16, &none, false), 0);
 }
+
+/// #1377 review: `--spec-gated-depth` and `--spec-gate-queued` are for model drafters only;
+/// n-gram drafters (and no drafter) keep the gate as before.
+#[test]
+fn gate_options_only_for_model_drafters() {
+    assert!(!gate_options_apply(&Drafting::Off));
+    let ngram: crate::spec::TokenDrafterFactory =
+        std::sync::Arc::new(|| Box::new(crate::spec::ngram::NgramDrafter::default()));
+    assert!(!gate_options_apply(&Drafting::Tokens(ngram)));
+    assert!(gate_options_apply(&Drafting::Rank0(None)));
+    assert!(gate_options_apply(&Drafting::Rank0(Some(16))));
+}
