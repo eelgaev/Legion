@@ -1891,3 +1891,21 @@ fn gate_options_only_for_model_drafters() {
     assert!(gate_options_apply(&Drafting::Rank0(None)));
     assert!(gate_options_apply(&Drafting::Rank0(Some(16))));
 }
+
+/// #1377 review: the gated-depth head-row floor only where that depth is used (no depth
+/// policy, no fixed depth).
+#[test]
+fn gated_depth_rows_only_without_the_depth_policy() {
+    let cfg = SpecConfig {
+        max_batch: 11,
+        gated_depth: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(gated_depth_rows(&cfg, &Drafting::Rank0(None), 16, 15), 48);
+    assert_eq!(
+        gated_depth_rows(&cfg, &Drafting::Rank0(Some(16)), 16, 15),
+        0
+    );
+    let fixed = SpecConfig { fixed: true, ..cfg };
+    assert_eq!(gated_depth_rows(&fixed, &Drafting::Rank0(None), 16, 15), 0);
+}

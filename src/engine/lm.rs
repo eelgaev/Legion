@@ -6286,7 +6286,7 @@ impl LmEngine {
                 depth_policy_max_rows(&cfg.spec, &drafting),
             )
             // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
-            .max(max_seqs * (1 + spec_k.min(crate::spec::adaptive::gated_depth(&cfg.spec))));
+            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
             let head = ["output.weight", "token_embd.weight"]
                 .into_iter()
                 .find_map(|n| model.w(n).ok());
@@ -7002,7 +7002,7 @@ impl LmEngine {
                     depth_policy_max_rows(&cfg.spec, &drafting),
                 )
                 // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
-                .max(max_seqs * (1 + spec_k.min(crate::spec::adaptive::gated_depth(&cfg.spec))));
+                .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
                 match exec.model().w("output.weight") {
                     Ok(w) if !w.is_host() && !w.is_meta() => vram::head_pool_bytes(
                         volta,
@@ -11419,6 +11419,24 @@ fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) ->
         spec.max_rows
     } else {
         0
+    }
+}
+
+/// The head rows a verify step past `--spec-max-batch` may take with `--spec-gated-depth`
+/// (#1377): every sequence drafting that deep. Only where that depth is used: not under the
+/// depth policy (MTP heads, block drafters such as DFlash 2, whose depth and rows follow
+/// measured costs within `--spec-max-rows`) nor at a fixed depth (0 there).
+fn gated_depth_rows(
+    spec: &crate::spec::SpecConfig,
+    drafting: &Drafting,
+    max_seqs: usize,
+    spec_k: usize,
+) -> usize {
+    let policy = matches!(drafting, Drafting::Mtp(_)) || drafting.block_drafts().is_some();
+    if policy || spec.fixed {
+        0
+    } else {
+        max_seqs * (1 + spec_k.min(crate::spec::adaptive::gated_depth(spec)))
     }
 }
 
