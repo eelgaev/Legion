@@ -8,7 +8,8 @@ use legion::model::i8_mm::bench::{self, Config};
 
 #[derive(Args)]
 pub struct I8MmBenchArgs {
-    /// Token counts of the step, comma separated (default 4096).
+    /// Token counts of the step, comma separated (default 4096; with --gemv 1,2,4,8; with --few
+    /// 9,12,16,24,32).
     #[arg(long, value_delimiter = ',')]
     tokens: Vec<i64>,
     /// Weight shapes as MxK (output rows x inputs), comma separated (default: Qwen4-35B-A3B's
@@ -41,6 +42,10 @@ pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
     };
     if !args.tokens.is_empty() {
         cfg.tokens = args.tokens.clone();
+    } else if args.gemv {
+        cfg.tokens = vec![1, 2, 4, 8];
+    } else if args.few {
+        cfg.tokens = vec![9, 12, 16, 24, 32];
     }
     if !args.shapes.is_empty() {
         cfg.shapes = args
@@ -62,6 +67,11 @@ pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
         bench::run(&mut gpu, &cfg)
     }
     .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        !rows.is_empty(),
+        "no token count of {:?} is one this mode times",
+        cfg.tokens
+    );
     // The reference each variant is timed and compared against.
     let base = if args.gemv {
         "rows1"

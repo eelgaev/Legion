@@ -264,8 +264,10 @@ pub fn gemv(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                 x.set_f32(&xs);
                 let mut best = [f64::MAX; GEMV_VARIANTS.len()];
                 let mut bits: Vec<Vec<u32>> = Vec::new();
+                // One token always runs one row a warp (decode): that variant alone.
+                let variants = if n == 1 { 1 } else { GEMV_VARIANTS.len() };
                 for round in 0..=cfg.rounds {
-                    for (vi, &(_, f)) in GEMV_VARIANTS.iter().enumerate() {
+                    for (vi, &(_, f)) in GEMV_VARIANTS.iter().enumerate().take(variants) {
                         force_gemv_rows(f);
                         let t = std::time::Instant::now();
                         let res = gpu.compute(&graph);
@@ -285,7 +287,7 @@ pub fn gemv(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                         }
                     }
                 }
-                for (vi, (name, _)) in GEMV_VARIANTS.iter().enumerate() {
+                for (vi, (name, _)) in GEMV_VARIANTS.iter().enumerate().take(variants) {
                     rows.push(Row {
                         m,
                         k,
@@ -327,6 +329,9 @@ pub const FEW_VARIANTS: [(&str, u8); 5] = [
 pub fn few(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     if cfg.copies == 0 || cfg.rounds == 0 || cfg.tokens.iter().any(|&n| n < 1) {
         return Err(format!("copies > 0, rounds > 0, tokens > 0: {cfg:?}"));
+    }
+    if !super::tensor_cores() {
+        return Err("i8-mm-bench --few: the W8A8 GEMMs need compute capability 8.0+".into());
     }
     let mut rows = Vec::new();
     let result = (|| {

@@ -204,10 +204,31 @@ fn one_quantization_per_activation() {
 /// The GPU's W8A8 GEMMs (skinny, 128 x 128 and 256 x 128 tiles, the TMA ones) give the CPU's
 /// bits; the GEMV
 /// matches the CPU to F32 rounding.
+/// The GPU tests that force a GEMM or the register-fed GEMM's split (process-wide), one at a
+/// time; both go back to the automatic pick when the guard drops, also on a panic.
+#[cfg(feature = "cuda")]
+struct ForceGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(feature = "cuda")]
+impl Drop for ForceGuard {
+    fn drop(&mut self) {
+        force_gemm(Gemm::Auto);
+        force_few(0);
+        force_gemv_rows(0);
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn force_guard() -> ForceGuard {
+    static FORCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ForceGuard(FORCE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU with int8 tensor cores"]
 fn cuda_matches_the_cpu() {
+    let _force = force_guard();
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
@@ -522,9 +543,13 @@ fn few_route_by_rows() {
     assert_eq!(few_route(&[8200], 9, 48, 0), None);
     assert_eq!(few_route(&[4096, 24], 9, 48, 0), None);
     assert_eq!(few_route(&[], 9, 48, 0), None);
-    // The GEMV's tokens always; on the CPU (no tensor cores) only those.
+    // The GEMV's tokens always; past them where the GEMMs run (none on the CPU, whatever GPU
+    // the host has: the route itself takes these weights).
     assert!(takes_many(GEMV_MAX_N, &[24, 8]));
-    assert!(!takes_many(GEMV_MAX_N + 1, &[8192, 4096]));
+    assert_eq!(
+        takes_many(GEMV_MAX_N + 1, &[8192, 4096]),
+        takes_gemm(GEMV_MAX_N + 1)
+    );
 }
 
 /// Several weights of one input in one W8A8 node (the register-fed GEMM's, #1394): each result
@@ -588,6 +613,7 @@ fn many_weights_w8a8_match_one_each() {
 #[test]
 #[ignore = "needs a GPU with int8 tensor cores"]
 fn cuda_few_matches_the_cpu() {
+    let _force = force_guard();
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
@@ -607,6 +633,8 @@ fn cuda_few_matches_the_cpu() {
         (2048, &[8192, 4096], 13),
         (2048, &[4096, 512, 512], 10),
         (2048, &[1024, 512], 20),
+        // 12 tiles: four warps splitting k on any GPU of 4+ SMs.
+        (2048, &[128, 64], 20),
     ] {
         let mut r = Rng(k as u64 * 17 + ms[0] as u64 * 5 + n as u64);
         let data: Vec<_> = ms
@@ -653,8 +681,10 @@ fn cuda_few_matches_the_cpu() {
             ys.iter().flat_map(|y| y.to_f32()).collect::<Vec<f32>>()
         };
         let c = run(&mut cpu);
+        // Several weights in one node always take the automatic route (one warp a tile, or four
+        // splitting k), so they run once; one weight runs every forced split and the skinny GEMM.
         for f in [0u8, 1, 2, 4, FEW_OFF] {
-            if f == FEW_OFF && ms.len() > 1 {
+            if f != 0 && ms.len() > 1 {
                 continue;
             }
             force_few(f);

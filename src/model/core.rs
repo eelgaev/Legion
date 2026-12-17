@@ -2088,9 +2088,12 @@ impl Model {
     }
 
     /// The rows per sequence set by [`Self::set_draft_conv`], once the head drafts over a copy
-    /// of picked rows with their ids' table (0 otherwise).
+    /// of picked rows with their ids' table (0 otherwise). Also 0 where the whole output head
+    /// is int8 rows with a separate scale (an FP8 `lm_head` as `I8` + `output.scale`): ggml's
+    /// `get_rows` reads no `I8` rows, and those rows would lack their scale.
     pub(crate) fn draft_conv(&self) -> usize {
-        if self.draft_head_ids_f32().is_some() {
+        let head_rows = self.w("output.weight").is_ok_and(|w| w.ty() != types::I8);
+        if self.draft_head_ids_f32().is_some() && head_rows {
             self.draft_conv
         } else {
             0
