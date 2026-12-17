@@ -11198,15 +11198,27 @@ impl Worker {
             stats.spec_mean_k = mean;
         }
 
-        // Finished sequences leave; the last decode slot fills each hole.
+        // Finished sequences leave; the last decode slot fills each hole. Without per-slot
+        // states nothing moves with a sequence, so the others keep their order instead (#1361):
+        // a step's graph lists its sequences' KV slots in batch order, and a hole filled from
+        // the end gave the shrinking batch an order no earlier burst had, and new graphs.
+        let keep_order = self.stateless();
         for (&i, &state_at) in done.iter().zip(&done_at).rev() {
-            let mut seq = decoding.swap_remove(i);
+            let mut seq = if keep_order {
+                decoding.remove(i)
+            } else {
+                decoding.swap_remove(i)
+            };
             self.log_done(&seq);
             if let Some(state_at) = state_at {
                 self.save_end(&seq, state_at, &mut copies);
             }
             self.release(&mut seq);
-            if i < decoding.len() {
+            if keep_order {
+                for (j, s) in decoding.iter_mut().enumerate().skip(i) {
+                    s.slot = base + j;
+                }
+            } else if i < decoding.len() {
                 copies.push((Pool::Seq, base + decoding.len(), Pool::Seq, base + i));
                 decoding[i].slot = base + i;
             }

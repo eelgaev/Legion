@@ -584,6 +584,22 @@ impl Backend {
         }
     }
 
+    /// With `--meta-co-init` on a meta backend: `kept` was just built and allocated here, with
+    /// nothing run since, so its allocation filed all its per-device tensors
+    /// ([`super::co_init::State::filed`]): made ready next, it runs as it is instead of being
+    /// initialized a second time. A new graph id, as an initialization gives it. Host
+    /// bookkeeping only: the same tensors as that initialization would make.
+    pub fn kept_filed(&self, kept: &super::KeptGraph) {
+        if !(super::co_init::on() && self.is_meta()) {
+            return;
+        }
+        // SAFETY: a live kept graph, just built: it has never run.
+        unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
+        self.kept_state()
+            .co
+            .filed(kept.serial(), kept.resident_buffers());
+    }
+
     fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
         self.ready_kept(kept)
     }
@@ -601,6 +617,7 @@ impl Backend {
         }
         if super::co_init::on() {
             if self.kept_state().co.valid(kept.serial()) {
+                self.kept_state().co.ready_filed(kept.serial());
                 return Ok(());
             }
             let t = std::time::Instant::now();

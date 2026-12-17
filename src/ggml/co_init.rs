@@ -159,6 +159,9 @@ pub(crate) struct State {
     /// A solo graph initialized alone whose companions wait for its launch
     /// ([`co_init_behind`]).
     behind: Option<u64>,
+    /// The kept graph built last, its tensors filed by its allocation ([`Self::filed`]) and
+    /// not made ready since.
+    fresh: Option<u64>,
     next: u64,
 }
 
@@ -193,6 +196,27 @@ impl State {
                 Some(e) => e.1 = m.container,
                 None => rec.push((b, m.container)),
             }
+        }
+    }
+
+    /// Kept graph `serial` was just built: allocating it initialized every one of its tensors
+    /// in its `resident` buffers' current containers (switching those a rebuild ran over), as
+    /// a first [`co_init`] would again (#1361: ~5 ms of host time per new graph, the GPUs
+    /// idle). So it is filed now, as initialized there.
+    pub(crate) fn filed(&mut self, serial: u64, resident: &[usize]) {
+        self.known.insert(serial);
+        self.init(serial, resident);
+        self.fresh = Some(serial);
+    }
+
+    /// Kept graph `serial` is made ready and still valid: if it is the one just built
+    /// ([`Self::filed`]), what its first [`co_init`] did besides initializing it: a prompt
+    /// step's graph has the companions its allocation dropped initialized behind its launch
+    /// ([`co_init_behind`]); another graph ends such a wait.
+    pub(crate) fn ready_filed(&mut self, serial: u64) {
+        if self.fresh == Some(serial) {
+            self.fresh = None;
+            self.behind = self.solo.contains(&serial).then_some(serial);
         }
     }
 
@@ -252,6 +276,9 @@ impl State {
         self.solo.remove(&serial);
         if self.behind == Some(serial) {
             self.behind = None;
+        }
+        if self.fresh == Some(serial) {
+            self.fresh = None;
         }
         self.recent.retain(|&s| s != serial);
     }
@@ -318,6 +345,9 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
     unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
     let known = !state.known.insert(kept.serial());
     state.init(kept.serial(), &redone);
+    if state.fresh == Some(kept.serial()) {
+        state.fresh = None;
+    }
     // A prompt step's graph: the others once it is launched.
     if state.solo.contains(&kept.serial()) {
         state.behind = Some(kept.serial());

@@ -227,3 +227,40 @@ fn forgetting_a_solo_graph_drops_its_wait() {
     assert!(!s.behind(PROMPT));
     assert!(!s.solo.contains(&PROMPT));
 }
+
+#[test]
+fn a_graph_filed_by_its_allocation_is_valid_and_switches_as_an_initialization() {
+    let mut s = State::default();
+    s.init(VERIFY, resident(VERIFY));
+    s.init(TAKE_IN, resident(TAKE_IN));
+    s.computed(Some((VERIFY, used(VERIFY))));
+    // Built after that rebuild: its allocation switched the pool's container.
+    s.filed(DRAFT, resident(DRAFT));
+    assert!(s.valid(DRAFT));
+    assert!(s.known.contains(&DRAFT));
+    assert!(!s.valid(VERIFY));
+    assert!(!s.valid(TAKE_IN));
+    // A compute before it is made ready: it is not valid any more.
+    s.computed(Some((VERIFY, used(VERIFY))));
+    s.init(VERIFY, resident(VERIFY));
+    assert!(!s.valid(DRAFT));
+}
+
+#[test]
+fn a_filed_prompt_graph_waits_for_its_companions_behind_its_launch() {
+    const PROMPT: u64 = 6;
+    let mut s = State::default();
+    s.solo(PROMPT);
+    s.filed(PROMPT, resident(VERIFY));
+    s.ready_filed(PROMPT);
+    assert!(s.behind(PROMPT));
+    // Made ready again later: no new wait.
+    s.behind = None;
+    s.ready_filed(PROMPT);
+    assert!(!s.behind(PROMPT));
+    // Another graph filed and made ready ends a wait, as its first initialization did.
+    s.behind = Some(PROMPT);
+    s.filed(DRAFT, resident(DRAFT));
+    s.ready_filed(DRAFT);
+    assert_eq!(s.behind, None);
+}

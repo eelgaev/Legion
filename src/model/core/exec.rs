@@ -4725,6 +4725,9 @@ impl Executor {
         let kind = shape_diff::step_kind(shape, verify_kept::is_verify(shape));
         crate::ggml::stage_graph::stats::note_build(kind, s, || note.unwrap_or_default());
         Self::count_bytes(&mut self.weight_addrs, &self.model, &mut kept);
+        // Its allocation initialized its per-device tensors on a meta backend: not again when
+        // it is made ready (#1361).
+        self.stages[s].backend.kept_filed(&kept);
         let kept = (shape.to_vec(), kept);
         let stage = &mut self.stages[s];
         if decode {
