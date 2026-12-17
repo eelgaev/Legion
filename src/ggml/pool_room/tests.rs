@@ -19,6 +19,13 @@ fn a_graph_exactly_filling_the_pool_and_the_free_memory_fits() {
 }
 
 #[test]
+fn the_pools_mapped_granules_count() {
+    // 1 MiB taken maps a 2 MiB granule: 1.5 MiB more fits with nothing free.
+    assert!(fits(3 * MIB / 2, MIB, 0));
+    assert!(!fits(2 * MIB + 1, MIB, 0));
+}
+
+#[test]
 fn a_graph_past_the_pool_and_the_free_memory_is_refused() {
     // The #1400 case: a 32K-token prompt's chunk on the last GPU, its compute buffers having
     // left 13 MiB free.
