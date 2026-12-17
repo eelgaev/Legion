@@ -684,8 +684,11 @@ const DECODE_KEPT: usize = 2;
 
 /// Graphs of each kind a stage on a meta backend keeps, all in one shared buffer: the shapes
 /// a batch alternates between (the gather budget's split steps, verify rows as the draft depth
-/// changes, spans crossing a padding boundary).
-const META_KEPT: usize = 6;
+/// changes, spans crossing a padding boundary). One buffer per kind, so more graphs cost host
+/// memory only: 16 holds what 4 sequences drafting together go through (#1361: verify rows
+/// 2-4 at a few span paddings, their decode steps, the prompt steps that share the kind, and
+/// the shapes as the sequences finish one by one), where 6 rebuilt most of them every burst.
+const META_KEPT: usize = 16;
 
 /// Fewest sequences of a decode or verify batch that several stages split into micro-batches.
 const MIN_SPLIT_SEQS: usize = 2;

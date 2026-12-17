@@ -9114,9 +9114,17 @@ impl Worker {
                 0
             },
             if slots {
-                self.free_kv_slots
-                    .pop()
-                    .expect("a free KV slot per admitted sequence")
+                // The lowest free slot too: a step's graph reads its sequences' slots in place,
+                // so their slots are part of its shape (#1361). Freed slots taken last-in
+                // first-out gave every burst of requests a new order of slots and with it new
+                // verify, draft and decode graphs on a meta device (~20 ms of host time each,
+                // the GPUs idle); lowest first, a burst finds the slots, and the graphs, of
+                // the one before. Where a sequence's keys live never changes its outputs.
+                let i = (0..self.free_kv_slots.len())
+                    .min_by_key(|&i| self.free_kv_slots[i])
+                    .expect("a free KV slot per admitted sequence");
+                // In order: the backing's trims take the least recently freed first.
+                self.free_kv_slots.remove(i)
             } else {
                 0
             },
