@@ -115,10 +115,11 @@ CMAKE_CUDA_ARCHITECTURES="120;121" cargo build --release --features cuda
   (`--tu-mmq-ggml` keeps ggml's MMQ). `--tu-attn-ffma` runs prompt attention on FP32 FMAs
   instead of the WMMA kernel (3.3x faster attention there, an 8K-token Qwen3.5-4B prompt
   15.3 -> 10.7 s; not the default's bits, so opt-in).
-- Quantized KV caches (q8_0, q4_0) take the gather path, as on the V100: the paged prompt kernels
-  read them on compute capability 8.0+ only. `--paged-quant-decode` reads them in place for decode
-  steps (a GTX 1660 Ti, Qwen3.5-4B, q8_0: 40.4 -> 62.1 tok/s at an 8K context; not the default's
-  bits, so opt-in).
+- Quantized KV caches (q8_0, q4_0) take the gather path by default, as on the V100: each step
+  copies the cache to F16 first, so its scratch grows with the context. `--paged-quant-prefill`
+  reads them in place for prompt steps (#468) and `--paged-quant-decode` for decode steps (a GTX
+  1660 Ti, Qwen3.5-4B, q8_0: 40.4 -> 62.1 tok/s at an 8K context); both are opt-in, since their
+  bits differ from the default's.
 
 ```sh
 CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
@@ -126,6 +127,39 @@ CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
 GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURES=75 \
   cargo build --release --features cuda
 ```
+
+## Older x86 host CPUs (no AVX2)
+
+The GPU does the model's work, but the host CPU still runs Legion and ggml's CPU code (tokenizer,
+sampling, the CPU reference paths, host-side experts). By default the build is tuned for the machine
+that builds it (`GGML_NATIVE=ON`), and a binary built with `GGML_NATIVE=OFF` still assumes AVX2, FMA
+and BMI2, which CPUs before Haswell (2013) do not have. Such a binary stops at start with "illegal
+instruction".
+
+Check what the target CPU has:
+
+```sh
+grep -o -w 'avx2\|fma\|bmi2\|f16c\|avx' /proc/cpuinfo | sort -u
+```
+
+| Target CPU | What to set |
+|---|---|
+| Haswell (2013) or newer, AMD Zen | nothing extra; `GGML_NATIVE=OFF` only when building on another machine |
+| Ivy Bridge (AVX + F16C, no AVX2/FMA/BMI2) | `GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| Sandy Bridge (AVX, no F16C) | the Ivy Bridge line plus `GGML_F16C=OFF` |
+| Older (SSE4.2 only, e.g. Nehalem) | the Sandy Bridge line plus `GGML_AVX=OFF` |
+
+Build it on the old machine itself, or on a faster one and copy the binary over (same OS and glibc
+or older on the build machine, and the target's GPU architecture in `CMAKE_CUDA_ARCHITECTURES`).
+For example, a GTX 1660 Ti in an Ivy Bridge box, built on another PC:
+
+```sh
+GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURES=75 \
+  cargo build --release --features cuda
+```
+
+Without AVX2 the CPU paths are slower, which matters only for work the CPU does itself (host-side
+experts, CPU-only runs); GPU speed is the same.
 
 ## Hopper (H100, H200, GH200: sm_90a), not run on hardware yet
 
