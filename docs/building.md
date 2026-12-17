@@ -31,7 +31,7 @@ Extra arguments go to `cargo build`. Variables you export beforehand override th
 |---|---|
 | `CMAKE_CUDA_ARCHITECTURES` | GPU architectures to compile for (e.g. `70`, `120` or `121`; a `12x` gets its `a` suffix automatically). Always set it explicitly: without it ggml uses `native`, which needs a visible GPU at build time, or falls back to a long list of architectures. |
 | `GGML_NATIVE` | `ON` (default) tunes the CPU backend for the build machine. Set `OFF` for binaries that must run on other CPUs. |
-| `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`, `GGML_FMA`, `GGML_F16C`, `GGML_BMI2`, `GGML_AVX_VNNI`, `GGML_AVX512` | ggml's x86 instruction sets, passed through when set (`ON`/`OFF`). With `GGML_NATIVE=OFF` ggml turns AVX2, FMA and BMI2 on by default; an AVX-only CPU (Sandy/Ivy Bridge) needs `GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF`. |
+| `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`, `GGML_FMA`, `GGML_F16C`, `GGML_BMI2`, `GGML_AVX_VNNI`, `GGML_AVX512`, `GGML_AVX512_VBMI`, `GGML_AVX512_VNNI`, `GGML_AVX512_BF16` | ggml's x86 instruction sets, passed through when set (`ON`/`OFF`). With `GGML_NATIVE=OFF` ggml turns AVX2, FMA and BMI2 on by default; per x86-64 level see [Building for a given x86 CPU](#building-for-a-given-x86-cpu). |
 | `CC`, `CXX` | C and C++ compiler for ggml. |
 | `CUDAHOSTCXX` | Host compiler nvcc uses (cmake `CMAKE_CUDA_HOST_COMPILER`). Must be compatible with the CUDA version. |
 | `CUDA_PATH` / `CUDA_HOME` | CUDA toolkit root used for linking (default `/opt/cuda`). The `lib64`, `lib` and `targets/{x86_64,sbsa,ppc64le}-linux/lib` directories are searched. |
@@ -123,43 +123,67 @@ CMAKE_CUDA_ARCHITECTURES="120;121" cargo build --release --features cuda
 
 ```sh
 CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
-# a binary for an AVX-only host CPU (Ivy Bridge; on Sandy Bridge, which has no F16C, add GGML_F16C=OFF):
+# for an Ivy Bridge host CPU (other x86 levels: "Building for a given x86 CPU" below):
 GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURES=75 \
   cargo build --release --features cuda
 ```
 
-## Older x86 host CPUs (no AVX2)
+## Building for a given x86 CPU
 
 The GPU does the model's work, but the host CPU still runs Legion and ggml's CPU code (tokenizer,
 sampling, the CPU reference paths, host-side experts). By default the build is tuned for the machine
-that builds it (`GGML_NATIVE=ON`), and a binary built with `GGML_NATIVE=OFF` still assumes AVX2, FMA
-and BMI2, which CPUs before Haswell (2013) do not have. Such a binary stops at start with "illegal
-instruction".
+that builds it (`GGML_NATIVE=ON`). To build a binary for another machine, set `GGML_NATIVE=OFF` and
+pick the instruction sets the target has. With `GGML_NATIVE=OFF` alone ggml assumes x86-64-v3 (AVX2,
+FMA, BMI2, F16C); a CPU without them stops at start with "illegal instruction".
 
-Check what the target CPU has:
-
-```sh
-grep -o -w 'avx2\|fma\|bmi2\|f16c\|avx' /proc/cpuinfo | sort -u
-```
-
-| Target CPU | What to set |
-|---|---|
-| Haswell (2013) or newer, AMD Zen | nothing extra; `GGML_NATIVE=OFF` only when building on another machine |
-| Ivy Bridge (AVX + F16C, no AVX2/FMA/BMI2) | `GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
-| Sandy Bridge (AVX, no F16C) | the Ivy Bridge line plus `GGML_F16C=OFF` |
-| Older (SSE4.2 only, e.g. Nehalem) | the Sandy Bridge line plus `GGML_AVX=OFF` |
-
-Build it on the old machine itself, or on a faster one and copy the binary over (same OS and glibc
-or older on the build machine, and the target's GPU architecture in `CMAKE_CUDA_ARCHITECTURES`).
-For example, a GTX 1660 Ti in an Ivy Bridge box, built on another PC:
+Check which level the target supports (glibc 2.33 or newer):
 
 ```sh
-GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURES=75 \
-  cargo build --release --features cuda
+/lib64/ld-linux-x86-64.so.2 --help | grep supported
+# or the flags themselves:
+grep -o -w 'avx512vbmi\|avx512_vnni\|avx512_bf16\|avx512f\|avx2\|fma\|bmi2\|f16c\|avx\|sse4_2' /proc/cpuinfo | sort -u
 ```
 
-Without AVX2 the CPU paths are slower, which matters only for work the CPU does itself (host-side
-experts, CPU-only runs); GPU speed is the same.
+| Target | CPUs | Environment for `cargo build` |
+|---|---|---|
+| x86-64 (v1, SSE2) | any 64-bit x86 | `GGML_NATIVE=OFF GGML_SSE42=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| x86-64-v2 (SSE4.2, POPCNT) | Nehalem (2008), AMD Bulldozer and newer | `GGML_NATIVE=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| v2 + AVX | Sandy Bridge | `GGML_NATIVE=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| v2 + AVX + F16C | Ivy Bridge | `GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| x86-64-v3 (AVX2, FMA, BMI2, F16C) | Haswell (2013), AMD Zen 1 and newer | `GGML_NATIVE=OFF` |
+| x86-64-v4 (AVX-512 F/CD/VL/DQ/BW) | Skylake-SP/X, Ice Lake, Sapphire Rapids, AMD Zen 4 and newer | `GGML_NATIVE=OFF GGML_AVX512=ON` |
+| znver4 (v4 + AVX-512 VBMI, VNNI, BF16) | AMD Zen 4, Zen 5 (also Intel Sapphire Rapids and newer) | `GGML_NATIVE=OFF GGML_AVX512=ON GGML_AVX512_VBMI=ON GGML_AVX512_VNNI=ON GGML_AVX512_BF16=ON` |
+
+The znver4 line is the same instruction-set list as ggml's own `zen4` CPU variant. Add the target's
+GPU in `CMAKE_CUDA_ARCHITECTURES` as usual. Build on the target itself, or on another machine and copy
+the binary over (the build machine's glibc must be the same or older than the target's).
+
+```sh
+# x86-64 (v1): runs on any 64-bit x86
+GGML_NATIVE=OFF GGML_SSE42=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF \
+  CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
+
+# x86-64-v2
+GGML_NATIVE=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF \
+  CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
+
+# Ivy Bridge (v2 + AVX + F16C), e.g. a GTX 1660 Ti in an Ivy Bridge box
+GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF \
+  CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
+
+# x86-64-v3
+GGML_NATIVE=OFF CMAKE_CUDA_ARCHITECTURES=89 cargo build --release --features cuda
+
+# x86-64-v4
+GGML_NATIVE=OFF GGML_AVX512=ON CMAKE_CUDA_ARCHITECTURES=89 cargo build --release --features cuda
+
+# znver4 (Zen 4 / Zen 5)
+GGML_NATIVE=OFF GGML_AVX512=ON GGML_AVX512_VBMI=ON GGML_AVX512_VNNI=ON GGML_AVX512_BF16=ON \
+  CMAKE_CUDA_ARCHITECTURES=120 cargo build --release --features cuda
+```
+
+A lower level runs on every newer CPU. The level only changes the speed of work the CPU does
+itself (host-side experts, CPU-only runs); GPU speed is the same.
 
 ## Hopper (H100, H200, GH200: sm_90a), not run on hardware yet
 
