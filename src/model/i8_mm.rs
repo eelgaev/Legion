@@ -220,7 +220,7 @@ fn rows_in_place(x: Tensor<'_>) -> bool {
         && nb[1] % 16 == 0
         && offs % 16 == 0
         && (n2 == 1 || nb[2] == nb[1] * n1 as usize)
-        && (x.ne()[3] == 1 || nb[3] == nb[2] * n2 as usize)
+        && (x.ne()[3] == 1 || nb[3] == nb[1] * n1 as usize * n2 as usize)
 }
 
 /// `x` as F32 rows the kernels read: contiguous after its first dimension, rows 16-byte
@@ -356,6 +356,20 @@ pub struct Rows {
     pub stride: i64,
 }
 
+/// The last element of its operand [`Rows`] `r` addresses for `n` tokens of `k` values:
+/// token `t`'s value `i` is at `t·ld + (i / run)·stride + i % run`. The largest is the last
+/// token's at `k - 1`, or (a stride below the run) at the end of the run before the last.
+pub fn rows_last(r: Rows, k: i64, n: i64) -> i64 {
+    let at = |i: i64| (i / r.run) * r.stride + i % r.run;
+    let last_run = (k - 1) / r.run * r.run;
+    let inner = if last_run > 0 {
+        at(k - 1).max(at(last_run - 1))
+    } else {
+        at(k - 1)
+    };
+    (n - 1) * r.ld + inner
+}
+
 /// Most values a token [`gate_quantize`] takes (its CTA holds them in 48 KiB of shared memory).
 pub const GATE_MAX_K: i64 = 12 * 1024;
 
@@ -383,6 +397,15 @@ pub fn gate_quantize<'a>(
             "i8_gate: rows {r:?}"
         );
     }
+    // Every value the rows address lies in its operand: inside the floats its shape and
+    // strides span (`ggml_nbytes`, which covers a strided view of heads too).
+    for (t, r) in [(x, xr), (g, gr)] {
+        let floats = (t.nbytes() / 4) as i64;
+        assert!(
+            n > 0 && rows_last(r, k, n) < floats,
+            "i8_gate: rows {r:?} of {k} x {n} past {floats} values"
+        );
+    }
     let (_, total) = layout(k, n);
     let params = [k, n, xr.ld, xr.run, xr.stride, gr.ld, gr.run, gr.stride]
         .map(|v| i32::try_from(v).expect("i8_gate: a parameter past i32"));
@@ -405,6 +428,12 @@ pub fn mul_mat_xq<'a>(
     n: i64,
 ) -> Tensor<'a> {
     let m = w.ne()[1];
+    assert!(
+        xq.ty() == types::I8 && xq.elements() == layout(w.ne()[0], n).1,
+        "i8_mm: {} packed bytes for {n} tokens of {} values",
+        xq.elements(),
+        w.ne()[0]
+    );
     ctx.external_with(&I8_MM, types::F32, [m, n, 1, 1], &[w, scale, xq], &[MODE_Q])
 }
 
