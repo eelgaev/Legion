@@ -16,6 +16,21 @@
 
 #include <cstdint>
 
+extern "C" {
+
+// tlb_touch's runs of pages (#1378, src/model/core/tlb_warm.rs): run r is `count[r]` pages of
+// 1 << `shift` bytes from device address `first[r]` (page aligned).
+constexpr int LEGION_TLB_RUNS = 48;
+
+struct legion_tlb_touch {
+    uint64_t first[LEGION_TLB_RUNS];
+    uint32_t count[LEGION_TLB_RUNS];
+    int32_t  runs;
+    int32_t  shift;
+};
+
+}  // extern "C"
+
 namespace {
 
 __device__ __forceinline__ void l2_prefetch_issue(const char * p, int64_t bytes, int32_t chunk) {
@@ -91,8 +106,39 @@ __global__ void __launch_bounds__(32) l2_prefetch(const char * p, int64_t bytes,
 #endif
 }
 
+// #1378: one 4-byte load from each page of the runs (one page a thread), so the GPU's address
+// translation for them is in place before the matmuls that stream them. A decode step deep in
+// a long context gathers K/V from thousands of pages in each sparse-attention layer, which
+// pushes the weights' translations out; the weight reads after it then pay a page walk at
+// every new page, one after another. Here the walks run at once, during the kernel ahead (a
+// programmatic dependent launch: the loads go out first, the wait for the kernel ahead after).
+// The loaded values are only consumed by an empty asm: nothing is written.
+__global__ void __launch_bounds__(128) tlb_touch(legion_tlb_touch p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (int r = 0; r < p.runs; ++r) {
+        if (i < (int64_t) p.count[r]) {
+            const char * a = (const char *) (p.first[r] + ((uint64_t) i << p.shift));
+            uint32_t     v;
+            asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(a));
+            asm volatile("" ::"r"(v));
+            break;
+        }
+        i -= p.count[r];
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#else
+    (void) p;
+    __trap();
+#endif
+}
+
 }  // namespace
 
 extern "C" const void * const legion_l2_prefetch_kernels[1] = {
     reinterpret_cast<const void *>(&l2_prefetch),
+};
+
+extern "C" const void * const legion_tlb_touch_kernels[1] = {
+    reinterpret_cast<const void *>(&tlb_touch),
 };

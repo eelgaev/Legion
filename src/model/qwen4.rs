@@ -1837,7 +1837,9 @@ impl Model {
             let mut attn = if hp.is_recurrent(il) {
                 self.delta_net(pass, il, h)?
             } else {
-                self.attention(pass, il, h)?
+                let a = self.attention(pass, il, h)?;
+                self.tlb_warm(pass, il, a);
+                a
             };
             if il + 1 == hp.n_layer
                 && !capture
@@ -2465,6 +2467,40 @@ fn ngram_rows(
 }
 
 impl Model {
+    /// `--decode-tlb-warm N` (#1378): after sparse-attention layer `il`'s output `after` in a
+    /// small step, nodes that touch every page of the weights the rest of layer `il` and the
+    /// next N layers read (the routed experts left out: a step reads 8 of 256), and the output
+    /// head's after the last layer ([`tlb_warm`]). Nothing for other layers and steps.
+    ///
+    /// [`tlb_warm`]: crate::model::core::tlb_warm
+    fn tlb_warm<'a>(&'a self, pass: &Pass<'a>, il: usize, after: Tensor<'a>) {
+        use crate::model::core::tlb_warm;
+        if !tlb_warm::takes(pass.n)
+            || pass.tap.on
+            || !self.qwen4().qsa.as_ref().is_some_and(|q| q.layer(il))
+        {
+            return;
+        }
+        let n_layer = self.hp.n_layer;
+        let last = (il + tlb_warm::layers()).min(n_layer - 1);
+        let runs = tlb_warm::site_runs((self as *const Self as usize, il), || {
+            let spans = self.weight_spans(|name| {
+                let layer = name
+                    .strip_prefix("blk.")
+                    .and_then(|r| r.split_once('.'))
+                    .and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest)));
+                match layer {
+                    Some((j, rest)) => (il..=last).contains(&j) && !rest.contains("_exps"),
+                    None => last + 1 == n_layer && name.starts_with("output"),
+                }
+            });
+            tlb_warm::page_runs(&spans, tlb_warm::shift())
+        });
+        for node in tlb_warm::warm(pass.ctx, after, &runs) {
+            pass.graph.borrow_mut().expand(node);
+        }
+    }
+
     /// For a sparse-attention layer: caches this step's raw indexer keys
     /// ([`Self::qsa_raw_keys`]) and returns every token's indexer query
     /// `[d, heads, n]`, normed and rotated. None for dense layers.

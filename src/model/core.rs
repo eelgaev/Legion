@@ -118,6 +118,7 @@ pub use mmvq_glu::set_mmvq_glu;
 pub(crate) mod state;
 #[cfg(test)]
 mod step_ops;
+pub mod tlb_warm;
 pub mod tp;
 pub(crate) mod tp_ep;
 pub mod traffic;
@@ -2500,6 +2501,19 @@ impl Model {
                     .flat_map(|r| r.tensors()),
             )
             .map(|t| t.raw() as usize)
+            .collect()
+    }
+
+    /// `(device address, bytes)` of the weight tensors in GPU memory (the model's and its joined
+    /// pairs') whose names `keep` takes ([`tlb_warm`]).
+    pub(crate) fn weight_spans(&self, keep: impl Fn(&str) -> bool) -> Vec<(u64, u64)> {
+        self.weights
+            .tensors()
+            .chain(self.joined().into_iter().flat_map(|j| j.tensors()))
+            .filter(|t| !t.is_host() && !t.is_meta() && keep(&t.name()))
+            // SAFETY: a live weight tensor.
+            .map(|t| (unsafe { (*t.raw()).data } as u64, t.nbytes() as u64))
+            .filter(|&(a, _)| a != 0)
             .collect()
     }
 

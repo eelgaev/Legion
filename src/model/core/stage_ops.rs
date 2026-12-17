@@ -86,6 +86,9 @@ pub(crate) const PURE: &[&str] = &[
     // norm joins.
     "l2_prefetch",
     "l2_join",
+    // One load a page of the next layers' weights after a sparse-attention layer (#1378,
+    // `--decode-tlb-warm`): one kernel over the node's fixed runs, writing nothing.
+    "tlb_warm",
     "side_join",
     "moe_tail",
     "moe_sum_gate",

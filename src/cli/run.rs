@@ -112,6 +112,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.paged_quant_prefill = m.paged_quant_prefill;
     cfg.glm_route_bias = m.glm_route_bias;
     cfg.qsa_topk_unfused = m.qsa_topk_unfused;
+    cfg.decode_tlb_warm = m.decode_tlb_warm;
     cfg.glm_prune = m.glm_prune()?;
     cfg.glm_loop = m.glm_loop;
     cfg.switches = m.switches.switches();

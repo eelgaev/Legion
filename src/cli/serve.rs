@@ -673,6 +673,13 @@ pub(super) struct ModelArgs {
     /// candidates the scores kernel keeps (the same picks). For comparisons.
     #[arg(long)]
     pub qsa_topk_unfused: bool,
+    /// qwen4exp decode and verify steps (up to 8 tokens) on a GB10: after each sparse-attention
+    /// layer, load one word from every 2 MiB page of the weights the next LAYERS layers read, so
+    /// their GPU address translations are in place before the matmuls stream them (deep in a
+    /// long context the attention's K/V gathers push them out). 0 (the default): off. Writes
+    /// nothing: the same output bits.
+    #[arg(long, default_value_t = 0, value_name = "LAYERS")]
+    pub decode_tlb_warm: usize,
     /// qwen4exp: the hyper-connection mixer's combine-and-norm through the generic kernel
     /// instead of the one holding the values in registers (sm_80+, and V100s; the same bits).
     /// For comparisons.
@@ -2580,6 +2587,7 @@ pub async fn run(
                 qsa_scores_ggml: e.model.qsa_scores_ggml,
                 qsa_topk_ggml: e.model.qsa_topk_ggml,
                 qsa_topk_unfused: e.model.qsa_topk_unfused,
+                decode_tlb_warm: e.model.decode_tlb_warm,
                 hc_post_norm_generic: e.model.hc_post_norm_generic,
                 keep_load_cache: e.model.keep_load_cache,
                 glm_route_bias: e.model.glm_route_bias,

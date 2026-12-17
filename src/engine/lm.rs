@@ -1826,6 +1826,9 @@ pub struct LmConfig {
     /// instead of the top-k from the candidates the scores kernel keeps (#1392; the same
     /// bits), for comparisons.
     pub qsa_topk_unfused: bool,
+    /// `--decode-tlb-warm`: layers of weights whose pages small steps touch after each
+    /// sparse-attention layer ([`crate::model::core::tlb_warm`]; 0: off).
+    pub decode_tlb_warm: usize,
     /// qwen4exp: the generic hc_post_norm kernel instead of the register one on sm_80+ and sm_70
     /// (the same bits), for comparisons.
     pub hc_post_norm_generic: bool,
@@ -2207,6 +2210,7 @@ impl LmConfig {
             qsa_scores_ggml: false,
             qsa_topk_ggml: false,
             qsa_topk_unfused: false,
+            decode_tlb_warm: 0,
             hc_post_norm_generic: false,
             keep_load_cache: false,
             glm_route_bias: 0.0,
@@ -4946,6 +4950,7 @@ impl LmEngine {
         crate::model::core::paged::set_m884_prefill(cfg.paged_prefill_m884);
         crate::model::qwen4::qsa_attn::set_ggml_paths(cfg.qsa_scores_ggml, cfg.qsa_topk_ggml);
         crate::model::qwen4::qsa_attn::set_score_top_k(!cfg.qsa_topk_unfused);
+        crate::model::core::tlb_warm::set_layers(cfg.decode_tlb_warm);
         crate::model::qwen4::set_generic_post_norm(cfg.hc_post_norm_generic);
         crate::model::glm5next::set_route_bias(cfg.glm_route_bias);
         crate::model::glm_dsa::set_loop_override(cfg.glm_loop);
