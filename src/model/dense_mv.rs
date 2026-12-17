@@ -664,12 +664,16 @@ pub fn mul_mat_w8<'a>(
     x: Tensor<'a>,
     act: Option<f32>,
 ) -> Tensor<'a> {
-    // The rows the op reads lie in its operands: `k` codes a row, one scale a row.
+    // The rows the op reads lie in its operands: `k` codes a row, one scale a row, F32 values
+    // of `x` contiguous along `k`.
     assert!(
         codes.ty() == types::I8
             && codes.is_contiguous()
             && codes.ne()[0] == x.ne()[0]
+            && x.ty() == types::F32
+            && x.nb()[0] == 4
             && scale.ty() == types::F32
+            && scale.is_contiguous()
             && scale.elements() as i64 >= codes.ne()[1],
         "dense_mv w8: codes {:?} / scale {:?} for x {:?}",
         codes.ne(),
