@@ -125,7 +125,7 @@ CMAKE_CUDA_ARCHITECTURES="120;121" cargo build --release --features cuda
 ```sh
 CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
 # for an Ivy Bridge host CPU (other x86 levels: "Building for a given x86 CPU" below):
-GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURES=75 \
+GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURES=75 \
   cargo build --release --features cuda
 ```
 
@@ -134,8 +134,8 @@ GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURE
 The GPU does the model's work, but the host CPU still runs Legion and ggml's CPU code (tokenizer,
 sampling, the CPU reference paths, host-side experts). By default the build is tuned for the machine
 that builds it (`GGML_NATIVE=ON`). To build a binary for another machine, set `GGML_NATIVE=OFF` and
-pick the instruction sets the target has. With `GGML_NATIVE=OFF` alone ggml assumes x86-64-v3 (AVX2,
-FMA, BMI2, F16C); a CPU without them stops at start with "illegal instruction".
+name the instruction sets the target has. A binary that uses one the CPU lacks stops at start with
+"illegal instruction".
 
 Check which level the target supports (glibc 2.33 or newer):
 
@@ -148,12 +148,12 @@ grep -o -w 'avx512vbmi\|avx512_vnni\|avx512_bf16\|avx512f\|avx2\|fma\|bmi2\|f16c
 | Target | CPUs | Environment for `cargo build` |
 |---|---|---|
 | x86-64 (v1, SSE2) | any 64-bit x86 | `GGML_NATIVE=OFF GGML_SSE42=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
-| x86-64-v2 (SSE4.2, POPCNT) | Nehalem (2008), AMD Bulldozer and newer | `GGML_NATIVE=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
-| v2 + AVX | Sandy Bridge | `GGML_NATIVE=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
-| v2 + AVX + F16C | Ivy Bridge | `GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
-| x86-64-v3 (AVX2, FMA, BMI2, F16C) | Haswell (2013), AMD Zen 1 and newer | `GGML_NATIVE=OFF` |
-| x86-64-v4 (AVX-512 F/CD/VL/DQ/BW) | Skylake-SP/X, Ice Lake, Sapphire Rapids, AMD Zen 4 and newer | `GGML_NATIVE=OFF GGML_AVX512=ON` |
-| znver4 (v4 + AVX-512 VBMI, VNNI, BF16) | AMD Zen 4, Zen 5 (also Intel Sapphire Rapids and newer) | `GGML_NATIVE=OFF GGML_AVX512=ON GGML_AVX512_VBMI=ON GGML_AVX512_VNNI=ON GGML_AVX512_BF16=ON` |
+| x86-64-v2 (SSE4.2, POPCNT) | Nehalem (2008), AMD Bulldozer and newer | `GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| v2 + AVX | Sandy Bridge | `GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| v2 + AVX + F16C | Ivy Bridge | `GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF` |
+| x86-64-v3 (AVX2, FMA, BMI2, F16C) | Haswell (2013), AMD Zen 1 and newer | `GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON` |
+| x86-64-v4 (AVX-512 F/CD/VL/DQ/BW) | Skylake-SP/X, Ice Lake, Sapphire Rapids, AMD Zen 4 and newer | `GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON GGML_AVX512=ON` |
+| znver4 (v4 + AVX-512 VBMI, VNNI, BF16) | AMD Zen 4, Zen 5 (also Intel Sapphire Rapids and newer) | `GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON GGML_AVX512=ON GGML_AVX512_VBMI=ON GGML_AVX512_VNNI=ON GGML_AVX512_BF16=ON` |
 
 The znver4 line is the same instruction-set list as ggml's own `zen4` CPU variant. Add the target's
 GPU in `CMAKE_CUDA_ARCHITECTURES` as usual.
@@ -164,10 +164,9 @@ Two things to watch:
   the switches of the previous build in its cache, and a switch you leave out of the next command
   keeps its old value. (`build.rs` resets the AVX-512 and AVX-VNNI switches to OFF when unset, but
   not the ones ggml turns on by default.)
-- With `SOURCE_DATE_EPOCH` set (reproducible-build environments), ggml turns SSE4.2, AVX, AVX2, FMA,
-  F16C and BMI2 off unless they are given, so name the ones you want `ON` explicitly there, e.g.
-  `GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON` for x86-64-v3. Build on the target itself, or on another machine and copy
-the binary over (the build machine's glibc must be the same or older than the target's).
+- Every line above names all of ggml's x86 switches on purpose: ggml's own defaults for them change
+  with `GGML_NATIVE` and with `SOURCE_DATE_EPOCH` (reproducible-build environments turn them off), so
+  a line that relies on defaults can build a different target than it says.
 
 ```sh
 # x86-64 (v1): runs on any 64-bit x86
@@ -175,21 +174,23 @@ GGML_NATIVE=OFF GGML_SSE42=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA
   CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
 
 # x86-64-v2
-GGML_NATIVE=OFF GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF \
+GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=OFF GGML_F16C=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF \
   CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
 
 # Ivy Bridge (v2 + AVX + F16C), e.g. a GTX 1660 Ti in an Ivy Bridge box
-GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF \
+GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF \
   CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
 
 # x86-64-v3
-GGML_NATIVE=OFF CMAKE_CUDA_ARCHITECTURES=89 cargo build --release --features cuda
+GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON \
+  CMAKE_CUDA_ARCHITECTURES=89 cargo build --release --features cuda
 
 # x86-64-v4
-GGML_NATIVE=OFF GGML_AVX512=ON CMAKE_CUDA_ARCHITECTURES=89 cargo build --release --features cuda
+GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON GGML_AVX512=ON \
+  CMAKE_CUDA_ARCHITECTURES=89 cargo build --release --features cuda
 
 # znver4 (Zen 4 / Zen 5)
-GGML_NATIVE=OFF GGML_AVX512=ON GGML_AVX512_VBMI=ON GGML_AVX512_VNNI=ON GGML_AVX512_BF16=ON \
+GGML_NATIVE=OFF GGML_SSE42=ON GGML_AVX=ON GGML_F16C=ON GGML_AVX2=ON GGML_FMA=ON GGML_BMI2=ON GGML_AVX512=ON GGML_AVX512_VBMI=ON GGML_AVX512_VNNI=ON GGML_AVX512_BF16=ON \
   CMAKE_CUDA_ARCHITECTURES=120 cargo build --release --features cuda
 ```
 
