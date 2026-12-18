@@ -19,7 +19,7 @@
     --accent-text: light-dark(#ffffff, #04210f);
     --amber: light-dark(#b5650a, #ffb23f);
     --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
-    --bar-glow: light-dark(rgb(29 122 66 / 0.45), rgb(124 255 138 / 0.55));
+    --bar-glow: light-dark(rgb(29 122 66 / 0.6), rgb(124 255 138 / 0.75));
     --amber-glow: light-dark(transparent, rgb(255 178 63 / 0.55));
     --bar-old: light-dark(#c9c6b7, #34443a);
     --code-bg: light-dark(#121a15, #060907);
@@ -428,7 +428,7 @@
        fixed column after it, so a 100% bar and a 50% bar are on one scale. */
     & .b { display: grid; grid-template-columns: minmax(0, 1fr) 10em; align-items: center; gap: 8px; font: 0.8rem var(--mono); }
     & .b i { display: block; height: 13px; border-radius: 3px; background: var(--bar-old); }
-    & .b.after i { background: var(--accent); box-shadow: 0 0 4px var(--bar-glow), 0 0 12px var(--bar-glow); }
+    & .b.after i { background: var(--accent); box-shadow: 0 0 6px var(--bar-glow), 0 0 18px var(--bar-glow); }
     & .b.after span { font-weight: 700; }
     & .b span { white-space: nowrap; }
   }
