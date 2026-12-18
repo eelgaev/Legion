@@ -291,6 +291,11 @@ ram --vision dynamic --max-running 16 --spec 0` on the same pack, the same clien
 With the command above: 3 chats 60.0-60.5 tok/s (Basalt 56.7-56.8), 4 users 142-143 (Basalt 103-104). Against the
 docs command (exact): first-token top-1 87.5%, mean KL 0.13; decode positions 100% / 0.021; tasks 89%
 vs 91% (100 questions). Without `--legion-router` the 32K row is a tie with Basalt (7,245-7,280 vs 7,225-7,284).
+Since #1402's TF32 router chain (on by default, cuBLAS's bits: the router's 4,096-token cells of a step in one
+launch, no concats) the command above without `--legion-router` keeps the exact router and gave, in three more
+sessions (2026-12-18, 8K / 32K / 123K): 7,309 / 7,351 / 6,965 against Basalt's 7,018 / 7,226 / 6,725; 7,351 / 7,293
+/ 6,944 against 7,084 / 7,303 / 6,781; 7,281 / 7,303 / 6,951 against 7,013 / 7,262 / 6,761. 8K and 123K win every
+time, 32K two of three (the third 0.1% behind).
 
 Against the safetensors checkpoint (#413's binary; 23 prompts, the first token's top 20 log-probabilities, then 64
 greedy tokens):

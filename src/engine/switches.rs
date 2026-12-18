@@ -170,6 +170,9 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// F32 MoE routers' prompt-step logits as one TF32 chain with cuBLAS's bits
+    /// ([`crate::model::core::set_router_tf32`]).
+    pub router_tf32: Option<bool>,
     /// Late n-gram rows' reads issued by the step's fill
     /// ([`crate::model::qwen4::set_ple_early_reads`]).
     pub ple_early_reads: Option<bool>,
@@ -781,6 +784,7 @@ impl Switches {
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        set(self.router_tf32, core::set_router_tf32);
         set(
             self.ple_early_reads,
             crate::model::qwen4::set_ple_early_reads,

@@ -325,6 +325,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/norm_add.cu")
         .file("src/cuda/router_mv.cu")
         .file("src/cuda/legion_router.cu")
+        .file("src/cuda/router_tf32.cu")
         .file("src/cuda/mvf_bf16.cu")
         .file("src/cuda/l2_prefetch.cu")
         .file("src/cuda/mmq_preq.cu")
