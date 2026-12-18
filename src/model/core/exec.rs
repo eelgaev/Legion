@@ -4002,7 +4002,11 @@ impl Executor {
                             && self.ple_ahead
                             && self.model.ple_rows_in_memory() =>
                     {
-                        prompt_ahead::ple_next_groups(&micros[0], &prompt_next_ids)
+                        prompt_ahead::ple_next_groups(
+                            &micros[0],
+                            &prompt_next_ids,
+                            self.parts(0).ple,
+                        )
                     }
                     _ => None,
                 };
