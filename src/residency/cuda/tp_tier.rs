@@ -983,6 +983,37 @@ pub fn tp_tier_reclaim(device: Option<usize>, bytes: usize) -> Result<usize, Str
     Ok(freed_most)
 }
 
+/// Room kept past a buffer [`tp_tier_make_room`] makes room for: the driver's rounding of
+/// the allocation and small allocations ggml makes beside it.
+const ROOM_SLACK: usize = 32 << 20;
+
+/// Whether the slots' shared VRAM holds chunks on some GPU (#1401): only then can a buffer
+/// find a GPU filled up to the reserve, so only then [`tp_tier_make_room`] is worth asking.
+pub fn tp_tier_lending() -> bool {
+    let list = LAZY.lock().unwrap();
+    lazy_devices(&list).into_iter().any(|dev| {
+        (device_tensors(&list, dev).iter())
+            .any(|&(p, t, _)| lazy_buffer(p).slots().vram_chunks(t) > 0)
+    })
+}
+
+/// Before a buffer of `bytes` is allocated on every GPU of the lazy buffers (a meta buffer:
+/// ggml-meta aborts when one of its devices cannot allocate, so a retry after the failure is
+/// too late): gives back the slots' shared VRAM ([`tp_tier_reclaim`]) on each GPU with less
+/// free than `bytes` and [`ROOM_SLACK`]. Returns the most bytes freed on one GPU.
+pub fn tp_tier_make_room(bytes: usize) -> Result<usize, String> {
+    let devices = lazy_devices(&LAZY.lock().unwrap());
+    let want = bytes.saturating_add(ROOM_SLACK);
+    let mut freed_most = 0;
+    for dev in devices {
+        let free = super::raw_free_vram(dev)?;
+        if free < want {
+            freed_most = freed_most.max(tp_tier_reclaim(Some(dev), want - free)?);
+        }
+    }
+    Ok(freed_most)
+}
+
 /// Zeroes the shared zero pieces of every lazy buffer again (#1401): the load's run of its
 /// biggest steps on fake inputs wrote rows past the slots' backed chunks, into them.
 pub fn tp_tier_rezero() -> Result<(), String> {

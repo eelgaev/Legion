@@ -510,6 +510,7 @@ impl Context {
         if slot.is_some() {
             return Err(GgmlError::GraphAlreadyAllocated);
         }
+        make_room(allocator.buft, graph, 0);
         let mut ok = allocator.alloc(graph);
         if !ok && reclaim_vram(graph_buffer_size(allocator.buft, graph)) {
             ok = allocator.alloc(graph);
@@ -546,6 +547,7 @@ impl Context {
         }
         let a = allocator.lock().unwrap_or_else(|e| e.into_inner());
         let before = a.buffer_size();
+        make_room(a.buft, graph, before);
         let mut ok = a.alloc(graph);
         if !ok && reclaim_vram(graph_buffer_size(a.buft, graph)) {
             ok = a.alloc(graph);
@@ -2539,6 +2541,31 @@ impl ComputeAllocator {
         }
         t.memset(0, t.nbytes(), 0);
         Ok(self)
+    }
+}
+
+/// Before `graph`'s compute buffer is allocated in `buft` (an allocator holding `have` bytes
+/// already): where tensor-parallel KV slots share VRAM, the shared VRAM is given back on each
+/// GPU that lacks room for it (#1401, `tp_tier_make_room`). A meta buffer cannot be retried
+/// after the failure ([`reclaim_vram`]): ggml-meta aborts when one of its devices cannot
+/// allocate. Without shared VRAM in use nothing is planned or checked.
+fn make_room(buft: BufferType, graph: &Graph<'_>, have: usize) {
+    #[cfg(feature = "cuda")]
+    {
+        use crate::residency::cuda::{tp_tier_lending, tp_tier_make_room};
+        if buft.is_host() || !tp_tier_lending() {
+            return;
+        }
+        let need = graph_buffer_size(buft, graph);
+        if need > have
+            && let Err(e) = tp_tier_make_room(need)
+        {
+            tracing::warn!(error = %e, need_mib = need >> 20, "KV slots: could not give shared VRAM back");
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (buft, graph, have);
     }
 }
 
