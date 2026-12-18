@@ -2364,10 +2364,13 @@ impl Model {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(&rows);
-        match ahead {
-            Some(values) => sink.f32(t, &values),
-            None => sink.f32(t, &self.gather_ple(&rows)),
-        }
+        let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
+        sink.f32(t, &values);
+        // The sinks copy the values before they return: the buffer is the next gather's.
+        self.ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(values);
     }
 
     /// Gathers the per-layer embedding rows of the next fill of `groups` (prompt groups of the
@@ -2388,6 +2391,15 @@ impl Model {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(rows, values);
+    }
+
+    /// Whether the n-gram rows come from memory (the weights' or the store's RAM tier), so a
+    /// one-GPU prompt step may gather the next step's while it computes (#1402). Not from the
+    /// SSD's direct reads: the next chunk's are being read ahead already
+    /// ([`Self::prefetch_ngram_next`]), and the step's fill waits for them late, beside its
+    /// first layers.
+    pub(crate) fn ple_rows_in_memory(&self) -> bool {
+        self.ngram.as_ref().is_none_or(|s| !s.reads_disk())
     }
 
     /// Fills so far that wrote rows gathered ahead ([`Self::gather_ple_ahead`]).
@@ -2433,7 +2445,12 @@ impl Model {
     /// Writes the per-layer embedding input `t` from the n-gram table's rows the fill left
     /// (see [`Self::fill_ple`]).
     pub(crate) fn write_ple(&self, t: Tensor<'_>, late: LateRows) {
-        t.set_f32(&self.gather_ple_from(late));
+        let values = self.gather_ple_from(late);
+        t.set_f32(&values);
+        self.ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(values);
     }
 
     /// The per-layer embedding input's values for the n-gram table's `rows` (see
@@ -2490,8 +2507,13 @@ impl Model {
             ),
         };
         // Big steps dequantize on several threads; with the weights' own memory they also wait
-        // on page faults at once.
-        let mut out = vec![0f32; rows.len() * dim];
+        // on page faults at once. Every value is written below: a big step's buffer is the one
+        // the last big gather used (`PleAhead::buffer`, #1402).
+        let mut out = self
+            .ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffer(rows.len() * dim);
         let threads = ple_gather_threads(rows.len(), self.ngram.is_some());
         let per = rows.len().div_ceil(threads).max(1);
         let fp8 = ple.fp8_scale;

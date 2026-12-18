@@ -10145,6 +10145,7 @@ impl Worker {
         }
         // A step of one prompt's chunk alone builds the next chunk's graph while it computes
         // (`--no-prompt-build-ahead` turns it off): that chunk, as long as this one or the rest.
+        let mut next_ids = Vec::new();
         let hint = match plan.chunks[..] {
             [(i, len)] if decoding.is_empty() => {
                 let s = &prefilling[i];
@@ -10159,6 +10160,8 @@ impl Worker {
                 };
                 let at_end = end + tokens == s.prompt.len();
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
+                // Its tokens too: their n-gram rows are gathered while this step computes.
+                next_ids.extend_from_slice(&s.prompt[end..end + tokens]);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: s.chunk_logits(tokens, end + tokens),
@@ -10167,6 +10170,7 @@ impl Worker {
             _ => None,
         };
         self.exec.set_prompt_next(hint);
+        self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
