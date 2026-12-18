@@ -7721,6 +7721,18 @@ impl LmEngine {
                 "prompt steps: a prompt's last part past the grid's cells runs alone: {why}"
             );
         }
+        // The first-cell cap is for n-gram rows read from the SSD; with the rows resident a
+        // prompt's first chunk takes a whole step, on the same grid cuts (#1375).
+        let first_cell =
+            grid::first_cell_kept(cfg.prompt_first_cell, exec.model().ple_rows_resident());
+        if first_cell != cfg.prompt_first_cell {
+            tracing::info!(
+                first_cell = cfg.prompt_first_cell,
+                "prompt steps: the n-gram rows are resident, a prompt's first chunk takes a \
+                 whole step (the same cuts on the grid, the same output)"
+            );
+            cfg.prompt_first_cell = first_cell;
+        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),

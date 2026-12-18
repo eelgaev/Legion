@@ -41,8 +41,8 @@ pub const BIG_STEP: usize = 16384;
 /// (`remote`). A prompt alone in its steps then gets the 4,096-token steps' bits (the grid,
 /// [`crate::model::core::router_cells`] for the routers' cuBLAS matmuls), and each step reads
 /// every routed expert once for up to four times the tokens. A prompt's first chunk takes one
-/// cell ([`first_take`]). Qwen4-35B-A3B NVFP4 on one GB10: prefill +2-3% at 32K / 123K for
-/// ~9 GiB more step buffers.
+/// cell ([`first_take`]) unless its n-gram rows are resident ([`first_cell_kept`]).
+/// Qwen4-35B-A3B NVFP4 on one GB10: prefill +2-3% at 32K / 123K for ~9 GiB more step buffers.
 pub(crate) fn big_steps_default(
     arch: Option<&str>,
     n_expert: i64,
@@ -66,6 +66,16 @@ pub(crate) fn first_take(take: usize, first_cell: usize, stepped: bool) -> usize
     } else {
         take
     }
+}
+
+/// The first-cell cap ([`first_take`]) a loaded model keeps: `first_cell`, or 0 (none) where
+/// its per-layer n-gram rows are resident (`rows_resident`: no such table, or the whole table
+/// in RAM, `--ngram-ram all`). The cap is there for rows read from the SSD, which the first
+/// step's fill waits for; resident rows are gathered while the step before computes, so a
+/// prompt's first chunk takes a whole step: an 8,253-token prompt runs as 8,192 + 61 instead
+/// of 4,096 + 4,096 + 61 (#1375). The cuts stay on the grid, so the bits are the same.
+pub(crate) fn first_cell_kept(first_cell: usize, rows_resident: bool) -> usize {
+    if rows_resident { 0 } else { first_cell }
 }
 
 /// A step's token budget (or prompt chunk) `tokens` under [`big_steps_default`]: a step shared
