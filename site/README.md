@@ -13,13 +13,18 @@ the web UI (`web/`): the same palette, mark and type, light and dark from the sy
 | `features.html` | What Legion does |
 | `models.html` | Supported models per machine: hand-written intros and run-command links, and a `<!-- readme-tables: <README ### heading> -->` marker where `publish.sh` puts that model's README tables |
 | `dashboard.html` | Screenshots of the live dashboard (`legion top`), one section per kind of machine |
-| `blog/index.html` | The list of posts; posts are `blog/YYYY-MM-DD-slug.html` |
+| `blog/index.html` | The list of posts and the tag bar, both filled at publish time |
+| `blog/YYYY-MM-DD-slug.md` | One post: a header and Markdown; `publish.sh` turns it into `blog/YYYY-MM-DD-slug.html` |
+| `blog/tags.txt` | The allowed tags (slug and display name); each gets a `blog/tag/<slug>.html` page |
+| `blog/_template.md` | A sample post (a draft, never published; the build checks it stays valid) |
 | `screens/*.html` | Dashboard captures as coloured text, shown in frames on `dashboard.html` |
 | `assets/style.css` | The one stylesheet |
 | `assets/local-time.js` | Shows each post's `<time>` in the reader's time zone (the only script, our own) |
 | `tools/ansi2html.py` | Turns a terminal capture into a `screens/` page (Python standard library only) |
 | `tools/contributors.py` | Fills the home page's contributors strip from the GitHub API at publish time (`gh api`, else the public REST API; bots skipped; on failure only the Contribute link stays) |
 | `tools/readme_tables.py` | Fills the Models page's markers from the README's per-machine tables (standard library only) |
+| `tools/blog.py` | Builds the blog from `blog/*.md` with its own Markdown renderer: the posts (in `tools/post_page.html`), both post lists, the tag pages, `blog/feed.xml` (Atom), and every check (standard library only) |
+| `tools/compare.py` | Compares generated pages with older HTML: element tree, text, chart bars, and screenshots pixel by pixel in a headless Chrome |
 
 The banner (`docs/legion.png`) and the icon (`web/legion.svg`) are not copied here: `publish.sh` adds them to
 `assets/` when it publishes.
@@ -61,16 +66,73 @@ branch > `gh-pages`, `/ (root)`**. The site is then at `https://eelgaev.github.i
 
 ## A new blog post
 
-1. Copy `blog/_template.html` to `blog/YYYY-MM-DD-slug.html` and write it. Charts are before/after bars: each bar's
-   `width` is its value over the chart's largest value.
-2. The title names the exact model and quant (e.g. "Qwen4-35B-A3B Q5_K_M: ..."). Both post lists (`blog/index.html`
-   and "From the blog" on `index.html`) are generated from each post's `<h1>`, `<time>` and `<meta name="description">`
-   by `tools/post_list.py`, which `publish.sh` runs; run `python3 tools/post_list.py .` to update the source pages too.
-3. Date and time: every post carries `<time datetime="YYYY-MM-DDTHH:MMZ">YYYY-MM-DD HH:MM UTC</time>`
-   in UTC, the time the post's pull request merges. `assets/local-time.js` shows it in the reader's own time zone;
-   without JavaScript the UTC text stays.
-4. Link the pull request(s) the post is about, like `<a href="https://github.com/eelgaev/Legion/pull/1">#1</a>`.
-5. Numbers come from measured runs (the README's tables, the run docs or a pull request), never estimates.
+1. Copy `blog/_template.md` to `blog/YYYY-MM-DD-slug.md` and write it. The header, between two `---` lines:
+
+   ```
+   ---
+   title: Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill, same output
+   time: 2026-12-18T21:31Z
+   description: One sentence for the post lists, the feed and link previews.
+   prs: 507
+   tags: dgx-spark, sm120, qwen4-35b-a3b
+   ---
+   ```
+
+   - `title`: names the exact model and quant (e.g. "Qwen4-35B-A3B Q5_K_M: ..."); the build stops on a title
+     with no known model, unless the header says `general: true`. `page-title:` (optional) gives the browser tab
+     and link previews a different, shorter title.
+   - `time`: UTC, the time the post's pull request merges. `assets/local-time.js` shows it in the reader's own
+     time zone; without JavaScript the UTC text stays.
+   - `prs`: the pull requests the post is about; each must be linked in the post. `prs: none` if there is none.
+   - `tags`: slugs from `blog/tags.txt` (machines, GPUs, models). A new tag goes into `tags.txt` first.
+   - optional: `draft: true` (left out of every page and the feed), `kind: release notes` (shown next to the
+     date), `old-chart-notes: true` (only the posts converted from HTML, whose charts predate the Hardware/CLI rule).
+2. The body is Markdown: the first paragraph is the lede; `##` to `####` headings, paragraphs, `-` and `1.`
+   lists (not nested), `[links](url)`, `**bold**`, `*italic*`, `` `code` ``, fenced code blocks, `|` tables, and
+   HTML blocks (a line starting with `<div`, `<p`, `<figure`, `<table`, ...; passed through as written, up to the
+   next blank line). `<`, `&` and `--flags` are escaped for you; `\*`, `\[`, `\<` write the character itself.
+   Anything else (block quotes, rules, nested lists, unknown inline HTML) stops the build with the line number.
+3. Charts are before/after bars in a ` ```chart ` block. The layout is fixed whatever the line order: title,
+   notes, legend, bars, then the Hardware and CLI lines under the bars:
+
+   ````
+   ```chart
+   title: GLM-5.3-Flash NVFP4, AC922 with 2 GPUs
+   note: Decode tok/s per sequence, temperature 0. Before = [#511](https://github.com/eelgaev/Legion/pull/511).
+   series: before | after
+   1 user | decode | 160.6 | 179.7 (+12%)
+   4 users | decode, per user | 90.2 | 107.3 (+19%)
+   hardware: IBM AC922, 2 x V100-SXM2 16GB
+   cli Legion: legion serve --model GLM-5.3-Flash-L5-NVFP4-test \
+     --device cuda --gpus 2 --max-seqs 8 --ctx-size 16384
+   ```
+   ````
+
+   A row is `label | small text | before | after`; the bar shows the cell as written, and its width is the
+   value (the cell's leading number) over the chart's largest value. `-` leaves a bar out. Every new chart needs
+   a `hardware:` line and one `cli <Engine>:` line per engine (continue a command with `\` at the line end;
+   `cli Legion, before and after:` adds words after the engine). For special cases: `max: N` (a fixed scale),
+   `max: row` (each row on its own scale), `widths: whole` (whole-percent widths), and `value @W` (a bar's width
+   given by hand).
+4. Numbers come from measured runs (the README's tables, the run docs or a pull request), never estimates.
+5. Check it: `site/publish.sh --check` builds the whole site into a temporary directory and runs every check
+   (header fields, tags, PR links, title, charts, Markdown, and no host names, IP addresses or local paths on any
+   page), then deletes it. `python3 site/tools/blog.py --render site/blog/<post>.md` prints one post's HTML. To
+   look at it, preview with `publish.sh --out` (above).
+
+The post pages, both post lists (`blog/index.html` and "From the blog" on `index.html`, newest first), the tag
+pages with their counts and `blog/feed.xml` are all generated at publish time; nothing generated is kept in this
+branch.
+
+The posts were hand-written HTML until 2026-12-18. `tools/compare-report.txt` records that every converted post
+renders pixel-identical to its old HTML (1280 and 390 px wide, light and dark) apart from the tag chips; rerun it
+with (needs a headless Chrome):
+
+```sh
+git archive <last-html-commit> site | tar -x -C /tmp/old      # 4154782e, the last hand-written version
+site/publish.sh --out /tmp/new
+python3 site/tools/compare.py /tmp/old/site /tmp/new --shots /tmp/shots --report site/tools/compare-report.txt
+```
 
 ## A new dashboard screenshot
 

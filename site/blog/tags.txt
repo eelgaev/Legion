@@ -1,0 +1,18 @@
+# Allowed blog tags: slug, then the display name. A post's tags: line uses the slugs.
+# Machines and GPUs
+dgx-spark       DGX Spark
+ac922           AC922
+v100            V100
+sm70            sm_70
+sm120           sm_12x
+ampere          Ampere
+turing          Turing
+rtx-4090        RTX 4090
+gtx-1660-ti     GTX 1660 Ti
+# Models
+gemma4          Gemma 4
+qwen3.8-flash-next  Qwen3.8-Flash-Next
+qwen4-35b-a3b   Qwen4-35B-A3B
+glm-5.3-flash   GLM-5.3-Flash
+fara1.5-4b      Fara1.5-4B
+muse            Muse

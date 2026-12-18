@@ -363,6 +363,23 @@
   .post-list li { max-width: none; }
   .post-meta { font: 0.8rem var(--mono); color: var(--muted); margin: 0 0 4px; }
 
+  /* Tags (tools/blog.py): chips on posts and cards, a bar with counts on the blog index and tag pages.
+     A card is one link, so its chips sit in the card's bottom padding as siblings, not inside it. */
+  a.tag { text-decoration: none; &:hover { color: var(--accent); border-color: var(--accent); } }
+  a.tag.on { background: var(--surface-2); }
+  /* Negative block margins: the chips do not make the post's date line taller. */
+  .post-tags .tag { margin: -4px 0; vertical-align: 1px; }
+  .post-list li { position: relative; }
+  .post-list .card.tagged { padding-bottom: 46px; }
+  .card-tags { position: absolute; left: 19px; right: 19px; bottom: 15px; margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 14px 0 0;
+    & .tag span { margin-left: 3px; opacity: 0.7; }
+  }
+
   article.post {
     max-width: 800px;
     margin: 0 auto;

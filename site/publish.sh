@@ -8,13 +8,15 @@
 #   site/publish.sh                 commit the site on top of gh-pages (or as its first commit) and push it
 #   site/publish.sh --no-push       make the commit only, and print it
 #   site/publish.sh --out DIR       only write the site to DIR, to preview it (python3 -m http.server -d DIR)
+#   site/publish.sh --check         build the whole site into a temporary directory and run every check
+#                                   (posts, tags, charts, privacy of every page), then delete it; no publish
 #   options: --remote NAME (default origin), --branch NAME (default gh-pages),
 #            --main REF (where README.md and the images come from; default: the remote's main, fetched)
 #
 # Each publish is one new commit on gh-pages whose tree is exactly the site, so it never needs a force push.
 set -euo pipefail
 
-remote=origin branch=gh-pages out="" push=1 main=""
+remote=origin branch=gh-pages out="" push=1 main="" check=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) out=$2; shift 2 ;;
@@ -22,7 +24,8 @@ while [ $# -gt 0 ]; do
         --branch) branch=$2; shift 2 ;;
         --main) main=$2; shift 2 ;;
         --no-push) push=0; shift ;;
-        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+        --check) check=1; shift ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "publish.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -49,14 +52,24 @@ stage() { # stage <dir>: the published tree
         while read -r f; do mkdir -p "$dir/$(dirname "$f")"; cp "$site/$f" "$dir/$f"; done
     # The Models page's benchmark tables come from the README's at publish time.
     python3 "$site/tools/readme_tables.py" "$from_main/README.md" "$site/models.html" > "$dir/models.html"
-    # Both post lists (blog/index.html, index.html) from the posts' <h1>, <time> and meta description.
-    python3 "$site/tools/post_list.py" "$dir"
+    # The blog from blog/*.md: the posts, both post lists, the tag pages and feed.xml (fails on any error).
+    python3 "$site/tools/blog.py" "$dir"
     # The home page's contributors strip, from the GitHub API (keeps only its Contribute link if that fails).
-    python3 "$site/tools/contributors.py" "$dir/index.html" || true
+    [ "$check" = 1 ] || python3 "$site/tools/contributors.py" "$dir/index.html" || true
     cp "$from_main/docs/legion.png" "$dir/assets/legion.png"
     cp "$from_main/web/legion.svg" "$dir/assets/legion.svg"
     touch "$dir/.nojekyll"
+    # No host names, addresses or local paths on any page.
+    python3 "$site/tools/blog.py" --check-tree "$dir"
 }
+
+if [ "$check" = 1 ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp" "$from_main"' EXIT
+    stage "$tmp/site"
+    echo "check passed: the site builds and every check holds (nothing published)"
+    exit 0
+fi
 
 if [ -n "$out" ]; then
     # A preview goes to a new or empty directory, or one an earlier preview wrote (it is emptied, so pages

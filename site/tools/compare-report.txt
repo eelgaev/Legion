@@ -1,0 +1,164 @@
+Old (hand-written) vs new (generated from .md) blog pages: 30 posts.
+
+2026-12-12-one-night-of-gains.html: identical structure; 6 charts, 38 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 21.505% differ (height 4862 -> 4877 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 22.415% differ (height 4862 -> 4877 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 29.311% differ (height 8065 -> 8080 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 30.454% differ (height 8065 -> 8080 px; tag chips)
+2026-12-12-spark-long-prompt-prefill.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.076% differ (height 1962 -> 1962 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.076% differ (height 1962 -> 1962 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 35.006% differ (height 3197 -> 3212 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 35.915% differ (height 3197 -> 3212 px; tag chips)
+2026-12-13-gemma-setup-behind-prompt.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.099% differ (height 1313 -> 1313 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.099% differ (height 1313 -> 1313 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 31.794% differ (height 2090 -> 2105 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 33.303% differ (height 2090 -> 2105 px; tag chips)
+2026-12-13-mtp-depth-measured.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 20.650% differ (height 1974 -> 1989 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 21.200% differ (height 1974 -> 1989 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.331% differ (height 3339 -> 3369 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.130% differ (height 3339 -> 3369 px; tag chips)
+2026-12-14-basalt-packs.html: identical structure; 1 charts, 4 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.100% differ (height 1493 -> 1493 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.100% differ (height 1493 -> 1493 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 34.945% differ (height 2520 -> 2535 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 35.615% differ (height 2520 -> 2535 px; tag chips)
+2026-12-14-mtp-draft-vocab-list.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.081% differ (height 1847 -> 1847 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.081% differ (height 1847 -> 1847 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 34.845% differ (height 3059 -> 3074 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 35.778% differ (height 3059 -> 3074 px; tag chips)
+2026-12-14-prompt-logprobs.html: identical structure; 1 charts, 7 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.075% differ (height 1980 -> 1980 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.075% differ (height 1980 -> 1980 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 34.200% differ (height 3380 -> 3395 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.946% differ (height 3380 -> 3395 px; tag chips)
+2026-12-14-qsa-indexer-exact-faster.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 23.150% differ (height 2093 -> 2108 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 23.676% differ (height 2093 -> 2108 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 37.709% differ (height 3844 -> 3859 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 38.468% differ (height 3844 -> 3859 px; tag chips)
+2026-12-14-qsa-indexer-rows.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.080% differ (height 1859 -> 1859 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.080% differ (height 1859 -> 1859 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.949% differ (height 3269 -> 3284 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.917% differ (height 3269 -> 3284 px; tag chips)
+2026-12-14-ring-vram-by-ring.html: identical structure; 1 charts, 10 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.089% differ (height 1454 -> 1454 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.089% differ (height 1454 -> 1454 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 31.180% differ (height 2392 -> 2407 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 32.384% differ (height 2392 -> 2407 px; tag chips)
+2026-12-14-union-prompt-attention.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.076% differ (height 1955 -> 1955 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.076% differ (height 1955 -> 1955 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 35.465% differ (height 3356 -> 3371 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 36.595% differ (height 3356 -> 3371 px; tag chips)
+2026-12-14-w4a4-4k-warmup.html: identical structure; 1 charts, 4 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.101% differ (height 1484 -> 1484 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.101% differ (height 1484 -> 1484 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.693% differ (height 2524 -> 2539 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.358% differ (height 2524 -> 2539 px; tag chips)
+2026-12-15-flash-next-conv-fold.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 21.599% differ (height 1421 -> 1436 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 22.662% differ (height 1421 -> 1436 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 34.775% differ (height 2324 -> 2339 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 36.316% differ (height 2324 -> 2339 px; tag chips)
+2026-12-15-gdn-bf16-state.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.087% differ (height 1713 -> 1713 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.087% differ (height 1713 -> 1713 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 34.011% differ (height 2916 -> 2931 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.980% differ (height 2916 -> 2931 px; tag chips)
+2026-12-15-gdn-conv-fold-pipe.html: identical structure; 1 charts, 12 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.086% differ (height 1740 -> 1740 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.086% differ (height 1740 -> 1740 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.777% differ (height 2805 -> 2820 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 35.278% differ (height 2805 -> 2820 px; tag chips)
+2026-12-15-gemma-meta-norms.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.099% differ (height 1312 -> 1312 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.099% differ (height 1312 -> 1312 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.126% differ (height 2136 -> 2151 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.244% differ (height 2136 -> 2151 px; tag chips)
+2026-12-15-gemma-meta-ops.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.083% differ (height 1561 -> 1561 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.083% differ (height 1561 -> 1561 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.126% differ (height 2480 -> 2495 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.295% differ (height 2480 -> 2495 px; tag chips)
+2026-12-15-hc-down-stages-main.html: identical structure; 2 charts, 12 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.088% differ (height 1690 -> 1690 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.088% differ (height 1690 -> 1690 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.743% differ (height 2711 -> 2726 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 35.255% differ (height 2711 -> 2726 px; tag chips)
+2026-12-15-mtp-take-in-later.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.093% differ (height 1604 -> 1604 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.093% differ (height 1604 -> 1604 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 34.385% differ (height 2584 -> 2599 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 35.546% differ (height 2584 -> 2599 px; tag chips)
+2026-12-15-ngram-gather-decode.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.095% differ (height 1575 -> 1575 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.095% differ (height 1575 -> 1575 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 34.418% differ (height 2591 -> 2606 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 35.231% differ (height 2591 -> 2606 px; tag chips)
+2026-12-15-v100-mixer-4-8-rows.html: identical structure; 1 charts, 10 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.103% differ (height 1540 -> 1540 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.103% differ (height 1540 -> 1540 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.280% differ (height 2508 -> 2523 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.864% differ (height 2508 -> 2523 px; tag chips)
+2026-12-15-v100-q8-verify-mmq.html: identical structure; 1 charts, 6 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.123% differ (height 1287 -> 1287 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.123% differ (height 1287 -> 1287 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.326% differ (height 2047 -> 2062 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.525% differ (height 2047 -> 2062 px; tag chips)
+2026-12-16-decode-pdl.html: identical structure; 1 charts, 2 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.104% differ (height 1433 -> 1433 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.104% differ (height 1433 -> 1433 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.835% differ (height 2412 -> 2427 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.418% differ (height 2412 -> 2427 px; tag chips)
+2026-12-16-gemma-meta-defaults.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.085% differ (height 1530 -> 1530 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.085% differ (height 1530 -> 1530 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 33.174% differ (height 2496 -> 2511 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 34.344% differ (height 2496 -> 2511 px; tag chips)
+2026-12-16-indexer-cache-half.html: identical structure; 1 charts, 8 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.112% differ (height 1334 -> 1334 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.112% differ (height 1334 -> 1334 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 31.176% differ (height 2140 -> 2155 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 32.737% differ (height 2140 -> 2155 px; tag chips)
+2026-12-17-fara-6gb-36k.html: identical structure; 1 charts, 4 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 19.177% differ (height 2227 -> 2242 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 19.706% differ (height 2227 -> 2242 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 29.267% differ (height 3569 -> 3584 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 29.514% differ (height 3569 -> 3584 px; tag chips)
+2026-12-17-muse-gated-depth.html: identical structure; 1 charts, 10 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.063% differ (height 1761 -> 1761 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.063% differ (height 1761 -> 1761 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 32.103% differ (height 2981 -> 2996 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 33.239% differ (height 2981 -> 2996 px; tag chips)
+2026-12-18-basalt-pack.html: identical structure; 2 charts, 12 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.040% differ (height 3172 -> 3172 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.040% differ (height 3172 -> 3172 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 28.439% differ (height 4601 -> 4616 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 29.281% differ (height 4601 -> 4616 px; tag chips)
+2026-12-18-glm-v100-decode.html: identical structure; 2 charts, 10 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.059% differ (height 2556 -> 2556 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.059% differ (height 2556 -> 2556 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 26.336% differ (height 3969 -> 3984 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 27.036% differ (height 3969 -> 3984 px; tag chips)
+2026-12-18-q5-prefill-tiles.html: identical structure; 2 charts, 10 bars same labels/values/widths
+    1280-light: chips hidden: pixel-identical; as published: 0.060% differ (height 2501 -> 2501 px; tag chips)
+    1280-dark: chips hidden: pixel-identical; as published: 0.060% differ (height 2501 -> 2501 px; tag chips)
+    390-light: chips hidden: pixel-identical; as published: 28.541% differ (height 3804 -> 3819 px; tag chips)
+    390-dark: chips hidden: pixel-identical; as published: 29.322% differ (height 3804 -> 3819 px; tag chips)
+index.html: changed on purpose (tag bar, chips); structure not compared, pixels below
+    1280-light: 38.507% differ (height 4966 -> 5935 px)
+    1280-dark: 38.669% differ (height 4966 -> 5935 px)
+    390-light: 44.927% differ (height 7622 -> 8677 px)
+    390-dark: 45.301% differ (height 7622 -> 8677 px)
+ac922.html: changed on purpose (tag bar, chips); structure not compared, pixels below
+    1280-light: new page only (no old counterpart)
+    1280-dark: new page only (no old counterpart)
+    390-light: new page only (no old counterpart)
+    390-dark: new page only (no old counterpart)
+
+RESULT: all posts identical apart from the tag chips
