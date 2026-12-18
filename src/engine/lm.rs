@@ -10276,8 +10276,9 @@ impl Worker {
             prefilling.len() + self.waiting_now,
             &self.spec_config,
         );
-        // `--spec-block-window`: one sequence decoding, under a block drafter's depth policy.
-        let block_window = self.block_window_solo(decoding.len());
+        // `--spec-block-window`: one sequence decoding in the whole batch (with groups in
+        // flight, of every group), under a block drafter's depth policy.
+        let block_window = self.block_window_solo(batch);
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if seq.drafter.is_some() {
@@ -10337,6 +10338,11 @@ impl Worker {
                             d.block_window_debug(c)
                         )
                     });
+                    // The drafts it drops are never judged: the step records its acceptance
+                    // as capped at the window, not as the drafter falling short of its cap.
+                    if n < seq.draft.tokens.len() {
+                        seq.draft_cap = n;
+                    }
                     seq.draft.tokens.truncate(n);
                     seq.draft.confidence.truncate(n);
                 }
@@ -10844,7 +10850,13 @@ impl Worker {
                 if let Some(d) = &mut self.depth {
                     // How far the head drafts: its own drafts only (cap 0 records none).
                     let cap = if head { seq.draft_cap } else { 0 };
-                    d.record_drafts(cap, drafts.tokens.len(), &drafts.confidence, o.accepted);
+                    d.record_drafts_judged(
+                        cap,
+                        drafts.tokens.len(),
+                        verified,
+                        &drafts.confidence,
+                        o.accepted,
+                    );
                     draft_log(|| {
                         format!(
                             "W {} {} {n_tok} {step_ms:.3}",
@@ -11117,7 +11129,11 @@ impl Worker {
                 // plan verifies as much of it as its drafts' chances pay for
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
                 // the measured steps for when several sequences decode again.
-                if self.spec_config.block_window && d.is_block() && drafting.len() == 1 {
+                if self.spec_config.block_window
+                    && d.is_block()
+                    && draft_batch == 1
+                    && drafting.len() == 1
+                {
                     return (k_max, p_min, p_min, None);
                 }
                 (

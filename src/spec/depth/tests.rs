@@ -1533,3 +1533,18 @@ fn lone_steady(m: &mut DepthModel, rows: usize, ms: f64) {
     lone(m, rows, ms);
     lone(m, rows, ms);
 }
+
+#[test]
+fn block_chances_skip_drafts_after_an_accepted_stop() {
+    let mut m = DepthModel::block();
+    for rows in [1, 2, 4, 8, 16] {
+        steady(&mut m, rows, 29.0 + rows as f64);
+    }
+    let stated = [0.92f32; 15];
+    let before = m.block_window(&stated);
+    // Two drafts accepted, the second an end-of-generation token: the third was never judged.
+    for _ in 0..40 {
+        m.record_drafts_judged(3, 3, 2, &[0.92, 0.92, 0.92], 2);
+    }
+    assert!(m.block_window(&stated) >= before);
+}
