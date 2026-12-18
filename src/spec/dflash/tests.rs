@@ -11,6 +11,7 @@ use crate::gguf::GgufFile;
 use crate::model::qwen35::tiny as target_tiny;
 
 pub(super) const N_VOCAB: usize = 259;
+const N_EMBD: usize = 64;
 
 pub(super) struct Fixture {
     pub(super) _dir: tempfile::TempDir,
@@ -1253,4 +1254,157 @@ fn ffn_cut() {
         cut_matrix(&m, 2, 4, &Cut::Cols(2..4)),
         vec![4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23]
     );
+}
+
+/// The tiny target's even tokens: a draft list (`--spec-draft-vocab-list`, #1394) that leaves
+/// out the odd ones, and the head rows it keeps.
+fn even_list(fx: &Fixture) -> (Vec<u32>, Vec<f32>) {
+    let full = read_f32(&fx.target, "output.weight");
+    let ids: Vec<u32> = (0..N_VOCAB as u32).filter(|i| i % 2 == 0).collect();
+    let head = ids
+        .iter()
+        .flat_map(|&i| full[i as usize * N_EMBD..(i as usize + 1) * N_EMBD].to_vec())
+        .collect();
+    (ids, head)
+}
+
+#[test]
+fn a_list_drafts_over_its_rows_as_their_token_ids() {
+    let fx = Fixture::new();
+    let c = TinyDraft::default();
+    let path = fx.gguf("d.gguf", &c);
+    let (ids, head) = even_list(&fx);
+    let mut r = Reference::new(&fx, &c, |x| x);
+    r.head = head;
+    r.d2t = Some(ids.clone());
+    let tokens = tokens_to(14);
+    let with = |base: DflashOptions| DflashOptions {
+        draft_list: Some(Ok(ids.clone())),
+        ..base
+    };
+    let mut s = fx.load(&path, with(sampling(64)));
+    let dist = step(&mut s, 1, &tokens, 0, 13, 7, 0);
+    let mut g = fx.load(&path, with(DflashOptions::default()));
+    let greedy = step(&mut g, 1, &tokens, 0, 13, 7, 0);
+    let mut block = vec![c.mask_token; c.block_size];
+    block[0] = tokens[13];
+    let want = r.logits(&ctx_rows(0..13, 0), &block, 13, 1);
+    assert_eq!(dist.probs.len(), 7);
+    for (i, row) in want.iter().enumerate() {
+        let p = r.probs(row);
+        let diff = max_diff(&p, &dist.probs[i]);
+        assert!(diff < 2e-3, "position {i}: probabilities differ by {diff}");
+        // Only the list's tokens, greedy or sampled.
+        assert_eq!(dist.tokens[i] % 2, 0, "position {i}");
+        assert_eq!(greedy.tokens[i] % 2, 0, "position {i}");
+        let best = p.iter().copied().fold(0.0, f32::max);
+        assert!(best - p[greedy.tokens[i] as usize] < 1e-5, "position {i}");
+    }
+}
+
+#[test]
+fn conversation_rows_make_the_tokens_a_list_lacks_draftable() {
+    let fx = Fixture::new();
+    let c = TinyDraft::default();
+    let path = fx.gguf("d.gguf", &c);
+    let (ids, mut head) = even_list(&fx);
+    let tokens = tokens_to(14);
+    // The conversation's odd tokens: rows past the list's.
+    let mut odd: Vec<u32> = tokens.iter().copied().filter(|t| t % 2 == 1).collect();
+    odd.sort_unstable();
+    odd.dedup();
+    assert!(!odd.is_empty());
+    let full = read_f32(&fx.target, "output.weight");
+    for &t in &odd {
+        head.extend_from_slice(&full[t as usize * N_EMBD..(t as usize + 1) * N_EMBD]);
+    }
+    let mut r = Reference::new(&fx, &c, |x| x);
+    r.head = head;
+    r.d2t = Some(ids.iter().chain(&odd).copied().collect());
+    let mut d = fx.load(
+        &path,
+        DflashOptions {
+            draft_list: Some(Ok(ids.clone())),
+            draft_conv: 256,
+            ..DflashOptions::default()
+        },
+    );
+    let out = step(&mut d, 1, &tokens, 0, 13, 7, 0);
+    let mut block = vec![c.mask_token; c.block_size];
+    block[0] = tokens[13];
+    let want = r.logits(&ctx_rows(0..13, 0), &block, 13, 1);
+    assert_eq!(out.tokens.len(), 7);
+    for (i, row) in want.iter().enumerate() {
+        let p = r.probs(row);
+        let best = p.iter().copied().fold(0.0, f32::max);
+        let t = out.tokens[i] as usize;
+        assert!(best - p[t] < 1e-5, "position {i}: drafted {t}");
+        assert!(t % 2 == 0 || odd.contains(&(t as u32)), "position {i}: {t}");
+    }
+    // Without the rows the same drafter never drafts an odd token.
+    let mut plain = fx.load(
+        &path,
+        DflashOptions {
+            draft_list: Some(Ok(ids)),
+            ..DflashOptions::default()
+        },
+    );
+    let out = step(&mut plain, 1, &tokens, 0, 13, 7, 0);
+    assert!(out.tokens.iter().all(|t| t % 2 == 0));
+}
+
+#[test]
+fn a_list_that_cannot_be_read_fails_only_a_drafter_that_borrows_the_head() {
+    let bad: Result<Vec<u32>, String> = Err("reading x: no such file".into());
+    let good: Result<Vec<u32>, String> = Ok(vec![2, 4]);
+    assert_eq!(usable_list(None, true), Ok(None));
+    assert_eq!(usable_list(Some(&good), true), Ok(Some(&[2u32, 4][..])));
+    assert_eq!(usable_list(Some(&good), false), Ok(None));
+    assert_eq!(usable_list(Some(&bad), false), Ok(None));
+    assert!(usable_list(Some(&bad), true).is_err());
+    let fx = Fixture::new();
+    let tokens = tokens_to(14);
+    // A drafter with its own head loads and drafts as without the list.
+    let own = fx.gguf(
+        "own.gguf",
+        &TinyDraft {
+            draft_vocab: Some((0..40).map(|i| 3 + 6 * i).collect()),
+            ..TinyDraft::default()
+        },
+    );
+    let with_bad = |base: DflashOptions| DflashOptions {
+        draft_list: Some(bad.clone()),
+        ..base
+    };
+    let mut plain = fx.load(&own, sampling(64));
+    let mut listed = fx.load(&own, with_bad(sampling(64)));
+    let a = step(&mut plain, 1, &tokens, 0, 13, 7, 0);
+    let b = step(&mut listed, 1, &tokens, 0, 13, 7, 0);
+    assert_eq!(a.tokens, b.tokens);
+    assert_eq!(a.probs, b.probs);
+    // One that borrows the target's head does not start.
+    let borrowed = fx.gguf("d.gguf", &TinyDraft::default());
+    let err = DflashDrafter::load(&fx.info(&borrowed), with_bad(sampling(64)))
+        .err()
+        .expect("a list that cannot be read");
+    assert!(err.contains("no such file"), "{err}");
+}
+
+#[test]
+fn rows_kept_in_place_match_a_copy() {
+    let row = 3;
+    let all: Vec<u8> = (0..30).collect();
+    for ids in [&[0u32, 1, 2][..], &[1, 4, 9], &[0, 5], &[9]] {
+        let mut kept = all.clone();
+        head::keep_rows(&mut kept, Some(ids), row, ids.len());
+        assert_eq!(
+            kept,
+            head::pick_rows(&all, Some(ids), row, ids.len()),
+            "{ids:?}"
+        );
+    }
+    let mut kept = all.clone();
+    head::keep_rows(&mut kept, None, row, 4);
+    assert_eq!(kept, head::pick_rows(&all, None, row, 4));
+    assert_eq!(kept, all[..12]);
 }

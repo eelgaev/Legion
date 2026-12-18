@@ -1055,6 +1055,13 @@ impl DflashDrafter {
             .iter()
             .filter(|r| r.max > 0 && !r.tokens.is_empty())
             .count();
+        // `--spec-draft-vocab-conv`: a take-in-only request may roll its sequence back too
+        // (drafting ones do it in `conv_rows`).
+        if let Some(c) = &mut self.conv {
+            for r in batch.iter().filter(|r| r.max == 0) {
+                c.rewind(r.seq, r.tokens, r.start);
+            }
+        }
         if asking == 0 && self.holds(src) {
             for r in batch.iter() {
                 self.cache_for(r.seq)?;
