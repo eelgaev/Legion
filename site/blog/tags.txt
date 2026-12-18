@@ -1,15 +1,17 @@
 # Allowed blog tags: slug, then the display name. A post's tags: line uses the slugs.
-# Machines and GPUs
+# A line `[Name]` starts a group: one row of the tag bar on the blog index and tag pages.
+[Hardware]
 dgx-spark       DGX Spark
 ac922           AC922
 v100            V100
-sm70            sm_70
-sm120           sm_12x
-ampere          Ampere
-turing          Turing
 rtx-4090        RTX 4090
 gtx-1660-ti     GTX 1660 Ti
-# Models
+[GPU arch]
+sm70            sm_70
+turing          Turing
+ampere          Ampere
+sm120           sm_12x
+[Models]
 gemma4          Gemma 4
 qwen3.8-flash-next  Qwen3.8-Flash-Next
 qwen4-35b-a3b   Qwen4-35B-A3B

@@ -522,14 +522,23 @@ def render(post, tags):
 
 
 def read_tags(path):
-    tags = {}
+    """{slug: display name}, in file order; read_tags.groups = [(group name, [slugs])]."""
+    tags, groups = {}, []
     for line in path.read_text().split("\n"):
         if not line.strip() or line.startswith("#"):
+            continue
+        g = re.match(r"^\[(.+)\]$", line.strip())
+        if g:
+            groups.append((g.group(1), []))
             continue
         m = re.match(r"^([a-z0-9][a-z0-9.-]*)\s+(.+)$", line)
         if not m:
             fail(path.name, f"bad line {line!r} (slug, spaces, display name)")
         tags[m.group(1)] = m.group(2).strip()
+        if not groups:
+            groups.append(("Tags", []))
+        groups[-1][1].append(m.group(1))
+    read_tags.groups = groups
     return tags
 
 
@@ -557,13 +566,18 @@ def cards(posts, tags, prefix, tag_prefix):
 
 def tag_bar(posts, tags, prefix, current=None):
     counts = {t: sum(t in p["tags"] for p in posts) for t in tags}
-    links = []
-    for t, name in tags.items():
-        if counts[t]:
-            on = ' on' if t == current else ''
-            cur = ' aria-current="page"' if t == current else ''
-            links.append(f'<a class="tag{on}" href="{prefix}{t}.html"{cur}>{html.escape(name)} <span>{counts[t]}</span></a>')
-    return '<nav class="tag-bar" aria-label="Tags">\n      ' + "\n      ".join(links) + "\n    </nav>"
+    rows = []
+    for group, slugs in read_tags.groups:
+        links = []
+        for t in slugs:
+            if counts[t]:
+                on = ' on' if t == current else ''
+                cur = ' aria-current="page"' if t == current else ''
+                links.append(f'<a class="tag{on}" href="{prefix}{t}.html"{cur}>{html.escape(tags[t])} <span>{counts[t]}</span></a>')
+        if links:
+            rows.append(f'<div class="tag-row"><span class="tag-group">{html.escape(group)}</span>\n        '
+                        + "\n        ".join(links) + "\n      </div>")
+    return '<nav class="tag-bar" aria-label="Tags">\n      ' + "\n      ".join(rows) + "\n    </nav>"
 
 
 def fill(text, body, where):
