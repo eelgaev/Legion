@@ -2668,7 +2668,8 @@ impl Model {
     /// past whole grid cells that get the same bits in the cells' step as alone, from the
     /// kernel paths this model's prompt steps take. `None` where the floor is not known: other
     /// architectures than qwen4exp, routed experts that are not all NVFP4 on Legion's W4A16
-    /// kernels (on the GPU, the whole stack of `n_expert`), or the per-expert mv split.
+    /// kernels (on the GPU, the whole stack of `n_expert`), the per-expert mv split, or
+    /// DeltaNet alpha / beta GEMMs without a known floor ([`Self::fold_ab_pair`]).
     pub fn exact_fold_min(&self) -> Option<usize> {
         use crate::model::nvfp4_mm;
         let hp = &self.hp;
@@ -2696,6 +2697,7 @@ impl Model {
                 layers += 1;
             }
         }
+        let ab_pair = self.fold_ab_pair()?;
         (layers > 0).then(|| {
             fold_floor::floor(fold_floor::FoldPaths {
                 n_expert: hp.n_expert,
@@ -2704,8 +2706,40 @@ impl Model {
                 joined_min: joined::prompt_min_tokens() as usize,
                 rows_bf16: nvfp4_mm::expert_rows_bf16(i64::MAX),
                 hc_bf16: crate::model::qwen4::hc_bf16(),
+                ab_pair,
             })
         })
+    }
+
+    /// How the DeltaNet layers' BF16 alpha and beta run in big prompt steps, for
+    /// [`Self::exact_fold_min`]: `Some(false)` in one GEMM with the `z` gate stored before them
+    /// ([`joined::RUNS`]; or no such layers), `Some(true)` as a joined pair of their own (a
+    /// Basalt pack, whose `z` is int8 rows: [`fold_floor::AB_PAIR_MIN_TOKENS`]), `None` apart
+    /// or in another type (no exact floor known).
+    fn fold_ab_pair(&self) -> Option<bool> {
+        let mut pair = false;
+        for il in 0..self.hp.n_layer {
+            let w = |name: &str| self.w(&format!("blk.{il}.{name}")).ok();
+            let Some(alpha) = w("ssm_alpha.weight") else {
+                continue;
+            };
+            let beta = w("ssm_beta.weight")?;
+            if alpha.ty() != types::BF16
+                || joined::prompt_min_tokens() == 0
+                || !crate::model::fp8::bf16_mma()
+            {
+                return None;
+            }
+            let joined = self.joined()?;
+            let z_run = joined::prompt_z()
+                && w("attn_gate.weight")
+                    .is_some_and(|z| joined.get_run(&[z, alpha, beta]).is_some());
+            if !z_run {
+                joined.get_run(&[alpha, beta])?;
+                pair = true;
+            }
+        }
+        Some(pair)
     }
 
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
