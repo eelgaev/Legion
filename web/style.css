@@ -653,7 +653,7 @@
       border-bottom: 1px solid var(--code-border);
     }
 
-    & .copy-code {
+    & .copy-code, & .mermaid-view {
       padding: 2px 9px;
       font: inherit;
       color: inherit;
@@ -663,6 +663,8 @@
       &:hover { color: var(--code-text); background: var(--code-bg); }
     }
 
+    & .mermaid-view { margin-left: auto; }
+
     & pre { margin: 0; }
     & pre > code {
       display: block;
@@ -671,6 +673,75 @@
       font: 0.85rem/1.55 var(--mono);
       tab-size: 4;
     }
+  }
+
+  /* Mermaid blocks (js/mermaid.js): the drawn diagram or the source, and below it the
+     load prompt or a short note, all inside the code block's dark panel. */
+  .mermaid-block {
+    & .mermaid-diagram {
+      padding: 14px;
+      overflow-x: auto;
+      text-align: center;
+      & svg { max-width: 100%; height: auto; }
+    }
+
+    & .mermaid-note {
+      padding: 10px 14px;
+      font: 0.8rem/1.5 var(--mono);
+      color: var(--code-muted);
+      border-top: 1px solid var(--code-border);
+      & p { margin: 0 0 6px; white-space: pre-wrap; }
+      & p:last-child { margin-bottom: 0; }
+      & strong { color: var(--code-text); }
+    }
+
+    & .mermaid-url {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      & input {
+        flex: 1;
+        min-width: 0;
+        padding: 3px 7px;
+        font: inherit;
+        color: var(--code-text);
+        background: var(--code-head);
+        border: 1px solid var(--code-border);
+        border-radius: 5px;
+      }
+    }
+
+    & .mermaid-check { display: block; margin: 4px 0 6px; }
+    & .mermaid-check.unverified { color: var(--amber); }
+
+    & .mermaid-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      & label { margin-right: auto; }
+    }
+
+    & .mermaid-note button {
+      padding: 2px 12px;
+      font: inherit;
+      color: var(--code-text);
+      background: var(--code-head);
+      border: 1px solid var(--code-border);
+      border-radius: 5px;
+      &:hover { border-color: var(--code-muted); }
+      &:disabled { opacity: 0.5; }
+    }
+    & .mermaid-note .mermaid-yes { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
+  }
+
+  /* Off-screen, so Mermaid can measure text while it lays a diagram out. */
+  .mermaid-holder {
+    position: absolute;
+    top: 0;
+    left: -10000px;
+    width: 740px;
+    visibility: hidden;
   }
 
   /* ---------- Composer ----------

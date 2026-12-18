@@ -4,6 +4,8 @@
 // HTML, so raw HTML shows up as literal text and no sanitizer is needed. Links get an href only
 // for http(s)/mailto, and images become plain links so the browser never fetches one.
 
+import { mermaidBlock } from "./mermaid.js";
+
 const RENDER_INTERVAL_MS = 50;
 
 const BLANK = /^\s*$/;
@@ -194,7 +196,8 @@ function parseBlocks(lines) {
       const unclosed = i >= lines.length;
       i++; // the closing fence, or past the end
       if (unclosed) while (body.length && BLANK.test(body.at(-1))) body.pop();
-      blocks.push({ type: "code", lang: m[2].trim().split(/\s+/)[0], text: body.join("\n") });
+      const code = { type: "code", lang: m[2].trim().split(/\s+/)[0], text: body.join("\n") };
+      blocks.push(unclosed ? { ...code, open: true } : code); // open: still streaming
       continue;
     }
     if ((m = ATX.exec(line))) {
@@ -344,13 +347,14 @@ function blockNode(b) {
     case "code": {
       const code = make("code");
       code.textContent = b.text; // the code is text, never markup
-      return make("div", { class: "code-block" }, [
+      const node = make("div", { class: "code-block" }, [
         make("div", { class: "code-head" }, [
           make("span", {}, [textNode(b.lang || "text")]),
           make("button", { type: "button", class: "copy-code" }, [textNode("Copy")]),
         ]),
         make("pre", {}, [code]),
       ]);
+      return b.lang.toLowerCase() === "mermaid" ? mermaidBlock(node, b.text, !!b.open) : node;
     }
     case "list": {
       const items = b.items.map((blocks) =>

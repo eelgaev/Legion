@@ -25,6 +25,7 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
 | `js/attach.js` | Image attachments for vision models: paperclip button (visible only when the selected model's `/v1/models` entry has `"vision"` in `capabilities`), paste and drag-and-drop; thumbnails above the textarea (max 16, <= 20 MiB, png/jpeg/webp/gif) with inline errors; on send hands chat.js `{mime, blob, dataUrl}` items and builds the `image_url` + `text` content array. Pure helpers tested by `node --test tests/web_attach.test.mjs`. |
 | `js/settings.js` | Settings `<dialog>`: system prompt, sampling parameters, custom JSON, model, theme, glow, scanlines, font, API key; persisted in `localStorage` under `legion.settings`. Pure helpers tested by `node --test tests/web_settings.test.mjs`. |
 | `js/markdown.js` | Our own markdown, no third-party code: `parse(text)` builds a plain block tree, `setMarkdown(el, text)` renders it as DOM nodes (model text is never parsed as HTML, so no sanitizer), `streamInto(el)` (re-render throttled to ~50 ms), `initMarkdown(root)` (Copy buttons). Pure parts tested by `node --test tests/web_markdown.test.mjs`. |
+| `js/mermaid.js` | ```` ```mermaid ```` blocks (`markdown.js` hands them over): shows the source and asks, per page or remembered in `localStorage` `legion.mermaid`, whether to load Mermaid from a CDN. The default is a pinned cdnjs file with its SRI hash (`crossorigin=anonymous`); the URL field is editable (another CDN or a local mirror loads without the integrity check, and the prompt says so). Yes adds that one `<script>` and draws every block in the page with `securityLevel: "strict"` (the diagram text never leaves the browser), with a Source/Diagram toggle; No or a failed load keeps the source with a note. Nothing is fetched without a mermaid block and a yes. Pure helpers tested by `node --test tests/web_mermaid.test.mjs`. |
 | `js/stats.js` | Pure helpers for the stats line and the "Thought for N s" label: `computeStats(usage, startMs, firstTokenMs, endMs)`, `formatStats(stats)`, `thinkingLabel(seconds)`. Tested by `node --test tests/web_stats.test.mjs`. |
 
 ## Conventions
@@ -40,7 +41,8 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
 - Model output is never parsed as HTML. Assistant text goes through `markdown.js`
   (`setMarkdown`/`streamInto`), which builds DOM nodes directly; user text and errors use
   `textContent`. The string-to-HTML DOM APIs are banned in `web/js/` (a node test enforces it),
-  and `web/` contains no third-party code.
+  and `web/` contains no third-party code. The one exception is Mermaid, which the user may load
+  from a CDN at run time (`js/mermaid.js`); it is never shipped in `web/`.
 - Colors only through variables from `style.css`; no hard-coded colors in components.
 - Check syntax: `for f in web/js/*.js; do node --check "$f"; done`. The Rust tests cover serving.
 
