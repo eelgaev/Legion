@@ -189,6 +189,15 @@ impl ConvVocab {
     /// bonus token, at `start`), so plain decode keeps going on; a rebuild finds the same rows
     /// as taking the tokens in step by step would.
     pub fn update_from(&mut self, seq: u64, tokens: &[u32], start: usize) -> &[u32] {
+        self.rewind(seq, tokens, start);
+        self.update(seq, tokens)
+    }
+
+    /// The rollback half of [`Self::update_from`], for a request that only takes its tokens
+    /// in (no drafts asked): a sequence whose tokens from `start` on rewrote ones it took in
+    /// before starts again, so that its next draft rebuilds its rows from `tokens` instead of
+    /// keeping the rejected ones.
+    pub fn rewind(&mut self, seq: u64, tokens: &[u32], start: usize) {
         if let Some(s) = self.seqs.get_mut(&seq) {
             let rewritten =
                 start + 1 < s.seen || (s.seen > 0 && tokens.get(s.seen - 1).copied() != s.last);
@@ -196,7 +205,6 @@ impl ConvVocab {
                 *s = SeqConv::default();
             }
         }
-        self.update(seq, tokens)
     }
 
     /// Forgets `seq`.

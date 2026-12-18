@@ -152,3 +152,19 @@ fn conv_rebuilds_from_a_rewritten_history() {
         );
     }
 }
+
+#[test]
+fn a_take_in_only_rollback_rebuilds_the_next_drafts_rows() {
+    let listed: Vec<u32> = (0..10).collect();
+    let mut c = ConvVocab::new(3, &listed, 100);
+    assert_eq!(c.update_from(1, &[20, 21, 22, 1], 0), &[20, 21, 22]);
+    // Rows from position 1 on rejected and taken in again, no drafts asked.
+    let taken = [20, 30, 22, 1];
+    c.rewind(1, &taken, 1);
+    assert_eq!(c.update_from(1, &[20, 30, 22, 1, 2], 3), &[20, 30, 22]);
+    // Plain decode taken in without drafts keeps the rows.
+    let mut d = ConvVocab::new(3, &listed, 100);
+    d.update_from(1, &[20, 21, 22, 1], 0);
+    d.rewind(1, &[20, 21, 22, 1, 23], 3);
+    assert_eq!(d.update_from(1, &[20, 21, 22, 1, 23, 2], 4), &[21, 22, 23]);
+}
