@@ -26,6 +26,7 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
 | `js/settings.js` | Settings `<dialog>`: system prompt, sampling parameters, custom JSON, model, theme, glow, scanlines, font, API key; persisted in `localStorage` under `legion.settings`. Pure helpers tested by `node --test tests/web_settings.test.mjs`. |
 | `js/markdown.js` | Our own markdown, no third-party code: `parse(text)` builds a plain block tree, `setMarkdown(el, text)` renders it as DOM nodes (model text is never parsed as HTML, so no sanitizer), `streamInto(el)` (re-render throttled to ~50 ms), `initMarkdown(root)` (Copy buttons). Pure parts tested by `node --test tests/web_markdown.test.mjs`. |
 | `js/mermaid.js` | ```` ```mermaid ```` blocks (`markdown.js` hands them over): shows the source and asks, per page or remembered in `localStorage` `legion.mermaid`, whether to load Mermaid from a CDN. The default is a pinned cdnjs file with its SRI hash (`crossorigin=anonymous`); the URL field is editable (another CDN or a local mirror loads without the integrity check, and the prompt says so). Yes adds that one `<script>` and draws every block in the page with `securityLevel: "strict"` (the diagram text never leaves the browser), with a Source/Diagram toggle; No or a failed load keeps the source with a note. Nothing is fetched without a mermaid block and a yes. Pure helpers tested by `node --test tests/web_mermaid.test.mjs`. |
+| `js/svg.js` | SVG drawings: a ```` ```svg ```` block (or `xml`/`html`/no-language fence holding one `<svg>` element, or raw `<svg>` lines in a reply; `markdown.js` hands them over) is shown as a drawing with a Source/Drawing toggle and a Background (light/dark) flip. Own code, no library: a small XML reader rebuilds the SVG from an allowlist of SVG elements (no `<script>`, `<foreignObject>` or unknown tags), drops `on*` handlers, `href`/`xlink:href` and `url()` that point outside the drawing (`data:` PNG/JPEG/GIF/WebP images are kept), `@import`/escapes in CSS and animations that target links; a note lists what was removed. The result is shown as an `<img>` from a `data:` URL, where the browser runs no script and loads nothing. Still-streaming blocks stay as source. Tested by `node --test tests/web_svg.test.mjs`. |
 | `js/stats.js` | Pure helpers for the stats line and the "Thought for N s" label: `computeStats(usage, startMs, firstTokenMs, endMs)`, `formatStats(stats)`, `thinkingLabel(seconds)`. Tested by `node --test tests/web_stats.test.mjs`. |
 
 ## Conventions
@@ -41,7 +42,8 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
 - Model output is never parsed as HTML. Assistant text goes through `markdown.js`
   (`setMarkdown`/`streamInto`), which builds DOM nodes directly; user text and errors use
   `textContent`. The string-to-HTML DOM APIs are banned in `web/js/` (a node test enforces it),
-  and `web/` contains no third-party code. The one exception is Mermaid, which the user may load
+  and `web/` contains no third-party code. SVG drawings are rebuilt from an allowlist by
+  `js/svg.js` and shown only as `<img>` from a `data:` URL. The one exception is Mermaid, which the user may load
   from a CDN at run time (`js/mermaid.js`); it is never shipped in `web/`.
 - Colors only through variables from `style.css`; no hard-coded colors in components.
 - Check syntax: `for f in web/js/*.js; do node --check "$f"; done`. The Rust tests cover serving.

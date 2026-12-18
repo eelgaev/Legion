@@ -29,6 +29,8 @@
     --code-text: light-dark(#d4ecd8, #cfe8d3);
     --code-muted: light-dark(#93ab98, #7d927f);
     --code-border: light-dark(#121a15, #1d2820);
+    --drawing-bg: light-dark(#ffffff, #131d16);
+    --drawing-bg-flip: light-dark(#131d16, #ffffff);
     --error-bg: light-dark(#fbeaea, #2a1414);
     --error-border: light-dark(#efc3be, #4a2420);
     --error-text: light-dark(#a8261b, #ffb4ab);
@@ -653,7 +655,7 @@
       border-bottom: 1px solid var(--code-border);
     }
 
-    & .copy-code, & .mermaid-view {
+    & .copy-code, & .mermaid-view, & .svg-view, & .svg-bg {
       padding: 2px 9px;
       font: inherit;
       color: inherit;
@@ -663,7 +665,7 @@
       &:hover { color: var(--code-text); background: var(--code-bg); }
     }
 
-    & .mermaid-view { margin-left: auto; }
+    & .mermaid-view, & .svg-view { margin-left: auto; }
 
     & pre { margin: 0; }
     & pre > code {
@@ -733,6 +735,28 @@
       &:disabled { opacity: 0.5; }
     }
     & .mermaid-note .mermaid-yes { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
+  }
+
+  /* SVG drawings (js/svg.js): an <img> on the theme's page colour; "Background" flips it to
+     the other theme's colour for drawings made for a light (or dark) page. */
+  .svg-block {
+    & .svg-drawing {
+      padding: 14px;
+      overflow-x: auto;
+      text-align: center;
+      background: var(--drawing-bg);
+      & img { max-width: 100%; height: auto; vertical-align: middle; }
+    }
+    &.svg-flip .svg-drawing { background: var(--drawing-bg-flip); }
+
+    & .svg-note {
+      margin: 0;
+      padding: 8px 14px;
+      font: 0.8rem/1.5 var(--mono);
+      color: var(--code-muted);
+      border-top: 1px solid var(--code-border);
+    }
+    & .svg-drawing .svg-note { border: 0; text-align: left; }
   }
 
   /* Off-screen, so Mermaid can measure text while it lays a diagram out. */
