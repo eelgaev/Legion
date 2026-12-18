@@ -2557,8 +2557,9 @@ fn make_room(buft: BufferType, graph: &Graph<'_>, have: usize) {
             return;
         }
         let need = graph_buffer_size(buft, graph);
+        // ggml frees the allocator's old buffer before it allocates the bigger one.
         if need > have
-            && let Err(e) = tp_tier_make_room(need)
+            && let Err(e) = tp_tier_make_room(need - have)
         {
             tracing::warn!(error = %e, need_mib = need >> 20, "KV slots: could not give shared VRAM back");
         }
