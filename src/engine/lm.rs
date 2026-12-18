@@ -1380,6 +1380,18 @@ pub(crate) fn lean_steps(shared: bool, stages: usize, tp: usize, max_batch_token
     shared && stages == 1 && tp <= 1 && max_batch_tokens > LEAN_STEP_TOKENS
 }
 
+/// Whether a load may fall back from the big steps' default to the default steps, or keep
+/// fewer prompt graphs ([`lean_prompt_graphs`]), when the KV pool does not fit beside the big
+/// steps' buffers: not with a tensor-parallel pair (`tp_pair`) or a host KV tier
+/// (`kv_host_tokens` above 0). With the expert cache too (#1404): its kept prompt graphs
+/// each hold a buffer of their own, as the fit charges them, and the executor keeps no more
+/// than [`crate::model::core::Executor::set_prompt_graphs`] says while the cache is not lent
+/// (one while it is). Before, such a load (a GB10 with `--experts cache`, 16,384-token steps)
+/// was refused instead.
+pub(crate) fn lean_allowed(tp_pair: bool, kv_host_tokens: Option<usize>) -> bool {
+    !tp_pair && kv_host_tokens.is_none_or(|t| t == 0)
+}
+
 /// Whether the vision tower loads before the KV pool is sized (#1195): when the first stage
 /// (where it runs) is a discrete GPU, so the fit's free memory has its weights already. On a
 /// GPU sharing the host's memory it loads after the pool, as it did on the CPU: what it takes
@@ -6172,10 +6184,9 @@ impl LmEngine {
         let stage_ring_bytes = |layers: &std::ops::Range<usize>| ring_bytes_with(layers, ring);
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
-        // the stage keeps fewer, down to one; smaller steps keep three as before.
-        let lean_ok = mode != ExpertMode::Cache
-            && cfg.tp_pair.is_none()
-            && cfg.kv_host_tokens.is_none_or(|t| t == 0);
+        // the stage keeps fewer, down to one; smaller steps keep three as before. With the
+        // expert cache too (#1404, [`lean_allowed`]).
+        let lean_ok = lean_allowed(cfg.tp_pair.is_some(), cfg.kv_host_tokens);
         let pool_need = cfg
             .kv_cache_tokens
             .map_or(ctx_blocks, |t| t.div_ceil(KV_BLOCK));

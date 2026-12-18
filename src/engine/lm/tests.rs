@@ -1757,6 +1757,39 @@ fn big_steps_keep_the_most_prompt_graphs_that_fit() {
 }
 
 #[test]
+fn lean_steps_allowed_with_the_expert_cache() {
+    // #1404: the expert cache no longer rules it out; a TP pair or a host KV tier do.
+    assert!(lean_allowed(false, None));
+    assert!(lean_allowed(false, Some(0)));
+    assert!(!lean_allowed(true, None));
+    assert!(!lean_allowed(false, Some(40960)));
+}
+
+#[test]
+fn tiered_pool_on_a_gb10_fits_with_two_kept_graphs_at_16k() {
+    // #1404's refused load: Flash-Next NVFP4 with the expert cache on a GB10, 16,384-token
+    // chunked steps, 42.16 GiB free, 0.88 GiB of states, a 40,960-token pool of ~2,010 MiB.
+    let gib = |g: f64| (g * (1u64 << 30) as f64) as usize;
+    let reserve = |kept| {
+        kv_headroom_step(
+            COMPUTE_HEADROOM,
+            crate::ggml::DeviceKind::IntegratedGpu,
+            16384,
+            UMA_HEADROOM,
+            kept,
+            true,
+        )
+    };
+    // Three kept graphs: the 42.59 GiB reserve the refused load logged.
+    assert_eq!(reserve(PROMPT_GRAPHS), gib(42.59375));
+    let room = |kept| gib(42.16).saturating_sub(reserve(kept) + gib(0.88));
+    assert_eq!(room(PROMPT_GRAPHS), 0);
+    let pool = 2010usize << 20;
+    let fits = |kept: usize| room(kept) >= pool;
+    assert_eq!(lean_prompt_graphs(true, fits), 2);
+}
+
+#[test]
 fn only_big_steps_on_one_shared_memory_gpu_are_lean() {
     assert!(!lean_steps(true, 1, 1, MAX_BATCH_TOKENS_INTEGRATED));
     assert!(lean_steps(true, 1, 1, 8192));
