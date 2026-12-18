@@ -438,10 +438,12 @@ Features:
 - collapsible thinking block and per-reply stats (tokens, time to first token, tokens/s)
 - settings dialog (system prompt, sampling parameters, custom JSON, model, theme, API key)
 - stop, edit, regenerate, copy and delete for messages
+- a live Dashboard (the `legion top` panels: requests, throughput, links, memory, GPUs, speculative, KV, MoE, step breakdown, latency, logs), behind the admin key
 Use `--no-webui` to turn it off.
 Conversations are stored only in the browser (IndexedDB).
 
 **Auth:** `legion serve --api-key KEY` (or `LEGION_API_KEY`); clients send `Authorization: Bearer KEY` or `x-api-key: KEY`.
+The stats and logs routes (`legion top`, the web UI's Dashboard) take `--admin-key KEY` (or `LEGION_ADMIN_KEY`) instead; without one they answer only callers on the server's own machine. An admin key also works on the chat routes.
 
 **HTTPS:** provide both a PEM certificate chain and a PKCS#8 or RSA private key. For example:
 

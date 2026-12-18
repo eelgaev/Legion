@@ -100,6 +100,7 @@ Supported devices: `cpu` or `cuda`.
 | `--default-max-tokens` | - | `4096` | `max_tokens` for OpenAI chat requests that set none. |
 | `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
+| `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |
 | `--max-request-mb` | - | `64` | Refuse request bodies larger than this many megabytes. |
@@ -609,7 +610,7 @@ same batch unconstrained) has not been measured yet.
 | `POST` | `/v1/messages` | Anthropic-compatible messages |
 | `POST` | `/v1/messages/count_tokens` | Anthropic-compatible token counting |
 | `POST` | `/v1/responses` | Anthropic-compatible responses |
-| `GET` | `/v1/stats` | The live dashboard's snapshot (JSON, [dashboard.md](dashboard.md)) |
+| `GET` | `/v1/stats` | The live dashboard's snapshot (JSON, [dashboard.md](dashboard.md)); admin route (`--admin-key`, or local callers only) |
 | `GET` | `/v1/stats/stream` | The snapshot as server-sent events (`?interval_ms=` 100-5000, default 250) |
 | `GET` | `/v1/logs/stream` | The last 2,000 log lines and new ones as server-sent events (`?level=`) |
 
@@ -789,8 +790,9 @@ they are.
 
 ### Live dashboard
 `legion serve --tui` draws a live dashboard in the server's terminal; `legion top --url ...`
-draws the same from another terminal or machine (`--api-key` or `LEGION_API_KEY` when the server
-has keys). See [dashboard.md](dashboard.md).
+draws the same from another terminal or machine, and the web UI's Dashboard button in the
+browser. Both send the server's `--admin-key` (`legion top --admin-key` or `LEGION_ADMIN_KEY`);
+a server without one answers them only from its own machine. See [dashboard.md](dashboard.md).
 
 ### Health Check
 The `/health` endpoint returns the server status and version.

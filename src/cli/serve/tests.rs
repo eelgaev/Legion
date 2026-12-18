@@ -1145,3 +1145,17 @@ fn paged_quant_prefill_flag() {
             .paged_quant_prefill
     );
 }
+
+#[test]
+fn admin_keys_are_repeatable_and_empty_ones_dropped() {
+    // #1406: --admin-key is its own list, apart from --api-key.
+    let c = serve_args(&["--admin-key", "a1", "--admin-key", "a2", "--api-key", "k"])
+        .server
+        .config()
+        .unwrap();
+    assert_eq!(c.admin_keys, ["a1", "a2"]);
+    assert_eq!(c.api_keys, ["k"]);
+    // An empty key (an empty LEGION_ADMIN_KEY) sets none.
+    let c = serve_args(&["--admin-key", ""]).server.config().unwrap();
+    assert!(c.admin_keys.is_empty());
+}

@@ -2352,6 +2352,8 @@ pub struct LmEngine {
     /// [`stream::Outbox::live`].
     live: Arc<AtomicUsize>,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view, written by the worker ([`super::slot_board`]).
+    board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -2402,6 +2404,8 @@ struct Job {
     sched: Scheduling,
     /// When `generate` queued it (its queue wait ends at admission).
     queued_at: Instant,
+    /// The server's request number ([`crate::dashboard::hub::current_request`]), 0 without.
+    request: u64,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
 }
@@ -7591,6 +7595,7 @@ impl LmEngine {
         let (submit, rx) = std::sync::mpsc::channel();
         let warming = Arc::new(AtomicBool::new(false));
         let expert_stats = exec.experts_mut().map(|experts| experts.stats());
+        let board = Arc::new(super::slot_board::SlotBoard::new(max_seqs.max(1)));
         let stats = Arc::new(Mutex::new(EngineStats {
             rooflines: bandwidth::stage_rooflines(&layout),
             // Lazily backed slots (#1131): what the pool hands out at once.
@@ -7836,6 +7841,9 @@ impl LmEngine {
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
+            board: board.clone(),
+            board_sig: [usize::MAX; 5],
+            board_at: Instant::now(),
             // A block drafter's new sequences start from its recent chains (#1373,
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
@@ -7928,6 +7936,7 @@ impl LmEngine {
             queued: Arc::new(AtomicUsize::new(0)),
             live,
             stats,
+            board,
             submit: Some(submit),
             worker: Some(worker),
             load_report,
@@ -8176,6 +8185,7 @@ impl LmEngine {
                 cancel: p.cancel,
                 sched: p.sched,
                 queued_at: Instant::now(),
+                request: crate::dashboard::hub::current_request(),
                 _queued: queued,
             })
             .map_err(|_| {
@@ -8257,6 +8267,10 @@ impl Engine for LmEngine {
         self.stats.lock().map(|s| *s).unwrap_or_default()
     }
 
+    fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {
+        vec![self.board.read(Instant::now())]
+    }
+
     fn set_warming(&self, on: bool) {
         self.warming.store(on, Ordering::Release);
     }
@@ -8321,6 +8335,11 @@ struct Worker {
     /// blocks beyond these, so a running sequence never runs out.
     reserved: usize,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view ([`Self::publish_slots`]), what its sequences were at the
+    /// last publish, and when.
+    board: Arc<super::slot_board::SlotBoard>,
+    board_sig: [usize; 5],
+    board_at: Instant,
     drafting: Drafting,
     /// Max drafts per sequence and step (0: speculation off).
     spec_k: usize,
@@ -8460,6 +8479,10 @@ struct Warm {
     /// Its last prompt's length (`tokens` goes on with the reply).
     prompt: usize,
     stamp: u64,
+    /// The sequence's [`SeqId`] and request number, and when it finished (the slots view).
+    seq: SeqId,
+    request: u64,
+    finished: Instant,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -8524,6 +8547,8 @@ struct Seq<'t> {
     stashed: Vec<take_in_later::StashedTakeIn>,
     /// A step took a chunk of its prompt ([`grid::first_take`]).
     stepped: bool,
+    /// The server's request number (`Job::request`).
+    request: u64,
 }
 
 impl Seq<'_> {
@@ -8636,6 +8661,8 @@ impl Worker {
         // Every block is free before the first request.
         self.kv_use.total = self.pool.free_blocks();
         loop {
+            // The dashboard's slots view, before a step or idling (#1406).
+            self.publish_slots(&prefilling, &decoding, &pipe);
             // The cache gets its VRAM back once no prompt is being read (before idling too).
             // `--kv-vmm-keep`: while the KV pools' tail holds some of the cache's VRAM, all but
             // that much (`restore_cache`).
@@ -8993,6 +9020,7 @@ impl Worker {
             take_in: None,
             stashed: Vec::new(),
             stepped: false,
+            request: job.request,
             prompt: job.prompt,
             media: job.media,
         };
@@ -9255,6 +9283,77 @@ impl Worker {
         }
     }
 
+    /// Writes the dashboard's slots view ([`super::slot_board`]) when the sequences changed
+    /// (one admitted, finished, moved to decoding or evicted), and while a dashboard is attached
+    /// every [`super::slot_board::REFRESH`] for the token counts. Otherwise a compare of a few
+    /// counters.
+    fn publish_slots(
+        &mut self,
+        prefilling: &[Seq<'_>],
+        decoding: &[Seq<'_>],
+        pipe: &pipe::Pipe<'_>,
+    ) {
+        use super::slot_board::{Entry, REFRESH, SlotState};
+        let sig = [
+            self.next_id as usize,
+            self.warm_stamp as usize,
+            self.warm.len(),
+            prefilling.len(),
+            decoding.len() + pipe.len(),
+        ];
+        if sig == self.board_sig
+            && !(crate::dashboard::hub::wanted() && self.board_at.elapsed() >= REFRESH)
+        {
+            return;
+        }
+        self.board_sig = sig;
+        self.board_at = Instant::now();
+        let rings = self.exec.kv_ring().is_some();
+        let slots = self.pool.slot_blocks() > 0;
+        let place = |ring: usize, kv_slot: u32| {
+            if slots {
+                Some(kv_slot)
+            } else if rings {
+                Some(ring as u32)
+            } else {
+                None
+            }
+        };
+        let running = |seq: &Seq<'_>, state| Entry {
+            key: seq.id + 1,
+            fixed: place(seq.ring, seq.kv_slot),
+            state,
+            request: seq.request,
+            context: seq.n_past as u32,
+            prompt: seq.prompt.len() as u32,
+            generated: seq.active.generated,
+            ring: rings.then_some(seq.ring as u32),
+            kv_slot: slots.then_some(seq.kv_slot),
+            finished: None,
+        };
+        let mut entries: Vec<Entry> = Vec::with_capacity(self.max_seqs);
+        entries.extend(prefilling.iter().map(|q| running(q, SlotState::Prefill)));
+        entries.extend(
+            decoding
+                .iter()
+                .chain(pipe.seqs())
+                .map(|q| running(q, SlotState::Decode)),
+        );
+        entries.extend(self.warm.iter().map(|w| Entry {
+            key: w.seq + 1,
+            fixed: place(w.ring, w.kv_slot),
+            state: SlotState::Warm,
+            request: w.request,
+            context: w.tokens.len() as u32,
+            prompt: w.prompt as u32,
+            generated: w.tokens.len().saturating_sub(w.prompt) as u32,
+            ring: rings.then_some(w.ring as u32),
+            kv_slot: slots.then_some(w.kv_slot),
+            finished: Some(w.finished),
+        }));
+        self.board.publish(&entries);
+    }
+
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
     /// again. False when there is none.
     fn evict_warm(&mut self) -> bool {
@@ -9453,6 +9552,9 @@ impl Worker {
                 written: seq.n_past + self.spec_k + 1,
                 prompt: seq.prompt.len().min(n),
                 stamp: self.warm_stamp,
+                seq: seq.id,
+                request: seq.request,
+                finished: Instant::now(),
             });
         } else {
             table.release(&mut self.pool);

@@ -14,7 +14,10 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
 | `style.css` | All styling. Colors are variables in `@layer base`; components go in `@layer components`. The look follows `docs/legion.png`: phosphor green accent and amber "LED" dots, monospace for brand, labels, stats and code, system sans for reading text; light mode is the same accents on warm off-white. Block comments only (`//` is not a CSS comment and silently eats the next rule). |
 | `js/main.js` | Entry point: loads `/v1/models`, calls each feature module's `init...()`. |
 | `js/empty.js` | Empty state: fills in the served model name and sends an example prompt when one is clicked. |
-| `js/api.js` | The only file that calls `fetch`. `listModels()`, `streamChat(body, signal)`; adds `Authorization: Bearer` from the settings. After `[DONE]` it reads the body to its end (no cancelled request); a dropped connection or an unreachable server throws an Error that says so, with the browser's message. Tested by `node --test tests/web_stream.test.mjs`. |
+| `js/api.js` | With `adminstream.js`, the only files that call `fetch`. `listModels()`, `streamChat(body, signal)`; adds `Authorization: Bearer` from the settings. After `[DONE]` it reads the body to its end (no cancelled request); a dropped connection or an unreachable server throws an Error that says so, with the browser's message. Tested by `node --test tests/web_stream.test.mjs`. |
+| `js/dashboard.js` | The Dashboard view (#1406): the header's Dashboard button shows it instead of the chat (`#app[data-view=dashboard]`, remembered for the tab in `sessionStorage` `legion.view`); the terminal dashboard's panels drawn as DOM nodes and SVG (link bars on the load gradient with the 10 s peak ghost and the max tick, half-dial memory gauges, sparklines, the step bar, logs with level filter and search); Pause, Reset max, an admin-key form (kept in `sessionStorage` `legion.adminKey`, apart from the chat key) shown on 401/403. Streams only while open. |
+| `js/dashdata.js` | The Dashboard's data, no DOM: rates between snapshots, the prefill rate, 10 s peaks and maxes, ten minutes of history, link gauges, memory dials, n/a reasons, the log filter, the terminal's number formats (`src/dashboard/ui.rs` semantics). Tested by `node --test tests/web_dashboard.test.mjs`. |
+| `js/adminstream.js` | The admin routes' event streams (`/v1/stats/stream`, `/v1/logs/stream`): `fetch()` + `ReadableStream` + `sse.js`, the key in `Authorization` (never in a URL), reconnecting 0.5 s doubling to 10 s, stopping on 401/403 (`AdminError`). The one file to swap for another transport. Tested by `node --test tests/web_dashboard.test.mjs`. |
 | `js/sse.js` | SSE parser (handles chunks split anywhere). `parseSse(textChunks)`. Tested by `node --test tests/web_stream.test.mjs`. |
 | `js/finish.js` | Pure helper `replyNotice(...)`: the notice under a reply that ended early (token limit, error, dropped stream, Stop before the answer). Tested by `node --test tests/web_finish.test.mjs`. |
 | `js/bus.js` | `on(name, handler)` / `emit(name, detail)`: modules talk through events. |
@@ -40,7 +43,8 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
   `conversation {id, messages}` (another conversation opened), `busy {busy}`, `settings {settings}` (saved to localStorage).
   Add new ones to this list.
 - The UI only calls our API: `GET /v1/models` and `POST /v1/chat/completions` with `stream: true`
-  and `stream_options.include_usage: true` (both added by `streamChat`).
+  and `stream_options.include_usage: true` (both added by `streamChat`); the Dashboard reads the
+  admin routes `GET /v1/stats/stream` and `GET /v1/logs/stream` (`adminstream.js`).
 - Model output is never parsed as HTML. Assistant text goes through `markdown.js`
   (`setMarkdown`/`streamInto`), which builds DOM nodes directly; user text and errors use
   `textContent`. The string-to-HTML DOM APIs are banned in `web/js/` (a node test enforces it),

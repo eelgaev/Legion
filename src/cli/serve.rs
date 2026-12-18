@@ -2090,6 +2090,19 @@ struct ServerArgs {
     /// the server stays open, as before.
     #[arg(long, env = "LEGION_API_KEY")]
     api_key: Vec<String>,
+    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream and
+    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI). May be given several
+    /// times; any key matches. An admin key also works wherever an --api-key does; an --api-key
+    /// gets 403 on the admin routes. Without an admin key the admin routes answer callers on
+    /// this machine only (not through a reverse proxy that sends Forwarded, X-Forwarded-For or
+    /// X-Real-IP). `serve --tui` needs none.
+    #[arg(
+        long,
+        env = "LEGION_ADMIN_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
+    admin_key: Vec<String>,
     /// Allow this origin in CORS responses, e.g. `http://localhost:3000` (repeatable); `*`
     /// allows any origin. Browser frontends on another origin need this. Without it the
     /// server sends no CORS headers at all.
@@ -2248,6 +2261,13 @@ impl ServerArgs {
             tls,
             default_max_tokens: self.default_max_tokens,
             api_keys: self.api_key.clone(),
+            // An empty LEGION_ADMIN_KEY sets no key (it would lock the admin routes for good).
+            admin_keys: self
+                .admin_key
+                .iter()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect(),
             cors_origins: self.cors.clone(),
             webui: !self.no_webui,
             max_request_mb: self.max_request_mb,

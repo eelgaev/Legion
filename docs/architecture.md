@@ -44,7 +44,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/dashboard/speedo.rs` | The memory-bandwidth speedometer: a Braille half dial with measured and Legion needles and a peak tick, bars when small. |
 | `src/dashboard/ui.rs` | The dashboard's state (rates, history, peaks, keys) and its full and compact layouts. |
 | `src/dashboard/term.rs` | Raw mode and the alternate screen, restored on every exit (also on panic), and the draw / key loop. |
-| `src/dashboard/client.rs` | `legion top`'s two server-sent-event streams, reconnecting with backoff. |
+| `src/dashboard/client.rs` | `legion top`'s two server-sent-event streams, reconnecting with backoff; sends `--admin-key` (or `--api-key`). |
 | `src/engine/` | The engine boundary. Front ends translate their wire formats into a `GenerateRequest`; an `Engine` turns it into a stream of `TokenEvent`s. |
 | `src/engine/mock.rs` | A GPU-free engine for tests and API work. |
 | `src/engine/model_meta.rs` | What a checkpoint says about itself (native context, vocabulary, width, parameters, size, file type, name, chat template) for `/v1/models` and `/props` (#1395). |
@@ -229,7 +229,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/server/fair_share.rs` | `--fair-share`: the request's fair-share key (hashed API key or `user`) for the engine's queue. |
 | `src/server/registry.rs` | `--registry-api`: registers the server with LLM proxies (`POST /register`) in the background, with retries. |
 | `src/server/middleware/` | HTTP middleware. Each middleware lives in its own file and is added to the router. |
-| `src/server/middleware/auth.rs` | Optional API-key authentication. |
+| `src/server/middleware/auth.rs` | Optional API-key authentication, and the admin routes' rule (#1406): `--admin-key`, or loopback callers only without one. |
 | `src/server/middleware/body_limit.rs` | Request body size limit. |
 | `src/server/middleware/cors.rs` | CORS for browser frontends on another origin. |
 | `src/server/middleware/in_flight.rs` | Counts requests that are still being served. |
