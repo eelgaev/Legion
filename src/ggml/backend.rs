@@ -278,6 +278,12 @@ impl BufferType {
         unsafe { ffi::ggml_backend_buft_is_host(self.0.as_ptr()) }
     }
 
+    /// True for a meta device's buffer type (tensor parallelism, [`super::meta`]).
+    pub fn is_meta(self) -> bool {
+        // SAFETY: a live buffer type; the call only reads its interface pointer.
+        unsafe { ffi::ggml_backend_buft_is_meta(self.0.as_ptr()) }
+    }
+
     /// True for ggml's plain CPU buffer type (not pinned host memory of a device).
     pub fn is_plain_cpu(self) -> bool {
         self.0.as_ptr() == unsafe { ffi::ggml_backend_cpu_buffer_type() }

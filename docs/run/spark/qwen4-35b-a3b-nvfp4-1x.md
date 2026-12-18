@@ -204,6 +204,21 @@ climb after two steps whose drafts were all accepted (count 212-214 in every ser
 unchanged); with `--spec-pad-longest on` it does nothing (the depth is the cap there). Without the list the chain stop
 is mixed (count 163 vs 136, lru 94 vs 98, cache 70 vs 74), so keep it with the list.
 
+The pack's DFlash 2 drafter takes the same list (#1394): add `--spec-draft-vocab-list builtin
+--spec-draft-vocab-conv on` to `--spec dflash`. Its head then scores the list's 24,000 rows and, per request, the last
+256 tokens of its conversation the list lacks, instead of all 248,320 rows (Basalt's DFlash 2 does the same over its
+pack's draft vocabulary). With `--deterministic --spec-k 7` every answer is the same text as without the list. One
+user, 256 tokens a prompt, then the 3 chats, 4 and 16 users (tok/s), one Spark, 2026-12-18, the mean of two servers:
+
+| `--spec dflash` + | count | json | lru | ipv4 | cache | story | chats | 4 users | 16 users |
+|--|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| nothing | 176.3 | 141.2 | 121.5 | 158.3 | 75.7 | 62.2 | 71.1 / 123.3 / 104.0 | 159.1 | 317.2 |
+| the list + `--spec-draft-vocab-conv on` | 185.6 | 140.6 | 123.5 | 166.6 | 80.0 | 63.0 | 84.0 / 126.4 / 100.6 | 161.7 | 319.4 |
+| Basalt v0.7.3, DFlash 2 (its default) | 280.5 | 171.0 | 154.2 | 205.9 | 97.2 | 75.6 | 91.5 / 152.8 / 99.0 | 168.1 | 338.7 |
+
+The rest of the gap to Basalt is the depth: with `--spec-fixed --spec-k 7` (always the whole block) count reaches 253,
+but story drops to 55 and 4 / 16 users to 143 / 279, so the adaptive depth stays the default.
+
 `--spec-draft-vocab-conv on` keeps the tokens a conversation used that the list lacks draftable, as Basalt's context
 rows do: each sequence's head pass also scores the last 256 distinct such tokens of its prompt and answer. 7.8% of the
 json answer's tokens are outside the list; with the flag the head's first json draft is accepted 76% of the time
@@ -226,6 +241,56 @@ meanwhile (the same bits; 8K 5,590 -> 5,715 in one session, 32K and 123K within 
 (output-moving, opt-in) runs a short last part of a prompt in the step before it: 8,253 tokens as 4,096 + 4,157 instead of
 4,096 + 4,096 + 61, 8K 5,928 (6,241 for a second 8K prompt, Basalt's 6,608 is one request of its own fixture), 32K and
 123K unchanged; it changes the last 61 tokens' bits, so the 8K long answer's text differs.
+
+### Prefill against Basalt
+
+The fastest prompt command on the pack (every flag after `--prefix-cache-states 0` is opt-in; `--nvfp4-a4
+experts`, `--nvfp4-expert-rows-bf16`, `--hc-bf16`, `--qsa-attn-half union`, `--prompt-fold-min 1`,
+`--qsa-scores-f16` and `--legion-router` move the output, while `--nvfp4-a4-expert-stationary`,
+`--nvfp4-a4-gateup-stationary` and `--ngram-ram all` keep the bits of the flags before them):
+
+```sh
+legion serve \
+  --model Qwen4-35B-A3B-NVFP4.basalt \
+  --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 131072 \
+  --prefix-cache-states 0 \
+  --nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary \
+  --hc-bf16 \
+  --qsa-attn-half union \
+  --prompt-fold-min 1 \
+  --ngram-ram all \
+  --qsa-scores-f16 \
+  --legion-router
+```
+
+On top of the prefill flags: `--qsa-attn-half union` keeps the sparse attention's softmax weights in F16 and has
+each block of 8 neighbouring tokens read the union of their selected keys once (Basalt's union_attn idea),
+`--prompt-fold-min 1` is the fold above, `--ngram-ram all` keeps the n-gram table in RAM (10.7 GiB, as Basalt's
+`--ple-io ram`; it only pays when the pack sits on slow storage), `--qsa-scores-f16` takes the indexer's pool scores
+as one F16 tensor-core product each (Basalt takes its block scores in BF16; the scores kernel 1.6x faster at 32K,
+123K prefill 0.6-0.8 s shorter) and `--legion-router` runs the MoE router as one fixed-order kernel instead of
+cuBLAS TF32.
+
+One Spark (GB10), the pack read over NFS, 2026-12-18, Basalt v0.7.3 `serve --kv int8 --max-context 131072 --ple-io
+ram --vision dynamic --max-running 16 --spec 0` on the same pack, the same client, a server each, three sessions
+(prefill tok/s, one request each, after a 2K warm-up):
+
+| session | engine | 8K | 32K | 123K |
+|--|--|--:|--:|--:|
+| 1 | Basalt 0.7.3 | 7,113 | 7,266 | 6,768 |
+| 1 | Legion, the command above | **7,344** | **7,323** | **6,953** |
+| 2 | Basalt 0.7.3 | 7,091 | 7,247 | 6,786 |
+| 2 | Legion, the command above | **7,306** | **7,327** | **6,956** |
+| 3 | Basalt 0.7.3 | 6,999 | 7,249 | 6,742 |
+| 3 | Legion, the command above | **7,278** | **7,350** | **6,961** |
+
+With the command above: 3 chats 60.0-60.5 tok/s (Basalt 56.7-56.8), 4 users 142-143 (Basalt 103-104). Against the
+docs command (exact): first-token top-1 87.5%, mean KL 0.13; decode positions 100% / 0.021; tasks 89%
+vs 91% (100 questions). Without `--legion-router` the 32K row is a tie with Basalt (7,245-7,280 vs 7,225-7,284).
 
 Against the safetensors checkpoint (#413's binary; 23 prompts, the first token's top 20 log-probabilities, then 64
 greedy tokens):

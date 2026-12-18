@@ -451,6 +451,10 @@ pub struct SpecConfig {
     /// cap where both were accepted through every draft ([`depth::DepthModel::fast_climb`],
     /// `--spec-fast-climb`; default false).
     pub fast_climb: bool,
+    /// Block drafters (DFlash 2) under the depth policy: one decoding sequence drafts the whole
+    /// block and its verify step keeps the window of drafts whose stated chances pay for their
+    /// rows ([`depth::DepthModel::block_window`], `--spec-block-window`; default false).
+    pub block_window: bool,
     /// Drafters under the depth policy: the most rows a verify step takes (each drafting
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
@@ -520,6 +524,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("pad_longest", &self.pad_longest)
             .field("chain_stop", &self.chain_stop)
             .field("fast_climb", &self.fast_climb)
+            .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)

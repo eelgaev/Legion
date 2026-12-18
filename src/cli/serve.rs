@@ -1873,6 +1873,11 @@ struct EngineArgs {
     /// width, so the text can differ, also with --deterministic (byte-identical only at a fixed
     /// width: --spec-fixed --spec-p-min 0); a token outside the list is never drafted. One machine
     /// only (not with --tp-rank or a model split over nodes).
+    /// With --spec dflash (a DFlash or DFlash 2 drafter that uses the target's output head, as
+    /// the one in a Basalt pack of Qwen4-35B-A3B does): the drafter scores its block over the
+    /// list's rows in the same way, as Basalt's DFlash 2 does with its pack's draft vocabulary.
+    /// Verification stays exact, so greedy text matches the full head's wherever the drafts do
+    /// not change the verify steps' width (--deterministic with a fixed --spec-k).
     #[arg(long, value_name = "builtin|FILE")]
     spec_draft_vocab_list: Option<String>,
     /// Model engine, with --spec-draft-vocab-list: each drafting sequence's head pass also
@@ -1883,6 +1888,8 @@ struct EngineArgs {
     /// (one GB10, 1 user) a JSON answer decodes 10% faster, the rest within 3%. Drafts only:
     /// every token is verified by the full model, but the drafts change, so the text can differ
     /// with adaptive depth (not at a fixed width with --spec-p-min 0). Off by default.
+    /// With --spec dflash and a list (greedy drafts): each sequence's block pass scores its last
+    /// N such tokens too, read from a copy of the whole output head the drafter keeps.
     #[arg(long, value_name = "off|on|N", default_value = "off", value_parser = legion::spec::draft_vocab::parse_conv)]
     spec_draft_vocab_conv: usize,
     /// Model engine, `--spec mtp`: the MTP head attends to the last this many positions only
@@ -2044,6 +2051,7 @@ impl EngineArgs {
             pad_longest: self.adaptive_settings.spec_pad_longest,
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
+            block_window: self.adaptive_settings.spec_block_window,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,

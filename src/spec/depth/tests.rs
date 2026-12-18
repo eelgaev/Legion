@@ -1392,3 +1392,77 @@ fn a_fast_climb_needs_two_full_chains() {
     mixed.record_drafts(2, 2, &[], 1);
     assert_eq!(mixed.choose(&gains, 8), FIRST_DEPTH);
 }
+
+#[test]
+fn chance_bins_follow_basalt_edges_and_start_at_the_stated_chance() {
+    assert_eq!(Chances::bin(0.0), 0);
+    assert_eq!(Chances::bin(0.3), 1);
+    assert_eq!(Chances::bin(0.97), 6);
+    assert_eq!(Chances::bin(0.995), 8);
+    assert_eq!(Chances::bin(1.0), 8);
+    let mut c = Chances::default();
+    assert!((c.rate(0.9) - 0.9).abs() < 1e-6);
+    // Ten misses in a bin take its rate halfway down from the prior.
+    for _ in 0..10 {
+        c.record(0.92, false);
+    }
+    assert!(c.rate(0.92) < 0.55);
+    // Other bins keep their prior.
+    assert!((c.rate(0.99) - 0.99).abs() < 1e-6);
+}
+
+#[test]
+fn block_window_takes_everything_before_any_step() {
+    let m = DepthModel::block();
+    assert_eq!(m.block_window(&[0.1, 0.1, 0.1]), 3);
+}
+
+#[test]
+fn block_window_verifies_sure_drafts_whole_and_cuts_unsure_ones() {
+    let mut m = DepthModel::block();
+    // A step costs 30 ms plus 1 ms a row.
+    for rows in [1, 2, 4, 8, 16] {
+        steady(&mut m, rows, 29.0 + rows as f64);
+    }
+    // Sure drafts: the whole block.
+    assert_eq!(m.block_window(&[0.999; 15]), 15);
+    // Unsure ones: a draft or two at most.
+    let unsure = m.block_window(&[0.35; 15]);
+    assert!(unsure <= 2, "{unsure}");
+    // A sure run then a miss: up to the miss.
+    let mut chance = vec![0.999; 6];
+    chance.extend([0.05; 9]);
+    assert_eq!(m.block_window(&chance), 6);
+}
+
+#[test]
+fn block_window_follows_measured_acceptance() {
+    let mut m = DepthModel::block();
+    for rows in [1, 2, 4, 8, 16] {
+        steady(&mut m, rows, 29.0 + rows as f64);
+    }
+    let stated = [0.92f32; 15];
+    let before = m.block_window(&stated);
+    // Drafts stated at 0.92 are rejected at once, every time.
+    for _ in 0..40 {
+        m.record_drafts(15, 15, &stated, 0);
+    }
+    let after = m.block_window(&stated);
+    assert!(after < before, "{after} vs {before}");
+    assert!(after <= 2, "{after}");
+}
+
+#[test]
+fn block_chances_skip_drafts_after_an_accepted_stop() {
+    let mut m = DepthModel::block();
+    for rows in [1, 2, 4, 8, 16] {
+        steady(&mut m, rows, 29.0 + rows as f64);
+    }
+    let stated = [0.92f32; 15];
+    let before = m.block_window(&stated);
+    // Two drafts accepted, the second an end-of-generation token: the third was never judged.
+    for _ in 0..40 {
+        m.record_drafts_judged(3, 3, 2, &[0.92, 0.92, 0.92], 2);
+    }
+    assert!(m.block_window(&stated) >= before);
+}

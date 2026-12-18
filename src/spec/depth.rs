@@ -180,6 +180,48 @@ impl ChainStop {
     }
 }
 
+/// Upper edges of [`Chances`]' bins of a stated chance (the last bin runs to 1): finest near 1,
+/// where long windows are decided. Basalt's DFlash 2 draft policy (`src/spec/draft_policy.cpp`,
+/// v0.7.3, github.com/jesdga95/basalt, MIT).
+const CHANCE_EDGES: [f32; 8] = [0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.995];
+/// Bins of [`Chances`].
+const CHANCE_BINS: usize = CHANCE_EDGES.len() + 1;
+/// Per draft judged, the weight a [`Chances`] bin keeps of what it knew (Basalt's 0.98).
+const CHANCE_DECAY: f32 = 0.98;
+/// Weight of the stated chance as a bin's prior, in drafts (Basalt's 10).
+const CHANCE_PRIOR: f32 = 10.0;
+
+/// How often a block drafter's drafts are accepted (where every draft before them was) by the
+/// chance the drafter stated for them (DFlash 2: the selector's softmax share of its pick),
+/// in Basalt's bins: each bin's rate starts
+/// at the stated chance, worth [`CHANCE_PRIOR`] drafts, and follows the drafts judged in it,
+/// decayed by [`CHANCE_DECAY`] per draft. [`DepthModel::block_window`] prices a block's
+/// windows with it.
+#[derive(Debug, Clone, Default)]
+struct Chances {
+    accepted: [f32; CHANCE_BINS],
+    judged: [f32; CHANCE_BINS],
+}
+
+impl Chances {
+    fn bin(chance: f32) -> usize {
+        CHANCE_EDGES.iter().take_while(|&&e| chance >= e).count()
+    }
+
+    fn record(&mut self, chance: f32, accepted: bool) {
+        let b = Self::bin(chance);
+        self.accepted[b] = CHANCE_DECAY * self.accepted[b] + f32::from(u8::from(accepted));
+        self.judged[b] = CHANCE_DECAY * self.judged[b] + 1.0;
+    }
+
+    /// The acceptance of a draft stated at `chance`.
+    fn rate(&self, chance: f32) -> f32 {
+        let b = Self::bin(chance);
+        let c = chance.clamp(0.0, 1.0);
+        (self.accepted[b] + CHANCE_PRIOR * c) / (self.judged[b] + CHANCE_PRIOR)
+    }
+}
+
 /// Per step that reached a draft position, the weight [`DraftLength`] keeps of what it knew.
 const LENGTH_DECAY: f32 = 0.95;
 /// Weight of [`DraftLength`]'s prior (every draft made), in steps that reached the position.
@@ -519,6 +561,8 @@ pub struct DepthModel {
     /// What one sequence's whole cycle, from one choice to the next, took more than its
     /// modelled step cost ([`Self::record_cycle`]).
     host: Mean,
+    /// A block drafter's drafts' acceptance by their stated chance ([`Self::block_window`]).
+    chances: Chances,
 }
 
 impl DepthModel {
@@ -555,7 +599,52 @@ impl DepthModel {
             host: Mean::default(),
             ticked: None,
             fast_climb: false,
+            chances: Chances::default(),
         }
+    }
+
+    /// Whether this prices a block drafter ([`Self::block`]).
+    pub fn is_block(&self) -> bool {
+        self.block
+    }
+
+    /// The drafts a lone sequence's verify step keeps of a block drafter's block, whose drafts
+    /// the drafter stated `chance` for (`--spec-block-window`): the window of `1 + t` tokens
+    /// with the most expected tokens per millisecond, Basalt's DFlash 2 window (`window` in
+    /// `src/spec/draft_policy.cpp`, v0.7.3, github.com/jesdga95/basalt, MIT). A window keeps
+    /// `1 + q(c_0) + q(c_0) q(c_1) + ...` tokens ([`Chances`]: the acceptance of drafts
+    /// stated about as sure), and costs the verify step of its rows, as every step of that many
+    /// rows took (its switch steps included: the window moves with every block), and the next
+    /// pass. A block whose drafts are sure (a count, a copy) is verified whole at once; one
+    /// that is not (prose) only as far as its drafts pay, and a miss costs one step. Rows not
+    /// measured yet are priced as [`Self::step_ms`] predicts them (held above the largest
+    /// measured: the window goes there and measures it). All of them before any step is
+    /// measured.
+    pub fn block_window(&self, chance: &[f32]) -> usize {
+        let Some(at_one) = self.window_ms(1) else {
+            return chance.len();
+        };
+        let pass = self.pass_ms(1).unwrap_or(0.0);
+        let (mut tokens, mut all) = (1.0f64, 1.0f64);
+        let (mut best, mut best_t) = (tokens / (at_one + pass), 0);
+        for (t, &c) in chance.iter().enumerate() {
+            all *= f64::from(self.chances.rate(c));
+            tokens += all;
+            let Some(ms) = self.window_ms(t + 2) else {
+                break;
+            };
+            let r = tokens / (ms + pass);
+            if r > best {
+                (best, best_t) = (r, t + 1);
+            }
+        }
+        best_t
+    }
+
+    /// Predicted time of a step of `rows` rows from every step of that many rows (switch
+    /// steps included, [`Self::record_step`]), as [`Self::step_ms`] interpolates.
+    fn window_ms(&self, rows: usize) -> Option<f64> {
+        self.nearest(|c| predict(&c.step, rows))
     }
 
     /// `--spec-fast-climb`: one sequence's depth climbs after [`FAST_CLIMB_CHAINS`] chains
@@ -656,6 +745,20 @@ impl DepthModel {
         confidence: &[f32],
         accepted: usize,
     ) {
+        self.record_drafts_judged(cap, drafted, drafted, confidence, accepted);
+    }
+
+    /// [`Self::record_drafts`] where only the first `judged` of the drafts were verified (an
+    /// accepted end-of-generation token ends the step before the drafts after it): the block
+    /// chances ([`Self::block_window`]) learn from those alone.
+    pub fn record_drafts_judged(
+        &mut self,
+        cap: usize,
+        drafted: usize,
+        judged: usize,
+        confidence: &[f32],
+        accepted: usize,
+    ) {
         self.length.record(cap, drafted);
         let full = if self.batch > 1 {
             &mut self.full_batch
@@ -677,6 +780,16 @@ impl DepthModel {
         }
         if let Some(&c) = confidence.first() {
             self.first.record(c, accepted > 0);
+        }
+        // The drafts verified: up to the first rejected one, of those made.
+        if self.block {
+            for (i, &c) in confidence
+                .iter()
+                .enumerate()
+                .take(judged.min(drafted).min(accepted + 1))
+            {
+                self.chances.record(c, i < accepted);
+            }
         }
     }
 

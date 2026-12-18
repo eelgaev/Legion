@@ -736,15 +736,38 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
+/// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
+/// drafter fails on that only if it borrows the target's head (#1394).
+pub(crate) fn dflash_list_rows(
+    list: &str,
+    first: usize,
+    n_vocab: usize,
+) -> Result<Option<Vec<u32>>, String> {
+    let ids = crate::spec::draft_vocab::load(list, n_vocab)
+        .map_err(|e| format!("--spec-draft-vocab-list: {e}"))?;
+    Ok(crate::spec::draft_vocab::rows(ids, first, n_vocab))
+}
+
 /// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
-/// (`mtp`) on one machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose
-/// heads are cut or run on another rank).
-pub(crate) fn draft_vocab_list_unused(mtp: bool, arch: &str, one_machine: bool) -> Option<String> {
-    if !mtp || arch != "qwen4exp" {
+/// (`mtp`) and for DFlash drafters that borrow the target's head (`dflash`, #1394), on one
+/// machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose heads are cut or
+/// run on another rank).
+pub(crate) fn draft_vocab_list_unused(
+    mtp: bool,
+    dflash: bool,
+    arch: &str,
+    one_machine: bool,
+) -> Option<String> {
+    if !dflash && (!mtp || arch != "qwen4exp") {
         Some(format!(
-            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) only, not \
-             {arch}{}: ignored",
-            if mtp { "" } else { " without --spec mtp" }
+            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) and to \
+             DFlash drafters (--spec dflash) only, not {arch}{}: ignored",
+            if mtp {
+                ""
+            } else {
+                " without --spec mtp or dflash"
+            }
         ))
     } else if !one_machine {
         Some(
@@ -5692,11 +5715,38 @@ impl LmEngine {
         // `--spec-draft-vocab-list` (#1394): the qwen4exp head drafts over the list's tokens
         // and --spec-draft-vocab's first rows, if given.
         let mut vocab_list = false;
+        // A DFlash drafter's list (#1394): the drafter cuts the head it borrows to its rows.
+        let mut dflash_list = None;
         if let Some(list) = cfg.draft_vocab_list.as_deref() {
             let one_machine =
                 cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
-            match draft_vocab_list_unused(mtp, model.hp.arch.name(), one_machine) {
+            match draft_vocab_list_unused(mtp, dflash, model.hp.arch.name(), one_machine) {
                 Some(why) => tracing::warn!(list, "{why}"),
+                // Whether the drafter borrows the target's head, which is what a list cuts,
+                // shows when it loads: a list that cannot be read fails it only then.
+                None if dflash => {
+                    let n_vocab = model.hp.n_vocab as usize;
+                    match dflash_list_rows(list, cfg.draft_vocab, n_vocab) {
+                        Err(e) => dflash_list = Some(Err(e)),
+                        Ok(None) => tracing::warn!(
+                            list,
+                            draft_vocab = cfg.draft_vocab,
+                            "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
+                             vocabulary: no effect"
+                        ),
+                        Ok(Some(ids)) => {
+                            tracing::info!(
+                                list,
+                                first = cfg.draft_vocab,
+                                rows = ids.len(),
+                                conversation_rows = cfg.draft_vocab_conv,
+                                "DFlash drafts over a token list"
+                            );
+                            dflash_list = Some(Ok(ids));
+                        }
+                    }
+                    vocab_list = true;
+                }
                 None => {
                     let n_vocab = model.hp.n_vocab as usize;
                     let ids = crate::spec::draft_vocab::load(list, n_vocab)
@@ -5732,7 +5782,7 @@ impl LmEngine {
                 }
             }
         }
-        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() {
+        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() && dflash_list.is_none() {
             tracing::warn!(
                 "--spec-draft-vocab-conv adds rows to a --spec-draft-vocab-list head: ignored"
             );
@@ -5941,7 +5991,12 @@ impl LmEngine {
                 // A qwen4exp target's DFlash drafter scores with a 4-bit copy of a 16-bit head
                 // on one integrated GPU unless `--spec-draft-lm-head model` (#1373).
                 let auto_q4 = qwen4exp && integrated && one_gpu;
-                Drafting::new(&cfg.spec, &target, dflash_vocab, share, auto_q4)
+                let vocab = spec::DflashVocab {
+                    first: dflash_vocab,
+                    list: dflash_list.take(),
+                    conv: cfg.draft_vocab_conv,
+                };
+                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4)
                     .map_err(LoadError::Device)?
             }
         };
@@ -10281,6 +10336,7 @@ impl Worker {
         }
         // A step of one prompt's chunk alone builds the next chunk's graph while it computes
         // (`--no-prompt-build-ahead` turns it off): that chunk, as long as this one or the rest.
+        let mut next_ids = Vec::new();
         let hint = match plan.chunks[..] {
             [(i, len)] if decoding.is_empty() => {
                 let s = &prefilling[i];
@@ -10295,6 +10351,8 @@ impl Worker {
                 };
                 let at_end = end + tokens == s.prompt.len();
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
+                // Its tokens too: their n-gram rows are gathered while this step computes.
+                next_ids.extend_from_slice(&s.prompt[end..end + tokens]);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: s.chunk_logits(tokens, end + tokens),
@@ -10303,6 +10361,7 @@ impl Worker {
             _ => None,
         };
         self.exec.set_prompt_next(hint);
+        self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
@@ -10345,6 +10404,14 @@ impl Worker {
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
+    /// Whether `--spec-block-window` picks the window of `seqs` drafting sequences: one, under
+    /// a block drafter's depth policy (not `--spec-fixed` or `--deterministic`).
+    fn block_window_solo(&self, seqs: usize) -> bool {
+        self.spec_config.block_window
+            && seqs == 1
+            && self.depth.as_ref().is_some_and(|d| d.is_block())
+    }
+
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
     /// decoding sequences' block tables and picks the prompt chunks within the token budget.
     /// `batch`: the decoding sequences of the whole batch (with groups in flight, of every
@@ -10384,6 +10451,9 @@ impl Worker {
             prefilling.len() + self.waiting_now,
             &self.spec_config,
         );
+        // `--spec-block-window`: one sequence decoding in the whole batch (with groups in
+        // flight, of every group), under a block drafter's depth policy.
+        let block_window = self.block_window_solo(batch);
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if seq.drafter.is_some() {
@@ -10425,7 +10495,22 @@ impl Worker {
                 seq.draft.tokens.truncate(cap);
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
-                let n = seq.draft.tokens.len();
+                let mut n = seq.draft.tokens.len();
+                // `--spec-block-window`: a lone sequence's block, verified only as far as its
+                // drafts' stated chances pay for their rows.
+                if let (true, Some(d), None) = (block_window, &self.depth, &seq.drafter)
+                    && n > 0
+                    && seq.draft.confidence.len() >= n
+                {
+                    n = d.block_window(&seq.draft.confidence[..n]);
+                    // The drafts it drops are never judged: the step records its acceptance
+                    // as capped at the window, not as the drafter falling short of its cap.
+                    if n < seq.draft.tokens.len() {
+                        seq.draft_cap = n;
+                    }
+                    seq.draft.tokens.truncate(n);
+                    seq.draft.confidence.truncate(n);
+                }
                 seq.draft.probs.truncate(n);
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
             }
@@ -10445,7 +10530,8 @@ impl Worker {
                 )
                 // Never fewer rows than a draft made.
                 .max(n_tok - 1),
-                self.spec_config.pad_longest,
+                // The block window picks the rows itself.
+                self.spec_config.pad_longest || block_window,
             );
         }
         for seq in decoding.iter_mut() {
@@ -10929,7 +11015,13 @@ impl Worker {
                 if let Some(d) = &mut self.depth {
                     // How far the head drafts: its own drafts only (cap 0 records none).
                     let cap = if head { seq.draft_cap } else { 0 };
-                    d.record_drafts(cap, drafts.tokens.len(), &drafts.confidence, o.accepted);
+                    d.record_drafts_judged(
+                        cap,
+                        drafts.tokens.len(),
+                        verified,
+                        &drafts.confidence,
+                        o.accepted,
+                    );
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
@@ -11185,6 +11277,17 @@ impl Worker {
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // `--spec-block-window`: one sequence drafts the whole block; the next step's
+                // plan verifies as much of it as its drafts' chances pay for
+                // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
+                // the measured steps for when several sequences decode again.
+                if self.spec_config.block_window
+                    && d.is_block()
+                    && draft_batch == 1
+                    && drafting.len() == 1
+                {
+                    return (k_max, p_min, p_min, None);
+                }
                 (
                     c,
                     d.confidence_floor(&gains, c, p_min),
