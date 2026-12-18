@@ -848,6 +848,20 @@ impl DepthModel {
         confidence: &[f32],
         accepted: usize,
     ) {
+        self.record_drafts_judged(cap, drafted, drafted, confidence, accepted);
+    }
+
+    /// [`Self::record_drafts`] where only the first `judged` of the drafts were verified (an
+    /// accepted end-of-generation token ends the step before the drafts after it): the block
+    /// chances ([`Self::block_window`]) learn from those alone.
+    pub fn record_drafts_judged(
+        &mut self,
+        cap: usize,
+        drafted: usize,
+        judged: usize,
+        confidence: &[f32],
+        accepted: usize,
+    ) {
         self.length.record(cap, drafted);
         let full = if self.batch > 1 {
             &mut self.full_batch
@@ -875,7 +889,7 @@ impl DepthModel {
             for (i, &c) in confidence
                 .iter()
                 .enumerate()
-                .take(drafted.min(accepted + 1))
+                .take(judged.min(drafted).min(accepted + 1))
             {
                 self.chances.record(c, i < accepted);
             }
