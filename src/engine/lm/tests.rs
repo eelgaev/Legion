@@ -1763,6 +1763,10 @@ fn lean_steps_allowed_with_the_expert_cache() {
     assert!(lean_allowed(false, Some(0)));
     assert!(!lean_allowed(true, None));
     assert!(!lean_allowed(false, Some(40960)));
+    // The big steps' default falls back to the default steps below one kept graph, with the
+    // expert cache below three (faster there than fewer graphs at the big step).
+    assert_eq!(big_step_graphs(false), 1);
+    assert_eq!(big_step_graphs(true), PROMPT_GRAPHS);
 }
 
 #[test]
