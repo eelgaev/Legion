@@ -653,7 +653,17 @@ impl Backend {
         if cfg!(feature = "cuda") && gpu {
             let n = self.n_devices();
             let (need_dev, held_dev) = (need / n, held / n);
-            for (j, free) in self.free_per_gpu().into_iter().enumerate() {
+            let mut frees = self.free_per_gpu();
+            // #1401: VRAM the tensor-parallel KV slots share is given back before a refusal
+            // (taken again once the engine idles with room).
+            let short = (frees.iter())
+                .map(|&f| super::pool_room::short(need_dev, held_dev, f))
+                .max()
+                .unwrap_or(0);
+            if short > 0 && super::context::reclaim_vram(short) {
+                frees = self.free_per_gpu();
+            }
+            for (j, free) in frees.into_iter().enumerate() {
                 tracing::debug!(
                     device = %self.name(),
                     gpu = j,

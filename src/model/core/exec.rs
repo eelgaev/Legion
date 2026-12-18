@@ -668,6 +668,36 @@ fn tier_lend(_: usize) -> usize {
     0
 }
 
+#[cfg(feature = "cuda")]
+fn tier_fill(keep: usize) -> (Vec<crate::residency::vram_fill::GpuFill>, usize) {
+    crate::residency::cuda::tp_tier_fill(keep)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_fill(_: usize) -> (Vec<crate::residency::vram_fill::GpuFill>, usize) {
+    (Vec::new(), 0)
+}
+
+#[cfg(feature = "cuda")]
+fn tier_refill() -> usize {
+    crate::residency::cuda::tp_tier_refill()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_refill() -> usize {
+    0
+}
+
+#[cfg(feature = "cuda")]
+fn tier_rezero() -> Result<(), String> {
+    crate::residency::cuda::tp_tier_rezero()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_rezero() -> Result<(), String> {
+    Ok(())
+}
+
 fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlError> {
     if device.memory().0 >= LENT_SCRATCH {
         Ok(())
@@ -2452,6 +2482,43 @@ impl Executor {
         let added = tier_lend(blocks / chunk) * chunk;
         self.kv_slot_lend += added;
         added
+    }
+
+    /// Lends every GPU's free VRAM but `keep` bytes to the slots' shared VRAM (#1401), as far
+    /// as the slots can hold it: the fill per GPU. The shared VRAM grows by the most chunks one
+    /// cache tensor took (a tensor a chunk short serves that chunk from the host tier).
+    /// [`Self::refill_kv_slots`] keeps `keep` too.
+    pub fn fill_kv_slots(&mut self, keep: usize) -> Vec<crate::residency::vram_fill::GpuFill> {
+        let chunk = crate::engine::lm::LAZY_CHUNK_BLOCKS;
+        let (fills, taken) = tier_fill(keep);
+        self.kv_slot_lend += crate::residency::vram_fill::lent_blocks(&[taken], chunk);
+        fills
+    }
+
+    /// Takes back the slots' shared VRAM that a step needing more than the load measured made
+    /// them give up (#1401), as far as the GPUs have room: the bytes lent. Nothing (and no
+    /// device query) when none was given up.
+    pub fn refill_kv_slots(&self) -> usize {
+        tier_refill()
+    }
+
+    /// Runs a step of `parts` on fake inputs (token 0; with sequence slots, every sequence in
+    /// the first slot's blocks), its output dropped (#1401): its compute buffers, ggml-cuda's
+    /// pool and cuBLAS's workspaces take what the step needs for real. It writes K/V rows: only
+    /// for a load whose slots' unbacked rows map shared zeros, which
+    /// [`Self::rezero_kv_slots`] zeroes again after.
+    pub fn run_fake_step(&mut self, parts: &[StepPart]) -> Result<(), ModelError> {
+        self.wait_commit();
+        let blocks = self.fake_blocks(parts);
+        let toks = vec![0u32; parts.iter().map(|p| p.n_tok).max().unwrap_or(0)];
+        let groups = fake_groups(parts, &blocks, &toks);
+        self.step(&groups).map(drop)
+    }
+
+    /// Zeroes the shared zeros the slots' unbacked rows map again ([`Self::run_fake_step`]).
+    pub fn rezero_kv_slots(&mut self) -> Result<(), String> {
+        self.wait_commit();
+        tier_rezero()
     }
 
     /// Backs sequence slot `slot`'s first `tokens` (rounded up to whole chunks) with host

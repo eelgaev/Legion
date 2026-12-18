@@ -31,5 +31,11 @@ pub(crate) const GRANULE: usize = 2 << 20;
 /// `free` bytes free, whose pool already held `held` for a graph before (the mapped part
 /// rounded up to [`GRANULE`]: room the pool reuses without growing).
 pub(crate) fn fits(need: usize, held: usize, free: usize) -> bool {
-    need <= held.next_multiple_of(GRANULE).saturating_add(free)
+    short(need, held, free) == 0
+}
+
+/// How many bytes `free` lacks for a graph taking `need` bytes of pool scratch ([`fits`]):
+/// 0 when it fits.
+pub(crate) fn short(need: usize, held: usize, free: usize) -> usize {
+    need.saturating_sub(held.next_multiple_of(GRANULE).saturating_add(free))
 }

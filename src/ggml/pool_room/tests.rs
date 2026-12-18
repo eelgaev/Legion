@@ -32,3 +32,10 @@ fn a_graph_past_the_pool_and_the_free_memory_is_refused() {
     assert!(fits(480 * MIB, 464 * MIB, 73 * MIB));
     assert!(!fits(496 * MIB, 480 * MIB, 13 * MIB));
 }
+
+#[test]
+fn short_is_what_the_free_memory_lacks() {
+    assert_eq!(short(300 * MIB, 200 * MIB, 100 * MIB), 0);
+    assert_eq!(short(496 * MIB, 480 * MIB, 13 * MIB), 3 * MIB);
+    assert_eq!(short(MIB, 0, 0), MIB);
+}
