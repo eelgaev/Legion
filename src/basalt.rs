@@ -14,6 +14,7 @@
 //! Basalt renders the model's chat with its own encoder (Qwen4's): pass one with
 //! `--chat-template-file`.
 
+mod dflash2;
 mod qwen4;
 
 use std::os::unix::fs::FileExt;
@@ -178,6 +179,59 @@ pub fn open(path: &Path) -> Result<GgufFile, GgufError> {
         vec![path.to_path_buf()],
         model.tensors,
         model.recipes,
+    )
+}
+
+/// Opens the pack's MTP layer (`mtp/*`) as a synthetic head GGUF (see `qwen4::build_mtp`):
+/// `--spec mtp` with the pack as `--model`. `sparse_head`: `--mtp-sparse-head`.
+pub fn open_mtp(path: &Path, sparse_head: bool) -> Result<GgufFile, GgufError> {
+    let err = |reason: String| GgufError::Checkpoint {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let pack = Arc::new(Pack::open(path).map_err(err)?);
+    let meta: Json = serde_json::from_slice(&pack.read("meta").map_err(err)?)
+        .map_err(|e| err(format!("meta: {e}")))?;
+    let arch = meta
+        .pointer("/gguf_kv/general.architecture")
+        .and_then(Json::as_str)
+        .unwrap_or_default();
+    if arch != "qwen4exp" || pack.section("mtp/dense").is_none() {
+        return Err(err(format!("a `{arch}` pack without a qwen4exp MTP layer")));
+    }
+    let model = qwen4::build_mtp(&pack, &meta, sparse_head).map_err(err)?;
+    GgufFile::synthetic(
+        model.meta,
+        path.to_path_buf(),
+        vec![path.to_path_buf()],
+        model.tensors,
+        model.recipes,
+    )
+}
+
+/// Whether `path` is a pack (its first bytes are [`MAGIC`]).
+pub fn is_pack(path: &Path) -> bool {
+    crate::model_file::detect(path) == crate::model_file::Format::Basalt
+}
+
+/// Opens the pack's DFlash 2 drafter (`dflash2`) as a synthetic drafter GGUF (`dflash`
+/// architecture, see [`dflash2`]), its tensors read in place: `--spec dflash` with the pack as
+/// `--spec-draft`, or with no `--spec-draft` when the pack is the model.
+pub fn open_dflash2(path: &Path) -> Result<GgufFile, GgufError> {
+    let err = |reason: String| GgufError::Checkpoint {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let pack = Arc::new(Pack::open(path).map_err(err)?);
+    let meta: Json = serde_json::from_slice(&pack.read("meta").map_err(err)?)
+        .map_err(|e| err(format!("meta: {e}")))?;
+    let d = dflash2::build(&pack, &meta).map_err(err)?;
+    GgufFile::synthetic(
+        d.meta,
+        path.to_path_buf(),
+        vec![path.to_path_buf()],
+        d.tensors,
+        d.recipes,
     )
 }
 

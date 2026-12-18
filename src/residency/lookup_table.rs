@@ -688,6 +688,17 @@ impl LookupTable {
         matches!(self.tier, Tier::Direct(_))
     }
 
+    /// Whether [`Self::prefetch`]es are out, which the next [`Self::issue`] waits for before it
+    /// issues its own reads (the direct tier; [`Self::prefetch_next`]es do not count).
+    pub fn prefetches_out(&self) -> bool {
+        self.reads_disk()
+            && !self
+                .prefetched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
     pub fn n_rows(&self) -> u64 {
         self.n_rows
     }

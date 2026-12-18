@@ -39,9 +39,16 @@ pub(crate) struct LateRows {
 }
 
 impl LateRows {
-    /// `rows` for the step's compute, their reads issued on `store` now where [`on`].
-    pub(crate) fn new(rows: Vec<i32>, store: &LookupTable) -> Self {
-        let reads = on().then(|| store.issue(&ids(&rows)));
+    /// `rows` for the step's compute, their reads issued on `store` now where [`on`], except
+    /// for a step of prompt chunks only (`prompt`) while the store's read-ahead is out (#1392
+    /// part 6): an issue first waits for that read-ahead (the chunk's own rows, read from the
+    /// request's arrival or during the step before), which held the fill with the GPU idle,
+    /// ~37 ms for a new 8K prompt's first chunk on a GB10 and 5-14 ms for later chunks. Left to
+    /// the write, the wait and the issue run while the step's head layers compute. The
+    /// read-ahead holds the chunk's rows, so nothing is read later than before. The same bytes.
+    pub(crate) fn new(rows: Vec<i32>, store: &LookupTable, prompt: bool) -> Self {
+        let defer = prompt && store.prefetches_out();
+        let reads = (on() && !defer).then(|| store.issue(&ids(&rows)));
         Self { rows, reads }
     }
 

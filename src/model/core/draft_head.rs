@@ -14,6 +14,10 @@ const NAME: &str = "draft.output.weight";
 /// The name of its rows' token ids, when they are picked ([`Model::set_draft_ids`]).
 const IDS: &str = "draft.output.ids";
 
+/// The same ids as F32 values (exact below 2^24), with `--spec-draft-vocab-conv`: the table
+/// a pass maps its pick over the rows and the conversation's tokens through.
+const IDS_F32: &str = "draft.output.ids_f32";
+
 impl Model {
     /// Makes the 4-bit copy of `output.weight` the MTP head drafts with from now on: its first
     /// [`Self::draft_vocab`] rows (all of them with 0), the weight's scale (per tensor or per
@@ -124,16 +128,23 @@ impl Model {
         rows: i64,
         q: &[u8],
     ) -> Result<(), ModelError> {
-        let ctx = Context::new(2, 0);
+        let ctx = Context::new(3, 0);
         ctx.new_tensor(ty, &[k, rows]).named(NAME);
         if self.draft_ids.is_some() {
             ctx.new_tensor(types::I32, &[rows]).named(IDS);
+        }
+        if self.draft_conv > 0 && self.draft_ids.is_some() {
+            ctx.new_tensor(types::F32, &[rows]).named(IDS_F32);
         }
         ctx.alloc_tensors(buft)?;
         ctx.tensor(NAME).expect("created above").set_bytes(q);
         if let Some(ids) = self.draft_ids() {
             let b: Vec<u8> = ids.iter().flat_map(|&i| (i as i32).to_le_bytes()).collect();
             ctx.tensor(IDS).expect("created above").set_bytes(&b);
+            if let Some(t) = ctx.tensor(IDS_F32) {
+                let b: Vec<u8> = ids.iter().flat_map(|&i| (i as f32).to_le_bytes()).collect();
+                t.set_bytes(&b);
+            }
         }
         self.draft_head = Some(ctx);
         Ok(())
@@ -148,6 +159,11 @@ impl Model {
     /// The token ids of the draft head's rows (I32), when [`Self::set_draft_ids`] picked them.
     pub(crate) fn draft_head_ids(&self) -> Option<Tensor<'_>> {
         self.draft_head.as_ref().and_then(|c| c.tensor(IDS))
+    }
+
+    /// [`Self::draft_head_ids`] as F32 values, with [`Self::set_draft_conv`] rows.
+    pub(crate) fn draft_head_ids_f32(&self) -> Option<Tensor<'_>> {
+        self.draft_head.as_ref().and_then(|c| c.tensor(IDS_F32))
     }
 }
 

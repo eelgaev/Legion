@@ -122,3 +122,25 @@ fn max_rows_defaults_to_no_cap() {
     assert_eq!(parse(&[]), 0);
     assert_eq!(parse(&["--spec-max-rows", "63"]), 63);
 }
+
+#[test]
+fn chain_stop_and_fast_climb_default_off_and_turn_on() {
+    let parse = |extra: &[&str]| {
+        let Command::Serve(args) = crate::cli::try_parse(
+            ["legion", "serve", "--spec", "mtp"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+        .ok()?
+        .command
+        else {
+            unreachable!()
+        };
+        let cfg = args.engine.spec().unwrap();
+        Some((cfg.chain_stop, cfg.fast_climb))
+    };
+    assert_eq!(parse(&[]), Some((false, false)));
+    assert_eq!(parse(&["--spec-chain-stop", "on"]), Some((true, false)));
+    assert_eq!(parse(&["--spec-fast-climb=on"]), Some((false, true)));
+    assert_eq!(parse(&["--spec-chain-stop=maybe"]), None);
+}

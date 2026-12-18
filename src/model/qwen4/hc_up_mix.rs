@@ -637,6 +637,117 @@ pub(crate) fn is_bf16_mix(t: Tensor<'_>) -> bool {
 /// The source slot of a BF16 mix node's BF16 copy ([`set_mix_cast`]).
 const MIX_CAST_SRC: usize = 5;
 
+/// The source slot of a BF16 mix node's int8 rows ([`set_mix_codes`]): the quantize node whose
+/// values it writes.
+const MIX_CODES_SRC: usize = 8;
+
+/// Mixed values a token where the mix writes int8 rows (the kernel's `Q_E`: Qwen4-35B-A3B).
+const CODES_E: i64 = 2048;
+
+/// Fewest tokens of a step whose mix writes int8 rows. Each run of 128 tokens has one CTA (its
+/// last) make them, so short steps have few such CTAs for the work: on a GB10 the mix and the
+/// quantize took 0.93x their separate kernels' time at 2,048 tokens and 0.81x at 4,096, but
+/// 1.15x at 512 (`legion hc-up-mix-bench --codes`). `up_mix_bf16_reg` runs from 512 tokens.
+const CODES_MIN_N: i64 = 2048;
+
+/// Whether the node fusion lets BF16 mixes write the int8 rows of their values themselves
+/// ([`set_mix_codes`]; on by default, `legion serve --no-hc-up-mix-codes` turns it off).
+static CODES_ON: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether graphs allocated from now on have a BF16 mix write the int8 rows its values'
+/// quantize node holds ([`set_mix_codes`], #1392: on by default, the same bits); `false` keeps
+/// the quantize's own kernel.
+pub fn set_up_mix_codes(on: bool) {
+    CODES_ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether the mix node `mix` can write the values of `quant`, a node of
+/// [`crate::model::i8_mm::quantize`] or [`crate::model::i8_mm::quantize_dot`] of its F32 mixed
+/// values (#1392): switched on, a BF16 `up` of rank 256 or 320 (the `up_mix_bf16_reg` kernel),
+/// [`CODES_E`] values a token, at least [`CODES_MIN_N`] tokens, the F32 values written by the node
+/// itself (not by an exchange, not skipped) and read whole by the quantize, which has memory of
+/// its own. Where the memory is safe to write that early is the caller's to check.
+///
+/// # Safety
+/// Valid tensors of an allocated graph; their sources valid tensors.
+pub(crate) unsafe fn mix_codes_fit(
+    mix: *mut ffi::ggml_tensor,
+    quant: *mut ffi::ggml_tensor,
+) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        let Some((x, _)) = crate::model::i8_mm::quant_node(quant) else {
+            return false;
+        };
+        // The quantize reads the mixed values as they are: the node, or a whole view of it with
+        // its rows.
+        let whole = x == mix
+            || ((*x).view_src == mix
+                && (*x).view_offs == 0
+                && (*x).ne[0] == (*mix).ne[0]
+                && ffi::ggml_is_contiguous(x)
+                && ffi::ggml_nelements(x) == ffi::ggml_nelements(mix));
+        if !CODES_ON.load(Ordering::Relaxed)
+            || !crate::ggml::op_of(mix).is_some_and(|op| std::ptr::eq(op, &HC_UP_MIX))
+            || !whole
+        {
+            return false;
+        }
+        let t = &*mix;
+        let params = crate::ggml::external_params(t);
+        let up = t.src[0];
+        if up.is_null() || (*up).type_ != types::BF16 || t.src[1].is_null() || t.src[2].is_null() {
+            return false;
+        }
+        let rank = (*up).ne[0];
+        let (e, n) = (t.ne[0], t.ne[1]);
+        let (_, total) = crate::model::i8_mm::layout(e, n);
+        let dot = !(*quant).src[1].is_null();
+        let bytes = total + if dot { 4 * n as usize } else { 0 };
+        (rank == 256 || rank == 320)
+            && e == CODES_E
+            && n >= CODES_MIN_N
+            && n <= 16 * CODES_MAX_RUNS as i64
+            && t.ne[2] == 1
+            && t.ne[3] == 1
+            && t.type_ == types::F32
+            && ffi::ggml_is_contiguous(t)
+            && t.src[MIX_CODES_SRC].is_null()
+            && params[P_SKIP_F32] == 0
+            && params[P_BY_EXCHANGE] == 0
+            && !t.data.is_null()
+            && !(*quant).data.is_null()
+            && (*quant).view_src.is_null()
+            && ffi::ggml_nbytes(quant) >= bytes
+            && (!dot || (*(*quant).src[1]).ne[0] == e)
+    }
+}
+
+/// Makes the mix node `mix` write the values of `quant` ([`mix_codes_fit`]): the int8 rows of
+/// its mixed values (and the quantize's dot), with the quantize kernel's bits (#1392).
+///
+/// # Safety
+/// As [`crate::ggml::make_external`]: valid nodes of an allocated graph that has not run, which
+/// [`mix_codes_fit`] takes.
+pub(crate) unsafe fn set_mix_codes(mix: *mut ffi::ggml_tensor, quant: *mut ffi::ggml_tensor) {
+    // SAFETY: the caller's.
+    unsafe { (*mix).src[MIX_CODES_SRC] = quant };
+}
+
+/// The quantize node whose values the mix node `node` writes ([`set_mix_codes`]); `None` for any
+/// other node.
+///
+/// # Safety
+/// `node` is a valid tensor.
+pub(crate) unsafe fn mix_codes(node: *const ffi::ggml_tensor) -> Option<*mut ffi::ggml_tensor> {
+    // SAFETY: the caller's.
+    unsafe {
+        (crate::ggml::op_of(node).is_some_and(|op| std::ptr::eq(op, &HC_UP_MIX))
+            && !(*node).src[MIX_CODES_SRC].is_null())
+        .then(|| (*node).src[MIX_CODES_SRC])
+    }
+}
+
 /// The parameter of a BF16 mix node set when it does not write the F32 mixed values.
 const P_SKIP_F32: usize = 2;
 
@@ -1017,6 +1128,13 @@ struct HcUpMix {
     pre_inj_ld: i64,
     /// BF16 `up`, `up_mix_bf16_reg` only: its options ([`REG_ALL`] bits).
     reg_opts: i32,
+    /// Null, or (#1392, [`set_mix_codes`]) where the mixed values' int8 rows go: the codes, the
+    /// scales, the dots with `qw` (null: none) and a zeroed counter per token run.
+    q: *mut i8,
+    qs: *mut f32,
+    qdot: *mut f32,
+    qw: *const f32,
+    qcnt: *mut u32,
 }
 
 #[cfg(feature = "cuda")]
@@ -1050,6 +1168,11 @@ impl HcUpMix {
             pre_inj: std::ptr::null(),
             pre_inj_ld: 0,
             reg_opts: 0,
+            q: std::ptr::null_mut(),
+            qs: std::ptr::null_mut(),
+            qdot: std::ptr::null_mut(),
+            qw: std::ptr::null(),
+            qcnt: std::ptr::null_mut(),
         }
     }
 }
@@ -1183,6 +1306,11 @@ pub(crate) unsafe fn launch_mix(
             pre_inj: std::ptr::null(),
             pre_inj_ld: 0,
             reg_opts: reg_opts(),
+            q: std::ptr::null_mut(),
+            qs: std::ptr::null_mut(),
+            qdot: std::ptr::null_mut(),
+            qw: std::ptr::null(),
+            qcnt: std::ptr::null_mut(),
         };
         if let Some(a) = out16 {
             if !up_bf16 {
@@ -1199,10 +1327,94 @@ pub(crate) unsafe fn launch_mix(
             p.pre_inj = j.data as *const f32;
             p.pre_inj_ld = (j.nb[1] / 4) as i64;
         }
-        match legion_hc_up_mix_launch(&p, stream) {
-            0 => Ok(()),
-            e => Err(format!("hc_up_mix: error {e}")),
+        // The int8 rows of the mixed values (#1392, `set_mix_codes`): into the quantize node's
+        // memory as its kernel lays them out; where the kernel cannot (the launch says so before
+        // it runs anything), the mix alone and then the quantize's own kernel.
+        let quant = match dst.src[MIX_CODES_SRC] {
+            q if q.is_null() || out16.is_some() => None,
+            q => Some(&*q),
+        };
+        if let Some(qn) = quant {
+            let (codes, total) = crate::model::i8_mm::layout(e, n);
+            let qb = qn.data as *mut u8;
+            p.q = qb as *mut i8;
+            p.qs = qb.add(codes) as *mut f32;
+            if !qn.src[1].is_null() {
+                p.qw = (*qn.src[1]).data as *const f32;
+                p.qdot = qb.add(total) as *mut f32;
+            }
+            // A counter per run of at least one 16-token tile.
+            let runs = (n as usize).div_ceil(16);
+            p.qcnt = codes_counters(runs, stream)?;
         }
+        match (legion_hc_up_mix_launch(&p, stream), quant) {
+            (0, _) => Ok(()),
+            (CUDA_ERROR_NOT_SUPPORTED, Some(qn)) => {
+                p.q = std::ptr::null_mut();
+                p.qs = std::ptr::null_mut();
+                p.qdot = std::ptr::null_mut();
+                p.qw = std::ptr::null();
+                p.qcnt = std::ptr::null_mut();
+                match legion_hc_up_mix_launch(&p, stream) {
+                    0 => crate::model::i8_mm::launch_quant(qn, stream),
+                    e => Err(format!("hc_up_mix: error {e}")),
+                }
+            }
+            (e, _) => Err(format!("hc_up_mix: error {e}")),
+        }
+    }
+}
+
+/// `cudaErrorNotSupported`: the launch's answer for int8 rows its kernel does not write.
+#[cfg(feature = "cuda")]
+const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
+
+/// Most token runs a mix writing int8 rows takes ([`codes_counters`]'s counters).
+const CODES_MAX_RUNS: usize = 1 << 14;
+
+/// The int8 rows' run counters for `stream` on the current device, zeroed on the stream (`runs`
+/// of them): a buffer made at its first use and kept (a stage graph's capture runs in relaxed
+/// mode, where `cudaMalloc` is allowed; the zeroing is a node of a captured graph). Launches on
+/// one stream run in order, so they share it.
+#[cfg(feature = "cuda")]
+unsafe fn codes_counters(runs: usize, stream: *mut c_void) -> Result<*mut u32, String> {
+    use std::os::raw::c_int;
+    unsafe extern "C" {
+        fn cudaGetDevice(device: *mut c_int) -> c_int;
+        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+        fn cudaMemsetAsync(p: *mut c_void, v: c_int, n: usize, s: *mut c_void) -> c_int;
+    }
+    static BUFS: std::sync::Mutex<Vec<(c_int, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    if runs > CODES_MAX_RUNS {
+        return Err(format!("hc_up_mix: {runs} token runs for int8 rows"));
+    }
+    let mut dev = 0;
+    // SAFETY: a plain query of the current device.
+    if unsafe { cudaGetDevice(&mut dev) } != 0 {
+        return Err("hc_up_mix: cudaGetDevice failed".into());
+    }
+    let p = {
+        let mut bufs = BUFS.lock().unwrap();
+        match bufs
+            .iter()
+            .find(|&&(d, s, _)| d == dev && s == stream as usize)
+        {
+            Some(&(_, _, p)) => p as *mut c_void,
+            None => {
+                let mut p = std::ptr::null_mut();
+                // SAFETY: a plain allocation on the current device, kept for the process.
+                match unsafe { cudaMalloc(&mut p, CODES_MAX_RUNS * 4) } {
+                    0 => bufs.push((dev, stream as usize, p as usize)),
+                    e => return Err(format!("hc_up_mix: cudaMalloc: CUDA error {e}")),
+                }
+                p
+            }
+        }
+    };
+    // SAFETY: `runs` counters of the buffer, zeroed in the stream's order.
+    match unsafe { cudaMemsetAsync(p, 0, runs * 4, stream) } {
+        0 => Ok(p as *mut u32),
+        e => Err(format!("hc_up_mix: cudaMemsetAsync: CUDA error {e}")),
     }
 }
 

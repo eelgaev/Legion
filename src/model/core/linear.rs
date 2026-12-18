@@ -134,6 +134,9 @@ pub struct Linear {
     /// Weights with an FP8 copy that decode and verify steps read in their place (`--dense-fp8`,
     /// [`crate::hf::dense_fp8`]): FP8 matmuls where the tensor given is the `I8` copy.
     dense_fp8: HashSet<String>,
+    /// Int8-row weights (`I8` codes with an F32 `.scale` per row, [`crate::model::i8_mm::KEY`]):
+    /// Basalt packs' dense projections, run by [`crate::model::i8_mm`].
+    int8: HashSet<String>,
     /// Every weight keeps 8-bit or wider activations ([`Self::set_all_a8`]).
     all_a8: bool,
     /// Activations of FP8 matmuls ([`Self::set_fp8_act`]).
@@ -154,6 +157,15 @@ impl Linear {
         if let Some(v) = g.get(key) {
             let bad = || ModelError::Metadata(key.into());
             linear.dense_fp8 = v
+                .as_array()
+                .ok_or_else(bad)?
+                .iter()
+                .map(|n| n.as_str().map(str::to_string).ok_or_else(bad))
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(v) = g.get(crate::model::i8_mm::KEY) {
+            let bad = || ModelError::Metadata(crate::model::i8_mm::KEY.into());
+            linear.int8 = v
                 .as_array()
                 .ok_or_else(bad)?
                 .iter()
@@ -239,6 +251,7 @@ impl Linear {
             no_a4,
             fp8,
             dense_fp8: HashSet::new(),
+            int8: HashSet::new(),
             all_a8: false,
             fp8_act: Fp8Act::default(),
             nvfp4_mm: Nvfp4Mm::default(),
@@ -387,6 +400,11 @@ impl Linear {
             && crate::model::nvfp4_mm::supports(w)
     }
 
+    /// Whether the weight `name` (`w`) is int8 rows ([`crate::model::i8_mm`]).
+    pub fn is_int8(&self, name: &str, w: Tensor<'_>) -> bool {
+        w.ty() == types::I8 && self.int8.contains(name)
+    }
+
     /// `w @ x` (`w` is the weight `name`), times `scale` when the checkpoint has one.
     /// `input_scale`: an FP8 weight's static activation scale, for W8A8.
     pub fn mul_mat<'a>(
@@ -398,6 +416,12 @@ impl Linear {
         input_scale: Option<Tensor<'a>>,
         x: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
+        // Int8 rows with a scale per row (a Basalt pack's dense projections): Legion's int8
+        // matmuls, the scale in their epilogue.
+        if self.is_int8(name, w) {
+            let scale = scale.ok_or_else(|| ModelError::Tensor(format!("{name} scale")))?;
+            return Ok(crate::model::i8_mm::mul_mat(ctx, w, x, scale));
+        }
         // FP8 E4M3 bytes: Legion's FP8 matmul (W8A8 or W8A16), with the weight scale (per
         // tensor, or per row on W8A16) folded into its epilogue.
         if self.is_fp8(name, w) {

@@ -306,3 +306,115 @@ fn cuda_speed_next_to_cublas() {
         );
     }
 }
+
+/// The router GPU tests that force a tile shape (process-wide), one at a time; the shape goes
+/// back to the launch's own pick when the guard drops, also on a panic.
+#[cfg(feature = "cuda")]
+struct ShapeGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(feature = "cuda")]
+impl Drop for ShapeGuard {
+    fn drop(&mut self) {
+        force_shape(0);
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn shape_guard() -> ShapeGuard {
+    static SHAPE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ShapeGuard(SHAPE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Every tile shape gives a token's logits the same bits, in steps of every size (Qwen4-35B-A3B's
+/// 2048 x 256 router, whose 4,096-token steps take 64 x 64 tiles on a GB10; #1392).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_tiles_keep_the_bits() {
+    let _shape = shape_guard();
+    let mut gpu = gpu();
+    if !device_supported() {
+        return;
+    }
+    let (k_embd, n_expert, n_all) = (2048usize, 256usize, 4096usize);
+    let (wv, xv) = router_case(k_embd, n_expert, n_all);
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    force_shape(0);
+    let [all, _] = pair(&mut gpu, &wv, k_embd as i64, n_expert as i64, &xv);
+    for shape in [1, 2, 3] {
+        force_shape(shape);
+        let [op, _] = pair(&mut gpu, &wv, k_embd as i64, n_expert as i64, &xv);
+        assert_eq!(bits(&op), bits(&all), "shape {shape}");
+    }
+    force_shape(0);
+    for (t0, n) in [(0, 17), (3, 64), (0, 65), (9, 1025), (100, 2086)] {
+        let x = &xv[t0 * k_embd..(t0 + n) * k_embd];
+        let [op, _] = pair(&mut gpu, &wv, k_embd as i64, n_expert as i64, x);
+        assert_eq!(
+            bits(&op),
+            bits(&all[t0 * n_expert..(t0 + n) * n_expert]),
+            "tokens {t0}..{} alone",
+            t0 + n
+        );
+    }
+}
+
+/// Milliseconds per call of the op in each tile shape next to ggml-cuda's cuBLAS GEMM, at
+/// Qwen4-35B-A3B's router shape (2048 x 256), over a graph of 40 calls (#1392).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; prints timings"]
+fn cuda_speed_small_router() {
+    let _shape = shape_guard();
+    let mut gpu = gpu();
+    if !device_supported() {
+        return;
+    }
+    const CALLS: usize = 40;
+    let (k_embd, n_expert) = (2048usize, 256usize);
+    for n in [1024usize, 2048, 4096, 8192] {
+        let (wv, xv) = router_case(k_embd, n_expert, n);
+        let mut line = String::new();
+        // shape -1: cuBLAS; 0: the launch's own pick
+        for shape in [-1, 0, 1, 2, 3] {
+            force_shape(shape.max(0));
+            let ctx = Context::new(4 + CALLS, CALLS + 8);
+            let wb = ctx
+                .new_tensor(types::BF16, &[k_embd as i64, n_expert as i64])
+                .as_input();
+            let wf = ctx
+                .new_tensor(types::F32, &[k_embd as i64, n_expert as i64])
+                .as_input();
+            let x = ctx
+                .new_tensor(types::F32, &[k_embd as i64, n as i64])
+                .as_input();
+            let mut graph = ctx.new_graph(CALLS + 8);
+            for _ in 0..CALLS {
+                let l = if shape < 0 {
+                    ctx.mul_mat(wf, x)
+                } else {
+                    mul_mat(&ctx, wb, x)
+                };
+                graph.expand(l.as_output());
+            }
+            ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+                .unwrap();
+            if shape < 0 {
+                wf.set_f32(&wv);
+            } else {
+                wb.set_bytes(&bf16_bytes(&wv));
+            }
+            x.set_f32(&xv);
+            gpu.compute(&graph).unwrap();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                gpu.compute(&graph).unwrap();
+                best = best.min(t.elapsed().as_secs_f64() * 1e3 / CALLS as f64);
+            }
+            line += &format!(" {shape}={best:.4}");
+        }
+        force_shape(0);
+        eprintln!("legion_router 256 x 2048, {n:>5} tokens (ms/call; -1 = cuBLAS):{line}");
+    }
+}

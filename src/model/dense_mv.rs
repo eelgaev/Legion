@@ -33,6 +33,16 @@ static DENSE_MV: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+/// The op on BF16 values stored as FP8 ([`mul_mat_w8`], #1392).
+static DENSE_MV_W8: ExternalOp = ExternalOp {
+    name: "dense_mv_w8",
+    cpu: cpu_dense_mv_w8,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda::dense_mv_w8),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 /// Fewest tokens the op takes (one token stays on ggml's `mul_mat_vec_f`).
 pub const MIN_TOKENS: i64 = 2;
 
@@ -603,6 +613,87 @@ pub fn mul_mat<'a>(ctx: &'a Context, ws: &[Tensor<'a>], x: Tensor<'a>) -> Vec<Te
         .collect()
 }
 
+/// Whether [`mul_mat_w8`] takes a matrix of `m` rows of `k` values stored as FP8 times `n`
+/// tokens: the shapes [`fits`] takes for a BF16 matrix (`k` a multiple of 64, `m` of 32,
+/// [`MIN_TOKENS`] to [`MAX_TOKENS`] tokens), the op on ([`set_dense_mv`]) and a GPU where it runs.
+pub fn takes_w8_shape(k: i64, m: i64, n: i64) -> bool {
+    ON.load(Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && k > 0
+        && k % 64 == 0
+        && m > 0
+        && m % 32 == 0
+        && (MIN_TOKENS..=MAX_TOKENS).contains(&n)
+        && device_supported()
+}
+
+/// Whether [`mul_mat_w8`] takes the codes `codes` (I8 `[k, m]`, contiguous, in a GPU's memory)
+/// with the F32 row scales `scale` (`[m]`) and the F32 input `x` (`[k, n]`, values contiguous,
+/// columns 8-byte aligned): [`takes_w8_shape`].
+pub fn takes_w8(codes: Tensor<'_>, scale: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let [k, m, c2, c3] = codes.ne();
+    let [xk, n, x2, x3] = x.ne();
+    codes.ty() == types::I8
+        && !codes.is_host()
+        && !codes.is_meta()
+        && codes.is_contiguous()
+        && [c2, c3] == [1, 1]
+        && scale.ty() == types::F32
+        && !scale.is_host()
+        && scale.is_contiguous()
+        && scale.elements() as i64 == m
+        && x.ty() == types::F32
+        && !x.is_host()
+        && xk == k
+        && [x2, x3] == [1, 1]
+        && x.nb()[0] == 4
+        && x.nb()[1] % 8 == 0
+        && takes_w8_shape(k, m, n)
+}
+
+/// `w @ x` for the BF16 matrix `w` stored as E4M3 codes `codes` (I8 `[k, m]`) with F32 row
+/// scales `scale` (`[m]`), its values `bf16_rn(e4m3(code) · scale)` (a Basalt pack's mixer
+/// rows, whose BF16 copies the loader makes so, #1392): the kernel stages those BF16 values from
+/// the codes, so the bits of [`mul_mat`] on the BF16 copy (with `act`, of [`mul_mat_act`]), from
+/// half the bytes. Needs [`takes_w8`] (on the CPU, the reference of the same values). F32
+/// `[m, n]`, contiguous.
+pub fn mul_mat_w8<'a>(
+    ctx: &'a Context,
+    codes: Tensor<'a>,
+    scale: Tensor<'a>,
+    x: Tensor<'a>,
+    act: Option<f32>,
+) -> Tensor<'a> {
+    // The rows the op reads lie in its operands: `k` codes a row, one scale a row, F32 values
+    // of `x` contiguous along `k`.
+    assert!(
+        codes.ty() == types::I8
+            && codes.is_contiguous()
+            && codes.ne()[0] == x.ne()[0]
+            && x.ty() == types::F32
+            && x.nb()[0] == 4
+            && scale.ty() == types::F32
+            && scale.is_contiguous()
+            && scale.elements() as i64 >= codes.ne()[1],
+        "dense_mv w8: codes {:?} / scale {:?} for x {:?}",
+        codes.ne(),
+        scale.ne(),
+        x.ne()
+    );
+    let mut params = [0i32; ACT_PARAM + 2];
+    if let Some(s) = act {
+        params[ACT_PARAM] = 1;
+        params[ACT_PARAM + 1] = s.to_bits() as i32;
+    }
+    ctx.external_with(
+        &DENSE_MV_W8,
+        types::F32,
+        [codes.ne()[1], x.ne()[1], 1, 1],
+        &[x, codes, scale],
+        &params,
+    )
+}
+
 /// The node parameter that marks [`mul_mat_act`]'s activation (1), the scale's bits after it.
 const ACT_PARAM: usize = 6;
 
@@ -687,6 +778,36 @@ unsafe fn cpu_dense_mv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
+unsafe fn cpu_dense_mv_w8(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `mul_mat_w8`, host tensors.
+    unsafe {
+        let (x, w, sc) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
+        let (k, n, m) = (x.ne[0] as usize, x.ne[1] as usize, w.ne[1] as usize);
+        let act = act_scale(dst);
+        let out = dst.data as *mut f32;
+        for r in (ith..m).step_by(nth) {
+            let codes = std::slice::from_raw_parts((w.data as *const u8).add(r * w.nb[1]), k);
+            let s = *(sc.data as *const f32).add(r);
+            let row: Vec<f32> = codes
+                .iter()
+                .map(|&c| crate::model::qwen4::hc_pack8::weight(c, s))
+                .collect();
+            for t in 0..n {
+                let col = (x.data as *const u8).add(t * x.nb[1]) as *const f32;
+                let mut v = 0f32;
+                for (c, wv) in row.iter().enumerate() {
+                    v += wv * *col.add(c);
+                }
+                if let Some(scale) = act {
+                    let a = scale * v;
+                    v = a / (1.0 + (-a).exp());
+                }
+                *out.add(t * m + r) = v;
+            }
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 mod cuda {
     use std::os::raw::c_void;
@@ -717,6 +838,7 @@ mod cuda {
         act: i32,
         act_scale: f32,
         act_bias: f32,
+        w_scale: [*const f32; MAX_WEIGHTS],
     }
 
     unsafe extern "C" {
@@ -815,6 +937,7 @@ mod cuda {
                 act: params[ACT_PARAM],
                 act_scale: f32::from_bits(params[ACT_PARAM + 1] as u32),
                 act_bias: 0.0,
+                w_scale: [std::ptr::null(); MAX_WEIGHTS],
             };
             for i in 0..nw {
                 let w = &*dst.src[1 + i];
@@ -826,6 +949,54 @@ mod cuda {
             match legion_dense_mv_launch(&p, stream) {
                 0 => Ok(()),
                 e => Err(format!("error {e}")),
+            }
+        }
+    }
+
+    /// A node made by `mul_mat_w8`: one weight of E4M3 codes (`f32` 3) with its row scales.
+    pub(super) unsafe fn dense_mv_w8(
+        dst: &ffi::ggml_tensor,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        // SAFETY: a node made by `mul_mat_w8` (`takes_w8`), device tensors of the stream's
+        // device.
+        unsafe {
+            let (x, w, sc) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
+            let params = crate::ggml::external_params(dst);
+            let mut p = Params {
+                w: [std::ptr::null(); MAX_WEIGHTS],
+                dst: [std::ptr::null_mut(); MAX_WEIGHTS],
+                w_ld: [0; MAX_WEIGHTS],
+                rows: [0; MAX_WEIGHTS],
+                x: x.data as *const f32,
+                x_ld: (x.nb[1] / 4) as i64,
+                k: x.ne[0],
+                n: x.ne[1] as i32,
+                nw: 1,
+                f32: 3,
+                nchain: 0,
+                split: i32::from(SPLIT.load(Ordering::Relaxed)),
+                warps: 0,
+                kslice: 0,
+                kinter: 0,
+                kgroup: 0,
+                kmma: 0,
+                kred: 0,
+                act: params[ACT_PARAM],
+                act_scale: f32::from_bits(params[ACT_PARAM + 1] as u32),
+                // ggml_scale's bias, a kernel argument there too.
+                act_bias: 0.0,
+                w_scale: [std::ptr::null(); MAX_WEIGHTS],
+            };
+            p.w[0] = w.data as *const u16;
+            p.dst[0] = dst.data as *mut f32;
+            // In codes (one byte each).
+            p.w_ld[0] = w.nb[1] as i64;
+            p.rows[0] = w.ne[1];
+            p.w_scale[0] = sc.data as *const f32;
+            match legion_dense_mv_launch(&p, stream) {
+                0 => Ok(()),
+                e => Err(format!("dense_mv_w8: error {e}")),
             }
         }
     }

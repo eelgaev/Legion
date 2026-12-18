@@ -9,14 +9,21 @@
 //!   scales the `.scale` vector the safetensors path gives ModelOpt experts. Layout v5 (ggml
 //!   block types without the tail) reads the same way.
 //! - `dense_i8`: the dense projections (attention, DeltaNet, shared expert, indexer) as int8
-//!   rows with one FP32 scale per row, their only copy. Read as `Q8_0` (ggml's int8 blocks of 32
+//!   rows with one FP32 scale per row, their only copy. Read in place as `I8` codes with an F32
+//!   `.scale` per row, listed under [`crate::model::i8_mm::KEY`]: decode steps run them on
+//!   Legion's int8 GEMV (F32 activations), prompt steps W8A8 on the int8 tensor cores with
+//!   per-token int8 activations, as Basalt does ([`crate::model::i8_mm`]). Rows of a length those
+//!   kernels do not take (not a multiple of 128) are read as `Q8_0` (ggml's int8 blocks of 32
 //!   with an F16 scale): the codes as stored, each block's scale its row's scale rounded to F16
-//!   (at most 2^-11 relative, 0.06% on the published pack's one subnormal row). Decode and
-//!   prompt steps then run ggml-cuda's int8 kernels (MMVQ, and MMQ on the int8 tensor cores).
-//! - `head_i8`: the output head, int8 rows with FP32 row scales, read as `Q8_0` the same way.
+//!   (at most 2^-11 relative), run by ggml-cuda's MMVQ / MMQ.
+//! - `head_i8`: the output head, int8 rows with FP32 row scales, read as `Q8_0` the same way
+//!   (only the last token's row reaches it in a prompt step; decode keeps its MMVQ paths).
 //! - `hc_fp8`: the hyper-connection mixers' down and up matrices as E4M3 rows with one BF16 scale
 //!   per row, their only copy. Read as BF16 (the BF16 checkpoints' form, whose mixer kernels take
-//!   it): code times scale is exact in F32 and is rounded once to BF16.
+//!   it): code times scale is exact in F32 and is rounded once to BF16. The mixers (the layers',
+//!   the final one, the MTP layer's) are also read as stored (the codes in place, the scales
+//!   widened to F32) for decode and verify steps, whose mixer ops rebuild those BF16 values in
+//!   registers ([`crate::model::qwen4::hc_pack8`]).
 //! - `dense` + `dense.index`: the small tensors (norms, routers, convolutions, the DeltaNet decay
 //!   and gates, the PLE projections), F32 / BF16 / F16 already in the converter's forms (`+ 1`
 //!   norms, `-exp(A_log)`, the GGUF value-head order). Read in place, except where the
@@ -25,18 +32,22 @@
 //! - `gguf`: the token embedding (`Q8_0`) and the n-gram table (`IQ4_NL`), read in place; the
 //!   n-gram reader reads the table's rows from the file (host memory, never VRAM).
 //!
-//! Not read yet: the MTP drafter (`mtp/*`: Q2_0 experts in Basalt's own plane layout), the DFlash
-//! 2 drafter (`dflash2`; `--spec dflash --spec-draft` with RadixArk's checkpoint works beside
-//! the pack) and the vision tower (`vision/mmproj`, a GGUF inside the pack).
+//! The MTP layer (`mtp/*`) is read on its own as a head GGUF ([`build_mtp`], `--spec mtp`), the
+//! DFlash 2 drafter (`dflash2`) as a drafter GGUF ([`super::open_dflash2`], `--spec dflash`).
+//! Not read yet: the vision tower (`vision/mmproj`, a GGUF inside the pack).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value as Json;
 
+pub(super) mod mtp;
+
 use super::{Pack, kv_value};
+
 use crate::ggml::{block_size, ffi, types};
 use crate::gguf::{Compute, FileRange, GgufWriter, Recipe, TensorInfo, Value};
+pub(super) use mtp::build_mtp;
 
 /// The synthetic model's parts.
 pub(super) struct Model {
@@ -215,9 +226,15 @@ pub(super) fn build(pack: &Arc<Pack>, meta: &Json) -> Result<Model, String> {
     let mut t = Tensors::default();
     dense_pool(pack, &mut t)?;
     gguf_tensors(pack, meta, &mut t)?;
-    let i8_rows = dense_i8(pack, meta, &mut t)?;
+    let (i8_rows, native) = dense_i8(pack, meta, &mut t)?;
+    let i8_native = native.len();
+    if !native.is_empty() {
+        let names = native.into_iter().map(Value::String).collect();
+        w.set(crate::model::i8_mm::KEY, &Value::Array(names))
+            .map_err(|e| e.to_string())?;
+    }
     head_i8(pack, meta, &mut t)?;
-    let mixers = hc_fp8(pack, meta, &mut t)?;
+    let (mixers, mixer_codes) = hc_fp8(pack, meta, &mut t)?;
     let layers = experts(pack, &mut t, n_embd, ff)?;
     for need in [
         "token_embd.weight",
@@ -232,12 +249,13 @@ pub(super) fn build(pack: &Arc<Pack>, meta: &Json) -> Result<Model, String> {
         .sections()
         .iter()
         .map(|s| s.name.as_str())
-        .filter(|n| n.starts_with("mtp/") || *n == "dflash2" || n.starts_with("vision/"))
+        .filter(|n| n.starts_with("vision/"))
         .collect();
     tracing::info!(
-        "Basalt pack: {} tensors; {i8_rows} int8-row projections and the head as Q8_0 (row \
-         scales as F16), {mixers} FP8 mixer matrices as BF16, NVFP4 experts of {layers} layers \
-         in place; not read: {}",
+        "Basalt pack: {} tensors; {i8_native} of {i8_rows} int8-row projections in place (FP32 \
+         row scales), the rest and the head as Q8_0 (row scales as F16), {mixers} FP8 mixer \
+         matrices as BF16 ({mixer_codes} also as stored, for one-token steps), NVFP4 experts of {layers} layers in place (the MTP layer and the DFlash \
+         2 drafter load with --spec mtp|dflash); not read: {}",
         t.list.len(),
         if skipped.is_empty() {
             "nothing".to_string()
@@ -246,6 +264,11 @@ pub(super) fn build(pack: &Arc<Pack>, meta: &Json) -> Result<Model, String> {
         }
     );
 
+    Ok(into_model(w, t))
+}
+
+/// `t`'s tensors in file order, with their recipes, and the metadata `w`.
+fn into_model(w: GgufWriter, t: Tensors) -> Model {
     let mut list = t.list;
     list.sort_by_cached_key(|(i, _)| order_key(&i.name));
     let mut recipes = HashMap::new();
@@ -256,11 +279,11 @@ pub(super) fn build(pack: &Arc<Pack>, meta: &Json) -> Result<Model, String> {
         }
         tensors.push(info);
     }
-    Ok(Model {
+    Model {
         meta: w,
         tensors,
         recipes,
-    })
+    }
 }
 
 /// One row of `dense.index` (v3): the fields this reader uses.
@@ -458,11 +481,38 @@ fn int8_rows(
     })
 }
 
-/// The `dense_i8` projections not already read from the pool (the indexer's are in both); their
-/// count.
-fn dense_i8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, String> {
+/// `rows` int8 rows of `k` values at `codes` (pack offset) with FP32 row scales at `scales`, as
+/// they are stored: the `I8` tensor `name` (`[k, rows]`) and its F32 `.scale` (`[rows]`), read
+/// in place ([`crate::model::i8_mm`] runs them).
+fn int8_native(
+    t: &mut Tensors,
+    name: &str,
+    k: u64,
+    rows: u64,
+    codes: u64,
+    scales: u64,
+) -> Result<(), String> {
+    let scale = name
+        .strip_suffix(".weight")
+        .map(|b| format!("{b}.scale"))
+        .ok_or_else(|| format!("`{name}`: not a .weight"))?;
+    if k == 0 || rows == 0 {
+        return Err(format!("`{name}`: {rows} int8 rows of {k} values"));
+    }
+    t.range(name, types::I8, vec![k, rows], codes, k * rows)?;
+    t.range(&scale, types::F32, vec![rows], scales, 4 * rows)
+}
+
+/// The `dense_i8` projections not already read from the pool (the indexer's are in both): as
+/// int8 rows with their FP32 scales where [`crate::model::i8_mm`] takes their length, else as
+/// `Q8_0` ([`int8_rows`]). Their count, and the names of the native ones.
+fn dense_i8(
+    pack: &Arc<Pack>,
+    meta: &Json,
+    t: &mut Tensors,
+) -> Result<(usize, Vec<String>), String> {
     let Some(d) = meta.get("dense_i8") else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
     let sec = pack.need("dense_i8")?.clone();
     let list = d
@@ -470,6 +520,7 @@ fn dense_i8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, Str
         .and_then(Json::as_object)
         .ok_or("meta.dense_i8: no tensors")?;
     let mut n = 0;
+    let mut native = Vec::new();
     for (name, e) in list {
         if name.starts_with("mtp.") || t.has(name) {
             continue;
@@ -490,18 +541,16 @@ fn dense_i8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, Str
         {
             return Err(format!("meta.dense_i8.{name}: past the dense_i8 section"));
         }
-        int8_rows(
-            pack,
-            t,
-            name,
-            k,
-            rows,
-            sec.offset + codes,
-            sec.offset + scales,
-        )?;
+        let (codes, scales) = (sec.offset + codes, sec.offset + scales);
+        if crate::model::i8_mm::takes_k(k as i64) && name.ends_with(".weight") {
+            int8_native(t, name, k, rows, codes, scales)?;
+            native.push(name.clone());
+        } else {
+            int8_rows(pack, t, name, k, rows, codes, scales)?;
+        }
         n += 1;
     }
-    Ok(n)
+    Ok((n, native))
 }
 
 /// The output head's int8 rows (`head_i8`) as `output.weight`.
@@ -551,17 +600,18 @@ pub fn e4m3_rows_bf16(codes: &[u8], scales: &[u8], cols: usize) -> Vec<u8> {
 }
 
 /// The mixers' FP8 matrices (`hc_fp8`, the model's own: the MTP layer's are skipped) as BF16;
-/// their count.
-fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, String> {
+/// their count. The mixer matrices the FP8 mixer ops read also as stored ([`hc_codes`], #1392);
+/// their count is the second value.
+fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<(usize, usize), String> {
     let Some(h) = meta.get("hc_fp8") else {
-        return Ok(0);
+        return Ok((0, 0));
     };
     let sec = pack.need("hc_fp8")?.clone();
     let list = h
         .get("tensors")
         .and_then(Json::as_object)
         .ok_or("meta.hc_fp8: no tensors")?;
-    let mut n = 0;
+    let (mut n, mut n_codes) = (0, 0);
     for (name, e) in list {
         if name.starts_with("mtp.") || t.has(name) {
             continue;
@@ -591,8 +641,59 @@ fn hc_fp8(pack: &Arc<Pack>, meta: &Json, t: &mut Tensors) -> Result<usize, Strin
             Ok(e4m3_rows_bf16(&c, &s, cols as usize))
         })?;
         n += 1;
+        if hc_codes(pack, t, name, rows, cols, codes, scales)? {
+            n_codes += 1;
+        }
     }
-    Ok(n)
+    Ok((n, n_codes))
+}
+
+/// The FP8 mixer matrix `name` (`rows` x `cols`, E4M3 codes at the file offset `codes`, BF16
+/// row scales at `scales`) also as stored, for the mixer ops that read it
+/// ([`crate::model::qwen4::hc_pack8`], #1392): the codes in place (`I8`) and the scales widened
+/// to F32 (exact) under [`hc_pack8::names`](crate::model::qwen4::hc_pack8::names), if
+/// [`takes_name`](crate::model::qwen4::hc_pack8::takes_name) and the rows are whole 16-byte
+/// chunks. Whether it mapped them.
+fn hc_codes(
+    pack: &Arc<Pack>,
+    t: &mut Tensors,
+    name: &str,
+    rows: u64,
+    cols: u64,
+    codes: u64,
+    scales: u64,
+) -> Result<bool, String> {
+    use crate::model::qwen4::hc_pack8;
+    if !hc_pack8::takes_name(name) || !cols.is_multiple_of(16) {
+        return Ok(false);
+    }
+    // The kernels rebuild `code · scale` in F32 with subnormals flushed (fast math), where the
+    // BF16 copy keeps them: a matrix with a scale small enough for a product to be subnormal
+    // (below 2^-117, as the smallest E4M3 code is 2^-9) stays on the BF16 copy.
+    let tiny = pack
+        .read_at(scales, 2 * rows)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|b| {
+            let s = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16).abs();
+            s != 0.0 && s < (-117f32).exp2()
+        });
+    if tiny {
+        return Ok(false);
+    }
+    let (codes_name, scale_name) = hc_pack8::names(name);
+    t.range(&codes_name, types::I8, vec![cols, rows], codes, rows * cols)?;
+    let p = pack.clone();
+    t.computed(&scale_name, types::F32, vec![rows], move || {
+        let s = p.read_at(scales, 2 * rows)?;
+        Ok(s.as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16).to_le_bytes())
+            .collect())
+    })?;
+    Ok(true)
 }
 
 /// One layer of `experts.layout`.

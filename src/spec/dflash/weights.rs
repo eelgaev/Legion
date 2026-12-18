@@ -66,6 +66,12 @@ impl Source {
     /// A `.gguf` file, or a directory (or its `model.safetensors`) with `config.json`.
     pub fn open(path: &Path) -> Result<Self, String> {
         let is_gguf = path.extension().is_some_and(|e| e == "gguf");
+        // A Basalt pack's own drafter (`dflash2`), as a synthetic drafter GGUF.
+        if path.is_file() && crate::basalt::is_pack(path) {
+            return crate::basalt::open_dflash2(path)
+                .map(Source::Gguf)
+                .map_err(|e| format!("{}: {e}", path.display()));
+        }
         if path.is_file() && is_gguf {
             return GgufFile::open(path)
                 .map(Source::Gguf)

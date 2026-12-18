@@ -436,6 +436,9 @@ pub struct Model {
     /// The token ids the MTP head drafts over when they are not the vocabulary's first
     /// [`Self::draft_vocab`] ([`Self::set_draft_ids`]): ascending.
     draft_ids: Option<Vec<u32>>,
+    /// Per drafting sequence, the head also scores this many of the tokens its conversation
+    /// used that [`Self::draft_ids`] lacks (`--spec-draft-vocab-conv`, #1394; 0: none).
+    draft_conv: usize,
     /// Where the per-layer n-gram table's rows come from when it is read through a store
     /// ([`crate::residency::lookup_table`]: RAM, page cache or direct SSD reads); `None`: from
     /// the weights' own host memory.
@@ -1761,6 +1764,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -1817,6 +1821,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -2074,6 +2079,29 @@ impl Model {
         self.draft_ids = Some(ids);
     }
 
+    /// Each drafting sequence's head pass also scores up to `n` rows of the output head for
+    /// tokens of its own conversation that [`Self::draft_ids`] leaves out (0: none;
+    /// `--spec-draft-vocab-conv`, #1394): the executor fills them per pass
+    /// (`Executor::set_mtp_conv`).
+    pub fn set_draft_conv(&mut self, n: usize) {
+        self.draft_conv = n;
+    }
+
+    /// The rows per sequence set by [`Self::set_draft_conv`], once the head drafts over a copy
+    /// of picked rows with their ids' table (0 otherwise). Also 0 where the whole output head
+    /// has a separate scale (`output.scale`, e.g. an FP8 `lm_head` as `I8`) or is `I8`: the rows
+    /// gathered from it would lack that scale next to the list's scaled logits, and ggml's
+    /// `get_rows` reads no `I8` rows.
+    pub(crate) fn draft_conv(&self) -> usize {
+        let head_rows = self.w("output.weight").is_ok_and(|w| w.ty() != types::I8)
+            && self.w("output.scale").is_err();
+        if self.draft_head_ids_f32().is_some() && head_rows {
+            self.draft_conv
+        } else {
+            0
+        }
+    }
+
     /// The token ids set by [`Self::set_draft_ids`], if any.
     pub(crate) fn draft_ids(&self) -> Option<&[u32]> {
         self.draft_ids.as_deref()
@@ -2250,6 +2278,32 @@ impl Model {
         }
         let (codes, scale) = crate::hf::dense_fp8::copy_names(name);
         let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
+    /// A Basalt pack's FP8 codes (I8 `[k, m]`) and F32 row scales (`[m]`) of the mixer matrix
+    /// `name`, which the loader maps beside its BF16 copy
+    /// ([`crate::model::qwen4::hc_pack8::names`], #1392); `None` for other files.
+    pub(crate) fn hc_pack8_rows(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        // A matrix `--spec-draft-head-type` requantized ([`Self::requant_mtp`]) runs as that type.
+        if self
+            .requant
+            .as_ref()
+            .is_some_and(|c| c.tensor(name).is_some())
+        {
+            return None;
+        }
+        let (codes, scale) = crate::model::qwen4::hc_pack8::names(name);
+        // The model's own weights, then an MTP head's (`--spec mtp` loads a pack's head apart).
+        let get = |n: &str| {
+            self.weights
+                .get(n)
+                .or_else(|| self.mtp.as_ref().and_then(|m| m.get(n)))
+        };
+        let (codes, scale) = (get(&codes)?, get(&scale)?);
         (codes.ty() == types::I8
             && scale.ty() == types::F32
             && scale.elements() as i64 == codes.ne()[1])
@@ -2879,6 +2933,9 @@ impl Model {
         names: &[&str],
         x: Tensor<'a>,
     ) -> Option<Vec<Tensor<'a>>> {
+        if let Some(out) = self.lmm_dense_i8(ctx, il, names, x) {
+            return Some(out);
+        }
         let ws = self.dense_weights(il, names)?;
         if dense_mv::takes_all(&ws, x) {
             return Some(dense_mv::mul_mat(ctx, &ws, x));
@@ -2909,6 +2966,35 @@ impl Model {
             }
         }
         q8_group::takes(&ws, x).then(|| q8_group::mul_mat(ctx, &ws, x))
+    }
+
+    /// [`Self::lmm_dense`] for 2-3 int8-row weights (a Basalt pack's, [`crate::model::i8_mm`])
+    /// of one input in a step of tokens [`crate::model::i8_mm::takes_many`] takes (decode, and
+    /// verify steps up to [`crate::model::i8_mm::FEW_MAX_N`] rows): one launch for all of them,
+    /// the values one launch each gives.
+    fn lmm_dense_i8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: &[&str],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        use crate::model::i8_mm;
+        let n: i64 = x.ne()[1..].iter().product();
+        if !(2..=3).contains(&names.len()) || n > i8_mm::FEW_MAX_N || i8_mm::debug_unfused("many") {
+            return None;
+        }
+        let mut ws = Vec::with_capacity(names.len());
+        for name in names {
+            let name = format!("blk.{il}.{name}");
+            let w = self.w(&name).ok()?;
+            if !self.linear.is_int8(&name, w) || w.ne()[0] != x.ne()[0] {
+                return None;
+            }
+            ws.push((w, self.w(&linear::scale_name(&name)?).ok()?));
+        }
+        let ms: Vec<i64> = ws.iter().map(|w| w.0.ne()[1]).collect();
+        i8_mm::takes_many(n, &ms).then(|| i8_mm::mul_mat_many(ctx, &ws, x))
     }
 
     /// Layer `il`'s weights `names` (2 or more), if every one is a plain weight (no scales) that
@@ -3214,10 +3300,97 @@ impl Model {
     ) -> Option<Tensor<'a>> {
         let name = format!("blk.{il}.{name}");
         let w = self.w(&name).ok()?;
+        if self.linear.is_int8(&name, w) {
+            // The norm stays ggml's (the caller's second call, on the normed rows): folded
+            // into the op it moved a prompt step's logits (first-token KL 0.08 against the
+            // unfused op) for a reason not found yet.
+            return norm
+                .is_none()
+                .then(|| self.lmm_gated_i8(ctx, &name, w, x, g, n))
+                .flatten();
+        }
         let plain = linear::scale_name(&name).is_none_or(|s| self.w(&s).is_err());
         let norm_ok = norm.is_none_or(|m| gate_q8::norm_fits(x, m.w));
         (plain && norm_ok && gate_q8::fits(w, x, g, n))
             .then(|| gate_q8::mul_mat(ctx, w, x, g, norm, n))
+    }
+
+    /// Whether layer `il`'s weight `name` has int8 rows (a Basalt pack's, [`crate::model::i8_mm`]).
+    fn int8_weight(&self, il: usize, name: &str) -> bool {
+        let name = format!("blk.{il}.{name}");
+        self.w(&name).is_ok_and(|w| self.linear.is_int8(&name, w))
+    }
+
+    /// Layer `il`'s int8-row weight `name` (a Basalt pack's `ssm_out`, [`crate::model::i8_mm`])
+    /// over a DeltaNet layer's gated output norm made by the delta rule's kernel (#1392): `node`
+    /// switched to F32 values ([`gdn_mma::norm_f32_on`]) over its tokens' rows `o` (`[k, n]`),
+    /// which [`crate::model::i8_mm::quantize`] rounds per token for the W8A8 GEMM: the codes
+    /// [`Self::lmm_gated_i8`] makes from ggml's norm, without the norm's and the gate op's
+    /// passes. `None` (the node left as it is): not an int8 weight or not a GEMM step.
+    fn lmm_i8_gn<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        name: &str,
+        node: Tensor<'a>,
+        o: Tensor<'a>,
+        n: i64,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let name = format!("blk.{il}.{name}");
+        let w = self.w(&name).ok()?;
+        if !self.linear.is_int8(&name, w) {
+            return None;
+        }
+        let scale = self.w(&linear::scale_name(&name)?).ok()?;
+        let k = w.ne()[0];
+        let fits = o.ne()[..2] == [k, n]
+            && i8_mm::takes_gemm(n)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::takes_k(k)
+            && n * k <= i32::MAX as i64;
+        fits.then(|| {
+            gdn_mma::norm_f32_on(node);
+            let xq = i8_mm::quantize(ctx, o);
+            i8_mm::mul_mat_xq(ctx, w, scale, xq, n)
+        })
+    }
+
+    /// [`Self::lmm_gated`] for int8 rows (a Basalt pack's, [`crate::model::i8_mm`]) in a
+    /// prompt step on int8 tensor cores: the gate and the per-token quantization as one op
+    /// ([`crate::model::i8_mm::gate_quantize`]), then the W8A8 GEMM. `None`: ggml's ops.
+    #[allow(clippy::too_many_arguments)]
+    fn lmm_gated_i8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        name: &str,
+        w: Tensor<'a>,
+        x: Tensor<'a>,
+        g: Tensor<'a>,
+        n: i64,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let k = w.ne()[0];
+        let scale = self.w(&linear::scale_name(name)?).ok()?;
+        let rows = |t: Tensor<'_>| {
+            gate_q8::rows_of(t.ty(), t.ne(), t.nb(), k, n).map(|r| i8_mm::Rows {
+                ld: r.ld,
+                run: r.run,
+                stride: r.stride,
+            })
+        };
+        let (xr, gr) = (rows(x)?, rows(g)?);
+        let fits = i8_mm::takes_gemm(n)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::takes_k(k)
+            && k <= i8_mm::GATE_MAX_K
+            && [xr.ld, xr.stride, gr.ld, gr.stride, n * k]
+                .iter()
+                .all(|&v| v <= i32::MAX as i64);
+        fits.then(|| {
+            let xq = i8_mm::gate_quantize(ctx, x, xr, g, gr, k, n);
+            i8_mm::mul_mat_xq(ctx, w, scale, xq, n)
+        })
     }
 
     /// Layer `il`'s Q8_0 weight `name` if [`shared_q8::Shared::mul_mat`] takes it for `n`
@@ -3279,7 +3452,7 @@ impl Model {
     /// ggml-cuda rounds `x` with the cast's `__float2bfloat16` and runs the same GEMM on it, so
     /// the results have the same bits. Other matmuls of `x` (a reshape of it too, the NVFP4
     /// experts' input) share the cast.
-    fn share_bf16<'a>(
+    pub(crate) fn share_bf16<'a>(
         &'a self,
         ctx: &'a Context,
         tap: bool,
@@ -4805,6 +4978,17 @@ impl Model {
         // GPU one op (`--gated-norm`).
         let norm_w = self.lw(il, "ssm_norm.weight")?;
         let o2 = ctx.reshape_2d(o, head_v * n_v, n);
+        // A Basalt pack's int8 `ssm_out` in a prompt step whose delta rule can run the gated
+        // norm in its kernel (#1392): the kernel writes the norm's F32 values over the tokens'
+        // rows and the W8A8 GEMM's per-token quantization reads them there. The codes of ggml's
+        // norm and the gate op below, without their two passes over the rows.
+        if !tap.on
+            && hp.arch.sigmoid_gate()
+            && let Some((node, _)) = gn_node
+            && let Some(out) = self.lmm_i8_gn(ctx, il, "ssm_out.weight", node, o2, n)
+        {
+            return Ok(plus_res(out));
+        }
         // `--fp8-act a8-dynamic` prefill: the projection's per-token FP8 codes from one op
         // ([`fp8_act::gated_norm`], the norm's bits), for either output below.
         let fp8_codes = |o: Tensor<'a>| {
@@ -6314,7 +6498,9 @@ impl Model {
         // `--dense-fp8-prompt` (#1183): the gate and up GEMM's FP8 codes of h and the gate logit
         // from one op reading h once.
         let gate_logit = match gate_logit {
-            None if h.ne()[1] > joined::MAX_TOKENS => self.shexp_codes_gate(ctx, il, h, hq),
+            None if h.ne()[1] > joined::MAX_TOKENS => self
+                .shexp_codes_gate(ctx, il, h, hq)
+                .or_else(|| self.shexp_i8_gate(ctx, il, h, hq)),
             g => g,
         };
         // Q8_0 gate and up of 2-8 tokens on a V100 ([`q8_group::part`]): matvecs and SwiGLU in one launch
@@ -6381,6 +6567,41 @@ impl Model {
             None => self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq)?,
         };
         Ok((sh, g))
+    }
+
+    /// For [`Self::shexp`] of a prompt step on a Basalt pack (#1392): where its gate and up are
+    /// int8-row GEMMs reading h's per-token int8 rows and the gate logit is ggml's F32
+    /// `mul_mat` (`mul_mat_vec_f`), both from one op reading h once
+    /// ([`crate::model::i8_mm::quantize_dot`]: the same codes and the logit's bits), the codes
+    /// shared with the GEMMs. `Some(logit)` then.
+    fn shexp_i8_gate<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+        hq: Option<shared_q8::Shared<'a>>,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let n = h.ne()[1];
+        let names = ["ffn_gate_shexp.weight", "ffn_up_shexp.weight"];
+        let w = self.plain_weight(il, "ffn_gate_inp_shexp.weight")?;
+        let gemms = names.iter().all(|nm| self.int8_weight(il, nm))
+            && i8_mm::takes_gemm(n)
+            && i8_mm::takes_k(h.ne()[0]);
+        // The logit `lmm_q` would make on ggml's `mul_mat` (F32 `w`: `mul_mat_vec_f`).
+        let ggml_logit = hq.is_none_or(|q| !q.takes(w))
+            && !crate::model::dense_mv::takes(w, h)
+            && !crate::model::dense_mv::takes_wide_chain(w, h);
+        (gemms
+            && ggml_logit
+            && !i8_mm::has_quantize(ctx, h)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::quantize_dot_fits(h, w))
+        .then(|| {
+            let (xq, g) = i8_mm::quantize_dot(ctx, h, w);
+            i8_mm::share_quantize(ctx, h, xq);
+            g
+        })
     }
 
     /// For [`Self::shexp`] of a prompt step (#1183): where its gate and up are a

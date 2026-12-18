@@ -90,6 +90,18 @@ struct legion_hc_up_mix {
     // mix's operands staged in shared memory during the matmul, REG_LD lo's B fragments by
     // ldmatrix.x4, REG_CROSS the prefetch going on into the next run's tiles.
     int32_t       reg_opts;
+    // BF16 up, up_mix_bf16_reg only, e = 2048 (#1392, a Basalt pack's int8 prompt GEMMs): null,
+    // or the mixed values' int8 rows as i8_mm.cu's i8_quant writes them (src/model/i8_mm.rs
+    // quantize: per token the codes [n][e] at q and the scale amax / 127 at qs[t]; with qw, the F32
+    // [e] vector of quantize_dot, x . qw per token at qdot[t] in its order). The last CTA of each
+    // token run makes them from the run's mixed rows, still in L2 (Basalt's producers writing
+    // their rows' codes, include/basalt/prefill/i8_rows.cuh, MIT), instead of an i8_quant
+    // launch reading the rows back from memory. qcnt: a zeroed counter per run.
+    int8_t *       q;
+    float *        qs;
+    float *        qdot;
+    const float *  qw;
+    unsigned int * qcnt;
 };
 
 // Launches the kernels on `stream`; returns a cudaError_t (cudaErrorInvalidValue for shapes the
@@ -118,6 +130,7 @@ constexpr int ROWS   = 16;   // mixed columns per CTA: one m16 tile per stream
 constexpr int WARPS  = 4;
 constexpr int NT     = 4;    // n8 token tiles per warp tile: 32 tokens
 constexpr int CHUNK  = 128;  // tokens per CTA: a warp tile per warp
+constexpr int Q_E    = 2048;  // mixed values a token where up_mix_bf16_reg writes int8 rows (q)
 constexpr int PAD    = 16;   // bytes after each staged up row
 constexpr int MAX_KB = 16;   // rank up to 512
 constexpr int MAX_RANK_BF16 = 368;  // BF16 up rows staged in 48 KiB of shared memory
@@ -306,7 +319,8 @@ template <int KS> bool launch_bf16_reg_ks(const legion_hc_up_mix & p, cudaStream
 bool launch_bf16_reg(const legion_hc_up_mix & p, cudaStream_t s) {
     const int k = p.kernel % 1000;  // 1000 / 2000 and up: the same kernel, lo through L2 / L1
     const bool ranked = p.rank == REG_KS * 16 || p.rank == REG_KS2 * 16;
-    if (k == 1 || !ranked || p.e % (REG_CG * ROWS) != 0 || (k == 0 && p.n < REG_MIN_N)) {
+    if (k == 1 || !ranked || p.e % (REG_CG * ROWS) != 0 || (k == 0 && p.n < REG_MIN_N) ||
+        (p.q != nullptr && p.e != Q_E)) {
         return false;
     }
     const bool s16 = p.res != nullptr && p.res_bf16 != 0;
@@ -338,6 +352,10 @@ extern "C" int legion_hc_up_mix_launch(const legion_hc_up_mix * p, void * stream
         }
         if (launch_bf16_reg(*p, s)) {
             return (int) cudaGetLastError();
+        }
+        // The int8 rows are up_mix_bf16_reg's only: nothing launched, the caller quantizes.
+        if (p->q != nullptr) {
+            return cudaErrorNotSupported;
         }
         const int  smem = HC * ROWS * (p->rank / 2 + PAD / 4) * (int) sizeof(uint32_t);
         const dim3 grid(p->e / ROWS, (p->n + CHUNK - 1) / CHUNK);

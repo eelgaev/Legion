@@ -1,5 +1,5 @@
 use super::{
-    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fold_min, grid_take,
+    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fold_min, fold_min_with, grid_take,
     grid_take_folded, next_chunk_len, router_miss,
 };
 
@@ -139,6 +139,30 @@ fn the_fold_needs_the_router_kernel() {
         ends_folded(12309, 12288, 4096, fold_min(true)),
         [12288, 12309]
     );
+}
+
+/// `--prompt-fold-min` (#1392 part 6): a lower floor folds short last parts too, only where
+/// the fold runs at all; the default floor is the grid's own.
+#[test]
+fn a_lower_fold_floor_folds_short_last_parts() {
+    assert_eq!(fold_min_with(true, FOLD_MIN_TOKENS), fold_min(true));
+    assert_eq!(fold_min_with(false, 1), 0);
+    assert_eq!(fold_min_with(true, 0), 1);
+    let fold = fold_min_with(true, 1);
+    // An 8,253-token prompt after its first cell: 4,157 tokens in one step, not 4,096 + 61.
+    assert_eq!(ends_folded(8253 - 4096, BIG_STEP, 4096, fold), [4157]);
+    assert_eq!(
+        ends_folded(8253 - 4096, BIG_STEP, 4096, FOLD_MIN_TOKENS),
+        [4096, 4157]
+    );
+    // A step full of cells leaves its last part alone (no room).
+    assert_eq!(
+        ends_folded(16_384 + 20, BIG_STEP, 4096, fold),
+        [16_384, 16_404]
+    );
+    // Only the last part folds; a chunk that does not end the prompt keeps whole cells.
+    assert_eq!(grid_take_folded(4157, 4096, fold, false), 4096);
+    assert_eq!(grid_take_folded(4157, 4096, fold, true), 4157);
 }
 
 /// Over machines the fold needs every rank's routers on Legion's kernel (#1183): rank 1 of a

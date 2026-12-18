@@ -53,6 +53,21 @@ pub struct MtpGraph<'a> {
     pub h: Tensor<'a>,
     pub pmax: Option<Tensor<'a>>,
     pub h_out: Option<Tensor<'a>>,
+    /// With `--spec-draft-vocab-conv` (#1394), a pass with output rows: the conversation's
+    /// tokens each row also scores ([`Model::set_draft_conv`]).
+    pub conv: Option<MtpConv<'a>>,
+}
+
+/// The inputs of a pass's conversation rows (`--spec-draft-vocab-conv`, #1394): per output row,
+/// `k` token ids the head scores beside its picked rows, filled per pass by the executor.
+#[derive(Clone, Copy)]
+pub struct MtpConv<'a> {
+    /// I32 `[k * rows]`: the token ids (padding: any id, masked).
+    pub ids: Tensor<'a>,
+    /// F32 `[k, rows]`: the same ids as F32 values, which the pick maps through.
+    pub tok: Tensor<'a>,
+    /// F32 `[k, rows]`: 0 for a token, -inf for padding, added to its logit.
+    pub mask: Tensor<'a>,
 }
 
 impl Model {

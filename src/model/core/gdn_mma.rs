@@ -1452,9 +1452,7 @@ pub(super) fn norm_on(node: Tensor<'_>) {
 /// delta rule's outputs would be) then hold the norm's values, `y * g` of
 /// `fused::gated_norm`, the bits of ggml's `mul(rms_norm(o), w)` times `sigmoid(z)` (or SiLU)
 /// that `i8_mm::gate_quantize` computes. Nothing may read the delta rule's outputs then; the
-/// BF16 rows are not written. (The int8 GEMM that reads them is a Basalt pack's; here only the
-/// tests switch it on.)
-#[cfg_attr(not(test), allow(dead_code))]
+/// BF16 rows are not written.
 pub(super) fn norm_f32_on(node: Tensor<'_>) {
     // SAFETY: an external op node of `gdn_mma_gn`; parameter 0 is its norm switch.
     unsafe { crate::ggml::set_external_param(node.raw(), 0, NORM_F32) };

@@ -21,6 +21,7 @@ mod hc_mv1_check;
 mod hc_up_mix_bench;
 mod head_mm_bench;
 mod hfmodel;
+mod i8_mm_bench;
 mod info;
 mod lin_bench;
 mod logging;
@@ -163,6 +164,9 @@ enum Command {
     /// the norm's BF16 xn and cuBLAS (development).
     #[command(hide = true)]
     HcDownBench(hc_down_bench::HcDownBenchArgs),
+    /// Check and time the int8-row W8A8 prompt GEMMs, cp.async against TMA (development).
+    #[command(hide = true)]
+    I8MmBench(i8_mm_bench::I8MmBenchArgs),
     /// Check and time qwen4exp's mixer up matmul and gated mix with BF16 up weights in its
     /// kernels (development).
     #[command(hide = true)]
@@ -322,6 +326,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::Q8HeadBench(args) => q8_head_bench::run(args),
         Command::HcMixBench(args) => hc_mix_bench::run(args),
         Command::HcDownBench(args) => hc_down_bench::run(args),
+        Command::I8MmBench(args) => i8_mm_bench::run(args),
         Command::HcUpMixBench(args) => hc_up_mix_bench::run(args),
         Command::HcLazyBench(args) => hc_lazy_bench::run(args),
         Command::Nvfp4OnceBench(args) => nvfp4_once_bench::run(args),
