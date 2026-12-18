@@ -715,12 +715,12 @@ fn tier_idle(fills: &[crate::residency::vram_fill::GpuFill]) {
 fn tier_idle(_: &[crate::residency::vram_fill::GpuFill]) {}
 
 #[cfg(feature = "cuda")]
-fn tier_unlent() -> usize {
-    crate::residency::cuda::tp_tier_unlent()
+fn tier_unlent(lend: usize) -> usize {
+    crate::residency::cuda::tp_tier_unlent(lend)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn tier_unlent() -> usize {
+fn tier_unlent(_: usize) -> usize {
     0
 }
 
@@ -2540,11 +2540,14 @@ impl Executor {
         tier_keep(keep)
     }
 
-    /// The slots' shared VRAM blocks a step that needed more VRAM made them give up and
-    /// [`Self::refill_kv_slots`] has not taken back yet (#1401): the host tier serves them
-    /// meanwhile. 0 (no lock taken) while none was given up.
+    /// The slots' shared VRAM blocks ([`Self::kv_slot_lend`]) the host tier holds instead, or
+    /// will (#1401): chunks a step that needed more VRAM made the slots give up, until
+    /// [`Self::refill_kv_slots`] took them back and the slots' chunks moved to the host are
+    /// backed in VRAM again, and chunks a tensor's pool lacks after the fill. 0 (no lock taken)
+    /// until one of those happened.
     pub fn kv_slot_unlent(&self) -> usize {
-        tier_unlent() * crate::engine::lm::LAZY_CHUNK_BLOCKS
+        let chunk = crate::engine::lm::LAZY_CHUNK_BLOCKS;
+        tier_unlent(self.kv_slot_lend / chunk) * chunk
     }
 
     /// Runs a step of `parts` on fake inputs (token 0; with sequence slots, every sequence in

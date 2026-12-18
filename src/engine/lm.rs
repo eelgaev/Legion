@@ -1736,6 +1736,10 @@ pub struct LmConfig {
     /// Under `tp > 1`: the first of the `tp` GPUs (CUDA<first_gpu>, ...), so one server can run a
     /// copy of the model on each group of GPUs (`--tp-replicas`, [`super::replicas`]); 0 otherwise.
     pub first_gpu: usize,
+    /// How many copies of the model this process runs (`--tp-replicas`, [`super::replicas`]);
+    /// 1 otherwise. Above 1 the load keeps tensor parallelism's fixed VRAM margins (#1401: no
+    /// fill after its biggest steps, no give-back): the slots' tier is the process's.
+    pub tp_replicas: usize,
     /// Prompt tokens per prefill chunk (default [`PREFILL_CHUNK`]). Bigger chunks read each
     /// host-resident expert once for more tokens; attention's scratch grows with them.
     pub prefill_chunk: usize,
@@ -2236,6 +2240,7 @@ impl LmConfig {
             gpus: 1,
             tp: 1,
             first_gpu: 0,
+            tp_replicas: 1,
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
@@ -6878,8 +6883,22 @@ impl LmEngine {
                         tp_headroom = Some(headroom);
                     }
                     // One machine only: over machines the other ranks would follow the steps.
+                    // One engine only: `--tp-replicas` keeps the fixed margins (the slots' tier
+                    // is the process's, see `tp_tier_give_back_off`).
                     if exec.kv_slot_lend() > 0 && tp_start.is_none() {
-                        tp_fill = Some((sched, fitted.mtp + head_pool + early_scratch));
+                        if cfg.tp_replicas > 1 {
+                            if cfg.first_gpu == 0 {
+                                tracing::info!(
+                                    replicas = cfg.tp_replicas,
+                                    "KV slots: --tp-replicas keeps the fixed VRAM margins (no \
+                                     fill after the biggest steps, no give-back)"
+                                );
+                            }
+                            #[cfg(feature = "cuda")]
+                            crate::residency::cuda::tp_tier_give_back_off();
+                        } else {
+                            tp_fill = Some((sched, fitted.mtp + head_pool + early_scratch));
+                        }
                     }
                     fitted.device
                 }

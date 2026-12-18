@@ -1457,7 +1457,7 @@ struct EngineArgs {
     /// parallelism, elsewhere the default stays. Under --tp N the cache is always sized beside
     /// the measured step buffers, and where the sequence slots share VRAM the load runs its
     /// biggest steps once and lends every GPU's rest to them but --keep-vram-free (same
-    /// output); `auto` there logs the headroom per GPU. To free more VRAM, lower --max-batch-tokens;
+    /// output; not with --tp-replicas); `auto` there logs the headroom per GPU. To free more VRAM, lower --max-batch-tokens;
     /// auto follows it (a different step size can change greedy text, see
     /// --max-batch-tokens). On a GPU that shares memory with the host (GB10) a size replaces
     /// the fixed 2 GiB part, beside --uma-free-gib and the step buffers' share. Omitted, the
@@ -2549,6 +2549,7 @@ pub async fn run(
                 gpus: e.model.gpus,
                 tp: e.model.tp,
                 first_gpu: 0,
+                tp_replicas: 1,
                 prefill_chunk,
                 prefill_even: e.prefill_even,
                 prompt_grid: e.prompt_step_grid,
@@ -2794,6 +2795,7 @@ fn load_replicas(cfg: LmConfig, n: usize) -> anyhow::Result<Vec<LmEngine>> {
     for r in 0..n {
         let mut cfg = cfg.clone();
         cfg.first_gpu = r * cfg.tp;
+        cfg.tp_replicas = n;
         let gpus = cfg.first_gpu..cfg.first_gpu + cfg.tp;
         let nodes: Vec<Option<u32>> = gpus.clone().map(legion::hw::numa_bind::gpu_node).collect();
         let node = replica_node(&nodes).filter(|_| per_gpu);

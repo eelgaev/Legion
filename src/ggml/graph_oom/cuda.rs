@@ -67,7 +67,14 @@ pub unsafe extern "C" fn __wrap_cudaGraphInstantiate(
     let mut device: c_int = -1;
     // SAFETY: a plain query.
     unsafe { cudaGetDevice(&mut device) };
-    if give_back(device) {
+    let freed = give_back(device);
+    // A give-back's move that lost a slot's KV mapping (freed or not): no retry or stand-in
+    // may run a graph that reads the rows (#1401).
+    if let Some(e) = crate::residency::cuda::tp_tier_lost() {
+        tracing::error!(device, error = %e, "CUDA graph instantiation: KV cache rows lost their mapping, the graph does not run");
+        return OUT_OF_MEMORY;
+    }
+    if freed {
         // SAFETY: as above.
         let r = unsafe { __real_cudaGraphInstantiate(exec, graph, flags) };
         if r != OUT_OF_MEMORY {

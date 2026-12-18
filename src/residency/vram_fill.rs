@@ -130,6 +130,19 @@ pub fn refill_keep(keep: usize, room: usize, idle: usize, free: usize, given_bac
     keep.saturating_add(room.saturating_sub(held).max(RECLAIM_MIN))
 }
 
+/// Of one cache tensor's `lend` shared VRAM chunks the scheduler counts (#1159), those the host
+/// tier holds instead, or will: the tensor has `vram` VRAM chunks (pool and slots), and per slot
+/// the chunks the scheduler lent it (at most those it holds) and those of them in VRAM. Its
+/// slots' lent chunks on the host now (a give-back moved them there, or the pool was short when
+/// they were backed) and, for the lent chunks no slot holds yet, those the pool cannot serve:
+/// `max(held on the host, lend - vram)` (the pool holds the rest of `vram`).
+pub fn unlent_chunks(lend: usize, vram: usize, slots: &[(usize, usize)]) -> usize {
+    let on_host: usize = (slots.iter())
+        .map(|&(lent, in_vram)| lent.saturating_sub(in_vram))
+        .sum();
+    on_host.max(lend.saturating_sub(vram))
+}
+
 /// The CUDA devices a ggml buffer type's or device's name names, ascending: `CUDA1` -> `[1]`,
 /// `Meta(CUDA2,CUDA3)` -> `[2, 3]` (not `CUDA_Host`). A give-back for a buffer stays on the GPUs
 /// it is allocated on (under `--tp-replicas`, its own replica's).
@@ -148,8 +161,8 @@ pub fn cuda_indices(name: &str) -> Vec<usize> {
 }
 
 /// What the shared VRAM's chunks count as in the scheduler's blocks: the most chunks any tensor
-/// took (`taken`), each `chunk_blocks` blocks. A tensor with one chunk fewer serves a slot's
-/// last chunk from the host tier.
+/// took (`taken`), each `chunk_blocks` blocks. A tensor with fewer serves the rest from the
+/// host tier, which counts them against its budget ([`unlent_chunks`]).
 pub fn lent_blocks(taken: &[usize], chunk_blocks: usize) -> usize {
     taken.iter().copied().max().unwrap_or(0) * chunk_blocks
 }

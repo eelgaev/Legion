@@ -85,6 +85,9 @@ struct LazySlots {
     /// Per tensor: the most VRAM chunks it was lent, in the pool or held by slots (#1401):
     /// [`tp_tier_refill`] takes back up to this many after [`tp_tier_reclaim`] gave some up.
     cap: Vec<usize>,
+    /// Per slot: the shared VRAM chunks the scheduler lent it at its last backing
+    /// ([`tp_tier_back`]; 0 once trimmed), so [`tp_tier_unlent`] sees those the host holds.
+    lent: Vec<usize>,
     /// The shared zeroed pieces: bytes, handle.
     zeros: Vec<(usize, CUmemGenericAllocationHandle)>,
 }
@@ -264,6 +267,7 @@ unsafe extern "C" fn tier_alloc(
             chunks: Vec::new(),
             pool: Vec::new(),
             cap: Vec::new(),
+            lent: Vec::new(),
             zeros: Vec::new(),
         }),
     });
@@ -416,6 +420,9 @@ fn lazy_init(
     l.chunks.push(vec![Vec::new(); n_slots]);
     l.pool.push(Vec::with_capacity(ty.lend));
     l.cap.push(ty.lend);
+    if l.lent.len() < n_slots {
+        l.lent.resize(n_slots, 0);
+    }
     // The VRAM chunks the slots share (#1159), mapped where a slot takes one.
     let prop = alloc_prop(device.0, device.1);
     for _ in 0..ty.lend {
@@ -544,6 +551,10 @@ pub fn tp_tier_back(slot: usize, rows: usize, lent: usize) -> Result<(), String>
         };
         let rows = rows.next_multiple_of(LAZY_CHUNK_ROWS).min(l.slot_rows);
         let lent = lent / LAZY_CHUNK_ROWS;
+        if let Some(x) = b.slots().lent.get_mut(slot) {
+            *x = lent;
+        }
+        let l = b.lazy.as_ref().expect("a lazy buffer");
         // Per tensor: the chunks it is to hold past its VRAM rows, and how many in VRAM.
         let mut work = Vec::new();
         for (t, &(_, row, vram)) in l.tensors.iter().enumerate() {
@@ -800,19 +811,50 @@ pub fn tp_tier_keep(keep: usize) {
     FILL_KEEP.store(keep, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The shared VRAM chunks given back ([`tp_tier_reclaim`]) and not taken back yet, the most of
-/// one tensor (0, without a lock, while none was given back): the scheduler counts the blocks
-/// against the host tier meanwhile.
-pub fn tp_tier_unlent() -> usize {
-    if !RECLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
+/// Of the `lend` shared VRAM chunks the scheduler counts (#1159), those the host tier holds
+/// instead or will ([`crate::residency::vram_fill::unlent_chunks`]), the most of one tensor:
+/// the slots' chunks a give-back ([`tp_tier_reclaim`]) moved to the host and no backing moved
+/// back yet (a refill may have made the pool whole again meanwhile), and the chunks a tensor's
+/// pool lacks (given back, or a fill that left the tensor short). 0, without a lock, until a
+/// give-back or an uneven fill; always 0 with the give-back off ([`tp_tier_give_back_off`]).
+/// The scheduler counts them against the host tier.
+pub fn tp_tier_unlent(lend: usize) -> usize {
+    use std::sync::atomic::Ordering;
+    if !OWED.load(Ordering::Relaxed) || GIVE_BACK_OFF.load(Ordering::Relaxed) {
         return 0;
     }
     let list = LAZY.lock().unwrap();
     (list.iter())
         .filter_map(|&p| lazy_buffer(p).lazy.as_ref())
-        .flat_map(|l| (0..l.tensors.len()).map(|t| l.cap[t].saturating_sub(l.vram_chunks(t))))
+        .flat_map(|l| {
+            (0..l.tensors.len()).map(move |t| {
+                let slots: Vec<(usize, usize)> = (0..l.chunks[t].len())
+                    .map(|s| {
+                        let lent = l.lent.get(s).copied().unwrap_or(0);
+                        (lent.min(l.chunks[t][s].len()), l.in_vram(t, s))
+                    })
+                    .collect();
+                crate::residency::vram_fill::unlent_chunks(lend, l.vram_chunks(t), &slots)
+            })
+        })
         .max()
         .unwrap_or(0)
+}
+
+/// Set once a give-back ([`tp_tier_reclaim`]) or a fill left some tensor short of the shared
+/// VRAM the scheduler counts: [`tp_tier_unlent`] looks from then on.
+static OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set under `--tp-replicas` ([`tp_tier_give_back_off`]).
+static GIVE_BACK_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the give-back and its refill off for the process (#1401): `--tp-replicas` runs several
+/// engines over one process-wide slot tier, which neither a give-back's refill nor its
+/// scheduler debt tells apart, so the replicas keep the fixed margins (as before #1401):
+/// [`tp_tier_lending`] says no, [`tp_tier_reclaim`] gives nothing back, [`tp_tier_unlent`]
+/// owes nothing.
+pub fn tp_tier_give_back_off() {
+    GIVE_BACK_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What [`tp_tier_fill`] and [`tp_tier_refill`] keep free on each GPU (#1401).
@@ -935,7 +977,17 @@ fn fill(
 pub fn tp_tier_fill(keep: usize) -> (Vec<TierFill>, usize) {
     let list = LAZY.lock().unwrap();
     FILL_KEEP.store(keep, std::sync::atomic::Ordering::Relaxed);
-    fill(&list, |_, _, _| keep, false)
+    let filled = fill(&list, |_, _, _| keep, false);
+    // A tensor that took fewer chunks than the most one took serves the difference from the
+    // host tier: [`tp_tier_unlent`] counts it.
+    let vram = (list.iter())
+        .filter_map(|&p| lazy_buffer(p).lazy.as_ref())
+        .flat_map(|l| (0..l.tensors.len()).map(|t| l.vram_chunks(t)));
+    let (least, most) = vram.fold((usize::MAX, 0), |(a, b), v| (a.min(v), b.max(v)));
+    if least < most {
+        OWED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    filled
 }
 
 /// Per GPU: the steps' room the load measured (what the fake steps' dropped graphs freed past
@@ -1011,6 +1063,9 @@ pub fn tp_tier_reclaim(devices: Option<&[usize]>, bytes: usize) -> Result<usize,
     if let Some(e) = tp_tier_lost() {
         return Err(e.to_string());
     }
+    if GIVE_BACK_OFF.load(Ordering::Relaxed) {
+        return Ok(0);
+    }
     let bytes = bytes.max(RECLAIM_MIN);
     let list = LAZY.lock().unwrap();
     let mut freed_most = 0;
@@ -1037,6 +1092,7 @@ pub fn tp_tier_reclaim(devices: Option<&[usize]>, bytes: usize) -> Result<usize,
             // SAFETY: a pool chunk, mapped nowhere.
             unsafe { cuMemRelease(h) };
             RECLAIMED.store(true, Ordering::Relaxed);
+            OWED.store(true, Ordering::Relaxed);
             freed += c;
             true
         };
@@ -1107,6 +1163,9 @@ const ROOM_SLACK: usize = 32 << 20;
 /// Whether the slots' shared VRAM holds chunks on some GPU (#1401): only then can a buffer
 /// find a GPU filled up to the reserve, so only then [`tp_tier_make_room`] is worth asking.
 pub fn tp_tier_lending() -> bool {
+    if GIVE_BACK_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     let list = LAZY.lock().unwrap();
     lazy_devices(&list).into_iter().any(|dev| {
         (device_tensors(&list, dev).iter())
@@ -1187,6 +1246,9 @@ pub fn tp_tier_trim(slot: usize) -> Result<(), String> {
         use_device(b.device)?;
         // SAFETY: a plain synchronization: nothing may still read the slot's chunks.
         rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+        if let Some(x) = b.slots().lent.get_mut(slot) {
+            *x = 0;
+        }
         for t in 0..b.slots().tensors.len() {
             let va = b.va;
             let l = b.slots();

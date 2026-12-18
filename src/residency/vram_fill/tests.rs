@@ -132,3 +132,25 @@ fn refill_keeps_a_give_back_s_room_once_the_steps_hold_more() {
     // Without a measured room (the load kept fixed margins): one give-back's worth.
     assert_eq!(refill_keep(keep, 0, 0, 900 * MIB, 0), keep + RECLAIM_MIN);
 }
+
+#[test]
+fn unlent_counts_a_short_tensor_s_chunks() {
+    // 10 chunks lent; a tensor the fill left one short serves one from the host, held or not.
+    assert_eq!(unlent_chunks(10, 10, &[(4, 4), (3, 3)]), 0);
+    assert_eq!(unlent_chunks(10, 9, &[(0, 0), (0, 0)]), 1);
+    assert_eq!(unlent_chunks(10, 9, &[(6, 6), (4, 3)]), 1);
+}
+
+#[test]
+fn unlent_counts_held_chunks_a_give_back_moved_until_backed_again() {
+    // A give-back moved one of slot 0's 6 lent chunks to the host and released it.
+    assert_eq!(unlent_chunks(10, 9, &[(6, 5), (4, 4)]), 1);
+    // A refill made the pool whole again: the slot's chunk is still on the host.
+    assert_eq!(unlent_chunks(10, 10, &[(6, 5), (4, 4)]), 1);
+    // Backed again (moved into VRAM) or trimmed: nothing owed.
+    assert_eq!(unlent_chunks(10, 10, &[(6, 6), (4, 4)]), 0);
+    assert_eq!(unlent_chunks(10, 10, &[(0, 0), (4, 4)]), 0);
+    // 8 of 10 lent: the pool's 2 given back and one chunk moved from slot 0 to the host: that
+    // one now, and the 2 lent chunks no slot holds yet when they are backed.
+    assert_eq!(unlent_chunks(10, 7, &[(5, 4), (3, 3)]), 3);
+}
