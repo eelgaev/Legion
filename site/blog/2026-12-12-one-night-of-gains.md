@@ -5,7 +5,7 @@ kind: release notes
 time: 2026-12-12T17:56Z
 description: FP8 copies for NVFP4 checkpoints, a fast opt-in set for Qwen4-35B-A3B on a DGX Spark, grouped expert matmuls on the V100, Gemma 4 31B MTP on the AC922 and the RTX 4090 at full speed.
 prs: 388, 390, 397, 396, 387, 391, 392, 400, 393, 398, 389, 394, 399
-tags: dgx-spark, ac922, v100, sm70, sm120, rtx-4090, gemma4, qwen4-35b-a3b
+tags: dgx-spark, ac922, v100, sm70, sm120, sm89, rtx-4090, gemma4, qwen4-35b-a3b
 general: true
 old-chart-notes: true
 ---

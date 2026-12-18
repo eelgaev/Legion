@@ -3,7 +3,7 @@ title: Qwen4-35B-A3B NVFP4: the DeltaNet conv folded in, the prompt kernel split
 time: 2026-12-15T12:36Z
 description: The Basalt-pack GDN prompt work (conv fold + gdn_pipe) now runs on the RadixArk NVFP4 checkpoint too: GDN time per 8K prompt 174 to 111 ms, prefill 3-5% faster on one DGX Spark, same output.
 prs: 421, 444
-tags: dgx-spark, sm120, qwen4-35b-a3b
+tags: dgx-spark, sm120, qwen3.8-flash-next, qwen4-35b-a3b
 old-chart-notes: true
 ---
 Two Gated DeltaNet changes that so far only ran on Basalt packs now run on the RadixArk Qwen4-35B-A3B NVFP4 checkpoint (and its GGUF) on a DGX Spark: the causal conv happens inside the delta rule's kernel, and that kernel is split into chunk producers and per-head consumers. The GDN layers of an 8K prompt take 111 ms instead of 174, prefill goes up 3-5%, and the output is byte-identical.

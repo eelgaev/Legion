@@ -7,10 +7,11 @@ v100            V100
 rtx-4090        RTX 4090
 gtx-1660-ti     GTX 1660 Ti
 [GPU arch]
-sm70            sm_70
-turing          Turing
-ampere          Ampere
-sm120           sm_12x
+sm70            sm_70 Volta
+sm75            sm_75 Turing
+ampere          sm_80/86 Ampere
+sm89            sm_89 Ada
+sm120           sm_12x Blackwell
 [Models]
 gemma4          Gemma 4
 qwen3.8-flash-next  Qwen3.8-Flash-Next
