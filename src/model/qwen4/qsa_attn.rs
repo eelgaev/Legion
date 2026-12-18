@@ -305,6 +305,15 @@ pub fn scores_mma_ok(dev: i32) -> bool {
     unsafe { cuda::legion_qsa_scores_mma_ok(dev) == 1 }
 }
 
+/// The warp layout of [`scores_exact`]'s sm_80+ kernels from now on (#1375, `legion qsa-bench
+/// --scores-y-layout`): 0 the default, 1 four tokens by 128 pools a warp (#1392), 2 two tokens
+/// by 256 pools a warp, 3 as 2 with the queries in registers. The same bits in every layout.
+#[cfg(feature = "cuda")]
+pub fn set_scores_y_layout(layout: i32) {
+    // SAFETY: stores a launcher setting.
+    unsafe { cuda::legion_qsa_scores_y_layout(layout) }
+}
+
 /// Whether [`scores_exact`] can read pool keys from `pooled` in place (`cells` instead of a
 /// gathered copy, #1248): the indexer cache's F16 rows of 128 dims.
 pub fn scores_keys_in_place(pooled: Tensor<'_>) -> bool {
@@ -1433,6 +1442,9 @@ pub enum PromptKernel {
     /// `attn_gw_kernel` in position passes of [`pass_positions`] positions (#1237) at any
     /// context, where [`PromptKernel::Auto`] takes them only past one pass.
     GwPass = 11,
+    /// [`PromptKernel::GwPass`] with the K / V rows of the chunk after next prefetched into L2
+    /// (#1375), so a deep step's reads that miss L2 wait less. The same bits.
+    GwPassPf = 12,
 }
 
 /// Positions a position pass of the GB10 prompt kernel reads (#1237; 0: one pass over the
@@ -2413,6 +2425,7 @@ mod cuda {
         pub fn legion_qsa_scores_sm7x() -> i32;
         pub fn legion_qsa_attn_mma256(dev: i32) -> i32;
         pub fn legion_qsa_scores_mma_ok(dev: i32) -> i32;
+        pub fn legion_qsa_scores_y_layout(layout: i32);
         pub fn legion_qsa_pool_mask_launch(p: *const PoolMask, stream: *mut c_void) -> i32;
         pub fn legion_qsa_select_launch(p: *const Select, stream: *mut c_void) -> i32;
         pub fn legion_qsa_attn_launch(p: *const Attn, stream: *mut c_void) -> i32;

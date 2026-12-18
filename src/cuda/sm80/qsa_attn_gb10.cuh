@@ -343,6 +343,10 @@ constexpr int GW_ONE = 8;  // launched with 64 KB of shared memory: one CTA per 
 // Gulfo) do: F16 q and P, F32 accumulators. K and V are the cache's F16 either way.
 constexpr int GW_P1 = 16;
 constexpr int GW_Q1 = 32;
+// GW_PF (#1375, `legion qsa-bench` gw-pass-pf): the K / V rows of the chunk after next
+// prefetched into L2 once their cells are known (positions three chunks ahead, cells two), so
+// the copies of the next chunk find deep selections' rows in L2 more often. No value changes.
+constexpr int GW_PF = 64;
 
 // The token CTA blockIdx.x takes.
 template <int VAR>
@@ -601,6 +605,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         cp_async_commit();
     };
     int pos_n = -1;  // the next chunk's positions
+    [[maybe_unused]] int pos_f = -1;  // GW_PF: the positions of the chunk after next
     [[maybe_unused]] int cell_0 = -1;  // QN: the first chunk's V comes after the q tile
     if (c_begin < c_end) {
         const int cell0 = cell_of(pos_at(c_begin));
@@ -611,6 +616,9 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
             issue_v(cell0);
         }
         pos_n = pos_at(c_begin + MCH);
+        if constexpr ((VAR & GW_PF) != 0) {
+            pos_f = pos_at(c_begin + 2 * MCH);
+        }
     }
 
     // QN: the norm's scale per head and the RoPE's cos / sin per pair in S.s (no chunk's scores
@@ -777,7 +785,14 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         // The next chunk's cells (their loads land during the scores), and the positions of
         // the one after.
         const int cell_n = cell_of(pos_n);
-        pos_n = pos_at(c0 + 2 * MCH);
+        [[maybe_unused]] int cell_f = -1;  // GW_PF: the chunk after next's cells
+        if constexpr ((VAR & GW_PF) != 0) {
+            cell_f = cell_of(pos_f);
+            pos_n = pos_f;
+            pos_f = pos_at(c0 + 3 * MCH);
+        } else {
+            pos_n = pos_at(c0 + 2 * MCH);
+        }
         if constexpr (CODES) {
             // What the epilogue reads into L2 three chunks before the end (the first chunk of a
             // shorter selection), so it does not wait on DRAM with the CTA's compute done: its
@@ -834,6 +849,19 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         // This warp's K rows are free: the next chunk's come in during the softmax and p.v.
         if (more) {
             issue_k(cell_n);
+        }
+        if constexpr ((VAR & GW_PF) != 0) {
+            // The chunk after next's rows into L2: lane l's row, its K lines then its V lines
+            // (128 bytes each) shared out over the warps, warp w lines w, w + NW, ...
+            constexpr int LH = 64, LR = HD / LH;  // halves a line, lines a K or V row
+            if (c0 + 2 * MCH < c_end && cell_f >= 0) {
+                const long long r = (long long) cell_f * p.kv_row + (long long) kvh * HD;
+#pragma unroll
+                for (int l = warp; l < 2 * LR; l += NW) {
+                    const half * a = (l < LR ? p.k : p.v) + r + (l % LR) * LH;
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+                }
+            }
         }
         __syncthreads();
         // online softmax: as attn_gb_kernel

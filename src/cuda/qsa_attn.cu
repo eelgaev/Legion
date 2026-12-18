@@ -268,6 +268,11 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
 // it in the binary).
 int legion_qsa_scores_mma_ok(int dev);
 
+// The warp layout of the exact prompt scores' y kernels from now on (#1375, `legion qsa-bench`):
+// 0 the default, 1 4 tokens x 128 pools a warp, 2 2 tokens x 256 pools a warp, 3 as 2 with the
+// queries in registers. The same bits.
+void legion_qsa_scores_y_layout(int layout);
+
 // qsa_scores_dec (#1245): a decode step's pool scores (fewer tokens than ggml's 8-token tile)
 // bit for bit as ggml computes add(lightning_indexer(q, get_rows(cache, cells), w, mask), bias)
 // there: its vec kernel for 4 heads of 128 dims (lane l holds dims 4l..4l+3 of an F32 key, per
@@ -1808,6 +1813,12 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
                     return 1;
                 }
                 return launch_gw_half<HD, GW_CA, false, false, true>(p, st);
+            case 12:
+                // gw-pass-pf: gw-pass with the chunk after next's rows prefetched into L2.
+                if (p.pass_r <= 0 || p.pass_ml == nullptr) {
+                    return 1;
+                }
+                return launch_gw_half<HD, GW_CA | GW_PF, false, false, true>(p, st);
             default: break;
         }
         const int gb = p.mma_kernel == 1 ? 0 : use_gb<HD>(p.mma_kernel);
@@ -2733,9 +2744,25 @@ __global__ void SX_BOUNDS qsa_scores_exact_kernel(legion_qsa_scores_exact p) {
 constexpr int SY_T = 32, SY_P = 128, SY_DC = 16;  // tokens, pools, dims a stage
 constexpr int SY_KR = SY_DC / 4 + 1;              // uint2 a staged key row (4 halves each; 1 pad)
 
+// The warp layout (#1375): TPW tokens a warp, JP pools a lane (lane l: pools l + 32 j), so a CTA
+// of 8 warps takes 8 TPW tokens and 32 JP pools. <4, 4> is the layout above (a thread's 16
+// (token, head) rows times 4 pools a dim); <2, 8> gives each thread 8 rows times 8 pools a dim,
+// the same 64 sums with each query value feeding 8 FMAs instead of 4 (on a GB10 the FP32 units
+// issue a register outer product of 8 x 8 about twice as fast as one of 16 x 4, #1237's probe).
+// The same FMA chain per (token, pool, head) either way, so the same bits.
+// The layout qsa_scores_exact_launch takes (1 <4, 4>, 2 <2, 8>; legion_qsa_scores_y_layout).
+constexpr int SCORES_Y_DEFAULT = 1;
+
+template <int TPW, int JP>
+struct ScoresYShape {
+    static constexpr int T = 8 * TPW, P = 32 * JP;
+};
+
+template <int TPW, int JP>
 struct ScoresYSmem {
-    float4 q[2][SY_T][SX_H][SY_DC / 4];  // 16 KB
-    uint2 k[2][SY_P][SY_KR];             // 10 KB
+    static constexpr int T = ScoresYShape<TPW, JP>::T, P = ScoresYShape<TPW, JP>::P;
+    float4 q[2][T][SX_H][SY_DC / 4];  // <4, 4>: 16 KB; <2, 8>: 8 KB
+    uint2 k[2][P][SY_KR];             // <4, 4>: 10 KB; <2, 8>: 20 KB
 };
 
 __device__ __forceinline__ void cp_async8_zfill(void * smem, const void * gmem, bool valid) {
@@ -2766,11 +2793,22 @@ __device__ __forceinline__ int * cand_list(const legion_qsa_scores_exact & p, in
     return reinterpret_cast<int *>((char *) p.dst + (int64_t) s * p.dst_nb1) + cand_hdr(p.n_pool) + 2;
 }
 
-// One tile of qsa_scores_y_kernel: pools j0 .. j0 + SY_P - 1 of tokens t0 .. t0 + SY_T - 1 of
-// nt (SY_FILL: of its list).
-template <int MODE>
-__device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p, int ns, ScoresYSmem & S,
+// One tile of qsa_scores_y_kernel: pools j0 .. j0 + P - 1 of tokens t0 .. t0 + T - 1 of nt
+// (SY_FILL: of its list), in the warp layout <TPW, JP> (ScoresYShape). QR: each 4 dims' queries
+// held in registers and the pools' keys converted one at a time (fewer registers live).
+//
+// HS (#1375 probe, layout 9): the heads one after another, each over all the dims, a thread's
+// TPW x JP sums of one head at a time folded into its scores (relu, weight, in head order) before
+// the next head's: the same chains, so the same bits, with fewer registers a head (the keys are
+// staged once a head).
+template <int MODE, int TPW = 4, int JP = 4, bool QR = false, bool HS = false>
+__device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p, int ns, ScoresYSmem<TPW, JP> & S,
                                               int & s_any, int t0, int j0, int nt) {
+    constexpr int T = ScoresYShape<TPW, JP>::T, P = ScoresYShape<TPW, JP>::P;
+    // Copies of a stage: TR threads a key row, each KPT pieces of 8 bytes (4 dims); QPT query
+    // pieces (token, head, 4 dims) a thread.
+    constexpr int TR = 256 / P, KPT = SY_DC / 4 / TR, QPT = T * SX_H * (SY_DC / 4) / 256;
+    static_assert(256 % P == 0 && KPT * TR == SY_DC / 4 && QPT * 256 == T * SX_H * (SY_DC / 4), "copy layout");
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     // The pool of the tile's local pool r.
     auto pool_of = [&](int r) -> int {
@@ -2798,42 +2836,141 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
         s_any = MODE == SY_SAMPLE;
     }
     __syncthreads();
-    if (MODE != SY_SAMPLE && tid < SY_T && tok(tid) >= 0) {
+    if (MODE != SY_SAMPLE && tid < T && tok(tid) >= 0) {
         const int32_t * v = p.vis + 2 * tok(tid);
-        if (v[0] < min(j0 + SY_P, p.n_pool) && v[1] > j0 && v[0] < v[1]) {
+        if (v[0] < min(j0 + P, p.n_pool) && v[1] > j0 && v[0] < v[1]) {
             s_any = 1;
         }
     }
     __syncthreads();
     const bool any = s_any != 0;
 
-    float qk[4][4][SX_H];
+    [[maybe_unused]] float sc[TPW][JP];
+    if constexpr (HS) {
+        static_assert(T * (SY_DC / 4) == 256, "one query piece a thread a head");
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < TPW; i++) {
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < JP; j++) {
+                sc[i][j] = 0.0f;
+            }
+        }
+        const char * krow = nullptr;
+        {
+            const int r = tid / TR;
+            if (pool_of(r) < p.n_pool) {
+                krow = (const char *) p.keys + (int64_t) __ldg(p.cells + pool_of(r)) * p.k_nb +
+                       (tid % TR) * KPT * 4 * sizeof(__half);
+            }
+        }
+        const int qt = tok(tid / (SY_DC / 4));
+#pragma unroll 1
+        for (int h = 0; h < SX_H; h++) {
+            float qh[TPW][JP];
 #pragma unroll
-            for (int h = 0; h < SX_H; h++) {
+            for (int i = 0; i < TPW; i++) {
+#pragma unroll
+                for (int j = 0; j < JP; j++) {
+                    qh[i][j] = 0.0f;
+                }
+            }
+            if (any) {
+                auto stage = [&](int c0, int b) {
+                    const int c4 = tid % (SY_DC / 4), t = tid / (SY_DC / 4);
+                    const bool ok = qt >= 0;
+                    const char * g = (const char *) p.q +
+                                     (ok ? (int64_t) qt * p.q_nb2 + h * p.q_nb1 + (c0 + 4 * c4) * (int64_t) sizeof(float)
+                                         : 0);
+                    cp_async16(&S.q[b][t][0][c4], g, ok);
+                    const int r = tid / TR;
+                    const char * gk = krow ? krow + c0 * sizeof(__half) : (const char *) p.keys;
+#pragma unroll
+                    for (int u = 0; u < KPT; u++) {
+                        cp_async8_zfill(&S.k[b][r][(tid % TR) * KPT + u], gk + 8 * u, krow != nullptr);
+                    }
+                    cp_async_commit();
+                };
+                stage(0, 0);
+                constexpr int NC = SX_D / SY_DC;
+#pragma unroll 1
+                for (int c = 0; c < NC; c++) {
+                    const int b = c & 1;
+                    if (c + 1 < NC) {
+                        stage((c + 1) * SY_DC, b ^ 1);
+                        cp_async_wait<1>();
+                    } else {
+                        cp_async_wait<0>();
+                    }
+                    __syncthreads();
+#pragma unroll
+                    for (int s4 = 0; s4 < SY_DC / 4; s4++) {
+                        float4 kf[JP];
+#pragma unroll
+                        for (int j = 0; j < JP; j++) {
+                            const uint2 raw = S.k[b][lane + 32 * j][s4];
+                            const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+                            const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+                            kf[j] = make_float4(lo.x, lo.y, hi.x, hi.y);
+                        }
+#pragma unroll
+                        for (int i = 0; i < TPW; i++) {
+                            const float4 qv = S.q[b][warp * TPW + i][0][s4];
+#pragma unroll
+                            for (int j = 0; j < JP; j++) {
+                                qh[i][j] = fmaf(kf[j].x, qv.x, qh[i][j]);
+                                qh[i][j] = fmaf(kf[j].y, qv.y, qh[i][j]);
+                                qh[i][j] = fmaf(kf[j].z, qv.z, qh[i][j]);
+                                qh[i][j] = fmaf(kf[j].w, qv.w, qh[i][j]);
+                            }
+                        }
+                    }
+                    // The next stage's copies go to this buffer.
+                    __syncthreads();
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < TPW; i++) {
+                const int t = tok(warp * TPW + i);
+                const float wh = t >= 0 ? ((const float *) ((const char *) p.w + (int64_t) t * p.w_nb1))[h] : 0.0f;
+#pragma unroll
+                for (int j = 0; j < JP; j++) {
+                    sc[i][j] = fmaf(fmaxf(qh[i][j], 0.0f), wh, sc[i][j]);
+                }
+            }
+        }
+    }
+
+    float qk[HS ? 1 : TPW][HS ? 1 : JP][HS ? 1 : SX_H];
+#pragma unroll
+    for (int i = 0; i < (HS ? 1 : TPW); i++) {
+#pragma unroll
+        for (int j = 0; j < (HS ? 1 : JP); j++) {
+#pragma unroll
+            for (int h = 0; h < (HS ? 1 : SX_H); h++) {
                 qk[i][j][h] = 0.0f;
             }
         }
     }
-    if (any) {
-        // Copies of a stage: thread tid takes query pieces tid and tid + 256 (token, head, 4
-        // dims) and 16 bytes (8 dims) of key row tid / 2, whose cell it looks up once.
+    if (!HS && any) {
+        // Copies of a stage: thread tid takes query pieces tid + 256 u (u < QPT) and KPT
+        // pieces of key row tid / TR, whose cell it looks up once.
         const char * krow = nullptr;
         {
-            const int r = tid / 2;
+            const int r = tid / TR;
             if (pool_of(r) < p.n_pool) {
                 krow = (const char *) p.keys + (int64_t) __ldg(p.cells + pool_of(r)) * p.k_nb +
-                       (tid % 2) * 8 * sizeof(__half);
+                       (tid % TR) * KPT * 4 * sizeof(__half);
             }
         }
-        // The tokens of this thread's two query pieces.
-        const int qtok[2] = {tok(tid / (SY_DC / 4 * SX_H)), tok((tid + 256) / (SY_DC / 4 * SX_H))};
+        // The tokens of this thread's query pieces.
+        int qtok[QPT];
+#pragma unroll
+        for (int u = 0; u < QPT; u++) {
+            qtok[u] = tok((tid + 256 * u) / (SY_DC / 4 * SX_H));
+        }
         auto stage = [&](int c0, int b) {
 #pragma unroll
-            for (int u = 0; u < 2; u++) {
+            for (int u = 0; u < QPT; u++) {
                 const int i = tid + 256 * u;
                 const int c4 = i % (SY_DC / 4), h = i / (SY_DC / 4) % SX_H, t = i / (SY_DC / 4 * SX_H);
                 const bool ok = qtok[u] >= 0;
@@ -2842,10 +2979,12 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
                                                           : 0);
                 cp_async16(&S.q[b][t][h][c4], g, ok);
             }
-            const int r = tid / 2;
+            const int r = tid / TR;
             const char * g = krow ? krow + c0 * sizeof(__half) : (const char *) p.keys;
-            cp_async8_zfill(&S.k[b][r][(tid % 2) * 2], g, krow != nullptr);
-            cp_async8_zfill(&S.k[b][r][(tid % 2) * 2 + 1], g + 8, krow != nullptr);
+#pragma unroll
+            for (int u = 0; u < KPT; u++) {
+                cp_async8_zfill(&S.k[b][r][(tid % TR) * KPT + u], g + 8 * u, krow != nullptr);
+            }
             cp_async_commit();
         };
         stage(0, 0);
@@ -2862,21 +3001,49 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
             __syncthreads();
 #pragma unroll
             for (int s = 0; s < SY_DC / 4; s++) {
-                float4 kf[4];
+                if constexpr (QR) {
+                    // The queries of the 4 dims in registers, one pool's key at a time.
+                    float4 qv[TPW][SX_H];
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
+                    for (int i = 0; i < TPW; i++) {
+#pragma unroll
+                        for (int h = 0; h < SX_H; h++) {
+                            qv[i][h] = S.q[b][warp * TPW + i][h][s];
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < JP; j++) {
+                        const uint2 raw = S.k[b][lane + 32 * j][s];
+                        const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+                        const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+#pragma unroll
+                        for (int i = 0; i < TPW; i++) {
+#pragma unroll
+                            for (int h = 0; h < SX_H; h++) {
+                                qk[i][j][h] = fmaf(lo.x, qv[i][h].x, qk[i][j][h]);
+                                qk[i][j][h] = fmaf(lo.y, qv[i][h].y, qk[i][j][h]);
+                                qk[i][j][h] = fmaf(hi.x, qv[i][h].z, qk[i][j][h]);
+                                qk[i][j][h] = fmaf(hi.y, qv[i][h].w, qk[i][j][h]);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                float4 kf[JP];
+#pragma unroll
+                for (int j = 0; j < JP; j++) {
                     const uint2 raw = S.k[b][lane + 32 * j][s];
                     const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
                     const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
                     kf[j] = make_float4(lo.x, lo.y, hi.x, hi.y);
                 }
 #pragma unroll
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < TPW; i++) {
 #pragma unroll
                     for (int h = 0; h < SX_H; h++) {
-                        const float4 qv = S.q[b][warp * 4 + i][h][s];
+                        const float4 qv = S.q[b][warp * TPW + i][h][s];
 #pragma unroll
-                        for (int j = 0; j < 4; j++) {
+                        for (int j = 0; j < JP; j++) {
                             qk[i][j][h] = fmaf(kf[j].x, qv.x, qk[i][j][h]);
                             qk[i][j][h] = fmaf(kf[j].y, qv.y, qk[i][j][h]);
                             qk[i][j][h] = fmaf(kf[j].z, qv.z, qk[i][j][h]);
@@ -2890,8 +3057,8 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
         }
     }
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const int t = tok(warp * 4 + i);
+    for (int i = 0; i < TPW; i++) {
+        const int t = tok(warp * TPW + i);
         if (t < 0) {
             continue;
         }
@@ -2900,23 +3067,27 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
         const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
         float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
         float * hdr = out + cand_hdr(p.n_pool);
-        uint32_t key[4];
+        uint32_t key[JP];
         int c = 0;
         uint32_t thr = 0;
         if constexpr (MODE == SY_CAND) {
             thr = reinterpret_cast<const uint32_t *>(hdr)[0];
         }
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
+        for (int j = 0; j < JP; j++) {
             const int jj = pool_of(lane + 32 * j);
             key[j] = 0;
             if (jj >= p.n_pool) {
                 continue;
             }
             float score = 0.0f;
+            if constexpr (HS) {
+                score = sc[i][j];
+            } else {
 #pragma unroll
-            for (int h = 0; h < SX_H; h++) {
-                score = fmaf(fmaxf(qk[i][j][h], 0.0f), w[h], score);
+                for (int h = 0; h < SX_H; h++) {
+                    score = fmaf(fmaxf(qk[i][j][h], 0.0f), w[h], score);
+                }
             }
             const float m = jj >= first && jj < end ? 0.0f : -INFINITY;
             const float s = (score + m) + p.bias[jj];
@@ -2949,7 +3120,7 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
                 uint32_t * ck = reinterpret_cast<uint32_t *>(hdr + 4);
                 int32_t * ci = reinterpret_cast<int32_t *>(hdr + 4 + p.cand_cap);
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
+                for (int j = 0; j < JP; j++) {
                     const int jj = j0 + lane + 32 * j;
                     if (jj < p.n_pool && key[j] >= thr) {
                         if (pos < p.cand_cap) {
@@ -2964,21 +3135,24 @@ __device__ __forceinline__ void scores_y_tile(const legion_qsa_scores_exact & p,
     }
 }
 
-template <int MODE>
-__global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_exact p, int ns) {
+// MINB: the CTAs an SM the build plans registers for (2: 128 registers a thread; 1: up to 255,
+// for layouts whose sums do not fit 128 without spilling).
+template <int MODE, int TPW = 4, int JP = 4, bool QR = false, int MINB = 2, bool HS = false>
+__global__ void __launch_bounds__(256, MINB) qsa_scores_y_kernel(legion_qsa_scores_exact p, int ns) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) ScoresYSmem S;
+    constexpr int T = ScoresYShape<TPW, JP>::T, P = ScoresYShape<TPW, JP>::P;
+    __shared__ __align__(16) ScoresYSmem<TPW, JP> S;
     __shared__ int s_any;
-    const int j0 = blockIdx.x * SY_P;
+    const int j0 = blockIdx.x * P;
     if constexpr (MODE == SY_FILL) {
         const int nt = *(cand_list(p, 0) + 1);
-        for (int t0 = blockIdx.y * SY_T; t0 < nt; t0 += gridDim.y * SY_T) {
-            scores_y_tile<MODE>(p, ns, S, s_any, t0, j0, nt);
+        for (int t0 = blockIdx.y * T; t0 < nt; t0 += gridDim.y * T) {
+            scores_y_tile<MODE, TPW, JP, QR, HS>(p, ns, S, s_any, t0, j0, nt);
             // The next tile's s_any and stages.
             __syncthreads();
         }
     } else {
-        scores_y_tile<MODE>(p, ns, S, s_any, blockIdx.y * SY_T, j0, p.ng);
+        scores_y_tile<MODE, TPW, JP, QR, HS>(p, ns, S, s_any, blockIdx.y * T, j0, p.ng);
     }
 #else
     (void) p;
@@ -3030,6 +3204,16 @@ __global__ void __launch_bounds__(TK_T) cand_thr_kernel(legion_qsa_scores_exact 
             hdr[3] = 0;  // cand_miss_kernel's count
         }
     }
+}
+
+// legion_qsa_scores_y_layout's choice; 0: the default layout.
+std::atomic<int> g_scores_y_layout{0};
+
+// The y kernels' warp layout (ScoresYShape): 1 <4, 4>, 2 <2, 8>, 3 <2, 8> with QR, 4 <4, 4> with
+// QR; with one CTA an SM (MINB 1): 5 <2, 8>, 6 <4, 8>, 7 <4, 4>, 8 <2, 8> with QR; 9 <8, 4> HS.
+int scores_y_layout() {
+    const int l = g_scores_y_layout.load(std::memory_order_relaxed);
+    return l == 0 ? SCORES_Y_DEFAULT : l;
 }
 
 // Whether device `dev` takes qsa_scores_y_kernel: compute capability 8.0 or newer and sm_80+ code
@@ -3828,6 +4012,35 @@ __global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_sc
     }
 }
 
+// The y kernels of one warp layout (ScoresYShape) for a launch: the scores, or with cand the
+// sample, the threshold guesses, the candidates and the rows the guess missed (#1392).
+template <int TPW, int JP, bool QR = false, int MINB = 2, bool HS = false>
+int launch_scores_y(const legion_qsa_scores_exact & p, bool cand, cudaStream_t st) {
+    constexpr int T = ScoresYShape<TPW, JP>::T, P = ScoresYShape<TPW, JP>::P;
+    const dim3 grid((p.n_pool + P - 1) / P, (p.ng + T - 1) / T);
+    if (!cand) {
+        qsa_scores_y_kernel<SY_PLAIN, TPW, JP, QR, MINB, HS><<<grid, 256, 0, st>>>(p, 0);
+        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    }
+    // The sample: ns pools a row, half as many below 16K pools (the sample's scores cost
+    // ns / n of the row's). Its r-th largest key: the sample holds k ns / n of the row's top
+    // k on average; r is twice that + 6, so about 2 k + 6 n / ns entries reach it.
+    const int ns = p.n_pool < 16384 ? CAND_S / 2 : CAND_S;
+    static_assert(CAND_S / 2 % P == 0, "whole sample tiles");
+    const int r = min(ns, (int) ceil(2.0 * p.cand_k * ns / p.n_pool) + 6);
+    qsa_scores_y_kernel<SY_SAMPLE, TPW, JP, QR, MINB, HS><<<dim3(ns / P, grid.y), 256, 0, st>>>(p, ns);
+    if (ns == CAND_S) {
+        cand_thr_kernel<CAND_S / TK_T><<<p.ng, TK_T, 0, st>>>(p, r);
+    } else {
+        cand_thr_kernel<CAND_S / 2 / TK_T><<<p.ng, TK_T, 0, st>>>(p, r);
+    }
+    qsa_scores_y_kernel<SY_CAND, TPW, JP, QR, MINB, HS><<<grid, 256, 0, st>>>(p, 0);
+    // The rows the guess missed (too few or too many at it): their scores again, whole.
+    cand_miss_kernel<<<(p.ng + 255) / 256, 256, 0, st>>>(p);
+    qsa_scores_y_kernel<SY_FILL, TPW, JP, QR, MINB, HS><<<dim3(grid.x, min((int) grid.y, SY_FILL_Y * SY_T / T)), 256, 0, st>>>(p, 0);
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
 }  // namespace
 
 extern "C" {
@@ -3981,11 +4194,29 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
     (void) cudaGetLastError();
     // sm_80+ (#1392): the same bits with fewer shared-memory reads a product.
     if (p->cells != nullptr && (dev >= 0 || cudaGetDevice(&dev) == cudaSuccess) && scores_y_on(dev)) {
-        const dim3 grid((p->n_pool + SY_P - 1) / SY_P, (p->ng + SY_T - 1) / SY_T);
-        if (!cand) {
-            qsa_scores_y_kernel<SY_PLAIN><<<grid, 256, 0, st>>>(*p, 0);
-            return cudaGetLastError() == cudaSuccess ? 0 : 2;
+        if (!h16_cand) {
+            switch (scores_y_layout()) {
+                case 2:
+                    return launch_scores_y<2, 8>(*p, cand, st);
+                case 3:
+                    return launch_scores_y<2, 8, true>(*p, cand, st);
+                case 4:
+                    return launch_scores_y<4, 4, true>(*p, cand, st);
+                case 5:
+                    return launch_scores_y<2, 8, false, 1>(*p, cand, st);
+                case 6:
+                    return launch_scores_y<4, 8, false, 1>(*p, cand, st);
+                case 7:
+                    return launch_scores_y<4, 4, false, 1>(*p, cand, st);
+                case 8:
+                    return launch_scores_y<2, 8, true, 1>(*p, cand, st);
+                case 9:
+                    return launch_scores_y<8, 4, false, 2, true>(*p, cand, st);
+                default:
+                    return launch_scores_y<4, 4>(*p, cand, st);
+            }
         }
+        const dim3 grid((p->n_pool + SY_P - 1) / SY_P, (p->ng + SY_T - 1) / SY_T);
         // The sample: ns pools a row, half as many below 16K pools (the sample's scores cost
         // ns / n of the row's). Its r-th largest key: the sample holds k ns / n of the row's top
         // k on average; r is twice that + 6, so about 2 k + 6 n / ns entries reach it.
@@ -4021,6 +4252,10 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
 
 int legion_qsa_scores_mma_ok(int dev) {
     return scores_mma_on(dev) ? 1 : 0;
+}
+
+void legion_qsa_scores_y_layout(int layout) {
+    g_scores_y_layout.store(layout, std::memory_order_relaxed);
 }
 
 int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream) {
