@@ -18,7 +18,10 @@
 //! 4,066; one step fewer). A part that big takes the big-step kernels on its own too (the
 //! small-step paths stop below it: the joined GEMMs at `--joined-prompt-min-tokens`, the BF16
 //! hc down projection at 2,048 tokens, the grouped expert mv kernel at 32 pairs per expert),
-//! so its tokens get the same bits beside the cells as alone. Without that kernel the router
+//! so its tokens get the same bits beside the cells as alone. Where the model knows its prompt
+//! kernels' switches ([`crate::model::core::Model::exact_fold_min`], #1375) the floor is the
+//! largest of them instead (Qwen4-35B-A3B NVFP4: 1,056 tokens, its routed experts' mv -> GEMM
+//! switch), the same bits from there up. Without that kernel the router
 //! logits of prompt steps come from cuBLAS, whose algorithm follows the step's token count; on
 //! a grid those matmuls run once per cell and once for the last part
 //! ([`crate::model::core::router_cells`], #1375), each as a step of only its tokens runs it, so
@@ -27,7 +30,8 @@
 
 /// The fewest tokens of a prompt's last part past the whole grid cells that the fold runs in
 /// their step: the shortest step that takes every big-step prompt kernel (the BF16 hc down
-/// projection starts at 2,048 tokens, the joined GEMMs at 1,024).
+/// projection starts at 2,048 tokens, the joined GEMMs at 1,024). The floor where the model's
+/// own ([`crate::model::core::Model::exact_fold_min`]) is not known.
 pub const FOLD_MIN_TOKENS: usize = 2048;
 
 /// The prompt step [`big_steps_default`] takes (`--max-batch-tokens` and `--prefill-chunk`), on

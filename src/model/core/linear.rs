@@ -400,6 +400,18 @@ impl Linear {
             && crate::model::nvfp4_mm::supports(w)
     }
 
+    /// Whether prompt steps run `w` (the weight `name`, `scale` its checkpoint scale) on
+    /// Legion's W4A16 NVFP4 kernels with 16-bit activations: [`Self::w4a16`] for a prompt
+    /// step's batch, and no [`Nvfp4A4`] (the fold floor, [`super::fold_floor`]).
+    pub(crate) fn prompt_w4a16(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+    ) -> bool {
+        self.nvfp4_a4 == Nvfp4A4::Off && self.w4a16(name, w, scale, i64::MAX)
+    }
+
     /// Whether the weight `name` (`w`) is int8 rows ([`crate::model::i8_mm`]).
     pub fn is_int8(&self, name: &str, w: Tensor<'_>) -> bool {
         w.ty() == types::I8 && self.int8.contains(name)
