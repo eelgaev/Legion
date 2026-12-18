@@ -130,17 +130,56 @@ pub fn refill_keep(keep: usize, room: usize, idle: usize, free: usize, given_bac
     keep.saturating_add(room.saturating_sub(held).max(RECLAIM_MIN))
 }
 
+/// The shared VRAM chunks the scheduler counts (#1159) that the host tier holds instead, or
+/// will (#1401): per slot, its lent chunks on the host now (a give-back moved them there, or
+/// the pool was short when they were backed), and the lent chunks no slot holds yet that the
+/// pools cannot serve (`short`). Kept per slot so that a plan moving a slot's shared VRAM to
+/// the host (whose host-held chunks are then counted as its host blocks) owes those no more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unlent {
+    /// Per slot: its lent chunks on the host, the most of one tensor.
+    pub held: Vec<usize>,
+    /// The lent chunks a tensor's pool lacks (`lend - vram`), the most of one tensor.
+    pub short: usize,
+}
+
+impl Unlent {
+    /// What the host tier serves now: `max(held on the host, short)` (the pools hold the rest
+    /// of the VRAM chunks).
+    pub fn total(&self) -> usize {
+        self.held.iter().sum::<usize>().max(self.short)
+    }
+
+    /// Each count times `n` (chunks to blocks).
+    pub fn scaled(mut self, n: usize) -> Self {
+        self.held.iter_mut().for_each(|h| *h *= n);
+        self.short *= n;
+        self
+    }
+
+    /// Takes in another tensor's: the most of either, per slot.
+    pub fn merge(&mut self, other: &Unlent) {
+        if self.held.len() < other.held.len() {
+            self.held.resize(other.held.len(), 0);
+        }
+        for (h, &o) in self.held.iter_mut().zip(&other.held) {
+            *h = (*h).max(o);
+        }
+        self.short = self.short.max(other.short);
+    }
+}
+
 /// Of one cache tensor's `lend` shared VRAM chunks the scheduler counts (#1159), those the host
-/// tier holds instead, or will: the tensor has `vram` VRAM chunks (pool and slots), and per slot
-/// the chunks the scheduler lent it (at most those it holds) and those of them in VRAM. Its
-/// slots' lent chunks on the host now (a give-back moved them there, or the pool was short when
-/// they were backed) and, for the lent chunks no slot holds yet, those the pool cannot serve:
-/// `max(held on the host, lend - vram)` (the pool holds the rest of `vram`).
-pub fn unlent_chunks(lend: usize, vram: usize, slots: &[(usize, usize)]) -> usize {
-    let on_host: usize = (slots.iter())
-        .map(|&(lent, in_vram)| lent.saturating_sub(in_vram))
-        .sum();
-    on_host.max(lend.saturating_sub(vram))
+/// tier holds instead, or will ([`Unlent`]): the tensor has `vram` VRAM chunks (pool and
+/// slots), and per slot the chunks the scheduler lent it (at most those it holds) and those of
+/// them in VRAM.
+pub fn unlent_chunks(lend: usize, vram: usize, slots: &[(usize, usize)]) -> Unlent {
+    Unlent {
+        held: (slots.iter())
+            .map(|&(lent, in_vram)| lent.saturating_sub(in_vram))
+            .collect(),
+        short: lend.saturating_sub(vram),
+    }
 }
 
 /// The CUDA devices a ggml buffer type's or device's name names, ascending: `CUDA1` -> `[1]`,

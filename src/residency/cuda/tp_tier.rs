@@ -812,33 +812,32 @@ pub fn tp_tier_keep(keep: usize) {
 }
 
 /// Of the `lend` shared VRAM chunks the scheduler counts (#1159), those the host tier holds
-/// instead or will ([`crate::residency::vram_fill::unlent_chunks`]), the most of one tensor:
-/// the slots' chunks a give-back ([`tp_tier_reclaim`]) moved to the host and no backing moved
-/// back yet (a refill may have made the pool whole again meanwhile), and the chunks a tensor's
-/// pool lacks (given back, or a fill that left the tensor short). 0, without a lock, until a
-/// give-back or an uneven fill; always 0 with the give-back off ([`tp_tier_give_back_off`]).
-/// The scheduler counts them against the host tier.
-pub fn tp_tier_unlent(lend: usize) -> usize {
+/// instead or will ([`crate::residency::vram_fill::Unlent`], the most of one tensor, per
+/// slot): the slots' chunks a give-back ([`tp_tier_reclaim`]) moved to the host and no backing
+/// moved back yet (a refill may have made the pool whole again meanwhile), and the chunks a
+/// tensor's pool lacks (given back, or a fill that left the tensor short). Nothing, without a
+/// lock, until a give-back or an uneven fill; always nothing with the give-back off
+/// ([`tp_tier_give_back_off`]). The scheduler counts them against the host tier.
+pub fn tp_tier_unlent(lend: usize) -> crate::residency::vram_fill::Unlent {
+    use crate::residency::vram_fill::{Unlent, unlent_chunks};
     use std::sync::atomic::Ordering;
+    let mut out = Unlent::default();
     if !OWED.load(Ordering::Relaxed) || GIVE_BACK_OFF.load(Ordering::Relaxed) {
-        return 0;
+        return out;
     }
     let list = LAZY.lock().unwrap();
-    (list.iter())
-        .filter_map(|&p| lazy_buffer(p).lazy.as_ref())
-        .flat_map(|l| {
-            (0..l.tensors.len()).map(move |t| {
-                let slots: Vec<(usize, usize)> = (0..l.chunks[t].len())
-                    .map(|s| {
-                        let lent = l.lent.get(s).copied().unwrap_or(0);
-                        (lent.min(l.chunks[t][s].len()), l.in_vram(t, s))
-                    })
-                    .collect();
-                crate::residency::vram_fill::unlent_chunks(lend, l.vram_chunks(t), &slots)
-            })
-        })
-        .max()
-        .unwrap_or(0)
+    for l in list.iter().filter_map(|&p| lazy_buffer(p).lazy.as_ref()) {
+        for t in 0..l.tensors.len() {
+            let slots: Vec<(usize, usize)> = (0..l.chunks[t].len())
+                .map(|s| {
+                    let lent = l.lent.get(s).copied().unwrap_or(0);
+                    (lent.min(l.chunks[t][s].len()), l.in_vram(t, s))
+                })
+                .collect();
+            out.merge(&unlent_chunks(lend, l.vram_chunks(t), &slots));
+        }
+    }
+    out
 }
 
 /// Set once a give-back ([`tp_tier_reclaim`]) or a fill left some tensor short of the shared

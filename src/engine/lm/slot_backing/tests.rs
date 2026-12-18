@@ -1,4 +1,5 @@
 use super::*;
+use crate::residency::vram_fill::Unlent;
 
 const C: usize = LAZY_CHUNK_BLOCKS;
 
@@ -129,11 +130,55 @@ fn shared_vram_given_back_counts_against_the_host_budget() {
     b.backed(0, 2 * C, 2 * C);
     assert!(b.plan(1, 2 * C, &[], &[]).unwrap().is_some());
     // A step took one shared chunk back: slot 0's chunk now lives on the host.
-    b.set_unlent(C);
+    b.set_unlent(Unlent {
+        held: vec![C, 0],
+        short: 0,
+    });
     let p = b.plan(1, C, &[], &[]).unwrap().unwrap();
     assert_eq!((p.to, p.lent), (C, 0));
     assert!(b.plan(1, 2 * C, &[], &[]).is_err());
     // Taken back: the budget is whole again.
-    b.set_unlent(0);
+    b.set_unlent(Unlent::default());
     assert!(b.plan(1, 2 * C, &[], &[]).is_ok());
+}
+
+#[test]
+fn a_warm_slot_s_chunk_on_the_host_is_owed_once() {
+    // One chunk of host budget and one of shared VRAM: warm slot 0 holds it, but a give-back
+    // moved it to the host and a refill made the pool whole again.
+    let mut b = SlotBacking::new(2, 2 * C, 0, C, C);
+    b.backed(0, C, C);
+    b.set_unlent(Unlent {
+        held: vec![C, 0],
+        short: 0,
+    });
+    // Slot 1 takes the shared chunk (the pool's): slot 0 keeps its host chunk, now a plain
+    // host block, and owes nothing for it.
+    let p = b.plan(1, C, &[], &[0]).unwrap().unwrap();
+    assert_eq!(
+        p,
+        Backing {
+            trim: vec![],
+            demote: vec![(0, 0)],
+            to: C,
+            lent: C
+        }
+    );
+    b.backed(0, C, 0);
+    b.backed(1, p.to, p.lent);
+    assert_eq!(b.used(), C);
+    // Slot 0 not warm (still running): its chunk stays owed and slot 1 has no host room.
+    let mut b = SlotBacking::new(2, 2 * C, 0, C, C);
+    b.backed(0, C, C);
+    b.set_unlent(Unlent {
+        held: vec![C, 0],
+        short: 0,
+    });
+    assert!(b.plan(1, C, &[], &[]).is_err());
+    // A chunk the pool lacks stays owed whichever slot holds the lend.
+    b.set_unlent(Unlent {
+        held: vec![C, 0],
+        short: C,
+    });
+    assert!(b.plan(1, C, &[], &[0]).is_err());
 }

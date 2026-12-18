@@ -2982,10 +2982,19 @@ fn fill_tp_vram(
     }
     // The steps wrote K/V rows into the slots' shared zeros: zeroed again, run or not. Where
     // that fails the load stops: rows past a slot's own would read what the steps wrote.
-    let rezeroed = exec.rezero_kv_slots();
+    let mut rezeroed = exec.rezero_kv_slots();
     if ran.is_err() || rezeroed.is_err() {
         // The fallback's margins (or the error) without the graphs of the steps that ran.
         exec.drop_fake_step_graphs();
+    }
+    if let Err(e) = &rezeroed {
+        // Once more with the steps' graphs and buffers gone; where that zeroes them, the load
+        // keeps the fixed margins (the fill would measure without the steps' buffers).
+        tracing::warn!(error = %e, "KV slots: zeroing the shared zero pieces again");
+        if ran.is_ok() {
+            ran = Err(format!("zeroing the shared zero pieces: {e}"));
+        }
+        rezeroed = exec.rezero_kv_slots();
     }
     rezeroed.map_err(|e| {
         LoadError::Device(format!(

@@ -17,6 +17,8 @@ type Node = *mut c_void;
 const SUCCESS: c_int = 0;
 /// `cudaErrorMemoryAllocation` (`CUDA_ERROR_OUT_OF_MEMORY` has the same value).
 const OUT_OF_MEMORY: c_int = 2;
+/// `cudaErrorGraphExecUpdateFailure`: ggml-cuda then instantiates the graph anew.
+const UPDATE_FAILURE: c_int = 910;
 
 unsafe extern "C" {
     fn __real_cudaGraphInstantiate(exec: *mut Exec, graph: Graph, flags: u64) -> c_int;
@@ -181,6 +183,23 @@ pub unsafe extern "C" fn __wrap_cudaGraphExecUpdate(
     if LIVE.load(Ordering::Relaxed) > 0 {
         let mut list = standins();
         if let Some(s) = list.iter_mut().find(|s| s.handle == exec as usize) {
+            if s.exec == 0 {
+                // A graph its launches replay: only one they can (as checked at the
+                // instantiation). Else the update fails, and ggml instantiates it anew.
+                // SAFETY: a captured graph ggml holds.
+                let ok = driver().is_some_and(|d| unsafe { replayable(d, graph) }.is_ok());
+                if !ok {
+                    tracing::warn!(
+                        "a step without its CUDA graph took a graph it cannot replay: \
+                         instantiated anew"
+                    );
+                    if !info.is_null() {
+                        // SAFETY: as below: `cudaGraphExecUpdateError`.
+                        unsafe { *info = 1 };
+                    }
+                    return UPDATE_FAILURE;
+                }
+            }
             s.graph = graph as usize;
             if s.exec != 0 {
                 // SAFETY: our executable graph, updated to the graph ggml holds.
