@@ -698,6 +698,19 @@ fn deterministic_flag() {
 }
 
 #[test]
+fn deterministic_drafts_the_whole_fixed_depth() {
+    // #1261: the MTP head's confidence floor is 0 under --deterministic, so the verify steps'
+    // drafts do not follow the draft head; 0.5 without it; a given --spec-p-min wins.
+    let p_min = |argv: &[&str]| serve_args(argv).engine.spec().unwrap().p_min;
+    assert_eq!(p_min(&["--spec", "mtp"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-fixed"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--deterministic"]), 0.0);
+    let given = ["--spec", "mtp", "--deterministic", "--spec-p-min", "0.3"];
+    assert_eq!(p_min(&given), 0.3);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-p-min", "0.6"]), 0.6);
+}
+
+#[test]
 fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
     use clap::{CommandFactory, FromArgMatches};
 

@@ -1824,8 +1824,11 @@ struct EngineArgs {
     /// Model engine, `--spec mtp`: stop a sequence's drafts at the first one the MTP head
     /// gives less than this probability. Without `--spec-fixed` it is a ceiling: the depth
     /// policy lowers it to what a draft pass costs against the time per token.
-    #[arg(long, default_value_t = 0.5)]
-    spec_p_min: f32,
+    /// Default 0.5; 0 with --deterministic, so every step verifies --spec-k drafts whatever
+    /// the head's probabilities are, and greedy text does not follow the draft head
+    /// (--spec-draft-vocab, --spec-draft-lm-head, a draft vocabulary list).
+    #[arg(long, value_name = "P")]
+    spec_p_min: Option<f32>,
     /// Model engine, `--spec mtp`: where the sequence's last N or more tokens occurred earlier
     /// in its context (a prompt it repeats or quotes, code it edits), draft the continuation of
     /// that occurrence instead of the MTP head's drafts, up to --spec-k deep and without head
@@ -1867,9 +1870,9 @@ struct EngineArgs {
     /// scores the list's tokens and the vocabulary's first N. Drafts only: every token is verified
     /// by the full model, but the drafts and their probabilities (over the list's tokens, which
     /// --spec-p-min and the depth policy see) change the draft depth and the verify steps'
-    /// width, so the text can differ, also with --deterministic (byte-identical only at a fixed
-    /// width: --spec-fixed --spec-p-min 0); a token outside the list is never drafted. One machine
-    /// only (not with --tp-rank or a model split over nodes).
+    /// width, so the text can differ (byte-identical only at a fixed width with --spec-p-min 0:
+    /// --deterministic, or --spec-fixed --spec-p-min 0); a token outside the list is never
+    /// drafted. One machine only (not with --tp-rank or a model split over nodes).
     /// With --spec dflash (a DFlash or DFlash 2 drafter that uses the target's output head, as
     /// the one in a Basalt pack of Qwen4-35B-A3B does): the drafter scores its block over the
     /// list's rows in the same way, as Basalt's DFlash 2 does with its pack's draft vocabulary.
@@ -2065,7 +2068,9 @@ impl EngineArgs {
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
-            p_min: self.spec_p_min,
+            // --deterministic (#1261): every draft of the fixed depth, so the verify steps'
+            // contents do not follow the draft head's probabilities.
+            p_min: (self.spec_p_min).unwrap_or(if self.deterministic { 0.0 } else { 0.5 }),
             mtp_ngram: self.spec_mtp_ngram,
             mtp_ngram_k: self.spec_mtp_ngram_k.map_or(0, usize::from),
             ..Default::default()
