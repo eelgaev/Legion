@@ -64,11 +64,6 @@
       <figure class="chart">
         <h3>Qwen4-35B-A3B Q5_K_M GGUF, one DGX Spark</h3>
         <p class="note">Prefill tok/s by prompt length, mean of two runs each (ABBA). Decode: 3 chats x 384 tokens, one user, mean of two runs each.</p>
-        <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
-        <p class="note">CLI (Legion), before and after:</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 \
-  --ngram-ram all --prefix-cache-states 0</code></pre>
         <div class="legend"><span><i></i>before (main)</span><span><i class="after"></i>after (#507)</span></div>
         <div class="bars">
           <div class="bar-row">
@@ -100,16 +95,16 @@
             </div>
           </div>
         </div>
-      </figure>
-
-      <figure class="chart">
-        <h3>Decode, same runs</h3>
-        <p class="note">tok/s, one user. Decode steps do not use the new path. The small gap is due to heat between runs (the first PR run started at 58 C).</p>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note">CLI (Legion), before and after:</p>
         <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
   --device cuda --max-seqs 16 --ctx-size 131072 \
   --ngram-ram all --prefix-cache-states 0</code></pre>
+      </figure>
+
+      <figure class="chart">
+        <h3>Decode, same runs</h3>
+        <p class="note">tok/s, one user. Decode steps do not use the new path. The small gap is due to heat between runs (the first PR run started at 58 C).</p>
         <div class="legend"><span><i></i>before (main)</span><span><i class="after"></i>after (#507)</span></div>
         <div class="bars">
           <div class="bar-row">
@@ -120,6 +115,11 @@
             </div>
           </div>
         </div>
+        <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
+        <p class="note">CLI (Legion), before and after:</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 \
+  --ngram-ram all --prefix-cache-states 0</code></pre>
       </figure>
 
       <p>Qwen3.8-Flash-Next UD-Q4_K_XL GGUF on the same Spark saw a smaller gain. Prefill went from 2,134 to 2,189 tok/s at 8K (+2.6%) and from 2,288 to 2,349 at 32K (+2.7%). Deterministic MTP checks, long answers, and chats all match main.</p>
