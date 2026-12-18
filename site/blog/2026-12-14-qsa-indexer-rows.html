@@ -8,6 +8,11 @@
   <meta property="og:type" content="website">
   <meta property="og:title" content="Qwen4-35B-A3B: the indexer stops writing its scores · Legion">
   <meta property="og:description" content="When the scores kernel's candidates hold a row's top 512, Legion no longer writes that row's scores (about half a gigabyte per 4K chunk at 123K), and the select gets liveness from the candidates: same bits, indexer + select 9% faster per call at 123K, +0.5% prefill.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
 </head>

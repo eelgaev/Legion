@@ -8,6 +8,11 @@
   <meta property="og:type" content="website">
   <meta property="og:title" content="Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces · Legion">
   <meta property="og:description" content="The hyper-connection down matmul of prompt steps fetches each token's streams 128 bytes at a time instead of 64 on main too: same bits, 0.83x GEMM time, +0.5-1.7% prefill of the RadixArk checkpoint on one DGX Spark.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
 </head>
