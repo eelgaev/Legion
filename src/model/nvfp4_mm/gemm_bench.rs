@@ -8,8 +8,9 @@
 use super::bench::routing_tiles;
 use super::{
     GemmTune, Grouped, Kernel, MV_MAX_N, bf16_bits, force_gemm_diag, force_gemm_l1, force_gemm_pf,
-    force_gemm_tune, force_grouped_tiles, force_kernel, glu_gemm_tile, leave_unread, mul_mat_id,
-    pick_grouped, plan_grouped, set_expert_mv_max, set_expert_mv_tile, skips, swiglu_id,
+    force_gemm_tune, force_gemm_wst, force_grouped_tiles, force_kernel, glu_gemm_tile,
+    leave_unread, mul_mat_id, pick_grouped, plan_grouped, set_expert_mv_max, set_expert_mv_tile,
+    skips, swiglu_id,
 };
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 
@@ -57,6 +58,9 @@ pub struct Variant {
     /// [`super::L1_W`] / [`super::L1_X`] the weights / activations through L1): the same sums.
     /// -1: the default copies.
     pub l1: i32,
+    /// The down GEMM's epilogue `wst` ([`super::force_gemm_wst`], `legion_nvfp4_mm::wst`; #1375:
+    /// [`super::WST_PERSIST`], the persistent kernel): the same bits. -1: the default's.
+    pub wst: i32,
 }
 
 /// The prefetch runs [`variants`] tries on each op's default GEMM.
@@ -68,6 +72,18 @@ pub const L1S: [(i32, &str); 4] = [
     (super::L1_W, "caw"),
     (super::L1_X, "cax"),
     (super::L1_W | super::L1_X, "ca"),
+];
+
+/// The epilogues [`variants`] tries on the down op's default GEMM (#1375): the fragments' own
+/// stores, staged (`WST_WIDE`), and the persistent kernel ([`super::WST_PERSIST`]) plain and
+/// streaming.
+pub const WSTS: [i32; 6] = [
+    0,
+    super::WST_WIDE,
+    super::WST_PERSIST,
+    super::WST_PERSIST | super::WST_CS,
+    super::WST_PERSIST | 8,
+    super::WST_PERSIST | 16,
 ];
 
 /// The diagnostic SwiGLU GEMMs (#1176 r35, [`super::force_gemm_diag`]): the parts left out and
@@ -101,6 +117,7 @@ impl Variant {
             && self.diag == 0
             && self.pf == 0
             && self.l1 < 0
+            && self.wst < 0
     }
 
     /// The kernel family this variant runs on at `per` pairs per expert.
@@ -126,6 +143,9 @@ impl Variant {
         }
         if self.pf != 0 {
             return format!("{op} pf{}", self.pf);
+        }
+        if self.wst >= 0 {
+            return format!("{op} wst{}", self.wst);
         }
         if self.l1 >= 0 {
             let l = L1S.iter().find(|l| l.0 == self.l1).map_or("?", |l| l.1);
@@ -172,6 +192,7 @@ pub fn variants() -> Vec<Variant> {
         diag: 0,
         pf: 0,
         l1: -1,
+        wst: -1,
     };
     let with_pf = |op, pf| Variant {
         pf,
@@ -207,6 +228,12 @@ pub fn variants() -> Vec<Variant> {
     out.push(exact(Op::Down));
     out.extend(PFS.map(|p| with_pf(Op::Down, p)));
     out.extend(L1S.map(|l| with_l1(Op::Down, l)));
+    for wst in WSTS {
+        out.push(Variant {
+            wst,
+            ..v(Op::Down, None, None, Family::Default)
+        });
+    }
     for (mi, nt) in [(1, 8), (1, 16), (2, 8), (2, 16)] {
         for t in TUNES {
             out.push(v(Op::Down, Some((mi, nt)), tune(t), Family::Default));
@@ -563,6 +590,7 @@ fn force(v: Option<&Variant>) {
     force_gemm_diag(v.map_or(0, |v| v.diag));
     force_gemm_pf(v.map_or(0, |v| v.pf));
     force_gemm_l1(v.and_then(|v| (v.l1 >= 0).then_some(v.l1)));
+    force_gemm_wst(v.and_then(|v| (v.wst >= 0).then_some(v.wst)));
 }
 
 /// Every variant at every chunk size and pool of `cfg` on `gpu`; the variants take turns within

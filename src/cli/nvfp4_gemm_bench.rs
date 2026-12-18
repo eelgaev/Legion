@@ -43,6 +43,20 @@ pub struct Nvfp4GemmBenchArgs {
     /// Only the variants whose names hold one of these, comma separated (the defaults always run).
     #[arg(long, value_delimiter = ',')]
     variants: Vec<String>,
+    /// The model's hidden size (the gate/up GEMMs' k, the down GEMM's rows); default
+    /// Qwen3.8-Flash-Next's 2560 (Qwen4-35B-A3B: 2048).
+    #[arg(long)]
+    hidden: Option<usize>,
+    /// An expert's FFN width (the gate/up GEMMs' rows, the down GEMM's k); default 640
+    /// (Qwen4-35B-A3B: 512).
+    #[arg(long)]
+    expert_ffn: Option<usize>,
+    /// Routed experts (random pools; --route-file sets its own); default 512 (Qwen4-35B-A3B: 256).
+    #[arg(long)]
+    experts: Option<usize>,
+    /// Experts per token (random pools); default 10 (Qwen4-35B-A3B: 8).
+    #[arg(long)]
+    experts_used: Option<usize>,
 }
 
 pub fn run(args: Nvfp4GemmBenchArgs) -> anyhow::Result<()> {
@@ -66,8 +80,14 @@ pub fn run(args: Nvfp4GemmBenchArgs) -> anyhow::Result<()> {
         pools: args.pools,
         rounds: args.rounds,
         layers: args.layers,
-        n_expert: route.as_ref().map_or(defaults.n_expert, |r| r.n_expert),
-        n_used: route.as_ref().map_or(defaults.n_used, |r| r.n_used),
+        k: args.hidden.unwrap_or(defaults.k),
+        m: args.expert_ffn.unwrap_or(defaults.m),
+        n_expert: route
+            .as_ref()
+            .map_or(args.experts.unwrap_or(defaults.n_expert), |r| r.n_expert),
+        n_used: route
+            .as_ref()
+            .map_or(args.experts_used.unwrap_or(defaults.n_used), |r| r.n_used),
         route,
         only: args.variants,
         ..defaults

@@ -1783,6 +1783,11 @@ pub const WST_WIDE: i32 = 1;
 /// from 1.096x to 1.124x the old one at 12,288 tokens (1.038x to 1.050x at 8,067), but F32
 /// rows' from 1.007x to 1.003x and 0.967x.
 pub const WST_CS: i32 = 2;
+/// `legion_nvfp4_mm::wst` bit 2 (#1375): the down tile as a persistent kernel (`nvfp4_down_pp`),
+/// two CTAs per SM walking the tiles, each tile's stores overlapping the next tile's plan lookup,
+/// weight prefetch and first copies. The fragments' own stores ([`WST_WIDE`] does not apply),
+/// streaming with [`WST_CS`]. The same bits.
+pub const WST_PERSIST: i32 = 4;
 
 /// The down projection's grouped GEMM's epilogue ([`GEMM_DOWN`], #1183) for BF16 rows
 /// (`--nvfp4-expert-rows-bf16`): staged and streaming, [`WST_WIDE`] | [`WST_CS`].
