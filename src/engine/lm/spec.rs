@@ -35,15 +35,28 @@ pub(super) enum Drafting {
     Rank0(Option<usize>),
 }
 
+/// The rows of the target's head a DFlash drafter scores its drafts with.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DflashVocab {
+    /// The first this many (`--spec-draft-vocab`; 0: all).
+    pub first: usize,
+    /// A token list's, in place of `first` (`--spec-draft-vocab-list`, #1394); `Err`: why it
+    /// cannot be read, fatal only for a drafter that borrows the target's head.
+    pub list: Option<Result<Vec<u32>, String>>,
+    /// With `list`: per sequence, this many of its conversation's tokens the list lacks
+    /// (`--spec-draft-vocab-conv`; 0: none).
+    pub conv: usize,
+}
+
 impl Drafting {
     /// The drafter `cfg` asks for, or why there is none yet. A DFlash drafter scores its drafts
-    /// with the first `dflash_vocab` rows of the target's head (`--spec-draft-vocab`; 0: all).
+    /// with the rows of the target's head `dflash_vocab` names.
     /// `tp`: this rank's share of a DFlash drafter's FFN (`--tp-draft-split`). `auto_q4_head`:
     /// `--spec-draft-lm-head auto` is `q4` for a DFlash drafter's borrowed 16-bit head.
     pub(super) fn new(
         cfg: &SpecConfig,
         target: &TargetInfo,
-        dflash_vocab: usize,
+        dflash_vocab: DflashVocab,
         tp: Option<TpShare>,
         auto_q4_head: bool,
     ) -> Result<Self, String> {
@@ -67,7 +80,9 @@ impl Drafting {
                 temperature: cfg.draft_temperature,
                 min_confidence: cfg.min_confidence.unwrap_or(0.0),
                 weights: cfg.draft_weights,
-                draft_vocab: dflash_vocab,
+                draft_vocab: dflash_vocab.first,
+                draft_list: dflash_vocab.list,
+                draft_conv: dflash_vocab.conv,
                 lm_head: cfg.draft_lm_head,
                 auto_q4_head,
                 batched_attn: cfg.draft_batched_attn,

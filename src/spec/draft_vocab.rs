@@ -126,6 +126,8 @@ pub struct ConvVocab {
 struct SeqConv {
     /// The sequence's tokens taken in so far.
     seen: usize,
+    /// The last of them ([`ConvVocab::update_from`]).
+    last: Option<u32>,
     /// Distinct tokens outside the list, least recently used first, at most `k`.
     rows: Vec<u32>,
 }
@@ -158,6 +160,7 @@ impl ConvVocab {
         }
         let new = &tokens[s.seen..];
         s.seen = tokens.len();
+        s.last = tokens.last().copied();
         // The new tokens' last `k` distinct ones outside the list, newest first.
         let mut fresh: Vec<u32> = Vec::new();
         let mut set = std::collections::HashSet::new();
@@ -177,6 +180,31 @@ impl ConvVocab {
             s.rows.drain(..over);
         }
         &s.rows
+    }
+
+    /// [`Self::update`] for a [`crate::spec::ModelDrafter`], whose request's tokens from
+    /// `start` on may differ from the ones taken in before (rows at or past `start` were
+    /// rejected): a sequence that took in a token before `start`'s, or whose last token taken
+    /// in changed, starts again from `tokens`. A step re-runs the last token taken in (its
+    /// bonus token, at `start`), so plain decode keeps going on; a rebuild finds the same rows
+    /// as taking the tokens in step by step would.
+    pub fn update_from(&mut self, seq: u64, tokens: &[u32], start: usize) -> &[u32] {
+        self.rewind(seq, tokens, start);
+        self.update(seq, tokens)
+    }
+
+    /// The rollback half of [`Self::update_from`], for a request that only takes its tokens
+    /// in (no drafts asked): a sequence whose tokens from `start` on rewrote ones it took in
+    /// before starts again, so that its next draft rebuilds its rows from `tokens` instead of
+    /// keeping the rejected ones.
+    pub fn rewind(&mut self, seq: u64, tokens: &[u32], start: usize) {
+        if let Some(s) = self.seqs.get_mut(&seq) {
+            let rewritten =
+                start + 1 < s.seen || (s.seen > 0 && tokens.get(s.seen - 1).copied() != s.last);
+            if rewritten {
+                *s = SeqConv::default();
+            }
+        }
     }
 
     /// Forgets `seq`.

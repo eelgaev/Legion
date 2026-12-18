@@ -204,6 +204,21 @@ climb after two steps whose drafts were all accepted (count 212-214 in every ser
 unchanged); with `--spec-pad-longest on` it does nothing (the depth is the cap there). Without the list the chain stop
 is mixed (count 163 vs 136, lru 94 vs 98, cache 70 vs 74), so keep it with the list.
 
+The pack's DFlash 2 drafter takes the same list (#1394): add `--spec-draft-vocab-list builtin
+--spec-draft-vocab-conv on` to `--spec dflash`. Its head then scores the list's 24,000 rows and, per request, the last
+256 tokens of its conversation the list lacks, instead of all 248,320 rows (Basalt's DFlash 2 does the same over its
+pack's draft vocabulary). With `--deterministic --spec-k 7` every answer is the same text as without the list. One
+user, 256 tokens a prompt, then the 3 chats, 4 and 16 users (tok/s), one Spark, 2026-12-18, the mean of two servers:
+
+| `--spec dflash` + | count | json | lru | ipv4 | cache | story | chats | 4 users | 16 users |
+|--|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| nothing | 176.3 | 141.2 | 121.5 | 158.3 | 75.7 | 62.2 | 71.1 / 123.3 / 104.0 | 159.1 | 317.2 |
+| the list + `--spec-draft-vocab-conv on` | 185.6 | 140.6 | 123.5 | 166.6 | 80.0 | 63.0 | 84.0 / 126.4 / 100.6 | 161.7 | 319.4 |
+| Basalt v0.7.3, DFlash 2 (its default) | 280.5 | 171.0 | 154.2 | 205.9 | 97.2 | 75.6 | 91.5 / 152.8 / 99.0 | 168.1 | 338.7 |
+
+The rest of the gap to Basalt is the depth: with `--spec-fixed --spec-k 7` (always the whole block) count reaches 253,
+but story drops to 55 and 4 / 16 users to 143 / 279, so the adaptive depth stays the default.
+
 `--spec-draft-vocab-conv on` keeps the tokens a conversation used that the list lacks draftable, as Basalt's context
 rows do: each sequence's head pass also scores the last 256 distinct such tokens of its prompt and answer. 7.8% of the
 json answer's tokens are outside the list; with the flag the head's first json draft is accepted 76% of the time
