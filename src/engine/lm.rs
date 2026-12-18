@@ -2928,7 +2928,9 @@ fn fit_tp_slots(
 /// batch), so all of that is allocated for real, and each GPU's free memory past
 /// `--keep-vram-free`, `unrun` (buffers the run does not allocate: the MTP head's, the LM
 /// head's pool copy, the vision tower's scratch) and [`crate::residency::vram_fill::FRAG_RESERVE`] is lent.
-/// A step needing more later gets VRAM back from the slots (`tp_tier_reclaim`) rather than
+/// The steps' kept graphs are dropped after: what their compute buffers held is the room the
+/// real steps' buffers (and their CUDA graphs) take, measured rather than a fixed margin. A
+/// step needing more later gets VRAM back from the slots (`tp_tier_reclaim`) rather than
 /// aborting. Only where KV blocks live changes.
 fn fill_tp_vram(
     exec: &mut Executor,
@@ -2957,6 +2959,10 @@ fn fill_tp_vram(
     let keep = vram_fill::keep(cfg.keep_vram_free, unrun);
     let before = exec.kv_slot_lend();
     let fills = exec.fill_kv_slots(keep);
+    // The fake steps' kept graphs go: their compute buffers become the room the real steps
+    // build theirs in (a kept graph of a corner shape would hold it while other shapes build
+    // their own, and CUDA graphs of the real steps need room too).
+    exec.drop_fake_step_graphs();
     for (d, free) in layout.tp_devices.iter().zip(&at_load) {
         let f = cuda_index(*d).and_then(|i| fills.iter().find(|f| f.device == i));
         tracing::info!(
@@ -2965,6 +2971,7 @@ fn fill_tp_vram(
             free_after_steps_mib = f.map_or(0, |f| f.free_before >> 20),
             lent_mib = f.map_or(0, |f| f.added >> 20),
             free_mib = f.map_or_else(|| d.memory().0, |f| f.free_after) >> 20,
+            free_idle_mib = d.memory().0 >> 20,
             kept_free_mib = keep >> 20,
             unrun_mib = unrun >> 20,
             "KV slots: VRAM filled after running the biggest steps"

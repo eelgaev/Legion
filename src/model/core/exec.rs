@@ -2515,6 +2515,15 @@ impl Executor {
         self.step(&groups).map(drop)
     }
 
+    /// Drops the kept graphs (and the compute buffers of their own) that
+    /// [`Self::run_fake_step`] built (#1401): the steps the server runs build theirs again as
+    /// they come, so the memory the fake steps measured is free for them, not held by graphs
+    /// of shapes few requests reach.
+    pub fn drop_fake_step_graphs(&mut self) {
+        self.wait_commit();
+        self.forget_graphs();
+    }
+
     /// Zeroes the shared zeros the slots' unbacked rows map again ([`Self::run_fake_step`]).
     pub fn rezero_kv_slots(&mut self) -> Result<(), String> {
         self.wait_commit();
