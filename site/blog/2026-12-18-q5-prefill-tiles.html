@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Long prompts on a Q5_K_M GGUF: up to 8% faster prefill · Legion</title>
+  <meta name="description" content="Q8_0 prompt matmuls run their tiles in L2-sized column groups: 6-8% faster 16K/32K prefill on a DGX Spark, same output.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Long prompts on a Q5_K_M GGUF: up to 8% faster prefill · Legion">
+  <meta property="og:description" content="Q8_0 prompt matmuls run their tiles in L2-sized column groups: 6-8% faster 16K/32K prefill on a DGX Spark, same output.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-18T21:31Z">2026-12-18 21:31 UTC</time> · <a href="./">all posts</a></p>
+      <h1>Long prompts on a Q5_K_M GGUF: up to 8% faster prefill, same output</h1>
+      <p class="lede">On a DGX Spark, Qwen4-35B-A3B Q5_K_M prefills 16K and 32K prompts 6-8% faster. The Q8_0 projections were reading input from memory too often during large prompt steps. The fix changes the order the tiles run in. The output is bit-for-bit identical.</p>
+
+      <h2>What was slow</h2>
+      <p>The dense projections in this GGUF use Q8_0 and run on the ggml MMQ kernel during prompt steps. MMQ splits the output into 128 x 128 tiles. Each tile gets a block of threads. These blocks are ordered so that neighbors share a weight row tile and move across column tiles. This means each weight row tile reads the full quantized input once.</p>
+      <p>This is fine if the input fits in the GPU L2 cache, which is 24 MB on the GB10. A 4,096-token step with a 4096-value input is about 19 MB. But a 6,198-token step is 28.6 MB. At that point, the input must be read from DRAM for each of the 16 row tiles. nsys traces of main showed that 2048 x 4096 output projections took 62% more time per token at 6,198 tokens than at 4,096. The 8192 x 2048 projections took 57% more at 12,280 tokens. Long prompts spend most of their time in these big steps, so this was a bottleneck.</p>
+
+      <h2>The fix: same tiles, different order</h2>
+      <p>Legion already uses a single quantized input shared across several projections. Legion now launches the tiles itself, with ggml's tile code for the full K range. Column tiles go in groups whose input fits in 10 MiB. Blocks in a group process columns one row tile at a time. This keeps the group input in L2 and streams the weights once per group. This is a standard grouped tile order for GEMMs. Triton's matmul tutorial calls it grouped ordering, and CUTLASS uses threadblock swizzles for the same effect.</p>
+      <p>Every tile is computed exactly as ggml does it. The tile, K order, and sums are the same. The new launch is only used where ggml would also run each tile on one block, so the output does not change. Greedy answers from 4.2K to 32.7K tokens and chat checks have the same hashes on main and the PR. This is on by default for the GB10 after the merge. Use <code>--q8-mmq-wide-ggml</code> to go back to the ggml launch. See <a href="https://github.com/eelgaev/Legion/pull/507">#507</a>.</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Q5_K_M GGUF, one DGX Spark</h3>
+        <p class="note">Prefill tok/s by prompt length, mean of two runs each (ABBA). Decode: 3 chats x 384 tokens, one user, mean of two runs each.</p>
+        <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
+        <p class="note">CLI (Legion), before and after:</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 \
+  --ngram-ram all --prefix-cache-states 0</code></pre>
+        <div class="legend"><span><i></i>before (main)</span><span><i class="after"></i>after (#507)</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K prompt<small>8,205 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95.0%"></i><span>3,253</span></div>
+              <div class="b after"><i style="width:94.8%"></i><span>3,247 (-0.2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">10K prompt<small>10,294 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:97.6%"></i><span>3,342</span></div>
+              <div class="b after"><i style="width:99.1%"></i><span>3,394 (+1.6%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">16K prompt<small>16,376 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:94.1%"></i><span>3,223</span></div>
+              <div class="b after"><i style="width:100%"></i><span>3,424 (+6.2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K prompt<small>32,730 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:92.3%"></i><span>3,161</span></div>
+              <div class="b after"><i style="width:99.6%"></i><span>3,410 (+7.9%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <figure class="chart">
+        <h3>Decode, same runs</h3>
+        <p class="note">tok/s, one user. Decode steps do not use the new path. The small gap is due to heat between runs (the first PR run started at 58 C).</p>
+        <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
+        <p class="note">CLI (Legion), before and after:</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 \
+  --ngram-ram all --prefix-cache-states 0</code></pre>
+        <div class="legend"><span><i></i>before (main)</span><span><i class="after"></i>after (#507)</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>3 chats x 384 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>56.9</span></div>
+              <div class="b after"><i style="width:98.9%"></i><span>56.3 (-1.1%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <p>Qwen3.8-Flash-Next UD-Q4_K_XL GGUF on the same Spark saw a smaller gain. Prefill went from 2,134 to 2,189 tok/s at 8K (+2.6%) and from 2,288 to 2,349 at 32K (+2.7%). Deterministic MTP checks, long answers, and chats all match main.</p>
+
+      <h2>What it costs</h2>
+      <p>There is no extra memory cost. The input is the same one created by shared quantization. Steps where the input fits in one group (up to about 4.5K tokens for a 2048-value input) run as they did before. The two projections in the hyper-connection mixer did not have a pre-quantized input, so they still use the ggml order. Two follow-up PRs fix this. <a href="https://github.com/eelgaev/Legion/pull/510">#510</a> quantizes the mixer input once for both projections and uses grouped order for the down projection, adding 5-6% to prefill. <a href="https://github.com/eelgaev/Legion/pull/512">#512</a> has the norm write those quantized blocks directly, adding another 3.6-4.3% on top of #510. Both maintain bit-exact output. They are stacked on <a href="https://github.com/eelgaev/Legion/pull/507">#507</a> and are still under review.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

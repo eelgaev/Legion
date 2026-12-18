@@ -53,6 +53,14 @@
     <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
     <ul class="post-list">
       <li>
+        <a class="card" href="2026-12-18-q5-prefill-tiles.html">
+          <p class="post-meta"><time datetime="2026-12-18T21:31Z">2026-12-18 21:31 UTC</time></p>
+          <h3>Long prompts on a Q5_K_M GGUF: up to 8% faster prefill, same output</h3>
+          <p>On a DGX Spark, Qwen4-35B-A3B Q5_K_M prefills 16K and 32K prompts 6-8% faster by running ggml's Q8_0 tiles
+          in an L2-friendly grouped order. The output stays the same bit for bit.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="2026-12-18-glm-v100-decode.html">
           <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time></p>
           <h3>GLM's output head on V100: from 470 to 805 GB/s</h3>
