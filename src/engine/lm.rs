@@ -2940,6 +2940,9 @@ fn fill_tp_vram(
     unrun: usize,
 ) -> Result<(), String> {
     use crate::residency::vram_fill;
+    if std::env::var_os("LEGION_DIAG_NOFILL").is_some() {
+        return Err("diag: no fill".into());
+    }
     let at_load: Vec<usize> = layout.tp_devices.iter().map(|d| d.memory().0).collect();
     let t = Instant::now();
     let c = fit::slot_corners(&sched, cfg.ctx_size);
