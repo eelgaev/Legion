@@ -861,10 +861,16 @@ fn device_tensors(list: &[usize], device: usize) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// Lends each GPU's free VRAM past `keep` to the slots' shared pools, in whole chunks
-/// ([`crate::residency::vram_fill::plan_fill`]): up to each tensor's `cap` (`bounded`, a refill)
-/// or every chunk the slots could hold. The fills per GPU and the most chunks one tensor took.
-fn fill(list: &[usize], keep: usize, bounded: bool) -> (Vec<TierFill>, usize) {
+/// Lends each GPU's free VRAM past `keep` (of the GPU, its free bytes and the shared VRAM
+/// given back on it and not taken back) to the slots' shared pools, in whole chunks
+/// ([`crate::residency::vram_fill::plan_fill`]): up to each tensor's `cap` (`bounded`, a
+/// refill) or every chunk the slots could hold. The fills per GPU and the most chunks one
+/// tensor took.
+fn fill(
+    list: &[usize],
+    keep: impl Fn(usize, usize, usize) -> usize,
+    bounded: bool,
+) -> (Vec<TierFill>, usize) {
     use crate::residency::vram_fill;
     let mut out = Vec::new();
     let mut most_taken = 0;
@@ -881,7 +887,14 @@ fn fill(list: &[usize], keep: usize, bounded: bool) -> (Vec<TierFill>, usize) {
                 top.saturating_sub(l.vram_chunks(t))
             })
             .collect();
-        let plan = vram_fill::plan_fill(vram_fill::room(free, keep), &chunk, &most);
+        let given_back: usize = (ts.iter())
+            .map(|&(p, t, c)| {
+                let l = lazy_buffer(p).slots();
+                l.cap[t].saturating_sub(l.vram_chunks(t)) * c
+            })
+            .sum();
+        let room = vram_fill::room(free, keep(device, free, given_back));
+        let plan = vram_fill::plan_fill(room, &chunk, &most);
         // In the plan's rounds, so a refusal of the driver leaves the tensors alike.
         let mut taken = vec![0usize; ts.len()];
         let mut added = 0;
@@ -922,19 +935,47 @@ fn fill(list: &[usize], keep: usize, bounded: bool) -> (Vec<TierFill>, usize) {
 pub fn tp_tier_fill(keep: usize) -> (Vec<TierFill>, usize) {
     let list = LAZY.lock().unwrap();
     FILL_KEEP.store(keep, std::sync::atomic::Ordering::Relaxed);
-    fill(&list, keep, false)
+    fill(&list, |_, _, _| keep, false)
+}
+
+/// Per GPU: the steps' room the load measured (what the fake steps' dropped graphs freed past
+/// the fill) and the free bytes then (#1401, [`tp_tier_idle`]). Empty where the load kept the
+/// fixed margins.
+static IDLE: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Notes each filled GPU's free memory once the load dropped the fake steps' graphs (#1401):
+/// what they freed past `fills`' free bytes after the fill is the room the real steps build
+/// their buffers and CUDA graphs in, which [`tp_tier_refill`] leaves them.
+pub fn tp_tier_idle(fills: &[TierFill]) {
+    let idle = (fills.iter())
+        .filter_map(|f| {
+            let free = raw_free_vram(f.device).ok()?;
+            Some((f.device, free.saturating_sub(f.free_after), free))
+        })
+        .collect();
+    *IDLE.lock().unwrap() = idle;
 }
 
 /// Takes back the shared VRAM [`tp_tier_reclaim`] gave up, as far as the GPUs have room past
-/// [`tp_tier_fill`]'s `keep` (#1401): the bytes lent. Without a reclaim before, nothing (and no
-/// device query).
+/// what [`crate::residency::vram_fill::refill_keep`] keeps: [`tp_tier_fill`]'s `keep`, the
+/// steps' measured room they do not hold now ([`tp_tier_idle`]) and at least one give-back's
+/// worth (#1401). The bytes lent. Without a reclaim before, nothing (and no device query).
 pub fn tp_tier_refill() -> usize {
+    use crate::residency::vram_fill;
     use std::sync::atomic::Ordering;
     if !RECLAIMED.load(Ordering::Relaxed) {
         return 0;
     }
+    let idle = IDLE.lock().unwrap().clone();
+    let keep = FILL_KEEP.load(Ordering::Relaxed);
     let list = LAZY.lock().unwrap();
-    let (fills, _) = fill(&list, FILL_KEEP.load(Ordering::Relaxed), true);
+    let keep_on = |device: usize, free: usize, given_back: usize| {
+        let (room, at_idle) = (idle.iter())
+            .find(|x| x.0 == device)
+            .map_or((0, 0), |x| (x.1, x.2));
+        vram_fill::refill_keep(keep, room, at_idle, free, given_back)
+    };
+    let (fills, _) = fill(&list, keep_on, true);
     let whole = list.iter().all(|&p| {
         lazy_buffer(p)
             .lazy
@@ -946,9 +987,11 @@ pub fn tp_tier_refill() -> usize {
     }
     let added = fills.iter().map(|f| f.added).sum();
     if added > 0 {
+        let free_mib: Vec<usize> = fills.iter().map(|f| f.free_after >> 20).collect();
         tracing::info!(
             added_mib = added >> 20,
             all_back = whole,
+            free_mib = ?free_mib,
             "KV slots: shared VRAM taken back"
         );
     }
@@ -1054,10 +1097,8 @@ pub fn tp_tier_reclaim(devices: Option<&[usize]>, bytes: usize) -> Result<usize,
     }
 }
 
-/// The least [`tp_tier_reclaim`] gives back on a GPU: a long prompt's compute buffers grow a
-/// few MiB with every step past the load's measure, and a give-back per step (a device
-/// synchronization and rows copied each time) cost a 128K-token prompt ~6% on two V100s.
-const RECLAIM_MIN: usize = 256 << 20;
+// The least `tp_tier_reclaim` gives back on a GPU.
+use crate::residency::vram_fill::RECLAIM_MIN;
 
 /// Room kept past a buffer [`tp_tier_make_room`] makes room for: the driver's rounding of
 /// the allocation and small allocations ggml makes beside it.

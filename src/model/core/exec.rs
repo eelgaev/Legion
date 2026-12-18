@@ -707,6 +707,14 @@ fn tier_keep(keep: usize) {
 fn tier_keep(_: usize) {}
 
 #[cfg(feature = "cuda")]
+fn tier_idle(fills: &[crate::residency::vram_fill::GpuFill]) {
+    crate::residency::cuda::tp_tier_idle(fills)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_idle(_: &[crate::residency::vram_fill::GpuFill]) {}
+
+#[cfg(feature = "cuda")]
 fn tier_unlent() -> usize {
     crate::residency::cuda::tp_tier_unlent()
 }
@@ -2556,6 +2564,13 @@ impl Executor {
     pub fn drop_fake_step_graphs(&mut self) {
         self.wait_commit();
         self.forget_graphs();
+    }
+
+    /// Notes each GPU's free memory now, the fake steps' graphs dropped after `fills`
+    /// ([`Self::fill_kv_slots`]): the room they freed is the steps' room, which
+    /// [`Self::refill_kv_slots`] leaves them (#1401).
+    pub fn note_kv_slot_idle(&self, fills: &[crate::residency::vram_fill::GpuFill]) {
+        tier_idle(fills)
     }
 
     /// Zeroes the shared zeros the slots' unbacked rows map again ([`Self::run_fake_step`]).

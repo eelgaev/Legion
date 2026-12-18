@@ -103,3 +103,32 @@ fn reclaim_takes_every_free_chunk_before_moving_a_slot_s() {
         (vec![0, 0], vec![0, 0])
     );
 }
+
+#[test]
+fn refill_keeps_the_measured_room_the_steps_do_not_hold() {
+    let keep = 148 * MIB;
+    // The load's idle state: 1,091 MiB free, 943 MiB of it the steps' measured room.
+    let (room, idle) = (943 * MIB, 1091 * MIB);
+    // Steps hold nothing past it, 512 MiB given back: all of the room stays free.
+    assert_eq!(
+        refill_keep(keep, room, idle, idle + 512 * MIB, 512 * MIB),
+        keep + room
+    );
+    // They hold 300 MiB of it: the other 643 MiB stays free.
+    assert_eq!(
+        refill_keep(keep, room, idle, idle + 212 * MIB, 512 * MIB),
+        keep + 643 * MIB
+    );
+}
+
+#[test]
+fn refill_keeps_a_give_back_s_room_once_the_steps_hold_more() {
+    let keep = 148 * MIB;
+    // After four 61K prompts on two V100s: 252 MiB free, 512 MiB given back, the steps
+    // holding 1,351 MiB, more than the 943 MiB measured. The old refill took 104 MiB.
+    let k = refill_keep(keep, 943 * MIB, 1091 * MIB, 252 * MIB, 512 * MIB);
+    assert_eq!(k, keep + RECLAIM_MIN);
+    assert_eq!(room(252 * MIB, k), 0);
+    // Without a measured room (the load kept fixed margins): one give-back's worth.
+    assert_eq!(refill_keep(keep, 0, 0, 900 * MIB, 0), keep + RECLAIM_MIN);
+}

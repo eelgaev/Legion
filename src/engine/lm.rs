@@ -2975,6 +2975,7 @@ fn fill_tp_vram(
     // build theirs in (a kept graph of a corner shape would hold it while other shapes build
     // their own, and CUDA graphs of the real steps need room too).
     exec.drop_fake_step_graphs();
+    exec.note_kv_slot_idle(&fills);
     for (d, free) in layout.tp_devices.iter().zip(&at_load) {
         let f = cuda_index(*d).and_then(|i| fills.iter().find(|f| f.device == i));
         tracing::info!(

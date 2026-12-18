@@ -108,6 +108,28 @@ pub fn room(free: usize, keep: usize) -> usize {
     free.saturating_sub(keep)
 }
 
+/// The least a give-back frees on a GPU: a long prompt's compute buffers grow a few MiB with
+/// every step past the load's measure, and a give-back per step (a device synchronization and
+/// rows copied each time) cost a 128K-token prompt ~6% on two V100s.
+pub const RECLAIM_MIN: usize = 256 << 20;
+
+/// What a GPU keeps free when the slots take back shared VRAM they gave back (a refill, at
+/// idle): the fill's `keep`, plus the steps' room the load measured (`room`: what the fake
+/// steps' dropped graphs freed, free `idle` bytes then) less what the steps hold now, and at
+/// least one give-back's worth ([`RECLAIM_MIN`]). `free` is the GPU's free bytes now,
+/// `given_back` the shared VRAM given back and not taken back yet.
+///
+/// The steps hold `idle + given_back - free` past the load's idle state. Until they hold their
+/// measured room, the rest of it stays free; once they hold more, the room of the give-back
+/// they needed stays free anyway: their next buffers and the CUDA graphs ggml instantiates
+/// for new shapes (which no give-back can serve: a failed instantiation is caught, but runs
+/// that step slower) take it. A refill to `keep` alone left 9-16 MiB free on two V100s after
+/// four 61K prompts, and the next chat's CUDA graph could not be instantiated.
+pub fn refill_keep(keep: usize, room: usize, idle: usize, free: usize, given_back: usize) -> usize {
+    let held = idle.saturating_add(given_back).saturating_sub(free);
+    keep.saturating_add(room.saturating_sub(held).max(RECLAIM_MIN))
+}
+
 /// The CUDA devices a ggml buffer type's or device's name names, ascending: `CUDA1` -> `[1]`,
 /// `Meta(CUDA2,CUDA3)` -> `[2, 3]` (not `CUDA_Host`). A give-back for a buffer stays on the GPUs
 /// it is allocated on (under `--tp-replicas`, its own replica's).
