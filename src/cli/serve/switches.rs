@@ -427,6 +427,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
+    /// Keep a Basalt pack's int8 shared expert of verify steps (2-8 tokens) on the compute
+    /// stream after the routed experts. By default (CUDA) it runs on a side stream beside them,
+    /// as Basalt runs it: the same kernels and sums, so the same bits (#1394). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_shexp_side: bool,
     /// Keep a DeltaNet layer's BF16 alpha and beta gate projections in steps of 8 tokens (a
     /// one-user verify step) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
     /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does: the
@@ -1933,6 +1938,7 @@ impl SwitchArgs {
             } else {
                 self.no_router_side.then_some(false)
             },
+            shexp_side: self.no_shexp_side.then_some(false),
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),

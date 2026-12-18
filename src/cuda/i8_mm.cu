@@ -74,6 +74,14 @@ struct alignas(64) legion_i8_tma {
     int               group;    // row tiles a raster group (0: every token tile of a row tile, then the next)
 };
 
+// `SwigluParams` in src/model/i8_mm.rs: the shared expert's SwiGLU between its GEMVs (#1394).
+struct legion_i8_swiglu {
+    const float * g;    // [k] gate values
+    const float * u;    // [k] up values
+    float *       dst;  // [k]
+    int64_t       k;
+};
+
 }  // extern "C"
 
 namespace {
@@ -200,6 +208,19 @@ __global__ void __launch_bounds__(QT) i8_gate(const legion_i8_gate p) {
     if (threadIdx.x == 0) {
         p.s[t] = __fdiv_rn(a, 127.0f);
     }
+}
+
+// silu(g) * u per value, as ggml-cuda's swiglu computes it (unary.cu unary_gated_op_kernel with
+// ggml_cuda_op_silu_single, both built with --use_fast_math): the same expression, so the same
+// bits. The shared expert's activation between its gate/up and down GEMVs on the side stream
+// (`i8_shexp`, #1394).
+__global__ void __launch_bounds__(256) i8_swiglu(const legion_i8_swiglu p) {
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (i >= p.k) {
+        return;
+    }
+    const float x = p.g[i];
+    p.dst[i] = (x / (1.0f + expf(-x))) * p.u[i];
 }
 
 // ---- few tokens: the F32 GEMV ----
@@ -807,8 +828,8 @@ __global__ void __launch_bounds__(256) i8_gemm(const legion_i8_mm p) {
 // 16, 32 and 64 tokens a CTA, the 128 x 128 and 256 x 128 GEMMs, the gate's quantization and the
 // quantization with the gate logit (#1392), then the GEMV for 2-8 tokens with 2 and with 4 rows a
 // warp (#1394), then the GEMM of 1-32 tokens with registers for 2 and for 4 token tiles, each
-// with 1, 2 and 4 warps a tile (#1394).
-extern "C" const void * const legion_i8_mm_kernels[36] = {
+// with 1, 2 and 4 warps a tile (#1394), then the shared expert's SwiGLU (#1394).
+extern "C" const void * const legion_i8_mm_kernels[37] = {
     reinterpret_cast<const void *>(&i8_quant<false>),
     reinterpret_cast<const void *>(&i8_gemv<1>),
     reinterpret_cast<const void *>(&i8_gemv<2>),
@@ -845,6 +866,7 @@ extern "C" const void * const legion_i8_mm_kernels[36] = {
     reinterpret_cast<const void *>(&i8_gemm_few<4, 1>),
     reinterpret_cast<const void *>(&i8_gemm_few<4, 2>),
     reinterpret_cast<const void *>(&i8_gemm_few<4, 4>),
+    reinterpret_cast<const void *>(&i8_swiglu),
 };
 
 // Dynamic shared memory of the GEMMs (the same order, from the skinny ones).

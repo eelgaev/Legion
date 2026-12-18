@@ -697,3 +697,89 @@ fn cuda_few_matches_the_cpu() {
         }
     }
 }
+
+/// The shared expert's ops (#1394) at a Basalt pack's shapes, scaled down: gate and up in one
+/// GEMV, ggml's SwiGLU, the down GEMV. `shexp_side` replaces them with one node (`side`), read
+/// through its join; `ops` builds them as the model does without it.
+fn shexp_graph(
+    b: &mut Backend,
+    (k, m, md, n): (i64, i64, i64, i64),
+    side: bool,
+    seed: u64,
+) -> Vec<f32> {
+    let mut r = Rng(seed);
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+    let w = |kk: i64, mm: i64| {
+        (
+            ctx.new_tensor(types::I8, &[kk, mm]).as_input(),
+            ctx.new_tensor(types::F32, &[mm]).as_input(),
+        )
+    };
+    let (gate, up, down) = (w(k, m), w(k, m), w(m, md));
+    let y = if side {
+        assert!(shexp_fits(gate.0, up.0, down.0, x));
+        let (sh, _) = shexp_side(&ctx, gate, up, down, x);
+        crate::model::core::l2_prefetch::side_join_into(&ctx, sh, &[x])
+    } else {
+        let gu = mul_mat_many(&ctx, &[gate, up], x);
+        mul_mat(&ctx, down.0, ctx.swiglu_split(gu[0], gu[1]), down.1)
+    }
+    .as_output();
+    let mut graph = ctx.new_graph(32);
+    graph.expand(y);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+        .unwrap();
+    x.set_f32(&(0..k * n).map(|_| r.unit()).collect::<Vec<_>>());
+    for (w, s) in [gate, up, down] {
+        let (kk, mm) = (w.ne()[0], w.ne()[1]);
+        w.set_bytes(&r.codes((kk * mm) as usize));
+        s.set_f32(
+            &(0..mm)
+                .map(|_| 0.001 + 0.01 * r.unit().abs())
+                .collect::<Vec<_>>(),
+        );
+    }
+    b.compute(&graph).unwrap();
+    assert_eq!(y.ne(), [md, n, 1, 1]);
+    y.to_f32()
+}
+
+/// On the CPU the side node gives the values of the three ops (#1394; ggml's CPU SiLU may
+/// round differently from the scalar one, so within a tolerance).
+#[test]
+fn shexp_side_matches_the_ops_on_the_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(2);
+    for n in [1i64, 3, 8] {
+        let shape = (256, 128, 384, n);
+        let a = shexp_graph(&mut cpu, shape, true, 5 + n as u64);
+        let b = shexp_graph(&mut cpu, shape, false, 5 + n as u64);
+        for (a, b) in a.iter().zip(&b) {
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1e-2), "{n}: {a} vs {b}");
+        }
+    }
+}
+
+/// On a GPU the side-stream shared expert has the bits of the three ops it replaces (#1394),
+/// at a Basalt pack's Qwen4-35B-A3B shapes (2048 -> 512 -> 2048) and verify step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_shexp_side_matches_the_ops() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for n in 1i64..=8 {
+        let shape = (2048, 512, 2048, n);
+        let a = shexp_graph(&mut gpu, shape, true, 9 + n as u64);
+        let b = shexp_graph(&mut gpu, shape, false, 9 + n as u64);
+        assert!(
+            a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{n} tokens: the side node's bits"
+        );
+    }
+}

@@ -253,6 +253,23 @@ pub fn side_join<'a>(ctx: &'a Context, after: Tensor<'a>, keep: &[Tensor<'a>]) -
     ctx.external(&SIDE_JOIN, types::F32, [1, 1, 1, 1], &srcs)
 }
 
+/// [`side_join`] that is also the side stream's result: a view of `a` (what the side stream's
+/// last op wrote, which nothing else reads), so its readers read it after the compute stream
+/// waited (#1394, the shared expert of [`crate::model::i8_mm::shexp_side`]). `keep` as for
+/// [`side_join`]: the side op's inputs, allocated until this node.
+pub fn side_join_into<'a>(ctx: &'a Context, a: Tensor<'a>, keep: &[Tensor<'a>]) -> Tensor<'a> {
+    ctx.external_inplace(&SIDE_JOIN_INTO, a, keep, &[])
+}
+
+static SIDE_JOIN_INTO: ExternalOp = ExternalOp {
+    name: "side_join_into",
+    cpu: cpu_l2_prefetch,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_side_join),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 /// Runs `launch` on the side stream forked from `stream` at this point, then records the side
 /// stream's done event for a [`side_join`]. In a capture, the node(s) `launch` captured keep the
 /// least priority (`stage_graph::prio`).

@@ -74,6 +74,98 @@ static I8_MM: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+static I8_SHEXP: ExternalOp = ExternalOp {
+    name: "i8_shexp",
+    cpu: cpu_shexp,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda::shexp),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// Fewest tokens a step has for [`shexp_side`]: verify steps (2-8 tokens: one user's, or a few
+/// users'); one-token decode steps keep the shared expert on the compute stream.
+pub const SHEXP_SIDE_MIN_N: i64 = 2;
+
+/// Whether graphs built from now on may run a Basalt pack's shared expert on the side stream
+/// ([`set_shexp_side`]).
+static SHEXP_SIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets whether graphs built from now on run the int8 shared expert of steps of
+/// [`SHEXP_SIDE_MIN_N`]-[`GEMV_MAX_N`] tokens on a side stream beside the routed experts
+/// ([`shexp_side`], #1394): on by default; `legion serve --no-shexp-side` keeps it on the
+/// compute stream after them (for comparisons).
+pub fn set_shexp_side(on: bool) {
+    SHEXP_SIDE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a step of `n` tokens runs the shared expert of int8 weights `gate`, `up` and `down`
+/// over `x` as [`shexp_side`]: switched on, a CUDA build, `n` in
+/// [`SHEXP_SIDE_MIN_N`]..=[`GEMV_MAX_N`], not split over devices, [`shexp_fits`].
+pub fn takes_shexp_side(gate: Tensor<'_>, up: Tensor<'_>, down: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let n: i64 = x.ne()[1..].iter().product();
+    SHEXP_SIDE.load(std::sync::atomic::Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && (SHEXP_SIDE_MIN_N..=GEMV_MAX_N).contains(&n)
+        && [gate, up, down].iter().all(|w| !w.is_meta())
+        && shexp_fits(gate, up, down, x)
+}
+
+/// Whether [`shexp_side`] takes int8 weights `gate`, `up` (`[k, m]`, one shape) and `down`
+/// (`[m, k_out]`) over `x` (F32 `[k, n]` rows in place, up to [`GEMV_MAX_N`] tokens that
+/// [`takes_many`] takes for gate and up).
+pub fn shexp_fits(gate: Tensor<'_>, up: Tensor<'_>, down: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let n: i64 = x.ne()[1..].iter().product();
+    let (k, m) = (gate.ne()[0], gate.ne()[1]);
+    (1..=GEMV_MAX_N).contains(&n)
+        && [gate, up, down]
+            .iter()
+            .all(|w| w.ty() == types::I8 && w.ne()[2] == 1 && w.ne()[3] == 1)
+        && up.ne()[..2] == [k, m]
+        && down.ne()[0] == m
+        && takes_k(k)
+        && takes_k(m)
+        && x.ty() == types::F32
+        && x.ne()[0] == k
+        && rows_in_place(x)
+        && takes_many(n, &[m, m])
+}
+
+/// A step's shared expert `down · swiglu(gate · x, up · x)` for int8-row weights (`(weight,
+/// scale)`, [`takes_shexp_side`]) in one node that runs on the side stream forked at it, beside
+/// the routed experts (#1394; as Basalt runs its shared expert, github.com/jesdga95/basalt, MIT:
+/// on a side stream of its step's graph). The kernels and values of the ops it replaces: the
+/// gate and up GEMV as [`mul_mat_many`], ggml's SwiGLU, the down GEMV as [`mul_mat`]. Returns
+/// (the F32 `[m_down, n]` result, the node): build the node into the graph before the routed
+/// experts, and read the result only through [`crate::model::core::l2_prefetch::side_join_into`]
+/// placed after them.
+pub fn shexp_side<'a>(
+    ctx: &'a Context,
+    gate: (Tensor<'a>, Tensor<'a>),
+    up: (Tensor<'a>, Tensor<'a>),
+    down: (Tensor<'a>, Tensor<'a>),
+    x: Tensor<'a>,
+) -> (Tensor<'a>, Tensor<'a>) {
+    assert!(shexp_fits(gate.0, up.0, down.0, x), "i8_shexp: shapes");
+    for (w, s) in [gate, up, down] {
+        assert!(
+            s.ty() == types::F32 && s.is_contiguous() && s.elements() as i64 == w.ne()[1],
+            "i8_shexp: an F32 scale per row"
+        );
+    }
+    let n: i64 = x.ne()[1..].iter().product();
+    let (m, md) = (gate.0.ne()[1], down.0.ne()[1]);
+    // The down output, then gate and up, then their SwiGLU.
+    let total = (md + 3 * m) * n;
+    let node = ctx.external(
+        &I8_SHEXP,
+        types::F32,
+        [total, 1, 1, 1],
+        &[gate.0, gate.1, x, up.0, up.1, down.0, down.1],
+    );
+    (ctx.view_2d(node, [md, n], md as usize * 4, 0), node)
+}
+
 /// Node parameter 0 of an [`I8_MM`] node: its input is F32 activations (the GEMV) or a
 /// [`quantize`] (the GEMMs).
 const MODE_F32: i32 = 0;
@@ -795,6 +887,53 @@ unsafe fn cpu_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
+/// [`shexp_side`] on the CPU (thread 0 alone: the three steps depend on each other), with the
+/// sums of [`cpu_mm`]'s GEMV and ggml's SwiGLU.
+unsafe fn cpu_shexp(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
+    if ith != 0 {
+        return;
+    }
+    // SAFETY: a node made by `shexp_side`, host tensors.
+    unsafe {
+        let s = |i: usize| &*dst.src[i];
+        let (wg, sg, x, wu, su, wd, sd) = (s(0), s(1), s(2), s(3), s(4), s(5), s(6));
+        let (k, m, md) = (x.ne[0] as usize, wg.ne[1] as usize, wd.ne[1] as usize);
+        let n = (x.ne[1] * x.ne[2] * x.ne[3]) as usize;
+        let ld = x.nb[1] / 4;
+        let rows = |w: &ffi::ggml_tensor, s: &ffi::ggml_tensor, kk: usize, mm: usize| {
+            (
+                std::slice::from_raw_parts(w.data as *const i8, kk * mm),
+                std::slice::from_raw_parts(s.data as *const f32, mm),
+            )
+        };
+        let dot = |row: &[i8], col: &[f32]| -> f32 {
+            row.iter().zip(col).map(|(&a, &b)| f32::from(a) * b).sum()
+        };
+        let ((g, gs), (u, us), (d, ds)) =
+            (rows(wg, sg, k, m), rows(wu, su, k, m), rows(wd, sd, m, md));
+        let out = std::slice::from_raw_parts_mut(dst.data as *mut f32, (md + 3 * m) * n);
+        let (sh, rest) = out.split_at_mut(md * n);
+        let (gu, act) = rest.split_at_mut(2 * m * n);
+        for t in 0..n {
+            let col = std::slice::from_raw_parts((x.data as *const f32).add(t * ld), k);
+            for j in 0..m {
+                gu[t * m + j] = dot(&g[j * k..(j + 1) * k], col) * gs[j];
+                gu[m * n + t * m + j] = dot(&u[j * k..(j + 1) * k], col) * us[j];
+            }
+        }
+        for i in 0..m * n {
+            let v = gu[i];
+            act[i] = v / (1.0 + (-v).exp()) * gu[m * n + i];
+        }
+        for t in 0..n {
+            let col = &act[t * m..(t + 1) * m];
+            for j in 0..md {
+                sh[t * md + j] = dot(&d[j * m..(j + 1) * m], col) * ds[j];
+            }
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 mod cuda {
     use std::os::raw::{c_int, c_void};
@@ -848,7 +987,8 @@ mod cuda {
     const K_GEMV_R2: usize = 16;
     const K_GEMV_R4: usize = 23;
     const K_FEW: usize = 30;
-    const KERNELS: usize = 36;
+    const K_SWIGLU: usize = 36;
+    const KERNELS: usize = 37;
 
     /// The 256-row tile where its tiles make at least this many waves of one CTA per SM (as
     /// the FP8 GEMM picks, src/cuda/fp8_mm.cu `GEMM8_WIDE_WAVES`), else the 128-row tile.
@@ -1206,6 +1346,35 @@ mod cuda {
         launch(K_GATE, (blocks(n, 1)?, 1), 256, gp, 4 * k as usize, stream)
     }
 
+    /// The F32 GEMV of `p` (W8A16, its activations F32 rows), over chunks of [`GEMV_MAX_N`]
+    /// tokens (more only before sm_80); several weights only up to [`GEMV_MAX_N`] tokens.
+    fn gemv(p: Params, stream: *mut c_void) -> Result<(), String> {
+        let rows = p.m + p.m_more[0] + p.m_more[1];
+        if rows != p.m && p.n > GEMV_MAX_N {
+            return Err(format!("i8_mm: several weights over {} tokens", p.n));
+        }
+        let mut t0 = 0;
+        while t0 < p.n {
+            let c = (p.n - t0).min(GEMV_MAX_N);
+            let part = Params {
+                // SAFETY: tokens t0.. of the node's activations and outputs.
+                x: unsafe { p.x.add((t0 * p.x_ld) as usize) },
+                dst: unsafe { p.dst.add((t0 * p.m) as usize) },
+                n: c,
+                ..p
+            };
+            let r = gemv_rows(c, forced_gemv_rows());
+            let i = match r {
+                1 => K_GEMV + c as usize - 1,
+                2 => K_GEMV_R2 + c as usize - 2,
+                _ => K_GEMV_R4 + c as usize - 2,
+            };
+            launch(i, (blocks(rows, 4 * r)?, 1), 128, part, 0, stream)?;
+            t0 += c;
+        }
+        Ok(())
+    }
+
     pub(super) unsafe fn mm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
         let q = crate::ggml::external_params(dst)[0] == MODE_Q;
         // SAFETY: a node made by `mul_mat`, device tensors.
@@ -1269,30 +1438,7 @@ mod cuda {
         }
         let rows = p.m + p.m_more[0] + p.m_more[1];
         if !q {
-            if rows != p.m && p.n > GEMV_MAX_N {
-                return Err(format!("i8_mm: several weights over {} tokens", p.n));
-            }
-            // The GEMV, over chunks of GEMV_MAX_N tokens (more only before sm_80).
-            let mut t0 = 0;
-            while t0 < p.n {
-                let c = (p.n - t0).min(GEMV_MAX_N);
-                let part = Params {
-                    // SAFETY: tokens t0.. of the node's activations and outputs.
-                    x: unsafe { p.x.add((t0 * p.x_ld) as usize) },
-                    dst: unsafe { p.dst.add((t0 * p.m) as usize) },
-                    n: c,
-                    ..p
-                };
-                let r = gemv_rows(c, forced_gemv_rows());
-                let i = match r {
-                    1 => K_GEMV + c as usize - 1,
-                    2 => K_GEMV_R2 + c as usize - 2,
-                    _ => K_GEMV_R4 + c as usize - 2,
-                };
-                launch(i, (blocks(rows, 4 * r)?, 1), 128, part, 0, stream)?;
-                t0 += c;
-            }
-            return Ok(());
+            return gemv(p, stream);
         }
         // Few tokens (verify steps, #1394): the register-fed GEMM, the only one of several
         // weights; for one weight a forced prompt GEMM ([`force_gemm`]) or [`force_few`] says.
@@ -1332,5 +1478,91 @@ mod cuda {
             }
         };
         launch(i, grid, block, p, 0, stream)
+    }
+
+    /// `legion_i8_swiglu` in src/cuda/i8_mm.cu.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SwigluParams {
+        g: *const f32,
+        u: *const f32,
+        dst: *mut f32,
+        k: i64,
+    }
+
+    /// A node made by [`super::shexp_side`]: the shared expert's gate and up GEMV (one launch),
+    /// their SwiGLU and the down GEMV, on the side stream forked from `stream` here; the join
+    /// node after the routed experts brings it back.
+    pub(super) unsafe fn shexp(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+        // SAFETY: a node made by `shexp_side`: weights, scales and F32 rows of x, device
+        // tensors; dst holds the down output, then gate and up, then the SwiGLU.
+        let (p_gu, p_act, p_down) = unsafe {
+            let s = |i: usize| &*dst.src[i];
+            let (wg, sg, x, wu, su, wd, sd) = (s(0), s(1), s(2), s(3), s(4), s(5), s(6));
+            let (k, n) = (x.ne[0], x.ne[1] * x.ne[2] * x.ne[3]);
+            let (mg, mu, md) = (wg.ne[1], wu.ne[1], wd.ne[1]);
+            let out = dst.data as *mut f32;
+            let gu = out.add((md * n) as usize);
+            let act = gu.add(((mg + mu) * n) as usize);
+            let none = Params {
+                w: std::ptr::null(),
+                wscale: std::ptr::null(),
+                x: std::ptr::null(),
+                xq: std::ptr::null(),
+                xs: std::ptr::null(),
+                dst: std::ptr::null_mut(),
+                k: 0,
+                m: 0,
+                n,
+                x_ld: 0,
+                w_more: [std::ptr::null(); 2],
+                wscale_more: [std::ptr::null(); 2],
+                m_more: [0; 2],
+            };
+            let gate_up = Params {
+                w: wg.data as *const i8,
+                wscale: sg.data as *const f32,
+                x: x.data as *const f32,
+                dst: gu,
+                k,
+                m: mg,
+                x_ld: (x.nb[1] / 4) as i64,
+                w_more: [wu.data as *const i8, std::ptr::null()],
+                wscale_more: [su.data as *const f32, std::ptr::null()],
+                m_more: [mu, 0],
+                ..none
+            };
+            let swiglu = SwigluParams {
+                g: gu,
+                u: gu.add((mg * n) as usize),
+                dst: act,
+                k: mg * n,
+            };
+            let down = Params {
+                w: wd.data as *const i8,
+                wscale: sd.data as *const f32,
+                x: act,
+                dst: out,
+                k: wd.ne[0],
+                m: md,
+                x_ld: wd.ne[0],
+                ..none
+            };
+            (gate_up, swiglu, down)
+        };
+        if p_gu.n == 0 {
+            return Ok(());
+        }
+        if p_gu.k % K_ALIGN != 0 || p_down.k % K_ALIGN != 0 || p_gu.n > GEMV_MAX_N {
+            return Err(format!(
+                "i8_shexp: k {} / {} over {} tokens",
+                p_gu.k, p_down.k, p_gu.n
+            ));
+        }
+        crate::model::core::l2_prefetch::on_side(stream, |s| {
+            gemv(p_gu, s)?;
+            launch(K_SWIGLU, (blocks(p_act.k, 256)?, 1), 256, p_act, 0, s)?;
+            gemv(p_down, s)
+        })
     }
 }

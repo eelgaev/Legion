@@ -2997,6 +2997,40 @@ impl Model {
         i8_mm::takes_many(n, &ms).then(|| i8_mm::mul_mat_many(ctx, &ws, x))
     }
 
+    /// Layer `il`'s shared expert of `h` on the side stream ([`crate::model::i8_mm::shexp_side`],
+    /// #1394): (its result, its node), where the gate, up and down weights are int8 rows that
+    /// [`crate::model::i8_mm::takes_shexp_side`] takes and `shexp` would run them as
+    /// [`Self::lmm_dense_i8`] and [`Self::lmm`] do (no `LEGION_DEBUG_I8_UNFUSED=many`).
+    fn shexp_side<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Option<(Tensor<'a>, Tensor<'a>)> {
+        use crate::model::i8_mm;
+        if i8_mm::debug_unfused("many") || h.ne()[1] > joined::MAX_TOKENS {
+            return None;
+        }
+        let names = [
+            "ffn_gate_shexp.weight",
+            "ffn_up_shexp.weight",
+            "ffn_down_shexp.weight",
+        ];
+        let mut ws = Vec::with_capacity(3);
+        for name in names {
+            let name = format!("blk.{il}.{name}");
+            let w = self.w(&name).ok()?;
+            if !self.linear.is_int8(&name, w) {
+                return None;
+            }
+            ws.push((w, self.w(&linear::scale_name(&name)?).ok()?));
+        }
+        if !i8_mm::takes_shexp_side(ws[0].0, ws[1].0, ws[2].0, h) {
+            return None;
+        }
+        Some(i8_mm::shexp_side(ctx, ws[0], ws[1], ws[2], h))
+    }
+
     /// Layer `il`'s weights `names` (2 or more), if every one is a plain weight (no scales) that
     /// [`Self::lmm`] would run as is: [`Self::lmm_dense`]'s candidates.
     fn dense_weights(&self, il: usize, names: &[&str]) -> Option<Vec<Tensor<'_>>> {
@@ -6027,6 +6061,23 @@ impl Model {
             let join = l2_prefetch::side_join(ctx, sh, &[g, logits, ids, wts, h]);
             graph.borrow_mut().expand(join);
             shexp_built = Some((sh, g));
+        }
+        // A Basalt pack's int8 shared expert in verify steps of 2-8 tokens (#1394): on a side stream
+        // beside the routed experts, as Basalt's step graph runs it (github.com/jesdga95/basalt,
+        // MIT). Its node goes into the graph here, before the routed experts; its readers read
+        // it through a join that the sum after the routed experts pulls in. The same kernels
+        // and values as `shexp`, and the same order of the sums after it.
+        if fused.is_none()
+            && ep.is_none()
+            && shexp_built.is_none()
+            && let Some((sh, node)) = self.shexp_side(ctx, il, h)
+        {
+            graph.borrow_mut().expand(node);
+            let g = match gate_logit {
+                Some(g) => g,
+                None => self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq)?,
+            };
+            shexp_built = Some((l2_prefetch::side_join_into(ctx, sh, &[h]), g));
         }
         let experts = if let Some(t) = self.experts.as_ref().and_then(|r| r.layer(il)) {
             // Tiered: cached experts from VRAM slots, the others from host memory in place.
