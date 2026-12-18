@@ -17,7 +17,9 @@
 //                                                   reduction, then (scale * x) * g; with `xq`
 //                                                   also y's Q8_1 blocks as ggml's quantize_q8_1
 //                                                   (quantize.cu) writes them for its mmvq, a
-//                                                   warp per block of 32 values (#1228)
+//                                                   warp per block of 32 values (#1228); or
+//                                                   as ggml's quantize_mmq_q8_1 writes them for
+//                                                   a Q8_0 weight's MMQ (#1375)
 //
 // Adapted from ggml (MIT): ggml/src/ggml-cuda/{scale.cu,unary.cu,unary.cuh,dsv4-hc.cu,norm.cu,
 // mmvf.cu,quantize.cu,common.cuh}.
@@ -51,6 +53,10 @@ struct legion_hc_chain {
     const void * pf[2];
     int64_t      pf_bytes[2];
     int32_t      pf_ctas;  // combine_rms: CTAs after the streams' that only prefetch (0: none)
+    // rms_mul: xq holds y's blocks in MMQ's layout for a Q8_0 weight instead (block_q8_1_mmq,
+    // D4: token t's values 128 b .. 128 b + 127 at block b * n + t), as ggml's quantize_mmq_q8_1
+    // writes them (#1375); e * hc a multiple of 512.
+    int32_t      xq_mmq;
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -64,6 +70,11 @@ int legion_hc_inject_mv_launch(const legion_hc_chain * p, void * stream);
 namespace {
 
 constexpr int WARP = 32;
+
+// ggml's block_q8_1_mmq (mmq.cuh): values per block (QK8_1_MMQ) and bytes (4 F32 scales, then
+// 128 int8, the D4 layout ggml uses for Q8_0 weights).
+constexpr int64_t MMQ_VALS        = 128;
+constexpr int64_t MMQ_BLOCK_BYTES = 144;
 
 // ggml's scale_f32 then ggml_cuda_op_silu_single (legion_hc_lo_act, hc_lo_act.cuh), one value a
 // thread (in place: x may be dst). Rows of `e` values `x1` floats apart (x1 == e: contiguous;
@@ -151,6 +162,33 @@ __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_cha
     if (p.xq == nullptr) {
         for (int col = tid; col < ncols; col += block_size) {
             dstc[col] = scale * xc[col] * mulc[col];
+        }
+        return;
+    }
+    if (p.xq_mmq) {
+        // ggml's quantize_mmq_q8_1 (D4) of the values just written: one value a lane, a warp
+        // one group of 32 (e a multiple of 32, so a group never spans two streams). ggml's
+        // arithmetic: amax over the group (fmaxf is exact, so the butterfly over 32 lanes gives
+        // ggml's max over 8 lanes of 4), d_inv = 127 / amax, q = roundf(x * d_inv),
+        // d = 1 / d_inv; the same compiler flags, so the same bytes.
+        int8_t * yq = (int8_t *) p.xq;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = scale * xc[col] * mulc[col];
+            dstc[col] = xi;
+            float amax = fabsf(xi);
+#pragma unroll
+            for (int m = WARP / 2; m >= 1; m /= 2) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+            }
+            const float d_inv = 127.0f / amax;
+            const signed char q = roundf(xi * d_inv);
+            const float d = 1.0f / d_inv;
+            const int64_t k = row * p.e + col;
+            int8_t * blk = yq + ((k / MMQ_VALS) * p.n + tok) * MMQ_BLOCK_BYTES;
+            blk[16 + k % MMQ_VALS] = q;
+            if (k % QK8_1 == 0) {
+                ((float *) blk)[(k % MMQ_VALS) / QK8_1] = d;
+            }
         }
         return;
     }
@@ -358,7 +396,8 @@ extern "C" int legion_hc_combine_launch(const legion_hc_chain * p, void * stream
 
 extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream) {
     if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535 ||
-        (p->xq != nullptr && p->e % QK8_1 != 0)) {
+        (p->xq != nullptr && p->e % QK8_1 != 0) ||
+        (p->xq_mmq && (p->xq == nullptr || p->e * p->hc % 512 != 0))) {
         return (int) cudaErrorInvalidValue;
     }
     const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);

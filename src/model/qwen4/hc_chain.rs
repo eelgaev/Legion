@@ -30,7 +30,7 @@ use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
-use crate::model::core::q8_group;
+use crate::model::core::{mmq_preq, q8_group};
 
 static HC_LO_ACT: ExternalOp = ExternalOp {
     name: "hc_lo_act",
@@ -434,6 +434,43 @@ pub(super) fn rms_mul_q8<'a>(
     xn
 }
 
+/// Whether [`rms_mul_mmq`] takes `x` and `gamma`: [`rms_mul_fits`], `e` a multiple of 32 and
+/// `e · hc` of 512 (ggml-cuda's row padding: its blocks are then exactly `xn`'s).
+pub(super) fn rms_mul_mmq_fits(x: Tensor<'_>, gamma: Tensor<'_>, on_gpu: bool) -> bool {
+    let [e, hc, _, _] = x.ne();
+    rms_mul_fits(x, gamma, on_gpu) && e % 32 == 0 && (e * hc) % 512 == 0
+}
+
+/// [`rms_mul_q8`]'s param for blocks in MMQ's layout ([`rms_mul_mmq`]).
+const MMQ_BLOCKS: i32 = 2;
+
+/// [`rms_mul`] as `[e · hc, n]` (the mixer's normed streams `xn`) and `xn` quantized in the same
+/// kernel as ggml-cuda's `mul_mat` quantizes it for a Q8_0 weight's MMQ (`quantize_mmq_q8_1`,
+/// [`mmq_preq`]'s layout, its padding included), beside it in the same node (#1375): `(xn,
+/// blocks)`, for [`crate::model::core::shared_q8::with_blocks`]. The Q8_0 mixer matmuls of a
+/// prompt step read those blocks instead of a quantize pass reading `xn` back. Needs
+/// [`rms_mul_mmq_fits`].
+pub(super) fn rms_mul_mmq<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    gamma: Tensor<'a>,
+    eps: f32,
+) -> (Tensor<'a>, Tensor<'a>) {
+    let [e, hc, n, _] = x.ne();
+    let k = e * hc;
+    let nq = mmq_preq::q8_1_bytes(k, n).div_ceil(4) as i64;
+    let node = ctx.external_with(
+        &HC_RMS_MUL,
+        types::F32,
+        [k * n + nq, 1, 1, 1],
+        &[x, gamma],
+        &[eps.to_bits() as i32, MMQ_BLOCKS],
+    );
+    let xn = ctx.view_2d(node, [k, n], k as usize * 4, 0);
+    let blocks = ctx.view_1d(node, nq, (k * n) as usize * 4);
+    (xn, blocks)
+}
+
 fn param(dst: &ffi::ggml_tensor, i: usize) -> f32 {
     f32::from_bits(crate::ggml::external_params(dst)[i] as u32)
 }
@@ -531,6 +568,15 @@ unsafe fn cpu_rms_mul(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             for i in 0..e {
                 *y.add(i + h * e + t * e * hc) = (scale * row(i)) * *gp.add(i + h * e);
             }
+            // In MMQ's layout ([`rms_mul_mmq`]): each group of 32 into its token's block.
+            if crate::ggml::external_params(dst)[1] == MMQ_BLOCKS {
+                let out = y.add(e * hc * n) as *mut u8;
+                for b in 0..e / 32 {
+                    let vals = std::slice::from_raw_parts(y.add(h * e + t * e * hc + b * 32), 32);
+                    mmq_preq::quantize_group_ref(vals, h * e + b * 32, t, n, out);
+                }
+                continue;
+            }
             // With the Q8_1 blocks ([`rms_mul_q8`]): the row's blocks after the F32 values.
             if crate::ggml::external_params(dst)[1] != 0 {
                 let vals = std::slice::from_raw_parts(y.add(h * e + t * e * hc), e);
@@ -616,6 +662,7 @@ struct HcChain {
     pf: [*const c_void; 2],
     pf_bytes: [i64; 2],
     pf_ctas: i32,
+    xq_mmq: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -644,6 +691,7 @@ impl HcChain {
             pf: [std::ptr::null(); 2],
             pf_bytes: [0; 2],
             pf_ctas: 0,
+            xq_mmq: 0,
         }
     }
 }
@@ -710,13 +758,16 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         (p.e, p.hc, p.n) = (x.ne[0], x.ne[1], x.ne[2]);
         (p.x1, p.x2) = ((x.nb[1] / 4) as i64, (x.nb[2] / 4) as i64);
         p.scale = param(dst, 0);
-        // With the Q8_1 blocks ([`rms_mul_q8`]): after the F32 values in the node.
-        if crate::ggml::external_params(dst)[1] != 0 {
+        // With the Q8_1 blocks ([`rms_mul_q8`], or in MMQ's layout, [`rms_mul_mmq`]): after the
+        // F32 values in the node.
+        let blocks = crate::ggml::external_params(dst)[1];
+        if blocks != 0 {
             p.xq = dst
                 .data
                 .cast::<f32>()
                 .add((p.e * p.hc * p.n) as usize)
                 .cast();
+            p.xq_mmq = i32::from(blocks == MMQ_BLOCKS);
         }
         launched("hc_rms_mul", legion_hc_rms_mul_launch(&p, stream))
     }

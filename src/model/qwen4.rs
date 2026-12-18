@@ -1107,10 +1107,22 @@ impl Model {
             // bits (#1228, #1371).
             let mv1 = self.hc_mv1_weight(prefix, inject, e * hc.n, n)?;
             let on_gpu = hc_chain::on_gpu(w("norm")?);
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens): the
+            // down and inject share one quantization of `xn` (below), which the norm writes
+            // itself in MMQ's layout, ggml's bytes: no pass reading `xn` back (#1375).
+            let mmq_norm = mv1.is_none()
+                && shared_q8::on()
+                && mmq_preq::fits(w("down")?, n)
+                && hc_chain::rms_mul_mmq_fits(x, w("norm")?, on_gpu);
+            let mut xq = None;
             // On a GPU one Legion op, ggml's bits (#836); for those matvecs it also writes the
             // normed streams' Q8_1 blocks they read (no quantize launch of their own).
             let xn = if mv1.is_some() && hc_chain::rms_mul_q8_fits(x, w("norm")?, on_gpu) {
                 hc_chain::rms_mul_q8(ctx, x, w("norm")?, hp.rms_eps)
+            } else if mmq_norm {
+                let (xn, blocks) = hc_chain::rms_mul_mmq(ctx, x, w("norm")?, hp.rms_eps);
+                xq = Some(blocks);
+                xn
             } else {
                 let xn = if hc_chain::rms_mul_fits(x, w("norm")?, on_gpu) {
                     hc_chain::rms_mul(ctx, x, w("norm")?, hp.rms_eps)
@@ -1153,8 +1165,14 @@ impl Model {
             // quantize pass over `xn` less and the down's input read about once (#1375; a
             // 12,280-token step's 8192-value input is 113 MB quantized, which ggml's order read
             // once per 128 rows).
-            if shared_q8::input_fits(xn) && mmq_preq::fits(w("down")?, n) {
-                let q = shared_q8::quantize(ctx, xn);
+            let shared = match xq {
+                Some(xq) => Some(shared_q8::with_blocks(xn, xq)),
+                None if shared_q8::input_fits(xn) && mmq_preq::fits(w("down")?, n) => {
+                    Some(shared_q8::quantize(ctx, xn))
+                }
+                None => None,
+            };
+            if let Some(q) = shared {
                 let lo = q.mul_mat(ctx, w("down")?);
                 let inj = if inject {
                     let wi = w("inject")?;
