@@ -354,6 +354,9 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// qwen4exp's prompt indexer scores as one F16 tensor-core product each
+    /// ([`crate::model::qwen4::qsa_attn::set_scores_f16`]).
+    pub qsa_scores_f16: Option<bool>,
     /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
     /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
     pub qsa_attn_pass: Option<i32>,
@@ -942,6 +945,7 @@ impl Switches {
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
+        set(self.qsa_scores_f16, qsa_attn::set_scores_f16);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
         if let Some(h) = self.qsa_attn_half {
             qsa_attn::set_attn_half(h);

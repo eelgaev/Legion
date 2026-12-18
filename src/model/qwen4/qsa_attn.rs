@@ -283,6 +283,20 @@ pub fn set_scores_mma(on: bool) {
     SCORES_MMA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether [`scores_exact`] takes one F16 product a pool on the tensor cores
+/// ([`set_scores_f16`]).
+static SCORES_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes prompt groups' [`scores_exact`] (and [`score_top_k`]'s candidates) take one F16
+/// product a pool on the tensor cores from now on where they can (`legion serve
+/// --qsa-scores-f16`, #1402): each query row scaled by a power of two and rounded to F16 once,
+/// times the cache's F16 keys, F32 sums; CUDA devices of compute capability 8.0 or newer (others
+/// keep the exact kernel). Not ggml's bits and coarser than [`set_scores_mma`] (which wins when
+/// both are on): the pools picked can shift.
+pub fn set_scores_f16(on: bool) {
+    SCORES_F16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether `dev` would run [`scores_exact`]'s tensor-core kernel (compute capability 8.0+ and
 /// code for it in the binary).
 #[cfg(feature = "cuda")]
@@ -340,7 +354,17 @@ fn scores_exact_rows<'a>(
     let ng = q.ne()[2];
     let mut args = vec![q, keys, w, vis, bias];
     args.extend(cells);
-    let mma = prompt && cells.is_some() && SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed);
+    // The kernel's `mma`: 1 the hi + lo products (--qsa-scores-mma), 2 one F16 product
+    // (--qsa-scores-f16), 0 the exact kernel; prompt groups with keys read in place only.
+    let mma = if !prompt || cells.is_none() {
+        0
+    } else if SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed) {
+        1
+    } else if SCORES_F16.load(std::sync::atomic::Ordering::Relaxed) {
+        2
+    } else {
+        0
+    };
     let (row, cap, k) = match cand {
         Some(k) => (cand_row(n_pool), CAND_CAP, k),
         None => (n_pool, 0, 0),
@@ -350,7 +374,7 @@ fn scores_exact_rows<'a>(
         types::F32,
         [row, ng, 1, 1],
         &args,
-        &[cells.is_some() as i32, mma as i32, cap as i32, k as i32],
+        &[cells.is_some() as i32, mma, cap as i32, k as i32],
     )
 }
 
