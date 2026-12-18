@@ -29,6 +29,8 @@ pub struct Check {
     pub max_err: f64,
     /// Mean microseconds per graph (the op and its input's BF16 cast), 0 without timed rounds.
     pub us: f64,
+    /// FNV-1a of the outputs' bits: equal hashes from two builds mean bit-identical outputs.
+    pub hash: u64,
 }
 
 struct Rng(u64);
@@ -382,6 +384,12 @@ fn row(
     } else {
         (want.len().max(1), f64::INFINITY)
     };
+    let hash = got.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+        v.to_bits()
+            .to_le_bytes()
+            .iter()
+            .fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+    });
     Check {
         op,
         k,
@@ -391,6 +399,7 @@ fn row(
         bad,
         max_err,
         us,
+        hash,
     }
 }
 

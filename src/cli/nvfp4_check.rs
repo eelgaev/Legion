@@ -55,14 +55,14 @@ pub fn run(args: Nvfp4CheckArgs) -> anyhow::Result<()> {
     )
     .map_err(anyhow::Error::msg)?;
     println!(
-        "{:<11} {:>6} {:>6} {:>6} {:>9} {:>6} {:>10} {:>10}",
-        "op", "k", "rows", "tokens", "outputs", "bad", "max err", "us"
+        "{:<11} {:>6} {:>6} {:>6} {:>9} {:>6} {:>10} {:>10} {:>16}",
+        "op", "k", "rows", "tokens", "outputs", "bad", "max err", "us", "hash"
     );
     let mut bad = 0;
     for r in &rows {
         println!(
-            "{:<11} {:>6} {:>6} {:>6} {:>9} {:>6} {:>10.2e} {:>10.1}",
-            r.op, r.k, r.m, r.tokens, r.outputs, r.bad, r.max_err, r.us
+            "{:<11} {:>6} {:>6} {:>6} {:>9} {:>6} {:>10.2e} {:>10.1} {:016x}",
+            r.op, r.k, r.m, r.tokens, r.outputs, r.bad, r.max_err, r.us, r.hash
         );
         bad += r.bad;
     }
