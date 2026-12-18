@@ -10209,6 +10209,14 @@ impl Worker {
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
+    /// Whether `--spec-block-window` picks the window of `seqs` drafting sequences: one, under
+    /// a block drafter's depth policy (not `--spec-fixed` or `--deterministic`).
+    fn block_window_solo(&self, seqs: usize) -> bool {
+        self.spec_config.block_window
+            && seqs == 1
+            && self.depth.as_ref().is_some_and(|d| d.is_block())
+    }
+
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
     /// decoding sequences' block tables and picks the prompt chunks within the token budget.
     /// `batch`: the decoding sequences of the whole batch (with groups in flight, of every
@@ -10248,6 +10256,8 @@ impl Worker {
             prefilling.len() + self.waiting_now,
             &self.spec_config,
         );
+        // `--spec-block-window`: one sequence decoding, under a block drafter's depth policy.
+        let block_window = self.block_window_solo(decoding.len());
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if seq.drafter.is_some() {
@@ -10289,7 +10299,17 @@ impl Worker {
                 seq.draft.tokens.truncate(cap);
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
-                let n = seq.draft.tokens.len();
+                let mut n = seq.draft.tokens.len();
+                // `--spec-block-window`: a lone sequence's block, verified only as far as its
+                // drafts' stated chances pay for their rows.
+                if let (true, Some(d), None) = (block_window, &self.depth, &seq.drafter)
+                    && n > 0
+                    && seq.draft.confidence.len() >= n
+                {
+                    n = d.block_window(&seq.draft.confidence[..n]);
+                    seq.draft.tokens.truncate(n);
+                    seq.draft.confidence.truncate(n);
+                }
                 seq.draft.probs.truncate(n);
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
             }
@@ -10309,7 +10329,8 @@ impl Worker {
                 )
                 // Never fewer rows than a draft made.
                 .max(n_tok - 1),
-                self.spec_config.pad_longest,
+                // The block window picks the rows itself.
+                self.spec_config.pad_longest || block_window,
             );
         }
         for seq in decoding.iter_mut() {
@@ -11049,6 +11070,13 @@ impl Worker {
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // `--spec-block-window`: one sequence drafts the whole block; the next step's
+                // plan verifies as much of it as its drafts' chances pay for
+                // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
+                // the measured steps for when several sequences decode again.
+                if self.spec_config.block_window && d.is_block() && drafting.len() == 1 {
+                    return (k_max, p_min, p_min, None);
+                }
                 (
                     c,
                     d.confidence_floor(&gains, c, p_min),
