@@ -82,6 +82,58 @@ Against the same commands as shipped: 1 user +62% without drafting, prefill +44-
 123K on all three.
 `--qsa-scores-mma` on top: 6,549 / 6,710 / 5,927 (+1% / +1% / +2.5%).
 
+### Prefill against vLLM
+
+The fastest prompt command on this checkpoint keeps its BF16 dense weights (every flag after `--prefix-cache-states
+0` is opt-in and moves the output):
+
+```sh
+legion serve \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 131072 \
+  --prefix-cache-states 0 \
+  --ngram-ram all \
+  --nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary \
+  --hc-bf16 \
+  --qsa-attn-half union \
+  --prompt-fold-min 1 \
+  --qsa-scores-f16
+```
+
+These are the flags of the Basalt pack's prefill command below without `--legion-router`. Since #1402 the default
+command also gathers the next prompt step's n-gram rows while a step computes (with the table in memory, as
+`--ngram-ram all` keeps it) and runs the router's 4,096-token cells as one TF32 launch with cuBLAS's bits; both keep
+the output byte-identical (the 8K and 32K long answers hash the same as before).
+
+Against the first command (exact; `bench/client.py quality`, as above): first-token top-1 85.0%, mean KL 0.103
+(p95 0.30); decode positions 100% / 0.017; tasks 87% vs 87%. `--qsa-scores-f16` is the indexer change of the
+#1402 rows: 123K +4.7-5.7% over the same flags without it, 32K +1.7%, 8K +0.5%. Against vLLM 0.35 in the same
+sessions (table below) the command is 16-17% above vLLM's prefill at 8K and 32K and 20% above at 123K (vLLM warm).
+The default command is 12-21% below vLLM at 8K and 32K and 10% below at 123K.
+
+One Spark (GB10), the checkpoint read over NFS, 2026-12-18, two sessions with the arms in opposite orders, a server
+each, prefill tok/s (one request each, after a 2K warm-up); "before" is the binary before #1402:
+
+| command | 8K | 32K | 123K |
+|--|--:|--:|--:|
+| the first command + `--ngram-ram all`, before | 4,588 / 4,639 | 4,957 / 4,943 | 4,706 / 4,682 |
+| the first command + `--ngram-ram all` | 4,655 / 4,650 | 5,000 / 5,004 | 4,735 / 4,750 |
+| the command above without `--qsa-scores-f16`, before | 6,543 / 6,587 | - (stopped at 85 C) / 6,544 | 6,029 / 6,098 |
+| the command above | **6,582 / 6,623** | **6,658 / 6,655** | **6,370 / 6,386** |
+
+The same commands against vLLM 0.35.0rc1 in the same sessions, on the other Spark (checkpoint on local disk,
+2026-12-18, two sessions with the arms in opposite orders; 123K warm = a second 123K prompt at the end of each arm,
+vLLM's first 123K pays kernel compiles):
+
+| command | 8K | 32K | 123K | 123K warm | decode 1 user | 4 users total |
+|--|--:|--:|--:|--:|--:|--:|
+| the first command + `--ngram-ram all` | 4,619 / 4,759 | 5,072 / 5,090 | 4,810 / 4,799 | 4,796 | 38.5 / 38.7 | 112 / 113.5 |
+| the command above | **6,765 / 6,797** | **6,763 / 6,778** | **6,448 / 6,472** | **6,393** | 38.5 / 38.5 | 112.7 / 112.7 |
+| vLLM 0.35.0rc1 (the vLLM command below) | 5,836 / 5,817 | 5,818 / 5,800 | 3,553 / 4,857 | 5,331 | 40.3 / 40.1 | 119.5 / 118.9 |
+
 Quality against the checkpoint as shipped (`bench/client.py quality`: 40 prompts of 0.3-8K tokens, 64 greedy tokens
 each with the top 20 log-probabilities, KL in nats over those; 100 exact-answer tasks, 87% as shipped):
 
