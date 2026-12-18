@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GLM's output head on V100: from 470 to 805 GB/s · Legion</title>
+  <meta name="description" content="A new BF16 decode GEMV for V100 makes GLM-5.3-Flash decode 12-19% faster on an AC922, with the same output bits.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="GLM's output head on V100: from 470 to 805 GB/s · Legion">
+  <meta property="og:description" content="A new BF16 decode GEMV for V100 makes GLM-5.3-Flash decode 12-19% faster on an AC922, with the same output bits.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time> · <a href="./">all posts</a></p>
+      <h1>GLM's output head on V100: from 470 to 805 GB/s</h1>
+      <p class="lede">After the last two V100 fixes, the biggest cost for a GLM-5.3-Flash decode step on an AC922 was the BF16 output head. It is a 4096 x 154880 matrix, which means reading 1.27 GB of weights every step. At 4 tokens per step, it ran at about 470 GB/s, which is barely half of the V100 HBM2 bandwidth. <a href="https://github.com/eelgaev/Legion/pull/513">#513</a> bumps this to about 805 GB/s. Decode is now 12-19% faster. The output bits remain the same.</p>
+
+      <h2>What was slow</h2>
+      <p>The old kernel gave each block of 4 rows its own copy of the activations, one 1024-value step at a time. At 4 tokens, this moved 16 KB of activations through L2 and shared memory for every 8 KB of weights. It also required a block-wide barrier on every step. Because each thread used 217 registers, only 2 blocks fit on an SM. There were not enough loads in flight to hide the memory latency.</p>
+
+      <h2>What changed</h2>
+      <p>The new kernel copies all of x (every token and all 4096 values) into shared memory once per block. Each warp now walks its own rows without a block barrier. While a warp finishes one row, it loads the start of the next. The grid is sized to fill the SMs once. At 4 tokens, x takes 64 KB, and 16 warps of weight staging use the remaining 32 KB of the V100's 96 KB shared memory. At 8 tokens, x does not fit, so the head runs as two launches of 4 tokens each. Reading weights twice at ~800 GB/s is still faster than reading them once at ~270 GB/s.</p>
+      <p>Every lane adds the same values in the same order, so the outputs match bit for bit. All 84 kernel output hashes and all greedy chat texts are identical.</p>
+
+      <h2>Numbers</h2>
+      <p>Output head GEMV: 1.86 → 1.45 ms at 1 token, 2.71 → 1.58 ms at 4, 4.62 → 3.20 ms at 8.</p>
+      <figure class="chart">
+        <h3>GLM-5.3-Flash NVFP4 (5-layer test checkpoint), AC922 with 2 GPUs</h3>
+        <p class="note">Decode tok/s per sequence, temperature 0, experts resident. Before = <a href="https://github.com/eelgaev/Legion/pull/511">#511</a>, after = <a href="https://github.com/eelgaev/Legion/pull/513">#513</a>.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:89.4%"></i><span>160.6</span></div>
+              <div class="b after"><i style="width:100%"></i><span>179.7 (+12%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>decode, per user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:50.2%"></i><span>90.2</span></div>
+              <div class="b after"><i style="width:59.7%"></i><span>107.3 (+19%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8 users<small>decode, per user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:30.4%"></i><span>54.7</span></div>
+              <div class="b after"><i style="width:34.9%"></i><span>62.7 (+15%)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2 x V100-SXM2 16GB</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model GLM-5.3-Flash-L5-NVFP4-test \
+  --device cuda --gpus 2 --max-seqs 8 --ctx-size 16384</code></pre>
+      </figure>
+      <p>Prefill is unchanged because steps with more than 8 tokens use different kernels. A ~4K-token prompt with 16 output tokens took 0.951 s before and 0.955 s after. When experts are streamed from host memory (<code class="language-bash">--experts cache --expert-cache-gib 1</code>), decode is 4-8% faster because host reads are the main bottleneck.</p>
+
+      <h2>The whole V100 series</h2>
+      <p>This is the fifth V100 change for GLM NVFP4 checkpoints this week. Before these, GLM-5.3-Flash NVFP4 did not run on V100. <a href="https://github.com/eelgaev/Legion/pull/506">#506</a> added sm_70 NVFP4 kernels. <a href="https://github.com/eelgaev/Legion/pull/508">#508</a> made them 2.2-2.8x faster. <a href="https://github.com/eelgaev/Legion/pull/509">#509</a> re-enabled BF16 decode GEMV for V100. <a href="https://github.com/eelgaev/Legion/pull/511">#511</a> reduced register use in the NVFP4 small-step kernel to fit more blocks per SM. Finally, #513 is the output head fix. On the 5-layer test checkpoint, moving from #506 to all five changes increased 1-user performance from 67.9 to 179.7 tok/s and 4-user performance from 19.0 to 107.3 tok/s per user. Every step preserved the output bits. These five PRs are stacked and under review.</p>
+
+      <figure class="chart">
+        <h3>GLM-5.3-Flash NVFP4 (5-layer test checkpoint), the V100 series</h3>
+        <p class="note">Decode tok/s per sequence, temperature 0, experts resident. Before = <a href="https://github.com/eelgaev/Legion/pull/506">#506</a> (first working sm_70 NVFP4 kernels), after = <a href="https://github.com/eelgaev/Legion/pull/513">#513</a>.</p>
+        <div class="legend"><span><i></i>#506</span><span><i class="after"></i>#513</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:37.8%"></i><span>67.9</span></div>
+              <div class="b after"><i style="width:100%"></i><span>179.7 (2.6x)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>decode, per user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:10.6%"></i><span>19.0</span></div>
+              <div class="b after"><i style="width:59.7%"></i><span>107.3 (5.6x)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2 x V100-SXM2 16GB</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model GLM-5.3-Flash-L5-NVFP4-test \
+  --device cuda --gpus 2 --max-seqs 8 --ctx-size 16384</code></pre>
+      </figure>
+
+      <h2>How to use it</h2>
+      <p>There is nothing to configure. Once the PRs merge, this is the default for V100 (compute capability 7.0) when using GLM-family BF16 matrices with 1024+-value rows at 1-8 tokens per step. Other GPUs and matrices where activations do not fit in shared memory (such as 8192-value rows at 3+ tokens) still use the original kernels. This uses no extra memory outside of shared memory during execution.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>
