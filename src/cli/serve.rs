@@ -2480,6 +2480,7 @@ pub async fn run(
             )
             .map_err(anyhow::Error::msg)?;
             legion::model::core::set_router_cell(e.prompt_step_grid);
+            let stop_on_reasoning_close = e.stop_on_reasoning_close();
             let cfg = LmConfig {
                 model_path,
                 mmproj: e.model.mmproj.clone(),
@@ -2516,7 +2517,7 @@ pub async fn run(
                 ring_checkpoint_span: e.ring_checkpoint_span,
                 ring_checkpoint_log: e.ring_checkpoint_log,
                 undeclared_tool_calls: e.undeclared_tool_calls == UndeclaredToolCallsArg::Call,
-                stop_on_reasoning_close: e.stop_on_reasoning_close(),
+                stop_on_reasoning_close,
                 deterministic_gather,
                 admit_gather,
                 prefix_capture_cut: e.prefix_capture_cut,
