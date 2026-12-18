@@ -1216,6 +1216,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// the same. For comparisons.
     #[arg(long, value_enum, help_heading = HEADING, value_name = "MODE")]
     q8_mmq_fixup: Option<legion::model::q8_mmq::Fixup>,
+    /// Q8_0 prompt matmuls whose quantized input is past the GPU's L2 (prompt steps of over ~2K
+    /// tokens on a 4096-value input, ~4.5K on a 2048-value one) on a GB10 (compute capability
+    /// 12.1; no effect elsewhere): run ggml's MMQ with ggml's tile order, instead of Legion's
+    /// launch of the same tiles in column groups that keep a group's input in L2 (the default
+    /// where ggml runs every tile whole on one CTA: ggml's tile code, so the same output). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    q8_mmq_wide_ggml: bool,
     /// Q4_K, Q5_K, Q6_K and Q8_0 prompt matmuls on Turing GPUs without tensor cores (GTX 16xx,
     /// MX450, MX550; no effect elsewhere): all on ggml's MMQ, whose int8 MMA these GPUs run
     /// without tensor cores, instead of Legion's dp4a op (the default: ggml's quantization,
@@ -2064,6 +2072,7 @@ impl SwitchArgs {
             },
             q8_mmq_stream: self.q8_mmq_stream.then_some(true),
             q8_mmq_fixup: self.q8_mmq_fixup,
+            q8_mmq_wide: self.q8_mmq_wide_ggml.then_some(false),
             tu_mmq: self.tu_mmq_ggml.then_some(false),
             q40_mm: self.q40_mm_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
