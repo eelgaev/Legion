@@ -1,0 +1,432 @@
+// nvfp4_mm on GPUs without sm_80's BF16 mma.sync (V100 = sm_70, and Turing, #1405): the same
+// parameters (legion_nvfp4_mm, see common.cuh) for every op of the family. dispatch.cu's entry
+// points hand their launches here on such a device, whatever kernel and tile the host picked
+// for sm_80+; the kernels below take their own tiles:
+// - nvfp4_mv70, steps of up to SM70_MV_MAX tokens (per expert: tokens of the step): a warp per
+//   output row (the SwiGLU's: its gate and up rows), each lane whole 64-value blocks (36 bytes)
+//   in turn, every weight decoded exactly to F32 (an E2M1 code times its UE4M3 sub-block scale)
+//   and FMA'd with the BF16 activations of up to 8 tokens a tile, then the warp's sum.
+// - nvfp4_gemm70, more: 64 rows x 32 tokens a CTA on tensor cores through the portable WMMA
+//   API. Each K step of one block decodes the tile's weights to F16 in shared memory (exact: at
+//   most 6 significant bits, 2^-10 to 2688) and rounds the BF16 activations to F16 (exact
+//   inside F16's range); each 16-deep product goes into a fresh fragment that is added into the
+//   F32 sums (Volta's tensor cores truncate long accumulation chains; glm5next.cu's linear_mm
+//   does the same).
+// Grouped launches (plan set) find their tiles in the plan as the sm_80 kernels do (find_tile,
+// honouring sel_lo / sel_hi), and the CTAs past the last tile store zeros for the plan's skipped
+// pairs. Products are summed in another order than the sm_80 kernels', so the bits differ from
+// theirs; the values are the same up to F32 rounding.
+
+#include "common.cuh"
+
+#include <cuda_fp16.h>
+#include <mma.h>
+
+namespace {
+
+// Tokens (pairs, grouped) a tile of nvfp4_mv70, and the most tokens a step (per expert,
+// grouped: the step's tokens) that takes it instead of nvfp4_gemm70.
+constexpr int MV70_NT = 8;
+constexpr int SM70_MV_MAX = 32;
+// nvfp4_gemm70's tile: rows, tokens, and shared-memory row strides (halves, floats).
+constexpr int G70_BM = 64, G70_BN = 32, G70_LD = 64 + 8, G70_LDC = G70_BN + 4;
+
+// A UE4M3 sub-block scale as F32 (as ggml's ggml_ue4m3_to_fp32 times 2, the E2M1 codes taken
+// at their own value; the sign bit ignored and 0x7f zero, as scale_bf16x2).
+__device__ __forceinline__ float ue4m3_f32(uint32_t d) {
+    d &= 0x7f;
+    const uint32_t e = d >> 3, m = d & 7;
+    return d == 0x7f ? 0.0f : e == 0 ? (float) m * 0x1p-9f : __uint_as_float(((e + 120) << 23) | (m << 20));
+}
+
+// An E2M1 code (low 4 bits of c) as F32: +-{0, 0.5, 1, 1.5, 2, 3, 4, 6}.
+__device__ __forceinline__ float e2m1_f32(uint32_t c) {
+    const uint32_t m = c & 7;
+    const uint32_t mag = m < 2 ? (m ? 0x3f000000u : 0u) : ((((m >> 1) + 126) << 23) | ((m & 1) << 22));
+    return __uint_as_float(mag | ((c & 8) << 28));
+}
+
+// The 16 weights of sub-block s of the block at `b` (4-byte aligned): element j in the low
+// nibble of code byte j, element j + 8 in its high nibble.
+__device__ __forceinline__ void sub_block(const uint8_t * b, int s, float (&v)[16]) {
+    const float d = ue4m3_f32(b[s]);
+    const uint32_t c0 = *(const uint32_t *) (b + 4 + 8 * s), c1 = *(const uint32_t *) (b + 8 + 8 * s);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const uint32_t byte = ((j < 4 ? c0 : c1) >> (8 * (j & 3))) & 0xff;
+        v[j] = e2m1_f32(byte) * d;
+        v[j + 8] = e2m1_f32(byte >> 4) * d;
+    }
+}
+
+__device__ __forceinline__ float warp_sum70(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    return v;
+}
+
+// The tile's tokens of a grouped launch (warp 0 calls it): its expert (-1 past the last tile,
+// then `total` holds the tile count), its pair count and each pair's x and dst offsets.
+__device__ __forceinline__ void grouped_tile(const legion_nvfp4_mm & p, int bn, int tile, int lane, int & expert,
+                                             int & tokens, int & total, int64_t * x_off, int64_t * d_off) {
+    int e, first, count, t = 0;
+    if (!find_tile(p.plan, p.n_expert, bn, tile, lane, p.sel_lo, p.sel_hi, e, first, count, &t)) {
+        if (lane == 0) {
+            expert = -1;
+            total = t;
+        }
+        return;
+    }
+    if (lane == 0) {
+        expert = e;
+        tokens = count;
+    }
+    for (int i = lane; i < count; i += 32) {
+        const int q = p.plan[p.n_expert + 1 + first + i];  // token * n_used + slot
+        const int tk = q / p.n_used, slot = q % p.n_used;
+        x_off[i] = ((int64_t) tk * p.n_x + (p.n_x == 1 ? 0 : slot)) * p.x_ld;
+        d_off[i] = (int64_t) q * p.m;
+    }
+}
+
+// A grouped CTA past the plan's last tile: zeros for the plan's skipped pairs (rows m0 ..
+// m0 + rows - 1 of each), the spare CTAs splitting them, once per routing (the launch of
+// every expert, or a split's first).
+template <bool GLU>
+__device__ __forceinline__ void store_skipped(const legion_nvfp4_mm & p, int tile, int total, int64_t m0, int rows) {
+    const int routed = p.plan[p.n_expert];
+    const int pad = (int) p.n - routed, spare = tile - total;
+    if (pad <= 0 || spare < 0 || p.unread_skips || p.sel_lo != 0) {
+        return;
+    }
+    const int n_spare = (int) gridDim.y - total;
+    const int64_t r_end = min((int64_t) rows, p.m - m0);
+    for (int j = spare; j < pad; j += n_spare) {
+        const int64_t off = (int64_t) p.plan[p.n_expert + 1 + routed + j] * p.m + m0;
+        for (int64_t r = threadIdx.x; r < r_end; r += blockDim.x) {
+            if (GLU) {
+                ((__nv_bfloat16 *) p.dst)[off + r] = __float2bfloat16_rn(0.0f);
+            } else {
+                store_out(p, off + r, 0.0f);
+            }
+        }
+    }
+}
+
+// Up to MV70_NT tokens a tile (grid y), 4 rows a CTA (grid x), a warp a row.
+template <bool GROUPED, bool GLU> __global__ void __launch_bounds__(128) nvfp4_mv70(const legion_nvfp4_mm p) {
+    __shared__ int64_t x_off[MV70_NT], d_off[MV70_NT];
+    __shared__ int tile_expert, tile_tokens, tile_total;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t m0 = (int64_t) blockIdx.x * 4;
+    const uint8_t * w = p.w;
+    const uint8_t * w2 = p.w2;
+    float sc = p.scale ? *p.scale : 1.0f, sc2 = p.scale2 ? *p.scale2 : 1.0f;
+    if (!GROUPED) {
+        const int64_t n0 = (int64_t) blockIdx.y * MV70_NT;
+        if (threadIdx.x < MV70_NT) {
+            x_off[threadIdx.x] = (n0 + threadIdx.x) * p.x_ld;
+            d_off[threadIdx.x] = (n0 + threadIdx.x) * p.m;
+        }
+        if (threadIdx.x == 0) {
+            tile_expert = 0;
+            tile_tokens = (int) min((int64_t) MV70_NT, p.n - n0);
+        }
+    } else if (warp == 0) {
+        grouped_tile(p, MV70_NT, (int) blockIdx.y, lane, tile_expert, tile_tokens, tile_total, x_off, d_off);
+    }
+    __syncthreads();
+    if (tile_expert < 0) {
+        store_skipped<GLU>(p, (int) blockIdx.y, tile_total, m0, 4);
+        return;
+    }
+    if (GROUPED) {
+        w += (int64_t) tile_expert * p.w_e;
+        sc = p.scale ? p.scale[tile_expert] : 1.0f;
+        if (GLU) {
+            w2 += (int64_t) tile_expert * p.w_e;
+            sc2 = p.scale2 ? p.scale2[tile_expert] : 1.0f;
+        }
+    }
+    const int64_t row = m0 + warp;
+    if (row >= p.m) {
+        return;
+    }
+    const int n_tok = tile_tokens;
+    const int64_t blocks = p.k / 64;
+    const uint8_t * wr = w + row * p.w_ld;
+    const uint8_t * ur = GLU ? w2 + row * p.w_ld : nullptr;
+    float acc[MV70_NT], acc2[MV70_NT];
+#pragma unroll
+    for (int t = 0; t < MV70_NT; t++) {
+        acc[t] = 0.0f;
+        acc2[t] = 0.0f;
+    }
+    for (int64_t b = lane; b < blocks; b += 32) {
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            float v[16], u[16];
+            sub_block(wr + b * 36, s, v);
+            if (GLU) {
+                sub_block(ur + b * 36, s, u);
+            }
+#pragma unroll
+            for (int t = 0; t < MV70_NT; t++) {
+                if (t < n_tok) {
+                    const uint4 * xs = (const uint4 *) (p.x + x_off[t] + b * 64 + 16 * s);
+                    const uint4 h[2] = {__ldg(xs), __ldg(xs + 1)};
+                    const __nv_bfloat16 * xb = (const __nv_bfloat16 *) h;
+                    float a = 0.0f, a2 = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; j++) {
+                        const float xv = __bfloat162float(xb[j]);
+                        a = fmaf(v[j], xv, a);
+                        if (GLU) {
+                            a2 = fmaf(u[j], xv, a2);
+                        }
+                    }
+                    acc[t] += a;
+                    if (GLU) {
+                        acc2[t] += a2;
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MV70_NT; t++) {
+        if (t < n_tok) {
+            const float g = warp_sum70(acc[t]);
+            const float up = GLU ? warp_sum70(acc2[t]) : 0.0f;
+            if (lane == 0) {
+                if (GLU) {
+                    ((__nv_bfloat16 *) p.dst)[d_off[t] + row] = glu_out(p, g * sc, up * sc2);
+                } else {
+                    store_out(p, d_off[t] + row, g * sc);
+                }
+            }
+        }
+    }
+}
+
+// The F16 weights of rows m0 .. m0 + 63 of `w`, block kb, into `ws` (rows past m: zeros).
+__device__ __forceinline__ void stage_w70(const legion_nvfp4_mm & p, const uint8_t * w, int64_t m0, int64_t kb,
+                                          __half * ws) {
+    for (int i = threadIdx.x; i < G70_BM * 4; i += blockDim.x) {
+        const int r = i / 4, s = i % 4;
+        uint32_t h[8];
+        if (m0 + r < p.m) {
+            float v[16];
+            sub_block(w + (m0 + r) * p.w_ld + kb * 36, s, v);
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const __half2 hv = __floats2half2_rn(v[2 * j], v[2 * j + 1]);
+                h[j] = *(const uint32_t *) &hv;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                h[j] = 0;
+            }
+        }
+        uint4 * d = (uint4 *) (ws + r * G70_LD + 16 * s);
+        d[0] = make_uint4(h[0], h[1], h[2], h[3]);
+        d[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    }
+}
+
+// 64 rows x 32 tokens a CTA (grid x: row tiles, y: token tiles), 4 warps of 16 rows each.
+template <bool GROUPED, bool GLU> __global__ void __launch_bounds__(128) nvfp4_gemm70(const legion_nvfp4_mm p) {
+    using namespace nvcuda;
+    __shared__ __align__(32) __half ws[G70_BM * G70_LD];
+    __shared__ __align__(32) __half us[GLU ? G70_BM * G70_LD : 8];
+    __shared__ __align__(32) __half xs[G70_BN * G70_LD];
+    __shared__ __align__(32) float cs[G70_BM * G70_LDC];
+    __shared__ __align__(32) float cs2[GLU ? G70_BM * G70_LDC : 4];
+    __shared__ int64_t x_off[G70_BN], d_off[G70_BN];
+    __shared__ int tile_expert, tile_tokens, tile_total;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t m0 = (int64_t) blockIdx.x * G70_BM;
+    const uint8_t * w = p.w;
+    const uint8_t * w2 = p.w2;
+    float sc = p.scale ? *p.scale : 1.0f, sc2 = p.scale2 ? *p.scale2 : 1.0f;
+    if (!GROUPED) {
+        const int64_t n0 = (int64_t) blockIdx.y * G70_BN;
+        if (threadIdx.x < G70_BN) {
+            x_off[threadIdx.x] = (n0 + threadIdx.x) * p.x_ld;
+            d_off[threadIdx.x] = (n0 + threadIdx.x) * p.m;
+        }
+        if (threadIdx.x == 0) {
+            tile_expert = 0;
+            tile_tokens = (int) min((int64_t) G70_BN, p.n - n0);
+        }
+    } else if (warp == 0) {
+        grouped_tile(p, G70_BN, (int) blockIdx.y, lane, tile_expert, tile_tokens, tile_total, x_off, d_off);
+    }
+    __syncthreads();
+    if (tile_expert < 0) {
+        store_skipped<GLU>(p, (int) blockIdx.y, tile_total, m0, G70_BM);
+        return;
+    }
+    if (GROUPED) {
+        w += (int64_t) tile_expert * p.w_e;
+        sc = p.scale ? p.scale[tile_expert] : 1.0f;
+        if (GLU) {
+            w2 += (int64_t) tile_expert * p.w_e;
+            sc2 = p.scale2 ? p.scale2[tile_expert] : 1.0f;
+        }
+    }
+    const int n_tok = tile_tokens;
+    // Token fragments of the tile that hold a token.
+    const int nf = (n_tok + 15) / 16;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2], acc2[2];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        wmma::fill_fragment(acc[j], 0.0f);
+        wmma::fill_fragment(acc2[j], 0.0f);
+    }
+    const int64_t steps = p.k / 64;
+    for (int64_t kb = 0; kb < steps; kb++) {
+        stage_w70(p, w, m0, kb, ws);
+        if (GLU) {
+            stage_w70(p, w2, m0, kb, us);
+        }
+        for (int i = threadIdx.x; i < G70_BN * 8; i += blockDim.x) {
+            const int t = i / 8, c = i % 8;
+            uint4 o = make_uint4(0, 0, 0, 0);
+            if (t < n_tok) {
+                const uint4 v = __ldg((const uint4 *) (p.x + x_off[t] + kb * 64 + 8 * c));
+                const __nv_bfloat162 * b = (const __nv_bfloat162 *) &v;
+                uint32_t h[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const float2 f = __bfloat1622float2(b[j]);
+                    const __half2 hv = __floats2half2_rn(f.x, f.y);
+                    h[j] = *(const uint32_t *) &hv;
+                }
+                o = make_uint4(h[0], h[1], h[2], h[3]);
+            }
+            *(uint4 *) (xs + t * G70_LD + 8 * c) = o;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa, fu;
+            wmma::load_matrix_sync(fa, ws + 16 * warp * G70_LD + kk, G70_LD);
+            if (GLU) {
+                wmma::load_matrix_sync(fu, us + 16 * warp * G70_LD + kk, G70_LD);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                if (j < nf) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fb, xs + 16 * j * G70_LD + kk, G70_LD);
+                    wmma::fragment<wmma::accumulator, 16, 16, 16, float> f;
+                    wmma::fill_fragment(f, 0.0f);
+                    wmma::mma_sync(f, fa, fb, f);
+#pragma unroll
+                    for (int e = 0; e < f.num_elements; e++) {
+                        acc[j].x[e] += f.x[e];
+                    }
+                    if (GLU) {
+                        wmma::fill_fragment(f, 0.0f);
+                        wmma::mma_sync(f, fu, fb, f);
+#pragma unroll
+                        for (int e = 0; e < f.num_elements; e++) {
+                            acc2[j].x[e] += f.x[e];
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        wmma::store_matrix_sync(cs + 16 * warp * G70_LDC + 16 * j, acc[j], G70_LDC, wmma::mem_row_major);
+        if (GLU) {
+            wmma::store_matrix_sync(cs2 + 16 * warp * G70_LDC + 16 * j, acc2[j], G70_LDC, wmma::mem_row_major);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < G70_BM * G70_BN; i += blockDim.x) {
+        const int t = i / G70_BM, r = i % G70_BM;
+        const int64_t row = m0 + r;
+        if (t < n_tok && row < p.m) {
+            if (GLU) {
+                ((__nv_bfloat16 *) p.dst)[d_off[t] + row] =
+                    glu_out(p, cs[r * G70_LDC + t] * sc, cs2[r * G70_LDC + t] * sc2);
+            } else {
+                store_out(p, d_off[t] + row, cs[r * G70_LDC + t] * sc);
+            }
+        }
+    }
+}
+
+template <bool GROUPED, bool GLU> void go70(const legion_nvfp4_mm & p, bool mv, unsigned ty, cudaStream_t st) {
+    if (mv) {
+        const dim3 grid((unsigned) ((p.m + 3) / 4), ty);
+        nvfp4_mv70<GROUPED, GLU><<<grid, 128, 0, st>>>(p);
+    } else {
+        const dim3 grid((unsigned) ((p.m + G70_BM - 1) / G70_BM), ty);
+        nvfp4_gemm70<GROUPED, GLU><<<grid, 128, 0, st>>>(p);
+    }
+}
+
+}  // namespace
+
+namespace legion_nvfp4 {
+
+bool below_sm80() {
+    static std::atomic<int> cc[PDL_DEVICES];
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= PDL_DEVICES) {
+        return false;
+    }
+    int v = cc[d].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d);
+        v = major > 0 ? major : -1;
+        cc[d].store(v, std::memory_order_relaxed);
+    }
+    return v >= 7 && v < 8;
+}
+
+int launch_sm70(const legion_nvfp4_mm & p, cudaStream_t st) {
+    if (p.k % 64 != 0 || p.x_ld % 8 != 0 || ((uintptr_t) p.x % 16) != 0 || (p.w_ld % 4) != 0) {
+        return -1;
+    }
+    if (p.m <= 0 || p.n <= 0) {
+        return 0;
+    }
+    const bool grouped = p.plan != nullptr, glu = p.w2 != nullptr;
+    // Tokens of the step (grouped: a bound on each expert's pairs).
+    const int64_t toks = grouped ? (p.n + p.n_used - 1) / p.n_used : p.n;
+    const bool mv = toks <= SM70_MV_MAX;
+    const int64_t bn = mv ? MV70_NT : G70_BN;
+    // Grouped: at most pairs / bn full tiles, a partial one per expert holding a pair, and a spare
+    // one for the CTAs that store the skipped pairs' zeros.
+    const int64_t ty = grouped ? p.n / bn + (p.n < p.n_expert ? p.n : p.n_expert) + 1 : (p.n + bn - 1) / bn;
+    if (ty > 65535) {
+        return -1;
+    }
+    if (grouped && glu) {
+        go70<true, true>(p, mv, (unsigned) ty, st);
+    } else if (grouped) {
+        go70<true, false>(p, mv, (unsigned) ty, st);
+    } else if (glu) {
+        go70<false, true>(p, mv, (unsigned) ty, st);
+    } else {
+        go70<false, false>(p, mv, (unsigned) ty, st);
+    }
+    return status();
+}
+
+}  // namespace legion_nvfp4
+
+extern "C" int legion_nvfp4_sm70_device(void) {
+    return legion_nvfp4::below_sm80() ? 1 : 0;
+}

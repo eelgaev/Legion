@@ -868,7 +868,7 @@ impl Model {
         xh: Option<Tensor<'a>>,
         xb: Option<&mut Option<Tensor<'a>>>,
     ) -> Result<Tensor<'a>, ModelError> {
-        if w.ty() == types::NVFP4 && nvfp4_mm::supports(w) {
+        if w.ty() == types::NVFP4 && nvfp4_mm::takes(w) {
             if ws.is_some_and(|s| s.elements() != 1) {
                 return Err(ModelError::Unsupported(format!(
                     "`{name}`: an NVFP4 scale per row"
@@ -1469,7 +1469,7 @@ impl Model {
         }
         let lw = |s: &str| self.lw(il, &format!("ffn_{s}_exps.weight"));
         let (up, gate, down) = (lw("up")?, lw("gate")?, lw("down")?);
-        if [up, gate, down].iter().all(|w| nvfp4_mm::supports(*w)) {
+        if [up, gate, down].iter().all(|w| nvfp4_mm::takes(*w)) {
             let scale = |s: &str| self.lw(il, &format!("ffn_{s}_exps.scale")).ok();
             return Ok(nvfp4(
                 [up, gate, down],
