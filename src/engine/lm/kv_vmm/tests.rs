@@ -431,3 +431,21 @@ fn remap_all_undoes_a_failed_grow() {
     assert_eq!(remap_all(&[0, 1, 2], map(9), undo), Ok(vec![0, 10, 20]));
     assert!(undone.borrow().is_empty());
 }
+
+/// #1401: a mapped tail takes the VRAM the expert cache's budget left over first; the cache
+/// gives up slots only for the rest, and nothing on a GPU whose spare covers its tail.
+#[test]
+fn the_cache_leaves_only_what_its_spare_does_not_cover() {
+    let tail = [(0, 2520 * MIB as u64), (1, 2520 * MIB as u64)];
+    assert_eq!(leave_beside(&tail, &[]), tail.to_vec());
+    assert_eq!(
+        leave_beside(&tail, &[(0, 430 * MIB as u64), (1, 3000 * MIB as u64)]),
+        vec![(0, 2090 * MIB as u64)]
+    );
+    // A spare of another GPU does not count.
+    assert_eq!(
+        leave_beside(&tail[..1], &[(1, 2520 * MIB as u64)]),
+        vec![(0, 2520 * MIB as u64)]
+    );
+    assert!(leave_beside(&[(0, 0)], &[]).is_empty());
+}

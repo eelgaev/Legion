@@ -4003,7 +4003,7 @@ fn build_expert_cache(
     compute: &[usize],
     long: &[usize],
     pinned: &[usize],
-) -> Result<(), LoadError> {
+) -> Result<Vec<u64>, LoadError> {
     use crate::residency::experts::{ExpertResidency, LayerPlace};
     let hp = exec.hp().clone();
     let gpu = layout.stages[0].0.is_some();
@@ -4229,7 +4229,7 @@ fn build_expert_cache(
         }
     }
     exec.set_experts(Some(r));
-    Ok(())
+    Ok(budgets)
 }
 
 /// Each stage GPU's host NUMA node (`None` when unknown).
@@ -7143,7 +7143,11 @@ impl LmEngine {
                     );
                 }
             }
-            build_expert_cache(
+            // Free VRAM per stage's GPU before the cache takes its share, for the spare below.
+            let free_before: Vec<Option<usize>> = (layout.stages.iter())
+                .map(|(d, _)| d.map(|d| d.memory().0))
+                .collect();
+            let budgets = build_expert_cache(
                 &mut exec,
                 &layout,
                 &cfg.residency,
@@ -7153,6 +7157,21 @@ impl LmEngine {
                 &long,
                 &pinned,
             )?;
+            // #1401: a cache that holds every expert takes less than its budget. That VRAM
+            // stays free, and the KV pools' tail takes it first when it is mapped: a restore
+            // then leaves only the rest of the tail's bytes of slots without VRAM.
+            if let Some(lend) = kv_lend.as_mut() {
+                let spare: Vec<(usize, u64)> = (layout.stages.iter().enumerate())
+                    .filter_map(|(i, (d, _))| {
+                        let d = (*d)?;
+                        let cuda = cuda_index(d)?;
+                        let taken = free_before[i]?.saturating_sub(d.memory().0) as u64;
+                        let left = budgets.get(i).copied()?.saturating_sub(taken);
+                        Some((cuda, left))
+                    })
+                    .collect();
+                lend.set_spare(&spare);
+            }
             // The kept step graphs stay within what the cache left them (#430).
             exec.set_compute_budget(compute.iter().map(|&b| b + COMPUTE_MARGIN).collect());
             measured_compute = compute;

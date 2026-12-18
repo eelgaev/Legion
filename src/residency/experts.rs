@@ -2015,7 +2015,7 @@ impl ExpertResidency {
         let auto = cfg.lend_keep.is_empty() && !cfg.lend_need.is_empty();
         let spread = (cfg.lend_spread || auto) && cfg.staging && cfg!(feature = "cuda");
         // Device d's (layer, slots kept) for the slots of `first`.
-        let plan_keep = |d: usize, first: &[Vec<u32>]| -> Vec<(usize, usize)> {
+        let plan_keep = |d: usize, first: &[Vec<u32>], slot_budget: u64| -> Vec<(usize, usize)> {
             let mut out = Vec::new();
             let dev = &devices[d];
             {
@@ -2068,6 +2068,13 @@ impl ExpertResidency {
                     // #37: a longer prompt's whole lend takes the kept staging
                     // ([`ExpertResidency::lend_for`]): its buffers hold every expert.
                     let whole = whole_takes_staging(cfg.stage_reuse, cfg.lend_spread_upto);
+                    // #1401: a cache that holds every expert leaves part of its budget free
+                    // beside it; a lend frees only what that VRAM does not cover.
+                    let planned: u64 = mine
+                        .iter()
+                        .map(|&il| first[il].len() as u64 * slot_bytes(il))
+                        .sum();
+                    let need = need.saturating_sub(slot_budget.saturating_sub(planned));
                     let (keep, by_bytes) =
                         auto_keep_carved(&layers, n_staged, cfg.ring, need, cfg.stage_reuse, whole);
                     let bytes_of = |keep: &[usize]| -> u64 {
@@ -2116,7 +2123,7 @@ impl ExpertResidency {
         let mut keep_of: Vec<Option<usize>> = vec![None; n_layers];
         if spread {
             for d in 0..devices.len() {
-                for (il, k) in plan_keep(d, &first) {
+                for (il, k) in plan_keep(d, &first, dev_budget[d]) {
                     keep_of[il] = Some(k);
                 }
             }
@@ -2240,7 +2247,7 @@ impl ExpertResidency {
                     }
                 }
                 if spread {
-                    for (j, k) in plan_keep(d, &first) {
+                    for (j, k) in plan_keep(d, &first, dev_budget[d]) {
                         keep_of[j] = Some(k);
                     }
                 }

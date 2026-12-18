@@ -100,6 +100,10 @@ pub(super) struct KvLend {
     /// Per stage: `--keep-vram-free` on its GPU (discrete GPUs only, else 0; #1399), which a
     /// grow never maps the tail into ([`grow_bounds`]).
     vram_reserve: Vec<usize>,
+    /// Per CUDA index: the VRAM the expert cache's budget had left over at load (a cache that
+    /// holds every expert, #1401), which the mapped tail takes before the cache gives slots up
+    /// ([`Self::set_spare`]). Empty: none.
+    spare: Vec<(usize, u64)>,
 }
 
 /// The first device of `need` (`(CUDA index, bytes to map, --keep-vram-free)`) whose free VRAM
@@ -115,6 +119,19 @@ pub(super) fn floor_short(
             let f = free(device).unwrap_or(0);
             (f < n.saturating_add(floor)).then_some((device, n, f))
         })
+}
+
+/// What a restore of the expert cache leaves without VRAM per CUDA index (#1401): each GPU's
+/// mapped tail bytes in `tail` less the VRAM the cache's budget left over there (`spare`);
+/// GPUs left with nothing to give are dropped.
+pub(super) fn leave_beside(tail: &[(usize, u64)], spare: &[(usize, u64)]) -> Vec<(usize, u64)> {
+    tail.iter()
+        .map(|&(cuda, bytes)| {
+            let free = (spare.iter().find(|s| s.0 == cuda)).map_or(0, |s| s.1);
+            (cuda, bytes.saturating_sub(free))
+        })
+        .filter(|&(_, b)| b > 0)
+        .collect()
 }
 
 /// Maps `items` in order with `map`, which returns what it mapped and the pieces it backed new
@@ -414,6 +431,7 @@ impl KvLend {
             vram_reserve: (layout.stages.iter())
                 .map(|(d, _)| d.map_or(0, |d| super::reserve_on(d.kind(), keep_vram_free)))
                 .collect(),
+            spare: Vec::new(),
         };
         let (bytes, tails) = lend
             .unmap(exec, None)
@@ -467,12 +485,37 @@ impl KvLend {
     /// What a restore of the expert cache leaves without VRAM for the tail while it is
     /// mapped: per stage's CUDA GPU, all of its tail, or (`partial`) what is mapped in VRAM.
     fn leave_now(&self) -> Vec<(usize, u64)> {
-        (self.stages.iter())
+        let stages = (self.stages.iter())
             .filter_map(|&(cuda, all, vram)| {
                 Some((cuda?, if self.partial { vram } else { all } as u64))
             })
-            .filter(|&(_, b)| b > 0)
-            .collect()
+            .collect::<Vec<_>>();
+        // The whole tail's lend only: the bounded host tier's (`partial`) takes its share
+        // from every layer's last slots as it maps.
+        let spare = if self.partial {
+            &[][..]
+        } else {
+            &self.spare[..]
+        };
+        leave_beside(&stages, spare)
+    }
+
+    /// #1401: the VRAM per CUDA index the expert cache's budget left over at load. The KV
+    /// pools' tail takes it first when mapped: [`Self::leave`] counts only the rest.
+    pub(super) fn set_spare(&mut self, spare: &[(usize, u64)]) {
+        self.spare = spare.iter().copied().filter(|&(_, b)| b > 0).collect();
+        self.leave = self.leave_now();
+        if !self.spare.is_empty() && !self.partial {
+            tracing::info!(
+                spare_mib = ?self.spare.iter().map(|&(c, b)| (c, b >> 20)).collect::<Vec<_>>(),
+                tail_mib = ?(self.stages.iter())
+                    .filter_map(|&(c, all, _)| Some((c?, all >> 20)))
+                    .collect::<Vec<_>>(),
+                "KV pools' tail: the expert cache left spare_mib of its budget free per GPU (it \
+                 holds every expert); a mapped tail takes that first, and the cache gives up \
+                 slots only for the rest"
+            );
+        }
     }
 
     /// Whether every block of the pools has memory behind it (no grow maps more).
