@@ -136,6 +136,26 @@ pub const GRAMMAR_THREADS: usize = 2;
 /// for prompts longer than a chunk (other step sums).
 pub const MAX_BATCH_TOKENS_INTEGRATED: usize = 4096;
 
+/// `LEGION_DEBUG_DRAFT_LOG=<file>` (debug): one line per lone block window (`B`: the block's
+/// stated chances and what the window weighed) and per verified draft run (`W`: drafts,
+/// accepted, step ms), to read beside Basalt's `--draft-log`.
+fn draft_log(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    static LOG: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let path = std::env::var_os("LEGION_DEBUG_DRAFT_LOG")?;
+        (std::fs::OpenOptions::new().create(true).append(true))
+            .open(path)
+            .ok()
+            .map(Mutex::new)
+    });
+    if let Some(f) = log
+        && let Ok(mut f) = f.lock()
+    {
+        let _ = writeln!(f, "{}", line());
+    }
+}
+
 /// `--max-batch-tokens` when none is given; `integrated`: the engine's GPU shares the host's
 /// memory ([`integrated_gpu`]).
 pub fn default_max_batch_tokens(device: DeviceChoice, integrated: bool) -> usize {
@@ -10311,7 +10331,17 @@ impl Worker {
                     && n > 0
                     && seq.draft.confidence.len() >= n
                 {
+                    let block = n;
                     n = d.block_window(&seq.draft.confidence[..n]);
+                    draft_log(|| {
+                        let c = &seq.draft.confidence[..block];
+                        let cs: Vec<String> = c.iter().map(|x| format!("{x:.4}")).collect();
+                        format!(
+                            "B {block} {n} {} | {}",
+                            cs.join(" "),
+                            d.block_window_debug(c)
+                        )
+                    });
                     // The drafts it drops are never judged: the step records its acceptance
                     // as capped at the window, not as the drafter falling short of its cap.
                     if n < seq.draft.tokens.len() {
@@ -10831,6 +10861,13 @@ impl Worker {
                         &drafts.confidence,
                         o.accepted,
                     );
+                    draft_log(|| {
+                        format!(
+                            "W {} {} {n_tok} {step_ms:.3}",
+                            drafts.tokens.len(),
+                            o.accepted
+                        )
+                    });
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
@@ -11016,6 +11053,11 @@ impl Worker {
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
                 d.record_step(rows, ms);
+                // One sequence decoding in the whole batch (with groups in flight, of every
+                // group), as `--spec-block-window` picks its window.
+                if self.spec_config.block_window && batch == 1 {
+                    d.record_lone_step(rows, ms);
+                }
                 if self.spec_config.row_cost {
                     d.record_fill(rows, drafted, ms);
                 }
@@ -11024,6 +11066,9 @@ impl Worker {
             d.set_context(span);
             let ms = step_ms + sample_ms;
             d.record_step(rows, ms);
+            if self.spec_config.block_window && batch == 1 {
+                d.record_lone_step(rows, ms);
+            }
             if self.spec_config.row_cost {
                 d.record_decode_fill(rows, ms);
             }
