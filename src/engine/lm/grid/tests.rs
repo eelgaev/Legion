@@ -305,6 +305,36 @@ fn first_cell_cuts_stay_on_the_default_steps_cuts() {
 }
 
 #[test]
+fn resident_rows_drop_the_first_cell_on_the_same_cuts() {
+    use super::first_cell_kept;
+    let (grid, fold) = (
+        crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED,
+        FOLD_MIN_TOKENS,
+    );
+    // Rows from the SSD keep the cap; resident rows drop it.
+    assert_eq!(first_cell_kept(grid, false), grid);
+    assert_eq!(first_cell_kept(grid, true), 0);
+    assert_eq!(first_cell_kept(0, false), 0);
+    // 8,253 tokens without the cap: 8,192 + 61, ends the 4,096-token steps have too.
+    let first = first_cell_kept(grid, true);
+    assert_eq!(
+        ends_first(8_253, BIG_STEP, grid, fold, first),
+        vec![8_192, 8_253]
+    );
+    // 32,730: 16,384 + 16,346 (12,288 of cells and their 4,058-token last part).
+    assert_eq!(
+        ends_first(32_730, BIG_STEP, grid, fold, first),
+        vec![16_384, 32_730]
+    );
+    for prompt in [1_972, 4_096, 8_253, 12_000, 32_730, 122_217] {
+        let def = ends(prompt, grid, grid);
+        for end in ends_first(prompt, BIG_STEP, grid, fold, first) {
+            assert!(end % grid == 0 || end == prompt || def.contains(&end));
+        }
+    }
+}
+
+#[test]
 fn next_chunk_reads_ahead_a_whole_step_after_the_first_cell() {
     assert_eq!(next_chunk_len(4096, BIG_STEP, 4096), BIG_STEP);
     assert_eq!(next_chunk_len(BIG_STEP, BIG_STEP, 4096), BIG_STEP);
