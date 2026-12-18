@@ -1371,8 +1371,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// Prompt steps of 256+ tokens on compute capability 12.x GPUs (GB10; no effect elsewhere):
     /// every Q8_0 projection of a layer input that several read (a DeltaNet layer's attn_qkv and
     /// attn_gate, an attention layer's attn_q, attn_k and attn_v, the shared expert's gate and
-    /// up) quantizes it on its own, as ggml's mul_mat does, instead of once for all of them with
-    /// ggml's own quantization kernel (the same bytes, so the same output). For comparisons.
+    /// up, a qwen4exp GGUF's hyper-connection mixer down and inject) quantizes it on its own, as
+    /// ggml's mul_mat does, instead of once for all of them with ggml's own quantization kernel
+    /// (for the mixer: its norm writes the blocks with that kernel's arithmetic; the same bytes,
+    /// so the same output). For comparisons.
     #[arg(long, help_heading = HEADING)]
     shared_quant_ggml: bool,
     /// Steps of 9-255 tokens (multi-sequence decode, MTP verify) on compute capability 12.x GPUs
