@@ -56,241 +56,210 @@
         <a class="card" href="2026-12-18-q5-prefill-tiles.html">
           <p class="post-meta"><time datetime="2026-12-18T21:31Z">2026-12-18 21:31 UTC</time></p>
           <h3>Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill, same output</h3>
-          <p>On a DGX Spark, Qwen4-35B-A3B Q5_K_M prefills 16K and 32K prompts 6-8% faster by running ggml's Q8_0 tiles
-          in an L2-friendly grouped order. The output stays the same bit for bit.</p>
+          <p>On a DGX Spark, Qwen4-35B-A3B Q5_K_M prefills 16K and 32K prompts 6-8% faster by running ggml's Q8_0 tiles in L2-sized column groups. Same output bit for bit.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-18-glm-v100-decode.html">
           <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time></p>
           <h3>GLM's output head on V100: from 470 to 805 GB/s</h3>
-          <p>Five stacked V100 changes take GLM-5.3-Flash NVFP4 decode on an AC922 from 67.9 to 179.7 tok/s for one user
-          and from 19.0 to 107.3 tok/s per user at 4 users, with the same output bits. The last one moves the output head from 470 to 805 GB/s.</p>
+          <p>Five stacked V100 changes take GLM-5.3-Flash NVFP4 decode on an AC922 from 67.9 to 179.7 tok/s for one user and from 19.0 to 107.3 tok/s per user at 4 users, with the same output bits.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-18-basalt-pack.html">
           <p class="post-meta"><time datetime="2026-12-18T10:12Z">2026-12-18 10:12 UTC</time></p>
           <h3>Legion beats Basalt on Basalt's own Qwen4 pack</h3>
-          <p>On one DGX Spark, Legion prefills Basalt's Qwen4-35B-A3B pack faster than Basalt 0.7.3 at 8K, 32K and
-          123K tokens in every same-session run, and decodes faster without a drafter at 1, 4 and 16 users.</p>
+          <p>On one DGX Spark, Legion now prefills Basalt's Qwen4-35B-A3B pack faster than Basalt 0.7.3 at 8K, 32K and 123K tokens.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-17-muse-gated-depth.html">
           <p class="post-meta"><time datetime="2026-12-17T14:16Z">2026-12-17 14:16 UTC</time></p>
           <h3>Muse Glimmer 30B: two drafts each at 12 and 16 users</h3>
-          <p>On one DGX Spark, users past the batch gate still draft up to two tokens with DFlash: 12 users 138.5 and
-          16 users 170.6 tok/s, ahead of no drafter (117.0 / 150.5); one user the same text.</p>
+          <p>On one DGX Spark, Muse Glimmer 30B with its DFlash drafter now drafts two tokens per user past the batch gate instead of none: 12 users +24%, 16 users +11%.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-17-fara-6gb-36k.html">
           <p class="post-meta"><time datetime="2026-12-17T00:09Z">2026-12-17 00:09 UTC</time></p>
           <h3>Fara on a 6GB card: 12K to 36K context and keeping free memory</h3>
-          <p>On a GTX 1660 Ti shared with ffmpeg, measured working memory, a fixed amount of VRAM kept free and quantized
-          KV read in place take Fara1.5-4B from 12,288 to 35,840 tokens, with long prompts read faster.</p>
+          <p>A GTX 1660 Ti that also transcodes video now runs Fara1.5-4B with three times the context, faster prompts, and 1 GB of VRAM kept free.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-16-indexer-cache-half.html">
           <p class="post-meta"><time datetime="2026-12-16T09:23Z">2026-12-16 09:23 UTC</time></p>
           <h3>Qwen4-35B-A3B: 10% fewer KV bytes per token</h3>
-          <p>The sparse-attention indexer cache no longer keeps a half nobody reads: 2,560 bytes less per context
-          token, 2.5 GiB less at a 1M context, same output and speed.</p>
+          <p>The sparse-attention indexer cache no longer keeps a half nobody reads: 2,560 bytes less per context token on Qwen4-35B-A3B, 2.5 GiB less at a 1M context, same output and speed.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-16-gemma-meta-defaults.html">
           <p class="post-meta"><time datetime="2026-12-16T07:36Z">2026-12-16 07:36 UTC</time></p>
           <h3>Gemma 4 31B on two V100s: the fast small kernels by default</h3>
-          <p>The split argmax and the fused norms are on by default for Gemma 4 under --tp, and each MTP draft pass
-          reads its outputs back with one wait: one user 6% faster with no flags, same output.</p>
+          <p>The split argmax and the fused norms for Gemma 4 under --tp are now on by default, and each MTP draft pass reads its outputs back with one wait: one user 6% faster with no flags, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-16-decode-pdl.html">
           <p class="post-meta"><time datetime="2026-12-16T01:16Z">2026-12-16 01:16 UTC</time></p>
           <h3>Qwen4-35B-A3B: decode kernels launched early, +1.7% for one user</h3>
-          <p>About 440 small Legion kernels a decode step now use programmatic dependent launch on a GB10, waiting for the
-          kernel ahead before their first read: one-user decode +1.7%, same output.</p>
+          <p>The small Legion kernels of the decode chain now use programmatic dependent launch on a GB10: one-user decode +1.7%, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-mtp-take-in-later.html">
           <p class="post-meta"><time datetime="2026-12-15T23:56Z">2026-12-15 23:56 UTC</time></p>
           <h3>Qwen4-35B-A3B MTP: the head's prompt take-in moves past the first token</h3>
-          <p>The MTP head's take-in of earlier prompt chunks (~2.5 us a token) now runs after the first token:
-          MTP prefill on a DGX Spark +1.8% at 8K, +0.9% at 123K, byte-identical outputs.</p>
+          <p>With --spec mtp the MTP head took in every earlier prompt chunk before the next chunk ran, ~2.5 us a token inside the time to the first token. Those passes now run after it: MTP prefill +1.8% at 8K, +0.9% at 123K, same bits.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-gdn-bf16-state.html">
           <p class="post-meta"><time datetime="2026-12-15T19:16Z">2026-12-15 19:16 UTC</time></p>
           <h3>Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users</h3>
-          <p>Opt-in <code>--gdn-state bf16</code> keeps the recurrent states in BF16 between steps (vLLM's
-          mamba_ssm_cache_dtype idea): half the state traffic, 16 users +8.4% without drafting and +6.7% with MTP.</p>
+          <p>Opt-in --gdn-state bf16 keeps the DeltaNet recurrent states in BF16 between steps: half the state traffic, +8.4% at 16 users without drafting, +6.7% with MTP.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-ngram-gather-decode.html">
           <p class="post-meta"><time datetime="2026-12-15T17:16Z">2026-12-15 17:16 UTC</time></p>
           <h3>Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads</h3>
-          <p>A locked n-gram table copies a decode step's rows on the engine thread (1.15 ms &rarr; 47 us of idle GPU a step),
-          and verify steps' qkv matmuls take a wide chain: +1.7% at 16 users, +1.2% with MTP, same output.</p>
+          <p>A locked n-gram table now copies a decode step's rows on the engine thread, and verify steps' qkv matmuls take a wide chain: 16 users +1.7% without drafting, +1.2% with MTP on one DGX Spark, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-flash-next-conv-fold.html">
           <p class="post-meta"><time datetime="2026-12-15T13:56Z">2026-12-15 13:56 UTC</time></p>
           <h3>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark</h3>
-          <p>The conv fold now runs on Flash-Next's 48 value heads too: GDN per 8K prompt 210 &rarr; 156 ms,
-          prefill about 2% faster on one DGX Spark, same output.</p>
+          <p>The conv fold that Qwen4-35B-A3B got in #449 now runs on Qwen3.8-Flash-Next too: GDN time per 8K prompt 210 to 156 ms, prefill about 2% faster on one DGX Spark, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-gdn-conv-fold-pipe.html">
           <p class="post-meta"><time datetime="2026-12-15T12:36Z">2026-12-15 12:36 UTC</time></p>
           <h3>Qwen4-35B-A3B NVFP4: the DeltaNet conv folded in, the prompt kernel split in two</h3>
-          <p>The Basalt-pack GDN prompt kernels now run on the RadixArk checkpoint: GDN per 8K prompt 174 &rarr; 111 ms,
-          prefill 3-5% faster on one DGX Spark, same output.</p>
+          <p>The Basalt-pack GDN prompt work (conv fold + gdn_pipe) now runs on the RadixArk NVFP4 checkpoint too: GDN time per 8K prompt 174 to 111 ms, prefill 3-5% faster on one DGX Spark, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-hc-down-stages-main.html">
           <p class="post-meta"><time datetime="2026-12-15T11:16Z">2026-12-15 11:16 UTC</time></p>
           <h3>Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces</h3>
-          <p>The hyper-connection down GEMM of prompt steps (--hc-bf16) fetches each token's streams 128 bytes at a
-          time: same bits, 0.83x GEMM time, +0.5-1.7% prefill on one DGX Spark.</p>
+          <p>The hyper-connection down matmul of prompt steps fetches each token's streams 128 bytes at a time instead of 64 on main too: same bits, 0.83x GEMM time, +0.5-1.7% prefill of the RadixArk checkpoint on one DGX Spark.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-v100-q8-verify-mmq.html">
           <p class="post-meta"><time datetime="2026-12-15T09:56Z">2026-12-15 09:56 UTC</time></p>
           <h3>Qwen4-35B-A3B on two V100s: wider verify steps without the fixup launch</h3>
-          <p>The narrow Q8_0 projections of 9-16-token verify steps on Legion's MMQ op on a V100 too: ggml's bits,
-          2.2 ms less a step, 4 users 4% faster, same output.</p>
+          <p>Verify steps of 9-16 tokens run the narrow Q8_0 projections on Legion's MMQ op on a V100 too: ggml's bits, 2.2 ms less a step, 4 users 4% faster, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-gemma-meta-norms.html">
           <p class="post-meta"><time datetime="2026-12-15T07:56Z">2026-12-15 07:56 UTC</time></p>
           <h3>Gemma 4 31B on two V100s: one kernel per norm pair</h3>
-          <p>Gemma 4 31B's pre-norms ride along in the post-norm kernel on the tensor-parallel device: three ggml
-          launches become one, one user 2.4% faster again, same output.</p>
+          <p>The pre-norms of Gemma 4 31B's decode steps now ride along in the post-norm kernel on the tensor-parallel device: three ggml launches become one, one user 2.4% faster again, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-v100-mixer-4-8-rows.html">
           <p class="post-meta"><time datetime="2026-12-15T05:16Z">2026-12-15 05:16 UTC</time></p>
           <h3>V100 verify steps of 4-8 rows: the mixer kernels take them too</h3>
-          <p>Qwen4-35B-A3B on two V100s: a 4-token verify step 17.9 &rarr; 16.4 ms, --spec-k 3 one user 6-7%
-          faster, same output.</p>
+          <p>On two V100s, Qwen4-35B-A3B verify steps of 4-8 tokens run the hyper-connection mixers on Legion kernels: a 4-token step 17.9 to 16.4 ms, --spec-k 3 one user 6-7% faster, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-15-gemma-meta-ops.html">
           <p class="post-meta"><time datetime="2026-12-15T03:16Z">2026-12-15 03:16 UTC</time></p>
           <h3>Gemma 4 31B on two V100s: the small kernels spread out</h3>
-          <p>The greedy pick and the post-norms of Gemma 4 31B's decode steps as Legion kernels on the tensor-parallel
-          device: argmax 50-90 &rarr; 7-10 us, one user 3% faster, same output.</p>
+          <p>The greedy pick and the post-norms of Gemma 4 31B's decode steps now run as Legion kernels on the tensor-parallel device: argmax 50-90 us to 7-10 us, the norms 7.4 to 3.3 us, one user 3% faster, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-qsa-indexer-rows.html">
           <p class="post-meta"><time datetime="2026-12-15T00:56Z">2026-12-15 00:56 UTC</time></p>
           <h3>Qwen4-35B-A3B: the indexer stops writing its scores</h3>
-          <p>Rows whose candidates hold their top 512 are no longer written, and the select gets liveness from the
-          candidates: same bits, indexer + select 9% faster per call at 123K, +0.5% prefill on one DGX Spark.</p>
+          <p>When the scores kernel's candidates hold a row's top 512, Legion no longer writes that row's scores (about half a gigabyte per 4K chunk at 123K), and the select gets liveness from the candidates: same bits, indexer + select 9% faster per call at 123K, +0.5% prefill.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-qsa-indexer-exact-faster.html">
           <p class="post-meta"><time datetime="2026-12-14T22:56Z">2026-12-14 22:56 UTC</time></p>
           <h3>Qwen4-35B-A3B: a faster exact indexer, +3.9% prefill at 123K</h3>
-          <p>The QSA indexer's exact scores read half as much shared memory, and its top-k reads candidates the scores
-          kernel keeps instead of every score: same bits, +3.9% prefill at 123K on one DGX Spark.</p>
+          <p>The QSA indexer's exact scores read half as much shared memory per product, and its top 512 now comes from candidates the scores kernel keeps instead of a second pass over every score: same bits, +3.9% prefill at 123K on one DGX Spark.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-union-prompt-attention.html">
           <p class="post-meta"><time datetime="2026-12-14T20:36Z">2026-12-14 20:36 UTC</time></p>
           <h3>Sparse prompt attention over 8 tokens at once</h3>
-          <p>--qsa-attn-half union: 8 neighbouring tokens read the union of their selected keys once (Basalt's
-          union_attn idea). 8K prefill 3-5% faster on a DGX Spark, KL at the step-size noise floor.</p>
+          <p>--qsa-attn-half union: 8 neighbouring tokens read the union of their selected keys once. 8K prefill 3-5% faster on a DGX Spark, KL at the step-size noise floor.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-w4a4-4k-warmup.html">
           <p class="post-meta"><time datetime="2026-12-14T16:36Z">2026-12-14 16:36 UTC</time></p>
           <h3>The first 8K prompt after start, 55 ms sooner with --nvfp4-a4</h3>
-          <p>With the W4A4 prompt kernels on, the startup warmup now runs one 4K step too: the first 8K prompt after
-          start 3% sooner on a DGX Spark, same output.</p>
+          <p>With the W4A4 prompt kernels on, the server now warms one 4,096-token step before it takes requests: the first 8K prompt after start 3% sooner on a DGX Spark, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-prompt-logprobs.html">
           <p class="post-meta"><time datetime="2026-12-14T12:36Z">2026-12-14 12:36 UTC</time></p>
           <h3>Prompt log probabilities: perplexity and KL from the serving path</h3>
-          <p>/v1/completions can score a prompt's own tokens. Over 22,016 positions, the Basalt pack's per-group int8
-          activation scales cut KL by 23%, while perplexity stays the same for every setting.</p>
+          <p>/v1/completions can now score a prompt's own tokens, so quantization and kernel changes get a perplexity and per-position KL check over thousands of positions.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-mtp-draft-vocab-list.html">
           <p class="post-meta"><time datetime="2026-12-14T10:56Z">2026-12-14 10:56 UTC</time></p>
           <h3>MTP drafts over a 24,000-token list</h3>
-          <p>Basalt's draft vocabulary for the Qwen4 MTP head: a draft pass 2.0 &rarr; 0.8 ms on a DGX Spark, one
-          user 6-8% faster.</p>
+          <p>--spec-draft-vocab-list builtin: the Qwen4 MTP head scores Basalt's 24,000-token draft vocabulary instead of all 248,320 rows, and one user gets 6-8% faster on a DGX Spark.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-ring-vram-by-ring.html">
           <p class="post-meta"><time datetime="2026-12-14T04:06Z">2026-12-14 04:06 UTC</time></p>
           <h3>Gemma 4 31B at 16 sequences: the first rings stay in VRAM</h3>
-          <p>On two V100s, a spilled decode state now gives its VRAM to the rings the first users hold: 1 and 4 users
-          decode 5% faster, same output.</p>
+          <p>On two V100s with 16 sequences, a spilled decode state now gives its VRAM to the rings the first users hold: 1 and 4 users +5%, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-14-basalt-packs.html">
           <p class="post-meta"><time datetime="2026-12-14T01:13Z">2026-12-14 01:13 UTC</time></p>
           <h3>Legion reads Basalt's packs</h3>
-          <p>Basalt's single-file .basalt pack of Qwen4-35B-A3B loads as stored: 56 tok/s for one user on a DGX Spark,
-          47% above the NVFP4 safetensors.</p>
+          <p>Legion now loads Basalt's single-file .basalt pack of Qwen4-35B-A3B as stored: 56 tok/s for one user on a DGX Spark, 47% above the NVFP4 safetensors.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-13-mtp-depth-measured.html">
           <p class="post-meta"><time datetime="2026-12-13T09:16Z">2026-12-13 09:16 UTC</time></p>
           <h3>MTP drafting that prices each depth from what it measures</h3>
-          <p>Adaptive MTP depth now prices each depth from measured tokens and step times: up to +7% at 4 users on a
-          DGX Spark and on two V100s, one user the same or a bit faster.</p>
+          <p>Adaptive MTP depth now picks how far to draft from each user's own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-13-gemma-setup-behind-prompt.html">
           <p class="post-meta"><time datetime="2026-12-13T06:36Z">2026-12-13 06:36 UTC</time></p>
           <h3>Gemma 4 31B: graph setup hidden behind the prompt</h3>
-          <p>On two V100s, the ~45 ms of per-request graph setup now runs while the prompt computes: short replies
-          +5-14%, chats +1%, byte-identical output.</p>
+          <p>On two V100s, the ~45 ms of per-request graph setup now runs while the prompt computes: short replies +5-14%, same output.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-12-spark-long-prompt-prefill.html">
           <p class="post-meta"><time datetime="2026-12-12T19:16Z">2026-12-12 19:16 UTC</time></p>
           <h3>Bigger prompt steps on a Spark, same output</h3>
-          <p>Qwen4-35B-A3B on one DGX Spark now prefills a long prompt in 16K steps with byte-identical output: +2.9% at
-          32K and +2.8% at 123K, with short prompts and decode unchanged.</p>
+          <p>Qwen4-35B-A3B on one DGX Spark now prefills a long prompt in 16K steps that give byte-identical output to 4K steps: +2.9% at 32K, +2.8% at 123K, nothing slower.</p>
         </a>
       </li>
       <li>
         <a class="card" href="2026-12-12-one-night-of-gains.html">
           <p class="post-meta"><time datetime="2026-12-12T17:56Z">2026-12-12 17:56 UTC</time></p>
           <h3>A night of gains: 38 &rarr; 62 tok/s for one user on one Spark</h3>
-          <p>FP8 copies of the output head and the hyper-connection mixers, a fast opt-in set for Qwen4-35B-A3B NVFP4,
-          grouped expert matmuls for short prompts on the V100, cheaper draft-depth switches for Gemma 4 31B, and the
-          RTX 4090 at 176-224 tok/s.</p>
+          <p>FP8 copies for NVFP4 checkpoints, a fast opt-in set for Qwen4-35B-A3B on a DGX Spark, grouped expert matmuls on the V100, Gemma 4 31B MTP on the AC922 and the RTX 4090 at full speed.</p>
         </a>
       </li>
     </ul>
