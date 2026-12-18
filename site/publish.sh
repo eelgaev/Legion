@@ -49,6 +49,8 @@ stage() { # stage <dir>: the published tree
         while read -r f; do mkdir -p "$dir/$(dirname "$f")"; cp "$site/$f" "$dir/$f"; done
     # The Models page's benchmark tables come from the README's at publish time.
     python3 "$site/tools/readme_tables.py" "$from_main/README.md" "$site/models.html" > "$dir/models.html"
+    # Both post lists (blog/index.html, index.html) from the posts' <h1>, <time> and meta description.
+    python3 "$site/tools/post_list.py" "$dir"
     # The home page's contributors strip, from the GitHub API (keeps only its Contribute link if that fails).
     python3 "$site/tools/contributors.py" "$dir/index.html" || true
     cp "$from_main/docs/legion.png" "$dir/assets/legion.png"

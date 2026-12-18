@@ -63,8 +63,10 @@ branch > `gh-pages`, `/ (root)`**. The site is then at `https://eelgaev.github.i
 
 1. Copy `blog/_template.html` to `blog/YYYY-MM-DD-slug.html` and write it. Charts are before/after bars: each bar's
    `width` is its value over the chart's largest value.
-2. Add it at the top of the list in `blog/index.html`, and in "From the blog" on `index.html`.
-3. Date and time: every post (and its two list entries) carries `<time datetime="YYYY-MM-DDTHH:MMZ">YYYY-MM-DD HH:MM UTC</time>`
+2. The title names the exact model and quant (e.g. "Qwen4-35B-A3B Q5_K_M: ..."). Both post lists (`blog/index.html`
+   and "From the blog" on `index.html`) are generated from each post's `<h1>`, `<time>` and `<meta name="description">`
+   by `tools/post_list.py`, which `publish.sh` runs; run `python3 tools/post_list.py .` to update the source pages too.
+3. Date and time: every post carries `<time datetime="YYYY-MM-DDTHH:MMZ">YYYY-MM-DD HH:MM UTC</time>`
    in UTC, the time the post's pull request merges. `assets/local-time.js` shows it in the reader's own time zone;
    without JavaScript the UTC text stays.
 4. Link the pull request(s) the post is about, like `<a href="https://github.com/eelgaev/Legion/pull/1">#1</a>`.
