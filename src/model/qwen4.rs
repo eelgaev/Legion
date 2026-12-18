@@ -1114,6 +1114,34 @@ impl Model {
                 && shared_q8::on()
                 && mmq_preq::fits(w("down")?, n)
                 && hc_chain::rms_mul_mmq_fits(x, w("norm")?, on_gpu);
+            // And where the up-mix op takes the up matmul and the gated mix (#526) and MMQ the
+            // inject too: the norm writes each stream's scale in place of `xn` and the up-mix
+            // rebuilds `xn` from the streams as `(x · scale) · gamma`, the norm's own two
+            // rounded multiplies, so the same bits; the blocks are freed after the inject
+            // matmul and only the scales (16 bytes a token) wait for the up-mix, not `xn`
+            // (32 KB a token at 4 x 2048 streams) (#1375). `--hc-xn-written` keeps `xn`.
+            let k = e * hc.n;
+            if mmq_norm
+                && fused
+                && hc_up_mix::rebuild()
+                && w("down")?.ne()[0] == k
+                && hc_up_mix::fits_up(w("up")?, n, hc.n)
+                && hc_chain::rms_mul_mmq_scales_fits(x, w("norm")?, on_gpu)
+                && (!inject || w("inject")?.ne()[0] == k && mmq_preq::fits(w("inject")?, n))
+            {
+                let (blocks, scales) = hc_chain::rms_mul_mmq_scales(ctx, x, w("norm")?, hp.rms_eps);
+                let lo = mmq_preq::mul_mat_cols(ctx, w("down")?, blocks, n);
+                let inj = if inject {
+                    Some(mmq_preq::mul_mat_cols(ctx, w("inject")?, blocks, n))
+                } else {
+                    None
+                };
+                let (up, scale) = (w("up")?, 1.0 / hc.n as f32);
+                let lo = hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(up));
+                let mixed =
+                    hc_up_mix::up_mix_rebuilt(ctx, up, lo, x, scales, w("norm")?, hc.n, scale);
+                return Ok((mixed, inj));
+            }
             let mut xq = None;
             // On a GPU one Legion op, ggml's bits (#836); for those matvecs it also writes the
             // normed streams' Q8_1 blocks they read (no quantize launch of their own).
