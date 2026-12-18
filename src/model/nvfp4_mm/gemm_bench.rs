@@ -753,3 +753,151 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     }
     Ok(rows)
 }
+
+/// One layer's routed experts (the fused gate/up/SwiGLU, then the down GEMM on its output) at
+/// `n_tok` tokens, in a graph of its own: its input, routing and graph.
+fn build_layer<'a>(
+    ctx: &'a Context,
+    [wg, wu, wd, sg, su, sd]: [Tensor<'a>; 6],
+    cfg: &Config,
+    n_tok: usize,
+) -> (Tensor<'a>, Tensor<'a>, Graph<'a>) {
+    let (k, n_used) = (cfg.k as i64, cfg.n_used as i64);
+    let x = ctx
+        .new_tensor(types::BF16, &[k, 1, n_tok as i64])
+        .as_input();
+    let ids = ctx
+        .new_tensor(types::I32, &[n_used, n_tok as i64])
+        .as_input();
+    let mut graph = ctx.new_graph(64);
+    let h = swiglu_id(ctx, wg, wu, x, ids, Some(sg), Some(su));
+    let y = mul_mat_id(ctx, wd, h, ids, Some(sd)).as_output();
+    graph.expand(y);
+    (x, ids, graph)
+}
+
+/// [`overlap`]'s times (seconds, best round) for `layers` layers.
+#[derive(Clone, Debug)]
+pub struct OverlapRow {
+    pub big: usize,
+    pub small: usize,
+    pub layers: usize,
+    /// The big chunk's layers alone, one after another.
+    pub t_big: f64,
+    /// The small chunk's layers alone.
+    pub t_small: f64,
+    /// Big then small on one stream (today's two steps).
+    pub t_serial: f64,
+    /// The small chunk's layer `l` on a second stream once the big chunk's layer `l` is done
+    /// (an event per layer).
+    pub t_chained: f64,
+    /// Both streams with no events (the bound).
+    pub t_free: f64,
+}
+
+/// #1375 tail-step probe: a prompt's big chunk and its short tail (e.g. 8,192 + 61 tokens),
+/// the routed experts of `cfg.layers` layers each, run one after another on one stream and
+/// with the tail on a second stream behind the big chunk layer by layer. The default kernels
+/// (the GEMM for the big chunk, the grouped mv for the tail), random routings from all
+/// experts. What the tail costs once it overlaps.
+pub fn overlap(
+    gpu: &mut Backend,
+    cfg: &Config,
+    big: usize,
+    small: usize,
+) -> Result<OverlapRow, String> {
+    force(None);
+    let (k, m, n_expert) = (cfg.k, cfg.m, cfg.n_expert);
+    let blocks = |k: usize, m: usize| k / 64 * 36 * m;
+    let weights_ctx = Context::new(8, 0);
+    let shape = |a: usize, b: usize| [a as i64, b as i64, n_expert as i64];
+    let wg = weights_ctx.new_tensor(types::NVFP4, &shape(k, m));
+    let wu = weights_ctx.new_tensor(types::NVFP4, &shape(k, m));
+    let wd = weights_ctx.new_tensor(types::NVFP4, &shape(m, k));
+    let sg = weights_ctx.new_tensor(types::F32, &[n_expert as i64]);
+    let su = weights_ctx.new_tensor(types::F32, &[n_expert as i64]);
+    let sd = weights_ctx.new_tensor(types::F32, &[n_expert as i64]);
+    weights_ctx
+        .alloc_tensors(gpu.buffer_type())
+        .map_err(|e| e.to_string())?;
+    for (i, w) in [wg, wu, wd].into_iter().enumerate() {
+        w.set_bytes(&weights(blocks(k, m) * n_expert, 3 + i as u64));
+    }
+    for (i, s) in [sg, su, sd].into_iter().enumerate() {
+        let mut rng = Rng(17 + i as u64);
+        let v: Vec<f32> = (0..n_expert)
+            .map(|_| 0.002 + (rng.next() % 1000) as f32 * 1e-5)
+            .collect();
+        s.set_f32(&v);
+    }
+    let w = [wg, wu, wd, sg, su, sd];
+    let mut side = gpu.sibling().map_err(|e| e.to_string())?;
+    let layers = cfg.layers;
+    let ctxs: Vec<Context> = (0..2 * layers).map(|_| Context::new(64, 64)).collect();
+    let mut graphs = Vec::new();
+    for (i, ctx) in ctxs.iter().enumerate() {
+        let n_tok = if i < layers { big } else { small };
+        let (x, ids, graph) = build_layer(ctx, w, cfg, n_tok);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .map_err(|e| e.to_string())?;
+        let mut rng = Rng(5 + i as u64);
+        let xs: Vec<u8> = (0..x.nbytes() / 2)
+            .flat_map(|_| bf16_bits(rng.value()).to_le_bytes())
+            .collect();
+        x.set_bytes(&xs);
+        ids.set_i32(&routing(
+            cfg.n_used,
+            n_tok,
+            n_expert,
+            n_expert,
+            1 + i as u64,
+        ));
+        graphs.push(graph);
+    }
+    let events: Vec<_> = (0..layers)
+        .map(|_| gpu.new_event().ok_or("no events"))
+        .collect::<Result<_, _>>()?;
+    let (bigs, smalls) = graphs.split_at(layers);
+    let e = |r: Result<(), crate::ggml::GgmlError>| r.map_err(|e| e.to_string());
+    let mut best = [f64::MAX; 5];
+    for _ in 0..cfg.rounds + 1 {
+        for (mode, b) in best.iter_mut().enumerate() {
+            let t = std::time::Instant::now();
+            match mode {
+                0 | 1 => {
+                    for g in if mode == 0 { bigs } else { smalls } {
+                        e(gpu.compute_async(g))?;
+                    }
+                }
+                2 => {
+                    for g in bigs.iter().chain(smalls) {
+                        e(gpu.compute_async(g))?;
+                    }
+                }
+                _ => {
+                    for (l, (bg, sm)) in bigs.iter().zip(smalls).enumerate() {
+                        e(gpu.compute_async(bg))?;
+                        if mode == 3 {
+                            gpu.record(&events[l]);
+                            side.wait_event(&events[l]);
+                        }
+                        e(side.compute_async(sm))?;
+                    }
+                }
+            }
+            gpu.synchronize();
+            side.synchronize();
+            *b = b.min(t.elapsed().as_secs_f64());
+        }
+    }
+    Ok(OverlapRow {
+        big,
+        small,
+        layers,
+        t_big: best[0],
+        t_small: best[1],
+        t_serial: best[2],
+        t_chained: best[3],
+        t_free: best[4],
+    })
+}

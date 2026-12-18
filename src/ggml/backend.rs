@@ -816,6 +816,13 @@ impl Backend {
         unsafe { ffi::ggml_backend_event_record(event.0.as_ptr(), self.raw.as_ptr()) }
     }
 
+    /// The work queued on this backend from now on waits for the work before `event`'s last
+    /// [`Self::record`] (on another backend of the same device too); the host does not wait.
+    pub fn wait_event(&mut self, event: &Event) {
+        // SAFETY: a live event and a live backend.
+        unsafe { ffi::ggml_backend_event_wait(self.raw.as_ptr(), event.0.as_ptr()) }
+    }
+
     /// Queues a copy of `src` (in this backend's memory) into `dst` (in `to`'s) after the work
     /// queued on this backend; the work queued on `to` from now on waits for it, the host does
     /// not (CUDA: a peer copy on this backend's stream and an event `to`'s stream waits on).

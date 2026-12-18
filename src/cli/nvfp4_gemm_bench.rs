@@ -57,6 +57,11 @@ pub struct Nvfp4GemmBenchArgs {
     /// Experts per token (random pools); default 10 (Qwen4-35B-A3B: 8).
     #[arg(long)]
     experts_used: Option<usize>,
+    /// #1375 tail-step probe: instead of the variants, each --tokens chunk's layers (--layers)
+    /// with a tail of this many tokens, one after another on one stream and on a second
+    /// stream behind it layer by layer.
+    #[arg(long)]
+    overlap_small: Option<usize>,
 }
 
 pub fn run(args: Nvfp4GemmBenchArgs) -> anyhow::Result<()> {
@@ -100,6 +105,39 @@ pub fn run(args: Nvfp4GemmBenchArgs) -> anyhow::Result<()> {
             r.layers.iter().map(Vec::len).max().unwrap_or(0) / r.n_used,
             r.n_expert
         );
+    }
+    if let Some(small) = args.overlap_small {
+        println!(
+            "{:>6} {:>5} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7}",
+            "big",
+            "small",
+            "layers",
+            "big ms",
+            "small ms",
+            "serial",
+            "chained",
+            "free",
+            "hid ch",
+            "hid fr"
+        );
+        for &big in &cfg.toks {
+            let r = gemm_bench::overlap(&mut gpu, &cfg, big, small).map_err(anyhow::Error::msg)?;
+            let hid = |t: f64| (r.t_serial - t) / r.t_small;
+            println!(
+                "{:>6} {:>5} {:>6} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>7.2} {:>7.2}",
+                r.big,
+                r.small,
+                r.layers,
+                r.t_big * 1e3,
+                r.t_small * 1e3,
+                r.t_serial * 1e3,
+                r.t_chained * 1e3,
+                r.t_free * 1e3,
+                hid(r.t_chained),
+                hid(r.t_free)
+            );
+        }
+        return Ok(());
     }
     let rows = gemm_bench::run(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;
     println!(
