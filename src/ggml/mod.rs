@@ -6,6 +6,7 @@ mod backend;
 pub mod co_init;
 mod context;
 mod external;
+mod graph_oom;
 mod graph_uid;
 pub mod input_audit;
 mod keep;
@@ -36,6 +37,7 @@ pub use backend::{
 };
 #[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
 pub(crate) use context::cuda_device_of;
+pub(crate) use context::kv_rows_mapped;
 pub use context::{
     ComputeAllocator, Context, Graph, KeptGraph, KeptParts, SharedAllocator, Tensor, TensorSlot,
     fresh_plans, mapped_tail_padding, set_fresh_plans,

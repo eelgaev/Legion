@@ -510,10 +510,15 @@ impl Context {
         if slot.is_some() {
             return Err(GgmlError::GraphAlreadyAllocated);
         }
-        let ok = allocator.alloc(graph);
+        make_room(allocator.buft, graph, allocator.buffer_size());
+        let mut ok = allocator.alloc(graph);
         let buffer = allocator.buft.name();
+        if !ok && reclaim_vram(&buffer, graph_buffer_size(allocator.buft, graph)) {
+            ok = allocator.alloc(graph);
+        }
         let buft = allocator.buft;
         *slot = Some(Alloc::Own(allocator));
+        kv_rows_mapped()?;
         if ok {
             Ok(())
         } else {
@@ -543,7 +548,11 @@ impl Context {
         }
         let a = allocator.lock().unwrap_or_else(|e| e.into_inner());
         let before = a.buffer_size();
-        let ok = a.alloc(graph);
+        make_room(a.buft, graph, before);
+        let mut ok = a.alloc(graph);
+        if !ok && reclaim_vram(&a.buft.name(), graph_buffer_size(a.buft, graph)) {
+            ok = a.alloc(graph);
+        }
         // The allocator plans one buffer (id 0) and only reallocates it to grow: a buffer
         // the same size did not move. (Were ggml to grow it by adding a chunk instead, the
         // size would grow too, and the earlier graphs would be dropped needlessly, not kept
@@ -556,6 +565,7 @@ impl Context {
         let buffer = a.buft.name();
         drop(a);
         *slot = Some(Alloc::Shared(allocator.clone()));
+        kv_rows_mapped()?;
         if ok {
             Ok(grew || moved)
         } else {
@@ -2276,12 +2286,17 @@ impl ComputeAllocator {
                             self.out_of_step();
                             ok = self.as_built(raw, unplanned, &built);
                         }
-                    } else if ok && !relaid.holds(raw) {
+                    } else if !(ok && relaid.holds(raw)) {
+                        // Undone where its plan failed too: the graph goes back to its state
+                        // as built, so an allocation tried again (after VRAM is given back,
+                        // `reclaim_vram`) rewrites and checks it afresh.
                         relaid.undo(raw);
                         rewritten = false;
                         forget_plan(unplanned);
                         self.out_of_step();
-                        ok = self.plan(raw, true);
+                        if ok {
+                            ok = self.plan(raw, true);
+                        }
                     }
                 }
             } else if unbacked {
@@ -2534,6 +2549,68 @@ impl ComputeAllocator {
         t.memset(0, t.nbytes(), 0);
         Ok(self)
     }
+}
+
+/// Before `graph`'s compute buffer is allocated in `buft` (an allocator holding `have` bytes
+/// already): where tensor-parallel KV slots share VRAM, the shared VRAM is given back on each
+/// of `buft`'s GPUs that lacks room for it (#1401, `tp_tier_make_room`). A meta buffer cannot
+/// be retried after the failure ([`reclaim_vram`]): ggml-meta aborts when one of its devices
+/// cannot allocate. Without shared VRAM in use nothing is planned or checked.
+fn make_room(buft: BufferType, graph: &Graph<'_>, have: usize) {
+    #[cfg(feature = "cuda")]
+    {
+        use crate::residency::cuda::{tp_tier_lending, tp_tier_make_room};
+        if buft.is_host() || !tp_tier_lending() {
+            return;
+        }
+        let need = graph_buffer_size(buft, graph);
+        // ggml frees the allocator's old buffer before it allocates the bigger one.
+        if need > have
+            && let Err(e) = tp_tier_make_room(gpus_of(&buft.name()).as_deref(), need - have)
+        {
+            tracing::warn!(error = %e, need_mib = need >> 20, "KV slots: could not give shared VRAM back");
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (buft, graph, have);
+    }
+}
+
+/// The CUDA devices `name` (a buffer type's, or its devices' names) names, `None` when it
+/// names none: a give-back stays on the GPUs that need the room (#1401; under `--tp-replicas`
+/// its own replica's).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(super) fn gpus_of(name: &str) -> Option<Vec<usize>> {
+    let gpus = crate::residency::vram_fill::cuda_indices(name);
+    (!gpus.is_empty()).then_some(gpus)
+}
+
+/// After a compute buffer of `bytes` could not be allocated on the GPUs `gpus` names
+/// ([`gpus_of`]): the VRAM that tensor-parallel KV slots share is given back on each, as much
+/// (#1401, `tp_tier_reclaim`; taken again once the engine idles with room). Whether any was,
+/// so the allocation is worth a retry.
+pub(super) fn reclaim_vram(gpus: &str, bytes: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        crate::residency::cuda::tp_tier_reclaim(gpus_of(gpus).as_deref(), bytes.max(1))
+            .is_ok_and(|n| n > 0)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (gpus, bytes);
+        false
+    }
+}
+
+/// An error where a slot's KV rows lost their memory mapping in a move between VRAM and the
+/// host (#1401, `tp_tier_lost`): a graph reading them would fault, so none runs.
+pub(crate) fn kv_rows_mapped() -> Result<(), GgmlError> {
+    #[cfg(feature = "cuda")]
+    if let Some(e) = crate::residency::cuda::tp_tier_lost() {
+        return Err(GgmlError::External(e.to_string()));
+    }
+    Ok(())
 }
 
 /// The compute buffer `graph`'s intermediates need in `buft`, planned by a fresh allocator

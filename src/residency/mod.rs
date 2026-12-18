@@ -44,6 +44,7 @@ pub mod ssd_experts;
 #[cfg(feature = "cuda")]
 pub mod staging;
 pub mod unified;
+pub mod vram_fill;
 
 use std::fmt::Write as _;
 

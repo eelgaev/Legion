@@ -645,6 +645,23 @@ impl Backend {
             .collect()
     }
 
+    /// The names of the devices this backend computes on (a meta backend's, one by one).
+    fn gpu_names(&self) -> String {
+        if !self.is_meta() {
+            return self.device.name();
+        }
+        (0..self.n_devices())
+            .map(|j| {
+                // SAFETY: as in `free_per_gpu`.
+                unsafe {
+                    let b = ffi::ggml_backend_meta_simple_backend(self.raw.as_ptr(), j);
+                    str_of(ffi::ggml_backend_dev_name(ffi::ggml_backend_get_device(b)))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     /// On a discrete GPU (or a meta backend over GPUs): refuses `kept` when its scratch in
     /// ggml-cuda's memory pool cannot fit ([`super::pool_room`]) on any of the GPUs, a meta
     /// backend's scratch split evenly over them (its products split by heads or rows); returns
@@ -659,7 +676,21 @@ impl Backend {
         if cfg!(feature = "cuda") && gpu {
             let n = self.n_devices();
             let (need_dev, held_dev) = (need / n, held / n);
-            for (j, free) in self.free_per_gpu().into_iter().enumerate() {
+            let mut frees = self.free_per_gpu();
+            // #1401: VRAM the tensor-parallel KV slots share is given back before a refusal
+            // (taken again once the engine idles with room).
+            let short = (frees.iter())
+                .map(|&f| super::pool_room::short(need_dev, held_dev, f))
+                .max()
+                .unwrap_or(0);
+            if short > 0 {
+                // Read again whether or not it says it freed any: it may have released some
+                // before it failed.
+                super::context::reclaim_vram(&self.gpu_names(), short);
+                super::context::kv_rows_mapped()?;
+                frees = self.free_per_gpu();
+            }
+            for (j, free) in frees.into_iter().enumerate() {
                 tracing::debug!(
                     device = %self.name(),
                     gpu = j,

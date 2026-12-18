@@ -82,6 +82,12 @@ struct LazySlots {
     chunks: Vec<Vec<Vec<(CUmemGenericAllocationHandle, bool)>>>,
     /// Per tensor: its VRAM chunks no slot holds.
     pool: Vec<Vec<CUmemGenericAllocationHandle>>,
+    /// Per tensor: the most VRAM chunks it was lent, in the pool or held by slots (#1401):
+    /// [`tp_tier_refill`] takes back up to this many after [`tp_tier_reclaim`] gave some up.
+    cap: Vec<usize>,
+    /// Per slot: the shared VRAM chunks the scheduler lent it at its last backing
+    /// ([`tp_tier_back`]; 0 once trimmed), so [`tp_tier_unlent`] sees those the host holds.
+    lent: Vec<usize>,
     /// The shared zeroed pieces: bytes, handle.
     zeros: Vec<(usize, CUmemGenericAllocationHandle)>,
 }
@@ -90,6 +96,22 @@ impl LazySlots {
     /// Tensor `t`'s slot `s`'s VRAM chunks of the pool.
     fn in_vram(&self, t: usize, s: usize) -> usize {
         self.chunks[t][s].iter().filter(|c| c.1).count()
+    }
+
+    /// Tensor `t`'s VRAM chunks: in the pool and held by slots.
+    fn vram_chunks(&self, t: usize) -> usize {
+        self.pool[t].len()
+            + (0..self.chunks[t].len())
+                .map(|s| self.in_vram(t, s))
+                .sum::<usize>()
+    }
+
+    /// Tensor `t`'s most VRAM chunks of use: one per chunk of every slot past its own VRAM rows.
+    fn max_chunks(&self, t: usize) -> usize {
+        let (_, row, vram) = self.tensors[t];
+        let chunk = LAZY_CHUNK_ROWS * row;
+        let per_slot = (self.slot_rows * row).saturating_sub(vram) / chunk.max(1);
+        per_slot * self.chunks[t].len()
     }
 }
 
@@ -244,6 +266,8 @@ unsafe extern "C" fn tier_alloc(
             tensors: Vec::new(),
             chunks: Vec::new(),
             pool: Vec::new(),
+            cap: Vec::new(),
+            lent: Vec::new(),
             zeros: Vec::new(),
         }),
     });
@@ -395,6 +419,10 @@ fn lazy_init(
     l.tensors.push((off, row, vram));
     l.chunks.push(vec![Vec::new(); n_slots]);
     l.pool.push(Vec::with_capacity(ty.lend));
+    l.cap.push(ty.lend);
+    if l.lent.len() < n_slots {
+        l.lent.resize(n_slots, 0);
+    }
     // The VRAM chunks the slots share (#1159), mapped where a slot takes one.
     let prop = alloc_prop(device.0, device.1);
     for _ in 0..ty.lend {
@@ -415,6 +443,38 @@ fn lazy_init(
     Ok(())
 }
 
+/// Zeroes the `bytes` of piece `h` through a short-lived range of its own that `device` may
+/// write, the device synchronized after (the zeros land before any stream reads them).
+fn zero_handle(device: usize, h: CUmemGenericAllocationHandle, bytes: usize) -> Result<(), String> {
+    let mut va: CUdeviceptr = 0;
+    // SAFETY: `h` mapped into a new range to be zeroed, then unmapped; the range freed.
+    unsafe {
+        cu(
+            cuMemAddressReserve(&mut va, bytes, 0, 0, 0),
+            "cuMemAddressReserve(KV tier zeros)",
+        )?;
+        let r = (|| {
+            cu(cuMemMap(va, bytes, 0, h, 0), "cuMemMap(KV tier zeros)")?;
+            let a = access(CU_MEM_LOCATION_TYPE_DEVICE, device as i32);
+            let r = cu(
+                cuMemSetAccess(va, bytes, &a, 1),
+                "cuMemSetAccess(KV tier zeros)",
+            )
+            .and_then(|_| {
+                rt(
+                    cudaMemset(va as *mut c_void, 0, bytes),
+                    "cudaMemset(KV tier zeros)",
+                )
+            })
+            .and_then(|_| rt(cudaDeviceSynchronize(), "cudaDeviceSynchronize"));
+            cuMemUnmap(va, bytes);
+            r
+        })();
+        cuMemAddressFree(va, bytes);
+        r
+    }
+}
+
 impl TierBuffer {
     /// The shared zeroed host piece of `bytes` of a lazy buffer, made (and zeroed) on first use.
     fn zero_piece(&mut self, bytes: usize) -> Result<CUmemGenericAllocationHandle, String> {
@@ -423,45 +483,19 @@ impl TierBuffer {
             return Ok(h);
         }
         let node = l.node;
-        // Zeroed through a short-lived range of its own.
         let prop = host_prop(node);
         let mut h: CUmemGenericAllocationHandle = 0;
-        let mut va: CUdeviceptr = 0;
-        // SAFETY: a new allocation, mapped into a new range to be zeroed, then unmapped.
+        // SAFETY: a new allocation, zeroed below (released if that fails).
         unsafe {
             cu(
                 cuMemCreate(&mut h, bytes, &prop, 0),
                 "cuMemCreate(KV tier zeros)",
             )?;
-            let zeroed = (|| {
-                cu(
-                    cuMemAddressReserve(&mut va, bytes, 0, 0, 0),
-                    "cuMemAddressReserve(KV tier zeros)",
-                )?;
-                let r = (|| {
-                    cu(cuMemMap(va, bytes, 0, h, 0), "cuMemMap(KV tier zeros)")?;
-                    let a = access(CU_MEM_LOCATION_TYPE_DEVICE, self.device as i32);
-                    let r = cu(
-                        cuMemSetAccess(va, bytes, &a, 1),
-                        "cuMemSetAccess(KV tier zeros)",
-                    )
-                    .and_then(|_| {
-                        rt(
-                            cudaMemset(va as *mut c_void, 0, bytes),
-                            "cudaMemset(KV tier zeros)",
-                        )
-                    })
-                    .and_then(|_| rt(cudaDeviceSynchronize(), "cudaDeviceSynchronize"));
-                    cuMemUnmap(va, bytes);
-                    r
-                })();
-                cuMemAddressFree(va, bytes);
-                r
-            })();
-            if let Err(e) = zeroed {
-                cuMemRelease(h);
-                return Err(e);
-            }
+        }
+        if let Err(e) = zero_handle(self.device, h, bytes) {
+            // SAFETY: the piece just made, mapped nowhere.
+            unsafe { cuMemRelease(h) };
+            return Err(e);
         }
         self.lazy
             .as_mut()
@@ -504,6 +538,9 @@ impl TierBuffer {
 /// between the two to match (the lowest host chunks into VRAM, the highest VRAM chunks out),
 /// their rows copied.
 pub fn tp_tier_back(slot: usize, rows: usize, lent: usize) -> Result<(), String> {
+    if let Some(e) = tp_tier_lost() {
+        return Err(e.to_string());
+    }
     let list = LAZY.lock().unwrap();
     for &p in list.iter() {
         // SAFETY: a live lazy buffer: `tier_free` takes it off the list before freeing it, under
@@ -514,6 +551,10 @@ pub fn tp_tier_back(slot: usize, rows: usize, lent: usize) -> Result<(), String>
         };
         let rows = rows.next_multiple_of(LAZY_CHUNK_ROWS).min(l.slot_rows);
         let lent = lent / LAZY_CHUNK_ROWS;
+        if let Some(x) = b.slots().lent.get_mut(slot) {
+            *x = lent;
+        }
+        let l = b.lazy.as_ref().expect("a lazy buffer");
         // Per tensor: the chunks it is to hold past its VRAM rows, and how many in VRAM.
         let mut work = Vec::new();
         for (t, &(_, row, vram)) in l.tensors.iter().enumerate() {
@@ -695,10 +736,16 @@ impl TierBuffer {
             copied?;
             cuMemUnmap(self.va + off as u64, n);
         }
-        self.map_handle(off, n, new).inspect_err(|_| {
+        self.map_handle(off, n, new).inspect_err(|e| {
             // The old rows back in place (a mapping that just worked there); if that fails too
-            // the error already returned stops the engine.
-            let _ = self.map_handle(off, n, old);
+            // the rows there are lost: no step runs any more ([`tp_tier_lost`]).
+            if let Err(again) = self.map_handle(off, n, old) {
+                let _ = LOST.set(format!(
+                    "KV cache rows on GPU {} lost their memory mapping ({e}; {again}): restart \
+                     the server",
+                    self.device
+                ));
+            }
         })
     }
 }
@@ -740,10 +787,430 @@ pub fn tp_tier_lend(more: usize) -> usize {
         for (bi, t, h) in made {
             // SAFETY: as in `tp_tier_back`.
             let b = unsafe { &mut *(list[bi] as *mut TierBuffer) };
-            b.slots().pool[t].push(h);
+            let l = b.slots();
+            l.pool[t].push(h);
+            l.cap[t] = l.cap[t].max(l.vram_chunks(t));
         }
     }
     more
+}
+
+/// Set where a chunk move could map neither the new piece nor the old one back: a slot's rows
+/// there are unmapped, and a step reading them would fault (#1401).
+static LOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Why no step may run any more: a slot's KV rows lost their mapping in a chunk move (a
+/// reclaim's or a slot's backing). `None` while every mapping holds.
+pub fn tp_tier_lost() -> Option<&'static str> {
+    LOST.get().map(String::as_str)
+}
+
+/// Sets what [`tp_tier_refill`] keeps free on each GPU where the load did not fill the GPUs
+/// ([`tp_tier_fill`] sets it otherwise): the fixed margins it kept free (#1401).
+pub fn tp_tier_keep(keep: usize) {
+    FILL_KEEP.store(keep, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Of the `lend` shared VRAM chunks the scheduler counts (#1159), those the host tier holds
+/// instead or will ([`crate::residency::vram_fill::Unlent`], the most of one tensor, per
+/// slot): the slots' chunks a give-back ([`tp_tier_reclaim`]) moved to the host and no backing
+/// moved back yet (a refill may have made the pool whole again meanwhile), and the chunks a
+/// tensor's pool lacks (given back, or a fill that left the tensor short). Nothing, without a
+/// lock, until a give-back or an uneven fill; always nothing with the give-back off
+/// ([`tp_tier_give_back_off`]). The scheduler counts them against the host tier.
+pub fn tp_tier_unlent(lend: usize) -> crate::residency::vram_fill::Unlent {
+    use crate::residency::vram_fill::{Unlent, unlent_chunks};
+    use std::sync::atomic::Ordering;
+    let mut out = Unlent::default();
+    if !OWED.load(Ordering::Relaxed) || GIVE_BACK_OFF.load(Ordering::Relaxed) {
+        return out;
+    }
+    let list = LAZY.lock().unwrap();
+    for l in list.iter().filter_map(|&p| lazy_buffer(p).lazy.as_ref()) {
+        for t in 0..l.tensors.len() {
+            let slots: Vec<(usize, usize)> = (0..l.chunks[t].len())
+                .map(|s| {
+                    let lent = l.lent.get(s).copied().unwrap_or(0);
+                    (lent.min(l.chunks[t][s].len()), l.in_vram(t, s))
+                })
+                .collect();
+            out.merge(&unlent_chunks(lend, l.vram_chunks(t), &slots));
+        }
+    }
+    out
+}
+
+/// Set once a give-back ([`tp_tier_reclaim`]) or a fill left some tensor short of the shared
+/// VRAM the scheduler counts: [`tp_tier_unlent`] looks from then on.
+static OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set under `--tp-replicas` ([`tp_tier_give_back_off`]).
+static GIVE_BACK_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the give-back and its refill off for the process (#1401): `--tp-replicas` runs several
+/// engines over one process-wide slot tier, which neither a give-back's refill nor its
+/// scheduler debt tells apart, so the replicas keep the fixed margins (as before #1401):
+/// [`tp_tier_lending`] says no, [`tp_tier_reclaim`] gives nothing back, [`tp_tier_unlent`]
+/// owes nothing.
+pub fn tp_tier_give_back_off() {
+    GIVE_BACK_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`tp_tier_fill`] and [`tp_tier_refill`] keep free on each GPU (#1401).
+static FILL_KEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Whether [`tp_tier_reclaim`] gave up chunks that [`tp_tier_refill`] has not taken back yet.
+static RECLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// One GPU's part of a `tp_tier_fill`.
+use crate::residency::vram_fill::GpuFill as TierFill;
+
+/// The lazy buffer at `p` (an entry of [`LAZY`], the lock held).
+fn lazy_buffer<'a>(p: usize) -> &'a mut TierBuffer {
+    // SAFETY: as in `tp_tier_back`: a live lazy buffer while the caller holds the list's lock.
+    unsafe { &mut *(p as *mut TierBuffer) }
+}
+
+/// The GPUs of the lazy buffers in `list`, ascending.
+fn lazy_devices(list: &[usize]) -> Vec<usize> {
+    let mut d: Vec<usize> = (list.iter())
+        .map(|&p| lazy_buffer(p))
+        .filter(|b| b.lazy.is_some())
+        .map(|b| b.device)
+        .collect();
+    d.sort_unstable();
+    d.dedup();
+    d
+}
+
+/// Every tensor of `device`'s lazy buffers in `list`: its buffer's entry, its index and the
+/// bytes of one of its chunks.
+fn device_tensors(list: &[usize], device: usize) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for &p in list {
+        let b = lazy_buffer(p);
+        if b.device != device {
+            continue;
+        }
+        let Some(l) = b.lazy.as_ref() else {
+            continue;
+        };
+        for (t, &(_, row, _)) in l.tensors.iter().enumerate() {
+            out.push((p, t, LAZY_CHUNK_ROWS * row));
+        }
+    }
+    out
+}
+
+/// Lends each GPU's free VRAM past `keep` (of the GPU, its free bytes and the shared VRAM
+/// given back on it and not taken back) to the slots' shared pools, in whole chunks
+/// ([`crate::residency::vram_fill::plan_fill`]): up to each tensor's `cap` (`bounded`, a
+/// refill) or every chunk the slots could hold. The fills per GPU and the most chunks one
+/// tensor took.
+fn fill(
+    list: &[usize],
+    keep: impl Fn(usize, usize, usize) -> usize,
+    bounded: bool,
+) -> (Vec<TierFill>, usize) {
+    use crate::residency::vram_fill;
+    let mut out = Vec::new();
+    let mut most_taken = 0;
+    for device in lazy_devices(list) {
+        let Ok(free) = raw_free_vram(device) else {
+            continue;
+        };
+        let ts = device_tensors(list, device);
+        let chunk: Vec<usize> = ts.iter().map(|x| x.2).collect();
+        let most: Vec<usize> = (ts.iter())
+            .map(|&(p, t, _)| {
+                let l = lazy_buffer(p).slots();
+                let top = if bounded { l.cap[t] } else { l.max_chunks(t) };
+                top.saturating_sub(l.vram_chunks(t))
+            })
+            .collect();
+        let given_back: usize = (ts.iter())
+            .map(|&(p, t, c)| {
+                let l = lazy_buffer(p).slots();
+                l.cap[t].saturating_sub(l.vram_chunks(t)) * c
+            })
+            .sum();
+        let room = vram_fill::room(free, keep(device, free, given_back));
+        let plan = vram_fill::plan_fill(room, &chunk, &most);
+        // In the plan's rounds, so a refusal of the driver leaves the tensors alike.
+        let mut taken = vec![0usize; ts.len()];
+        let mut added = 0;
+        'rounds: loop {
+            let mut any = false;
+            for (i, &(p, t, c)) in ts.iter().enumerate() {
+                if taken[i] >= plan[i] {
+                    continue;
+                }
+                let Ok(h) = new_piece(c, (CU_MEM_LOCATION_TYPE_DEVICE, device as i32)) else {
+                    break 'rounds;
+                };
+                let l = lazy_buffer(p).slots();
+                l.pool[t].push(h);
+                l.cap[t] = l.cap[t].max(l.vram_chunks(t));
+                taken[i] += 1;
+                added += c;
+                any = true;
+            }
+            if !any {
+                break;
+            }
+        }
+        most_taken = most_taken.max(taken.iter().copied().max().unwrap_or(0));
+        out.push(TierFill {
+            device,
+            free_before: free,
+            added,
+            free_after: raw_free_vram(device).unwrap_or(0),
+        });
+    }
+    (out, most_taken)
+}
+
+/// Lends every GPU's free VRAM but `keep` bytes to the slots' shared pools (#1401), after the
+/// load ran its biggest steps: the fills per GPU and the most chunks one tensor took (the
+/// shared VRAM's growth, in chunks). `keep` stays what [`tp_tier_refill`] keeps.
+pub fn tp_tier_fill(keep: usize) -> (Vec<TierFill>, usize) {
+    let list = LAZY.lock().unwrap();
+    FILL_KEEP.store(keep, std::sync::atomic::Ordering::Relaxed);
+    let filled = fill(&list, |_, _, _| keep, false);
+    // A tensor that took fewer chunks than the most one took serves the difference from the
+    // host tier: [`tp_tier_unlent`] counts it.
+    let vram = (list.iter())
+        .filter_map(|&p| lazy_buffer(p).lazy.as_ref())
+        .flat_map(|l| (0..l.tensors.len()).map(|t| l.vram_chunks(t)));
+    let (least, most) = vram.fold((usize::MAX, 0), |(a, b), v| (a.min(v), b.max(v)));
+    if least < most {
+        OWED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    filled
+}
+
+/// Per GPU: the steps' room the load measured (what the fake steps' dropped graphs freed past
+/// the fill) and the free bytes then (#1401, [`tp_tier_idle`]). Empty where the load kept the
+/// fixed margins.
+static IDLE: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Notes each filled GPU's free memory once the load dropped the fake steps' graphs (#1401):
+/// what they freed past `fills`' free bytes after the fill is the room the real steps build
+/// their buffers and CUDA graphs in, which [`tp_tier_refill`] leaves them.
+pub fn tp_tier_idle(fills: &[TierFill]) {
+    let idle = (fills.iter())
+        .filter_map(|f| {
+            let free = raw_free_vram(f.device).ok()?;
+            Some((f.device, free.saturating_sub(f.free_after), free))
+        })
+        .collect();
+    *IDLE.lock().unwrap() = idle;
+}
+
+/// Takes back the shared VRAM [`tp_tier_reclaim`] gave up, as far as the GPUs have room past
+/// what [`crate::residency::vram_fill::refill_keep`] keeps: [`tp_tier_fill`]'s `keep`, the
+/// steps' measured room they do not hold now ([`tp_tier_idle`]) and at least one give-back's
+/// worth (#1401). The bytes lent. Without a reclaim before, nothing (and no device query).
+pub fn tp_tier_refill() -> usize {
+    use crate::residency::vram_fill;
+    use std::sync::atomic::Ordering;
+    if !RECLAIMED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let idle = IDLE.lock().unwrap().clone();
+    let keep = FILL_KEEP.load(Ordering::Relaxed);
+    let list = LAZY.lock().unwrap();
+    let keep_on = |device: usize, free: usize, given_back: usize| {
+        let (room, at_idle) = (idle.iter())
+            .find(|x| x.0 == device)
+            .map_or((0, 0), |x| (x.1, x.2));
+        vram_fill::refill_keep(keep, room, at_idle, free, given_back)
+    };
+    let (fills, _) = fill(&list, keep_on, true);
+    let whole = list.iter().all(|&p| {
+        lazy_buffer(p)
+            .lazy
+            .as_ref()
+            .is_none_or(|l| (0..l.tensors.len()).all(|t| l.vram_chunks(t) >= l.cap[t]))
+    });
+    if whole {
+        RECLAIMED.store(false, Ordering::Relaxed);
+    }
+    let added = fills.iter().map(|f| f.added).sum();
+    if added > 0 {
+        let free_mib: Vec<usize> = fills.iter().map(|f| f.free_after >> 20).collect();
+        tracing::info!(
+            added_mib = added >> 20,
+            all_back = whole,
+            free_mib = ?free_mib,
+            "KV slots: shared VRAM taken back"
+        );
+    }
+    added
+}
+
+/// Gives back at least `bytes` ([`RECLAIM_MIN`] or more) of the slots' shared VRAM on each GPU
+/// of `devices` (`None`: every GPU of the lazy buffers) for a step that needs more than the
+/// load measured (#1401): every GPU's chunks no slot holds are released first, then, for what
+/// they lack, slots' VRAM chunks move to the host tier (the slot holding the most first, its
+/// highest chunk; their rows copied) and are released. Returns the most bytes freed on one
+/// GPU; an error only where none was freed ([`tp_tier_lost`] tells a lost mapping apart).
+/// [`tp_tier_refill`] takes them back once there is room.
+pub fn tp_tier_reclaim(devices: Option<&[usize]>, bytes: usize) -> Result<usize, String> {
+    use crate::residency::vram_fill;
+    use std::sync::atomic::Ordering;
+    if let Some(e) = tp_tier_lost() {
+        return Err(e.to_string());
+    }
+    if GIVE_BACK_OFF.load(Ordering::Relaxed) {
+        return Ok(0);
+    }
+    let bytes = bytes.max(RECLAIM_MIN);
+    let list = LAZY.lock().unwrap();
+    let mut freed_most = 0;
+    let mut error = None;
+    for dev in lazy_devices(&list) {
+        if devices.is_some_and(|d| !d.contains(&dev)) {
+            continue;
+        }
+        let ts = device_tensors(&list, dev);
+        let chunk: Vec<usize> = ts.iter().map(|x| x.2).collect();
+        let (pooled, held): (Vec<usize>, Vec<usize>) = (ts.iter())
+            .map(|&(p, t, _)| {
+                let l = lazy_buffer(p).slots();
+                (l.pool[t].len(), l.vram_chunks(t) - l.pool[t].len())
+            })
+            .unzip();
+        let (free, moves) = vram_fill::plan_reclaim_pooled_first(bytes, &chunk, &pooled, &held);
+        let mut freed = 0;
+        // A chunk released is marked at once, so an error later still leaves it to the refill.
+        let mut release = |p: usize, t: usize, c: usize| {
+            let Some(h) = lazy_buffer(p).slots().pool[t].pop() else {
+                return false;
+            };
+            // SAFETY: a pool chunk, mapped nowhere.
+            unsafe { cuMemRelease(h) };
+            RECLAIMED.store(true, Ordering::Relaxed);
+            OWED.store(true, Ordering::Relaxed);
+            freed += c;
+            true
+        };
+        for (i, &(p, t, c)) in ts.iter().enumerate() {
+            for _ in 0..free[i] {
+                release(p, t, c);
+            }
+        }
+        let mut synced = false;
+        let moved = (|| {
+            for (i, &(p, t, c)) in ts.iter().enumerate() {
+                for _ in 0..moves[i] {
+                    if !synced {
+                        use_device(dev)?;
+                        // SAFETY: a plain synchronization: nothing may still read the chunks.
+                        rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+                        synced = true;
+                    }
+                    let b = lazy_buffer(p);
+                    let l = b.slots();
+                    let Some(s) = (0..l.chunks[t].len())
+                        .filter(|&s| l.in_vram(t, s) > 0)
+                        .max_by_key(|&s| (l.in_vram(t, s), s))
+                    else {
+                        break;
+                    };
+                    let (n, target) = (l.chunks[t][s].len(), l.in_vram(t, s) - 1);
+                    b.place_chunks(t, s, n, target)?;
+                    if !release(p, t, c) {
+                        break;
+                    }
+                }
+            }
+            if synced {
+                // SAFETY: as in `tp_tier_back`: the copies land before any stream reads the rows.
+                rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+            }
+            Ok::<(), String>(())
+        })();
+        if freed > 0 {
+            tracing::warn!(
+                device = dev,
+                asked_mib = bytes.div_ceil(1 << 20),
+                freed_mib = freed >> 20,
+                moved_to_host = synced,
+                "KV slots: shared VRAM given back for a step that needs more"
+            );
+        }
+        if let Err(e) = moved {
+            tracing::warn!(device = dev, error = %e, "KV slots: could not move shared VRAM to the host tier");
+            error.get_or_insert(e);
+        }
+        freed_most = freed_most.max(freed);
+    }
+    match error {
+        Some(e) if freed_most == 0 => Err(e),
+        _ => Ok(freed_most),
+    }
+}
+
+// The least `tp_tier_reclaim` gives back on a GPU.
+use crate::residency::vram_fill::RECLAIM_MIN;
+
+/// Room kept past a buffer [`tp_tier_make_room`] makes room for: the driver's rounding of
+/// the allocation and small allocations ggml makes beside it.
+const ROOM_SLACK: usize = 32 << 20;
+
+/// Whether the slots' shared VRAM holds chunks on some GPU (#1401): only then can a buffer
+/// find a GPU filled up to the reserve, so only then [`tp_tier_make_room`] is worth asking.
+pub fn tp_tier_lending() -> bool {
+    if GIVE_BACK_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let list = LAZY.lock().unwrap();
+    lazy_devices(&list).into_iter().any(|dev| {
+        (device_tensors(&list, dev).iter())
+            .any(|&(p, t, _)| lazy_buffer(p).slots().vram_chunks(t) > 0)
+    })
+}
+
+/// Before a buffer of `bytes` is allocated on each GPU of `devices` (`None`: every GPU of the
+/// lazy buffers; a meta buffer: ggml-meta aborts when one of its devices cannot allocate, so a
+/// retry after the failure is too late): gives back the slots' shared VRAM
+/// ([`tp_tier_reclaim`]) on each of them with less free than `bytes` and [`ROOM_SLACK`].
+/// Returns the most bytes freed on one GPU.
+pub fn tp_tier_make_room(devices: Option<&[usize]>, bytes: usize) -> Result<usize, String> {
+    let mut on = lazy_devices(&LAZY.lock().unwrap());
+    on.retain(|dev| devices.is_none_or(|d| d.contains(dev)));
+    let want = bytes.saturating_add(ROOM_SLACK);
+    let mut freed_most = 0;
+    for dev in on {
+        let free = super::raw_free_vram(dev)?;
+        if free < want {
+            freed_most = freed_most.max(tp_tier_reclaim(
+                Some(std::slice::from_ref(&dev)),
+                want - free,
+            )?);
+        }
+    }
+    Ok(freed_most)
+}
+
+/// Zeroes the shared zero pieces of every lazy buffer again (#1401): the load's run of its
+/// biggest steps on fake inputs wrote rows past the slots' backed chunks, into them.
+pub fn tp_tier_rezero() -> Result<(), String> {
+    let list = LAZY.lock().unwrap();
+    for &p in list.iter() {
+        let b = lazy_buffer(p);
+        let Some(l) = b.lazy.as_ref() else {
+            continue;
+        };
+        use_device(b.device)?;
+        // SAFETY: a plain synchronization: the steps that wrote them are done.
+        rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+        for &(bytes, h) in &l.zeros {
+            zero_handle(b.device, h, bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// A new allocation of `n` bytes at `location`, mapped nowhere.
@@ -778,6 +1245,9 @@ pub fn tp_tier_trim(slot: usize) -> Result<(), String> {
         use_device(b.device)?;
         // SAFETY: a plain synchronization: nothing may still read the slot's chunks.
         rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+        if let Some(x) = b.slots().lent.get_mut(slot) {
+            *x = 0;
+        }
         for t in 0..b.slots().tensors.len() {
             let va = b.va;
             let l = b.slots();

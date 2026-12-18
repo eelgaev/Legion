@@ -668,6 +668,62 @@ fn tier_lend(_: usize) -> usize {
     0
 }
 
+#[cfg(feature = "cuda")]
+fn tier_fill(keep: usize) -> (Vec<crate::residency::vram_fill::GpuFill>, usize) {
+    crate::residency::cuda::tp_tier_fill(keep)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_fill(_: usize) -> (Vec<crate::residency::vram_fill::GpuFill>, usize) {
+    (Vec::new(), 0)
+}
+
+#[cfg(feature = "cuda")]
+fn tier_refill() -> usize {
+    crate::residency::cuda::tp_tier_refill()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_refill() -> usize {
+    0
+}
+
+#[cfg(feature = "cuda")]
+fn tier_rezero() -> Result<(), String> {
+    crate::residency::cuda::tp_tier_rezero()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_rezero() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn tier_keep(keep: usize) {
+    crate::residency::cuda::tp_tier_keep(keep)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_keep(_: usize) {}
+
+#[cfg(feature = "cuda")]
+fn tier_idle(fills: &[crate::residency::vram_fill::GpuFill]) {
+    crate::residency::cuda::tp_tier_idle(fills)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_idle(_: &[crate::residency::vram_fill::GpuFill]) {}
+
+#[cfg(feature = "cuda")]
+fn tier_unlent(lend: usize) -> crate::residency::vram_fill::Unlent {
+    crate::residency::cuda::tp_tier_unlent(lend)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_unlent(_: usize) -> crate::residency::vram_fill::Unlent {
+    Default::default()
+}
+
 fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlError> {
     if device.memory().0 >= LENT_SCRATCH {
         Ok(())
@@ -2460,6 +2516,75 @@ impl Executor {
         added
     }
 
+    /// Lends every GPU's free VRAM but `keep` bytes to the slots' shared VRAM (#1401), as far
+    /// as the slots can hold it: the fill per GPU. The shared VRAM grows by the most chunks one
+    /// cache tensor took (a tensor a chunk short serves that chunk from the host tier).
+    /// [`Self::refill_kv_slots`] keeps `keep` too.
+    pub fn fill_kv_slots(&mut self, keep: usize) -> Vec<crate::residency::vram_fill::GpuFill> {
+        let chunk = crate::engine::lm::LAZY_CHUNK_BLOCKS;
+        let (fills, taken) = tier_fill(keep);
+        self.kv_slot_lend += crate::residency::vram_fill::lent_blocks(&[taken], chunk);
+        fills
+    }
+
+    /// Takes back the slots' shared VRAM that a step needing more than the load measured made
+    /// them give up (#1401), as far as the GPUs have room: the bytes lent. Nothing (and no
+    /// device query) when none was given up.
+    pub fn refill_kv_slots(&self) -> usize {
+        tier_refill()
+    }
+
+    /// Sets what [`Self::refill_kv_slots`] keeps free on each GPU where the load lent the
+    /// slots' shared VRAM past fixed margins rather than [`Self::fill_kv_slots`] (#1401).
+    pub fn set_kv_slot_refill_keep(&self, keep: usize) {
+        tier_keep(keep)
+    }
+
+    /// The slots' shared VRAM blocks ([`Self::kv_slot_lend`]) the host tier holds instead, or
+    /// will (#1401): chunks a step that needed more VRAM made the slots give up, until
+    /// [`Self::refill_kv_slots`] took them back and the slots' chunks moved to the host are
+    /// backed in VRAM again (per slot), and chunks a tensor's pool lacks after the fill.
+    /// Nothing (no lock taken) until one of those happened.
+    pub fn kv_slot_unlent(&self) -> crate::residency::vram_fill::Unlent {
+        let chunk = crate::engine::lm::LAZY_CHUNK_BLOCKS;
+        tier_unlent(self.kv_slot_lend / chunk).scaled(chunk)
+    }
+
+    /// Runs a step of `parts` on fake inputs (token 0; with sequence slots, every sequence in
+    /// the first slot's blocks), its output dropped (#1401): its compute buffers, ggml-cuda's
+    /// pool and cuBLAS's workspaces take what the step needs for real. It writes K/V rows: only
+    /// for a load whose slots' unbacked rows map shared zeros, which
+    /// [`Self::rezero_kv_slots`] zeroes again after.
+    pub fn run_fake_step(&mut self, parts: &[StepPart]) -> Result<(), ModelError> {
+        self.wait_commit();
+        let blocks = self.fake_blocks(parts);
+        let toks = vec![0u32; parts.iter().map(|p| p.n_tok).max().unwrap_or(0)];
+        let groups = fake_groups(parts, &blocks, &toks);
+        self.step(&groups).map(drop)
+    }
+
+    /// Drops the kept graphs (and the compute buffers of their own) that
+    /// [`Self::run_fake_step`] built (#1401): the steps the server runs build theirs again as
+    /// they come, so the memory the fake steps measured is free for them, not held by graphs
+    /// of shapes few requests reach.
+    pub fn drop_fake_step_graphs(&mut self) {
+        self.wait_commit();
+        self.forget_graphs();
+    }
+
+    /// Notes each GPU's free memory now, the fake steps' graphs dropped after `fills`
+    /// ([`Self::fill_kv_slots`]): the room they freed is the steps' room, which
+    /// [`Self::refill_kv_slots`] leaves them (#1401).
+    pub fn note_kv_slot_idle(&self, fills: &[crate::residency::vram_fill::GpuFill]) {
+        tier_idle(fills)
+    }
+
+    /// Zeroes the shared zeros the slots' unbacked rows map again ([`Self::run_fake_step`]).
+    pub fn rezero_kv_slots(&mut self) -> Result<(), String> {
+        self.wait_commit();
+        tier_rezero()
+    }
+
     /// Backs sequence slot `slot`'s first `tokens` (rounded up to whole chunks) with host
     /// memory where its host tier has none yet ([`Self::set_kv_slot_host_budget`]), or with
     /// the slots' shared VRAM ([`Self::set_kv_slot_lend`]): `lent` tokens of the slot past its
@@ -3453,6 +3578,8 @@ impl Executor {
     /// [`Self::set_pipeline_riders`], the groups before such a chunk run as the first
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
+        // A slot's KV rows that lost their mapping in a move would fault the step (#1401).
+        crate::ggml::kv_rows_mapped()?;
         self.applied.clear();
         // The last draft pass's read-ahead, before this step's fill asks for its rows.
         self.issue_ngram_ahead();

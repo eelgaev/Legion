@@ -11,6 +11,7 @@
 //! the blocks live changes.
 
 use super::LAZY_CHUNK_BLOCKS;
+use crate::residency::vram_fill::Unlent;
 
 /// The blocks backed per slot, against the host's room and the shared VRAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,10 @@ pub(crate) struct SlotBacking {
     lend: usize,
     /// Per slot: its shared VRAM blocks (its first backed blocks past `hbm`).
     lent: Vec<usize>,
+    /// Shared VRAM blocks a step that needed more VRAM made the slots give back and not
+    /// taken back yet (#1401, [`Self::set_unlent`]), per slot holding them on the host:
+    /// served from the host tier meanwhile.
+    unlent: Unlent,
 }
 
 /// What a slot's growth takes: idle slots to give back first, warm slots' shared VRAM moved to
@@ -53,7 +58,15 @@ impl SlotBacking {
             used: 0,
             lend: lend / LAZY_CHUNK_BLOCKS * LAZY_CHUNK_BLOCKS,
             lent: vec![0; slots],
+            unlent: Unlent::default(),
         }
+    }
+
+    /// The shared VRAM blocks given back to the GPUs for a step that needed more (#1401) and
+    /// not taken back yet: slots' blocks counted as shared VRAM ([`Self::backed`]) that the
+    /// host tier holds instead, or will. They count against the host budget until taken back.
+    pub fn set_unlent(&mut self, blocks: Unlent) {
+        self.unlent = blocks;
     }
 
     /// What slot `slot` holding `blocks` blocks needs backed, the idle slots (`idle`, most
@@ -98,10 +111,19 @@ impl SlotBacking {
             .map(|&(w, keep)| self.lent[w as usize] - keep)
             .sum();
         let mut used = (self.used + (to - have) + moved).saturating_sub(lent - mine);
+        // A warm slot's shared blocks the host holds already are among those it moves out
+        // (counted in `used` from then on): they are owed no more.
+        let mut owed = self.unlent.clone();
+        for &(w, keep) in &demote {
+            if let Some(h) = owed.held.get_mut(w as usize) {
+                *h = (*h).saturating_sub(self.lent[w as usize] - keep);
+            }
+        }
+        let budget = self.budget.saturating_sub(owed.total());
         let mut trim = Vec::new();
         // The least recently freed first: the others may soon be taken again.
         for &i in idle {
-            if used <= self.budget {
+            if used <= budget {
                 break;
             }
             let held = self.backed[i as usize] - self.hbm - self.lent[i as usize];
@@ -110,10 +132,9 @@ impl SlotBacking {
                 trim.push(i);
             }
         }
-        if used > self.budget {
+        if used > budget {
             return Err(format!(
-                "the KV host tier backs {} blocks at most, short of slot {slot}'s {to}",
-                self.budget
+                "the KV host tier backs {budget} blocks at most, short of slot {slot}'s {to}"
             ));
         }
         Ok(Some(Backing {
