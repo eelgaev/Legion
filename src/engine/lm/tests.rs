@@ -1026,6 +1026,25 @@ fn glm_skips_its_mtp_layer_when_not_drafting() {
     assert!(unused_mtp_tensors(names, "qwen4exp", 45, false).is_empty());
 }
 
+/// A qwen4exp GGUF's own MTP layer stays unread when `--spec-draft` names the head (#1394).
+#[test]
+fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
+    let names = [
+        "token_embd.weight",
+        "blk.39.ffn_down_exps.weight",
+        "blk.40.nextn.eh_proj.weight",
+        "blk.40.ffn_down_exps.weight",
+        "output.weight",
+    ];
+    assert_eq!(
+        replaced_mtp_tensors(names, "qwen4exp", 40, true),
+        ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"]
+    );
+    // No named head, or another architecture: nothing skipped.
+    assert!(replaced_mtp_tensors(names, "qwen4exp", 40, false).is_empty());
+    assert!(replaced_mtp_tensors(names, "glm5-next", 40, true).is_empty());
+}
+
 /// `--spec mtp` without `--spec-k` drafts with the MTP head: `k` is still 0 when the load
 /// decides which tensors to skip, before it gets its default.
 #[test]

@@ -799,6 +799,30 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
         && spec.token_drafter.is_none()
 }
 
+/// The MTP head `--spec-draft` names for `--spec mtp`: a head GGUF of its own, a Basalt pack's
+/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head. The pack's and the checkpoint's
+/// heads share the target's embeddings and output head, so a newer head revision can draft for
+/// a target shipped with an older one (the RadixArk NVFP4 and AtomicChat GGUF heads of
+/// Qwen4-35B-A3B lose their chain past the third draft; the Basalt pack's, from Qwen's BF16
+/// checkpoint, keeps it).
+pub(crate) fn open_mtp_draft(
+    path: &std::path::Path,
+    cfg: &LmConfig,
+) -> Result<GgufFile, LoadError> {
+    Ok(if path.is_dir() {
+        let hf = crate::hf::OpenOptions {
+            fp8: cfg.hf_fp8,
+            mtp_sparse_head: cfg.mtp_sparse_head,
+            ..Default::default()
+        };
+        crate::hf::open_mtp(path, &hf)?
+    } else if crate::basalt::is_pack(path) {
+        crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
+    } else {
+        GgufFile::open(path)?
+    })
+}
+
 /// The safetensors checkpoint options of a load. Over two nodes with the MTP head drafting
 /// (#560), GLM-5.3-Flash's BF16 MTP experts load as NVFP4 (~10 GiB less on rank 1, so the split
 /// MTP off takes fits with the head): only the drafter reads them, and greedy verify keeps the
@@ -895,6 +919,30 @@ pub(crate) fn unused_mtp_tensors<'a>(
     mtp: bool,
 ) -> Vec<String> {
     if mtp || !matches!(arch, "glm5-next" | crate::model::glm_dsa::ARCH) {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .filter(|n| {
+            n.strip_prefix("blk.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|l| l.parse::<usize>().ok())
+                .is_some_and(|l| l >= n_layer)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The tensors of a qwen4exp GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves
+/// unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
+/// the model's own head would load and the named one would be ignored.
+pub(crate) fn replaced_mtp_tensors<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<String> {
+    if !replaced || arch != "qwen4exp" {
         return Vec::new();
     }
     names
@@ -5268,6 +5316,13 @@ impl LmEngine {
             mtp_layer,
             drafting_mtp,
         ));
+        // A qwen4exp GGUF's own MTP layer when `--spec-draft` names the head that drafts (#1394).
+        skip.extend(replaced_mtp_tensors(
+            gguf.tensors().iter().map(|t| t.name.as_str()),
+            hp_file.arch.name(),
+            hp_file.n_layer,
+            drafting_mtp && cfg.spec.draft.is_some(),
+        ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
         // read ahead) as weights (#591).
         let engram = crate::model::deepseek41::engram::lookup_table(&gguf, &hp_file);
@@ -5709,7 +5764,7 @@ impl LmEngine {
         if mtp && !head_on_peer && !model.has_mtp() {
             // The head's GGUF, else a safetensors checkpoint's own head (`mtp.*`), as shipped.
             let head = match cfg.spec.draft.as_ref() {
-                Some(path) => GgufFile::open(path)?,
+                Some(path) => open_mtp_draft(path, &cfg)?,
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
