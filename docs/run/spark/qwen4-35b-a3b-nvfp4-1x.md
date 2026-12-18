@@ -244,7 +244,10 @@ meanwhile (the same bits; 8K 5,590 -> 5,715 in one session, 32K and 123K within 
 
 ### Prefill against Basalt
 
-The fastest prompt command on the pack (every flag after `--prefix-cache-states 0` is opt-in and moves the output):
+The fastest prompt command on the pack (every flag after `--prefix-cache-states 0` is opt-in; `--nvfp4-a4
+experts`, `--nvfp4-expert-rows-bf16`, `--hc-bf16`, `--qsa-attn-half union`, `--prompt-fold-min 1`,
+`--qsa-scores-f16` and `--legion-router` move the output, while `--nvfp4-a4-expert-stationary`,
+`--nvfp4-a4-gateup-stationary` and `--ngram-ram all` keep the bits of the flags before them):
 
 ```sh
 legion serve \
