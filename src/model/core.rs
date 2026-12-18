@@ -3008,7 +3008,10 @@ impl Model {
         h: Tensor<'a>,
     ) -> Option<(Tensor<'a>, Tensor<'a>)> {
         use crate::model::i8_mm;
-        if i8_mm::debug_unfused("many") || h.ne()[1] > joined::MAX_TOKENS {
+        // Steps of 2-8 tokens only ([`crate::model::i8_mm::takes_shexp_side`]): there `shexp`
+        // makes no joined gate logit for int8 rows (`shexp_i8_gate` needs a GEMM step, more
+        // than 8 tokens), so the logit is `lmm_q`'s, as below.
+        if i8_mm::debug_unfused("many") || h.ne()[1] > i8_mm::GEMV_MAX_N {
             return None;
         }
         let names = [
