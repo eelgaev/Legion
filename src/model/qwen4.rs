@@ -92,7 +92,7 @@ use crate::model::core::pad_rows;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
-    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope,
+    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -1146,6 +1146,28 @@ impl Model {
             {
                 let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
                 return Ok((mixed, Some(inj)));
+            }
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens):
+            // `xn` quantized once for both with ggml's kernel, and ggml's MMQ on those blocks,
+            // which past the L2 runs in column groups (`q8_mmq::mmq_wide`): ggml's bits, one
+            // quantize pass over `xn` less and the down's input read about once (#1375; a
+            // 12,280-token step's 8192-value input is 113 MB quantized, which ggml's order read
+            // once per 128 rows).
+            if shared_q8::input_fits(xn) && mmq_preq::fits(w("down")?, n) {
+                let q = shared_q8::quantize(ctx, xn);
+                let lo = q.mul_mat(ctx, w("down")?);
+                let inj = if inject {
+                    let wi = w("inject")?;
+                    Some(if q.takes(wi) {
+                        q.mul_mat(ctx, wi)
+                    } else {
+                        ctx.mul_mat(wi, xn)
+                    })
+                } else {
+                    None
+                };
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, inj));
             }
             let inject = if inject {
                 // Steps of 9-16 tokens on a V100: ggml's MMQ bits, no fixup launch (#1210).
