@@ -88,12 +88,18 @@ pub(super) fn next_groups<'b>(
 
 /// The step after `groups` with the next chunk's own tokens `ids`, for its n-gram rows to be
 /// gathered while `groups` computes ([`crate::model::core::Model::gather_ple_ahead`], #1402):
-/// `groups` must be one prompt chunk of one sequence (no verify, no images). The gather is held
-/// for exactly the rows it hashed, so a next step that differs only misses it.
-pub(super) fn ple_next_groups<'b>(groups: &[Group<'b>], ids: &'b [u32]) -> Option<Vec<Group<'b>>> {
+/// `groups` must be one prompt chunk of one sequence (no verify, no images) on a stage that
+/// `owns_ple` (holds the per-layer embedding layer: only that stage keeps the n-gram history
+/// the rows are hashed from; a node of a two-node split may not). The gather is held for
+/// exactly the rows it hashed, so a next step that differs only misses it.
+pub(super) fn ple_next_groups<'b>(
+    groups: &[Group<'b>],
+    ids: &'b [u32],
+    owns_ple: bool,
+) -> Option<Vec<Group<'b>>> {
     let [g] = groups else { return None };
     let [s] = &g.seqs[..] else { return None };
-    if g.verify || s.media.is_some() || ids.is_empty() || s.tokens.len() <= 1 {
+    if !owns_ple || g.verify || s.media.is_some() || ids.is_empty() || s.tokens.len() <= 1 {
         return None;
     }
     Some(vec![Group {
