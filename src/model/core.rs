@@ -6555,10 +6555,15 @@ impl Model {
                     }
                     sh
                 }
-                None => ctx.swiglu_split(
-                    self.lmm_q(ctx, il, names[0], h, hq)?,
-                    self.lmm_q(ctx, il, names[1], h, hq)?,
-                ),
+                // A Basalt pack's int8-row gate and up in decode and verify steps: one launch
+                // for both (#1394; as Basalt's shared expert reads them), the values two give.
+                None => match self.lmm_dense_i8(ctx, il, &names, h).as_deref() {
+                    Some(&[gate, up]) => ctx.swiglu_split(gate, up),
+                    _ => ctx.swiglu_split(
+                        self.lmm_q(ctx, il, names[0], h, hq)?,
+                        self.lmm_q(ctx, il, names[1], h, hq)?,
+                    ),
+                },
             },
         };
         let sh = self.lmm(ctx, il, "ffn_down_shexp.weight", sh)?;
