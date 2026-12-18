@@ -1648,7 +1648,8 @@ pub struct LmConfig {
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
     /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
-    /// reasoning is open ([`reasoning_stop`]).
+    /// reasoning is open ([`reasoning_stop`]). Off in [`LmConfig::new`] (`legion run` has no
+    /// opt-out); `legion serve` sets it on unless `--no-stop-on-reasoning-close` is given.
     pub stop_on_reasoning_close: bool,
     /// `--deterministic`'s admission in waves ([`waves`]): an idle engine gathers requests
     /// until none arrived for this long, admits them in a fixed order, and holds later ones
