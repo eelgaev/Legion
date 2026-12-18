@@ -402,6 +402,7 @@
 
     & h3 { margin: 0 0 2px; }
     & .note { margin: 0 0 12px; font-size: 0.86rem; color: var(--muted); }
+    & .bars + .note { margin-top: 16px; } /* Hardware line: room below the last bar */
   }
 
   .legend {
