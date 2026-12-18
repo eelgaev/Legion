@@ -137,11 +137,59 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-18-q5-prefill-tiles.html">
+          <p class="post-meta"><time datetime="2026-12-18T21:31Z">2026-12-18 21:31 UTC</time></p>
+          <h3>Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill, same output</h3>
+          <p>On a DGX Spark, Qwen4-35B-A3B Q5_K_M prefills 16K and 32K prompts 6-8% faster by running ggml's Q8_0 tiles
+          in an L2-friendly grouped order. The output stays the same bit for bit.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="blog/2026-12-18-glm-v100-decode.html">
+          <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time></p>
+          <h3>GLM's output head on V100: from 470 to 805 GB/s</h3>
+          <p>Five stacked V100 changes take GLM-5.3-Flash NVFP4 decode on an AC922 from 67.9 to 179.7 tok/s for one user
+          and from 19.0 to 107.3 tok/s per user at 4 users, with the same output bits. The last one moves the output head from 470 to 805 GB/s.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="blog/2026-12-18-basalt-pack.html">
+          <p class="post-meta"><time datetime="2026-12-18T10:12Z">2026-12-18 10:12 UTC</time></p>
+          <h3>Legion beats Basalt on Basalt's own Qwen4 pack</h3>
+          <p>On one DGX Spark, Legion prefills Basalt's Qwen4-35B-A3B pack faster than Basalt 0.7.3 at 8K, 32K and
+          123K tokens in every same-session run, and decodes faster without a drafter at 1, 4 and 16 users.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="blog/2026-12-17-muse-gated-depth.html">
+          <p class="post-meta"><time datetime="2026-12-17T14:16Z">2026-12-17 14:16 UTC</time></p>
+          <h3>Muse Glimmer 30B: two drafts each at 12 and 16 users</h3>
+          <p>On one DGX Spark, users past the batch gate still draft up to two tokens with DFlash: 12 users 138.5 and
+          16 users 170.6 tok/s, ahead of no drafter (117.0 / 150.5); one user the same text.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="blog/2026-12-17-fara-6gb-36k.html">
+          <p class="post-meta"><time datetime="2026-12-17T00:09Z">2026-12-17 00:09 UTC</time></p>
+          <h3>Fara on a 6GB card: 12K to 36K context and keeping free memory</h3>
+          <p>On a GTX 1660 Ti shared with ffmpeg, measured working memory, a fixed amount of VRAM kept free and quantized
+          KV read in place take Fara1.5-4B from 12,288 to 35,840 tokens, with long prompts read faster.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-16-indexer-cache-half.html">
           <p class="post-meta"><time datetime="2026-12-16T09:23Z">2026-12-16 09:23 UTC</time></p>
           <h3>Qwen4-35B-A3B: 10% fewer KV bytes per token</h3>
           <p>The sparse-attention indexer cache no longer keeps a half nobody reads: 2,560 bytes less per context
           token, 2.5 GiB less at a 1M context, same output and speed.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="blog/2026-12-16-gemma-meta-defaults.html">
+          <p class="post-meta"><time datetime="2026-12-16T07:36Z">2026-12-16 07:36 UTC</time></p>
+          <h3>Gemma 4 31B on two V100s: the fast small kernels by default</h3>
+          <p>The split argmax and the fused norms are on by default for Gemma 4 under --tp, and each MTP draft pass
+          reads its outputs back with one wait: one user 6% faster with no flags, same output.</p>
         </a>
       </li>
       <li>
