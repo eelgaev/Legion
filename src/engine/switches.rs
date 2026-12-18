@@ -443,6 +443,9 @@ pub struct Switches {
     /// How the op adds up split tiles' pieces, all with MMQ's bits
     /// ([`crate::model::q8_mmq::set_q8_mmq_fixup`]).
     pub q8_mmq_fixup: Option<crate::model::q8_mmq::Fixup>,
+    /// Wide Q8_0 prompt matmuls' tiles in column groups, MMQ's bits
+    /// ([`crate::model::q8_mmq::set_q8_mmq_wide`]).
+    pub q8_mmq_wide: Option<bool>,
     /// Prompt matmuls on Turing GPUs without tensor cores on Legion's dp4a op with MMQ's bits
     /// ([`crate::model::tu_mmq::set_tu_mmq`]).
     pub tu_mmq: Option<bool>,
@@ -990,6 +993,7 @@ impl Switches {
         if let Some(f) = self.q8_mmq_fixup {
             crate::model::q8_mmq::set_q8_mmq_fixup(f);
         }
+        set(self.q8_mmq_wide, crate::model::q8_mmq::set_q8_mmq_wide);
         set(self.tu_mmq, crate::model::tu_mmq::set_tu_mmq);
         set(self.q40_mm, crate::model::q40_mm::set_q40_mm);
         set(self.hc_up_mix, qwen4::set_up_mix);
