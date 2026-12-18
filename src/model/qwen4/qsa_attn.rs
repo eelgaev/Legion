@@ -292,7 +292,10 @@ static SCORES_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// --qsa-scores-f16`, #1402): each query row scaled by a power of two and rounded to F16 once,
 /// times the cache's F16 keys, F32 sums; CUDA devices of compute capability 8.0 or newer (others
 /// keep the exact kernel). Not ggml's bits and coarser than [`set_scores_mma`] (which wins when
-/// both are on): the pools picked can shift.
+/// both are on): the pools picked can shift. With it, [`score_top_k`] is no longer the same
+/// bits as [`scores_exact`] then [`top_k`] in every row: a row whose candidate guess missed is
+/// scored again with the exact products, where [`scores_exact`] (the rank-share path) keeps
+/// the F16 row, so the two paths can pick different pools at a tie the F16 rounding made.
 pub fn set_scores_f16(on: bool) {
     SCORES_F16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -431,7 +434,8 @@ fn cand_shape(n_pool: i64, k: i64) -> bool {
 
 /// [`scores_exact`] and [`top_k`] of its rows (#1392) for F16 keys read in place (`cells`), where
 /// [`score_top_k_fit`] holds: returns the scores (a view of F32 `[n_pool, tokens]`, rows
-/// further apart) and the picks (I32 `[k, tokens]`), the same bits as the two ops. On CUDA
+/// further apart) and the picks (I32 `[k, tokens]`), the same bits as the two ops (not with
+/// [`set_scores_f16`], whose candidate misses are scored exactly). On CUDA
 /// (sm_80+) the scores kernel also keeps each row's candidates: every entry at or above a
 /// threshold guessed from a sample of the row's pools; where at least `k` and at most
 /// `CAND_CAP` reach it, they hold the row's top `k`, so the top-k reads them (about `2 k`

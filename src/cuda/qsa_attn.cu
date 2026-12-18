@@ -3459,10 +3459,14 @@ __global__ void __launch_bounds__(256) qsa_scores_h16_kernel(legion_qsa_scores_e
         if (qm > 0.0f) {
             frexpf(qm, &qe);  // qm < 2^qe
         }
-        const float up = ldexpf(1.0f, 14 - qe);
+        // At most 2^126 up and 2^-126 down, both normal floats: a row whose largest |q| is below
+        // 2^-113 (2^(14 - qe) would overflow, or its inverse go subnormal and flush to 0) scales
+        // to below 2^13 instead. Every other row keeps its shift, so the same bits.
+        const int sh = min(14 - qe, 126);
+        const float up = ldexpf(1.0f, sh);
         *(uint2 *) &S.q[h][tt][lane * 4] = make_uint2(pack_h2(v.x * up, v.y * up), pack_h2(v.z * up, v.w * up));
         if (lane == 0) {
-            S.qdown[tt][h] = t < p.ng ? ldexpf(1.0f, qe - 14) : 0.0f;
+            S.qdown[tt][h] = t < p.ng ? ldexpf(1.0f, -sh) : 0.0f;
         }
     }
     __syncthreads();

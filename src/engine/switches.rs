@@ -686,7 +686,7 @@ fn apply_stage_graphs(on: bool) {
 }
 
 impl Switches {
-    /// Sets the process-wide state for what is `Some`.
+    /// Sets the process-wide state for what is `Some` (`qsa_scores_f16`: off for `None` too).
     pub fn apply(&self) {
         use crate::model::core::{self, expert_mv};
         use crate::model::qwen4::{self, qsa_attn};
@@ -949,7 +949,9 @@ impl Switches {
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
-        set(self.qsa_scores_f16, qsa_attn::set_scores_f16);
+        // Off unless this load asks for it: a load that failed after setting it must not leave
+        // F16 scores on for the next one.
+        qsa_attn::set_scores_f16(self.qsa_scores_f16 == Some(true));
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
         if let Some(h) = self.qsa_attn_half {
             qsa_attn::set_attn_half(h);
