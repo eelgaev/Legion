@@ -80,7 +80,7 @@
             </div>
           </div>
         </div>
-        <p class="note">Hardware: 1x NVIDIA DGX Spark (GB10 Grace Blackwell, 128 GB unified memory)</p>
+        <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note" style="overflow-wrap:anywhere">CLI (Legion): <code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja --device cuda --port 8574 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 --nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary --hc-bf16 --qsa-attn-half union --prompt-fold-min 1 --ngram-ram all --qsa-scores-f16</code></p>
         <p class="note" style="overflow-wrap:anywhere">CLI (Basalt): <code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 --ple-io ram --vision dynamic --max-running 16 --port 8574 --host 127.0.0.1 --health-loading 503 --request-lines --spec 0</code></p>
       </figure>
@@ -115,7 +115,7 @@
             </div>
           </div>
         </div>
-        <p class="note">Hardware: 1x NVIDIA DGX Spark (GB10 Grace Blackwell, 128 GB unified memory)</p>
+        <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note" style="overflow-wrap:anywhere">CLI (Legion): <code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja --device cuda --port 8571 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></p>
         <p class="note" style="overflow-wrap:anywhere">CLI (Basalt): <code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 --ple-io ram --vision dynamic --max-running 16 --port 8571 --host 127.0.0.1 --health-loading 503 --request-lines --spec 0</code></p>
       </figure>
