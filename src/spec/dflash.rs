@@ -142,8 +142,9 @@ pub struct DflashOptions {
     /// DFlash with the target's output head: score drafts over these token ids' rows only
     /// (ascending; `--spec-draft-vocab-list`, #1394), in place of [`Self::draft_vocab`]'s
     /// first rows. Basalt's DFlash 2 drafts over its pack's draft vocabulary the same way
-    /// (github.com/jesdga95/basalt, MIT, jesdga95).
-    pub draft_list: Option<Vec<u32>>,
+    /// (github.com/jesdga95/basalt, MIT, jesdga95). `Err`: why the list could not be read,
+    /// fatal only for a drafter that borrows the head (others ignore the list).
+    pub draft_list: Option<Result<Vec<u32>, String>>,
     /// With [`Self::draft_list`], greedy drafts: each sequence's pass also scores the last this
     /// many distinct tokens of its conversation the list lacks (`--spec-draft-vocab-conv`; 0:
     /// none), read from the whole head: Basalt's context rows.
@@ -280,6 +281,21 @@ pub struct DflashDrafter {
     held: HashMap<SeqId, Held>,
     /// `--spec-draft-vocab-conv`: each sequence's conversation tokens the draft list lacks.
     conv: Option<crate::spec::draft_vocab::ConvVocab>,
+}
+
+/// The `--spec-draft-vocab-list` rows a drafter drafts over ([`DflashOptions::draft_list`]):
+/// only one that borrows the target's head (`borrowed_head`) uses a list, so only there is a
+/// list that could not be read fatal; any other drafter ignores it, as before lists applied
+/// to DFlash.
+pub(crate) fn usable_list(
+    list: Option<&Result<Vec<u32>, String>>,
+    borrowed_head: bool,
+) -> Result<Option<&[u32]>, String> {
+    match list {
+        Some(Ok(ids)) if borrowed_head => Ok(Some(ids.as_slice())),
+        Some(Err(e)) if borrowed_head => Err(e.clone()),
+        _ => Ok(None),
+    }
 }
 
 /// A held sequence's rows reaching this many takes in every held row of the round
@@ -474,7 +490,7 @@ impl DflashDrafter {
             }
             h => h,
         };
-        let list = opts.draft_list.as_deref().filter(|_| borrowed_head);
+        let list = usable_list(opts.draft_list.as_ref(), borrowed_head)?;
         let cut_head =
             opts.draft_vocab > 0 || list.is_some() || lm_head == crate::spec::DraftLmHead::Q4;
         if (cut_head || opts.draft_list.is_some()) && !borrowed_head {
@@ -633,7 +649,7 @@ impl DflashDrafter {
     /// taking in its tokens so far (empty without them).
     fn conv_rows(&mut self, r: &DraftRequest<'_>) -> Vec<u32> {
         match &mut self.conv {
-            Some(c) => c.update(r.seq, r.tokens).to_vec(),
+            Some(c) => c.update_from(r.seq, r.tokens, r.start).to_vec(),
             None => Vec::new(),
         }
     }

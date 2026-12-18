@@ -983,6 +983,16 @@ fn draft_vocab_list_applies_to_dflash_drafters_on_one_machine() {
 }
 
 #[test]
+fn a_dflash_list_that_cannot_be_read_is_left_to_the_drafter() {
+    // Not fatal here: the drafter decides once it knows whether it borrows the head.
+    let e = dflash_list_rows("builtin", 0, 1000).unwrap_err();
+    assert!(e.starts_with("--spec-draft-vocab-list: "), "{e}");
+    assert!(dflash_list_rows("/nonexistent/list.txt", 0, 1000).is_err());
+    let rows = dflash_list_rows("builtin", 0, crate::spec::draft_vocab::QWEN4_VOCAB).unwrap();
+    assert!(rows.is_some_and(|r| !r.is_empty()));
+}
+
+#[test]
 fn mtp_lm_head_applies_to_qwen4exp_qwen35_and_glm_only() {
     use crate::spec::DraftLmHead::{Auto, Model, Q4};
     for arch in ["qwen4exp", "qwen35", "qwen35moe", "glm5-next"] {

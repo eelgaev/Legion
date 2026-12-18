@@ -274,7 +274,7 @@ fn a_list_drafts_over_its_rows_as_their_token_ids() {
     r.d2t = Some(ids.clone());
     let tokens = tokens_to(14);
     let with = |base: DflashOptions| DflashOptions {
-        draft_list: Some(ids.clone()),
+        draft_list: Some(Ok(ids.clone())),
         ..base
     };
     let mut s = fx.load(&path, with(sampling(64)));
@@ -319,7 +319,7 @@ fn conversation_rows_make_the_tokens_a_list_lacks_draftable() {
     let mut d = fx.load(
         &path,
         DflashOptions {
-            draft_list: Some(ids.clone()),
+            draft_list: Some(Ok(ids.clone())),
             draft_conv: 256,
             ..DflashOptions::default()
         },
@@ -340,10 +340,66 @@ fn conversation_rows_make_the_tokens_a_list_lacks_draftable() {
     let mut plain = fx.load(
         &path,
         DflashOptions {
-            draft_list: Some(ids),
+            draft_list: Some(Ok(ids)),
             ..DflashOptions::default()
         },
     );
     let out = step(&mut plain, 1, &tokens, 0, 13, 7, 0);
     assert!(out.tokens.iter().all(|t| t % 2 == 0));
+}
+
+#[test]
+fn a_list_that_cannot_be_read_fails_only_a_drafter_that_borrows_the_head() {
+    let bad: Result<Vec<u32>, String> = Err("reading x: no such file".into());
+    let good: Result<Vec<u32>, String> = Ok(vec![2, 4]);
+    assert_eq!(usable_list(None, true), Ok(None));
+    assert_eq!(usable_list(Some(&good), true), Ok(Some(&[2u32, 4][..])));
+    assert_eq!(usable_list(Some(&good), false), Ok(None));
+    assert_eq!(usable_list(Some(&bad), false), Ok(None));
+    assert!(usable_list(Some(&bad), true).is_err());
+    let fx = Fixture::new();
+    let tokens = tokens_to(14);
+    // A drafter with its own head loads and drafts as without the list.
+    let own = fx.gguf(
+        "own.gguf",
+        &TinyDraft {
+            draft_vocab: Some((0..40).map(|i| 3 + 6 * i).collect()),
+            ..TinyDraft::default()
+        },
+    );
+    let with_bad = |base: DflashOptions| DflashOptions {
+        draft_list: Some(bad.clone()),
+        ..base
+    };
+    let mut plain = fx.load(&own, sampling(64));
+    let mut listed = fx.load(&own, with_bad(sampling(64)));
+    let a = step(&mut plain, 1, &tokens, 0, 13, 7, 0);
+    let b = step(&mut listed, 1, &tokens, 0, 13, 7, 0);
+    assert_eq!(a.tokens, b.tokens);
+    assert_eq!(a.probs, b.probs);
+    // One that borrows the target's head does not start.
+    let borrowed = fx.gguf("d.gguf", &TinyDraft::default());
+    let err = DflashDrafter::load(&fx.info(&borrowed), with_bad(sampling(64)))
+        .err()
+        .expect("a list that cannot be read");
+    assert!(err.contains("no such file"), "{err}");
+}
+
+#[test]
+fn rows_kept_in_place_match_a_copy() {
+    let row = 3;
+    let all: Vec<u8> = (0..30).collect();
+    for ids in [&[0u32, 1, 2][..], &[1, 4, 9], &[0, 5], &[9]] {
+        let mut kept = all.clone();
+        head::keep_rows(&mut kept, Some(ids), row, ids.len());
+        assert_eq!(
+            kept,
+            head::pick_rows(&all, Some(ids), row, ids.len()),
+            "{ids:?}"
+        );
+    }
+    let mut kept = all.clone();
+    head::keep_rows(&mut kept, None, row, 4);
+    assert_eq!(kept, head::pick_rows(&all, None, row, 4));
+    assert_eq!(kept, all[..12]);
 }

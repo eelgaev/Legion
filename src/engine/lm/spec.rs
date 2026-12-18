@@ -40,8 +40,9 @@ pub(super) enum Drafting {
 pub(super) struct DflashVocab {
     /// The first this many (`--spec-draft-vocab`; 0: all).
     pub first: usize,
-    /// A token list's, in place of `first` (`--spec-draft-vocab-list`, #1394).
-    pub list: Option<Vec<u32>>,
+    /// A token list's, in place of `first` (`--spec-draft-vocab-list`, #1394); `Err`: why it
+    /// cannot be read, fatal only for a drafter that borrows the target's head.
+    pub list: Option<Result<Vec<u32>, String>>,
     /// With `list`: per sequence, this many of its conversation's tokens the list lacks
     /// (`--spec-draft-vocab-conv`; 0: none).
     pub conv: usize,
