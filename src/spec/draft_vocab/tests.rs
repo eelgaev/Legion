@@ -120,3 +120,51 @@ fn conv_inputs_pad_and_mask_each_row() {
     let (_, _, mask) = conv_inputs(&[], 1, 2);
     assert!(mask.iter().all(|m| *m == f32::NEG_INFINITY));
 }
+
+#[test]
+fn conv_rebuilds_from_a_rewritten_history() {
+    let listed: Vec<u32> = (0..10).collect();
+    let fresh = |tokens: &[u32]| ConvVocab::new(3, &listed, 100).update(1, tokens).to_vec();
+    let mut c = ConvVocab::new(3, &listed, 100);
+    let a = [1, 20, 2, 21, 22, 23];
+    assert_eq!(c.update_from(1, &a, 0), &[21, 22, 23]);
+    // Plain decode: the step re-runs the last token taken in (start = seen - 1).
+    let b = [1, 20, 2, 21, 22, 23, 24, 5];
+    assert_eq!(c.update_from(1, &b, 5), fresh(&b).as_slice());
+    // A suffix replaced from position 3 on, as long and longer: rebuilt, not kept.
+    let r = [1, 20, 2, 40, 41, 3, 4, 5, 6];
+    assert_eq!(c.update_from(1, &r, 3), &[20, 40, 41]);
+    assert_eq!(c.update_from(1, &r, 3), fresh(&r).as_slice());
+    // Only the last token taken in replaced (start at it): rebuilt too.
+    let mut s = r;
+    s[8] = 42;
+    assert_eq!(c.update_from(1, &s, 8), fresh(&s).as_slice());
+    // Step by step or from scratch: the same rows.
+    let mut d = ConvVocab::new(3, &listed, 100);
+    let long: Vec<u32> = (0..40)
+        .map(|i| [12, 3, 13, 14, 12, 15][i % 6] + i as u32 % 4)
+        .collect();
+    for end in 1..=long.len() {
+        assert_eq!(
+            d.update_from(1, &long[..end], end.saturating_sub(2)),
+            fresh(&long[..end]).as_slice(),
+            "{end}"
+        );
+    }
+}
+
+#[test]
+fn a_take_in_only_rollback_rebuilds_the_next_drafts_rows() {
+    let listed: Vec<u32> = (0..10).collect();
+    let mut c = ConvVocab::new(3, &listed, 100);
+    assert_eq!(c.update_from(1, &[20, 21, 22, 1], 0), &[20, 21, 22]);
+    // Rows from position 1 on rejected and taken in again, no drafts asked.
+    let taken = [20, 30, 22, 1];
+    c.rewind(1, &taken, 1);
+    assert_eq!(c.update_from(1, &[20, 30, 22, 1, 2], 3), &[20, 30, 22]);
+    // Plain decode taken in without drafts keeps the rows.
+    let mut d = ConvVocab::new(3, &listed, 100);
+    d.update_from(1, &[20, 21, 22, 1], 0);
+    d.rewind(1, &[20, 21, 22, 1, 23], 3);
+    assert_eq!(d.update_from(1, &[20, 21, 22, 1, 23, 2], 4), &[21, 22, 23]);
+}

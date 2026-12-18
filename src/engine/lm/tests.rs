@@ -956,19 +956,40 @@ fn draft_vocab_applies_to_qwen4exp_qwen35_and_glm_mtp_and_dflash_only() {
 
 #[test]
 fn draft_vocab_list_applies_to_the_qwen4exp_mtp_head_on_one_machine() {
-    assert_eq!(draft_vocab_list_unused(true, "qwen4exp", true), None);
+    assert_eq!(draft_vocab_list_unused(true, false, "qwen4exp", true), None);
     assert!(
-        draft_vocab_list_unused(false, "qwen4exp", true)
+        draft_vocab_list_unused(false, false, "qwen4exp", true)
             .unwrap()
             .contains("without --spec mtp")
     );
-    assert!(draft_vocab_list_unused(true, "glm5-next", true).is_some());
-    assert!(draft_vocab_list_unused(true, "qwen35", true).is_some());
+    assert!(draft_vocab_list_unused(true, false, "glm5-next", true).is_some());
+    assert!(draft_vocab_list_unused(true, false, "qwen35", true).is_some());
     assert!(
-        draft_vocab_list_unused(true, "qwen4exp", false)
+        draft_vocab_list_unused(true, false, "qwen4exp", false)
             .unwrap()
             .contains("one machine")
     );
+}
+
+#[test]
+fn draft_vocab_list_applies_to_dflash_drafters_on_one_machine() {
+    assert_eq!(draft_vocab_list_unused(false, true, "qwen4exp", true), None);
+    assert_eq!(draft_vocab_list_unused(false, true, "qwen35", true), None);
+    assert!(
+        draft_vocab_list_unused(false, true, "qwen4exp", false)
+            .unwrap()
+            .contains("one machine")
+    );
+}
+
+#[test]
+fn a_dflash_list_that_cannot_be_read_is_left_to_the_drafter() {
+    // Not fatal here: the drafter decides once it knows whether it borrows the head.
+    let e = dflash_list_rows("builtin", 0, 1000).unwrap_err();
+    assert!(e.starts_with("--spec-draft-vocab-list: "), "{e}");
+    assert!(dflash_list_rows("/nonexistent/list.txt", 0, 1000).is_err());
+    let rows = dflash_list_rows("builtin", 0, crate::spec::draft_vocab::QWEN4_VOCAB).unwrap();
+    assert!(rows.is_some_and(|r| !r.is_empty()));
 }
 
 #[test]
