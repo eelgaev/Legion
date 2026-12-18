@@ -81,8 +81,17 @@
           </div>
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
-        <p class="note" style="overflow-wrap:anywhere">CLI (Legion): <code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja --device cuda --port 8574 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 --nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary --hc-bf16 --qsa-attn-half union --prompt-fold-min 1 --ngram-ram all --qsa-scores-f16</code></p>
-        <p class="note" style="overflow-wrap:anywhere">CLI (Basalt): <code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 --ple-io ram --vision dynamic --max-running 16 --port 8574 --host 127.0.0.1 --health-loading 503 --request-lines --spec 0</code></p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt \
+  --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja \
+  --device cuda --port 8574 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 \
+  --prefix-cache-states 0 --nvfp4-a4 experts --nvfp4-expert-rows-bf16 \
+  --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary --hc-bf16 \
+  --qsa-attn-half union --prompt-fold-min 1 --ngram-ram all --qsa-scores-f16</code></pre>
+        <p class="note">CLI (Basalt):</p>
+        <pre><code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 \
+  --ple-io ram --vision dynamic --max-running 16 --port 8574 --host 127.0.0.1 \
+  --health-loading 503 --request-lines --spec 0</code></pre>
       </figure>
       <p>I ran three separate sessions. Legion was faster at every length in all three: 8K by 2.4-5.0%, 32K by 0.6-2.0%, and 123K by 2.8-3.6%. 32K is the thin one. With the same command, decode is 60.6-60.7 tok/s for one user (Basalt 56.7) and 142-143 tok/s across 4 users (Basalt 103-104).</p>
 
@@ -116,8 +125,15 @@
           </div>
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
-        <p class="note" style="overflow-wrap:anywhere">CLI (Legion): <code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja --device cuda --port 8571 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></p>
-        <p class="note" style="overflow-wrap:anywhere">CLI (Basalt): <code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 --ple-io ram --vision dynamic --max-running 16 --port 8571 --host 127.0.0.1 --health-loading 503 --request-lines --spec 0</code></p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt \
+  --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja \
+  --device cuda --port 8571 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 \
+  --prefix-cache-states 0</code></pre>
+        <p class="note">CLI (Basalt):</p>
+        <pre><code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 \
+  --ple-io ram --vision dynamic --max-running 16 --port 8571 --host 127.0.0.1 \
+  --health-loading 503 --request-lines --spec 0</code></pre>
       </figure>
       <p>Basalt still leads for one user with a drafter by 1-25% depending on the task. Its drafts are deeper and its verify step is cheaper. <a href="https://github.com/eelgaev/Legion/pull/485">#485</a> and <a href="https://github.com/eelgaev/Legion/pull/488">#488</a> port Basalt's draft vocabulary and draft window. This moved the counting task from 176 to 250 tok/s (Basalt 280). The verify step is next.</p>
 
