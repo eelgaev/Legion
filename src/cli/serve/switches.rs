@@ -964,6 +964,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_mma: bool,
+    /// qwen4exp prompt steps on compute capability 8.0+ (Volta keeps the exact kernel): the
+    /// sparse-attention indexer's pool scores as one F16 tensor-core product each (queries
+    /// rounded to F16 once, keys the cache's F16, F32 sums), the top-k candidates made in the
+    /// same pass. Coarser than --qsa-scores-mma (which wins when both are given), as Basalt's
+    /// BF16 block scores: the pools picked can shift, so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    qsa_scores_f16: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the
     /// mma.m16n8k16 kernel, which has none, and say so once): the hi and lo m8n8k4 products
     /// accumulate in chains across K steps (adapted from Strata-AC922), 17% faster at 32K. Opt-in:
@@ -2007,6 +2014,7 @@ impl SwitchArgs {
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
+            qsa_scores_f16: self.qsa_scores_f16.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_attn_half: self.qsa_attn_half,
             qsa_attn_pass: self.qsa_attn_pass,

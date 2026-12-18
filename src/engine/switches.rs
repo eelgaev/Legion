@@ -354,6 +354,9 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// qwen4exp's prompt indexer scores as one F16 tensor-core product each
+    /// ([`crate::model::qwen4::qsa_attn::set_scores_f16`]).
+    pub qsa_scores_f16: Option<bool>,
     /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
     /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
     pub qsa_attn_pass: Option<i32>,
@@ -680,7 +683,7 @@ fn apply_stage_graphs(on: bool) {
 }
 
 impl Switches {
-    /// Sets the process-wide state for what is `Some`.
+    /// Sets the process-wide state for what is `Some` (`qsa_scores_f16`: off for `None` too).
     pub fn apply(&self) {
         use crate::model::core::{self, expert_mv};
         use crate::model::qwen4::{self, qsa_attn};
@@ -942,6 +945,9 @@ impl Switches {
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
+        // Off unless this load asks for it: a load that failed after setting it must not leave
+        // F16 scores on for the next one.
+        qsa_attn::set_scores_f16(self.qsa_scores_f16 == Some(true));
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
         if let Some(h) = self.qsa_attn_half {
             qsa_attn::set_attn_half(h);
