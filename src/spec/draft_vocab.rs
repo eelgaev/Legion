@@ -4,7 +4,7 @@
 //! Every draft is still verified by the target with its whole head, but the drafts and their
 //! probabilities change, and with them the draft depth and the verify steps' width, which can
 //! change the text (byte-identical to the full head's only at a fixed width:
-//! `--spec-fixed --spec-p-min 0`); a token outside the list is never drafted.
+//! `--deterministic`, or `--spec-fixed --spec-p-min 0`); a token outside the list is never drafted.
 //!
 //! Same idea as Basalt's MTP draft vocabulary (github.com/jesdga95/basalt, MIT): its converter
 //! writes the list into the pack and its drafter scores those rows. The list shipped here
