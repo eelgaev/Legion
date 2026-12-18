@@ -19,7 +19,7 @@
 //! over it. The CPU implementation is a reference: TF32 products of the widened BF16 weights
 //! and the rounded activations summed in F32 in order (slices aside).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -81,28 +81,6 @@ static KSLICE: AtomicI32 = AtomicI32::new(0);
 pub fn set_router_tf32(on: bool) {
     MODE.store(if on { MODE_BITWISE } else { MODE_OFF }, Ordering::Relaxed);
 }
-
-/// Whether the MoE layer runs the op's launch on a side stream beside its shared expert
-/// ([`set_router_tf32_side`]).
-static SIDE: AtomicBool = AtomicBool::new(true);
-
-/// Whether graphs built from now on launch the op on a side stream forked from the compute
-/// stream at its node, while the MoE layer's shared expert (which reads only the same input)
-/// goes into the graph right after it on the compute stream; a join before the top-k brings
-/// the side stream back (Basalt's one-graph overlap of the router and the shared expert). The
-/// same kernels on the same inputs, so the same bits; only the launches' order changes. On
-/// by default; `legion serve --no-router-tf32-side` keeps the op on the compute stream.
-pub fn set_router_tf32_side(on: bool) {
-    SIDE.store(on, Ordering::Relaxed);
-}
-
-/// Whether graphs built now run the op on the side stream ([`set_router_tf32_side`]).
-pub fn side() -> bool {
-    SIDE.load(Ordering::Relaxed) && cfg!(feature = "cuda")
-}
-
-/// The op's parameter that says it runs on the side stream ([`mul_mat`]'s `side`).
-const P_SIDE: usize = 2;
 
 /// Whether the op is switched on ([`set_router_tf32`]).
 pub fn on() -> bool {
@@ -223,15 +201,12 @@ pub fn takes_weight(w: Tensor<'_>) -> bool {
 /// ([`takes_weight`], [`fits`]) and some of the step's calls ([`chain_tokens`] on the grid,
 /// [`super::router_cells::cell`]): those tokens on the chain, the rest through `mm` (the F32
 /// router's matmul) per grid cell as before, copied in after them. `None`: the op takes none
-/// (the caller keeps its matmuls). `side`: the op launches on the side stream forked at its node
-/// ([`super::l2_prefetch::on_side`]), and the caller puts a [`super::l2_prefetch::side_join`]
-/// keeping the op's node and its sources (`x`, the tail) after the work that runs beside it.
+/// (the caller keeps its matmuls).
 pub fn mul_mat<'a, E>(
     ctx: &'a Context,
     w: Tensor<'a>,
     x: Tensor<'a>,
     mm: impl Fn(Tensor<'a>) -> Result<Tensor<'a>, E>,
-    side: bool,
 ) -> Result<Option<Tensor<'a>>, E> {
     if !takes_weight(w) || !fits(w, x) {
         return Ok(None);
@@ -244,7 +219,7 @@ pub fn mul_mat<'a, E>(
     if chain == 0 {
         return Ok(None);
     }
-    let params = [ROUNDING.load(Ordering::Relaxed), kslice, i32::from(side)];
+    let params = [ROUNDING.load(Ordering::Relaxed), kslice];
     let out = if chain < n {
         let nb1 = x.nb()[1];
         let rest = ctx.view_2d(x, [k, n - chain], nb1, chain as usize * nb1);
@@ -397,18 +372,9 @@ unsafe fn cuda_router(
             round: crate::ggml::external_params(dst)[0],
             kslice: crate::ggml::external_params(dst)[1],
         };
-        let launch = |s: *mut std::os::raw::c_void| {
-            // SAFETY: `p` holds the node's device pointers; `s` a stream of their device.
-            match unsafe { legion_router_tf32_launch(&p, s) } {
-                0 => Ok(()),
-                e => Err(format!("router_tf32: error {e}")),
-            }
-        };
-        if crate::ggml::external_params(dst)[P_SIDE] != 0 {
-            // `mul_mat`'s `side`: forked here, joined by the layer's `side_join`.
-            super::l2_prefetch::on_side(stream, launch)
-        } else {
-            launch(stream)
+        match legion_router_tf32_launch(&p, stream) {
+            0 => Ok(()),
+            e => Err(format!("router_tf32: error {e}")),
         }
     }
 }

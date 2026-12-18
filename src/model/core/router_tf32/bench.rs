@@ -103,8 +103,7 @@ fn logits<'a>(
 ) -> Result<Tensor<'a>, String> {
     let mm = |t: Tensor<'a>| Ok::<_, String>(ctx.mul_mat(w[0], t));
     if op {
-        mul_mat(ctx, w[1], x, mm, false)?
-            .ok_or_else(|| "the op does not take this router".to_string())
+        mul_mat(ctx, w[1], x, mm)?.ok_or_else(|| "the op does not take this router".to_string())
     } else {
         router_cells::mul_mat(ctx, x, mm)
     }

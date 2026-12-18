@@ -254,7 +254,7 @@ each block of 8 neighbouring tokens read the union of their selected keys once (
 `--ple-io ram`; it only pays when the pack sits on slow storage), `--qsa-scores-f16` takes the indexer's pool scores
 as one F16 tensor-core product each (Basalt takes its block scores in BF16; the scores kernel 1.6x faster at 32K,
 123K prefill 0.6-0.8 s shorter). The MoE router stays exact: cuBLAS's TF32 bits from one launch per step (#1402,
-on by default), run on a side stream beside the shared expert.
+on by default).
 
 One Spark (GB10), the pack read over NFS, 2026-12-18, Basalt v0.7.3 `serve --kv int8 --max-context 131072 --ple-io
 ram --vision dynamic --max-running 16 --spec 0` on the same pack, the same client, a server each, three sessions
@@ -270,9 +270,10 @@ ram --vision dynamic --max-running 16 --spec 0` on the same pack, the same clien
 | 3 | Legion, the command above | **7,218** | **7,327** | **6,954** |
 
 With the command above: 3 chats 60.6-60.8 tok/s, 4 users 143 (Basalt 56.7-56.8 and 103-104 in earlier sessions).
-Against the docs command (exact), measured with `--legion-router` on top: first-token top-1 87.5%, mean KL 0.13;
-decode positions 100% / 0.021; tasks 89% vs 91% (100 questions). Adding `--legion-router` (Legion's fixed-order router kernel instead of cuBLAS's TF32 bits,
-moves the output) gave 7,278-7,344 / 7,323-7,350 / 6,953-6,961 in three earlier sessions against Basalt's
+Against the docs command (exact; 40 prompts up to 8K tokens, then 64 greedy tokens): first-token top-1 85.0%, mean
+KL 0.16 (p95 0.56); decode positions 100% / 0.022; tasks 92% vs 91% (100 questions). The 3 chats keep the docs
+command's text. Adding `--legion-router` (Legion's fixed-order router kernel instead of cuBLAS's TF32 bits, moves the
+output) gave 7,278-7,344 / 7,323-7,350 / 6,953-6,961 in three earlier sessions against Basalt's
 6,999-7,113 / 7,247-7,266 / 6,742-6,786; it is no longer needed to win.
 
 Against the safetensors checkpoint (#413's binary; 23 prompts, the first token's top 20 log-probabilities, then 64
