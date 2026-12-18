@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-16T07:36Z">2026-12-16 07:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-16T07:36Z">2026-12-16 07:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
       <h1>Gemma 4 31B on two V100s: the fast small kernels by default</h1>
       <p class="lede">The <a href="2026-12-15-gemma-meta-ops.html">split argmax</a> and the <a href="2026-12-15-gemma-meta-norms.html">fused norm kernels</a> for Gemma 4 on the tensor-parallel device were opt-in until now, so a plain <code>--tp 2</code> launch didn't get them. They're on by default for Gemma 4 now, and each MTP draft pass also reads its outputs back with a single wait. One user decodes 6% faster with no extra flags, and the output is byte-identical.</p>
 

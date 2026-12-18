@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T07:56Z">2026-12-15 07:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T07:56Z">2026-12-15 07:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
       <h1>Gemma 4 31B on two V100s: one kernel per norm pair</h1>
       <p class="lede">Earlier today Gemma 4 31B's post-norms on two V100s became <a href="2026-12-15-gemma-meta-ops.html">Legion kernels spread over several blocks</a>. Right behind each of them sat another norm that ggml still ran on one block a row: the FFN's pre-norm, and the next layer's attention pre-norm behind the layer scale. Those now run inside the same kernel. One user decodes 2.4% faster again, with byte-identical output.</p>
 

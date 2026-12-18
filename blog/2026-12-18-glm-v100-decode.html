@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/glm-5.3-flash.html">GLM-5.3-Flash</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/glm-5.3-flash.html">GLM-5.3-Flash</a></span></p>
       <h1>GLM's output head on V100: from 470 to 805 GB/s</h1>
       <p class="lede">After the last two V100 fixes, the biggest cost for a GLM-5.3-Flash decode step on an AC922 was the BF16 output head. It is a 4096 x 154880 matrix, which means reading 1.27 GB of weights every step. At 4 tokens per step, it ran at about 470 GB/s, which is barely half of the V100 HBM2 bandwidth. <a href="https://github.com/eelgaev/Legion/pull/513">#513</a> bumps this to about 805 GB/s. Decode is now 12-19% faster. The output bits remain the same.</p>
 

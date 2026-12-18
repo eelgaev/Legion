@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T11:16Z">2026-12-15 11:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T11:16Z">2026-12-15 11:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces</h1>
       <p class="lede">With <code>--hc-bf16</code>, every hyper-connection mixer of a prompt step multiplies the normed BF16 streams (8,192 values a token on Qwen4-35B-A3B) by its 256-row down matrix in one Legion kernel that rebuilds the normed values as it reads them. That kernel now fetches each token's streams in stages of two k steps (128 contiguous bytes a token row, three stages in flight) and keeps the weights in a ring of their own. It's the same change as the Basalt pack stack's <a href="https://github.com/eelgaev/Legion/pull/442">#442</a>, brought to main, where RadixArk's safetensors checkpoint takes the same kernel. Same products in the same order, so the same bits; nothing to turn on.</p>
 

@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-14T16:36Z">2026-12-14 16:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-14T16:36Z">2026-12-14 16:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>The first 8K prompt after start, 55 ms sooner with --nvfp4-a4</h1>
       <p class="lede">With <code>--nvfp4-a4</code> (the W4A4 prompt kernels of the NVFP4 prefill flags), the first 4,096-token prompt step after a start was 50-60 ms slower than every later one: kernels only that step size uses load then, and the pool grows. <code>--warmup-shapes</code> now adds one 4,096-token step to its default when <code>--nvfp4-a4</code> is on, so that cost is paid before the server takes requests. Greedy output is unchanged.</p>
 

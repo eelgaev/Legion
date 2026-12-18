@@ -50,7 +50,7 @@
 
   <main>
     <h1>Blog: Qwen3.8-Flash-Next</h1>
-    <p class="lede">1 post tagged Qwen3.8-Flash-Next. <a href="../">All posts</a></p>
+    <p class="lede">3 posts tagged Qwen3.8-Flash-Next. <a href="../">All posts</a></p>
     <nav class="tag-bar" aria-label="Tags">
       <div class="tag-row"><span class="tag-group">Hardware</span>
         <a class="tag" href="dgx-spark.html">DGX Spark <span>21</span></a>
@@ -60,14 +60,15 @@
         <a class="tag" href="gtx-1660-ti.html">GTX 1660 Ti <span>1</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">GPU arch</span>
-        <a class="tag" href="sm70.html">sm_70 <span>11</span></a>
-        <a class="tag" href="turing.html">Turing <span>1</span></a>
-        <a class="tag" href="ampere.html">Ampere <span>1</span></a>
-        <a class="tag" href="sm120.html">sm_12x <span>21</span></a>
+        <a class="tag" href="sm70.html">sm_70 Volta <span>11</span></a>
+        <a class="tag" href="sm75.html">sm_75 Turing <span>1</span></a>
+        <a class="tag" href="ampere.html">sm_80/86 Ampere <span>1</span></a>
+        <a class="tag" href="sm89.html">sm_89 Ada <span>1</span></a>
+        <a class="tag" href="sm120.html">sm_12x Blackwell <span>21</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">Models</span>
         <a class="tag" href="gemma4.html">Gemma 4 <span>7</span></a>
-        <a class="tag on" href="qwen3.8-flash-next.html" aria-current="page">Qwen3.8-Flash-Next <span>1</span></a>
+        <a class="tag on" href="qwen3.8-flash-next.html" aria-current="page">Qwen3.8-Flash-Next <span>3</span></a>
         <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B <span>22</span></a>
         <a class="tag" href="glm-5.3-flash.html">GLM-5.3-Flash <span>1</span></a>
         <a class="tag" href="fara1.5-4b.html">Fara1.5-4B <span>1</span></a>
@@ -76,12 +77,28 @@
     </nav>
     <ul class="post-list">
       <li>
+        <a class="card tagged" href="../2026-12-15-gdn-bf16-state.html">
+          <p class="post-meta"><time datetime="2026-12-15T19:16Z">2026-12-15 19:16 UTC</time></p>
+          <h3>Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users</h3>
+          <p>Opt-in --gdn-state bf16 keeps the DeltaNet recurrent states in BF16 between steps: half the state traffic, +8.4% at 16 users without drafting, +6.7% with MTP.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="dgx-spark.html">DGX Spark</a> <a class="tag" href="sm120.html">sm_12x Blackwell</a> <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
+      </li>
+      <li>
         <a class="card tagged" href="../2026-12-15-flash-next-conv-fold.html">
           <p class="post-meta"><time datetime="2026-12-15T13:56Z">2026-12-15 13:56 UTC</time></p>
           <h3>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark</h3>
           <p>The conv fold that Qwen4-35B-A3B got in #449 now runs on Qwen3.8-Flash-Next too: GDN time per 8K prompt 210 to 156 ms, prefill about 2% faster on one DGX Spark, same output.</p>
         </a>
-        <p class="card-tags"><a class="tag" href="dgx-spark.html">DGX Spark</a> <a class="tag" href="sm120.html">sm_12x</a> <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
+        <p class="card-tags"><a class="tag" href="dgx-spark.html">DGX Spark</a> <a class="tag" href="sm120.html">sm_12x Blackwell</a> <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-15-gdn-conv-fold-pipe.html">
+          <p class="post-meta"><time datetime="2026-12-15T12:36Z">2026-12-15 12:36 UTC</time></p>
+          <h3>Qwen4-35B-A3B NVFP4: the DeltaNet conv folded in, the prompt kernel split in two</h3>
+          <p>The Basalt-pack GDN prompt work (conv fold + gdn_pipe) now runs on the RadixArk NVFP4 checkpoint too: GDN time per 8K prompt 174 to 111 ms, prefill 3-5% faster on one DGX Spark, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="dgx-spark.html">DGX Spark</a> <a class="tag" href="sm120.html">sm_12x Blackwell</a> <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
       </li>
     </ul>
   </main>

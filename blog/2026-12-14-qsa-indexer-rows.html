@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T00:56Z">2026-12-15 00:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T00:56Z">2026-12-15 00:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B: the indexer stops writing its scores</h1>
       <p class="lede">Since the <a href="2026-12-14-qsa-indexer-exact-faster.html">last indexer change</a>, the top 512 pools of a prompt token come from candidates the scores kernel keeps, not from a second pass over every score. The scores themselves were still written, though: at 123K that is about half a gigabyte per 4,096-token chunk, kept only for the select after the top-k and for the rows whose candidates missed. Now rows whose candidates hold their top 512 are never written at all. Same bits, nothing to turn on.</p>
 

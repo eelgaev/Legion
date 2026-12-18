@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-12T19:16Z">2026-12-12 19:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-12T19:16Z">2026-12-12 19:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Bigger prompt steps on a Spark, same output</h1>
       <p class="lede">On one DGX Spark, Legion now prefills a long prompt for Qwen4-35B-A3B (and other qwen4exp MoE models) in 16K-token steps instead of 4K ones. Each routed expert is read once per 16K tokens instead of once per 4K, so long prompts get a bit faster: +2.9% at 32K and +2.8% at 123K. Greedy output stays byte-identical to the 4K steps, and short prompts and decode don't move. It's the new default, so there's nothing to turn on.</p>
 

@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T23:56Z">2026-12-15 23:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T23:56Z">2026-12-15 23:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B MTP: the head's prompt take-in moves past the first token</h1>
       <p class="lede">With <code>--spec mtp</code>, prefill on a DGX Spark (GB10) ran a bit slower than without drafting: 4,556 / 4,901 / 4,610 tok/s at 8K / 32K / 123K against 4,657 / 4,963 / 4,680. An nsys trace showed where it went, and the fix moves that work after the first token. Same passes, same order, same bits.</p>
 

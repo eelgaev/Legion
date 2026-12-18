@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T09:56Z">2026-12-15 09:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T09:56Z">2026-12-15 09:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B on two V100s: wider verify steps without the fixup launch</h1>
       <p class="lede">From 9 rows a step (4 users with two drafts each, or one user with long drafts) every Q8_0 projection of Qwen4-35B-A3B leaves ggml's mmvq for MMQ, and the step jumps by ~12 ms. Part of that is MMQ's stream-k fixup on the narrow weights. Legion's Q8_0 MMQ op, which already skips that launch on the DGX Spark, now runs on the V100 too, with ggml's exact bits: 2.2 ms less per 9-16-row step, 4 users 4% faster, same text.</p>
 

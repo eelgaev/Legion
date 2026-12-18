@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T17:16Z">2026-12-15 17:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T17:16Z">2026-12-15 17:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads</h1>
       <p class="lede">With 16 users on Qwen4-35B-A3B, the GPU sat idle for about 1.2 ms before every decode step. The time went into copying the step's per-layer n-gram rows out of the table that <code>--ngram-ram all</code> locks in RAM: 256 rows got split over four fresh threads that had to start, pin and join each step. Those copies take about 20 us on one thread. A locked table now keeps decode and verify steps on the engine thread, the same way the embedding's dequantize already did since #823. The MTP verify steps' biggest BF16 matmul (the DeltaNet qkv and attention q projections, 2,048 x 8,192) also moved onto Legion's wide chain kernel. That kernel sums in cuBLAS's order for this shape, so it gives the same bits. Nothing to turn on.</p>
 

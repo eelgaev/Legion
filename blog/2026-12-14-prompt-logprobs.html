@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-14T12:36Z">2026-12-14 12:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-14T12:36Z">2026-12-14 12:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Prompt log probabilities: perplexity and KL from the serving path</h1>
       <p class="lede">A non-streaming <code>/v1/completions</code> request can now ask for <code>prompt_logprobs</code>: for each of the prompt's last tokens Legion returns its log probability and the most likely tokens at that position. Feed in a long reference text and you get perplexity and a per-position KL against another build or setting, computed by the same prompt steps that serve real requests. The first use settled a question the first-token check couldn't: how much quality the Basalt pack's per-token int8 activations give up.</p>
 

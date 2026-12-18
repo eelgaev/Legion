@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T19:16Z">2026-12-15 19:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T19:16Z">2026-12-15 19:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B: BF16 DeltaNet states, +8% at 16 users</h1>
       <p class="lede">Every decode step of a DeltaNet model reads and writes each sequence's whole recurrent state: on Qwen4-35B-A3B that's 2 MiB per layer and sequence in F32, 8.4 ms of a 55 ms step at 16 users, and the kernel already streams at what a GB10 sustains. The new opt-in <code>--gdn-state bf16</code> keeps those states in BF16 between steps, the same idea as vLLM's <code>mamba_ssm_cache_dtype</code> (which keeps them in the model's dtype). The math stays F32: the kernels widen the state on load and round it to nearest even when they store it. Half the bytes, half the time.</p>
 

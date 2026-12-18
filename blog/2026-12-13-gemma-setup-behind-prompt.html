@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-13T06:36Z">2026-12-13 06:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-13T06:36Z">2026-12-13 06:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
       <h1>Gemma 4 31B: graph setup hidden behind the prompt</h1>
       <p class="lede">Gemma 4 31B on an AC922 with two V100s (tensor parallel, MTP) paid ~45 ms of host-only graph setup on every request, with both GPUs idle. That setup now runs while the prompt step computes: the first verify step of a reply drops from 40-100 ms to ~25-30 ms, short replies get 5-14% faster, and the output is byte-identical.</p>
 

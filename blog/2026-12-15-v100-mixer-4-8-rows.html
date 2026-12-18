@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T05:16Z">2026-12-15 05:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T05:16Z">2026-12-15 05:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>V100 verify steps of 4-8 rows: the mixer kernels take them too</h1>
       <p class="lede">On an AC922 with two V100s, a Qwen4-35B-A3B MTP verify step of 4 tokens cost 3.4 ms more than one of 3, where every other added row costs about 1.8 ms. The hyper-connection mixers were going back to ggml's quantize + matvec chain above 3 tokens. They now stay on Legion's mixer kernels up to 8 tokens: a 4-token step takes 16.4 ms instead of 17.9, <code>--spec-k 3</code> decodes 6-7% faster for one user, and the output is byte-identical.</p>
 

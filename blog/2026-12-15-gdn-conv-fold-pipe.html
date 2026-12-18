@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T12:36Z">2026-12-15 12:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-15T12:36Z">2026-12-15 12:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B NVFP4: the DeltaNet conv folded in, the prompt kernel split in two</h1>
       <p class="lede">Two Gated DeltaNet changes that so far only ran on Basalt packs now run on the RadixArk Qwen4-35B-A3B NVFP4 checkpoint (and its GGUF) on a DGX Spark: the causal conv happens inside the delta rule's kernel, and that kernel is split into chunk producers and per-head consumers. The GDN layers of an 8K prompt take 111 ms instead of 174, prefill goes up 3-5%, and the output is byte-identical.</p>
 

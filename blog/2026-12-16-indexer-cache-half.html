@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-16T09:23Z">2026-12-16 09:23 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-16T09:23Z">2026-12-16 09:23 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B: 10% fewer KV bytes per token</h1>
       <p class="lede">Qwen4's sparse attention keeps an indexer cache next to K and V: per cell, the token's raw 128-wide indexer key and, laid out as in llama.cpp, a second half for the key of the pool that ends there. Since the pool keys moved to a packed cache of their own (earlier in #1378, for the GPU's address translation at long context), that second half was still allocated but never read: 256 bytes per cell in each of the 10 indexed layers. The indexer cache now holds the raw keys alone. On by default, nothing to turn on.</p>
 

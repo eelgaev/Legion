@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-16T01:16Z">2026-12-16 01:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-16T01:16Z">2026-12-16 01:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B: decode kernels launched early, +1.7% for one user</h1>
       <p class="lede">A one-user decode step of Qwen4-35B-A3B on a DGX Spark runs about 1,550 kernels. ggml's matvecs and Legion's router and expert kernels already used programmatic dependent launch (PDL), where the GPU sets up the next kernel while the current one is still running. About 440 small Legion kernels a step still launched the plain way and waited for the full launch gap: the hyper-connection mixer's combine-and-norm, low-rank gate and mix, the DeltaNet conv, gate prep and recurrence, and QSA's decode attention, combine and select. They now take the same PDL launch, the same pattern Legion's GLM decode uses (#594), and they wait for the kernel ahead before their first read. The DeltaNet recurrence also asks its slice of the state into L2 before it waits. It's on by default on compute capability 12.x (GB10, RTX 50). Nothing to turn on.</p>
 

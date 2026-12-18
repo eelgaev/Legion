@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-14T20:36Z">2026-12-14 20:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-14T20:36Z">2026-12-14 20:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Sparse prompt attention over 8 tokens at once</h1>
       <p class="lede">Qwen4's sparse attention picks about 2,000 keys for every prompt token, and neighbouring tokens pick mostly the same ones. Legion's GB10 prompt kernel read each token's keys on its own, so a shared key row came in from memory up to 8 times for 8 tokens. <code>--qsa-attn-half union</code> makes each block of 8 neighbouring tokens walk the union of their selections instead: every key row is read once and runs through all 64 query rows (8 tokens x 8 heads). This is the idea of Basalt's <code>union_attn</code> (<a href="https://github.com/jesdga95/basalt">jesdga95/basalt</a>, MIT, by Jesus Gulfo). Prefill on a DGX Spark is 3-5% faster at 8K, and the output stays within rounding of the exact kernel. It's opt-in.</p>
 

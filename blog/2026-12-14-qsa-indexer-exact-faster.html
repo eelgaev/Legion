@@ -50,7 +50,7 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-14T22:56Z">2026-12-14 22:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/ampere.html">Ampere</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <p class="post-meta"><time datetime="2026-12-14T22:56Z">2026-12-14 22:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/ampere.html">sm_80/86 Ampere</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B: a faster exact indexer, +3.9% prefill at 123K</h1>
       <p class="lede">Qwen4-35B-A3B's sparse attention picks each token's 512 best pools with a lightning indexer: a score for every (token, pool) pair, then a top-k and a select. Legion computes those scores bit for bit as ggml does (an FP32 FMA chain per head over the 128 dims), so the picks never drift. Two changes make that exact indexer faster on Ampere and newer GPUs: the scores kernel reads about half as much shared memory per product, and at long context the top-k reads a short list of candidates the scores kernel keeps instead of every score. Same bits, nothing to turn on.</p>
 
