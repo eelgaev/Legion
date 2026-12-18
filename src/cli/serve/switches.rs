@@ -463,6 +463,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// moves the output (other bits than cuBLAS's).
     #[arg(long, help_heading = HEADING)]
     legion_router: bool,
+    /// Keep ggml-cuda's cuBLAS matmuls for the F32 MoE routers' logits in prompt steps. By
+    /// default, where a router's F32 values are all exact in BF16 (see --no-router-bf16), every
+    /// whole --prompt-step-grid cell of a step runs in one TF32 tensor-core launch that sums each
+    /// logit in cuBLAS's order (its TF32 products over K slices in order, the slices' sums added
+    /// in order, as its split-K kernel does), so with cuBLAS's
+    /// bits, and the step's last part stays on cuBLAS; no per-cell launches or concats. Only on
+    /// GPUs, router shapes and call sizes checked bit for bit against cuBLAS (a DGX Spark with
+    /// Qwen4-35B-A3B's router at 4,096-token cells); everything else keeps cuBLAS (#1402). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_router_tf32: bool,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
     /// step that leaves its n-gram rows to its compute: issue the rows' reads only when the
     /// step writes them, after its first layers are launched. By default the step's input fill
@@ -1944,6 +1955,7 @@ impl SwitchArgs {
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),
+            router_tf32: self.no_router_tf32.then_some(false),
             ple_early_reads: self.no_ple_early_reads.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
