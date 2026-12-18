@@ -11048,12 +11048,6 @@ impl Worker {
                     .collect();
                 if let [one] = drafting[..] {
                     d.one_sequence(one.id);
-                    // `--spec-block-window`: the whole block; the next step's plan verifies as
-                    // much of it as its drafts' chances pay for ([`DepthModel::block_window`]).
-                    if self.spec_config.block_window && d.is_block() {
-                        let p_min = self.spec_config.p_min;
-                        return (k_max, p_min, p_min, None);
-                    }
                 }
                 let gains: Vec<Vec<f32>> = (drafting.iter())
                     .map(|s| (0..=k_max).map(|j| s.adaptive.gain(j)).collect())
@@ -11062,6 +11056,14 @@ impl Worker {
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // `--spec-block-window`: one sequence drafts the whole block; the next step's
+                // plan verifies as much of it as its drafts' chances pay for
+                // ([`DepthModel::block_window`]). The policy still chooses (and keeps its depth
+                // for when several sequences decode again): started from a depth it never moved
+                // from, 4 users' first round after one user's replies ran 5% behind.
+                if self.spec_config.block_window && d.is_block() && drafting.len() == 1 {
+                    return (k_max, p_min, p_min, None);
+                }
                 (
                     c,
                     d.confidence_floor(&gains, c, p_min),
