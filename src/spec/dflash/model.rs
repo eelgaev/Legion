@@ -99,6 +99,9 @@ pub struct BlockSeq<'c> {
     pub cache: &'c SeqCache,
     pub last: u32,
     pub anchor_pos: usize,
+    /// Its conversation rows ([`Model::set_conv`]): token ids the head also scores for it, at
+    /// most [`Model::conv`] (none without them).
+    pub conv: &'c [u32],
 }
 
 /// A draft pass's attention over a [`CachePool`] (`--spec-draft-batched-attn`): per layer, one
@@ -237,6 +240,12 @@ pub struct Model {
     /// `--tp-draft-split` on two ranks, DFlash 2: the head split over them
     /// ([`super::tp_head`]).
     tp_head: Option<super::tp_head::Split>,
+    /// `--spec-draft-vocab-list`: the token id of every row of the (borrowed) head, which holds
+    /// the list's rows ([`super::head::Pick::List`]).
+    head_ids: Option<Vec<u32>>,
+    /// `--spec-draft-vocab-conv`: per sequence, this many rows of the whole head
+    /// ([`super::head::FULL`]) scored after the list's ([`BlockSeq::conv`]; 0: none).
+    conv: usize,
 }
 
 /// `n` values of `ty` in `bytes` as floats (F32 has no conversion function in ggml's table).
@@ -648,7 +657,47 @@ impl Model {
             selector,
             tp: None,
             tp_head: None,
+            head_ids: None,
+            conv: 0,
         })
+    }
+
+    /// The head's rows are the rows of these token ids (`--spec-draft-vocab-list`, one per
+    /// row, each below the target's vocabulary).
+    pub fn set_head_ids(&mut self, ids: Vec<u32>) {
+        assert_eq!(ids.len(), self.n_vocab, "one token id per head row");
+        self.head_ids = Some(ids);
+    }
+
+    /// The token ids of the head's rows, when they are a list's ([`Self::set_head_ids`]).
+    pub fn head_ids(&self) -> Option<&[u32]> {
+        self.head_ids.as_deref()
+    }
+
+    /// Greedy passes also score `k` conversation rows per sequence ([`BlockSeq::conv`]), read
+    /// from the whole head the store holds ([`super::head::FULL`]).
+    pub fn set_conv(&mut self, k: usize) {
+        assert!(
+            self.store.get(super::head::FULL).is_some(),
+            "the whole head"
+        );
+        self.conv = k;
+    }
+
+    /// The conversation rows per sequence ([`Self::set_conv`]; 0: none).
+    pub fn conv(&self) -> usize {
+        self.conv
+    }
+
+    /// The target token of a pass's pick `row`: a head row's token (its list's or `d2t`'s id,
+    /// else the row), or past the head's rows the sequence's conversation row `conv[row - rows]`.
+    pub fn token_of(&self, row: u32, conv: &[u32]) -> u32 {
+        let r = row as usize;
+        match (&self.head_ids, &self.d2t) {
+            _ if r >= self.n_vocab => conv[r - self.n_vocab],
+            (Some(m), _) | (None, Some(m)) => m[r],
+            (None, None) => row,
+        }
     }
 
     /// Makes the draft passes add the ranks' FFN outputs (`--tp-draft-split`): the store
@@ -1077,25 +1126,19 @@ impl Model {
         Ok(upload)
     }
 
-    /// Runs the noise block of `n` positions (`last` at `anchor_pos`, then masks) and returns
-    /// the output for block positions `first_row..n`.
+    /// Runs `seq`'s noise block of `n` positions (its last token at its `anchor_pos`, then
+    /// masks) and returns the output for block positions `first_row..n`.
     #[allow(clippy::too_many_arguments)]
     pub fn draft(
         &self,
         backend: &mut Backend,
         alloc: &mut Option<ComputeAllocator>,
-        cache: &SeqCache,
-        last: u32,
-        anchor_pos: usize,
+        seq: BlockSeq<'_>,
         n: usize,
         want_logits: bool,
         want_hidden: bool,
     ) -> Result<Rows, String> {
-        let one = [BlockSeq {
-            cache,
-            last,
-            anchor_pos,
-        }];
+        let one = [seq];
         let mut rows = self.draft_many(backend, alloc, &one, None, n, want_logits, want_hidden)?;
         Ok(rows.pop().expect("one sequence"))
     }
@@ -1432,11 +1475,26 @@ impl Model {
         } else {
             self.head_logits(&ctx, head, x)
         };
+        // `--spec-draft-vocab-conv` (greedy passes): each sequence's conversation rows of the
+        // whole head, scored after the list's rows.
+        let conv = (self.conv > 0 && !want_logits).then(|| self.conv_logits(&ctx, x, n_seq));
+        let logits = match conv {
+            Some((cl, _, _)) => {
+                let logits = if logits.is_contiguous() {
+                    logits
+                } else {
+                    ctx.cont(logits)
+                };
+                ctx.concat(logits, cl, 0)
+            }
+            None => logits,
+        };
+        let n_rows = logits.ne()[0];
         // DFlash 2: the head's top-k tokens of every position, their logits and the selector's
         // hidden projection; the selector itself runs on the host (`Selector::walk`).
         let selector = self.selector.as_ref().map(|s| {
             let top = super::fused::top_k(&ctx, logits, s.top_k as i64, head);
-            let unary = ctx.get_rows(ctx.reshape_3d(logits, 1, self.n_vocab as i64, n_out), top);
+            let unary = ctx.get_rows(ctx.reshape_3d(logits, 1, n_rows, n_out), top);
             let proj = ctx.mul_mat(self.w("selector_hidden.weight"), x);
             (top.as_output(), unary.as_output(), proj.as_output())
         });
@@ -1463,6 +1521,18 @@ impl Model {
         ctx.alloc_graph(&graph, allocator)
             .map_err(|e| e.to_string())?;
         self.set_block_inputs(seqs, n, [tokens, pos], cells, pooled.as_ref(), &masks);
+        if let Some((_, ids, mask)) = conv {
+            let rows: Vec<Vec<u32>> = seqs.iter().map(|s| s.conv.to_vec()).collect();
+            let (i, _, m) = crate::spec::draft_vocab::conv_inputs(&rows, self.conv, n_seq);
+            ids.set_i32(&i);
+            // Every output row of a sequence masks its padding the same.
+            let per = n - first;
+            let m: Vec<f32> = m
+                .chunks_exact(self.conv)
+                .flat_map(|row| std::iter::repeat_n(row, per).flatten().copied())
+                .collect();
+            mask.set_f32(&m);
+        }
         backend.compute(&graph).map_err(|e| e.to_string())?;
         let ids =
             |t: Tensor<'_>| -> Vec<u32> { t.to_i32().into_iter().map(|i| i as u32).collect() };
@@ -1474,6 +1544,38 @@ impl Model {
         };
         *alloc = ctx.into_allocator();
         Ok(per_seq(all, n_seq))
+    }
+
+    /// The logits of `n_seq` sequences' conversation rows ([`Self::set_conv`]) for `x`, their
+    /// output rows in order (each sequence's `x.ne()[1] / n_seq`): `[conv, rows]`, a padding
+    /// row's -inf. Returns them with their inputs: the rows' token ids (`[conv · n_seq]`, I32)
+    /// and the mask added to the logits (`[conv, rows]`).
+    fn conv_logits<'a>(
+        &'a self,
+        ctx: &'a Context,
+        x: Tensor<'a>,
+        n_seq: usize,
+    ) -> (Tensor<'a>, Tensor<'a>, Tensor<'a>) {
+        let k = self.conv as i64;
+        let [e, n_out, ..] = x.ne();
+        let per = n_out / n_seq as i64;
+        let ids = ctx
+            .new_tensor(types::I32, &[k * n_seq as i64])
+            .named("conv_ids")
+            .as_input();
+        let mask = ctx
+            .new_tensor(types::F32, &[k, n_out])
+            .named("conv_mask")
+            .as_input();
+        // Each sequence's rows of the whole head (F32), times its own positions.
+        let rows = ctx.get_rows(self.w(super::head::FULL), ids);
+        let x = if x.is_contiguous() { x } else { ctx.cont(x) };
+        let cl = ctx.mul_mat(
+            ctx.reshape_3d(rows, e, k, n_seq as i64),
+            ctx.reshape_3d(x, e, per, n_seq as i64),
+        );
+        let cl = ctx.add(ctx.reshape_2d(cl, k, n_out), mask);
+        (cl, ids, mask)
     }
 
     /// Whether the drafter has a Markov head (DSpark).

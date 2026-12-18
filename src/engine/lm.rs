@@ -734,15 +734,38 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
+/// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
+/// drafter fails on that only if it borrows the target's head (#1394).
+pub(crate) fn dflash_list_rows(
+    list: &str,
+    first: usize,
+    n_vocab: usize,
+) -> Result<Option<Vec<u32>>, String> {
+    let ids = crate::spec::draft_vocab::load(list, n_vocab)
+        .map_err(|e| format!("--spec-draft-vocab-list: {e}"))?;
+    Ok(crate::spec::draft_vocab::rows(ids, first, n_vocab))
+}
+
 /// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
-/// (`mtp`) on one machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose
-/// heads are cut or run on another rank).
-pub(crate) fn draft_vocab_list_unused(mtp: bool, arch: &str, one_machine: bool) -> Option<String> {
-    if !mtp || arch != "qwen4exp" {
+/// (`mtp`) and for DFlash drafters that borrow the target's head (`dflash`, #1394), on one
+/// machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose heads are cut or
+/// run on another rank).
+pub(crate) fn draft_vocab_list_unused(
+    mtp: bool,
+    dflash: bool,
+    arch: &str,
+    one_machine: bool,
+) -> Option<String> {
+    if !dflash && (!mtp || arch != "qwen4exp") {
         Some(format!(
-            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) only, not \
-             {arch}{}: ignored",
-            if mtp { "" } else { " without --spec mtp" }
+            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) and to \
+             DFlash drafters (--spec dflash) only, not {arch}{}: ignored",
+            if mtp {
+                ""
+            } else {
+                " without --spec mtp or dflash"
+            }
         ))
     } else if !one_machine {
         Some(
@@ -5559,11 +5582,38 @@ impl LmEngine {
         // `--spec-draft-vocab-list` (#1394): the qwen4exp head drafts over the list's tokens
         // and --spec-draft-vocab's first rows, if given.
         let mut vocab_list = false;
+        // A DFlash drafter's list (#1394): the drafter cuts the head it borrows to its rows.
+        let mut dflash_list = None;
         if let Some(list) = cfg.draft_vocab_list.as_deref() {
             let one_machine =
                 cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
-            match draft_vocab_list_unused(mtp, model.hp.arch.name(), one_machine) {
+            match draft_vocab_list_unused(mtp, dflash, model.hp.arch.name(), one_machine) {
                 Some(why) => tracing::warn!(list, "{why}"),
+                // Whether the drafter borrows the target's head, which is what a list cuts,
+                // shows when it loads: a list that cannot be read fails it only then.
+                None if dflash => {
+                    let n_vocab = model.hp.n_vocab as usize;
+                    match dflash_list_rows(list, cfg.draft_vocab, n_vocab) {
+                        Err(e) => dflash_list = Some(Err(e)),
+                        Ok(None) => tracing::warn!(
+                            list,
+                            draft_vocab = cfg.draft_vocab,
+                            "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
+                             vocabulary: no effect"
+                        ),
+                        Ok(Some(ids)) => {
+                            tracing::info!(
+                                list,
+                                first = cfg.draft_vocab,
+                                rows = ids.len(),
+                                conversation_rows = cfg.draft_vocab_conv,
+                                "DFlash drafts over a token list"
+                            );
+                            dflash_list = Some(Ok(ids));
+                        }
+                    }
+                    vocab_list = true;
+                }
                 None => {
                     let n_vocab = model.hp.n_vocab as usize;
                     let ids = crate::spec::draft_vocab::load(list, n_vocab)
@@ -5599,7 +5649,7 @@ impl LmEngine {
                 }
             }
         }
-        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() {
+        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() && dflash_list.is_none() {
             tracing::warn!(
                 "--spec-draft-vocab-conv adds rows to a --spec-draft-vocab-list head: ignored"
             );
@@ -5808,7 +5858,12 @@ impl LmEngine {
                 // A qwen4exp target's DFlash drafter scores with a 4-bit copy of a 16-bit head
                 // on one integrated GPU unless `--spec-draft-lm-head model` (#1373).
                 let auto_q4 = qwen4exp && integrated && one_gpu;
-                Drafting::new(&cfg.spec, &target, dflash_vocab, share, auto_q4)
+                let vocab = spec::DflashVocab {
+                    first: dflash_vocab,
+                    list: dflash_list.take(),
+                    conv: cfg.draft_vocab_conv,
+                };
+                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4)
                     .map_err(LoadError::Device)?
             }
         };

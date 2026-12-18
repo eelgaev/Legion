@@ -32,15 +32,21 @@ fn kinds_pick_their_drafters() {
         ..Default::default()
     };
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::None), &info, 0, None, false),
+        Drafting::new(&cfg(SpecKind::None), &info, Default::default(), None, false),
         Ok(Drafting::Off)
     ));
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::Ngram), &info, 0, None, false),
+        Drafting::new(
+            &cfg(SpecKind::Ngram),
+            &info,
+            Default::default(),
+            None,
+            false
+        ),
         Ok(Drafting::Tokens(_))
     ));
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::Mtp), &info, 0, None, false),
+        Drafting::new(&cfg(SpecKind::Mtp), &info, Default::default(), None, false),
         Ok(Drafting::Mtp(_))
     ));
 }
