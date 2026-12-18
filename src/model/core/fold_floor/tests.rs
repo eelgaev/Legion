@@ -1,4 +1,4 @@
-use super::{CUBLAS_MIN_TOKENS, FoldPaths, experts_gemm_min, floor};
+use super::{AB_PAIR_MIN_TOKENS, CUBLAS_MIN_TOKENS, FoldPaths, experts_gemm_min, floor};
 
 /// Qwen4-35B-A3B with the serve defaults.
 fn qwen4_35b() -> FoldPaths {
@@ -9,6 +9,7 @@ fn qwen4_35b() -> FoldPaths {
         joined_min: 1024,
         rows_bf16: false,
         hc_bf16: false,
+        ab_pair: false,
     }
 }
 
@@ -75,4 +76,22 @@ fn cublas_floor_holds() {
         ..qwen4_35b()
     };
     assert_eq!(floor(few), CUBLAS_MIN_TOKENS);
+}
+
+/// A Basalt pack's 64-row alpha + beta GEMM raises the floor past the experts' switch: its
+/// spark hashes moved at 1,073 / 1,120-token last parts and held at 1,546 / 1,919.
+#[test]
+fn ab_pair_raises_the_floor() {
+    let pack = FoldPaths {
+        ab_pair: true,
+        ..qwen4_35b()
+    };
+    let f = floor(pack);
+    assert_eq!(f, AB_PAIR_MIN_TOKENS);
+    assert!(f > 1120 && f <= 1546);
+    let hc = FoldPaths {
+        hc_bf16: true,
+        ..pack
+    };
+    assert_eq!(floor(hc), 2048);
 }
