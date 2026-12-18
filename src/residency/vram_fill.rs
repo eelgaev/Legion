@@ -82,6 +82,21 @@ pub fn plan_reclaim(need: usize, chunk: &[usize], have: &[usize]) -> Vec<usize> 
     give
 }
 
+/// [`plan_reclaim`] of at least `need` bytes from a GPU's free chunks first (`pooled[i]` of
+/// tensor `i`, given back as they are), then, for what they lack, from the chunks slots hold
+/// (`held[i]`, moved to the host tier first): chunks per tensor from the pools and from the
+/// slots.
+pub fn plan_reclaim_pooled_first(
+    need: usize,
+    chunk: &[usize],
+    pooled: &[usize],
+    held: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let free = plan_reclaim(need, chunk, pooled);
+    let got: usize = free.iter().zip(chunk).map(|(n, c)| n * c).sum();
+    (free, plan_reclaim(need.saturating_sub(got), chunk, held))
+}
+
 /// What a GPU keeps free when the fill sizes the shared VRAM: `--keep-vram-free` (`reserve`),
 /// the buffers not allocated by the run at load (`unrun`) and [`FRAG_RESERVE`].
 pub fn keep(reserve: usize, unrun: usize) -> usize {
@@ -91,6 +106,23 @@ pub fn keep(reserve: usize, unrun: usize) -> usize {
 /// Bytes a GPU with `free` bytes free hands the fill, keeping `keep` ([`keep`]).
 pub fn room(free: usize, keep: usize) -> usize {
     free.saturating_sub(keep)
+}
+
+/// The CUDA devices a ggml buffer type's or device's name names, ascending: `CUDA1` -> `[1]`,
+/// `Meta(CUDA2,CUDA3)` -> `[2, 3]` (not `CUDA_Host`). A give-back for a buffer stays on the GPUs
+/// it is allocated on (under `--tp-replicas`, its own replica's).
+pub fn cuda_indices(name: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = (name.split("CUDA").skip(1))
+        .filter_map(|rest| {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse().ok()
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// What the shared VRAM's chunks count as in the scheduler's blocks: the most chunks any tensor

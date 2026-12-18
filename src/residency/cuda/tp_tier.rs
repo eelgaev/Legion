@@ -531,6 +531,9 @@ impl TierBuffer {
 /// between the two to match (the lowest host chunks into VRAM, the highest VRAM chunks out),
 /// their rows copied.
 pub fn tp_tier_back(slot: usize, rows: usize, lent: usize) -> Result<(), String> {
+    if let Some(e) = tp_tier_lost() {
+        return Err(e.to_string());
+    }
     let list = LAZY.lock().unwrap();
     for &p in list.iter() {
         // SAFETY: a live lazy buffer: `tier_free` takes it off the list before freeing it, under
@@ -722,10 +725,16 @@ impl TierBuffer {
             copied?;
             cuMemUnmap(self.va + off as u64, n);
         }
-        self.map_handle(off, n, new).inspect_err(|_| {
+        self.map_handle(off, n, new).inspect_err(|e| {
             // The old rows back in place (a mapping that just worked there); if that fails too
-            // the error already returned stops the engine.
-            let _ = self.map_handle(off, n, old);
+            // the rows there are lost: no step runs any more ([`tp_tier_lost`]).
+            if let Err(again) = self.map_handle(off, n, old) {
+                let _ = LOST.set(format!(
+                    "KV cache rows on GPU {} lost their memory mapping ({e}; {again}): restart \
+                     the server",
+                    self.device
+                ));
+            }
         })
     }
 }
@@ -773,6 +782,37 @@ pub fn tp_tier_lend(more: usize) -> usize {
         }
     }
     more
+}
+
+/// Set where a chunk move could map neither the new piece nor the old one back: a slot's rows
+/// there are unmapped, and a step reading them would fault (#1401).
+static LOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Why no step may run any more: a slot's KV rows lost their mapping in a chunk move (a
+/// reclaim's or a slot's backing). `None` while every mapping holds.
+pub fn tp_tier_lost() -> Option<&'static str> {
+    LOST.get().map(String::as_str)
+}
+
+/// Sets what [`tp_tier_refill`] keeps free on each GPU where the load did not fill the GPUs
+/// ([`tp_tier_fill`] sets it otherwise): the fixed margins it kept free (#1401).
+pub fn tp_tier_keep(keep: usize) {
+    FILL_KEEP.store(keep, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The shared VRAM chunks given back ([`tp_tier_reclaim`]) and not taken back yet, the most of
+/// one tensor (0, without a lock, while none was given back): the scheduler counts the blocks
+/// against the host tier meanwhile.
+pub fn tp_tier_unlent() -> usize {
+    if !RECLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    let list = LAZY.lock().unwrap();
+    (list.iter())
+        .filter_map(|&p| lazy_buffer(p).lazy.as_ref())
+        .flat_map(|l| (0..l.tensors.len()).map(|t| l.cap[t].saturating_sub(l.vram_chunks(t))))
+        .max()
+        .unwrap_or(0)
 }
 
 /// What [`tp_tier_fill`] and [`tp_tier_refill`] keep free on each GPU (#1401).
@@ -915,38 +955,64 @@ pub fn tp_tier_refill() -> usize {
     added
 }
 
-/// Gives back at least `bytes` ([`RECLAIM_MIN`] or more) of the slots' shared VRAM on GPU
-/// `device` (`None`: every GPU of the lazy buffers) for a step that needs more than the load measured (#1401): chunks no slot
-/// holds are released first, then slots' VRAM chunks move to the host tier (the slot holding
-/// the most first, its highest chunk; their rows copied) and are released. Returns the most
-/// bytes freed on one GPU. [`tp_tier_refill`] takes them back once there is room.
-pub fn tp_tier_reclaim(device: Option<usize>, bytes: usize) -> Result<usize, String> {
+/// Gives back at least `bytes` ([`RECLAIM_MIN`] or more) of the slots' shared VRAM on each GPU
+/// of `devices` (`None`: every GPU of the lazy buffers) for a step that needs more than the
+/// load measured (#1401): every GPU's chunks no slot holds are released first, then, for what
+/// they lack, slots' VRAM chunks move to the host tier (the slot holding the most first, its
+/// highest chunk; their rows copied) and are released. Returns the most bytes freed on one
+/// GPU; an error only where none was freed ([`tp_tier_lost`] tells a lost mapping apart).
+/// [`tp_tier_refill`] takes them back once there is room.
+pub fn tp_tier_reclaim(devices: Option<&[usize]>, bytes: usize) -> Result<usize, String> {
     use crate::residency::vram_fill;
+    use std::sync::atomic::Ordering;
+    if let Some(e) = tp_tier_lost() {
+        return Err(e.to_string());
+    }
     let bytes = bytes.max(RECLAIM_MIN);
     let list = LAZY.lock().unwrap();
     let mut freed_most = 0;
+    let mut error = None;
     for dev in lazy_devices(&list) {
-        if device.is_some_and(|d| d != dev) {
+        if devices.is_some_and(|d| !d.contains(&dev)) {
             continue;
         }
         let ts = device_tensors(&list, dev);
         let chunk: Vec<usize> = ts.iter().map(|x| x.2).collect();
-        let have: Vec<usize> = (ts.iter())
-            .map(|&(p, t, _)| lazy_buffer(p).slots().vram_chunks(t))
-            .collect();
-        let plan = vram_fill::plan_reclaim(bytes, &chunk, &have);
-        let mut synced = false;
+        let (pooled, held): (Vec<usize>, Vec<usize>) = (ts.iter())
+            .map(|&(p, t, _)| {
+                let l = lazy_buffer(p).slots();
+                (l.pool[t].len(), l.vram_chunks(t) - l.pool[t].len())
+            })
+            .unzip();
+        let (free, moves) = vram_fill::plan_reclaim_pooled_first(bytes, &chunk, &pooled, &held);
         let mut freed = 0;
+        // A chunk released is marked at once, so an error later still leaves it to the refill.
+        let mut release = |p: usize, t: usize, c: usize| {
+            let Some(h) = lazy_buffer(p).slots().pool[t].pop() else {
+                return false;
+            };
+            // SAFETY: a pool chunk, mapped nowhere.
+            unsafe { cuMemRelease(h) };
+            RECLAIMED.store(true, Ordering::Relaxed);
+            freed += c;
+            true
+        };
         for (i, &(p, t, c)) in ts.iter().enumerate() {
-            for _ in 0..plan[i] {
-                let b = lazy_buffer(p);
-                if b.slots().pool[t].is_empty() {
+            for _ in 0..free[i] {
+                release(p, t, c);
+            }
+        }
+        let mut synced = false;
+        let moved = (|| {
+            for (i, &(p, t, c)) in ts.iter().enumerate() {
+                for _ in 0..moves[i] {
                     if !synced {
                         use_device(dev)?;
                         // SAFETY: a plain synchronization: nothing may still read the chunks.
                         rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
                         synced = true;
                     }
+                    let b = lazy_buffer(p);
                     let l = b.slots();
                     let Some(s) = (0..l.chunks[t].len())
                         .filter(|&s| l.in_vram(t, s) > 0)
@@ -956,21 +1022,18 @@ pub fn tp_tier_reclaim(device: Option<usize>, bytes: usize) -> Result<usize, Str
                     };
                     let (n, target) = (l.chunks[t][s].len(), l.in_vram(t, s) - 1);
                     b.place_chunks(t, s, n, target)?;
+                    if !release(p, t, c) {
+                        break;
+                    }
                 }
-                let Some(h) = b.slots().pool[t].pop() else {
-                    break;
-                };
-                // SAFETY: a pool chunk, mapped nowhere.
-                unsafe { cuMemRelease(h) };
-                freed += c;
             }
-        }
-        if synced {
-            // SAFETY: as in `tp_tier_back`: the copies land before any stream reads the rows.
-            rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
-        }
+            if synced {
+                // SAFETY: as in `tp_tier_back`: the copies land before any stream reads the rows.
+                rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
+            }
+            Ok::<(), String>(())
+        })();
         if freed > 0 {
-            RECLAIMED.store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 device = dev,
                 asked_mib = bytes.div_ceil(1 << 20),
@@ -979,9 +1042,16 @@ pub fn tp_tier_reclaim(device: Option<usize>, bytes: usize) -> Result<usize, Str
                 "KV slots: shared VRAM given back for a step that needs more"
             );
         }
+        if let Err(e) = moved {
+            tracing::warn!(device = dev, error = %e, "KV slots: could not move shared VRAM to the host tier");
+            error.get_or_insert(e);
+        }
         freed_most = freed_most.max(freed);
     }
-    Ok(freed_most)
+    match error {
+        Some(e) if freed_most == 0 => Err(e),
+        _ => Ok(freed_most),
+    }
 }
 
 /// The least [`tp_tier_reclaim`] gives back on a GPU: a long prompt's compute buffers grow a
@@ -1003,18 +1073,23 @@ pub fn tp_tier_lending() -> bool {
     })
 }
 
-/// Before a buffer of `bytes` is allocated on every GPU of the lazy buffers (a meta buffer:
-/// ggml-meta aborts when one of its devices cannot allocate, so a retry after the failure is
-/// too late): gives back the slots' shared VRAM ([`tp_tier_reclaim`]) on each GPU with less
-/// free than `bytes` and [`ROOM_SLACK`]. Returns the most bytes freed on one GPU.
-pub fn tp_tier_make_room(bytes: usize) -> Result<usize, String> {
-    let devices = lazy_devices(&LAZY.lock().unwrap());
+/// Before a buffer of `bytes` is allocated on each GPU of `devices` (`None`: every GPU of the
+/// lazy buffers; a meta buffer: ggml-meta aborts when one of its devices cannot allocate, so a
+/// retry after the failure is too late): gives back the slots' shared VRAM
+/// ([`tp_tier_reclaim`]) on each of them with less free than `bytes` and [`ROOM_SLACK`].
+/// Returns the most bytes freed on one GPU.
+pub fn tp_tier_make_room(devices: Option<&[usize]>, bytes: usize) -> Result<usize, String> {
+    let mut on = lazy_devices(&LAZY.lock().unwrap());
+    on.retain(|dev| devices.is_none_or(|d| d.contains(dev)));
     let want = bytes.saturating_add(ROOM_SLACK);
     let mut freed_most = 0;
-    for dev in devices {
+    for dev in on {
         let free = super::raw_free_vram(dev)?;
         if free < want {
-            freed_most = freed_most.max(tp_tier_reclaim(Some(dev), want - free)?);
+            freed_most = freed_most.max(tp_tier_reclaim(
+                Some(std::slice::from_ref(&dev)),
+                want - free,
+            )?);
         }
     }
     Ok(freed_most)

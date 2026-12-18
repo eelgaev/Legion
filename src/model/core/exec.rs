@@ -698,6 +698,24 @@ fn tier_rezero() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+fn tier_keep(keep: usize) {
+    crate::residency::cuda::tp_tier_keep(keep)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_keep(_: usize) {}
+
+#[cfg(feature = "cuda")]
+fn tier_unlent() -> usize {
+    crate::residency::cuda::tp_tier_unlent()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_unlent() -> usize {
+    0
+}
+
 fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlError> {
     if device.memory().0 >= LENT_SCRATCH {
         Ok(())
@@ -2505,6 +2523,19 @@ impl Executor {
         tier_refill()
     }
 
+    /// Sets what [`Self::refill_kv_slots`] keeps free on each GPU where the load lent the
+    /// slots' shared VRAM past fixed margins rather than [`Self::fill_kv_slots`] (#1401).
+    pub fn set_kv_slot_refill_keep(&self, keep: usize) {
+        tier_keep(keep)
+    }
+
+    /// The slots' shared VRAM blocks a step that needed more VRAM made them give up and
+    /// [`Self::refill_kv_slots`] has not taken back yet (#1401): the host tier serves them
+    /// meanwhile. 0 (no lock taken) while none was given up.
+    pub fn kv_slot_unlent(&self) -> usize {
+        tier_unlent() * crate::engine::lm::LAZY_CHUNK_BLOCKS
+    }
+
     /// Runs a step of `parts` on fake inputs (token 0; with sequence slots, every sequence in
     /// the first slot's blocks), its output dropped (#1401): its compute buffers, ggml-cuda's
     /// pool and cuBLAS's workspaces take what the step needs for real. It writes K/V rows: only
@@ -3526,6 +3557,8 @@ impl Executor {
     /// [`Self::set_pipeline_riders`], the groups before such a chunk run as the first
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
+        // A slot's KV rows that lost their mapping in a move would fault the step (#1401).
+        crate::ggml::kv_rows_mapped()?;
         self.applied.clear();
         // The last draft pass's read-ahead, before this step's fill asks for its rows.
         self.issue_ngram_ahead();

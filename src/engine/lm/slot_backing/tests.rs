@@ -121,3 +121,19 @@ fn shared_vram_counts_against_no_host_budget() {
     assert_eq!(b.used(), C);
     assert!(b.plan(0, 4 * C, &[], &[]).is_err());
 }
+
+#[test]
+fn shared_vram_given_back_counts_against_the_host_budget() {
+    // Two chunks of host budget, two of shared VRAM: slot 0 holds both shared chunks.
+    let mut b = SlotBacking::new(2, 4 * C, 0, 2 * C, 2 * C);
+    b.backed(0, 2 * C, 2 * C);
+    assert!(b.plan(1, 2 * C, &[], &[]).unwrap().is_some());
+    // A step took one shared chunk back: slot 0's chunk now lives on the host.
+    b.set_unlent(C);
+    let p = b.plan(1, C, &[], &[]).unwrap().unwrap();
+    assert_eq!((p.to, p.lent), (C, 0));
+    assert!(b.plan(1, 2 * C, &[], &[]).is_err());
+    // Taken back: the budget is whole again.
+    b.set_unlent(0);
+    assert!(b.plan(1, 2 * C, &[], &[]).is_ok());
+}

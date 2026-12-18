@@ -2938,7 +2938,7 @@ fn fill_tp_vram(
     cfg: &LmConfig,
     sched: fit::Sched,
     unrun: usize,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, LoadError> {
     use crate::residency::vram_fill;
     let at_load: Vec<usize> = layout.tp_devices.iter().map(|d| d.memory().0).collect();
     let t = Instant::now();
@@ -2952,9 +2952,21 @@ fn fill_tp_vram(
             break;
         }
     }
-    // The steps wrote K/V rows into the slots' shared zeros: zeroed again, run or not.
-    exec.rezero_kv_slots()?;
-    ran?;
+    // The steps wrote K/V rows into the slots' shared zeros: zeroed again, run or not. Where
+    // that fails the load stops: rows past a slot's own would read what the steps wrote.
+    let rezeroed = exec.rezero_kv_slots();
+    if ran.is_err() || rezeroed.is_err() {
+        // The fallback's margins (or the error) without the graphs of the steps that ran.
+        exec.drop_fake_step_graphs();
+    }
+    rezeroed.map_err(|e| {
+        LoadError::Device(format!(
+            "KV slots: could not zero the shared zero pieces after the load's steps: {e}"
+        ))
+    })?;
+    if let Err(e) = ran {
+        return Ok(Err(e));
+    }
     let steps_ms = t.elapsed().as_secs_f64() * 1e3;
     let keep = vram_fill::keep(cfg.keep_vram_free, unrun);
     let before = exec.kv_slot_lend();
@@ -2984,7 +2996,7 @@ fn fill_tp_vram(
         shared_device_tokens = exec.kv_slot_lend() * KV_BLOCK,
         "KV slots: more shared VRAM after the load"
     );
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Whether the sequence slots of a tensor-parallel cache can share VRAM in chunks (#1159):
@@ -7587,7 +7599,7 @@ impl LmEngine {
         // for real, but `--keep-vram-free`, the buffers that did not run and a small reserve.
         let filled = match tp_fill {
             Some((sched, unrun)) if exec.kv_slot_lend() > 0 => {
-                match fill_tp_vram(&mut exec, &layout, &cfg, sched, unrun) {
+                match fill_tp_vram(&mut exec, &layout, &cfg, sched, unrun)? {
                     Ok(()) => true,
                     Err(e) => {
                         tracing::warn!(
@@ -7610,6 +7622,8 @@ impl LmEngine {
                 .min()
                 .unwrap_or(0);
             let keep = exec.kv_slot_lend_keep() + LEND_SAFETY;
+            // What a refill keeps free once a step made the slots give VRAM back (#1401).
+            exec.set_kv_slot_refill_keep(keep);
             let n_dev = layout.tp_devices.len().max(1);
             let chunk = (LAZY_CHUNK_BLOCKS * exec.kv_block_bytes() / n_dev).max(1);
             let most = (max_seqs * exec.kv_slot_blocks()).saturating_sub(exec.kv_slot_lend());
@@ -9422,12 +9436,18 @@ impl Worker {
     /// ([`slot_backing`]), idle slots giving back their room first if needed; where the slots
     /// share VRAM, as many of them in it as it has, warm slots' moved out if needed.
     fn back_slot(&mut self, slot: u32, blocks: usize) -> Result<(), String> {
-        let Some(b) = &self.slot_backing else {
+        if self.slot_backing.is_none() {
             return Ok(());
-        };
+        }
         let mut warm: Vec<(u64, u32)> = self.warm.iter().map(|w| (w.stamp, w.kv_slot)).collect();
         warm.sort_unstable();
         let warm: Vec<u32> = warm.into_iter().map(|w| w.1).collect();
+        // Shared VRAM a step made the slots give back is the host tier's meanwhile (#1401).
+        let unlent = self.exec.kv_slot_unlent();
+        let Some(b) = &mut self.slot_backing else {
+            return Ok(());
+        };
+        b.set_unlent(unlent);
         let Some(plan) = b.plan(slot, blocks, &self.free_kv_slots, &warm)? else {
             return Ok(());
         };

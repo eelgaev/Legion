@@ -75,3 +75,31 @@ fn lent_blocks_counts_the_most_chunks_a_tensor_took() {
     assert_eq!(lent_blocks(&[3, 2, 3], 256), 768);
     assert_eq!(lent_blocks(&[], 256), 0);
 }
+
+#[test]
+fn cuda_indices_of_buffer_and_device_names() {
+    assert_eq!(cuda_indices("CUDA1"), [1]);
+    assert_eq!(cuda_indices("Meta(CUDA2,CUDA3)"), [2, 3]);
+    assert_eq!(cuda_indices("CUDA10 CUDA2 CUDA10"), [2, 10]);
+    assert!(cuda_indices("CUDA_Host").is_empty());
+    assert!(cuda_indices("CPU").is_empty());
+}
+
+#[test]
+fn reclaim_takes_every_free_chunk_before_moving_a_slot_s() {
+    let c = [80 * MIB, 80 * MIB];
+    // Tensor 1's pool is empty, tensor 0's holds enough: no slot chunk moves.
+    assert_eq!(
+        plan_reclaim_pooled_first(160 * MIB, &c, &[3, 0], &[2, 5]),
+        (vec![2, 0], vec![0, 0])
+    );
+    // The pools hold one chunk: the slots give the rest.
+    assert_eq!(
+        plan_reclaim_pooled_first(240 * MIB, &c, &[1, 0], &[2, 5]),
+        (vec![1, 0], vec![1, 1])
+    );
+    assert_eq!(
+        plan_reclaim_pooled_first(80 * MIB, &c, &[0, 0], &[0, 0]),
+        (vec![0, 0], vec![0, 0])
+    );
+}
