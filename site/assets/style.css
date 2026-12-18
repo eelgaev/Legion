@@ -19,6 +19,7 @@
     --accent-text: light-dark(#ffffff, #04210f);
     --amber: light-dark(#b5650a, #ffb23f);
     --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
+    --text-glow: light-dark(rgb(29 122 66 / 0.35), rgb(124 255 138 / 0.55));
     --bar-glow: light-dark(rgb(29 122 66 / 0.6), rgb(124 255 138 / 0.75));
     --amber-glow: light-dark(transparent, rgb(255 178 63 / 0.55));
     --bar-old: light-dark(#c9c6b7, #34443a);
@@ -439,4 +440,12 @@
     main { padding: 4px 14px 48px; }
     article.post { padding-top: 20px; }
   }
+
+  /* A soft glow on everything green: accent text gets a text-shadow, accent fills a box-shadow.
+     Cards and tag chips are links too but show plain text, so they are left out. */
+  main a:not(.card, .tag, .button), .site-nav a[aria-current="page"], .brand span, .stat b, td b, td.best,
+  .formats, .model h4.machine, details[open] summary, a.tag.on, a.tag:hover, a.card:hover h3 {
+    text-shadow: 0 0 6px var(--text-glow);
+  }
+  .legend i.after, .button.primary { box-shadow: 0 0 6px var(--bar-glow); }
 }
