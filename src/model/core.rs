@@ -111,7 +111,7 @@ pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
 pub mod router_cells;
 pub mod router_tf32;
-pub use router_tf32::set_router_tf32;
+pub use router_tf32::{set_router_tf32, set_router_tf32_side};
 pub(crate) mod router_mv;
 pub use router_cells::set_router_cell;
 pub use router_mv::set_router_mv;
@@ -5867,6 +5867,9 @@ impl Model {
         let hq = self.share_q8(ctx, tap.on, il, &users, h);
         // The selection where `router_mv` made it with the logits.
         let mut routed = None;
+        // Whether `router_tf32`'s launch goes on the side stream beside the shared expert.
+        let tf32_side = router && !df && ep.is_none() && router_tf32::side();
+        let mut tf32_sided = false;
         // Small steps: the router's and the shared expert's gate logits from one matmul (#256),
         // where the fused router and gate ops read their strided rows.
         let (logits, gate_logit) = match (router && (gate_op || df))
@@ -5926,11 +5929,16 @@ impl Model {
                             if q8 {
                                 (self.lmm_q(ctx, il, name, h, hq)?, None)
                             } else if let Some(l) = match tf32() {
-                                Some(b) => {
-                                    router_tf32::mul_mat(ctx, b, h, |x| self.lmm(ctx, il, name, x))?
-                                }
+                                Some(b) => router_tf32::mul_mat(
+                                    ctx,
+                                    b,
+                                    h,
+                                    |x| self.lmm(ctx, il, name, x),
+                                    tf32_side,
+                                )?,
                                 None => None,
                             } {
+                                tf32_sided = tf32_side;
                                 (l, None)
                             } else {
                                 let l =
@@ -5943,6 +5951,23 @@ impl Model {
             },
         };
         tap.tap("ffn_moe_logits", il, logits);
+        // `router_tf32` on the side stream (#1402; Basalt's one-graph overlap, jesdga95/basalt):
+        // the router's node goes in first (it forks the side stream), then the shared expert,
+        // which reads only h too, on the compute stream beside it, then a join before the
+        // top-k that keeps the router's node and sources (h, the tail) allocated until then.
+        // The same kernels, so the same bits.
+        let early_shexp = if tf32_sided {
+            let (sh, g) = self.shexp(ctx, il, h, hq, gate_logit)?;
+            let mut keep = vec![g, logits];
+            keep.extend(logits.srcs().into_iter().skip(1));
+            let mut gr = graph.borrow_mut();
+            gr.expand(logits);
+            // Expanded, the join pulls in sh's chain and then g's, the order `shexp` made them.
+            gr.expand(l2_prefetch::side_join(ctx, sh, &keep));
+            Some((sh, g))
+        } else {
+            None
+        };
         // On CUDA `router_mv`'s weights node launches the one kernel that writes the logits,
         // the ids and the weights; its logits and ids nodes launch nothing.
         let by_router_mv = routed.is_some();
@@ -6011,7 +6036,7 @@ impl Model {
         let mut summed = None;
         // The shared expert's output and gate logits if built before the experts, and whether
         // the fused op added them.
-        let mut shexp_built = None;
+        let mut shexp_built = early_shexp;
         let mut shexp_summed = false;
         // `--hc-fuse` (#774; qwen4exp on a V100, or on sm_80+, #826): the gated
         // shared expert added in the fused op's sum (ggml's sigmoid, mul and add bits, #526),
@@ -6077,7 +6102,10 @@ impl Model {
             // A big step reads uncached experts from staged VRAM copies.
             if ok(tiered) {
                 let shexp = if hc_fuse {
-                    let (sh, g) = self.shexp(ctx, il, h, hq, gate_logit)?;
+                    let (sh, g) = match shexp_built {
+                        Some(s) => s,
+                        None => self.shexp(ctx, il, h, hq, gate_logit)?,
+                    };
                     shexp_built = Some((sh, g));
                     Some(moe_ffn::Shexp { sh, g }).filter(|s| moe_ffn::shexp_fits(s, hp.n_embd, n))
                 } else {
@@ -6375,7 +6403,10 @@ impl Model {
                 // On a GB10, the gated shared expert added in the op's sum (#526); with
                 // `--hc-fuse` too (above).
                 let shexp = if hc_fuse || (!tap.on && !gate_op && moe_ffn::shexp_sum()) {
-                    let (sh, g) = self.shexp(ctx, il, h, hq, gate_logit)?;
+                    let (sh, g) = match shexp_built {
+                        Some(s) => s,
+                        None => self.shexp(ctx, il, h, hq, gate_logit)?,
+                    };
                     shexp_built = Some((sh, g));
                     Some(moe_ffn::Shexp { sh, g }).filter(|s| moe_ffn::shexp_fits(s, hp.n_embd, n))
                 } else {

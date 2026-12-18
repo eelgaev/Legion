@@ -474,6 +474,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_tf32: bool,
+    /// Keep --no-router-tf32's TF32 router launch on the compute stream. By default it runs on a
+    /// side stream while the MoE layer's shared expert, which reads the same input, runs on the
+    /// compute stream beside it; the top-k waits for it. The same kernels and sums, so the same
+    /// bits; only the launch order changes (#1402). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_router_tf32_side: bool,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
     /// step that leaves its n-gram rows to its compute: issue the rows' reads only when the
     /// step writes them, after its first layers are launched. By default the step's input fill
@@ -1956,6 +1962,7 @@ impl SwitchArgs {
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),
             router_tf32: self.no_router_tf32.then_some(false),
+            router_tf32_side: self.no_router_tf32_side.then_some(false),
             ple_early_reads: self.no_ple_early_reads.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
