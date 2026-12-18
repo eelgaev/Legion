@@ -20,6 +20,7 @@
 
 #include "common.cuh"
 
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <mma.h>
 
@@ -158,19 +159,40 @@ __device__ __forceinline__ void mv70_codes(uint32_t c0, uint32_t c1, float d, fl
     }
 }
 
-// nvfp4_mv70's staged activations: bf16 a block slot (64 and 8 of padding, so each 8 lanes'
-// 16-byte reads of their own slots hit distinct banks).
-constexpr int MV70_XS = 72;
+// The 16 staged bf16 activations at `x` (16-byte aligned) as F32.
+__device__ __forceinline__ void mv70_x(const __nv_bfloat16 * x, float (&xv)[16]) {
+    const uint4 * xp = (const uint4 *) x;
+    const uint4 h[2] = {xp[0], xp[1]};
+    const uint32_t * hw = (const uint32_t *) h;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        xv[2 * j] = __uint_as_float(hw[j] << 16);
+        xv[2 * j + 1] = __uint_as_float(hw[j] & 0xffff0000u);
+    }
+}
+
+// nvfp4_mv70's rows a warp at NT tokens a tile (the SwiGLU's: gate and up pairs): 16-token
+// tiles take half as many, to keep their sums in registers.
+__host__ __device__ constexpr int mv70_rows(bool glu, int nt) {
+    return (glu ? 2 : 4) / (nt > 8 ? 2 : 1);
+}
 
 // Up to NT tokens a tile (grid y), 4 warps a CTA (grid x) of R rows each (R gate and R up rows
 // for the SwiGLU). Every lane takes the same blocks of its rows as one warp a row would (lane,
 // lane + 32, ...), in the same order and with the same F32 sums (16 FMAs a sub-block and token,
 // added into the token's sum; the warp's butterfly at the end), so the outputs keep their bits;
-// a warp's rows share the activations, staged in shared memory a round of 32 blocks at a time.
-template <bool GROUPED, bool GLU, int NT> __global__ void __launch_bounds__(128) nvfp4_mv70(const legion_nvfp4_mm p) {
-    constexpr int R = GLU ? 2 : 4;
+// a warp's rows share the activations, staged in shared memory a round of 32 blocks at a time
+// (16-token tiles: a sub-block of each of the round's blocks at a time). Each block of a weight
+// row is read once for all tokens of the tile.
+template <bool GROUPED, bool GLU, int NT>
+__global__ void __launch_bounds__(128, NT == 1 ? 4 : NT == 2 ? 1 : NT == 4 ? 4 : 3) nvfp4_mv70(const legion_nvfp4_mm p) {
+    constexpr int R = mv70_rows(GLU, NT);
     constexpr int NM = GLU ? 2 * R : R;  // weight rows a warp reads
-    __shared__ __align__(16) __nv_bfloat16 xs[NT * 32 * MV70_XS];
+    // Sub-blocks a stage of activations, and the bf16 a block slot of the stage (the values and
+    // 8 of padding, so each 8 lanes' 16-byte reads of their own slots hit distinct banks).
+    constexpr int XSUB = NT > 8 ? 1 : NT > 4 ? 2 : 4;
+    constexpr int XS = 16 * XSUB + 8;
+    __shared__ __align__(16) __nv_bfloat16 xs[NT * 32 * XS];
     __shared__ int64_t x_off[NT], d_off[NT];
     __shared__ int tile_expert, tile_tokens, tile_total;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -235,13 +257,15 @@ template <bool GROUPED, bool GLU, int NT> __global__ void __launch_bounds__(128)
                 q[i][j] = __ldg(src + j);
             }
         }
-        __syncthreads();  // the last round's reads of xs are done
-        const int n_x = n_tok * 32 * 8;
+#pragma unroll
+        for (int g = 0; g < 4 / XSUB; g++) {
+        __syncthreads();  // the last stage's reads of xs are done
+        const int n_x = n_tok * 32 * 2 * XSUB;
         for (int i = threadIdx.x; i < n_x; i += blockDim.x) {
-            const int t = i / 256, slot = i / 8 % 32, c = i % 8;
+            const int t = i / (64 * XSUB), slot = i / (2 * XSUB) % 32, c = i % (2 * XSUB);
             if (b0 + slot < blocks) {
-                *(uint4 *) (xs + (t * 32 + slot) * MV70_XS + 8 * c) =
-                    __ldg((const uint4 *) (p.x + x_off[t] + (b0 + slot) * 64 + 8 * c));
+                *(uint4 *) (xs + (t * 32 + slot) * XS + 8 * c) =
+                    __ldg((const uint4 *) (p.x + x_off[t] + (b0 + slot) * 64 + 16 * XSUB * g + 8 * c));
             }
         }
         __syncthreads();
@@ -252,7 +276,36 @@ template <bool GROUPED, bool GLU, int NT> __global__ void __launch_bounds__(128)
                 mv70_scales(q[i][0], d[i]);
             }
 #pragma unroll
-            for (int s = 0; s < 4; s++) {
+            for (int s2 = 0; s2 < XSUB; s2++) {
+                const int s = g * XSUB + s2;
+                if (NT <= 2) {
+                    // A row at a time (fewer registers): the tokens' activations unpacked once,
+                    // one row's weights decoded at a time.
+                    float xv[NT][16];
+#pragma unroll
+                    for (int t = 0; t < NT; t++) {
+                        if (t < n_tok) {
+                            mv70_x(xs + (t * 32 + lane) * XS + 16 * s2, xv[t]);
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < NM; i++) {
+                        float v[16];
+                        mv70_codes(q[i][1 + 2 * s], q[i][2 + 2 * s], d[i][s], v);
+#pragma unroll
+                        for (int t = 0; t < NT; t++) {
+                            if (t < n_tok) {
+                                float a = 0.0f;
+#pragma unroll
+                                for (int j = 0; j < 16; j++) {
+                                    a = fmaf(v[j], xv[t][j], a);
+                                }
+                                acc[i][t] += a;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 float v[NM][16];
 #pragma unroll
                 for (int i = 0; i < NM; i++) {
@@ -261,15 +314,8 @@ template <bool GROUPED, bool GLU, int NT> __global__ void __launch_bounds__(128)
 #pragma unroll
                 for (int t = 0; t < NT; t++) {
                     if (t < n_tok) {
-                        const uint4 * xp = (const uint4 *) (xs + (t * 32 + lane) * MV70_XS + 16 * s);
-                        const uint4 h[2] = {xp[0], xp[1]};
-                        const uint32_t * hw = (const uint32_t *) h;
                         float xv[16];
-#pragma unroll
-                        for (int j = 0; j < 8; j++) {
-                            xv[2 * j] = __uint_as_float(hw[j] << 16);
-                            xv[2 * j + 1] = __uint_as_float(hw[j] & 0xffff0000u);
-                        }
+                        mv70_x(xs + (t * 32 + lane) * XS + 16 * s2, xv);
 #pragma unroll
                         for (int i = 0; i < NM; i++) {
                             float a = 0.0f;
@@ -282,6 +328,7 @@ template <bool GROUPED, bool GLU, int NT> __global__ void __launch_bounds__(128)
                     }
                 }
             }
+        }
         }
     }
 #pragma unroll
@@ -460,7 +507,7 @@ template <bool GROUPED, bool GLU> __global__ void __launch_bounds__(128) nvfp4_g
 
 template <bool GROUPED, bool GLU> void go70(const legion_nvfp4_mm & p, int mv, unsigned ty, cudaStream_t st) {
     if (mv) {
-        const int rows = 4 * (GLU ? 2 : 4);
+        const int rows = 4 * mv70_rows(GLU, mv);
         const dim3 grid((unsigned) ((p.m + rows - 1) / rows), ty);
         if (mv == 1) {
             nvfp4_mv70<GROUPED, GLU, 1><<<grid, 128, 0, st>>>(p);
@@ -468,8 +515,10 @@ template <bool GROUPED, bool GLU> void go70(const legion_nvfp4_mm & p, int mv, u
             nvfp4_mv70<GROUPED, GLU, 2><<<grid, 128, 0, st>>>(p);
         } else if (mv == 4) {
             nvfp4_mv70<GROUPED, GLU, 4><<<grid, 128, 0, st>>>(p);
-        } else {
+        } else if (mv == 8) {
             nvfp4_mv70<GROUPED, GLU, 8><<<grid, 128, 0, st>>>(p);
+        } else {
+            nvfp4_mv70<GROUPED, GLU, 16><<<grid, 128, 0, st>>>(p);
         }
     } else {
         const dim3 grid((unsigned) ((p.m + G70_BM - 1) / G70_BM), ty);
@@ -508,7 +557,9 @@ int launch_sm70(const legion_nvfp4_mm & p, cudaStream_t st) {
     // Tokens of the step (grouped: a bound on each expert's pairs).
     const int64_t toks = grouped ? (p.n + p.n_used - 1) / p.n_used : p.n;
     // The mv kernel's token tile: the step's tokens up to MV70_NT, a power of two (0: the GEMM).
-    const int mv = toks > SM70_MV_MAX ? 0 : toks <= 1 ? 1 : toks <= 2 ? 2 : toks <= 4 ? 4 : MV70_NT;
+    static const int exp16 = getenv("LEGION_MV70_EXP") ? atoi(getenv("LEGION_MV70_EXP")) : 1;
+    const bool t16 = exp16 == 2 || (exp16 == 1 && !grouped);
+    const int mv = toks > SM70_MV_MAX ? 0 : toks <= 1 ? 1 : toks <= 2 ? 2 : toks <= 4 ? 4 : toks <= 8 || !t16 ? 8 : 16;
     const int64_t bn = mv ? mv : G70_BN;
     // Grouped: at most pairs / bn full tiles, a partial one per expert holding a pair, and a spare
     // one for the CTAs that store the skipped pairs' zeros.
