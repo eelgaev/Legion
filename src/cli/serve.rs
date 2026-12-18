@@ -1507,14 +1507,16 @@ struct EngineArgs {
     /// Model engine, on a step grid whose last part can join the whole cells' step (the GB10's
     /// default big steps, where every MoE router gives a token the same bits in any step): the
     /// fewest tokens of a prompt's last part past the cells that run in their step instead of
-    /// a step of their own (default 2048, the same output as the grid's steps). Lower, e.g.
-    /// 1, an 8,253-token prompt runs as 4,096 + 4,157 tokens instead of 4,096 + 4,096 + 61:
-    /// one step fewer, which for a MoE skips a step that reads nearly every routed expert for
-    /// a few tokens. Those last tokens then take the big steps' kernels, so greedy output can
-    /// move. No effect without the fold.
-    #[arg(long, value_name = "TOKENS", default_value_t = legion::engine::lm::PROMPT_FOLD_MIN,
+    /// a step of their own. Default: where the model's prompt kernels stop switching path, so
+    /// the output stays that of the grid's steps (Qwen4-35B-A3B NVFP4: 1,056 tokens, where its
+    /// routed experts move from the grouped mv kernel to the GEMM; 2,048 with --hc-bf16; 2,048
+    /// where the kernels' switches are not known). Lower, e.g. 1, an 8,253-token prompt runs
+    /// as 4,096 + 4,157 tokens instead of 4,096 + 4,096 + 61: one step fewer, which for a MoE
+    /// skips a step that reads nearly every routed expert for a few tokens. Those last tokens
+    /// then take the big steps' kernels, so greedy output can move. No effect without the fold.
+    #[arg(long, value_name = "TOKENS",
           value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..), |v| v as usize))]
-    prompt_fold_min: usize,
+    prompt_fold_min: Option<usize>,
     /// Model engine: before taking requests, run one prompt of about this many tokens (greedy,
     /// one output token). A step larger than any before it grows its buffers: the step's compute
     /// buffer, ggml-cuda's pool and, under --tp-rank, the pinned exchange buffers (registered

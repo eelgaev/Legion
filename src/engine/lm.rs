@@ -951,9 +951,6 @@ pub const PREFILL_SLOTS: usize = 4;
 /// [`LmConfig::stream_thread_seqs`]'s default.
 pub const STREAM_THREAD_SEQS: usize = 8;
 
-/// [`LmConfig::prompt_fold_min`]'s default ([`grid::FOLD_MIN_TOKENS`]).
-pub const PROMPT_FOLD_MIN: usize = grid::FOLD_MIN_TOKENS;
-
 /// Device memory left free for compute buffers when the KV pool is sized automatically, per
 /// GPU stage (`--compute-headroom`'s default, [`LmConfig::compute_headroom`]). A round figure
 /// from the first automatic pool (Qwen3.5 4B on a 24 GB card), not a measurement.
@@ -1735,9 +1732,11 @@ pub struct LmConfig {
     /// for none (the default).
     pub prompt_grid: usize,
     /// On a grid where the fold runs: the fewest tokens of a prompt's last part past the
-    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`];
-    /// default [`grid::FOLD_MIN_TOKENS`], the same output as the grid's steps).
-    pub prompt_fold_min: usize,
+    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`]).
+    /// `None` (the default): the model's exact floor
+    /// ([`crate::model::core::Model::exact_fold_min`], #1375), else [`grid::FOLD_MIN_TOKENS`];
+    /// either gives the same output as the grid's steps.
+    pub prompt_fold_min: Option<usize>,
     /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
     /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
     /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
@@ -2226,7 +2225,7 @@ impl LmConfig {
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
-            prompt_fold_min: PROMPT_FOLD_MIN,
+            prompt_fold_min: None,
             prompt_steps_auto: false,
             prompt_first_cell: 0,
             ring_step: None,
@@ -7703,10 +7702,18 @@ impl LmEngine {
         let router_miss = (cfg.prompt_grid > 0)
             .then(|| grid::router_miss(exec.model().grid_router_miss(), &peer_router_miss))
             .flatten();
-        let prompt_grid_fold = grid::fold_min_with(
-            cfg.prompt_grid > 0 && router_miss.is_none(),
-            cfg.prompt_fold_min,
-        );
+        // The fold's floor: `--prompt-fold-min`, else the model's exact floor on one machine
+        // (#1375: the largest token count where its prompt kernels switch path), else
+        // FOLD_MIN_TOKENS. Ranks over machines keep FOLD_MIN_TOKENS (their own paths unknown here).
+        let fold_floor = cfg.prompt_fold_min.unwrap_or_else(|| {
+            peer_router_miss
+                .is_empty()
+                .then(|| exec.model().exact_fold_min())
+                .flatten()
+                .unwrap_or(grid::FOLD_MIN_TOKENS)
+        });
+        let prompt_grid_fold =
+            grid::fold_min_with(cfg.prompt_grid > 0 && router_miss.is_none(), fold_floor);
         if prompt_grid_fold > 0 {
             tracing::info!(
                 grid = cfg.prompt_grid,
