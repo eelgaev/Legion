@@ -915,13 +915,14 @@ pub fn tp_tier_refill() -> usize {
     added
 }
 
-/// Gives back at least `bytes` of the slots' shared VRAM on GPU `device` (`None`: every GPU of
+/// Gives back at least `bytes` ([`RECLAIM_MIN`] or more) of the slots' shared VRAM on GPU `device` (`None`: every GPU of
 /// the lazy buffers) for a step that needs more than the load measured (#1401): chunks no slot
 /// holds are released first, then slots' VRAM chunks move to the host tier (the slot holding
 /// the most first, its highest chunk; their rows copied) and are released. Returns the most
 /// bytes freed on one GPU. [`tp_tier_refill`] takes them back once there is room.
 pub fn tp_tier_reclaim(device: Option<usize>, bytes: usize) -> Result<usize, String> {
     use crate::residency::vram_fill;
+    let bytes = bytes.max(RECLAIM_MIN);
     let list = LAZY.lock().unwrap();
     let mut freed_most = 0;
     for dev in lazy_devices(&list) {
@@ -982,6 +983,11 @@ pub fn tp_tier_reclaim(device: Option<usize>, bytes: usize) -> Result<usize, Str
     }
     Ok(freed_most)
 }
+
+/// The least [`tp_tier_reclaim`] gives back on a GPU: a long prompt's compute buffers grow a
+/// few MiB with every step past the load's measure, and a give-back per step (a device
+/// synchronization and rows copied each time) cost a 128K-token prompt ~6% on two V100s.
+const RECLAIM_MIN: usize = 256 << 20;
 
 /// Room kept past a buffer [`tp_tier_make_room`] makes room for: the driver's rounding of
 /// the allocation and small allocations ggml makes beside it.
