@@ -1,4 +1,6 @@
-use super::{AB_PAIR_MIN_TOKENS, CUBLAS_MIN_TOKENS, FoldPaths, experts_gemm_min, floor};
+use super::{
+    AB_PAIR_MIN_TOKENS, CUBLAS_MIN_TOKENS, FoldPaths, ab_pair_cut, experts_gemm_min, floor,
+};
 
 /// Qwen4-35B-A3B with the serve defaults.
 fn qwen4_35b() -> FoldPaths {
@@ -9,7 +11,6 @@ fn qwen4_35b() -> FoldPaths {
         joined_min: 1024,
         rows_bf16: false,
         hc_bf16: false,
-        ab_pair: false,
     }
 }
 
@@ -78,20 +79,36 @@ fn cublas_floor_holds() {
     assert_eq!(floor(few), CUBLAS_MIN_TOKENS);
 }
 
-/// A Basalt pack's 64-row alpha + beta GEMM raises the floor past the experts' switch: its
-/// spark hashes moved at 1,073 / 1,120-token last parts and held at 1,546 / 1,919.
+/// A folded step cuts a Basalt pack's 64-row alpha + beta GEMM after its whole cells where the
+/// last part alone runs the joined pair and cuBLAS still splits it (1,024-1,344 tokens): the
+/// spark hashes moved at 1,073 / 1,120-token last parts folded in one GEMM.
 #[test]
-fn ab_pair_raises_the_floor() {
-    let pack = FoldPaths {
-        ab_pair: true,
-        ..qwen4_35b()
-    };
-    let f = floor(pack);
-    assert_eq!(f, AB_PAIR_MIN_TOKENS);
-    assert!(f > 1120 && f <= 1546);
-    let hc = FoldPaths {
-        hc_bf16: true,
-        ..pack
-    };
-    assert_eq!(floor(hc), 2048);
+fn ab_pair_cut_takes_the_split_range() {
+    let cell = 4096;
+    assert_eq!(ab_pair_cut(8192 + 1073, cell, 1024), Some(8192));
+    assert_eq!(ab_pair_cut(4096 + 1056, cell, 1024), Some(4096));
+    assert_eq!(ab_pair_cut(12288 + 1024, cell, 1024), Some(12288));
+    assert_eq!(
+        ab_pair_cut(4096 + AB_PAIR_MIN_TOKENS - 1, cell, 1024),
+        Some(4096)
+    );
+    // From the switch up cuBLAS gives the part the same bits beside the cells: one GEMM.
+    assert_eq!(ab_pair_cut(4096 + AB_PAIR_MIN_TOKENS, cell, 1024), None);
+    assert_eq!(ab_pair_cut(8192 + 1919, cell, 1024), None);
+    // Below the joined pair's floor the part alone runs alpha and beta apart (opt-in folds).
+    assert_eq!(ab_pair_cut(8192 + 61, cell, 1024), None);
+    assert_eq!(ab_pair_cut(8192 + 1023, cell, 1024), None);
+    // Whole cells, one cell or less, no grid, no joined pairs: one GEMM.
+    assert_eq!(ab_pair_cut(8192, cell, 1024), None);
+    assert_eq!(ab_pair_cut(4096, cell, 1024), None);
+    assert_eq!(ab_pair_cut(1100, cell, 1024), None);
+    assert_eq!(ab_pair_cut(9265, 0, 1024), None);
+    assert_eq!(ab_pair_cut(9265, cell, 0), None);
+}
+
+/// With the cut, the pack's floor is the experts' switch, as the NVFP4 checkpoints'.
+#[test]
+fn ab_pair_keeps_the_experts_floor() {
+    assert_eq!(floor(qwen4_35b()), 1056);
+    assert!(floor(qwen4_35b()) < AB_PAIR_MIN_TOKENS);
 }

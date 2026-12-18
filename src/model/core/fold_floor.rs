@@ -17,7 +17,9 @@
 //! - a DeltaNet layer's alpha and beta (BF16): in the NVFP4 checkpoints one GEMM with the `z`
 //!   gate before them (4,160 rows, cuBLAS's big-shape floor); in a Basalt pack, whose `z` is
 //!   int8 rows, a joined pair of 64 rows, which cuBLAS splits over `k` up to
-//!   [`AB_PAIR_MIN_TOKENS`]; apart (`--joined-prompt-min-tokens 0`, or not stored back to
+//!   [`AB_PAIR_MIN_TOKENS`]: a folded step runs that pair's GEMM over its whole cells and over
+//!   the last part apart ([`ab_pair_cut`]), the shapes of the unfolded steps, so the switch
+//!   does not raise the floor; apart (`--joined-prompt-min-tokens 0`, or not stored back to
 //!   back) 32-row GEMMs that split at every size checked, so no exact floor;
 //! - opt-ins: `--nvfp4-expert-rows-bf16` past [`crate::model::nvfp4_mm::EXPERT_ROWS_BF16_MIN_N`],
 //!   `--hc-bf16`'s hc down kernel from [`crate::model::qwen4::hc_down::MIN_TOKENS`] (2,048).
@@ -26,7 +28,8 @@
 //! 1,919 tokens folded gave the same long-answer hashes as alone, parts of up to 1,015 did not.
 //! Qwen4-35B-A3B's Basalt pack (NVFP4 experts, int8-row dense projections) on a GB10: last
 //! parts of 1,546 and 1,919 tokens folded gave the same hashes as alone, 1,073 and 1,120 did
-//! not (its 64-row alpha + beta GEMM), so its floor is [`AB_PAIR_MIN_TOKENS`].
+//! not (its 64-row alpha + beta GEMM in one piece); with [`ab_pair_cut`] its floor is the
+//! experts' 1,056 too.
 //!
 //! Other models, other expert kernels (GGUF, ggml's NVFP4, W4A4, the per-expert mv split) and
 //! models over machines keep [`crate::engine::lm::grid::FOLD_MIN_TOKENS`]. A GGUF's dense
@@ -61,9 +64,6 @@ pub struct FoldPaths {
     pub rows_bf16: bool,
     /// `--hc-bf16`.
     pub hc_bf16: bool,
-    /// The DeltaNet layers' alpha and beta run as a joined pair of their own in prompt steps
-    /// (64 rows: a Basalt pack, whose `z` gate is int8 rows), not inside z's run.
-    pub ab_pair: bool,
 }
 
 /// The fewest tokens from which cuBLAS's BF16 GEMM of a DeltaNet layer's joined alpha and
@@ -71,6 +71,22 @@ pub struct FoldPaths {
 /// bigger steps: on a GB10, every size from 1,024 to 2,047 probed alone and beside 8,192
 /// tokens, the outputs differed at 1,024-1,344 tokens and matched bit for bit from 1,345.
 pub const AB_PAIR_MIN_TOKENS: usize = 1345;
+
+/// Where a prompt step of `n` tokens on a grid of `cell` tokens (`--prompt-step-grid`; 0: none)
+/// cuts a DeltaNet layer's joined alpha + beta GEMM: after its whole cells, when the tokens
+/// past them (a last part the fold took into the cells' step) are at least `joined_min`
+/// (`--joined-prompt-min-tokens`: alone that part runs the joined pair too) and fewer than
+/// [`AB_PAIR_MIN_TOKENS`] (alone cuBLAS splits its `k`, beside the cells it would not). The
+/// two GEMMs are those of the unfolded steps (the cells' step and the part's), the same
+/// shapes, so the same bits. `None`: one GEMM, as before (no grid, a step of whole cells or
+/// of at most one, a last part outside that range).
+pub fn ab_pair_cut(n: usize, cell: usize, joined_min: usize) -> Option<usize> {
+    if cell == 0 || joined_min == 0 || n <= cell {
+        return None;
+    }
+    let part = n % cell;
+    (part >= joined_min && part < AB_PAIR_MIN_TOKENS).then_some(n - part)
+}
 
 /// The fewest tokens of a step whose routed-expert matmuls take the grouped GEMM: the
 /// pairs per used expert (`tokens * n_used / n_expert`, rounded down, as the kernel choice
@@ -102,7 +118,6 @@ pub fn floor(p: FoldPaths) -> usize {
     } else {
         0
     };
-    let ab = if p.ab_pair { AB_PAIR_MIN_TOKENS } else { 0 };
     [
         experts,
         p.joined_min,
@@ -110,7 +125,6 @@ pub fn floor(p: FoldPaths) -> usize {
         super::gdn_mma::MIN_TOKENS as usize,
         rows,
         hc,
-        ab,
     ]
     .into_iter()
     .max()
