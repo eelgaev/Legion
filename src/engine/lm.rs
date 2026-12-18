@@ -1647,8 +1647,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
-    /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
-    /// reasoning is open ([`reasoning_stop`]).
+    /// `--stop-on-reasoning-close` (on by default, off with `--no-stop-on-reasoning-close`): a
+    /// chat reply ends on its format's reasoning close when no reasoning is open
+    /// ([`reasoning_stop`]).
     pub stop_on_reasoning_close: bool,
     /// `--deterministic`'s admission in waves ([`waves`]): an idle engine gathers requests
     /// until none arrived for this long, admits them in a fixed order, and holds later ones
@@ -2210,7 +2211,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
-            stop_on_reasoning_close: false,
+            stop_on_reasoning_close: true,
             deterministic_gather: None,
             admit_gather: None,
             prefix_capture_cut: false,
