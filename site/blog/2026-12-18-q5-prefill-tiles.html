@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Long prompts on a Q5_K_M GGUF: up to 8% faster prefill · Legion</title>
+  <title>Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill · Legion</title>
   <meta name="description" content="Q8_0 prompt matmuls run their tiles in L2-sized column groups: 6-8% faster 16K/32K prefill on a DGX Spark, same output.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Long prompts on a Q5_K_M GGUF: up to 8% faster prefill · Legion">
+  <meta property="og:title" content="Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill · Legion">
   <meta property="og:description" content="Q8_0 prompt matmuls run their tiles in L2-sized column groups: 6-8% faster 16K/32K prefill on a DGX Spark, same output.">
   <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
   <meta property="og:image:width" content="512">
@@ -50,7 +50,7 @@
   <main>
     <article class="post">
       <p class="post-meta"><time datetime="2026-12-18T21:31Z">2026-12-18 21:31 UTC</time> · <a href="./">all posts</a></p>
-      <h1>Long prompts on a Q5_K_M GGUF: up to 8% faster prefill, same output</h1>
+      <h1>Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill, same output</h1>
       <p class="lede">On a DGX Spark, Qwen4-35B-A3B Q5_K_M prefills 16K and 32K prompts 6-8% faster. The Q8_0 projections were reading input from memory too often during large prompt steps. The fix changes the order the tiles run in. The output is bit-for-bit identical.</p>
 
       <h2>What was slow</h2>
