@@ -2669,7 +2669,7 @@ impl Model {
     /// kernel paths this model's prompt steps take. `None` where the floor is not known: other
     /// architectures than qwen4exp, routed experts that are not all NVFP4 on Legion's W4A16
     /// kernels (on the GPU, the whole stack of `n_expert`), the per-expert mv split, or
-    /// DeltaNet alpha / beta GEMMs without a known floor ([`Self::fold_ab_pair`]).
+    /// DeltaNet alpha / beta GEMMs without a known floor ([`Self::fold_ab_known`]).
     pub fn exact_fold_min(&self) -> Option<usize> {
         use crate::model::nvfp4_mm;
         let hp = &self.hp;
@@ -2697,7 +2697,7 @@ impl Model {
                 layers += 1;
             }
         }
-        let ab_pair = self.fold_ab_pair()?;
+        self.fold_ab_known()?;
         (layers > 0).then(|| {
             fold_floor::floor(fold_floor::FoldPaths {
                 n_expert: hp.n_expert,
@@ -2706,18 +2706,17 @@ impl Model {
                 joined_min: joined::prompt_min_tokens() as usize,
                 rows_bf16: nvfp4_mm::expert_rows_bf16(i64::MAX),
                 hc_bf16: crate::model::qwen4::hc_bf16(),
-                ab_pair,
             })
         })
     }
 
-    /// How the DeltaNet layers' BF16 alpha and beta run in big prompt steps, for
-    /// [`Self::exact_fold_min`]: `Some(false)` in one GEMM with the `z` gate stored before them
-    /// ([`joined::RUNS`]; or no such layers), `Some(true)` as a joined pair of their own (a
-    /// Basalt pack, whose `z` is int8 rows: [`fold_floor::AB_PAIR_MIN_TOKENS`]), `None` apart
-    /// or in another type (no exact floor known).
-    fn fold_ab_pair(&self) -> Option<bool> {
-        let mut pair = false;
+    /// Whether the DeltaNet layers' BF16 alpha and beta run in big prompt steps where the fold
+    /// keeps their bits, for [`Self::exact_fold_min`]: `Some` in one GEMM with the `z` gate
+    /// stored before them ([`joined::RUNS`]; or no such layers), or as a joined pair of their
+    /// own (a Basalt pack, whose `z` is int8 rows), which a folded step runs over its cells and
+    /// its last part apart ([`fold_floor::ab_pair_cut`]); `None` apart or in another type (no
+    /// exact floor known).
+    fn fold_ab_known(&self) -> Option<()> {
         for il in 0..self.hp.n_layer {
             let w = |name: &str| self.w(&format!("blk.{il}.{name}")).ok();
             let Some(alpha) = w("ssm_alpha.weight") else {
@@ -2736,10 +2735,9 @@ impl Model {
                     .is_some_and(|z| joined.get_run(&[z, alpha, beta]).is_some());
             if !z_run {
                 joined.get_run(&[alpha, beta])?;
-                pair = true;
             }
         }
-        Some(pair)
+        Some(())
     }
 
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
@@ -2923,7 +2921,33 @@ impl Model {
             if !crate::model::fp8::bf16_mma() {
                 return None;
             }
-            self.linear.mul_mat(ctx, &names[0], j, None, None, x).ok()?
+            let ab_pair = names.len() == 2 && names[0].ends_with(".ssm_alpha.weight");
+            let cut = ab_pair
+                .then(|| {
+                    fold_floor::ab_pair_cut(
+                        n as usize,
+                        router_cells::cell(),
+                        joined::prompt_min_tokens() as usize,
+                    )
+                })
+                .flatten();
+            match cut {
+                // A DeltaNet layer's alpha + beta pair in a step that folded a short last
+                // part into its whole grid cells (#1375): one GEMM over the cells and one over
+                // the part, each the GEMM its own step runs, from the step's one BF16 cast of
+                // `x` (where one was made), so the part keeps the bits cuBLAS gives it alone.
+                Some(at) => {
+                    let xs = bf16_cast_joined(ctx, j, x).unwrap_or(x);
+                    let [k, _, _, _] = xs.ne();
+                    let nb1 = xs.nb()[1];
+                    let mm = |first: usize, count: usize| {
+                        let v = ctx.view_2d(xs, [k, count as i64], nb1, first * nb1);
+                        self.linear.mul_mat(ctx, &names[0], j, None, None, v).ok()
+                    };
+                    ctx.concat(mm(0, at)?, mm(at, n as usize - at)?, 1)
+                }
+                None => self.linear.mul_mat(ctx, &names[0], j, None, None, x).ok()?,
+            }
         } else {
             let r = ctx.mul_mat(j, x);
             // As `Linear::mul_mat` marks each member's matmul (ggml-cuda reads the mark in its

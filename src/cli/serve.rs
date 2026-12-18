@@ -1508,10 +1508,10 @@ struct EngineArgs {
     /// default big steps, where every MoE router gives a token the same bits in any step): the
     /// fewest tokens of a prompt's last part past the cells that run in their step instead of
     /// a step of their own. Default: where the model's prompt kernels stop switching path, so
-    /// the output stays that of the grid's steps (Qwen4-35B-A3B NVFP4: 1,056 tokens, where its
-    /// routed experts move from the grouped mv kernel to the GEMM; its Basalt pack 1,345, where
-    /// cuBLAS stops splitting its DeltaNet alpha + beta GEMM; 2,048 with --hc-bf16; 2,048
-    /// where the kernels' switches are not known, e.g. GGUF models). Lower, e.g. 1, an 8,253-token prompt runs
+    /// the output stays that of the grid's steps (Qwen4-35B-A3B NVFP4 and its Basalt pack:
+    /// 1,056 tokens, where its routed experts move from the grouped mv kernel to the GEMM;
+    /// 2,048 with --hc-bf16; 2,048 where the kernels' switches are not known, e.g. GGUF
+    /// models). Lower, e.g. 1, an 8,253-token prompt runs
     /// as 4,096 + 4,157 tokens instead of 4,096 + 4,096 + 61: one step fewer, which for a MoE
     /// skips a step that reads nearly every routed expert for a few tokens. Those last tokens
     /// then take the big steps' kernels, so greedy output can move. No effect without the fold.
