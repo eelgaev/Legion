@@ -19,7 +19,9 @@
 //                                                   (quantize.cu) writes them for its mmvq, a
 //                                                   warp per block of 32 values (#1228); or
 //                                                   as ggml's quantize_mmq_q8_1 writes them for
-//                                                   a Q8_0 weight's MMQ (#1375)
+//                                                   a Q8_0 weight's MMQ (#1375), then with `sc`
+//                                                   each row's scale in place of y, which the
+//                                                   up-mix rebuilds as (x * scale) * g
 //
 // Adapted from ggml (MIT): ggml/src/ggml-cuda/{scale.cu,unary.cu,unary.cuh,dsv4-hc.cu,norm.cu,
 // mmvf.cu,quantize.cu,common.cuh}.
@@ -57,6 +59,10 @@ struct legion_hc_chain {
     // D4: token t's values 128 b .. 128 b + 127 at block b * n + t), as ggml's quantize_mmq_q8_1
     // writes them (#1375); e * hc a multiple of 512.
     int32_t      xq_mmq;
+    // rms_mul with xq_mmq: null, or each row's norm scale ([n][hc], rsqrt(mean(x^2) + eps)) is
+    // written here and y itself is not (dst unused): a reader rebuilds y as (x * scale) * g,
+    // the two rounded multiplies here, so the same bits (#1375, as hc_post_norm's scale_at).
+    float *      sc;
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -172,9 +178,14 @@ __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_cha
         // ggml's max over 8 lanes of 4), d_inv = 127 / amax, q = roundf(x * d_inv),
         // d = 1 / d_inv; the same compiler flags, so the same bytes.
         int8_t * yq = (int8_t *) p.xq;
+        if (p.sc != nullptr && tid == 0) {
+            p.sc[tok * p.hc + row] = scale;
+        }
         for (int col = tid; col < ncols; col += block_size) {
             const float xi = scale * xc[col] * mulc[col];
-            dstc[col] = xi;
+            if (p.sc == nullptr) {
+                dstc[col] = xi;
+            }
             float amax = fabsf(xi);
 #pragma unroll
             for (int m = WARP / 2; m >= 1; m /= 2) {
@@ -397,7 +408,7 @@ extern "C" int legion_hc_combine_launch(const legion_hc_chain * p, void * stream
 extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream) {
     if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535 ||
         (p->xq != nullptr && p->e % QK8_1 != 0) ||
-        (p->xq_mmq && (p->xq == nullptr || p->e * p->hc % 512 != 0))) {
+        (p->xq_mmq && (p->xq == nullptr || p->e * p->hc % 512 != 0)) || (p->sc != nullptr && !p->xq_mmq)) {
         return (int) cudaErrorInvalidValue;
     }
     const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);

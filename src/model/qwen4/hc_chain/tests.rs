@@ -641,3 +641,87 @@ fn rms_mul_mmq_needs_rows_of_512() {
     );
     assert!(!rms_mul_mmq_fits(x2, g2, true));
 }
+
+/// [`rms_mul_mmq_scales`] and [`rms_mul_mmq`] on `backend` for `e` columns, 4 streams, `n`
+/// tokens: (the scales op's blocks, `xn` rebuilt from its scales as the up-mix rebuilds it,
+/// [`rms_mul_mmq`]'s blocks and `xn`), the blocks without the padding. The first 64 values of
+/// gamma are zero, as in [`mmq_case`].
+fn mmq_scales_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 4] {
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[e, 4, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[e * 4]).as_input();
+    let (blocks, scales) = rms_mul_mmq_scales(&ctx, x, g, 1e-6);
+    let (blocks, scales) = (blocks.as_output(), scales.as_output());
+    let (xn, xq) = rms_mul_mmq(&ctx, x, g, 1e-6);
+    let theirs_q = ctx.cont(xq).as_output();
+    let theirs = ctx.cont(xn).as_output();
+    let mut graph = ctx.new_graph(64);
+    for t in [blocks, theirs_q, theirs] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let xs = noise((e * 4 * n) as usize, 77);
+    let mut gamma = noise((e * 4) as usize, 78);
+    gamma[..64].fill(0.0);
+    x.set_f32(&xs);
+    g.set_f32(&gamma);
+    backend.compute(&graph).unwrap();
+    let sc = floats(&scales.bytes());
+    let e = e as usize;
+    let rebuilt: Vec<u8> = (0..xs.len())
+        .flat_map(|j| {
+            let (i, r) = (j % (4 * e), j / e);
+            ((xs[j] * sc[r]) * gamma[i]).to_ne_bytes()
+        })
+        .collect();
+    let data = (e as i64 * 4 / mmq_preq::BLOCK * n) as usize * mmq_preq::BLOCK_BYTES;
+    [
+        blocks.bytes()[..data].to_vec(),
+        rebuilt,
+        theirs_q.bytes()[..data].to_vec(),
+        theirs.bytes(),
+    ]
+}
+
+/// The norm writing scales in place of `xn` writes [`rms_mul_mmq`]'s blocks, and `xn` rebuilt
+/// from its scales as `(x · scale) · gamma` is [`rms_mul_mmq`]'s `xn` bit for bit (#1375).
+#[test]
+fn rms_mul_mmq_scales_rebuild_xn_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for (e, n) in [(2048, 3), (128, 5)] {
+        let [q, xn, q2, xn2] = mmq_scales_case(&mut cpu, e, n);
+        assert_eq!(q, q2, "{e}x{n}: MMQ blocks");
+        assert_eq!(xn, xn2, "{e}x{n}: rebuilt xn");
+    }
+}
+
+/// The same on a GPU, at Qwen4-35B-A3B's width and prompt-step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rms_mul_mmq_scales_rebuild_xn() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (e, n) in [(2048, 256), (2048, 1000), (128, 5)] {
+        let [q, xn, q2, xn2] = mmq_scales_case(&mut gpu, e, n);
+        assert_eq!(q, q2, "{e}x{n}: MMQ blocks");
+        assert_eq!(xn, xn2, "{e}x{n}: rebuilt xn");
+    }
+}
+
+#[test]
+fn rms_mul_mmq_scales_needs_contiguous_streams() {
+    let ctx = Context::new(16, 16);
+    let g = ctx.new_tensor(types::F32, &[2048 * 4]);
+    let x = ctx.new_tensor(types::F32, &[2048, 4, 300]);
+    assert_eq!(rms_mul_mmq_scales_fits(x, g, true), cfg!(feature = "cuda"));
+    let wide = ctx.new_tensor(types::F32, &[4096, 4, 300]);
+    let view = ctx.view_3d(wide, [2048, 4, 300], [4096 * 4, 4096 * 16], 0);
+    assert!(!rms_mul_mmq_scales_fits(view, g, true));
+}

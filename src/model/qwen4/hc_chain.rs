@@ -59,6 +59,19 @@ static HC_RMS_MUL: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+/// The norm scales' node of [`rms_mul_mmq_scales`]: memory only. Its one reader, the norm's
+/// node, writes the scales into it (the norm's own output is the MMQ blocks), so the scales
+/// live until the up-mix reads them while the blocks are freed after the inject matmul. Its
+/// launch enqueues nothing.
+static HC_RMS_SCALES: ExternalOp = ExternalOp {
+    name: "hc_rms_scales",
+    cpu: cpu_nothing,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_nothing),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 static HC_COMBINE_RMS: ExternalOp = ExternalOp {
     name: "hc_combine_rms",
     cpu: cpu_combine_rms,
@@ -471,6 +484,49 @@ pub(super) fn rms_mul_mmq<'a>(
     (xn, blocks)
 }
 
+/// [`rms_mul_mmq_scales`]'s param: the MMQ blocks and each row's norm scale, no `xn`.
+const MMQ_SCALES: i32 = 3;
+
+/// Whether [`rms_mul_mmq_scales`] takes `x` and `gamma`: [`rms_mul_mmq_fits`] and contiguous
+/// streams (what the up-mix rebuilding `xn` reads, [`super::hc_up_mix::up_mix_rebuilt`]).
+pub(super) fn rms_mul_mmq_scales_fits(x: Tensor<'_>, gamma: Tensor<'_>, on_gpu: bool) -> bool {
+    rms_mul_mmq_fits(x, gamma, on_gpu) && x.is_contiguous()
+}
+
+/// [`rms_mul_mmq`] without `xn` (#1375): the normed streams' MMQ blocks (F32 `[floats]`, the
+/// node of the norm itself; for [`mmq_preq::mul_mat_cols`]) and each stream's norm scale (F32
+/// `[hc, n]`, `rsqrt(mean(x²) + eps)`), from which the up-mix rebuilds `xn` as `(x · scale) ·
+/// gamma`, the norm's own two rounded multiplies, so the same bits
+/// ([`super::hc_up_mix::up_mix_rebuilt`], as after `hc_post_norm`'s scales, #526). The scales
+/// are a node of their own ([`HC_RMS_SCALES`]) that the norm writes: ggml's allocator then frees
+/// the blocks after their last reader (the inject matmul) and keeps only the scales (16 bytes a
+/// token) until the up-mix. Needs [`rms_mul_mmq_scales_fits`].
+pub(super) fn rms_mul_mmq_scales<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    gamma: Tensor<'a>,
+    eps: f32,
+) -> (Tensor<'a>, Tensor<'a>) {
+    let [e, hc, n, _] = x.ne();
+    let nq = mmq_preq::q8_1_bytes(e * hc, n).div_ceil(4) as i64;
+    let scales = ctx.external(&HC_RMS_SCALES, types::F32, [hc, n, 1, 1], &[]);
+    let blocks = ctx.external_with(
+        &HC_RMS_MUL,
+        types::F32,
+        [nq, 1, 1, 1],
+        &[x, gamma, scales],
+        &[eps.to_bits() as i32, MMQ_SCALES],
+    );
+    (blocks, scales)
+}
+
+unsafe fn cpu_nothing(_dst: &ffi::ggml_tensor, _ith: usize, _nth: usize) {}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_nothing(_dst: &ffi::ggml_tensor, _stream: *mut c_void) -> Result<(), String> {
+    Ok(())
+}
+
 fn param(dst: &ffi::ggml_tensor, i: usize) -> f32 {
     f32::from_bits(crate::ggml::external_params(dst)[i] as u32)
 }
@@ -565,6 +621,18 @@ unsafe fn cpu_rms_mul(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let row = |i: usize| at(x, i * 4 + h * x.nb[1] + t * x.nb[2]);
             let sum: f64 = (0..e).map(|i| f64::from(row(i)) * f64::from(row(i))).sum();
             let scale = 1.0 / ((sum / e as f64) as f32 + eps).sqrt();
+            // Blocks and scales only ([`rms_mul_mmq_scales`]): the row's values, its scale
+            // into the scales' node, each group of 32 into its token's block.
+            if crate::ggml::external_params(dst)[1] == MMQ_SCALES {
+                *((*dst.src[2]).data as *mut f32).add(t * hc + h) = scale;
+                let vals: Vec<f32> = (0..e)
+                    .map(|i| (scale * row(i)) * *gp.add(i + h * e))
+                    .collect();
+                for (b, v) in vals.chunks_exact(32).enumerate() {
+                    mmq_preq::quantize_group_ref(v, h * e + b * 32, t, n, y as *mut u8);
+                }
+                continue;
+            }
             for i in 0..e {
                 *y.add(i + h * e + t * e * hc) = (scale * row(i)) * *gp.add(i + h * e);
             }
@@ -663,6 +731,7 @@ struct HcChain {
     pf_bytes: [i64; 2],
     pf_ctas: i32,
     xq_mmq: i32,
+    sc: *mut f32,
 }
 
 #[cfg(feature = "cuda")]
@@ -692,6 +761,7 @@ impl HcChain {
             pf_bytes: [0; 2],
             pf_ctas: 0,
             xq_mmq: 0,
+            sc: std::ptr::null_mut(),
         }
     }
 }
@@ -761,6 +831,15 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         // With the Q8_1 blocks ([`rms_mul_q8`], or in MMQ's layout, [`rms_mul_mmq`]): after the
         // F32 values in the node.
         let blocks = crate::ggml::external_params(dst)[1];
+        // Blocks and scales only ([`rms_mul_mmq_scales`]): the blocks are the node, the scales
+        // go into its third source, no `xn`.
+        if blocks == MMQ_SCALES {
+            p.dst = std::ptr::null_mut();
+            p.xq = dst.data;
+            p.xq_mmq = 1;
+            p.sc = (*dst.src[2]).data as *mut f32;
+            return launched("hc_rms_mul", legion_hc_rms_mul_launch(&p, stream));
+        }
         if blocks != 0 {
             p.xq = dst
                 .data

@@ -1281,7 +1281,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10) where the up-mix kernel
     /// runs, of 64+ tokens on a V100 (7.0) where the F16 mix of --hc-mix-f16 runs, and of 128+
     /// tokens on compute capability 8.0+ GPUs with BF16 mixer weights under --hc-mix-rebuild-bf16;
-    /// no effect elsewhere: the combine-and-norm writes the normed streams (4 x n_embd floats a
+    /// no effect elsewhere: the combine-and-norm (with a GGUF's Q8_0 mixers, the grouped norm
+    /// that writes their MMQ blocks) writes the normed streams (4 x n_embd floats a
     /// token) for that kernel (or ggml's hc_pre) to read, instead of each stream's norm scale with the kernel rebuilding the
     /// normed values from the streams (the default: the norm's own two multiplies, so the same
     /// output). For comparisons.
