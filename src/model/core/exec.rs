@@ -515,6 +515,17 @@ fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before:
     headroom::hopeless(free, held, kept, bytes, scratch)
 }
 
+/// The tokens of a step's largest prompt chunk (a group of more than one token per sequence,
+/// not a verify), 0 for a decode or verify step: what `--auto-recover-memory`'s spill cap
+/// ([`Executor::set_spill_max_tokens`]) and the engine's smaller steps both go by.
+pub(crate) fn prompt_chunk(shape: &[GroupShape]) -> usize {
+    (shape.iter())
+        .filter(|g| !g.verify && g.n_tok > 1)
+        .map(|g| g.n_tok)
+        .max()
+        .unwrap_or(0)
+}
+
 /// While the expert cache is lent, after a step graph's compute buffer (`held` bytes on
 /// `device`) was allocated: the out-of-memory error the allocation would have been, should it
 /// leave the device less than [`LENT_SCRATCH`].
@@ -949,6 +960,9 @@ pub struct Executor {
     freeing: Freeing,
     /// See [`Self::set_spill_max_tokens`]: `usize::MAX` (every step may spill) by default.
     spill_max_tokens: usize,
+    /// The step running ([`Self::step_here`]) ran some of its micro-chunks already: see
+    /// [`Self::step_partial`].
+    step_partial: bool,
     /// Rank 0 of a model split over two nodes: the layers after the stages' ([`remote`]).
     remote: Option<Remote>,
     /// Rank 0 of tensor parallelism over machines: the other ranks ([`tp_lead`]).
@@ -1215,6 +1229,7 @@ impl Executor {
             verify_budget: Vec::new(),
             freeing: Freeing::default(),
             spill_max_tokens: usize::MAX,
+            step_partial: false,
             remote: None,
             tp: None,
             no_defer: false,
@@ -3627,6 +3642,7 @@ impl Executor {
         debug_assert!(self.pipe.is_empty(), "a whole step with groups in flight");
         let t_entry = std::time::Instant::now();
         self.step_laps = None;
+        self.step_partial = false;
         // Read by this step only (`prompt_ahead`).
         let prompt_next = self.prompt_next.take();
         let mut front = self.front_clock.step();
@@ -3765,6 +3781,8 @@ impl Executor {
         }
         for round in 0..n_rounds {
             let active = round_active(round, n_stages, n_micro);
+            // Rounds after the first: some of the step ran (`step_partial`).
+            self.step_partial = round > 0;
             // Round 0 ran it beside its stage (below); the last stage's layers need it first.
             if round > 0 {
                 self.flush_deferred_tail()?;
@@ -4439,7 +4457,7 @@ impl Executor {
         // exact for a measurement.
         let (padded, passes) = (lent && !self.exact_steps, self.tier_passes);
         let verify_budget = self.verify_budget.get(s).copied().unwrap_or(0);
-        let spill_max_tokens = self.spill_max_tokens;
+        let (spill_max_tokens, step_partial) = (self.spill_max_tokens, self.step_partial);
         let stage = &mut self.stages[s];
         // A meta backend (tensor parallelism) re-initializes a kept graph whenever another ran
         // in between anyway, and its compute buffers sit next to a KV cache sized to what is
@@ -4707,9 +4725,12 @@ impl Executor {
                                     Some(headroom::step_allocator(buft, padded, roomy, passes));
                                 continue;
                             }
-                            // `--auto-recover-memory` (#1397): a prompt step past the cap fails
-                            // here, and the engine runs it again in smaller steps instead.
-                            let may_spill = !spilled && tokens <= spill_max_tokens;
+                            // `--auto-recover-memory` (#1397): a step whose largest prompt
+                            // chunk is past the cap fails here, before any of it ran, and the
+                            // engine runs it again in smaller steps instead. Decode and verify
+                            // steps, and a step that ran some of its micro-chunks, spill.
+                            let may_spill = !spilled
+                                && (step_partial || prompt_chunk(shape) <= spill_max_tokens);
                             if let Some(spill) = may_spill.then(|| spill_type(stage)).flatten() {
                                 tracing::warn!(
                                     stage = s,
@@ -5407,12 +5428,21 @@ impl Executor {
         }
     }
 
-    /// Prompt steps of more than `tokens` tokens whose compute buffer does not fit in VRAM fail
-    /// ([`ModelError::StepOutOfMemory`]) instead of going to unified memory (VRAM, then host
-    /// memory): `--auto-recover-memory` (#1397) runs them again in smaller steps. Steps of at
-    /// most `tokens` (decode steps among them) spill as before. `usize::MAX` by default.
+    /// Steps whose largest prompt chunk (`prompt_chunk`) is more than `tokens` tokens and
+    /// whose compute buffer does not fit in VRAM fail ([`ModelError::StepOutOfMemory`]) before
+    /// any of them ran, instead of going to unified memory (VRAM, then host memory):
+    /// `--auto-recover-memory` (#1397) runs them again in smaller steps. Other steps (decode
+    /// and verify steps among them, and a step past its first micro-chunk, [`Self::step_partial`])
+    /// spill as before. `usize::MAX` by default.
     pub fn set_spill_max_tokens(&mut self, tokens: usize) {
         self.spill_max_tokens = tokens;
+    }
+
+    /// Whether the last step ([`Self::step`] on this machine) ran some of its micro-chunks
+    /// (the gather budget's split steps, [`Self::set_gather_budget`]) before it failed: such
+    /// a step cannot run again as if none of it ran.
+    pub fn step_partial(&self) -> bool {
+        self.step_partial
     }
 
     /// `--auto-recover-memory` (#1397), on an idle engine: drops every kept step graph and the
@@ -5428,7 +5458,8 @@ impl Executor {
         self.freeing.wait();
         let free = |st: &Stage| st.backend.device().memory().0;
         let free_before: Vec<usize> = self.stages.iter().map(free).collect();
-        let bytes = self.compute_bytes_all();
+        // With `--pair-tp`, the helper graphs' buffers too.
+        let bytes = self.compute_bytes_all() + self.pair.helps_bytes();
         let lanes = self.prompt_buffers_shared();
         for s in &mut self.stages {
             s.decode.clear();
@@ -5442,6 +5473,7 @@ impl Executor {
             s.lane_running = None;
         }
         self.mixed_aside = 0;
+        self.pair.forget_graphs();
         self.mtp_decode.clear();
         self.mtp_mixed.clear();
         self.par_mtp

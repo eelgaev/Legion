@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use super::{AutoRecover, MIN_STEP, capped, is_step_oom, smaller_step, smallest_step_error};
+use super::{
+    AutoRecover, MIN_STEP, capped, is_step_oom, refuse_ranks, smaller_step, smallest_step_error,
+};
 use crate::model::core::ModelError;
 
 #[test]
@@ -64,7 +66,41 @@ fn recognizes_a_step_out_of_memory() {
     .to_string();
     assert!(is_step_oom(&e));
     assert!(!is_step_oom("could not allocate 10 bytes in `CUDA0`"));
-    let msg = smallest_step_error(&e);
+    let msg = smallest_step_error(&e, MIN_STEP);
     assert!(msg.contains("smallest prompt step (256 tokens)"));
     assert!(msg.ends_with(&format!("({e})")));
+    let msg = smallest_step_error(&e, 1120);
+    assert!(msg.contains("prompt step of 1120 tokens that cannot be split"));
+    assert!(msg.ends_with(&format!("({e})")));
+}
+
+#[test]
+fn stops_when_the_cap_does_not_cut_the_step() {
+    // A bidirectional image of 1120 tokens is read whole: the cap of 512 does not cut it.
+    let mut a = AutoRecover::new(Duration::from_secs(1), true);
+    assert_eq!(a.shrink(1120), Some(512));
+    assert_eq!(a.shrink(1120), None);
+    assert_eq!(a.cap(), 512);
+    // An image under the cap still halves once, then stops.
+    let mut a = AutoRecover::new(Duration::from_secs(1), true);
+    assert_eq!(a.shrink(2048), Some(1024));
+    assert_eq!(a.shrink(600), Some(MIN_STEP));
+    assert_eq!(a.shrink(600), None);
+    // Steps the cap cut keep halving.
+    let mut a = AutoRecover::new(Duration::from_secs(1), true);
+    assert_eq!(a.shrink(4096), Some(2048));
+    assert_eq!(a.shrink(2048), Some(1024));
+    assert_eq!(a.shrink(1024), Some(512));
+    assert_eq!(a.shrink(512), Some(MIN_STEP));
+    assert_eq!(a.shrink(MIN_STEP), None);
+}
+
+#[test]
+fn refused_with_other_ranks() {
+    assert_eq!(refuse_ranks(false, false), None);
+    let tp = refuse_ranks(true, false).unwrap();
+    assert!(tp.starts_with("--auto-recover-memory does not work with tensor parallelism"));
+    let node = refuse_ranks(false, true).unwrap();
+    assert!(node.contains("--node-rank"));
+    assert!(refuse_ranks(true, true).is_some());
 }

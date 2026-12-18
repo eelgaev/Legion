@@ -76,9 +76,13 @@ impl AutoRecover {
 
     /// After a step whose largest prompt chunk of `tokens` tokens ran out of GPU memory: the
     /// new cap, half of it in whole KV blocks, at least [`MIN_STEP`]. `None` when the step was
-    /// no bigger than [`MIN_STEP`] already (nothing smaller to try).
+    /// no bigger than [`MIN_STEP`] already, or the cap did not cut it (an image read whole,
+    /// `Media::uncut`): nothing smaller to try, the same step would run again.
     pub(crate) fn shrink(&mut self, tokens: usize) -> Option<usize> {
         let next = smaller_step(tokens)?;
+        if self.cap != 0 && next >= self.cap {
+            return None;
+        }
         self.cap = next;
         Some(next)
     }
@@ -104,14 +108,34 @@ pub(crate) fn is_step_oom(error: &str) -> bool {
     error.starts_with(STEP_OOM)
 }
 
-/// The error of a prompt step that did not fit even at [`MIN_STEP`] tokens (`error`: the
-/// step's own).
-pub(crate) fn smallest_step_error(error: &str) -> String {
+/// The error of a prompt step of `tokens` tokens that did not fit and cannot be made smaller
+/// ([`AutoRecover::shrink`]; `error`: the step's own).
+pub(crate) fn smallest_step_error(error: &str, tokens: usize) -> String {
+    let step = if tokens <= MIN_STEP {
+        format!("the smallest prompt step ({MIN_STEP} tokens)")
+    } else {
+        format!("a prompt step of {tokens} tokens that cannot be split (an image read whole)")
+    };
     format!(
-        "--auto-recover-memory: the smallest prompt step ({MIN_STEP} tokens) does not fit in GPU \
-         memory: another program holds the memory the steps need; free some and send the \
-         request again ({error})"
+        "--auto-recover-memory: {step} does not fit in GPU memory: another program holds the \
+         memory the steps need; free some and send the request again ({error})"
     )
+}
+
+/// Why `--auto-recover-memory` cannot run with tensor parallelism over ranks (`tp_ranks`:
+/// `--tp-per-gpu`, `--tp-rank`) or a model split over nodes (`node`: `--node-rank`): the
+/// other ranks run their steps with executors of their own, which a release on this one
+/// would not reach. `None` when it can.
+pub(crate) fn refuse_ranks(tp_ranks: bool, node: bool) -> Option<String> {
+    let what = match (tp_ranks, node) {
+        (true, _) => "tensor parallelism over ranks (--tp-per-gpu, --tp-rank)",
+        (false, true) => "a model split over nodes (--node-rank)",
+        (false, false) => return None,
+    };
+    Some(format!(
+        "--auto-recover-memory does not work with {what}: the other ranks keep their compute \
+         buffers, only this rank's would go back to the GPU; leave it out"
+    ))
 }
 
 #[cfg(test)]

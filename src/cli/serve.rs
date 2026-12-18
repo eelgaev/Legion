@@ -1479,8 +1479,9 @@ struct EngineArgs {
     /// memory meanwhile, a prompt step that no longer fits runs in smaller steps (halved down
     /// to 256 tokens) instead of failing; only a 256-token step that does not fit fails, with
     /// an error saying so. For GPUs shared with other programs (a game, a video encoder).
-    /// ggml's own CUDA memory pool and cuBLAS workspaces stay. Off by default; set, greedy
-    /// text can differ after a release (the graphs are planned anew).
+    /// ggml's own CUDA memory pool and cuBLAS workspaces stay. Not with --tp-per-gpu,
+    /// --tp-rank or --node-rank (the other ranks would keep theirs). Off by default; set,
+    /// greedy text can differ after a release (the graphs are planned anew).
     #[arg(long, value_name = "IDLE", value_parser = idle_duration)]
     auto_recover_memory: Option<std::time::Duration>,
     /// Model engine: prompts read at once, each in a recurrent-state slot of its own above the

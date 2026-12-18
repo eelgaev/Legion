@@ -5027,6 +5027,12 @@ impl LmEngine {
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
+        // `--auto-recover-memory` (#1397) releases this rank's compute buffers only.
+        if cfg.auto_recover_memory.is_some()
+            && let Some(why) = auto_recover::refuse_ranks(tp_start.is_some(), cfg.node.is_some())
+        {
+            return Err(LoadError::Device(why));
+        }
         // No --ctx-size: the model's native context, in full or not at all.
         let native_ctx = cfg.ctx_size == 0;
         if native_ctx {
@@ -8895,42 +8901,49 @@ impl Worker {
         if let Some(a) = &mut self.auto_recover {
             a.idle_reset();
         }
-        let pending =
+        let mut refill =
             !self.lent && (self.exec.model().experts()).is_some_and(|x| x.refill_pending());
-        if pending {
-            match rx.recv_timeout(IDLE_REFILL_AFTER) {
-                Ok(job) => return Ok(job),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(std::sync::mpsc::RecvError);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let t = Instant::now();
-                    match self.exec.refill_experts() {
-                        Ok(()) => tracing::info!(
-                            ms = t.elapsed().as_secs_f64() * 1e3,
-                            "expert cache refilled while idle"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not refill the expert cache")
-                        }
-                    }
-                }
-            }
-        }
         // `--auto-recover-memory` (#1397): after IDLE, the compute buffers go back to the GPU.
-        let left = (self.auto_recover.as_ref()).and_then(|a| a.wait_left(idle_since.elapsed()));
-        if let Some(left) = left {
+        // Whichever of the refill and the release is due first runs first.
+        let mut release = self.auto_recover.is_some();
+        loop {
+            let release_left = (self.auto_recover.as_ref())
+                .filter(|_| release)
+                .and_then(|a| a.wait_left(idle_since.elapsed()));
+            let refill_left =
+                refill.then(|| IDLE_REFILL_AFTER.saturating_sub(idle_since.elapsed()));
+            let Some(left) = release_left.into_iter().chain(refill_left).min() else {
+                return rx.recv();
+            };
             match rx.recv_timeout(left) {
                 Ok(job) => return Ok(job),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(std::sync::mpsc::RecvError);
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    self.release_compute(idle_since.elapsed());
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if refill && idle_since.elapsed() >= IDLE_REFILL_AFTER {
+                refill = false;
+                let t = Instant::now();
+                match self.exec.refill_experts() {
+                    Ok(()) => tracing::info!(
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "expert cache refilled while idle"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not refill the expert cache")
+                    }
                 }
             }
+            let due = (self.auto_recover.as_ref())
+                .and_then(|a| a.wait_left(idle_since.elapsed()))
+                .is_some_and(|l| l.is_zero());
+            if release && due {
+                // Once, released or not.
+                release = false;
+                self.release_compute(idle_since.elapsed());
+            }
         }
-        rx.recv()
     }
 
     /// `--auto-recover-memory` (#1397): the engine has idled for `idle`: gives the steps'
@@ -8987,7 +9000,13 @@ impl Worker {
         let Some(a) = self.auto_recover.as_mut() else {
             return Ok(false);
         };
-        if !a.smaller_steps || !prompts || tokens == 0 || !auto_recover::is_step_oom(error) {
+        // A step that ran some of its micro-chunks cannot run again as if none of it ran.
+        if !a.smaller_steps
+            || !prompts
+            || tokens == 0
+            || !auto_recover::is_step_oom(error)
+            || self.exec.step_partial()
+        {
             return Ok(false);
         }
         match a.shrink(tokens) {
@@ -9001,7 +9020,7 @@ impl Worker {
                 );
                 Ok(true)
             }
-            None => Err(auto_recover::smallest_step_error(error)),
+            None => Err(auto_recover::smallest_step_error(error, tokens)),
         }
     }
 
