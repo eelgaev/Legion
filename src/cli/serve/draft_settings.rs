@@ -61,6 +61,17 @@ pub(super) struct DraftSettings {
     /// under --deterministic the text) can move. One sequence drafts as without it.
     #[arg(long)]
     pub spec_draft_batched_attn: bool,
+    /// DFlash and DFlash 2 (opt-in, CUDA): the drafter's take-in and draft passes of decode and
+    /// verify steps run as CUDA graphs, captured behind their first run and launched as one
+    /// graph while their shapes repeat, as the target's steps are, instead of a few hundred
+    /// kernel launches each. For that, a draft pass's attention reads its sequence's draft
+    /// cache in steps of 256 positions (the cells past its last position masked), so the pass
+    /// keeps its shapes until the context crosses such a step. Drafts only: the target verifies
+    /// every token, but the masked cells go through the attention's sums, so drafts may round
+    /// differently and acceptance (and with it the target's step shapes) can move. Not with
+    /// --tp-draft-split. Idea from Basalt's one graph per draft window (jesdga95/basalt, MIT).
+    #[arg(long)]
+    pub spec_draft_capture: bool,
     /// DFlash and DFlash 2: a round in which nothing is drafted (many users, or
     /// `--spec-max-batch`) holds the decoding sequences' rows on the host, and the next round
     /// that drafts (or the 64th held row) takes them in first, in one graph: an idle drafter

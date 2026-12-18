@@ -89,3 +89,25 @@ fn without_a_gpu_the_projections_are_ggml_matmuls() {
     }
     assert_eq!(bits(one), bits(ggml[0]));
 }
+
+/// `--spec-draft-capture` (#1394): the draft pass's attention reads the ring in whole steps of
+/// `ATT_PAD` cells, at most the ring; without it, exactly the cells in use.
+#[test]
+fn att_cells_pad_the_ring_to_whole_steps() {
+    let (scratch, window) = (16, 4096);
+    for used in [16, 17, 100, 16 + 256, 16 + 257, 16 + 4000, 16 + 4096] {
+        assert_eq!(att_cells(used, scratch, window, false), used);
+    }
+    assert_eq!(att_cells(16, scratch, window, true), 16);
+    assert_eq!(att_cells(17, scratch, window, true), 16 + 256);
+    assert_eq!(att_cells(16 + 256, scratch, window, true), 16 + 256);
+    assert_eq!(att_cells(16 + 257, scratch, window, true), 16 + 512);
+    assert_eq!(att_cells(16 + 4000, scratch, window, true), 16 + 4096);
+    assert_eq!(att_cells(16 + 4096, scratch, window, true), 16 + 4096);
+    // A ring that is no multiple of the step ends at the ring.
+    assert_eq!(att_cells(16 + 1000, scratch, 1100, true), 16 + 1024);
+    assert_eq!(att_cells(16 + 1050, scratch, 1100, true), 16 + 1100);
+    // Every length within a step reads the same cells.
+    let at = |u| att_cells(u, scratch, window, true);
+    assert!((16 + 513..=16 + 768).all(|u| at(u) == 16 + 768));
+}

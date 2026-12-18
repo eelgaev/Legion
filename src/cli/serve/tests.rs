@@ -468,6 +468,19 @@ fn spec_draft_batched_attn_flag() {
     }
 }
 
+#[test]
+fn spec_draft_capture_flag() {
+    let base = ["--spec", "dflash", "--spec-draft", "d"];
+    assert!(!spec(&base).unwrap().draft_capture);
+    let on = [&base[..], &["--spec-draft-capture"]].concat();
+    assert!(spec(&on).unwrap().draft_capture);
+    for other in [&[][..], &["--spec", "dspark", "--spec-draft", "d"]] {
+        let argv = [other, &["--spec-draft-capture"]].concat();
+        let e = spec(&argv).unwrap_err().to_string();
+        assert!(e.contains("--spec-draft-capture needs"), "{e}");
+    }
+}
+
 fn serve_args(argv: &[&str]) -> Box<ServeArgs> {
     let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
     match crate::cli::try_parse(argv).unwrap().command {

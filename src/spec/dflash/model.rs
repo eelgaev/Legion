@@ -32,6 +32,24 @@ const GRAPH_SIZE: usize = 4096;
 const GRAPH_PER_SEQ: usize = 512;
 /// Rows ingested per graph.
 pub const INGEST_CHUNK: usize = 512;
+/// `--spec-draft-capture`: a draft pass's attention reads the ring in steps of this many cells
+/// ([`att_cells`]; as the batched attention's pool, [`super::cache::POOL_CELLS`]).
+pub const ATT_PAD: usize = 256;
+/// Most rows of a take-in graph run under the small-step mark (a decode or verify step's
+/// accepted rows plus the bonus token, a few sequences of them; a prompt's chunks stay
+/// unmarked: their graphs seldom run twice).
+pub const SMALL_INGEST_ROWS: usize = 64;
+
+/// Cells a draft pass's attention reads: the scratch cells and the ring up to its last used
+/// cell (`used`, [`SeqCache::used_cells`]); with `pad`, the ring part rounded up to a multiple
+/// of [`ATT_PAD`], at most the ring.
+pub(crate) fn att_cells(used: usize, scratch: usize, window: usize, pad: bool) -> usize {
+    if !pad {
+        return used;
+    }
+    let ring = used - scratch;
+    scratch + ring.next_multiple_of(ATT_PAD).min(window)
+}
 const ROPE_NEOX: i32 = 2;
 
 /// What the draft pass returns for the block positions it was asked for.
@@ -246,6 +264,9 @@ pub struct Model {
     /// `--spec-draft-vocab-conv`: per sequence, this many rows of the whole head
     /// ([`super::head::FULL`]) scored after the list's ([`BlockSeq::conv`]; 0: none).
     conv: usize,
+    /// `--spec-draft-capture`: draft passes run under the small-step mark, their attention
+    /// over the ring padded to [`ATT_PAD`] cells ([`Self::set_capture`]).
+    capture: bool,
 }
 
 /// `n` values of `ty` in `bytes` as floats (F32 has no conversion function in ggml's table).
@@ -659,6 +680,7 @@ impl Model {
             tp_head: None,
             head_ids: None,
             conv: 0,
+            capture: false,
         })
     }
 
@@ -687,6 +709,29 @@ impl Model {
     /// The conversation rows per sequence ([`Self::set_conv`]; 0: none).
     pub fn conv(&self) -> usize {
         self.conv
+    }
+
+    /// `--spec-draft-capture` (#1394): a draft pass's attention reads its sequence's ring up to
+    /// the next multiple of [`ATT_PAD`] cells (the cells past the ring's last position masked),
+    /// so that a pass's graph has the same nodes, shapes and addresses as the one before until
+    /// the context crosses such a step, and the pass runs under the small-step mark
+    /// ([`crate::ggml::stage_graph::EarlyScope`]): the stage graphs capture it behind its first
+    /// run and launch that capture for every pass of the same words after it, as they do a
+    /// decode step's. The masked cells still go through the attention's products and sums,
+    /// so the drafts may round differently (drafts only: the target verifies every token).
+    pub fn set_capture(&mut self, on: bool) {
+        self.capture = on;
+    }
+
+    /// Cells a draft pass's attention reads of `cache` ([`SeqCache::used_cells`], padded with
+    /// [`Self::set_capture`]).
+    fn att_cells(&self, cache: &SeqCache) -> usize {
+        att_cells(
+            cache.used_cells(),
+            cache.scratch(),
+            cache.window(),
+            self.capture,
+        )
     }
 
     /// The target token of a pass's pick `row`: a head row's token (its list's or `d2t`'s id,
@@ -1003,6 +1048,14 @@ impl Model {
             assert!(!p.is_empty() && p.len() <= cache.window());
         }
         let n_seq = caches.len();
+        // `--spec-draft-capture`: a decode or verify step's take-in is captured too, one
+        // sequence's behind its first run (its shapes are its few accepted counts), several
+        // sequences' once their shape comes back (it follows each one's count), as the MTP
+        // head's take-ins (`take_in_waits_for_reuse`).
+        let small = self.capture && n <= SMALL_INGEST_ROWS;
+        let _small = small.then(|| crate::ggml::stage_graph::EarlyScope::enter(true));
+        let _reuse =
+            (small && n_seq > 1).then(|| crate::ggml::stage_graph::ReuseScope::enter(true));
         let size = GRAPH_SIZE + GRAPH_PER_SEQ * (n_seq - 1);
         let ctx = Context::new(size, size);
         let input = |ty, ne: &[i64], name: &str| ctx.new_tensor(ty, ne).named(name).as_input();
@@ -1172,7 +1225,7 @@ impl Model {
             pa.set_inputs(self, seqs, n);
         }
         for (s, &(mask_full, mask_swa)) in seqs.iter().zip(masks) {
-            let n_att = s.cache.used_cells();
+            let n_att = self.att_cells(s.cache);
             if let Some(t) = mask_full {
                 t.set_f32(&self.mask(s.cache, s.anchor_pos, n, n_att, None));
             }
@@ -1208,6 +1261,11 @@ impl Model {
         for s in seqs {
             assert!((first + 1..=s.cache.scratch()).contains(&n));
         }
+        // `--spec-draft-capture`: captured behind its first run, launched as that capture while
+        // its words stay the same ([`Self::set_capture`]).
+        let _small = self
+            .capture
+            .then(|| crate::ggml::stage_graph::EarlyScope::enter(true));
         let total = n * n_seq;
         let size = GRAPH_SIZE + GRAPH_PER_SEQ * (n_seq - 1);
         let ctx = Context::new(size, size);
@@ -1229,7 +1287,7 @@ impl Model {
             .iter()
             .filter(|_| pooled.is_none())
             .map(|s| {
-                let n_att = s.cache.used_cells() as i64;
+                let n_att = self.att_cells(s.cache) as i64;
                 (
                     any_full.then(|| input(types::F32, &[n_att, n as i64], "mask")),
                     any_swa.then(|| input(types::F32, &[n_att, n as i64], "mask_swa")),
@@ -1274,7 +1332,7 @@ impl Model {
             for (s, seq) in seqs.iter().enumerate().filter(|_| pooled.is_none()) {
                 let cells = cells.expect("made above");
                 let cache = seq.cache;
-                let n_att = cache.used_cells();
+                let n_att = self.att_cells(cache);
                 let (q, k, v) = if n_seq == 1 {
                     (q_all, k_all, v_all)
                 } else {

@@ -159,6 +159,10 @@ pub struct DflashOptions {
     /// DFlash 2: the batched draft pass attends every sequence in one flash attention per
     /// layer, over caches that share one pool (`--spec-draft-batched-attn`).
     pub batched_attn: bool,
+    /// The take-in and draft passes captured as CUDA graphs and launched as such while their
+    /// shapes repeat, the draft pass's attention padded for that (`--spec-draft-capture`,
+    /// [`model::Model::set_capture`], #1394). Not with `tp`.
+    pub capture: bool,
     /// A round in which no sequence drafts holds its decoding sequences' take-ins back, and the
     /// round that drafts next (or the [`HOLD_ROWS`]th held row) takes them in first
     /// ([`DflashDrafter::hold`], #1373). The engine sets it for a qwen4exp target and (without a
@@ -225,6 +229,7 @@ impl Default for DflashOptions {
             lm_head: Default::default(),
             auto_q4_head: false,
             batched_attn: false,
+            capture: false,
             hold_take_ins: false,
             one_pass: false,
             tp: None,
@@ -592,6 +597,7 @@ impl DflashDrafter {
             crate::spec::draft_vocab::ConvVocab::new(conv, list.unwrap_or(&[]), target.n_vocab)
         });
         model.set_tp(opts.tp);
+        model.set_capture(opts.capture && opts.tp.is_none());
         // The head split over the ranks too where it can (#666): greedy drafts only.
         if model.set_tp_head(opts.temperature == 0.0 && tp_head::enabled()) {
             tracing::info!("--tp-draft-split: the drafter's head split over the two ranks");

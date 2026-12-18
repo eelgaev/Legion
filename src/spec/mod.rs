@@ -485,6 +485,9 @@ pub struct SpecConfig {
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
+    /// DFlash and DFlash 2: the take-in and draft passes captured as CUDA graphs while their
+    /// shapes repeat (`--spec-draft-capture`, #1394).
+    pub draft_capture: bool,
     /// DFlash: hold a round's take-ins back while no sequence drafts, for the next round that
     /// drafts (`--spec-draft-hold-take-ins`, #1373); `None`: the engine's default (on for
     /// qwen4exp targets, and for Muse Glimmer ones without a fixed depth, #1377).
@@ -537,6 +540,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_weights", &self.draft_weights)
             .field("draft_lm_head", &self.draft_lm_head)
             .field("draft_batched_attn", &self.draft_batched_attn)
+            .field("draft_capture", &self.draft_capture)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)
             .field("draft_shared_prior", &self.draft_shared_prior)

@@ -2008,6 +2008,10 @@ impl EngineArgs {
             !self.draft_settings.spec_draft_batched_attn || kind == SpecKind::Dflash,
             "--spec-draft-batched-attn needs --spec dflash"
         );
+        anyhow::ensure!(
+            !self.draft_settings.spec_draft_capture || kind == SpecKind::Dflash,
+            "--spec-draft-capture needs --spec dflash"
+        );
         if kind == SpecKind::None {
             anyhow::ensure!(
                 self.spec_draft.is_none(),
@@ -2062,6 +2066,7 @@ impl EngineArgs {
             draft_weights: self.draft_settings.spec_draft_weights,
             draft_lm_head: self.draft_settings.spec_draft_lm_head,
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
+            draft_capture: self.draft_settings.spec_draft_capture,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,

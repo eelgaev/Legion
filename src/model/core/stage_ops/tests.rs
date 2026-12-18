@@ -13,7 +13,16 @@ fn listed_ops_are_unique() {
 /// they did before. Prompt steps keep all of them between their captures.
 #[test]
 fn inkling_ops_follow_the_small_step_mark_and_their_switch() {
-    let mut all: Vec<&str> = [PURE, SMALL, SMALL_MM, COMMIT, INKLING, INKLING_SHARED].concat();
+    let mut all: Vec<&str> = [
+        PURE,
+        SMALL,
+        SMALL_MM,
+        DRAFT,
+        COMMIT,
+        INKLING,
+        INKLING_SHARED,
+    ]
+    .concat();
     let n = all.len();
     all.sort_unstable();
     all.dedup();
@@ -167,5 +176,22 @@ fn verify_matmuls_follow_the_small_step_mark() {
         );
         assert!(listed(name, true), "{name}");
         assert!(!listed(name, false), "{name}");
+    }
+}
+
+/// The DFlash 2 draft pass's top-k and convolution (#1394) are captured in small steps only (the
+/// draft pass runs under the small-step mark), and are in none of the other lists.
+#[test]
+fn draft_ops_follow_the_small_step_mark() {
+    assert_eq!(DRAFT, &["dflash_topk", "dflash_conv"][..]);
+    for name in DRAFT {
+        assert!(
+            !PURE.contains(name) && !SMALL.contains(name) && !SMALL_MM.contains(name),
+            "{name}"
+        );
+        for inkling in [false, true] {
+            assert!(listed_as(name, true, inkling), "{name}");
+            assert!(!listed_as(name, false, inkling), "{name}");
+        }
     }
 }

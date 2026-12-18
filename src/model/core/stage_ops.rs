@@ -195,6 +195,15 @@ pub(crate) const SMALL: &[&str] = &[
 /// [`crate::ggml::stage_graph::ggml_capturable`]) it is one capture.
 pub(crate) const SMALL_MM: &[&str] = &["nvfp4_mvq", "fp8_mm", "i8_mm", "i8_quant", "i8_gate"];
 
+/// The DFlash 2 draft pass's own ops (`crate::spec::dflash::fused`), captured in small steps
+/// only, as [`SMALL`] (#1394): `dflash_topk` (the head's top-k candidates: two
+/// `cudaLaunchKernel`s, grids from the node's shape; the parts' scratch is one buffer per device
+/// and stream, made at the op's first launch, which a pass runs directly before it is captured,
+/// and kept) and `dflash_conv` (one side of the dynamic convolution, one `cudaLaunchKernel` over
+/// the node). Left out, each one cut a draft pass's capture: the pass of Qwen4-35B-A3B's DFlash 2
+/// drafter on its Basalt pack ran as ~270 direct launches a step on a DGX Spark (GB10).
+pub(crate) const DRAFT: &[&str] = &["dflash_topk", "dflash_conv"];
+
 /// Inkling-2's own ops (#1221, `src/cuda/inkling2.cu`), captured in small steps only, as
 /// [`SMALL`]: each launcher enqueues one `cudaLaunchKernelEx` (a prompt step's conv two; a
 /// programmatic dependent launch on compute capability 12.x, #1221 r5) on the compute stream,
@@ -286,8 +295,8 @@ pub fn capture_safe(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
     }
 }
 
-/// Whether a capture may hold an op `name` of [`PURE`], [`SMALL`], [`SMALL_MM`], [`INKLING`]
-/// or [`INKLING_SHARED`], in a small step (`small`) or a prompt step.
+/// Whether a capture may hold an op `name` of [`PURE`], [`SMALL`], [`SMALL_MM`], [`DRAFT`],
+/// [`INKLING`] or [`INKLING_SHARED`], in a small step (`small`) or a prompt step.
 fn listed(name: &str, small: bool) -> bool {
     listed_as(name, small, INKLING_SHARED_CAPTURE.load(Ordering::Relaxed))
 }
@@ -296,7 +305,11 @@ fn listed(name: &str, small: bool) -> bool {
 pub(crate) fn listed_as(name: &str, small: bool, inkling: bool) -> bool {
     if INKLING_SHARED.contains(&name) {
         small && inkling
-    } else if SMALL.contains(&name) || SMALL_MM.contains(&name) || INKLING.contains(&name) {
+    } else if SMALL.contains(&name)
+        || SMALL_MM.contains(&name)
+        || DRAFT.contains(&name)
+        || INKLING.contains(&name)
+    {
         small
     } else {
         PURE.contains(&name)
