@@ -633,6 +633,7 @@ impl Model {
             gate: stack("ffn_gate_exps")?,
             down: stack("ffn_down_exps")?,
             table: None,
+            scale: None,
         };
         let y = if moe_ffn::supported_glm(&refs) {
             // GGUF quants all in device memory: the fused op (router weights and sum in it).

@@ -184,6 +184,7 @@ fn run(
         gate,
         down,
         table: Some(tab),
+        scale: None,
     };
     let op = glm_kernels(moe_ffn(&ctx, xt, idt, wt, refs, c.pair), c.glm);
     let op = glm_q8(op, c.q8).as_output();
@@ -498,6 +499,7 @@ fn glm_kernels_marks_the_node() {
         gate: ctx.new_tensor(types::IQ2_XXS, &[e, f, s]),
         down: ctx.new_tensor(types::IQ2_S, &[f, e, s]),
         table: None,
+        scale: None,
     };
     let op = || {
         let x = ctx.new_tensor(types::F32, &[e, n]);
@@ -772,6 +774,7 @@ fn cuda_moe_speed() {
                 gate,
                 down,
                 table: None,
+                scale: None,
             };
             let op = moe_ffn(&ctx, xt, idt, wt, refs, PairOut::F32).as_output();
             // ggml's mul_mat_id (MMQ) on the same weights and routing, gate/up and down apart:
@@ -919,6 +922,7 @@ fn skips_experts_out_of_range(backend: &mut Backend) {
             gate,
             down,
             table: Some(tab),
+            scale: None,
         };
         let op = moe_ffn(&ctx, xt, idt, wt, refs, PairOut::F32).as_output();
         let mut graph = ctx.new_graph(16);
@@ -998,6 +1002,7 @@ fn shexp_case(backend: &mut Backend, n_tok: usize, table: bool, path: ShexpPath)
         gate,
         down,
         table: table.then_some(tab),
+        scale: None,
     };
     let shexp = Shexp { sh: sht, g };
     assert!(shexp_fits(&shexp, e, nt));
@@ -1071,6 +1076,7 @@ fn defer_sum_marks_the_node_and_the_cpu_still_sums() {
         gate: ctx.new_tensor(types::Q8_0, &[e, f, s]),
         down: ctx.new_tensor(types::Q8_0, &[f, e, s]),
         table: None,
+        scale: None,
     };
     let op = |pair| {
         let x = ctx.new_tensor(types::F32, &[e, n]);
@@ -1112,6 +1118,7 @@ fn defer_sum_marks_the_node_and_the_cpu_still_sums() {
     );
     let tabled = ExpertRefs {
         table: Some(table),
+        scale: None,
         ..refs()
     };
     let out = moe_ffn_shexp(&ctx, x, ids, w, tabled, PairOut::F32, Some(Shexp { sh, g }));
@@ -1231,6 +1238,7 @@ fn maya_types_are_glm_only() {
             gate,
             down,
             table: None,
+            scale: None,
         };
         (supported(&e), supported_glm(&e))
     };
@@ -1313,6 +1321,7 @@ fn big_steps_sum_in_a_node_of_their_own() {
             gate: ctx.new_tensor(types::Q8_0, &[e, f, s]),
             down: ctx.new_tensor(types::Q8_0, &[f, e, s]),
             table: Some(table),
+            scale: None,
         };
         // (--moe-down-sum, which another test turns on for a while, keeps the view)
         let summing = down_sum();

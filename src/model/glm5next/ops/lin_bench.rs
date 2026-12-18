@@ -1116,6 +1116,7 @@ pub fn moe_ms(
                         gate,
                         down: dn,
                         table: None,
+                        scale: None,
                     };
                     let out =
                         glm_kernels(moe_ffn(ctx, x, idt, w, refs, PairOut::F32), glm).as_output();

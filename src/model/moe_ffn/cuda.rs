@@ -68,6 +68,12 @@ struct Args {
     sum_cnt: *mut i32,
     frag_ycap: c_int,
     pdl: c_int,
+    /// The NVFP4 experts' per-expert scalars (`src/residency/experts.rs`'s scale pool: one F32 per
+    /// id, the weights' own id space), one per kind. Null: no scalars, the products unchanged.
+    /// `args` leaves them null until the fused op takes a scaled stack at all (phase-4 P2).
+    up_scale: *const f32,
+    gate_scale: *const f32,
+    down_scale: *const f32,
 }
 
 /// The sm_80+ fragment GEMMs' block-row cap (`frag_ycap`; 0: one block row per plan tile) for a
@@ -140,7 +146,8 @@ fn check(a: &Args, x: &ffi::ggml_tensor, weights: [&ffi::ggml_tensor; 3]) -> Res
     let align = |t: &ffi::ggml_tensor| match t.type_ {
         types::Q4_K | types::Q5_K => 16,
         types::Q5_1 | types::IQ4_XS => 8,
-        types::Q2_K => 4,
+        // 36-byte blocks, so a block starts 0, 4, 8 or 12 mod 16 in turn: the pieces are u32
+        types::Q2_K | types::NVFP4 => 4,
         _ => 2,
     };
     let aligned = |t: &ffi::ggml_tensor| {
@@ -184,6 +191,28 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
         let table = (dst.op_params[P_TABLE] != 0).then(|| src(6));
         // The shared expert and its gate logits after the table, if the op adds them.
         let shexp = shexp_srcs(dst);
+        // The fused NVFP4 scalar pool (phase-4 P2): one source behind everything else, the
+        // three kinds' rows in kind order; the epilogues index `scale[slot]` per kind.
+        let scale = (dst.op_params[P_SHEXP] & SCALE_POOL != 0).then(|| {
+            src(6
+                + (dst.op_params[P_TABLE] != 0) as usize
+                + if dst.op_params[P_SHEXP] & SHEXP_ADDED != 0 {
+                    2
+                } else {
+                    0
+                })
+        });
+        let scales = scale.map_or(
+            (std::ptr::null(), std::ptr::null(), std::ptr::null()),
+            |s| {
+                // SAFETY: `moe_ffn_with` appended the pool after the weights, the table and the
+                // shared expert, and `supported_as` sized it to at least the weights' slots.
+                let base = s.data as *const f32;
+                // KINDS order: up, gate, down.
+                let per = (s.nb[1] / 4) as usize;
+                (base, unsafe { base.add(per) }, unsafe { base.add(2 * per) })
+            },
+        );
         let n_expert = table.map_or(up.ne[2], |t| t.ne[0]);
         let (n_embd, n_ff, n, n_used) = (up.ne[0], up.ne[1], x.ne[1], ids.ne[0]);
         let sc = Scratch::new(n_expert, n_used, n_embd, n_ff, n);
@@ -233,6 +262,12 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
             sum_cnt: std::ptr::null_mut(),
             frag_ycap: 0,
             pdl: 0,
+            // Phase-4 P2: the fused NVFP4 arm's scalars (`supported_as` admits the type only with
+            // the pool). A node without one keeps the products at their checkpoint scalars' 1.0f
+            // default - the same bits every other type has always taken.
+            up_scale: scales.0,
+            gate_scale: scales.1,
+            down_scale: scales.2,
         }
     }
 }

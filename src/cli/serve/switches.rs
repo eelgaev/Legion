@@ -671,6 +671,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// same codes: output does not change.
     #[arg(long, help_heading = HEADING)]
     nvfp4_a4_gateup_stationary: bool,
+    /// CUDA, NVFP4 routed experts in the tiered expert pool (experts kept in host memory and
+    /// cached in VRAM slots): run them on Legion's fused expert GEMM instead of ggml's
+    /// mul_mat_id, the NVFP4 blocks expanded to F16 tiles inside the GEMM and each expert's
+    /// F32 scale applied in its epilogue. Allocates one small F32 scale pool per layer, so the
+    /// VRAM plan without the flag stays as it is. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_fused: bool,
     /// qwen4exp speculative verify steps with NVFP4 routed experts on Legion's kernels: read
     /// the experts of the padding rows too (the rows after a sequence's drafts that fill every
     /// sequence up to the step's shape; nothing reads their output), instead of routing their
@@ -1970,6 +1977,7 @@ impl SwitchArgs {
             nvfp4_expert_rows_bf16: self.nvfp4_expert_rows_bf16.then_some(true),
             nvfp4_a4_expert_stationary: self.nvfp4_a4_expert_stationary.then_some(true),
             nvfp4_a4_gateup_stationary: self.nvfp4_a4_gateup_stationary.then_some(true),
+            nvfp4_fused: self.nvfp4_fused.then_some(true),
             moe_pad_remap: self.no_moe_pad_remap.then_some(false),
             moe_pad_remap_tiered: self.moe_pad_remap_tiered.then_some(true),
             moe_pad_remap_probe: self.moe_pad_remap_probe,

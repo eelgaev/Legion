@@ -249,6 +249,9 @@ pub struct Switches {
     /// activation-stationary token tiles, quantizing BF16 rows for the down GEMM
     /// ([`crate::model::nvfp4_a4::set_gateup_stationary`]; off by default).
     pub nvfp4_a4_gateup_stationary: Option<bool>,
+    /// Tiered NVFP4 expert stacks on Legion's fused expert GEMM with their per-expert scalars
+    /// ([`crate::residency::experts::set_nvfp4_fused`]; off by default).
+    pub nvfp4_fused: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -864,6 +867,7 @@ impl Switches {
             self.nvfp4_a4_gateup_stationary,
             crate::model::nvfp4_a4::set_gateup_stationary,
         );
+        set(self.nvfp4_fused, crate::residency::experts::set_nvfp4_fused);
         set(
             self.moe_pad_remap,
             crate::model::core::pad_rows::set_pad_remap,
