@@ -30,6 +30,15 @@
     --code-muted: light-dark(#93ab98, #7d927f);
     --code-border: light-dark(#121a15, #1d2820);
     --drawing-bg: light-dark(#ffffff, #131d16);
+    --hl-keyword: light-dark(#ff9e64, #ffb23f);
+    --hl-type: light-dark(#7dcfff, #8fd3ff);
+    --hl-title: light-dark(#8ee8a0, #96ffa6);
+    --hl-string: light-dark(#e6d27a, #f2e08a);
+    --hl-number: light-dark(#d7a6ff, #e0b8ff);
+    --hl-comment: light-dark(#7f9784, #6f8572);
+    --hl-attr: light-dark(#72d6c9, #84e6d8);
+    --hl-variable: light-dark(#f29bb8, #ffadc6);
+    --hl-deletion: light-dark(#ff8a80, #ff9a90);
     --drawing-bg-flip: light-dark(#131d16, #ffffff);
     --error-bg: light-dark(#fbeaea, #2a1414);
     --error-border: light-dark(#efc3be, #4a2420);
@@ -655,7 +664,7 @@
       border-bottom: 1px solid var(--code-border);
     }
 
-    & .copy-code, & .mermaid-view, & .svg-view, & .svg-bg {
+    & .copy-code, & .mermaid-view, & .svg-view, & .svg-bg, & .hl-again {
       padding: 2px 9px;
       font: inherit;
       color: inherit;
@@ -665,7 +674,7 @@
       &:hover { color: var(--code-text); background: var(--code-bg); }
     }
 
-    & .mermaid-view, & .svg-view { margin-left: auto; }
+    & .mermaid-view, & .svg-view, & .hl-again { margin-left: auto; }
 
     & pre { margin: 0; }
     & pre > code {
@@ -677,17 +686,19 @@
     }
   }
 
-  /* Mermaid blocks (js/mermaid.js): the drawn diagram or the source, and below it the
-     load prompt or a short note, all inside the code block's dark panel. */
-  .mermaid-block {
-    & .mermaid-diagram {
-      padding: 14px;
-      overflow-x: auto;
-      text-align: center;
-      & svg { max-width: 100%; height: auto; }
-    }
+  /* Mermaid blocks (js/mermaid.js): the drawn diagram or the source, inside the code block's
+     dark panel. */
+  .mermaid-block .mermaid-diagram {
+    padding: 14px;
+    overflow-x: auto;
+    text-align: center;
+    & svg { max-width: 100%; height: auto; }
+  }
 
-    & .mermaid-note {
+  /* Under a code block: the "load <library> from a CDN?" prompt or a short note (js/optional.js,
+     used by mermaid.js and syntax.js). */
+  .code-block {
+    & .opt-note {
       padding: 10px 14px;
       font: 0.8rem/1.5 var(--mono);
       color: var(--code-muted);
@@ -697,7 +708,7 @@
       & strong { color: var(--code-text); }
     }
 
-    & .mermaid-url {
+    & .opt-url {
       display: flex;
       gap: 8px;
       align-items: center;
@@ -713,10 +724,10 @@
       }
     }
 
-    & .mermaid-check { display: block; margin: 4px 0 6px; }
-    & .mermaid-check.unverified { color: var(--amber); }
+    & .opt-check { display: block; margin: 4px 0 6px; }
+    & .opt-check.unverified { color: var(--amber); }
 
-    & .mermaid-actions {
+    & .opt-actions {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
@@ -724,7 +735,7 @@
       & label { margin-right: auto; }
     }
 
-    & .mermaid-note button {
+    & .opt-note button {
       padding: 2px 12px;
       font: inherit;
       color: var(--code-text);
@@ -734,7 +745,24 @@
       &:hover { border-color: var(--code-muted); }
       &:disabled { opacity: 0.5; }
     }
-    & .mermaid-note .mermaid-yes { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
+    & .opt-note .opt-yes { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
+  }
+
+  /* Syntax colours (js/syntax.js puts highlight.js's hljs-* classes on spans; the colours are
+     ours). The code panel is dark in both themes; light mode gets a slightly softer set. */
+  .code-block pre > code {
+    & :is(.hljs-keyword, .hljs-selector-tag, .hljs-doctag, .hljs-meta .hljs-keyword) { color: var(--hl-keyword); }
+    & :is(.hljs-built_in, .hljs-type, .hljs-class, .hljs-title.class_) { color: var(--hl-type); }
+    & :is(.hljs-title, .hljs-section, .hljs-selector-id) { color: var(--hl-title); }
+    & :is(.hljs-string, .hljs-char, .hljs-regexp, .hljs-addition, .hljs-template-tag) { color: var(--hl-string); }
+    & :is(.hljs-number, .hljs-literal, .hljs-symbol, .hljs-bullet, .hljs-link) { color: var(--hl-number); }
+    & :is(.hljs-comment, .hljs-quote) { color: var(--hl-comment); font-style: italic; }
+    & :is(.hljs-meta, .hljs-attr, .hljs-attribute, .hljs-property, .hljs-selector-class, .hljs-selector-attr, .hljs-selector-pseudo) { color: var(--hl-attr); }
+    & :is(.hljs-variable, .hljs-template-variable, .hljs-params, .hljs-name, .hljs-tag) { color: var(--hl-variable); }
+    & :is(.hljs-deletion) { color: var(--hl-deletion); }
+    & :is(.hljs-subst, .hljs-operator, .hljs-punctuation) { color: var(--code-text); }
+    & .hljs-emphasis { font-style: italic; }
+    & .hljs-strong { font-weight: 700; }
   }
 
   /* SVG drawings (js/svg.js): an <img> on the theme's page colour; "Background" flips it to

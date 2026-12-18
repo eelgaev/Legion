@@ -106,6 +106,8 @@ async fn ui_files_are_served() {
         ("/assets/js/chat.js", "text/javascript"),
         ("/assets/js/mermaid.js", "text/javascript"),
         ("/assets/js/svg.js", "text/javascript"),
+        ("/assets/js/optional.js", "text/javascript"),
+        ("/assets/js/syntax.js", "text/javascript"),
     ] {
         let (s, ct, _) = get(common::app(), path).await;
         assert_eq!(s, StatusCode::OK, "{path}");

@@ -7,6 +7,7 @@
 
 import { mermaidBlock } from "./mermaid.js";
 import { SVG_START, isSvgCode, rawSvg, svgBlock } from "./svg.js";
+import { highlightBlock } from "./syntax.js";
 
 const RENDER_INTERVAL_MS = 50;
 
@@ -364,7 +365,8 @@ function blockNode(b) {
       ]);
       const lang = b.lang.toLowerCase();
       if (lang === "mermaid") return mermaidBlock(node, b.text, !!b.open);
-      return isSvgCode(lang, b.text) ? svgBlock(node, b.text, !!b.open) : node;
+      if (isSvgCode(lang, b.text)) return svgBlock(node, b.text, !!b.open);
+      return highlightBlock(node, lang, b.text, !!b.open); // colours, if the user loads highlight.js
     }
     case "list": {
       const items = b.items.map((blocks) =>

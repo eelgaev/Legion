@@ -1,10 +1,15 @@
 // Run with: node --test tests/web_mermaid.test.mjs
-// The pure parts of mermaid.js (URL checks, the stored choice, script attributes) and the
-// mermaid flag markdown.js puts on code blocks. Drawing needs a browser and the CDN script.
+// The pure parts of mermaid.js and optional.js (URL checks, the stored choice, script
+// attributes) and the open-fence flag markdown.js puts on code blocks. Drawing needs a browser
+// and the CDN script.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parse } from "../web/js/markdown.js";
-import { DEFAULT_SRI, DEFAULT_URL, MERMAID_VERSION, hostOf, readChoice, scriptAttrs, scriptUrl } from "../web/js/mermaid.js";
+import { DEFAULT_SRI, DEFAULT_URL, MERMAID_VERSION } from "../web/js/mermaid.js";
+import { hostOf, readChoice as readStored, scriptAttrs as attrsFor, scriptUrl } from "../web/js/optional.js";
+
+const readChoice = (raw) => readStored(raw, DEFAULT_URL);
+const scriptAttrs = (url) => attrsFor(url, DEFAULT_URL, DEFAULT_SRI);
 
 test("the default is the pinned cdnjs file with a sha512 SRI hash", () => {
   assert.equal(DEFAULT_URL, `https://cdnjs.cloudflare.com/ajax/libs/mermaid/${MERMAID_VERSION}/mermaid.min.js`);
