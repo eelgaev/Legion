@@ -11049,7 +11049,9 @@ impl Worker {
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
                 d.record_step(rows, ms);
-                if self.spec_config.block_window && decoding.len() == 1 {
+                // One sequence decoding in the whole batch (with groups in flight, of every
+                // group), as `--spec-block-window` picks its window.
+                if self.spec_config.block_window && batch == 1 {
                     d.record_lone_step(rows, ms);
                 }
                 if self.spec_config.row_cost {
@@ -11060,7 +11062,7 @@ impl Worker {
             d.set_context(span);
             let ms = step_ms + sample_ms;
             d.record_step(rows, ms);
-            if self.spec_config.block_window && decoding.len() == 1 {
+            if self.spec_config.block_window && batch == 1 {
                 d.record_lone_step(rows, ms);
             }
             if self.spec_config.row_cost {
