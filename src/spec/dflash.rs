@@ -139,6 +139,16 @@ pub struct DflashOptions {
     /// (`--spec-draft-vocab`; 0: all). The Qwen vocabulary is roughly frequency ordered, so
     /// the first rows are the shortlist.
     pub draft_vocab: usize,
+    /// DFlash with the target's output head: score drafts over these token ids' rows only
+    /// (ascending; `--spec-draft-vocab-list`, #1394), in place of [`Self::draft_vocab`]'s
+    /// first rows. Basalt's DFlash 2 drafts over its pack's draft vocabulary the same way
+    /// (github.com/jesdga95/basalt, MIT, jesdga95). `Err`: why the list could not be read,
+    /// fatal only for a drafter that borrows the head (others ignore the list).
+    pub draft_list: Option<Result<Vec<u32>, String>>,
+    /// With [`Self::draft_list`], greedy drafts: each sequence's pass also scores the last this
+    /// many distinct tokens of its conversation the list lacks (`--spec-draft-vocab-conv`; 0:
+    /// none), read from the whole head: Basalt's context rows.
+    pub draft_conv: usize,
     /// DFlash with the target's output head: those rows as stored or as a 4-bit copy
     /// (`--spec-draft-lm-head`).
     pub lm_head: crate::spec::DraftLmHead,
@@ -210,6 +220,8 @@ impl Default for DflashOptions {
             min_confidence: 0.0,
             weights: Default::default(),
             draft_vocab: 0,
+            draft_list: None,
+            draft_conv: 0,
             lm_head: Default::default(),
             auto_q4_head: false,
             batched_attn: false,
@@ -267,6 +279,23 @@ pub struct DflashDrafter {
     piece_done: Vec<Event>,
     /// Per sequence, the take-ins held back ([`Self::hold`]).
     held: HashMap<SeqId, Held>,
+    /// `--spec-draft-vocab-conv`: each sequence's conversation tokens the draft list lacks.
+    conv: Option<crate::spec::draft_vocab::ConvVocab>,
+}
+
+/// The `--spec-draft-vocab-list` rows a drafter drafts over ([`DflashOptions::draft_list`]):
+/// only one that borrows the target's head (`borrowed_head`) uses a list, so only there is a
+/// list that could not be read fatal; any other drafter ignores it, as before lists applied
+/// to DFlash.
+pub(crate) fn usable_list(
+    list: Option<&Result<Vec<u32>, String>>,
+    borrowed_head: bool,
+) -> Result<Option<&[u32]>, String> {
+    match list {
+        Some(Ok(ids)) if borrowed_head => Ok(Some(ids.as_slice())),
+        Some(Err(e)) if borrowed_head => Err(e.clone()),
+        _ => Ok(None),
+    }
 }
 
 /// A held sequence's rows reaching this many takes in every held row of the round
@@ -461,13 +490,25 @@ impl DflashDrafter {
             }
             h => h,
         };
-        let cut_head = opts.draft_vocab > 0 || lm_head == crate::spec::DraftLmHead::Q4;
-        if cut_head && !borrowed_head {
+        let list = usable_list(opts.draft_list.as_ref(), borrowed_head)?;
+        let cut_head =
+            opts.draft_vocab > 0 || list.is_some() || lm_head == crate::spec::DraftLmHead::Q4;
+        if (cut_head || opts.draft_list.is_some()) && !borrowed_head {
             tracing::warn!(
-                "--spec-draft-vocab and --spec-draft-lm-head apply to a DFlash drafter that \
-                 uses the target's output head: ignored"
+                "--spec-draft-vocab, --spec-draft-vocab-list and --spec-draft-lm-head apply to a \
+                 DFlash drafter that uses the target's output head: ignored"
             );
         }
+        // `--spec-draft-vocab-conv`: greedy drafts over a list only (a sampled draft's
+        // distribution is over the list's rows).
+        let want_conv = list.is_some() && opts.draft_conv > 0 && opts.temperature == 0.0;
+        if opts.draft_conv > 0 && list.is_some() && !want_conv {
+            tracing::warn!(
+                "--spec-draft-vocab-conv applies to greedy drafts (--spec-draft-temperature 0): \
+                 ignored"
+            );
+        }
+        let mut conv = 0;
         if cut_head && borrowed_head {
             if !own("token_embd.weight") {
                 store.extend(load_from_gguf(
@@ -476,7 +517,21 @@ impl DflashDrafter {
                     buft,
                 )?);
             }
-            store.extend(head::load(&target.model, opts.draft_vocab, lm_head, buft)?);
+            let pick = match list {
+                Some(ids) => head::Pick::List(ids),
+                None => head::Pick::First(opts.draft_vocab),
+            };
+            let (h, full) = head::load(&target.model, pick, lm_head, want_conv, buft)?;
+            store.extend(h);
+            if want_conv && !full {
+                tracing::warn!(
+                    "--spec-draft-vocab-conv reads single rows of the target's head, which this \
+                     head's type or scale does not allow: ignored"
+                );
+            }
+            if full {
+                conv = opts.draft_conv;
+            }
         } else if !own("token_embd.weight") || !own("output.weight") {
             store.extend(load_from_gguf(
                 &target.model,
@@ -528,6 +583,14 @@ impl DflashDrafter {
             cut_head && borrowed_head,
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        // A list's rows are its token ids, not the first rows.
+        if let Some(ids) = list {
+            model.set_head_ids(ids.to_vec());
+        }
+        let conv = (conv > 0 && opts.tp.is_none()).then(|| {
+            model.set_conv(conv);
+            crate::spec::draft_vocab::ConvVocab::new(conv, list.unwrap_or(&[]), target.n_vocab)
+        });
         model.set_tp(opts.tp);
         // The head split over the ranks too where it can (#666): greedy drafts only.
         if model.set_tp_head(opts.temperature == 0.0 && tp_head::enabled()) {
@@ -547,6 +610,8 @@ impl DflashDrafter {
             target_layers = ?model.cfg.target_layers,
             window,
             head_rows = model.n_vocab,
+            listed = model.head_ids().is_some(),
+            conversation_rows = model.conv(),
             markov = model.has_markov(),
             confidence = model.has_confidence(),
             "{name} drafter loaded"
@@ -576,7 +641,17 @@ impl DflashDrafter {
             direct: ingest_rows(),
             piece_done: Vec::new(),
             held: HashMap::new(),
+            conv,
         })
+    }
+
+    /// `--spec-draft-vocab-conv`: request `r`'s conversation rows for its next pass, after
+    /// taking in its tokens so far (empty without them).
+    fn conv_rows(&mut self, r: &DraftRequest<'_>) -> Vec<u32> {
+        match &mut self.conv {
+            Some(c) => c.update_from(r.seq, r.tokens, r.start).to_vec(),
+            None => Vec::new(),
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -980,6 +1055,13 @@ impl DflashDrafter {
             .iter()
             .filter(|r| r.max > 0 && !r.tokens.is_empty())
             .count();
+        // `--spec-draft-vocab-conv`: a take-in-only request may roll its sequence back too
+        // (drafting ones do it in `conv_rows`).
+        if let Some(c) = &mut self.conv {
+            for r in batch.iter().filter(|r| r.max == 0) {
+                c.rewind(r.seq, r.tokens, r.start);
+            }
+        }
         if asking == 0 && self.holds(src) {
             for r in batch.iter() {
                 self.cache_for(r.seq)?;
@@ -1166,6 +1248,13 @@ impl DflashDrafter {
         if asking.is_empty() {
             return Ok(());
         }
+        // `--spec-draft-vocab-conv`: each asking sequence's conversation rows (in `asking`'s
+        // order).
+        let convs: Vec<Vec<u32>> = asking.iter().map(|&i| self.conv_rows(&batch[i])).collect();
+        let conv_of = |i: usize| -> &[u32] {
+            let at = asking.iter().position(|&a| a == i).expect("asking");
+            &convs[at]
+        };
         if self.model.selector().is_none() {
             let (first, block) = (self.model.first_row, self.model.cfg.block_size);
             let len = |r: &DraftRequest<'_>| (r.max + first).min(block);
@@ -1181,6 +1270,7 @@ impl DflashDrafter {
                         cache: self.caches.get(&batch[i].seq).expect("made by cache_for"),
                         last: *batch[i].tokens.last().expect("checked above"),
                         anchor_pos: batch[i].tokens.len() - 1,
+                        conv: conv_of(i),
                     })
                     .collect();
                 let rows = self.model.draft_many(
@@ -1192,11 +1282,11 @@ impl DflashDrafter {
                     false,
                     false,
                 )?;
-                let d2t = self.model.d2t.as_deref();
                 for (&i, rows) in group.iter().zip(rows) {
+                    let conv = conv_of(i);
                     let r = &mut batch[i];
                     r.out.tokens = (rows.argmax.iter())
-                        .map(|&t| d2t.map_or(t, |m| m[t as usize]))
+                        .map(|&t| self.model.token_of(t, conv))
                         .collect();
                     r.out.probs.clear();
                 }
@@ -1209,6 +1299,7 @@ impl DflashDrafter {
                 cache: self.caches.get(&batch[i].seq).expect("made by cache_for"),
                 last: *batch[i].tokens.last().expect("checked above"),
                 anchor_pos: batch[i].tokens.len() - 1,
+                conv: conv_of(i),
             })
             .collect();
         let rows = self.model.draft_many(
@@ -1220,21 +1311,28 @@ impl DflashDrafter {
             false,
             self.opts.min_confidence > 0.0,
         )?;
-        for (&i, rows) in asking.iter().zip(rows) {
+        for ((&i, rows), conv) in asking.iter().zip(rows).zip(&convs) {
             let last = *batch[i].tokens.last().expect("checked above");
-            self.pick_block(&mut batch[i], last, rows);
+            self.pick_block(&mut batch[i], last, rows, conv);
         }
         Ok(())
     }
 
     /// DFlash 2: `r`'s drafts, the selector's walk over a block pass's candidates (`last` is
     /// the token before the block).
-    fn pick_block(&mut self, r: &mut DraftRequest<'_>, last: u32, rows: Rows) {
-        let (Some(selector), Some((candidates, mut unary, proj))) =
+    fn pick_block(&mut self, r: &mut DraftRequest<'_>, last: u32, rows: Rows, conv: &[u32]) {
+        let (Some(selector), Some((mut candidates, mut unary, proj))) =
             (self.model.selector(), rows.selector)
         else {
             return;
         };
+        // The candidates are rows of the head: a list's (and the conversation's after them)
+        // map to their token ids.
+        if self.model.head_ids().is_some() {
+            candidates
+                .iter_mut()
+                .for_each(|t| *t = self.model.token_of(*t, conv));
+        }
         // The device's logits are the head's output; the checkpoint's logit scale and soft cap
         // apply here.
         let (scale, softcap) = (self.model.cfg.logit_scale, self.model.cfg.logit_softcap);
@@ -1287,13 +1385,17 @@ impl DflashDrafter {
         }
         let sampling = self.opts.temperature > 0.0;
         let markov = self.model.has_markov();
+        let conv = self.conv_rows(r);
         let cache = self.caches.get(&r.seq).expect("made by cache_for");
         let rows = self.model.draft(
             &mut self.backend,
             &mut self.alloc,
-            cache,
-            last,
-            r.tokens.len() - 1,
+            BlockSeq {
+                cache,
+                last,
+                anchor_pos: r.tokens.len() - 1,
+                conv: &conv,
+            },
             n,
             (sampling || markov) && !v2,
             self.opts.min_confidence > 0.0,
@@ -1304,10 +1406,10 @@ impl DflashDrafter {
         }
         if v2 {
             // DFlash 2: the block's candidates, chosen in order.
-            self.pick_block(r, last, rows);
+            self.pick_block(r, last, rows, &conv);
             return Ok(());
         }
-        let to_target = |i: u32| self.model.d2t.as_ref().map_or(i, |m| m[i as usize]);
+        let to_target = |i: u32| self.model.token_of(i, &conv);
         if !sampling && !markov {
             r.out.tokens = rows.argmax.iter().map(|&i| to_target(i)).collect();
             r.out.probs.clear();
@@ -1336,7 +1438,7 @@ impl DflashDrafter {
                 let q = softmax_row(row, self.opts.temperature, scale, softcap);
                 let pick = sample(&q, self.rng.next_f64());
                 let mut full = vec![0f32; self.n_target_vocab];
-                match &self.model.d2t {
+                match self.model.d2t.as_deref().or(self.model.head_ids()) {
                     Some(m) => q
                         .iter()
                         .enumerate()
@@ -1648,6 +1750,9 @@ impl ModelDrafter for DflashDrafter {
 
     fn release(&mut self, seq: SeqId) {
         self.held.remove(&seq);
+        if let Some(c) = &mut self.conv {
+            c.release(seq);
+        }
         let Some(c) = self.caches.remove(&seq) else {
             return;
         };
