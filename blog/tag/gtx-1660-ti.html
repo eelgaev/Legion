@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GTX 1660 Ti · Blog · Legion</title>
+  <meta name="description" content="News from Legion, the MoE engine for GGUF and safetensors: achievements, new features and the numbers behind them.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="GTX 1660 Ti · Blog · Legion">
+  <meta property="og:description" content="News from Legion, the MoE engine for GGUF and safetensors: achievements, new features and the numbers behind them.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="../feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../../">Home</a>
+        <a href="../../features.html">Features</a>
+        <a href="../../models.html">Models</a>
+        <a href="../../dashboard.html">Dashboard</a>
+        <a href="../" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>Blog: GTX 1660 Ti</h1>
+    <p class="lede">1 post tagged GTX 1660 Ti. <a href="../">All posts</a></p>
+    <nav class="tag-bar" aria-label="Tags">
+      <div class="tag-row"><span class="tag-group">Hardware</span>
+        <a class="tag" href="dgx-spark.html">DGX Spark <span>21</span></a>
+        <a class="tag" href="ac922.html">AC922 <span>10</span></a>
+        <a class="tag" href="v100.html">V100 <span>10</span></a>
+        <a class="tag" href="rtx-4090.html">RTX 4090 <span>1</span></a>
+        <a class="tag on" href="gtx-1660-ti.html" aria-current="page">GTX 1660 Ti <span>1</span></a>
+      </div>
+      <div class="tag-row"><span class="tag-group">GPU arch</span>
+        <a class="tag" href="sm70.html">sm_70 <span>11</span></a>
+        <a class="tag" href="turing.html">Turing <span>1</span></a>
+        <a class="tag" href="ampere.html">Ampere <span>1</span></a>
+        <a class="tag" href="sm120.html">sm_12x <span>21</span></a>
+      </div>
+      <div class="tag-row"><span class="tag-group">Models</span>
+        <a class="tag" href="gemma4.html">Gemma 4 <span>7</span></a>
+        <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next <span>1</span></a>
+        <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B <span>22</span></a>
+        <a class="tag" href="glm-5.3-flash.html">GLM-5.3-Flash <span>1</span></a>
+        <a class="tag" href="fara1.5-4b.html">Fara1.5-4B <span>1</span></a>
+        <a class="tag" href="muse.html">Muse <span>1</span></a>
+      </div>
+    </nav>
+    <ul class="post-list">
+      <li>
+        <a class="card tagged" href="../2026-12-17-fara-6gb-36k.html">
+          <p class="post-meta"><time datetime="2026-12-17T00:09Z">2026-12-17 00:09 UTC</time></p>
+          <h3>Fara on a 6GB card: 12K to 36K context and keeping free memory</h3>
+          <p>A GTX 1660 Ti that also transcodes video now runs Fara1.5-4B with three times the context, faster prompts, and 1 GB of VRAM kept free.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="turing.html">Turing</a> <a class="tag" href="gtx-1660-ti.html">GTX 1660 Ti</a> <a class="tag" href="fara1.5-4b.html">Fara1.5-4B</a></p>
+      </li>
+    </ul>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../../assets/local-time.js" defer></script>
+</body>
+</html>

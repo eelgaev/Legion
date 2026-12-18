@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MTP drafts over a 24,000-token list · Legion</title>
-  <meta name="description" content="--spec-draft-vocab-list builtin: the Qwen4 MTP head scores Basalt's 24,000-token draft vocabulary instead of all 248,320 rows, and one user gets 6-8% faster on a DGX Spark.">
+  <meta name="description" content="--spec-draft-vocab-list builtin: the Qwen4 MTP head scores Basalt&#x27;s 24,000-token draft vocabulary instead of all 248,320 rows, and one user gets 6-8% faster on a DGX Spark.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="MTP drafts over a 24,000-token list · Legion">
-  <meta property="og:description" content="--spec-draft-vocab-list builtin: the Qwen4 MTP head scores Basalt's 24,000-token draft vocabulary instead of all 248,320 rows, and one user gets 6-8% faster on a DGX Spark.">
+  <meta property="og:description" content="--spec-draft-vocab-list builtin: the Qwen4 MTP head scores Basalt&#x27;s 24,000-token draft vocabulary instead of all 248,320 rows, and one user gets 6-8% faster on a DGX Spark.">
   <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
   <meta property="og:image:width" content="512">
   <meta property="og:image:height" content="512">
@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,25 +50,20 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-14T10:56Z">2026-12-14 10:56 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-14T10:56Z">2026-12-14 10:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>MTP drafts over a 24,000-token list</h1>
-      <p class="lede">With <code>--spec mtp</code> on Qwen4-35B-A3B, every draft the MTP head makes ends in the output
-      head: 248,320 rows, scored for every drafted token. Most of those tokens never come up. Legion can now draft over
-      a fixed list of 24,000 tokens instead (<code>--spec-draft-vocab-list builtin</code>), which cuts a draft pass on a
-      DGX Spark from 2.0 ms to 0.8 ms. One user gets 6-8% faster across chats, code, prose and structured output.</p>
+      <p class="lede">With <code>--spec mtp</code> on Qwen4-35B-A3B, every draft the MTP head makes ends in the output head: 248,320 rows, scored for every drafted token. Most of those tokens never come up. Legion can now draft over a fixed list of 24,000 tokens instead (<code>--spec-draft-vocab-list builtin</code>), which cuts a draft pass on a DGX Spark from 2.0 ms to 0.8 ms. One user gets 6-8% faster across chats, code, prose and structured output.</p>
+
       <div class="stats">
-        <div class="stat"><b>2.0 &rarr; 0.8 ms</b><span>one MTP draft pass, Qwen4-35B-A3B NVFP4 on a DGX Spark</span></div>
-        <div class="stat"><b>+8%</b><span>structured output, 1 user</span></div>
-        <div class="stat"><b>+6%</b><span>3 chats, 1 user</span></div>
+      <div class="stat"><b>2.0 → 0.8 ms</b><span>one MTP draft pass, Qwen4-35B-A3B NVFP4 on a DGX Spark</span></div>
+      <div class="stat"><b>+8%</b><span>structured output, 1 user</span></div>
+      <div class="stat"><b>+6%</b><span>3 chats, 1 user</span></div>
       </div>
+
       <h2>Where the list comes from</h2>
-      <p>The idea and the list are Basalt's (<a href="https://github.com/jesdga95/basalt">jesdga95/basalt</a>, MIT).
-      Its converter gives the Qwen4 MTP drafter a draft vocabulary: the 24,000 tokens Qwen4-35B-A3B generates most over
-      chat, writing, math, structured output, code and tool calls, plus the control tokens. Legion ships that list as
-      it is and uses it the same way: at load it copies those rows of the output head (4-bit on the GB10, where the MTP
-      head already drafts from a 4-bit copy), and the head's pick is mapped back to its token id on the GPU. Every
-      draft is still checked by the full model with its whole head, so nothing outside the list is lost from the
-      output; it just never gets drafted. <code>FILE</code> instead of <code>builtin</code> takes your own list.</p>
+
+      <p>The idea and the list are Basalt's (<a href="https://github.com/jesdga95/basalt">jesdga95/basalt</a>, MIT). Its converter gives the Qwen4 MTP drafter a draft vocabulary: the 24,000 tokens Qwen4-35B-A3B generates most over chat, writing, math, structured output, code and tool calls, plus the control tokens. Legion ships that list as it is and uses it the same way: at load it copies those rows of the output head (4-bit on the GB10, where the MTP head already drafts from a 4-bit copy), and the head's pick is mapped back to its token id on the GPU. Every draft is still checked by the full model with its whole head, so nothing outside the list is lost from the output; it just never gets drafted. <code>FILE</code> instead of <code>builtin</code> takes your own list.</p>
+
       <figure class="chart">
         <h3>Qwen4-35B-A3B NVFP4, one DGX Spark, 1 user</h3>
         <p class="note">tok/s, adaptive MTP, main vs <code>--spec-draft-vocab-list builtin</code>, medians of 3-6 servers.</p>
@@ -77,7 +73,7 @@
             <div class="lab">Structured<small>count to 200, a JSON list</small></div>
             <div class="track">
               <div class="b"><i style="width:92.4%"></i><span>85.2</span></div>
-              <div class="b after"><i style="width:100.0%"></i><span>92.2 (+8%)</span></div>
+              <div class="b after"><i style="width:100%"></i><span>92.2 (+8%)</span></div>
             </div>
           </div>
           <div class="bar-row">
@@ -103,21 +99,16 @@
           </div>
         </div>
       </figure>
-      <p>4 users 146.0 &rarr; 148.3 tok/s, 16 users 316.4 &rarr; 314.4 (the same within run-to-run noise), prefill
-      unchanged.</p>
+
+      <p>4 users 146.0 → 148.3 tok/s, 16 users 316.4 → 314.4 (the same within run-to-run noise), prefill unchanged.</p>
+
       <h2>Deeper windows don't pay here</h2>
-      <p>Basalt drafts wide windows, so I measured what deeper ones would buy Legion. With 8 drafts on every step, the 4th
-      draft was kept on at most 11% of steps on any prompt (counting to 200 included), and the 5th on at most 5%;
-      each extra verify row costs about 0.8 ms on the Spark, so 8 drafts ran 18-24% slower than the adaptive depth. The adaptive depth already stops at 2-3 drafts, and
-      it keeps doing that with the cheaper passes. Basalt's lead on one user comes from a faster base step and drafts
-      that hold up further, not from the window size alone.</p>
+
+      <p>Basalt drafts wide windows, so I measured what deeper ones would buy Legion. With 8 drafts on every step, the 4th draft was kept on at most 11% of steps on any prompt (counting to 200 included), and the 5th on at most 5%; each extra verify row costs about 0.8 ms on the Spark, so 8 drafts ran 18-24% slower than the adaptive depth. The adaptive depth already stops at 2-3 drafts, and it keeps doing that with the cheaper passes. Basalt's lead on one user comes from a faster base step and drafts that hold up further, not from the window size alone.</p>
+
       <h2>What it costs</h2>
-      <p>26 MiB of VRAM for the copy. A token the list lacks (names in a JSON list, say) can't be drafted, so acceptance
-      dips a little on such text; the cheaper passes more than make up for it in every prompt I ran. The draft
-      probabilities are over the list's tokens, so the draft depth can come out differently from main's: replies with
-      the flag can differ from main's even with <code>--deterministic</code>. With a fixed width
-      (<code>--spec-fixed --spec-k 8 --spec-p-min 0</code>) every reply I checked was byte-identical to main's. It's
-      opt-in for now, for the qwen4exp MTP head on one machine.</p>
+
+      <p>26 MiB of VRAM for the copy. A token the list lacks (names in a JSON list, say) can't be drafted, so acceptance dips a little on such text; the cheaper passes more than make up for it in every prompt I ran. The draft probabilities are over the list's tokens, so the draft depth can come out differently from main's: replies with the flag can differ from main's even with <code>--deterministic</code>. With a fixed width (<code>--spec-fixed --spec-k 8 --spec-p-min 0</code>) every reply I checked was byte-identical to main's. It's opt-in for now, for the qwen4exp MTP head on one machine.</p>
     </article>
   </main>
 

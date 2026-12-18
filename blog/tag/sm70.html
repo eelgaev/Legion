@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sm_70 · Blog · Legion</title>
+  <meta name="description" content="News from Legion, the MoE engine for GGUF and safetensors: achievements, new features and the numbers behind them.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="sm_70 · Blog · Legion">
+  <meta property="og:description" content="News from Legion, the MoE engine for GGUF and safetensors: achievements, new features and the numbers behind them.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="../feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../../">Home</a>
+        <a href="../../features.html">Features</a>
+        <a href="../../models.html">Models</a>
+        <a href="../../dashboard.html">Dashboard</a>
+        <a href="../" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>Blog: sm_70</h1>
+    <p class="lede">11 posts tagged sm_70. <a href="../">All posts</a></p>
+    <nav class="tag-bar" aria-label="Tags">
+      <div class="tag-row"><span class="tag-group">Hardware</span>
+        <a class="tag" href="dgx-spark.html">DGX Spark <span>21</span></a>
+        <a class="tag" href="ac922.html">AC922 <span>10</span></a>
+        <a class="tag" href="v100.html">V100 <span>10</span></a>
+        <a class="tag" href="rtx-4090.html">RTX 4090 <span>1</span></a>
+        <a class="tag" href="gtx-1660-ti.html">GTX 1660 Ti <span>1</span></a>
+      </div>
+      <div class="tag-row"><span class="tag-group">GPU arch</span>
+        <a class="tag on" href="sm70.html" aria-current="page">sm_70 <span>11</span></a>
+        <a class="tag" href="turing.html">Turing <span>1</span></a>
+        <a class="tag" href="ampere.html">Ampere <span>1</span></a>
+        <a class="tag" href="sm120.html">sm_12x <span>21</span></a>
+      </div>
+      <div class="tag-row"><span class="tag-group">Models</span>
+        <a class="tag" href="gemma4.html">Gemma 4 <span>7</span></a>
+        <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next <span>1</span></a>
+        <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B <span>22</span></a>
+        <a class="tag" href="glm-5.3-flash.html">GLM-5.3-Flash <span>1</span></a>
+        <a class="tag" href="fara1.5-4b.html">Fara1.5-4B <span>1</span></a>
+        <a class="tag" href="muse.html">Muse <span>1</span></a>
+      </div>
+    </nav>
+    <ul class="post-list">
+      <li>
+        <a class="card tagged" href="../2026-12-18-glm-v100-decode.html">
+          <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time></p>
+          <h3>GLM's output head on V100: from 470 to 805 GB/s</h3>
+          <p>Five stacked V100 changes take GLM-5.3-Flash NVFP4 decode on an AC922 from 67.9 to 179.7 tok/s for one user and from 19.0 to 107.3 tok/s per user at 4 users, with the same output bits.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="glm-5.3-flash.html">GLM-5.3-Flash</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-17-fara-6gb-36k.html">
+          <p class="post-meta"><time datetime="2026-12-17T00:09Z">2026-12-17 00:09 UTC</time></p>
+          <h3>Fara on a 6GB card: 12K to 36K context and keeping free memory</h3>
+          <p>A GTX 1660 Ti that also transcodes video now runs Fara1.5-4B with three times the context, faster prompts, and 1 GB of VRAM kept free.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="turing.html">Turing</a> <a class="tag" href="gtx-1660-ti.html">GTX 1660 Ti</a> <a class="tag" href="fara1.5-4b.html">Fara1.5-4B</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-16-gemma-meta-defaults.html">
+          <p class="post-meta"><time datetime="2026-12-16T07:36Z">2026-12-16 07:36 UTC</time></p>
+          <h3>Gemma 4 31B on two V100s: the fast small kernels by default</h3>
+          <p>The split argmax and the fused norms for Gemma 4 under --tp are now on by default, and each MTP draft pass reads its outputs back with one wait: one user 6% faster with no flags, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="gemma4.html">Gemma 4</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-15-v100-q8-verify-mmq.html">
+          <p class="post-meta"><time datetime="2026-12-15T09:56Z">2026-12-15 09:56 UTC</time></p>
+          <h3>Qwen4-35B-A3B on two V100s: wider verify steps without the fixup launch</h3>
+          <p>Verify steps of 9-16 tokens run the narrow Q8_0 projections on Legion's MMQ op on a V100 too: ggml's bits, 2.2 ms less a step, 4 users 4% faster, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-15-gemma-meta-norms.html">
+          <p class="post-meta"><time datetime="2026-12-15T07:56Z">2026-12-15 07:56 UTC</time></p>
+          <h3>Gemma 4 31B on two V100s: one kernel per norm pair</h3>
+          <p>The pre-norms of Gemma 4 31B's decode steps now ride along in the post-norm kernel on the tensor-parallel device: three ggml launches become one, one user 2.4% faster again, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="gemma4.html">Gemma 4</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-15-v100-mixer-4-8-rows.html">
+          <p class="post-meta"><time datetime="2026-12-15T05:16Z">2026-12-15 05:16 UTC</time></p>
+          <h3>V100 verify steps of 4-8 rows: the mixer kernels take them too</h3>
+          <p>On two V100s, Qwen4-35B-A3B verify steps of 4-8 tokens run the hyper-connection mixers on Legion kernels: a 4-token step 17.9 to 16.4 ms, --spec-k 3 one user 6-7% faster, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-15-gemma-meta-ops.html">
+          <p class="post-meta"><time datetime="2026-12-15T03:16Z">2026-12-15 03:16 UTC</time></p>
+          <h3>Gemma 4 31B on two V100s: the small kernels spread out</h3>
+          <p>The greedy pick and the post-norms of Gemma 4 31B's decode steps now run as Legion kernels on the tensor-parallel device: argmax 50-90 us to 7-10 us, the norms 7.4 to 3.3 us, one user 3% faster, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="gemma4.html">Gemma 4</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-14-ring-vram-by-ring.html">
+          <p class="post-meta"><time datetime="2026-12-14T04:06Z">2026-12-14 04:06 UTC</time></p>
+          <h3>Gemma 4 31B at 16 sequences: the first rings stay in VRAM</h3>
+          <p>On two V100s with 16 sequences, a spilled decode state now gives its VRAM to the rings the first users hold: 1 and 4 users +5%, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="gemma4.html">Gemma 4</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-13-mtp-depth-measured.html">
+          <p class="post-meta"><time datetime="2026-12-13T09:16Z">2026-12-13 09:16 UTC</time></p>
+          <h3>MTP drafting that prices each depth from what it measures</h3>
+          <p>Adaptive MTP depth now picks how far to draft from each user's own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="dgx-spark.html">DGX Spark</a> <a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="sm120.html">sm_12x</a> <a class="tag" href="gemma4.html">Gemma 4</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-13-gemma-setup-behind-prompt.html">
+          <p class="post-meta"><time datetime="2026-12-13T06:36Z">2026-12-13 06:36 UTC</time></p>
+          <h3>Gemma 4 31B: graph setup hidden behind the prompt</h3>
+          <p>On two V100s, the ~45 ms of per-request graph setup now runs while the prompt computes: short replies +5-14%, same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="gemma4.html">Gemma 4</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-12-one-night-of-gains.html">
+          <p class="post-meta"><time datetime="2026-12-12T17:56Z">2026-12-12 17:56 UTC</time></p>
+          <h3>A night of gains: 38 → 62 tok/s for one user on one Spark</h3>
+          <p>FP8 copies for NVFP4 checkpoints, a fast opt-in set for Qwen4-35B-A3B on a DGX Spark, grouped expert matmuls on the V100, Gemma 4 31B MTP on the AC922 and the RTX 4090 at full speed.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="dgx-spark.html">DGX Spark</a> <a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70</a> <a class="tag" href="sm120.html">sm_12x</a> <a class="tag" href="rtx-4090.html">RTX 4090</a> <a class="tag" href="gemma4.html">Gemma 4</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
+      </li>
+    </ul>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../../assets/local-time.js" defer></script>
+</body>
+</html>

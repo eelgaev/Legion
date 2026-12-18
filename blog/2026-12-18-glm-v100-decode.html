@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,19 +50,24 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-18T21:24Z">2026-12-18 21:24 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/glm-5.3-flash.html">GLM-5.3-Flash</a></span></p>
       <h1>GLM's output head on V100: from 470 to 805 GB/s</h1>
       <p class="lede">After the last two V100 fixes, the biggest cost for a GLM-5.3-Flash decode step on an AC922 was the BF16 output head. It is a 4096 x 154880 matrix, which means reading 1.27 GB of weights every step. At 4 tokens per step, it ran at about 470 GB/s, which is barely half of the V100 HBM2 bandwidth. <a href="https://github.com/eelgaev/Legion/pull/513">#513</a> bumps this to about 805 GB/s. Decode is now 12-19% faster. The output bits remain the same.</p>
 
       <h2>What was slow</h2>
+
       <p>The old kernel gave each block of 4 rows its own copy of the activations, one 1024-value step at a time. At 4 tokens, this moved 16 KB of activations through L2 and shared memory for every 8 KB of weights. It also required a block-wide barrier on every step. Because each thread used 217 registers, only 2 blocks fit on an SM. There were not enough loads in flight to hide the memory latency.</p>
 
       <h2>What changed</h2>
+
       <p>The new kernel copies all of x (every token and all 4096 values) into shared memory once per block. Each warp now walks its own rows without a block barrier. While a warp finishes one row, it loads the start of the next. The grid is sized to fill the SMs once. At 4 tokens, x takes 64 KB, and 16 warps of weight staging use the remaining 32 KB of the V100's 96 KB shared memory. At 8 tokens, x does not fit, so the head runs as two launches of 4 tokens each. Reading weights twice at ~800 GB/s is still faster than reading them once at ~270 GB/s.</p>
+
       <p>Every lane adds the same values in the same order, so the outputs match bit for bit. All 84 kernel output hashes and all greedy chat texts are identical.</p>
 
       <h2>Numbers</h2>
+
       <p>Output head GEMV: 1.86 → 1.45 ms at 1 token, 2.71 → 1.58 ms at 4, 4.62 → 3.20 ms at 8.</p>
+
       <figure class="chart">
         <h3>GLM-5.3-Flash NVFP4 (5-layer test checkpoint), AC922 with 2 GPUs</h3>
         <p class="note">Decode tok/s per sequence, temperature 0, experts resident. Before = <a href="https://github.com/eelgaev/Legion/pull/511">#511</a>, after = <a href="https://github.com/eelgaev/Legion/pull/513">#513</a>.</p>
@@ -94,9 +100,11 @@
         <pre><code>legion serve --model GLM-5.3-Flash-L5-NVFP4-test \
   --device cuda --gpus 2 --max-seqs 8 --ctx-size 16384</code></pre>
       </figure>
-      <p>Prefill is unchanged because steps with more than 8 tokens use different kernels. A ~4K-token prompt with 16 output tokens took 0.951 s before and 0.955 s after. When experts are streamed from host memory (<code class="language-bash">--experts cache --expert-cache-gib 1</code>), decode is 4-8% faster because host reads are the main bottleneck.</p>
+
+      <p>Prefill is unchanged because steps with more than 8 tokens use different kernels. A ~4K-token prompt with 16 output tokens took 0.951 s before and 0.955 s after. When experts are streamed from host memory (<code>--experts cache --expert-cache-gib 1</code>), decode is 4-8% faster because host reads are the main bottleneck.</p>
 
       <h2>The whole V100 series</h2>
+
       <p>This is the fifth V100 change for GLM NVFP4 checkpoints this week. Before these, GLM-5.3-Flash NVFP4 did not run on V100. <a href="https://github.com/eelgaev/Legion/pull/506">#506</a> added sm_70 NVFP4 kernels. <a href="https://github.com/eelgaev/Legion/pull/508">#508</a> made them 2.2-2.8x faster. <a href="https://github.com/eelgaev/Legion/pull/509">#509</a> re-enabled BF16 decode GEMV for V100. <a href="https://github.com/eelgaev/Legion/pull/511">#511</a> reduced register use in the NVFP4 small-step kernel to fit more blocks per SM. Finally, #513 is the output head fix. On the 5-layer test checkpoint, moving from #506 to all five changes increased 1-user performance from 67.9 to 179.7 tok/s and 4-user performance from 19.0 to 107.3 tok/s per user. Every step preserved the output bits. These five PRs are stacked and under review.</p>
 
       <figure class="chart">
@@ -126,6 +134,7 @@
       </figure>
 
       <h2>How to use it</h2>
+
       <p>There is nothing to configure. Once the PRs merge, this is the default for V100 (compute capability 7.0) when using GLM-family BF16 matrices with 1024+-value rows at 1-8 tokens per step. Other GPUs and matrices where activations do not fit in shared memory (such as 8192-value rows at 3+ tokens) still use the original kernels. This uses no extra memory outside of shared memory during execution.</p>
     </article>
   </main>

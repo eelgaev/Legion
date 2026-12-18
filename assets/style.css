@@ -19,6 +19,8 @@
     --accent-text: light-dark(#ffffff, #04210f);
     --amber: light-dark(#b5650a, #ffb23f);
     --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
+    --text-glow: light-dark(rgb(29 122 66 / 0.35), rgb(124 255 138 / 0.55));
+    --bar-glow: light-dark(rgb(29 122 66 / 0.6), rgb(124 255 138 / 0.75));
     --amber-glow: light-dark(transparent, rgb(255 178 63 / 0.55));
     --bar-old: light-dark(#c9c6b7, #34443a);
     --code-bg: light-dark(#121a15, #060907);
@@ -363,10 +365,36 @@
   .post-list li { max-width: none; }
   .post-meta { font: 0.8rem var(--mono); color: var(--muted); margin: 0 0 4px; }
 
+  /* Tags (tools/blog.py): chips on posts and cards, a bar with counts on the blog index and tag pages.
+     A card is one link, so its chips sit in the card's bottom padding as siblings, not inside it. */
+  a.tag { text-decoration: none; &:hover { color: var(--accent); border-color: var(--accent); } }
+  a.tag.on { background: var(--surface-2); }
+  /* Negative block margins: the chips do not make the post's date line taller. */
+  .post-tags .tag { margin: -4px 0; vertical-align: 1px; }
+  .post-list li { position: relative; }
+  .post-list .card.tagged { padding-bottom: 46px; }
+  .card-tags { position: absolute; left: 19px; right: 19px; bottom: 15px; margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag-bar {
+    display: grid;
+    gap: 8px;
+    margin: 14px 0 0;
+    & .tag span { margin-left: 3px; opacity: 0.7; }
+  }
+  .tag-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .tag-group {
+    min-width: 6.5em;
+    font: 600 0.7rem var(--mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
   article.post {
     max-width: 800px;
     margin: 0 auto;
-    & h1 { font-size: clamp(1.7rem, 4vw, 2.4rem); }
+    padding-top: 32px;
+    & > .post-meta { margin: 0 0 16px; line-height: 2; }
+    & h1 { font-size: clamp(1.7rem, 4vw, 2.4rem); margin: 0 0 20px; }
     & h2 { font-size: 1.3rem; }
     & .lede { margin-top: 6px; }
   }
@@ -381,6 +409,7 @@
 
     & h3 { margin: 0 0 2px; }
     & .note { margin: 0 0 12px; font-size: 0.86rem; color: var(--muted); }
+    & .bars + .note { margin-top: 16px; } /* Hardware line: room below the last bar */
   }
 
   .legend {
@@ -408,7 +437,7 @@
        fixed column after it, so a 100% bar and a 50% bar are on one scale. */
     & .b { display: grid; grid-template-columns: minmax(0, 1fr) 10em; align-items: center; gap: 8px; font: 0.8rem var(--mono); }
     & .b i { display: block; height: 13px; border-radius: 3px; background: var(--bar-old); }
-    & .b.after i { background: var(--accent); box-shadow: 0 0 8px var(--glow); }
+    & .b.after i { background: var(--accent); box-shadow: 0 0 6px var(--bar-glow), 0 0 18px var(--bar-glow); }
     & .b.after span { font-weight: 700; }
     & .b span { white-space: nowrap; }
   }
@@ -417,5 +446,14 @@
     .bar-row { grid-template-columns: minmax(0, 1fr); }
     .site-header .inner { padding: 8px 14px; }
     main { padding: 4px 14px 48px; }
+    article.post { padding-top: 20px; }
   }
+
+  /* A soft glow on everything green: accent text gets a text-shadow, accent fills a box-shadow.
+     Cards and tag chips are links too but show plain text, so they are left out. */
+  main a:not(.card, .tag, .button), .site-nav a[aria-current="page"], .brand span, .stat b, td b, td.best,
+  .formats, .model h4.machine, details[open] summary, a.tag.on, a.tag:hover, a.card:hover h3 {
+    text-shadow: 0 0 6px var(--text-glow);
+  }
+  .legend i.after, .button.primary { box-shadow: 0 0 6px var(--bar-glow); }
 }

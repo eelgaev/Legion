@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,34 +50,19 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T12:36Z">2026-12-15 12:36 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-15T12:36Z">2026-12-15 12:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B NVFP4: the DeltaNet conv folded in, the prompt kernel split in two</h1>
-      <p class="lede">Two Gated DeltaNet changes that so far only ran on Basalt packs now run on the RadixArk
-      Qwen4-35B-A3B NVFP4 checkpoint (and its GGUF) on a DGX Spark: the causal conv happens inside the
-      delta rule's kernel, and that kernel is split into chunk producers and per-head consumers. The GDN layers of an
-      8K prompt take 111 ms instead of 174, prefill goes up 3-5%, and the output is byte-identical.</p>
+      <p class="lede">Two Gated DeltaNet changes that so far only ran on Basalt packs now run on the RadixArk Qwen4-35B-A3B NVFP4 checkpoint (and its GGUF) on a DGX Spark: the causal conv happens inside the delta rule's kernel, and that kernel is split into chunk producers and per-head consumers. The GDN layers of an 8K prompt take 111 ms instead of 174, prefill goes up 3-5%, and the output is byte-identical.</p>
 
       <h2>What changed</h2>
-      <p>Before, a prompt step ran the conv as its own kernel (<code>conv_silu</code>, about 69 ms of GPU time per 8K
-      prompt), writing every qkv row back out, and then <code>gdn_ahead</code> read those rows again for the delta rule
-      (83 ms). Now the delta rule's kernel reads the projection's raw rows with the 3 inputs before each chunk and
-      makes the conv, its SiLU and the q/k norms itself, with the same expressions in the same order. On top of that,
-      <code>gdn_pipe</code> puts the GPU's idle SMs to work: one CTA per value head runs the recurrence and the gated
-      norm, and the other SMs prepare each chunk (conv, norms, decays, Gram, inverse) a few chunks ahead and hand it
-      over through a ring in L2. It's a cooperative launch, so if a device can't keep the whole grid resident it falls
-      back to the single kernel.</p>
-      <p>Both were already in the Basalt pack stack, but there they were gated on the pack's int8
-      <code>ssm_out</code>. This change makes them depend on the GDN layer's shapes instead (compute capability 12.x,
-      128-wide heads, one prompt group, and value heads that leave at least 8 SMs idle), so the BF16 RadixArk path
-      gets them as well. Qwen3.8-Flash-Next's 48 value heads fill a GB10's 48 SMs, so it keeps the old kernels. It's
-      on by default.
-      <code>--no-gdn-conv-fold</code> and <code>--no-gdn-pipe</code> turn them off for comparisons.</p>
+
+      <p>Before, a prompt step ran the conv as its own kernel (<code>conv_silu</code>, about 69 ms of GPU time per 8K prompt), writing every qkv row back out, and then <code>gdn_ahead</code> read those rows again for the delta rule (83 ms). Now the delta rule's kernel reads the projection's raw rows with the 3 inputs before each chunk and makes the conv, its SiLU and the q/k norms itself, with the same expressions in the same order. On top of that, <code>gdn_pipe</code> puts the GPU's idle SMs to work: one CTA per value head runs the recurrence and the gated norm, and the other SMs prepare each chunk (conv, norms, decays, Gram, inverse) a few chunks ahead and hand it over through a ring in L2. It's a cooperative launch, so if a device can't keep the whole grid resident it falls back to the single kernel.</p>
+
+      <p>Both were already in the Basalt pack stack, but there they were gated on the pack's int8 <code>ssm_out</code>. This change makes them depend on the GDN layer's shapes instead (compute capability 12.x, 128-wide heads, one prompt group, and value heads that leave at least 8 SMs idle), so the BF16 RadixArk path gets them as well. Qwen3.8-Flash-Next's 48 value heads fill a GB10's 48 SMs, so it keeps the old kernels. It's on by default. <code>--no-gdn-conv-fold</code> and <code>--no-gdn-pipe</code> turn them off for comparisons.</p>
 
       <figure class="chart">
         <h3>Qwen4-35B-A3B NVFP4 (RadixArk), one DGX Spark</h3>
-        <p class="note">Prefill tok/s, one request each, mean of 3 servers per side (as shipped: 2; 123K after: 1),
-        before = main, after = this change. Chats, det C=1 at depth 0/1.5K/4K and long 8K/32K answers: every hash
-        identical. Decode unchanged (35-37 tok/s both).</p>
+        <p class="note">Prefill tok/s, one request each, mean of 3 servers per side (as shipped: 2; 123K after: 1), before = main, after = this change. Chats, det C=1 at depth 0/1.5K/4K and long 8K/32K answers: every hash identical. Decode unchanged (35-37 tok/s both).</p>
         <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
         <div class="bars">
           <div class="bar-row">
@@ -123,14 +109,12 @@
           </div>
         </div>
       </figure>
-      <p>Per op (nsys, one 8,253-token prompt, docs prefill flags): GDN 174 &rarr; 111 ms out of 1,401 &rarr; 1,341 ms
-      of GPU time. The conv's 69 ms is gone; <code>gdn_pipe</code> takes 90 ms where <code>gdn_ahead</code> took 83.</p>
+
+      <p>Per op (nsys, one 8,253-token prompt, docs prefill flags): GDN 174 → 111 ms out of 1,401 → 1,341 ms of GPU time. The conv's 69 ms is gone; <code>gdn_pipe</code> takes 90 ms where <code>gdn_ahead</code> took 83.</p>
 
       <h2>Credit</h2>
-      <p>The conv fold and the prepare/chunk split come from <a href="https://github.com/jesdga95/basalt">Basalt</a>'s
-      <code>gdn_prompt.cu</code> (MIT), which itself adapts Infernix (Apache-2.0). Legion first ported them for Basalt
-      packs (<a href="https://github.com/eelgaev/Legion/pull/421">#421</a>,
-      <a href="https://github.com/eelgaev/Legion/pull/444">#444</a>); this carries the same kernels to main.</p>
+
+      <p>The conv fold and the prepare/chunk split come from <a href="https://github.com/jesdga95/basalt">Basalt</a>'s <code>gdn_prompt.cu</code> (MIT), which itself adapts Infernix (Apache-2.0). Legion first ported them for Basalt packs (<a href="https://github.com/eelgaev/Legion/pull/421">#421</a>, <a href="https://github.com/eelgaev/Legion/pull/444">#444</a>); this carries the same kernels to main.</p>
     </article>
   </main>
 

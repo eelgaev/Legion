@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads · Legion</title>
-  <meta name="description" content="A locked n-gram table now copies a decode step's rows on the engine thread, and verify steps' qkv matmuls take a wide chain: 16 users +1.7% without drafting, +1.2% with MTP on one DGX Spark, same output.">
+  <meta name="description" content="A locked n-gram table now copies a decode step&#x27;s rows on the engine thread, and verify steps&#x27; qkv matmuls take a wide chain: 16 users +1.7% without drafting, +1.2% with MTP on one DGX Spark, same output.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads · Legion">
-  <meta property="og:description" content="A locked n-gram table now copies a decode step's rows on the engine thread, and verify steps' qkv matmuls take a wide chain: 16 users +1.7% without drafting, +1.2% with MTP on one DGX Spark, same output.">
+  <meta property="og:description" content="A locked n-gram table now copies a decode step&#x27;s rows on the engine thread, and verify steps&#x27; qkv matmuls take a wide chain: 16 users +1.7% without drafting, +1.2% with MTP on one DGX Spark, same output.">
   <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
   <meta property="og:image:width" content="512">
   <meta property="og:image:height" content="512">
@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,31 +50,22 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T17:16Z">2026-12-15 17:16 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-15T17:16Z">2026-12-15 17:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads</h1>
-      <p class="lede">With 16 users on Qwen4-35B-A3B, the GPU sat idle for about 1.2 ms before every decode step. The
-      time went into copying the step's per-layer n-gram rows out of the table that <code>--ngram-ram all</code> locks
-      in RAM: 256 rows got split over four fresh threads that had to start, pin and join each step. Those copies take
-      about 20 us on one thread. A locked table now keeps decode and verify steps on the engine thread, the same way the
-      embedding's dequantize already did since #823. The MTP verify steps' biggest BF16 matmul
-      (the DeltaNet qkv and attention q projections, 2,048 x 8,192) also moved onto Legion's wide chain kernel. That kernel
-      sums in cuBLAS's order for this shape, so it gives the same bits. Nothing to turn on.</p>
+      <p class="lede">With 16 users on Qwen4-35B-A3B, the GPU sat idle for about 1.2 ms before every decode step. The time went into copying the step's per-layer n-gram rows out of the table that <code>--ngram-ram all</code> locks in RAM: 256 rows got split over four fresh threads that had to start, pin and join each step. Those copies take about 20 us on one thread. A locked table now keeps decode and verify steps on the engine thread, the same way the embedding's dequantize already did since #823. The MTP verify steps' biggest BF16 matmul (the DeltaNet qkv and attention q projections, 2,048 x 8,192) also moved onto Legion's wide chain kernel. That kernel sums in cuBLAS's order for this shape, so it gives the same bits. Nothing to turn on.</p>
+
       <div class="stats">
-        <div class="stat"><b>1,152 &rarr; 47 us</b><span>host fill before each 16-user decode step (1,085 &rarr; 91 us with MTP)</span></div>
-        <div class="stat"><b>+1.7% / +1.2%</b><span>16 users without drafting / with MTP</span></div>
-        <div class="stat"><b>0</b><span>output bits changed: chats, deterministic runs at depth 0 / 1.5K / 4K, long 8K / 32K answers, and MTP deterministic runs at 4 and 16 users hash the same</span></div>
+      <div class="stat"><b>1,152 → 47 us</b><span>host fill before each 16-user decode step (1,085 → 91 us with MTP)</span></div>
+      <div class="stat"><b>+1.7% / +1.2%</b><span>16 users without drafting / with MTP</span></div>
+      <div class="stat"><b>0</b><span>output bits changed: chats, deterministic runs at depth 0 / 1.5K / 4K, long 8K / 32K answers, and MTP deterministic runs at 4 and 16 users hash the same</span></div>
       </div>
+
       <h2>Where a 16-user step goes</h2>
-      <p>nsys on one DGX Spark, steady no-drafting decode steps: 55.7 ms of GPU work in a 57.7 ms step. The routed
-      experts take 22 ms. The DeltaNet recurrence takes 9 ms, because its F32 states are read and written whole every
-      step. The BF16 projections and the LM head take about 6, 4.4 and 3.2 ms and already stream at about 210-240 GB/s,
-      close to what a GB10 sustains. At 4 users the step is 34.2 ms of GPU in 34.7 ms of wall time, so there was no
-      host gap to win there.</p>
-      <p>The wide chain kernel is the dense BF16 multi-row path from
-      <a href="https://github.com/eelgaev/Legion/pull/836">#836</a>. Its table of shapes that match cuBLAS bit for bit
-      only listed Qwen3.8-Flash-Next's shapes. A probe over 17-48 tokens found that the 35B-A3B's
-      <code>[2048, 8192]</code> matmuls take 0.53-0.63x of cuBLAS's time. Its z and out projections also match cuBLAS's
-      bits, but they don't run any faster, so they stay on cuBLAS.</p>
+
+      <p>nsys on one DGX Spark, steady no-drafting decode steps: 55.7 ms of GPU work in a 57.7 ms step. The routed experts take 22 ms. The DeltaNet recurrence takes 9 ms, because its F32 states are read and written whole every step. The BF16 projections and the LM head take about 6, 4.4 and 3.2 ms and already stream at about 210-240 GB/s, close to what a GB10 sustains. At 4 users the step is 34.2 ms of GPU in 34.7 ms of wall time, so there was no host gap to win there.</p>
+
+      <p>The wide chain kernel is the dense BF16 multi-row path from <a href="https://github.com/eelgaev/Legion/pull/836">#836</a>. Its table of shapes that match cuBLAS bit for bit only listed Qwen3.8-Flash-Next's shapes. A probe over 17-48 tokens found that the 35B-A3B's <code>[2048, 8192]</code> matmuls take 0.53-0.63x of cuBLAS's time. Its z and out projections also match cuBLAS's bits, but they don't run any faster, so they stay on cuBLAS.</p>
+
       <figure class="chart">
         <h3>Qwen4-35B-A3B NVFP4 (RadixArk safetensors), one DGX Spark, docs command</h3>
         <p class="note">total tok/s, 256 tokens per request, mean of 4-6 rounds over 2-3 servers per side.</p>
@@ -90,7 +82,7 @@
             <div class="lab">16 users<small>--spec mtp</small></div>
             <div class="track">
               <div class="b"><i style="width:98.8%"></i><span>315.4</span></div>
-              <div class="b after"><i style="width:100.0%"></i><span>319.3 (+1.2%)</span></div>
+              <div class="b after"><i style="width:100%"></i><span>319.3 (+1.2%)</span></div>
             </div>
           </div>
           <div class="bar-row">
@@ -102,8 +94,8 @@
           </div>
         </div>
       </figure>
-      <p>Without drafting, 4 users stay at about 113 tok/s. That step is limited by weight and state bandwidth, not
-      by the host.</p>
+
+      <p>Without drafting, 4 users stay at about 113 tok/s. That step is limited by weight and state bandwidth, not by the host.</p>
     </article>
   </main>
 

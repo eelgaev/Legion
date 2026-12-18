@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,26 +50,15 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T05:16Z">2026-12-15 05:16 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-15T05:16Z">2026-12-15 05:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>V100 verify steps of 4-8 rows: the mixer kernels take them too</h1>
-      <p class="lede">On an AC922 with two V100s, a Qwen4-35B-A3B MTP verify step of 4 tokens cost 3.4 ms more than one
-      of 3, where every other added row costs about 1.8 ms. The hyper-connection mixers were going back to ggml's
-      quantize + matvec chain above 3 tokens. They now stay on Legion's mixer kernels up to 8 tokens: a 4-token step
-      takes 16.4 ms instead of 17.9, <code>--spec-k 3</code> decodes 6-7% faster for one user, and the output is
-      byte-identical.</p>
+      <p class="lede">On an AC922 with two V100s, a Qwen4-35B-A3B MTP verify step of 4 tokens cost 3.4 ms more than one of 3, where every other added row costs about 1.8 ms. The hyper-connection mixers were going back to ggml's quantize + matvec chain above 3 tokens. They now stay on Legion's mixer kernels up to 8 tokens: a 4-token step takes 16.4 ms instead of 17.9, <code>--spec-k 3</code> decodes 6-7% faster for one user, and the output is byte-identical.</p>
 
       <h2>Where the jump came from</h2>
-      <p>Verify step times by rows (fixed draft width, one user, main): 10.9, 12.6, 14.5, 17.9, 20.1, 21.9, 23.3, 25.1
-      and 37.7 ms for 1-9 rows. A per-op GPU profile at 3 and 4 rows showed the same kernels for attention, DeltaNet,
-      the experts and the dense projections, except the mixers. Qwen4-35B-A3B has two of them per layer (80 a step),
-      each a down matvec over the merged down/inject weight, the gate's scale and SiLU, an up matvec and the gated
-      mix. Up to 3 tokens the two Legion ops of <a href="https://github.com/eelgaev/Legion/pull/417">#417</a> run all of that (about 42 us a mixer); from 4 tokens it was
-      ggml's chain again, seven launches and two activation quantizations (about 60 us), for ~1.5 ms a step.</p>
-      <p>The 3-token limit came from reading ggml's V100 rule as "Q8_0 goes to MMQ above 3 columns". It doesn't:
-      <code>ggml_cuda_should_use_mmvq</code> keeps Q8_0 on its vector kernel up to 8 columns on a V100, with the warps
-      and rows per block of the generic table that the mixer kernels already reproduce on a DGX Spark and an RTX 40.
-      So the limit is gone (<a href="https://github.com/eelgaev/Legion/pull/441">#441</a>), and the kernels give
-      ggml's bits at 4-8 tokens on a V100 too.</p>
+
+      <p>Verify step times by rows (fixed draft width, one user, main): 10.9, 12.6, 14.5, 17.9, 20.1, 21.9, 23.3, 25.1 and 37.7 ms for 1-9 rows. A per-op GPU profile at 3 and 4 rows showed the same kernels for attention, DeltaNet, the experts and the dense projections, except the mixers. Qwen4-35B-A3B has two of them per layer (80 a step), each a down matvec over the merged down/inject weight, the gate's scale and SiLU, an up matvec and the gated mix. Up to 3 tokens the two Legion ops of <a href="https://github.com/eelgaev/Legion/pull/417">#417</a> run all of that (about 42 us a mixer); from 4 tokens it was ggml's chain again, seven launches and two activation quantizations (about 60 us), for ~1.5 ms a step.</p>
+
+      <p>The 3-token limit came from reading ggml's V100 rule as "Q8_0 goes to MMQ above 3 columns". It doesn't: <code>ggml_cuda_should_use_mmvq</code> keeps Q8_0 on its vector kernel up to 8 columns on a V100, with the warps and rows per block of the generic table that the mixer kernels already reproduce on a DGX Spark and an RTX 40. So the limit is gone (<a href="https://github.com/eelgaev/Legion/pull/441">#441</a>), and the kernels give ggml's bits at 4-8 tokens on a V100 too.</p>
 
       <figure class="chart">
         <h3>Qwen4-35B-A3B Q4_K_M, AC922 (2x V100), production flags, --spec-k 3 --deterministic</h3>
@@ -113,11 +103,7 @@
         </div>
       </figure>
 
-      <p>With the production <code>--spec-k 2</code> a one-user step has 3 rows, which already took the kernels, so
-      nothing changes there (same speed, same hashes); 4 and 16 users are flat too, and prompt chunks (more than 8
-      tokens) never take these kernels. At 8 rows a step is
-      25.3 -&gt; 23.8 ms. The 8 -&gt; 9 row jump (+12.6 ms) stays: there every expert matmul leaves Legion's expert
-      matvec and every Q8_0 projection leaves ggml's vector kernel for MMQ, whose sums no small-step kernel has.</p>
+      <p>With the production <code>--spec-k 2</code> a one-user step has 3 rows, which already took the kernels, so nothing changes there (same speed, same hashes); 4 and 16 users are flat too, and prompt chunks (more than 8 tokens) never take these kernels. At 8 rows a step is 25.3 -&gt; 23.8 ms. The 8 -&gt; 9 row jump (+12.6 ms) stays: there every expert matmul leaves Legion's expert matvec and every Q8_0 projection leaves ggml's vector kernel for MMQ, whose sums no small-step kernel has.</p>
     </article>
   </main>
 

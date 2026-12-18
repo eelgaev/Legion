@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,24 +50,17 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-13T06:36Z">2026-12-13 06:36 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-13T06:36Z">2026-12-13 06:36 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
       <h1>Gemma 4 31B: graph setup hidden behind the prompt</h1>
-      <p class="lede">Gemma 4 31B on an AC922 with two V100s (tensor parallel, MTP) paid ~45 ms of host-only graph setup on
-      every request, with both GPUs idle. That setup now runs while the prompt step computes: the first verify step of a
-      reply drops from 40-100 ms to ~25-30 ms, short replies get 5-14% faster, and the output is byte-identical.</p>
+      <p class="lede">Gemma 4 31B on an AC922 with two V100s (tensor parallel, MTP) paid ~45 ms of host-only graph setup on every request, with both GPUs idle. That setup now runs while the prompt step computes: the first verify step of a reply drops from 40-100 ms to ~25-30 ms, short replies get 5-14% faster, and the output is byte-identical.</p>
 
       <h2>Where the 45 ms came from</h2>
-      <p>With tensor parallelism, ggml's meta backend keeps per-GPU copies of every graph's tensors in two rotating
-      containers. <code>--meta-co-init</code> files the step's graphs (verify, decode and the MTP head's passes) together
-      so they alternate without setup. But a new request's prompt graph lands in the other container and drops them,
-      so either the prompt step or the first verify step had to set them all up again: ~20K tensors at ~2.3 us each.</p>
+
+      <p>With tensor parallelism, ggml's meta backend keeps per-GPU copies of every graph's tensors in two rotating containers. <code>--meta-co-init</code> files the step's graphs (verify, decode and the MTP head's passes) together so they alternate without setup. But a new request's prompt graph lands in the other container and drops them, so either the prompt step or the first verify step had to set them all up again: ~20K tensors at ~2.3 us each.</p>
 
       <h2>What changed</h2>
-      <p>The prompt graph is now set up alone and launched without waiting. While the GPUs work on the prompt, the host
-      sets the step's graphs up again, then re-files the prompt graph next to them so its outputs can be read, and only
-      then waits. Same graphs, same tensors and memory, so same output: the <code>--deterministic</code> chat hashes match
-      the previous build. No new flag; it's part of <code>--meta-co-init</code>
-      (<a href="https://github.com/eelgaev/Legion/pull/408">#408</a>).</p>
+
+      <p>The prompt graph is now set up alone and launched without waiting. While the GPUs work on the prompt, the host sets the step's graphs up again, then re-files the prompt graph next to them so its outputs can be read, and only then waits. Same graphs, same tensors and memory, so same output: the <code>--deterministic</code> chat hashes match the previous build. No new flag; it's part of <code>--meta-co-init</code> (<a href="https://github.com/eelgaev/Legion/pull/408">#408</a>).</p>
 
       <figure class="chart">
         <h3>Gemma 4 31B QAT UD-Q4_K_XL, AC922 (2x V100), 1 user</h3>
@@ -104,9 +98,7 @@
         </div>
       </figure>
 
-      <p>The overlap isn't completely free: on very short prompts the host work runs a little past the prompt's GPU
-      time, so time to first token goes up by 4-12 ms while the first verify step loses ~20 ms. Four users and a
-      5.7K-token prefill come out the same as before.</p>
+      <p>The overlap isn't completely free: on very short prompts the host work runs a little past the prompt's GPU time, so time to first token goes up by 4-12 ms while the first verify step loses ~20 ms. Four users and a 5.7K-token prefill come out the same as before.</p>
     </article>
   </main>
 

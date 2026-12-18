@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MTP drafting that prices each depth from what it measures · Legion</title>
-  <meta name="description" content="Adaptive MTP depth now picks how far to draft from each user's own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.">
+  <meta name="description" content="Adaptive MTP depth now picks how far to draft from each user&#x27;s own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="MTP drafting that prices each depth from what it measures · Legion">
-  <meta property="og:description" content="Adaptive MTP depth now picks how far to draft from each user's own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.">
+  <meta property="og:description" content="Adaptive MTP depth now picks how far to draft from each user&#x27;s own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.">
   <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
   <meta property="og:image:width" content="512">
   <meta property="og:image:height" content="512">
@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,35 +50,26 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-13T09:16Z">2026-12-13 09:16 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-13T09:16Z">2026-12-13 09:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>MTP drafting that prices each depth from what it measures</h1>
-      <p class="lede">With <code>--spec mtp</code>, Legion picks how many tokens to draft ahead on every step. It now
-      makes that pick from what it measures on your machine: how many tokens each depth actually gets accepted, and how
-      long each depth's steps really take, host time included. Four users now get up to 7% more tokens per second on a
-      DGX Spark and on two V100s, and one user stays the same or gets a little faster. It's the default with
-      <code>--spec mtp</code>, so there's nothing to turn on.</p>
+      <p class="lede">With <code>--spec mtp</code>, Legion picks how many tokens to draft ahead on every step. It now makes that pick from what it measures on your machine: how many tokens each depth actually gets accepted, and how long each depth's steps really take, host time included. Four users now get up to 7% more tokens per second on a DGX Spark and on two V100s, and one user stays the same or gets a little faster. It's the default with <code>--spec mtp</code>, so there's nothing to turn on.</p>
+
       <div class="stats">
-        <div class="stat"><b>+7.3%</b><span>4 users, Qwen4-35B-A3B Q4_K_M on 2x V100 (AC922)</span></div>
-        <div class="stat"><b>+4.9%</b><span>4 users, Qwen4-35B-A3B NVFP4 on one DGX Spark</span></div>
-        <div class="stat"><b>+5.7%</b><span>4 users, Gemma 4 31B on 2x V100</span></div>
+      <div class="stat"><b>+7.3%</b><span>4 users, Qwen4-35B-A3B Q4_K_M on 2x V100 (AC922)</span></div>
+      <div class="stat"><b>+4.9%</b><span>4 users, Qwen4-35B-A3B NVFP4 on one DGX Spark</span></div>
+      <div class="stat"><b>+5.7%</b><span>4 users, Gemma 4 31B on 2x V100</span></div>
       </div>
+
       <h2>Drafting deeper isn't always better</h2>
-      <p>The MTP head drafts tokens one after another, and the model checks them all in one verify step. A deeper draft
-      gets more tokens when the guesses are right, but each extra draft costs a head pass and makes the verify step
-      wider. Whether it pays depends on the text (code is easy to guess, prose less so) and on the GPU: on a Spark a
-      wider verify step costs almost nothing, on a V100 it costs more. So the depth can't be a fixed number.</p>
-      <p>Legion already adjusted the depth as it went. Now each user's depth is priced from that user's own last
-      chains: the tokens per step it got at each depth, against the same chains one draft shorter, at the step time it
-      measured for each depth. A batch of users also tries the next depth early, so four users climb to the depth that
-      pays in a dozen steps instead of sitting one below it (<a href="https://github.com/eelgaev/Legion/pull/401">#401</a>).</p>
+
+      <p>The MTP head drafts tokens one after another, and the model checks them all in one verify step. A deeper draft gets more tokens when the guesses are right, but each extra draft costs a head pass and makes the verify step wider. Whether it pays depends on the text (code is easy to guess, prose less so) and on the GPU: on a Spark a wider verify step costs almost nothing, on a V100 it costs more. So the depth can't be a fixed number.</p>
+
+      <p>Legion already adjusted the depth as it went. Now each user's depth is priced from that user's own last chains: the tokens per step it got at each depth, against the same chains one draft shorter, at the step time it measured for each depth. A batch of users also tries the next depth early, so four users climb to the depth that pays in a dozen steps instead of sitting one below it (<a href="https://github.com/eelgaev/Legion/pull/401">#401</a>).</p>
+
       <h2>The V100 caught it</h2>
-      <p>The first version was tested on a Spark and looked good. On the AC922 overnight, one user got
-      3-4% slower with Qwen4-35B-A3B, and up to 7% slower in Gemma chats. The cost model only counted GPU work, so it
-      missed the 0.5-0.9 ms of host time every V100 step pays. That made one draft look cheaper than it is, and the
-      policy dropped to depth 1 on half the steps, where main does it on a fifth. Now the host share of a step is
-      measured too (only on steps that keep the same shape and have no prompt work in them), a user that dropped can
-      climb back at its own long-run rate, and one user always gets to try the next depth up. Same night, both models
-      pass on both machines.</p>
+
+      <p>The first version was tested on a Spark and looked good. On the AC922 overnight, one user got 3-4% slower with Qwen4-35B-A3B, and up to 7% slower in Gemma chats. The cost model only counted GPU work, so it missed the 0.5-0.9 ms of host time every V100 step pays. That made one draft look cheaper than it is, and the policy dropped to depth 1 on half the steps, where main does it on a fifth. Now the host share of a step is measured too (only on steps that keep the same shape and have no prompt work in them), a user that dropped can climb back at its own long-run rate, and one user always gets to try the next depth up. Same night, both models pass on both machines.</p>
+
       <figure class="chart">
         <h3>4 users decode, before and after</h3>
         <p class="note">tok/s, main vs #401, same docs commands. Gemma is the fixed-prompt 4-user run.</p>
@@ -106,15 +98,12 @@
           </div>
         </div>
       </figure>
-      <p>One user: Qwen4-35B-A3B on the V100s +1.0%, on the Spark (NVFP4) +0.5% in chats and +2.0% decoding after an 8K
-      document; Gemma +0.2% on fixed prompts and +2.6% on the code chat. 16 users and prefill don't move. On the Spark,
-      Qwen4-35B-A3B Q5_K_M now runs adaptive again in the run docs instead of <code>--spec-k 1</code>: chats are within
-      half a percent and the long-document recall test gets 18% faster.</p>
+
+      <p>One user: Qwen4-35B-A3B on the V100s +1.0%, on the Spark (NVFP4) +0.5% in chats and +2.0% decoding after an 8K document; Gemma +0.2% on fixed prompts and +2.6% on the code chat. 16 users and prefill don't move. On the Spark, Qwen4-35B-A3B Q5_K_M now runs adaptive again in the run docs instead of <code>--spec-k 1</code>: chats are within half a percent and the long-document recall test gets 18% faster.</p>
+
       <h2>What it costs</h2>
-      <p>Nothing to set up. Text with drafting on depends on the depth anyway, so replies can differ from before.
-      When you need the same bits every run, <code>--deterministic</code> still gives them (it fixes the draft width and
-      the other things that can move a reply); <code>--spec-fixed</code> alone only fixes the draft width. One honest note: in my three Gemma chats on the V100s the middle one wrote different text and came out
-      3.7% slower; all three together took the same time as before.</p>
+
+      <p>Nothing to set up. Text with drafting on depends on the depth anyway, so replies can differ from before. When you need the same bits every run, <code>--deterministic</code> still gives them (it fixes the draft width and the other things that can move a reply); <code>--spec-fixed</code> alone only fixes the draft width. One honest note: in my three Gemma chats on the V100s the middle one wrote different text and came out 3.7% slower; all three together took the same time as before.</p>
     </article>
   </main>
 

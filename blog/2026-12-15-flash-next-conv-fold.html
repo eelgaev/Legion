@@ -15,6 +15,7 @@
   <meta name="twitter:card" content="summary">
   <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
 </head>
 <body>
   <svg width="0" height="0" hidden aria-hidden="true">
@@ -49,33 +50,19 @@
 
   <main>
     <article class="post">
-      <p class="post-meta"><time datetime="2026-12-15T13:56Z">2026-12-15 13:56 UTC</time> · <a href="./">all posts</a></p>
+      <p class="post-meta"><time datetime="2026-12-15T13:56Z">2026-12-15 13:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x</a> <a class="tag" href="tag/qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
       <h1>Qwen3.8-Flash-Next: the DeltaNet conv folded in on one DGX Spark</h1>
-      <p class="lede">The conv fold that Qwen4-35B-A3B got in
-      <a href="https://github.com/eelgaev/Legion/pull/449">#449</a> now runs on Qwen3.8-Flash-Next too. Its Gated
-      DeltaNet layers take 156 ms per 8K prompt instead of 210, prefill goes up about 2%, and the output is
-      byte-identical.</p>
+      <p class="lede">The conv fold that Qwen4-35B-A3B got in <a href="https://github.com/eelgaev/Legion/pull/449">#449</a> now runs on Qwen3.8-Flash-Next too. Its Gated DeltaNet layers take 156 ms per 8K prompt instead of 210, prefill goes up about 2%, and the output is byte-identical.</p>
 
       <h2>What changed</h2>
-      <p>#449 moved the causal conv of a GDN layer into the delta rule's prompt kernel (the idea comes from Basalt's
-      <code>gdn_prepare_kernel</code>, itself adapted from Infernix), but only where the value heads leave at least 8
-      SMs idle. Flash-Next has 48 value heads, one CTA each, on a GB10's 48 SMs, so it kept the separate
-      <code>conv_silu</code> pass. The reasoning was that the separate pass keeps every SM busy, and one early A/B
-      looked 3% slower with the fold. Measured again with nsys and in a microbench, the fold wins there as well:
-      a 4,096-token layer step drops from 3.0 ms (conv pass, then the delta rule) to 2.1 ms. So the gate is gone and every
-      MoE GDN layer on compute capability 12.x folds the conv. The split <code>gdn_pipe</code> kernel still needs
-      spare SMs for its producers, so Flash-Next runs the single folded kernel.</p>
-      <p>The folded kernel also reads its conv taps differently. They now sit column-major in shared memory (the
-      checkpoint's own layout), so a column's 4 taps come in as one 16-byte load instead of four. Same values, same
-      order, same bits; the 4,096-token step goes from 2.12 to 2.00 ms. <code>--no-gdn-conv-fold</code> still turns
-      the fold off for comparisons.</p>
+
+      <p>#449 moved the causal conv of a GDN layer into the delta rule's prompt kernel (the idea comes from Basalt's <code>gdn_prepare_kernel</code>, itself adapted from Infernix), but only where the value heads leave at least 8 SMs idle. Flash-Next has 48 value heads, one CTA each, on a GB10's 48 SMs, so it kept the separate <code>conv_silu</code> pass. The reasoning was that the separate pass keeps every SM busy, and one early A/B looked 3% slower with the fold. Measured again with nsys and in a microbench, the fold wins there as well: a 4,096-token layer step drops from 3.0 ms (conv pass, then the delta rule) to 2.1 ms. So the gate is gone and every MoE GDN layer on compute capability 12.x folds the conv. The split <code>gdn_pipe</code> kernel still needs spare SMs for its producers, so Flash-Next runs the single folded kernel.</p>
+
+      <p>The folded kernel also reads its conv taps differently. They now sit column-major in shared memory (the checkpoint's own layout), so a column's 4 taps come in as one 16-byte load instead of four. Same values, same order, same bits; the 4,096-token step goes from 2.12 to 2.00 ms. <code>--no-gdn-conv-fold</code> still turns the fold off for comparisons.</p>
 
       <figure class="chart">
         <h3>Qwen3.8-Flash-Next UD-Q4_K_XL, one DGX Spark</h3>
-        <p class="note">Prefill tok/s, one request each, mean of 2 servers per side (ABBA), docs command without
-        drafting. Before = #449 (main's kernels for this model), after = this change. GDN per 8K prompt (nsys) 210 &rarr;
-        156 ms. Chats, long 8K/32K answers and det C=1 at depth 0/1.5K/4K: every hash identical. Decode unchanged
-        (29 tok/s both).</p>
+        <p class="note">Prefill tok/s, one request each, mean of 2 servers per side (ABBA), docs command without drafting. Before = #449 (main's kernels for this model), after = this change. GDN per 8K prompt (nsys) 210 → 156 ms. Chats, long 8K/32K answers and det C=1 at depth 0/1.5K/4K: every hash identical. Decode unchanged (29 tok/s both).</p>
         <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
         <div class="bars">
           <div class="bar-row">
@@ -108,10 +95,8 @@
           </div>
         </div>
       </figure>
-      <p>What it costs: nothing at run time. The fold is exact, so a model that already ran it (Qwen4-35B-A3B on
-      <code>gdn_pipe</code>) is untouched: same kernels, same hashes, same prefill. In my runs I also tried to speed up
-      <code>gdn_pipe</code>'s producers for Qwen4-35B-A3B (L2 prefetch of the next items' rows, one token pair per
-      warp in the conv). The prefetch made it slower and the remap was within noise, so neither is in.</p>
+
+      <p>What it costs: nothing at run time. The fold is exact, so a model that already ran it (Qwen4-35B-A3B on <code>gdn_pipe</code>) is untouched: same kernels, same hashes, same prefill. In my runs I also tried to speed up <code>gdn_pipe</code>'s producers for Qwen4-35B-A3B (L2 prefetch of the next items' rows, one token pair per warp in the conv). The prefetch made it slower and the remap was within noise, so neither is in.</p>
     </article>
   </main>
 
