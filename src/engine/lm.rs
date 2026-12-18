@@ -734,6 +734,19 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
+/// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
+/// drafter fails on that only if it borrows the target's head (#1394).
+pub(crate) fn dflash_list_rows(
+    list: &str,
+    first: usize,
+    n_vocab: usize,
+) -> Result<Option<Vec<u32>>, String> {
+    let ids = crate::spec::draft_vocab::load(list, n_vocab)
+        .map_err(|e| format!("--spec-draft-vocab-list: {e}"))?;
+    Ok(crate::spec::draft_vocab::rows(ids, first, n_vocab))
+}
+
 /// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
 /// (`mtp`) and for DFlash drafters that borrow the target's head (`dflash`, #1394), on one
 /// machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose heads are cut or
@@ -5576,18 +5589,19 @@ impl LmEngine {
                 cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
             match draft_vocab_list_unused(mtp, dflash, model.hp.arch.name(), one_machine) {
                 Some(why) => tracing::warn!(list, "{why}"),
+                // Whether the drafter borrows the target's head, which is what a list cuts,
+                // shows when it loads: a list that cannot be read fails it only then.
                 None if dflash => {
                     let n_vocab = model.hp.n_vocab as usize;
-                    let ids = crate::spec::draft_vocab::load(list, n_vocab)
-                        .map_err(|e| LoadError::Device(format!("--spec-draft-vocab-list: {e}")))?;
-                    match crate::spec::draft_vocab::rows(ids, cfg.draft_vocab, n_vocab) {
-                        None => tracing::warn!(
+                    match dflash_list_rows(list, cfg.draft_vocab, n_vocab) {
+                        Err(e) => dflash_list = Some(Err(e)),
+                        Ok(None) => tracing::warn!(
                             list,
                             draft_vocab = cfg.draft_vocab,
                             "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
                              vocabulary: no effect"
                         ),
-                        Some(ids) => {
+                        Ok(Some(ids)) => {
                             tracing::info!(
                                 list,
                                 first = cfg.draft_vocab,
@@ -5595,7 +5609,7 @@ impl LmEngine {
                                 conversation_rows = cfg.draft_vocab_conv,
                                 "DFlash drafts over a token list"
                             );
-                            dflash_list = Some(ids);
+                            dflash_list = Some(Ok(ids));
                         }
                     }
                     vocab_list = true;

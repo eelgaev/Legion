@@ -100,22 +100,24 @@ pub fn load(
         Pick::First(n) => n.min(m),
         Pick::List(ids) => ids.len(),
     };
+    // Single rows of the whole head: ggml's get_rows, which takes no FP8 bytes and no scale.
+    let has_scale = src == "output.weight" && gguf.tensor("output.scale").is_some();
+    let full = full && !has_scale && ty != types::I8;
     // A list or the whole head beside it: the head's bytes up to its last row read.
     let end = match ids {
         _ if full => m,
         Some(ids) => *ids.last().expect("checked above") as usize + 1,
         None => rows,
     };
-    let all = prefix(&gguf, src, row * end)?;
-    let w = match ids {
-        Some(ids) => {
-            let mut w = Vec::with_capacity(row * ids.len());
-            for &i in ids {
-                w.extend_from_slice(&all[i as usize * row..(i as usize + 1) * row]);
-            }
-            w
-        }
-        None => all[..row * rows].to_vec(),
+    let mut all = prefix(&gguf, src, row * end)?;
+    // The kept rows: a second buffer only where the whole head stays too; otherwise the read
+    // bytes themselves, a list's rows moved down in place (ascending ids: never past a row
+    // still to move).
+    let (w, all) = if full {
+        (pick_rows(&all, ids, row, rows), Some(all))
+    } else {
+        keep_rows(&mut all, ids, row, rows);
+        (all, None)
     };
     let scale = match gguf.tensor("output.scale") {
         Some(s) if src == "output.weight" => {
@@ -144,8 +146,6 @@ pub fn load(
         }
         _ => None,
     };
-    // Single rows of the whole head: ggml's get_rows, which takes no FP8 bytes and no scale.
-    let full = full && scale.is_none() && ty != types::I8;
     let (head_ty, w, scale) = match kind {
         DraftLmHead::Model | DraftLmHead::Auto => (ty, w, scale),
         DraftLmHead::Q4 => {
@@ -166,10 +166,41 @@ pub fn load(
     if let (Some(t), Some(s)) = (scale_t, &scale) {
         t.set_f32(s);
     }
-    if let Some(t) = full_t {
-        t.set_bytes(&all);
+    if let (Some(t), Some(all)) = (full_t, &all) {
+        t.set_bytes(all);
     }
     Ok((Store::from_context(ctx), full))
+}
+
+/// A copy of the kept rows of `all` (row `row` bytes): `ids`' rows, or the first `rows`.
+pub(super) fn pick_rows(all: &[u8], ids: Option<&[u32]>, row: usize, rows: usize) -> Vec<u8> {
+    match ids {
+        Some(ids) => {
+            let mut w = Vec::with_capacity(row * ids.len());
+            for &i in ids {
+                w.extend_from_slice(&all[i as usize * row..(i as usize + 1) * row]);
+            }
+            w
+        }
+        None => all[..row * rows].to_vec(),
+    }
+}
+
+/// [`pick_rows`] in `all` itself, no second buffer: `ids` (ascending) rows moved down to the
+/// front, then the rest cut off.
+pub(super) fn keep_rows(all: &mut Vec<u8>, ids: Option<&[u32]>, row: usize, rows: usize) {
+    match ids {
+        Some(ids) => {
+            for (j, &i) in ids.iter().enumerate() {
+                let i = i as usize;
+                if i != j {
+                    all.copy_within(i * row..(i + 1) * row, j * row);
+                }
+            }
+            all.truncate(row * ids.len());
+        }
+        None => all.truncate(row * rows),
+    }
 }
 
 /// The first `n` bytes of the tensor `name` of `gguf`.
