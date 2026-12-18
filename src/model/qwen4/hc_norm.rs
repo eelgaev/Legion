@@ -1406,7 +1406,7 @@ pub fn set_hc_bf16(on: bool) {
 }
 
 /// Whether [`set_hc_bf16`] is on.
-pub(super) fn hc_bf16() -> bool {
+pub(crate) fn hc_bf16() -> bool {
     HC_BF16.load(std::sync::atomic::Ordering::Relaxed)
 }
 

@@ -26,6 +26,7 @@ mod draft_head;
 mod exec;
 pub mod expert_mv;
 pub(crate) mod f16_weight;
+pub(crate) mod fold_floor;
 pub(crate) mod fused;
 pub(crate) mod gate_q8;
 pub use gate_q8::{set_gate_norm, set_gate_q8};
@@ -2661,6 +2662,50 @@ impl Model {
                     )),
                 });
         cells_miss.map(|c| format!("{why}; {c}"))
+    }
+
+    /// The exact fold floor (#1375, [`fold_floor`]): the fewest tokens of a prompt's last part
+    /// past whole grid cells that get the same bits in the cells' step as alone, from the
+    /// kernel paths this model's prompt steps take. `None` where the floor is not known: other
+    /// architectures than qwen4exp, routed experts that are not all NVFP4 on Legion's W4A16
+    /// kernels (on the GPU, the whole stack of `n_expert`), or the per-expert mv split.
+    pub fn exact_fold_min(&self) -> Option<usize> {
+        use crate::model::nvfp4_mm;
+        let hp = &self.hp;
+        if hp.arch.name() != "qwen4exp" || hp.n_expert <= 0 || hp.n_expert_used <= 0 {
+            return None;
+        }
+        if nvfp4_mm::expert_mv_split() != nvfp4_mm::MvSplit::Step {
+            return None;
+        }
+        let mut layers = 0;
+        for il in 0..hp.n_layer {
+            for name in [
+                "ffn_gate_exps.weight",
+                "ffn_up_exps.weight",
+                "ffn_down_exps.weight",
+            ] {
+                let full = format!("blk.{il}.{name}");
+                let Ok(w) = self.w(&full) else {
+                    continue;
+                };
+                let scale = linear::scale_name(&full).and_then(|s| self.w(&s).ok());
+                if w.ne()[2] != hp.n_expert || !self.linear.prompt_w4a16(&full, w, scale) {
+                    return None;
+                }
+                layers += 1;
+            }
+        }
+        (layers > 0).then(|| {
+            fold_floor::floor(fold_floor::FoldPaths {
+                n_expert: hp.n_expert,
+                n_used: hp.n_expert_used,
+                mv_max: nvfp4_mm::expert_mv_max(),
+                joined_min: joined::prompt_min_tokens() as usize,
+                rows_bf16: nvfp4_mm::expert_rows_bf16(i64::MAX),
+                hc_bf16: crate::model::qwen4::hc_bf16(),
+            })
+        })
     }
 
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
