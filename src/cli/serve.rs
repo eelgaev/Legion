@@ -630,7 +630,8 @@ pub(super) struct ModelArgs {
     /// m8n8k4 one-pass flash-attention kernel instead of the WMMA kernel (2.5-3x faster per
     /// layer on a V100). Greedy output differs from the default by rounding order (P rounded
     /// to F16 against the running max, one pass, 64-wide MMA chains against WMMA's 16-wide).
-    /// F16 caches only; other GPUs ignore it.
+    /// F16 caches, and q8_0 / q4_0 with --paged-quant-prefill (each chunk dequantized to F16 on
+    /// its way into shared memory, the cache read once per key tile); other GPUs ignore it.
     #[arg(long, env = "LEGION_PAGED_PREFILL_M884")]
     pub paged_prefill_m884: bool,
     /// On Turing GPUs without tensor cores (GTX 16xx, MX450, MX550): prompt attention through a
@@ -1815,6 +1816,9 @@ struct EngineArgs {
     /// the MTP head is a GGUF of its own; without it, `--spec mtp` on a Qwen3.8-Flash-Next
     /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped). A Basalt
     /// pack holds its own DFlash 2 drafter: with the pack as `--model`, `--spec dflash` reads it.
+    /// For `--spec mtp` on a Qwen4-35B-A3B model it may also be a safetensors checkpoint
+    /// directory (a head-only one too) or a Basalt pack: that MTP head drafts in place of the
+    /// model's own (e.g. Qwen's 2026-12-07 MTP update for a GGUF made before it).
     #[arg(long)]
     spec_draft: Option<PathBuf>,
     #[command(flatten)]
@@ -2090,6 +2094,19 @@ struct ServerArgs {
     /// the server stays open, as before.
     #[arg(long, env = "LEGION_API_KEY")]
     api_key: Vec<String>,
+    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream and
+    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI). May be given several
+    /// times; any key matches. An admin key also works wherever an --api-key does; an --api-key
+    /// gets 403 on the admin routes. Without an admin key the admin routes answer callers on
+    /// this machine only (not through a reverse proxy that sends Forwarded, X-Forwarded-For or
+    /// X-Real-IP). `serve --tui` needs none.
+    #[arg(
+        long,
+        env = "LEGION_ADMIN_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
+    admin_key: Vec<String>,
     /// Allow this origin in CORS responses, e.g. `http://localhost:3000` (repeatable); `*`
     /// allows any origin. Browser frontends on another origin need this. Without it the
     /// server sends no CORS headers at all.
@@ -2248,6 +2265,13 @@ impl ServerArgs {
             tls,
             default_max_tokens: self.default_max_tokens,
             api_keys: self.api_key.clone(),
+            // An empty LEGION_ADMIN_KEY sets no key (it would lock the admin routes for good).
+            admin_keys: self
+                .admin_key
+                .iter()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect(),
             cors_origins: self.cors.clone(),
             webui: !self.no_webui,
             max_request_mb: self.max_request_mb,

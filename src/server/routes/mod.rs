@@ -17,6 +17,16 @@ use serde::Serialize;
 
 use super::AppState;
 
+/// The admin routes (#1406): the live dashboard's data and logs. They take an `--admin-key`
+/// (a chat `--api-key` gets 403), or without one answer loopback callers only
+/// (`middleware/auth.rs`). A new operator route (stats, logs, controls) goes in this list.
+pub const ADMIN_PATHS: [&str; 3] = ["/v1/stats", "/v1/stats/stream", "/v1/logs/stream"];
+
+/// True for an [`ADMIN_PATHS`] path.
+pub fn is_admin_path(path: &str) -> bool {
+    ADMIN_PATHS.contains(&path)
+}
+
 /// Every route, one line each. A new endpoint gets its own file in this directory.
 pub fn router(state: &AppState) -> Router<AppState> {
     let router = Router::new()
@@ -37,7 +47,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
             post(count_tokens::count_tokens),
         )
         .route("/v1/responses", post(responses::responses))
-        // The live dashboard (`legion top`, #1198).
+        // The live dashboard (`legion top`, #1198): admin routes (`ADMIN_PATHS`).
         .route("/v1/stats", get(stats::stats))
         .route("/v1/stats/stream", get(stats::stats_stream))
         .route("/v1/logs/stream", get(stats::logs_stream));

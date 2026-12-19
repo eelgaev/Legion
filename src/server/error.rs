@@ -15,6 +15,9 @@ pub enum ErrorKind {
     /// cache: OpenAI's `context_length_exceeded` code.
     ContextLength,
     Authentication,
+    /// A valid key that this route does not take (a chat key on an admin route, #1406), or an
+    /// admin route from another machine without `--admin-key`: 403.
+    Permission,
     NotFound,
     Overloaded,
     /// Request body over `--max-request-mb`.
@@ -66,6 +69,7 @@ impl ApiError {
         match self.kind {
             ErrorKind::InvalidRequest | ErrorKind::ContextLength => StatusCode::BAD_REQUEST,
             ErrorKind::Authentication => StatusCode::UNAUTHORIZED,
+            ErrorKind::Permission => StatusCode::FORBIDDEN,
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
             ErrorKind::Overloaded => StatusCode::TOO_MANY_REQUESTS,
             ErrorKind::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -78,6 +82,7 @@ impl ApiError {
             ErrorKind::InvalidRequest => ("invalid_request_error", None),
             ErrorKind::ContextLength => ("invalid_request_error", Some("context_length_exceeded")),
             ErrorKind::Authentication => ("authentication_error", Some("invalid_api_key")),
+            ErrorKind::Permission => ("permission_error", Some("admin_key_required")),
             ErrorKind::NotFound => ("invalid_request_error", Some("model_not_found")),
             ErrorKind::Overloaded => ("rate_limit_error", Some("rate_limit_exceeded")),
             ErrorKind::TooLarge => ("invalid_request_error", None),
@@ -97,6 +102,7 @@ impl ApiError {
         let kind = match self.kind {
             ErrorKind::InvalidRequest | ErrorKind::ContextLength => "invalid_request_error",
             ErrorKind::Authentication => "authentication_error",
+            ErrorKind::Permission => "permission_error",
             ErrorKind::NotFound => "not_found_error",
             ErrorKind::Overloaded => "overloaded_error",
             ErrorKind::TooLarge => "request_too_large",

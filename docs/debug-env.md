@@ -18,7 +18,8 @@ Most `legion serve` flags take their value from a variable when the flag is not 
 
 | Variable | Flag | Use |
 |---|---|---|
-| `LEGION_API_KEY` | `legion serve --api-key`, `legion chat --api-key` | API keys, kept out of the process list. |
+| `LEGION_API_KEY` | `legion serve --api-key`, `legion chat --api-key`, `legion top --api-key` | API keys, kept out of the process list. |
+| `LEGION_ADMIN_KEY` | `legion serve --admin-key`, `legion top --admin-key` | Admin keys for the stats and logs routes. |
 | `LEGION_BENCH_API_KEY` | `legion bench --api-key` | The key `legion bench` sends. |
 | `LEGION_TLS_CERT`, `LEGION_TLS_KEY` | `--tls-cert`, `--tls-key` | HTTPS certificate and key paths. |
 

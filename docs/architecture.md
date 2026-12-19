@@ -44,7 +44,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/dashboard/speedo.rs` | The memory-bandwidth speedometer: a Braille half dial with measured and Legion needles and a peak tick, bars when small. |
 | `src/dashboard/ui.rs` | The dashboard's state (rates, history, peaks, keys) and its full and compact layouts. |
 | `src/dashboard/term.rs` | Raw mode and the alternate screen, restored on every exit (also on panic), and the draw / key loop. |
-| `src/dashboard/client.rs` | `legion top`'s two server-sent-event streams, reconnecting with backoff. |
+| `src/dashboard/client.rs` | `legion top`'s two server-sent-event streams, reconnecting with backoff; sends `--admin-key` (or `--api-key`). |
 | `src/engine/` | The engine boundary. Front ends translate their wire formats into a `GenerateRequest`; an `Engine` turns it into a stream of `TokenEvent`s. |
 | `src/engine/mock.rs` | A GPU-free engine for tests and API work. |
 | `src/engine/model_meta.rs` | What a checkpoint says about itself (native context, vocabulary, width, parameters, size, file type, name, chat template) for `/v1/models` and `/props` (#1395). |
@@ -229,7 +229,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/server/fair_share.rs` | `--fair-share`: the request's fair-share key (hashed API key or `user`) for the engine's queue. |
 | `src/server/registry.rs` | `--registry-api`: registers the server with LLM proxies (`POST /register`) in the background, with retries. |
 | `src/server/middleware/` | HTTP middleware. Each middleware lives in its own file and is added to the router. |
-| `src/server/middleware/auth.rs` | Optional API-key authentication. |
+| `src/server/middleware/auth.rs` | Optional API-key authentication, and the admin routes' rule (#1406): `--admin-key`, or loopback callers only without one. |
 | `src/server/middleware/body_limit.rs` | Request body size limit. |
 | `src/server/middleware/cors.rs` | CORS for browser frontends on another origin. |
 | `src/server/middleware/in_flight.rs` | Counts requests that are still being served. |
@@ -323,7 +323,7 @@ and what Volta (sm_70), Turing (sm_75; the GTX 16xx have no tensor cores) and Am
 |---|---|---|---|---|
 | Paged decode kernel, F16 / q8_0 / q4_0 caches | yes (quantized: `--paged-quant-decode` or `--paged-quant-prefill`, else gather) | yes, default | yes | — (F32 math, any GPU) |
 | Paged prompt attention, F16 cache | WMMA two-pass (default); m8n8k4 one-pass on sm_70 (`--paged-prefill-m884`); FP32 FMA one-pass on GTX 16xx (`--tu-attn-ffma`) | `paged_prefill_mma` (mma.sync m16n8k16 + cp.async, one pass) | same | m16n8k16 and cp.async are sm_80 instructions |
-| Paged prompt attention, q8_0 / q4_0 cache | WMMA staged variant / FMA kernel, opt-in `--paged-quant-prefill` (#1398); else the gather path | `paged_prefill_mma`, default | same | was F16-only; now ported |
+| Paged prompt attention, q8_0 / q4_0 cache | WMMA staged variant / FMA kernel, opt-in `--paged-quant-prefill` (#1398), on sm_70 with `--paged-prefill-m884` the m8n8k4 one-pass kernel (dequantizes each chunk into shared memory); else the gather path | `paged_prefill_mma`, default | same | was F16-only; now ported |
 | Small multi-token groups split over the keys (`--paged-verify-split`, `--paged-verify-split-keys`) | own split of the WMMA kernel (`--paged-verify-split-wmma`; last-token split for MTP take-in passes, default) | yes | yes | built on the sm_80 kernel |
 | Wide-grid verify kernels (heads of 256 at 6 query heads a kv head), warp-pair kernel (heads of 512) | no (WMMA kernel) | yes | yes | built on m16n8k16 |
 | Queries-as-M prompt kernel (`paged_prefill_qm`) | no | code runs (sm_80 instructions), picked only on 12.x by its grid model | 12.x | not an ISA limit: measured on the GB10 only; worth a check on an A100 / RTX 30 |

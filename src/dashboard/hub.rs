@@ -106,3 +106,22 @@ pub fn tp_bytes() -> Option<(u64, u64)> {
     let (tx, rx) = (TP_TX.load(Ordering::Relaxed), TP_RX.load(Ordering::Relaxed));
     (TP_USED.load(Ordering::Relaxed) || tx > 0 || rx > 0).then_some((tx, rx))
 }
+
+thread_local! {
+    /// The server's id of the request whose `generate` call runs on this thread (0: none).
+    static REQUEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` (an engine's `generate`) with `id` as the current request, so the engine can tag
+/// the sequence it queues with the dashboard's request number (the slots view's `req`).
+pub fn with_request<R>(id: u64, f: impl FnOnce() -> R) -> R {
+    let before = REQUEST.with(|r| r.replace(id));
+    let out = f();
+    REQUEST.with(|r| r.set(before));
+    out
+}
+
+/// The request [`with_request`] set on this thread, 0 outside one.
+pub fn current_request() -> u64 {
+    REQUEST.with(|r| r.get())
+}

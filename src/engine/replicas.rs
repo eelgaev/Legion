@@ -311,6 +311,10 @@ impl<R: Replica> Engine for ReplicaEngine<R> {
             })
             .collect()
     }
+
+    fn slot_groups(&self) -> Vec<Vec<crate::engine::slot_board::SlotView>> {
+        self.replicas.iter().flat_map(|r| r.slot_groups()).collect()
+    }
 }
 
 /// The replicas' stats as one engine's: counts and totals add up, the draft depth is the mean

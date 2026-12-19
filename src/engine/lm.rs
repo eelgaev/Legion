@@ -799,6 +799,78 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
         && spec.token_drafter.is_none()
 }
 
+/// The MTP head `--spec-draft` names for `--spec mtp`: a head GGUF of its own, a Basalt pack's
+/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head (a whole checkpoint or a
+/// head-only one). These heads share the target's embeddings and output head, so one head can
+/// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
+/// made before it, whose first head loses its chain past the third draft.
+///
+/// For a qwen4exp `target` the head is checked first ([`named_head_problem`]).
+pub(crate) fn open_mtp_draft(
+    path: &std::path::Path,
+    cfg: &LmConfig,
+    target: &crate::model::core::Hparams,
+) -> Result<GgufFile, LoadError> {
+    let head = if path.is_dir() {
+        let hf = crate::hf::OpenOptions {
+            fp8: cfg.hf_fp8,
+            mtp_sparse_head: cfg.mtp_sparse_head,
+            ..Default::default()
+        };
+        crate::hf::open_mtp(path, &hf)?
+    } else if crate::basalt::is_pack(path) {
+        crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
+    } else {
+        GgufFile::open(path)?
+    };
+    if target.arch.name() == "qwen4exp"
+        && let Some(why) = named_head_problem(
+            head.tensors().iter().map(|t| t.name.as_str()),
+            target.n_layer,
+        )
+    {
+        return Err(LoadError::Device(format!(
+            "--spec-draft {}: {why}",
+            path.display()
+        )));
+    }
+    Ok(head)
+}
+
+/// The tensors a qwen4exp head named by `--spec-draft` may carry besides its MTP block
+/// (`blk.{n_layer}`): the shared ones a head file may bring along.
+pub(crate) const NAMED_HEAD_SHARED: &[&str] =
+    &["token_embd.weight", "output.weight", "output_norm.weight"];
+
+/// Why a qwen4exp `--spec-draft` head with tensors `names` cannot replace the model's own
+/// (#1394), if it cannot: only its one MTP block and [`NAMED_HEAD_SHARED`] tensors, the forms
+/// Basalt packs, safetensors `mtp.*` heads (whole or head-only) and head GGUFs take. A lower
+/// or later block's tensor would load on the head's stage and rank while placement and the
+/// host tier plan it elsewhere (or not at all), so the load refuses it, naming the tensor.
+pub(crate) fn named_head_problem<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    n_layer: usize,
+) -> Option<String> {
+    let mut any = false;
+    for n in names {
+        let block = n
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse::<usize>().ok());
+        match block {
+            Some(l) if l == n_layer => any = true,
+            None if NAMED_HEAD_SHARED.contains(&n) => {}
+            _ => {
+                return Some(format!(
+                    "`{n}` is not part of an MTP head for this model (block {n_layer}, plus {})",
+                    NAMED_HEAD_SHARED.join(", ")
+                ));
+            }
+        }
+    }
+    (!any).then(|| format!("no MTP block (blk.{n_layer}.*) in the file"))
+}
+
 /// The safetensors checkpoint options of a load. Over two nodes with the MTP head drafting
 /// (#560), GLM-5.3-Flash's BF16 MTP experts load as NVFP4 (~10 GiB less on rank 1, so the split
 /// MTP off takes fits with the head): only the drafter reads them, and greedy verify keeps the
@@ -907,6 +979,69 @@ pub(crate) fn unused_mtp_tensors<'a>(
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// The tensors of a qwen4exp GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves
+/// unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
+/// the model's own head would load and the named one would be ignored.
+pub(crate) fn replaced_mtp_tensors<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<String> {
+    if !replaced || arch != "qwen4exp" {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .filter(|n| {
+            n.strip_prefix("blk.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|l| l.parse::<usize>().ok())
+                .is_some_and(|l| l >= n_layer)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `tensors` without the model's own MTP layer when a `--spec-draft` head replaces it
+/// (`replaced`, as the load skips it, [`replaced_mtp_tensors`]; qwen4exp only).
+pub(crate) fn without_replaced_head(
+    tensors: Vec<crate::gguf::TensorInfo>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<crate::gguf::TensorInfo> {
+    let skipped = replaced_mtp_tensors(
+        tensors.iter().map(|t| t.name.as_str()),
+        arch,
+        n_layer,
+        replaced,
+    );
+    tensors
+        .into_iter()
+        .filter(|t| !skipped.contains(&t.name))
+        .collect()
+}
+
+/// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (every
+/// tensor of the file, shared ones such as an `output.weight` included; this rank's share
+/// under tensor parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts
+/// with it on a qwen4exp model (#1394). Only for the machine that loads the head: the caller
+/// keeps rank 0 of a node split, whose head runs on rank 1, from reading the file.
+///
+/// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
+pub(crate) fn named_mtp_head(
+    cfg: &LmConfig,
+    hp: &crate::model::core::Hparams,
+) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
+    Ok(match &cfg.spec.draft {
+        Some(path) if drafts_with_mtp_head(&cfg.spec) && hp.arch.name() == "qwen4exp" => {
+            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?.tensors())
+        }
+        _ => None,
+    })
 }
 
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache
@@ -1378,6 +1513,28 @@ pub(crate) fn lean_prompt_graphs(big: bool, fits: impl Fn(usize) -> bool) -> usi
 /// (`shared`, one stage, no tensor parallelism), where the KV pool's reserve counts them.
 pub(crate) fn lean_steps(shared: bool, stages: usize, tp: usize, max_batch_tokens: usize) -> bool {
     shared && stages == 1 && tp <= 1 && max_batch_tokens > LEAN_STEP_TOKENS
+}
+
+/// Whether a load may fall back from the big steps' default to the default steps, or keep
+/// fewer prompt graphs ([`lean_prompt_graphs`]), when the KV pool does not fit beside the big
+/// steps' buffers: not with a tensor-parallel pair (`tp_pair`) or a host KV tier
+/// (`kv_host_tokens` above 0). With the expert cache too (#1404): its kept prompt graphs
+/// each hold a buffer of their own, as the fit charges them, and the executor keeps no more
+/// than [`crate::model::core::Executor::set_prompt_graphs`] says while the cache is not lent
+/// (one while it is). Before, such a load (a GB10 with `--experts cache`, 16,384-token steps)
+/// was refused instead. The big steps' default goes back to the default steps there rather
+/// than keep fewer graphs ([`big_step_graphs`]); a `--max-batch-tokens` given keeps fewer.
+pub(crate) fn lean_allowed(tp_pair: bool, kv_host_tokens: Option<usize>) -> bool {
+    !tp_pair && kv_host_tokens.is_none_or(|t| t == 0)
+}
+
+/// The fewest kept prompt graphs the big steps' default (#1375) keeps before a load falls back
+/// to the default steps: one, or with the expert cache (`cache`) all [`PROMPT_GRAPHS`] (#1404).
+/// With the cache, Flash-Next NVFP4 on a GB10 (tiered pool, 40,960-token pool) prefilled 8K
+/// at 1,656 tok/s and 32K at 1,937 with two kept graphs at 16,384-token steps against
+/// 1,969-1,997 and 2,085-2,269 at the default 4,096-token steps, the same output.
+pub(crate) fn big_step_graphs(cache: bool) -> usize {
+    if cache { PROMPT_GRAPHS } else { 1 }
 }
 
 /// Whether the vision tower loads before the KV pool is sized (#1195): when the first stage
@@ -1855,7 +2012,8 @@ pub struct LmConfig {
     /// Paged prefill attention (and speculative verify steps) on sm_70 GPUs through the m8n8k4
     /// one-pass kernel instead of the WMMA one (other GPUs keep their default). Greedy output
     /// differs from the default by rounding order (P rounded to F16 against the running max,
-    /// one pass, 64-wide MMA chains against WMMA's 16-wide).
+    /// one pass, 64-wide MMA chains against WMMA's 16-wide). Over q8_0 / q4_0 caches too with
+    /// `paged_quant_prefill` (#1398).
     pub paged_prefill_m884: bool,
     /// Prompt attention on Turing GPUs without tensor cores through the one-pass FP32 FMA
     /// kernel instead of the WMMA one (other GPUs keep their default). Greedy output can differ
@@ -2330,6 +2488,8 @@ pub struct LmEngine {
     /// [`stream::Outbox::live`].
     live: Arc<AtomicUsize>,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view, written by the worker ([`super::slot_board`]).
+    board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -2380,6 +2540,8 @@ struct Job {
     sched: Scheduling,
     /// When `generate` queued it (its queue wait ends at admission).
     queued_at: Instant,
+    /// The server's request number ([`crate::dashboard::hub::current_request`]), 0 without.
+    request: u64,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
 }
@@ -5246,6 +5408,13 @@ impl LmEngine {
             mtp_layer,
             drafting_mtp,
         ));
+        // A qwen4exp GGUF's own MTP layer when `--spec-draft` names the head that drafts (#1394).
+        skip.extend(replaced_mtp_tensors(
+            gguf.tensors().iter().map(|t| t.name.as_str()),
+            hp_file.arch.name(),
+            hp_file.n_layer,
+            drafting_mtp && cfg.spec.draft.is_some(),
+        ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
         // read ahead) as weights (#591).
         let engram = crate::model::deepseek41::engram::lookup_table(&gguf, &hp_file);
@@ -5690,7 +5859,7 @@ impl LmEngine {
         if mtp && !head_on_peer && !model.has_mtp() {
             // The head's GGUF, else a safetensors checkpoint's own head (`mtp.*`), as shipped.
             let head = match cfg.spec.draft.as_ref() {
-                Some(path) => GgufFile::open(path)?,
+                Some(path) => open_mtp_draft(path, &cfg, &model.hp)?,
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
@@ -6175,10 +6344,9 @@ impl LmEngine {
         let stage_ring_bytes = |layers: &std::ops::Range<usize>| ring_bytes_with(layers, ring);
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
-        // the stage keeps fewer, down to one; smaller steps keep three as before.
-        let lean_ok = mode != ExpertMode::Cache
-            && cfg.tp_pair.is_none()
-            && cfg.kv_host_tokens.is_none_or(|t| t == 0);
+        // the stage keeps fewer, down to one; smaller steps keep three as before. With the
+        // expert cache too (#1404, [`lean_allowed`]).
+        let lean_ok = lean_allowed(cfg.tp_pair.is_some(), cfg.kv_host_tokens);
         let pool_need = cfg
             .kv_cache_tokens
             .map_or(ctx_blocks, |t| t.div_ceil(KV_BLOCK));
@@ -6187,11 +6355,17 @@ impl LmEngine {
         // the default steps, as without the big steps, instead of refusing the load. A pool
         // that fits keeps the big step. Smaller steps on the grid were tried: 12,288 with one
         // kept graph left the same output but cost 5% at 32K (graph builds no longer hidden).
+        // With the expert cache already where three kept graphs do not fit ([`big_step_graphs`]).
         let mut back_to_small = false;
         if let Some((small, _)) = small_steps
             && ring.is_none()
             && lean_ok
-            && fit_with(ring, false, charged(1)).is_some_and(|f| f.0 < pool_need)
+            && fit_with(
+                ring,
+                false,
+                charged(big_step_graphs(mode == ExpertMode::Cache)),
+            )
+            .is_some_and(|f| f.0 < pool_need)
         {
             step_tokens.set(small);
             back_to_small = true;
@@ -6247,8 +6421,10 @@ impl LmEngine {
                 max_batch_tokens = cfg.max_batch_tokens,
                 big_step = big,
                 kv_tokens = pool_need * KV_BLOCK,
-                "prompt steps: the default steps, the KV pool does not fit beside one kept \
-                 prompt graph's buffer at the big step"
+                kept_graphs = big_step_graphs(mode == ExpertMode::Cache),
+                "prompt steps: the default steps, the KV pool does not fit beside the big \
+                 step's kept prompt graphs' buffers (kept_graphs of them; three with the \
+                 expert cache)"
             );
         }
         if prompt_graphs < PROMPT_GRAPHS {
@@ -7565,6 +7741,7 @@ impl LmEngine {
         let (submit, rx) = std::sync::mpsc::channel();
         let warming = Arc::new(AtomicBool::new(false));
         let expert_stats = exec.experts_mut().map(|experts| experts.stats());
+        let board = Arc::new(super::slot_board::SlotBoard::new(max_seqs.max(1)));
         let stats = Arc::new(Mutex::new(EngineStats {
             rooflines: bandwidth::stage_rooflines(&layout),
             // Lazily backed slots (#1131): what the pool hands out at once.
@@ -7810,6 +7987,9 @@ impl LmEngine {
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
+            board: board.clone(),
+            board_sig: [usize::MAX; 5],
+            board_at: Instant::now(),
             // A block drafter's new sequences start from its recent chains (#1373,
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
@@ -7902,6 +8082,7 @@ impl LmEngine {
             queued: Arc::new(AtomicUsize::new(0)),
             live,
             stats,
+            board,
             submit: Some(submit),
             worker: Some(worker),
             load_report,
@@ -8150,6 +8331,7 @@ impl LmEngine {
                 cancel: p.cancel,
                 sched: p.sched,
                 queued_at: Instant::now(),
+                request: crate::dashboard::hub::current_request(),
                 _queued: queued,
             })
             .map_err(|_| {
@@ -8231,6 +8413,10 @@ impl Engine for LmEngine {
         self.stats.lock().map(|s| *s).unwrap_or_default()
     }
 
+    fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {
+        vec![self.board.read(Instant::now())]
+    }
+
     fn set_warming(&self, on: bool) {
         self.warming.store(on, Ordering::Release);
     }
@@ -8295,6 +8481,11 @@ struct Worker {
     /// blocks beyond these, so a running sequence never runs out.
     reserved: usize,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view ([`Self::publish_slots`]), what its sequences were at the
+    /// last publish, and when.
+    board: Arc<super::slot_board::SlotBoard>,
+    board_sig: [usize; 5],
+    board_at: Instant,
     drafting: Drafting,
     /// Max drafts per sequence and step (0: speculation off).
     spec_k: usize,
@@ -8434,6 +8625,10 @@ struct Warm {
     /// Its last prompt's length (`tokens` goes on with the reply).
     prompt: usize,
     stamp: u64,
+    /// The sequence's [`SeqId`] and request number, and when it finished (the slots view).
+    seq: SeqId,
+    request: u64,
+    finished: Instant,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -8498,6 +8693,8 @@ struct Seq<'t> {
     stashed: Vec<take_in_later::StashedTakeIn>,
     /// A step took a chunk of its prompt ([`grid::first_take`]).
     stepped: bool,
+    /// The server's request number (`Job::request`).
+    request: u64,
 }
 
 impl Seq<'_> {
@@ -8610,6 +8807,8 @@ impl Worker {
         // Every block is free before the first request.
         self.kv_use.total = self.pool.free_blocks();
         loop {
+            // The dashboard's slots view, before a step or idling (#1406).
+            self.publish_slots(&prefilling, &decoding, &pipe);
             // The cache gets its VRAM back once no prompt is being read (before idling too).
             // `--kv-vmm-keep`: while the KV pools' tail holds some of the cache's VRAM, all but
             // that much (`restore_cache`).
@@ -8967,6 +9166,7 @@ impl Worker {
             take_in: None,
             stashed: Vec::new(),
             stepped: false,
+            request: job.request,
             prompt: job.prompt,
             media: job.media,
         };
@@ -9229,6 +9429,77 @@ impl Worker {
         }
     }
 
+    /// Writes the dashboard's slots view ([`super::slot_board`]) when the sequences changed
+    /// (one admitted, finished, moved to decoding or evicted), and while a dashboard is attached
+    /// every [`super::slot_board::REFRESH`] for the token counts. Otherwise a compare of a few
+    /// counters.
+    fn publish_slots(
+        &mut self,
+        prefilling: &[Seq<'_>],
+        decoding: &[Seq<'_>],
+        pipe: &pipe::Pipe<'_>,
+    ) {
+        use super::slot_board::{Entry, REFRESH, SlotState};
+        let sig = [
+            self.next_id as usize,
+            self.warm_stamp as usize,
+            self.warm.len(),
+            prefilling.len(),
+            decoding.len() + pipe.len(),
+        ];
+        if sig == self.board_sig
+            && !(crate::dashboard::hub::wanted() && self.board_at.elapsed() >= REFRESH)
+        {
+            return;
+        }
+        self.board_sig = sig;
+        self.board_at = Instant::now();
+        let rings = self.exec.kv_ring().is_some();
+        let slots = self.pool.slot_blocks() > 0;
+        let place = |ring: usize, kv_slot: u32| {
+            if slots {
+                Some(kv_slot)
+            } else if rings {
+                Some(ring as u32)
+            } else {
+                None
+            }
+        };
+        let running = |seq: &Seq<'_>, state| Entry {
+            key: seq.id + 1,
+            fixed: place(seq.ring, seq.kv_slot),
+            state,
+            request: seq.request,
+            context: seq.n_past as u32,
+            prompt: seq.prompt.len() as u32,
+            generated: seq.active.generated,
+            ring: rings.then_some(seq.ring as u32),
+            kv_slot: slots.then_some(seq.kv_slot),
+            finished: None,
+        };
+        let mut entries: Vec<Entry> = Vec::with_capacity(self.max_seqs);
+        entries.extend(prefilling.iter().map(|q| running(q, SlotState::Prefill)));
+        entries.extend(
+            decoding
+                .iter()
+                .chain(pipe.seqs())
+                .map(|q| running(q, SlotState::Decode)),
+        );
+        entries.extend(self.warm.iter().map(|w| Entry {
+            key: w.seq + 1,
+            fixed: place(w.ring, w.kv_slot),
+            state: SlotState::Warm,
+            request: w.request,
+            context: w.tokens.len() as u32,
+            prompt: w.prompt as u32,
+            generated: w.tokens.len().saturating_sub(w.prompt) as u32,
+            ring: rings.then_some(w.ring as u32),
+            kv_slot: slots.then_some(w.kv_slot),
+            finished: Some(w.finished),
+        }));
+        self.board.publish(&entries);
+    }
+
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
     /// again. False when there is none.
     fn evict_warm(&mut self) -> bool {
@@ -9427,6 +9698,9 @@ impl Worker {
                 written: seq.n_past + self.spec_k + 1,
                 prompt: seq.prompt.len().min(n),
                 stamp: self.warm_stamp,
+                seq: seq.id,
+                request: seq.request,
+                finished: Instant::now(),
             });
         } else {
             table.release(&mut self.pool);
