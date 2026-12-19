@@ -47,18 +47,23 @@ fn request_for(model: &str, words: usize, max_tokens: u32) -> GenerateRequest {
 /// Runs a prompt of about `tokens` tokens through `engine` and waits for it to finish. Returns
 /// the prompt's token count.
 pub(super) async fn run(engine: &dyn Engine, tokens: usize) -> anyhow::Result<u32> {
+    run_for(engine, tokens, 1).await
+}
+
+/// [`run`], generating `max_tokens` greedy tokens after the prompt.
+async fn run_for(engine: &dyn Engine, tokens: usize, max_tokens: u32) -> anyhow::Result<u32> {
     let model = engine
         .models()
         .first()
         .map(|m| m.id.clone())
         .context("the engine serves no model")?;
     // Most tokenizers make one token of each repeated word; scale once if not.
-    let mut req = request(&model, tokens);
+    let mut req = request_for(&model, tokens, max_tokens);
     if let Ok(n) = engine.count_tokens(&req)
         && n > 0
         && n as usize != tokens
     {
-        req = request(&model, (tokens * tokens / n as usize).max(1));
+        req = request_for(&model, (tokens * tokens / n as usize).max(1), max_tokens);
     }
     let started = Instant::now();
     let mut stream = engine.generate(req)?;
@@ -159,7 +164,8 @@ pub(super) async fn long(engine: &dyn Engine, min_tokens: usize) {
     if n == 0 {
         return;
     }
-    if let Err(e) = run(engine, n).await {
+    // A few decode (and MTP) steps at that depth too: their buffers grow with the context.
+    if let Err(e) = run_for(engine, n, USER_TOKENS).await {
         tracing::warn!(tokens = n, "warmup long prompt skipped: {e:#}");
     }
 }
