@@ -32,7 +32,7 @@ mod tests;
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Bytes of a Q4_0 block: an F16 scale, 16 bytes of nibbles.
-const Q4_0_BYTES: usize = 18;
+pub(super) const Q4_0_BYTES: usize = 18;
 
 /// Values per Q4_0 / Q8_1 block.
 const QK: i64 = 32;
@@ -40,7 +40,7 @@ const QK: i64 = 32;
 /// ggml's mmvq Q4_0 blocks per warp and K step (`vdr * warp_size / qi` = 2 * 32 / 4): with
 /// fewer blocks per row than its CTA's warps take in one step, ggml runs one column on its
 /// small-K variant, which the kernel does not have.
-const BLOCKS_PER_WARP_STEP: i64 = 16;
+pub(super) const Q4_0_BLOCKS_PER_WARP_STEP: i64 = 16;
 
 /// Most values a run's input may hold over its columns: a Q8_1 slot's blocks (8 columns of
 /// 16,384 values, `META_SLOT_BLOCKS` in the kernels).
@@ -127,7 +127,7 @@ pub fn fits(m: &MvNode) -> bool {
         && xnb[1].is_multiple_of(4)
         && k * n <= MAX_VALUES
         && rows % super::ggml_rows_per_block(n) == 0
-        && (n > 1 || k / QK >= super::ggml_warps(1) * BLOCKS_PER_WARP_STEP)
+        && (n > 1 || k / QK >= super::ggml_warps(1) * Q4_0_BLOCKS_PER_WARP_STEP)
         && dt == types::F32
         && dne == [rows, n, 1, 1]
         && dnb[0] == 4
