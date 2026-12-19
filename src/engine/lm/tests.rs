@@ -1064,7 +1064,8 @@ fn placement_budgets_the_named_mtp_head() {
         t("blk.40.ffn_down_exps.weight", 30),
         t("output.weight", 100),
     ];
-    // A bigger head (a BF16 head-only checkpoint) and its shared tensors, which do not count.
+    // A bigger head (a BF16 head-only checkpoint). A head GGUF's own `output.weight` loads
+    // beside the model's (`Model::load_mtp` loads every tensor of the file), so it counts too.
     let head = vec![
         t("blk.40.nextn.eh_proj.weight", 200),
         t("blk.40.ffn_down_exps.weight", 1000),
@@ -1072,11 +1073,13 @@ fn placement_budgets_the_named_mtp_head() {
     ];
     let total = |v: &[crate::gguf::TensorInfo]| v.iter().map(|t| t.size).sum::<u64>();
     let planned = with_named_mtp_head(model.clone(), Some(head.clone()), "qwen4exp", 40);
-    assert_eq!(total(&planned), 100 + 10 + 100 + 200 + 1000);
-    assert_eq!(
-        planned.iter().filter(|t| t.name == "output.weight").count(),
-        1
-    );
+    assert_eq!(total(&planned), 100 + 10 + 100 + 200 + 1000 + 100);
+    // The model's own head layer is gone, every tensor of the named one is in.
+    let n = |name: &str| planned.iter().filter(|t| t.name == name).count();
+    assert_eq!(n("output.weight"), 2);
+    assert_eq!(n("blk.40.nextn.eh_proj.weight"), 1);
+    assert_eq!(n("blk.40.ffn_down_exps.weight"), 1);
+    assert_eq!(n("blk.39.ffn_down_exps.weight"), 1);
     // No named head, or another architecture: the model's tensors as they are.
     assert_eq!(
         with_named_mtp_head(model.clone(), None, "qwen4exp", 40),

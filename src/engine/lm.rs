@@ -957,9 +957,11 @@ pub(crate) fn replaced_mtp_tensors<'a>(
 }
 
 /// The tensors a load places (#1394): the model's `tensors`, with the head `--spec-draft`
-/// names (`head`, its tensors) in place of the model's own MTP layer, so placement and the
-/// fit checks budget the head that loads. Only for qwen4exp, as [`replaced_mtp_tensors`]; with
-/// `head` `None`, `tensors` as they are.
+/// names (`head`, every tensor [`Model::load_mtp`] loads from it, shared ones such as an
+/// `output.weight` included) in place of the model's own MTP layer, which the load skips
+/// ([`replaced_mtp_tensors`]). Only for qwen4exp; with `head` `None`, `tensors` as they are.
+///
+/// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
 pub(crate) fn with_named_mtp_head(
     tensors: Vec<crate::gguf::TensorInfo>,
     head: Option<Vec<crate::gguf::TensorInfo>>,
@@ -969,35 +971,33 @@ pub(crate) fn with_named_mtp_head(
     let Some(head) = head.filter(|_| arch == "qwen4exp") else {
         return tensors;
     };
-    let head_layer = |n: &str| {
-        n.strip_prefix("blk.")
-            .and_then(|r| r.split('.').next())
-            .and_then(|l| l.parse::<usize>().ok())
-            .is_some_and(|l| l >= n_layer)
-    };
-    // The head file's own blocks only: it shares the target's embeddings and output head.
+    let skipped =
+        replaced_mtp_tensors(tensors.iter().map(|t| t.name.as_str()), arch, n_layer, true);
     tensors
         .into_iter()
-        .filter(|t| !head_layer(&t.name))
-        .chain(head.into_iter().filter(|t| head_layer(&t.name)))
+        .filter(|t| !skipped.contains(&t.name))
+        .chain(head)
         .collect()
 }
 
-/// [`with_named_mtp_head`] for a load: the named head's tensors read from `--spec-draft`
-/// when `--spec mtp` drafts with it on a qwen4exp model.
+/// [`with_named_mtp_head`] for a load: when `--spec mtp` drafts with a `--spec-draft` head on
+/// a qwen4exp model and this machine loads it (`loads_head`: not rank 0 of a node split, whose
+/// head runs on rank 1, so only that rank reads the file), the head as it loads, this rank's
+/// share of it under tensor parallelism over machines ([`tp_node::mtp_share`]).
 pub(crate) fn planned_tensors(
     cfg: &LmConfig,
     gguf: &GgufFile,
-    arch: &str,
-    n_layer: usize,
+    hp: &crate::model::core::Hparams,
+    loads_head: bool,
 ) -> Result<Vec<crate::gguf::TensorInfo>, LoadError> {
+    let arch = hp.arch.name();
     let head = match &cfg.spec.draft {
-        Some(path) if drafts_with_mtp_head(&cfg.spec) && arch == "qwen4exp" => {
-            Some(open_mtp_draft(path, cfg)?.tensors())
+        Some(path) if loads_head && drafts_with_mtp_head(&cfg.spec) && arch == "qwen4exp" => {
+            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg)?, hp)?.tensors())
         }
         _ => None,
     };
-    Ok(with_named_mtp_head(gguf.tensors(), head, arch, n_layer))
+    Ok(with_named_mtp_head(gguf.tensors(), head, arch, hp.n_layer))
 }
 
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache

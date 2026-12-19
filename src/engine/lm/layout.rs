@@ -221,7 +221,7 @@ impl Layout {
             }
         };
         let n_stages = devs.len();
-        let tensors = super::planned_tensors(cfg, gguf, hp.arch.name(), hp.n_layer)?;
+        let model_tensors = gguf.tensors();
         // Over two machines: this one's share of the layers, and its tensors only (the MTP
         // head's on rank 1, when it drafts).
         let node = match &cfg.node {
@@ -231,7 +231,7 @@ impl Layout {
                 Some(super::node::Share::plan(
                     n,
                     &hp,
-                    &tensors,
+                    &model_tensors,
                     free,
                     n_stages,
                     cfg.compute_headroom.saturating_add(
@@ -244,6 +244,15 @@ impl Layout {
                 )?)
             }
             None => None,
+        };
+        // The tensors this machine places: a `--spec-draft` head in place of the model's own
+        // (#1394), read only where it loads. A node split's share above comes from the model's
+        // own tensors, which both ranks have, so they pick the same split.
+        let loads_head = node.as_ref().is_none_or(|s| !s.head_on_peer());
+        let tensors = if loads_head && cfg.spec.draft.is_some() {
+            super::planned_tensors(cfg, gguf, &hp, loads_head)?
+        } else {
+            model_tensors
         };
         let owned = |t: &TensorInfo| node.as_ref().is_none_or(|s| s.owns(&t.name, hp.n_layer));
         let span = node.as_ref().map_or(0..hp.n_layer, |s| s.layers.clone());
