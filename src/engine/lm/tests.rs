@@ -1045,6 +1045,49 @@ fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
     assert!(replaced_mtp_tensors(names, "glm5-next", 40, true).is_empty());
 }
 
+/// Placement budgets the head `--spec-draft` names, not the model's own (#1394): the model's
+/// MTP layer leaves the planned tensors and the named head's blocks join them.
+#[test]
+fn placement_budgets_the_named_mtp_head() {
+    let t = |name: &str, size: u64| crate::gguf::TensorInfo {
+        name: name.into(),
+        ggml_type: crate::ggml::types::F32,
+        shape: vec![size / 4],
+        file_index: 0,
+        offset: 0,
+        size,
+    };
+    let model = vec![
+        t("token_embd.weight", 100),
+        t("blk.39.ffn_down_exps.weight", 10),
+        t("blk.40.nextn.eh_proj.weight", 20),
+        t("blk.40.ffn_down_exps.weight", 30),
+        t("output.weight", 100),
+    ];
+    // A bigger head (a BF16 head-only checkpoint) and its shared tensors, which do not count.
+    let head = vec![
+        t("blk.40.nextn.eh_proj.weight", 200),
+        t("blk.40.ffn_down_exps.weight", 1000),
+        t("output.weight", 100),
+    ];
+    let total = |v: &[crate::gguf::TensorInfo]| v.iter().map(|t| t.size).sum::<u64>();
+    let planned = with_named_mtp_head(model.clone(), Some(head.clone()), "qwen4exp", 40);
+    assert_eq!(total(&planned), 100 + 10 + 100 + 200 + 1000);
+    assert_eq!(
+        planned.iter().filter(|t| t.name == "output.weight").count(),
+        1
+    );
+    // No named head, or another architecture: the model's tensors as they are.
+    assert_eq!(
+        with_named_mtp_head(model.clone(), None, "qwen4exp", 40),
+        model
+    );
+    assert_eq!(
+        with_named_mtp_head(model.clone(), Some(head), "glm5-next", 40),
+        model
+    );
+}
+
 /// `--spec mtp` without `--spec-k` drafts with the MTP head: `k` is still 0 when the load
 /// decides which tensors to skip, before it gets its default.
 #[test]

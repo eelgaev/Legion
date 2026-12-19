@@ -221,7 +221,7 @@ impl Layout {
             }
         };
         let n_stages = devs.len();
-        let tensors = gguf.tensors();
+        let tensors = super::planned_tensors(cfg, gguf, hp.arch.name(), hp.n_layer)?;
         // Over two machines: this one's share of the layers, and its tensors only (the MTP
         // head's on rank 1, when it drafts).
         let node = match &cfg.node {

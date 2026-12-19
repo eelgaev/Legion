@@ -957,6 +957,50 @@ pub(crate) fn replaced_mtp_tensors<'a>(
         .collect()
 }
 
+/// The tensors a load places (#1394): the model's `tensors`, with the head `--spec-draft`
+/// names (`head`, its tensors) in place of the model's own MTP layer, so placement and the
+/// fit checks budget the head that loads. Only for qwen4exp, as [`replaced_mtp_tensors`]; with
+/// `head` `None`, `tensors` as they are.
+pub(crate) fn with_named_mtp_head(
+    tensors: Vec<crate::gguf::TensorInfo>,
+    head: Option<Vec<crate::gguf::TensorInfo>>,
+    arch: &str,
+    n_layer: usize,
+) -> Vec<crate::gguf::TensorInfo> {
+    let Some(head) = head.filter(|_| arch == "qwen4exp") else {
+        return tensors;
+    };
+    let head_layer = |n: &str| {
+        n.strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse::<usize>().ok())
+            .is_some_and(|l| l >= n_layer)
+    };
+    // The head file's own blocks only: it shares the target's embeddings and output head.
+    tensors
+        .into_iter()
+        .filter(|t| !head_layer(&t.name))
+        .chain(head.into_iter().filter(|t| head_layer(&t.name)))
+        .collect()
+}
+
+/// [`with_named_mtp_head`] for a load: the named head's tensors read from `--spec-draft`
+/// when `--spec mtp` drafts with it on a qwen4exp model.
+pub(crate) fn planned_tensors(
+    cfg: &LmConfig,
+    gguf: &GgufFile,
+    arch: &str,
+    n_layer: usize,
+) -> Result<Vec<crate::gguf::TensorInfo>, LoadError> {
+    let head = match &cfg.spec.draft {
+        Some(path) if drafts_with_mtp_head(&cfg.spec) && arch == "qwen4exp" => {
+            Some(open_mtp_draft(path, cfg)?.tensors())
+        }
+        _ => None,
+    };
+    Ok(with_named_mtp_head(gguf.tensors(), head, arch, n_layer))
+}
+
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache
 /// (`cache`, which takes the VRAM they would) on discrete GPUs, for a model with recurrent state
 /// and saved slots, without tensor parallelism, unless `--prefix-states-vram` (`vram`).
