@@ -41,6 +41,18 @@ One Spark, 2026-12-19, 1 user unless noted (tok/s):
 Prefill is the same (8K: 3,184 / 3,191 tok/s). At a fixed width (`--spec-fixed --spec-k 3 --spec-p-min 0`) the
 text is the same with either head.
 
+A smaller copy of the head: `legion st mtp-nvfp4 Qwen4-35B-A3B-MTP-1207 OUT_DIR` writes it with only the routed
+experts in NVFP4 (as RadixArk's NVFP4 checkpoint keeps the trunk's; everything else stays BF16), 0.56 GB instead of
+1.72, and the load reports 26.01 GiB of weights instead of 27.09. Give `--spec-draft OUT_DIR`. One Spark,
+2026-12-19, two servers each, with the four flags above:
+
+| `--spec-draft` | count / json | lru / ipv4 | cache / story | 3 chats | 4 users | 16 users |
+|--|--|--|--|--|--:|--:|
+| the BF16 head | 187.4 / 133.4 | 101.2 / 129.3 | 82.5 / 66.1 | 83.2 / 108.7 / 92.2 | 140.2 | 259.3 |
+| its NVFP4 copy | 190.5 / 129.6 | 100.3 / 128.9 | 83.6 / 71.1 | 81.7 / 109.6 / 87.3 | 143.5 | 266.1 |
+
+At the fixed width the text is the same with either (all 9 replies checked).
+
 ### Images
 
 Add the vision projector from the same Hugging Face repo:
