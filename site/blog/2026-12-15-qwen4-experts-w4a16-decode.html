@@ -47,7 +47,7 @@
       <p class="post-meta">2026-12-15 · <a href="./">all posts</a></p>
       <h1>Qwen4-35B-A3B NVFP4: decode experts at 2-8 users on BF16 activations (opt-in)</h1>
       <p class="lede">With 2-8 users decoding (or a short MTP verify step), Legion runs an NVFP4 model's routed
-      experts on ggml's MMVQ, which quantizes the activations to Q8_1 first. Prefill and steps of 9+ tokens already
+      experts on ggml's MMVQ, which quantizes the activations to Q8_1 first. Steps of 9+ tokens, prefill steps included, already
       use Legion's grouped W4A16 kernels (BF16 activations). <code>--nvfp4-mm experts</code> now sends the 2-8-token
       expert steps to those W4A16 kernels too. On one DGX Spark with Qwen4-35B-A3B NVFP4 the output gets measurably
       closer to the BF16-activation reference, and decode speed doesn't change. The default stays as it was.</p>
@@ -80,8 +80,8 @@
           <div class="bar-row">
             <div class="lab">KL<small>all docs</small></div>
             <div class="track">
-              <div class="b"><i style="width:100%"></i><span>0.0148</span></div>
-              <div class="b after"><i style="width:83%"></i><span>0.0123 (-16%)</span></div>
+              <div class="b"><i style="width:47%"></i><span>0.0148</span></div>
+              <div class="b after"><i style="width:39%"></i><span>0.0123 (-16%)</span></div>
             </div>
           </div>
           <div class="bar-row">

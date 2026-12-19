@@ -154,7 +154,18 @@ pub fn run(args: Nvfp4MvBenchArgs) -> anyhow::Result<()> {
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let defaults = Config::default();
     let routing = match &args.routing {
-        Some(p) => bench::recorded_routings(&std::fs::read(p)?, args.routing_layers, args.used),
+        Some(p) => {
+            let r = bench::recorded_routings(&std::fs::read(p)?, args.routing_layers, args.used);
+            // No records of --used ids below --routing-layers: say so, not random routing.
+            anyhow::ensure!(
+                !r.is_empty(),
+                "--routing {}: no records of {} experts a token below layer {}",
+                p.display(),
+                args.used,
+                args.routing_layers
+            );
+            r
+        }
         None => Vec::new(),
     };
     let cfg = Config {

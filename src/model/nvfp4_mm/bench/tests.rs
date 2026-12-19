@@ -108,3 +108,53 @@ fn routing_tiles_count_each_experts_own_tiles() {
     assert_eq!(routing_tiles(&ids, 16), 3);
     assert_eq!(routing_tiles(&[], 8), 0);
 }
+
+/// `run` refuses shapes and routings its tensors and plans cannot take, before allocating.
+#[test]
+fn config_checks() {
+    let ok = Config {
+        k: 2048,
+        m: 512,
+        n_expert: 8,
+        n_used: 8,
+        routing: vec![vec![0, 7]],
+        ..Config::default()
+    };
+    assert!(check_config(&ok).is_ok());
+    assert!(
+        check_config(&Config {
+            k: 65,
+            ..ok.clone()
+        })
+        .is_err()
+    );
+    assert!(check_config(&Config { m: 0, ..ok.clone() }).is_err());
+    assert!(
+        check_config(&Config {
+            n_used: 9,
+            ..ok.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        check_config(&Config {
+            n_used: 0,
+            ..ok.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        check_config(&Config {
+            routing: vec![vec![8]],
+            ..ok.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        check_config(&Config {
+            routing: vec![vec![-1]],
+            ..ok
+        })
+        .is_err()
+    );
+}

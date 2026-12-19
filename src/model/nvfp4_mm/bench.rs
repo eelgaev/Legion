@@ -362,9 +362,39 @@ pub fn picked_variants(only: &[String]) -> Vec<usize> {
         .collect()
 }
 
+/// Why [`run`] cannot take `cfg`'s shape and routings: `k` and `m` positive multiples of 64 (an
+/// NVFP4 block; the down weight is `[m, k]`), 1 to `n_expert` experts a token, and every
+/// recorded id one of the `n_expert` experts.
+pub fn check_config(cfg: &Config) -> Result<(), String> {
+    for (name, v) in [("k", cfg.k), ("m", cfg.m)] {
+        if v == 0 || v % 64 != 0 {
+            return Err(format!("--{name} {v}: a positive multiple of 64"));
+        }
+    }
+    if cfg.n_used == 0 || cfg.n_used > cfg.n_expert {
+        return Err(format!(
+            "--used {}: 1 to --experts ({}) experts a token",
+            cfg.n_used, cfg.n_expert
+        ));
+    }
+    if let Some(&id) = cfg
+        .routing
+        .iter()
+        .flatten()
+        .find(|&&id| id < 0 || id as usize >= cfg.n_expert)
+    {
+        return Err(format!(
+            "the recorded routing names expert {id}, past --experts {}",
+            cfg.n_expert
+        ));
+    }
+    Ok(())
+}
+
 /// Every variant at every step size and pool of `cfg` on `gpu`; the variants take turns within
 /// a round, the best round counts. The kernel choice is back at its default afterwards.
 pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
+    check_config(cfg)?;
     let (k, m, n_expert) = (cfg.k, cfg.m, cfg.n_expert);
     let blocks = |k: usize, m: usize| k / 64 * 36 * m;
     let copies = cfg.copies.max(1);
