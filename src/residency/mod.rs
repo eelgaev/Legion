@@ -272,10 +272,10 @@ pub struct ResidencyConfig {
     /// engine set a smaller reserve for the cache than the prompt's passes were sized with
     /// (the host expert tier's machine, #37). `None`: the reserve.
     pub lend_reserve: Option<u64>,
-    /// `--expert-cache-refit` (#1194): after the startup warmup (which then also runs a full
-    /// batch of users and a long prompt), the cache is built again at what each GPU's free
-    /// VRAM, measured then, leaves beside the step compute buffers, in place of
-    /// [`Self::cache_reserve`].
+    /// The refit (#1194, `legion serve`): after the startup warmup (which then also runs a
+    /// long prompt and a batch of users), a plain layer split's cache on discrete GPUs is built
+    /// again at what each GPU's free VRAM, measured then, leaves beside the step compute
+    /// buffers and one prompt step, in place of [`Self::cache_reserve`].
     pub refit: bool,
     /// The cache also takes the VRAM the measured prompt steps' compute buffers would keep
     /// free, on GPUs whose step buffers can spill into host memory (unified memory); a prompt

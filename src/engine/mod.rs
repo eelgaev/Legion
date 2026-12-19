@@ -439,4 +439,15 @@ pub trait Engine: Send + Sync + 'static {
     /// that learns from what its requests route to may leave the warmup's synthetic prompts
     /// out; the others ignore it.
     fn set_warming(&self, _on: bool) {}
+
+    /// Whether the engine builds its expert cache again at the VRAM measured after the server's
+    /// full startup warmup (#1194): the warmup then also runs a long prompt and a batch of
+    /// users ([`Self::refit_after_warmup`]).
+    fn refits_cache(&self) -> bool {
+        false
+    }
+
+    /// That full warmup ran: the engine builds its expert cache again once the warmup is over
+    /// ([`Self::set_warming`] off). Without this call the cache stays as loaded.
+    fn refit_after_warmup(&self) {}
 }

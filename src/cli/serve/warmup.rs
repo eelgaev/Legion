@@ -155,7 +155,7 @@ pub(super) fn long_tokens(min_tokens: usize, context: Option<u32>) -> usize {
     }
 }
 
-/// `--expert-cache-refit` (#1194): one long prompt ([`long_tokens`]), which lends the expert
+/// The expert cache's refit (#1194): one long prompt ([`long_tokens`]), which lends the expert
 /// cache and takes it back, as the first long prompt after start would. A failure only logs a
 /// warning.
 pub(super) async fn long(engine: &dyn Engine, min_tokens: usize) {
@@ -170,7 +170,7 @@ pub(super) async fn long(engine: &dyn Engine, min_tokens: usize) {
     }
 }
 
-/// `--expert-cache-refit` (#1194): `n` users at once, each a short prompt and [`USER_TOKENS`]
+/// The expert cache's refit (#1194): `n` users at once, each a short prompt and [`USER_TOKENS`]
 /// greedy tokens, so the full batch's decode (and verify) steps run before the server takes
 /// requests. A failure only logs a warning. Returns how many finished.
 pub(super) async fn users(engine: &dyn Engine, n: usize) -> usize {
@@ -215,7 +215,7 @@ pub(super) fn staggered_tokens(i: usize, n: usize) -> u32 {
     USER_TOKENS + 3 * n.saturating_sub(i) as u32
 }
 
-/// `--expert-cache-refit` (#1194): `n` users arriving one by one, each once the one before it
+/// The expert cache's refit (#1194): `n` users arriving one by one, each once the one before it
 /// has its first output, so the decode (and verify) steps of every batch size from 1 to `n`
 /// run, beside the prompt step of the user arriving, before the server takes requests (a
 /// burst of [`users`] runs only the full batch). A failure only logs a warning. Returns how
