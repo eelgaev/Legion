@@ -23,16 +23,16 @@ legion serve \
   --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on
 ```
 
-Without drafting: the same without the last three lines (and the `\` after `--prefix-cache-states 0`).
+Without drafting: skip the download and drop the last three lines (and the `\` after `--prefix-cache-states 0`).
 
 This file (made 2026-12-05) carries Qwen's first MTP head, whose drafts fall off after the third. Qwen's
 2026-12-07 update keeps going, so the command takes it with `--spec-draft` from a head-only checkpoint
 (`eelgaev/Qwen4-35B-A3B-MTP-1207`, the downloaded snapshot); a current RadixArk or Qwen snapshot or a Basalt pack
 works too, and the file's own MTP layer is then not loaded. The four drafting flags are opt-in (see the
 [NVFP4 page](qwen4-35b-a3b-nvfp4-1x.md#what-each-flag-does)). With the file's own head, drop `--spec-draft` and the
-flags and end the command at `--spec mtp` (no trailing `\`).
+flags, skip the download and end the command at `--spec mtp` (no trailing `\`).
 
-One Spark, 2026-12-19, 1 user unless noted (tok/s):
+Head-to-head of the two heads (one Spark, 2026-12-19, the #1394 drafting study's harness: 256 tokens per prompt, median of 1-3 servers, so the cells differ a little from the README-suite table below), 1 user unless noted (tok/s):
 
 | | count / json | lru / ipv4 | cache / story | 3 chats | 4 / 16 users |
 |--|--|--|--|--|--|
