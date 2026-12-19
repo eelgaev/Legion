@@ -1815,9 +1815,9 @@ struct EngineArgs {
     /// the MTP head is a GGUF of its own; without it, `--spec mtp` on a Qwen3.8-Flash-Next
     /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped). A Basalt
     /// pack holds its own DFlash 2 drafter: with the pack as `--model`, `--spec dflash` reads it.
-    /// For `--spec mtp` on a Qwen4-35B-A3B model it may also be a Basalt pack or a safetensors
-    /// checkpoint directory: that MTP head drafts in place of the model's own (the pack's head
-    /// is a newer revision that keeps its drafts deeper than the RadixArk NVFP4 or GGUF one).
+    /// For `--spec mtp` on a Qwen4-35B-A3B model it may also be a safetensors checkpoint
+    /// directory (a head-only one too) or a Basalt pack: that MTP head drafts in place of the
+    /// model's own (e.g. Qwen's 2026-12-07 MTP update for a GGUF made before it).
     #[arg(long)]
     spec_draft: Option<PathBuf>,
     #[command(flatten)]

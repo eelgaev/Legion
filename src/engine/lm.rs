@@ -800,11 +800,10 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
 }
 
 /// The MTP head `--spec-draft` names for `--spec mtp`: a head GGUF of its own, a Basalt pack's
-/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head. The pack's and the checkpoint's
-/// heads share the target's embeddings and output head, so a newer head revision can draft for
-/// a target shipped with an older one (the RadixArk NVFP4 and AtomicChat GGUF heads of
-/// Qwen4-35B-A3B lose their chain past the third draft; the Basalt pack's, from Qwen's BF16
-/// checkpoint, keeps it).
+/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head (a whole checkpoint or a
+/// head-only one). These heads share the target's embeddings and output head, so one head can
+/// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
+/// made before it, whose first head loses its chain past the third draft.
 pub(crate) fn open_mtp_draft(
     path: &std::path::Path,
     cfg: &LmConfig,

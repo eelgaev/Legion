@@ -48,30 +48,27 @@ names), and the drafts' probabilities are over the list's tokens, so the drafted
 reply checked. Adding `--spec-draft-vocab 32768` or `65536` (the list plus the vocabulary's first tokens) measured
 the same.
 
-Opt-in: a newer MTP head. This checkpoint's `mtp.*` head (and the GGUF's) is an older revision whose drafts fall
-off after the third; the one in Basalt's pack of this model (`Qwen4-35B-A3B-NVFP4.basalt`, see "Basalt's pack"
-below; Basalt, github.com/jesdga95/basalt, MIT) comes from Qwen's BF16 checkpoint and keeps going. Point
-`--spec-draft` at the pack and its head drafts instead (the checkpoint stays the model; only the pack's MTP layer is
-read; the load reports 25.8 GiB of weights instead of 22.5):
+The MTP head: Qwen updated it on 2026-12-07 (RadixArk synced it the same day); the first head's drafts fall off
+after the third, the updated one keeps going. Current snapshots carry it; re-download if yours predates it. An older
+snapshot can also take the updated head from another file with `--spec-draft` (a current RadixArk or Qwen
+snapshot, the head-only `eelgaev/Qwen4-35B-A3B-MTP-1207`, or a Basalt pack). With it, the four MTP flags above pay:
 
 ```sh
   --spec mtp \
-  --spec-draft Qwen4-35B-A3B-NVFP4.basalt \
   --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on
 ```
 
-One Spark, 2026-12-19, one server each, 1 user (tok/s):
+One Spark, 2026-12-19, 1 user unless noted (tok/s, median of 1-3 servers):
 
-| | count / json | lru / ipv4 | cache / story | 3 chats | 4 users | 16 users |
-|--|--|--|--|--|--:|--:|
-| `--spec mtp` | 93.1 / 76.2 | 72.5 / 76.6 | 60.2 / 50.3 | 58.1 / 69.9 / 71.9 | 149.4 | 315.0 |
-| + the four flags | 94.6 / 77.2 | 76.6 / 87.1 | 66.9 / 56.2 | 67.3 / 79.5 / 66.9 | 152.0 | 316.5 |
-| + the pack's head | 125.0 / 112.8 | 91.9 / 97.8 | 58.3 / 51.2 | 62.4 / 90.4 / 77.9 | 145.2 | 325.4 |
-| + the pack's head and the four flags | **210.6 / 126.7** | **105.3 / 128.7** | 66.0 / 52.5 | 74.2 / 112.6 / 80.2 | 159.7 | 317.4 |
+| | count / json | lru / ipv4 | cache / story | 3 chats | 4 / 16 users |
+|--|--|--|--|--|--|
+| first head | 93.5 / 74.7 | 71.2 / 76.2 | 59.0 / 55.1 | 66.5 / 71.4 / 67.9 | 149.2 / 319.2 |
+| first head + the four flags | 94.7 / 80.4 | 78.9 / 88.9 | 65.8 / 56.5 | 64.7 / 76.0 / 67.5 | 148.9 / 316.4 |
+| 12-07 head | 125.7 / 111.9 | 91.3 / 100.8 | 65.9 / 51.6 | 68.5 / 92.2 / 80.5 | 148.6 / 325.9 |
+| **12-07 head + the four flags** | **207.2 / 122.6** | **97.3 / 124.5** | 72.8 / 56.4 | 72.8 / 119.0 / 83.7 | 155.8 / 320.4 |
 
-Prefill is the same (8K: 4,605 vs 4,598 tok/s). Every token is still verified by the model, so at a fixed width
-(`--spec-fixed --spec-k 3 --spec-p-min 0`) the text is the same with either head (all 9 replies checked); with the
-adaptive depth it moves where any drafting change moves it.
+Prefill is the same (8K: 4,592 / 4,596 tok/s). Every token is still verified by the model: at a fixed width
+(`--spec-fixed --spec-k 3 --spec-p-min 0`) the text is the same with either head (9 replies checked).
 
 ## Legion, DFlash 2
 

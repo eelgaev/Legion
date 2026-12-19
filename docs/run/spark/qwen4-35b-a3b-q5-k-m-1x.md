@@ -21,27 +21,25 @@ legion serve \
 
 Without drafting: the same without `--spec mtp`.
 
-Opt-in: this file's MTP layer is an older revision whose drafts fall off after the third. Basalt's pack of this
-model (`Qwen4-35B-A3B-NVFP4.basalt`, Basalt, github.com/jesdga95/basalt, MIT) carries a newer head from Qwen's BF16
-checkpoint; with `--spec-draft` naming the pack, that head drafts and the file's own MTP layer is not loaded:
+This file (made 2026-12-05) carries Qwen's first MTP head, whose drafts fall off after the third. Qwen's
+2026-12-07 update keeps going: take it from a head-only checkpoint (`eelgaev/Qwen4-35B-A3B-MTP-1207`), a current
+RadixArk or Qwen snapshot, or a Basalt pack, and the file's own MTP layer is not loaded:
 
 ```sh
   --spec mtp \
-  --spec-draft Qwen4-35B-A3B-NVFP4.basalt \
+  --spec-draft Qwen4-35B-A3B-MTP-1207 \
   --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on
 ```
 
-One Spark, 2026-12-19, one server each, 1 user (tok/s):
+One Spark, 2026-12-19, 1 user unless noted (tok/s):
 
-| | count / json | lru / ipv4 | cache / story | 3 chats | 4 users | 16 users |
-|--|--|--|--|--|--:|--:|
-| `--spec mtp` | 97.9 / 80.1 | 77.1 / 84.7 | 68.4 / 67.3 | 69.5 / 74.0 / 73.3 | 134.9 | 261.8 |
-| + the four flags | 96.7 / 93.3 | 89.8 / 99.3 | 79.6 / 71.8 | 77.6 / 91.5 / 80.4 | 141.8 | 263.3 |
-| + the pack's head | 122.4 / 92.6 | 85.5 / 98.5 | 72.0 / 63.0 | 68.8 / 86.0 / 76.5 | 134.4 | 263.4 |
-| + the pack's head and the four flags | **190.3 / 124.6** | **95.3 / 121.8** | 74.3 / 69.6 | 78.5 / 106.4 / 95.2 | 141.8 | 269.4 |
+| | count / json | lru / ipv4 | cache / story | 3 chats | 4 / 16 users |
+|--|--|--|--|--|--|
+| `--spec mtp` | 99.5 / 80.4 | 74.3 / 82.1 | 69.1 / 61.3 | 72.1 / 76.3 / 71.5 | 138.0 / 257.1 |
+| **12-07 head + the four flags** | **186.6 / 135.0** | **104.6 / 129.5** | 83.4 / 70.7 | 80.2 / 108.7 / 96.9 | 141.8 / 266.6 |
 
-Prefill is the same (8K: 3,177 vs 3,170 tok/s). At a fixed width (`--spec-fixed --spec-k 3 --spec-p-min 0`) the
-text is the same with either head (all 9 replies checked).
+Prefill is the same (8K: 3,184 / 3,191 tok/s). At a fixed width (`--spec-fixed --spec-k 3 --spec-p-min 0`) the
+text is the same with either head.
 
 ### Images
 
