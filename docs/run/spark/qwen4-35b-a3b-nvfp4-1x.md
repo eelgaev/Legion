@@ -70,6 +70,18 @@ One Spark, 2026-12-19, 1 user unless noted (tok/s, median of 1-3 servers):
 Prefill is the same (8K: 4,592 / 4,596 tok/s). Every token is still verified by the model: at a fixed width
 (`--spec-fixed --spec-k 3 --spec-p-min 0`) the text is the same with either head (9 replies checked).
 
+A smaller copy of the head-only one: `legion st mtp-nvfp4 Qwen4-35B-A3B-MTP-1207 OUT_DIR` writes it with only the
+routed experts in NVFP4, as this checkpoint keeps its own layers' (everything else stays BF16), 0.56 GB instead of
+1.72; with `--spec-draft OUT_DIR` the load reports 22.71 GiB of weights instead of 23.79. One Spark, 2026-12-19, this
+checkpoint at its first revision, two servers each, `--spec mtp` with the four flags above:
+
+| `--spec-draft` | count / json | lru / ipv4 | cache / story | 3 chats | 4 users | 16 users |
+|--|--|--|--|--|--:|--:|
+| the BF16 head | 200.4 / 114.1 | 101.5 / 116.1 | 71.1 / 51.7 | 71.3 / 102.7 / 79.3 | 142.8 | 304.1 |
+| its NVFP4 copy | 198.9 / 111.8 | 94.3 / 111.2 | 68.7 / 52.2 | 69.6 / 107.3 / 81.2 | 139.6 | 313.4 |
+
+At the fixed width the text is the same with either (all 9 replies checked) and the speed too (within 2%).
+
 ## Legion, DFlash 2
 
 The first command plus RadixArk's DFlash 2 drafter, `RadixArk/Qwen4-35B-A3B-Dflash2` (the downloaded snapshot, BF16
