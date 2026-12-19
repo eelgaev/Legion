@@ -806,6 +806,8 @@ pub struct Executor {
     mixed_aside: usize,
     /// The prompt chunk the engine runs after the next step ([`Self::set_prompt_next`]).
     prompt_next: Option<PromptNext>,
+    /// That chunk's tokens, where the engine names them ([`Self::set_prompt_next_ids`]).
+    prompt_next_ids: Vec<u32>,
     /// The next step's first captured row read back ([`Self::set_hidden_from`]).
     hidden_from: usize,
     /// The CUDA device the next step leaves its captured rows on
@@ -1146,6 +1148,7 @@ impl Executor {
             exact_steps: false,
             mixed_aside: 0,
             prompt_next: None,
+            prompt_next_ids: Vec::new(),
             hidden_from: 0,
             hidden_on_device: None,
             hidden_dev_from: None,
@@ -3455,6 +3458,7 @@ impl Executor {
         self.issue_ngram_ahead();
         if self.tp.is_some() {
             self.prompt_next = None;
+            self.prompt_next_ids.clear();
             // A DFlash prompt step's first row read back goes to every rank (`tp_step`): each
             // reads back the rows from it on, the ones its drafter (rank 0's, or a share of it
             // with `--tp-draft-split`) takes in (#1133).
@@ -3617,6 +3621,7 @@ impl Executor {
         self.step_laps = None;
         // Read by this step only (`prompt_ahead`).
         let prompt_next = self.prompt_next.take();
+        let prompt_next_ids = std::mem::take(&mut self.prompt_next_ids);
         let mut front = self.front_clock.step();
         // The last verify step's commit, if no MTP pass queued it (`commit_hold`): before any
         // stage's graph.
@@ -3988,7 +3993,28 @@ impl Executor {
                 front.lap("ahead");
                 // The MTP take-in stash this chunk's rows go into, allocated while it computes.
                 let stash = self.take_in_stash.wanted();
-                let sync = n_stages == 1 && ahead.is_none() && prompt_ahead.is_none() && !stash;
+                // The next chunk's n-gram rows, gathered while this one computes
+                // (`ple_next_groups`).
+                let ple_next = match active[..] {
+                    [(0, 0)]
+                        if n_micro == 1
+                            && n_stages == 1
+                            && self.ple_ahead
+                            && self.model.ple_rows_in_memory() =>
+                    {
+                        prompt_ahead::ple_next_groups(
+                            &micros[0],
+                            &prompt_next_ids,
+                            self.parts(0).ple,
+                        )
+                    }
+                    _ => None,
+                };
+                let sync = n_stages == 1
+                    && ahead.is_none()
+                    && prompt_ahead.is_none()
+                    && ple_next.is_none()
+                    && !stash;
                 for &(s, k) in &active {
                     if !launched[s] {
                         self.launch_stage(s, &shapes[k], sync)?;
@@ -4014,6 +4040,13 @@ impl Executor {
                     let t = std::time::Instant::now();
                     self.build_prompt_ahead(0, &shapes[0], next);
                     ahead_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                if let Some(next) = &ple_next {
+                    let t = std::time::Instant::now();
+                    self.model.gather_ple_ahead(next, &self.stages[0].rec);
+                    ahead_ms += t.elapsed().as_secs_f64() * 1e3;
+                }
+                if prompt_ahead.is_some() || ple_next.is_some() {
                     self.stages[0].backend.synchronize();
                 }
                 drop(idle);

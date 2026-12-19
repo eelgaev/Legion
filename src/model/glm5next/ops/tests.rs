@@ -790,6 +790,19 @@ fn gb10_kernels_keep_the_plain_gemv_when_asked() {
     assert!(gb10_kernels(true, false, 512));
 }
 
+/// #1405: with the GB10 decode GEMVs off (V100) BF16 weights still take the BF16 GEMV when
+/// [`set_bf16_mv`] is on; other weights keep the plain GEMVs.
+#[test]
+fn bf16_weights_take_the_gemv_on_v100() {
+    assert!(gemv_takes(true, false, false));
+    assert!(gemv_takes(true, false, true));
+    assert!(gemv_takes(false, true, true));
+    assert!(!gemv_takes(false, true, false));
+    assert!(!gemv_takes(false, false, true));
+    assert!(gb10_kernels(true, gemv_takes(false, true, true), 4));
+    assert!(!gb10_kernels(true, gemv_takes(false, true, false), 4));
+}
+
 #[test]
 fn bf16_gemv_takes_the_debug_switch() {
     assert_eq!(bf16_gemv_of(None), BF16_GEMV_DEFAULT);

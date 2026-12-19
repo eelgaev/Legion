@@ -1258,3 +1258,52 @@ fn whole_images_match_over_two_stages() {
     assert!(cut_d > 1e-2, "cut image: {cut_d}");
     assert!(short_d > 1e-2, "whole image, rings too short: {short_d}");
 }
+
+/// A tensor-parallel pool's own buffer (the sliding-window rings) has room for the views the
+/// graphs initialized between two rebuilds take of its tensors (#1403): a meta buffer kept 16
+/// per tensor, which the step graphs `--meta-co-init` initializes together overflowed (an abort
+/// in `ggml_new_object`, Gemma 4 31B with --tp 2 and MTP). 64 views of every ring tensor here,
+/// all initialized without a rebuild in between.
+#[test]
+fn meta_ring_pool_holds_many_graphs_views() {
+    use crate::ggml::{Backend, Context, DeviceKind, device_by_kind, ffi};
+    use crate::model::core::state::{KvPool, KvRing};
+    const PER: usize = 64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    tiny::write(&path, 3).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
+    let cpu = device_by_kind(DeviceKind::Cpu).unwrap();
+    let meta =
+        crate::ggml::meta::meta_device(&[cpu, cpu], crate::model::core::tp::megatron_rule(&hp, 2))
+            .unwrap();
+    let backend: Backend = meta.init().unwrap();
+    let buft = backend.buffer_type();
+    assert!(buft.is_meta() && !Backend::cpu().unwrap().buffer_type().is_meta());
+    let layers: Vec<usize> = (0..hp.n_layer).filter(|&il| hp.owns_kv(il)).collect();
+    let ring = KvRing::for_window(hp.arch.swa_window(), 64, 2);
+    let pool = KvPool::new_ring(&hp, buft, 4, &layers, Some(ring), Default::default()).unwrap();
+    let mut caches = Vec::new();
+    for &il in layers.iter().filter(|&&il| pool.is_ring(il)) {
+        let (k, v) = pool.pools(il);
+        caches.push(k);
+        if hp.kv_has_v(il) {
+            caches.push(v);
+        }
+    }
+    assert!(
+        !caches.is_empty(),
+        "the tiny model has sliding-window layers"
+    );
+    let views = Context::new(caches.len() * PER, 0);
+    for t in &caches {
+        let (row, cells) = (t.nb()[1], t.ne()[1] as usize);
+        for i in 0..PER {
+            let x = views.view_2d(*t, [t.ne()[0], 1], row, (i % cells) * row);
+            // SAFETY: a view of an allocated tensor of `pool`, which outlives `views`.
+            let st = unsafe { ffi::ggml_backend_view_init(x.raw()) };
+            assert_eq!(st, ffi::ggml_status_GGML_STATUS_SUCCESS);
+        }
+    }
+}

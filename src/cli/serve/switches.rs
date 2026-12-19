@@ -964,6 +964,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_mma: bool,
+    /// qwen4exp prompt steps on compute capability 8.0+ (Volta keeps the exact kernel): the
+    /// sparse-attention indexer's pool scores as one F16 tensor-core product each (queries
+    /// rounded to F16 once, keys the cache's F16, F32 sums), the top-k candidates made in the
+    /// same pass. Coarser than --qsa-scores-mma (which wins when both are given), as Basalt's
+    /// BF16 block scores: the pools picked can shift, so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    qsa_scores_f16: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the
     /// mma.m16n8k16 kernel, which has none, and say so once): the hi and lo m8n8k4 products
     /// accumulate in chains across K steps (adapted from Strata-AC922), 17% faster at 32K. Opt-in:
@@ -1480,6 +1487,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// --meta-norm-add): the same bits, a little slower decode. For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_meta_norm_add: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Q4_0 weights on V100s
+    /// (Gemma 4 QAT GGUFs): a decode or verify step's matvecs of one input (attention Q, K and
+    /// V; the FFN's gate and up) as one Legion launch per GPU, the input quantized once,
+    /// instead of ggml's quantize + matvec pair for each (#1359). Every output is computed as
+    /// ggml's matvec computes it, so the same bits. On by default for Gemma 4; this flag turns
+    /// it on for other models.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_group_mv")]
+    meta_group_mv: bool,
+    /// Keeps ggml's quantize + matvec pair per weight on a meta device (see --meta-group-mv):
+    /// the same bits, slower decode. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_group_mv: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -2007,6 +2026,7 @@ impl SwitchArgs {
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
+            qsa_scores_f16: self.qsa_scores_f16.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_attn_half: self.qsa_attn_half,
             qsa_attn_pass: self.qsa_attn_pass,
@@ -2097,6 +2117,11 @@ impl SwitchArgs {
                 Some(false)
             } else {
                 self.meta_norm_add.then_some(true)
+            },
+            meta_group_mv: if self.no_meta_group_mv {
+                Some(false)
+            } else {
+                self.meta_group_mv.then_some(true)
             },
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
