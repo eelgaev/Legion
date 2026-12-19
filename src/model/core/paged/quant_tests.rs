@@ -298,6 +298,9 @@ fn cuda_staged_prefill_over_quantized_caches() {
             (256, 16, 4, 0, 200),
             (256, 16, 8, 100, 37),
             (512, 16, 2, 0, 37),
+            // Groups one 32-row CTA holds (verify steps): the 32-row variant, the same bits.
+            (512, 16, 2, 0, 4),
+            (256, 16, 4, 0, 3),
         ] {
             let qr = run_op(
                 &mut backend,
