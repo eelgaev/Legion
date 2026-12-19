@@ -1507,6 +1507,21 @@ fn block_window_probes_a_count_not_measured_yet() {
 }
 
 #[test]
+fn block_window_probes_a_count_only_another_context_measured() {
+    let mut m = DepthModel::block();
+    // A short context stepped 2 rows; the active one only 1 and 3, where 2 rows are a guess.
+    m.set_context(500);
+    lone_steady(&mut m, 2, 25.0);
+    m.set_context(5000);
+    lone_steady(&mut m, 1, 10.0);
+    lone_steady(&mut m, 3, 40.0);
+    assert_eq!(m.window_ms(2), Some(25.0));
+    assert!(!m.window_trusted(2) && m.window_trusted(3));
+    let sure = [0.999, 0.999, 0.999];
+    assert_eq!(m.block_window(&sure), 1);
+}
+
+#[test]
 fn block_window_prices_rows_from_lone_steps_only() {
     let mut m = DepthModel::block();
     // One sequence: 2 rows 20 ms, 8 rows 26 ms; sure drafts are verified whole.
