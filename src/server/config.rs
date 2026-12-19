@@ -21,6 +21,10 @@ pub struct ServerConfig {
     /// Accepted API keys (`--api-key`, `LEGION_API_KEY`); a request may present any one of
     /// them. Empty means auth is off and every request is served without a key.
     pub api_keys: Vec<String>,
+    /// Accepted admin keys (`--admin-key`, `LEGION_ADMIN_KEY`, #1406) for the admin routes
+    /// (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`); an admin key also passes wherever
+    /// an API key does. Empty: the admin routes answer loopback callers only.
+    pub admin_keys: Vec<String>,
     /// Allowed CORS origins (`--cors`, repeatable); `*` allows any origin. Empty means no
     /// CORS at all: no layer, no headers, `OPTIONS` handled by the router as before.
     pub cors_origins: Vec<String>,
@@ -54,6 +58,7 @@ impl Default for ServerConfig {
             tls: None,
             default_max_tokens: 4096,
             api_keys: Vec::new(),
+            admin_keys: Vec::new(),
             cors_origins: Vec::new(),
             webui: true,
             max_request_mb: 64,

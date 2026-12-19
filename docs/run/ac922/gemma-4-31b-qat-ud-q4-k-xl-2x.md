@@ -44,6 +44,11 @@ The README row is the MTP command.
   and the pre-norm that follows it in one kernel. Same output; on by default for Gemma 4 under `--tp`.
   `--no-meta-argmax --no-meta-norm-add` keep ggml's kernels.
 
+- In steps of up to 8 rows each GPU runs a layer's Q, K and V projections (and the FFN's gate and up) as one
+  launch over one quantization of their shared input, instead of a quantize and a matvec for each. Every
+  output is computed as ggml's matvec computes it, so the same output; on by default for Gemma 4 under `--tp`.
+  `--no-meta-group-mv` keeps ggml's launches.
+
 - `--max-seqs 16 --ctx-size 262144` gives each of the 16 sequences its own context of up to 262,144 tokens.
   That is 4,194,304 tokens of KV cache in all.
 - The cache lives in a KV host tier in pinned memory on the GPUs' NUMA node, backed as the sequences grow.

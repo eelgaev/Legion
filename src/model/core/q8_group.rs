@@ -747,6 +747,8 @@ mod launch {
         GluQ8Out,
         /// The matvec reading its input's Q8_1 blocks from slot `slot`.
         SlotIn,
+        /// Each Q4_0 weight's matvec from `xq` (`meta`, #1359).
+        Q40,
     }
 
     /// `dim3`.
@@ -782,8 +784,12 @@ mod launch {
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization,
         /// then the matvec of 1-8 columns, then the same with the SwiGLU, with the SwiGLU
-        /// writing its Q8_1 blocks to a slot, and reading the input's blocks from a slot.
-        static legion_q8_group_kernels: [*const c_void; 33];
+        /// writing its Q8_1 blocks to a slot, reading the input's blocks from a slot, and the
+        /// Q4_0 matvec of 1-8 columns.
+        static legion_q8_group_kernels: [*const c_void; 41];
+        /// The meta groups' Q8_1 slots (`meta_xq`, a device symbol: its host shadow).
+        static legion_q8_group_meta_xq: *const c_void;
+        fn cudaGetSymbolAddress(dev_ptr: *mut *mut c_void, symbol: *const c_void) -> c_int;
         fn cudaLaunchKernelExC(
             config: *const LaunchConfig,
             func: *const c_void,
@@ -871,6 +877,42 @@ mod launch {
         }
     }
 
+    /// The current device's address of slot `slot` of the meta groups' Q8_1 blocks
+    /// (`meta_xq` in `src/cuda/q8_group.cu`: [`META_SLOTS`] slots of [`META_SLOT_BLOCKS`]).
+    pub(super) fn meta_slot(slot: usize) -> Option<*mut c_void> {
+        if slot >= META_SLOTS {
+            return None;
+        }
+        let mut base: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the address of a device symbol of this binary on the current device.
+        unsafe {
+            if cudaGetSymbolAddress(&mut base, legion_q8_group_meta_xq) != 0 || base.is_null() {
+                cudaGetLastError();
+                return None;
+            }
+            Some((base as *mut u8).add(slot * META_SLOT_BLOCKS * super::Q8_1_BYTES) as *mut c_void)
+        }
+    }
+
+    /// The current device.
+    pub(super) fn device() -> Option<i32> {
+        let mut dev: c_int = 0;
+        // SAFETY: a plain query.
+        unsafe {
+            if cudaGetDevice(&mut dev) != 0 {
+                cudaGetLastError();
+                return None;
+            }
+        }
+        Some(dev)
+    }
+
+    /// Slots of the meta groups' Q8_1 blocks per device (`META_SLOTS` in the kernels).
+    pub(super) const META_SLOTS: usize = 4;
+
+    /// Q8_1 blocks of a slot (`META_SLOT_BLOCKS`): 8 columns of 16,384 values.
+    pub(super) const META_SLOT_BLOCKS: usize = 8 * 512;
+
     /// Enqueues the quantization of `p.x` (`n` columns) into `p.xq` on `stream`.
     pub(super) fn quantize(p: &mut Params, n: i64, stream: *mut c_void) -> Result<(), String> {
         let k = p.k as i64;
@@ -918,6 +960,7 @@ mod launch {
             Io::Glu => 1,
             Io::GluQ8Out => 2,
             Io::SlotIn => 3,
+            Io::Q40 => 4,
         };
         let kernel = n as usize + range * super::MAX_TOKENS as usize;
         launch(kernel, grid, block, p, stream)
@@ -992,6 +1035,7 @@ unsafe fn cuda_q8_group(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
 }
 
 pub mod check;
+pub mod meta;
 
 #[cfg(test)]
 mod tests;

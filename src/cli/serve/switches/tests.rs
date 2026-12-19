@@ -231,6 +231,7 @@ fn flags_set_their_switches() {
         "--meta-co-init",
         "--meta-argmax",
         "--meta-norm-add",
+        "--meta-group-mv",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "2",
@@ -465,6 +466,7 @@ fn flags_set_their_switches() {
             meta_co_init: Some(true),
             meta_argmax: Some(true),
             meta_norm_add: Some(true),
+            meta_group_mv: Some(true),
             mtp_ahead: Some(true),
             mtp_pipe_rows: Some(2),
             mtp_moe_fused_rows: Some(9),
@@ -738,6 +740,16 @@ fn meta_ops_either_way() {
     let argv = ["legion", "serve", "--meta-argmax", "--no-meta-argmax"];
     assert!(crate::cli::try_parse(argv).is_err());
     let argv = ["legion", "serve", "--meta-norm-add", "--no-meta-norm-add"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn meta_group_mv_either_way() {
+    // No flag: Gemma 4's default (q8_group::meta::default_on).
+    assert_eq!(switches(&[]).meta_group_mv, None);
+    assert_eq!(switches(&["--no-meta-group-mv"]).meta_group_mv, Some(false));
+    assert_eq!(switches(&["--meta-group-mv"]).meta_group_mv, Some(true));
+    let argv = ["legion", "serve", "--meta-group-mv", "--no-meta-group-mv"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
@@ -1028,6 +1040,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-meta-argmax",
         "--meta-norm-add",
         "--no-meta-norm-add",
+        "--meta-group-mv",
+        "--no-meta-group-mv",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",
