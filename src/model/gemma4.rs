@@ -1063,7 +1063,7 @@ impl Model {
         let names = self.gemma4_qkv_names(il);
         let multi: Vec<Option<Tensor<'a>>> = match self.lmm_multi(ctx, il, &names, h, Some(pre))? {
             Some(outs) => outs.into_iter().map(Some).collect(),
-            None => vec![None; names.len()],
+            None => self.gemma4_qkv_side_by_side(pass, il, &names, h)?,
         };
         let o = self.gemma4_attend_qkv(pass, il, Some(h), multi, pos)?;
         // Prompt steps of Q4_0 weights: over the quantization the attention writes (#1161).
@@ -1079,6 +1079,34 @@ impl Model {
             ]
         };
         Ok(self.tp_sum_ahead(ctx, o, pass.n, &ffn, true))
+    }
+
+    /// Layer `il`'s projections `names` of `h` made now and put in the graph one after the
+    /// other, where a meta device runs them as one launch (`--meta-group-mv`,
+    /// [`crate::model::core::q8_group::meta`], #1359): decode and verify steps of up to 8 tokens,
+    /// weights on a meta device. Otherwise all `None` (made where the attention reads them, as
+    /// before). The same matmuls either way; only their place in the graph moves.
+    fn gemma4_qkv_side_by_side<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        names: &[&str],
+        h: Tensor<'a>,
+    ) -> Result<Vec<Option<Tensor<'a>>>, ModelError> {
+        let side_by_side = crate::model::core::q8_group::meta::enabled()
+            && names.len() >= crate::model::core::q8_group::MIN_WEIGHTS
+            && (1..=crate::model::core::q8_group::MAX_TOKENS).contains(&pass.n)
+            && self.lw(il, names[0])?.is_meta();
+        if !side_by_side {
+            return Ok(vec![None; names.len()]);
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let t = self.lmm(pass.ctx, il, name, h)?;
+            pass.graph.borrow_mut().expand(t);
+            out.push(Some(t));
+        }
+        Ok(out)
     }
 
     /// Layer `il`'s projection weights of [`Self::gemma4_qkv_names`], in that order (those it

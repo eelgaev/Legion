@@ -553,6 +553,11 @@ pub struct Switches {
     /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
     /// `--meta-norm-add` / `--no-meta-norm-add`).
     pub meta_norm_add: Option<bool>,
+    /// Q4_0 matvecs of one input as one launch on a meta device
+    /// ([`crate::model::core::q8_group::meta::set_meta_group_mv`]; on for Gemma 4 when not
+    /// given, [`crate::model::core::q8_group::meta::default_on`], `--meta-group-mv` /
+    /// `--no-meta-group-mv`).
+    pub meta_group_mv: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -767,6 +772,10 @@ impl Switches {
         set(
             self.meta_norm_add,
             crate::model::gemma4::meta_ops::set_meta_norm_add,
+        );
+        set(
+            self.meta_group_mv,
+            crate::model::core::q8_group::meta::set_meta_group_mv,
         );
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
