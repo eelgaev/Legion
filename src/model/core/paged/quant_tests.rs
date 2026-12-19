@@ -282,7 +282,6 @@ fn gpu() -> Backend {
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_staged_prefill_over_quantized_caches() {
-    use KvType::*;
     let mut backend = gpu();
     if !wmma_quant_ok() {
         eprintln!("skipped: needs sm_70+");
@@ -292,27 +291,36 @@ fn cuda_staged_prefill_over_quantized_caches() {
     let before = wq_launches();
     cases(&mut backend, 1e-3);
     assert!(wq_launches() > before, "the staged variant did not run");
+    same_bits_as_f16_cache(&mut backend, "staged");
+    force_wmma_prefill_here(false);
+    set_ffma_prefill_here(true);
+    let before = wq_launches();
+    cases(&mut backend, 1e-3);
+    assert!(wq_launches() > before, "the FMA kernel did not run");
+    set_ffma_prefill_here(false);
+}
+
+/// The prefill kernel the calling thread runs over quantized caches, bit for bit itself over an
+/// F16 cache holding the dequantized values (the gather path's F16 copy of the cache): the same
+/// products in the same order.
+#[cfg(feature = "cuda")]
+fn same_bits_as_f16_cache(backend: &mut Backend, kernel: &str) {
+    use KvType::*;
     for (kt, vt) in [(Q8_0, Q8_0), (Q8_0, Q4_0), (Q4_0, Q4_0), (F16, Q4_0)] {
         for (d, n_head, n_head_kv, window, n_tok) in [
             (128, 8, 2, 0, 37),
             (256, 16, 4, 0, 200),
             (256, 16, 8, 100, 37),
             (512, 16, 2, 0, 37),
+            // Groups one 32-row CTA holds (verify steps): the 32-row variant, the same bits.
+            (512, 16, 2, 0, 4),
+            (256, 16, 4, 0, 3),
         ] {
             let qr = run_op(
-                &mut backend,
-                d,
-                n_head,
-                n_head_kv,
-                window,
-                300,
-                n_tok,
-                kt,
-                vt,
-                None,
+                backend, d, n_head, n_head_kv, window, 300, n_tok, kt, vt, None,
             );
             let fr = run_op(
-                &mut backend,
+                backend,
                 d,
                 n_head,
                 n_head_kv,
@@ -331,15 +339,29 @@ fn cuda_staged_prefill_over_quantized_caches() {
                 .count();
             assert_eq!(
                 differ, 0,
-                "{kt:?}/{vt:?}, d {d}, heads {n_head}/{n_head_kv}, window {window}, \
+                "{kernel}: {kt:?}/{vt:?}, d {d}, heads {n_head}/{n_head_kv}, window {window}, \
                  {n_tok} tokens: {differ} values differ from the F16 cache's"
             );
         }
     }
-    force_wmma_prefill_here(false);
-    set_ffma_prefill_here(true);
-    let before = wq_launches();
+}
+
+/// The m8n8k4 kernel (`--paged-prefill-m884`, written for Volta; it runs on any GPU from sm_70)
+/// over quantized caches (#1398): against the f64 oracle, and bit for bit itself over an F16
+/// cache holding the dequantized values.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_m884_prefill_over_quantized_caches() {
+    let mut backend = gpu();
+    set_m884_prefill_here(true);
+    let (m884, wq) = (m884_launches(), wq_launches());
     cases(&mut backend, 1e-3);
-    assert!(wq_launches() > before, "the FMA kernel did not run");
-    set_ffma_prefill_here(false);
+    assert!(m884_launches() > m884, "the m8n8k4 kernel did not run");
+    assert!(
+        wq_launches() > wq,
+        "the m8n8k4 kernel's quantized variant did not run"
+    );
+    same_bits_as_f16_cache(&mut backend, "m884");
+    set_m884_prefill_here(false);
 }

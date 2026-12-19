@@ -2164,3 +2164,21 @@ fn check_decode_matches_the_layout() {
     assert_eq!(v[48 + 8], 0.5 * 2.25);
     assert_eq!(v.iter().filter(|x| **x != 0.0).count(), 4);
 }
+
+/// sm70.cu's mv / GEMM split (#1405): up to 32 tokens on the mv kernel, so GLM's SSD chunking
+/// check agrees with the kernel a V100 step takes.
+#[test]
+fn sm70_mv_split() {
+    assert!(sm70_mv(1));
+    assert!(sm70_mv(SM70_MV_MAX_TOKENS));
+    assert!(!sm70_mv(SM70_MV_MAX_TOKENS + 1));
+}
+
+/// The checker's routing wants 1 to n_expert distinct experts a token.
+#[test]
+fn check_expert_counts() {
+    assert!(check::expert_counts(8, 1).is_ok());
+    assert!(check::expert_counts(8, 8).is_ok());
+    assert!(check::expert_counts(2, 3).is_err());
+    assert!(check::expert_counts(8, 0).is_err());
+}

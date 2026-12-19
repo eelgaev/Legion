@@ -326,6 +326,16 @@ pub fn takes(w: Tensor<'_>) -> bool {
     supports(w) || (sm70_device() && supports_layout(w))
 }
 
+/// The most tokens a step (grouped: per expert, the step's tokens) that takes sm70.cu's
+/// `nvfp4_mv70` instead of its WMMA GEMM (`SM70_MV_MAX` there; keep the two equal).
+pub const SM70_MV_MAX_TOKENS: i64 = 32;
+
+/// Whether a step of `n_step` tokens takes sm70.cu's mv kernel ([`SM70_MV_MAX_TOKENS`]) on a
+/// [`sm70_device`], where the host's sm_80 kernel pick does not apply.
+pub fn sm70_mv(n_step: i64) -> bool {
+    n_step <= SM70_MV_MAX_TOKENS
+}
+
 /// [`supports`]'s weight layout alone.
 fn supports_layout(w: Tensor<'_>) -> bool {
     let [k, _, _, w3] = w.ne();
