@@ -190,3 +190,30 @@ fn message_formats_have_no_stray_close() {
         None
     );
 }
+
+#[test]
+fn may_end_holds_whenever_appending_ends() {
+    // A verify step's early commit asks before the tokens are kept: any run that ends on its
+    // appended tokens must be flagged, and one without a close never is.
+    let tok = qwen();
+    let (open, close) = marks(&tok);
+    let a = id(&tok, "a");
+    let runs: [&[u32]; 7] = [
+        &[],
+        &[a, a],
+        &[open, a],
+        &[close],
+        &[a, close, a],
+        &[open, a, close],
+        &[close, open, a, close],
+    ];
+    for inside in [false, true] {
+        for appended in runs {
+            let stop = ReasoningStop::new((open, close), inside);
+            let ended = run(&mut stop.clone(), appended).1;
+            let may = stop.may_end(appended);
+            assert!(!ended || may, "inside {inside} {appended:?}");
+            assert_eq!(may, appended.contains(&close), "{appended:?}");
+        }
+    }
+}
