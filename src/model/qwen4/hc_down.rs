@@ -57,6 +57,47 @@ static ON: AtomicBool = AtomicBool::new(true);
 /// The kernel's token tile forced (2, 3 or 4 n8 tiles a warp; 0: chosen by the step's size).
 static FORCE_NT: AtomicI32 = AtomicI32::new(0);
 
+/// The kernels' shared-memory pipelines (#1392), in `legion_hc_down_kernels`' order within a
+/// rank and token tile: 0: `k` steps of 32 values, three weights stages and three streams
+/// stages of a step each (64 bytes of each token row); 1: steps of 64 values (half the
+/// `__syncthreads`), two weights and two streams stages, where that fits in 99 KiB (else as 2);
+/// 2: steps of 32, three weights stages and three streams stages of two steps (128 bytes of
+/// each token row; two stages where three do not fit). The same products in the same order in
+/// each: the same bits. Pipelines 1 and 2 need `k` a multiple of [`K_ALIGN`] and each stream a
+/// multiple of 64 values (no stage spans two streams' scales); other shapes take 0.
+pub const PIPES: i32 = 3;
+
+/// The `k` multiple pipelines 1 and 2 take (4 steps of [`BK`]).
+pub const K_ALIGN: i64 = 4 * BK;
+
+/// The pipeline [`mul_mat`] launches unless one is forced: 2, on a GB10 at Qwen4-35B-A3B's
+/// shape 0.85-0.88x pipeline 0's GEMM time at 4,096-8,192 tokens and 0.92x at Qwen3.8-Flash-
+/// Next's (`legion hc-down-bench`, the same bits).
+pub const DEFAULT_PIPE: i32 = 2;
+
+/// The pipeline forced (`1 + pipe`; 0: [`DEFAULT_PIPE`]).
+static FORCE_PIPE: AtomicI32 = AtomicI32::new(0);
+
+/// Forces the kernels' pipeline (`0 .. PIPES`); -1 goes back to [`DEFAULT_PIPE`] (for `legion
+/// hc-down-bench`).
+#[doc(hidden)]
+pub fn force_pipe(pipe: i32) {
+    let v = if (0..PIPES).contains(&pipe) {
+        pipe + 1
+    } else {
+        0
+    };
+    FORCE_PIPE.store(v, Ordering::Relaxed);
+}
+
+/// The pipeline the next launches take.
+pub fn pipe() -> i32 {
+    match FORCE_PIPE.load(Ordering::Relaxed) {
+        0 => DEFAULT_PIPE,
+        v => v - 1,
+    }
+}
+
 /// Sets whether graphs built from now on take [`mul_mat`] (for `legion hc-down-bench` and the
 /// tests; `--hc-bf16` turns the path on).
 #[doc(hidden)]
@@ -379,9 +420,10 @@ mod cuda {
     const THREADS: u32 = 512;
 
     unsafe extern "C" {
-        /// The GEMM for NT = 2, 3 and 4, for each of [`RANKS`] in turn.
-        static legion_hc_down_kernels: [*const c_void; 6];
-        static legion_hc_down_smem: [c_int; 6];
+        /// The GEMM for each of [`RANKS`], NT = 2, 3 and 4 and [`super::PIPES`] pipelines, in
+        /// turn (entry 9 · rank + 3 · (NT - 2) + pipeline).
+        static legion_hc_down_kernels: [*const c_void; 18];
+        static legion_hc_down_smem: [c_int; 18];
         fn cudaLaunchKernel(
             func: *const c_void,
             grid: Dim3,
@@ -509,7 +551,14 @@ mod cuda {
             };
             let sms = crate::hw::per_device::current().map_or(0, crate::hw::per_device::sm_count);
             let nt = super::pick_nt(n, i64::from(sms));
-            let i = 3 * rank.unwrap_or(0) + (nt - 2) as usize;
+            // Pipelines 1 and 2 stage 64 k values a step or a streams stage, which must not span
+            // two streams (each stream has its own scale): e a multiple of 64 too.
+            let pipe = if k % super::K_ALIGN == 0 && e % (2 * BK) == 0 {
+                super::pipe()
+            } else {
+                0
+            };
+            let i = 9 * rank.unwrap_or(0) + 3 * (nt - 2) as usize + pipe as usize;
             let mut p = Params {
                 w: w.data as *const c_void,
                 x: x.data as *const c_void,

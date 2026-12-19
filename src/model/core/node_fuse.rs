@@ -11,8 +11,10 @@
 //! - A MoE layer's weighted expert sum that ggml-cuda runs unfused (the `mul` by the router
 //!   weights and an add per expert: ten kernels for ten experts) runs as one op that rounds the
 //!   same way ([`MOE_SUM_GATE`]), with the shared expert's gate (`sigmoid`, `mul`, `add`) added
-//!   in the same kernel where the inputs' memory allows. The sums ggml-cuda fuses stay its own.
-//! - The shared expert's gate behind a sum ggml-cuda fuses: one op instead of three kernels.
+//!   in the same kernel where the inputs' memory allows.
+//! - A sum ggml-cuda fuses and its shared expert's gate: one op in the fused sum's rounding (the
+//!   first product, then one FMA per expert) where the experts' rows are still there at the
+//!   gate's add (#1371); otherwise the gate alone, one op instead of three kernels.
 //! - Where qwen4exp's next hyper-connection norm (the rebuilt BF16-xn form of prompt steps on an
 //!   sm_80+ GPU) is the only reader of a MoE tail's output (the weighted sum and the shared
 //!   expert's gate), the norm makes those values itself from the tail's inputs, rounded as the
@@ -125,12 +127,17 @@ pub(crate) struct Counts {
     pub sum: usize,
     /// Gates alone (behind a sum ggml-cuda fuses, or one done alone).
     pub gate: usize,
+    /// Sums ggml-cuda fuses with their gate as one op in the fused sum's rounding (#1371).
+    pub fused_gate: usize,
     /// Expert id remaps.
     pub remap: usize,
     /// BF16 hyper-connection mixes writing their cast to BF16 themselves.
     pub mix_cast: usize,
     /// Of those, mixes whose F32 values nothing else reads, so not written.
     pub mix_f32_skipped: usize,
+    /// BF16 hyper-connection mixes writing the int8 rows of their values for a Basalt pack's
+    /// int8 GEMMs themselves, the quantize node turned off ([`Graph::mix_codes`], #1392).
+    pub mix_codes: usize,
     /// BF16 hyper-connection mixes writing their cast to BF16 themselves, the cast planned as
     /// their source by the fold's relayout ([`fold`]'s early casts, `--dense-fp8-prompt`,
     /// #1183). Counted, not rewritten.
@@ -239,9 +246,11 @@ unsafe fn fuse(graph: *mut ffi::ggml_cgraph) {
             weighted_gate = c.weighted_gate,
             sum = c.sum,
             gate = c.gate,
+            fused_gate = c.fused_gate,
             remap = c.remap,
             mix_cast = c.mix_cast,
             mix_f32_skipped = c.mix_f32_skipped,
+            mix_codes = c.mix_codes,
             early_cast = c.early_cast,
             gather_mix = c.gather_mix,
             gather_cast = c.gather_cast,
@@ -312,6 +321,8 @@ pub(crate) unsafe fn rewrite_graph(graph: *mut ffi::ggml_cgraph, cuda: bool) -> 
                     g.mix_cast(i, &mut c);
                     if cuda {
                         g.gather(i, &mut c);
+                        // After the gather: a mix it runs writes no int8 rows.
+                        g.mix_codes(i, &mut c);
                     }
                     if cuda && super::fused::gemm_allowed(g.nodes[i]) {
                         g.conv_gemm(i, &mut c);
@@ -431,12 +442,13 @@ unsafe fn overlap(a: Node, b: Node) -> bool {
 ///
 /// # Safety
 /// A valid tensor.
-unsafe fn writes(n: Node) -> [(usize, usize); 3] {
-    // SAFETY: the caller's; a mix's cast and a down node's `lo` node are valid tensors.
+unsafe fn writes(n: Node) -> [(usize, usize); 4] {
+    // SAFETY: the caller's; a mix's cast and codes and a down node's `lo` node are valid tensors.
     unsafe {
         let cast = crate::model::qwen4::mix_cast_set(n).map_or((0, 0), |(c, _)| span(c));
         let lob = crate::model::qwen4::hc_down::lob_of(n).map_or((0, 0), |l| span(l));
-        [span(n), cast, lob]
+        let codes = crate::model::qwen4::mix_codes(n).map_or((0, 0), |q| span(q));
+        [span(n), cast, lob, codes]
     }
 }
 
@@ -902,6 +914,37 @@ impl Graph {
             let sum_internal = adds[..adds.len() - 1]
                 .iter()
                 .all(|&i| self.only_read_by(self.nodes[i], &adds));
+            // A sum ggml-cuda fuses and its gate (#1371): one op at the gate's add in the fused
+            // sum's rounding (the first product, then one FMA per expert, as ggml-cuda's
+            // moe_weighted_reduction_f32), where the experts' rows are still there; the sum is
+            // no longer written and read back, and a launch per layer goes.
+            if fused
+                && sum_internal
+                && self.only_read_by(m, &adds)
+                && let Some(gt) = &gate
+                && self.only_read_by(last, &[gt.add])
+            {
+                let out = self.nodes[gt.add];
+                let mut skip = adds.clone();
+                skip.push(s.at);
+                skip.extend(&gt.chain);
+                let all = [
+                    (s.experts, false),
+                    (s.weights, false),
+                    (gt.sh, true),
+                    (gt.g, false),
+                ];
+                if self.may_read_at(gt.add, out, &all, &skip) {
+                    let srcs = [s.experts, s.weights, gt.sh, gt.g];
+                    make_external(out, &MOE_SUM_GATE, &srcs, &[1, 1, s.k as i32, 1]);
+                    for &i in &skip {
+                        (*self.nodes[i]).op = ffi::ggml_op_GGML_OP_NONE;
+                        self.none[i] = true;
+                    }
+                    c.fused_gate += 1;
+                    return;
+                }
+            }
             if !fused && sum_internal && self.only_read_by(m, &adds) {
                 if let Some(gt) = &gate {
                     let out = self.nodes[gt.add];
@@ -1114,6 +1157,76 @@ impl Graph {
             self.moved.push((at, cast));
             c.mix_cast += 1;
             c.mix_f32_skipped += usize::from(skip_f32);
+        }
+    }
+
+    /// qwen4exp's BF16 hyper-connection mix at `at` and a quantize of its F32 values for a
+    /// Basalt pack's int8 GEMMs (`crate::model::i8_mm::quantize` or `quantize_dot`, #1392):
+    /// the mix writes the quantize's values itself (its codes, scales and dots, the quantize
+    /// kernel's bits) from its rows while they are in L2, and the quantize becomes
+    /// `GGML_OP_NONE` ([`crate::model::qwen4::set_mix_codes`]; Basalt's producers writing their
+    /// rows' codes, `include/basalt/prefill/i8_rows.cuh`, MIT). Its memory is written earlier
+    /// than the quantize did, so only where none of it is what the mix reads or writes, and no
+    /// node in between writes or reads it.
+    ///
+    /// # Safety
+    /// `at` is a node index.
+    unsafe fn mix_codes(&mut self, at: usize, c: &mut Counts) {
+        // SAFETY: the caller's; nodes and sources are valid tensors.
+        unsafe {
+            let mix = self.nodes[at];
+            let Some(reads) = crate::model::qwen4::mix_cast_reads(mix)
+                .or_else(|| crate::model::qwen4::mix_cast_set(mix).map(|(_, r)| r))
+            else {
+                return;
+            };
+            // The quantizes reading it, directly or through a view.
+            let mut quants: Vec<usize> = Vec::new();
+            for &u in self.users(mix) {
+                let un = self.nodes[u];
+                if is_view_op((*un).op) {
+                    quants.extend(self.users(un).iter().copied());
+                } else {
+                    quants.push(u);
+                }
+            }
+            quants.sort_unstable();
+            quants.dedup();
+            for j in quants {
+                let q = self.nodes[j];
+                if j <= at || self.none[j] || !crate::model::qwen4::mix_codes_fit(mix, q) {
+                    continue;
+                }
+                let (q0, q1) = span(q);
+                let hits = |(a, b): (usize, usize)| a < b && a < q1 && q0 < b;
+                if q0 >= q1
+                    || writes(mix).iter().any(|&w| hits(w))
+                    || reads.iter().any(|&r| hits(r))
+                {
+                    continue;
+                }
+                let between = (at + 1..j).all(|k| {
+                    let n = self.nodes[k];
+                    self.none[k]
+                        || is_view_op((*n).op)
+                        || (*n).op == ffi::ggml_op_GGML_OP_NONE
+                        || !(writes_over(n, q)
+                            || (*n).src.iter().any(|&s| !s.is_null() && overlap(s, q)))
+                });
+                let moved = self
+                    .moved
+                    .iter()
+                    .any(|&(k, t)| k > at && k < j && overlap(t, q));
+                if !between || moved {
+                    continue;
+                }
+                crate::model::qwen4::set_mix_codes(mix, q);
+                (*q).op = ffi::ggml_op_GGML_OP_NONE;
+                self.none[j] = true;
+                self.moved.push((at, q));
+                c.mix_codes += 1;
+                return;
+            }
         }
     }
 

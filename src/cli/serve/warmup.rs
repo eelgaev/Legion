@@ -74,6 +74,19 @@ pub(super) async fn run(engine: &dyn Engine, tokens: usize) -> anyhow::Result<u3
     Ok(prompt_tokens)
 }
 
+/// The `--warmup-shapes` sizes when none are given: 1024, 256 and 128 tokens, then with W4A4
+/// prompt kernels (`--nvfp4-a4`, `a4`) one full 4,096-token step at depth 0 (#1375). On one
+/// DGX Spark (Qwen4-35B-A3B NVFP4 with the docs' prefill flags) the first 4,096-token step
+/// after start took ~50-60 ms longer than later ones beyond its n-gram read wait (kernels only
+/// steps that size load, pool growth); without those flags it did not.
+pub(super) fn default_shapes(a4: bool) -> Vec<usize> {
+    let mut sizes = vec![1024, 256, 128];
+    if a4 {
+        sizes.push(4096);
+    }
+    sizes
+}
+
 /// The `--warmup-shapes` sizes to run for a context of `context` tokens: in the given order,
 /// without zeros, repeats and sizes above half the context (a warmup must never fail for lack
 /// of room).

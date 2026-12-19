@@ -525,17 +525,23 @@ fn kv_append_case(backend: &mut Backend, d: i64, h: i64, n: i64, r: &Rope) -> [V
 }
 
 /// (op cache, chain cache) after [`idx_append`] and qsa_prepare's chain (`fill`, `concat`,
-/// `set_rows`) wrote `n` tokens' indexer rows.
-fn idx_append_case(backend: &mut Backend, d: i64, n: i64) -> (Vec<f32>, Vec<f32>) {
+/// `set_rows`) wrote `n` tokens' indexer rows; without `pooled` (packed pool keys) caches of
+/// the raw keys alone and `set_rows` of them.
+fn idx_append_case(backend: &mut Backend, d: i64, n: i64, pooled: bool) -> (Vec<f32>, Vec<f32>) {
     let rows = 64i64;
     let ctx = Context::new(32, 32);
     let raw = ctx.new_tensor(types::F32, &[d, n]).as_input();
     let cl = ctx.new_tensor(types::I32, &[n]).as_input();
-    let [c0, c1] = f16_caches(&ctx, 2 * d, rows);
+    let [c0, c1] = f16_caches(&ctx, if pooled { 2 * d } else { d }, rows);
     let mut graph = ctx.new_graph(32);
     graph.expand(idx_append(&ctx, raw, c0, cl));
-    let zeros = ctx.fill(ctx.new_tensor(types::F32, &[d, n]), 0.0);
-    graph.expand(ctx.set_rows(c1, ctx.concat(raw, zeros, 0), cl));
+    let rows_in = if pooled {
+        let zeros = ctx.fill(ctx.new_tensor(types::F32, &[d, n]), 0.0);
+        ctx.concat(raw, zeros, 0)
+    } else {
+        raw
+    };
+    graph.expand(ctx.set_rows(c1, rows_in, cl));
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     raw.set_f32(&noise((d * n) as usize, 14));
@@ -553,8 +559,10 @@ fn cpu_appends_match_ggml() {
     let [k0, v0, k1, v1] = kv_append_case(&mut cpu, 256, 2, 3, &rope(true, 64));
     assert!(rel(&k0, &k1) < 2e-3, "K {:e}", rel(&k0, &k1));
     assert_eq!(v0, v1);
-    let (a, b) = idx_append_case(&mut cpu, 128, 5);
-    assert_eq!(a, b);
+    for pooled in [true, false] {
+        let (a, b) = idx_append_case(&mut cpu, 128, 5, pooled);
+        assert_eq!(a, b, "pooled {pooled}");
+    }
 }
 
 /// Bit for bit ggml-cuda's chains, qwen4exp's shapes (K and V 2 x 256, indexer 128) and
@@ -570,8 +578,10 @@ fn cuda_appends_are_bit_identical_to_ggml() {
         assert!(same_bits(&v0, &v1), "V {d}x{h}x{n}");
     }
     for (d, n) in [(128, 1), (128, 3), (128, 48), (64, 5)] {
-        let (a, b) = idx_append_case(&mut gpu, d, n);
-        assert!(same_bits(&a, &b), "idx {d}x{n}");
+        for pooled in [true, false] {
+            let (a, b) = idx_append_case(&mut gpu, d, n, pooled);
+            assert!(same_bits(&a, &b), "idx {d}x{n} pooled {pooled}");
+        }
     }
 }
 

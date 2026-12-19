@@ -86,3 +86,45 @@ pub(crate) unsafe fn set_uid(g: *mut ffi::ggml_cgraph, uid: u64) {
     // SAFETY: as in `uid`.
     unsafe { (*(g as *mut CGraph)).uid = uid }
 }
+
+/// Nodes `i0..i1` of a graph as one graph, as `ggml_graph_view` makes it (no leafs; the
+/// whole graph's use counts and hash set, for ggml-cuda's fusion checks) but keeping the
+/// graph's `uid`: one uid stands for the same nodes, so each piece of a graph ggml-cuda
+/// captured is still found unchanged by its id ([`super::meta_ext`]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct View(CGraph);
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl View {
+    /// # Safety
+    /// `g` is a live graph made by ggml, `0 <= i0 <= i1 <= n_nodes`; the view lives no
+    /// longer than `g`, unchanged.
+    pub(crate) unsafe fn of(g: *mut ffi::ggml_cgraph, i0: i32, i1: i32) -> Self {
+        // SAFETY: the caller's; `CGraph` is the struct's layout (checked by the tests).
+        unsafe {
+            let g = &*(g as *const CGraph);
+            View(CGraph {
+                size: 0,
+                n_nodes: i1 - i0,
+                n_leafs: 0,
+                nodes: g.nodes.add(i0 as usize),
+                grads: std::ptr::null_mut(),
+                grad_accs: std::ptr::null_mut(),
+                leafs: std::ptr::null_mut(),
+                use_counts: g.use_counts,
+                visited_hash_set: HashSet {
+                    size: g.visited_hash_set.size,
+                    used: g.visited_hash_set.used,
+                    keys: g.visited_hash_set.keys,
+                },
+                order: g.order,
+                uid: g.uid,
+            })
+        }
+    }
+
+    /// The view as a graph for ggml.
+    pub(crate) fn raw(&mut self) -> *mut ffi::ggml_cgraph {
+        &mut self.0 as *mut CGraph as *mut ffi::ggml_cgraph
+    }
+}

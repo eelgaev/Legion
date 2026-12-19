@@ -198,6 +198,28 @@ pub fn argmax<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
     }
 }
 
+/// [`argmax`] with `parts` CTAs a row where it splits rows over CTAs (GPUs without clusters):
+/// the same pick at any count. `parts` is capped so that `rows * parts` stays within the
+/// buffer ([`MAX_ARGMAX_ROWS`] x [`MAX_ARGMAX_PARTS`] entries); 0 means [`argmax_parts`].
+pub fn argmax_split<'a>(ctx: &'a Context, x: Tensor<'a>, parts: i64) -> Tensor<'a> {
+    if argmax_fits(x.ty(), x.ne(), x.nb()) && argmax_active() {
+        let parts = parts.clamp(0, i32::MAX as i64) as i32;
+        ctx.external_with(&ARGMAX, types::I32, [x.ne()[1], 1, 1, 1], &[x], &[parts])
+    } else {
+        ctx.argmax(x)
+    }
+}
+
+/// CTAs a row of the cluster-free [`argmax`] of `rows` rows of `n` columns asked for `want`
+/// ([`argmax_split`], 0: [`argmax_parts`]), within the buffer.
+pub(crate) fn split_parts(n: i64, rows: i64, want: i64) -> i64 {
+    if want <= 0 {
+        return argmax_parts(n);
+    }
+    want.min(MAX_ARGMAX_ROWS * MAX_ARGMAX_PARTS / rows.max(1))
+        .max(1)
+}
+
 /// [`argmax`] of logits made with the head weight `w`: ggml's argmax when `w` is split over a
 /// tensor-parallel meta device, whose backend hands every node to ggml-cuda (no external ops
 /// there); the same bits either way.
@@ -510,7 +532,6 @@ mod cuda {
             args: *mut *mut c_void,
         ) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
-        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaFuncGetAttributes(attr: *mut FuncAttributes, func: *const c_void) -> c_int;
         fn cudaOccupancyMaxPotentialClusterSize(
@@ -725,15 +746,11 @@ mod cuda {
         {
             return Ok(p as *mut c_void);
         }
-        let mut p = std::ptr::null_mut();
-        // SAFETY: a plain allocation on the current device, kept for the process.
-        match unsafe { cudaMalloc(&mut p, PART_BYTES) } {
-            0 => {
-                parts.push((dev, stream as usize, p as usize));
-                Ok(p)
-            }
-            e => Err(format!("cluster_argmax: cudaMalloc: CUDA error {e}")),
-        }
+        // SAFETY: a plain allocation on the current device, kept for the process: VRAM, or
+        // host memory when VRAM is short (#1194).
+        let p = unsafe { crate::model::core::scratch_mem::alloc(PART_BYTES, "cluster_argmax") }?;
+        parts.push((dev, stream as usize, p as usize));
+        Ok(p)
     }
 
     /// Launches `func` on a `grid` of CTAs of `threads` threads with `p`, no cluster.
@@ -803,7 +820,8 @@ mod cuda {
                 if rows > super::MAX_ARGMAX_ROWS {
                     return Err("cluster_argmax: too many rows".into());
                 }
-                let parts = super::argmax_parts(n);
+                let want = crate::ggml::external_params(dst)[0] as i64;
+                let parts = super::split_parts(n, rows, want);
                 let mut p = ArgmaxSplit {
                     x: x.data as *const f32,
                     x_nb1: x.nb[1] as i64,

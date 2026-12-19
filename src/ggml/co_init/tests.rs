@@ -130,3 +130,129 @@ fn only_the_buffers_whose_container_switched_are_stale() {
     assert!(s.valid(VERIFY));
     assert!(s.valid(DRAFT));
 }
+
+#[test]
+fn pinned_verify_graphs_go_along_while_one_of_them_runs() {
+    // Two verify depths of one sequence (both target graphs), the head's take-in and draft.
+    const VERIFY4: u64 = 4;
+    let mut s = State::default();
+    for g in [VERIFY, VERIFY4, TAKE_IN, DRAFT] {
+        s.computed(Some((g, used(g))));
+    }
+    // Many steps at the first depth since VERIFY4 last ran: it is not active.
+    for _ in 0..ACTIVE {
+        s.computed(Some((VERIFY, used(VERIFY))));
+        s.computed(Some((DRAFT, used(DRAFT))));
+    }
+    s.co_at = s.computes;
+    assert!(!s.active(VERIFY4, s.co_at));
+    assert_eq!(s.companions(VERIFY, s.co_at), vec![DRAFT]);
+    s.pin(VERIFY);
+    s.pin(VERIFY4);
+    let mut c = s.companions(VERIFY, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![DRAFT, VERIFY4]);
+    // From the head's graph too, since a pinned one is active.
+    let mut c = s.companions(DRAFT, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![VERIFY, VERIFY4]);
+    // Valid ones are left as they are.
+    s.init(VERIFY4, resident(VERIFY4));
+    assert_eq!(s.companions(VERIFY, s.co_at), vec![DRAFT]);
+    s.forget(VERIFY4);
+    assert!(!s.pinned.contains(&VERIFY4));
+}
+
+#[test]
+fn pinned_graphs_stay_behind_when_none_of_them_runs() {
+    // Several sequences decoding: the one-sequence verify graphs are not dragged along.
+    const VERIFY4: u64 = 4;
+    const BATCH: u64 = 5;
+    let mut s = State::default();
+    s.computed(Some((VERIFY4, used(VERIFY))));
+    s.pin(VERIFY4);
+    for _ in 0..ACTIVE {
+        s.computed(Some((BATCH, used(VERIFY))));
+        s.computed(Some((DRAFT, used(DRAFT))));
+    }
+    s.co_at = s.computes;
+    let mut c = s.companions(BATCH, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![DRAFT]);
+}
+
+#[test]
+fn a_prompt_graph_is_never_a_companion_and_gets_the_steps_graphs() {
+    // A prompt step's graph (solo) after a reply's steps: the step's graphs go along with it,
+    // it never goes along with them.
+    const PROMPT: u64 = 6;
+    let mut s = State::default();
+    s.solo(PROMPT);
+    for g in [VERIFY, TAKE_IN, DRAFT] {
+        s.init(g, resident(g));
+    }
+    for _ in 0..ACTIVE {
+        for g in [VERIFY, TAKE_IN, DRAFT] {
+            s.computed(Some((g, used(g))));
+        }
+    }
+    // Its initialization after those rebuilds drops the others.
+    s.init(PROMPT, resident(VERIFY));
+    s.computed(Some((PROMPT, used(VERIFY))));
+    let mut c = s.companions(PROMPT, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![VERIFY, TAKE_IN, DRAFT]);
+    // Initialized behind its launch: they stay valid through the next steps.
+    for g in c {
+        s.init(g, resident(g));
+    }
+    for g in [VERIFY, TAKE_IN, DRAFT] {
+        assert!(s.valid(g), "graph {g}");
+        s.computed(Some((g, used(g))));
+    }
+    // And the prompt graph, dropped meanwhile, is never initialized with them.
+    assert!(!s.valid(PROMPT));
+    s.init(TAKE_IN, resident(TAKE_IN));
+    assert!(!s.companions(VERIFY, 0).contains(&PROMPT));
+}
+
+#[test]
+fn forgetting_a_solo_graph_drops_its_wait() {
+    const PROMPT: u64 = 6;
+    let mut s = State::default();
+    s.solo(PROMPT);
+    s.behind = Some(PROMPT);
+    assert!(s.behind(PROMPT));
+    s.forget(PROMPT);
+    assert!(!s.behind(PROMPT));
+    assert!(!s.solo.contains(&PROMPT));
+}
+
+#[test]
+fn a_companion_can_drop_the_graph_made_ready_which_is_initialized_again() {
+    // #1400: two target graphs in the target's shared compute buffer (a decode graph and a
+    // verify graph of another shape), the step's last compute the verify graph's.
+    const DECODE: u64 = 7;
+    let mut s = State::default();
+    s.init(VERIFY, resident(VERIFY));
+    s.init(DECODE, resident(VERIFY));
+    s.computed(Some((VERIFY, used(VERIFY))));
+    // A head graph built since: the pool switched, the target's buffer only has a rebuild
+    // pending.
+    s.init(DRAFT, resident(DRAFT));
+    assert_eq!(s.stale(VERIFY, resident(VERIFY)), vec![POOL]);
+    // `co_init` of the verify graph: its stale buffer, then the decode graph as a companion.
+    s.init(VERIFY, &[POOL]);
+    assert!(s.valid(VERIFY));
+    // Stale in the pool; its nodes in the target's buffer read the pool's views, so that
+    // buffer is initialized again whole too (`KeptGraph::reinit_raw`).
+    assert_eq!(s.stale(DECODE, resident(VERIFY)), vec![POOL]);
+    s.init(DECODE, &[POOL, TARGET]);
+    // The companion switched the target's buffer: the verify graph's tensors there are gone,
+    // and only that buffer is initialized again (`init_again`), with no switch.
+    assert!(!s.valid(VERIFY));
+    assert_eq!(s.stale(VERIFY, resident(VERIFY)), vec![TARGET]);
+    s.init(VERIFY, &[TARGET]);
+    assert!(s.valid(VERIFY));
+    assert!(s.valid(DECODE));
+}

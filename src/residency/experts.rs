@@ -182,6 +182,13 @@ struct Layer {
     slots: LayerSlots,
     /// One context per kind, each holding the tiered tensor (and, for CUDA, its range).
     tensors: Vec<Context>,
+    /// Per kind, the NVFP4 scale pool's context: an F32 `[n_slots | n_expert]` tensor named
+    /// after the kind, read by the remapped ids beside the tiered weights. `None` for stacks
+    /// without per-expert scales ([`Self::scaled`]).
+    scale_pool: [Option<Context>; 3],
+    /// The checkpoint's scale values per kind: the pool's tail rows, and the slot rows' source
+    /// at every [`Self::upload_scale`]. `None` for unscaled stacks.
+    scale_tail: Option<[Vec<f32>; 3]>,
     /// Bytes of one expert per kind.
     expert_bytes: [usize; 3],
     /// Routed (token, expert) pairs per expert since the start, for the saved profile.
@@ -231,6 +238,10 @@ struct Layer {
     /// tail ([`ExpertResidency::restore_leaving`]); they stay empty.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // set by the CUDA restore only
     cut: usize,
+    /// Whether the table the graphs read, as last written, names a VRAM slot for every expert
+    /// ([`TieredLayer::home`]): not while lent, nor after a restore until the refill is taken
+    /// in and the table written.
+    home: bool,
     /// While lent with packed staging: per expert, its id in the staged tensors (a kept slot,
     /// or `stage_first + i` for the `i`-th uncached expert, `stage_miss[i]`); empty otherwise.
     stage_ids: Vec<i32>,
@@ -436,6 +447,53 @@ impl Parts {
 impl Layer {
     fn tensor(&self, k: usize) -> Tensor<'_> {
         self.tensors[k].tensor(KINDS[k]).expect("tiered tensor")
+    }
+
+    /// Notes the table `row` written for the graphs ([`Self::home`]); whether every expert
+    /// came back to a VRAM slot with it.
+    fn set_home(&mut self, row: &[i32]) -> bool {
+        let home = names_slots(row, self.slots.n_slots());
+        let back = home && !self.home;
+        self.home = home;
+        back
+    }
+
+    /// The scale pool of kind `k`: the tensor to pass as the per-expert scale of a matmul of
+    /// [`Self::tensor`]'s, whose ids reach every row the table names. `None` for unscaled
+    /// stacks.
+    fn scale(&self, k: usize) -> Option<Tensor<'_>> {
+        self.scale_pool[k].as_ref().and_then(|c| c.tensor(KINDS[k]))
+    }
+
+    /// Whether this layer's experts are NVFP4 with a scale pool: its products must take the
+    /// scale of the remapped ids, not the bare `mul_mat_id` an unscaled stack runs.
+    fn scaled(&self) -> bool {
+        self.scale_pool.iter().any(Option::is_some)
+    }
+
+    /// Rewrite the pool's rows from the layer's table: the tail rows keep the checkpoint's
+    /// values; slot row `pos` takes the scalar of the expert sitting in it. Runs beside every
+    /// table upload, so a step's ids and scalars move together.
+    fn upload_scale(&mut self) {
+        let Some(tail) = self.scale_tail.as_ref() else {
+            return;
+        };
+        let n_slots = self.slots.n_slots();
+        let table = self.slots.table();
+        for k in 0..3 {
+            let Some(pool) = self.scale(k) else {
+                continue;
+            };
+            let mut row = vec![0f32; n_slots + tail[k].len()];
+            row[n_slots..].copy_from_slice(&tail[k]);
+            for (e, &pos) in table.iter().enumerate() {
+                let pos = pos as usize;
+                if pos < n_slots {
+                    row[pos] = tail[k][e];
+                }
+            }
+            pool.set_f32(&row);
+        }
     }
 
     /// The copies that fill this layer's staging buffers: every uncached expert's bytes, in
@@ -782,6 +840,14 @@ impl Layer {
     /// stages packed, [`whole_takes_staging`]).
     #[cfg(feature = "cuda")]
     fn pack(&mut self, whole: bool) -> [usize; 3] {
+        if self.scaled() {
+            // A scaled layer stages direct: its buffer mirrors the tiered id space, so the
+            // scale pool needs no second view (see `--nvfp4-stage`).
+            self.stage_ids.clear();
+            self.stage_miss.clear();
+            self.stage_first = 0;
+            return [0; 3];
+        }
         let n_slots = self.slots.n_slots();
         let geometry: Vec<(usize, usize)> = (0..3)
             .map(|k| super::cuda::tiered_split(self.tensor(k)).unwrap_or((0, 0)))
@@ -988,9 +1054,24 @@ pub struct ExpertResidency {
     /// Hits and misses at the last periodic report.
     reported: (u64, u64),
     fetch: Fetch,
+    /// Whether any cached layer took an NVFP4 scale pool (`new`'s scales pass): prompts read
+    /// the tiered tensors in place, unless [`ResidencyConfig::nvfp4_stage`] lets such a cache
+    /// stage as well (its staged copies then read the pool with the ids, which stay unpacked).
+    scaled: bool,
+    /// A scaled cache lends and stages like an unscaled one ([`ResidencyConfig::nvfp4_stage`],
+    /// taken at `new`): its staged copies keep the tiered id space, so the scale pool reads
+    /// with the same ids as the weights and the products stay bit-identical to the in-place
+    /// read ([`Layer::pack`] keeps a scaled layer's ids unpacked).
+    nvfp4_stage: bool,
+    /// The lend audit level ([`ResidencyConfig::lend_audit`], taken at `new`): 0 off.
+    #[cfg(feature = "cuda")]
+    lend_audit: u32,
     /// While the slots are lent to a long prompt ([`Self::lend`]): per layer, the experts its
     /// slots held, refilled by [`Self::restore`].
     lent: Option<Vec<Vec<u32>>>,
+    /// How many table writes brought a layer's experts back to VRAM slots
+    /// ([`Self::home_gen`]).
+    home_gen: u64,
     /// After [`Self::restore`]: the thread giving the slots their VRAM and experts back, with
     /// per layer whether it did.
     #[cfg(feature = "cuda")]
@@ -1073,6 +1154,9 @@ pub struct ExpertResidency {
     short_lend: bool,
     /// The next lend is lean ([`Self::set_lean_lend`], #1369).
     lean_next: bool,
+    /// The next lend lets a refill under way run to its end ([`Self::set_lend_finishes_refill`],
+    /// #1369).
+    finish_refill_next: bool,
     /// The current lend left slot tails mapped ([`Self::set_lean_lend`]) that
     /// [`Self::lend_rest`] can still lend.
     lean_left: bool,
@@ -1190,6 +1274,8 @@ pub struct TieredLayer<'a> {
     route_gate: usize,
     /// [`ExpertResidency::set_short_lend`].
     short_lend: bool,
+    /// [`Self::home`].
+    home: bool,
     /// The bounded host tier and this layer in it ([`ExpertResidency::host_tier`]).
     host: Option<(&'a super::host_tier::HostTier, usize)>,
 }
@@ -1207,7 +1293,22 @@ pub fn short_stage_min() -> i64 {
         + 1
 }
 
+/// Whether a layer's lookup table `row` names a VRAM slot (an index below `n_slots`) for every
+/// expert ([`TieredLayer::home`]).
+fn names_slots(row: &[i32], n_slots: usize) -> bool {
+    row.iter()
+        .all(|&s| usize::try_from(s).is_ok_and(|s| s < n_slots))
+}
+
 impl<'a> TieredLayer<'a> {
+    /// Whether the layer's table, as last written, reads every expert from a VRAM slot: not
+    /// while the cache is lent, nor after a restore until its refill is taken in (those steps
+    /// read the lent experts from host memory). `--expert-grouped` (#1369) takes only such
+    /// layers: with host-resident experts its op was slower than ggml's loop.
+    pub fn home(&self) -> bool {
+        self.home
+    }
+
     /// Whether this step runs in a short prompt's lend ([`ExpertResidency::set_short_lend`]):
     /// its graph then builds the ops of an unlent step over the staged copies (the fused expert
     /// op only where an unlent step takes it too), so the output stays that of an unlent cache.
@@ -1220,12 +1321,24 @@ impl<'a> TieredLayer<'a> {
         self.layer.tensor(k)
     }
 
+    /// The tiered tensor's scale pool of kind `k` ([`KINDS`] order): the per-expert scale to
+    /// read with the remapped ids. `None` for unscaled stacks ([`Self::scaled`]).
+    pub fn scale(&self, k: usize) -> Option<Tensor<'a>> {
+        self.layer.scale(k)
+    }
+
+    /// Whether this layer's experts are NVFP4 with a scale pool.
+    pub fn scaled(&self) -> bool {
+        self.layer.scaled()
+    }
+
     /// The host's share of this layer's host-resident experts in a step of `n` tokens
     /// ([`super::cpu_share`], `--cpu-expert-share`): the threshold of
     /// [`super::cpu_share::select`], `None` when the step does not take part (off, the CPU
     /// backend, a step too big for the exchange buffer, or [`Fetch::Copy`] gathering it).
     pub fn cpu_share(&self, n: i64) -> Option<u32> {
         (self.share > 0
+            && !self.layer.scaled()
             && self.dev.place.cuda.is_some()
             && n as usize <= super::cpu_share::ops::MAX_TOKENS
             && !self.gathers(n))
@@ -1612,6 +1725,7 @@ impl ExpertResidency {
         n_expert: usize,
         n_used: usize,
         find: impl Fn(&str) -> Option<Tensor<'w>>,
+        fscale: impl Fn(&str) -> Option<Tensor<'w>>,
         place: impl Fn(usize) -> Option<LayerPlace>,
         budget: impl Fn(Option<usize>) -> u64,
         cfg: &ResidencyConfig,
@@ -1633,6 +1747,61 @@ impl ExpertResidency {
             };
             found.push(entry);
         }
+        // The NVFP4 per-expert scales: with `--nvfp4-cache`
+        // ([`ResidencyConfig::nvfp4_cache`]), a cached
+        // stack also gets its scale pool: one F32 `[n_slots | n_expert]` row set per kind, the
+        // tail rows the checkpoint's values, the slot rows written beside every table upload
+        // ([`Layer::upload_scale`]). The remapped ids then index weights and scales alike, so
+        // a cached product reads its experts' own scalars. A layer whose scales cannot get a
+        // pool: with the gate off, on the CPU, gathered (`Fetch::Copy`), on the bounded host
+        // tier, or with a scale tensor that is missing, not F32, or not one scalar per expert:
+        // stays out of the cache: read from the host, exactly as without the flag. The design:
+        // `docs/ac922-nvfp4-residency.md`.
+        let nvc = cfg.nvfp4_cache;
+        let mut scales: Vec<Option<[Vec<f32>; 3]>> = vec![None; n_layers];
+        let mut warned = false;
+        for (il, entry) in found.iter_mut().enumerate() {
+            let Some((p, ts)) = entry.as_ref() else {
+                continue;
+            };
+            let ss: [Option<Tensor>; 3] =
+                std::array::from_fn(|k| fscale(&format!("blk.{il}.{}.scale", KINDS[k])));
+            if ss.iter().all(Option::is_none) {
+                continue;
+            }
+            let ok = nvc
+                && p.cuda.is_some()
+                && !matches!(cfg.fetch, Fetch::Copy)
+                && super::host_tier::HostTier::of(ts[0]).is_none()
+                && ss.iter().all(|s| {
+                    s.is_some_and(|t| {
+                        t.ty() == types::F32
+                            && t.ne()[1..] == [1, 1, 1]
+                            && t.ne()[0] == n_expert as i64
+                    })
+                });
+            if !ok {
+                if !warned {
+                    tracing::warn!(
+                        layer = il,
+                        gate = nvc,
+                        "expert cache: NVFP4 per-expert scales without a scale pool here, those layers keep plain experts"
+                    );
+                    warned = true;
+                }
+                *entry = None;
+                continue;
+            }
+            scales[il] = Some(std::array::from_fn(|k| {
+                ss[k]
+                    .expect("checked")
+                    .bytes()
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            }));
+        }
+        let scaled = scales.iter().any(Option::is_some);
         // The bounded host tier: experts are in RAM slots or read as routed, so nothing may
         // read an expert's host bytes at `n_slots + expert`: no re-pack of the kept slots, and
         // a long prompt's staged passes take every expert from where the tier has it
@@ -1867,6 +2036,7 @@ impl ExpertResidency {
                     let below = cfg.stage_below.unwrap_or(usize::MAX);
                     let reals = ep.map(|e| e.real.as_slice());
                     let stages = |il: usize| stages_entry(reals, il, below, cfg.ep_stage_all);
+                    let stages = |il: usize| (!scaled || cfg.nvfp4_stage) && stages(il);
                     let staged: Vec<usize> =
                         mine.iter().copied().filter(|&il| stages(il)).collect();
                     // In the device's layer order, as a lend unmaps their slots.
@@ -2002,6 +2172,32 @@ impl ExpertResidency {
                     Err(e) => return Err(e.msg),
                 }
             }
+            // The NVFP4 scale pools, allocated with the tiered tensors: a device that runs
+            // out of VRAM here takes the same re-plan as one whose slots found none.
+            let mut scale_pool = [None, None, None];
+            if scales[il].is_some() && no_vram.is_none() {
+                for (k, pool) in scale_pool.iter_mut().enumerate() {
+                    let c = Context::new(1, 0);
+                    c.new_tensor(types::F32, &[(n_slots + n_expert) as i64])
+                        .named(KINDS[k]);
+                    match c.alloc_tensors(p.buft) {
+                        Ok(_) => *pool = Some(c),
+                        Err(e) if n_slots > 0 && failures[d] < MAX_FIT_TRIES => {
+                            no_vram = Some(format!("scale pool: {e}"));
+                            break;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "the NVFP4 scale pool of layer {il} found no memory: {e}"
+                            ));
+                        }
+                    }
+                }
+                if no_vram.is_some() {
+                    // The re-plan gives these contexts back with the layer's tensors.
+                    scale_pool = [None, None, None];
+                }
+            }
             if let Some(msg) = no_vram {
                 // Every slot of the device given back, then what others took since the plan:
                 // the free VRAM the plan saw less what is free now.
@@ -2082,11 +2278,35 @@ impl ExpertResidency {
             if let Some(prof) = tier_prof.as_ref().filter(|p| il < p.n_layers) {
                 slots.add_heat(&prof.heat(cfg.profile_seed)[il]);
             }
+            // The pools' bytes: the checkpoint's scalars in the tail rows, and the seeded
+            // table's experts in their slot rows (what the first upload will write anyway).
+            // A clone, not a take: a device whose tensors or pools found no VRAM drops its
+            // layers and rebuilds them with smaller slots, and the rebuild must still find
+            // the checkpoint's scalars to pool.
+            let scale_tail = scales[il].clone();
+            if let Some(tail) = scale_tail.as_ref() {
+                for (k, pool) in scale_pool.iter().enumerate() {
+                    let Some(pool) = pool.as_ref().and_then(|c| c.tensor(KINDS[k])) else {
+                        continue;
+                    };
+                    let mut row = vec![0f32; n_slots + tail[k].len()];
+                    row[n_slots..].copy_from_slice(&tail[k]);
+                    for (e, &pos) in slots.table().iter().enumerate() {
+                        let pos = pos as usize;
+                        if pos < n_slots {
+                            row[pos] = tail[k][e];
+                        }
+                    }
+                    pool.set_f32(&row);
+                }
+            }
             layers[il] = Some(Layer {
                 dev: d,
                 row: rows[il],
                 slots,
                 tensors,
+                scale_pool,
+                scale_tail,
                 expert_bytes: [ts[0].nb()[2], ts[1].nb()[2], ts[2].nb()[2]],
                 counts: vec![0; n_expert],
                 traffic: ExpertTraffic::default(),
@@ -2106,6 +2326,7 @@ impl ExpertResidency {
                 lean_prev: Vec::new(),
                 lean_kept: [false; 3],
                 cut: 0,
+                home: false,
                 stage_ids: Vec::new(),
                 stage_first: 0,
                 stage_miss: Vec::new(),
@@ -2258,7 +2479,12 @@ impl ExpertResidency {
             logged: 0,
             reported: (0, 0),
             fetch: cfg.fetch,
+            scaled,
+            nvfp4_stage: cfg.nvfp4_stage,
+            #[cfg(feature = "cuda")]
+            lend_audit: cfg.lend_audit,
             lent: None,
+            home_gen: 0,
             #[cfg(feature = "cuda")]
             restoring: None,
             #[cfg(feature = "cuda")]
@@ -2300,6 +2526,7 @@ impl ExpertResidency {
             stage_min: cfg.stage_min_tokens as i64,
             short_lend: false,
             lean_next: false,
+            finish_refill_next: false,
             lean_left: false,
             idle: Vec::new(),
             lend_keep: cfg.lend_keep.clone(),
@@ -2649,6 +2876,7 @@ impl ExpertResidency {
             stage_min: self.stage_from(),
             route_gate: self.route_gate,
             short_lend: self.short_lend && self.lent.is_some(),
+            home: l.home && self.lent.is_none(),
             host: self.host.as_deref().filter(|_| l.tier).map(|h| (h, il)),
         })
     }
@@ -2838,11 +3066,173 @@ impl ExpertResidency {
         Ok(())
     }
 
+    /// The lend audit ([`Self::lend_audit`]): per layer and kind, every table row below the layer's
+    /// slot count addresses the slot part at `at + row * stride` of *both* ranges a pass can
+    /// read - the tiered range itself and the staged view the lend wrapped over it. A range is
+    /// unmapped there when its buffer has a `hole` (every slot), a `tail_hole` (its bytes from
+    /// `split`), or a `cut` (its last `cut` bytes). A row over any of those is the dangling
+    /// read the Xid names; warn (level 1) or fail (level 2). The view matters on its own: an
+    /// unmapped interval in it is invisible against the original range, whose head a tail lend
+    /// leaves mapped while the view still holes it. Only runs while `tag`ged code is live and
+    /// `--lend-audit` is set.
+    #[cfg(feature = "cuda")]
+    fn audit_lend_tables(&self, tag: &str) -> Result<(), String> {
+        let level = self.lend_audit;
+        if level == 0 {
+            return Ok(());
+        }
+        let mut first_hit: Option<String> = None;
+        // The ledger, collapsed: a boot lends every layer and kind, so a line per range would be
+        // 288 INFO lines per lend (79 000 in a five-minute ladder) and bury the timings the log
+        // exists to carry. Count the shapes, name the first of each, warn every hit (to a cap).
+        let mut ledger = [0usize; 2];
+        let mut ledged: [Option<String>; 2] = [None, None];
+        let mut hits = 0usize;
+        'audit: for (il, l) in self.layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            let table = l.slots.table();
+            let n_slots = l.slots.n_slots();
+            for k in 0..3 {
+                let stride = l.expert_bytes[k];
+                // Every range a pass of this kind can read, with the slot bytes it leaves
+                // unmapped: `range` is the tiered one, `view` the staged tensor a staged pass
+                // is handed.
+                let mut ranges: Vec<(&str, super::cuda::TieredState, (usize, usize))> = Vec::new();
+                for (ctx, t) in [
+                    ("range", Some(l.tensor(k))),
+                    ("view", l.staged.get(k).and_then(|c| c.tensor(KINDS[k]))),
+                ] {
+                    let Some(t) = t else { continue };
+                    let Some(st) = super::cuda::tiered_state(t) else {
+                        continue;
+                    };
+                    let unmapped = if st.hole {
+                        (0, st.vram_bytes)
+                    } else if st.tail_hole {
+                        (st.split, st.vram_bytes)
+                    } else if st.cut > 0 {
+                        (st.vram_bytes - st.cut, st.vram_bytes)
+                    } else {
+                        continue;
+                    };
+                    // The ledger: an unmapped slot range, by its base, pairs the Xid 31 faulting
+                    // VA with the layer, kind and state that made it: the crash names
+                    // itself even when no table row points there - a graph built before the lend
+                    // reads the slots by address, not by the table.
+                    if let Some(base) = super::cuda::tiered_range_base(t) {
+                        let (lo, hi) = unmapped;
+                        let i = usize::from(ctx == "view");
+                        ledger[i] += 1;
+                        if ledged[i].is_none() {
+                            ledged[i] = Some(format!(
+                                "{ctx} layer {il} kind {} base {base:#x} unmapped [{lo:#x}, \
+                                 {hi:#x}) at {:#x} split {:#x} vram {:#x} host {:#x} hole {} \
+                                 tail_hole {} cut {:#x}",
+                                KINDS[k],
+                                st.at,
+                                st.split,
+                                st.vram_bytes,
+                                st.host_bytes,
+                                st.hole,
+                                st.tail_hole,
+                                st.cut
+                            ));
+                        }
+                    }
+                    ranges.push((ctx, st, unmapped));
+                }
+                if stride == 0 || ranges.is_empty() {
+                    continue;
+                }
+                for (e, &pos) in table.iter().enumerate() {
+                    let row = pos as usize;
+                    if row >= n_slots {
+                        continue;
+                    }
+                    for (ctx, st, (lo, hi)) in &ranges {
+                        let (a, b) = (st.at + row * stride, st.at + row * stride + stride);
+                        if a >= *hi || b <= *lo {
+                            continue;
+                        }
+                        let note = format!(
+                            "layer {il} kind {} expert {e} row {row} [{a:#x}, {b:#x}) in the \
+                             unmapped [{lo:#x}, {hi:#x}) of its staged {ctx} (at {:#x}, split \
+                             {:#x}, vram {:#x}, host {:#x}, hole {}, tail_hole {}, cut {:#x})",
+                            KINDS[k],
+                            st.at,
+                            st.split,
+                            st.vram_bytes,
+                            st.host_bytes,
+                            st.hole,
+                            st.tail_hole,
+                            st.cut
+                        );
+                        tracing::warn!(tag, hits = 1, "{note}");
+                        hits += 1;
+                        if first_hit.is_none() {
+                            first_hit = Some(note);
+                        }
+                        // A hit is a bug in the geometry, not a rate: four name it, the rest
+                        // would only push the engine's own lines out of the log.
+                        if hits >= 4 {
+                            break 'audit;
+                        }
+                    }
+                }
+            }
+        }
+        let (n_range, n_view) = (ledger[0], ledger[1]);
+        if n_range + n_view > 0 {
+            // Only a lend/restore with a staged view in it earns an INFO line: `table-write` is
+            // on the hot path, repeats at every swap, and reports the same ranges.
+            // A level the counts choose at run time: `tracing::event!` wants a constant one,
+            // so the two calls spell it out over the same fields.
+            if n_view > 0 && tag != "table-write" {
+                tracing::info!(
+                    tag,
+                    ranges = n_range,
+                    views = n_view,
+                    hits,
+                    first_range = ledged[0].as_deref().unwrap_or("-"),
+                    first_view = ledged[1].as_deref().unwrap_or("-"),
+                    "lend audit: unmapped slot ranges"
+                );
+            } else {
+                tracing::debug!(
+                    tag,
+                    ranges = n_range,
+                    views = n_view,
+                    hits,
+                    first_range = ledged[0].as_deref().unwrap_or("-"),
+                    first_view = ledged[1].as_deref().unwrap_or("-"),
+                    "lend audit: unmapped slot ranges"
+                );
+            }
+        }
+        match (level, first_hit) {
+            (2, Some(note)) => Err(format!("lend audit: {note}")),
+            (_, hit) => {
+                if hit.is_some() {
+                    tracing::warn!(tag, "lend audit: table rows name unmapped tiered bytes");
+                } else {
+                    tracing::debug!(tag, "lend audit: every table row is mapped");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn audit_lend_tables(&self, _tag: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Writes the changed tables: whole device tables (`scope` None), or only the changed rows
     /// of the layers `scope` selects, leaving every other row's bytes alone.
     fn upload_tables(&mut self, scope: Option<&dyn Fn(usize) -> bool>) -> Result<(), String> {
         self.tier_lent_unread()?;
         let n_expert = self.n_expert;
+        let mut came_home = false;
         for (d, dev) in self.devices.iter_mut().enumerate() {
             let mine = self
                 .layers
@@ -2858,8 +3248,10 @@ impl ExpertResidency {
                     }
                     let mut table = vec![0i32; n_expert * dev.rows];
                     for (_, l) in mine {
-                        l.slots
-                            .write_table(&mut table[l.row * n_expert..][..n_expert]);
+                        let row = &mut table[l.row * n_expert..][..n_expert];
+                        l.slots.write_table(row);
+                        came_home |= l.set_home(row);
+                        l.upload_scale();
                         l.dirty = false;
                     }
                     dev.table().set_i32(&table);
@@ -2877,19 +3269,30 @@ impl ExpertResidency {
                         // bytes).
                         let mut table = vec![0i32; n_expert * (hi - lo)];
                         for (_, l) in inside {
-                            l.slots
-                                .write_table(&mut table[(l.row - lo) * n_expert..][..n_expert]);
+                            let row = &mut table[(l.row - lo) * n_expert..][..n_expert];
+                            l.slots.write_table(row);
+                            came_home |= l.set_home(row);
+                            l.upload_scale();
                             l.dirty = false;
                         }
                         dev.table().set_i32_at(lo * n_expert, &table);
                     } else {
                         for (_, l) in inside.into_iter().filter(|(_, l)| l.dirty) {
-                            dev.table().set_i32_at(l.row * n_expert, &l.slots.table());
+                            let row = l.slots.table();
+                            came_home |= l.set_home(&row);
+                            dev.table().set_i32_at(l.row * n_expert, &row);
+                            l.upload_scale();
                             l.dirty = false;
                         }
                     }
                 }
             }
+        }
+        if came_home {
+            self.home_gen += 1;
+        }
+        if self.lent.is_some() {
+            self.audit_lend_tables("table-write")?;
         }
         self.upload_cached();
         Ok(())
@@ -3794,6 +4197,20 @@ impl ExpertResidency {
         false
     }
 
+    /// A restore's refill thread is still mapping slots. A lend that starts now stops it at
+    /// its next layer, and the mix the stopped thread leaves is not what the lend's staging
+    /// maps against: with the buffers kept the staged copies read stale slot mappings
+    /// (`cudaMemcpy: invalid argument`), made fresh the unbacked ones do not have their VRAM
+    /// (`cuMemCreate(staging): out of memory`) - both on two V100s, back-to-back long prompts,
+    /// 2026-12-03. The caller defers the lend instead: the prompt runs unstaged while the
+    /// slots finish mapping, and the next step's lend finds a settled cache.
+    pub fn refill_in_flight(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.restoring.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+
     /// Stages only the layers below `n` while lent: the rest (an MTP head's layer, whose prompt
     /// take-in writes its K/V only) read their experts from host memory. Its experts may be
     /// wider than the trunk's (Q8_0 next to Q4_K), and staging sizes every buffer of a device
@@ -3806,15 +4223,17 @@ impl ExpertResidency {
 
     /// Whether entry `il` stages while lent: its model layer is below [`Self::stage_below`]
     /// (an expert-parallel copy past the model's layers stages as its layer does, unless its
-    /// layer's own entry computes every expert in prompts: [`stages_entry`]).
+    /// layer's own entry computes every expert in prompts: [`stages_entry`]). A scaled cache
+    /// stages only with [`Self::nvfp4_stage`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     fn stages_entry(&self, il: usize) -> bool {
-        stages_entry(
-            self.ep_real.as_deref(),
-            il,
-            self.stage_limit,
-            self.ep_stage_all,
-        )
+        (!self.scaled || self.nvfp4_stage)
+            && stages_entry(
+                self.ep_real.as_deref(),
+                il,
+                self.stage_limit,
+                self.ep_stage_all,
+            )
     }
 
     /// Sizes each staging device's buffers for its layers below [`Self::stage_below`].
@@ -3845,6 +4264,13 @@ impl ExpertResidency {
         self.lent.is_some()
     }
 
+    /// Counts the table writes after which a layer read every expert from a VRAM slot again
+    /// while it had not before ([`TieredLayer::home`]): graphs built before such a write may
+    /// have left out ops for those layers that their next build takes (`--expert-grouped`).
+    pub fn home_gen(&self) -> u64 {
+        self.home_gen
+    }
+
     /// Marks the lend as a short prompt's (#37, `--short-prompt-tokens`): its steps keep an
     /// unlent cache's chunks, build an unlent step's ops over the staged copies
     /// ([`TieredLayer::short_lend`]) and stage from [`short_stage_min`] tokens, so the outputs
@@ -3866,6 +4292,16 @@ impl ExpertResidency {
     /// the same outputs. [`Self::lend_rest`] lends the rest when more VRAM is needed.
     pub fn set_lean_lend(&mut self, on: bool) {
         self.lean_next = on;
+    }
+
+    /// Makes the next [`Self::lend_for`] wait for a restore's refill that is still under way
+    /// to finish (#1369), as with `settle`, instead of stopping it at its next layer: a stopped
+    /// refill leaves a mix of slots the lend's staging cannot map ([`Self::refill_in_flight`]),
+    /// so the engine deferred such a lend, and a long prompt right after another one (nothing
+    /// stepped between them to take the refill in) ran all of its steps unstaged (an AC922 with
+    /// 2 GPUs, ~3.3K tokens: 3.8 s instead of 0.9 s). A finished refill is a settled cache.
+    pub fn set_lend_finishes_refill(&mut self) {
+        self.finish_refill_next = true;
     }
 
     /// Whether the current lend left slot tails mapped ([`Self::set_lean_lend`]).
@@ -4024,6 +4460,8 @@ impl ExpertResidency {
         // #1369: [`Self::set_lean_lend`] holds for this lend only.
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let lean = std::mem::take(&mut self.lean_next);
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let finish_refill = std::mem::take(&mut self.finish_refill_next);
         if self.lent.is_some() || !self.can_lend() {
             return Ok(());
         }
@@ -4036,8 +4474,8 @@ impl ExpertResidency {
         #[cfg(feature = "cuda")]
         let refilled = {
             // `settle` (#1165): the refill runs to its end, so the layers it gave back do not
-            // follow when the prompt came.
-            if !self.settle {
+            // follow when the prompt came. So does a lend that asked for it (#1369).
+            if !self.settle && !finish_refill {
                 self.stop_refill.store(true, Ordering::Relaxed);
             }
             self.refill_backed(None, true)?
@@ -4112,7 +4550,12 @@ impl ExpertResidency {
                 let Some(l) = l.as_ref().filter(|l| spread && staging[l.dev]) else {
                     continue;
                 };
-                if l.keep.is_some() && (l.backed || l.tail_lent) && staged[il] {
+                // A scaled cache cannot lend its tail: [`Layer::pack`] clears its ids for the
+                // direct mirror, so its staged view comes from [`super::cuda::staged_over_hole`],
+                // which leaves the whole slot part unmapped - a kept slot's rows would read a
+                // hole and fault. It lends whole, which
+                // empties its table and points every expert at the staging mirror.
+                if l.keep.is_some() && (l.backed || l.tail_lent) && staged[il] && !l.scaled() {
                     mode[il] = Lend::Tail;
                 }
             }
@@ -4208,7 +4651,15 @@ impl ExpertResidency {
                 if !staged[il] {
                     continue;
                 }
-                let need = l.pack(grow);
+                // A scaled layer packs nothing (its staged copies mirror the tiered id
+                // space), but its buffers still take the every-expert size `size_staging`
+                // gives them: the direct copies fill all of it.
+                let need = if l.scaled() {
+                    l.pack(grow);
+                    l.expert_bytes.map(|e| (self.n_expert + 1) * e)
+                } else {
+                    l.pack(grow)
+                };
                 if grow {
                     packed_rows[l.dev].push((l.row, need));
                 }
@@ -4358,6 +4809,7 @@ impl ExpertResidency {
         {
             self.lent = Some(held);
         }
+        self.audit_lend_tables("post-lend")?;
         Ok(())
     }
 
@@ -4420,6 +4872,19 @@ impl ExpertResidency {
                 self.copy_planned(None, usize::MAX, &|_| usize::MAX)?;
             }
         }
+        // The audit reads every range's mapping state while the refill's thread writes its
+        // slots back: join the thread first (opening its tail gate, as an after-step would),
+        // so it never names a shape the writer is still past. The results land in `refilled`
+        // for the next after-steps, as they would have. Debug-only: an audit waits seconds.
+        #[cfg(feature = "cuda")]
+        if self.lend_audit > 0 {
+            self.tail_gate.open();
+            if let Some(thread) = self.restoring.take() {
+                let done = thread.join().map_err(|_| "the slot thread panicked")?;
+                self.refilled.extend(done);
+            }
+        }
+        self.audit_lend_tables("post-restore")?;
         Ok(())
     }
 

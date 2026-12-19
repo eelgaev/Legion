@@ -83,6 +83,7 @@ pub mod adaptive;
 pub mod depth;
 pub mod dflash;
 pub mod draft;
+pub mod draft_vocab;
 pub mod dspark;
 pub mod eagle3;
 pub mod mtp_ngram;
@@ -427,6 +428,14 @@ pub struct SpecConfig {
     /// drafters, which draft again past it (0: no end). Set by the engine where the layout
     /// gains from it (`lm::vram::mtp_gate_until_default`, #814).
     pub gate_until: usize,
+    /// Drafters whose depth follows acceptance alone ([`adaptive::adaptive_k`]): the gate
+    /// counts the prompts still prefilling and the requests waiting for a slot with the
+    /// decoding sequences (`--spec-gate-queued`, #1377; default true).
+    pub gate_queued: bool,
+    /// Drafters whose depth follows acceptance alone: the most drafts a sequence still makes
+    /// at `max_batch` sequences or more, instead of none (`--spec-gated-depth`, #1377; `None`:
+    /// the engine's default, `lm::default_gated_depth`, else 0).
+    pub gated_depth: Option<usize>,
     /// MTP heads under the depth policy: charge each further draft what its verify row costs
     /// more than padding, measured per verify shape ([`depth::DepthModel::record_fill`];
     /// `--spec-row-cost`, default true).
@@ -434,6 +443,18 @@ pub struct SpecConfig {
     /// Verify steps pad every sequence's rows only to the step's longest draft, not to
     /// `1 + k` or the depth policy's depth (`--spec-pad-longest`; default false).
     pub pad_longest: bool,
+    /// MTP heads under the depth policy: a sequence also stops drafting where the chance of
+    /// its chain being accepted through the next draft no longer pays for the draft
+    /// ([`depth::ChainStop`], `--spec-chain-stop`; default false).
+    pub chain_stop: bool,
+    /// MTP heads under the depth policy: one sequence climbs a depth after two chains under its
+    /// cap where both were accepted through every draft ([`depth::DepthModel::fast_climb`],
+    /// `--spec-fast-climb`; default false).
+    pub fast_climb: bool,
+    /// Block drafters (DFlash 2) under the depth policy: one decoding sequence drafts the whole
+    /// block and its verify step keeps the window of drafts whose stated chances pay for their
+    /// rows ([`depth::DepthModel::block_window`], `--spec-block-window`; default false).
+    pub block_window: bool,
     /// Drafters under the depth policy: the most rows a verify step takes (each drafting
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
@@ -497,8 +518,13 @@ impl std::fmt::Debug for SpecConfig {
             .field("gate_cost_model", &self.gate_cost_model)
             .field("gate_cost_model_given", &self.gate_cost_model_given)
             .field("gate_until", &self.gate_until)
+            .field("gate_queued", &self.gate_queued)
+            .field("gated_depth", &self.gated_depth)
             .field("row_cost", &self.row_cost)
             .field("pad_longest", &self.pad_longest)
+            .field("chain_stop", &self.chain_stop)
+            .field("fast_climb", &self.fast_climb)
+            .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)

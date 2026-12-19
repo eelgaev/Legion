@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
 
 use super::{
-    TailGate, by_device, move_runs, per_device_thread, pick_cover, pick_parts, piece_groups,
-    plan_staging, refill_gated, refill_per_device, refill_until, run_rows, runs_of, stage_width,
-    stages_all, stages_entry, take_device,
+    TailGate, by_device, move_runs, names_slots, per_device_thread, pick_cover, pick_parts,
+    piece_groups, plan_staging, refill_gated, refill_per_device, refill_until, run_rows, runs_of,
+    stage_width, stages_all, stages_entry, take_device,
 };
 
 /// #37 round 27: the layers lent whole are refilled at once; the lent tails wait for the
@@ -672,4 +672,16 @@ fn lean_split_leaves_the_tails_no_buffer_takes() {
     assert!(stay.is_empty());
     assert_eq!(left, sizes);
     assert_eq!(plan, full);
+}
+
+/// #1369: a layer reads every expert from VRAM only when its whole table names slots; one
+/// expert left in host memory (`n_slots + e`) or a short cache is not home.
+#[test]
+fn a_table_is_home_only_when_every_expert_names_a_slot() {
+    assert!(names_slots(&[2, 0, 1, 3], 4));
+    assert!(names_slots(&[3, 1], 4));
+    assert!(!names_slots(&[0, 1, 6, 3], 4));
+    assert!(!names_slots(&[0, 4], 4));
+    assert!(!names_slots(&[0, -1], 4));
+    assert!(names_slots(&[], 0));
 }

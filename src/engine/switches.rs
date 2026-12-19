@@ -32,6 +32,12 @@ pub struct Switches {
     /// That kernel's gated-norm forms copying a chunk's z rows one chunk ahead
     /// ([`crate::model::core::set_gdn_ahead`]).
     pub gdn_ahead: Option<bool>,
+    /// A gated DeltaNet layer's conv folded into that kernel
+    /// ([`crate::model::core::set_gdn_conv_fold`]).
+    pub gdn_conv_fold: Option<bool>,
+    /// That folded kernel split into producers and consumers
+    /// ([`crate::model::core::set_gdn_pipe`]).
+    pub gdn_pipe: Option<bool>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -47,6 +53,9 @@ pub struct Switches {
     /// Gated DeltaNet replaying verify steps skipping their padding rows
     /// ([`crate::model::core::set_gdn_pad_skip`]).
     pub gdn_pad_skip: Option<bool>,
+    /// Gated DeltaNet layers' delta-rule states in BF16 instead of F32
+    /// ([`crate::model::core::set_gdn_state_bf16`], #1375).
+    pub gdn_state_bf16: Option<bool>,
     /// Gated DeltaNet replay commits as one graph for every slot
     /// ([`crate::model::core::set_commit_slots`]).
     pub gdn_commit_slots: Option<bool>,
@@ -185,7 +194,7 @@ pub struct Switches {
     /// The W8A8 FP8 prompt GEMMs' staggered first wave on the wide tile
     /// ([`crate::model::fp8::set_wide_stagger`]; on by default).
     pub fp8_wide_stagger: Option<bool>,
-    /// W8A8 FP8 prompt matmuls on the Hopper wgmma GEMM, untested on hardware
+    /// W8A8 FP8 and dense BF16 prompt matmuls on the Hopper wgmma GEMM, untested on hardware
     /// ([`crate::model::wgmma_gemm::set_enabled`]).
     pub hopper_gemm: Option<bool>,
     /// Paged attention prefill on the Hopper wgmma kernel, untested on hardware
@@ -345,12 +354,18 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// qwen4exp's prompt indexer scores as one F16 tensor-core product each
+    /// ([`crate::model::qwen4::qsa_attn::set_scores_f16`]).
+    pub qsa_scores_f16: Option<bool>,
     /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
     /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
     pub qsa_attn_pass: Option<i32>,
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
+    /// qwen4exp's GB10 prompt kernel with q and / or p as one F16 value
+    /// ([`crate::model::qwen4::qsa_attn::set_attn_half`]).
+    pub qsa_attn_half: Option<crate::model::qwen4::QsaAttnHalf>,
     /// qwen4exp's indexer early exit: steps whose tokens see at most its budget of pools select
     /// them all unscored ([`crate::model::qwen4::qsa_attn::set_pick_all`]).
     pub qsa_pick_all: Option<bool>,
@@ -406,6 +421,9 @@ pub struct Switches {
     /// Q4_K / Q5_1 expert matmuls of 9-63 tokens on Legion's kernel with MMQ's bits
     /// ([`crate::model::core::set_mmq_ids`]).
     pub mmq_ids: Option<bool>,
+    /// Q4_K / Q5_K / Q6_K expert matmuls of 64+ token steps on a V100 grouped into a few
+    /// launches with ggml's per-expert bits ([`crate::model::core::set_mmid_group`]).
+    pub mmid_group: Option<bool>,
     /// NVFP4 expert matmuls of 2-8 tokens reading each routed expert once, with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_once`]).
     pub nvfp4_once: Option<bool>,
@@ -442,6 +460,9 @@ pub struct Switches {
     /// That kernel staging each tile's mix operands in shared memory during its matmul
     /// ([`crate::model::qwen4::set_up_mix_stage`], on by default, the same bits).
     pub hc_up_mix_stage: Option<bool>,
+    /// That kernel writing the int8 rows of its values for a Basalt pack's int8 GEMMs
+    /// ([`crate::model::qwen4::set_up_mix_codes`], on by default, the same bits).
+    pub hc_up_mix_codes: Option<bool>,
     /// qwen4exp's `--hc-bf16` down matmul writing the gate's activation as the up-mix's BF16
     /// input itself ([`crate::model::qwen4::hc_down::set_down_lob`], on by default, the same
     /// bits).
@@ -471,6 +492,9 @@ pub struct Switches {
     /// qwen4exp's mixer gated mix on a GPU as Legion's kernel instead of ggml-cuda's hc_pre
     /// ([`crate::model::qwen4::set_hc_pre`]).
     pub hc_pre: Option<bool>,
+    /// A Basalt pack's one-token mixers from its FP8 rows as stored, the BF16 copies' bits
+    /// ([`crate::model::qwen4::hc_pack8::set_on`], on by default).
+    pub hc_pack8: Option<bool>,
     /// A sigmoid-gated output projection's gate and input quantization as one op
     /// ([`crate::model::core::set_gate_q8`]).
     pub gate_q8: Option<bool>,
@@ -521,6 +545,19 @@ pub struct Switches {
     /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
     /// off by default, `--meta-co-init`).
     pub meta_co_init: Option<bool>,
+    /// Gemma 4's greedy picks on a meta device as Legion's split argmax
+    /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; on for Gemma 4 when not given,
+    /// [`crate::model::gemma4::meta_ops::default_on`], `--meta-argmax` / `--no-meta-argmax`).
+    pub meta_argmax: Option<bool>,
+    /// Gemma 4's post norms with their residual add on a meta device as one Legion kernel
+    /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
+    /// `--meta-norm-add` / `--no-meta-norm-add`).
+    pub meta_norm_add: Option<bool>,
+    /// Q4_0 matvecs of one input as one launch on a meta device
+    /// ([`crate::model::core::q8_group::meta::set_meta_group_mv`]; on for Gemma 4 when not
+    /// given, [`crate::model::core::q8_group::meta::default_on`], `--meta-group-mv` /
+    /// `--no-meta-group-mv`).
+    pub meta_group_mv: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -618,6 +655,9 @@ pub struct Switches {
     /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
     /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
     pub mtp_take_in_now: Option<bool>,
+    /// A prompt's earlier chunks go into the MTP head after its first token
+    /// ([`crate::engine::lm::set_mtp_take_in_later`]; on by default on an integrated GPU).
+    pub mtp_take_in_later: Option<bool>,
     /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
     /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
     pub mtp_in_ggml: Option<bool>,
@@ -648,7 +688,7 @@ fn apply_stage_graphs(on: bool) {
 }
 
 impl Switches {
-    /// Sets the process-wide state for what is `Some`.
+    /// Sets the process-wide state for what is `Some` (`qsa_scores_f16`: off for `None` too).
     pub fn apply(&self) {
         use crate::model::core::{self, expert_mv};
         use crate::model::qwen4::{self, qsa_attn};
@@ -661,11 +701,14 @@ impl Switches {
         set(self.gdn_mma, core::set_gdn_mma);
         set(self.gdn_staged, core::set_gdn_staged);
         set(self.gdn_ahead, core::set_gdn_ahead);
+        set(self.gdn_conv_fold, core::set_gdn_conv_fold);
+        set(self.gdn_pipe, core::set_gdn_pipe);
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);
         set(self.gdn_replay_few, core::set_gdn_replay_few);
         set(self.gdn_pad_skip, core::set_gdn_pad_skip);
+        set(self.gdn_state_bf16, core::set_gdn_state_bf16);
         set(self.gdn_commit_slots, core::set_commit_slots);
         set(self.gdn_commit_in_verify, core::set_commit_in_verify);
         if self.gdn_state_defer.is_some() {
@@ -722,6 +765,18 @@ impl Switches {
             crate::model::cluster_select::set_cluster_select,
         );
         set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
+        set(
+            self.meta_argmax,
+            crate::model::gemma4::meta_ops::set_meta_argmax,
+        );
+        set(
+            self.meta_norm_add,
+            crate::model::gemma4::meta_ops::set_meta_norm_add,
+        );
+        set(
+            self.meta_group_mv,
+            crate::model::core::q8_group::meta::set_meta_group_mv,
+        );
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
         set(self.dense_mv_split, crate::model::dense_mv::set_split);
@@ -899,7 +954,13 @@ impl Switches {
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
+        // Off unless this load asks for it: a load that failed after setting it must not leave
+        // F16 scores on for the next one.
+        qsa_attn::set_scores_f16(self.qsa_scores_f16 == Some(true));
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
+        if let Some(h) = self.qsa_attn_half {
+            qsa_attn::set_attn_half(h);
+        }
         if let Some(n) = self.qsa_attn_pass {
             qsa_attn::set_pass_positions(n);
         }
@@ -927,6 +988,7 @@ impl Switches {
         set(self.hc_xn16, qwen4::set_xn16);
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
+        set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
         set(self.nvfp4_mv1, core::set_nvfp4_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
@@ -943,6 +1005,7 @@ impl Switches {
         set(self.hc_up_mix_bf16, qwen4::set_up_mix_bf16);
         set(self.hc_up_mix_ldmatrix, qwen4::set_up_mix_ldmatrix);
         set(self.hc_up_mix_stage, qwen4::set_up_mix_stage);
+        set(self.hc_up_mix_codes, qwen4::set_up_mix_codes);
         set(self.hc_down_lob, qwen4::hc_down::set_down_lob);
         set(self.hc_xn_rebuild, qwen4::set_up_mix_rebuild);
         set(self.hc_streams_bf16, qwen4::set_streams_bf16);
@@ -952,6 +1015,7 @@ impl Switches {
         set(self.hc_chain, qwen4::set_hc_chain);
         set(self.hc_inject_mv, qwen4::set_hc_inject_mv);
         set(self.hc_pre, qwen4::set_hc_pre);
+        set(self.hc_pack8, qwen4::hc_pack8::set_on);
         set(self.gate_q8, core::set_gate_q8);
         set(self.gate_norm, core::set_gate_norm);
         set(self.shared_quant, core::set_shared_q8);
@@ -1025,6 +1089,9 @@ impl Switches {
         }
         if let Some(on) = self.mtp_take_in_now {
             crate::engine::lm::set_mtp_take_in_now(on);
+        }
+        if let Some(on) = self.mtp_take_in_later {
+            crate::engine::lm::set_mtp_take_in_later(on);
         }
         if let Some(on) = self.mtp_in_ggml {
             crate::model::qwen4::mtp_in::set_ggml_chain(on);

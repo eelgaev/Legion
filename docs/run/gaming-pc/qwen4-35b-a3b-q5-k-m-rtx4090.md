@@ -31,9 +31,9 @@ legion serve \
   --spec-pad-longest on
 ```
 
-The README row (2026-12-09, this command without `--spec-pad-longest on`): three single-user chats with thinking
-off decode at 171-184 tok/s; one 8K prompt prefills at 6,778 tok/s and one 32K prompt at 7,210 tok/s (time to the
-first token).
+The README row (2026-12-12, this command, no desktop session on the GPU): three single-user chats with thinking
+off decode at 176-224 tok/s; one 8K prompt prefills at 7,482 tok/s and one 32K prompt at 7,764 tok/s (time to the
+first token). Without `--spec mtp` the same chats decode at 147-157 tok/s.
 
 `--spec mtp` drafts with the model's own multi-token-prediction layer (it is in the same file); drop it to run
 without drafting. `--spec-draft-vocab 65536 --spec-draft-lm-head q4` make each guess cheaper: the head scores only the

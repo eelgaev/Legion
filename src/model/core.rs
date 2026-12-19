@@ -42,7 +42,7 @@ pub use gdn::set_gdn_decode;
 pub use gdn::set_gdn_pad_skip;
 pub use gdn::set_gdn_replay_few;
 pub use gdn::set_gdn_replay_staged;
-pub use gdn_mma::{set_gdn_ahead, set_gdn_mma, set_gdn_staged};
+pub use gdn_mma::{set_gdn_ahead, set_gdn_conv_fold, set_gdn_mma, set_gdn_pipe, set_gdn_staged};
 pub use gdn_scan::set_gdn_scan;
 pub(crate) use graph_size::graph_size;
 pub use norm_rope::{set_kv_append, set_norm_rope};
@@ -51,6 +51,7 @@ pub use paged::d512_bench as paged_d512_bench;
 pub use paged::grid_bench as paged_grid_bench;
 pub use paged::qm_bench as paged_qm_bench;
 pub use paged::wmma_bench as paged_split_bench;
+pub(crate) mod scratch_mem;
 pub(crate) mod shape_diff;
 pub(crate) mod shared_q8;
 pub use shared_q8::set_shared_q8;
@@ -66,6 +67,8 @@ pub mod l2_prefetch;
 mod linear;
 pub mod media;
 pub mod mma_peak;
+pub mod mmid_group;
+pub use mmid_group::set_mmid_group;
 pub mod mmq_ids;
 pub use mmq_ids::set_mmq_ids;
 pub(crate) mod mmq_preq;
@@ -107,7 +110,9 @@ pub mod route_rec;
 pub use legion_router::{on as legion_router_on, set_legion_router};
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
+pub mod router_cells;
 pub(crate) mod router_mv;
+pub use router_cells::set_router_cell;
 pub use router_mv::set_router_mv;
 pub(crate) mod mmvq_glu;
 pub use mmvq_glu::set_mmvq_glu;
@@ -137,7 +142,10 @@ pub use spec::{
     set_state_defer_min_seqs, set_state_defer_rows, set_tp_commit_in_verify_min_seqs,
     tp_commit_in_verify_min_seqs,
 };
-pub use state::{KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a};
+pub use state::{
+    KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a, set_gdn_state_bf16,
+    ssm_state_type,
+};
 
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,
@@ -405,6 +413,9 @@ pub struct Model {
     attention: Attention,
     /// Decode steps page over a quantized cache ([`Self::set_quant_decode`]).
     quant_decode: bool,
+    /// Every step pages over a q8_0 / q4_0 cache on sm_70 / sm_75 too
+    /// ([`Self::set_quant_prefill`]).
+    quant_prefill: bool,
     /// How routed experts run over a batch.
     moe_kernel: MoeKernel,
     /// How the fused expert op keeps per-pair outputs (see [`moe_ffn::PairOut`]).
@@ -426,6 +437,9 @@ pub struct Model {
     /// The token ids the MTP head drafts over when they are not the vocabulary's first
     /// [`Self::draft_vocab`] ([`Self::set_draft_ids`]): ascending.
     draft_ids: Option<Vec<u32>>,
+    /// Per drafting sequence, the head also scores this many of the tokens its conversation
+    /// used that [`Self::draft_ids`] lacks (`--spec-draft-vocab-conv`, #1394; 0: none).
+    draft_conv: usize,
     /// Where the per-layer n-gram table's rows come from when it is read through a store
     /// ([`crate::residency::lookup_table`]: RAM, page cache or direct SSD reads); `None`: from
     /// the weights' own host memory.
@@ -553,6 +567,8 @@ pub enum Logits {
     /// Only the greedy picks of the first `n` tokens' (a greedy verify step below `min_tokens`,
     /// [`picks`]), the first `m` with the stop tokens masked.
     FirstPick(usize, usize),
+    /// The last `n` tokens' (prompt log probabilities: the chunk's rows of the scored tail).
+    Tail(usize),
 }
 
 impl Logits {
@@ -561,14 +577,20 @@ impl Logits {
             Logits::None => 0,
             Logits::Last | Logits::Greedy | Logits::Pick => 1,
             Logits::All => n_tok,
-            Logits::First(n) | Logits::FirstGreedy(n) | Logits::FirstPick(n, _) => n.min(n_tok),
+            Logits::First(n)
+            | Logits::FirstGreedy(n)
+            | Logits::FirstPick(n, _)
+            | Logits::Tail(n) => n.min(n_tok),
         }
     }
 
     /// Whether the rows come back whole (for the engine to sample from), not as argmaxes or
     /// picks.
     fn sampled(self) -> bool {
-        matches!(self, Logits::Last | Logits::All | Logits::First(_))
+        matches!(
+            self,
+            Logits::Last | Logits::All | Logits::First(_) | Logits::Tail(_)
+        )
     }
 
     /// Whether the rows are the first tokens' rather than the last ones'.
@@ -645,6 +667,9 @@ pub struct GroupShape {
     /// Sparse attention: every token sees at most the indexer's budget of pools, so it attends
     /// to all of them and the step needs no scores (see [`Arch::group_picks_all`]).
     pub(crate) pick_all: bool,
+    /// Sparse attention: the architecture's depth class of the group ([`Arch::group_depth`]),
+    /// coarse so that a long prompt's chunks keep sharing graphs; 0 without.
+    pub(crate) depth: usize,
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
@@ -711,6 +736,7 @@ impl GroupShape {
             n_pool,
             n_new,
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
+            depth: arch.map_or(0, |a| a.group_depth(g)),
             kv_slots: Vec::new(),
             par: false,
             pair: false,
@@ -733,7 +759,7 @@ impl GroupShape {
             .iter()
             .map(|g| {
                 format!(
-                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}",
+                    "s{}:{}x{} kv{} tb{} p{}/{} l{}{}{}{}{}",
                     g.slot,
                     g.n_seqs,
                     g.n_tok,
@@ -744,6 +770,11 @@ impl GroupShape {
                     g.out_rows(),
                     if g.verify { " v" } else { "" },
                     if g.pick_all { " all" } else { "" },
+                    if g.depth > 0 {
+                        format!(" d{}", g.depth)
+                    } else {
+                        String::new()
+                    },
                     if g.kv_slots.is_empty() {
                         String::new()
                     } else {
@@ -1724,6 +1755,7 @@ impl Model {
             mtp: None,
             attention: Attention::Auto,
             quant_decode: false,
+            quant_prefill: false,
             moe_kernel: MoeKernel::Auto,
             moe_pair_out: moe_ffn::PairOut::configured(),
             draft_vocab: 0,
@@ -1733,6 +1765,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -1779,6 +1812,7 @@ impl Model {
             mtp: None,
             attention: Attention::Auto,
             quant_decode: false,
+            quant_prefill: false,
             moe_kernel: MoeKernel::Auto,
             moe_pair_out: moe_ffn::PairOut::configured(),
             draft_vocab: 0,
@@ -1788,6 +1822,7 @@ impl Model {
             requant: None,
             draft_head: None,
             draft_ids: None,
+            draft_conv: 0,
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -2003,6 +2038,13 @@ impl Model {
         self.quant_decode = on;
     }
 
+    /// `--paged-quant-prefill` for this model (#1398, off by default): steps over a q8_0 / q4_0
+    /// cache page on sm_70 / sm_75 too ([`paged::reads_types`]). Per model, so another engine
+    /// loaded in the same process cannot change this one's attention path.
+    pub fn set_quant_prefill(&mut self, on: bool) {
+        self.quant_prefill = on;
+    }
+
     /// MTP drafts from now on over the first `n` tokens of the vocabulary only (0: all; see
     /// `--spec-draft-vocab`).
     pub fn set_draft_vocab(&mut self, n: usize) {
@@ -2036,6 +2078,29 @@ impl Model {
             "draft ids not ascending"
         );
         self.draft_ids = Some(ids);
+    }
+
+    /// Each drafting sequence's head pass also scores up to `n` rows of the output head for
+    /// tokens of its own conversation that [`Self::draft_ids`] leaves out (0: none;
+    /// `--spec-draft-vocab-conv`, #1394): the executor fills them per pass
+    /// (`Executor::set_mtp_conv`).
+    pub fn set_draft_conv(&mut self, n: usize) {
+        self.draft_conv = n;
+    }
+
+    /// The rows per sequence set by [`Self::set_draft_conv`], once the head drafts over a copy
+    /// of picked rows with their ids' table (0 otherwise). Also 0 where the whole output head
+    /// has a separate scale (`output.scale`, e.g. an FP8 `lm_head` as `I8`) or is `I8`: the rows
+    /// gathered from it would lack that scale next to the list's scaled logits, and ggml's
+    /// `get_rows` reads no `I8` rows.
+    pub(crate) fn draft_conv(&self) -> usize {
+        let head_rows = self.w("output.weight").is_ok_and(|w| w.ty() != types::I8)
+            && self.w("output.scale").is_err();
+        if self.draft_head_ids_f32().is_some() && head_rows {
+            self.draft_conv
+        } else {
+            0
+        }
     }
 
     /// The token ids set by [`Self::set_draft_ids`], if any.
@@ -2109,7 +2174,7 @@ impl Model {
             Attention::Auto => {
                 cfg!(feature = "cuda")
                     && !kv.is_host()
-                    && paged::reads_types(kv.types())
+                    && paged::reads_types(kv.types(), self.quant_prefill)
                     && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
                         let (d, n_kv) = hp.kv_dims(il);
                         paged::supported(d, hp.n_head, n_kv)
@@ -2186,6 +2251,64 @@ impl Model {
     /// over machines check that they agree (#1183).
     pub fn dense_fp8_mode(&self) -> u32 {
         self.dense_twins.mode()
+    }
+
+    /// `--head-fp8` (#1375): the output head's FP8 copy (I8 codes `[k, n_vocab]`, F32 row
+    /// scales `[n_vocab]`, [`crate::hf::dense_fp8::HEAD`]) while the graph being built reads
+    /// the dense projections' copies ([`dense_twins::DenseTwins::reads_copies`]) and the file
+    /// has one; `None` otherwise: the BF16 head.
+    pub(crate) fn head_twin(&self) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(crate::hf::dense_fp8::HEAD);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
+    /// `--hc-fp8` (#1375): the FP8 copy of the hyper-connection mixer matrix `name` (I8 codes
+    /// `[k, m]`, F32 row scales `[m]`, [`crate::hf::dense_fp8::takes_mixer`]) while the graph
+    /// being built reads the dense projections' copies, as [`Self::head_twin`]; `None` otherwise
+    /// or where the file has none: the BF16 matrix.
+    pub(crate) fn mixer_twin(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        if !self.dense_twins.reads_copies() {
+            return None;
+        }
+        let (codes, scale) = crate::hf::dense_fp8::copy_names(name);
+        let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
+    }
+
+    /// A Basalt pack's FP8 codes (I8 `[k, m]`) and F32 row scales (`[m]`) of the mixer matrix
+    /// `name`, which the loader maps beside its BF16 copy
+    /// ([`crate::model::qwen4::hc_pack8::names`], #1392); `None` for other files.
+    pub(crate) fn hc_pack8_rows(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        // A matrix `--spec-draft-head-type` requantized ([`Self::requant_mtp`]) runs as that type.
+        if self
+            .requant
+            .as_ref()
+            .is_some_and(|c| c.tensor(name).is_some())
+        {
+            return None;
+        }
+        let (codes, scale) = crate::model::qwen4::hc_pack8::names(name);
+        // The model's own weights, then an MTP head's (`--spec mtp` loads a pack's head apart).
+        let get = |n: &str| {
+            self.weights
+                .get(n)
+                .or_else(|| self.mtp.as_ref().and_then(|m| m.get(n)))
+        };
+        let (codes, scale) = (get(&codes)?, get(&scale)?);
+        (codes.ty() == types::I8
+            && scale.ty() == types::F32
+            && scale.elements() as i64 == codes.ne()[1])
+            .then_some((codes, scale))
     }
 
     /// Which kernels run NVFP4 matmuls on CUDA ([`Nvfp4Mm`]); graphs built after this call use
@@ -2501,6 +2624,44 @@ impl Model {
         })
     }
 
+    /// Why a main-pass MoE router's prompt-step logits can depend on the step's size, which
+    /// keeps `--prompt-step-grid`'s fold off; `None` where none can: every router takes
+    /// Legion's kernel ([`Self::legion_router_miss`]), or a grid is set
+    /// ([`router_cells::set_router_cell`]) and every router is a plain F32 or BF16 weight,
+    /// whose cuBLAS matmuls then run per grid cell (#1375; a last part past the cells as a
+    /// step of its own tokens would).
+    pub fn grid_router_miss(&self) -> Option<String> {
+        let why = self.legion_router_miss()?;
+        if router_cells::cell() == 0 {
+            return Some(why);
+        }
+        let layers: Vec<usize> = self
+            .weights
+            .tensors()
+            .filter_map(|t| {
+                let name = t.name();
+                let il = name
+                    .strip_prefix("blk.")?
+                    .strip_suffix(router_bf16::ROUTER)?;
+                il.parse().ok()
+            })
+            .filter(|&il| il < self.hp.n_layer)
+            .collect();
+        if layers.is_empty() {
+            return Some(why);
+        }
+        let cells_miss =
+            layers
+                .into_iter()
+                .find_map(|il| match self.plain_weight(il, "ffn_gate_inp.weight") {
+                    Some(w) if w.ty() == types::F32 || w.ty() == types::BF16 => None,
+                    _ => Some(format!(
+                        "layer {il}: the router is not a plain F32 or BF16 weight"
+                    )),
+                });
+        cells_miss.map(|c| format!("{why}; {c}"))
+    }
+
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
     fn router_copies(&self) -> Option<&router_bf16::RouterBf16> {
         if !router_bf16::on() || !router_mv::device_supported() {
@@ -2773,6 +2934,9 @@ impl Model {
         names: &[&str],
         x: Tensor<'a>,
     ) -> Option<Vec<Tensor<'a>>> {
+        if let Some(out) = self.lmm_dense_i8(ctx, il, names, x) {
+            return Some(out);
+        }
         let ws = self.dense_weights(il, names)?;
         if dense_mv::takes_all(&ws, x) {
             return Some(dense_mv::mul_mat(ctx, &ws, x));
@@ -2803,6 +2967,35 @@ impl Model {
             }
         }
         q8_group::takes(&ws, x).then(|| q8_group::mul_mat(ctx, &ws, x))
+    }
+
+    /// [`Self::lmm_dense`] for 2-3 int8-row weights (a Basalt pack's, [`crate::model::i8_mm`])
+    /// of one input in a step of tokens [`crate::model::i8_mm::takes_many`] takes (decode, and
+    /// verify steps up to [`crate::model::i8_mm::FEW_MAX_N`] rows): one launch for all of them,
+    /// the values one launch each gives.
+    fn lmm_dense_i8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: &[&str],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        use crate::model::i8_mm;
+        let n: i64 = x.ne()[1..].iter().product();
+        if !(2..=3).contains(&names.len()) || n > i8_mm::FEW_MAX_N || i8_mm::debug_unfused("many") {
+            return None;
+        }
+        let mut ws = Vec::with_capacity(names.len());
+        for name in names {
+            let name = format!("blk.{il}.{name}");
+            let w = self.w(&name).ok()?;
+            if !self.linear.is_int8(&name, w) || w.ne()[0] != x.ne()[0] {
+                return None;
+            }
+            ws.push((w, self.w(&linear::scale_name(&name)?).ok()?));
+        }
+        let ms: Vec<i64> = ws.iter().map(|w| w.0.ne()[1]).collect();
+        i8_mm::takes_many(n, &ms).then(|| i8_mm::mul_mat_many(ctx, &ws, x))
     }
 
     /// Layer `il`'s weights `names` (2 or more), if every one is a plain weight (no scales) that
@@ -3108,10 +3301,97 @@ impl Model {
     ) -> Option<Tensor<'a>> {
         let name = format!("blk.{il}.{name}");
         let w = self.w(&name).ok()?;
+        if self.linear.is_int8(&name, w) {
+            // The norm stays ggml's (the caller's second call, on the normed rows): folded
+            // into the op it moved a prompt step's logits (first-token KL 0.08 against the
+            // unfused op) for a reason not found yet.
+            return norm
+                .is_none()
+                .then(|| self.lmm_gated_i8(ctx, &name, w, x, g, n))
+                .flatten();
+        }
         let plain = linear::scale_name(&name).is_none_or(|s| self.w(&s).is_err());
         let norm_ok = norm.is_none_or(|m| gate_q8::norm_fits(x, m.w));
         (plain && norm_ok && gate_q8::fits(w, x, g, n))
             .then(|| gate_q8::mul_mat(ctx, w, x, g, norm, n))
+    }
+
+    /// Whether layer `il`'s weight `name` has int8 rows (a Basalt pack's, [`crate::model::i8_mm`]).
+    fn int8_weight(&self, il: usize, name: &str) -> bool {
+        let name = format!("blk.{il}.{name}");
+        self.w(&name).is_ok_and(|w| self.linear.is_int8(&name, w))
+    }
+
+    /// Layer `il`'s int8-row weight `name` (a Basalt pack's `ssm_out`, [`crate::model::i8_mm`])
+    /// over a DeltaNet layer's gated output norm made by the delta rule's kernel (#1392): `node`
+    /// switched to F32 values ([`gdn_mma::norm_f32_on`]) over its tokens' rows `o` (`[k, n]`),
+    /// which [`crate::model::i8_mm::quantize`] rounds per token for the W8A8 GEMM: the codes
+    /// [`Self::lmm_gated_i8`] makes from ggml's norm, without the norm's and the gate op's
+    /// passes. `None` (the node left as it is): not an int8 weight or not a GEMM step.
+    fn lmm_i8_gn<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        name: &str,
+        node: Tensor<'a>,
+        o: Tensor<'a>,
+        n: i64,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let name = format!("blk.{il}.{name}");
+        let w = self.w(&name).ok()?;
+        if !self.linear.is_int8(&name, w) {
+            return None;
+        }
+        let scale = self.w(&linear::scale_name(&name)?).ok()?;
+        let k = w.ne()[0];
+        let fits = o.ne()[..2] == [k, n]
+            && i8_mm::takes_gemm(n)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::takes_k(k)
+            && n * k <= i32::MAX as i64;
+        fits.then(|| {
+            gdn_mma::norm_f32_on(node);
+            let xq = i8_mm::quantize(ctx, o);
+            i8_mm::mul_mat_xq(ctx, w, scale, xq, n)
+        })
+    }
+
+    /// [`Self::lmm_gated`] for int8 rows (a Basalt pack's, [`crate::model::i8_mm`]) in a
+    /// prompt step on int8 tensor cores: the gate and the per-token quantization as one op
+    /// ([`crate::model::i8_mm::gate_quantize`]), then the W8A8 GEMM. `None`: ggml's ops.
+    #[allow(clippy::too_many_arguments)]
+    fn lmm_gated_i8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        name: &str,
+        w: Tensor<'a>,
+        x: Tensor<'a>,
+        g: Tensor<'a>,
+        n: i64,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let k = w.ne()[0];
+        let scale = self.w(&linear::scale_name(name)?).ok()?;
+        let rows = |t: Tensor<'_>| {
+            gate_q8::rows_of(t.ty(), t.ne(), t.nb(), k, n).map(|r| i8_mm::Rows {
+                ld: r.ld,
+                run: r.run,
+                stride: r.stride,
+            })
+        };
+        let (xr, gr) = (rows(x)?, rows(g)?);
+        let fits = i8_mm::takes_gemm(n)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::takes_k(k)
+            && k <= i8_mm::GATE_MAX_K
+            && [xr.ld, xr.stride, gr.ld, gr.stride, n * k]
+                .iter()
+                .all(|&v| v <= i32::MAX as i64);
+        fits.then(|| {
+            let xq = i8_mm::gate_quantize(ctx, x, xr, g, gr, k, n);
+            i8_mm::mul_mat_xq(ctx, w, scale, xq, n)
+        })
     }
 
     /// Layer `il`'s Q8_0 weight `name` if [`shared_q8::Shared::mul_mat`] takes it for `n`
@@ -3173,7 +3453,7 @@ impl Model {
     /// ggml-cuda rounds `x` with the cast's `__float2bfloat16` and runs the same GEMM on it, so
     /// the results have the same bits. Other matmuls of `x` (a reshape of it too, the NVFP4
     /// experts' input) share the cast.
-    fn share_bf16<'a>(
+    pub(crate) fn share_bf16<'a>(
         &'a self,
         ctx: &'a Context,
         tap: bool,
@@ -3775,7 +4055,14 @@ impl Model {
                     };
                     let w = self.w(head)?;
                     let half = shape.first().map_or(0, |g| g.head_half);
-                    match arch.logit_softcap() {
+                    // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
+                    // dense projections' copies.
+                    let twin = if half == 0 && head == crate::hf::dense_fp8::HEAD {
+                        self.head_twin()
+                    } else {
+                        None
+                    };
+                    match (arch.logit_softcap(), twin) {
                         // This rank's share of a split head ([`head_split`], #1176): the
                         // logits of its vocabulary rows and each output row's candidates
                         // among them.
@@ -3788,15 +4075,23 @@ impl Model {
                             let best = crate::model::cluster_select::argmax_best(ctx, logits);
                             (logits, best)
                         }
+                        // The W8A16 matmul of the copy, its row scales in the epilogue.
+                        (_, Some((codes, scale))) => {
+                            let logits = crate::model::fp8::mul_mat(ctx, codes, x, Some(scale));
+                            let logits = arch.logits(ctx, logits);
+                            let argmax =
+                                crate::model::cluster_select::argmax_of(ctx, logits, codes);
+                            (logits, argmax)
+                        }
                         // A BF16 head of verify steps of many sequences, matmul, soft-cap and
                         // argmax in one pass with ggml's bits (#1181).
-                        Some(cap) if self.head_mm_takes(head, w, x) => {
+                        (Some(cap), None) if self.head_mm_takes(head, w, x) => {
                             head_mm::head(ctx, w, x, cap)
                         }
                         _ => {
                             let logits = self.mm(ctx, head, x)?;
                             let logits = arch.logits(ctx, logits);
-                            let argmax = crate::model::cluster_select::argmax_of(ctx, logits, w);
+                            let argmax = arch.head_argmax(ctx, logits, w);
                             (logits, argmax)
                         }
                     }
@@ -3941,6 +4236,8 @@ impl Model {
             && fp8(users[1])
             && self.dense_weights(il, &users[..2]).is_none()
             && !users[1..].iter().any(twin)
+            // Not a BF16 state (`--gdn-state bf16`): the whole layer's path takes those.
+            && ssm_state.ty() == types::F32
             && sizes
                 .iter()
                 .all(|&c| gdn_scan::fits_heads([head_k, n_k], [head_v, n_v], ssm_state, c, true))
@@ -4228,6 +4525,83 @@ impl Model {
             let prep_eps = hp.rms_eps / head_k as f32;
             let conv_norm =
                 chain.is_none() && nt > 1 && fused::conv_norm_fits(heads, ng, sh.verify);
+            // A prompt step of one group whose delta rule runs the gated norm in its kernel
+            // (#1392 part 4, #1375): that kernel runs the conv too, from the projection's rows
+            // (`gdn_mma::gdn_mma_gn_conv`, the bits of the conv's own op then the delta rule),
+            // and writes the next history; the conv's pass over the rows is gone. Also where the
+            // value heads fill the GPU (#1375: Qwen3.8-Flash-Next's 48 on a GB10's 48 SMs, GDN
+            // per 8K prompt 206 -> 162 ms). Not where a `--dense-fp8-prompt` GEMM reads qkv or
+            // the norm (the qkv GEMM's conv epilogue and the norm's FP8 codes are the unfolded
+            // nodes').
+            if let Some(w) = gn_w
+                && conv_norm
+                && nt == n
+                && ns == 1
+                && sh.captures.is_empty()
+                && !self.twin_prompt_reads(il, "attn_qkv.weight", h)
+                && !self.twin_prompt_reads(il, "ssm_out.weight", qkv)
+            {
+                let es = qkv.element_size();
+                let row = qkv_dim as usize * es;
+                let nb = [head_k as usize * es, row, row * nt as usize];
+                let q = ctx.view_4d(qkv, [head_k, n_k, nt, ns], nb, 0);
+                let k = ctx.view_4d(qkv, [head_k, n_k, nt, ns], nb, (head_k * n_k) as usize * es);
+                let v = ctx.view_4d(
+                    qkv,
+                    [head_v, n_v, nt, ns],
+                    [head_v as usize * es, row, row * nt as usize],
+                    (2 * head_k * n_k) as usize * es,
+                );
+                // g and beta only: the op does not read its first source's values.
+                let [g, beta] = fused::delta_gates(
+                    ctx,
+                    qkv,
+                    cols(ctx, alpha_raw, off, ng),
+                    cols(ctx, beta_raw, off, ng),
+                    dt_bias,
+                    ssm_a,
+                    heads,
+                    prep_eps,
+                );
+                let ssm_state = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
+                // A BF16 state (`--gdn-state bf16`) as F32: the kernel reads F32 states, and its
+                // final states are copied (rounded) back below.
+                let state_in = gdn::f32_state(ctx, ssm_state);
+                let parts = [q, k, v, g, beta];
+                if !gdn_scan::fits(q, v, g, state_in, nt, true)
+                    && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, state_in, z, w)
+                {
+                    let silu = !hp.arch.sigmoid_gate();
+                    let (out, ob, history) = gdn_mma::gdn_mma_gn_conv(
+                        ctx,
+                        qkv,
+                        conv_w,
+                        conv_state,
+                        parts,
+                        state_in,
+                        z,
+                        w,
+                        (hp.rms_eps, silu, prep_eps),
+                    );
+                    gn_node = Some((out, ob));
+                    let es = out.element_size();
+                    let final_state = ctx.view_4d(
+                        out,
+                        ssm_state.ne(),
+                        [
+                            head_v as usize * es,
+                            (head_v * head_v) as usize * es,
+                            (head_v * head_v * n_v) as usize * es,
+                        ],
+                        (head_v * n_v * ng) as usize * es,
+                    );
+                    let mut graph = pass.graph.borrow_mut();
+                    graph.expand(ctx.cpy(history, conv_state));
+                    graph.expand(ctx.cpy(final_state, ssm_state));
+                    outs.push(ctx.view_2d(out, [head_v * n_v, ng], out.nb()[1], 0));
+                    continue;
+                }
+            }
             let (conv, history) = if sh.verify {
                 // The whole window [history | chunk] for the replay, from the same op.
                 let keep = conv_w.ne()[0] - 1 + nt;
@@ -4346,7 +4720,8 @@ impl Model {
                 } else if gdn::fits(q, k, v, g, beta, ssm_state) {
                     gdn::rows(ctx, q, k, v, g, beta, ssm_state)
                 } else {
-                    let out = ctx.gated_delta_net(q, k, v, g, beta, ssm_state, 1);
+                    let state_in = gdn::f32_state(ctx, ssm_state);
+                    let out = ctx.gated_delta_net(q, k, v, g, beta, state_in, 1);
                     ctx.view_2d(out, [head_v * n_v, ng], out.nb()[1], 0)
                 };
                 let conv_in = conv_in.expect("a verify group's conv input");
@@ -4377,6 +4752,11 @@ impl Model {
                     ctx.gated_delta_net(q, k, v, g, beta, state, 1)
                 }
             };
+            // A BF16 state (`--gdn-state bf16`, #1375) as F32 for the ops that read F32 states
+            // only (made once, where one needs it); their final states are copied (rounded)
+            // back. `ssm_state` itself when it is F32.
+            let widened = std::cell::OnceCell::new();
+            let state_in = || *widened.get_or_init(|| gdn::f32_state(ctx, ssm_state));
             let state_of = |out: Tensor<'a>, ng: i64| {
                 let es = out.element_size();
                 ctx.view_4d(
@@ -4398,7 +4778,7 @@ impl Model {
                     .saved
                     .expect("a step with captures has the saved states");
                 let d_conv = conv_w.ne()[0];
-                let mut state = ssm_state;
+                let mut state = state_in();
                 let mut rows = Vec::new();
                 for c in &sh.captures {
                     let to = saved.conv_slots(ctx, il, c.saved, 1);
@@ -4436,7 +4816,7 @@ impl Model {
                     && pf_join.get().is_none()
                     && sizes
                         .iter()
-                        .all(|&c| gdn_scan::fits(q, v, g, ssm_state, c, true))
+                        .all(|&c| gdn_scan::fits(q, v, g, state_in(), c, true))
                     && sizes
                         .iter()
                         .all(|&c| self.fp8_dense(il, "ssm_out.weight", c))
@@ -4449,7 +4829,7 @@ impl Model {
                     let [q, k, v, g, beta] = parts.map(|t| capture::tokens(ctx, t, at, len));
                     gdn_scan::gdn_scan(ctx, q, k, v, g, beta, state)
                 };
-                let a = scan(0, n0, ssm_state);
+                let a = scan(0, n0, state_in());
                 let b = scan(n0, n1, state_of(a, n0));
                 let rows = |out: Tensor<'a>, len: i64| {
                     ctx.view_2d(out, [head_v * n_v, len], out.nb()[1], 0)
@@ -4465,16 +4845,25 @@ impl Model {
             let out = match gn_w {
                 Some(w)
                     if nt == n
-                        && !gdn_scan::fits(q, v, g, ssm_state, nt, true)
-                        && gdn_mma::gn_fits(parts, ssm_state, z, w) =>
+                        && !gdn_scan::fits(q, v, g, state_in(), nt, true)
+                        && gdn_mma::gn_fits(parts, state_in(), z, w) =>
                 {
                     let silu = !hp.arch.sigmoid_gate();
                     let (out, ob) =
-                        gdn_mma::gdn_mma_gn(ctx, parts, ssm_state, z, w, hp.rms_eps, silu);
+                        gdn_mma::gdn_mma_gn(ctx, parts, state_in(), z, w, hp.rms_eps, silu);
                     gn_node = Some((out, ob));
                     out
                 }
-                _ => delta_rule(parts, ssm_state, nt),
+                // A BF16 state's one-token steps (#1375): advanced in place, the node is the
+                // rows alone.
+                _ if ssm_state.ty() != types::F32
+                    && nt == 1
+                    && gdn::decode_fits(q, k, v, g, beta, ssm_state) =>
+                {
+                    outs.push(gdn::decode(ctx, q, k, v, g, beta, ssm_state));
+                    continue;
+                }
+                _ => delta_rule(parts, state_in(), nt),
             };
             let final_state = state_of(out, ng);
             // A decode step's states are updated in place; others are copied back.
@@ -4590,6 +4979,17 @@ impl Model {
         // GPU one op (`--gated-norm`).
         let norm_w = self.lw(il, "ssm_norm.weight")?;
         let o2 = ctx.reshape_2d(o, head_v * n_v, n);
+        // A Basalt pack's int8 `ssm_out` in a prompt step whose delta rule can run the gated
+        // norm in its kernel (#1392): the kernel writes the norm's F32 values over the tokens'
+        // rows and the W8A8 GEMM's per-token quantization reads them there. The codes of ggml's
+        // norm and the gate op below, without their two passes over the rows.
+        if !tap.on
+            && hp.arch.sigmoid_gate()
+            && let Some((node, _)) = gn_node
+            && let Some(out) = self.lmm_i8_gn(ctx, il, "ssm_out.weight", node, o2, n)
+        {
+            return Ok(plus_res(out));
+        }
         // `--fp8-act a8-dynamic` prefill: the projection's per-token FP8 codes from one op
         // ([`fp8_act::gated_norm`], the norm's bits), for either output below.
         let fp8_codes = |o: Tensor<'a>| {
@@ -4675,6 +5075,7 @@ impl Model {
                 // else to read). MoE models only: a dense one's codes come from `fp8_codes`.
                 Some((node, ob))
                     if hp.moe
+                        && !gdn_mma::is_conv(node)
                         && fp8_act::plain_bf16_fits(ob)
                         && self.twin_prompt_reads(il, "ssm_out.weight", o) =>
                 {
@@ -5507,7 +5908,21 @@ impl Model {
                         .filter(|&b| legion_router::takes(b, h))
                     {
                         Some(b) => (legion_router::mul_mat(ctx, b, h), None),
-                        None => (self.lmm_q(ctx, il, "ffn_gate_inp.weight", h, hq)?, None),
+                        // On a `--prompt-step-grid`, once per grid cell (#1375): a cell's
+                        // logits then have a grid-sized step's bits.
+                        None => {
+                            let name = "ffn_gate_inp.weight";
+                            let q8 = hq.is_some_and(|q| {
+                                self.plain_weight(il, name).is_some_and(|w| q.takes(w))
+                            });
+                            if q8 {
+                                (self.lmm_q(ctx, il, name, h, hq)?, None)
+                            } else {
+                                let l =
+                                    router_cells::mul_mat(ctx, h, |x| self.lmm(ctx, il, name, x))?;
+                                (l, None)
+                            }
+                        }
                     },
                 },
             },
@@ -5625,6 +6040,7 @@ impl Model {
             let mv_rows = rows.filter(|r| {
                 r.ne()[0] == selected.ne()[1]
                     && fused.is_none()
+                    && !t.scaled()
                     && !t.gathers(n)
                     && !t.stages(n)
                     && t.cpu_share(n).is_none()
@@ -5640,7 +6056,8 @@ impl Model {
                 down: w[2],
                 table: None,
             };
-            let ok = |w: [Tensor<'a>; 3]| fused.is_some() && moe_ffn::supported(&refs(w));
+            let ok =
+                |w: [Tensor<'a>; 3]| fused.is_some() && !t.scaled() && moe_ffn::supported(&refs(w));
             let tiered = [t.weight(0), t.weight(1), t.weight(2)];
             // A big step reads uncached experts from staged VRAM copies.
             if ok(tiered) {
@@ -5688,7 +6105,31 @@ impl Model {
             if summed.is_some() {
                 None
             } else {
-                let staged = if t.short_lend() {
+                let staged = if t.scaled() {
+                    // NVFP4 with a scale pool (`--nvfp4-stage`): its staged copies keep
+                    // the tiered tensor's id space, so the pool reads with the same ids as the
+                    // weights and each product is exactly the in-place one below, from VRAM.
+                    t.staged_routed(ctx, graph, x, Some(selected), n, |x, ws| {
+                        let mm = |k: usize, w: Tensor<'a>, x: Tensor<'a>| {
+                            self.linear
+                                .mul_mat_id(
+                                    ctx,
+                                    &format!(
+                                        "blk.{il}.{}.weight",
+                                        crate::residency::experts::KINDS[k]
+                                    ),
+                                    w,
+                                    t.scale(k),
+                                    x,
+                                    ids,
+                                )
+                                .expect("tiered NVFP4 staged experts")
+                        };
+                        let up = mm(0, ws[0], x);
+                        let gate = mm(1, ws[1], x);
+                        mm(2, ws[2], ctx.mul(ctx.silu(gate), up))
+                    })
+                } else if t.short_lend() {
                     // A short prompt's lend: the products `mm` below takes for steps past the
                     // small steps' kernels (`residency::experts::short_stage_min`), over the
                     // staged copies (indexed like the tiered tensors).
@@ -5713,12 +6154,44 @@ impl Model {
                         // Small steps: Legion's expert matvec reads the misses at the link rate.
                         let mm = |k: usize, x: Tensor<'a>| {
                             let w = t.weight(k);
+                            if let Some(s) = t.scale(k) {
+                                // NVFP4 with a scale pool: the plain path's op, hint and
+                                // scale tail, the pool read with the remapped ids.
+                                return self
+                                    .linear
+                                    .mul_mat_id(
+                                        ctx,
+                                        &format!(
+                                            "blk.{il}.{}.weight",
+                                            crate::residency::experts::KINDS[k]
+                                        ),
+                                        w,
+                                        Some(s),
+                                        x,
+                                        ids,
+                                    )
+                                    .expect("tiered NVFP4 experts");
+                            }
                             if !t.gathers(n) && expert_mv::fits(w, x, ids) {
                                 expert_mv::mul_mat_id_tiered(ctx, w, x, ids, t.n_slots())
                             } else if !t.gathers(n) && mmq_ids::usable(w, x, ids) {
                                 // `--expert-mmq` (#814): ggml's MMQ bits, reading each
                                 // expert's rows once for only its own tokens.
                                 mmq_ids::mul_mat_id(ctx, w, x, ids)
+                            } else if !t.gathers(n)
+                                && t.n_slots() >= t.n_expert()
+                                && t.home()
+                                && mmid_group::usable(w, x, ids)
+                            {
+                                // `--expert-grouped` (#1369): prompt steps' experts in a few
+                                // launches with the bits of ggml's per-expert loop. Only where
+                                // every expert has a cache slot: with host-resident experts
+                                // the VRAM is tight and its scratch slowed prompts down. And
+                                // only while the table reads them all from those slots: after
+                                // a long prompt's lend, until the refill is taken in, every
+                                // lent expert is read from host memory, where the op was
+                                // slower than ggml's loop (+0.2 s on a short prompt).
+                                mmid_group::mul_mat_id(ctx, w, x, ids)
                             } else {
                                 t.mul_mat_id(ctx, k, x, ids)
                             }
@@ -5741,7 +6214,7 @@ impl Model {
                             cpu_share::ops::glu_down(ctx, w, (x, ids, xq), t.share_ids()?, layer)
                         });
                         let split = shared.or_else(|| {
-                            (!t.gathers(n))
+                            (!t.gathers(n) && !t.scaled())
                                 .then(|| {
                                     expert_mv::overlap::glu_down_tiered(ctx, w, x, ids, t.n_slots())
                                 })
@@ -6026,7 +6499,9 @@ impl Model {
         // `--dense-fp8-prompt` (#1183): the gate and up GEMM's FP8 codes of h and the gate logit
         // from one op reading h once.
         let gate_logit = match gate_logit {
-            None if h.ne()[1] > joined::MAX_TOKENS => self.shexp_codes_gate(ctx, il, h, hq),
+            None if h.ne()[1] > joined::MAX_TOKENS => self
+                .shexp_codes_gate(ctx, il, h, hq)
+                .or_else(|| self.shexp_i8_gate(ctx, il, h, hq)),
             g => g,
         };
         // Q8_0 gate and up of 2-8 tokens on a V100 ([`q8_group::part`]): matvecs and SwiGLU in one launch
@@ -6081,10 +6556,15 @@ impl Model {
                     }
                     sh
                 }
-                None => ctx.swiglu_split(
-                    self.lmm_q(ctx, il, names[0], h, hq)?,
-                    self.lmm_q(ctx, il, names[1], h, hq)?,
-                ),
+                // A Basalt pack's int8-row gate and up in decode and verify steps: one launch
+                // for both (#1394; as Basalt's shared expert reads them), the values two give.
+                None => match self.lmm_dense_i8(ctx, il, &names, h).as_deref() {
+                    Some(&[gate, up]) => ctx.swiglu_split(gate, up),
+                    _ => ctx.swiglu_split(
+                        self.lmm_q(ctx, il, names[0], h, hq)?,
+                        self.lmm_q(ctx, il, names[1], h, hq)?,
+                    ),
+                },
             },
         };
         let sh = self.lmm(ctx, il, "ffn_down_shexp.weight", sh)?;
@@ -6093,6 +6573,41 @@ impl Model {
             None => self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq)?,
         };
         Ok((sh, g))
+    }
+
+    /// For [`Self::shexp`] of a prompt step on a Basalt pack (#1392): where its gate and up are
+    /// int8-row GEMMs reading h's per-token int8 rows and the gate logit is ggml's F32
+    /// `mul_mat` (`mul_mat_vec_f`), both from one op reading h once
+    /// ([`crate::model::i8_mm::quantize_dot`]: the same codes and the logit's bits), the codes
+    /// shared with the GEMMs. `Some(logit)` then.
+    fn shexp_i8_gate<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+        hq: Option<shared_q8::Shared<'a>>,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::i8_mm;
+        let n = h.ne()[1];
+        let names = ["ffn_gate_shexp.weight", "ffn_up_shexp.weight"];
+        let w = self.plain_weight(il, "ffn_gate_inp_shexp.weight")?;
+        let gemms = names.iter().all(|nm| self.int8_weight(il, nm))
+            && i8_mm::takes_gemm(n)
+            && i8_mm::takes_k(h.ne()[0]);
+        // The logit `lmm_q` would make on ggml's `mul_mat` (F32 `w`: `mul_mat_vec_f`).
+        let ggml_logit = hq.is_none_or(|q| !q.takes(w))
+            && !crate::model::dense_mv::takes(w, h)
+            && !crate::model::dense_mv::takes_wide_chain(w, h);
+        (gemms
+            && ggml_logit
+            && !i8_mm::has_quantize(ctx, h)
+            && !i8_mm::debug_unfused("gate")
+            && i8_mm::quantize_dot_fits(h, w))
+        .then(|| {
+            let (xq, g) = i8_mm::quantize_dot(ctx, h, w);
+            i8_mm::share_quantize(ctx, h, xq);
+            g
+        })
     }
 
     /// For [`Self::shexp`] of a prompt step (#1183): where its gate and up are a

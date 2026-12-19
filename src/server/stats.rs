@@ -11,9 +11,10 @@ use crate::dashboard::latency::LatencyWindow;
 use crate::dashboard::scale;
 use crate::dashboard::snapshot::{
     EngineSnap, GpuSnap, Header, HwStatus, Latency, LinkKind, LinkSnap, MemorySnap, PhaseBytes,
-    PhaseTime, RequestRow, Snapshot, SpecSnap, VERSION,
+    PhaseTime, RequestRow, SlotSnap, Snapshot, SpecSnap, VERSION,
 };
 use crate::engine::EngineStats;
+use crate::engine::slot_board::{SlotState, SlotView};
 use crate::hw::counters::{GpuLive, HwCounters};
 
 /// How often the on-demand sampler samples.
@@ -49,9 +50,16 @@ pub struct LiveRequest {
     /// Nanoseconds from `start` to the first output, 0 before.
     first_ns: AtomicU64,
     generated: AtomicU32,
+    /// Its `/slots` entry once admitted, `u32::MAX` before ([`StatsHub::admit`]).
+    slot: AtomicU32,
 }
 
 impl LiveRequest {
+    /// Its number (the dashboard's `#` and the slots view's `req`).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub fn started(&self, prompt_tokens: u32) {
         self.prompt.store(prompt_tokens, Ordering::Relaxed);
     }
@@ -123,6 +131,16 @@ pub struct StatsHub {
     nic: std::sync::OnceLock<Option<(f64, String)>>,
     /// Rank 0 of tensor parallelism over machines: the other ranks' GPU readings (#1222).
     peers: std::sync::OnceLock<Arc<crate::tp_net::hw::Peers>>,
+    /// llama.cpp's `/slots` (#1395): admitted requests numbered by admission, each in the
+    /// lowest free slot.
+    slots: Mutex<Vec<Slot>>,
+}
+
+/// One `/slots` entry: the request in it, and the prompt tokens of its running or last one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Slot {
+    pub request: Option<u64>,
+    pub n_prompt_tokens: u32,
 }
 
 impl StatsHub {
@@ -141,7 +159,39 @@ impl StatsHub {
             reaper: AtomicBool::new(false),
             nic: std::sync::OnceLock::new(),
             peers: std::sync::OnceLock::new(),
+            slots: Mutex::new(Vec::new()),
         }
+    }
+
+    /// `r` was admitted with `prompt_tokens`: it takes the lowest free slot (one lock per
+    /// request).
+    pub fn admit(&self, r: &LiveRequest, prompt_tokens: u32) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        let held = r.slot.load(Ordering::Relaxed);
+        let i = if (held as usize) < slots.len() {
+            held as usize
+        } else if let Some(i) = slots.iter().position(|s| s.request.is_none()) {
+            i
+        } else {
+            slots.push(Slot::default());
+            slots.len() - 1
+        };
+        slots[i] = Slot {
+            request: Some(r.id),
+            n_prompt_tokens: prompt_tokens,
+        };
+        r.slot.store(i as u32, Ordering::Relaxed);
+    }
+
+    /// The slots, padded with idle ones up to `total` (`--max-seqs`).
+    pub fn slots(&self, total: usize) -> Vec<Slot> {
+        let mut slots = self.slots.lock().map(|s| s.clone()).unwrap_or_default();
+        if slots.len() < total {
+            slots.resize(total, Slot::default());
+        }
+        slots
     }
 
     /// Rank 0 of tensor parallelism over machines (`--tp-peers`, every rank's address): while
@@ -168,6 +218,7 @@ impl StatsHub {
             prompt: AtomicU32::new(u32::MAX),
             first_ns: AtomicU64::new(0),
             generated: AtomicU32::new(0),
+            slot: AtomicU32::new(u32::MAX),
         });
         if let Ok(mut l) = self.live.lock() {
             l.push(r.clone());
@@ -180,6 +231,13 @@ impl StatsHub {
             && let Some(i) = l.iter().position(|x| Arc::ptr_eq(x, r))
         {
             l.swap_remove(i);
+        }
+        let slot = r.slot.load(Ordering::Relaxed) as usize;
+        if let Ok(mut slots) = self.slots.lock()
+            && let Some(s) = slots.get_mut(slot)
+            && s.request == Some(r.id)
+        {
+            s.request = None;
         }
     }
 
@@ -265,10 +323,12 @@ impl StatsHub {
         });
     }
 
-    /// The snapshot at `now` from the engine's `stats` and the sampler's (`hw`) counters.
+    /// The snapshot at `now` from the engine's `stats`, its slots view (`groups`,
+    /// [`crate::engine::Engine::slot_groups`]) and the sampler's (`hw`) counters.
     pub fn snapshot(
         &self,
         stats: &EngineStats,
+        groups: &[Vec<SlotView>],
         hw: Result<Arc<HwCounters>, String>,
         now: Instant,
     ) -> Snapshot {
@@ -281,7 +341,11 @@ impl StatsHub {
         requests.sort_by_key(|r| r.id);
         let (ttft_p50_ms, ttft_p95_ms, ttft_samples) = self.ttft.percentiles(now);
         let (itl_p50_ms, itl_p95_ms, itl_samples) = self.itl.percentiles(now);
-        let engine = engine_snap(stats);
+        let mut engine = engine_snap(stats);
+        let slots = slot_snaps(groups, &requests);
+        if !groups.is_empty() {
+            engine.warm = Some(slots.iter().filter(|s| s.state == "warm").count() as u32);
+        }
         let (mut gpus, hw_status) = match hw {
             Ok(c) => (
                 gpu_snaps(&c.live(), stats, &header),
@@ -344,8 +408,44 @@ impl StatsHub {
             gpus,
             network,
             ranks,
+            slots,
         }
     }
+}
+
+/// The snapshot's slots: the engine's views, a running slot's rate, TTFT and age from its
+/// request's row.
+pub fn slot_snaps(groups: &[Vec<SlotView>], requests: &[RequestRow]) -> Vec<SlotSnap> {
+    let mut out = Vec::new();
+    for (g, views) in groups.iter().enumerate() {
+        for (i, v) in views.iter().enumerate() {
+            let free = v.state == SlotState::Free;
+            let running = matches!(v.state, SlotState::Prefill | SlotState::Decode);
+            let row = running
+                .then(|| v.request)
+                .flatten()
+                .and_then(|id| requests.iter().find(|r| r.id == id));
+            out.push(SlotSnap {
+                group: g as u32,
+                slot: i as u32,
+                state: v.state.name().into(),
+                request: v.request,
+                context_tokens: v.context,
+                prompt_tokens: (!free).then_some(v.prompt),
+                generated: (!free).then_some(v.generated),
+                tok_s: row.and_then(|r| r.tok_s),
+                ttft_ms: row.and_then(|r| r.ttft_ms),
+                age_ms: if running {
+                    row.map(|r| r.age_ms)
+                } else {
+                    v.idle_ms
+                },
+                ring: v.ring,
+                kv_slot: v.kv_slot,
+            });
+        }
+    }
+    out
 }
 
 fn phase(p: &crate::ggml::model_bytes::Phase) -> PhaseBytes {
@@ -391,6 +491,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         ngram_rows: s.ngram_rows,
         ngram_cache_hits: s.ngram_cache_hits,
         ngram_hot_rows: s.ngram_hot_rows,
+        warm: None,
         spec: SpecSnap {
             drafted: s.spec.drafted,
             accepted: s.spec.accepted,

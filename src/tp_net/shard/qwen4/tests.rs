@@ -597,3 +597,24 @@ fn only_copies_of_copied_weights_are_copies() {
     assert_eq!(copy_piece(Piece::Mirrored, true), Ok(Piece::Mirrored));
     assert!(copy_piece(Piece::Experts(r), false).is_err());
 }
+
+#[test]
+fn native_int8_scales_name_their_weight() {
+    let i8 = |w: &str| w == "blk.3.attn_q.weight" || w == "blk.0.ssm_out.weight";
+    assert_eq!(
+        native_scale_of("blk.3.attn_q.scale", i8),
+        Some("blk.3.attn_q.weight".into())
+    );
+    assert_eq!(
+        native_scale_of("blk.0.ssm_out.scale", i8),
+        Some("blk.0.ssm_out.weight".into())
+    );
+    for name in [
+        "blk.3.attn_q.weight",
+        "blk.3.attn_k.scale",
+        "blk.0.ssm_out.fp8.scale",
+        "blk.0.ssm_out",
+    ] {
+        assert_eq!(native_scale_of(name, i8), None, "{name}");
+    }
+}

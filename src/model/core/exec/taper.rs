@@ -8,8 +8,31 @@
 //! sets the step's pace (a ramp there only adds small micro-chunks, which stage about as many
 //! experts as full ones: a 4-GPU profile, +0.5 s).
 
+use crate::model::core::Logits;
+
 #[cfg(test)]
 mod tests;
+
+/// Whether a prompt chunk whose sequence asks for `logits` may be cut into micro-chunks
+/// ([`micro_logits`] gives each its rows): the last token's row or none, or a scored tail.
+pub(super) fn splits(logits: Logits) -> bool {
+    logits.last_only() || matches!(logits, Logits::Tail(_))
+}
+
+/// What the micro-chunk `at..end` of a prompt chunk of `n` tokens returns when the chunk asks
+/// for `logits`: a scored tail's rows that fall in it (the micro-chunks' rows come back one
+/// after another, so together they are the chunk's), otherwise `logits` for the last
+/// micro-chunk and nothing before it.
+pub(super) fn micro_logits(logits: Logits, n: usize, at: usize, end: usize) -> Logits {
+    match logits {
+        Logits::Tail(k) => match end.saturating_sub((n - k.min(n)).max(at)) {
+            0 => Logits::None,
+            r => Logits::Tail(r),
+        },
+        _ if end == n => logits,
+        _ => Logits::None,
+    }
+}
 
 /// The sizes of the micro-chunks a step of `n` tokens is cut into, in order. Without a taper
 /// (`taper` 0 or not under `micro`): full `micro` ones, then the rest, as before. With one:
@@ -40,4 +63,26 @@ pub(super) fn micro_sizes(n: usize, micro: usize, taper: usize) -> Vec<usize> {
     let mut v: Vec<usize> = (0..k).map(|i| base + usize::from(i < extra)).collect();
     v.extend(ramp.iter().rev());
     v
+}
+
+/// The micro-chunks of a prompt chunk of `n` tokens that the engine planned as consecutive
+/// steps ending at `cuts` (offsets into the chunk, ascending, strictly inside it): each part
+/// cut as [`micro_sizes`] cuts a step of its own, so every micro-chunk is one such a step
+/// would run. `None` when `cuts` are not strictly inside the chunk in order.
+pub(super) fn cut_sizes(
+    n: usize,
+    cuts: &[usize],
+    micro: usize,
+    taper: usize,
+) -> Option<Vec<usize>> {
+    let mut at = 0;
+    let mut v = Vec::new();
+    for &c in cuts.iter().chain(std::iter::once(&n)) {
+        if c <= at || c > n {
+            return None;
+        }
+        v.extend(micro_sizes(c - at, micro, taper));
+        at = c;
+    }
+    Some(v)
 }

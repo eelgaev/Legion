@@ -22,7 +22,18 @@
 //! together with those of the backend's last [`RECENT`] kept graphs still alive (through the
 //! [`Registration`] each kept graph holds) that ran since the last such initialization or
 //! lately ([`ACTIVE`]): all in the same container, so the step's graphs then alternate with no
-//! initialization at all until a new graph is built or a plain graph runs.
+//! initialization at all until a new graph is built or a plain graph runs. One sequence's verify
+//! graphs (one per draft depth) are pinned ([`State::pin`]) and go along even when they have
+//! not run lately, so a change of draft depth at one user runs the next verify graph as it is
+//! filed (only the meta backend's rebuild of its subgraphs) instead of initializing every
+//! graph of the step again (25-60 ms for a step of ~22 ms, Gemma 4 31B on two V100s).
+//!
+//! A prompt step's graph ([`State::solo`]) is never initialized together with the others, nor
+//! they with it: it is initialized alone, launched, and the step's graphs that its
+//! initialization dropped are initialized again while it computes ([`co_init_behind`]), so the
+//! first verify step finds them filed. That host work (~20K per-device tensors, 40-50 ms for
+//! Gemma 4 31B on two V100s) used to run with both GPUs idle, before the prompt step or the
+//! first verify step of every request.
 //!
 //! Only the host's bookkeeping changes: the same graphs run with the same tensors and memory,
 //! so outputs are the same. Off by default.
@@ -139,6 +150,15 @@ pub(crate) struct State {
     co_at: u64,
     /// The kept graphs initialized here before.
     known: std::collections::HashSet<u64>,
+    /// One sequence's verify graphs ([`super::Backend::pin_kept`]): initialized together with
+    /// the step's graphs whenever one of them is, so a change of draft depth finds the next
+    /// verify shape still filed instead of initializing every graph of the step again.
+    pinned: std::collections::HashSet<u64>,
+    /// Prompt steps' graphs ([`Self::solo`]): initialized alone, never as companions.
+    solo: std::collections::HashSet<u64>,
+    /// A solo graph initialized alone whose companions wait for its launch
+    /// ([`co_init_behind`]).
+    behind: Option<u64>,
     next: u64,
 }
 
@@ -228,7 +248,51 @@ impl State {
         self.recs.remove(&serial);
         self.last.remove(&serial);
         self.known.remove(&serial);
+        self.pinned.remove(&serial);
+        self.solo.remove(&serial);
+        if self.behind == Some(serial) {
+            self.behind = None;
+        }
         self.recent.retain(|&s| s != serial);
+    }
+
+    /// Kept graph `serial` is a prompt step's: initialized alone, its companions behind its
+    /// launch ([`co_init_behind`]), and never initialized as a companion itself.
+    pub(crate) fn solo(&mut self, serial: u64) {
+        self.solo.insert(serial);
+    }
+
+    /// The solo graph whose companions wait for its launch, if `serial` is it.
+    pub(crate) fn behind(&self, serial: u64) -> bool {
+        self.behind == Some(serial)
+    }
+
+    /// Kept graph `serial` is one of the verify shapes of one sequence: the next draft depth's.
+    pub(crate) fn pin(&mut self, serial: u64) {
+        self.pinned.insert(serial);
+    }
+
+    /// The kept graphs [`co_init`] initializes with `serial` (not valid any more): the recent
+    /// ones active since compute `since`, and while a pinned graph is among them (or is
+    /// `serial`), every pinned one, active or not, oldest first.
+    fn companions(&self, serial: u64, since: u64) -> Vec<u64> {
+        let pinned = |s: &u64| self.pinned.contains(s);
+        let family =
+            pinned(&serial) || (self.recent.iter()).any(|s| pinned(s) && self.active(*s, since));
+        let mut out: Vec<u64> = (self.recent.iter())
+            .filter(|&&s| self.active(s, since) || (family && pinned(&s)))
+            .copied()
+            .collect();
+        if family {
+            let mut rest: Vec<u64> = (self.pinned.iter())
+                .filter(|s| !self.recent.contains(s))
+                .copied()
+                .collect();
+            rest.sort_unstable();
+            out.extend(rest);
+        }
+        out.retain(|&s| s != serial && !self.solo.contains(&s) && !self.valid(s));
+        out
     }
 
     /// Whether kept graph `serial` is initialized with the next one made ready: computed since
@@ -254,6 +318,12 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
     unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
     let known = !state.known.insert(kept.serial());
     state.init(kept.serial(), &redone);
+    // A prompt step's graph: the others once it is launched.
+    if state.solo.contains(&kept.serial()) {
+        state.behind = Some(kept.serial());
+        return Ok(n);
+    }
+    state.behind = None;
     // A graph built just now (a prompt's chunks, new shapes), or graphs dropped again soon after
     // the last co-initialization: no steady alternation to keep, so only this one is
     // initialized, as by default (the others' per-device tensors would move again, and
@@ -261,12 +331,78 @@ pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usiz
     if !known || state.computes < state.co_at + ACTIVE {
         return Ok(n);
     }
-    let guard = reg();
-    let recent: Vec<u64> = state.recent.iter().copied().collect();
-    let since = state.co_at;
+    let companions = state.companions(kept.serial(), state.co_at);
     state.co_at = state.computes;
-    for serial in recent {
-        if serial == kept.serial() || state.valid(serial) || !state.active(serial, since) {
+    // SAFETY: the caller's.
+    n += unsafe { init_all(state, companions)? };
+    // SAFETY: the caller's.
+    n += unsafe { init_again(state, kept)? };
+    Ok(n)
+}
+
+/// After the companions of `kept` were initialized ([`co_init`], [`co_init_behind`]): `kept`
+/// again where they dropped its tensors, in the containers they left current (#1400).
+///
+/// `kept` was initialized only in the buffers where its tensors were gone. A buffer where they
+/// were still filed but a rebuild has run since (the step's last compute: its own compute
+/// buffer) switches container at the next initialization there, a companion's, which drops
+/// them; filling its inputs then wrote through missing per-device tensors (a ggml abort in
+/// `ggml_backend_tensor_set_async`, Gemma 4 31B with `--tp 2` and gather attention once a new
+/// step shape was built). Initialized again now, nothing switches (no rebuild in between), so
+/// the companions stay filed too. Returns how many tensors it initialized.
+///
+/// # Safety
+/// `kept` is not running, or is the one launched graph of [`co_init_behind`].
+unsafe fn init_again(state: &mut State, kept: &KeptGraph) -> Result<usize, GgmlError> {
+    let serial = kept.serial();
+    let stale = state.stale(serial, kept.resident_buffers());
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let (n, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
+    // SAFETY: a live kept graph (the caller's).
+    unsafe { super::graph_uid::set_uid(kept.graph().raw(), super::graph_uid::next_uid()) };
+    state.init(serial, &redone);
+    Ok(n)
+}
+
+/// After the launch of solo graph `kept` ([`State::solo`], initialized alone by [`co_init`]):
+/// initializes again the graphs [`co_init`] would have initialized with it, in the containers
+/// its compute's rebuild left current, while it computes; then `kept` itself in those same
+/// containers (no rebuild in between, so nothing switches), since the host reads its outputs
+/// through its per-device tensors once it is done. Returns how many tensors it initialized.
+///
+/// # Safety
+/// No kept graph of the backend runs but `kept`, launched already: its per-device tensors in
+/// the old containers stay as they are until the next rebuild (the running work keeps them),
+/// and the new ones are views of the same memory.
+pub(crate) unsafe fn co_init_behind(
+    state: &mut State,
+    kept: &KeptGraph,
+) -> Result<usize, GgmlError> {
+    let serial = kept.serial();
+    if state.behind != Some(serial) {
+        return Ok(0);
+    }
+    state.behind = None;
+    let companions = state.companions(serial, state.co_at);
+    state.co_at = state.computes;
+    // SAFETY: the caller's.
+    let mut n = unsafe { init_all(state, companions)? };
+    // SAFETY: the caller's; its launch is done with its handle.
+    n += unsafe { init_again(state, kept)? };
+    Ok(n)
+}
+
+/// Initializes again, in order, the registered kept graphs `serials` that are not valid.
+///
+/// # Safety
+/// None of them runs.
+unsafe fn init_all(state: &mut State, serials: Vec<u64>) -> Result<usize, GgmlError> {
+    let mut n = 0;
+    let guard = reg();
+    for serial in serials {
+        if state.valid(serial) {
             continue;
         }
         let Some(e) = guard.as_ref().and_then(|m| m.get(&serial)) else {

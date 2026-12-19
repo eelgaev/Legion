@@ -56,16 +56,21 @@ pub(super) const HC_NORM_MAX: i64 = 8;
 /// The hyper-connection mixer's front for `x` (F32 `[e, hc, n]`): `xn = rms_norm(x) · gamma`
 /// with each stream (`e` values) normed on its own and `gamma` F32 `[e, hc]`, and
 /// `inject = w^T xn` with `w` F32 `[e · hc, n_inj]` (as `mul_mat(w, xn)`). Returns `xn` (F32
-/// `[e · hc, n]`) and `inject` (F32 `[n_inj, n]`).
+/// `[e · hc, n]`), `inject` (F32 `[n_inj, n]`) and, with `xnb`, also `xn` rounded to BF16
+/// (`[e · hc, n]`, each value as ggml-cuda rounds it for a BF16 weight's cuBLAS GEMM, which then
+/// reads it as it is: the mixer's BF16 down matmul without ggml's conversion of `xn`, the same
+/// bits, as [`hc_post_norm`] writes it for [`xnb_fits`]; #1392).
 pub(super) fn hc_norm<'a>(
     ctx: &'a Context,
     x: Tensor<'a>,
     gamma: Tensor<'a>,
     w: Tensor<'a>,
     eps: f32,
-) -> (Tensor<'a>, Tensor<'a>) {
+    xnb: bool,
+) -> (Tensor<'a>, Tensor<'a>, Option<Tensor<'a>>) {
     let [e, hc, n, _] = x.ne();
     let [k, n_inj, _, _] = w.ne();
+    assert!(!xnb || k % 2 == 0, "hc_norm: an odd row for the BF16 xn");
     assert_eq!(k, e * hc, "hc_norm: inject rows");
     assert!(
         hc <= HC_NORM_MAX && n_inj <= HC_NORM_MAX,
@@ -80,12 +85,14 @@ pub(super) fn hc_norm<'a>(
         "hc_norm: weights contiguous"
     );
     assert_eq!(x.nb()[1], (e * 4) as usize, "hc_norm: streams contiguous");
+    // [xn | inject | xnb]: xnb's k · n BF16 values in k · n / 2 floats.
+    let xnb_floats = if xnb { k * n / 2 } else { 0 };
     let node = ctx.external_with(
         &HC_NORM,
         types::F32,
-        [e * hc * n + n_inj * n, 1, 1, 1],
+        [k * n + n_inj * n + xnb_floats, 1, 1, 1],
         &[x, gamma, w],
-        &[eps.to_bits() as i32],
+        &[eps.to_bits() as i32, i32::from(xnb)],
     );
     let xn = ctx.view_2d(node, [e * hc, n], (e * hc) as usize * 4, 0);
     let inject = ctx.view_2d(
@@ -94,7 +101,11 @@ pub(super) fn hc_norm<'a>(
         n_inj as usize * 4,
         (e * hc * n) as usize * 4,
     );
-    (xn, inject)
+    let xnb = xnb.then(|| {
+        let v = ctx.view_1d(node, xnb_floats, ((k + n_inj) * n) as usize * 4);
+        ctx.reinterpret(v, types::BF16, [k, n, 1, 1])
+    });
+    (xn, inject, xnb)
 }
 
 /// [`hc_norm`] of the streams after `hc_combine`, in one pass per token (prompt steps: the
@@ -1763,11 +1774,13 @@ unsafe fn cpu_hc_norm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (x, g, w) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
         let (e, hc, n) = (x.ne[0] as usize, x.ne[1] as usize, x.ne[2] as usize);
         let n_inj = w.ne[1] as usize;
-        let eps = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
+        let params = crate::ggml::external_params(dst);
+        let eps = f32::from_bits(params[0] as u32);
         let k = e * hc;
         let (gp, wp) = (g.data as *const f32, w.data as *const f32);
         let xn = dst.data as *mut f32;
         let inject = xn.add(k * n);
+        let xnb = (params[1] != 0).then(|| inject.add(n_inj * n) as *mut u16);
         for t in (ith..n).step_by(nth) {
             let xr = (x.data as *const u8).add(t * x.nb[2]) as *const f32;
             let mut acc = vec![0f32; n_inj];
@@ -1779,6 +1792,9 @@ unsafe fn cpu_hc_norm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                     let at = h * e + i;
                     let y = (v * scale) * *gp.add(at);
                     *xn.add(t * k + at) = y;
+                    if let Some(xb) = xnb {
+                        *xb.add(t * k + at) = crate::model::nvfp4_mm::bf16_bits(y);
+                    }
                     for (j, a) in acc.iter_mut().enumerate() {
                         *a += y * *wp.add(at + k * j);
                     }
@@ -1805,6 +1821,7 @@ struct HcNorm {
     n_inj: i32,
     n_tok: i32,
     eps: f32,
+    xnb: *mut u16,
 }
 
 #[cfg(feature = "cuda")]
@@ -1846,18 +1863,25 @@ unsafe fn cuda_hc_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         let (x, g, w) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
         let (e, hc, n) = (x.ne[0], x.ne[1], x.ne[2]);
         let xn = dst.data as *mut f32;
+        let params = crate::ggml::external_params(dst);
+        let inject = xn.add((e * hc * n) as usize);
         let p = HcNorm {
             x: x.data as *const f32,
             x_ld: (x.nb[2] / 4) as i64,
             g: g.data as *const f32,
             w: w.data as *const f32,
             xn,
-            inject: xn.add((e * hc * n) as usize),
+            inject,
             e: e as i32,
             hc: hc as i32,
             n_inj: w.ne[1] as i32,
             n_tok: n as i32,
-            eps: f32::from_bits(crate::ggml::external_params(dst)[0] as u32),
+            eps: f32::from_bits(params[0] as u32),
+            xnb: if params[1] != 0 {
+                inject.add((w.ne[1] * n) as usize) as *mut u16
+            } else {
+                std::ptr::null_mut()
+            },
         };
         match legion_hc_norm_launch(&p, stream) {
             0 => Ok(()),

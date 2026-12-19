@@ -868,7 +868,7 @@ impl Model {
         xh: Option<Tensor<'a>>,
         xb: Option<&mut Option<Tensor<'a>>>,
     ) -> Result<Tensor<'a>, ModelError> {
-        if w.ty() == types::NVFP4 && nvfp4_mm::supports(w) {
+        if w.ty() == types::NVFP4 && nvfp4_mm::takes(w) {
             if ws.is_some_and(|s| s.elements() != 1) {
                 return Err(ModelError::Unsupported(format!(
                     "`{name}`: an NVFP4 scale per row"
@@ -1387,11 +1387,16 @@ impl Model {
             let a4_mv = !self.linear.nvfp4_a4_batch(n_step, true)
                 || n_step <= crate::model::nvfp4_a4::MV_MAX_TOKENS;
             let pairs = hp.n_expert_used * n_step;
+            // On 7.x the launches ignore that pick and go by the step's tokens (sm70.cu).
             let staged_mv = a4_mv
-                && matches!(
-                    nvfp4_mm::pick_grouped(hp.n_embd, 0, pairs, hp.n_expert),
-                    nvfp4_mm::Kernel::Mv { .. }
-                );
+                && if nvfp4_mm::sm70_device() {
+                    nvfp4_mm::sm70_mv(n_step)
+                } else {
+                    matches!(
+                        nvfp4_mm::pick_grouped(hp.n_embd, 0, pairs, hp.n_expert),
+                        nvfp4_mm::Kernel::Mv { .. }
+                    )
+                };
             let chunks = ssd.pieces(n_step as usize, decoding && staged_mv);
             let chunks = chunks.filter(|&k| {
                 let fits = k * piece <= room;
@@ -1469,7 +1474,7 @@ impl Model {
         }
         let lw = |s: &str| self.lw(il, &format!("ffn_{s}_exps.weight"));
         let (up, gate, down) = (lw("up")?, lw("gate")?, lw("down")?);
-        if [up, gate, down].iter().all(|w| nvfp4_mm::supports(*w)) {
+        if [up, gate, down].iter().all(|w| nvfp4_mm::takes(*w)) {
             let scale = |s: &str| self.lw(il, &format!("ffn_{s}_exps.scale")).ok();
             return Ok(nvfp4(
                 [up, gate, down],
@@ -2025,7 +2030,14 @@ impl Model {
             let gsp = sp.and_then(|_| self.tp_seq_par(ng));
             let level = share_level();
             let sel = if sh.pick_all && !tap.on {
-                qsa_attn::select_all(ctx, inp.pool_vis, n_top, inp.pool_idxs, inp.tail_idxs, pos)
+                qsa_attn::select_all(
+                    ctx,
+                    inp.pool_vis,
+                    n_top,
+                    inp.pool_idxs,
+                    inp.tail_idxs,
+                    Some(pos),
+                )
             } else if let Some((c, rank, ranks)) = gsp {
                 let cut = if level >= 1 && sh.n_seqs == 1 {
                     qsa_cut(ng as usize, sh.n_pool, p.kpool)
@@ -2071,11 +2083,18 @@ impl Model {
                     // bytes) gathered instead, every rank selecting for all the group's tokens
                     // from them and the tokens' visible pools, the same rows.
                     let top = crate::tp_net::seq_par::all_gather_i32(ctx, c, top, ng, cut);
-                    qsa_attn::select_vis(ctx, top, inp.pool_vis, inp.pool_idxs, inp.tail_idxs, pos)
+                    qsa_attn::select_vis(
+                        ctx,
+                        top,
+                        inp.pool_vis,
+                        inp.pool_idxs,
+                        inp.tail_idxs,
+                        Some(pos),
+                    )
                 } else {
                     let pm = ctx.view_2d(pass.pos, [m, 1], m as usize * es, t0 as usize * es);
                     let tail = cols(ctx, inp.tail_idxs, a, m);
-                    let mine = qsa_attn::select(ctx, top, score, inp.pool_idxs, tail, pm);
+                    let mine = qsa_attn::select(ctx, top, score, inp.pool_idxs, tail, Some(pm));
                     crate::tp_net::seq_par::all_gather_i32(ctx, c, mine, ng, cut)
                 }
             } else {
@@ -2092,7 +2111,7 @@ impl Model {
                 );
                 tap.tap("indexer_score", il, score);
                 let top = qsa_attn::top_k(ctx, score, n_top);
-                qsa_attn::select(ctx, top, score, inp.pool_idxs, inp.tail_idxs, pos)
+                qsa_attn::select(ctx, top, score, inp.pool_idxs, inp.tail_idxs, Some(pos))
             };
             let qnb = q.nb();
             let qg = ctx.view_3d(q, [dl, nh, ng], [qnb[1], qnb[2]], off as usize * qnb[2]);

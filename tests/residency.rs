@@ -77,6 +77,7 @@ fn tier(e: &mut Executor, slots_per_layer: u64, cfg: &ResidencyConfig) {
         hp.n_expert as usize,
         hp.n_expert_used as usize,
         |n| model.tensor(n),
+        |_| None,
         |_| Some(LayerPlace { cuda: None, buft }),
         |_| slots_per_layer * per * (hp.n_layer as u64 + 1),
         cfg,
@@ -893,7 +894,8 @@ fn cuda_lend_and_restore_the_cache() {
     };
     // Ten slots per layer.
     let budget = |_: Option<usize>| 10 * expert + 3 * (2u64 << 20) * n_layers as u64;
-    let mut r = ExpertResidency::new(n_layers, n_expert, 8, find, place, budget, &cfg).unwrap();
+    let mut r =
+        ExpertResidency::new(n_layers, n_expert, 8, find, |_| None, place, budget, &cfg).unwrap();
     assert!(r.can_lend());
     // Two buffers per kind, each one expert past the widest staged layer's, 2 MiB granules.
     let footprint = |layer: usize| -> u64 {

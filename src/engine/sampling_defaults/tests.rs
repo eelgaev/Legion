@@ -63,7 +63,7 @@ fn architecture_only_when_the_file_declares_nothing() {
     assert_eq!(d.top_k.source, Source::Architecture);
     // An architecture without a table: OpenAI's.
     let none = ModelSampling {
-        architecture: SamplingLayer::for_architecture("nemotron_h"),
+        architecture: SamplingLayer::for_architecture("kimi-k3"),
         ..Default::default()
     };
     let d = SamplingDefaults::resolve(DefaultsMode::Model, &SamplingLayer::default(), &none);
@@ -200,4 +200,114 @@ fn reads_generation_config() {
     let greedy = serde_json::json!({"do_sample": false, "temperature": 0.7, "top_k": 20});
     let l = SamplingLayer::from_generation_config(&greedy);
     assert_eq!((l.temperature, l.top_k), (Some(0.0), Some(20)));
+}
+
+/// Every architecture `src/model` loads, with its published values (temperature, top_p, top_k,
+/// min_p, presence_penalty, repetition_penalty); `None` = not published, OpenAI's applies.
+type Row = (
+    &'static str,
+    Option<f32>,
+    Option<f32>,
+    Option<u32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+);
+#[rustfmt::skip]
+const TABLE: &[Row] = &[
+    ("qwen35", Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0)),
+    ("qwen35moe", Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0)),
+    ("qwen4exp", Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0)),
+    ("nemotron_h", Some(1.0), Some(0.95), None, None, None, None),
+    ("nemotron_h_moe", Some(1.0), Some(0.95), None, None, None, None),
+    ("gemma4", Some(1.0), Some(0.95), Some(64), Some(0.0), None, None),
+    ("glm5-next", Some(1.0), Some(0.95), None, None, None, None),
+    ("glm-dsa", Some(1.0), Some(0.95), None, None, None, None),
+    ("deepseek41", Some(1.0), Some(0.95), None, None, None, None),
+    ("inkling2_loop", Some(1.0), None, None, None, None, None),
+    ("inkling2", Some(1.0), None, None, None, None, None),
+    ("muse-glimmer", Some(1.0), Some(0.95), Some(64), Some(0.0), None, None),
+    ("kimi-k3", None, None, None, None, None, None),
+];
+
+#[test]
+fn every_supported_architecture_has_its_published_values() {
+    // The table covers every architecture the model parser names.
+    for arch in crate::model::ARCHITECTURES
+        .split([',', ' '])
+        .filter(|a| !a.is_empty() && *a != "or")
+    {
+        assert!(TABLE.iter().any(|r| r.0 == arch), "{arch} not in the table");
+    }
+    for &(arch, t, p, k, m, pp, rp) in TABLE {
+        let l = SamplingLayer::for_architecture(arch);
+        assert_eq!(
+            l,
+            SamplingLayer {
+                temperature: t,
+                top_p: p,
+                top_k: k,
+                min_p: m,
+                presence_penalty: pp,
+                frequency_penalty: None,
+                repetition_penalty: rp,
+            },
+            "{arch}"
+        );
+        // A file that declares nothing gets them, labelled as the architecture's.
+        let model = ModelSampling {
+            file: SamplingLayer::default(),
+            architecture: l,
+        };
+        let d = SamplingDefaults::resolve(DefaultsMode::Model, &SamplingLayer::default(), &model);
+        let o = SamplingParams::default();
+        assert_eq!(d.temperature.value, t.unwrap_or(o.temperature), "{arch}");
+        assert_eq!(d.top_p.value, p.unwrap_or(o.top_p), "{arch}");
+        assert_eq!(d.top_k.value, k.unwrap_or(o.top_k), "{arch}");
+        if t.is_some() {
+            assert_eq!(d.temperature.source, Source::Architecture, "{arch}");
+        }
+        // A file's own keys still win, and the architecture's fill nothing next to them.
+        let model = ModelSampling {
+            file: SamplingLayer {
+                temperature: Some(0.3),
+                ..Default::default()
+            },
+            architecture: l,
+        };
+        let d = SamplingDefaults::resolve(DefaultsMode::Model, &SamplingLayer::default(), &model);
+        assert_eq!(
+            d.temperature,
+            Param {
+                value: 0.3,
+                source: Source::Model
+            },
+            "{arch}"
+        );
+        assert_eq!(d.top_k.source, Source::OpenAi, "{arch}");
+        assert_eq!(d.top_p.source, Source::OpenAi, "{arch}");
+    }
+}
+
+/// Qwen3.5-class files without keys (a Qwen3.5-4B fine-tune, say) no longer sample over the
+/// whole vocabulary: they get Qwen's top_k 20.
+#[test]
+fn qwen35_gets_top_k() {
+    let model = ModelSampling {
+        file: SamplingLayer::default(),
+        architecture: SamplingLayer::for_architecture("qwen35"),
+    };
+    let d = SamplingDefaults::resolve(DefaultsMode::Model, &SamplingLayer::default(), &model);
+    assert_eq!(
+        d.top_k,
+        Param {
+            value: 20,
+            source: Source::Architecture
+        }
+    );
+    assert!(
+        d.describe().contains("top_k=20 (architecture default)"),
+        "{}",
+        d.describe()
+    );
 }

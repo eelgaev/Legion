@@ -233,3 +233,60 @@ fn prompt_reads_leave_every_original_out() {
     assert_eq!(bytes, 5120);
     assert_eq!(left_out(&[], true, size), (Vec::new(), 0), "no copies");
 }
+
+/// `--head-fp8` (#1375): the head is not one of the projections (its copy is not listed under
+/// [`KEY`], so `--dense-fp8-prompt` never leaves the BF16 head out), and its copy is named as a
+/// projection's.
+#[test]
+fn the_head_copy_is_named_apart_from_the_projections() {
+    assert!(!takes(HEAD));
+    assert!(!takes_trunk(HEAD, 40));
+    assert_eq!(
+        copy_names(HEAD),
+        (
+            "output.fp8.weight".to_string(),
+            "output.fp8.scale".to_string()
+        )
+    );
+    let size = |_: &str| Some(1u64);
+    let (names, _) = left_out(&["blk.0.attn_q.weight".to_string()], true, size);
+    assert!(!names.iter().any(|n| n == HEAD));
+}
+
+/// `--hc-fp8` (#1375): the mixers' down and up matrices of the model's own layers and the final
+/// mixer, not their norms or inject weights, the MTP layer's mixers or its head mixer; and none
+/// of them is a projection (their copies are not listed under [`KEY`]).
+#[test]
+fn mixer_copies_are_the_trunk_mixers_down_and_up() {
+    for name in [
+        "blk.0.hc_attn_down.weight",
+        "blk.0.hc_attn_up.weight",
+        "blk.39.hc_ffn_down.weight",
+        "blk.39.hc_ffn_up.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+    ] {
+        assert!(takes_mixer(name, 40), "{name}");
+        assert!(!takes(name), "{name}");
+    }
+    for name in [
+        "blk.0.hc_attn_norm.weight",
+        "blk.0.hc_attn_inject.weight",
+        "blk.0.hc_ffn_down.scale",
+        "blk.40.hc_attn_down.weight",
+        "blk.40.nextn.hc_head_down.weight",
+        "output_hc_norm.weight",
+        "output.weight",
+        "blk.0.attn_q.weight",
+        "blk.x.hc_attn_down.weight",
+    ] {
+        assert!(!takes_mixer(name, 40), "{name}");
+    }
+    assert_eq!(
+        copy_names("blk.3.hc_ffn_up.weight"),
+        (
+            "blk.3.hc_ffn_up.fp8.weight".to_string(),
+            "blk.3.hc_ffn_up.fp8.scale".to_string()
+        )
+    );
+}

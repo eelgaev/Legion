@@ -32,15 +32,21 @@ fn kinds_pick_their_drafters() {
         ..Default::default()
     };
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::None), &info, 0, None, false),
+        Drafting::new(&cfg(SpecKind::None), &info, Default::default(), None, false),
         Ok(Drafting::Off)
     ));
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::Ngram), &info, 0, None, false),
+        Drafting::new(
+            &cfg(SpecKind::Ngram),
+            &info,
+            Default::default(),
+            None,
+            false
+        ),
         Ok(Drafting::Tokens(_))
     ));
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::Mtp), &info, 0, None, false),
+        Drafting::new(&cfg(SpecKind::Mtp), &info, Default::default(), None, false),
         Ok(Drafting::Mtp(_))
     ));
 }
@@ -200,6 +206,18 @@ fn device_take_in_room_now_keeps_the_chunk_before_a_short_rest() {
         device_take_in_room(prompt, len, prompt - len, k, true),
         device_take_in_room(prompt, len, prompt - len, k, false)
     );
+}
+
+#[test]
+fn rows_from_reads_whole_or_last_rows_alike() {
+    let (w, ran) = (3, 12);
+    let whole: Vec<f32> = (0..ran * w).map(|x| x as f32).collect();
+    // The last TAKE_IN_TAIL + 1 rows alone, as a take-in after the first token keeps them.
+    let tail = &whole[take_in_host_from(ran) * w..];
+    for j in take_in_host_from(ran)..ran {
+        assert_eq!(rows_from(&whole, ran, w, j), rows_from(tail, ran, w, j));
+        assert_eq!(rows_from(tail, ran, w, j)[0], (j * w) as f32);
+    }
 }
 
 #[test]

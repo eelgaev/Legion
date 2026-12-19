@@ -330,6 +330,27 @@ const PAGE: u64 = 4096;
 /// Most threads of the RAM tiers' gather (rows spread over tens of GB).
 const GATHER_THREADS: usize = 8;
 
+/// Rows per gather thread of the mmap tier: rows not resident are page faults, which several
+/// threads wait on at once.
+const GATHER_ROWS_PER_THREAD: usize = 64;
+
+/// Rows per gather thread of a locked ram tier: copies only (no faults). A decode step's rows
+/// (16 a token) stay on the calling thread: on the GB10 the four threads of a 16-sequence step's
+/// 256 rows took ~1.1 ms to start, pin and join, with the GPU waiting for the rows (#1375),
+/// against ~20 us for the copies.
+const GATHER_ROWS_PER_THREAD_LOCKED: usize = 4096;
+
+/// Threads [`LookupTable::collect`] copies `rows` mapped rows on: one for a few, at most
+/// [`GATHER_THREADS`]; `locked` when the ram tier locked the table (no page faults).
+fn gather_threads(rows: usize, locked: bool) -> usize {
+    let per = if locked {
+        GATHER_ROWS_PER_THREAD_LOCKED
+    } else {
+        GATHER_ROWS_PER_THREAD
+    };
+    (rows / per).clamp(1, GATHER_THREADS)
+}
+
 /// What [`LookupTable::open`] picked, and why.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TableChoice {
@@ -667,6 +688,17 @@ impl LookupTable {
         matches!(self.tier, Tier::Direct(_))
     }
 
+    /// Whether [`Self::prefetch`]es are out, which the next [`Self::issue`] waits for before it
+    /// issues its own reads (the direct tier; [`Self::prefetch_next`]es do not count).
+    pub fn prefetches_out(&self) -> bool {
+        self.reads_disk()
+            && !self
+                .prefetched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
     pub fn n_rows(&self) -> u64 {
         self.n_rows
     }
@@ -847,8 +879,8 @@ impl LookupTable {
                 let parts = &self.parts;
                 let mut out = vec![0u8; t.rows.len() * rb];
                 // Rows not resident (mmap) are page faults: several threads wait on them at
-                // once; for a few rows starting threads costs more.
-                let threads = (t.rows.len() / 64).clamp(1, GATHER_THREADS);
+                // once; for a few rows, or rows locked in RAM, starting threads costs more.
+                let threads = gather_threads(t.rows.len(), self.choice.locked);
                 let per = t.rows.len().div_ceil(threads).max(1);
                 let cpus = self.cpus.as_slice();
                 let copy = |rows: &[u32], out: &mut [u8]| {

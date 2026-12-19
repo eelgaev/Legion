@@ -3,7 +3,8 @@
 //! is stored in the type's ggml format: the step writes it with `set_rows` (which quantizes),
 //! and the gather attention path dequantizes the rows it reads (`get_rows` of whole blocks to
 //! F32, then F16 for the matmuls, as llama.cpp's attention reads a quantized cache). The paged
-//! kernels read q8_0 and q4_0 on sm_80+ (`paged::reads_types`), qwen4exp's sparse attention
+//! kernels read q8_0 and q4_0 on sm_80+ (`paged::reads_types`; on sm_70 / sm_75 with
+//! `--paged-quant-prefill`, #1398), qwen4exp's sparse attention
 //! kernels on every GPU when K and V are both (`qsa_attn::reads_types`, #263, the values the
 //! gather path reads); other caches take the gather path.
 //!

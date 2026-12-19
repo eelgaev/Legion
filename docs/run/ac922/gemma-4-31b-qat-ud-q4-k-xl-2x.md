@@ -39,11 +39,22 @@ The README row is the MTP command.
 - `--mmproj mmproj-F16.gguf` (the file in the same Hugging Face repo) lets requests carry images; the tower runs
   on the first GPU. Not measured on the AC922 yet; see [one Spark's numbers](../spark/gemma-4-31b-qat-ud-q4-k-xl-1x.md#images).
 
+- The greedy picks and the norms of steps of up to 64 rows (decode, verify, short prompts) run as Legion kernels
+  that spread each row over many blocks, instead of ggml's one block a row: each post-norm with its residual add
+  and the pre-norm that follows it in one kernel. Same output; on by default for Gemma 4 under `--tp`.
+  `--no-meta-argmax --no-meta-norm-add` keep ggml's kernels.
+
+- In steps of up to 8 rows each GPU runs a layer's Q, K and V projections (and the FFN's gate and up) as one
+  launch over one quantization of their shared input, instead of a quantize and a matvec for each. Every
+  output is computed as ggml's matvec computes it, so the same output; on by default for Gemma 4 under `--tp`.
+  `--no-meta-group-mv` keeps ggml's launches.
+
 - `--max-seqs 16 --ctx-size 262144` gives each of the 16 sequences its own context of up to 262,144 tokens.
   That is 4,194,304 tokens of KV cache in all.
 - The cache lives in a KV host tier in pinned memory on the GPUs' NUMA node, backed as the sequences grow.
-  Part of the sliding-window rings is in host memory too.
-  The ring the MTP assistant reads in every draft pass is always one of those kept in VRAM.
+  Part of the sliding-window rings is in host memory too. The layers the MTP assistant reads in every draft pass
+  keep all their rings in VRAM; the other layers keep their first rings there, and a new sequence takes the lowest
+  free ring, so the first users read their sliding-window keys from VRAM.
 - With `--max-seqs 4` the four slots don't fit in VRAM either, but the VRAM left past the rings does hold
   about 49K tokens (`shared_device_tokens` in the startup log). The slots share it in 4096-token chunks,
   the running sequence first: one user at 32K reads its whole context from VRAM, at 64K three quarters of it.

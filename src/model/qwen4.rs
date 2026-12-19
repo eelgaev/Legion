@@ -26,6 +26,8 @@
 pub mod hc;
 mod hc_chain;
 pub mod hc_down;
+pub mod hc_fp8;
+pub mod hc_pack8;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
 mod hc_mix16;
@@ -47,11 +49,12 @@ pub use hc_up_mix::bench as hc_up_mix_bench;
 pub(crate) use hc_up_mix::launch_mix;
 pub(crate) use hc_up_mix::{
     MixAudit, audit as mix_audit, is_bf16_mix, lazy_mix_target, mix_cast_reads, mix_cast_set,
-    set_by_exchange as set_mix_by_exchange, set_lazy_streams, set_mix_cast, up_lob,
+    mix_codes, mix_codes_fit, set_by_exchange as set_mix_by_exchange, set_lazy_streams,
+    set_mix_cast, set_mix_codes, up_lob,
 };
 pub use hc_up_mix::{
     set_gpu as set_up_mix_gpu, set_rebuild as set_up_mix_rebuild, set_up_mix, set_up_mix_bf16,
-    set_up_mix_ldmatrix, set_up_mix_stage,
+    set_up_mix_codes, set_up_mix_ldmatrix, set_up_mix_stage,
 };
 mod mtp;
 pub(crate) mod mtp_in;
@@ -71,6 +74,7 @@ pub use qsa_attn::PromptKernel;
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
 pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
+pub use qsa_attn::{AttnHalf as QsaAttnHalf, set_attn_half as set_qsa_attn_half};
 #[cfg(test)]
 mod tests;
 pub mod tiny;
@@ -457,6 +461,19 @@ const PROMPT_POOL_TOKENS: usize = 512;
 /// at the price of scoring up to that many masked pools per query.
 const PROMPT_POOL_PAD: usize = 4096;
 
+/// The rotary position of a pool whose first member is token `first` of a sequence with images
+/// `media`, per section: that token's M-RoPE `[t, row, col]` and `t` again in the fourth, as
+/// llama.cpp's `set_input_kpool` rotates a pooled key (`[p, p, p, p]` for text, #1370).
+fn pool_rope(media: Option<&crate::model::core::Media>, first: usize) -> [i32; 4] {
+    match media {
+        Some(m) => {
+            let [t, y, x, _] = m.rope(first);
+            [t, y, x, t]
+        }
+        None => [first as i32; 4],
+    }
+}
+
 /// Pools a group lists: every complete pool of its sequences, padded (as llama.cpp pads them,
 /// to at least one spare entry and a multiple of 64; prompt chunks coarser, see
 /// [`PROMPT_POOL_PAD`]).
@@ -579,6 +596,18 @@ pub(crate) fn step_pools_listed(g: &Group<'_>, kpool: usize, steps: usize) -> us
         .map(|s| (s.n_past + s.tokens.len()) / kpool)
         .sum();
     (real + 1).div_ceil(pad).max(1) * pad
+}
+
+/// [`Qwen4Params::group_depth`] for passes of `pass_r` positions: the passes of `pass_r` the
+/// prompt attention of `g` needs at its deepest position (at least 1), 0 for a group of at most
+/// [`qsa_attn::DECODE_TOKENS`] tokens (decode and verify kernels) or with the passes off.
+pub(crate) fn pass_depth(g: &Group<'_>, pass_r: i32) -> usize {
+    let n_tok = g.seqs.first().map_or(0, |s| s.tokens.len());
+    if pass_r <= 0 || (n_tok * g.seqs.len()) as i64 <= qsa_attn::DECODE_TOKENS {
+        return 0;
+    }
+    let end = g.seqs.iter().map(|s| s.n_past + n_tok).max().unwrap_or(0);
+    end.div_ceil(pass_r as usize).max(1)
 }
 
 /// Pool keys a group computes: the pools its tokens complete, padded to a bound that only
@@ -922,7 +951,8 @@ impl<'a> QsaInputs<'a> {
             |blocks: &[u32], p: usize| (blocks[p / block] as usize * block + p % block) as i32;
         let mut new_idxs = Vec::with_capacity(sh.n_new * kpool);
         let mut new_rep: Vec<i64> = Vec::with_capacity(sh.n_new);
-        let mut new_first = Vec::with_capacity(sh.n_new);
+        // Each computed pool's rotary position: its first member's, per section.
+        let mut new_first: Vec<[i32; 4]> = Vec::with_capacity(sh.n_new);
         // Per sequence: its first listed pool; and its listed pools (all its complete ones).
         let mut first_pool = Vec::with_capacity(g.seqs.len());
         let mut listed = Vec::with_capacity(g.seqs.len());
@@ -941,7 +971,7 @@ impl<'a> QsaInputs<'a> {
                 if last >= s.n_past {
                     new_idxs.extend((0..kpool).map(|k| cell(s.blocks, b * kpool + k)));
                     new_rep.push(cell(s.blocks, last) as i64);
-                    new_first.push((b * kpool) as i32);
+                    new_first.push(pool_rope(s.media, b * kpool));
                 }
             }
         }
@@ -974,11 +1004,11 @@ impl<'a> QsaInputs<'a> {
             let c = kv.scratch_cell(j + 1);
             new_idxs.extend(std::iter::repeat_n(c as i32, kpool));
             new_rep.push(c as i64);
-            new_first.push(0);
+            new_first.push([0; 4]);
         }
         let mut new_pos = Vec::with_capacity(4 * sh.n_new);
-        for _ in 0..4 {
-            new_pos.extend(&new_first);
+        for k in 0..4 {
+            new_pos.extend(new_first.iter().map(|r| r[k]));
         }
 
         let mut vis = Vec::with_capacity(2 * sh.tokens());
@@ -1057,7 +1087,20 @@ impl Model {
             } else {
                 ctx.cont(x)
             };
-            let (xn, inj) = hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps);
+            // sm_80+, a BF16 down matrix (the NVFP4 checkpoints, Basalt packs), 128+ tokens: the
+            // norm also writes xn as BF16, which ggml's cuBLAS GEMM of the down matrix reads as
+            // it is instead of converting the F32 xn itself (#1392: the first layer's mixer and
+            // the one after the PLE, ~0.9 ms a 4,096-token step each on a GB10). The same bits,
+            // as `hc_post_norm` hands the later mixers' down matmul its BF16 xn (#469).
+            let down = w("down")?;
+            let xnb = hc_norm::xnb_fits(down, n);
+            let (xn, inj, xnb) =
+                hc_norm::hc_norm(ctx, x, w("norm")?, w("inject")?, hp.rms_eps, xnb);
+            if let Some(xnb) = xnb {
+                let lo = ctx.mul_mat(down, xnb);
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, Some(inj)));
+            }
             (xn, Some(inj))
         } else {
             // 1-8 tokens on a GB10 or an RTX 40, Q8_0 mixer weights: Legion's matvecs, ggml's
@@ -1084,6 +1127,14 @@ impl Model {
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
+            // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op
+            // (#1392).
+            if inject
+                && let Some((mixed, inj)) =
+                    self.hc_pack8_inject(ctx, xn, prefix, fused, w("inject")?)
+            {
+                return Ok((mixed, Some(inj)));
+            }
             // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
             // matmul of the weight they were split from, each part's rows with its own bits.
             // (Not where ggml's chain would read the parts' strided rows, `--hc-chain-ggml`.)
@@ -1097,7 +1148,12 @@ impl Model {
                 return Ok((mixed, Some(inj)));
             }
             let inject = if inject {
-                Some(ctx.mul_mat(w("inject")?, xn))
+                // Steps of 9-16 tokens on a V100: ggml's MMQ bits, no fixup launch (#1210).
+                Some(if q8_mmq::takes_volta(w("inject")?, xn) {
+                    q8_mmq::mul_mat(ctx, w("inject")?, xn)
+                } else {
+                    ctx.mul_mat(w("inject")?, xn)
+                })
             } else {
                 None
             };
@@ -1193,6 +1249,43 @@ impl Model {
         let hc = &self.qwen4().hc;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let scale = 1.0 / hc.n as f32;
+        // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies run the whole
+        // mixer after its norm on the FP8 copies of its down and up matrices, one op.
+        if lo.is_none()
+            && let Some(down) = self.mixer_twin(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.mixer_twin(&format!("{prefix}_up.weight"))
+            && hc_fp8::fits(down, up, xn, hc.n)
+        {
+            return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale));
+        }
+        // A Basalt pack (#1392), one-token steps: the mixer after its norm from the pack's FP8
+        // rows as stored, one op with the bits of the BF16 copies' chain below (ggml's matvecs,
+        // the activation, the matvec and Legion's gated hc_pre, or for the final mixers ggml's
+        // plain mix).
+        if lo.is_none()
+            && let Some(down) = self.hc_pack8_rows(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.hc_pack8_rows(&format!("{prefix}_up.weight"))
+            && hc_pack8::fits(down, up, xn, hc.n, None)
+        {
+            return Ok(hc_pack8::mix(ctx, down, up, xn, hc.n, scale, fused, None).0);
+        }
+        // And steps of 2-16 tokens (verify steps, several sequences): the down and up matmuls on
+        // the FP8 rows with the bits ggml's mul_mat_f (and Legion's copy of it, `dense_mv`) gives
+        // the BF16 copies, the activation in the down's epilogue, then the gated mix as below.
+        if lo.is_none()
+            && hc_pack8::on()
+            && let Some(down) = self.hc_pack8_rows(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.hc_pack8_rows(&format!("{prefix}_up.weight"))
+            && dense_mv::takes_w8(down.0, down.1, xn)
+            && dense_mv::takes_w8_shape(up.0.ne()[0], up.0.ne()[1], n)
+            && hc_chain::lo_act_on_gpu(hc_chain::on_gpu(w("up")?))
+        {
+            let lo = dense_mv::mul_mat_w8(ctx, down.0, down.1, xn, Some(scale));
+            if dense_mv::takes_w8(up.0, up.1, lo) {
+                let gate = dense_mv::mul_mat_w8(ctx, up.0, up.1, lo, None);
+                return Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, true));
+            }
+        }
         let lo = match lo {
             Some(lo) => hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?)),
             // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860), with
@@ -1224,6 +1317,33 @@ impl Model {
         self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
     }
 
+    /// The mixer `prefix` after its norm at a one-token step from a Basalt pack's FP8 rows with
+    /// its inject matvec `inj @ xn` in the same op (#1392): `(mixed, inject)` with the bits of
+    /// [`Self::hc_mix_tail`] and ggml's matvec of `inj`, where the op takes them (not with
+    /// `--hc-fp8`'s FP8 twins, which that path reads first).
+    fn hc_pack8_inject<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        prefix: &str,
+        fused: bool,
+        inj: Tensor<'a>,
+    ) -> Option<(Tensor<'a>, Tensor<'a>)> {
+        let hc = self.qwen4().hc.n;
+        let name = |s: &str| format!("{prefix}_{s}.weight");
+        if self.mixer_twin(&name("down")).is_some() {
+            return None;
+        }
+        let down = self.hc_pack8_rows(&name("down"))?;
+        let up = self.hc_pack8_rows(&name("up"))?;
+        if !hc_pack8::fits(down, up, xn, hc, Some(inj)) {
+            return None;
+        }
+        let (mixed, inject) =
+            hc_pack8::mix(ctx, down, up, xn, hc, 1.0 / hc as f32, fused, Some(inj));
+        Some((mixed, inject?))
+    }
+
     /// The mixer after its low-rank gate's activation `lo` (`silu(down · xn / hc)`): the up
     /// projection and the gated mix of the streams `xn` into `[n_embd, n]`.
     fn hc_mix_up<'a>(
@@ -1236,7 +1356,6 @@ impl Model {
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
         let hc = &self.qwen4().hc;
-        let e = self.hp.n_embd;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // On a GB10, the up matmul and the gated mix as one op: ggml's bits (#526).
         if fused && hc_up_mix::fits(w("up")?, lo, xn, hc.n) {
@@ -1248,13 +1367,30 @@ impl Model {
         } else {
             ctx.mul_mat(w("up")?, lo)
         };
-        let mixed = if fused {
+        Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, !w("up")?.is_host()))
+    }
+
+    /// The mixer's gated mix of the streams `xn` (`[n_embd · hc, n]`) by the up projection's
+    /// `gate` (same shape) into `[n_embd, n]`: `fused`, ggml's gated hc_pre (Legion's op on a GPU,
+    /// `on_gpu`: the same bits); else the sigmoid, products and sum as separate ops.
+    fn hc_mix_gated<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        gate: Tensor<'a>,
+        fused: bool,
+        n: i64,
+        on_gpu: bool,
+    ) -> Tensor<'a> {
+        let hc = &self.qwen4().hc;
+        let e = self.hp.n_embd;
+        if fused {
             let (x3, g3) = (
                 ctx.reshape_3d(xn, e, hc.n, n),
                 ctx.reshape_3d(gate, e, hc.n, n),
             );
             // On a GPU, ggml's gated hc_pre as Legion's op: the same bits (#836).
-            if hc_mix16::pre_fits(x3, g3, !w("up")?.is_host()) {
+            if hc_mix16::pre_fits(x3, g3, on_gpu) {
                 hc_mix16::hc_pre(ctx, x3, g3, 1.0 / hc.n as f32)
             } else {
                 ctx.hc_pre_gated(x3, g3, 1.0 / hc.n as f32)
@@ -1268,8 +1404,7 @@ impl Model {
                 m = ctx.add(m, stream(c));
             }
             ctx.scale(m, 1.0 / hc.n as f32)
-        };
-        Ok(mixed)
+        }
     }
 
     /// [`Self::hc_combine`] of `pending` (the previous block's output and inject, if any) into
@@ -1533,8 +1668,31 @@ impl Model {
             && hc_chain::combine_rms_fits(out, res, inject, norm, hc_chain::on_gpu(up))
         {
             let [e, hc_n, n, _] = res.ne();
+            // Q8_0 mixers (the GGUF's merged down + inject) on a GB10 or an RTX 40: the op also
+            // writes xn's Q8_1 blocks and Legion's mixer matvecs take the rest, as `hc_mix` runs
+            // them after its own norm (#1371; ggml's bits either way).
+            if let Some(wd) = self.hc_mv1_weight(prefix, true, e * hc_n, n)?
+                && hc_chain::combine_rms_q8_fits(out, res, inject, norm, hc_chain::on_gpu(up))
+            {
+                // On an RTX 40 the combine prefetches the mixer's matvec weights into L2 (#1371).
+                let pf = if hc_mv1::on_gb10(wd) {
+                    vec![]
+                } else {
+                    vec![up]
+                };
+                let (res, xn) =
+                    hc_chain::combine_rms_q8(ctx, out, res, inject, norm, self.hp.rms_eps, &pf);
+                if hc_mv1::down_fits(wd, down.ne()[1], xn) {
+                    let (mixed, inject) = self.hc_mix_mv1(ctx, xn, wd, prefix, true, true)?;
+                    return Ok((res, mixed, inject.expect("inject")));
+                }
+            }
             let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
             let xn = ctx.reshape_2d(xn, e * hc_n, n);
+            // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op.
+            if let Some((mixed, inject)) = self.hc_pack8_inject(ctx, xn, prefix, true, inj) {
+                return Ok((res, mixed, inject));
+            }
             // (`--hc-inject-mv`: the inject matmul on Legion's kernel, ggml's mmvf arithmetic.)
             let inject = if hc_chain::inject_mv_fits(inj, xn, hc_chain::on_gpu(inj)) {
                 hc_chain::inject_mv(ctx, inj, xn)
@@ -1873,8 +2031,16 @@ impl Model {
         let hc_dim = hc * e;
         let emb = pass.ple.expect("per-layer embedding input");
 
-        let key = ctx.mul_mat(self.lw(il, "ple_key.weight")?, emb);
-        let value = ctx.mul_mat(self.lw(il, "ple_value.weight")?, emb);
+        // BF16 key and value (a Basalt pack's) from one BF16 cast of the n-gram rows, not one
+        // conversion inside each matmul: the same bits (`share_bf16`, #1392).
+        let names = ["ple_key.weight", "ple_value.weight"];
+        self.share_bf16(ctx, tap.on, il, &names, emb);
+        let mm = |w: Tensor<'a>| match crate::model::core::bf16_cast_joined(ctx, w, emb) {
+            Some(b) => ctx.mul_mat(w, b),
+            None => ctx.mul_mat(w, emb),
+        };
+        let key = mm(self.lw(il, names[0])?);
+        let value = mm(self.lw(il, names[1])?);
         // Marked: the chain's nodes become the PLE ops once the graph is allocated as built.
         let mark = self.ple_ops(pass, il, res, key, value)?;
         let named = |t: Tensor<'a>, name: &str| if mark { t.named(name) } else { t };
@@ -2183,7 +2349,12 @@ impl Model {
             && late.0
             && store.reads_disk()
         {
-            late.1 = Some(LateRows::new(rows, store));
+            // A step of prompt chunks only (no verify rows, no decoding rows) leaves waiting
+            // for its read-ahead to the write ([`LateRows::new`]).
+            let prompt = groups
+                .iter()
+                .all(|g| !g.verify && g.seqs.iter().all(|s| s.tokens.len() > 1));
+            late.1 = Some(LateRows::new(rows, store, prompt));
             return;
         }
         drop(late);
@@ -2193,10 +2364,13 @@ impl Model {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(&rows);
-        match ahead {
-            Some(values) => sink.f32(t, &values),
-            None => sink.f32(t, &self.gather_ple(&rows)),
-        }
+        let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
+        sink.f32(t, &values);
+        // The sinks copy the values before they return: the buffer is the next gather's.
+        self.ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(values);
     }
 
     /// Gathers the per-layer embedding rows of the next fill of `groups` (prompt groups of the
@@ -2217,6 +2391,15 @@ impl Model {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(rows, values);
+    }
+
+    /// Whether the n-gram rows come from memory (the weights' or the store's RAM tier), so a
+    /// one-GPU prompt step may gather the next step's while it computes (#1402). Not from the
+    /// SSD's direct reads: the next chunk's are being read ahead already
+    /// ([`Self::prefetch_ngram_next`]), and the step's fill waits for them late, beside its
+    /// first layers.
+    pub(crate) fn ple_rows_in_memory(&self) -> bool {
+        self.ngram.as_ref().is_none_or(|s| !s.reads_disk())
     }
 
     /// Fills so far that wrote rows gathered ahead ([`Self::gather_ple_ahead`]).
@@ -2262,7 +2445,12 @@ impl Model {
     /// Writes the per-layer embedding input `t` from the n-gram table's rows the fill left
     /// (see [`Self::fill_ple`]).
     pub(crate) fn write_ple(&self, t: Tensor<'_>, late: LateRows) {
-        t.set_f32(&self.gather_ple_from(late));
+        let values = self.gather_ple_from(late);
+        t.set_f32(&values);
+        self.ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(values);
     }
 
     /// The per-layer embedding input's values for the n-gram table's `rows` (see
@@ -2319,8 +2507,13 @@ impl Model {
             ),
         };
         // Big steps dequantize on several threads; with the weights' own memory they also wait
-        // on page faults at once.
-        let mut out = vec![0f32; rows.len() * dim];
+        // on page faults at once. Every value is written below: a big step's buffer is the one
+        // the last big gather used (`PleAhead::buffer`, #1402).
+        let mut out = self
+            .ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffer(rows.len() * dim);
         let threads = ple_gather_threads(rows.len(), self.ngram.is_some());
         let per = rows.len().div_ceil(threads).max(1);
         let fp8 = ple.fp8_scale;
@@ -2404,8 +2597,8 @@ fn ngram_rows(
 }
 
 impl Model {
-    /// For a sparse-attention layer: caches this step's raw indexer keys (with a zero pool-key
-    /// slot, as llama.cpp writes them) and returns every token's indexer query
+    /// For a sparse-attention layer: caches this step's raw indexer keys
+    /// ([`Self::qsa_raw_keys`]) and returns every token's indexer query
     /// `[d, heads, n]`, normed and rotated. None for dense layers.
     fn qsa_prepare<'a>(
         &'a self,
@@ -2418,6 +2611,12 @@ impl Model {
         };
         let (ctx, n) = (pass.ctx, pass.n);
         let d = q.head_dim;
+        // Both BF16 indexer projections (a Basalt pack's) from one BF16 cast of h (#1392), not a
+        // conversion of h inside each matmul (two a layer, ~0.2 ms each at 4,096 tokens on a
+        // GB10); the same bits (`share_bf16`). Where h is the hyper-connection mix, the mix
+        // writes the cast itself (node fusion's mix cast).
+        let names = ["indexer.k_proj.weight", "indexer.q_proj.weight"];
+        self.share_bf16(ctx, pass.tap.on, il, &names, h);
         self.qsa_raw_keys(pass, il, h)?;
         let qi = qsa_mm(ctx, self.lw(il, "indexer.q_proj.weight")?, h);
         let qi = ctx.reshape_3d(qi, d, q.n_head, n);
@@ -2426,17 +2625,15 @@ impl Model {
     }
 
     /// For sparse-attention layer `il`: caches this step's raw indexer keys of `h`'s tokens
-    /// (with a zero pool-key slot, as llama.cpp writes them), [`Self::qsa_prepare`] without
-    /// the query.
+    /// (with a zero pool-key slot, as llama.cpp writes them, where the cache has one: not with
+    /// packed pool keys), [`Self::qsa_prepare`] without the query.
     fn qsa_raw_keys<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
         h: Tensor<'a>,
     ) -> Result<(), ModelError> {
-        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
-        let (ctx, n) = (pass.ctx, pass.n);
-        let d = q.head_dim;
+        let ctx = pass.ctx;
         let k_raw = qsa_mm(ctx, self.lw(il, "indexer.k_proj.weight")?, h);
         let direct = pass
             .kv
@@ -2447,10 +2644,8 @@ impl Model {
             let node = norm_rope::idx_append(ctx, k_raw, cache, pass.cells);
             pass.graph.borrow_mut().expand(node);
         } else {
-            let zeros = ctx.fill(ctx.new_tensor(types::F32, &[d, n]), 0.0);
-            let rows = ctx.concat(k_raw, zeros, 0);
             pass.kv
-                .idx_write(ctx, &mut pass.graph.borrow_mut(), il, rows, pass.cells);
+                .idx_write(ctx, &mut pass.graph.borrow_mut(), il, k_raw, pass.cells);
         }
         Ok(())
     }
@@ -2591,6 +2786,29 @@ impl Model {
             ctx.new_tensor(types::F32, &[q.n_head, ng]),
             1.0 / (d as f32).sqrt(),
         );
+        let n_top = n_pool.min(q.top_k as i64 / kpool);
+        if own_top
+            && prompt
+            && !pass.tap.on
+            && ng > crate::model::cluster_select::MAX_TOPK_ROWS
+            && !qsa_attn::scores_fit(q.n_head, d, ng)
+            && qsa_attn::scores_exact_fit(q.n_head, d, ng)
+            && qsa_attn::own_top_k()
+            && qsa_attn::scores_keys_in_place(pooled)
+            && qsa_attn::score_top_k_fit(n_pool, n_top)
+        {
+            // The scores and their picks in one pass over the rows (#1392): the same bits.
+            return Ok(qsa_attn::score_top_k(
+                ctx,
+                qg,
+                pooled,
+                inp.pool_cells,
+                w,
+                inp.pool_vis,
+                inp.pool_bias,
+                n_top,
+            ));
+        }
         let score = if qsa_attn::scores_fit(q.n_head, d, ng) {
             // On Volta's tensor cores (from Strata-AC922 52a35fe): the key gather, mask and
             // bias in the op.
@@ -2628,7 +2846,6 @@ impl Model {
         };
         pass.tap.tap("indexer_score", il, score);
 
-        let n_top = n_pool.min(q.top_k as i64 / kpool);
         let top = if own_top && qsa_attn::own_top_k() {
             if crate::model::cluster_select::takes_top_k(score, n_top) {
                 // Decode steps: the same picks on thread-block clusters (#554).
@@ -2651,14 +2868,14 @@ impl Model {
         gi: usize,
         iq: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
-        let (off, sh) = pass.groups().nth(gi).expect("group index");
+        let (_, sh) = pass.groups().nth(gi).expect("group index");
         let inp = QsaInputs::from_slice(&pass.group[gi]);
-        let es = pass.pos.element_size();
-        // The first section of the positions is the token's position.
         let ng = sh.tokens();
-        let pos = pass
-            .ctx
-            .view_2d(pass.pos, [ng as i64, 1], ng * es, off as usize * es);
+        // No positions for the tail: the tables list each token's incomplete pool up to
+        // itself in sequence order (`QsaInputs::fill`), which is what it sees, as llama.cpp's
+        // causal mask in token order. The first section of `pass.pos` is the M-RoPE position,
+        // below the token's index for an image's tokens and the text after it (#1370).
+        let pos = None;
         if sh.pick_all && !pass.tap.on {
             // Every token attends to every pool it sees: no indexer query, scores or top_k
             // (the same selection; the pool keys are still cached for later steps).
@@ -2772,7 +2989,7 @@ impl Model {
             let keys = ctx.reshape_3d(ctx.get_rows(pooled, inp.pool_cells), d, 1, n_pool);
             (keys, None)
         };
-        let (qnb, es) = (iq.nb(), pass.pos.element_size());
+        let qnb = iq.nb();
         let ng = chunks.iter().map(|c| c.0 + c.1).max().unwrap_or(0) as i64;
         // As in qsa_top: the tensor-core scores for prompt groups only.
         let prompt = sh.n_tok > 1 && !sh.verify;
@@ -2788,10 +3005,20 @@ impl Model {
                 1.0 / (d as f32).sqrt(),
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, m);
-            let score = qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
-            let top = qsa_attn::top_k(ctx, score, n_top);
+            let (score, top) = match cells {
+                // The scores and their picks in one pass over the rows (#1392): the same bits.
+                Some(c) if prompt && qsa_attn::score_top_k_fit(n_pool, n_top) => {
+                    qsa_attn::score_top_k(ctx, qg, keys, c, w, vis, inp.pool_bias, n_top)
+                }
+                _ => {
+                    let score =
+                        qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
+                    (score, qsa_attn::top_k(ctx, score, n_top))
+                }
+            };
             let tail = crate::model::core::cols(ctx, inp.tail_idxs, a, m);
-            let pos = ctx.view_2d(pass.pos, [m, 1], m as usize * es, first * es);
+            // No positions for the tail, as in `qsa_select` (#1370).
+            let pos = None;
             let pidx = inp.pool_idxs;
             rows = Some(match rows {
                 None => qsa_attn::select_rows(ctx, top, score, pidx, tail, pos, ng),
@@ -3029,6 +3256,18 @@ impl Arch for Qwen4Params {
         })
     }
 
+    /// How many position passes the prompt attention of a group of more than
+    /// [`qsa_attn::DECODE_TOKENS`] tokens needs at its deepest position
+    /// ([`qsa_attn::pass_positions`] each, at least 1; #1375): the launcher takes the passes
+    /// past one, instead of keying them on the block table's width (the context size). 0 for
+    /// smaller groups and with the passes off.
+    fn group_depth(&self, g: &Group<'_>) -> usize {
+        if self.qsa.is_none() {
+            return 0;
+        }
+        pass_depth(g, qsa_attn::pass_positions())
+    }
+
     /// The sparse-attention tables and the per-layer embedding rows.
     fn fill_inputs(
         &self,
@@ -3093,7 +3332,8 @@ impl Arch for Qwen4Params {
         let dense = (0..hp.n_layer)
             .filter(|&il| hp.is_attention(il))
             .any(|il| !self.qsa.as_ref().is_some_and(|q| q.layer(il)));
-        qsa_attn::reads_types(types) && (!dense || crate::model::core::paged::reads_types(types))
+        qsa_attn::reads_types(types)
+            && (!dense || crate::model::core::paged::reads_types(types, false))
     }
 
     fn sparse_keys(&self) -> Option<(usize, usize)> {
@@ -3130,7 +3370,7 @@ impl Arch for Qwen4Params {
                             hp.head_dim,
                             hp.n_head,
                             hp.n_head_kv,
-                        ) && crate::model::core::paged::reads_types(kv.types()))
+                        ) && crate::model::core::paged::reads_types(kv.types(), false))
                 });
                 cfg!(feature = "cuda")
                     && !kv.is_host()
@@ -3162,7 +3402,15 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
-        Ok(qsa_attn::attention(pass.ctx, q, k, v, table, sel))
+        let (depth, verify) = pass
+            .groups()
+            .nth(gi)
+            .map_or((0, false), |(_, sh)| (sh.depth, sh.verify));
+        let span = depth as i64 * qsa_attn::pass_positions() as i64;
+        let span = span.min(i32::MAX as i64) as i32;
+        Ok(qsa_attn::attention_within(
+            pass.ctx, q, k, v, table, sel, span, verify,
+        ))
     }
 
     fn sparse_mask<'a>(

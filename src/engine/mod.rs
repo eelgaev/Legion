@@ -6,6 +6,7 @@
 
 pub mod lm;
 pub mod mock;
+pub mod model_meta;
 pub mod queue;
 pub mod reasoning;
 pub mod replicas;
@@ -13,6 +14,7 @@ pub mod ring_checkpoints;
 pub mod sampling;
 pub mod sampling_defaults;
 pub mod saved_states;
+pub mod slot_board;
 pub mod stop;
 pub mod switches;
 pub mod tool_parser;
@@ -36,6 +38,13 @@ pub struct ModelInfo {
     /// The sampling defaults the model declares (see [`sampling_defaults`]).
     #[serde(skip)]
     pub sampling: sampling_defaults::ModelSampling,
+    /// Sequences served at once (`--max-seqs`, all replicas'): `/props`' `total_slots` and
+    /// `/slots`' entries. `None` when the engine does not say.
+    pub max_seqs: Option<u32>,
+    /// What the checkpoint says about itself (`/v1/models`' `meta`, `/props`; #1395), shared:
+    /// `models()` runs on every request.
+    #[serde(skip)]
+    pub meta: std::sync::Arc<model_meta::ModelMeta>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,10 +134,41 @@ pub struct SamplingParams {
     /// Log probabilities of the generated tokens: `None` off, `Some(n)` on with the `n` most
     /// likely alternatives per position (0..=[`MAX_LOGPROBS`]; `Some(0)` = the chosen token only).
     pub logprobs: Option<u32>,
+    /// Log probabilities of the prompt's own tokens (teacher-forced scoring): `None` off.
+    pub prompt_logprobs: Option<PromptLogprobs>,
 }
 
 /// Largest `SamplingParams::logprobs` a front end may request (OpenAI's `top_logprobs` limit).
 pub const MAX_LOGPROBS: u32 = 20;
+
+/// Which prompt tokens [`TokenEvent::PromptLogprobs`] scores: the last `last` tokens of the
+/// prompt (the first prompt token is never scored: nothing predicts it), each with the `top`
+/// most likely tokens at its position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PromptLogprobs {
+    /// 1..=[`MAX_PROMPT_LOGPROBS_LAST`].
+    pub last: u32,
+    /// 0..=[`MAX_PROMPT_LOGPROBS_TOP`].
+    pub top: u32,
+}
+
+/// Largest [`PromptLogprobs::last`]: every scored position is a full logits row on the device.
+pub const MAX_PROMPT_LOGPROBS_LAST: u32 = 1024;
+/// Largest [`PromptLogprobs::top`].
+pub const MAX_PROMPT_LOGPROBS_TOP: u32 = 256;
+
+/// One scored prompt token ([`TokenEvent::PromptLogprobs`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptTokenLogprob {
+    /// Its position in the prompt (0-based).
+    pub pos: u32,
+    pub token: u32,
+    /// Its log probability given the prompt before it.
+    pub logprob: f32,
+    /// The most likely token ids at this position and their log probabilities, most likely
+    /// first (ties: the lower id first).
+    pub top: Vec<(u32, f32)>,
+}
 
 impl Default for SamplingParams {
     fn default() -> Self {
@@ -142,6 +182,7 @@ impl Default for SamplingParams {
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
             logprobs: None,
+            prompt_logprobs: None,
         }
     }
 }
@@ -257,6 +298,10 @@ pub enum TokenEvent {
     /// `Text` can follow several `Logprobs` events, or none. Tokens whose text was dropped
     /// because it is part of a matched stop string get no entry; see [`stop::LogprobHold`].
     Logprobs(Vec<TokenLogprob>),
+    /// Log probabilities of prompt tokens, in prompt order, sent only when
+    /// `SamplingParams::prompt_logprobs` is set: as the prompt steps that compute them finish,
+    /// before any output.
+    PromptLogprobs(Vec<PromptTokenLogprob>),
     /// A piece of reasoning text.
     Reasoning(String),
     /// A complete tool call.
@@ -381,6 +426,12 @@ pub trait Engine: Send + Sync + 'static {
     /// Each replica's state under `--tp-replicas` ([`replicas`]), for `/metrics`; empty for a
     /// single engine.
     fn replica_stats(&self) -> Vec<replicas::ReplicaStats> {
+        Vec::new()
+    }
+
+    /// The dashboard's slots view ([`slot_board`]): one group per engine (per replica under
+    /// `--tp-replicas`), each its `--max-seqs` slots. Empty for engines without one.
+    fn slot_groups(&self) -> Vec<Vec<slot_board::SlotView>> {
         Vec::new()
     }
 

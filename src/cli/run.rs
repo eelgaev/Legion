@@ -86,6 +86,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.nvfp4_a4 = m.nvfp4_a4;
     cfg.dense_fp8 = m.dense_fp8;
     cfg.dense_fp8_prompt = m.dense_fp8_prompt;
+    cfg.head_fp8 = m.head_fp8;
+    cfg.hc_fp8 = m.hc_fp8;
     cfg.dense_nvfp4 = m.dense_nvfp4;
     cfg.glm_hc_f32 = m.glm_hc_f32;
     cfg.attention = m.attention;
@@ -97,6 +99,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.residency = residency;
     cfg.mmproj = m.mmproj.clone();
     cfg.no_mmproj = m.no_mmproj;
+    cfg.chat_template_file = m.chat_template_file.clone();
     cfg.gpus = m.gpus;
     cfg.tp = m.tp;
     cfg.tp_per_gpu = m.tp_per_gpu;
@@ -106,7 +109,9 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.paged_prefill_m884 = m.paged_prefill_m884;
     cfg.tu_attn_ffma = m.tu_attn_ffma;
     cfg.paged_quant_decode = m.paged_quant_decode;
+    cfg.paged_quant_prefill = m.paged_quant_prefill;
     cfg.glm_route_bias = m.glm_route_bias;
+    cfg.qsa_topk_unfused = m.qsa_topk_unfused;
     cfg.glm_prune = m.glm_prune()?;
     cfg.glm_loop = m.glm_loop;
     cfg.switches = m.switches.switches();

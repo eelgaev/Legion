@@ -20,6 +20,19 @@ use crate::model::core::{
 
 use super::Qwen4Params;
 
+/// Whether the head's `hnorm` norms each hyper-connection stream of `h` on its own, as
+/// llama.cpp's `graph_mtp` does, rather than all `e · hc` values of a token's streams together.
+///
+/// The checkpoints' `pre_fc_norm_hidden` is one norm of width `hc · hidden_size`, and vLLM's and
+/// SGLang's Qwen4-Exp MTP (Apache-2.0) run it over the flattened streams. Qwen4-35B-A3B's head
+/// drafts better that way (#1375: accepted length 2.45 -> 2.54, code +13%), but Flash-Next's
+/// drafts worse (acceptance 0.828 -> 0.790 on two Sparks, the same drop on one), so Flash-Next
+/// (512 routed experts of a 2,560-wide trunk) keeps the per-stream norm. Only the drafts
+/// change: every token is verified by the full model.
+pub(super) fn hnorm_per_stream(hp: &Hparams) -> bool {
+    hp.n_expert == 512 && hp.n_embd == 2560
+}
+
 impl Qwen4Params {
     /// Checks that `gguf` is an MTP head for a model of `hp` and returns the parameters as
     /// they run with it: the head layer's attention type comes from the head's file.
@@ -150,6 +163,7 @@ impl Model {
             None => tok,
         };
         let (ge, gh) = (w("nextn.enorm.weight")?, w("nextn.hnorm.weight")?);
+        let per_stream = hnorm_per_stream(hp);
         // A prompt's take-in under `--dense-fp8-prompt` (#1183): the norms, the repeat and the
         // concat as one op with their bits ([`super::mtp_in`]); other passes keep the chain.
         // The take-in's pieces are the passes without output rows (the drafter takes a long
@@ -188,16 +202,26 @@ impl Model {
         // `ne[2] = n`) ggml ran a quantized mat-vec per token, which read the whole weight again
         // for each and took 92% of a prompt's take-in (17 ms for 1,024 tokens).
         let proj = if q8 {
-            let xq = super::mtp_in::input_q8(ctx, tok, h, ge, gh, hc, hp.rms_eps);
+            let xq = super::mtp_in::input_q8(ctx, tok, h, ge, gh, hc, hp.rms_eps, per_stream);
             crate::model::core::mmq_preq::mul_mat_cols(ctx, eh, xq, hc * n)
         } else {
             let cat = if fused {
-                super::mtp_in::input(ctx, tok, h, ge, gh, hc, hp.rms_eps)
+                super::mtp_in::input(ctx, tok, h, ge, gh, hc, hp.rms_eps, per_stream)
             } else {
-                let hn = ctx.mul(
-                    ctx.rms_norm(ctx.reshape_3d(h, e, hc, n), hp.rms_eps),
-                    ctx.reshape_2d(gh, e, hc),
-                );
+                // One norm per stream or over all of them ([`hnorm_per_stream`]).
+                let hn = if per_stream {
+                    ctx.mul(
+                        ctx.rms_norm(ctx.reshape_3d(h, e, hc, n), hp.rms_eps),
+                        ctx.reshape_2d(gh, e, hc),
+                    )
+                } else {
+                    ctx.reshape_3d(
+                        ctx.mul(ctx.rms_norm(h, hp.rms_eps), ctx.reshape_1d(gh, e * hc)),
+                        e,
+                        hc,
+                        n,
+                    )
+                };
                 let en = ctx.mul(ctx.rms_norm(tok, hp.rms_eps), ge);
                 let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, hc, n, 1]);
                 ctx.concat(en, hn, 0)
@@ -232,6 +256,7 @@ impl Model {
                     h,
                     pmax: None,
                     h_out: None,
+                    conv: None,
                 },
             ));
         }
@@ -294,6 +319,25 @@ impl Model {
         // `--spec-draft-lm-head q4`: a 4-bit copy of those rows.
         let out_w = self.draft_head().unwrap_or(out_w);
         let vocab = out_w.ne()[1];
+        // `--spec-draft-vocab-conv` (#1394): each row also scores its conversation's tokens.
+        if let Some(tab) = self.draft_head_ids_f32().filter(|_| self.draft_conv() > 0) {
+            let (argmax, pmax, logits, conv) = self.draft_pick_conv(ctx, out_w, x, tab, n_out)?;
+            graph.expand(h_out);
+            graph.expand(argmax);
+            graph.expand(pmax);
+            inputs.logits = Some(logits);
+            inputs.argmax = Some(argmax);
+            return Ok((
+                graph,
+                MtpGraph {
+                    inputs,
+                    h,
+                    pmax: Some(pmax),
+                    h_out: Some(h_out),
+                    conv: Some(conv),
+                },
+            ));
+        }
         // A Q8_0 head at 9-16 drafting sequences on a GB10: ggml's MMQ bits, read faster.
         // One drafting sequence on a V100: ggml's mmvq bits, read faster (#814).
         let (logits, argmax, pmax) = if crate::model::core::q8_mv::takes(out_w, x) {
@@ -320,6 +364,18 @@ impl Model {
         graph.expand(h_out);
         graph.expand(argmax);
         graph.expand(pmax);
+        // A copy of picked rows (`--spec-draft-vocab-list`, #1394; Basalt's draft vocabulary):
+        // the pick is a row of the copy, mapped to its token id after the pick's nodes.
+        let argmax = match self.draft_head_ids() {
+            Some(ids) => {
+                let rows = ids.ne()[0];
+                let tok = ctx.get_rows(ctx.reshape_2d(ids, 1, rows), argmax);
+                let tok = ctx.reshape_1d(tok, n_out).as_output();
+                graph.expand(tok);
+                tok
+            }
+            None => argmax,
+        };
         inputs.logits = Some(logits);
         inputs.argmax = Some(argmax);
         Ok((
@@ -329,7 +385,96 @@ impl Model {
                 h,
                 pmax: Some(pmax),
                 h_out: Some(h_out),
+                conv: None,
             },
+        ))
+    }
+
+    /// The draft pick over the picked rows `out_w` (`--spec-draft-vocab-list`) and, per output
+    /// row, `k` = [`Model::draft_conv`] tokens of its conversation the list lacks
+    /// (`--spec-draft-vocab-conv`, #1394): those rows are read from the whole output head,
+    /// their logits join the list's, and the pick and its probability are over both. `tab`:
+    /// the list's ids as F32 ([`Model::draft_head_ids_f32`]). Returns (the picked token id,
+    /// its probability, the joined logits, the pass's conversation inputs).
+    ///
+    /// Same idea as Basalt's MTP draft vocabulary with its context rows (github.com/jesdga95/
+    /// basalt, MIT, jesdga95): a token the list leaves out stays draftable once the
+    /// conversation has used it.
+    #[allow(clippy::type_complexity)]
+    fn draft_pick_conv<'a>(
+        &'a self,
+        ctx: &'a Context,
+        out_w: Tensor<'a>,
+        x: Tensor<'a>,
+        tab: Tensor<'a>,
+        n_out: i64,
+    ) -> Result<
+        (
+            Tensor<'a>,
+            Tensor<'a>,
+            Tensor<'a>,
+            crate::model::core::mtp::MtpConv<'a>,
+        ),
+        ModelError,
+    > {
+        use crate::model::core::{q4k_head, q8_head, q8_mv};
+        let vocab = out_w.ne()[1];
+        let k = self.draft_conv() as i64;
+        let e = x.ne()[0];
+        // The list's logits, by the same ops as without the rows (the picks' fused kernels
+        // pick over the list alone).
+        let logits = if q8_mv::takes(out_w, x) {
+            q8_mv::mul_mat(ctx, out_w, x)
+        } else if q8_head::takes(out_w, x) {
+            q8_head::mul_mat(ctx, out_w, x)
+        } else if q4k_head::takes(out_w, x) {
+            q4k_head::mul_mat(ctx, out_w, x)
+        } else {
+            ctx.mul_mat(out_w, x)
+        };
+        let ids = ctx
+            .new_tensor(types::I32, &[k * n_out])
+            .named("mtp_conv_ids")
+            .as_input();
+        let tok = ctx
+            .new_tensor(types::F32, &[k, n_out])
+            .named("mtp_conv_tok")
+            .as_input();
+        let mask = ctx
+            .new_tensor(types::F32, &[k, n_out])
+            .named("mtp_conv_mask")
+            .as_input();
+        // Each row's `k` rows of the whole head (F32), times its own input.
+        let rows = ctx.get_rows(self.w("output.weight")?, ids);
+        let x = if x.is_contiguous() { x } else { ctx.cont(x) };
+        let cl = ctx.mul_mat(
+            ctx.reshape_3d(rows, e, k, n_out),
+            ctx.reshape_3d(x, e, 1, n_out),
+        );
+        let cl = ctx.add(ctx.reshape_2d(cl, k, n_out), mask);
+        let logits = if logits.is_contiguous() {
+            logits
+        } else {
+            ctx.cont(logits)
+        };
+        let joined = ctx.concat(logits, cl, 0);
+        let (joined, pick, pmax) = Self::draft_pick(ctx, joined, vocab + k, n_out);
+        // The pick's token id: the list's id for a list row, the conversation's after them.
+        let table = ctx.concat(
+            ctx.repeat_4d(ctx.reshape_2d(tab, vocab, 1), [vocab, n_out, 1, 1]),
+            tok,
+            0,
+        );
+        let id = ctx.get_rows(
+            ctx.reshape_3d(table, 1, vocab + k, n_out),
+            ctx.reshape_2d(pick, 1, n_out),
+        );
+        let id = ctx.cast(ctx.reshape_1d(id, n_out), types::I32).as_output();
+        Ok((
+            id,
+            pmax,
+            joined,
+            crate::model::core::mtp::MtpConv { ids, tok, mask },
         ))
     }
 

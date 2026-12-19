@@ -98,25 +98,42 @@ fn gb10_is_the_weights_device() {
     }
 }
 
-/// The ops run by default on a GB10 and an RTX 40 (ggml's GB10 and generic mmvq tables, where
-/// their bits were checked), nowhere else.
+/// The ops run by default on a GB10, an RTX 40 and a V100 (ggml's GB10, generic and Turing mmvq
+/// tables, where their bits were checked), nowhere else.
 #[test]
 fn devices_taken() {
     assert!(cc_takes(121));
     assert!(cc_takes(89));
-    for cc in [70, 75, 80, 86, 90, 100, 120] {
+    assert!(cc_takes(70));
+    for cc in [75, 80, 86, 90, 100, 120] {
         assert!(!cc_takes(cc), "{cc}");
     }
 }
 
-/// Which weights take the ops goes by their own device too: on a mixed box the GB10's and the
-/// RTX 40's, not a V100's, an A100's or another 12.x GPU's, nor a weight on no device.
+/// Which weights take the ops goes by their own device too: on a mixed box the GB10's, the
+/// RTX 40's and the V100's, not an A100's or another 12.x GPU's, nor a weight on no device.
 #[test]
 fn taking_gpu_is_the_weights_device() {
     let cc = |d| crate::hw::per_device::test_cc(d).map(|(major, minor)| 10 * major + minor);
     assert!(takes_by(Some(0), cc));
     assert!(takes_by(Some(1), cc));
-    for dev in [Some(2), Some(3), Some(4), Some(9), None] {
+    assert!(takes_by(Some(2), cc));
+    for dev in [Some(3), Some(4), Some(9), None] {
         assert!(!takes_by(dev, cc), "{dev:?}");
     }
+}
+
+/// Every GPU the ops run on takes 1 to [`MAX_TOKENS`] columns (a V100 too: ggml runs Q8_0 on
+/// mmvq up to 8 columns there, #1394); the bound needs the weight's own device.
+#[test]
+fn columns_by_device() {
+    let cc = |d| crate::hw::per_device::test_cc(d).map(|(major, minor)| 10 * major + minor);
+    for n in 1..=MAX_TOKENS {
+        assert!(cols_by(Some(0), cc, n), "{n}");
+        assert!(cols_by(Some(1), cc, n), "{n}");
+        assert!(cols_by(Some(2), cc, n), "{n}");
+    }
+    assert!(!cols_by(Some(0), cc, 0));
+    assert!(!cols_by(Some(0), cc, MAX_TOKENS + 1));
+    assert!(!cols_by(None, cc, 1));
 }

@@ -37,6 +37,7 @@ pub mod fallback;
 pub mod host_tier;
 pub mod kv_vmm;
 pub mod miss_split;
+pub mod ring_plan;
 pub mod route_gate;
 pub mod split;
 pub mod ssd_experts;
@@ -399,6 +400,20 @@ pub struct ResidencyConfig {
     /// their slots (an MTP head's; see [`experts::ExpertResidency::stage_below`]); `None`:
     /// every layer stages.
     pub stage_below: Option<usize>,
+    /// NVFP4 checkpoints (expert stacks with per-expert `.scale` companions) enter the cache
+    /// with a scale pool the remapped ids read (`--nvfp4-cache`); without it such stacks stay
+    /// plain experts, read from the host every window. The design:
+    /// `docs/ac922-nvfp4-residency.md`.
+    pub nvfp4_cache: bool,
+    /// A scaled cache ([`Self::nvfp4_cache`]) also lends its slots to long prompts and stages
+    /// each pass's uncached experts into VRAM, as an unscaled cache does (`--nvfp4-stage`):
+    /// staged reads stay bit-identical to the in-place ones, at the prompt's-passes PP trade
+    /// ([`Self::staging`], #43). Ignored without the cache flag.
+    pub nvfp4_stage: bool,
+    /// Collate every expert table against its tiered range's mapping state at a lend's end
+    /// and at every table write while lent (`--lend-audit`): 1 warns and runs on, 2 fails the
+    /// lend or write on the first hit. Off: 0. It walks every layer's table: for debugging.
+    pub lend_audit: u32,
     /// Whether steps of more than [`experts::LOG_TOKENS`] tokens (long prompts) feed their
     /// routing to the cache: a sample of each step's choices counted on the GPU, so the slots a
     /// long prompt keeps and the ones refilled after it are the experts it routes to most.
@@ -481,6 +496,9 @@ impl Default for ResidencyConfig {
             lend_spread_upto: usize::MAX,
             route_gate: 0,
             stage_below: None,
+            nvfp4_cache: false,
+            nvfp4_stage: false,
+            lend_audit: 0,
             learn_long: true,
             cpu_share: cpu_share::CpuShareConfig::default(),
             ssd: ssd_experts::SsdArgs::default(),

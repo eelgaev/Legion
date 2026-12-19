@@ -21,13 +21,16 @@ mod hc_mv1_check;
 mod hc_up_mix_bench;
 mod head_mm_bench;
 mod hfmodel;
+mod i8_mm_bench;
 mod info;
 mod lin_bench;
 mod logging;
 mod mla_bench;
+mod mmid_group_bench;
 mod mmq_ids_bench;
 mod model_path;
 mod nvfp4_a4_bench;
+mod nvfp4_check;
 mod nvfp4_gemm_bench;
 mod nvfp4_mv_bench;
 mod nvfp4_mvq_bench;
@@ -126,12 +129,20 @@ enum Command {
     /// Check and time the Q4_K / Q5_1 expert-grid op against ggml's MMQ (development).
     #[command(hide = true)]
     MmqIdsBench(mmq_ids_bench::MmqIdsBenchArgs),
+    /// Check and time the grouped Q4_K / Q5_K / Q6_K prompt-step expert op against ggml's
+    /// mul_mat_id (development).
+    #[command(hide = true)]
+    MmidGroupBench(mmid_group_bench::MmidGroupBenchArgs),
     /// Check and time the NVFP4 decode expert FFN's grouped mv variants (development).
     #[command(hide = true)]
     Nvfp4MvBench(nvfp4_mv_bench::Nvfp4MvBenchArgs),
     /// Check and time the NVFP4 prefill expert GEMM's tiles and stages (development).
     #[command(hide = true)]
     Nvfp4GemmBench(nvfp4_gemm_bench::Nvfp4GemmBenchArgs),
+    /// Check the NVFP4 matmul ops against a host reference of the decoded weights, and time
+    /// them (development).
+    #[command(hide = true)]
+    Nvfp4Check(nvfp4_check::Nvfp4CheckArgs),
     /// Check and time the dense W4A4 NVFP4 GEMM's TMA-fed tiles at prefill shapes
     /// (development).
     #[command(hide = true)]
@@ -158,6 +169,9 @@ enum Command {
     /// the norm's BF16 xn and cuBLAS (development).
     #[command(hide = true)]
     HcDownBench(hc_down_bench::HcDownBenchArgs),
+    /// Check and time the int8-row W8A8 prompt GEMMs, cp.async against TMA (development).
+    #[command(hide = true)]
+    I8MmBench(i8_mm_bench::I8MmBenchArgs),
     /// Check and time qwen4exp's mixer up matmul and gated mix with BF16 up weights in its
     /// kernels (development).
     #[command(hide = true)]
@@ -306,8 +320,10 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::CommBench(args) => comm_bench::run(args),
         Command::ExpertMvPtxBench(args) => expert_mv_ptx_bench::run(args),
         Command::MmqIdsBench(args) => mmq_ids_bench::run(args),
+        Command::MmidGroupBench(args) => mmid_group_bench::run(args),
         Command::Nvfp4MvBench(args) => nvfp4_mv_bench::run(args),
         Command::Nvfp4GemmBench(args) => nvfp4_gemm_bench::run(args),
+        Command::Nvfp4Check(args) => nvfp4_check::run(args),
         Command::Nvfp4A4Bench(args) => nvfp4_a4_bench::run(args),
         Command::GdnBench(args) => gdn_bench::run(args),
         Command::DenseMvBench(args) => dense_mv_bench::run(args),
@@ -316,6 +332,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::Q8HeadBench(args) => q8_head_bench::run(args),
         Command::HcMixBench(args) => hc_mix_bench::run(args),
         Command::HcDownBench(args) => hc_down_bench::run(args),
+        Command::I8MmBench(args) => i8_mm_bench::run(args),
         Command::HcUpMixBench(args) => hc_up_mix_bench::run(args),
         Command::HcLazyBench(args) => hc_lazy_bench::run(args),
         Command::Nvfp4OnceBench(args) => nvfp4_once_bench::run(args),

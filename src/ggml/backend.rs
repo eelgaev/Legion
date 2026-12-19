@@ -228,11 +228,29 @@ impl Device {
                 None
             }
         };
+        // External ops on a meta backend's GPUs, when a model asked for them (#1131).
+        #[cfg(feature = "cuda")]
+        // SAFETY: a live backend, not computing yet.
+        unsafe {
+            if ffi::ggml_backend_is_meta(raw.as_ptr()) {
+                super::meta_ext::attach(raw.as_ptr());
+            }
+        }
+        // SAFETY: as above.
+        let meta_buft = unsafe {
+            if ffi::ggml_backend_is_meta(raw.as_ptr()) && self.host_buffer_type().is_some() {
+                NonNull::new(ffi::ggml_backend_get_default_buffer_type(raw.as_ptr()))
+            } else {
+                None
+            }
+        };
         Ok(Backend {
             raw,
             device: self,
             kept_state: Default::default(),
             queued_buft,
+            meta_buft,
+            pool_held: Default::default(),
         })
     }
 }
@@ -258,6 +276,12 @@ impl BufferType {
 
     pub fn is_host(self) -> bool {
         unsafe { ffi::ggml_backend_buft_is_host(self.0.as_ptr()) }
+    }
+
+    /// True for a meta device's buffer type (tensor parallelism, [`super::meta`]).
+    pub fn is_meta(self) -> bool {
+        // SAFETY: a live buffer type; the call only reads its interface pointer.
+        unsafe { ffi::ggml_backend_buft_is_meta(self.0.as_ptr()) }
     }
 
     /// True for ggml's plain CPU buffer type (not pinned host memory of a device).
@@ -303,6 +327,15 @@ pub struct Backend {
     /// On a GPU backend that is not a meta one, its default buffer type: the memory whose
     /// tensors [`Self::set_async`] / [`Self::get_async`] queue copies of. Fixed at init.
     queued_buft: Option<NonNull<ffi::ggml_backend_buffer_type>>,
+    /// On a meta backend over devices with pinned host memory (GPUs), its default buffer type:
+    /// the compute buffers whose graph inputs [`Self::queues_writes_of`] queues writes of.
+    /// Fixed at init.
+    meta_buft: Option<NonNull<ffi::ggml_backend_buffer_type>>,
+    /// The most pool scratch a kept graph that ran here takes
+    /// ([`super::KeptGraph::pool_floor`]), recorded once its run was launched (so its scratch
+    /// was taken): this backend's ggml-cuda pool holds at least that. Shared with its
+    /// launchers ([`Launcher`]), which record their runs from other threads.
+    pool_held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What a meta backend's computes did to its buffers' per-device tensors. A meta buffer keeps
@@ -440,7 +473,11 @@ impl Backend {
         sync: bool,
         late: Option<LateInput<'_>>,
     ) -> Result<(), GgmlError> {
-        self.prepare_kept(kept)?;
+        let need = self.prepare_kept(kept)?;
+        // A prompt step's graph initialized alone (`--meta-co-init`): launched without waiting,
+        // the step's other graphs initialized again while it computes, then waited for.
+        let behind =
+            super::co_init::on() && self.is_meta() && self.kept_state().co.behind(kept.serial());
         let plain = self.kept_state().plain;
         self.kept_state().computed(None);
         // SAFETY: a live backend and an allocated kept graph, used from this thread only (&mut).
@@ -448,7 +485,7 @@ impl Backend {
             run_graph(
                 self.raw.as_ptr(),
                 kept.graph().raw(),
-                sync,
+                sync && !behind,
                 late,
                 Some(kept.kept_run()),
             )
@@ -456,7 +493,39 @@ impl Backend {
         self.kept_state().plain = plain;
         self.kept_state().computed(Some(kept));
         self.co_computed(Some(kept));
+        if r.is_ok() {
+            self.record_pool(need);
+        }
+        if behind {
+            let t = std::time::Instant::now();
+            // SAFETY: of this backend's kept graphs only `kept` runs (launched above, and
+            // its tensors stay filed where they are); the others are idle (&mut).
+            let co = unsafe { super::co_init::co_init_behind(&mut self.kept_state().co, kept) };
+            if let Ok(n) = co
+                && n > 0
+            {
+                super::meta::count_reinit(t.elapsed());
+                self.kept_state().reinits.0 += 1;
+                self.kept_state().reinits.1 += n as u64;
+            }
+            if sync || co.is_err() {
+                self.synchronize();
+            }
+            r?;
+            co?;
+            return Ok(());
+        }
         r
+    }
+
+    /// With `--meta-co-init` on a meta backend: `kept` is a prompt step's graph, initialized
+    /// alone and never with the step's other graphs; those are initialized again behind its
+    /// launch, while it computes ([`super::co_init::co_init_behind`]). Host bookkeeping only:
+    /// the same graphs run with the same tensors.
+    pub fn solo_kept(&self, kept: &super::KeptGraph) {
+        if super::co_init::on() && self.is_meta() {
+            self.kept_state().co.solo(kept.serial());
+        }
     }
 
     /// Records `kept`'s stage-graph captures now, without running it, for its first
@@ -494,6 +563,15 @@ impl Backend {
         unsafe { ffi::ggml_backend_is_meta(self.raw.as_ptr()) }
     }
 
+    /// The devices it computes on: a meta backend's GPUs, else 1.
+    pub fn n_devices(&self) -> usize {
+        if !self.is_meta() {
+            return 1;
+        }
+        // SAFETY: a live meta backend; the call reads its context.
+        unsafe { ffi::ggml_backend_meta_n_backends(self.raw.as_ptr()) }.max(1)
+    }
+
     /// `--meta-co-init`'s record of a compute on a meta backend ([`super::co_init::State`]):
     /// a kept graph's, or a plain one (`None`).
     fn co_computed(&mut self, kept: Option<&super::KeptGraph>) {
@@ -520,8 +598,91 @@ impl Backend {
         Ok(b)
     }
 
-    fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
-        self.ready_kept(kept)
+    /// With `--meta-co-init` on a meta backend: `kept` is one of one sequence's verify graphs,
+    /// initialized together with the step's graphs from now on even when it has not run lately
+    /// ([`super::co_init::State::pin`]), so a change of draft depth finds it ready. Host
+    /// bookkeeping only: the same graphs run with the same tensors.
+    pub fn pin_kept(&self, kept: &super::KeptGraph) {
+        if super::co_init::on() && self.is_meta() {
+            self.kept_state().co.pin(kept.serial());
+        }
+    }
+
+    /// [`Self::check_pool`], then [`Self::ready_kept`]; the pool scratch `kept` takes, for
+    /// [`Self::record_pool`] once it ran.
+    fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<usize, GgmlError> {
+        let need = self.check_pool(kept)?;
+        self.ready_kept(kept)?;
+        Ok(need)
+    }
+
+    /// A kept graph taking `need` bytes of pool scratch ran (was launched) here.
+    fn record_pool(&self, need: usize) {
+        self.pool_held
+            .fetch_max(need, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Free bytes on each GPU this backend computes on (a meta backend's, one by one).
+    fn free_per_gpu(&self) -> Vec<usize> {
+        if !self.is_meta() {
+            return vec![self.device.memory().0];
+        }
+        (0..self.n_devices())
+            .map(|j| {
+                let (mut free, mut total) = (0usize, 0usize);
+                // SAFETY: a live meta backend, `j` below its count; its simple backends and
+                // their devices live as long as it.
+                unsafe {
+                    let b = ffi::ggml_backend_meta_simple_backend(self.raw.as_ptr(), j);
+                    ffi::ggml_backend_dev_memory(
+                        ffi::ggml_backend_get_device(b),
+                        &mut free,
+                        &mut total,
+                    );
+                }
+                free
+            })
+            .collect()
+    }
+
+    /// On a discrete GPU (or a meta backend over GPUs): refuses `kept` when its scratch in
+    /// ggml-cuda's memory pool cannot fit ([`super::pool_room`]) on any of the GPUs, a meta
+    /// backend's scratch split evenly over them (its products split by heads or rows); returns
+    /// the scratch it takes.
+    fn check_pool(&mut self, kept: &super::KeptGraph) -> Result<usize, GgmlError> {
+        let need = kept.pool_floor();
+        let held = self.pool_held.load(std::sync::atomic::Ordering::Relaxed);
+        if need <= held {
+            return Ok(need);
+        }
+        let gpu = self.is_meta() || self.device.kind() == DeviceKind::Gpu;
+        if cfg!(feature = "cuda") && gpu {
+            let n = self.n_devices();
+            let (need_dev, held_dev) = (need / n, held / n);
+            for (j, free) in self.free_per_gpu().into_iter().enumerate() {
+                tracing::debug!(
+                    device = %self.name(),
+                    gpu = j,
+                    need_mib = need_dev >> 20,
+                    held_mib = held_dev >> 20,
+                    free_mib = free >> 20,
+                    "kept graph's pool scratch checked"
+                );
+                if !super::pool_room::fits(need_dev, held_dev, free) {
+                    let device = if n > 1 {
+                        format!("{} (GPU {j} of {n})", self.name())
+                    } else {
+                        self.name()
+                    };
+                    return Err(GgmlError::PoolFull {
+                        device,
+                        need_mib: need_dev.div_ceil(1 << 20),
+                        free_mib: free >> 20,
+                    });
+                }
+            }
+        }
+        Ok(need)
     }
 
     /// Makes `kept` ready for its inputs to be set and to run: on a meta backend, a kept graph
@@ -543,6 +704,14 @@ impl Backend {
             // SAFETY: this backend is idle (&mut), so none of its kept graphs runs.
             let n = unsafe { super::co_init::co_init(&mut self.kept_state().co, kept)? };
             super::meta::count_reinit(t.elapsed());
+            if super::stage_graph::stats::logging() {
+                tracing::info!(
+                    serial = kept.serial(),
+                    tensors = n,
+                    us = t.elapsed().as_micros() as u64,
+                    "meta kept graph initialized again (--stage-graph-stats)"
+                );
+            }
             self.kept_state().reinits.0 += 1;
             self.kept_state().reinits.1 += n as u64;
             let epoch = self.kept_state().epoch;
@@ -600,7 +769,7 @@ impl Backend {
     /// synchronize on the backend, no reading or writing `kept`'s tensors, no dropping or
     /// rebuilding `kept`.
     pub unsafe fn launcher(&mut self, kept: &super::KeptGraph) -> Result<Launcher, GgmlError> {
-        self.prepare_kept(kept)?;
+        let need = self.prepare_kept(kept)?;
         // What `compute_kept` records, in its order.
         let plain = self.kept_state().plain;
         self.kept_state().computed(None);
@@ -612,6 +781,7 @@ impl Backend {
             graph: NonNull::new(kept.graph().raw()).expect("a kept graph"),
             serial: kept.serial(),
             slot: NonNull::from(kept.kept_run().slot),
+            pool: (std::sync::Arc::clone(&self.pool_held), need),
         })
     }
 
@@ -691,11 +861,72 @@ impl Backend {
         !buf.is_null() && unsafe { ffi::ggml_backend_buffer_get_type(buf) } == buft.as_ptr()
     }
 
+    /// Whether [`Self::set_async`] queues a write of `t` on this backend's stream(s): what
+    /// [`Self::queues_copies_of`] queues, and on a meta backend over GPUs (tensor parallelism)
+    /// a graph input, i.e. a contiguous tensor of no op and no view placed in a compute buffer
+    /// of the backend's own buffer type, which the meta backend mirrors on every device. ggml
+    /// then queues one copy into each device's tensor on that device's stream, ahead of the
+    /// graph queued after it (#1131). The synchronous write it replaces was a copy plus a
+    /// stream synchronize per device, for ~15 inputs before every verify step and every MTP
+    /// pass, with the GPUs idle. The same bytes land before the same graph either way. Reads
+    /// stay synchronous on a meta backend.
+    pub(crate) fn queues_writes_of(&self, t: Tensor<'_>) -> bool {
+        if self.queues_copies_of(t) {
+            return true;
+        }
+        let Some(buft) = self.meta_buft else {
+            return false;
+        };
+        // SAFETY: a live tensor; its buffer is a live buffer if set; the calls read them.
+        unsafe {
+            let raw = t.raw();
+            let buf = (*raw).buffer;
+            (*raw).view_src.is_null()
+                && (*raw).op == ffi::ggml_op_GGML_OP_NONE
+                && !(*raw).data.is_null()
+                && !buf.is_null()
+                && ffi::ggml_backend_buffer_get_type(buf) == buft.as_ptr()
+                && ffi::ggml_backend_buffer_get_usage(buf)
+                    == ffi::ggml_backend_buffer_usage_GGML_BACKEND_BUFFER_USAGE_COMPUTE
+                && ffi::ggml_is_contiguous(raw)
+        }
+    }
+
+    /// Whether [`Self::get_async`] queues a read of `t` on this backend's stream(s): what
+    /// [`Self::queues_copies_of`] queues, and on a meta backend over GPUs (tensor parallelism)
+    /// a graph output, i.e. a contiguous tensor made by an op (not a view) in a compute buffer
+    /// of the backend's own buffer type. ggml then queues the copy of each device's part (one
+    /// device's for a mirrored tensor) on that device's stream, behind the graph. The
+    /// synchronous read it replaces was a copy plus a wait per output, three per MTP pass on
+    /// Gemma 4 31B over two V100s, with the GPUs idle between the passes. The same bytes either
+    /// way.
+    pub(crate) fn queues_reads_of(&self, t: Tensor<'_>) -> bool {
+        if self.queues_copies_of(t) {
+            return true;
+        }
+        let Some(buft) = self.meta_buft else {
+            return false;
+        };
+        // SAFETY: a live tensor; its buffer is a live buffer if set; the calls read them.
+        unsafe {
+            let raw = t.raw();
+            let buf = (*raw).buffer;
+            (*raw).view_src.is_null()
+                && (*raw).op != ffi::ggml_op_GGML_OP_NONE
+                && !(*raw).data.is_null()
+                && !buf.is_null()
+                && ffi::ggml_backend_buffer_get_type(buf) == buft.as_ptr()
+                && ffi::ggml_backend_buffer_get_usage(buf)
+                    == ffi::ggml_backend_buffer_usage_GGML_BACKEND_BUFFER_USAGE_COMPUTE
+                && ffi::ggml_is_contiguous(raw)
+        }
+    }
+
     /// Queues a copy of `len` bytes from host memory at `src` into the start of `t` on this
     /// backend's stream: ordered with its computes, done by its next [`Self::synchronize`].
     ///
     /// # Safety
-    /// [`Self::queues_copies_of`] holds for `t`; `src` points to `len` readable bytes (pinned
+    /// [`Self::queues_writes_of`] holds for `t`; `src` points to `len` readable bytes (pinned
     /// host memory, for the copy to be asynchronous at all) that nothing writes until the
     /// backend is synchronized; `len` fits in `t`.
     pub(crate) unsafe fn set_async(&mut self, t: Tensor<'_>, src: *const u8, len: usize) {
@@ -710,7 +941,7 @@ impl Backend {
     /// [`Self::synchronize`].
     ///
     /// # Safety
-    /// [`Self::queues_copies_of`] holds for `t`; `dst` points to `len` writable bytes that
+    /// [`Self::queues_reads_of`] holds for `t`; `dst` points to `len` writable bytes that
     /// nothing reads or writes until the backend is synchronized; `len` fits in `t`.
     pub(crate) unsafe fn get_async(&mut self, t: Tensor<'_>, dst: *mut u8, len: usize) {
         // SAFETY: the caller's contract; ggml asserts the range.
@@ -727,6 +958,9 @@ pub struct Launcher {
     /// The kept graph's serial and stage-graph slot ([`super::KeptGraph::kept_run`]).
     serial: u64,
     slot: NonNull<super::stage_graph::kept_words::KeptSlot>,
+    /// Its backend's record of the pool scratch its runs took, and what this one takes
+    /// ([`Backend::record_pool`]): recorded once it ran, not if it is dropped unrun.
+    pool: (std::sync::Arc<std::sync::atomic::AtomicUsize>, usize),
 }
 
 // SAFETY: raw handles to a backend and a graph that nothing else uses until `run` returns
@@ -738,7 +972,7 @@ impl Launcher {
     pub fn run(self) -> Result<(), GgmlError> {
         // SAFETY: a live backend and its allocated kept graph, used by this thread only until
         // this returns (`Backend::launcher`'s contract).
-        unsafe {
+        let r = unsafe {
             run_graph(
                 self.raw.as_ptr(),
                 self.graph.as_ptr(),
@@ -746,6 +980,15 @@ impl Launcher {
                 None,
                 self.kept(),
             )
+        };
+        self.ran(&r);
+        r
+    }
+
+    /// Records the pool scratch of a run that was launched ([`Backend::record_pool`]).
+    fn ran(&self, r: &Result<(), GgmlError>) {
+        if r.is_ok() {
+            (self.pool.0).fetch_max(self.pool.1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -764,7 +1007,7 @@ impl Launcher {
     /// inputs, and keeps the backend and the graph alive until then.
     pub fn start(self) -> Result<(), GgmlError> {
         // SAFETY: as in `run`; the owner waits for the queued work (above).
-        unsafe {
+        let r = unsafe {
             run_graph(
                 self.raw.as_ptr(),
                 self.graph.as_ptr(),
@@ -772,7 +1015,9 @@ impl Launcher {
                 None,
                 self.kept(),
             )
-        }
+        };
+        self.ran(&r);
+        r
     }
 
     /// The stream [`Self::start`] queues the graph on ([`Backend::cuda_stream`]).

@@ -10,7 +10,8 @@
 //! - [`rms_mul`]: the mixer's grouped norm there, `rms_norm(x) · gamma`, one kernel in place of
 //!   ggml's rms_norm and mul; before Legion's Q8_0 mixer matvecs ([`super::hc_mv1`], #1228)
 //!   also the normed streams' Q8_1 blocks ([`rms_mul_q8`]), in place of a quantize launch.
-//! - [`combine_rms`]: the two above in one kernel for decode and verify steps (#1375).
+//! - [`combine_rms`]: the two above in one kernel for decode and verify steps (#1375); before
+//!   the Q8_0 mixer matvecs also the Q8_1 blocks ([`combine_rms_q8`], #1371).
 //! - [`inject_mv`] (`--hc-inject-mv`, opt-in): the F32 inject matmul of 2-8 token steps with
 //!   `mul_mat_vec_f`'s arithmetic, off cuBLAS (#1375).
 //!
@@ -196,8 +197,9 @@ pub(super) fn combine_fits(
         && f32_rows(out)
         && f32_rows(res)
         && f32_rows(inject)
-        // (Or the inject part of a merged down + inject matmul, #1228, which it reads in place.)
-        && (plain_node(inject) || merged_rows(inject))
+        // (Or the inject part of a merged down + inject matmul, #1228, or of a pack's FP8 mixer
+        // op, #1392, which it reads in place.)
+        && (plain_node(inject) || merged_rows(inject) || super::hc_pack8::is_inject(inject))
 }
 
 /// `hc_post(out, res, scale(sigmoid(scale(inject, 1/hc)), 2))`, ggml's combine of the block
@@ -299,6 +301,61 @@ pub(super) fn combine_rms<'a>(
     let (row, tok) = (e as usize * 4, (e * hc) as usize * 4);
     let streams = ctx.view_3d(node, [e, hc, n], [row, tok], 0);
     let xn = ctx.view_3d(node, [e, hc, n], [row, tok], tok * n as usize);
+    (streams, xn)
+}
+
+/// Whether [`combine_rms_q8`] takes these operands: [`combine_rms_fits`], rows of whole Q8_1
+/// blocks.
+pub(super) fn combine_rms_q8_fits(
+    out: Tensor<'_>,
+    res: Tensor<'_>,
+    inject: Tensor<'_>,
+    gamma: Tensor<'_>,
+    on_gpu: bool,
+) -> bool {
+    let [e, hc, _, _] = res.ne();
+    combine_rms_fits(out, res, inject, gamma, on_gpu) && e % 32 == 0 && e * hc <= i32::MAX as i64
+}
+
+/// [`combine_rms`] that also writes the normed streams' Q8_1 blocks as [`rms_mul_q8`] does
+/// (#1371): `(streams [e, hc, n], xn [e · hc, n])`, and `xn`'s blocks are what
+/// [`q8_group::quantized`] returns for it, so the Q8_0 mixer matvecs ([`super::hc_mv1::down`])
+/// read them with no quantize launch. One kernel for the combine, the norm and the quantize.
+/// `pf`: up to two weights the mixer reads next, which an RTX 40's kernel prefetches into L2
+/// while it runs (#1371; the same values). Needs [`combine_rms_q8_fits`].
+pub(super) fn combine_rms_q8<'a>(
+    ctx: &'a Context,
+    out: Tensor<'a>,
+    res: Tensor<'a>,
+    inject: Tensor<'a>,
+    gamma: Tensor<'a>,
+    eps: f32,
+    pf: &[Tensor<'a>],
+) -> (Tensor<'a>, Tensor<'a>) {
+    assert!(
+        pf.len() <= 2,
+        "combine_rms_q8: at most two prefetched weights"
+    );
+    let [e, hc, n, _] = res.ne();
+    let k = e * hc;
+    let nq = q8_group::quantized_elements(k, n);
+    let inv = 1.0 / hc as f32;
+    let node = ctx.external_with(
+        &HC_COMBINE_RMS,
+        types::F32,
+        [2 * k * n + nq, 1, 1, 1],
+        &[&[out, res, inject, gamma][..], pf].concat(),
+        &[
+            inv.to_bits() as i32,
+            2f32.to_bits() as i32,
+            eps.to_bits() as i32,
+            1,
+        ],
+    );
+    let (row, tok) = (e as usize * 4, k as usize * 4);
+    let streams = ctx.view_3d(node, [e, hc, n], [row, tok], 0);
+    let xn = ctx.view_2d(node, [k, n], tok, tok * n as usize);
+    q8_group::set_quantized(ctx, xn, ctx.view_1d(node, nq, 2 * tok * n as usize));
     (streams, xn)
 }
 
@@ -509,6 +566,12 @@ unsafe fn cpu_combine_rms(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             for i in 0..e {
                 *xn.add(base + i) = (scale * *y.add(base + i)) * *gp.add(i + h * e);
             }
+            // With the Q8_1 blocks ([`combine_rms_q8`]): the row's blocks after both outputs.
+            if crate::ggml::external_params(dst)[3] != 0 {
+                let vals = std::slice::from_raw_parts(xn.add(base), e);
+                let blocks = (y.add(2 * e * hc * n) as *mut u8).add((t * hc + h) * (e / 32) * 36);
+                q8_group::write_q8_1(|_| vals, e, 1, blocks);
+            }
         }
     }
 }
@@ -550,6 +613,9 @@ struct HcChain {
     scale2: f32,
     eps: f32,
     xq: *mut c_void,
+    pf: [*const c_void; 2],
+    pf_bytes: [i64; 2],
+    pf_ctas: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -575,6 +641,9 @@ impl HcChain {
             scale2: 0.0,
             eps: 0.0,
             xq: std::ptr::null_mut(),
+            pf: [std::ptr::null(); 2],
+            pf_bytes: [0; 2],
+            pf_ctas: 0,
         }
     }
 }
@@ -653,6 +722,16 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
     }
 }
 
+/// combine_rms's CTAs that only prefetch `bytes` into L2 ([`combine_rms_q8`]'s `pf`): a
+/// 128-byte line a thread of the kernel's block (rms_mul's: 256 threads under 1024 columns,
+/// else 1024), at most 64.
+#[cfg(feature = "cuda")]
+fn prefetch_ctas(bytes: i64, e: i64) -> i32 {
+    let block: u64 = if e < 1024 { 256 } else { 1024 };
+    let lines = (bytes.max(0) as u64).div_ceil(128);
+    lines.div_ceil(block).min(64) as i32
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: a node made by `combine_rms`, device tensors of the stream's device.
@@ -668,6 +747,22 @@ unsafe fn cuda_combine_rms(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resul
         (p.r1, p.r2) = ((res.nb[1] / 4) as i64, (res.nb[2] / 4) as i64);
         p.i1 = (inj.nb[1] / 4) as i64;
         (p.scale, p.scale2, p.eps) = (param(dst, 0), param(dst, 1), param(dst, 2));
+        // With the Q8_1 blocks ([`combine_rms_q8`]): after both F32 outputs in the node.
+        if crate::ggml::external_params(dst)[3] != 0 {
+            p.xq = dst
+                .data
+                .cast::<f32>()
+                .add((2 * p.e * p.hc * p.n) as usize)
+                .cast();
+        }
+        // The weights to prefetch ([`combine_rms_q8`]'s `pf`), after the four operands.
+        for i in 0..2 {
+            if let Some(w) = dst.src[4 + i].as_ref() {
+                p.pf[i] = w.data as *const c_void;
+                p.pf_bytes[i] = ffi::ggml_nbytes(w) as i64;
+            }
+        }
+        p.pf_ctas = prefetch_ctas(p.pf_bytes[0] + p.pf_bytes[1], p.e);
         launched("hc_combine_rms", legion_hc_combine_rms_launch(&p, stream))
     }
 }

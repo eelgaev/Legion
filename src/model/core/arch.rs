@@ -227,6 +227,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Sparse attention: a coarse class of the group's depth that its prompt attention's launch
+    /// depends on (see [`GroupShape`]); 0 where none does.
+    fn group_depth(&self, _g: &Group<'_>) -> usize {
+        0
+    }
+
     /// Fills the architecture's inputs of a step (after [`Inputs::fill`]) through `sink`.
     #[allow(clippy::too_many_arguments)]
     fn fill_inputs(
@@ -449,6 +455,13 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// The logits as the model returns them (a soft-cap, say).
     fn logits<'a>(&self, _ctx: &'a Context, logits: Tensor<'a>) -> Tensor<'a> {
         logits
+    }
+
+    /// Each row's argmax of `logits` made with the head weight `w` on the core's head:
+    /// [`crate::model::cluster_select::argmax_of`] (the default); Gemma 4 takes Legion's split
+    /// argmax on a meta device with `--meta-argmax` (#1131).
+    fn head_argmax<'a>(&self, ctx: &'a Context, logits: Tensor<'a>, w: Tensor<'_>) -> Tensor<'a> {
+        crate::model::cluster_select::argmax_of(ctx, logits, w)
     }
 
     /// `Some(c)` when [`Self::logits`] is exactly the soft-cap `c · tanh(logits / c)` built as

@@ -74,6 +74,13 @@ pub struct OpenOptions {
     /// copies made at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore
     /// it.
     pub dense_fp8: bool,
+    /// `--head-fp8` (with `dense_fp8`): a `qwen4_exp` checkpoint's BF16 output head gets an FP8
+    /// copy too ([`dense_fp8::HEAD`]). Other architectures ignore it.
+    pub head_fp8: bool,
+    /// `--hc-fp8` (with `dense_fp8`): a `qwen4_exp` checkpoint's BF16 hyper-connection mixer
+    /// matrices (down and up) get FP8 copies too ([`dense_fp8::takes_mixer`]). Other
+    /// architectures ignore it.
+    pub hc_fp8: bool,
     /// `--dense-nvfp4` (with `dense_fp8`): a `glm5_next` checkpoint's copies are NVFP4 (W4A16,
     /// one per-tensor scale) instead of FP8 ([`dense_fp8`]). Other architectures ignore it.
     pub dense_nvfp4: bool,
@@ -116,6 +123,8 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
             model_type.as_str(),
             QWEN4_TYPES!() | "glm5_next" | "glm5_next_text"
         );
+    b.head_fp8 = b.dense_fp8_on && opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    b.hc_fp8 = b.dense_fp8_on && opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
     b.dense_nvfp4 = b.dense_fp8_on
         && opts.dense_nvfp4
         && matches!(model_type.as_str(), "glm5_next" | "glm5_next_text");
@@ -217,6 +226,16 @@ pub(crate) struct Builder {
     /// The weights [`dense_fp8`] made FP8 copies of, with each copy's shape (pushed last, by
     /// [`Self::finish`], so the weights keep their order in memory).
     dense_fp8_names: Vec<(String, Vec<u64>)>,
+    /// [`OpenOptions::head_fp8`], for this checkpoint's architecture.
+    head_fp8: bool,
+    /// The ggml shape of the output head's FP8 copy, when [`dense_fp8`] made one (pushed last
+    /// by [`Self::finish`], not listed under [`dense_fp8::KEY`]).
+    head_fp8_shape: Option<Vec<u64>>,
+    /// [`OpenOptions::hc_fp8`], for this checkpoint's architecture.
+    hc_fp8: bool,
+    /// The mixer matrices [`dense_fp8`] made FP8 copies of under `--hc-fp8`, with each copy's
+    /// shape (pushed last by [`Self::finish`], not listed under [`dense_fp8::KEY`]).
+    hc_fp8_names: Vec<(String, Vec<u64>)>,
 }
 
 /// The ggml type that holds a safetensors dtype unchanged.
@@ -246,6 +265,10 @@ impl Builder {
             dense_fp8_layers: None,
             dense_fp8_skipped: 0,
             dense_fp8_names: Vec::new(),
+            head_fp8: false,
+            head_fp8_shape: None,
+            hc_fp8: false,
+            hc_fp8_names: Vec::new(),
         }
     }
 
@@ -510,6 +533,33 @@ impl Builder {
                 }
             }
             kv.push((dense_fp8::KEY, Value::Array(names)));
+        }
+        // `--head-fp8`'s copy of the output head, last. Not under `dense_fp8::KEY`: the BF16
+        // head stays loaded for every other reader (drafters, the draft head), and only the
+        // core's head reads the copy ([`crate::model::core`]).
+        if let Some(shape) = self.head_fp8_shape.take() {
+            let (codes, scale) = dense_fp8::copy_names(dense_fp8::HEAD);
+            tracing::info!(
+                "--head-fp8: the output head ({} rows) gets an FP8 E4M3 copy (one scale per row)",
+                shape[1]
+            );
+            self.push(&codes, types::I8, shape.clone(), 0, 0);
+            self.push(&scale, types::F32, vec![shape[1]], 0, 0);
+        }
+        // `--hc-fp8`'s copies of the mixers' down and up matrices, last, as the head's: the
+        // BF16 matrices stay loaded for the prompt steps, and only the few-token mixer op
+        // reads the copies ([`crate::model::qwen4::hc_fp8`]).
+        if !self.hc_fp8_names.is_empty() {
+            tracing::info!(
+                "--hc-fp8: {} hyper-connection mixer matrices get FP8 E4M3 copies (one scale per \
+                 row)",
+                self.hc_fp8_names.len()
+            );
+            for (name, shape) in std::mem::take(&mut self.hc_fp8_names) {
+                let (codes, scale) = dense_fp8::copy_names(&name);
+                self.push(&codes, types::I8, shape.clone(), 0, 0);
+                self.push(&scale, types::F32, vec![shape[1]], 0, 0);
+            }
         }
         for (k, v) in kv {
             self.meta.set(k, &v)?;

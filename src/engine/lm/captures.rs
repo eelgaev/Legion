@@ -35,6 +35,72 @@ impl Worker {
         chunk_end(&seq.saves, seq.n_past, end, self.captures_saves(seq))
     }
 
+    /// A lone prompt's chunk over several stages that ends at an anchor (`end`, as
+    /// [`Self::save_cut`] and the rest of the planning left it, `room` the most a step takes):
+    /// the steps after it, each as it would be planned once the one before ran, folded into
+    /// this one up to where the last of them ends. Returns that end and the folded steps'
+    /// ends as offsets into the chunk ([`crate::model::core::Executor::set_prompt_cuts`]).
+    ///
+    /// The anchor used to end the step, its state saved after it, and the next step waited
+    /// for every stage: a 343-token prompt over two V100s ran 256 tokens on one GPU, then the
+    /// other, then the last 87 on each. Here the executor runs the steps' micro-chunks (each
+    /// one of the same graph as before) in one pipelined step, the first GPU on the rest while
+    /// the second one finishes the anchor's part. Each stage copies its states at the anchor
+    /// into the saved slot once it is done with that part, the copy the step's end made, so
+    /// the output and the saved state keep their bits (the anchor goes to
+    /// [`Self::ask_captures`] and the executor takes it as a cut copy). Only the plain cases: no grid, even or first-cell steps,
+    /// no images, prompt logprobs or SLO targets, no `--prefix-capture-cut`, no step of
+    /// one token, and no step the executor would run as a dataflow step
+    /// ([`crate::model::core::Executor::takes_prompt_cuts`]).
+    pub(super) fn anchor_cuts(
+        &self,
+        seq: &Seq<'_>,
+        end: usize,
+        room: usize,
+    ) -> (usize, Vec<usize>) {
+        let plain = !self.prefill_even
+            && !self.capture_cut
+            && self.prompt_grid == 0
+            && self.prompt_first_cell == 0
+            && self.slo.is_none()
+            && seq.media().is_none()
+            && seq.active.prompt_logprobs.is_none()
+            && self.exec.takes_prompt_cuts();
+        let mut cuts = Vec::new();
+        if !plain {
+            return (end, cuts);
+        }
+        // Every folded step takes at least two tokens: a step of one is a decode step to the
+        // attention (`--paged-quant-decode` can page it where the prompt step gathers,
+        // [`crate::model::core::Model::paged_decode`]), which the folded step's graph is not.
+        let (mut start, mut end) = (seq.n_past, end);
+        while end >= start + 2
+            && end < seq.prompt.len()
+            && seq
+                .saves
+                .iter()
+                .any(|&(at, kind)| at == end && kind == SaveKind::Anchor)
+        {
+            // The next step as planned once this one ran: from the anchor, its room, cut at
+            // the save points after it.
+            let later: Vec<_> = seq
+                .saves
+                .iter()
+                .copied()
+                .filter(|&(at, _)| at > end)
+                .collect();
+            let limit = (end + room).min(seq.prompt.len());
+            let next = chunk_end(&later, end, limit, self.captures_saves(seq));
+            if next < end + 2 {
+                break;
+            }
+            cuts.push(end - seq.n_past);
+            start = end;
+            end = next;
+        }
+        (end, cuts)
+    }
+
     /// Records the save points inside the step's prompt chunks `chunks` (`(prefilling index,
     /// tokens)`, as [`Self::save_cut`] left them) as saved and asks the executor to save them;
     /// returns what it asked for [`Self::settle_captures`].
@@ -52,8 +118,8 @@ impl Worker {
                 continue;
             }
             let points: Vec<_> = seq.saves.drain(..n).collect();
+            // Spaced points, and anchors at the cuts of a lone prompt's chunk (`anchor_cuts`).
             for (at, kind) in points {
-                debug_assert_eq!(kind, SaveKind::Spaced, "only spaced points inside a chunk");
                 if let Some(s) = self.saved.store(&seq.cache_key()[..at], kind, None) {
                     if let Some(b) = s.dropped {
                         self.pool.decref(b);

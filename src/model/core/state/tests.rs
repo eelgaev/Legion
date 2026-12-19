@@ -112,3 +112,22 @@ fn clear_slot_zeroes_that_slot_only() {
         assert_eq!(new[*off + *n..], old[*off + *n..]);
     }
 }
+
+/// A meta buffer's view pool with the padding: 16 views per tensor it holds, so `views` per
+/// one of the tensors it was given (#1403: Gemma 4 31B's 100 ring tensors had 1,600 views,
+/// 588,800 bytes of ggml objects, one view short).
+#[test]
+fn view_room_pad_gives_the_views_asked_for() {
+    for (tensors, views) in [(100, 256), (10, 256), (1, 16), (7, 100)] {
+        let pad = view_room_pad(tensors, views);
+        assert!((tensors + pad) * META_VIEWS_PER_TENSOR >= tensors * views);
+        // Whole pads per tensor: at most one pool of 16 more per tensor than asked.
+        assert!((tensors + pad) * META_VIEWS_PER_TENSOR < tensors * (views + 16));
+    }
+    assert_eq!(view_room_pad(100, 256), 1500);
+    assert_eq!(view_room_pad(100, 16), 0);
+    assert_eq!(view_room_pad(0, 256), 0);
+    // SAFETY: a size query.
+    let overhead = unsafe { crate::ggml::ffi::ggml_tensor_overhead() };
+    assert_eq!(100 * META_VIEWS_PER_TENSOR * overhead, 588_800);
+}
