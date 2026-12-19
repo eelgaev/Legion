@@ -515,10 +515,8 @@ template <bool GROUPED, bool GLU> void go70(const legion_nvfp4_mm & p, int mv, u
             nvfp4_mv70<GROUPED, GLU, 2><<<grid, 128, 0, st>>>(p);
         } else if (mv == 4) {
             nvfp4_mv70<GROUPED, GLU, 4><<<grid, 128, 0, st>>>(p);
-        } else if (mv == 8) {
-            nvfp4_mv70<GROUPED, GLU, 8><<<grid, 128, 0, st>>>(p);
         } else {
-            nvfp4_mv70<GROUPED, GLU, 16><<<grid, 128, 0, st>>>(p);
+            nvfp4_mv70<GROUPED, GLU, 8><<<grid, 128, 0, st>>>(p);
         }
     } else {
         const dim3 grid((unsigned) ((p.m + G70_BM - 1) / G70_BM), ty);
@@ -557,9 +555,7 @@ int launch_sm70(const legion_nvfp4_mm & p, cudaStream_t st) {
     // Tokens of the step (grouped: a bound on each expert's pairs).
     const int64_t toks = grouped ? (p.n + p.n_used - 1) / p.n_used : p.n;
     // The mv kernel's token tile: the step's tokens up to MV70_NT, a power of two (0: the GEMM).
-    static const int exp16 = getenv("LEGION_MV70_EXP") ? atoi(getenv("LEGION_MV70_EXP")) : 1;
-    const bool t16 = exp16 == 2 || (exp16 == 1 && !grouped);
-    const int mv = toks > SM70_MV_MAX ? 0 : toks <= 1 ? 1 : toks <= 2 ? 2 : toks <= 4 ? 4 : toks <= 8 || !t16 ? 8 : 16;
+    const int mv = toks > SM70_MV_MAX ? 0 : toks <= 1 ? 1 : toks <= 2 ? 2 : toks <= 4 ? 4 : 8;
     const int64_t bn = mv ? mv : G70_BN;
     // Grouped: at most pairs / bn full tiles, a partial one per expert holding a pair, and a spare
     // one for the CTAs that store the skipped pairs' zeros.
