@@ -1877,7 +1877,8 @@ pub struct LmConfig {
     /// Paged prefill attention (and speculative verify steps) on sm_70 GPUs through the m8n8k4
     /// one-pass kernel instead of the WMMA one (other GPUs keep their default). Greedy output
     /// differs from the default by rounding order (P rounded to F16 against the running max,
-    /// one pass, 64-wide MMA chains against WMMA's 16-wide).
+    /// one pass, 64-wide MMA chains against WMMA's 16-wide). Over q8_0 / q4_0 caches too with
+    /// `paged_quant_prefill` (#1398).
     pub paged_prefill_m884: bool,
     /// Prompt attention on Turing GPUs without tensor cores through the one-pass FP32 FMA
     /// kernel instead of the WMMA one (other GPUs keep their default). Greedy output can differ

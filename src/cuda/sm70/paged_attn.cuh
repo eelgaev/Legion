@@ -30,7 +30,12 @@
 // 5}), P to a per-warp shared buffer, then O^T += V^T P (A = V transposed into shared memory
 // on its way in, B = P), the warp's full-width output in F32 registers (D / 4 per thread).
 // K and V stream in 128-dim chunks through one shared buffer, the next chunk's global loads in
-// registers while the current one is computed.
+// registers while the current one is computed. Over a q8_0 / q4_0 K or V (Q, #1398) those
+// registers hold the chunk's raw bytes (raw8) and the store into shared memory dequantizes them
+// to F16 (f16_of, the values an F16 copy of the cache holds): the cache is read once per key
+// tile, in place, and the products and their order are the F16 kernel's over that copy. Idea
+// from llama.cpp's fattn-mma kernels (MIT), which dequantize K/V tiles in one pass as well; the
+// code is Legion's.
 //
 // Truncating tensor cores (see paged_attn/common.cuh's header): every accumulator chain is at most 16
 // MMAs (64 dims of a score, 64 keys of an output) from zero, added to the F32 totals with
@@ -69,7 +74,7 @@ __device__ __forceinline__ void mma884(float c[8], uint2 a, uint2 b) {
 #endif
 }
 
-template <int D, int G, bool C = false>
+template <int D, int G, bool C = false, bool Q = false>
 __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_paged_attn p) {
     using L = Smem<D>;
     constexpr int NC = D / CH;    // chunks of K, and of V, per key tile
@@ -115,7 +120,19 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
     // i % 64, dims 8 (i / 64).. (a warp's 32 keys of one dim range: conflict-free transposed
     // stores). Keys at or past k_end are zero.
     const int n_chunks = (wk.i1 - wk.i0) * 2 * NC;
+    // Q (q8_0 / q4_0 K or V, #1398): the chunk's bytes in registers (raw8; F16 rows as raw8
+    // takes them), dequantized to F16 by store (f16_of: the values an F16 copy of the cache
+    // holds, so the same products and bits as over that copy). qok bit l: piece l's key is
+    // visible (else zeros). A quantized row's 8 values come in five 2-byte loads, so V's pieces
+    // map differently there (vr, vu): a warp's lanes read 8 keys x 4 neighbouring pieces (a
+    // q8_0 / q4_0 block of each key) instead of 32 rows one piece each, at the cost of 2-way
+    // conflicts on the transposed stores.
+    auto vr = [&](int i) { return Q ? i / 32 * 8 % BLK + i % 32 / 4 : i % BLK; };
+    auto vu = [&](int i) { return Q ? i / 256 * 4 + i % 4 : i / BLK; };
     uint4 pre[LOADS];
+    [[maybe_unused]] Raw8 qpre[Q ? LOADS : 1];
+    [[maybe_unused]] uint32_t qok = 0;
+    [[maybe_unused]] int qty = 0, qe0 = 0;
     auto fetch = [&](int j) {
         if (j >= n_chunks) {
             return;
@@ -123,14 +140,50 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
         const int wi = wk.i0 + j / (2 * NC), part = j % (2 * NC);
         const int b = wk.block(wi);
         const bool is_k = part < NC;
-        const half * src = (const half *) (is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell)) +
-                           head_at<D, C>(p, kvh) + (part % NC) * CH;
+        if constexpr (Q) {
+            const char * cells = is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell);
+            const int64_t cell = is_k ? p.k_cell : p.v_cell;
+            qty = is_k ? p.k_type : p.v_type;
+            qe0 = head_at<D, C>(p, kvh) + (part % NC) * CH;
+            qok = 0;
 #pragma unroll
-        for (int l = 0; l < LOADS; l++) {
-            const int i = threadIdx.x + l * NW * 32;
-            const int r = is_k ? i / (CH / 8) : i % BLK, u = is_k ? i % (CH / 8) : i / BLK;
-            pre[l] = b * BLK + r < k_end ? *(const uint4 *) (src + (int64_t) r * p.kv_row + u * 8) : make_uint4(0, 0, 0, 0);
+            for (int l = 0; l < LOADS; l++) {
+                const int i = threadIdx.x + l * NW * 32;
+                const int r = is_k ? i / (CH / 8) : vr(i), u = is_k ? i % (CH / 8) : vu(i);
+                if (b * BLK + r < k_end) {
+                    qpre[l] = raw8(cells + r * cell, qty, qe0 + u * 8);
+                    qok |= 1u << l;
+                }
+            }
+        } else {
+            const half * src = (const half *) (is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell)) +
+                               head_at<D, C>(p, kvh) + (part % NC) * CH;
+#pragma unroll
+            for (int l = 0; l < LOADS; l++) {
+                const int i = threadIdx.x + l * NW * 32;
+                const int r = is_k ? i / (CH / 8) : i % BLK, u = is_k ? i % (CH / 8) : i / BLK;
+                pre[l] = b * BLK + r < k_end ? *(const uint4 *) (src + (int64_t) r * p.kv_row + u * 8) : make_uint4(0, 0, 0, 0);
+            }
         }
+    };
+    // Q: chunk j's raw bytes dequantized into pre, before the barrier ahead of its store, so the
+    // conversion of warps done with the previous chunk runs beside the others' MMAs instead of
+    // between two barriers.
+    auto convert = [&](int j) {
+        if constexpr (Q) {
+            const bool is_k = j % (2 * NC) < NC;
+#pragma unroll
+            for (int l = 0; l < LOADS; l++) {
+                const int i = threadIdx.x + l * NW * 32;
+                const int u = is_k ? i % (CH / 8) : vu(i);
+                pre[l] = qok >> l & 1 ? f16_of(qpre[l], qty, qe0 + u * 8) : make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+    // Piece l of the fetched chunk as eight F16 values (u: its 8-value group in the chunk).
+    auto piece = [&](int l, int u) -> uint4 {
+        (void) u;
+        return pre[l];
     };
     auto store = [&](int j) {
         const bool is_k = j % (2 * NC) < NC;
@@ -139,12 +192,14 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
             const int i = threadIdx.x + l * NW * 32;
             if (is_k) {
                 const int r = i / (CH / 8), u = i % (CH / 8);
+                const uint4 x = piece(l, u);
                 uint2 * dst = (uint2 *) (kvs + r * KLD + u * 8);
-                dst[0] = make_uint2(pre[l].x, pre[l].y);
-                dst[1] = make_uint2(pre[l].z, pre[l].w);
+                dst[0] = make_uint2(x.x, x.y);
+                dst[1] = make_uint2(x.z, x.w);
             } else {
-                const int r = i % BLK, u = i / BLK;
-                const uint32_t w[4] = {pre[l].x, pre[l].y, pre[l].z, pre[l].w};
+                const int r = vr(i), u = vu(i);
+                const uint4 x = piece(l, u);
+                const uint32_t w[4] = {x.x, x.y, x.z, x.w};
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
                     kvs[(u * 8 + e) * VLD + r] = __ushort_as_half((unsigned short) (w[e / 2] >> (16 * (e % 2))));
@@ -179,6 +234,7 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
         float alpha[4];
 #pragma unroll
         for (int part = 0; part < 2 * NC; part++, j++) {
+            convert(j);
             __syncthreads();  // the previous chunk is read (and, the first time, Q written)
             store(j);
             __syncthreads();
@@ -331,16 +387,19 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
 }
 
 // 0 or 2 as legion_paged_attn_launch; -1 when the device cannot give the kernel its shared
-// memory (the caller falls back to the default kernels).
-template <int D, int G, bool C = false>
+// memory (the caller falls back to the default kernels). Q: the variant over q8_0 / q4_0 K or V.
+template <int D, int G, bool C = false, bool Q = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
     static std::atomic<int8_t> opted_in[GGML_CUDA_MAX_DEVICES];
-    if (!legion_device::smem_opt_in(opted_in, paged_prefill_m884<D, G, C>, (int) Smem<D>::SIZE)) {
+    if (!legion_device::smem_opt_in(opted_in, paged_prefill_m884<D, G, C, Q>, (int) Smem<D>::SIZE)) {
         return -1;
     }
     constexpr int QT = COLS / G;
-    paged_prefill_m884<D, G, C><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), NW * 32, Smem<D>::SIZE, st>>>(p);
+    paged_prefill_m884<D, G, C, Q><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), NW * 32, Smem<D>::SIZE, st>>>(p);
     t_m884_launches++;
+    if constexpr (Q) {
+        t_wq_launches++;
+    }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

@@ -630,7 +630,8 @@ pub(super) struct ModelArgs {
     /// m8n8k4 one-pass flash-attention kernel instead of the WMMA kernel (2.5-3x faster per
     /// layer on a V100). Greedy output differs from the default by rounding order (P rounded
     /// to F16 against the running max, one pass, 64-wide MMA chains against WMMA's 16-wide).
-    /// F16 caches only; other GPUs ignore it.
+    /// F16 caches, and q8_0 / q4_0 with --paged-quant-prefill (each chunk dequantized to F16 on
+    /// its way into shared memory, the cache read once per key tile); other GPUs ignore it.
     #[arg(long, env = "LEGION_PAGED_PREFILL_M884")]
     pub paged_prefill_m884: bool,
     /// On Turing GPUs without tensor cores (GTX 16xx, MX450, MX550): prompt attention through a

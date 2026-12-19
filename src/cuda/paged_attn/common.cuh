@@ -24,7 +24,9 @@
 //   (max_split > 1, --paged-verify-split: small groups such as speculative verify steps), the
 //   same kernel split over the key blocks as decode is, and a combine kernel (#697).
 // - prefill with LEGION_PREFILL_M884 (opt-in; meant for sm_70): one pass with an online softmax
-//   on mma.sync m8n8k4 (paged_prefill_m884, described where it is defined).
+//   on mma.sync m8n8k4 (paged_prefill_m884, described where it is defined); over a q8_0 / q4_0
+//   cache (with --paged-quant-prefill) it dequantizes each chunk to F16 on its way into shared
+//   memory (#1398).
 // - prefill with LEGION_PREFILL_FFMA (opt-in; meant for Turing without tensor cores): one pass
 //   with an online softmax on FP32 FMAs (paged_prefill_ffma, described where it is defined).
 // - prefill on sm_70 and sm_75 otherwise: tensor cores through the portable WMMA API. A CTA takes 64
@@ -1313,8 +1315,9 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
         if (p.max_split > 1) {
             paged_combine<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);
         }
-    } else if (const int rc = use_m884() && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 && !p.span
-                                  ? v70::launch<D, G, C>(p, st)
+    } else if (const int rc = use_m884() && !p.span
+                                  ? (p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 ? v70::launch<D, G, C>(p, st)
+                                                                                            : v70::launch<D, G, C, true>(p, st))
                                   : -1;
                rc >= 0) {
         return rc;
