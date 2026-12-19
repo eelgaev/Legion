@@ -58,7 +58,15 @@ Both engines got the same requests: temperature 0, thinking off, OpenAI chat API
 - **Prefill:** a 2K warm-up, then one request each of 8,037, 32,001 and 119,729 tokens; prompt tokens over the time
   to the first token.
 
-Legion (2026-12-15, main `1e65d154`, the README rows; the mean of two servers each):
+Legion (2026-12-19, the README rows; #520's build, the mean of three servers each). MTP takes Qwen's 2026-12-07 head
+from the head-only checkpoint with the four drafting flags (the MTP command above):
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| no drafting | 56.7 / 56.8 / 57.1 | 119.4 | 225.2 | 3,288 | 3,163 | 3,085 | |
+| `--spec mtp --spec-draft` 12-07 head + the four flags | 67.2 / 124.8 / 79.0 | 149.9 | 298.1 | 3,256 | 3,130 | 3,067 | 1.9-5.0 / 1.7-2.0 / 1.9-2.1 |
+
+Legion (2026-12-15, main `1e65d154`, the mean of two servers each):
 
 | | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
 |--|--|--:|--:|--:|--:|--:|--|
