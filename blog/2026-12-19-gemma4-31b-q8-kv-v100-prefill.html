@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill · Legion</title>
+  <meta name="description" content="Fixing a register spill in the Volta prompt-attention kernel over a q8_0 KV cache takes a 123K-token prompt from 375 to 560 tok/s on two V100s.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill · Legion">
+  <meta property="og:description" content="Fixing a register spill in the Volta prompt-attention kernel over a q8_0 KV cache takes a 123K-token prompt from 375 to 560 tok/s on two V100s.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-19T12:57Z">2026-12-19 12:57 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a> <a class="tag" href="tag/kv.html">KV cache</a></span></p>
+      <h1>Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill</h1>
+      <p class="lede">On a V100 with a q8_0 KV cache, Gemma 4 31B's prompt attention is now much closer to what it gets from an F16 cache.
+      <a href="https://github.com/eelgaev/Legion/pull/533">#533</a> makes a 32K prompt 22% faster and a 123K prompt 49% faster on an AC922 with
+      2 GPUs, and the output stays bit for bit the same.</p>
+
+      <h2>What was wrong</h2>
+
+      <p><a href="https://github.com/eelgaev/Legion/pull/528">#528</a> taught the Volta <code>mma.sync m8n8k4</code> prompt kernel to read q8_0 / q4_0 caches
+      in place. It loads the next 128-dim chunk of K or V into registers while the current chunk is being computed, then dequantizes
+      it into shared memory. Gemma 4's global layers have 512-wide heads, and the kernel keeps each thread's slice of the output in
+      registers: that's 128 registers before anything else. On top of that, the quantized prefetch held four 8-value pieces a thread,
+      five registers each, plus their types, offsets and a mask. The compiler ran out of its 255 registers and spilled 128 bytes a
+      thread to local memory. The F16 version spills only 40.</p>
+
+      <h2>The fix</h2>
+
+      <ul>
+        <li>Each thread now prefetches one whole q8_0 / q4_0 block (32 values, one scale) of one key per chunk, as aligned 4-byte words:
+      9 words for q8_0, 5 for q4_0. That's down from 20 registers to 9, and it also means fewer, wider loads.</li>
+        <li>The dequant runs in half2. Each quant goes through a byte permute into an F16 integer and gets the bias subtracted exactly,
+      then it's multiplied by the scale in F16. That's the same single rounding of <code>d * q</code> as before, so the shared-memory tile
+      holds the same bits and the output doesn't change.</li>
+      </ul>
+
+      <p>At head size 512 the spill goes from 128 bytes to 8 (0 with Gemma's compact cache). The idea of dequantizing K/V tiles on the
+      way into shared memory comes from llama.cpp's flash-attention kernels.</p>
+
+      <h2>Numbers</h2>
+
+      <p>AC922 with 2 V100s, Gemma 4 31B QAT UD-Q4_K_XL with its MTP head, temperature 0. #528's kernel vs this PR:</p>
+
+      <table>
+        <thead><tr><th></th><th>before</th><th>after</th><th>F16 cache</th></tr></thead>
+        <tbody>
+          <tr><td>prefill 8K tok/s</td><td>1,063</td><td>1,151</td><td>1,180</td></tr>
+          <tr><td>prefill 32K</td><td>783</td><td>959</td><td>1,020</td></tr>
+          <tr><td>prefill 123K</td><td>375</td><td>560</td><td>-</td></tr>
+          <tr><td>1-user decode (det) tok/s</td><td>65.1</td><td>68.8</td><td>72.6</td></tr>
+        </tbody>
+      </table>
+
+      <figure class="chart">
+        <h3>Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache, AC922 with 2 V100s</h3>
+        <p class="note">Prompt tok/s to the first token, and 1-user decode tok/s; one run each; before = #528, after = #533.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">8K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:92.4%"></i><span>1063</span></div>
+              <div class="b after"><i style="width:100%"></i><span>1151 (+8%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:68.0%"></i><span>783</span></div>
+              <div class="b after"><i style="width:83.3%"></i><span>959 (+22%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:32.6%"></i><span>375</span></div>
+              <div class="b after"><i style="width:48.7%"></i><span>560 (+49%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">1 user<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:5.7%"></i><span>65.1</span></div>
+              <div class="b after"><i style="width:6.0%"></i><span>68.8 (+6%)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2x V100-SXM2 16GB (sm_70)</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --gpus 2 \
+  --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3 --ctx-size 131072 \
+  --cache-type-k q8_0 --cache-type-v q8_0 --paged-quant-prefill --paged-prefill-m884</code></pre>
+      </figure>
+
+      <p>Prompt outputs at 8K, 32K and 123K, plus the greedy text and logprob hashes, match #528 exactly. VRAM is unchanged.</p>
+
+      <h2>Turning it on</h2>
+
+      <p>It's still opt-in. On a V100 with a q8_0 or q4_0 cache, add <code>--paged-quant-prefill --paged-prefill-m884</code>. The default kernels
+      haven't changed. Greedy text over this kernel differs from the default WMMA kernel's, because it sums in a different order.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

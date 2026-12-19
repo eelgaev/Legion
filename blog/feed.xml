@@ -5,8 +5,20 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-18T21:31:00Z</updated>
+  <updated>2026-12-19T12:57:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-31b-q8-kv-v100-prefill.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-31b-q8-kv-v100-prefill.html</id>
+    <updated>2026-12-19T12:57:00Z</updated>
+    <summary>Fixing a register spill in the Volta prompt-attention kernel over a q8_0 KV cache takes a 123K-token prompt from 375 to 560 tok/s on two V100s.</summary>
+    <category term="ac922" label="AC922"/>
+    <category term="v100" label="V100"/>
+    <category term="sm70" label="sm_70 Volta"/>
+    <category term="gemma4" label="Gemma 4"/>
+    <category term="kv" label="KV cache"/>
+  </entry>
   <entry>
     <title>Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill, same output</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-18-q5-prefill-tiles.html"/>

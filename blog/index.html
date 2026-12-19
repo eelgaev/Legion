@@ -54,28 +54,39 @@
     <nav class="tag-bar" aria-label="Tags">
       <div class="tag-row"><span class="tag-group">Hardware</span>
         <a class="tag" href="tag/dgx-spark.html">DGX Spark <span>21</span></a>
-        <a class="tag" href="tag/ac922.html">AC922 <span>10</span></a>
-        <a class="tag" href="tag/v100.html">V100 <span>10</span></a>
+        <a class="tag" href="tag/ac922.html">AC922 <span>11</span></a>
+        <a class="tag" href="tag/v100.html">V100 <span>11</span></a>
         <a class="tag" href="tag/rtx-4090.html">RTX 4090 <span>1</span></a>
         <a class="tag" href="tag/gtx-1660-ti.html">GTX 1660 Ti <span>1</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">GPU arch</span>
-        <a class="tag" href="tag/sm70.html">sm_70 Volta <span>11</span></a>
+        <a class="tag" href="tag/sm70.html">sm_70 Volta <span>12</span></a>
         <a class="tag" href="tag/sm75.html">sm_75 Turing <span>1</span></a>
         <a class="tag" href="tag/ampere.html">sm_80/86 Ampere <span>1</span></a>
         <a class="tag" href="tag/sm89.html">sm_89 Ada <span>1</span></a>
         <a class="tag" href="tag/sm120.html">sm_12x Blackwell <span>21</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">Models</span>
-        <a class="tag" href="tag/gemma4.html">Gemma 4 <span>7</span></a>
+        <a class="tag" href="tag/gemma4.html">Gemma 4 <span>8</span></a>
         <a class="tag" href="tag/qwen3.8-flash-next.html">Qwen3.8-Flash-Next <span>3</span></a>
         <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B <span>22</span></a>
         <a class="tag" href="tag/glm-5.3-flash.html">GLM-5.3-Flash <span>1</span></a>
         <a class="tag" href="tag/fara1.5-4b.html">Fara1.5-4B <span>1</span></a>
         <a class="tag" href="tag/muse.html">Muse <span>1</span></a>
       </div>
+      <div class="tag-row"><span class="tag-group">Topics</span>
+        <a class="tag" href="tag/kv.html">KV cache <span>1</span></a>
+      </div>
     </nav>
     <ul class="post-list">
+      <li>
+        <a class="card tagged" href="2026-12-19-gemma4-31b-q8-kv-v100-prefill.html">
+          <p class="post-meta"><time datetime="2026-12-19T12:57Z">2026-12-19 12:57 UTC</time></p>
+          <h3>Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill</h3>
+          <p>Fixing a register spill in the Volta prompt-attention kernel over a q8_0 KV cache takes a 123K-token prompt from 375 to 560 tok/s on two V100s.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a> <a class="tag" href="tag/kv.html">KV cache</a></p>
+      </li>
       <li>
         <a class="card tagged" href="2026-12-18-q5-prefill-tiles.html">
           <p class="post-meta"><time datetime="2026-12-18T21:31Z">2026-12-18 21:31 UTC</time></p>
