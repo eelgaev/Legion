@@ -787,7 +787,6 @@ mod cuda {
         ) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
         fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int) -> c_int;
-        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
         fn cudaGetLastError() -> c_int;
     }
 
@@ -826,14 +825,9 @@ mod cuda {
         let sizes = [MAX_QUANT_BYTES, 2 * MAX_TILES as usize * 4, part_bytes];
         let mut ptrs = [0usize; 3];
         for (p, &bytes) in ptrs.iter_mut().zip(&sizes) {
-            let mut q = std::ptr::null_mut();
-            // SAFETY: a plain allocation on the current device (a relaxed capture allows it).
-            if unsafe { cudaMalloc(&mut q, bytes) } != 0 {
-                // SAFETY: clears the error the failed call left.
-                unsafe { cudaGetLastError() };
-                return Err(format!("q8_mmq: cudaMalloc of {bytes} bytes"));
-            }
-            *p = q as usize;
+            // SAFETY: a plain allocation on the current device (a relaxed capture allows it):
+            // VRAM, or host memory when VRAM is short (#1194).
+            *p = unsafe { crate::model::core::scratch_mem::alloc(bytes, "q8_mmq") }? as usize;
         }
         let s = Scratch {
             yq: ptrs[0],
