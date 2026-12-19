@@ -19,3 +19,5 @@ qwen4-35b-a3b   Qwen4-35B-A3B
 glm-5.3-flash   GLM-5.3-Flash
 fara1.5-4b      Fara1.5-4B
 muse            Muse
+[Topics]
+kv              KV cache
