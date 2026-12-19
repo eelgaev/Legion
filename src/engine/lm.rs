@@ -5644,6 +5644,9 @@ impl LmEngine {
             crate::model::glm5next::ops::set_gb10_linear(true);
         }
         crate::model::glm5next::ops::set_gb10_gemv(!(volta || ampere));
+        // #1405: BF16 weights still take the BF16 decode GEMV on V100 (~3.4x the plain one at
+        // 1 token, ~3.8x at 4; the same bits)
+        crate::model::glm5next::ops::set_bf16_mv(volta);
         // #594: long prompt steps' Q6_K products through F16 weights and linear_tc (sm_80+, the
         // same bits)
         crate::model::glm5next::ops::set_q6k_f16(cc_major.is_some_and(|m| m >= 8));
