@@ -380,6 +380,9 @@ fn cached_chats_never_make_a_mapped_tier_tail_grow() {
     // batch's 4 x 17 blocks fit once they are evicted: evict, map nothing more.
     assert!(tier_evicts(true, 68, 0, 70));
     assert!(tier_evicts(true, 68, 30, 38));
+    // Saved reply tails count with the cached chats (the eviction drops them too): 64 radix
+    // blocks + 4 tails cover 65.
+    assert!(tier_evicts(true, 65, 0, 64 + 4));
     // Room already (the caller only asks when short): nothing to lose either way.
     assert!(tier_evicts(true, 4, 10, 0));
     // The sequences need more than the cached chats free: the tail grows, nothing evicted.

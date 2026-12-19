@@ -8537,8 +8537,12 @@ impl Worker {
                         .flat_map(|w| w.table.blocks())
                         .filter(|&&b| self.pool.ref_count(b) == 1 && self.pool.frees_allocatable(b))
                         .count();
+                    // Saved reply tails go too when the rest is short (`drop_tails` below).
+                    let tails = (self.saved.tails())
+                        .filter(|&b| self.pool.ref_count(b) == 1 && self.pool.frees_allocatable(b))
+                        .count();
                     let free = self.pool.allocatable() as usize;
-                    kv_vmm::tier_evicts(l.grown, need, free, cached as usize + warm)
+                    kv_vmm::tier_evicts(l.grown, need, free, cached as usize + warm + tails)
                 }
             });
         if !resume && evicts {
