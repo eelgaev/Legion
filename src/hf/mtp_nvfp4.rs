@@ -74,8 +74,17 @@ struct Proj {
 
 /// Writes the `mtp.*` tensors of the checkpoint in `src` to `dst/model.safetensors` with their
 /// fused BF16 routed experts as ModelOpt NVFP4 (see the module docs), and `src`'s `config.json`
-/// with a `quantization_config` that says so to `dst/config.json`.
+/// with a `quantization_config` that says so to `dst/config.json`. A `dst` that already holds a
+/// sharded checkpoint's `model.safetensors.index.json` is refused: [`Checkpoint::open`] prefers
+/// the index, so the new `model.safetensors` beside it would never be read.
 pub fn convert(src: &Path, dst: &Path) -> Result<Report, String> {
+    let index = dst.join(crate::safetensors::INDEX_FILE);
+    if index.exists() {
+        return Err(format!(
+            "{}: already there, and it would shadow the converted model.safetensors; pick an empty output directory",
+            index.display()
+        ));
+    }
     let ckpt = Checkpoint::open(src).map_err(|e| e.to_string())?;
     let config = ckpt
         .config()

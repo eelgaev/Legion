@@ -203,6 +203,23 @@ fn refuses_its_source_and_a_checkpoint_without_a_head() {
 }
 
 #[test]
+fn refuses_an_output_directory_with_a_sharded_index() {
+    let src = tempfile::tempdir().unwrap();
+    head(src.path());
+    let dst = tempfile::tempdir().unwrap();
+    let index = dst.path().join(crate::safetensors::INDEX_FILE);
+    std::fs::write(&index, r#"{"weight_map": {}}"#).unwrap();
+    let err = convert(src.path(), dst.path()).unwrap_err();
+    assert!(err.contains("model.safetensors.index.json"), "{err}");
+    assert!(!dst.path().join("model.safetensors").exists());
+    assert!(!dst.path().join("config.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(&index).unwrap(),
+        r#"{"weight_map": {}}"#
+    );
+}
+
+#[test]
 fn modelopt_layout_repacks_to_the_load_time_quantizer() {
     let w = bf16(4 * 128, 7);
     let s2 = bf16_nvfp4_scale2(&w);
