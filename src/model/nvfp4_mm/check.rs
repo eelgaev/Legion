@@ -159,6 +159,17 @@ fn bf16_out(t: Tensor<'_>) -> Vec<f64> {
         .collect()
 }
 
+/// Whether [`routing`] can pick `n_used` distinct experts of `n_expert` a token (it loops forever
+/// past `n_expert`).
+pub(super) fn expert_counts(n_expert: usize, n_used: usize) -> Result<(), String> {
+    if n_used == 0 || n_used > n_expert {
+        return Err(format!(
+            "--n-used {n_used} wants 1 to --n-expert ({n_expert}) experts a token"
+        ));
+    }
+    Ok(())
+}
+
 /// The routing of `n` tokens over `n_expert` experts, `n_used` distinct ones each: slot 0 is
 /// always expert 0 (one expert with a pair per token, so it takes several token tiles), the
 /// others random.
@@ -190,6 +201,9 @@ pub fn check(
     toks: &[usize],
     rounds: usize,
 ) -> Result<Vec<Check>, String> {
+    if experts.is_some() {
+        expert_counts(n_expert, n_used)?;
+    }
     let mut out = Vec::new();
     for &(k, m) in dense {
         let wctx = Context::new(4, 0);
