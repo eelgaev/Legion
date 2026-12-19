@@ -18,11 +18,6 @@ use anyhow::Context as _;
 use futures::StreamExt as _;
 use legion::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
 
-/// A request for a prompt of `words` repeated words, greedy, one output token.
-fn request(model: &str, words: usize) -> GenerateRequest {
-    request_for(model, words, 1)
-}
-
 /// A request for a prompt of `words` repeated words, greedy, `max_tokens` output tokens.
 fn request_for(model: &str, words: usize, max_tokens: u32) -> GenerateRequest {
     GenerateRequest {
