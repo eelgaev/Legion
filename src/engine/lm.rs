@@ -799,6 +799,78 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
         && spec.token_drafter.is_none()
 }
 
+/// The MTP head `--spec-draft` names for `--spec mtp`: a head GGUF of its own, a Basalt pack's
+/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head (a whole checkpoint or a
+/// head-only one). These heads share the target's embeddings and output head, so one head can
+/// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
+/// made before it, whose first head loses its chain past the third draft.
+///
+/// For a qwen4exp `target` the head is checked first ([`named_head_problem`]).
+pub(crate) fn open_mtp_draft(
+    path: &std::path::Path,
+    cfg: &LmConfig,
+    target: &crate::model::core::Hparams,
+) -> Result<GgufFile, LoadError> {
+    let head = if path.is_dir() {
+        let hf = crate::hf::OpenOptions {
+            fp8: cfg.hf_fp8,
+            mtp_sparse_head: cfg.mtp_sparse_head,
+            ..Default::default()
+        };
+        crate::hf::open_mtp(path, &hf)?
+    } else if crate::basalt::is_pack(path) {
+        crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
+    } else {
+        GgufFile::open(path)?
+    };
+    if target.arch.name() == "qwen4exp"
+        && let Some(why) = named_head_problem(
+            head.tensors().iter().map(|t| t.name.as_str()),
+            target.n_layer,
+        )
+    {
+        return Err(LoadError::Device(format!(
+            "--spec-draft {}: {why}",
+            path.display()
+        )));
+    }
+    Ok(head)
+}
+
+/// The tensors a qwen4exp head named by `--spec-draft` may carry besides its MTP block
+/// (`blk.{n_layer}`): the shared ones a head file may bring along.
+pub(crate) const NAMED_HEAD_SHARED: &[&str] =
+    &["token_embd.weight", "output.weight", "output_norm.weight"];
+
+/// Why a qwen4exp `--spec-draft` head with tensors `names` cannot replace the model's own
+/// (#1394), if it cannot: only its one MTP block and [`NAMED_HEAD_SHARED`] tensors, the forms
+/// Basalt packs, safetensors `mtp.*` heads (whole or head-only) and head GGUFs take. A lower
+/// or later block's tensor would load on the head's stage and rank while placement and the
+/// host tier plan it elsewhere (or not at all), so the load refuses it, naming the tensor.
+pub(crate) fn named_head_problem<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    n_layer: usize,
+) -> Option<String> {
+    let mut any = false;
+    for n in names {
+        let block = n
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse::<usize>().ok());
+        match block {
+            Some(l) if l == n_layer => any = true,
+            None if NAMED_HEAD_SHARED.contains(&n) => {}
+            _ => {
+                return Some(format!(
+                    "`{n}` is not part of an MTP head for this model (block {n_layer}, plus {})",
+                    NAMED_HEAD_SHARED.join(", ")
+                ));
+            }
+        }
+    }
+    (!any).then(|| format!("no MTP block (blk.{n_layer}.*) in the file"))
+}
+
 /// The safetensors checkpoint options of a load. Over two nodes with the MTP head drafting
 /// (#560), GLM-5.3-Flash's BF16 MTP experts load as NVFP4 (~10 GiB less on rank 1, so the split
 /// MTP off takes fits with the head): only the drafter reads them, and greedy verify keeps the
@@ -907,6 +979,69 @@ pub(crate) fn unused_mtp_tensors<'a>(
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// The tensors of a qwen4exp GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves
+/// unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
+/// the model's own head would load and the named one would be ignored.
+pub(crate) fn replaced_mtp_tensors<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<String> {
+    if !replaced || arch != "qwen4exp" {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .filter(|n| {
+            n.strip_prefix("blk.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|l| l.parse::<usize>().ok())
+                .is_some_and(|l| l >= n_layer)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `tensors` without the model's own MTP layer when a `--spec-draft` head replaces it
+/// (`replaced`, as the load skips it, [`replaced_mtp_tensors`]; qwen4exp only).
+pub(crate) fn without_replaced_head(
+    tensors: Vec<crate::gguf::TensorInfo>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<crate::gguf::TensorInfo> {
+    let skipped = replaced_mtp_tensors(
+        tensors.iter().map(|t| t.name.as_str()),
+        arch,
+        n_layer,
+        replaced,
+    );
+    tensors
+        .into_iter()
+        .filter(|t| !skipped.contains(&t.name))
+        .collect()
+}
+
+/// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (every
+/// tensor of the file, shared ones such as an `output.weight` included; this rank's share
+/// under tensor parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts
+/// with it on a qwen4exp model (#1394). Only for the machine that loads the head: the caller
+/// keeps rank 0 of a node split, whose head runs on rank 1, from reading the file.
+///
+/// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
+pub(crate) fn named_mtp_head(
+    cfg: &LmConfig,
+    hp: &crate::model::core::Hparams,
+) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
+    Ok(match &cfg.spec.draft {
+        Some(path) if drafts_with_mtp_head(&cfg.spec) && hp.arch.name() == "qwen4exp" => {
+            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?.tensors())
+        }
+        _ => None,
+    })
 }
 
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache
@@ -1877,7 +2012,8 @@ pub struct LmConfig {
     /// Paged prefill attention (and speculative verify steps) on sm_70 GPUs through the m8n8k4
     /// one-pass kernel instead of the WMMA one (other GPUs keep their default). Greedy output
     /// differs from the default by rounding order (P rounded to F16 against the running max,
-    /// one pass, 64-wide MMA chains against WMMA's 16-wide).
+    /// one pass, 64-wide MMA chains against WMMA's 16-wide). Over q8_0 / q4_0 caches too with
+    /// `paged_quant_prefill` (#1398).
     pub paged_prefill_m884: bool,
     /// Prompt attention on Turing GPUs without tensor cores through the one-pass FP32 FMA
     /// kernel instead of the WMMA one (other GPUs keep their default). Greedy output can differ
@@ -5254,6 +5390,12 @@ impl LmEngine {
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
         );
+        // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
+        // (#1359): set before the meta backend is made, too.
+        crate::model::core::q8_group::meta::apply_default(
+            gguf.architecture().as_deref().unwrap_or_default(),
+            cfg.switches.meta_group_mv,
+        );
         let mut backends = layout.backends()?;
         for b in &mut backends {
             b.set_threads(cfg.threads);
@@ -5386,6 +5528,13 @@ impl LmEngine {
             hp_file.arch.name(),
             mtp_layer,
             drafting_mtp,
+        ));
+        // A qwen4exp GGUF's own MTP layer when `--spec-draft` names the head that drafts (#1394).
+        skip.extend(replaced_mtp_tensors(
+            gguf.tensors().iter().map(|t| t.name.as_str()),
+            hp_file.arch.name(),
+            hp_file.n_layer,
+            drafting_mtp && cfg.spec.draft.is_some(),
         ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
         // read ahead) as weights (#591).
@@ -5616,6 +5765,9 @@ impl LmEngine {
             crate::model::glm5next::ops::set_gb10_linear(true);
         }
         crate::model::glm5next::ops::set_gb10_gemv(!(volta || ampere));
+        // #1405: BF16 weights still take the BF16 decode GEMV on V100 (~3.4x the plain one at
+        // 1 token, ~3.8x at 4; the same bits)
+        crate::model::glm5next::ops::set_bf16_mv(volta);
         // #594: long prompt steps' Q6_K products through F16 weights and linear_tc (sm_80+, the
         // same bits)
         crate::model::glm5next::ops::set_q6k_f16(cc_major.is_some_and(|m| m >= 8));
@@ -5828,7 +5980,7 @@ impl LmEngine {
         if mtp && !head_on_peer && !model.has_mtp() {
             // The head's GGUF, else a safetensors checkpoint's own head (`mtp.*`), as shipped.
             let head = match cfg.spec.draft.as_ref() {
-                Some(path) => GgufFile::open(path)?,
+                Some(path) => open_mtp_draft(path, &cfg, &model.hp)?,
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,

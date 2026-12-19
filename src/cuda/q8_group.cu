@@ -300,13 +300,110 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 1) mv(const legion_q8_group p)
     }
 }
 
+// ggml's mul_mat_vec_q<GGML_TYPE_Q4_0, N> without fusion (#1359), as `mv` plain: the weight CTA
+// blockIdx.x falls in, its K loop over Q4_0 blocks with vec_dot_q4_0_q8_1 (vecdotq.cuh), ggml's
+// cross-warp and warp sums. ggml's warps and rows per CTA for Q4_0 on compute capability 7.x are
+// those of Q8_0 (calc_nwarps / calc_rows_per_block, MMVQ_PARAMETERS_TURING); the Rust side takes
+// it on 7.x only. No GB10 prefetch (ggml has one there for Q4_0 too; never launched there).
+template <int N, int NW, int RPB>
+__global__ void __launch_bounds__(NW * WARP_SIZE, 1) mv_q40(const legion_q8_group p) {
+    constexpr int qk  = QK4_0;
+    constexpr int qi  = QI4_0;
+    constexpr int vdr = VDR_Q4_0_Q8_1_MMVQ;
+    constexpr int warp_size = WARP_SIZE;
+
+    int wi = 0;
+    while (wi + 1 < p.nw && (int) blockIdx.x >= p.start[wi + 1]) {
+        ++wi;
+    }
+
+    const     int tid = warp_size*threadIdx.y + threadIdx.x;
+    const     int row0 = RPB*((int) blockIdx.x - p.start[wi]);
+    const     int blocks_per_row_x = p.k / qk;
+    constexpr int blocks_per_iter = vdr * NW*warp_size / qi;
+
+    const void       * vx = p.w[wi];
+    const int          stride_row_x = (int) p.w_ld[wi];
+    const int          stride_col_y = p.k / QK8_1;
+    const block_q8_1 * y  = (const block_q8_1 *) p.xq;
+
+    // partial sum for each thread
+    float tmp[N][RPB] = {{0.0f}};
+
+    const int kbx_offset = row0*stride_row_x;
+
+    pdl_wait();
+
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
+
+        // x block quant index when casting the quants to int
+        const int kqs = vdr * (tid % (qi/vdr));
+
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+#pragma unroll
+            for (int i = 0; i < RPB; ++i) {
+                tmp[j][i] += vec_dot_q4_0_q8_1(vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            }
+        }
+    }
+
+    __shared__ float tmp_shared[NW-1 > 0 ? NW-1 : 1][N][RPB][warp_size];
+
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+#pragma unroll
+            for (int i = 0; i < RPB; ++i) {
+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+
+    float * dst = p.dst[wi] + row0;
+    const int stride_col_dst = p.rows[wi];
+
+    // sum up partial sums and write back result
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+#pragma unroll
+        for (int i = 0; i < RPB; ++i) {
+#pragma unroll
+            for (int l = 0; l < NW-1; ++l) {
+                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+            }
+            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+
+            if (threadIdx.x == i) {
+                dst[j*stride_col_dst + i] = tmp[j][i];
+            }
+        }
+    }
+}
+
+// The Q8_1 blocks of the matvec groups run on a meta device (#1359,
+// src/model/core/q8_group/meta.rs): one slot per stream of a device, up to 8 columns of
+// k <= 16,384 values each. Written by `quantize` and read by `mv_q40` in the same stream.
+constexpr int META_SLOTS       = 4;
+constexpr int META_SLOT_BLOCKS = 8 * 512;
+
+__device__ block_q8_1 meta_xq[META_SLOTS][META_SLOT_BLOCKS];
+
 }  // namespace
+
+// The meta groups' Q8_1 slots as the CUDA runtime knows them (for cudaGetSymbolAddress).
+extern "C" const void * const legion_q8_group_meta_xq = reinterpret_cast<const void *>(&meta_xq);
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel, in
 // the order of src/model/core/q8_group.rs's `KERNELS`: the quantization, then the matvec of 1-8
 // columns (ggml's warps and rows per CTA for each), then the same with GLU, with GLU and Q8OUT,
-// and with SLOTIN.
-extern "C" const void * const legion_q8_group_kernels[33] = {
+// with SLOTIN, and the Q4_0 matvec of 1-8 columns.
+extern "C" const void * const legion_q8_group_kernels[41] = {
     reinterpret_cast<const void *>(&quantize),
     reinterpret_cast<const void *>(&mv<1, 4, 1, false>),
     reinterpret_cast<const void *>(&mv<2, 4, 2, false>),
@@ -340,4 +437,12 @@ extern "C" const void * const legion_q8_group_kernels[33] = {
     reinterpret_cast<const void *>(&mv<6, 2, 2, false, IO_SLOTIN>),
     reinterpret_cast<const void *>(&mv<7, 2, 2, false, IO_SLOTIN>),
     reinterpret_cast<const void *>(&mv<8, 2, 2, false, IO_SLOTIN>),
+    reinterpret_cast<const void *>(&mv_q40<1, 4, 1>),
+    reinterpret_cast<const void *>(&mv_q40<2, 4, 2>),
+    reinterpret_cast<const void *>(&mv_q40<3, 4, 2>),
+    reinterpret_cast<const void *>(&mv_q40<4, 4, 2>),
+    reinterpret_cast<const void *>(&mv_q40<5, 2, 2>),
+    reinterpret_cast<const void *>(&mv_q40<6, 2, 2>),
+    reinterpret_cast<const void *>(&mv_q40<7, 2, 2>),
+    reinterpret_cast<const void *>(&mv_q40<8, 2, 2>),
 };
