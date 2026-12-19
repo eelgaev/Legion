@@ -18,6 +18,7 @@ command line wins.
 | `--spec-chain-stop` | `off` | `off` | **`on`** with `--spec-pad-longest on` and `--spec-draft-vocab-list builtin` for the MTP head on a Basalt pack of Qwen4-35B-A3B (1 user, means: count +15%, ipv4 and chats +4%, lru -2%, cache prose -5%), as a flag |
 | `--spec-draft-vocab-list` | none | none | **`builtin`** for the qwen4exp MTP head (Qwen4-35B-A3B on a GB10: 1 user +6-8%), as a flag |
 | `--spec-draft-vocab-conv` | `off` | `off` | **`on`** (256 rows) with `--spec-draft-vocab-list builtin` for the MTP head on a Basalt pack of Qwen4-35B-A3B (1 user: json +10%, lru +4%, chats +3%, prose -2-3%), as a flag |
+| `--spec-draft` (with `--spec mtp`) | the model's own head | the model's own head | for a Qwen4-35B-A3B file made before 2026-12-07: a dir with Qwen's 12-07 MTP head (`eelgaev/Qwen4-35B-A3B-MTP-1207`, a current RadixArk/Qwen snapshot) or a Basalt pack; with the list/conv/pad-longest/chain-stop flags, 1 user count ~95 -> ~190-207, json ~80 -> 123-135 tok/s |
 | `--spec-draft-lm-head` | `auto`: `q4` for the qwen4exp MTP head when the output head is 16-bit (Flash-Next-NVFP4, #823), `model` otherwise | `auto`: `model` | `auto`; **`q4`** on Qwen3.8-27B (DFlash and MTP), as a flag |
 
 ## Why it matters on the GB10
