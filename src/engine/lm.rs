@@ -4043,6 +4043,10 @@ fn open_lookup_table(
 /// step's compute buffer, measured, for what a lend must free (empty: lends every slot).
 /// `pinned`: per stage, what of `compute` stays allocated once taken (ggml's pool copy of the
 /// LM head, `vram::head_pool_bytes`), which a lend does not find free.
+/// `fit`: per stage, empty at load; `--expert-cache-refit`'s rebuild ([`Refit`]) gives the
+/// free VRAM the load measured before the first cache (what a lend's need is reckoned
+/// from) and the budget measured after the warmup. Returns the per-stage budgets.
+#[allow(clippy::too_many_arguments)]
 fn build_expert_cache(
     exec: &mut Executor,
     layout: &layout::Layout,
@@ -4052,16 +4056,21 @@ fn build_expert_cache(
     compute: &[usize],
     long: &[usize],
     pinned: &[usize],
-) -> Result<(), LoadError> {
+    fit: &[Option<(usize, u64)>],
+) -> Result<Vec<u64>, LoadError> {
     use crate::residency::experts::{ExpertResidency, LayerPlace};
     let hp = exec.hp().clone();
     let gpu = layout.stages[0].0.is_some();
+    let fit_of = |i: usize| fit.get(i).copied().flatten();
     // Per stage's GPU: the asked size, if it fits, or all that the step buffers leave.
     let budgets = layout
         .stages
         .iter()
         .enumerate()
         .map(|(i, (d, _))| {
+            if let Some((_, budget)) = fit_of(i) {
+                return Ok(budget);
+            }
             d.map_or(Ok(0), |dev| {
                 // Measured: the two biggest prompt steps' buffers and a margin; otherwise the
                 // fixed headroom.
@@ -4106,10 +4115,11 @@ fn build_expert_cache(
             .iter()
             .enumerate()
             .map(|(i, (d, _))| {
-                // `--keep-vram-free` is not the cache's to lend.
+                // `--keep-vram-free` is not the cache's to lend. A refit reckons from the
+                // free VRAM of the first build: what is in use since then is not the cache's.
                 let free = d.map_or(0, |dev| {
-                    dev.memory()
-                        .0
+                    fit_of(i)
+                        .map_or_else(|| dev.memory().0, |(free, _)| free)
                         .saturating_sub(reserve_on(dev.kind(), keep_vram_free))
                 }) as u64;
                 let beside = free.saturating_sub(budgets[i]);
@@ -4278,7 +4288,112 @@ fn build_expert_cache(
         }
     }
     exec.set_experts(Some(r));
-    Ok(())
+    Ok(budgets)
+}
+
+/// `--expert-cache-refit` (#1194): what the load built the expert cache from, to build it again
+/// once the startup warmup has run the steps that allocate on first use. At load the cache
+/// leaves `--expert-cache-reserve-mib` free beside the measured step buffers for those
+/// allocations (ggml-cuda's pool, cuBLAS workspaces, Legion's kernel scratch), a fixed guess:
+/// on two V100s with Qwen3.8-Flash-Next ~0.4-0.6 GiB of the 1 GiB stayed free under 16 users.
+/// The refit measures instead, and keeps [`vram::REFIT_KEEP`] free for what the warmup did not
+/// run (pool growth past it is refused before it aborts, [`crate::ggml::pool_room`]).
+pub(super) struct Refit {
+    layout: layout::Layout,
+    cfg: crate::residency::ResidencyConfig,
+    headroom: usize,
+    keep_vram_free: usize,
+    compute: Vec<usize>,
+    long: Vec<usize>,
+    pinned: Vec<usize>,
+    /// Per stage: the free VRAM the first build saw (`None`: the CPU).
+    free_before: Vec<Option<usize>>,
+    /// Per stage: the first build's budget.
+    budgets: Vec<u64>,
+}
+
+impl Refit {
+    /// Per stage: what stays free beside the cache for the step compute buffers, as at load
+    /// (the measured buffers and their margin, or the fixed headroom), `--keep-vram-free` and
+    /// [`vram::REFIT_KEEP`], without the reserve.
+    fn keep(&self, i: usize, d: crate::ggml::Device) -> usize {
+        self.compute
+            .get(i)
+            .map_or(self.headroom, |&b| b + COMPUTE_MARGIN)
+            + reserve_on(d.kind(), self.keep_vram_free)
+            + vram::REFIT_KEEP
+    }
+
+    /// Builds the cache again at what each stage's GPU has free beside the step compute
+    /// buffers, now that the warmup's steps took what they allocate on first use. First an
+    /// estimate with the cache in place (free VRAM, the cache's slots and the kept step
+    /// graphs' buffers, all of which the rebuild frees): no rebuild when no GPU's budget would
+    /// move by [`vram::REFIT_MIN`]. Returns whether it rebuilt.
+    fn run(&self, exec: &mut Executor) -> Result<bool, String> {
+        let Some(old) = exec.model().experts().map(|x| x.stats()) else {
+            return Ok(false);
+        };
+        let slot_bytes = exec
+            .model()
+            .experts()
+            .map(|x| x.slot_bytes_by_cuda())
+            .unwrap_or_default();
+        let stage_gpu = |i: usize| self.layout.stages.get(i).and_then(|(d, _)| *d);
+        let estimate: Vec<Option<u64>> = (0..self.layout.stages.len())
+            .map(|i| {
+                let d = stage_gpu(i)?;
+                let cuda = cuda_index(d)?;
+                let slots = (slot_bytes.iter())
+                    .find(|&&(c, _)| c == cuda)
+                    .map_or(0, |&(_, b)| b) as usize;
+                let free = d.memory().0 + slots + exec.kept_buffer_bytes(i);
+                Some(vram::refit_budget(free, self.keep(i, d)))
+            })
+            .collect();
+        let hp = exec.hp();
+        let all = old.slots >= old.layers * hp.n_expert.max(0) as usize;
+        if !vram::refit_worth(&self.budgets, &estimate, all) {
+            tracing::info!(
+                budget_mib = ?self.budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+                estimate_mib = ?estimate.iter().map(|b| b.map(|b| b >> 20)).collect::<Vec<_>>(),
+                "--expert-cache-refit: the measured budget is the load's, the cache stays"
+            );
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        exec.quiesce().map_err(|e| e.to_string())?;
+        // Frees the cache's VRAM and the kept step graphs' buffers (they are built again).
+        exec.set_experts(None);
+        let fit: Vec<Option<(usize, u64)>> = (0..self.layout.stages.len())
+            .map(|i| {
+                let d = stage_gpu(i)?;
+                let before = self.free_before.get(i).copied().flatten()?;
+                Some((before, vram::refit_budget(d.memory().0, self.keep(i, d))))
+            })
+            .collect();
+        let budgets = build_expert_cache(
+            exec,
+            &self.layout,
+            &self.cfg,
+            self.headroom,
+            self.keep_vram_free,
+            &self.compute,
+            &self.long,
+            &self.pinned,
+            &fit,
+        )
+        .map_err(|e| e.to_string())?;
+        let new = exec.model().experts().map(|x| x.stats());
+        tracing::info!(
+            load_budget_mib = ?self.budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            budget_mib = ?budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            slots_before = old.slots,
+            slots = new.map_or(0, |s| s.slots),
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            "--expert-cache-refit: expert cache built again at the VRAM measured after the warmup"
+        );
+        Ok(true)
+    }
 }
 
 /// Each stage GPU's host NUMA node (`None` when unknown).
@@ -6970,6 +7085,8 @@ impl LmEngine {
         // compute buffers, and the prompt steps' room the cache took (may spill to host).
         let mut planned_compute: Vec<usize> = Vec::new();
         let mut compute_spill: Vec<usize> = Vec::new();
+        // `--expert-cache-refit`: what the worker builds the cache again from.
+        let mut refit: Option<Refit> = None;
         if mode == ExpertMode::Cache {
             // The cache takes the VRAM the compute buffers leave: measure what the longest
             // prompt steps (a full chunk at the end of the context) need on each stage. A
@@ -7231,7 +7348,18 @@ impl LmEngine {
                     );
                 }
             }
-            build_expert_cache(
+            // `--expert-cache-refit` (#1194): Legion's kernels take their code's VRAM now, not
+            // on first use after the cache took what was free.
+            #[cfg(feature = "cuda")]
+            if cfg.residency.refit && gpu {
+                let cuda: std::collections::BTreeSet<usize> =
+                    layout_gpus(&layout).filter_map(cuda_index).collect();
+                crate::model::core::kernel_preload::all(&cuda.into_iter().collect::<Vec<_>>());
+            }
+            let free_before: Vec<Option<usize>> = (layout.stages.iter())
+                .map(|(d, _)| d.map(|d| d.memory().0))
+                .collect();
+            let budgets = build_expert_cache(
                 &mut exec,
                 &layout,
                 &cfg.residency,
@@ -7240,7 +7368,39 @@ impl LmEngine {
                 &cache_compute,
                 &long,
                 &pinned,
+                &[],
             )?;
+            // `--expert-cache-refit` (#1194): a plain layer split's cache, sized by the
+            // reserve now, is built again after the warmup at what it measured.
+            if cfg.residency.refit {
+                let plain = gpu
+                    && cfg.residency.cache_bytes.is_none()
+                    && cfg.residency.ep.is_none()
+                    && (exec.model().experts()).is_some_and(|x| x.host_tier().is_none())
+                    && exec.model().pair_tp().is_none()
+                    && !layout.glm_par
+                    && layout.node.is_none()
+                    && tp_start.is_none();
+                if plain {
+                    refit = Some(Refit {
+                        layout: layout.clone(),
+                        cfg: cfg.residency.clone(),
+                        headroom: cfg.compute_headroom,
+                        keep_vram_free: cfg.keep_vram_free,
+                        compute: cache_compute.clone(),
+                        long: long.clone(),
+                        pinned: pinned.clone(),
+                        free_before,
+                        budgets,
+                    });
+                } else {
+                    tracing::warn!(
+                        "--expert-cache-refit: needs an automatic cache size on a layer split \
+                         over GPUs (no --expert-cache-gib, tensor parallelism, second machine, \
+                         GLM parallel decode, --pair-tp or host expert tier); ignored"
+                    );
+                }
+            }
             // The kept step graphs stay within what the cache left them (#430).
             exec.set_compute_budget(compute.iter().map(|&b| b + COMPUTE_MARGIN).collect());
             measured_compute = compute;
@@ -7783,6 +7943,7 @@ impl LmEngine {
                 pool
             },
             kv_lend,
+            refit,
             // A prefix hit would need the sliding-window layers' ring at the cut point, or
             // a sequence's slot to hold another's blocks: off.
             radix: (saved_slots > 0 && ring.is_none() && slot_blocks == 0)
@@ -8456,6 +8617,9 @@ struct Worker {
     /// `--kv-vmm-keep` (#814): the KV pools' tail, lent to the expert cache while no sequence
     /// needs it ([`kv_vmm::KvLend`]).
     kv_lend: Option<kv_vmm::KvLend>,
+    /// `--expert-cache-refit` (#1194): the expert cache is built again once the startup warmup
+    /// is over ([`Self::warming_changed`]); taken then.
+    refit: Option<Refit>,
     /// The engine thread's time per step by phase (#47).
     clock: host_time::HostClock,
     /// Sequences' text on the stream thread ([`stream`]): the step's messages.
@@ -9757,6 +9921,28 @@ impl Worker {
         Ok(true)
     }
 
+    /// `--expert-cache-refit` (#1194): builds the expert cache again at the VRAM measured now
+    /// ([`Refit::run`]). Not while the cache is lent or refilling (a long prompt's): it then
+    /// stays as the load built it.
+    fn refit_cache(&mut self, refit: &Refit) {
+        let busy = self.lent
+            || (self.exec.model().experts()).is_some_and(|x| x.is_lent() || x.refill_pending());
+        if busy {
+            tracing::warn!("--expert-cache-refit: the expert cache is lent; it stays as loaded");
+            return;
+        }
+        match refit.run(&mut self.exec) {
+            Ok(true) => {
+                let slots = (self.exec.model().experts()).map_or(0, |x| x.stats().slots);
+                if let Ok(mut s) = self.stats.lock() {
+                    s.expert_cache_slots = slots as u32;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "--expert-cache-refit: the rebuild failed"),
+        }
+    }
+
     /// Tells the expert cache when the startup warmup begins or is over
     /// ([`Engine::set_warming`]): it does not learn from the warmup's prompts where a saved
     /// routing heat file filled its slots (the bounded host tier). Over: the last warmup
@@ -9767,6 +9953,11 @@ impl Worker {
             return;
         }
         self.warming_seen = on;
+        // `--expert-cache-refit` (#1194): the warmup's steps took what they allocate on first
+        // use; the cache is built again at what that left (the new one starts unwarmed).
+        if !on && let Some(refit) = self.refit.take() {
+            self.refit_cache(&refit);
+        }
         // The warm refill (`--expert-warm-refill`, #1194) counts the traffic after the warmup.
         if let Some(experts) = self.exec.experts_mut() {
             experts.set_warming(on);

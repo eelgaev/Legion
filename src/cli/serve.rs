@@ -352,6 +352,17 @@ pub(super) struct ModelArgs {
     /// buffers, for ggml's CUDA pools and cuBLAS workspaces; long prompts keep it free too.
     #[arg(long, value_name = "MIB", default_value_t = legion::residency::CACHE_RESERVE >> 20)]
     pub expert_cache_reserve_mib: u64,
+    /// With --experts cache on GPUs: size the expert cache from measured memory instead of
+    /// --expert-cache-reserve-mib. Legion's CUDA kernels are loaded on every GPU before the
+    /// cache is sized (not on first use), and the startup warmup also runs a long prompt, a
+    /// full batch of --max-seqs users and the same users arriving one by one (every batch
+    /// size), which allocates what steps take on first use (ggml-cuda's pool, cuBLAS
+    /// workspaces, kernel scratch); the cache is then built again at what each GPU's free VRAM
+    /// leaves beside the step compute buffers and 256 MiB. Startup takes some seconds longer;
+    /// outputs are the same. Ignored with --expert-cache-gib, tensor parallelism, two
+    /// machines, GLM's parallel decode, --pair-tp and the host expert tier.
+    #[arg(long)]
+    pub expert_cache_refit: bool,
     /// The expert cache also takes the VRAM kept free for prompt steps' compute buffers, on
     /// GPUs with unified memory: a prompt step's buffer then spills into host memory (pinned,
     /// on the GPU's NUMA node) as far as VRAM is short. Decode keeps its buffers in VRAM. The
@@ -1224,6 +1235,7 @@ impl ModelArgs {
                 .map(|g| (g.max(0.0) * (1u64 << 30) as f64) as u64),
             cache_reserve: self.expert_cache_reserve_mib << 20,
             lend_reserve: None,
+            refit: self.expert_cache_refit,
             fill_prompt_room: if self.no_expert_cache_fill_prompt_room {
                 Some(false)
             } else {
@@ -2720,8 +2732,27 @@ pub async fn run(
     } else {
         Ok(())
     };
+    // `--expert-cache-refit` (#1194): the steps that allocate on first use run now, a long
+    // prompt (which lends the cache) and a full batch of users, so what they take is in use
+    // when the engine measures the free VRAM for the cache.
+    let refit = kind == EngineKind::Model && e.model.expert_cache_refit;
+    if refit && warmed.is_ok() {
+        let min = if e.model.prefill_staging {
+            e.long_prompt_tokens
+        } else {
+            0
+        };
+        warmup::long(engine.as_ref(), min).await;
+        warmup::users(engine.as_ref(), e.max_seqs).await;
+        warmup::staggered(engine.as_ref(), e.max_seqs).await;
+    }
     engine.set_warming(false);
     warmed?;
+    // The engine refits the cache when it sees the warmup over, before its next request: this
+    // one, so the first client does not wait for it.
+    if refit && let Err(e) = warmup::run(engine.as_ref(), 16).await {
+        tracing::warn!("--expert-cache-refit: {e:#}");
+    }
     if interactive {
         if !reported {
             let model = engine

@@ -23,6 +23,7 @@ use crate::model::core::{Hparams, Model, Placement};
 use crate::residency::ExpertMode;
 use crate::weights::Weights;
 
+#[derive(Clone)]
 pub(super) struct Layout {
     /// Per stage: its device (`None`: the CPU) and the layers it runs.
     pub stages: Vec<(Option<Device>, Range<usize>)>,

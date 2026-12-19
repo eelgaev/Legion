@@ -35,6 +35,7 @@ pub(crate) mod gdn_mma;
 pub(crate) mod gdn_scan;
 pub(crate) mod graph_size;
 pub(crate) mod grid_y;
+pub(crate) mod kernel_preload;
 #[cfg(feature = "cuda")]
 pub use gdn::bench as gdn_bench;
 pub use gdn::set_gdn;

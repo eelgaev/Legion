@@ -183,3 +183,25 @@ fn the_heads_f16_copy_is_kept_free_on_a_v100_from_64_rows() {
     assert_eq!(head_pool_bytes(false, true, elems, k, 64), 0);
     assert_eq!(head_pool_bytes(true, false, elems, k, 64), 0);
 }
+
+#[test]
+fn refit_budget_is_the_free_vram_beside_the_step_buffers() {
+    assert_eq!(refit_budget(9000 * MIB, 1500 * MIB), (7500 * MIB) as u64);
+    assert_eq!(refit_budget(1000 * MIB, 1500 * MIB), 0);
+}
+
+#[test]
+fn refit_only_when_a_budget_moves_enough() {
+    let m = |x: u64| x << 20;
+    let load = [m(9000), m(9500)];
+    // Within REFIT_MIN on every GPU: the cache stays.
+    assert!(!refit_worth(&load, &[Some(m(9050)), Some(m(9460))], false));
+    // One GPU gains 400 MiB.
+    assert!(refit_worth(&load, &[Some(m(9400)), Some(m(9500))], false));
+    // ... but a cache holding every expert has no use for it.
+    assert!(!refit_worth(&load, &[Some(m(9400)), Some(m(9500))], true));
+    // Less room than the load gave it: rebuilt smaller, whether or not it holds every expert.
+    assert!(refit_worth(&load, &[Some(m(8800)), Some(m(9500))], true));
+    // A CPU stage has no budget.
+    assert!(!refit_worth(&[0, m(9500)], &[None, Some(m(9500))], false));
+}

@@ -258,6 +258,14 @@ fn expert_cache_reserve_flag() {
 }
 
 #[test]
+fn expert_cache_refit_flag() {
+    // Off by default: the cache stays as the load sized it.
+    assert!(!residency(&[]).refit);
+    assert!(!ResidencyConfig::default().refit);
+    assert!(residency(&["--expert-cache-refit"]).refit);
+}
+
+#[test]
 fn spec_flags() {
     assert!(!spec(&[]).unwrap().enabled());
     let c = spec(&["--spec", "ngram", "--spec-k", "6"]).unwrap();
