@@ -8535,7 +8535,7 @@ impl Worker {
                     let cached = self.radix.as_ref().map_or(0, |r| r.sole_blocks(&self.pool));
                     let warm = (self.warm.iter())
                         .flat_map(|w| w.table.blocks())
-                        .filter(|&&b| self.pool.ref_count(b) == 1)
+                        .filter(|&&b| self.pool.ref_count(b) == 1 && self.pool.frees_allocatable(b))
                         .count();
                     let free = self.pool.allocatable() as usize;
                     kv_vmm::tier_evicts(l.grown, need, free, cached as usize + warm)
@@ -8548,9 +8548,10 @@ impl Worker {
             if let Some(radix) = &mut self.radix {
                 let n = need - self.pool.allocatable() as usize;
                 radix.evict(&mut self.pool, n as u32);
-                // Evicting an entry on the host-held tail frees no kept block: go on, least
-                // recently used first, until enough kept blocks are free.
-                while host_held
+                // Evicting an entry on the host-held tail (or, with the bounded tier, past a
+                // partial grow's limit, #1232) frees no kept block: go on, least recently used
+                // first, until enough kept blocks are free.
+                while (host_held || self.kv_tier)
                     && need > self.pool.allocatable() as usize
                     && radix.evict(&mut self.pool, 1) > 0
                 {}
