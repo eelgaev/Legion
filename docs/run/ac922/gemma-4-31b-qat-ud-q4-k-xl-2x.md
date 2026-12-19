@@ -47,7 +47,9 @@ The README row is the MTP command.
 - In steps of up to 8 rows each GPU runs a layer's Q, K and V projections (and the FFN's gate and up) as one
   launch over one quantization of their shared input, instead of a quantize and a matvec for each. Every
   output is computed as ggml's matvec computes it, so the same output; on by default for Gemma 4 under `--tp`.
-  `--no-meta-group-mv` keeps ggml's launches.
+  `--no-meta-group-mv` keeps ggml's launches. A `--gpus 2` layer split does the same (the FFN's gate and up
+  from 2 rows); `--no-q8-group` keeps ggml's launches there. The per-GPU executors (`--tp-per-gpu`) keep
+  ggml's launches.
 
 - `--max-seqs 16 --ctx-size 262144` gives each of the 16 sequences its own context of up to 262,144 tokens.
   That is 4,194,304 tokens of KV cache in all.

@@ -1084,8 +1084,9 @@ impl Model {
     /// Layer `il`'s projections `names` of `h` made now and put in the graph one after the
     /// other, where a meta device runs them as one launch (`--meta-group-mv`,
     /// [`crate::model::core::q8_group::meta`], #1359): decode and verify steps of up to 8 tokens,
-    /// weights on a meta device. Otherwise all `None` (made where the attention reads them, as
-    /// before). The same matmuls either way; only their place in the graph moves.
+    /// weights on a meta device. Elsewhere, where they take one q8_group op
+    /// ([`Self::lmm_q40`]), its results. Otherwise all `None` (made where the attention reads
+    /// them, as before). The same products either way.
     fn gemma4_qkv_side_by_side<'a>(
         &'a self,
         pass: &Pass<'a>,
@@ -1098,6 +1099,11 @@ impl Model {
             && (1..=crate::model::core::q8_group::MAX_TOKENS).contains(&pass.n)
             && self.lw(il, names[0])?.is_meta();
         if !side_by_side {
+            // Off a meta device, in stage graphs (`--gpus`): Q4_0 weights of 1-8 tokens on a
+            // V100 as one q8_group op over one quantization of `h` (#1359), ggml's bits.
+            if let Some(outs) = self.lmm_q40(pass.ctx, il, names, h) {
+                return Ok(outs.into_iter().map(Some).collect());
+            }
             return Ok(vec![None; names.len()]);
         }
         let mut out = Vec::with_capacity(names.len());
@@ -1270,8 +1276,20 @@ impl Model {
         if let Some(down) = self.geglu_ffn_fused(ctx, il, h, Some((x, nw, eps)))? {
             return Ok(down);
         }
-        let up = self.lmm(ctx, il, "ffn_up.weight", h)?;
-        let gate = self.lmm(ctx, il, "ffn_gate.weight", h)?;
+        // Q4_0 up and gate of 2-8 tokens on a V100: one q8_group launch over one quantization
+        // of `h` (#1359), ggml's bits. One token stays on ggml, which fuses both matvecs with
+        // the GeGLU there.
+        let grouped = match h.ne()[1] {
+            2.. => self.lmm_q40(ctx, il, &["ffn_up.weight", "ffn_gate.weight"], h),
+            _ => None,
+        };
+        let (up, gate) = match grouped.as_deref() {
+            Some(&[up, gate]) => (up, gate),
+            _ => (
+                self.lmm(ctx, il, "ffn_up.weight", h)?,
+                self.lmm(ctx, il, "ffn_gate.weight", h)?,
+            ),
+        };
         Ok(self.lmm(ctx, il, "ffn_down.weight", ctx.geglu_split(gate, up))?)
     }
 
