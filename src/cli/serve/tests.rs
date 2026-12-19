@@ -258,11 +258,17 @@ fn expert_cache_reserve_flag() {
 }
 
 #[test]
-fn expert_cache_refit_flag() {
-    // Off by default: the cache stays as the load sized it.
+fn expert_cache_refit_follows_the_servers_warmup() {
+    // No flag: `legion serve` refits (unless LEGION_DEBUG_REFIT=0, which tests do not set),
+    // the model flags alone (`legion run`, no startup warmup) and the default do not.
+    let argv = ["legion", "serve"];
+    match crate::cli::try_parse(argv).unwrap().command {
+        Command::Serve(args) => assert!(args.engine.residency().refit),
+        _ => unreachable!("the parser returned a command other than serve"),
+    }
     assert!(!residency(&[]).refit);
     assert!(!ResidencyConfig::default().refit);
-    assert!(residency(&["--expert-cache-refit"]).refit);
+    assert!(crate::cli::try_parse(["legion", "serve", "--expert-cache-refit"]).is_err());
 }
 
 #[test]

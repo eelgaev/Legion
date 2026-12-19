@@ -17,7 +17,7 @@ async fn runs_a_prompt_of_the_asked_size() {
 
 #[test]
 fn the_request_is_greedy_and_short() {
-    let req = request("m", 5);
+    let req = request_for("m", 5, 1);
     assert_eq!(req.prompt, Prompt::Text("the the the the the ".into()));
     assert_eq!(req.sampling.temperature, 0.0);
     assert_eq!(req.max_tokens, 1);
