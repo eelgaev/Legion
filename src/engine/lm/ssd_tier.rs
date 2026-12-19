@@ -410,13 +410,20 @@ pub fn host_tier_plan(
         .map_or(0, |t| (t.div_ceil(KV_BLOCK) * per) as u64);
     // `--spec mtp`: the head's routed experts load whole into the pinned host arena beside
     // the tier, which holds the model's layers only (the model's own head, else the
-    // `--spec-draft` GGUF's).
+    // `--spec-draft` head's; a qwen4exp `--spec-draft` replaces the model's own, #1394).
     let head = if super::drafts_with_mtp_head(&cfg.spec) {
-        match (
-            host_tier::head_expert_bytes(gguf, hp.n_layer),
-            &cfg.spec.draft,
-        ) {
-            (0, Some(path)) => host_tier::head_expert_bytes(&GgufFile::open(path)?, hp.n_layer),
+        let own = host_tier::head_expert_bytes(gguf, hp.n_layer);
+        match (own, &cfg.spec.draft) {
+            (own, Some(path)) if own == 0 || hp.arch.name() == "qwen4exp" => {
+                {
+                    // As it loads: this rank's share under tensor parallelism (#1394).
+                    let head = super::open_mtp_draft(path, cfg, &hp)?;
+                    host_tier::head_expert_bytes(
+                        &super::tp_node::mtp_share(cfg, head, &hp)?,
+                        hp.n_layer,
+                    )
+                }
+            }
             (own, _) => own,
         }
     } else {

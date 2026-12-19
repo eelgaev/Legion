@@ -607,6 +607,10 @@ __device__ __forceinline__ void qblock_f16(const uint32_t qw[9], uint32_t s, boo
     }
 }
 
+__device__ __forceinline__ uint4 load8_f16(const char * row, int ty, int e) {
+    return f16_of(raw8(row, ty, e), ty, e);
+}
+
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
