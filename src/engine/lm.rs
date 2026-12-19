@@ -5139,6 +5139,12 @@ impl LmEngine {
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
         );
+        // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
+        // (#1359): set before the meta backend is made, too.
+        crate::model::core::q8_group::meta::apply_default(
+            gguf.architecture().as_deref().unwrap_or_default(),
+            cfg.switches.meta_group_mv,
+        );
         let mut backends = layout.backends()?;
         for b in &mut backends {
             b.set_threads(cfg.threads);
