@@ -4959,6 +4959,16 @@ impl LmEngine {
             tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
+        // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
+        // before any rank connects (a missing peer would keep the load waiting).
+        if cfg.auto_recover_memory.is_some()
+            && let Some(why) = auto_recover::refuse_ranks(
+                cfg.tp_per_gpu || cfg.tp_pair.is_some() || cfg.tp_net.is_some(),
+                cfg.node.is_some(),
+            )
+        {
+            return Err(LoadError::Device(why));
+        }
         // BF16 delta-rule states (#1375) are measured on one GPU's pool; tensor parallel ranks
         // (one machine's GPUs or several machines') keep F32.
         if cfg.switches.gdn_state_bf16 == Some(true)
@@ -5027,12 +5037,6 @@ impl LmEngine {
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
-        // `--auto-recover-memory` (#1397) releases this rank's compute buffers only.
-        if cfg.auto_recover_memory.is_some()
-            && let Some(why) = auto_recover::refuse_ranks(tp_start.is_some(), cfg.node.is_some())
-        {
-            return Err(LoadError::Device(why));
-        }
         // No --ctx-size: the model's native context, in full or not at all.
         let native_ctx = cfg.ctx_size == 0;
         if native_ctx {
