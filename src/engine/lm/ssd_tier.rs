@@ -417,7 +417,7 @@ pub fn host_tier_plan(
             (own, Some(path)) if own == 0 || hp.arch.name() == "qwen4exp" => {
                 {
                     // As it loads: this rank's share under tensor parallelism (#1394).
-                    let head = super::open_mtp_draft(path, cfg)?;
+                    let head = super::open_mtp_draft(path, cfg, &hp)?;
                     host_tier::head_expert_bytes(
                         &super::tp_node::mtp_share(cfg, head, &hp)?,
                         hp.n_layer,

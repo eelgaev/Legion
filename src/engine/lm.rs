@@ -804,11 +804,14 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
 /// head-only one). These heads share the target's embeddings and output head, so one head can
 /// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
 /// made before it, whose first head loses its chain past the third draft.
+///
+/// For a qwen4exp `target` the head is checked first ([`named_head_problem`]).
 pub(crate) fn open_mtp_draft(
     path: &std::path::Path,
     cfg: &LmConfig,
+    target: &crate::model::core::Hparams,
 ) -> Result<GgufFile, LoadError> {
-    Ok(if path.is_dir() {
+    let head = if path.is_dir() {
         let hf = crate::hf::OpenOptions {
             fp8: cfg.hf_fp8,
             mtp_sparse_head: cfg.mtp_sparse_head,
@@ -819,7 +822,53 @@ pub(crate) fn open_mtp_draft(
         crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
     } else {
         GgufFile::open(path)?
-    })
+    };
+    if target.arch.name() == "qwen4exp"
+        && let Some(why) = named_head_problem(
+            head.tensors().iter().map(|t| t.name.as_str()),
+            target.n_layer,
+        )
+    {
+        return Err(LoadError::Device(format!(
+            "--spec-draft {}: {why}",
+            path.display()
+        )));
+    }
+    Ok(head)
+}
+
+/// The tensors a qwen4exp head named by `--spec-draft` may carry besides its MTP block
+/// (`blk.{n_layer}`): the shared ones a head file may bring along.
+pub(crate) const NAMED_HEAD_SHARED: &[&str] =
+    &["token_embd.weight", "output.weight", "output_norm.weight"];
+
+/// Why a qwen4exp `--spec-draft` head with tensors `names` cannot replace the model's own
+/// (#1394), if it cannot: only its one MTP block and [`NAMED_HEAD_SHARED`] tensors, the forms
+/// Basalt packs, safetensors `mtp.*` heads (whole or head-only) and head GGUFs take. A lower
+/// or later block's tensor would load on the head's stage and rank while placement and the
+/// host tier plan it elsewhere (or not at all), so the load refuses it, naming the tensor.
+pub(crate) fn named_head_problem<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    n_layer: usize,
+) -> Option<String> {
+    let mut any = false;
+    for n in names {
+        let block = n
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse::<usize>().ok());
+        match block {
+            Some(l) if l == n_layer => any = true,
+            None if NAMED_HEAD_SHARED.contains(&n) => {}
+            _ => {
+                return Some(format!(
+                    "`{n}` is not part of an MTP head for this model (block {n_layer}, plus {})",
+                    NAMED_HEAD_SHARED.join(", ")
+                ));
+            }
+        }
+    }
+    (!any).then(|| format!("no MTP block (blk.{n_layer}.*) in the file"))
 }
 
 /// The safetensors checkpoint options of a load. Over two nodes with the MTP head drafting
@@ -989,7 +1038,7 @@ pub(crate) fn named_mtp_head(
 ) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
     Ok(match &cfg.spec.draft {
         Some(path) if drafts_with_mtp_head(&cfg.spec) && hp.arch.name() == "qwen4exp" => {
-            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg)?, hp)?.tensors())
+            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?.tensors())
         }
         _ => None,
     })
@@ -5802,7 +5851,7 @@ impl LmEngine {
         if mtp && !head_on_peer && !model.has_mtp() {
             // The head's GGUF, else a safetensors checkpoint's own head (`mtp.*`), as shipped.
             let head = match cfg.spec.draft.as_ref() {
-                Some(path) => open_mtp_draft(path, &cfg)?,
+                Some(path) => open_mtp_draft(path, &cfg, &model.hp)?,
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
