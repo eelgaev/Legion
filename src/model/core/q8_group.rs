@@ -61,8 +61,8 @@
 //! capability 7.x only (the V100 table, where it was measured). Gemma 4 QAT GGUFs, every
 //! matmul weight Q4_0, run a decode or verify step's attention Q, K and V that way, and at 2-8
 //! columns the FFN's gate and up (at one column ggml fuses those two with their GeGLU); on by
-//! default for Gemma 4 ([`Mode::Default`]) in stage graphs off a meta device (`--gpus`,
-//! `--tp-per-gpu`).
+//! default for Gemma 4 ([`Mode::Default`]) in stage graphs off a meta device (one GPU, a
+//! `--gpus` layer split; `--tp 2 --tp-per-gpu` runs without stage graphs, so ggml's pairs).
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;

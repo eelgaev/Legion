@@ -339,7 +339,7 @@ pub(in crate::cli) struct SwitchArgs {
     /// which can move the text through ggml-cuda's layout-dependent MoE fusions). On compute
     /// capability 7.x (V100) Q4_0 projections of one input take it too (Gemma 4 QAT GGUFs'
     /// attention Q, K and V, and at 2-8 tokens the FFN's gate and up; #1359), on by default
-    /// for Gemma 4 off a meta device (--gpus, --tp-per-gpu), with ggml's bits.
+    /// for Gemma 4 in stage graphs (one GPU, a --gpus layer split; not --tp), with ggml's bits.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_q8_group")]
     q8_group: bool,
     /// Keeps ggml's quantize + matvec launch pair for every Q8_0 (and Q4_0) projection (see

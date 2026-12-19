@@ -1099,7 +1099,7 @@ impl Model {
             && (1..=crate::model::core::q8_group::MAX_TOKENS).contains(&pass.n)
             && self.lw(il, names[0])?.is_meta();
         if !side_by_side {
-            // Off a meta device (`--gpus`, `--tp-per-gpu`): Q4_0 weights of 1-8 tokens on a
+            // Off a meta device, in stage graphs (`--gpus`): Q4_0 weights of 1-8 tokens on a
             // V100 as one q8_group op over one quantization of `h` (#1359), ggml's bits.
             if let Some(outs) = self.lmm_q40(pass.ctx, il, names, h) {
                 return Ok(outs.into_iter().map(Some).collect());
