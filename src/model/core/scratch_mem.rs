@@ -9,7 +9,6 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::{c_int, c_uint, c_void};
-#[cfg(feature = "cuda")]
 use std::sync::Mutex;
 
 #[cfg(test)]
@@ -25,8 +24,27 @@ unsafe extern "C" {
 }
 
 /// The buffers [`alloc`] put in host memory (their addresses), for [`free`].
-#[cfg(feature = "cuda")]
 static IN_HOST: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Notes that the buffer at `p` is in pinned host memory ([`alloc`]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn remember_host(p: usize) {
+    IN_HOST.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+}
+
+/// Whether the buffer at `p` was in pinned host memory ([`remember_host`]), forgetting it: which
+/// of `cudaFreeHost` and `cudaFree` [`free`] calls.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn take_host(p: usize) -> bool {
+    let mut list = IN_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    match list.iter().position(|&q| q == p) {
+        Some(i) => {
+            list.swap_remove(i);
+            true
+        }
+        None => false,
+    }
+}
 
 /// Where a scratch buffer of `bytes` goes after `cudaMalloc` returned `status`: VRAM
 /// (`Some(false)`), pinned host memory (`Some(true)`, only when the GPU was out of memory), or
@@ -79,10 +97,7 @@ pub(crate) unsafe fn alloc(bytes: usize, what: &str) -> Result<*mut c_void, Stri
         kib = bytes.div_ceil(1024),
         "step scratch: VRAM is short, the buffer is in pinned host memory"
     );
-    IN_HOST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(p as usize);
+    remember_host(p as usize);
     Ok(p)
 }
 
@@ -92,16 +107,7 @@ pub(crate) unsafe fn alloc(bytes: usize, what: &str) -> Result<*mut c_void, Stri
 /// `p` came from [`alloc`] and nothing queued still uses it.
 #[cfg(feature = "cuda")]
 pub(crate) unsafe fn free(p: *mut c_void) -> c_int {
-    let host = {
-        let mut list = IN_HOST.lock().unwrap_or_else(|e| e.into_inner());
-        match list.iter().position(|&q| q == p as usize) {
-            Some(i) => {
-                list.swap_remove(i);
-                true
-            }
-            None => false,
-        }
-    };
+    let host = take_host(p as usize);
     // SAFETY: the caller's.
     unsafe { if host { cudaFreeHost(p) } else { cudaFree(p) } }
 }
