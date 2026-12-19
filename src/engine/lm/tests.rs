@@ -1026,6 +1026,116 @@ fn glm_skips_its_mtp_layer_when_not_drafting() {
     assert!(unused_mtp_tensors(names, "qwen4exp", 45, false).is_empty());
 }
 
+/// A qwen4exp GGUF's own MTP layer stays unread when `--spec-draft` names the head (#1394).
+#[test]
+fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
+    let names = [
+        "token_embd.weight",
+        "blk.39.ffn_down_exps.weight",
+        "blk.40.nextn.eh_proj.weight",
+        "blk.40.ffn_down_exps.weight",
+        "output.weight",
+    ];
+    assert_eq!(
+        replaced_mtp_tensors(names, "qwen4exp", 40, true),
+        ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"]
+    );
+    // No named head, or another architecture: nothing skipped.
+    assert!(replaced_mtp_tensors(names, "qwen4exp", 40, false).is_empty());
+    assert!(replaced_mtp_tensors(names, "glm5-next", 40, true).is_empty());
+}
+
+/// Placement budgets the head `--spec-draft` names, not the model's own (#1394): the model's
+/// MTP layer leaves the planned tensors; the named head's tensors (all of them, as
+/// `load_mtp` loads them) count on the stage its load puts them on.
+#[test]
+fn placement_budgets_the_named_mtp_head() {
+    let t = |name: &str, size: u64| crate::gguf::TensorInfo {
+        name: name.into(),
+        ggml_type: crate::ggml::types::F32,
+        shape: vec![size / 4],
+        file_index: 0,
+        offset: 0,
+        size,
+    };
+    let model = vec![
+        t("token_embd.weight", 100),
+        t("blk.39.ffn_down_exps.weight", 10),
+        t("blk.40.nextn.eh_proj.weight", 20),
+        t("blk.40.ffn_down_exps.weight", 30),
+        t("output.weight", 100),
+    ];
+    let names =
+        |v: &[crate::gguf::TensorInfo]| v.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&without_replaced_head(model.clone(), "qwen4exp", 40, true)),
+        [
+            "token_embd.weight",
+            "blk.39.ffn_down_exps.weight",
+            "output.weight"
+        ]
+    );
+    // No named head, or another architecture: the model's tensors as they are.
+    assert_eq!(
+        without_replaced_head(model.clone(), "qwen4exp", 40, false),
+        model
+    );
+    assert_eq!(
+        without_replaced_head(model.clone(), "glm5-next", 40, true),
+        model
+    );
+
+    // A head GGUF with its own embeddings and an extra lower block: everything lands on the
+    // last stage (1 of 2), as `Layout::mtp_device_stage` puts it, the embeddings included.
+    let head = vec![
+        t("token_embd.weight", 100),
+        t("blk.3.attn_norm.weight", 7),
+        t("blk.40.nextn.eh_proj.weight", 200),
+        t("output.weight", 100),
+    ];
+    let last = |_: &str| Some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 1), 407);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 0), 0);
+    // A tensor the load keeps in host memory counts on no stage.
+    let host_embd = |n: &str| (n != "token_embd.weight").then_some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, host_embd, 1), 307);
+}
+
+/// A qwen4exp `--spec-draft` head may carry only its MTP block and the shared tensors (#1394):
+/// the forms of Basalt packs, safetensors heads and head GGUFs pass, anything else is refused
+/// by name.
+#[test]
+fn a_named_head_carries_only_its_mtp_block() {
+    // A Basalt pack's / a safetensors head's synthetic head: the block alone.
+    assert_eq!(
+        named_head_problem(
+            ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"],
+            40
+        ),
+        None
+    );
+    // A head GGUF with its own embeddings and output head (Flash-Next's unshared head).
+    assert_eq!(
+        named_head_problem(
+            [
+                "token_embd.weight",
+                "blk.48.nextn.eh_proj.weight",
+                "output.weight"
+            ],
+            48
+        ),
+        None
+    );
+    // A lower or a later block, an unknown tensor, no block at all: refused, naming it.
+    let lower = named_head_problem(["blk.40.nextn.eh_proj.weight", "blk.0.attn_q.weight"], 40);
+    assert!(lower.unwrap().contains("`blk.0.attn_q.weight`"));
+    let later = named_head_problem(["blk.40.nextn.eh_proj.weight", "blk.41.attn_q.weight"], 40);
+    assert!(later.unwrap().contains("`blk.41.attn_q.weight`"));
+    let other = named_head_problem(["blk.40.nextn.eh_proj.weight", "rope_freqs.weight"], 40);
+    assert!(other.unwrap().contains("`rope_freqs.weight`"));
+    assert!(named_head_problem(["output.weight"], 40).is_some());
+}
+
 /// `--spec mtp` without `--spec-k` drafts with the MTP head: `k` is still 0 when the load
 /// decides which tensors to skip, before it gets its default.
 #[test]

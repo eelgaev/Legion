@@ -119,10 +119,27 @@ A request that leaves a sampling parameter out gets, in this order of precedence
 
 1. the operator's `--default-<parameter>`;
 2. the model file's declared default: a GGUF's `general.sampling.temp`, `.top_k`, `.top_p`, `.min_p`, `.penalty_repeat` keys, or a safetensors checkpoint's `generation_config.json` (`temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`; `"do_sample": false` is temperature 0);
-3. only when the file declares none: the architecture's published values (Gemma 4: temperature 1.0, top_k 64, top_p 0.95; Qwen3.8-Flash-Next: temperature 1.0, top_k 20, top_p 0.95; Qwen3: temperature 0.6, top_k 20, top_p 0.95);
+3. only when the file declares none: the architecture's published values (table below);
 4. OpenAI's defaults.
 
-A field the request sets always wins, `temperature: 0` included (greedy). This holds on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`. The startup log prints each model's effective defaults and where each value came from (`operator`, `model file`, `architecture`, `openai`). So a client that sends no temperature (llama-benchy, for one) gets a sampled run with the model's defaults; comparisons with engines that treat a missing temperature as greedy must send `temperature: 0` (`legion bench` does).
+The architecture table holds only what the vendor publishes: the model card's recommended sampling, else the official `generation_config.json`. Where a card gives thinking and non-thinking sets, it is the thinking set (chats think by default). A blank cell is not published and falls through to OpenAI's default.
+
+| Architecture | Models | temperature | top_p | top_k | min_p | presence_penalty | repetition_penalty | Source |
+|---|---|---|---|---|---|---|---|---|
+| `qwen35`, `qwen35moe` | Qwen3.5, Qwen3.6, Qwen3.8-27B, their fine-tunes | 1.0 | 0.95 | 20 | 0 | 0 | 1.0 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) card, thinking mode (Qwen3.5 / 3.6 cards: presence_penalty 1.5 for general tasks) |
+| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B | 1.0 | 0.95 | 20 | 0 | 0 | 1.0 | [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) cards, thinking mode |
+| `nemotron_h`, `nemotron_h_moe` | Nemotron 3.5 Lightning 30B-A3B, Bolt 74B-A9B | 1.0 | 0.95 | | | | | [Nemotron 3.5 Lightning](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) card |
+| `gemma4` | Gemma 4, Nemotron 3.5 Bolt E4B | 1.0 | 0.95 | 64 | 0 | | | [Gemma 4](https://huggingface.co/google/gemma-4-31B-it) card |
+| `glm5-next` | GLM-5.3-Flash | 1.0 | 0.95 | | | | | [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) `generation_config.json` |
+| `glm-dsa` | GLM-5, GLM-5.1 | 1.0 | 0.95 | | | | | [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1) `generation_config.json` |
+| `deepseek41` | DeepSeek-V4.1-Flash | 1.0 | 0.95 | | | | | [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) card |
+| `inkling2_loop`, `inkling2` | Inkling-2-Mini | 1.0 | | | | | | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) `generation_config.json` |
+| `muse-glimmer` | Muse Glimmer 30B | 1.0 | 0.95 | 64 | 0 | | | [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) card |
+| `kimi-k3` | Kimi-K3 | | | | | | | none published ([card](https://huggingface.co/moonshotai/Kimi-K3) gives evaluation settings only) |
+
+Safetensors checkpoints map to the same architecture names. Sources read 2026-12-19.
+
+A field the request sets always wins, `temperature: 0` included (greedy). This holds on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`. The startup log prints each model's effective defaults and where each value came from (`operator`, `model file`, `architecture default`, `openai`). So a client that sends no temperature (llama-benchy, for one) gets a sampled run with the model's defaults; comparisons with engines that treat a missing temperature as greedy must send `temperature: 0` (`legion bench` does).
 
 ### Kernel and load switches
 
