@@ -559,6 +559,17 @@ pub struct ScoresPrompt {
     pub fp8_overlap_mean: f64,
     pub fp8_overlap_min: f64,
     pub fp8_rows_same: usize,
+    /// Whether the device ran the FP8-key kernel ([`fp8_keys_ran`]); without it the FP8
+    /// measures above are the F16 keys' fallback.
+    pub fp8_ran: bool,
+}
+
+/// Whether device `dev` scores FP8 keys on the tensor cores (#1378); elsewhere the launcher
+/// falls back to the F16 keys. qsa_attn.cu gates the FP8 kernel as the F16 one (compute
+/// capability 8.0+ and sm_80 code in the binary, `scores_mma_on_t`), so the same probe.
+#[cfg(feature = "cuda")]
+pub fn fp8_keys_ran(dev: i32) -> bool {
+    super::scores_mma_ok(dev)
 }
 
 /// A prompt chunk's indexer scores (`legion qsa-bench --scores-prompt`, #1238 / #1248): `ng`
@@ -792,6 +803,7 @@ pub fn scores_prompt_ms(
         fp8_overlap_mean: st8.iter().map(|s| s.4).sum::<f64>() / ng.max(1) as f64,
         fp8_overlap_min: st8.iter().map(|s| s.5).fold(1.0, f64::min),
         fp8_rows_same: st8.iter().map(|s| s.6).sum(),
+        fp8_ran: fp8_keys_ran(0),
     }
 }
 

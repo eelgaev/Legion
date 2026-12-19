@@ -222,7 +222,11 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             {
                 let r =
                     qsa_bench::score_topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps, fp8);
-                let ty = if fp8 { "fp8" } else { "f16" };
+                let ty = match fp8 {
+                    false => "f16",
+                    true if qsa_bench::fp8_keys_ran(0) => "fp8",
+                    true => "fp8 unavailable, f16",
+                };
                 println!(
                     "score top-k ({data:?}, {ty} keys): {n} pools x {} tokens, 512 picks: scores {:.3} ms, \
                      scores + top-k {:.3} ms (top-k {:.3}), fused {:.3} ms (top-k {:.3}); \
@@ -273,7 +277,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                  {:.3} ms, exact in place {:.3} ms, mma {:.3} ms{}; bits: copy vs chain {} \
                  differ, in place vs copy {} differ, CPU vs CUDA {}; mma: {} entries differ, \
                  error max {:.2e} mean {:.2e} of the row's largest |score|, top-512 overlap \
-                 mean {:.5} min {:.4}, {} of {} rows the same picks; mma on FP8 keys {:.3} ms, \
+                 mean {:.5} min {:.4}, {} of {} rows the same picks; mma on FP8 keys{} {:.3} ms, \
                  error max {:.2e} mean {:.2e}, top-512 overlap mean {:.5} min {:.4}, {} rows the \
                  same",
                 args.tokens,
@@ -297,6 +301,11 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 r.overlap_min,
                 r.rows_same,
                 args.tokens,
+                if r.fp8_ran {
+                    ""
+                } else {
+                    " (unavailable: F16 keys' fallback)"
+                },
                 r.fp8_ms,
                 r.fp8_max_rel,
                 r.fp8_mean_rel,
