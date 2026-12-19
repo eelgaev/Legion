@@ -1122,6 +1122,14 @@ unsafe fn cuda_q8_group(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             _ => launch::Io::Plain,
         };
         let block_bytes = if io == launch::Io::Q40 {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!(
+                    matvecs = nw,
+                    columns = x.ne[1],
+                    "Q4_0 matvecs of one input run as one q8_group launch"
+                );
+            });
             meta::Q4_0_BYTES
         } else {
             Q8_0_BYTES
