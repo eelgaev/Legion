@@ -252,7 +252,6 @@ mod cuda {
         ) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
-        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     }
 
     /// `cudaDevAttrMultiProcessorCount`.
@@ -318,22 +317,18 @@ mod cuda {
             });
         }
         let sms = sm_count().ok_or("q8_head pick: a device without the pick")?;
-        let mut p = std::ptr::null_mut();
         let stride = buffer_bytes(sms as usize);
-        // SAFETY: a plain allocation on the current device, kept for the process.
-        match unsafe { cudaMalloc(&mut p, SLICES * stride) } {
-            0 => {
-                let parts = sms * PARTS_PER_SM as i32;
-                list.push((dev, stream as usize, p as usize, parts, sms));
-                Ok(Buffer {
-                    ptr: p,
-                    parts,
-                    sms,
-                    stride: stride as i64,
-                })
-            }
-            e => Err(format!("q8_head pick: cudaMalloc: CUDA error {e}")),
-        }
+        // SAFETY: a plain allocation on the current device, kept for the process: VRAM, or
+        // host memory when VRAM is short (#1194).
+        let p = unsafe { crate::model::core::scratch_mem::alloc(SLICES * stride, "q8_head pick") }?;
+        let parts = sms * PARTS_PER_SM as i32;
+        list.push((dev, stream as usize, p as usize, parts, sms));
+        Ok(Buffer {
+            ptr: p,
+            parts,
+            sms,
+            stride: stride as i64,
+        })
     }
 
     /// Launches `func` on `grid` x `cols` CTAs of [`THREADS`] with `p` (`blockIdx.y`: the
