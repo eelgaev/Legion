@@ -129,3 +129,19 @@ fn gemma_takes_it_by_default() {
     assert!(default_on("gemma4"));
     assert!(!default_on("qwen35"));
 }
+
+#[test]
+fn plain_params_take_the_q8_input_mark() {
+    let mut p = [0i32; 16];
+    assert!(plain_params(&p));
+    p[3] = crate::ggml::ffi::ggml_prec_GGML_PREC_Q8 as i32;
+    assert!(plain_params(&p), "Legion marks every matmul's input Q8");
+    p[3] = crate::ggml::ffi::ggml_prec_GGML_PREC_Q4 as i32;
+    assert!(!plain_params(&p));
+    p[3] = 0;
+    p[0] = crate::ggml::ffi::ggml_prec_GGML_PREC_F32 as i32;
+    assert!(!plain_params(&p), "accumulator precision");
+    p[0] = 0;
+    p[1] = 1;
+    assert!(!plain_params(&p), "hint");
+}

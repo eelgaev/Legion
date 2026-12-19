@@ -76,8 +76,7 @@ pub fn apply_default(arch: &str, given: Option<bool>) {
 
 /// What [`fits`] reads of a `mul_mat` node: its weight's type, shape and strides and whether it
 /// is a weight (not in a compute buffer), its input's type, shape, strides and address, its
-/// output's type, shape and strides, and whether its op parameters are all zero (no precision
-/// or hint marks).
+/// output's type, shape and strides, and whether its op parameters are [`plain_params`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MvNode {
     pub w: (ffi::ggml_type, [i64; 4], [usize; 4]),
@@ -85,6 +84,16 @@ pub struct MvNode {
     pub x: (ffi::ggml_type, [i64; 4], [usize; 4], usize),
     pub dst: (ffi::ggml_type, [i64; 4], [usize; 4]),
     pub plain: bool,
+}
+
+/// Whether a `mul_mat` node's op parameters leave ggml-cuda's Q4_0 matvec as is: no
+/// accumulator precision (0) or hint (1), and an input precision (3) of none or
+/// `GGML_PREC_Q8`, the mark Legion puts on every matmul (ggml-cuda reads it for FP4 weights
+/// only; Q4_0 always takes Q8_1 activations).
+pub fn plain_params(p: &[i32]) -> bool {
+    p.iter()
+        .enumerate()
+        .all(|(i, &v)| v == 0 || (i == 3 && v == ffi::ggml_prec_GGML_PREC_Q8 as i32))
 }
 
 /// Whether one launch computes the node as ggml-cuda's `quantize_q8_1` + `mul_mat_vec_q` pair
@@ -203,7 +212,7 @@ unsafe fn mv_node(t: *const ffi::ggml_tensor) -> Option<MvNode> {
             w_is_weight,
             x: (x.type_, x.ne, x.nb, x.data as usize),
             dst: (t.type_, t.ne, t.nb),
-            plain: t.op_params.iter().all(|&p| p == 0),
+            plain: plain_params(&t.op_params),
         })
     }
 }
@@ -302,6 +311,14 @@ pub(crate) unsafe fn run(
         }
         super::launch::quantize(&mut p, x.ne[1], stream)?;
         super::launch::mv(&mut p, x.ne[1], super::launch::Io::Q40, stream)?;
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(
+                matvecs = len,
+                columns = x.ne[1],
+                "Q4_0 matvecs of one input run as one launch on the meta device"
+            );
+        });
     }
     Ok(true)
 }
