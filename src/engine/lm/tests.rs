@@ -1046,7 +1046,8 @@ fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
 }
 
 /// Placement budgets the head `--spec-draft` names, not the model's own (#1394): the model's
-/// MTP layer leaves the planned tensors and the named head's blocks join them.
+/// MTP layer leaves the planned tensors; the named head's tensors (all of them, as
+/// `load_mtp` loads them) count on the stage its load puts them on.
 #[test]
 fn placement_budgets_the_named_mtp_head() {
     let t = |name: &str, size: u64| crate::gguf::TensorInfo {
@@ -1064,31 +1065,40 @@ fn placement_budgets_the_named_mtp_head() {
         t("blk.40.ffn_down_exps.weight", 30),
         t("output.weight", 100),
     ];
-    // A bigger head (a BF16 head-only checkpoint). A head GGUF's own `output.weight` loads
-    // beside the model's (`Model::load_mtp` loads every tensor of the file), so it counts too.
-    let head = vec![
-        t("blk.40.nextn.eh_proj.weight", 200),
-        t("blk.40.ffn_down_exps.weight", 1000),
-        t("output.weight", 100),
-    ];
-    let total = |v: &[crate::gguf::TensorInfo]| v.iter().map(|t| t.size).sum::<u64>();
-    let planned = with_named_mtp_head(model.clone(), Some(head.clone()), "qwen4exp", 40);
-    assert_eq!(total(&planned), 100 + 10 + 100 + 200 + 1000 + 100);
-    // The model's own head layer is gone, every tensor of the named one is in.
-    let n = |name: &str| planned.iter().filter(|t| t.name == name).count();
-    assert_eq!(n("output.weight"), 2);
-    assert_eq!(n("blk.40.nextn.eh_proj.weight"), 1);
-    assert_eq!(n("blk.40.ffn_down_exps.weight"), 1);
-    assert_eq!(n("blk.39.ffn_down_exps.weight"), 1);
+    let names =
+        |v: &[crate::gguf::TensorInfo]| v.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&without_replaced_head(model.clone(), "qwen4exp", 40, true)),
+        [
+            "token_embd.weight",
+            "blk.39.ffn_down_exps.weight",
+            "output.weight"
+        ]
+    );
     // No named head, or another architecture: the model's tensors as they are.
     assert_eq!(
-        with_named_mtp_head(model.clone(), None, "qwen4exp", 40),
+        without_replaced_head(model.clone(), "qwen4exp", 40, false),
         model
     );
     assert_eq!(
-        with_named_mtp_head(model.clone(), Some(head), "glm5-next", 40),
+        without_replaced_head(model.clone(), "glm5-next", 40, true),
         model
     );
+
+    // A head GGUF with its own embeddings and an extra lower block: everything lands on the
+    // last stage (1 of 2), as `Layout::mtp_device_stage` puts it, the embeddings included.
+    let head = vec![
+        t("token_embd.weight", 100),
+        t("blk.3.attn_norm.weight", 7),
+        t("blk.40.nextn.eh_proj.weight", 200),
+        t("output.weight", 100),
+    ];
+    let last = |_: &str| Some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 1), 407);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 0), 0);
+    // A tensor the load keeps in host memory counts on no stage.
+    let host_embd = |n: &str| (n != "token_embd.weight").then_some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, host_embd, 1), 307);
 }
 
 /// `--spec mtp` without `--spec-k` drafts with the MTP head: `k` is still 0 when the load

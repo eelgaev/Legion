@@ -95,6 +95,12 @@ fn rank_bytes(bytes: &[u64], first: u64, last: u64, split: usize) -> (u64, u64) 
     )
 }
 
+/// Rank `rank`'s bytes for a split at `split` (of [`byte_shares`]).
+pub(super) fn rank_need(bytes: &[u64], first: u64, last: u64, split: usize, rank: usize) -> u64 {
+    let (b0, b1) = rank_bytes(bytes, first, last, split);
+    if rank == 0 { b0 } else { b1 }
+}
+
 /// The split that balances the two ranks' bytes.
 pub(super) fn balanced_split(bytes: &[u64], first: u64, last: u64) -> usize {
     (1..bytes.len())
@@ -151,10 +157,16 @@ impl Share {
     /// (`--compute-headroom`) (no SSD or host tier over two nodes): if not,
     /// the error names a split that would fit. With `mtp` (the MTP head drafts) rank 1's share
     /// holds the head's layer and its copy of the embeddings.
+    ///
+    /// `local`: the tensors this rank loads when they are not the model's own (a `--spec-draft`
+    /// head in place of the model's MTP layer on rank 1, #1394): the fit is checked on them,
+    /// the split still chosen from `tensors`, which both ranks have.
+    #[allow(clippy::too_many_arguments)]
     pub fn plan(
         node: &NodeConfig,
         hp: &Hparams,
         tensors: &[TensorInfo],
+        local: Option<&[TensorInfo]>,
         free: u64,
         n_stages: usize,
         compute_headroom: usize,
@@ -177,8 +189,9 @@ impl Share {
             Some(s) => s,
             None => auto_split(tensors, n, mtp, split_counts_head()),
         };
-        let (b0, b1) = rank_bytes(&bytes, first, last, split);
-        let need = if node.rank == 0 { b0 } else { b1 };
+        // The fit (and its hint) on what this rank loads.
+        let (bytes, first, last) = local.map_or((bytes, first, last), |t| byte_shares(t, n, mtp));
+        let need = rank_need(&bytes, first, last, split, node.rank);
         let headroom = compute_headroom.saturating_mul(n_stages) as u64;
         if need + headroom > free {
             let room = free.saturating_sub(headroom);

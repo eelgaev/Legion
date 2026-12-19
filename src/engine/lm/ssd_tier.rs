@@ -415,7 +415,14 @@ pub fn host_tier_plan(
         let own = host_tier::head_expert_bytes(gguf, hp.n_layer);
         match (own, &cfg.spec.draft) {
             (own, Some(path)) if own == 0 || hp.arch.name() == "qwen4exp" => {
-                host_tier::head_expert_bytes(&super::open_mtp_draft(path, cfg)?, hp.n_layer)
+                {
+                    // As it loads: this rank's share under tensor parallelism (#1394).
+                    let head = super::open_mtp_draft(path, cfg)?;
+                    host_tier::head_expert_bytes(
+                        &super::tp_node::mtp_share(cfg, head, &hp)?,
+                        hp.n_layer,
+                    )
+                }
             }
             (own, _) => own,
         }
