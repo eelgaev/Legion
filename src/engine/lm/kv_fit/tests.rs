@@ -98,6 +98,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         live: Default::default(),
         warming: Default::default(),
         stats: Default::default(),
+        board: std::sync::Arc::new(crate::engine::slot_board::SlotBoard::new(1)),
         submit: None,
         worker: None,
         load_report: Default::default(),

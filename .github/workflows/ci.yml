@@ -44,6 +44,27 @@ jobs:
       - uses: actions/checkout@v5
       - name: ggml submodule
         run: git submodule update --init --depth 1 third_party/ggml
+      # sccache (installed on the runner) caches compiles by content. A fresh checkout gives every
+      # file a new mtime, so without it CMake rebuilds all of ggml's CUDA kernels on every run.
+      # RUSTC_WRAPPER covers the Rust crates and, through the cc crate, our own nvcc builds;
+      # the CMake launchers cover ggml. Skipped when the runner has no sccache.
+      - name: sccache
+        run: |
+          s=$(command -v sccache || ls "$HOME"/.cargo/bin/sccache /usr/local/bin/sccache 2>/dev/null | head -1 || true)
+          if [ -n "$s" ]; then
+            {
+              echo "RUSTC_WRAPPER=$s"
+              echo "CMAKE_C_COMPILER_LAUNCHER=$s"
+              echo "CMAKE_CXX_COMPILER_LAUNCHER=$s"
+              echo "CMAKE_CUDA_COMPILER_LAUNCHER=$s"
+              echo "SCCACHE_DIR=$HOME/.cache/sccache"
+              echo "SCCACHE_CACHE_SIZE=30G"
+            } >> "$GITHUB_ENV"
+            "$s" --start-server || true
+            "$s" --zero-stats || true
+          else
+            echo "no sccache on this runner"
+          fi
       # A smoke test of the CPU release build: serve a tiny random-weight Gemma 4 31B checkpoint
       # (the real model's layout at toy sizes, 66 MB, pinned revision, cached on the runner) and
       # ask for 16 tokens. The weights are random, so only loading, the chat template and
@@ -94,9 +115,10 @@ jobs:
           # CMake's compiler check). A bits/mathcalls.h ahead of glibc's declares glibc's two
           # under other names; device code keeps CUDA's. Not needed where glibc is older (the
           # GB10 boxes) or CUDA's header has the fix.
-          shim=$(mktemp -d)
-          trap 'rm -rf "$shim"' EXIT
-          mkdir "$shim/bits"
+          # A fixed path, not mktemp: the path is part of every nvcc command line, and sccache
+          # keys its cache on that line.
+          shim=$HOME/.cache/ci-glibc-c23-shim
+          mkdir -p "$shim/bits"
           {
             echo '#define rsqrt __glibc_c23_rsqrt'
             echo '#define rsqrtf __glibc_c23_rsqrtf'
@@ -109,6 +131,7 @@ jobs:
           } > "$shim/bits/mathcalls.h"
           export NVCC_PREPEND_FLAGS="-isystem $shim"
           cargo build --release --features cuda
+          [ -z "${RUSTC_WRAPPER:-}" ] || "$RUSTC_WRAPPER" --show-stats
   x86-cuda12-sm70:
     # An x86 box with V100s (sm_70) on PCIe: CUDA 13 dropped sm_70, so such a build needs CUDA
     # 12.x. GitHub's hosted x86_64 runner in the CUDA 12.4.1 devel image (no GPU): compiles and

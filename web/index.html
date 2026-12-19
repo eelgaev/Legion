@@ -44,6 +44,10 @@
         <span>Legion</span>
       </div>
       <span id="model-chip"><span class="led" aria-hidden="true"></span><span id="model-name">connecting</span></span>
+      <button id="dashboard-button" type="button" title="Live dashboard (stats and logs)" aria-label="Dashboard" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V13M10 20V6M16 20v-9M22 20H2"/></svg>
+        <span>Dashboard</span>
+      </button>
       <button id="settings-button" type="button" title="Settings" aria-label="Settings">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
         <span>Settings</span>
@@ -62,6 +66,8 @@
       </div>
     </section>
     <main id="messages" aria-live="polite"></main>
+    <!-- The live dashboard (#1406, js/dashboard.js): shown instead of the chat while open. -->
+    <section id="dashboard" aria-label="Dashboard" hidden></section>
     <form id="composer">
       <div id="attach-bar" hidden>
         <div id="pending-images"></div>

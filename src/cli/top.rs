@@ -14,8 +14,23 @@ pub struct TopArgs {
     /// The server's base URL. https works; add --insecure for a self-signed certificate.
     #[arg(long, default_value = DEFAULT_URL)]
     url: String,
-    /// The server's API key (`legion serve --api-key`), sent as `Authorization: Bearer`.
-    #[arg(long, env = "LEGION_API_KEY", hide_env_values = true)]
+    /// The server's admin key (`legion serve --admin-key`), sent as `Authorization: Bearer`.
+    /// The stats and logs routes need it when the server has one.
+    #[arg(
+        long,
+        env = "LEGION_ADMIN_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
+    admin_key: Option<String>,
+    /// The server's API key, sent when there is no --admin-key: a server without admin keys
+    /// answers local callers only, with its API key if it has one.
+    #[arg(
+        long,
+        env = "LEGION_API_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
     api_key: Option<String>,
     /// Accept any TLS certificate (a self-signed one).
     #[arg(long)]
@@ -34,6 +49,7 @@ pub async fn run(args: TopArgs) -> anyhow::Result<()> {
     client::spawn(
         client::Options {
             url: url.clone(),
+            admin_key: args.admin_key.filter(|k| !k.is_empty()),
             api_key: args.api_key.filter(|k| !k.is_empty()),
             insecure: args.insecure,
             interval_ms: args.interval_ms,
