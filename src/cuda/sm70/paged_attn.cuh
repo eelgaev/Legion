@@ -172,14 +172,10 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
                 return;
             }
             const char * blk = cells + r * cell + (e0 / QK) * (q8 ? 34 : 18);
-            const uint32_t * w = (const uint32_t *) ((uintptr_t) blk & ~(uintptr_t) 3);
             qst = (uint32_t) ((uintptr_t) blk & 2);
             if (b * BLK + r < k_end) {
                 qst |= 1;
-#pragma unroll
-                for (int k = 0; k < 9; k++) {
-                    qw[k] = k < 5 || q8 ? w[k] : 0;
-                }
+                qblock_words(blk, q8, qw);
             }
         } else {
             (void) pj;
@@ -193,12 +189,10 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
             }
         }
     };
-    // Q: the fetched block dequantized into pre (its 32 values as F16 pairs, in order), before
-    // the barrier ahead of its store, so the conversion of warps done with the previous chunk
-    // runs beside the others' MMAs instead of between two barriers. The values are f16_of's,
-    // d * q rounded to F16 once: q is an exact F16 integer (0x6400 | byte, minus 1024 + the
-    // bias) and the F16 product of d and q is that rounding (d * q is exact in F32), so the
-    // tile holds the bits an F16 copy of the cache would (quant_tests checks it bit for bit).
+    // Q: the fetched block dequantized into pre (its 32 values as F16 pairs, in order, by
+    // qblock_f16: the bits an F16 copy of the cache holds), before the barrier ahead of its
+    // store, so the conversion of warps done with the previous chunk runs beside the others'
+    // MMAs instead of between two barriers.
     auto convert = [&](int pj) {
         if constexpr (Q) {
             uint32_t * o16 = (uint32_t *) pre;
@@ -218,36 +212,7 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
                     return;
                 }
             }
-            const uint32_t s = qst & 2;
-            const half2 d2 = __halves2half2(__ushort_as_half((unsigned short) (qw[0] >> (8 * s))),
-                                            __ushort_as_half((unsigned short) (qw[0] >> (8 * s))));
-            // Quant word k: bytes 4k .. 4k + 3 of the block's quants.
-            auto qword = [&](int k) { return __funnelshift_rc(qw[k], qw[k + 1], 16 + 8 * s); };
-            auto pair = [&](uint32_t x, uint32_t sel, float bias) {
-                const uint32_t h = __byte_perm(x, 0x64646464u, sel);
-                return __hmul2_rn(__hsub2(*(const half2 *) &h, __float2half2_rn(bias)), d2);
-            };
-            if ((pj < NC ? p.k_type : p.v_type) == LEGION_KV_Q8_0) {
-#pragma unroll
-                for (int k = 0; k < 8; k++) {
-                    const uint32_t x = qword(k) ^ 0x80808080u;
-                    const half2 a = pair(x, 0x4140, 1152.0f), b = pair(x, 0x4342, 1152.0f);
-                    o16[2 * k]     = *(const uint32_t *) &a;
-                    o16[2 * k + 1] = *(const uint32_t *) &b;
-                }
-            } else {
-                // q4_0: byte k holds value k (low nibble) and value k + 16 (high nibble).
-#pragma unroll
-                for (int k = 0; k < 4; k++) {
-                    const uint32_t x = qword(k), lo = x & 0x0f0f0f0fu, hi = x >> 4 & 0x0f0f0f0fu;
-                    const half2 a = pair(lo, 0x4140, 1032.0f), b = pair(lo, 0x4342, 1032.0f);
-                    const half2 c = pair(hi, 0x4140, 1032.0f), e = pair(hi, 0x4342, 1032.0f);
-                    o16[2 * k]         = *(const uint32_t *) &a;
-                    o16[2 * k + 1]     = *(const uint32_t *) &b;
-                    o16[8 + 2 * k]     = *(const uint32_t *) &c;
-                    o16[8 + 2 * k + 1] = *(const uint32_t *) &e;
-                }
-            }
+            qblock_f16(qw, qst & 2, (pj < NC ? p.k_type : p.v_type) == LEGION_KV_Q8_0, o16);
         } else {
             (void) pj;
         }

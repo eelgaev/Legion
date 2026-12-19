@@ -275,9 +275,9 @@ fn gpu() -> Backend {
 }
 
 /// sm_70 / sm_75's prefill kernels over quantized caches (#1398), on any GPU from sm_70: the
-/// WMMA kernel's staged variant and the FP32 FMA kernel against the f64 oracle, and the staged
-/// variant bit for bit the WMMA kernel over an F16 cache holding the dequantized values (the
-/// gather path's F16 copy of the cache): the same products in the same order.
+/// WMMA kernel's staged variant and the FP32 FMA kernel against the f64 oracle, and each bit
+/// for bit itself over an F16 cache holding the dequantized values (the gather path's F16 copy
+/// of the cache): the same products in the same order.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -297,6 +297,7 @@ fn cuda_staged_prefill_over_quantized_caches() {
     let before = wq_launches();
     cases(&mut backend, 1e-3);
     assert!(wq_launches() > before, "the FMA kernel did not run");
+    same_bits_as_f16_cache(&mut backend, "ffma");
     set_ffma_prefill_here(false);
 }
 
