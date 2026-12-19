@@ -1317,7 +1317,8 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
         }
     } else if (const int rc = use_m884() && !p.span
                                   ? (p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 ? v70::launch<D, G, C>(p, st)
-                                                                                            : v70::launch<D, G, C, true>(p, st))
+                                  : p.k_type == LEGION_KV_F16 || p.v_type == LEGION_KV_F16 ? v70::launch<D, G, C, 2>(p, st)
+                                                                                            : v70::launch<D, G, C, 1>(p, st))
                                   : -1;
                rc >= 0) {
         return rc;

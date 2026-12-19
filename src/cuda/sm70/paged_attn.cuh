@@ -31,8 +31,8 @@
 // on its way in, B = P), the warp's full-width output in F32 registers (D / 4 per thread).
 // K and V stream in 128-dim chunks through one shared buffer, the next chunk's global loads in
 // registers while the current one is computed. Over a q8_0 / q4_0 K or V (Q, #1398) those
-// registers hold the chunk's raw bytes (raw8) and the store into shared memory dequantizes them
-// to F16 (f16_of, the values an F16 copy of the cache holds): the cache is read once per key
+// registers hold the chunk's raw bytes (a q8_0 / q4_0 block a thread), dequantized to F16 on
+// the way into shared memory (the values an F16 copy of the cache holds): the cache is read once per key
 // tile, in place, and the products and their order are the F16 kernel's over that copy. Idea
 // from llama.cpp's fattn-mma kernels (MIT), which dequantize K/V tiles in one pass as well; the
 // code is Legion's.
@@ -74,7 +74,7 @@ __device__ __forceinline__ void mma884(float c[8], uint2 a, uint2 b) {
 #endif
 }
 
-template <int D, int G, bool C = false, bool Q = false>
+template <int D, int G, bool C = false, int Q = 0>
 __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_paged_attn p) {
     using L = Smem<D>;
     constexpr int NC = D / CH;    // chunks of K, and of V, per key tile
@@ -120,20 +120,25 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
     // i % 64, dims 8 (i / 64).. (a warp's 32 keys of one dim range: conflict-free transposed
     // stores). Keys at or past k_end are zero.
     const int n_chunks = (wk.i1 - wk.i0) * 2 * NC;
-    // Q (q8_0 / q4_0 K or V, #1398): the chunk's bytes in registers (raw8; F16 rows as raw8
-    // takes them), dequantized to F16 by store (f16_of: the values an F16 copy of the cache
-    // holds, so the same products and bits as over that copy). qok bit l: piece l's key is
-    // visible (else zeros). A quantized row's 8 values come in five 2-byte loads, so V's pieces
-    // map differently there (vr, vu): a warp's lanes read 8 keys x 4 neighbouring pieces (a
-    // q8_0 / q4_0 block of each key) instead of 32 rows one piece each, at the cost of 2-way
-    // conflicts on the transposed stores.
-    auto vr = [&](int i) { return Q ? i / 32 * 8 % BLK + i % 32 / 4 : i % BLK; };
-    auto vu = [&](int i) { return Q ? i / 256 * 4 + i % 4 : i / BLK; };
+    // Q (q8_0 / q4_0 K or V, #1398): the chunk's raw bytes in registers (qw), dequantized to
+    // F16 (convert, into pre) ahead of the store: the values an F16 copy of the cache holds, so
+    // the same products and bits as over that copy. Registers are what limits D = 512 (its
+    // output alone is 128 per thread), so a thread holds one quantized block (one scale, at
+    // most 9 words) rather than four 8-value pieces (#1398 follow-up: 20 words spilled).
     uint4 pre[LOADS];
-    [[maybe_unused]] Raw8 qpre[Q ? LOADS : 1];
-    [[maybe_unused]] uint32_t qok = 0;
-    [[maybe_unused]] int qty = 0, qe0 = 0;
-    auto fetch = [&](int j) {
+    // Q: the thread's key and its 32-value block of the chunk (one q8_0 / q4_0 block): K, 8 keys
+    // x the chunk's 4 blocks a warp (conflict-free row stores); V, 32 keys x one block a warp
+    // (conflict-free transposed stores). The block comes in aligned 4-byte words from the one
+    // at or just below its start (qw: 9 for q8_0, 5 for q4_0; the row's blocks are 2-byte
+    // aligned, so a block starts 0 or 2 bytes into its first word). The window stays inside
+    // the row's 4-byte words. qst: bit 0, the key is visible (else zeros); bit 1, the block's
+    // start is 2 bytes into qw[0] (its scale is qw[0]'s upper half, its quants from qw[1]); bit
+    // 2, an F16 side's 32 values as stored in qw (Q == 2: one of K, V is F16, the other not).
+    [[maybe_unused]] uint32_t qw[Q == 2 ? 16 : Q ? 9 : 1];
+    [[maybe_unused]] uint32_t qst = 0;
+    auto q_row = [&](bool is_k) { return is_k ? 8 * warp + lane % 8 : 32 * (warp % 2) + lane; };
+    auto q_blk = [&](bool is_k) { return is_k ? lane / 8 : warp / 2; };
+    auto fetch = [&](int j, int pj) {
         if (j >= n_chunks) {
             return;
         }
@@ -141,21 +146,43 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
         const int b = wk.block(wi);
         const bool is_k = part < NC;
         if constexpr (Q) {
-            const char * cells = is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell);
-            const int64_t cell = is_k ? p.k_cell : p.v_cell;
-            qty = is_k ? p.k_type : p.v_type;
-            qe0 = head_at<D, C>(p, kvh) + (part % NC) * CH;
-            qok = 0;
-#pragma unroll
-            for (int l = 0; l < LOADS; l++) {
-                const int i = threadIdx.x + l * NW * 32;
-                const int r = is_k ? i / (CH / 8) : vr(i), u = is_k ? i % (CH / 8) : vu(i);
+            // pj == part (a constant in the unrolled walk, so the K / V choice is too).
+            const bool qk = pj < NC;
+            const char * cells = qk ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell);
+            const int64_t cell = qk ? p.k_cell : p.v_cell;
+            const int ty = qk ? p.k_type : p.v_type;
+            const bool q8 = ty == LEGION_KV_Q8_0;
+            const int r = q_row(qk);
+            const int e0 = head_at<D, C>(p, kvh) + (pj % NC) * CH + q_blk(qk) * QK;
+            if (Q == 2 && ty == LEGION_KV_F16) {
+                // An F16 side beside a quantized one (Q == 2): the block's 32 values as stored.
+                qst = 4;
                 if (b * BLK + r < k_end) {
-                    qpre[l] = raw8(cells + r * cell, qty, qe0 + u * 8);
-                    qok |= 1u << l;
+                    qst |= 1;
+                    const uint4 * src = (const uint4 *) ((const half *) (cells + r * cell) + e0);
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        const uint4 x = src[k];
+                        qw[4 * k]     = x.x;
+                        qw[4 * k + 1] = x.y;
+                        qw[4 * k + 2] = x.z;
+                        qw[4 * k + 3] = x.w;
+                    }
+                }
+                return;
+            }
+            const char * blk = cells + r * cell + (e0 / QK) * (q8 ? 34 : 18);
+            const uint32_t * w = (const uint32_t *) ((uintptr_t) blk & ~(uintptr_t) 3);
+            qst = (uint32_t) ((uintptr_t) blk & 2);
+            if (b * BLK + r < k_end) {
+                qst |= 1;
+#pragma unroll
+                for (int k = 0; k < 9; k++) {
+                    qw[k] = k < 5 || q8 ? w[k] : 0;
                 }
             }
         } else {
+            (void) pj;
             const half * src = (const half *) (is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell)) +
                                head_at<D, C>(p, kvh) + (part % NC) * CH;
 #pragma unroll
@@ -166,39 +193,102 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
             }
         }
     };
-    // Q: chunk j's raw bytes dequantized into pre, before the barrier ahead of its store, so the
-    // conversion of warps done with the previous chunk runs beside the others' MMAs instead of
-    // between two barriers.
-    auto convert = [&](int j) {
+    // Q: the fetched block dequantized into pre (its 32 values as F16 pairs, in order), before
+    // the barrier ahead of its store, so the conversion of warps done with the previous chunk
+    // runs beside the others' MMAs instead of between two barriers. The values are f16_of's,
+    // d * q rounded to F16 once: q is an exact F16 integer (0x6400 | byte, minus 1024 + the
+    // bias) and the F16 product of d and q is that rounding (d * q is exact in F32), so the
+    // tile holds the bits an F16 copy of the cache would (quant_tests checks it bit for bit).
+    auto convert = [&](int pj) {
         if constexpr (Q) {
-            const bool is_k = j % (2 * NC) < NC;
+            uint32_t * o16 = (uint32_t *) pre;
+            if (!(qst & 1)) {
 #pragma unroll
-            for (int l = 0; l < LOADS; l++) {
-                const int i = threadIdx.x + l * NW * 32;
-                const int u = is_k ? i % (CH / 8) : vu(i);
-                pre[l] = qok >> l & 1 ? f16_of(qpre[l], qty, qe0 + u * 8) : make_uint4(0, 0, 0, 0);
+                for (int k = 0; k < 16; k++) {
+                    o16[k] = 0;
+                }
+                return;
             }
+            if constexpr (Q == 2) {
+                if (qst & 4) {
+#pragma unroll
+                    for (int k = 0; k < 16; k++) {
+                        o16[k] = qw[k];
+                    }
+                    return;
+                }
+            }
+            const uint32_t s = qst & 2;
+            const half2 d2 = __halves2half2(__ushort_as_half((unsigned short) (qw[0] >> (8 * s))),
+                                            __ushort_as_half((unsigned short) (qw[0] >> (8 * s))));
+            // Quant word k: bytes 4k .. 4k + 3 of the block's quants.
+            auto qword = [&](int k) { return __funnelshift_rc(qw[k], qw[k + 1], 16 + 8 * s); };
+            auto pair = [&](uint32_t x, uint32_t sel, float bias) {
+                const uint32_t h = __byte_perm(x, 0x64646464u, sel);
+                return __hmul2_rn(__hsub2(*(const half2 *) &h, __float2half2_rn(bias)), d2);
+            };
+            if ((pj < NC ? p.k_type : p.v_type) == LEGION_KV_Q8_0) {
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    const uint32_t x = qword(k) ^ 0x80808080u;
+                    const half2 a = pair(x, 0x4140, 1152.0f), b = pair(x, 0x4342, 1152.0f);
+                    o16[2 * k]     = *(const uint32_t *) &a;
+                    o16[2 * k + 1] = *(const uint32_t *) &b;
+                }
+            } else {
+                // q4_0: byte k holds value k (low nibble) and value k + 16 (high nibble).
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const uint32_t x = qword(k), lo = x & 0x0f0f0f0fu, hi = x >> 4 & 0x0f0f0f0fu;
+                    const half2 a = pair(lo, 0x4140, 1032.0f), b = pair(lo, 0x4342, 1032.0f);
+                    const half2 c = pair(hi, 0x4140, 1032.0f), e = pair(hi, 0x4342, 1032.0f);
+                    o16[2 * k]         = *(const uint32_t *) &a;
+                    o16[2 * k + 1]     = *(const uint32_t *) &b;
+                    o16[8 + 2 * k]     = *(const uint32_t *) &c;
+                    o16[8 + 2 * k + 1] = *(const uint32_t *) &e;
+                }
+            }
+        } else {
+            (void) pj;
         }
     };
-    // Piece l of the fetched chunk as eight F16 values (u: its 8-value group in the chunk).
-    auto piece = [&](int l, int u) -> uint4 {
-        (void) u;
-        return pre[l];
-    };
-    auto store = [&](int j) {
+    auto store = [&](int j, int pj) {
+        if constexpr (Q) {
+            const bool qk = pj < NC;
+            const int r = q_row(qk), u0 = q_blk(qk) * 4;
+            if (qk) {
+                uint2 * dst = (uint2 *) (kvs + r * KLD + u0 * 8);
+#pragma unroll
+                for (int l = 0; l < LOADS; l++) {
+                    dst[2 * l]     = make_uint2(pre[l].x, pre[l].y);
+                    dst[2 * l + 1] = make_uint2(pre[l].z, pre[l].w);
+                }
+            } else {
+#pragma unroll
+                for (int l = 0; l < LOADS; l++) {
+                    const uint32_t w[4] = {pre[l].x, pre[l].y, pre[l].z, pre[l].w};
+#pragma unroll
+                    for (int e = 0; e < 8; e++) {
+                        kvs[((u0 + l) * 8 + e) * VLD + r] = __ushort_as_half((unsigned short) (w[e / 2] >> (16 * (e % 2))));
+                    }
+                }
+            }
+            return;
+        }
+        (void) pj;
         const bool is_k = j % (2 * NC) < NC;
 #pragma unroll
         for (int l = 0; l < LOADS; l++) {
             const int i = threadIdx.x + l * NW * 32;
             if (is_k) {
                 const int r = i / (CH / 8), u = i % (CH / 8);
-                const uint4 x = piece(l, u);
+                const uint4 x = pre[l];
                 uint2 * dst = (uint2 *) (kvs + r * KLD + u * 8);
                 dst[0] = make_uint2(x.x, x.y);
                 dst[1] = make_uint2(x.z, x.w);
             } else {
-                const int r = vr(i), u = vu(i);
-                const uint4 x = piece(l, u);
+                const int r = i % BLK, u = i / BLK;
+                const uint4 x = pre[l];
                 const uint32_t w[4] = {x.x, x.y, x.z, x.w};
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
@@ -224,7 +314,7 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
     }
     const float scale = p.scale * LOG2E;
 
-    fetch(0);
+    fetch(0, 0);
     int j = 0;
     for (int wi = wk.i0; wi < wk.i1; wi++) {
         const int k0 = wk.block(wi) * BLK;
@@ -234,11 +324,11 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
         float alpha[4];
 #pragma unroll
         for (int part = 0; part < 2 * NC; part++, j++) {
-            convert(j);
+            convert(part);
             __syncthreads();  // the previous chunk is read (and, the first time, Q written)
-            store(j);
+            store(j, part);
             __syncthreads();
-            fetch(j + 1);
+            fetch(j + 1, (part + 1) % (2 * NC));
             if (!active) {
                 continue;
             }
@@ -387,8 +477,9 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_m884(const legion_pa
 }
 
 // 0 or 2 as legion_paged_attn_launch; -1 when the device cannot give the kernel its shared
-// memory (the caller falls back to the default kernels). Q: the variant over q8_0 / q4_0 K or V.
-template <int D, int G, bool C = false, bool Q = false>
+// memory (the caller falls back to the default kernels). Q: the variant over q8_0 / q4_0 K and V
+// (1), or over one of them beside an F16 other (2).
+template <int D, int G, bool C = false, int Q = 0>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
     static std::atomic<int8_t> opted_in[GGML_CUDA_MAX_DEVICES];
     if (!legion_device::smem_opt_in(opted_in, paged_prefill_m884<D, G, C, Q>, (int) Smem<D>::SIZE)) {
