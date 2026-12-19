@@ -219,15 +219,15 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 
 | Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
 |---|---|---|--:|--:|--:|--:|--:|--:|
-| Legion | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | none ²³ | 38 | 113.2 | 273.4 | **4,657** | **4,963** | 4,680 |
-| vLLM 0.35.0rc1 ²⁴ | NVFP4 | none | 40-41 | 120.3 | 283.1 | 4,606 | 4,859 | 5,324 |
-| Legion | NVFP4 | MTP ²⁵ | **62-72** | **150.7** | **323.7** | 4,556 | **4,901** | 4,610 |
-| Legion | NVFP4 | DFlash 2 ²⁸ | **62-112** | **141.9** | 306.0 | 4,619 | **4,944** | 4,642 |
-| vLLM 0.35.0rc1 ²⁴ | NVFP4 | MTP n=2 | 54-66 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 |
-| Legion | [Q5_K_M GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | none ²⁷ | **57-58** | **119.8** | **224.1** | **3,196** | **3,123** | **3,032** |
+| Legion | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | none ²³ | 39 | 113.6 | 273.4 | 4,651 | 5,049 | 4,749 |
+| vLLM 0.35.0rc1 ²⁴ | NVFP4 | none | 40-41 | 119.2 | 281.6 | 5,786 | 5,800 | 5,320 |
+| Legion | NVFP4 | MTP ²⁵ | **73-109** | **154.1** | **320.0** | 4,627 | 5,008 | 4,741 |
+| Legion | NVFP4 | DFlash 2 ²⁸ | **67-116** | **143.7** | 301.1 | 4,630 | 4,990 | 4,746 |
+| vLLM 0.35.0rc1 ²⁴ | NVFP4 | MTP n=2 | 58-71 | 136.0 | 319.9 | 5,740 | 5,654 | 5,078 |
+| Legion | [Q5_K_M GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | none ²⁷ | **57** | **119.4** | **225.2** | **3,288** | **3,163** | **3,085** |
 | llama.cpp b12062 | Q5_K_M GGUF | none ²⁷ | 51-53 | 105.2 | 177.6 | 2,119 | 2,051 | 1,853 |
-| Legion | Q5_K_M GGUF | MTP ²⁷ | **64-77** | **144.1** | **285.5** | **3,176** | **3,076** | **3,003** |
-| llama.cpp b12062 | Q5_K_M GGUF | MTP n=3 ²⁷ | 46-63 | 109.6 | 189.5 | 1,892 | 1,855 | 1,678 |
+| Legion | Q5_K_M GGUF | MTP ²⁷ | **67-125** | **149.9** | **298.1** | **3,256** | **3,130** | **3,067** |
+| llama.cpp b12062 | Q5_K_M GGUF | MTP n=3 ²⁹ | 46-63 | 109.6 | 189.5 | 1,892 | 1,855 | 1,678 |
 
 Long context on the same DGX Spark, one request each, no drafting ²⁶:
 
@@ -307,19 +307,25 @@ without drafting at near ties (the verify steps run the batched matmuls). 16 use
 
 ²³ This section's client, the same for both engines (16 sequences, prefix caching off, thinking off): 1 user is three
 greedy chats of 384 tokens, 4 and 16 users the total over two rounds of 256-token essays, prefill one request each of
-8,253, 32,730 and 122,217 tokens, tok/s to the first token, all from the same server run. Legion measured 2026-12-15
-(main `1e65d154`, the median of three servers per row, the n-gram table in RAM with `--ngram-ram all` since the test box reads the model
-over NFS); vLLM 2026-12-06.
+8,253, 32,730 and 122,217 tokens, tok/s to the first token, all from the same server run. Measured 2026-12-19 on the
+current RadixArk snapshot (2026-12-07, with Qwen's updated MTP head), read from the box's own disk (the n-gram table
+read from the file, no `--ngram-ram`): Legion main `3a589340`, the median of three servers per row; vLLM the median of
+two.
 
 ²⁴ vLLM nightly 0.35.0rc1.dev329+gca91696c6: 0.34.0 does not have this checkpoint's architecture. MTP with 2 draft
-tokens (mean accepted length about 2.0).
+tokens (mean accepted length 2.0-3.0). Its first 123K prompt after a start pays Triton/CuTeDSL compiles, so its 123K
+cells are the second such request. On 2026-12-06 the same version measured 4,606 / 4,859 / 5,324 (none) and 4,771 /
+4,161 / 4,685 (MTP) at 8K / 32K / 123K.
 
-²⁵ The checkpoint's own MTP head, `--spec mtp` with its default adaptive draft depth (see the run command): mean
-accepted length 2.4 at 1 user, 2.0 at 4 users and 1.7-1.9 at 16 users (on one GB10 it keeps drafting at 16
-users); prefill costs 1-2% with the head loaded (its prompt take-in). Greedy text differs from the row without
-drafting, and from run to run, since the depth follows measured step times. With `--deterministic --spec-k 3`
-instead (fixed depth, text repeats; 2026-12-09): 55-63, 130.7, 269.5, 3,752, 4,275, 3,971 (8K includes
-`--deterministic`'s ~200 ms admission hold), accepted length 2.3 / 2.0 / 2.0.
+²⁵ The checkpoint's own MTP head plus the four drafting flags of the run command (`--spec mtp
+--spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on`, after
+Basalt's Qwen4 MTP drafter), the default adaptive draft depth. Qwen updated the head on 2026-12-07: a snapshot
+downloaded before then drafts with the first head, whose drafts fall off after the third (on 2026-12-15 this row was
+62-72, 150.7, 323.7); re-download it, or take the new head with `--spec-draft` (see the run command). Mean accepted
+length 3.2-3.4 on the chats, 1.9-2.0 at 4 users and 1.9 at 16; structured prompts reach 206 tok/s (counting) and 122
+(JSON) at 1 user. Prefill costs 0-1% with the head loaded. Greedy text differs from the row without drafting, and
+from run to run, since the depth follows measured step times; `--deterministic --spec-k 3` fixes the depth and the
+text repeats.
 
 ²⁶ 2026-12-07, `--ctx-size 1048576` (vLLM `--max-model-len 1048576`), one request at a time. The prompt is text from four
 public-domain novels with a passphrase inserted at 40-60% depth and a question about it at the end; 256 tokens out.
@@ -327,24 +333,30 @@ Decode is the 255 tokens after the first, at that depth; prefill is the prompt t
 Prompts of 130,984, 261,985, 524,003 and about 1,039,500 tokens (vLLM's run: 130,983 to 1,039,982, a slightly different
 copy of the text). Both engines answered with the passphrase at every length.
 
-²⁷ `Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf`, MTP layer in the file. Measured with the client of the llama.cpp rows, not
-²³'s: three greedy chats of 512 tokens (server-reported decode), 4 and 16 users 256 tokens each with `ignore_eos` (total
-tok/s), prefill one request each of 8,037, 32,001 and 119,729 tokens. Legion MTP is `--spec mtp` (adaptive, as ²⁵):
-accepted length 1.7-2.1 at 1 user, 1.8 at 4 users and 1.8-2.1 at 16 users; with `--deterministic --spec-k 3` (2026-12-09): 52-65,
-110.7, 241.0, 2,900, 3,063, 2,908. llama.cpp drafts with the file's own MTP layer (`--spec-type draft-mtp`, 29-53% of
-drafts accepted). Legion 2026-12-15 (main `1e65d154`, the mean of two servers each), llama.cpp 2026-12-07
-(two servers each).
+²⁷ `Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf`. Measured with the client of the llama.cpp rows, not ²³'s: three greedy
+chats of 512 tokens (server-reported decode), 4 and 16 users 256 tokens each with `ignore_eos` (total tok/s), prefill
+one request each of 8,037, 32,001 and 119,729 tokens. The file (2026-12-05) carries Qwen's first MTP head, so Legion
+MTP takes the 2026-12-07 head from a head-only checkpoint (`--spec mtp --spec-draft Qwen4-35B-A3B-MTP-1207` plus the
+four drafting flags of ²⁵, see the run command); with the file's own head the row was 64-77, 144.1, 285.5 (2026-12-15).
+Accepted length 1.9-2.0 / 4.6-5.0 / 2.4-2.5 on the three chats, 1.7-2.0 at 4 users and 1.9-2.1 at 16. Legion
+2026-12-19 (main `a208bc59`, the mean of three servers each), llama.cpp 2026-12-07 (two servers each).
 
 ²⁸ [RadixArk's DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (5 layers, blocks of 8),
-`--spec dflash` with the default adaptive depth (see the run command), 2026-12-15 (main `1e65d154`), this section's client. On one GB10
-the drafter scores its drafts with a 4-bit copy of the BF16 output head and keeps drafting past 8 users where the
-depth policy finds it pays (#1373, qwen4exp targets' defaults). Mean accepted length 3.3 at 1 user (up to 7
-drafts), 2.0-2.1 at 4 and 16 users. Greedy text differs from the row without drafting after 200-250 characters (the verify
-steps round differently). With the adaptive depth it can also differ from run to run, since the depth follows measured
-step times (2026-12-15: one of three servers differed on one of the three chats); `--deterministic` fixes the depth at
-`--spec-k` and the text repeats. vLLM cannot run this drafter for this model yet.
+`--spec dflash` with the default adaptive depth, the drafter requantized to Q8_0 at load (`--spec-draft-weights
+q8_0`) and the drafter vocabulary flags (`--spec-draft-vocab-list builtin --spec-draft-vocab-conv on
+--spec-block-window on`, see the run command), 2026-12-19 (main `3a589340`), this section's client. Without the
+vocabulary flags (two servers): 61-114, 143.2, 297.0. On one GB10 the drafter scores its drafts with a 4-bit copy of
+the BF16 output head and keeps drafting past 8 users where the depth policy finds it pays (#1373, qwen4exp targets'
+defaults). Mean accepted length 3.1-3.3 on the chats (up to 7 drafts), 2.0 at 4 users and 1.9 at 16. Greedy text
+differs from the row without drafting after 200-250 characters (the verify steps round differently). With the
+adaptive depth it can also differ from run to run, since the depth follows measured step times; `--deterministic`
+fixes the depth at `--spec-k` and the text repeats. vLLM cannot run this drafter for this model yet.
 
-Measured 2026-10-20 to 2026-12-15. Each new speed record is added here.
+²⁹ llama.cpp drafts with the file's own MTP layer (`--spec-type draft-mtp`, 29-53% of drafts accepted), which is
+Qwen's first MTP head: it cannot load a head from another file, so it does not get the 2026-12-07 update that the
+Legion row above uses.
+
+Measured 2026-10-20 to 2026-12-19. Each new speed record is added here.
 
 ## Roadmap
 

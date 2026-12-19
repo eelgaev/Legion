@@ -532,7 +532,6 @@ mod cuda {
             args: *mut *mut c_void,
         ) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
-        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaFuncGetAttributes(attr: *mut FuncAttributes, func: *const c_void) -> c_int;
         fn cudaOccupancyMaxPotentialClusterSize(
@@ -747,15 +746,11 @@ mod cuda {
         {
             return Ok(p as *mut c_void);
         }
-        let mut p = std::ptr::null_mut();
-        // SAFETY: a plain allocation on the current device, kept for the process.
-        match unsafe { cudaMalloc(&mut p, PART_BYTES) } {
-            0 => {
-                parts.push((dev, stream as usize, p as usize));
-                Ok(p)
-            }
-            e => Err(format!("cluster_argmax: cudaMalloc: CUDA error {e}")),
-        }
+        // SAFETY: a plain allocation on the current device, kept for the process: VRAM, or
+        // host memory when VRAM is short (#1194).
+        let p = unsafe { crate::model::core::scratch_mem::alloc(PART_BYTES, "cluster_argmax") }?;
+        parts.push((dev, stream as usize, p as usize));
+        Ok(p)
     }
 
     /// Launches `func` on a `grid` of CTAs of `threads` threads with `p`, no cluster.
