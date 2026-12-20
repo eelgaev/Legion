@@ -21,3 +21,4 @@ fara1.5-4b      Fara1.5-4B
 muse            Muse
 [Topics]
 kv              KV cache
+weekly          Weekly
