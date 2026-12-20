@@ -26,6 +26,7 @@
 //! is advanced by the kept tokens only ([`Executor::commit`]).
 
 mod adaptive;
+mod auto_recover;
 mod bandwidth;
 mod captures;
 mod chat_format;
@@ -1763,6 +1764,9 @@ pub struct LmConfig {
     /// its free memory before every automatic budget (KV pool, expert cache, lends). 0 by
     /// default. Not on a GPU sharing the host's memory (`uma_free` is that share there).
     pub keep_vram_free: usize,
+    /// `--auto-recover-memory` (#1397): after this long idle, the steps' compute buffers go
+    /// back to the GPU ([`auto_recover`]). `None` (the default): kept, as before.
+    pub auto_recover_memory: Option<std::time::Duration>,
     /// Where the KV cache lives ([`KvMemory`]).
     pub kv_memory: KvMemory,
     /// KV cache tokens past what fits in device memory, in a host tier (#352): pinned memory on
@@ -2354,6 +2358,7 @@ impl LmConfig {
             compute_headroom_given: false,
             compute_headroom_auto: false,
             keep_vram_free: 0,
+            auto_recover_memory: None,
             kv_memory: KvMemory::Device,
             kv_host_tokens: None,
             kv_stage_tokens: 16384,
@@ -5304,6 +5309,16 @@ impl LmEngine {
             tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
+        // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
+        // before any rank connects (a missing peer would keep the load waiting).
+        if cfg.auto_recover_memory.is_some()
+            && let Some(why) = auto_recover::refuse_ranks(
+                cfg.tp_per_gpu || cfg.tp_pair.is_some() || cfg.tp_net.is_some(),
+                cfg.node.is_some(),
+            )
+        {
+            return Err(LoadError::Device(why));
+        }
         // BF16 delta-rule states (#1375) are measured on one GPU's pool; tensor parallel ranks
         // (one machine's GPUs or several machines') keep F32.
         if cfg.switches.gdn_state_bf16 == Some(true)
@@ -8162,6 +8177,22 @@ impl LmEngine {
                 "prompt steps: a prompt's last part past the grid's cells runs alone: {why}"
             );
         }
+        // `--auto-recover-memory` (#1397): on one stage without pipelined groups a prompt step
+        // whose buffer does not fit fails before it runs, and runs again in smaller steps; so
+        // such steps no longer spill into host memory past the smallest one.
+        let auto_recover = cfg.auto_recover_memory.map(|idle| {
+            let smaller_steps = exec.n_stages() == 1 && pipeline_groups <= 1;
+            if smaller_steps {
+                exec.set_spill_max_tokens(auto_recover::MIN_STEP);
+            }
+            tracing::info!(
+                idle_s = idle.as_secs_f64(),
+                smaller_steps,
+                "--auto-recover-memory: the steps' compute buffers go back to the GPU after \
+                 this long idle"
+            );
+            auto_recover::AutoRecover::new(idle, smaller_steps)
+        });
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -8283,6 +8314,8 @@ impl LmEngine {
             long_cap: 0,
             long_reserve: 0,
             keep_vram_free: cfg.keep_vram_free,
+            auto_recover,
+            last_prompt_step: 0,
             kv_tier,
             kv_tail_used: Instant::now(),
             kv_use: kv_vmm::TierUse {
@@ -8852,6 +8885,11 @@ struct Worker {
     /// `--keep-vram-free` (#1399): VRAM a lend's step buffers ([`Self::long_micro_cap`], the
     /// host tier's passes) never count free on a discrete GPU.
     keep_vram_free: usize,
+    /// `--auto-recover-memory` (#1397, [`auto_recover`]); `None`: off.
+    auto_recover: Option<auto_recover::AutoRecover>,
+    /// The largest prompt chunk of the last step whose target forward pass failed (0: none, or
+    /// the pass ran), for [`auto_recover::AutoRecover::shrink`].
+    last_prompt_step: usize,
     /// The KV tail is lent with no flag for the bounded host tier ([`kv_vmm::tier_default`]).
     kv_tier: bool,
     /// When the tail was last mapped for, or held by, a decoding sequence
@@ -9285,8 +9323,16 @@ impl Worker {
                 slo.finished(t_step.elapsed(), stepped.is_ok());
             }
             let mut at = Instant::now();
+            if self.auto_recover.is_some() {
+                self.note_retake(t_step.elapsed(), stepped.is_ok());
+            }
             if let Err(e) = stepped {
-                self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
+                // `--auto-recover-memory`: a prompt step that did not fit runs again smaller.
+                match self.smaller_steps(&e, !prefilling.is_empty()) {
+                    Ok(true) => continue,
+                    Ok(false) => self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling),
+                    Err(e) => self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling),
+                }
             }
             // The expert cache's counters walk every layer: at the status line's pace only.
             let expert_stats = (experts_at.elapsed() >= EXPERT_STATS_EVERY)
@@ -9333,29 +9379,133 @@ impl Worker {
         &mut self,
         rx: &std::sync::mpsc::Receiver<Job>,
     ) -> Result<Job, std::sync::mpsc::RecvError> {
-        let pending =
+        let idle_since = Instant::now();
+        // `--auto-recover-memory`: prompt steps cut down after running out of memory go back
+        // to their full size with the next request.
+        if let Some(a) = &mut self.auto_recover {
+            a.idle_reset();
+        }
+        let mut refill =
             !self.lent && (self.exec.model().experts()).is_some_and(|x| x.refill_pending());
-        if pending {
-            match rx.recv_timeout(IDLE_REFILL_AFTER) {
+        // `--auto-recover-memory` (#1397): after IDLE, the compute buffers go back to the GPU.
+        // Whichever of the refill and the release is due first runs first.
+        let mut release = self.auto_recover.is_some();
+        loop {
+            let release_left = (self.auto_recover.as_ref())
+                .filter(|_| release)
+                .and_then(|a| a.wait_left(idle_since.elapsed()));
+            let refill_left =
+                refill.then(|| IDLE_REFILL_AFTER.saturating_sub(idle_since.elapsed()));
+            let Some(left) = release_left.into_iter().chain(refill_left).min() else {
+                return rx.recv();
+            };
+            match rx.recv_timeout(left) {
                 Ok(job) => return Ok(job),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(std::sync::mpsc::RecvError);
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let t = Instant::now();
-                    match self.exec.refill_experts() {
-                        Ok(()) => tracing::info!(
-                            ms = t.elapsed().as_secs_f64() * 1e3,
-                            "expert cache refilled while idle"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not refill the expert cache")
-                        }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if refill && idle_since.elapsed() >= IDLE_REFILL_AFTER {
+                refill = false;
+                let t = Instant::now();
+                match self.exec.refill_experts() {
+                    Ok(()) => tracing::info!(
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "expert cache refilled while idle"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not refill the expert cache")
                     }
                 }
             }
+            let due = (self.auto_recover.as_ref())
+                .and_then(|a| a.wait_left(idle_since.elapsed()))
+                .is_some_and(|l| l.is_zero());
+            if release && due {
+                // Once, released or not.
+                release = false;
+                self.release_compute(idle_since.elapsed());
+            }
         }
-        rx.recv()
+    }
+
+    /// `--auto-recover-memory` (#1397): the engine has idled for `idle`: gives the steps'
+    /// compute buffers back to the GPU ([`Executor::release_compute`]) and logs what it freed.
+    fn release_compute(&mut self, idle: std::time::Duration) {
+        let t = Instant::now();
+        match self.exec.release_compute() {
+            Ok(r) => {
+                let mib = |v: &[usize]| v.iter().map(|b| b >> 20).collect::<Vec<_>>();
+                tracing::info!(
+                    idle_s = idle.as_secs_f64(),
+                    released_mib = r.bytes >> 20,
+                    free_mib_before = ?mib(&r.free_before),
+                    free_mib_after = ?mib(&r.free_after),
+                    ms = t.elapsed().as_secs_f64() * 1e3,
+                    "--auto-recover-memory: idle, compute working memory given back to the GPU \
+                     (KV cache, weights and saved states kept)"
+                );
+                if let Some(a) = &mut self.auto_recover {
+                    a.note_released(r.bytes);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "--auto-recover-memory: could not release the compute buffers")
+            }
+        }
+    }
+
+    /// `--auto-recover-memory` (#1397), after a step that took `step` and ended `ok`: the
+    /// first step after a release took the compute memory back; logs that and its time.
+    fn note_retake(&mut self, step: std::time::Duration, ok: bool) {
+        let Some(released) = self.auto_recover.as_mut().and_then(|a| a.take_released()) else {
+            return;
+        };
+        let free = (self.exec.stage_devices().iter())
+            .map(|d| d.memory().0 >> 20)
+            .collect::<Vec<_>>();
+        tracing::info!(
+            ok,
+            step_ms = step.as_secs_f64() * 1e3,
+            compute_mib = self.exec.compute_bytes_all() >> 20,
+            released_mib = released >> 20,
+            free_mib = ?free,
+            "--auto-recover-memory: the first step after the release took compute memory back \
+             (its time includes building its graphs and allocating their buffers again)"
+        );
+    }
+
+    /// `--auto-recover-memory` (#1397): whether a step that failed with `error` runs again in
+    /// smaller prompt steps (its compute buffer did not fit; [`auto_recover`]). `Err`: the
+    /// error to fail the requests with instead, when even the smallest step does not fit.
+    fn smaller_steps(&mut self, error: &str, prompts: bool) -> Result<bool, String> {
+        let tokens = self.last_prompt_step;
+        let Some(a) = self.auto_recover.as_mut() else {
+            return Ok(false);
+        };
+        // A step that ran some of its micro-chunks cannot run again as if none of it ran.
+        if !a.smaller_steps
+            || !prompts
+            || tokens == 0
+            || !auto_recover::is_step_oom(error)
+            || self.exec.step_partial()
+        {
+            return Ok(false);
+        }
+        match a.shrink(tokens) {
+            Some(cap) => {
+                tracing::warn!(
+                    tokens,
+                    step_tokens = cap,
+                    error,
+                    "--auto-recover-memory: a prompt step did not fit in GPU memory (another \
+                     program may hold it): running it again in smaller steps"
+                );
+                Ok(true)
+            }
+            None => Err(auto_recover::smallest_step_error(error, tokens)),
+        }
     }
 
     /// Admits `job` into prefill slot `slot`: matches its prompt against the prefix cache,
@@ -10664,9 +10814,12 @@ impl Worker {
     ) -> Result<(), String> {
         let batch = decoding.len();
         let mut at = Instant::now();
+        // Set below once the target's forward pass ran (an error before it never retries).
+        self.last_prompt_step = 0;
         let Some(plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
+        let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
         self.clock.lap(host_time::Phase::Plan, &mut at);
         // A step of one prompt's chunk alone that the MTP head takes in right after (not left
         // for the next step, [`DeferredTakeIn`]): its rows stay on the device for the head's
@@ -10806,6 +10959,9 @@ impl Worker {
         self.clock.lap(host_time::Phase::Pack, &mut at);
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
+        // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
+        // error (a draft model's step in `finish_step`) fails the requests.
+        self.last_prompt_step = auto_recover::retry_step(prompt_step, out.is_err());
         self.settle_captures(asked, out.is_ok());
         let out = out?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
@@ -11199,6 +11355,11 @@ impl Worker {
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
         }
+        // `--auto-recover-memory` (#1397): after a prompt step ran out of GPU memory, smaller
+        // ones until the engine idles (no cap otherwise: the plan is as before).
+        let oom_cap = self.auto_recover.as_ref().map_or(0, |a| a.cap());
+        let chunk = auto_recover::capped(chunk, oom_cap);
+        budget = auto_recover::capped(budget, oom_cap);
         // Prompts always make some progress, even under a full decode batch.
         if budget == 0 && !prefilling.is_empty() {
             budget = KV_BLOCK;

@@ -11,7 +11,8 @@
 //!   activations as they are; one warp per row converts the codes to F32 (exact) and sums the
 //!   products in F32, then times the row's scale. From 4 tokens (verify steps) a warp takes 2
 //!   or 4 rows, so each activation load serves them all ([`gemv_rows`], #1394), with the same
-//!   sums.
+//!   sums; from 4 tokens the CTA stages the activations in shared memory, so its warps stop
+//!   re-reading them from L2 ([`gemv_pick`], #1394).
 //! - more tokens (prompt steps, wide verify steps) on GPUs with int8 tensor cores (sm_80+): W8A8
 //!   as Basalt runs its prompt steps. [`quantize`] gives every token its own scale
 //!   `s = amax / 127` and codes `rint(x · (127 / amax))` clamped to ±127 (once per activation
@@ -562,6 +563,53 @@ pub fn gemv_rows(n: i64, forced: u8) -> i64 {
     }
 }
 
+/// Tokens from which the GEMV stages the activations in shared memory ([`gemv_pick`], #1394):
+/// at 8 tokens and k 4,096 a token's activations (128 KiB for all 8) no longer stay in L1, so
+/// every warp re-read them from L2. On a GB10 (Basalt's pack of Qwen4-35B-A3B, 8-row verify
+/// steps) the int8 projections took 7.4 ms a step against 5.7 ms at one token.
+const GEMV_SX_TOKENS: i64 = 4;
+
+/// Warps a CTA of the shared-memory GEMV (`SX_WARPS` in src/cuda/i8_mm.cu).
+pub const GEMV_SX_WARPS: i64 = 8;
+
+/// [`force_gemv_rows`]' flag for the shared-memory GEMV (with 1, 2 or 4 rows a warp).
+pub const GEMV_SX: u8 = 0x10;
+
+/// Weight bytes a warp of the shared-memory GEMV reads (rows a warp x k) up to which it takes 4
+/// rows a warp from [`GEMV_SX_R4_TOKENS`] tokens, else 2 ([`gemv_pick`]).
+const GEMV_SX_R4_BYTES: i64 = 8192;
+
+/// Tokens from which the shared-memory GEMV takes 4 rows a warp ([`gemv_pick`]).
+const GEMV_SX_R4_TOKENS: i64 = 6;
+
+/// The GEMV of `n` tokens over `k` inputs: whether it stages the activations in shared memory,
+/// and its rows a warp. Below [`GEMV_SX_TOKENS`] (or `forced` 1, 2 or 4) the plain GEMV at
+/// [`gemv_rows`]; from there the shared-memory one, with 4 rows a warp from
+/// [`GEMV_SX_R4_TOKENS`] tokens where a warp's rows stay within [`GEMV_SX_R4_BYTES`], else 2.
+/// `forced` [`GEMV_SX`] | r picks that one. Every choice gives the same bits.
+///
+/// Measured on a GB10 (`legion i8-mm-bench --gemv`, Qwen4-35B-A3B's projections, µs at 8 tokens,
+/// plain 4 rows a warp -> shared memory): 12,288 x 2,048 119.0 -> 115.8, 9,216 x 2,048 93.3 ->
+/// 89.5, 2,048 x 4,096 50.4 -> 42.9 (2 rows a warp; 4: 44.2), 2,048 x 512 10.5 -> 8.9, 1,024 x
+/// 2,048 12.7 -> 10.8; at 4 tokens 2 rows a warp is within 1% of the best everywhere.
+pub fn gemv_pick(n: i64, k: i64, forced: u8) -> (bool, i64) {
+    if n < 2 {
+        return (false, 1);
+    }
+    match forced {
+        1 | 2 | 4 => return (false, i64::from(forced)),
+        f if f & GEMV_SX != 0 && matches!(f & !GEMV_SX, 1 | 2 | 4) => {
+            return (true, i64::from(f & !GEMV_SX));
+        }
+        _ => {}
+    }
+    if n < GEMV_SX_TOKENS {
+        return (false, gemv_rows(n, forced));
+    }
+    let r4 = n >= GEMV_SX_R4_TOKENS && 4 * k <= GEMV_SX_R4_BYTES;
+    (true, if r4 { 4 } else { 2 })
+}
+
 /// Most tokens the register-fed W8A8 GEMM takes ([`few_route`], #1394): verify steps of 9-16
 /// rows on a Basalt pack.
 pub const FEW_MAX_N: i64 = 32;
@@ -801,8 +849,8 @@ mod cuda {
     use std::sync::atomic::{AtomicI8, Ordering};
 
     use super::{
-        FEW_ROWS, GEMV_MAX_N, Gemm, K_ALIGN, MODE_Q, few_route, forced_few, forced_gemm,
-        forced_gemv_rows, gemv_rows, layout, tma_route,
+        FEW_ROWS, GEMV_MAX_N, GEMV_SX_WARPS, Gemm, K_ALIGN, MODE_Q, few_route, forced_few,
+        forced_gemm, forced_gemv_rows, gemv_pick, layout, tma_route,
     };
     use crate::ggml::ffi;
     use crate::model::wgmma_gemm::launch::{TensorMap, map_2d};
@@ -836,7 +884,9 @@ mod cuda {
     /// Indices into `legion_i8_mm_kernels`: the quantization, the GEMV for 1 token (+ n - 1 for
     /// n tokens), the skinny GEMMs for 16 / 32 / 64 tokens a CTA, the 128 x 128 and 256 x 128
     /// GEMMs, then the GEMV for 2 tokens (+ n - 2 for n) with 2 and with 4 rows a warp, then the
-    /// register-fed GEMM for 2 and 4 token tiles with 1, 2 and 4 warps a tile.
+    /// register-fed GEMM for 2 and 4 token tiles with 1, 2 and 4 warps a tile, then the GEMV
+    /// with the activations in shared memory for 2 tokens (+ n - 2 for n) at 1, 2 and 4 rows a
+    /// warp.
     /// `legion_i8_mm_smem` holds the GEMMs' shared memory from `K_SKINNY` on.
     const K_QUANT: usize = 0;
     const K_GEMV: usize = 1;
@@ -848,7 +898,8 @@ mod cuda {
     const K_GEMV_R2: usize = 16;
     const K_GEMV_R4: usize = 23;
     const K_FEW: usize = 30;
-    const KERNELS: usize = 36;
+    const K_GEMV_SX: usize = 36;
+    const KERNELS: usize = 57;
 
     /// The 256-row tile where its tiles make at least this many waves of one CTA per SM (as
     /// the FP8 GEMM picks, src/cuda/fp8_mm.cu `GEMM8_WIDE_WAVES`), else the 128-row tile.
@@ -1283,13 +1334,26 @@ mod cuda {
                     n: c,
                     ..p
                 };
-                let r = gemv_rows(c, forced_gemv_rows());
-                let i = match r {
-                    1 => K_GEMV + c as usize - 1,
-                    2 => K_GEMV_R2 + c as usize - 2,
-                    _ => K_GEMV_R4 + c as usize - 2,
-                };
-                launch(i, (blocks(rows, 4 * r)?, 1), 128, part, 0, stream)?;
+                let (sx, r) = gemv_pick(c, p.k, forced_gemv_rows());
+                if sx {
+                    let i = K_GEMV_SX + 7 * r.trailing_zeros() as usize + c as usize - 2;
+                    let block = 32 * GEMV_SX_WARPS as u32;
+                    launch(
+                        i,
+                        (blocks(rows, GEMV_SX_WARPS * r)?, 1),
+                        block,
+                        part,
+                        0,
+                        stream,
+                    )?;
+                } else {
+                    let i = match r {
+                        1 => K_GEMV + c as usize - 1,
+                        2 => K_GEMV_R2 + c as usize - 2,
+                        _ => K_GEMV_R4 + c as usize - 2,
+                    };
+                    launch(i, (blocks(rows, 4 * r)?, 1), 128, part, 0, stream)?;
+                }
                 t0 += c;
             }
             return Ok(());

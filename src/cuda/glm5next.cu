@@ -843,6 +843,175 @@ __global__ void __launch_bounds__(W * 32, 1) linear_mv_bf16p(const Lin p) {
 #endif
 }
 
+// ---- BF16 decode GEMV on sm_70 with x in K chunks (#1405) ----
+// Where x is too large for linear_mv_bf16p's one copy (rows of 8192 values at 3+ tokens, 16384 at
+// 2+, 4096 at 5+) linear_mv_bf16x copied each step's x for every 4 rows and met a block barrier
+// each step (~440 GB/s at 4 tokens, ~250 at 8 on a V100). Here a block of W warps takes tiles of
+// W * R rows (R a warp); for each step (1024 values) the block copies that step's x for all
+// tokens into one of two shared buffers (the next step's while this one is summed, one barrier a
+// step), and each warp brings its R rows' weights for the step (as linear_mv_bf16p: contiguous
+// loads a step ahead, through the warp's 2 KB of shared memory to the summing lane), then reads
+// each token's x once for all R rows. A lane's sums are linear_mv's for each row and token (its
+// blocks in order, a block's two halves in turn, the same 16-FMA chains), kept in registers
+// across the steps: the same bits as linear_mv_bf16 / linear_mv_bf16x / linear_mv_bf16p.
+
+// Half h's 16-FMA chain of a block (two uint4s of BF16 pairs) on x (16 floats), added to acc:
+// bf16_xhalf's arithmetic with x already in registers.
+__device__ __forceinline__ void bf16_khalf(uint4 u0, uint4 u1, const float (&x)[16], float & acc) {
+    float v[16];
+    const uint32_t w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        v[2 * j] = bf16f((uint16_t) (w[j] & 0xFFFF));
+        v[2 * j + 1] = bf16f((uint16_t) (w[j] >> 16));
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        s += v[j] * x[j];
+    }
+    acc += s;
+}
+
+template <int N, int R, int W>
+__global__ void __launch_bounds__(W * 32, 1) linear_mv_bf16k(const Lin p) {
+    pdl_wait();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    extern __shared__ uint4 bf16k_sm[];
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int64_t nb = p.k / 32, nq = nb * 4, i = blockIdx.y;
+    const int steps = (int) ((nb + 31) / 32);
+    const int nt = p.n < N ? (int) p.n : N;
+    uint4 * s = bf16k_sm + warp * 128;
+    float4 * sx = (float4 *) (bf16k_sm + W * 128);
+    const int64_t tiles = (p.m + W * R - 1) / (W * R);
+    const char * wb = p.w + i * p.w_nb2;
+    const char * xb = p.x + i * p.x_nbi;
+    // step g's x (all tokens) into buffer bi: float4 f of token t at t * 256 + bf16_xsw(f)
+    auto xcopy = [&](int g, int bi) {
+        float4 * d = sx + bi * nt * 256;
+        for (int c = tid; c < nt * 256; c += W * 32) {
+            const int t = c / 256, f = c % 256;
+            if ((int64_t) g * 32 + f / 8 < nb) {
+                d[t * 256 + bf16_xsw(f)] = __ldg((const float4 *) (xb + (int64_t) t * p.x_nbt) + (int64_t) g * 256 + f);
+            }
+        }
+    };
+    // the load cursor: tile lt, step lg (all R rows of the warp)
+    int64_t lt = blockIdx.x;
+    int lg = 0;
+    uint4 pre[R][4];
+    auto load = [&]() {
+        if (lt < tiles) {
+#pragma unroll
+            for (int j = 0; j < R; j++) {
+                const int64_t r = lt * (W * R) + warp * R + j;
+                if (r < p.m) {
+                    const uint4 * row = (const uint4 *) (wb + r * p.w_nb1);
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        const int64_t q = (int64_t) lg * 128 + 32 * e + lane;
+                        if (q < nq) {
+                            pre[j][e] = __ldcs(row + q);
+                        }
+                    }
+                }
+            }
+        }
+        if (++lg == steps) {
+            lg = 0;
+            lt += gridDim.x;
+        }
+    };
+#pragma unroll
+    for (int j = 0; j < R; j++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            pre[j][e] = make_uint4(0, 0, 0, 0);
+        }
+    }
+    load();
+    if ((int64_t) blockIdx.x < tiles) {
+        xcopy(0, 0);
+    }
+    __syncthreads();
+    int buf = 0;
+    for (int64_t ct = blockIdx.x; ct < tiles; ct += gridDim.x) {
+        float acc[R][N];
+#pragma unroll
+        for (int j = 0; j < R; j++) {
+#pragma unroll
+            for (int t = 0; t < N; t++) {
+                acc[j][t] = 0.0f;
+            }
+        }
+        for (int g = 0; g < steps; g++) {
+            // the next step's x (this tile's next step, or the next tile's first)
+            if (g + 1 < steps) {
+                xcopy(g + 1, buf ^ 1);
+            } else if (ct + gridDim.x < tiles) {
+                xcopy(0, buf ^ 1);
+            }
+            const bool on = (int64_t) g * 32 + lane < nb;
+            // each row's step to its summing lanes through s, one row at a time
+            uint4 w[R][4];
+#pragma unroll
+            for (int j = 0; j < R; j++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int ql = 32 * e + lane;
+                    if ((int64_t) g * 128 + ql < nq) {
+                        s[bf16_sw(ql)] = pre[j][e];
+                    }
+                }
+                __syncwarp();
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    w[j][c] = on ? s[bf16_sw(4 * lane + c)] : make_uint4(0, 0, 0, 0);
+                }
+                __syncwarp();
+            }
+            load();
+            if (on) {
+                const float4 * xg = sx + buf * nt * 256;
+#pragma unroll
+                for (int t = 0; t < N; t++) {
+                    if (t < nt) {
+#pragma unroll
+                        for (int h = 0; h < 2; h++) {
+                            float x[16];
+#pragma unroll
+                            for (int q = 0; q < 4; q++) {
+                                const float4 f = xg[t * 256 + bf16_xsw(lane * 8 + 4 * h + q)];
+                                x[4 * q] = f.x;
+                                x[4 * q + 1] = f.y;
+                                x[4 * q + 2] = f.z;
+                                x[4 * q + 3] = f.w;
+                            }
+#pragma unroll
+                            for (int j = 0; j < R; j++) {
+                                bf16_khalf(w[j][2 * h], w[j][2 * h + 1], x, acc[j][t]);
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            buf ^= 1;
+        }
+#pragma unroll
+        for (int j = 0; j < R; j++) {
+            const int64_t r = ct * (W * R) + warp * R + j;
+            if (r < p.m) {
+                bf16_store<N>(p, r, i, lane, acc[j]);
+            }
+        }
+    }
+#else
+    __trap();  // sm_70+ only
+#endif
+}
+
 int lin_sms();
 int lin_xs_limit();
 
@@ -879,40 +1048,59 @@ template <int U, int W> int launch_bf16p(const Lin & p, cudaStream_t st) {
     return launch_bf16p_n<8, U, W>(p, st);
 }
 
-// linear_mv_bf16p for p's 1-8 tokens where its x fits (sm_70, one matrix of 1024+-value rows),
-// as `legion lin-bench --gemv` on a V100 picked it: 8 warps a block at 1-2 tokens, 16 at 3+
-// (or 8 if 16 don't fit). 5-8 tokens whose x is too large for one block (rows of 4096 values:
-// the output head, KDA's qkv) run as two launches, tokens 0-3 and the rest: each token's sums
-// are its own, so the same bits, and two passes over the weights at ~800 GB/s still beat
-// linear_mv_bf16x's one at ~270 (the head: 4.62 -> ~3.2 ms at 8 tokens), from 2048 rows on.
-// -1 if it doesn't take p (the caller's kernels do), else launch_bf16p_n's result.
+// linear_mv_bf16k's shared memory for p (W warps), in bytes: a step's x for all tokens, twice.
+inline int64_t bf16k_bytes(const Lin & p, int w) { return (int64_t) w * 2048 + 2 * p.n * 4096; }
+
+// Launches linear_mv_bf16k<N, R, W> on p (2-8 tokens): blocks that fill the SMs once (fewer for
+// few rows). 1 if the device refused the shared memory.
+template <int N, int R, int W> int launch_bf16k_n(const Lin & p, cudaStream_t st) {
+    auto k = &linear_mv_bf16k<N, R, W>;
+    const int smem = (int) bf16k_bytes(p, W);
+    // the device's limit, not this launch's size (a graph exec keeps the limit it was made with)
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, lin_xs_limit()) != cudaSuccess) {
+        return 1;
+    }
+    int occ = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k, W * 32, smem) != cudaSuccess || occ < 1) {
+        occ = 1;
+    }
+    const int64_t want = (p.m + W * R - 1) / (W * R), fill = (int64_t) lin_sms() * occ;
+    const dim3 grid((unsigned) (want < fill ? want : fill), (unsigned) p.h);
+    launch_pdl(k, grid, W * 32, smem, st, p);
+    return 0;
+}
+
+template <int R, int W> int launch_bf16k(const Lin & p, cudaStream_t st) {
+    if (p.n == 2) {
+        return launch_bf16k_n<2, R, W>(p, st);
+    } else if (p.n <= 4) {
+        return launch_bf16k_n<4, R, W>(p, st);
+    }
+    return launch_bf16k_n<8, R, W>(p, st);
+}
+
+// The sm_70 BF16 GEMV for p's 1-8 tokens (one matrix of 1024+-value rows), as `legion lin-bench
+// --gemv` on a V100 picked it: linear_mv_bf16p where its x fits a block, 8 warps a block at 1-2
+// tokens, 16 at 3+ (or 8 if 16 don't fit); else linear_mv_bf16k at 2-8 tokens, 4 rows a warp, 8
+// warps a block (4 rows a warp beat 2 everywhere, 8 warps beat 4 and 16: the sums take ~240
+// registers), from 1536 rows (48 tiles; 1024 rows of 4096 at 8 tokens ran 10% slower than on
+// linear_mv_bf16x). That replaced linear_mv_bf16x (rows of 8192 values at 3+ tokens, 16384 at
+// 2+: 0.153 -> 0.108 ms for 4096 rows of 8192 at 4 tokens, 0.33 -> 0.21 for 4096 of 16384) and
+// two linear_mv_bf16p launches of up to 4 tokens each (rows of 4096 at 6-8 tokens: KDA's qkv,
+// the output head ~3.2 -> 2.6-3.0 ms at 8). The same bits.
+// -1 if it doesn't take p (the caller's kernels do), else the launch's result.
 int launch_bf16p_v70(const Lin & p, cudaStream_t st) {
     if (p.h != 1 || p.k < 1024 || p.n < 1 || p.n > 8) {
         return -1;
     }
     const int64_t lim = lin_xs_limit();
+    if (bf16p_bytes(p, 8) > lim) {
+        return p.n >= 2 && p.m >= 1536 && bf16k_bytes(p, 8) <= lim ? launch_bf16k<4, 8>(p, st) : -1;
+    }
     if (p.n <= 2) {
-        return bf16p_bytes(p, 8) <= lim ? launch_bf16p<2, 8>(p, st) : -1;
-    }
-    if (bf16p_bytes(p, 16) <= lim) {
-        return launch_bf16p<2, 16>(p, st);
-    }
-    if (bf16p_bytes(p, 8) <= lim) {
         return launch_bf16p<2, 8>(p, st);
     }
-    Lin lo = p;
-    lo.n = 4;
-    if (p.n <= 4 || p.m < 2048 || bf16p_bytes(lo, 16) > lim) {
-        return -1;
-    }
-    Lin hi = p;
-    hi.n = p.n - 4;
-    hi.x = p.x + 4 * p.x_nbt;
-    hi.dst = p.dst + 4 * p.m;
-    if (launch_bf16p<2, 16>(lo, st) != 0) {
-        return 1;
-    }
-    return bf16p_bytes(hi, 16) <= lim ? launch_bf16p<2, 16>(hi, st) : launch_bf16p<2, 8>(hi, st);
+    return bf16p_bytes(p, 16) <= lim ? launch_bf16p<2, 16>(p, st) : launch_bf16p<2, 8>(p, st);
 }
 
 // Blocks of a row a lane of linear_mv_f32 loads before it sums them (32 float4s).
@@ -2611,7 +2799,8 @@ int launch_linear(const A & a, cudaStream_t st) {
         // Rows of 128, 256 or 512 values at 5-8 tokens (#1382 r4, DFlash verify steps):
         // linear_mv_bf16_short, several rows a warp.
         const int lpr = p.k == 128 ? 4 : p.k == 256 ? 8 : p.k == 512 ? 16 : 0;
-        // On a V100 (sm_70, #1405) the default (2) takes linear_mv_bf16p where x fits a block: the same bits.
+        // On a V100 (sm_70, #1405) the default (2) takes linear_mv_bf16p where x fits a block, else
+        // linear_mv_bf16k (x a step at a time) at 2-8 tokens: the same bits.
         const int v70 = a.params[6] >= 2 && dev_sm70() ? launch_bf16p_v70(p, st) : -1;
         if (v70 >= 0) {
             return v70;

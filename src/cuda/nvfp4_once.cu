@@ -55,6 +55,7 @@
 #include "ggml-cuda/unary.cuh"
 #include "nvfp4_plan.cuh"
 
+#include <cuda.h>
 #include <cstdint>
 
 extern "C" {
@@ -79,6 +80,8 @@ struct legion_nvfp4_once {
     const void *    wg;       // MATS 2: the gate matmul's weights, w's strides
     const float *   s_w;      // F32 [n_expert]: w's per-expert scale, or null
     const float *   s_g;      // F32 [n_expert]: wg's per-expert scale, or null
+    int32_t         ring_rows;   // `mvr`: rows of a work item (divides rows)
+    int32_t         ring_slots;  // `mvr`: item slots of the ring (at most RING_SLOTS)
 };
 
 // The device address of this device's routing plan (nvfp4_plan.cuh), for the router top-k
@@ -87,6 +90,8 @@ int legion_nvfp4_once_plan(void ** ptr);
 }
 
 namespace {
+
+#include "sm90/tma.cuh"
 
 constexpr int QUANTIZE_THREADS = 256;  // ggml's CUDA_QUANTIZE_BLOCK_SIZE
 
@@ -815,6 +820,266 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, min_ctas(MATS * RPW * KS)) mv1
     pdl_launch_dependents();
 }
 
+// The ring kernel (#1394): ggml's mul_mat_vec_q_moe<GGML_TYPE_NVFP4> sums, each routed expert's
+// rows streamed once into shared memory by the TMA unit. The other kernels above load the
+// weights into registers, a few K steps a warp, which keeps too few bytes in flight to reach
+// the memory's speed at a verify step's ~30 distinct experts a layer (ggml's MMVQ reads them at
+// ~78% of a plain streaming read on a GB10, those kernels no faster). Here:
+//
+// - Work items are (distinct expert d of the plan, region of R rows), item i = d * (rows / R) +
+//   region, CTA b taking items b, b + G, ... (G CTAs: one wave), so the CTAs stream neighbouring
+//   regions of one expert at a time. A region's rows are contiguous in the stack, so an item is
+//   one bulk copy a matmul (cp.async.bulk, completing on its slot's mbarrier) into a ring of
+//   p.ring_slots item slots: a producer warp keeps every free slot loading while RING_WARPS
+//   consumer warps compute the oldest full one, then release it (an mbarrier of RING_WARPS
+//   arrivals the producer waits on before refilling the slot).
+// - The consumers split the item's outputs (pair u of the expert, row i), u-major, into
+//   RING_WARPS nearly equal runs. A warp computes an output exactly as ggml's warp of that pair
+//   does: lane l takes blocks l / 2, l / 2 + 16, ... and half 4 * (l % 2) of each, adds
+//   vec_dot_nvfp4_q8_1 of each in K order to its partial sum (from 0), then warp_reduce_sum,
+//   the same expressions as `mv` above, so the same bits. The pair's Q8_1 blocks of the lane
+//   stay in registers across the run's rows (reloaded only where the run moves to the next
+//   pair); the first are loaded before the slot is waited for.
+// - HALF (rows of at most 8 blocks: one K step that ggml's lanes 16-31 take no part in): each
+//   half warp computes an output of its own (rows i and i + 1 of one pair). ggml's first
+//   reduction step (xor 16) adds those lanes' 0 to every busy lane's partial sum, which is
+//   never -0 (it starts at 0 and adds), so it leaves the value as it is; the 16-lane butterfly
+//   of the rest is ggml's.
+// - The epilogue is `mv`'s: times the expert's scale, and for MATS 2 (p.w the up, p.wg the gate
+//   matmul, both in the slot) ggml's silu(gate) * up.
+//
+// Needs sm_90+ (bulk copies, mbarrier transactions); elsewhere it is a trap, and the host takes
+// it only on compute capability 12.x.
+constexpr int RING_WARPS = 8;   // consumer warps; one more warp issues the copies
+constexpr int RING_SLOTS = 16;  // most item slots of a ring
+constexpr int RING_ITERS = 4;   // most K steps of 16 blocks a row (64 blocks, k <= 4096)
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void ring_g2s(void * dst, const void * src, uint32_t bytes, uint64_t * bar) {
+    asm volatile(
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n" ::"r"(
+            legion_tma::saddr(dst)),
+        "l"(src), "r"(bytes), "r"(legion_tma::saddr(bar))
+        : "memory");
+}
+#endif
+
+template <int MATS, bool HALF, int OCC>
+__global__ void __launch_bounds__((RING_WARPS + 1) * WARP_SIZE, OCC) mvr(const legion_nvfp4_once p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    using namespace legion_tma;
+    constexpr int qk  = QK_NVFP4;
+    constexpr int qi  = QI_NVFP4;
+    constexpr int vdr = VDR_NVFP4_Q8_1_MMVQ;
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+    static_assert(vdr == 4 && qi == 8 && blocks_per_iter == 16, "ggml's NVFP4 MMVQ layout");
+    constexpr int NIT = HALF ? 1 : RING_ITERS;
+
+    extern __shared__ __align__(16) uint8_t ring[];
+    __shared__ int s_e[MAX_PAIRS];
+    __shared__ int s_c[MAX_PAIRS];
+    __shared__ int s_off[MAX_PAIRS];
+    __shared__ int s_q[MAX_PAIRS];
+    __shared__ uint64_t full[RING_SLOTS];
+    __shared__ uint64_t empty[RING_SLOTS];
+
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid  = warp * warp_size + lane;
+    const int nthr = (RING_WARPS + 1) * warp_size;
+
+    const int R          = p.ring_rows;
+    const int ns         = p.ring_slots;
+    const int bpr        = p.k / qk;
+    const int row_bytes  = bpr * (int) sizeof(block_nvfp4);
+    const int mat_bytes  = R * row_bytes;
+    const int slot_bytes = MATS * mat_bytes;
+
+    if (tid == 0) {
+        for (int s = 0; s < ns; ++s) {
+            bar_init(full + s, 1);
+            bar_init(empty + s, RING_WARPS);
+        }
+        bar_init_fence();
+    }
+    pdl_wait();
+    const int n_dist = plan.n;
+    const int pairs  = p.n_used * p.n_tok;
+    for (int i = tid; i < n_dist; i += nthr) {
+        s_e[i]   = plan.e[i];
+        s_c[i]   = plan.c[i];
+        s_off[i] = plan.off[i];
+    }
+    for (int i = tid; i < pairs; i += nthr) {
+        s_q[i] = plan.q[i];
+    }
+    __syncthreads();
+
+    const int n_reg   = p.rows / R;
+    const int n_items = n_dist * n_reg;
+    const int G       = gridDim.x;
+    const int mine    = n_items > (int) blockIdx.x ? (n_items - 1 - (int) blockIdx.x) / G + 1 : 0;
+
+    if (warp == RING_WARPS) {
+        // The producer: item j into slot j % ns once its previous item there is released.
+        if (lane == 0) {
+            for (int j = 0; j < mine; ++j) {
+                const int s = j % ns;
+                if (j >= ns) {
+                    bar_wait(empty + s, (uint32_t) (j / ns - 1) & 1);
+                    // The consumers' generic reads of the slot before the async proxy's writes.
+                    fence_async_smem();
+                }
+                const int item = (int) blockIdx.x + j * G;
+                const int d    = item / n_reg;
+                const int reg  = item - d * n_reg;
+                const int64_t off = ((int64_t) s_e[d] * p.w_nb2 + (int64_t) reg * R * p.w_nb1) * sizeof(block_nvfp4);
+                bar_expect_tx(full + s, slot_bytes);
+                ring_g2s(ring + s * slot_bytes, (const uint8_t *) p.w + off, mat_bytes, full + s);
+                if constexpr (MATS == 2) {
+                    ring_g2s(ring + s * slot_bytes + mat_bytes, (const uint8_t *) p.wg + off, mat_bytes, full + s);
+                }
+            }
+        }
+        return;
+    }
+
+    // This lane's place in ggml's warp: block r + 16 it, half h (kqs = 4 h); with HALF, half
+    // warp hq of the two outputs.
+    const int hq  = HALF ? lane >> 4 : 0;
+    const int vl  = HALF ? lane & 15 : lane;
+    const int r   = vl >> 1;
+    const int kqs = vdr * (vl & 1);
+    const int RU  = HALF ? R / 2 : R;  // a pair's units: outputs (or HALF: output pairs)
+
+    int   yq[NIT][8];
+    float yd[NIT];
+    int   cur = -1;  // the pair whose Q8_1 blocks are in yq / yd
+    const auto load_y = [&](const int q) {
+        const int t  = q / p.n_used;
+        const int jx = p.n_x == 1 ? 0 : q % p.n_used;
+        const block_q8_1 * y = scratch_q8 + ((int64_t) t * p.n_x + jx) * (p.k / QK8_1);
+#pragma unroll
+        for (int it = 0; it < NIT; ++it) {
+            const int kbx = r + blocks_per_iter * it;
+            if (kbx < bpr) {
+                const block_q8_1 * bq8 = y + kbx * (qk/QK8_1) + (kqs >> 2);
+                yd[it] = __low2float(bq8->ds);
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    yq[it][l] = get_int_b4(bq8->qs, l);
+                }
+            }
+        }
+    };
+
+    for (int j = 0; j < mine; ++j) {
+        const int s    = j % ns;
+        const int item = (int) blockIdx.x + j * G;
+        const int d    = item / n_reg;
+        const int reg  = item - d * n_reg;
+        const int e    = s_e[d];
+        const int c    = s_c[d];
+        const int off  = s_off[d];
+        const int U    = c * RU;
+        const int x0   = warp * U / RING_WARPS;
+        const int x1   = (warp + 1) * U / RING_WARPS;
+        if (x0 < x1 && s_q[off + x0 / RU] != cur) {
+            cur = s_q[off + x0 / RU];
+            load_y(cur);
+        }
+        bar_wait(full + s, (uint32_t) (j / ns) & 1);
+        const uint8_t * slot = ring + s * slot_bytes;
+
+        for (int x = x0; x < x1; ++x) {
+            const int u = x / RU;
+            if (s_q[off + u] != cur) {
+                cur = s_q[off + u];
+                load_y(cur);
+            }
+            const int i = HALF ? 2 * (x - u * RU) + hq : x - u * RU;
+
+            float tmp[MATS];
+#pragma unroll
+            for (int m = 0; m < MATS; ++m) {
+                tmp[m] = 0.0f;
+            }
+#pragma unroll
+            for (int it = 0; it < NIT; ++it) {
+                const int kbx = r + blocks_per_iter * it;
+                if (kbx >= bpr) {
+                    continue;
+                }
+#pragma unroll
+                for (int m = 0; m < MATS; ++m) {
+                    const uint8_t * b = slot + m * mat_bytes + i * row_bytes + kbx * (int) sizeof(block_nvfp4);
+                    const uint32_t wd = *(const uint32_t *) b;
+                    int wq[4];
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        wq[l] = *(const int *) (b + 4 + 4 * (kqs + l));
+                    }
+                    // vec_dot_nvfp4_q8_1: sub-step s takes iqs kqs + 2 s and kqs + 2 s + 1, scale
+                    // kqs / 2 + s, and Q8_1 ints 4 s .. 4 s + 3 of the lane's block.
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int s2 = 0; s2 < 2; ++s2) {
+                        const int2 v0 = get_int_from_table_16(wq[2*s2 + 0], kvalues_mxfp4);
+                        const int2 v1 = get_int_from_table_16(wq[2*s2 + 1], kvalues_mxfp4);
+                        const int is = (kqs >> 1) + s2;
+                        const float dw = ggml_cuda_ue4m3_to_fp32((uint8_t) (wd >> (8 * is)));
+                        const int i8 = 4 * s2;
+                        int sumi = ggml_cuda_dp4a(v0.x, yq[it][i8 + 0], 0);
+                        sumi = ggml_cuda_dp4a(v0.y, yq[it][i8 + 2], sumi);
+                        sumi = ggml_cuda_dp4a(v1.x, yq[it][i8 + 1], sumi);
+                        sumi = ggml_cuda_dp4a(v1.y, yq[it][i8 + 3], sumi);
+
+                        const float dd = dw * yd[it];
+                        sum += dd * float(sumi);
+                    }
+                    tmp[m] += sum;
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MATS; ++m) {
+                if constexpr (HALF) {
+#pragma unroll
+                    for (int o = 8; o > 0; o >>= 1) {
+                        tmp[m] += __shfl_xor_sync(0xffffffff, tmp[m], o, warp_size);
+                    }
+                } else {
+                    tmp[m] = warp_reduce_sum<warp_size>(tmp[m]);
+                }
+            }
+            if (vl == 0) {
+                const int q = s_q[off + u];
+                float result = tmp[0];
+                if (p.s_w) {
+                    result *= p.s_w[e];
+                }
+                if constexpr (MATS == 2) {
+                    float gate_value = tmp[1];
+                    if (p.s_g) {
+                        gate_value *= p.s_g[e];
+                    }
+                    result = ggml_cuda_op_silu_single(gate_value) * result;
+                }
+                p.dst[(int64_t) (q / p.n_used) * p.dst_nb2 + (int64_t) (q % p.n_used) * p.dst_nb1 + reg * R + i] = result;
+            }
+        }
+        // This warp is done with the slot.
+        __syncwarp();
+        if (lane == 0) {
+            bar_arrive(empty + s);
+        }
+    }
+    pdl_launch_dependents();
+#else
+    __trap();
+#endif
+}
+
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), in the order of
@@ -869,7 +1134,17 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, min_ctas(MATS * RPW * KS)) mv1
     LEGION_NVFP4_ONCE_ONE_RPW(MATS, 2),                                \
     LEGION_NVFP4_ONCE_ONE_RPW(MATS, 4)
 
-extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 2 * 2 + 2 * 3 * 3 + 2 * 3 * 5] = {
+// Then the ring matvecs (`mvr`): for the matmul and the SwiGLU pair, whole and half warps an
+// output, at 1, 2 and 3 CTAs an SM.
+#define LEGION_NVFP4_ONCE_RING_OCC(MATS, HALF)                         \
+    reinterpret_cast<const void *>(&mvr<MATS, HALF, 1>),               \
+    reinterpret_cast<const void *>(&mvr<MATS, HALF, 2>),               \
+    reinterpret_cast<const void *>(&mvr<MATS, HALF, 3>)
+#define LEGION_NVFP4_ONCE_RING(MATS)                                   \
+    LEGION_NVFP4_ONCE_RING_OCC(MATS, false),                           \
+    LEGION_NVFP4_ONCE_RING_OCC(MATS, true)
+
+extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 2 * 2 + 2 * 3 * 3 + 2 * 3 * 5 + 2 * 6] = {
     reinterpret_cast<const void *>(&quantize),
     LEGION_NVFP4_ONCE_TILE(1),
     LEGION_NVFP4_ONCE_TILE(2),
@@ -881,6 +1156,8 @@ extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 
     LEGION_NVFP4_ONCE_HYBRID(2),
     LEGION_NVFP4_ONCE_ONE(1),
     LEGION_NVFP4_ONCE_ONE(2),
+    LEGION_NVFP4_ONCE_RING(1),
+    LEGION_NVFP4_ONCE_RING(2),
 };
 
 int legion_nvfp4_once_plan(void ** ptr) {

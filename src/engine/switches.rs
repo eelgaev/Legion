@@ -427,6 +427,9 @@ pub struct Switches {
     /// NVFP4 expert matmuls of 2-8 tokens reading each routed expert once, with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_once`]).
     pub nvfp4_once: Option<bool>,
+    /// The down projections of 2-8-token steps on that op without it (#1394,
+    /// [`crate::model::core::set_nvfp4_once_down`]).
+    pub nvfp4_once_down: Option<bool>,
     /// NVFP4 expert matmuls of one token on Legion's kernels with ggml's MMVQ bits for every
     /// row length (`true`) or none (`false`); unset: the rows that fill the kernel's warps
     /// (#1241, [`crate::model::core::set_nvfp4_mv1`]).
@@ -993,6 +996,7 @@ impl Switches {
         set(self.mmq_ids, core::set_mmq_ids);
         set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
+        set(self.nvfp4_once_down, core::set_nvfp4_once_down);
         set(self.nvfp4_mv1, core::set_nvfp4_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
         set(self.q8_mmq, crate::model::q8_mmq::set_q8_mmq);
