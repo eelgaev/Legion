@@ -124,8 +124,9 @@ Against the same commands as shipped: 1 user +62% without drafting, prefill +44-
 
 ### Prefill against vLLM
 
-The fastest prompt command on this checkpoint keeps its BF16 dense weights (every flag after `--prefix-cache-states
-0` is opt-in and moves the output):
+The fastest prompt command on this checkpoint keeps its BF16 dense weights. Every flag after `--prefix-cache-states
+0` is opt-in. `--ngram-ram all` (the same rows, held in RAM), `--nvfp4-a4-expert-stationary` and
+`--nvfp4-a4-gateup-stationary` (the same sums in the same order) keep the output; the others move it:
 
 ```sh
 legion serve \
