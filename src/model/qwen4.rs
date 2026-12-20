@@ -2472,16 +2472,18 @@ impl Model {
 
     /// Whether a prompt's first step never waits on reads of its n-gram rows (#1375,
     /// [`crate::engine::lm::grid::first_cell_kept`]): no per-layer n-gram table, or a store
-    /// that holds the whole table locked in RAM (`--ngram-ram all`, the ram tier). Not the
-    /// SSD's direct reads, the page cache (mmap) or the weights' host copy, whose first reads
-    /// can come from the disk.
+    /// that holds the whole table locked in RAM (`--ngram-ram all`, the ram tier, its `mlock`
+    /// done). Not the SSD's direct reads, the page cache (mmap), the weights' host copy or a
+    /// ram tier whose lock failed (its pages may be reclaimed), whose reads can come from the
+    /// disk.
     pub(crate) fn ple_rows_resident(&self) -> bool {
         if params(&self.hp).and_then(|p| p.ple.as_ref()).is_none() {
             return true;
         }
-        self.ngram
-            .as_ref()
-            .is_some_and(|s| s.choice().io == crate::residency::lookup_table::TableIo::Ram)
+        self.ngram.as_ref().is_some_and(|s| {
+            let choice = s.choice();
+            choice.io == crate::residency::lookup_table::TableIo::Ram && choice.locked
+        })
     }
 
     /// Fills so far that wrote rows gathered ahead ([`Self::gather_ple_ahead`]).

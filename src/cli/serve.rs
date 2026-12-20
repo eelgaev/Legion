@@ -2606,6 +2606,7 @@ pub async fn run(
                     && e.prompt_step_grid == 0,
                 // The loader sets it with the big steps' default.
                 prompt_first_cell: 0,
+                prompt_shared_cell: 0,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,

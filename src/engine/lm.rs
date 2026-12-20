@@ -1925,8 +1925,14 @@ pub struct LmConfig {
     /// ([`grid::big_steps_default`], #1375).
     pub prompt_steps_auto: bool,
     /// A prompt's first chunk takes at most this many tokens ([`grid::first_take`]; 0: no
-    /// cap). Set by [`grid::big_steps_default`]: one grid cell.
+    /// cap). Set by [`grid::big_steps_default`]: one grid cell; 0 where the n-gram rows are
+    /// resident ([`grid::first_cell_kept`]).
     pub prompt_first_cell: usize,
+    /// A step shared with decoding rows or other prompts takes at most this many tokens
+    /// ([`grid::shared_step_cap`]; 0: no cap). Set by [`grid::big_steps_default`]: one grid
+    /// cell, kept when [`Self::prompt_first_cell`] is lifted, so shared steps cut prompts where
+    /// the default steps do.
+    pub prompt_shared_cell: usize,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -2412,6 +2418,7 @@ impl LmConfig {
             prompt_fold_min: PROMPT_FOLD_MIN,
             prompt_steps_auto: false,
             prompt_first_cell: 0,
+            prompt_shared_cell: 0,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
@@ -5455,6 +5462,7 @@ impl LmEngine {
             cfg.prefill_chunk = grid::BIG_STEP;
             cfg.prompt_grid = MAX_BATCH_TOKENS_INTEGRATED;
             cfg.prompt_first_cell = MAX_BATCH_TOKENS_INTEGRATED;
+            cfg.prompt_shared_cell = MAX_BATCH_TOKENS_INTEGRATED;
             crate::model::core::set_router_cell(cfg.prompt_grid);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
@@ -6630,6 +6638,7 @@ impl LmEngine {
             cfg.prefill_chunk = chunk;
             cfg.prompt_grid = 0;
             cfg.prompt_first_cell = 0;
+            cfg.prompt_shared_cell = 0;
             crate::model::core::set_router_cell(0);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
@@ -8199,14 +8208,16 @@ impl LmEngine {
             auto_recover::AutoRecover::new(idle, smaller_steps)
         });
         // The first-cell cap is for n-gram rows read from the SSD; with the rows resident a
-        // prompt's first chunk takes a whole step, on the same grid cuts (#1375).
+        // prompt's first chunk takes a whole step, on the same grid cuts (#1375). Shared steps
+        // keep their one-cell limit (`prompt_shared_cell`).
         let first_cell =
             grid::first_cell_kept(cfg.prompt_first_cell, exec.model().ple_rows_resident());
         if first_cell != cfg.prompt_first_cell {
             tracing::info!(
                 first_cell = cfg.prompt_first_cell,
                 "prompt steps: the n-gram rows are resident, a prompt's first chunk takes a \
-                 whole step (the same cuts on the grid, the same output)"
+                 whole step (the same cuts on the grid, the same output; shared steps stay \
+                 one cell)"
             );
             cfg.prompt_first_cell = first_cell;
         }
@@ -8293,6 +8304,7 @@ impl LmEngine {
             prompt_grid: cfg.prompt_grid,
             prompt_grid_fold,
             prompt_first_cell: cfg.prompt_first_cell,
+            prompt_shared_cell: cfg.prompt_shared_cell,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
@@ -8793,6 +8805,8 @@ struct Worker {
     prompt_grid_fold: usize,
     /// [`LmConfig::prompt_first_cell`].
     prompt_first_cell: usize,
+    /// [`LmConfig::prompt_shared_cell`].
+    prompt_shared_cell: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -10899,7 +10913,7 @@ impl Worker {
         // ([`grid::shared_step_cap`]).
         let next_chunk = grid::shared_step_cap(
             self.max_batch_tokens.min(self.prefill_chunk),
-            self.prompt_first_cell,
+            self.prompt_shared_cell,
             !(decoding.is_empty() && prefilling.len() == 1),
         );
         for &(i, len) in &plan.chunks {
@@ -11315,7 +11329,7 @@ impl Worker {
         // decoding rows or other prompts keeps the default step's size (one grid cell), so it
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
-        let max_batch = grid::shared_step_cap(max_batch, self.prompt_first_cell, shared_step);
+        let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -11367,7 +11381,7 @@ impl Worker {
         } else {
             self.prefill_chunk
         };
-        let chunk = grid::shared_step_cap(chunk, self.prompt_first_cell, shared_step);
+        let chunk = grid::shared_step_cap(chunk, self.prompt_shared_cell, shared_step);
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
