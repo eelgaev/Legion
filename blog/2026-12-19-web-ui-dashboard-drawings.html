@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Legion's web UI: a live dashboard, SVG drawings, code colours and Mermaid diagrams · Legion</title>
+  <meta name="description" content="The built-in web UI gets a live stats and logs dashboard behind --admin-key, shows SVG drawings from replies (sanitized), and colours code blocks and draws Mermaid diagrams with libraries it loads only when you say yes.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Legion's web UI: a live dashboard, SVG drawings, code colours and Mermaid diagrams · Legion">
+  <meta property="og:description" content="The built-in web UI gets a live stats and logs dashboard behind --admin-key, shows SVG drawings from replies (sanitized), and colours code blocks and draws Mermaid diagrams with libraries it loads only when you say yes.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-19T00:28Z">2026-12-19 00:28 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/rtx-4090.html">RTX 4090</a> <a class="tag" href="tag/sm89.html">sm_89 Ada</a> <a class="tag" href="tag/fara1.5-4b.html">Fara1.5-4B</a></span></p>
+      <h1>Legion's web UI: a live dashboard, SVG drawings, code colours and Mermaid diagrams</h1>
+      <p class="lede">Four web UI changes landed together. The UI now has a live dashboard for the server, and replies can show more than text:
+      SVG drawings, coloured code and Mermaid diagrams. The UI is still our own JS and CSS with no build step and nothing
+      third-party in it. The two features that need a library ask before they fetch one. I tried all four on an RTX 4090 with
+      Fara1.5-4B before they went in.</p>
+
+      <h2>A live dashboard, behind --admin-key</h2>
+
+      <p><a href="https://github.com/eelgaev/Legion/pull/523">#523</a> puts the stats and logs routes (<code>/v1/stats</code>, <code>/v1/stats/stream</code>,
+      <code>/v1/logs/stream</code>) behind their own key: <code>legion serve --admin-key KEY</code>. With one set, those routes need it, a chat
+      <code>--api-key</code> gets a 403 there, and the admin key also works on the chat routes. Without one, they answer loopback callers
+      only, and a loopback request with <code>Forwarded</code>, <code>X-Forwarded-For</code> or <code>X-Real-IP</code> counts as remote, so a reverse proxy
+      doesn't open them up by accident. The chat routes don't change. <code>legion top --admin-key</code> sends it too.</p>
+
+      <p>The web UI's new Dashboard view is built as a web page, not a copy of the terminal one:</p>
+
+      <ul>
+        <li>headline cards for decode, prefill, requests and time to first token, with trend sparklines;</li>
+        <li>a tile per slot with its state, a context bar, speed, TTFT and tokens;</li>
+        <li>decode and prefill line charts with hover values and a 60 s / 10 min toggle;</li>
+        <li>KV, speculative acceptance by draft position, the engine step split, MoE, GPU tiles, memory-bandwidth gauges (measured
+      with GPM where the GPU has it, otherwise estimated from Legion's own bytes and labelled that way) and link RX/TX;</li>
+        <li>a log list with level filters, search and follow.</li>
+      </ul>
+
+      <p>It does light and dark, phone width and reduced motion. The streams use <code>fetch()</code> with the key in the <code>Authorization</code>
+      header, kept in <code>sessionStorage</code> apart from the chat key, and a 401/403 shows a key form.</p>
+
+      <p>The same PR gives <code>legion top</code> a slots panel: one row per <code>--max-seqs</code> slot (prefill, decode, warm or free), with the
+      request number, a context bar over <code>--ctx-size</code>, prompt and generated tokens, tok/s, TTFT and age, and the queue under
+      it. The engine fills that board with relaxed atomics when its sequences change, and every 100 ms while a dashboard is
+      attached, so there's no lock on the step path.</p>
+
+      <h2>SVG drawings in replies</h2>
+
+      <p>Ask a model to draw something and it often answers with an SVG. <a href="https://github.com/eelgaev/Legion/pull/516">#516</a>
+      shows an <code>```svg</code> block (or an xml/html/unlabelled fence holding one <code>&lt;svg&gt;</code>, or raw <code>&lt;svg&gt;</code> lines) as a drawing,
+      with a Source/Drawing toggle and a button that flips the background between the light and dark page colour.</p>
+
+      <p>SVG can carry script, so it goes through a sanitizer first, our own and no library. A small XML reader rebuilds the
+      drawing from an allowlist of SVG elements. <code>&lt;script&gt;</code>, <code>&lt;foreignObject&gt;</code>, <code>&lt;feImage&gt;</code> and unknown tags go with their
+      content. Event handlers, links and <code>url()</code> references that point outside the drawing, CSS with <code>@import</code>, and animations
+      that target links or handlers get dropped. Embedded PNG/JPEG/GIF/WebP images stay, and a note under the drawing lists
+      what was removed. The result is then shown as an <code>&lt;img&gt;</code> from a <code>data:</code> URL, where the browser runs no script and loads
+      nothing, so even a sanitizer miss can't run code or leak data. A block that's still streaming stays as source until it
+      closes.</p>
+
+      <h2>Colours for code blocks</h2>
+
+      <p><a href="https://github.com/eelgaev/Legion/pull/517">#517</a> colours code with <a href="https://highlightjs.org/">highlight.js</a>, loaded
+      only if you want it. The first finished code block with a language asks whether to load it from cdnjs, with the script
+      URL in an editable field, a "Remember my choice" box and No / Yes. The default is a pinned highlight.js 11.13.0 common
+      bundle with its SRI hash; an edited URL (a mirror on your own network, say) loads without the integrity check, and the
+      prompt says so. The choice is stored only if you tick "remember".</p>
+
+      <p>The common bundle covers Rust, Python, C, C++, JS/TS, shell, JSON, YAML, SQL, Go and more, and CUDA fences use the C++
+      grammar. highlight.js only tokenizes: its token tree becomes <code>&lt;span&gt;</code> nodes we build ourselves, so its HTML output is
+      never used. The colours are our own CSS variables, light and dark. If you say no, the load fails (offline, LAN-only,
+      blocked, SRI mismatch, 20 s timeout), the language is unknown or the block is over 100 KB, the code stays plain, and a
+      "Colours" button in the block header asks again.</p>
+
+      <h2>Mermaid diagrams</h2>
+
+      <p>Models also like to answer with <code>```mermaid</code> blocks (flowcharts, sequence diagrams, gantt charts), and the UI
+      used to show only the source. I didn't want to ship a third-party library in the UI or write our own renderer, so
+      <a href="https://github.com/eelgaev/Legion/pull/502">#502</a> loads <a href="https://mermaid.js.org/">Mermaid</a> from a CDN the same way,
+      only when you ask: the same prompt with an editable URL (pinned Mermaid 12.4.1 on cdnjs, with its SRI hash) and
+      "Remember my choice". I pinned 12.4.1 rather than 13.0.0, which was a full rewrite two days old whose own README still
+      called it a beta.</p>
+
+      <p>On Yes, one script is added, Mermaid runs with <code>securityLevel: "strict"</code> and draws every mermaid block on the page
+      locally; the diagram text never leaves the browser. Drawn blocks get a Source/Diagram toggle, and a diagram Mermaid can't
+      parse keeps its source with the parse error. Nothing is fetched unless a reply has a mermaid block and you said yes. The
+      prompt and the script loader are shared with the code colours, so both behave the same.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

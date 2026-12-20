@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen4-35B-A3B Q5_K_M: Qwen's newer MTP head through --spec-draft, one user 11-88% faster · Legion</title>
+  <meta name="description" content="--spec mtp --spec-draft now loads another MTP head, so a Q5_K_M GGUF made before 2026-12-07 can draft with Qwen&#x27;s updated head: 99.5 to 186.6 tok/s counting to 200 on one DGX Spark. legion st mtp-nvfp4 shrinks that head from 1.72 to 0.56 GB.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen4-35B-A3B Q5_K_M: Qwen's newer MTP head through --spec-draft, one user 11-88% faster · Legion">
+  <meta property="og:description" content="--spec mtp --spec-draft now loads another MTP head, so a Q5_K_M GGUF made before 2026-12-07 can draft with Qwen&#x27;s updated head: 99.5 to 186.6 tok/s counting to 200 on one DGX Spark. legion st mtp-nvfp4 shrinks that head from 1.72 to 0.56 GB.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-19T06:56Z">2026-12-19 06:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <h1>Qwen4-35B-A3B Q5_K_M: Qwen's newer MTP head through --spec-draft, one user 11-88% faster</h1>
+      <p class="lede">One user on Qwen4-35B-A3B with MTP was stuck around 85-95 tok/s on structured output, and it turned out not to be our
+      code: Qwen updated the model's MTP head on 2026-12-07. The first head's drafts fall off after the third one, the new one
+      keeps going. Fresh Qwen or RadixArk snapshots have it, but GGUFs made before that date (like the AtomicChat Q5_K_M I run
+      on the Spark) carry the first head and had no way to use the new one. Now they do:
+      <a href="https://github.com/eelgaev/Legion/pull/520">#520</a> lets <code>--spec mtp --spec-draft &lt;X&gt;</code> load another head, and
+      <a href="https://github.com/eelgaev/Legion/pull/536">#536</a> adds <code>legion st mtp-nvfp4</code>, which makes a copy of the head a third
+      the size.</p>
+
+      <div class="stats">
+      <div class="stat"><b>99.5 → 186.6</b><span>tok/s, 1 user counting to 200, Q5_K_M on one DGX Spark</span></div>
+      <div class="stat"><b>72.1 / 76.3 / 71.5 → 80.2 / 108.7 / 96.9</b><span>the 3 standard chats</span></div>
+      <div class="stat"><b>1.72 → 0.56 GB</b><span>the head, BF16 vs its NVFP4 copy</span></div>
+      </div>
+
+      <h2>Another head with --spec-draft</h2>
+
+      <p>The head itself is Qwen's ("Update MTP weights (1207)" on Qwen/Qwen4-35B-A3B; RadixArk synced it into their NVFP4
+      checkpoint the same day). What's new on the Legion side:</p>
+
+      <ul>
+        <li><code>--spec-draft</code> with <code>--spec mtp</code> used to take only a head GGUF. It now also takes a safetensors checkpoint dir (a
+      head-only one too) or a Basalt pack. That head drafts; the target is still whatever <code>--model</code> is.</li>
+        <li>On a qwen4exp GGUF with its own MTP layer, that layer isn't loaded when <code>--spec-draft</code> names another head. Before,
+      the named head was silently ignored.</li>
+        <li>Placement (stage split, the per-stage fit check) and the host-tier sizing budget for the head you named, not the one
+      that's skipped. Q5_K_M with the 1.72 GB BF16 head plans and places 27.09 GiB of weights (23.79 with the file's own
+      head).</li>
+      </ul>
+
+      <p>Nothing changes without <code>--spec-draft</code>. I put the head on its own on Hugging Face, so you don't have to pull a whole
+      checkpoint for it: <a href="https://huggingface.co/eelgaev/Qwen4-35B-A3B-MTP-1207">eelgaev/Qwen4-35B-A3B-MTP-1207</a> (Qwen's
+      31 <code>mtp.*</code> tensors, BF16, Apache-2.0 like the model).</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Q5_K_M GGUF (made before 12-07), one DGX Spark</h3>
+        <p class="note">tok/s, 1 user unless noted, 256 tokens per prompt class, 3 chats of 384; prefill = one 8K prompt, prompt tokens over the time to the first token. One server each. "after" = the 12-07 head from the head-only dir + the four drafting flags.</p>
+        <div class="legend"><span><i></i>--spec mtp, the file's head</span><span><i class="after"></i>--spec-draft 12-07 head + flags</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">count to 200<small>structured</small></div>
+            <div class="track">
+              <div class="b"><i style="width:3.1%"></i><span>99.5</span></div>
+              <div class="b after"><i style="width:5.8%"></i><span>186.6 (+88%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">JSON list<small>structured</small></div>
+            <div class="track">
+              <div class="b"><i style="width:2.5%"></i><span>80.4</span></div>
+              <div class="b after"><i style="width:4.2%"></i><span>135.0 (+68%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">LRU cache in Python<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:2.3%"></i><span>74.3</span></div>
+              <div class="b after"><i style="width:3.3%"></i><span>104.6 (+41%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">IPv4 parser in C<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:2.6%"></i><span>82.1</span></div>
+              <div class="b after"><i style="width:4.1%"></i><span>129.5 (+58%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">explainer<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:2.2%"></i><span>69.1</span></div>
+              <div class="b after"><i style="width:2.6%"></i><span>83.4 (+21%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">short story<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:1.9%"></i><span>61.3</span></div>
+              <div class="b after"><i style="width:2.2%"></i><span>70.7 (+15%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 1<small>384 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:2.3%"></i><span>72.1</span></div>
+              <div class="b after"><i style="width:2.5%"></i><span>80.2 (+11%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 2<small>384 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:2.4%"></i><span>76.3</span></div>
+              <div class="b after"><i style="width:3.4%"></i><span>108.7 (+42%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 3<small>384 tokens</small></div>
+            <div class="track">
+              <div class="b"><i style="width:2.2%"></i><span>71.5</span></div>
+              <div class="b after"><i style="width:3.0%"></i><span>96.9 (+36%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>total</small></div>
+            <div class="track">
+              <div class="b"><i style="width:4.3%"></i><span>138.0</span></div>
+              <div class="b after"><i style="width:4.4%"></i><span>141.8 (+3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">16 users<small>total</small></div>
+            <div class="track">
+              <div class="b"><i style="width:8.1%"></i><span>257.1</span></div>
+              <div class="b after"><i style="width:8.4%"></i><span>266.6 (+4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K prompt<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:99.8%"></i><span>3184</span></div>
+              <div class="b after"><i style="width:100%"></i><span>3191 (+0.2%)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
+        <p class="note">CLI (Legion), before:</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
+  --spec mtp</code></pre>
+        <p class="note">CLI (Legion), after:</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
+  --spec mtp --spec-draft Qwen4-35B-A3B-MTP-1207 \
+  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on</code></pre>
+      </figure>
+
+      <p>The four flags are the opt-in drafting flags from earlier posts (the 24,000-token draft list and friends), so "after" is
+      the new head plus those. The gain is in the drafts that hold up past the third token: structured output and code more
+      than prose, and 4 and 16 users only a little, since a batch doesn't draft deep anyway. A Basalt pack as <code>--spec-draft</code>
+      (it carries the same 12-07 head) lands in the same place: 190.3 / 124.6 on count / JSON, 95.3 / 121.8 on the code
+      prompts, 78.5 / 106.4 / 95.2 on the chats.</p>
+
+      <p>On RadixArk's NVFP4 checkpoint, our old snapshot with the pack's head and the flags went from 93 / 76 to 211 / 127 on
+      count / JSON, and the chats from 58 / 70 / 72 to 74 / 113 / 80. A re-downloaded snapshot gets the same without
+      <code>--spec-draft</code> (207 / 123), so on safetensors the answer is just "download again". On the NVFP4 checkpoint the standard
+      bench suite went from 56.2 to 70.7 tok/s at C=1 and from 158.9 to 177.2 at C=4, with 8K prefill the same (4,734 / 4,795
+      before, 4,738 / 4,786 after).</p>
+
+      <p>Prefill doesn't change anywhere. At a fixed draft width (<code>--spec-fixed --spec-k 3 --spec-p-min 0</code>) all 9 replies
+      (6 prompt classes and 3 chats) are byte-identical with either head, on both files. With the adaptive depth the text moves
+      like it does with any drafting change.</p>
+
+      <h2>A smaller copy of the head</h2>
+
+      <p>The 12-07 head is BF16, 1.72 GB, and almost all of it is the 256 routed experts. RadixArk's NVFP4 checkpoint quantizes
+      exactly those in the trunk and leaves everything else in BF16, so I did the same for the head. <code>legion st mtp-nvfp4 SRC DST</code> reads a head (or checkpoint) dir and writes <code>DST/model.safetensors</code> + <code>DST/config.json</code>:</p>
+
+      <ul>
+        <li>Only the routed experts are quantized, into NVIDIA ModelOpt's NVFP4 layout, one set per expert: E2M1 pairs, an
+      FP8 E4M3 scale per 16 values, an F32 <code>weight_scale_2</code>. Gate and up share <code>weight_scale_2</code>, the way ModelOpt (and
+      RadixArk's trunk) does it. It's the quantizer Legion already uses when it loads BF16 experts as NVFP4, so it's the
+      same bits.</li>
+        <li>Attention, the shared expert, router and gates, the mixers and norms are copied byte for byte. There's no activation
+      calibration, so the experts are listed as <code>W4A16_NVFP4</code>.</li>
+        <li>It runs in 1.3 s, and the same input gives the same bytes. The loader needed no change: <code>--spec-draft DST</code> goes
+      through the existing per-expert NVFP4 path.</li>
+      </ul>
+
+      <p>That copy is up too: <a href="https://huggingface.co/eelgaev/Qwen4-35B-A3B-MTP-1207-NVFP4">eelgaev/Qwen4-35B-A3B-MTP-1207-NVFP4</a>.
+      1,717,253,248 bytes go to 559,907,600, and the load reports 1.08 GiB less: Q5_K_M 27.09 to 26.01 GiB of weights,
+      RadixArk NVFP4 23.79 to 22.71.</p>
+
+      <p>One Spark, two servers per arm, the same command as "after" above with either head dir as <code>--spec-draft</code> (median of
+      servers, tok/s, 1 user unless noted):</p>
+
+      <table>
+        <thead><tr><th>Q5_K_M GGUF +</th><th>count / json</th><th>lru / ipv4</th><th>cache / story</th><th>3 chats</th><th>4 / 16 users</th><th style="text-align:right">8K prefill</th></tr></thead>
+        <tbody>
+          <tr><td>the BF16 head</td><td>187.4 / 133.4</td><td>101.2 / 129.3</td><td>82.5 / 66.1</td><td>83.2 / 108.7 / 92.2</td><td>140.2 / 259.3</td><td style="text-align:right">3,149</td></tr>
+          <tr><td>its NVFP4 copy</td><td>190.5 / 129.6</td><td>100.3 / 128.9</td><td>83.6 / 71.1</td><td>81.7 / 109.6 / 87.3</td><td>143.5 / 266.1</td><td style="text-align:right">3,137</td></tr>
+        </tbody>
+      </table>
+
+      <p>The geomean of the 1-user cells is 1.000 on the Q5_K_M and 0.986 on RadixArk's NVFP4 (the LRU prompt was 7% slower on
+      both servers there, the rest within the noise; 8K prefill 4,124 vs 4,126). Acceptance by draft position stays within a
+      few points (Q5_K_M classes 0.74 / 0.61 / 0.57 for drafts 1-3 with BF16, 0.76 / 0.64 / 0.58 with NVFP4). At the fixed width
+      the text is byte-identical BF16 vs NVFP4 on both targets, 9 of 9 each, and the speed is the same too (geomean 1.001 /
+      0.997), so a step costs the same; the small adaptive differences come from acceptance.</p>
+
+      <h2>Using it</h2>
+
+      <p>On a GGUF made before 2026-12-07:</p>
+
+      <pre><code class="language-sh">hf download eelgaev/Qwen4-35B-A3B-MTP-1207-NVFP4 --local-dir Qwen4-35B-A3B-MTP-1207-NVFP4
+
+legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf --device cuda \
+  --max-seqs 16 --ctx-size 131072 \
+  --spec mtp --spec-draft Qwen4-35B-A3B-MTP-1207-NVFP4 \
+  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on</code></pre>
+
+      <p>Or make the copy yourself from the BF16 dir with <code>legion st mtp-nvfp4 Qwen4-35B-A3B-MTP-1207 OUT_DIR</code>. On safetensors,
+      just re-download the checkpoint. Credit where it's due: the head is Qwen's, the NVFP4 layout is ModelOpt's, the choice
+      of what to quantize follows RadixArk's checkpoint, and the pack format is <a href="https://github.com/jesdga95/basalt">Basalt's</a>.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

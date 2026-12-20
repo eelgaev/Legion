@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: the MTP draft model's norms fused too · Legion</title>
+  <meta name="description" content="The norm-pair kernel now also covers Gemma 4&#x27;s MTP assistant and the final norm before the LM head. Decode is 0.4-0.8% faster on an AC922 with 2 V100s, bit for bit the same output.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Gemma 4 31B QAT UD-Q4_K_XL on two V100s: the MTP draft model's norms fused too · Legion">
+  <meta property="og:description" content="The norm-pair kernel now also covers Gemma 4&#x27;s MTP assistant and the final norm before the LM head. Decode is 0.4-0.8% faster on an AC922 with 2 V100s, bit for bit the same output.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-20T11:23Z">2026-12-20 11:23 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a></span></p>
+      <h1>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: the MTP draft model's norms fused too</h1>
+      <p class="lede">The <a href="2026-12-15-gemma-meta-norms.html">norm-pair kernel</a> covered the big model's layers. The small MTP assistant that
+      drafts the next tokens still ran plain ggml norms, and so did the final norm before the LM head.
+      <a href="https://github.com/eelgaev/Legion/pull/446">#446</a> puts both through the same kernel. Same output, a small gain.</p>
+
+      <h2>Where the launches were</h2>
+
+      <p>Each decode step on Gemma 4 31B with MTP runs the assistant three times (one draft token each), one row at a time.
+      Every assistant layer ends like a big-model layer: post-norm, residual add, layer scale, then the norm that reads the
+      new residual. That's four small ggml kernels per layer, around 4.6 us each, about 2,000 launches a second. Now it's two
+      fused kernels per layer, and the assistant's final norm rides along with its last layer.</p>
+
+      <p>The big model's last layer gets the same thing: its post-FFN kernel also makes the final output norm that the LM head
+      and the MTP capture read, instead of a separate rms_norm + mul. Each block sums the squares in ggml's order, so every
+      bit matches.</p>
+
+      <figure class="chart">
+        <h3>Gemma 4 31B QAT UD-Q4_K_XL + MTP k=3, AC922 with 2 V100s, --tp 2</h3>
+        <p class="note">Fixed prompts at temperature 0 with --deterministic, median of 5 rounds. Per-request tok/s at 1 and 4 users, total at 16 (queued on 4 sequences). Before = the norm-pair kernel in the big model only (#443). Every text hash identical.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>#446</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:11.7%"></i><span>118.6</span></div>
+              <div class="b after"><i style="width:11.8%"></i><span>119.3 (+0.6%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:5.2%"></i><span>52.7</span></div>
+              <div class="b after"><i style="width:5.2%"></i><span>52.9 (+0.4%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">16 users<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:18.3%"></i><span>185.1</span></div>
+              <div class="b after"><i style="width:18.5%"></i><span>186.6 (+0.8%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>1010</span></div>
+              <div class="b after"><i style="width:98.9%"></i><span>999</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:81.7%"></i><span>825</span></div>
+              <div class="b after"><i style="width:81.6%"></i><span>824</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2x V100-SXM2 16GB (sm_70)</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2 \
+  --max-seqs 4 --prefix-cache-states 0 --deterministic \
+  --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3</code></pre>
+      </figure>
+
+      <p>Small, but every one of the five 1-user rounds came out above every round before it. Prefill doesn't change: prompt
+      steps over 64 rows keep ggml's kernels. Like the rest of the norm fusion it's on by default for Gemma 4 under <code>--tp</code>
+      (<code>--no-meta-norm-add</code> keeps ggml's norms, for comparisons).</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

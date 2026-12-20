@@ -50,28 +50,28 @@
 
   <main>
     <h1>Blog: sm_70 Volta</h1>
-    <p class="lede">13 posts tagged sm_70 Volta. <a href="../">All posts</a></p>
+    <p class="lede">15 posts tagged sm_70 Volta. <a href="../">All posts</a></p>
     <nav class="tag-bar" aria-label="Tags">
       <div class="tag-row"><span class="tag-group">Hardware</span>
-        <a class="tag" href="dgx-spark.html">DGX Spark <span>22</span></a>
-        <a class="tag" href="ac922.html">AC922 <span>12</span></a>
-        <a class="tag" href="v100.html">V100 <span>12</span></a>
-        <a class="tag" href="rtx-4090.html">RTX 4090 <span>2</span></a>
+        <a class="tag" href="dgx-spark.html">DGX Spark <span>23</span></a>
+        <a class="tag" href="ac922.html">AC922 <span>14</span></a>
+        <a class="tag" href="v100.html">V100 <span>14</span></a>
+        <a class="tag" href="rtx-4090.html">RTX 4090 <span>3</span></a>
         <a class="tag" href="gtx-1660-ti.html">GTX 1660 Ti <span>2</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">GPU arch</span>
-        <a class="tag on" href="sm70.html" aria-current="page">sm_70 Volta <span>13</span></a>
+        <a class="tag on" href="sm70.html" aria-current="page">sm_70 Volta <span>15</span></a>
         <a class="tag" href="sm75.html">sm_75 Turing <span>2</span></a>
         <a class="tag" href="ampere.html">sm_80/86 Ampere <span>1</span></a>
-        <a class="tag" href="sm89.html">sm_89 Ada <span>2</span></a>
-        <a class="tag" href="sm120.html">sm_12x Blackwell <span>22</span></a>
+        <a class="tag" href="sm89.html">sm_89 Ada <span>3</span></a>
+        <a class="tag" href="sm120.html">sm_12x Blackwell <span>23</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">Models</span>
-        <a class="tag" href="gemma4.html">Gemma 4 <span>9</span></a>
+        <a class="tag" href="gemma4.html">Gemma 4 <span>11</span></a>
         <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next <span>4</span></a>
-        <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B <span>23</span></a>
+        <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B <span>24</span></a>
         <a class="tag" href="glm-5.3-flash.html">GLM-5.3-Flash <span>2</span></a>
-        <a class="tag" href="fara1.5-4b.html">Fara1.5-4B <span>2</span></a>
+        <a class="tag" href="fara1.5-4b.html">Fara1.5-4B <span>3</span></a>
         <a class="tag" href="muse.html">Muse <span>2</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">Topics</span>
@@ -81,12 +81,28 @@
     </nav>
     <ul class="post-list">
       <li>
+        <a class="card tagged" href="../2026-12-20-gemma4-draft-norms.html">
+          <p class="post-meta"><time datetime="2026-12-20T11:23Z">2026-12-20 11:23 UTC</time></p>
+          <h3>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: the MTP draft model's norms fused too</h3>
+          <p>The norm-pair kernel now also covers Gemma 4's MTP assistant and the final norm before the LM head. Decode is 0.4-0.8% faster on an AC922 with 2 V100s, bit for bit the same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70 Volta</a> <a class="tag" href="gemma4.html">Gemma 4</a></p>
+      </li>
+      <li>
         <a class="card tagged" href="../2026-12-20-weekly-2026-12-13.html">
           <p class="post-meta"><time datetime="2026-12-20T06:30Z">2026-12-20 06:30 UTC</time></p>
           <h3>Legion this week: 13-19 December 2026</h3>
           <p>81 merged PRs. GLM-5.3-Flash NVFP4 runs on the V100 now, the Basalt pack's prefill beats Basalt at 8K/32K/123K, Qwen's 12-07 MTP head nearly doubles 1-user structured output on Q5_K_M, and q8_0 KV prefill on the V100 is faster than F16.</p>
         </a>
         <p class="card-tags"><a class="tag" href="weekly.html">Weekly</a> <a class="tag" href="dgx-spark.html">DGX Spark</a> <a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="rtx-4090.html">RTX 4090</a> <a class="tag" href="gtx-1660-ti.html">GTX 1660 Ti</a> <a class="tag" href="sm70.html">sm_70 Volta</a> <a class="tag" href="sm75.html">sm_75 Turing</a> <a class="tag" href="sm89.html">sm_89 Ada</a> <a class="tag" href="sm120.html">sm_12x Blackwell</a> <a class="tag" href="gemma4.html">Gemma 4</a> <a class="tag" href="qwen4-35b-a3b.html">Qwen4-35B-A3B</a> <a class="tag" href="qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="glm-5.3-flash.html">GLM-5.3-Flash</a> <a class="tag" href="fara1.5-4b.html">Fara1.5-4B</a> <a class="tag" href="muse.html">Muse</a> <a class="tag" href="kv.html">KV cache</a></p>
+      </li>
+      <li>
+        <a class="card tagged" href="../2026-12-19-gemma4-tp2-grouped-matvecs.html">
+          <p class="post-meta"><time datetime="2026-12-19T16:52Z">2026-12-19 16:52 UTC</time></p>
+          <h3>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: Q/K/V and gate/up as one launch, decode up to 6.5% faster</h3>
+          <p>Under --tp 2, Gemma 4's Q4_0 Q, K and V matvecs (and the FFN's gate and up) now run as one quantize and one launch per GPU. Decode is 3.1-6.5% faster on an AC922 with 2 V100s, bit for bit the same output.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="ac922.html">AC922</a> <a class="tag" href="v100.html">V100</a> <a class="tag" href="sm70.html">sm_70 Volta</a> <a class="tag" href="gemma4.html">Gemma 4</a></p>
       </li>
       <li>
         <a class="card tagged" href="../2026-12-19-gemma4-31b-q8-kv-v100-prefill.html">

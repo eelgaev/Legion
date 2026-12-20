@@ -5,8 +5,19 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-20T06:30:00Z</updated>
+  <updated>2026-12-20T11:23:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: the MTP draft model's norms fused too</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-20-gemma4-draft-norms.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-20-gemma4-draft-norms.html</id>
+    <updated>2026-12-20T11:23:00Z</updated>
+    <summary>The norm-pair kernel now also covers Gemma 4's MTP assistant and the final norm before the LM head. Decode is 0.4-0.8% faster on an AC922 with 2 V100s, bit for bit the same output.</summary>
+    <category term="ac922" label="AC922"/>
+    <category term="v100" label="V100"/>
+    <category term="sm70" label="sm_70 Volta"/>
+    <category term="gemma4" label="Gemma 4"/>
+  </entry>
   <entry>
     <title>Legion this week: 13-19 December 2026</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-20-weekly-2026-12-13.html"/>
@@ -32,6 +43,17 @@
     <category term="kv" label="KV cache"/>
   </entry>
   <entry>
+    <title>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: Q/K/V and gate/up as one launch, decode up to 6.5% faster</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-tp2-grouped-matvecs.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-tp2-grouped-matvecs.html</id>
+    <updated>2026-12-19T16:52:00Z</updated>
+    <summary>Under --tp 2, Gemma 4's Q4_0 Q, K and V matvecs (and the FFN's gate and up) now run as one quantize and one launch per GPU. Decode is 3.1-6.5% faster on an AC922 with 2 V100s, bit for bit the same output.</summary>
+    <category term="ac922" label="AC922"/>
+    <category term="v100" label="V100"/>
+    <category term="sm70" label="sm_70 Volta"/>
+    <category term="gemma4" label="Gemma 4"/>
+  </entry>
+  <entry>
     <title>Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-31b-q8-kv-v100-prefill.html"/>
     <id>https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-31b-q8-kv-v100-prefill.html</id>
@@ -42,6 +64,26 @@
     <category term="sm70" label="sm_70 Volta"/>
     <category term="gemma4" label="Gemma 4"/>
     <category term="kv" label="KV cache"/>
+  </entry>
+  <entry>
+    <title>Qwen4-35B-A3B Q5_K_M: Qwen's newer MTP head through --spec-draft, one user 11-88% faster</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-19-qwen4-mtp-1207-head.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-19-qwen4-mtp-1207-head.html</id>
+    <updated>2026-12-19T06:56:00Z</updated>
+    <summary>--spec mtp --spec-draft now loads another MTP head, so a Q5_K_M GGUF made before 2026-12-07 can draft with Qwen's updated head: 99.5 to 186.6 tok/s counting to 200 on one DGX Spark. legion st mtp-nvfp4 shrinks that head from 1.72 to 0.56 GB.</summary>
+    <category term="dgx-spark" label="DGX Spark"/>
+    <category term="sm120" label="sm_12x Blackwell"/>
+    <category term="qwen4-35b-a3b" label="Qwen4-35B-A3B"/>
+  </entry>
+  <entry>
+    <title>Legion's web UI: a live dashboard, SVG drawings, code colours and Mermaid diagrams</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-19-web-ui-dashboard-drawings.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-19-web-ui-dashboard-drawings.html</id>
+    <updated>2026-12-19T00:28:00Z</updated>
+    <summary>The built-in web UI gets a live stats and logs dashboard behind --admin-key, shows SVG drawings from replies (sanitized), and colours code blocks and draws Mermaid diagrams with libraries it loads only when you say yes.</summary>
+    <category term="rtx-4090" label="RTX 4090"/>
+    <category term="sm89" label="sm_89 Ada"/>
+    <category term="fara1.5-4b" label="Fara1.5-4B"/>
   </entry>
   <entry>
     <title>Qwen4-35B-A3B Q5_K_M: up to 8% faster long-prompt prefill, same output</title>
