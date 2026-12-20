@@ -1174,6 +1174,45 @@ fn paged_quant_prefill_flag() {
 }
 
 #[test]
+fn auto_recover_memory_flag() {
+    use std::time::Duration;
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        crate::cli::try_parse(argv).map(|c| match c.command {
+            Command::Serve(args) => args.engine.auto_recover_memory,
+            _ => unreachable!("the parser returned a command other than serve"),
+        })
+    };
+    // Off by default.
+    assert_eq!(parse(&[]).unwrap(), None);
+    for (s, want) in [
+        ("30s", Duration::from_secs(30)),
+        ("2m", Duration::from_secs(120)),
+        ("500ms", Duration::from_millis(500)),
+        ("1.5m", Duration::from_secs(90)),
+        ("45", Duration::from_secs(45)),
+        ("1h", Duration::from_secs(3600)),
+        (" 10 S ", Duration::from_secs(10)),
+    ] {
+        assert_eq!(
+            parse(&["--auto-recover-memory", s]).unwrap(),
+            Some(want),
+            "{s}"
+        );
+    }
+    for bad in [
+        "", "0", "0s", "-1s", "abc", "1x", "1.2.3s", "nan", "2d", "25h",
+    ] {
+        let e = parse(&["--auto-recover-memory", bad]);
+        assert!(e.is_err(), "{bad:?}");
+        assert!(
+            e.unwrap_err().to_string().contains("--auto-recover-memory"),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn admin_keys_are_repeatable_and_empty_ones_dropped() {
     // #1406: --admin-key is its own list, apart from --api-key.
     let c = serve_args(&["--admin-key", "a1", "--admin-key", "a2", "--api-key", "k"])

@@ -7,6 +7,8 @@
 //   (36 bytes) of each in turn, every weight decoded exactly to F32 (an E2M1 code times its UE4M3
 //   sub-block scale, through F16 bit placement) and FMA'd with the BF16 activations of up to 8
 //   tokens a tile (staged in shared memory, shared by the warp's rows), then the warp's sum.
+//   Grouped decode steps over many experts run their one-pair experts as a launch of 1-token
+//   tiles of their own (see launch_sm70).
 // - nvfp4_gemm70, more: 64 rows x 32 tokens a CTA on tensor cores through the portable WMMA
 //   API. Each K step of one block decodes the tile's weights to F16 in shared memory (exact: at
 //   most 6 significant bits, 2^-10 to 2688) and rounds the BF16 activations to F16 (exact
@@ -563,15 +565,35 @@ int launch_sm70(const legion_nvfp4_mm & p, cudaStream_t st) {
     if (ty > 65535) {
         return -1;
     }
-    if (grouped && glu) {
-        go70<true, true>(p, mv, (unsigned) ty, st);
-    } else if (grouped) {
-        go70<true, false>(p, mv, (unsigned) ty, st);
-    } else if (glu) {
-        go70<false, true>(p, mv, (unsigned) ty, st);
-    } else {
-        go70<false, false>(p, mv, (unsigned) ty, st);
+    auto go = [&](const legion_nvfp4_mm & q, int t, int64_t y) {
+        if (grouped && glu) {
+            go70<true, true>(q, t, (unsigned) y, st);
+        } else if (grouped) {
+            go70<true, false>(q, t, (unsigned) y, st);
+        } else if (glu) {
+            go70<false, true>(q, t, (unsigned) y, st);
+        } else {
+            go70<false, false>(q, t, (unsigned) y, st);
+        }
+    };
+    // Grouped steps of 3+ tokens with at most one pair per expert on average (decode of a few
+    // sequences over many experts): most experts hold a single pair, and the step's 4- or 8-token
+    // tile costs them its registers, occupancy and activation stages. Two launches on the plan
+    // instead (sel_lo / sel_hi split the experts): the one-pair experts on the 1-token kernel
+    // (which also stores the skipped pairs' zeros), the others on the step's tile. Every output
+    // is the same blocks, FMAs and sums in the same order either way, so the same bits.
+    if (grouped && mv >= 4 && p.n <= p.n_expert && p.sel_lo == 0) {
+        legion_nvfp4_mm one = p, rest = p;
+        one.sel_hi = p.sel_hi < 1 ? p.sel_hi : 1;
+        rest.sel_lo = 1;
+        // One tile per one-pair expert (at most n) and a spare; the others: at most n / 2 of them.
+        go(one, 1, p.n + 1);
+        if (rest.sel_hi > 1) {
+            go(rest, mv, p.n / bn + p.n / 2 + 1);
+        }
+        return status();
     }
+    go(p, mv, ty);
     return status();
 }
 

@@ -259,6 +259,15 @@ user, 256 tokens a prompt, then the 3 chats, 4 and 16 users (tok/s), one Spark, 
 The rest of the gap to Basalt is the depth: with `--spec-fixed --spec-k 7` (always the whole block) count reaches 253,
 but story drops to 55 and 4 / 16 users to 143 / 279, so the adaptive depth stays the default.
 
+Opt-in: `--nvfp4-once-down` runs the routed experts' down projection of verify steps on Legion's ring kernel (each
+expert's rows streamed once into shared memory) instead of ggml's MMVQ, with MMVQ's bits. One Spark, 2026-12-18,
+`--spec dflash` + the list as above with `--deterministic --spec-k 7` (8-row verify steps): the down takes 92.6 instead
+of 100 us a layer and the step 27.19 instead of 27.29 ms (json; lru 27.76 vs 28.10); two servers each, count / json /
+lru / ipv4 / cache / story 246.5 / 140.2 / 119.9 / 165.8 / 78.3 / 53.3 tok/s vs 244.1 / 137.9 / 119.0 / 163.5 / 77.2 /
+53.0, the 3 chats the same (78-79 / 138-139 / 98-100), every text the same. Without the fixed width (one server each)
+the classes and the 4 and 16 users measured the same within the run-to-run spread (4 users 148-158 vs 151-159, 16 users
+306-315 vs 308-316).
+
 `--spec-draft-vocab-conv on` keeps the tokens a conversation used that the list lacks draftable, as Basalt's context
 rows do: each sequence's head pass also scores the last 256 distinct such tokens of its prompt and answer. 7.8% of the
 json answer's tokens are outside the list; with the flag the head's first json draft is accepted 76% of the time

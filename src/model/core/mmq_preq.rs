@@ -169,21 +169,38 @@ pub(crate) fn mul_mat_cols<'a>(
 pub(crate) fn quantize_ref(x: &[f32], k: usize, n: usize, out: &mut [u8]) {
     assert_eq!(x.len(), k * n);
     assert_eq!(k % BLOCK as usize, 0);
-    let per = BLOCK as usize;
+    assert!(out.len() >= k / BLOCK as usize * n * BLOCK_BYTES);
     for j in 0..n {
-        for b in 0..k / per {
-            let blk = &mut out[(b * n + j) * BLOCK_BYTES..][..BLOCK_BYTES];
-            for g in 0..per / GROUP {
-                let v = &x[j * k + b * per + g * GROUP..][..GROUP];
-                let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
-                let d_inv = 127.0 / amax;
-                for (i, x) in v.iter().enumerate() {
-                    // NaN (an all-zero group) converts to 0, as on the GPU.
-                    blk[16 + g * GROUP + i] = ((x * d_inv).round() as i8) as u8;
-                }
-                blk[g * 4..g * 4 + 4].copy_from_slice(&(1.0 / d_inv).to_ne_bytes());
-            }
+        for (g, v) in x[j * k..][..k].chunks_exact(GROUP).enumerate() {
+            // SAFETY: `out` holds every block of `n` columns of `k` values (asserted).
+            unsafe { quantize_group_ref(v, g * GROUP, j, n, out.as_mut_ptr()) };
         }
+    }
+}
+
+/// One group of 32 values `v` (values `k0 .. k0 + 31` of column `j`, `k0` a multiple of 32) into
+/// its block of `out` ([`quantize_ref`]'s layout for `n` columns) with ggml's expressions: the
+/// group's scale and its 32 int8, nothing else of the block (callers may write the other groups
+/// from other threads).
+///
+/// # Safety
+/// `out` holds the block (`(k0 / 128 · n + j + 1) · 144` bytes at least), and no other thread
+/// writes this group's bytes meanwhile.
+pub(crate) unsafe fn quantize_group_ref(v: &[f32], k0: usize, j: usize, n: usize, out: *mut u8) {
+    assert!(v.len() == GROUP && k0 % GROUP == 0);
+    let per = BLOCK as usize;
+    let g = k0 % per / GROUP;
+    let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let d_inv = 127.0 / amax;
+    // SAFETY: the caller's.
+    unsafe {
+        let blk = out.add((k0 / per * n + j) * BLOCK_BYTES);
+        for (i, x) in v.iter().enumerate() {
+            // NaN (an all-zero group) converts to 0, as on the GPU.
+            *blk.add(16 + g * GROUP + i) = (x * d_inv).round() as i8 as u8;
+        }
+        let d = (1.0 / d_inv).to_ne_bytes();
+        std::ptr::copy_nonoverlapping(d.as_ptr(), blk.add(g * 4), 4);
     }
 }
 

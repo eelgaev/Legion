@@ -1,5 +1,4 @@
 use super::*;
-use crate::ggml::Backend;
 
 /// [`mul_mat_id_mv`]'s [`P_TILE`] values (#1221 r9): every variant back from its value, and
 /// `mul_mat_id_with`'s 0 and 1 none.
@@ -2128,6 +2127,7 @@ fn cuda_glu_wide_store_bench() {
 /// same check covers the sm_70 kernels on a GPU box).
 #[test]
 fn check_harness_passes_on_the_cpu_ops() {
+    use crate::ggml::Backend;
     let mut cpu = Backend::cpu().unwrap();
     let rows = check::check(
         &mut cpu,

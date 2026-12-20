@@ -34,6 +34,9 @@ pub(crate) const PURE: &[&str] = &[
     "hc_lo_act",
     "hc_combine",
     "hc_rms_mul",
+    // The grouped norm's scales node (#1375): memory the norm writes, its launch enqueues
+    // nothing.
+    "hc_rms_scales",
     // The combine and the grouped norm of decode steps in one kernel (#1375).
     "hc_combine_rms",
     // The inject matmul of decode steps (`--hc-inject-mv`, #1375): one kernel.

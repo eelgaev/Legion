@@ -1478,6 +1478,19 @@ struct EngineArgs {
     /// as before; set, it can change where experts go.
     #[arg(long, value_name = "SIZE", value_parser = vram_size)]
     keep_vram_free: Option<usize>,
+    /// Model engine: after IDLE with no request running or queued (such as 30s, 2m or 500ms;
+    /// a plain number is seconds), give the compute working memory the steps keep back to the
+    /// GPU: the step graphs' compute buffers, which after a long prompt hold a GiB or more.
+    /// The KV cache, the weights and saved states stay. The next request takes it back (its
+    /// first steps build their graphs again, a little slower). If another program took that
+    /// memory meanwhile, a prompt step that no longer fits runs in smaller steps (halved down
+    /// to 256 tokens) instead of failing; only a 256-token step that does not fit fails, with
+    /// an error saying so. For GPUs shared with other programs (a game, a video encoder).
+    /// ggml's own CUDA memory pool and cuBLAS workspaces stay. Not with --tp-per-gpu,
+    /// --tp-rank or --node-rank (the other ranks would keep theirs). Off by default; set,
+    /// greedy text can differ after a release (the graphs are planned anew).
+    #[arg(long, value_name = "IDLE", value_parser = idle_duration)]
+    auto_recover_memory: Option<std::time::Duration>,
     /// Model engine: prompts read at once, each in a recurrent-state slot of its own above the
     /// --max-seqs decode slots (states sized for --max-seqs plus this). A burst of requests
     /// with short prompts starts decoding in fewer steps with more slots: at 4, sixteen
@@ -2529,6 +2542,7 @@ pub async fn run(
                 compute_headroom_given: matches!(e.compute_headroom, Some(HeadroomArg::Bytes(_))),
                 compute_headroom_auto: e.compute_headroom == Some(HeadroomArg::Auto),
                 keep_vram_free: e.keep_vram_free.unwrap_or(0),
+                auto_recover_memory: e.auto_recover_memory,
                 kv_memory: e.kv_memory,
                 kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,
@@ -3041,6 +3055,38 @@ fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
     } else {
         vram_size(value).map(HeadroomArg::Bytes)
     }
+}
+
+/// `--auto-recover-memory`'s IDLE: a number (decimals allowed) with `ms`, `s`, `m` or `h`, or
+/// plain seconds: `30s`, `2m`, `500ms`, `1.5m`, `45`. More than zero, at most a day.
+fn idle_duration(value: &str) -> Result<std::time::Duration, String> {
+    let v = value.trim();
+    let split = v
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(v.len());
+    let (num, unit) = v.split_at(split);
+    let secs = match unit.trim().to_ascii_lowercase().as_str() {
+        "ms" => 1e-3,
+        "" | "s" => 1.0,
+        "m" | "min" => 60.0,
+        "h" => 3600.0,
+        _ => {
+            return Err(format!(
+                "unknown unit in {value:?}: give a time such as 500ms, 30s, 2m or 1h"
+            ));
+        }
+    };
+    let n: f64 = num
+        .parse()
+        .map_err(|_| format!("{value:?} is not a time such as 500ms, 30s, 2m or 1h"))?;
+    let total = n * secs;
+    if total.is_nan() || total <= 0.0 {
+        return Err(format!("{value:?}: give a time of more than zero"));
+    }
+    if total > 86_400.0 {
+        return Err(format!("{value:?} is more than a day"));
+    }
+    Ok(std::time::Duration::from_secs_f64(total))
 }
 
 /// The most `--compute-headroom` and `--keep-vram-free` take: 1 TiB, far past any GPU, so the

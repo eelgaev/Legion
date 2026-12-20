@@ -243,6 +243,10 @@ fn cuda_matches_the_cpu() {
         (2048, 4096, 4),
         (4096, 2048, 3),
         (2048, 8192, 8),
+        // k not a whole number of 512-code chunks, rows that leave a CTA's warps idle (#1394)
+        (640, 17, 3),
+        (640, 17, 5),
+        (640, 17, 7),
         (2048, 512, 9),
         (2048, 384, 33),
         (4096, 256, 64),
@@ -298,10 +302,11 @@ fn cuda_matches_the_cpu() {
                     "{k} x {m} x {n}: {a} vs {b}"
                 );
             }
-            // One, 2 and 4 rows a warp (#1394): the same bits.
+            // One, 2 and 4 rows a warp, plain and with the activations in shared memory
+            // (#1394): the same bits.
             force_gemv_rows(1);
             let one = run(&mut gpu);
-            for f in [2u8, 4] {
+            for f in [2u8, 4, GEMV_SX | 1, GEMV_SX | 2, GEMV_SX | 4] {
                 force_gemv_rows(f);
                 let g = run(&mut gpu);
                 assert!(
@@ -331,6 +336,23 @@ fn gemv_rows_by_tokens() {
     assert_eq!(gemv_rows(3, 4), 4);
     assert_eq!(gemv_rows(8, 1), 1);
     assert_eq!(gemv_rows(8, 3), 4);
+}
+
+/// The shared-memory GEMV from GEMV_SX_TOKENS tokens: 4 rows a warp from GEMV_SX_R4_TOKENS
+/// where a warp's rows stay within GEMV_SX_R4_BYTES (k up to 2,048), else 2.
+#[test]
+fn gemv_pick_by_tokens_and_k() {
+    assert_eq!(gemv_pick(1, 2048, 0), (false, 1));
+    assert_eq!(gemv_pick(GEMV_SX_TOKENS - 1, 2048, 0), (false, 1));
+    assert_eq!(gemv_pick(GEMV_SX_TOKENS, 2048, 0), (true, 2));
+    assert_eq!(gemv_pick(GEMV_SX_R4_TOKENS, 2048, 0), (true, 4));
+    assert_eq!(gemv_pick(8, 512, 0), (true, 4));
+    assert_eq!(gemv_pick(8, 4096, 0), (true, 2));
+    // Forced.
+    assert_eq!(gemv_pick(8, 2048, 2), (false, 2));
+    assert_eq!(gemv_pick(8, 2048, GEMV_SX | 1), (true, 1));
+    assert_eq!(gemv_pick(3, 512, GEMV_SX | 4), (true, 4));
+    assert_eq!(gemv_pick(1, 512, GEMV_SX | 4), (false, 1));
 }
 
 /// The gate op's bytes: `x` times `sigmoid(g)` read through a view of heads, quantized as

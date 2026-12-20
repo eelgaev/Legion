@@ -191,6 +191,7 @@ fn flags_set_their_switches() {
         "--expert-mmq",
         "--expert-grouped",
         "--nvfp4-once",
+        "--nvfp4-once-down",
         "--nvfp4-mv1",
         "--nvfp4-mvq",
         "--q8-mmq",
@@ -428,6 +429,7 @@ fn flags_set_their_switches() {
             mmq_ids: Some(true),
             mmid_group: Some(true),
             nvfp4_once: Some(true),
+            nvfp4_once_down: Some(true),
             nvfp4_mv1: Some(true),
             nvfp4_mvq: Some(true),
             q8_mmq: Some(true),
@@ -998,6 +1000,7 @@ fn help_lists_the_switches_under_their_heading() {
         // --expert-grouped is hidden since it became the default (#1369).
         "--no-expert-grouped",
         "--nvfp4-once",
+        "--nvfp4-once-down",
         "--nvfp4-mv1",
         "--no-nvfp4-mv1",
         // --nvfp4-mvq is hidden since it became the default (#1133).
