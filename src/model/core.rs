@@ -2569,9 +2569,25 @@ impl Model {
 
     /// Makes the MoE routers' BF16 copies ([`router_bf16`]) now, where small steps' router ops
     /// would read them, rather than in the first graph that asks: the loader calls it before
-    /// the caches are sized to the memory left.
-    pub fn prepare_router_bf16(&self) {
-        self.router_copies();
+    /// the caches are sized to the memory left. Then checks the prompt steps' TF32 router chain
+    /// against the linked cuBLAS once, on the first router that would take it
+    /// ([`router_tf32::check_cublas`] on its GPU's backend among `gpus`).
+    pub fn prepare_router_bf16(&self, gpus: &mut [Backend]) {
+        if self.router_copies().is_none() {
+            return;
+        }
+        let name = "ffn_gate_inp.weight";
+        let first = (0..self.hp.n_layer).find_map(|il| {
+            let w = self
+                .plain_weight(il, name)
+                .filter(|w| w.ty() == types::F32)?;
+            let b = self.router_bf16(il, w)?;
+            router_tf32::wants_check(b).map(|_| (il, b))
+        });
+        if let Some((il, b)) = first {
+            let ctx = Context::new(64, 64);
+            router_tf32::check_cublas(&ctx, gpus, b, |x| self.lmm(&ctx, il, name, x));
+        }
     }
 
     /// Whether every MoE router of the main pass ([`Hparams::n_layer`]) gets its logits in steps

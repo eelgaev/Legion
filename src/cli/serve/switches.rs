@@ -470,8 +470,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// in order, as its split-K kernel does), so with cuBLAS's
     /// bits, and the step's last part stays on cuBLAS; no per-cell launches or concats. Only on
     /// GPUs, router shapes and call sizes checked bit for bit against cuBLAS (a DGX Spark with
-    /// Qwen4-35B-A3B's router at 4,096-token cells); everything else keeps cuBLAS (#1402). For
-    /// comparisons.
+    /// Qwen4-35B-A3B's router at 4,096-token cells), and only after a one-time check at load
+    /// against the linked cuBLAS passes (every logit of one call); everything else keeps cuBLAS
+    /// (#1402). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_tf32: bool,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
