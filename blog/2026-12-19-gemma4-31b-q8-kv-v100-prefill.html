@@ -139,6 +139,28 @@
 
       <p>It's still opt-in. On a V100 with a q8_0 or q4_0 cache, add <code>--paged-quant-prefill --paged-prefill-m884</code>. The default kernels
       haven't changed. Greedy text over this kernel differs from the default WMMA kernel's, because it sums in a different order.</p>
+
+      <h2>Update: the default staged kernel too</h2>
+
+      <p><a href="https://github.com/eelgaev/Legion/pull/534">#534</a> (merged since) does the same for the kernel you get with
+      <code>--paged-quant-prefill</code> alone, without <code>--paged-prefill-m884</code>: the staged WMMA kernel. It fetched its q8_0 / q4_0 tiles
+      as 8-value pieces with 2-byte loads and dequantized them in F32. Now each thread fetches one whole block as aligned
+      4-byte words and dequantizes it in half2, with the same block loader as the m8n8k4 kernel above, so the bits don't change.
+      With a q8_0 cache it's now faster than an F16 cache at every length:</p>
+
+      <table>
+        <thead><tr><th>q8_0 cache</th><th>before (#533)</th><th>after (#534)</th><th>F16 cache</th></tr></thead>
+        <tbody>
+          <tr><td>prefill 8K tok/s</td><td>965</td><td>1,027</td><td>992</td></tr>
+          <tr><td>prefill 32K</td><td>671</td><td>751</td><td>696</td></tr>
+          <tr><td>prefill 123K</td><td>304</td><td>362</td><td>318</td></tr>
+          <tr><td>1-user decode (det) tok/s</td><td>64.1</td><td>67.3</td><td>-</td></tr>
+        </tbody>
+      </table>
+
+      <p>Same AC922 and model, but a different command from the tables above (<code>--max-seqs 4 --deterministic</code>, the staged kernel),
+      so compare within this table: <code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --gpus 2 --max-seqs 4 --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3 --spec-gate-cost-model off --spec-max-rows 63 --prefix-cache-states 0 --deterministic --ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --paged-quant-prefill</code>. The prompt outputs and the greedy
+      text and logprob hashes match #533's exactly.</p>
     </article>
   </main>
 

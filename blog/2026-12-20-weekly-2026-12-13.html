@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Legion this week: 13-19 December 2026 · Legion</title>
+  <meta name="description" content="81 merged PRs. GLM-5.3-Flash NVFP4 runs on the V100 now, the Basalt pack&#x27;s prefill beats Basalt at 8K/32K/123K, Qwen&#x27;s 12-07 MTP head nearly doubles 1-user structured output on Q5_K_M, and q8_0 KV prefill on the V100 is faster than F16.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Legion this week: 13-19 December 2026 · Legion">
+  <meta property="og:description" content="81 merged PRs. GLM-5.3-Flash NVFP4 runs on the V100 now, the Basalt pack&#x27;s prefill beats Basalt at 8K/32K/123K, Qwen&#x27;s 12-07 MTP head nearly doubles 1-user structured output on Q5_K_M, and q8_0 KV prefill on the V100 is faster than F16.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-20T06:30Z">2026-12-20 06:30 UTC</time> · weekly · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/weekly.html">Weekly</a> <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/rtx-4090.html">RTX 4090</a> <a class="tag" href="tag/gtx-1660-ti.html">GTX 1660 Ti</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/sm75.html">sm_75 Turing</a> <a class="tag" href="tag/sm89.html">sm_89 Ada</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a> <a class="tag" href="tag/qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="tag/glm-5.3-flash.html">GLM-5.3-Flash</a> <a class="tag" href="tag/fara1.5-4b.html">Fara1.5-4B</a> <a class="tag" href="tag/muse.html">Muse</a> <a class="tag" href="tag/kv.html">KV cache</a></span></p>
+      <h1>Legion this week: 13-19 December 2026</h1>
+      <p class="lede">81 PRs landed on Legion this week, one line each below with what it measured. The big ones: GLM-5.3-Flash NVFP4 runs on the V100 at all now, and on the 5-layer test checkpoint 1-user decode went 60 → 161 tok/s over four PRs. On one DGX Spark, Legion's prefill on Basalt's own Qwen4-35B-A3B pack beats Basalt 0.7.3 at 8K, 32K and 123K. Qwen's 12-07 MTP head through <code>--spec-draft</code> takes 1-user counting on the Q5_K_M GGUF from 99.5 to 186.6 tok/s. And on two V100s, Gemma 4 31B prefill over a q8_0 KV cache went from 513 to 751 tok/s at 32K, faster than an F16 cache.</p>
+
+      <p>Unless a line says otherwise, numbers are tok/s, temperature 0, and "same bits" means greedy output hashes match main.</p>
+
+      <h2>AC922 / V100</h2>
+
+      <p>Gemma 4 31B QAT UD-Q4_K_XL with MTP on two V100s (<code>--tp 2</code> unless noted):</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/408">#408</a> <code>--meta-co-init</code> re-inits the step's graphs while the prompt step runs: 8 short replies 64.9 → 73.8 tok/s (+13.7%), first verify step over 16 requests 769-819 → 481 ms. Short-prompt TTFT +4-12 ms. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/415">#415</a> spilled sliding-window rings keep their VRAM by ring, not by layer (16 seqs of 262K): C=1 91.4 → 96.4 (+5.5%), C=4 151.4 → 159.1, C=1 at depth 1536 52.7 → 58.8 (+11.6%). Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/440">#440</a> argmax and post-norm+add as Legion ops on the meta device (opt-in then): C=1 96.7 → 99.5 (+2.9%), chats 110.0 → 113.1. Argmax 49.6 → 9.8 µs at 4 rows. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/443">#443</a> the next pre-norm folds into that norm+add op: C=1 99.5 → 101.9 (+2.4%), chats 113.6 → 116.5. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/462">#462</a> those meta ops on by default, one wait per MTP pass: C=1 96.2 → 102.2 (+6.2%), C=16 180.1 → 187.2, chats 110.2 → 116.3 (+5.5%) on the production command. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/478">#478</a> lowest free KV slot first, 16 kept graphs per kind: C=4 137.5 → 146.1 (+6.3%, llama-benchy). Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/527">#527</a> <code>--meta-group-mv</code>, Q/K/V and gate/up Q4_0 matvecs as one launch (on by default for Gemma): decode C=1 78.3 → 81.3 (+3.8%), C=16 119.9 → 127.7 (+6.5%). ggml's bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/479">#479</a> fixes the <code>--tp 2</code> + <code>--meta-co-init</code> abort on the first chat (q8_0 KV at 32K now runs, chats 108-128 tok/s); a step the CUDA pool can't hold now fails its request instead of taking the server down.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/480">#480</a> TP attention over q8_0/q4_0 frees each sequence's F16 span right away: compute buffers at 262K 9.9 → 6.4 GiB per GPU, largest q8_0 context that loads 64K → 128K. Same bits.</li>
+      </ul>
+
+      <p>Gemma 4 31B over a q8_0 KV cache on two V100s (<code>--gpus 2</code>, <code>--paged-quant-prefill</code>, opt-in). Dequantizing K/V tiles in shared memory is the idea llama.cpp's FA kernels use on Volta/Turing:</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/525">#525</a> staged prefill kernel at the F16 kernel's shared memory, 64 query rows, loads one step ahead: prefill 8K 868 → 963, 32K 513 → 669, 123K 200 → 304. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/528">#528</a> m8n8k4 prefill over q8_0/q4_0 (with <code>--paged-prefill-m884</code>): 8K 960 → 1,053, 32K 668 → 774, 123K 304 → 374.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/533">#533</a> that m8n8k4 variant without register spills: 32K 783 → 959, 123K 375 → 560, det C=1 65.1 → 68.8. Same bits as #528.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/534">#534</a> the staged kernel fetches whole blocks in words: 8K 965 → 1,027, 32K 671 → 751, 123K 304 → 362. q8_0 now beats an F16 cache at every length (F16: 992 / 696 / 318). Same bits.</li>
+      </ul>
+
+      <p>Qwen4-35B-A3B Q4_K_M and Qwen3.8-Flash-Next UD-Q4_K_XL on two V100s:</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/416">#416</a> qwen4exp keeps its verify and MTP graph shapes on discrete GPUs too: Qwen4-35B-A3B C=1 108.5 → 109.9, C=4 207.5 → 210.3, ~600 → 0 graph captures per 10 s; Flash-Next C=1 67.3 → 71.1, C=4 94.9 → 116.2. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/417">#417</a> hc mixer matvecs (hc_mv1) on the V100: Qwen4-35B-A3B det C=1 ~100.5 → ~108.4 (+7.9%), kernels per 1.17 s 128,817 → 82,385. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/441">#441</a> hc_mv1 on 4-8 token steps too: verify step 4 rows 17.9 → 16.4 ms, 8 rows 25.3 → 23.8 ms; <code>--spec-k 3</code> counting 168.3 → 180.5. The production <code>--spec-k 2</code> command is flat. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/445">#445</a> ggml's Q8_0 MMQ tile code as a Legion op on the V100 for narrow 9-16 token verify weights: C=4 141.0 → 146.8, 9-row step 37.9 → 35.7 ms. ggml's bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/474">#474</a> grouped expert op by default, faster kernels inside it, and a long prompt no longer runs unstaged behind another one: Qwen4-35B-A3B TTFT at ~360 tokens 0.78 → 0.40 s, ~1.5K 1.85 → 0.85 s, C=4 decode 222 → 231; Flash-Next back-to-back 8K prefill 919 → 2,563. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/481">#481</a> a lone prompt's steps past its prefix-cache anchor run pipelined over both GPUs: Qwen4-35B-A3B TTFT at ~360 tokens 0.390 → 0.355 s (-9%), ~1.5K 0.854 → 0.829 s (-3%). Same bits.</li>
+      </ul>
+
+      <p>GLM-5.3-Flash NVFP4 on two V100s (measured on a 5-layer NVFP4 test checkpoint, experts resident):</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/506">#506</a> NVFP4 matmuls on sm_70: every step used to fail (HTTP 500), now it runs, ~57 tok/s decode and a 3,984-token prompt in 0.86 s. Per-op check within 1e-4 of an F64 reference.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/508">#508</a> bandwidth-bound sm_70 NVFP4 decode kernel: C=1 60.4 → 67.9, C=4 17.4 → 19.0 per seq; dense 4096x12288 at 1 token 198 → 77 µs. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/509">#509</a> BF16 decode GEMV on the V100: C=1 67.9 → 158.9, C=4 19.0 → 86-88 per seq (4.5x); output head at 4 tokens 21.2 → 2.69 ms. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/511">#511</a> more CTAs per SM for the 1-8 token NVFP4 kernel: C=1 158.1 → 160.6, C=4 86.8 → 89.8, C=8 51.9 → 54.7 per seq. Same bits.</li>
+      </ul>
+
+      <p>Contributed:</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/308">#308</a> NVFP4 expert stacks on the fused expert GEMM with a bitwise E2M1 fold, by @ccckblaze: on an AC922 with Qwen3.8-Flash-Next NVFP4 GGUF it roughly doubles NVFP4 prefill and the C=4 total vs the <code>mul_mat_id</code> route (opt-in; the PR gives no exact tok/s).</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/484">#484</a> that switch becomes the <code>--nvfp4-fused</code> flag instead of an env var. No perf change.</li>
+      </ul>
+
+      <h2>DGX Spark</h2>
+
+      <p>Qwen4-35B-A3B NVFP4 (RadixArk) and Q5_K_M on one Spark:</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/401">#401</a> MTP depth priced from each user's own chains: NVFP4 4 users 155.9 → 161.2 (+3.4%); Q5_K_M recall 75.6 → 88.4 (+17%) vs <code>--spec-k 1</code>, so the docs command is plain <code>--spec mtp</code> again.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/418">#418</a> <code>--spec-draft-vocab-list</code>: MTP drafts over Basalt's 24K-token draft vocabulary (Basalt by Jesús Gulfo, MIT). Draft pass 2.0 → 0.8 ms, 1-user chats 67.1 → 71.1 (+6%). Opt-in.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/428">#428</a> warms a 4K prompt step at start with <code>--nvfp4-a4</code>: first 8K after start 1.64 → 1.58 s TTFT (-3.4%). Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/431">#431</a> <code>--qsa-attn-half union</code>: sparse prompt attention reads the union of 8 neighbours' picks once, after Basalt's union_attn. Prefill with the prefill flags 8K 5,311 → 5,480 (+3.2%), 32K 5,958 → 6,041, 123K 5,363 → 5,455. Opt-in.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/432">#432</a> faster exact QSA indexer on sm_80+ (scores kernel + candidate top-k): prefill 32K 6,959 → 7,017, 123K 6,283 → 6,527 (+3.9%). Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/434">#434</a> the indexer stops writing score rows where the candidates already hold the top k: 123K 6,508 → 6,542 (+0.5%), scores + select at 30,720 pools 11.9 → 8.62 ms. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/448">#448</a> the hc down GEMM streams in 128-byte stages: prefill +0.5-1.1% (8K 4,959 → 4,984, 123K 5,644 → 5,684), <code>hc_down_gemm</code> 79.1 → 65.4 ms per 8K prompt. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/449">#449</a> the DeltaNet conv folds into the prompt kernel, split as gdn_pipe: as shipped 32K 4,763 → 4,976 (+4.5%), with the prefill flags 8K 4,873 → 5,090 (+4.5%), 32K 5,991 → 6,273. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/450">#450</a> the same conv fold on Qwen3.8-Flash-Next UD-Q4_K_XL: 8K 2,102 → 2,150 (+2.3%), 123K 2,122 → 2,161. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/454">#454</a> 16-user decode without the n-gram gather threads, and a wide qkv chain: 16 users 268.9 → 273.5 (+1.7%), 16 users with MTP 315.4 → 319.3. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/457">#457</a> <code>--gdn-state bf16</code>, DeltaNet states kept in BF16 between steps (vLLM's <code>mamba_ssm_cache_dtype</code> idea): 16 users 273.3 → 296.2 (+8.4%), 16 users with MTP 320.0 → 341.3 (+6.7%), KL 0.0049. Opt-in.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/459">#459</a> MTP take-in of earlier prompt chunks moves to after the first token: prefill with MTP 8K 4,614 → 4,698 (+1.8%); the gap to no drafting 46 / 63 / 259 → 14 / 33 / 37 ms at 8K / 32K / 123K. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/460">#460</a> programmatic dependent launch for ~440 small decode kernels: 1 user 38.81 → 39.47 (+1.7%). Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/464">#464</a> the indexer cache drops the unused pooled half: KV bytes per token 26,240 → 23,680 (-9.8%), pool at 1M context 25.63 → 23.13 GiB. Same bits, speed flat.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/520">#520</a> <code>--spec-draft</code> gives <code>--spec mtp</code> another MTP head (Qwen's 12-07 head for GGUFs made before it): Q5_K_M count / json 99.5 / 80.4 → 186.6 / 135.0, chats 72-76 → 80-109; NVFP4 llama-benchy C=1 56.2 → 70.7.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/458">#458</a> README rows refreshed after the week's exact merges: NVFP4 none 32K 4,603 → 4,963, NVFP4 MTP 16 users 299.4 → 323.7, Q5_K_M MTP 16 users 224.5 → 285.5. Docs only.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/537">#537</a> README rows on the current RadixArk snapshot (12-07 head): NVFP4 MTP 1 user 62-72 → 73-109, Q5_K_M MTP 1 user 64-77 → 67-125. Still ahead of vLLM at 1 and 4 users, a tie at 16; prefill is 11-20% behind vLLM's new numbers. Docs only.</li>
+      </ul>
+
+      <p>Basalt's Qwen4-35B-A3B pack on one Spark (Basalt by Jesús Gulfo, MIT):</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/475">#475</a> the pack's int8 rows run natively (W8A8 tensor-core GEMMs on Basalt's recipe; the TMA GEMM is ported from Basalt, which adapted NInfer's schedule), plus the pack's own MTP and DFlash 2 drafters: prefill 8K / 32K / 123K 5,248 / 5,960 / 5,418 → 5,828 / 6,603 / 5,953.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/476">#476</a> prompt glue and FP8 hc mixers at decode: 1 user 55.9 → 61.0-61.9, 4 users 137 → 143, hc mixers 3.77 → 2.26 ms a step. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/477">#477</a> MTP on packs: multi-row int8 verify GEMV/GEMM, <code>--spec-chain-stop</code>, conversation rows (ideas from Basalt's MTP drafter): 1 user counting 166 → 228, json 110 → 134, chats 87 → ~104.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/485">#485</a> DFlash 2 drafts over the draft list plus conversation rows (Basalt's context rows idea): counting 176.3 → 185.6, first chat 71.1 → 84.0. Opt-in.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/486">#486</a> a lone prompt gathers its next n-gram rows while its step computes: with the prefill opt-ins 8K 7,184 → 7,284, 123K 6,533 → 6,637. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/488">#488</a> <code>--spec-block-window</code>: one user verifies only the part of its DFlash 2 block that pays (Basalt's <code>DraftPolicy::window</code>): counting 219.2 → 249.5 (+14%), lru and ipv4 +4%. Opt-in.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/489">#489</a> <code>--qsa-scores-f16</code>, indexer scores as one F16 tensor-core product (Basalt takes its block scores in BF16): 123K 6,625 → 6,921 from the flag alone, and the opt-in prefill command beats Basalt 0.7.3: 7,344 / 7,323 / 6,953 vs 7,113 / 7,266 / 6,768 at 8K / 32K / 123K.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/490">#490</a> the int8 shared-expert gate and up in one launch (Basalt reads them together): chats +3.4-3.7%, plain decode 60.9 → 61.7. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/491">#491</a> <code>--spec-block-window</code> prices a lone window from its own trusted steps (Basalt's <code>DraftPolicy</code> shape and probe): story 66.0 → 73.4 (+11.2%), json 143.0 → 152.2 (+6.4%), cache +3.6%.</li>
+      </ul>
+
+      <p>Other models on one Spark:</p>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/425">#425</a> Muse Glimmer 30B UD-Q4_K_XL: DFlash keeps drafting 2 deep past the batch gate: 12 users 113.4 → 138.5, 16 users 146.5 → 168.8 (no drafter: 117.0 / 149.8). 1 user unchanged.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/411">#411</a> Qwen3.8-Flash-Next NVFP4's one-Spark docs command loads again (main refused it after the 16K default steps); it falls back to 4K steps: 123K 2,764 vs the README's 2,621.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/504">#504</a> Qwen3.8-Flash-Next NVFP4 with the tiered expert pool loads at the default prompt step (main refused it). Same bits as the <code>--max-batch-tokens 4096</code> workaround.</li>
+      </ul>
+
+      <h2>Gaming PC / RTX 4090 / GTX 1660 Ti</h2>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/381">#381</a> cached chats never make a mapped tier KV tail grow, RTX 4090, Qwen4-35B-A3B Q5_K_M with MTP, all experts in host memory: C=4 4K after several batches 159.6 / 161.0 → 220.0 / 253.4, mapped tail 65,600 → 20,480 tokens.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/467">#467</a> <code>--compute-headroom auto|SIZE</code> (measured like vLLM's profile run and llama.cpp's graph reserve) and a flag to keep VRAM free for other programs: Fara1.5-4B Q8_0 on the RTX 4090, largest context whose KV fits 450,560 → 492,096 with <code>auto</code>, speed the same. The default stays 2G.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/468">#468</a> <code>--paged-quant-prefill</code>, paged prompt attention over q8_0/q4_0 KV on sm_70/75: GTX 1660 Ti 6 GB, Fara1.5-4B Q4_K_M, peak VRAM at 15.8K 5,738 → 4,110 MiB, prefill at 849 tokens 603 → 821; forced on the RTX 4090, 60K 4,080 → 5,448 with peak VRAM 16,535 → 9,354 MiB. Opt-in.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/471">#471</a> that VRAM-free flag also covers lends, an explicit <code>--kv-cache-tokens</code> and the host-tier estimate. No perf change at the default.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/472">#472</a> <code>--reserve-vram</code> renamed to <code>--keep-vram-free</code>. No behaviour change.</li>
+      </ul>
+
+      <h2>Web UI and server</h2>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/523">#523</a> <code>--admin-key</code> for the stats and logs routes, and a live dashboard in the web UI (headline cards, slot tiles, decode/prefill charts, KV, drafting acceptance, GPU and bandwidth gauges, logs). Own JS/CSS only.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/502">#502</a> Mermaid diagrams in chat replies, loaded from a CDN only when you say yes (pinned 12.4.1 with its SRI hash).</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/516">#516</a> SVG drawings in chat replies, rebuilt from an allowlist by our own reader and shown as images, so nothing in them can run.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/517">#517</a> syntax colours for code blocks via highlight.js, loaded on request like Mermaid, colours from our own CSS.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/465">#465</a> <code>/v1/models</code> gets the context length and llama.cpp's meta fields, plus new <code>/props</code> and <code>/slots</code> for front ends written for llama.cpp.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/423">#423</a> prompt log probabilities on <code>/v1/completions</code> (teacher-forced scoring), which gave the week's KL and perplexity checks over 22,016 positions. No speed claim.</li>
+      </ul>
+
+      <h2>Models and loading</h2>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/413">#413</a> loads Basalt <code>.basalt</code> packs (Qwen4-35B-A3B NVFP4) as stored: weights 22.2 → 20.1 GiB vs the RadixArk safetensors, 1-user chats ~38 → ~56 tok/s on one Spark (different quantization, close not equal).</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/536">#536</a> <code>legion st mtp-nvfp4</code>, an NVFP4 copy of a BF16 MTP head for <code>--spec-draft</code> (ModelOpt's layout): head 1.72 GB → 560 MB, Q5_K_M weights 27.09 → 26.01 GiB, 1-user speed the same (geomean 1.000).</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/522">#522</a> published sampling defaults for every supported architecture, each from the vendor's card or <code>generation_config.json</code>: Fara1.5-4B long Rust replies that drifted went 3 of 6 → 0 of 6.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/318">#318</a> QSA tail and pool keys by sequence index, not M-RoPE position: image tokens that see their own key 132/512 → 512/512, image answers right again (main misspelled a sign). Text-only same bits, speed the same.</li>
+      </ul>
+
+      <h2>Fixes, CI, tests and docs</h2>
+
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/414">#414</a> 64 MiB stack for the engine thread: 16 new prompts at once overflowed it and crashed Gemma 4 31B <code>--tp 2</code>.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/498">#498</a> room for a TP KV pool's views in its meta buffer: fixes a Gemma 4 31B <code>--tp 2</code> abort on chats with the prefix cache. Same bits.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/530">#530</a> step scratch buffers fall back to pinned host memory instead of failing the step. No default change.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/452">#452</a> puts a doc comment back on the function it describes. No code change.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/433">#433</a> and <a href="https://github.com/eelgaev/Legion/pull/482">#482</a> fix <code>cargo check --tests</code> and the CUDA residency test after the expert scale argument.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/521">#521</a> sccache on the aarch64 CUDA CI runner, which spent ~27 of its ~30 minutes rebuilding ggml.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/473">#473</a> docs for x86 build levels (x86-64 v1-v4, znver4).</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/412">#412</a> Flash-Next GGUF one-Spark page notes the 4K-step fallback. Docs only.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/470">#470</a> the site moves to its own <code>website</code> branch.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/409">#409</a> and <a href="https://github.com/eelgaev/Legion/pull/410">#410</a> blog posts: one for #401, and two posts reworded to say what Legion did.</li>
+      </ul>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

@@ -5,8 +5,32 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-19T12:57:00Z</updated>
+  <updated>2026-12-20T06:30:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>Legion this week: 13-19 December 2026</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-20-weekly-2026-12-13.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-20-weekly-2026-12-13.html</id>
+    <updated>2026-12-20T06:30:00Z</updated>
+    <summary>81 merged PRs. GLM-5.3-Flash NVFP4 runs on the V100 now, the Basalt pack's prefill beats Basalt at 8K/32K/123K, Qwen's 12-07 MTP head nearly doubles 1-user structured output on Q5_K_M, and q8_0 KV prefill on the V100 is faster than F16.</summary>
+    <category term="weekly" label="Weekly"/>
+    <category term="dgx-spark" label="DGX Spark"/>
+    <category term="ac922" label="AC922"/>
+    <category term="v100" label="V100"/>
+    <category term="rtx-4090" label="RTX 4090"/>
+    <category term="gtx-1660-ti" label="GTX 1660 Ti"/>
+    <category term="sm70" label="sm_70 Volta"/>
+    <category term="sm75" label="sm_75 Turing"/>
+    <category term="sm89" label="sm_89 Ada"/>
+    <category term="sm120" label="sm_12x Blackwell"/>
+    <category term="gemma4" label="Gemma 4"/>
+    <category term="qwen4-35b-a3b" label="Qwen4-35B-A3B"/>
+    <category term="qwen3.8-flash-next" label="Qwen3.8-Flash-Next"/>
+    <category term="glm-5.3-flash" label="GLM-5.3-Flash"/>
+    <category term="fara1.5-4b" label="Fara1.5-4B"/>
+    <category term="muse" label="Muse"/>
+    <category term="kv" label="KV cache"/>
+  </entry>
   <entry>
     <title>Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-31b-q8-kv-v100-prefill.html"/>
