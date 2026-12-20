@@ -23,6 +23,7 @@ mod glm5next;
 mod glm_dsa;
 mod inkling2;
 mod kimik3;
+pub mod mtp_nvfp4;
 mod nemotron_h;
 pub mod nvfp4;
 mod qwen35;

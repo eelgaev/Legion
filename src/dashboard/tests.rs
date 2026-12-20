@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::widgets::Widget;
 use tracing::Level;
 
-use super::client::{base_url, next_backoff, push_utf8, take_events};
+use super::client::{base_url, next_backoff, push_utf8, refusal, take_events};
 use super::gauge::{
     self, Bar, BarColors, BarRow, ColorDepth, Dir, GHOST, LEVELS, LinkGauge, Plan, TICK,
     VALUE_LEVELS, cube, empty_color, gradient, kind_color, load_color, on_fill_color, value_label,
@@ -1128,6 +1128,7 @@ fn ac922(t: f64) -> Snapshot {
         gpus: vec![gpu(0), gpu(1)],
         network: None,
         ranks: Vec::new(),
+        slots: Vec::new(),
     }
 }
 
@@ -1753,8 +1754,21 @@ fn link_gauges_and_memory_dials_per_machine() {
     assert!(links[1].legion.is_none());
     assert_eq!(links[0].why, None);
     assert_eq!(links[0].detail.as_deref(), Some("3 links NVLink 2"));
-    // V100: no GPM and not unified: no memory dial.
-    assert!(app.memory_dials().is_empty());
+    // V100: no GPM and not unified: a dial of Legion's bytes (an estimate), NVML's busy share
+    // as its note.
+    let memory = app.memory_dials();
+    let titles: Vec<&str> = memory.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "GPU0 memory (est. Legion bytes)",
+            "GPU1 memory (est. Legion bytes)"
+        ]
+    );
+    assert_eq!(memory[0].measured, None);
+    assert!(close(memory[0].legion, 500.0));
+    assert_eq!(memory[0].full_scale, Some(898.0));
+    assert_eq!(memory[0].note.as_deref(), Some("busy 55% of time"));
     assert_eq!(app_with(ac922_4, 2).links().len(), 8);
 
     let app = app_with(gb10, 2);
@@ -1792,7 +1806,7 @@ fn link_gauges_and_memory_dials_per_machine() {
     assert!(close(links[0].rx.unwrap(), 3.0));
     assert!(close(links[0].legion.unwrap(), 2.0));
     assert_eq!(links[0].full_scale, Some(31.504));
-    assert!(app.memory_dials().is_empty());
+    assert_eq!(app.memory_dials().len(), 1);
 }
 
 #[test]
@@ -1800,8 +1814,9 @@ fn the_link_row_follows_the_link_count() {
     // The links' plan + borders; a memory dial keeps its 12 rows. At 200 x 60 and 120 x 46
     // the row may take 28 and 14 rows.
     let h = |app: &App, w, max| ui::bandwidth_height(app, w, max);
-    assert_eq!(h(&app_with(pcie, 2), 200, 28), 5);
-    assert_eq!(h(&app_with(ac922, 2), 200, 28), 8);
+    // Without GPM a GPU still gets its (estimated) dial: the row takes the dial's rows.
+    assert_eq!(h(&app_with(pcie, 2), 200, 28), ui::DIAL_H);
+    assert_eq!(h(&app_with(ac922, 2), 200, 28), ui::DIAL_H);
     assert_eq!(h(&app_with(ac922_4, 2), 200, 28), 14);
     assert_eq!(h(&app_with(ac922_4, 2), 120, 14), 14);
     assert_eq!(h(&app_with(gb10, 2), 200, 28), ui::DIAL_H);
@@ -2055,7 +2070,9 @@ fn the_full_layout_at_200_by_60() {
     let (x, y) = find(&s, "GPU0 NVLink CPU").unwrap();
     assert_eq!(find(&s, "GPU0 NVLink peer"), Some((x, y + 3)), "{s}");
     let (x1, y1) = find(&s, "GPU1 NVLink CPU").unwrap();
-    assert!(y1 == y && x1 > x + 90, "{s}");
+    assert!(y1 == y && x1 > x + 60, "{s}");
+    // The two estimated memory dials on the right.
+    assert_eq!(s.matches("memory (est. Legion bytes)").count(), 2, "{s}");
     assert_eq!(cell_at(&t, x, y).fg, kind_color(LinkKind::NvlinkCpu));
     assert_eq!(cell_at(&t, x, y + 1).fg, gauge::RX);
     assert_eq!(cell_at(&t, x, y + 2).fg, gauge::TX);
@@ -2084,7 +2101,7 @@ fn the_full_layout_at_120_by_46_holds_four_gpus() {
     let (x0, y0) = find(&s, "GPU0 NVLink CPU").unwrap();
     assert_eq!(find(&s, "GPU1 NVLink peer"), Some((x0, y0 + 9)), "{s}");
     let (x2, y2) = find(&s, "GPU2 NVLink CPU").unwrap();
-    assert!(y2 == y0 && x2 > x0 + 50, "{s}");
+    assert!(y2 == y0 && x2 > x0 + 40, "{s}");
     assert!(!s.contains("3 links"), "{s}");
     assert_eq!(s.matches("8.00 GB/s  11%  pk 8.00").count(), 4, "{s}");
     assert_eq!(s.matches("1.00 GB/s  1%  pk 1.00").count(), 8, "{s}");
@@ -2567,4 +2584,186 @@ fn a_snapshot_without_ranks_still_parses() {
     let two = two_sparks(2.0);
     let again: Snapshot = serde_json::from_str(&serde_json::to_string(&two).unwrap()).unwrap();
     assert_eq!(again, two);
+}
+
+#[test]
+fn refused_streams_name_the_admin_key() {
+    // #1406: 401 asks for the admin key, 403 adds the server's own message.
+    let s = refusal(401, None);
+    assert!(s.starts_with("HTTP 401"), "{s}");
+    assert!(
+        s.contains("--admin-key") && s.contains("LEGION_ADMIN_KEY"),
+        "{s}"
+    );
+    let s = refusal(403, Some("start it with --admin-key"));
+    assert!(s.starts_with("HTTP 403"), "{s}");
+    assert!(s.ends_with("(start it with --admin-key)"), "{s}");
+    assert_eq!(refusal(403, Some("  ")), refusal(403, None));
+}
+
+#[test]
+fn help_names_the_admin_key() {
+    assert!(ui::HELP.iter().any(|l| l.contains("--admin-key")));
+}
+
+// ---- slots view (#1406) ----
+
+fn slot(group: u32, slot: u32, state: &str) -> SlotSnap {
+    SlotSnap {
+        group,
+        slot,
+        state: state.into(),
+        ..SlotSnap::default()
+    }
+}
+
+/// The mock's four slots: one decoding, one warm, two free; nothing queued.
+fn slotted(t: f64) -> Snapshot {
+    let mut s = ac922(t);
+    s.header.ctx_size = 8192;
+    s.engine.waiting = 0;
+    s.engine.warm = Some(1);
+    s.requests.retain(|r| r.state != "queued");
+    s.slots = vec![
+        SlotSnap {
+            request: Some(12),
+            context_tokens: 6052,
+            prompt_tokens: Some(5840),
+            generated: Some(212),
+            tok_s: Some(164.2),
+            ttft_ms: Some(210),
+            age_ms: Some(4100),
+            kv_slot: Some(0),
+            ..slot(0, 0, "decode")
+        },
+        SlotSnap {
+            request: Some(9),
+            context_tokens: 2300,
+            prompt_tokens: Some(2000),
+            generated: Some(300),
+            age_ms: Some(62_000),
+            kv_slot: Some(1),
+            ..slot(0, 1, "warm")
+        },
+        slot(0, 2, "free"),
+        slot(0, 3, "free"),
+    ];
+    s
+}
+
+#[test]
+fn slot_cells_format_like_the_mock() {
+    assert_eq!(ui::short_tokens(6052), "6.1K");
+    assert_eq!(ui::short_tokens(850), "850");
+    assert_eq!(ui::short_tokens(131_072), "131K");
+    assert_eq!(ui::thousands(5840), "5,840");
+    assert_eq!(ui::thousands(1_234_567), "1,234,567");
+    assert_eq!(ui::thousands(12), "12");
+    assert_eq!(ui::context_bar(6052, 8192, 10), "███████░░░");
+    assert_eq!(ui::context_bar(0, 8192, 4), "░░░░");
+    // A few tokens still show.
+    assert_eq!(ui::context_bar(3, 131_072, 4), "█░░░");
+    assert_eq!(ui::context_bar(9000, 8192, 4), "████");
+    assert_eq!(ui::context_bar(5, 0, 3), "░░░");
+}
+
+#[test]
+fn the_slots_panel_has_a_row_per_slot() {
+    let app = app_with(slotted, 2);
+    let s = render(&app, 200, 60);
+    for want in [
+        "Slots (4: 1 busy, 1 warm, 2 free)",
+        "slot",
+        "context",
+        "#12",
+        "6.1K",
+        "5,840",
+        "164.2",
+        "210 ms",
+        "#9",
+        "(cached)",
+        "1m02s",
+        "queued: 0",
+        "warm 1",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in\n{s}");
+    }
+    let decode = s.lines().find(|l| l.contains("#12")).unwrap();
+    assert!(
+        decode.contains("decode") && decode.contains("███████░░░"),
+        "{decode}"
+    );
+    let free = s.lines().filter(|l| l.contains(" free")).count();
+    assert!(free >= 2, "{s}");
+    // The compact layout too.
+    let small = render(&app, 80, 24);
+    assert!(
+        small.contains("Slots (4: 1 busy, 1 warm, 2 free)"),
+        "{small}"
+    );
+    assert!(small.contains("#12"), "{small}");
+    // Narrow: the bar, TTFT, prompt and rate go; the context count, gen and age stay.
+    let row = small.lines().find(|l| l.contains("#12")).unwrap();
+    assert!(
+        row.contains("6.1K") && row.contains("212") && row.contains("4s"),
+        "{row}"
+    );
+    assert!(small.contains("queued: 0"), "{small}");
+}
+
+#[test]
+fn replicas_number_their_slots_and_queued_requests_show() {
+    let app = app_with(
+        |t| {
+            let mut s = slotted(t);
+            s.slots[2] = SlotSnap {
+                request: Some(13),
+                context_tokens: 900,
+                prompt_tokens: Some(900),
+                generated: Some(0),
+                age_ms: Some(300),
+                ..slot(1, 0, "prefill")
+            };
+            s.slots[3] = slot(1, 1, "free");
+            s.engine.waiting = 2;
+            s
+        },
+        1,
+    );
+    let s = render(&app, 200, 60);
+    for want in [
+        "Slots (4 in 2 replicas: 2 busy, 1 warm, 1 free)",
+        "r0:0",
+        "r1:0",
+        "prefill",
+        "#13",
+        "queued: 2",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in\n{s}");
+    }
+}
+
+#[test]
+fn an_older_server_without_slots_keeps_the_request_rows() {
+    // ac922's snapshot has no slots: the request table, and warm n/a.
+    let s = render(&app_with(ac922, 2), 200, 60);
+    assert!(s.contains("Slots"), "{s}");
+    assert!(s.contains("queued"), "{s}");
+    assert!(s.contains("warm n/a"), "{s}");
+}
+
+#[test]
+fn a_gpu_without_gpm_gets_an_estimated_memory_dial() {
+    // An RTX 4090: no GPM, not unified. The dial shows Legion's bytes over the peak, NVML's
+    // busy share only as a note.
+    let app = app_with(pcie, 2);
+    let dials = app.memory_dials();
+    assert_eq!(dials.len(), 1);
+    assert_eq!(dials[0].title, "GPU0 memory (est. Legion bytes)");
+    assert_eq!(dials[0].measured, None);
+    assert!(dials[0].full_scale.is_some());
+    assert!(dials[0].note.as_deref().unwrap().ends_with("% of time"));
+    let s = render(&app, 200, 60);
+    assert!(s.contains("GPU0 memory (est. Legion bytes)"), "{s}");
+    assert!(!s.contains("no gauge"), "{s}");
 }

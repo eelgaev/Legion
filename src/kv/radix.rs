@@ -249,6 +249,18 @@ impl RadixCache {
         self.cached_blocks
     }
 
+    /// The blocks only this cache holds (pool reference count 1) in unlocked entries that
+    /// freeing makes allocatable ([`BlockPool::frees_allocatable`]): what evicting every entry
+    /// adds to [`BlockPool::allocatable`] ([`Self::evict`] frees no block a sequence still
+    /// holds, and a block past the slow limit stays out of reach).
+    pub fn sole_blocks(&self, pool: &BlockPool) -> u32 {
+        (self.nodes.iter())
+            .filter(|(id, node)| **id != 0 && node.locks == 0)
+            .flat_map(|(_, node)| &node.blocks)
+            .filter(|&&b| pool.ref_count(b) == 1 && pool.frees_allocatable(b))
+            .count() as u32
+    }
+
     fn full_tokens<'a>(&self, tokens: &'a [u32]) -> &'a [u32] {
         assert!(u32::try_from(tokens.len()).is_ok(), "token count overflow");
         let size = self.block_size as usize;

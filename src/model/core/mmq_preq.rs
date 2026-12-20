@@ -330,6 +330,11 @@ unsafe fn cuda_mmq_preq(dst: &ffi::ggml_tensor, _stream: *mut c_void) -> Result<
         }
         let bytes = ffi::ggml_nbytes(xq);
         let n = dst.ne[1];
+        // Wide steps whose input is past the L2: ggml's tiles in column groups, ggml's bits
+        // (#1375).
+        if crate::model::q8_mmq::mmq_wide(w, xq.data, bytes, n, dst, _stream)? {
+            return Ok(());
+        }
         match legion_mmq_preq(
             backend,
             w,

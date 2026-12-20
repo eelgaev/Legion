@@ -377,6 +377,24 @@ fn ggml_capturable_follows_ggml_cuda() {
     }
 }
 
+/// NVFP4 experts of up to 8 tokens are captured where the device takes mmvq for them (#1394),
+/// 9 tokens and more not; without `mmq_ids` only up to 4, as before.
+#[test]
+fn nvfp4_expert_batches_of_eight_are_capturable() {
+    let ctx = Context::new(64, 64);
+    let w = ctx.new_tensor(types::NVFP4, &[256, 16, 8]);
+    // SAFETY: tensors of a live context.
+    unsafe {
+        for n in 1..=9 {
+            let b = ctx.new_tensor(types::F32, &[256, 2, n]);
+            let ids = ctx.new_tensor(types::I32, &[2, n]);
+            let node = ctx.mul_mat_id(w, b, ids).raw();
+            assert_eq!(ggml_capturable(node, true), n <= 8, "{n} tokens");
+            assert_eq!(ggml_capturable(node, false), n <= 4, "{n} tokens");
+        }
+    }
+}
+
 /// Where the device takes MMQ for expert batches (#827): an MMQ type's `mul_mat_id` is
 /// captured up to [`MMQ_IDS_MAX_TOKENS`] - 1 tokens, others as before.
 #[test]
