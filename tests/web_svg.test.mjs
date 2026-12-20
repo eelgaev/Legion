@@ -153,3 +153,8 @@ test("comments and text with quotes or > don't throw the depth off", () => {
   const blocks = parse("<svg>\n<!-- don't </svg> -->\n<text>a > b's</text>\n</svg>\nAfter.");
   assert.deepEqual(blocks.map((b) => b.type), ["code", "paragraph"]);
 });
+
+test("CDATA with an apostrophe or a fake </svg> stays inside the drawing", () => {
+  const blocks = parse("<svg>\n<style><![CDATA[\n.a::after { content: 'it's </svg>'; }\n]]></style>\n</svg>\nAfter.");
+  assert.deepEqual(blocks.map((b) => [b.type, b.open ?? false]), [["code", false], ["paragraph", false]]);
+});
