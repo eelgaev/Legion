@@ -2,7 +2,7 @@
 title: Gemma 4 31B QAT UD-Q4_K_XL, q8_0 KV cache on V100: up to 49% faster long-prompt prefill
 time: 2026-12-19T12:57Z
 description: Fixing a register spill in the Volta prompt-attention kernel over a q8_0 KV cache takes a 123K-token prompt from 375 to 560 tok/s on two V100s.
-prs: 533, 528
+prs: 533, 528, 534
 tags: ac922, v100, sm70, gemma4, kv
 ---
 On a V100 with a q8_0 KV cache, Gemma 4 31B's prompt attention is now much closer to what it gets from an F16 cache.
@@ -60,3 +60,24 @@ Prompt outputs at 8K, 32K and 123K, plus the greedy text and logprob hashes, mat
 
 It's still opt-in. On a V100 with a q8_0 or q4_0 cache, add `--paged-quant-prefill --paged-prefill-m884`. The default kernels
 haven't changed. Greedy text over this kernel differs from the default WMMA kernel's, because it sums in a different order.
+
+## Update: the default staged kernel too
+
+[#534](https://github.com/eelgaev/Legion/pull/534) (merged since) does the same for the kernel you get with
+`--paged-quant-prefill` alone, without `--paged-prefill-m884`: the staged WMMA kernel. It fetched its q8_0 / q4_0 tiles
+as 8-value pieces with 2-byte loads and dequantized them in F32. Now each thread fetches one whole block as aligned
+4-byte words and dequantizes it in half2, with the same block loader as the m8n8k4 kernel above, so the bits don't change.
+With a q8_0 cache it's now faster than an F16 cache at every length:
+
+| q8_0 cache | before (#533) | after (#534) | F16 cache |
+|---|---|---|---|
+| prefill 8K tok/s | 965 | 1,027 | 992 |
+| prefill 32K | 671 | 751 | 696 |
+| prefill 123K | 304 | 362 | 318 |
+| 1-user decode (det) tok/s | 64.1 | 67.3 | - |
+
+Same AC922 and model, but a different command from the tables above (`--max-seqs 4 --deterministic`, the staged kernel),
+so compare within this table: `legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --gpus 2 --max-seqs 4 --spec mtp
+--spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3 --spec-gate-cost-model off --spec-max-rows 63 --prefix-cache-states 0 --deterministic
+--ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --paged-quant-prefill`. The prompt outputs and the greedy
+text and logprob hashes match #533's exactly.
