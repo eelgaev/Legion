@@ -111,13 +111,22 @@ fn convert(
     let primes = ints(g, "ple.head_vocab_sizes")?;
     let map = ints(g, "engram.token_map")?;
     let pad = int(g, "engram.pad_token_id")?;
-    let (nl, cols) = (layers.len(), ngram.saturating_sub(1) * heads);
+    // Every product of the metadata's counts checked: a malformed file (say heads_per_ngram
+    // 2^63) must be an error here, not a wrapped length that passes the checks and panics later.
+    let too_big = || format!("Engram metadata out of range: n-grams up to {ngram}, {heads} heads");
+    let nl = layers.len();
+    let cols = ngram
+        .saturating_sub(1)
+        .checked_mul(heads)
+        .ok_or_else(too_big)?;
     if nl == 0 || cols == 0 || dim == 0 {
         return Err(format!(
             "an Engram of {nl} layers, {cols} heads of {dim} values"
         ));
     }
-    if mult.len() != nl * ngram || offsets.len() != nl * cols || primes.len() != nl * cols {
+    let n_mult = nl.checked_mul(ngram).ok_or_else(too_big)?;
+    let n_heads = nl.checked_mul(cols).ok_or_else(too_big)?;
+    if mult.len() != n_mult || offsets.len() != n_heads || primes.len() != n_heads {
         return Err(format!(
             "{} multipliers, {} offsets and {} primes for {nl} layers of {cols} heads \
              (n-grams up to {ngram})",
@@ -137,9 +146,15 @@ fn convert(
         .iter()
         .find(|t| t.name == TABLE)
         .ok_or_else(|| format!("`{TABLE}` is missing"))?;
-    let row = ggml::row_size(table.ggml_type, dim as usize) as u64;
+    let row = ggml::row_size(
+        table.ggml_type,
+        usize::try_from(dim).map_err(|_| too_big())?,
+    ) as u64;
     let n_rows = table.shape.get(1).copied().unwrap_or(0);
-    if table.shape.len() != 2 || table.shape[0] != dim || row * n_rows != table.size {
+    if table.shape.len() != 2
+        || table.shape[0] != dim
+        || row.checked_mul(n_rows) != Some(table.size)
+    {
         return Err(format!(
             "`{TABLE}` of shape {:?} ({} bytes), rows of {dim}",
             table.shape, table.size
@@ -149,7 +164,7 @@ fn convert(
     let mut out: Vec<TensorInfo> = Vec::with_capacity(tensors.len() + 2 * nl + 4);
     let mut recipes = HashMap::new();
     // Each layer's table: the rows its heads cover, its offsets from their start.
-    let mut local = Vec::with_capacity(nl * cols);
+    let mut local = Vec::with_capacity(n_heads);
     for (li, &l) in layers.iter().enumerate() {
         if li > 0 && l <= layers[li - 1] {
             return Err(format!("Engram layers {layers:?} out of order"));
@@ -158,9 +173,9 @@ fn convert(
         let base = offsets[heads.clone()].iter().copied().min().unwrap_or(0);
         let end = heads
             .clone()
-            .map(|c| offsets[c] + primes[c])
-            .max()
-            .unwrap_or(0);
+            .map(|c| offsets[c].checked_add(primes[c]))
+            .try_fold(0u64, |m, e| e.map(|e| m.max(e)))
+            .ok_or_else(|| format!("Engram layer {l}'s head offsets out of range"))?;
         if end > n_rows {
             return Err(format!(
                 "Engram layer {l}'s heads reach row {end} of the {n_rows}-row `{TABLE}`"
@@ -213,8 +228,14 @@ fn convert(
             .iter()
             .find(|t| t.name == format!("blk.{l}.engram_gate.weight"))
             .ok_or_else(|| format!("`blk.{l}.engram_gate.weight` is missing"))?;
-        let n: u64 = gate.shape.iter().product();
-        let ones = std::iter::repeat_n(1f32.to_le_bytes(), n as usize)
+        let n = gate
+            .shape
+            .iter()
+            .try_fold(1u64, |a, &d| a.checked_mul(d))
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| n.checked_mul(4).is_some())
+            .ok_or_else(|| format!("`blk.{l}.engram_gate.weight` of shape {:?}", gate.shape))?;
+        let ones = std::iter::repeat_n(1f32.to_le_bytes(), n)
             .flatten()
             .collect();
         let (t, r) = constant(
