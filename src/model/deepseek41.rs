@@ -320,14 +320,20 @@ pub(crate) fn hparams(g: &GgufFile) -> Result<Hparams, ModelError> {
         Rope::plain(n_rot, cbase)
     };
 
-    let engram = if flag("engram.present", false) {
-        let layers = layer_list(&["engram.layer_ids"])?;
+    // The older files' keys, or llama.cpp's PLE layout's (the tensors of which
+    // `crate::gguf` opens under the older names).
+    let un = |names: &[&str]| -> Result<u64, ModelError> {
+        let k = find(names).ok_or_else(|| ModelError::Metadata(key(names[0])))?;
+        g.get_u64(&k).ok_or(ModelError::Metadata(k))
+    };
+    let engram = if flag("engram.present", false) || g.get(&key("ple.layers")).is_some() {
+        let layers = layer_list(&["engram.layer_ids", "ple.layers"])?;
         let mut e = EngramParams {
             layers: layers.clone(),
-            ngram: u("engram_max_ngram_size")? as usize,
-            heads: u("engram_n_heads")? as usize,
-            dim: u("engram_head_dim")? as i64,
-            pad: u("engram_pad_token_id")? as u32,
+            ngram: un(&["engram_max_ngram_size", "ple.ngram_size"])? as usize,
+            heads: un(&["engram_n_heads", "ple.heads_per_ngram"])? as usize,
+            dim: un(&["engram_head_dim", "embedding_length_per_layer_input"])? as i64,
+            pad: un(&["engram_pad_token_id", "engram.pad_token_id"])? as u32,
             tables: Vec::new(),
         };
         if e.ngram < 2 || e.heads == 0 || layers.is_empty() || layers.iter().any(|&l| l >= n_layer)

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ggml::Backend;
 
 /// [`mul_mat_id_mv`]'s [`P_TILE`] values (#1221 r9): every variant back from its value, and
 /// `mul_mat_id_with`'s 0 and 1 none.
