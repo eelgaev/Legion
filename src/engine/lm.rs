@@ -11004,12 +11004,14 @@ impl Worker {
                     self.prompt_grid
                 };
                 let at_end = end + tokens == s.prompt.len();
+                let fold_at = grid::fold_at(tokens, grid, self.prompt_grid_fold, at_end);
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
                 // Its tokens too: their n-gram rows are gathered while this step computes.
                 next_ids.extend_from_slice(&s.prompt[end..end + tokens]);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: s.chunk_logits(tokens, end + tokens),
+                    fold_at,
                 })
             }
             _ => None,
@@ -11017,6 +11019,7 @@ impl Worker {
         self.exec.set_prompt_next(hint);
         self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
+        self.exec.set_prompt_fold(plan.fold);
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
         // most the tokens the drafter's request will name (`finish_step` may add the first
@@ -11455,6 +11458,8 @@ impl Worker {
         }
         let mut chunks = Vec::new();
         let mut cuts = Vec::new();
+        // The lone chunk's fold (`StepPlan::fold`).
+        let mut fold = 0;
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
         for (i, seq) in prefilling.iter_mut().enumerate() {
             let take = if riders && !chunks.is_empty() {
@@ -11483,13 +11488,17 @@ impl Worker {
             // chunk ends are those of grid-sized steps (even steps choose their own sizes); a
             // long enough last part of the prompt joins the cells' step where every MoE router
             // runs on Legion's kernel ([`grid::fold_min`]).
+            // Where the fold took the last part in: its offset in the chunk (`grid::fold_at`).
+            let mut folded = 0;
             let end = if self.prefill_even || tier_pass {
                 end
             } else {
                 let at_end = end == seq.prompt.len();
                 let (grid, fold) = (self.prompt_grid, self.prompt_grid_fold);
+                folded = grid::fold_at(end - seq.n_past, grid, fold, at_end);
                 seq.n_past + grid::grid_take_folded(end - seq.n_past, grid, fold, at_end)
             };
+            let folded_end = end;
             // An image whose tokens see each other runs in one step (#1217): a step stops at
             // its start, the next takes it whole, past the room when it is longer (up to the
             // largest image, which the rings hold). Text steps keep their room.
@@ -11509,6 +11518,10 @@ impl Worker {
             let len = end - seq.n_past;
             if len == 0 {
                 continue;
+            }
+            // A chunk cut again after the fold (an image, an anchor) is no fold.
+            if folded > 0 && end == folded_end {
+                fold = folded;
             }
             self.grow(seq, end)?;
             seq.stepped = true;
@@ -11536,12 +11549,19 @@ impl Worker {
         if self.slo.is_some() {
             self.slo_planned(decoding, prefilling, n_tok, &chunks);
         }
+        // Only a prompt chunk alone in its step keeps its fold.
+        let fold = if decoding.is_empty() && chunks.len() == 1 {
+            fold
+        } else {
+            0
+        };
         Ok(Some(StepPlan {
             n_tok,
             verify,
             depths,
             chunks,
             cuts,
+            fold,
         }))
     }
 
@@ -12448,6 +12468,9 @@ struct StepPlan {
     /// A lone prompt chunk's ends of the steps it stands for ([`Worker::anchor_cuts`]): offsets
     /// into the chunk, for [`Executor::set_prompt_cuts`].
     cuts: Vec<usize>,
+    /// A lone prompt chunk the fold made ([`grid::fold_at`]): the offset in it where its
+    /// folded last part starts, for [`Executor::set_prompt_fold`]; 0: no fold.
+    fold: usize,
 }
 
 /// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`

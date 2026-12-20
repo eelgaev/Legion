@@ -396,3 +396,20 @@ fn shared_steps_keep_the_default_step() {
     // Without the big steps' default: as it is.
     assert_eq!(shared_step_cap(BIG_STEP, 0, true), BIG_STEP);
 }
+
+/// The fold's offset is set only where the fold took the last part into the cells' step.
+#[test]
+fn fold_at_marks_folded_chunks_only() {
+    use super::fold_at;
+    // 8,192 + 1,179 folded on a 4,096 grid (floor 1,056): the part starts at 8,192.
+    assert_eq!(fold_at(9371, 4096, 1056, true), 8192);
+    assert_eq!(fold_at(5248, 4096, 1056, true), 4096);
+    // Not the prompt's end, a part under the floor, no fold, no grid: no fold.
+    assert_eq!(fold_at(5248, 4096, 1056, false), 0);
+    assert_eq!(fold_at(4096 + 61, 4096, 1056, true), 0);
+    assert_eq!(fold_at(5248, 4096, 0, true), 0);
+    assert_eq!(fold_at(5248, 0, 1056, true), 0);
+    // Whole cells, or one cell or less: nothing folded.
+    assert_eq!(fold_at(8192, 4096, 1056, true), 0);
+    assert_eq!(fold_at(1100, 4096, 1056, true), 0);
+}

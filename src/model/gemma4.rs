@@ -728,13 +728,17 @@ impl Model {
                 self.tp_sum_ahead(ctx, down, n, &next, false)
             };
             // Without per-layer inputs the next layer's attn_norm reads this layer's output,
-            // behind the layer scale.
+            // behind the layer scale; after the model's last layer the final norm does
+            // ([`Pass::final_norm`]).
             let scale = self.lw(il, "layer_output_scale.weight").ok();
             let then = match per_layer {
                 None if il + 1 < end => self
                     .lw(il + 1, "attn_norm.weight")
                     .ok()
                     .map(|w2| (scale, w2)),
+                None if il + 1 == hp.n_layer => {
+                    self.w("output_norm.weight").ok().map(|w2| (scale, w2))
+                }
                 _ => None,
             };
             let mut scaled = false;
@@ -772,6 +776,10 @@ impl Model {
             if capture.contains(&il) {
                 hidden.push((il, x));
             }
+        }
+        // The last layer's op also made the final norm of `x`.
+        if let Some(h) = next_h.take() {
+            pass.final_norm.set(Some(h));
         }
         Ok((x, hidden))
     }

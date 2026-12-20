@@ -20,7 +20,11 @@ fn chunk<'b>(tokens: &'b [u32], n_past: usize) -> Group<'b> {
 }
 
 fn next(tokens: usize, logits: Logits) -> PromptNext {
-    PromptNext { tokens, logits }
+    PromptNext {
+        tokens,
+        logits,
+        fold_at: 0,
+    }
 }
 
 #[test]

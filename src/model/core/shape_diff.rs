@@ -78,6 +78,7 @@ pub(crate) fn diff(a: &[GroupShape], b: &[GroupShape]) -> Vec<String> {
             format!("{:?}", x.captures),
             format!("{:?}", y.captures),
         );
+        f("fold_at", x.fold_at.to_string(), y.fold_at.to_string());
     }
     out
 }

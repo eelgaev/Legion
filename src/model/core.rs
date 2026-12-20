@@ -399,6 +399,9 @@ pub struct Model {
     /// `--dense-fp8`: whether the graph being built reads the dense projections' FP8 copies
     /// ([`dense_twins`]).
     dense_twins: dense_twins::DenseTwins,
+    /// The fold of the graph being built ([`fold_floor::step_fold`], #1375): where a prompt
+    /// chunk's folded last part starts, for its DeltaNet alpha + beta GEMM.
+    build_fold: fold_floor::BuildFold,
     /// `--dense-fp8-prompt`: the copies' runs read as one matrix by prompt steps
     /// ([`dense_twins::Runs`]), made by the first graph that asks. Before the weights, whose
     /// memory they share.
@@ -698,6 +701,12 @@ pub struct GroupShape {
     pub(crate) spans: bool,
     /// A prompt group's recurrent states saved inside the step ([`capture`]), ascending.
     pub(crate) captures: Vec<capture::Capture>,
+    /// A prompt chunk alone whose last part past its whole grid cells the engine folded into
+    /// their step ([`Executor::set_prompt_fold`], #1375): the offset in the chunk where that
+    /// part starts, which its DeltaNet alpha + beta GEMM runs apart from
+    /// ([`fold_floor::ab_pair_cut`]). 0: no fold, also for a step of the same size cut
+    /// otherwise. Kept apart from the unfolded steps' graphs.
+    pub(crate) fold_at: usize,
 }
 
 impl GroupShape {
@@ -748,6 +757,7 @@ impl GroupShape {
             img,
             spans: img > 0 && n_tok > 1 && arch.is_some_and(|a| a.image_tokens_bidirectional()),
             captures: Vec::new(),
+            fold_at: 0,
         }
     }
 
@@ -1572,6 +1582,9 @@ pub struct Pass<'a> {
     /// the last layer is what that head reads, not a draft model's tap (qwen4exp's
     /// hyper-connection streams against a block input).
     pub(crate) mtp: bool,
+    /// The final norm of the layers' output, when the architecture's last layer already made
+    /// it (Gemma 4 with `--meta-norm-add`, the same bits as the norm here); taken by the step.
+    pub(crate) final_norm: std::cell::Cell<Option<Tensor<'a>>>,
 }
 
 impl<'a> Pass<'a> {
@@ -1751,6 +1764,7 @@ impl Model {
             host_tier: None,
             joined: Default::default(),
             dense_twins: dense_twins::DenseTwins::from_gguf(gguf, |n| weights.get(n).is_some()),
+            build_fold: Default::default(),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
             host_pins: None,
@@ -1808,6 +1822,7 @@ impl Model {
             host_tier: None,
             joined: Default::default(),
             dense_twins: dense_twins::DenseTwins::from_gguf(gguf, |n| weights.get(n).is_some()),
+            build_fold: Default::default(),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
             host_pins: None,
@@ -2709,7 +2724,8 @@ impl Model {
     /// past whole grid cells that get the same bits in the cells' step as alone, from the
     /// kernel paths this model's prompt steps take. `None` where the floor is not known: other
     /// architectures than qwen4exp, routed experts that are not all NVFP4 on Legion's W4A16
-    /// kernels (on the GPU, the whole stack of `n_expert`), or the per-expert mv split.
+    /// kernels (on the GPU, the whole stack of `n_expert`), the per-expert mv split, or
+    /// DeltaNet alpha / beta GEMMs without a known floor ([`Self::fold_ab_known`]).
     pub fn exact_fold_min(&self) -> Option<usize> {
         use crate::model::nvfp4_mm;
         let hp = &self.hp;
@@ -2737,6 +2753,7 @@ impl Model {
                 layers += 1;
             }
         }
+        self.fold_ab_known()?;
         (layers > 0).then(|| {
             fold_floor::floor(fold_floor::FoldPaths {
                 n_expert: hp.n_expert,
@@ -2747,6 +2764,36 @@ impl Model {
                 hc_bf16: crate::model::qwen4::hc_bf16(),
             })
         })
+    }
+
+    /// Whether the DeltaNet layers' BF16 alpha and beta run in big prompt steps where the fold
+    /// keeps their bits, for [`Self::exact_fold_min`]: `Some` in one GEMM with the `z` gate
+    /// stored before them ([`joined::RUNS`]; or no such layers), or as a joined pair of their
+    /// own (a Basalt pack, whose `z` is int8 rows), which a folded step runs over its cells and
+    /// its last part apart ([`fold_floor::ab_pair_cut`]); `None` apart or in another type (no
+    /// exact floor known).
+    fn fold_ab_known(&self) -> Option<()> {
+        for il in 0..self.hp.n_layer {
+            let w = |name: &str| self.w(&format!("blk.{il}.{name}")).ok();
+            let Some(alpha) = w("ssm_alpha.weight") else {
+                continue;
+            };
+            let beta = w("ssm_beta.weight")?;
+            if alpha.ty() != types::BF16
+                || joined::prompt_min_tokens() == 0
+                || !crate::model::fp8::bf16_mma()
+            {
+                return None;
+            }
+            let joined = self.joined()?;
+            let z_run = joined::prompt_z()
+                && w("attn_gate.weight")
+                    .is_some_and(|z| joined.get_run(&[z, alpha, beta]).is_some());
+            if !z_run {
+                joined.get_run(&[alpha, beta])?;
+            }
+        }
+        Some(())
     }
 
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
@@ -2930,7 +2977,34 @@ impl Model {
             if !crate::model::fp8::bf16_mma() {
                 return None;
             }
-            self.linear.mul_mat(ctx, &names[0], j, None, None, x).ok()?
+            let ab_pair = names.len() == 2 && names[0].ends_with(".ssm_alpha.weight");
+            let cut = ab_pair
+                .then(|| {
+                    fold_floor::ab_pair_cut(
+                        n as usize,
+                        self.build_fold.get(),
+                        joined::prompt_min_tokens() as usize,
+                    )
+                })
+                .flatten();
+            match cut {
+                // A DeltaNet layer's alpha + beta pair in a step the fold made of a short last
+                // part and the whole grid cells before it (#1375; not a step of the same size
+                // cut otherwise, `GroupShape::fold_at`): one GEMM over the cells and one over
+                // the part, each the GEMM its own step runs, from the step's one BF16 cast of
+                // `x` (where one was made), so the part keeps the bits cuBLAS gives it alone.
+                Some(at) => {
+                    let xs = bf16_cast_joined(ctx, j, x).unwrap_or(x);
+                    let [k, _, _, _] = xs.ne();
+                    let nb1 = xs.nb()[1];
+                    let mm = |first: usize, count: usize| {
+                        let v = ctx.view_2d(xs, [k, count as i64], nb1, first * nb1);
+                        self.linear.mul_mat(ctx, &names[0], j, None, None, v).ok()
+                    };
+                    ctx.concat(mm(0, at)?, mm(at, n as usize - at)?, 1)
+                }
+                None => self.linear.mul_mat(ctx, &names[0], j, None, None, x).ok()?,
+            }
         } else {
             let r = ctx.mul_mat(j, x);
             // As `Linear::mul_mat` marks each member's matmul (ggml-cuda reads the mark in its
@@ -4014,6 +4088,7 @@ impl Model {
         // (prompt rows keep BF16 without `--dense-fp8-prompt`).
         let prompt_rows = dense_twins::prompt_rows(shape.iter().map(|g| (g.n_tok, g.verify)));
         let _twins = self.dense_twins.step(n, prompt_rows);
+        let _fold = self.build_fold.step(fold_floor::step_fold(shape));
         let last = layers.end == hp.n_layer;
         let n_out: i64 = if last {
             shape.iter().map(|g| g.out_rows() as i64).sum()
@@ -4054,6 +4129,7 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: opts.mtp,
+            final_norm: Default::default(),
         };
         let arch = &hp.arch;
         let x = match inputs.res_in {
@@ -4090,11 +4166,14 @@ impl Model {
         let (x, mut hidden) = arch.layers(self, &pass, x, opts.hidden, layers.clone())?;
         // Some architectures' MTP heads read the last layer's output after the final norm
         // (llama.cpp's `h_nextn`), so that is what a capture of the last layer returns; logits
-        // reuse it.
-        let mut final_norm = None;
+        // reuse it. The layers may have made it already ([`Pass::final_norm`]).
+        let mut final_norm = pass.final_norm.take().filter(|_| last);
         let normed = arch.capture_normed() || (opts.mtp && arch.mtp_capture_normed());
         if normed && last && opts.hidden.contains(&(hp.n_layer - 1)) {
-            let normed = ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?);
+            let normed = match final_norm {
+                Some(t) => t,
+                None => ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?),
+            };
             for (il, t) in hidden.iter_mut() {
                 if *il + 1 == hp.n_layer {
                     *t = normed;
