@@ -170,6 +170,9 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// Verify steps of 17+ tokens a sequence on batch-invariant matmuls
+    /// ([`crate::model::core::set_verify_invariant`]).
+    pub verify_invariant: Option<bool>,
     /// F32 MoE routers' prompt-step logits as one TF32 chain with cuBLAS's bits
     /// ([`crate::model::core::set_router_tf32`]).
     pub router_tf32: Option<bool>,
@@ -802,6 +805,7 @@ impl Switches {
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        set(self.verify_invariant, core::set_verify_invariant);
         set(self.router_tf32, core::set_router_tf32);
         set(
             self.ple_early_reads,

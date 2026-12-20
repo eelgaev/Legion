@@ -110,6 +110,7 @@ pub use stable_fusions::set_stable_fusions;
 pub(crate) mod legion_router;
 pub mod route_rec;
 pub use legion_router::{on as legion_router_on, set_legion_router};
+pub use verify_inv::set_verify_invariant;
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
 pub mod router_cells;
@@ -127,6 +128,7 @@ pub mod tp;
 pub(crate) mod tp_ep;
 pub mod traffic;
 pub mod turboquant;
+pub(crate) mod verify_inv;
 mod window_attn;
 
 pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
@@ -4089,6 +4091,9 @@ impl Model {
         let prompt_rows = dense_twins::prompt_rows(shape.iter().map(|g| (g.n_tok, g.verify)));
         let _twins = self.dense_twins.step(n, prompt_rows);
         let _fold = self.build_fold.step(fold_floor::step_fold(shape));
+        // Verify steps of 17+ tokens a sequence: matmuls that sum each output in one order
+        // whatever the step (#1394).
+        let _inv = verify_inv::step(shape);
         let last = layers.end == hp.n_layer;
         let n_out: i64 = if last {
             shape.iter().map(|g| g.out_rows() as i64).sum()

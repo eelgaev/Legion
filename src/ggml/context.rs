@@ -599,7 +599,13 @@ impl Context {
     // ---- operations (add more as model code needs them) ----
 
     /// `a @ b^T` in ggml terms: `a` is `[k, m]` (weights), `b` is `[k, n]`; result `[m, n]`.
+    /// In a wide speculative verify step's graph, matmuls ggml-cuda would run on cuBLAS take
+    /// kernels whose rows do not depend on where they sit in the step
+    /// ([`crate::model::core::verify_inv::mul_mat`], #1394).
     pub fn mul_mat<'a>(&'a self, a: Tensor<'a>, b: Tensor<'a>) -> Tensor<'a> {
+        if let Some(t) = crate::model::core::verify_inv::mul_mat(self, a, b) {
+            return t;
+        }
         self.wrap(unsafe { ffi::ggml_mul_mat(self.raw(), a.raw(), b.raw()) })
     }
 

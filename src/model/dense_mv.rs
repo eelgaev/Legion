@@ -373,6 +373,16 @@ pub fn fits_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
 pub fn takes_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     let mode = WIDE_CHAIN.load(Ordering::Relaxed);
     let [k, m, _, _] = w.ne();
+    // A wide verify step's matmuls (#1394): every BF16 weight that fits, at any size, so each
+    // row's sums do not depend on where the row sits in the step.
+    if crate::model::core::verify_inv::active() {
+        return ON.load(Ordering::Relaxed)
+            && cfg!(feature = "cuda")
+            && fits_wide_chain(w, x)
+            && !w.is_host()
+            && !w.is_meta()
+            && device_supported();
+    }
     mode != WIDE_OFF
         && ON.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
