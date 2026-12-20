@@ -80,8 +80,17 @@ pub(crate) fn step_context_bytes(nc: usize, tokens: usize, cand_block: Option<us
         return 0;
     }
     let cand = cand_block.map_or(0, |bs| nc.div_ceil(bs) * tokens * 4);
-    let chunk = ops::score_chunk_queries(nc).min(tokens);
-    cand + nc * chunk * 4
+    cand + score_chunk_bound(nc, tokens)
+}
+
+/// A bound on one score chunk's bytes ([`ops::score_chunks`]) that never falls as `nc` grows, so
+/// the KV fit's search for the largest context (which assumes every smaller one fits) holds: the
+/// group's scores while they fit [`ops::SCORE_CHUNK_BYTES`], then that cap, then the fewest-query
+/// chunk once that is bigger. The chunk itself drops each time `score_chunk_queries` steps down by
+/// a query tile (#1410 review: ~74 MiB from 209,664 to 209,920 positions); the bound does not.
+pub(crate) fn score_chunk_bound(nc: usize, tokens: usize) -> usize {
+    let cap = ops::SCORE_CHUNK_BYTES.max(nc * ops::SCORE_CHUNK_MIN * 4);
+    (nc * tokens * 4).min(cap)
 }
 
 /// Engram: the hashed n-gram lookups of a few layers.

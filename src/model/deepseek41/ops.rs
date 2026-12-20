@@ -375,7 +375,7 @@ pub fn topk<'a>(ctx: &'a Context, score: Tensor<'a>, k: usize) -> Tensor<'a> {
 pub const SCORE_CHUNK_BYTES: usize = 256 << 20;
 
 /// The fewest queries a score chunk takes (the CUDA kernel's query tile).
-const SCORE_CHUNK_MIN: usize = 32;
+pub const SCORE_CHUNK_MIN: usize = 32;
 
 /// One chunk of a group's queries for the indexer: queries `t0 .. t0 + len` of the group,
 /// which are whole sequences `s0 .. s0 + ns` or part of sequence `s0` (`ns` 1); `n_tok` is the

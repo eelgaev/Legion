@@ -943,15 +943,15 @@ fn score_chunks_bound_the_scores_and_cover_every_query_once() {
 fn step_context_bytes_are_the_block_mask_and_one_score_chunk() {
     let mib = 1usize << 20;
     // #1410's step: 4,096 tokens at 204,800 positions, blocks of 8: a 400 MiB mask (was 3,200
-    // MiB per position) and a 250 MiB chunk of scores (was a 3,200 MiB group).
+    // MiB per position) and a score chunk bounded by 256 MiB (was a 3,200 MiB group).
     assert_eq!(
         step_context_bytes(204_800, 4096, Some(8)),
-        400 * mib + 250 * mib
+        400 * mib + 256 * mib
     );
     // Short contexts: the whole group's scores.
     assert_eq!(step_context_bytes(4096, 4096, Some(8)), 8 * mib + 64 * mib);
     // No candidates: the chunk only; nothing to score: nothing.
-    assert_eq!(step_context_bytes(204_800, 4096, None), 250 * mib);
+    assert_eq!(step_context_bytes(204_800, 4096, None), 256 * mib);
     assert_eq!(step_context_bytes(0, 4096, Some(8)), 0);
     assert_eq!(step_context_bytes(204_800, 0, Some(8)), 0);
     // Steps shorter than a chunk: their own scores.
@@ -959,4 +959,35 @@ fn step_context_bytes_are_the_block_mask_and_one_score_chunk() {
         step_context_bytes(204_800, 1, Some(8)),
         204_800 / 8 * 4 + 204_800 * 4
     );
+}
+
+#[test]
+fn the_score_charge_never_falls_as_the_context_grows() {
+    // #1410 review: the chunk itself drops where its queries step down by a tile (209,664 ->
+    // 209,920 positions: 320 -> 288 queries, ~25 MiB less a buffer, ~75 MiB over three kept
+    // graphs); the charge must not, and it must
+    // cover the chunk the graph builds.
+    let chunk = |nc: usize, t: usize| nc * ops::score_chunk_queries(nc).min(t) * 4;
+    assert!(chunk(209_920, 4096) < chunk(209_664, 4096));
+    assert!(chunk(209_664, 4096) - chunk(209_920, 4096) > 25 << 20);
+    for t in [1, 512, 4096, 16_384] {
+        let mut last = 0;
+        // Every 256-position step (`SCORE_PAD`) to past the fewest-query cap (2M positions).
+        for nc in (256..=2_400_000).step_by(256) {
+            let b = score_chunk_bound(nc, t);
+            assert!(b >= last, "{t} tokens: {nc} charges {b} < {last}");
+            assert!(b >= chunk(nc, t), "{t} tokens: {nc} below its chunk");
+            last = b;
+            let c = step_context_bytes(nc, t, Some(8));
+            assert!(c >= b);
+        }
+    }
+    for t in [1, 4096] {
+        let mut last = 0;
+        for nc in (256..=2_400_000).step_by(256) {
+            let c = step_context_bytes(nc, t, Some(8));
+            assert!(c >= last, "{t} tokens: {nc}");
+            last = c;
+        }
+    }
 }

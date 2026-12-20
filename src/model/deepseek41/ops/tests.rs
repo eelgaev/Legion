@@ -61,7 +61,8 @@ fn run_all(
     f: impl for<'a> Fn(&'a Context, &[Tensor<'a>]) -> Tensor<'a>,
 ) -> (Vec<f32>, Vec<Vec<f32>>) {
     let mut backend = backend();
-    let ctx = Context::new(32, 16);
+    // Room for the chunked indexer tests' graphs (#1410: six chunks, two layers, ~70 nodes).
+    let ctx = Context::new(512, 512);
     let ts: Vec<Tensor<'_>> = inputs
         .iter()
         .map(|(ne, d)| {
@@ -74,7 +75,7 @@ fn run_all(
         })
         .collect();
     let out = f(&ctx, &ts).as_output();
-    let mut graph = ctx.new_graph(32);
+    let mut graph = ctx.new_graph(512);
     graph.expand(out);
     // Inputs an op leaves out get memory too.
     for &t in &ts {
