@@ -84,6 +84,21 @@ fn replaced_and_dropped_tails_go_back_to_the_caller() {
 }
 
 #[test]
+fn tails_lists_what_drop_tails_gives_back() {
+    let mut s = SavedStates::new(4);
+    assert_eq!(s.tails().count(), 0);
+    s.store(&[1], Kind::Anchor, Some(BlockId(1))).unwrap();
+    s.store(&[2], Kind::Anchor, None).unwrap();
+    s.store(&[3], Kind::Anchor, Some(BlockId(3))).unwrap();
+    let mut t: Vec<_> = s.tails().collect();
+    t.sort_by_key(|b| b.0);
+    let mut d = s.drop_tails();
+    d.sort_by_key(|b| b.0);
+    assert_eq!(t, d);
+    assert_eq!(s.tails().count(), 0);
+}
+
+#[test]
 fn only_tails_from_a_block_on_are_dropped() {
     let mut s = SavedStates::new(4);
     s.store(&[1], Kind::Anchor, Some(BlockId(1))).unwrap();

@@ -336,17 +336,22 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml's quantize + matvec launch pair for each. On by default for qwen4exp
     /// (Qwen3.8-Flash-Next), with ggml's greedy text; this flag takes the op on every
     /// architecture (the DeltaNet pair as one launch where no mixer wrote the quantized input,
-    /// which can move the text through ggml-cuda's layout-dependent MoE fusions).
+    /// which can move the text through ggml-cuda's layout-dependent MoE fusions). On compute
+    /// capability 7.x (V100) Q4_0 projections of one input take it too (Gemma 4 QAT GGUFs'
+    /// attention Q, K and V, and at 2-8 tokens the FFN's gate and up; #1359), on by default
+    /// for Gemma 4 in stage graphs (one GPU, a --gpus layer split; not --tp), with ggml's bits.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_q8_group")]
     q8_group: bool,
-    /// Keeps ggml's quantize + matvec launch pair for every Q8_0 projection (see --q8-group).
+    /// Keeps ggml's quantize + matvec launch pair for every Q8_0 (and Q4_0) projection (see
+    /// --q8-group).
     #[arg(long, help_heading = HEADING)]
     no_q8_group: bool,
     /// Diagnostics for --q8-group (#819): which of its parts run, a bit mask (1 DeltaNet qkv and
     /// gate, 2 DeltaNet beta and alpha in the same launch, 4 attention Q, K and V, 8 the shared
     /// expert, 16 the hyper-connection mixer's Q8_1 blocks, 32 the routed experts' gate and up
     /// reading them, 64 the shared expert's SwiGLU writing its Q8_1 blocks for the down
-    /// projection), in place of the default's (127, on qwen4exp) or --q8-group's (all).
+    /// projection, 128 Q4_0 projections), picked from the default's (127 on qwen4exp, 128 on
+    /// gemma4) or --q8-group's (all).
     #[arg(long, hide = true, value_name = "MASK")]
     q8_group_parts: Option<u8>,
     /// CUDA, compute capability 9.0+: the small BF16 matmuls of 2-16 tokens that Legion's dense
@@ -1495,6 +1500,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// --meta-norm-add): the same bits, a little slower decode. For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_meta_norm_add: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Q4_0 weights on V100s
+    /// (Gemma 4 QAT GGUFs): a decode or verify step's matvecs of one input (attention Q, K and
+    /// V; the FFN's gate and up) as one Legion launch per GPU, the input quantized once,
+    /// instead of ggml's quantize + matvec pair for each (#1359). Every output is computed as
+    /// ggml's matvec computes it, so the same bits. On by default for Gemma 4; this flag turns
+    /// it on for other models.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_group_mv")]
+    meta_group_mv: bool,
+    /// Keeps ggml's quantize + matvec pair per weight on a meta device (see --meta-group-mv):
+    /// the same bits, slower decode. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_group_mv: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -2114,6 +2131,11 @@ impl SwitchArgs {
                 Some(false)
             } else {
                 self.meta_norm_add.then_some(true)
+            },
+            meta_group_mv: if self.no_meta_group_mv {
+                Some(false)
+            } else {
+                self.meta_group_mv.then_some(true)
             },
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,

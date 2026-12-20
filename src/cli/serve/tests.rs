@@ -258,6 +258,14 @@ fn expert_cache_reserve_flag() {
 }
 
 #[test]
+fn expert_cache_refit_flag() {
+    // Off by default: the cache stays as the load sized it.
+    assert!(!residency(&[]).refit);
+    assert!(!ResidencyConfig::default().refit);
+    assert!(residency(&["--expert-cache-refit"]).refit);
+}
+
+#[test]
 fn spec_flags() {
     assert!(!spec(&[]).unwrap().enabled());
     let c = spec(&["--spec", "ngram", "--spec-k", "6"]).unwrap();
@@ -1144,4 +1152,18 @@ fn paged_quant_prefill_flag() {
         !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
             .paged_quant_prefill
     );
+}
+
+#[test]
+fn admin_keys_are_repeatable_and_empty_ones_dropped() {
+    // #1406: --admin-key is its own list, apart from --api-key.
+    let c = serve_args(&["--admin-key", "a1", "--admin-key", "a2", "--api-key", "k"])
+        .server
+        .config()
+        .unwrap();
+    assert_eq!(c.admin_keys, ["a1", "a2"]);
+    assert_eq!(c.api_keys, ["k"]);
+    // An empty key (an empty LEGION_ADMIN_KEY) sets none.
+    let c = serve_args(&["--admin-key", ""]).server.config().unwrap();
+    assert!(c.admin_keys.is_empty());
 }
