@@ -1349,6 +1349,7 @@ impl DflashDrafter {
         );
         let keep = r.max.min(walk.tokens.len());
         r.out.tokens = walk.tokens[..keep].to_vec();
+        r.out.confidence = walk.confidence[..keep].to_vec();
         r.out.probs = walk.probs.map_or_else(Vec::new, |rows| {
             rows[..keep]
                 .iter()

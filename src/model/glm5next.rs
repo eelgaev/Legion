@@ -868,7 +868,7 @@ impl Model {
         xh: Option<Tensor<'a>>,
         xb: Option<&mut Option<Tensor<'a>>>,
     ) -> Result<Tensor<'a>, ModelError> {
-        if w.ty() == types::NVFP4 && nvfp4_mm::supports(w) {
+        if w.ty() == types::NVFP4 && nvfp4_mm::takes(w) {
             if ws.is_some_and(|s| s.elements() != 1) {
                 return Err(ModelError::Unsupported(format!(
                     "`{name}`: an NVFP4 scale per row"
@@ -1387,11 +1387,16 @@ impl Model {
             let a4_mv = !self.linear.nvfp4_a4_batch(n_step, true)
                 || n_step <= crate::model::nvfp4_a4::MV_MAX_TOKENS;
             let pairs = hp.n_expert_used * n_step;
+            // On 7.x the launches ignore that pick and go by the step's tokens (sm70.cu).
             let staged_mv = a4_mv
-                && matches!(
-                    nvfp4_mm::pick_grouped(hp.n_embd, 0, pairs, hp.n_expert),
-                    nvfp4_mm::Kernel::Mv { .. }
-                );
+                && if nvfp4_mm::sm70_device() {
+                    nvfp4_mm::sm70_mv(n_step)
+                } else {
+                    matches!(
+                        nvfp4_mm::pick_grouped(hp.n_embd, 0, pairs, hp.n_expert),
+                        nvfp4_mm::Kernel::Mv { .. }
+                    )
+                };
             let chunks = ssd.pieces(n_step as usize, decoding && staged_mv);
             let chunks = chunks.filter(|&k| {
                 let fits = k * piece <= room;
@@ -1469,7 +1474,7 @@ impl Model {
         }
         let lw = |s: &str| self.lw(il, &format!("ffn_{s}_exps.weight"));
         let (up, gate, down) = (lw("up")?, lw("gate")?, lw("down")?);
-        if [up, gate, down].iter().all(|w| nvfp4_mm::supports(*w)) {
+        if [up, gate, down].iter().all(|w| nvfp4_mm::takes(*w)) {
             let scale = |s: &str| self.lw(il, &format!("ffn_{s}_exps.scale")).ok();
             return Ok(nvfp4(
                 [up, gate, down],

@@ -20,6 +20,12 @@ pub enum StCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Write an MTP head's BF16 routed experts as NVFP4 (ModelOpt layout, as RadixArk's NVFP4
+    /// checkpoint quantizes the trunk's experts; every other `mtp.*` tensor stays as it is):
+    /// `SRC` is a checkpoint or head-only directory with fused BF16 experts (Qwen4-35B-A3B's
+    /// `mtp.*`), `DST` gets `model.safetensors` and `config.json`, usable as
+    /// `serve --spec mtp --spec-draft DST`. Deterministic: the same input gives the same bytes.
+    MtpNvfp4 { src: PathBuf, dst: PathBuf },
 }
 
 pub fn run(cmd: StCommand) -> anyhow::Result<()> {
@@ -29,6 +35,17 @@ pub fn run(cmd: StCommand) -> anyhow::Result<()> {
             tensors,
             json,
         } => inspect(&path, tensors, json),
+        StCommand::MtpNvfp4 { src, dst } => {
+            let r = legion::hf::mtp_nvfp4::convert(&src, &dst).map_err(anyhow::Error::msg)?;
+            println!(
+                "{}: {} tensors, {} bytes ({} fused expert tensors quantized)",
+                r.path.display(),
+                r.tensors,
+                r.bytes,
+                r.quantized
+            );
+            Ok(())
+        }
     }
 }
 

@@ -144,3 +144,31 @@ fn chain_stop_and_fast_climb_default_off_and_turn_on() {
     assert_eq!(parse(&["--spec-fast-climb=on"]), Some((false, true)));
     assert_eq!(parse(&["--spec-chain-stop=maybe"]), None);
 }
+
+#[test]
+fn block_window_defaults_off_and_turns_on() {
+    let parse = |extra: &[&str]| {
+        let Command::Serve(args) = crate::cli::try_parse(
+            [
+                "legion",
+                "serve",
+                "--spec",
+                "dflash",
+                "--spec-draft",
+                "d.gguf",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .ok()?
+        .command
+        else {
+            unreachable!()
+        };
+        Some(args.engine.spec().unwrap().block_window)
+    };
+    assert_eq!(parse(&[]), Some(false));
+    assert_eq!(parse(&["--spec-block-window", "on"]), Some(true));
+    assert_eq!(parse(&["--spec-block-window=off"]), Some(false));
+    assert_eq!(parse(&["--spec-block-window=maybe"]), None);
+}

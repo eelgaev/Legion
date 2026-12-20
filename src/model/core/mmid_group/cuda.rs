@@ -72,8 +72,6 @@ unsafe extern "C" {
     ) -> c_int;
     fn cudaGetDevice(device: *mut c_int) -> c_int;
     fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
-    fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
-    fn cudaFree(p: *mut c_void) -> c_int;
     fn cudaMallocHost(p: *mut *mut c_void, bytes: usize) -> c_int;
     fn cudaFreeHost(p: *mut c_void) -> c_int;
     fn cudaMemcpyAsync(
@@ -183,12 +181,15 @@ impl State {
             // SAFETY: the old buffer is unused (the stream synced); a fresh allocation.
             unsafe {
                 if !self.dev.is_null() {
-                    check(cudaFree(self.dev.cast()), "free")?;
+                    check(
+                        crate::model::core::scratch_mem::free(self.dev.cast()),
+                        "free",
+                    )?;
                     self.dev = std::ptr::null_mut();
                     self.dev_cap = 0;
                 }
-                let mut p = std::ptr::null_mut();
-                check(cudaMalloc(&mut p, cap), "device scratch")?;
+                // VRAM, or host memory when VRAM is short (#1194).
+                let p = crate::model::core::scratch_mem::alloc(cap, "mmid_group")?;
                 self.dev = p.cast();
             }
             self.dev_cap = cap;
@@ -230,8 +231,10 @@ impl State {
                     "cublasSetMathMode",
                 )?;
                 check(cublasSetStream_v2(h, stream), "cublasSetStream")?;
-                let mut ws = std::ptr::null_mut();
-                check(cudaMalloc(&mut ws, CUBLAS_WORKSPACE), "cuBLAS workspace")?;
+                let ws = crate::model::core::scratch_mem::alloc(
+                    CUBLAS_WORKSPACE,
+                    "mmid_group cuBLAS workspace",
+                )?;
                 check(
                     cublasSetWorkspace_v2(h, ws, CUBLAS_WORKSPACE),
                     "cublasSetWorkspace",

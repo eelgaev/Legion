@@ -14,6 +14,7 @@
 use std::fmt;
 
 use super::SamplingParams;
+use crate::model;
 
 /// Where a default came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +34,7 @@ impl fmt::Display for Source {
         f.write_str(match self {
             Source::Operator => "operator",
             Source::Model => "model file",
-            Source::Architecture => "architecture",
+            Source::Architecture => "architecture default",
             Source::OpenAi => "openai",
         })
     }
@@ -128,21 +129,82 @@ impl SamplingLayer {
         Self::from_metadata(|k| g.get(k)?.as_f64())
     }
 
-    /// The published defaults of a model architecture (`general.architecture`), for files that
-    /// declare none; empty for architectures without a known recommendation.
+    /// The published defaults of a model architecture (`general.architecture`, the GGUF name;
+    /// safetensors checkpoints are mapped to the same names when they load), for files that
+    /// declare none; empty for architectures without a published recommendation.
+    ///
+    /// Values come only from the vendor: the model card's recommended sampling or the official
+    /// `generation_config.json`. Where a card gives thinking and non-thinking sets, the thinking
+    /// set (chats think by default, per the model's template).
     pub fn for_architecture(arch: &str) -> Self {
-        let tpk = |temperature: f32, top_p: f32, top_k: u32| Self {
+        // temperature and top_p, nothing else.
+        let tp = |temperature: f32, top_p: f32| Self {
             temperature: Some(temperature),
             top_p: Some(top_p),
-            top_k: Some(top_k),
-            min_p: Some(0.0),
             ..Default::default()
         };
+        // temperature, top_p, top_k, min_p 0.
+        let tpk = |temperature: f32, top_p: f32, top_k: u32| Self {
+            top_k: Some(top_k),
+            min_p: Some(0.0),
+            ..tp(temperature, top_p)
+        };
+        // Qwen's full thinking-mode set: temperature 1.0, top_p 0.95, top_k 20, min_p 0,
+        // presence_penalty 0, repetition_penalty 1.0.
+        let qwen_thinking = Self {
+            presence_penalty: Some(0.0),
+            repetition_penalty: Some(1.0),
+            ..tpk(1.0, 0.95, 20)
+        };
         match arch {
-            // Gemma 4's model card.
+            // Qwen3.5 / 3.6 / 3.8 dense and MoE. Qwen3.8-27B's model card, "Best Practices",
+            // thinking mode (https://huggingface.co/Qwen/Qwen3.8-27B, read 2026-12-19); its
+            // generation_config.json has the same temperature, top_p and top_k. Non-thinking:
+            // temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5. Qwen3.5-4B's and
+            // Qwen3.6-35B-A3B's cards give the same thinking set with presence_penalty 1.5 for
+            // general tasks (0 for precise coding); the newest card's 0 is used.
+            "qwen35" | "qwen35moe" => qwen_thinking,
+            // Qwen3.8-Flash-Next and Qwen4-35B-A3B (the Qwen4 architecture). Both model cards,
+            // "Best Practices", thinking mode (https://huggingface.co/Qwen/Qwen3.8-Flash-Next,
+            // https://huggingface.co/Qwen/Qwen4-35B-A3B, read 2026-12-19); their
+            // generation_config.json files agree. Non-thinking: temperature 0.7, top_p 0.8,
+            // top_k 20, presence_penalty 1.5.
+            "qwen4exp" => qwen_thinking,
+            // Nemotron 3.5 (Lightning 30B-A3B, Bolt 74B-A9B): "Recommended Sampling: temperature
+            // 1.0, top_p 0.95" on the model cards and in their generation_config.json
+            // (https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16,
+            // https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16, read
+            // 2026-12-19). No dense Nemotron-H card of its own: the family's values.
+            "nemotron_h" | "nemotron_h_moe" => tp(1.0, 0.95),
+            // Gemma 4's model card, "Best Practices", the same for every use case
+            // (https://huggingface.co/google/gemma-4-31B-it, read 2026-12-19), and its
+            // generation_config.json. Nemotron 3.5 Bolt E4B (also `gemma4`) ships the same
+            // generation_config.json.
             "gemma4" => tpk(1.0, 0.95, 64),
-            // Qwen3.8-Flash-Next: what its model card gives and its GGUFs declare.
-            "qwen4exp" => tpk(1.0, 0.95, 20),
+            // GLM-5.3-Flash: no recommendation on the card; its generation_config.json
+            // (https://huggingface.co/zai-org/GLM-5.3-Flash, read 2026-12-19).
+            "glm5-next" => tp(1.0, 0.95),
+            // GLM-5 / 5.1: no recommendation on the card; GLM-5.1's generation_config.json
+            // (https://huggingface.co/zai-org/GLM-5.1, read 2026-12-19).
+            model::glm_dsa::ARCH => tp(1.0, 0.95),
+            // DeepSeek-V4.1-Flash's model card, "Recommended sampling parameters": temperature
+            // 1.0, top_p "0.95 or 1.0" (0.95, its evaluation setting); no generation_config.json
+            // (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash, read 2026-12-19).
+            model::deepseek41::ARCH => tp(1.0, 0.95),
+            // Inkling-2-Mini: no recommendation on the card; its generation_config.json sets
+            // temperature 1.0 only (https://huggingface.co/thinkingmachines/Inkling-2-Mini,
+            // read 2026-12-19).
+            model::inkling2::ARCH | model::inkling2::ARCH_OLD => Self {
+                temperature: Some(1.0),
+                ..Default::default()
+            },
+            // Muse Glimmer 30B's model card, "Best Practices", and its generation_config.json
+            // (https://huggingface.co/meta-models/Muse-Glimmer-30B, read 2026-12-19).
+            model::muse::ARCH => tpk(1.0, 0.95, 64),
+            // Kimi-K3: none published. The card only names its evaluation settings (temperature
+            // 1.0; top_p 0.95 single-step, 1.0 agentic) and generation_config.json sets no
+            // sampling (https://huggingface.co/moonshotai/Kimi-K3, read 2026-12-19).
+            model::kimik3::ARCH => Self::default(),
             // Qwen3's model card (thinking mode).
             "qwen3" | "qwen3moe" => tpk(0.6, 0.95, 20),
             _ => Self::default(),

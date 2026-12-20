@@ -92,7 +92,7 @@ use crate::model::core::pad_rows;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
-    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope,
+    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -1107,10 +1107,50 @@ impl Model {
             // bits (#1228, #1371).
             let mv1 = self.hc_mv1_weight(prefix, inject, e * hc.n, n)?;
             let on_gpu = hc_chain::on_gpu(w("norm")?);
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens): the
+            // down and inject share one quantization of `xn` (below), which the norm writes
+            // itself in MMQ's layout, ggml's bytes: no pass reading `xn` back (#1375).
+            let mmq_norm = mv1.is_none()
+                && shared_q8::on()
+                && mmq_preq::fits(w("down")?, n)
+                && hc_chain::rms_mul_mmq_fits(x, w("norm")?, on_gpu);
+            // And where the up-mix op takes the up matmul and the gated mix (#526) and MMQ the
+            // inject too: the norm writes each stream's scale in place of `xn` and the up-mix
+            // rebuilds `xn` from the streams as `(x · scale) · gamma`, the norm's own two
+            // rounded multiplies, so the same bits; the blocks are freed after the inject
+            // matmul and only the scales (16 bytes a token) wait for the up-mix, not `xn`
+            // (32 KB a token at 4 x 2048 streams) (#1375). `--hc-xn-written` keeps `xn`.
+            let k = e * hc.n;
+            if mmq_norm
+                && fused
+                && hc_up_mix::rebuild()
+                && w("down")?.ne()[0] == k
+                && hc_up_mix::fits_up(w("up")?, n, hc.n)
+                && hc_chain::rms_mul_mmq_scales_fits(x, w("norm")?, on_gpu)
+                && (!inject || w("inject")?.ne()[0] == k && mmq_preq::fits(w("inject")?, n))
+            {
+                let (blocks, scales) = hc_chain::rms_mul_mmq_scales(ctx, x, w("norm")?, hp.rms_eps);
+                let lo = mmq_preq::mul_mat_cols(ctx, w("down")?, blocks, n);
+                let inj = if inject {
+                    Some(mmq_preq::mul_mat_cols(ctx, w("inject")?, blocks, n))
+                } else {
+                    None
+                };
+                let (up, scale) = (w("up")?, 1.0 / hc.n as f32);
+                let lo = hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(up));
+                let mixed =
+                    hc_up_mix::up_mix_rebuilt(ctx, up, lo, x, scales, w("norm")?, hc.n, scale);
+                return Ok((mixed, inj));
+            }
+            let mut xq = None;
             // On a GPU one Legion op, ggml's bits (#836); for those matvecs it also writes the
             // normed streams' Q8_1 blocks they read (no quantize launch of their own).
             let xn = if mv1.is_some() && hc_chain::rms_mul_q8_fits(x, w("norm")?, on_gpu) {
                 hc_chain::rms_mul_q8(ctx, x, w("norm")?, hp.rms_eps)
+            } else if mmq_norm {
+                let (xn, blocks) = hc_chain::rms_mul_mmq(ctx, x, w("norm")?, hp.rms_eps);
+                xq = Some(blocks);
+                xn
             } else {
                 let xn = if hc_chain::rms_mul_fits(x, w("norm")?, on_gpu) {
                     hc_chain::rms_mul(ctx, x, w("norm")?, hp.rms_eps)
@@ -1146,6 +1186,34 @@ impl Model {
             {
                 let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
                 return Ok((mixed, Some(inj)));
+            }
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens):
+            // `xn` quantized once for both with ggml's kernel, and ggml's MMQ on those blocks,
+            // which past the L2 runs in column groups (`q8_mmq::mmq_wide`): ggml's bits, one
+            // quantize pass over `xn` less and the down's input read about once (#1375; a
+            // 12,280-token step's 8192-value input is 113 MB quantized, which ggml's order read
+            // once per 128 rows).
+            let shared = match xq {
+                Some(xq) => Some(shared_q8::with_blocks(xn, xq)),
+                None if shared_q8::input_fits(xn) && mmq_preq::fits(w("down")?, n) => {
+                    Some(shared_q8::quantize(ctx, xn))
+                }
+                None => None,
+            };
+            if let Some(q) = shared {
+                let lo = q.mul_mat(ctx, w("down")?);
+                let inj = if inject {
+                    let wi = w("inject")?;
+                    Some(if q.takes(wi) {
+                        q.mul_mat(ctx, wi)
+                    } else {
+                        ctx.mul_mat(wi, xn)
+                    })
+                } else {
+                    None
+                };
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, inj));
             }
             let inject = if inject {
                 // Steps of 9-16 tokens on a V100: ggml's MMQ bits, no fixup launch (#1210).
