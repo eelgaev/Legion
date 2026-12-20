@@ -936,7 +936,7 @@ impl Backend {
 
     /// Queues a copy of `len` bytes from host memory at `src` into `t` starting `offset` bytes
     /// in, on this backend's stream (the cold tier's hydrate writes runs of consecutive blocks,
-    /// which are contiguous in a pool tensor but arrive as separate blobs, #459.15).
+    /// which are contiguous in a pool tensor but arrive as separate blobs).
     ///
     /// # Safety
     /// [`Self::queues_copies_of`] holds for `t`; `src` points to `len` readable bytes (pinned

@@ -934,7 +934,11 @@ impl KvPool {
                 out.push(self.plain_base(&t, device));
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
-                out.push(self.plain_base(&t, device));
+                // A block's pool keys start `pkey - 1` rows into it ([`Self::pkey_shift`]).
+                let mut e = self.plain_base(&t, device);
+                e.dev += self.pkey_shift(&t);
+                e.host = e.host.map(|h| h + self.pkey_shift(&t));
+                out.push(e);
             }
         }
         if self.tiers.is_empty() || self.arena.is_some() {
@@ -995,7 +999,7 @@ impl KvPool {
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
                 let cellb = KV_BLOCK * t.nb()[1];
-                t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
+                t.set_bytes_at(b * cellb + self.pkey_shift(&t), &bytes[at..at + cellb]);
                 at += cellb;
             }
         }
@@ -1008,7 +1012,7 @@ impl KvPool {
     /// 15-25 µs even for a few bytes, and a full-window revival is ~4,000 blocks over ~98 tensors
     /// each: measured 0.82 ms and 1 MiB per block, i.e. 1.27 GB/s and the whole 12-16 s of a
     /// four-row storm's revive wall, unamplified by concurrency because one engine thread does
-    /// all of it (#459.15).
+    /// all of it (measured on an AC922).
     ///
     /// `blocks[i]` is block `b + i`'s bytes in [`Self::block_walk`]'s order, exactly
     /// [`Self::bytes_per_block`] of them, and the run's ids must be free in the pool.
@@ -1054,11 +1058,32 @@ impl KvPool {
                 let cellb = KV_BLOCK * t.nb()[1];
                 pieces.clear();
                 pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
-                io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
+                io.write_bytes_parts_at(backend, t, b * cellb + self.pkey_shift(&t), &pieces);
                 at += cellb;
             }
         }
         debug_assert_eq!(at, per, "the dump and hydrate walks must agree");
+    }
+
+    /// Where block `b`'s own pool keys start in a packed pool-key cache (`cache_pkey-{il}`,
+    /// see [`KvPool`]): the key of the pool whose last cell is `c` fills the `pkey` rows from
+    /// `c`, so a block's keys are its rows `pkey - 1 ..` and the first `pkey - 1` rows of the
+    /// block after it, and its own first `pkey - 1` rows hold the last key of the block before.
+    /// The cold tier dumps and hydrates a block's pool-key bytes from here, so a block carries
+    /// all of its keys. From the block's own first row, a blob held the previous block's last
+    /// key instead of the end of its own, and a revive left that end unwritten: on a DGX Spark a
+    /// revived 28,811-token prompt gave other bits than the cold run with every block's own
+    /// bytes and the state equal. The rows past the last block are the cache's padding
+    /// (`cells + scratch + pkey`).
+    pub(crate) fn pkey_shift(&self, t: &Tensor<'_>) -> usize {
+        self.pkey.saturating_sub(1) * t.nb()[1]
+    }
+
+    /// Bytes [`Self::pkey_shift`] moves a block's pool keys by, 0 without pool-key caches:
+    /// the cold tier signs its blobs with it, so blobs dumped from a block's own first row
+    /// (before the shift) are another layout and never hydrate.
+    pub fn pkey_rows(&self) -> usize {
+        self.pkey
     }
 
     /// One [`Self::block_template`] entry for a pool-context tensor: never host unless

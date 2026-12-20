@@ -257,7 +257,7 @@ impl<J> WaitQueue<J> {
         );
     }
 
-    /// True when any queued item satisfies `f`. A read-only scan (D1: the idle-wait branch
+    /// True when any queued item satisfies `f`. A read-only scan (the cold tier's idle-wait branch
     /// asks whether anything is parked behind a hydration in flight, which retries at the
     /// step head rather than on a new request arriving).
     pub fn any(&self, mut f: impl FnMut(&J) -> bool) -> bool {

@@ -1,17 +1,18 @@
 //! The conversation cold tier: KV blocks and recurrent-state snapshots kept on NVMe so a
-//! restart or an eviction costs a read instead of a prefill storm (docs/ac922-cold-tier-l1.md).
+//! restart or an eviction costs a read instead of a prefill storm (docs/conv-tier.md).
 //!
 //! Entries are addressed by their token-chain hash: a block's `chain` is
 //! `sha256(prompt[0..end])` over the little-endian token ids through the end of that block,
 //! which fixes the block's contents (causal attention: the bytes are a function of the
 //! prefix), names its file, and deduplicates: two sessions sharing a prompt share every
 //! block of it, once on disk. `key` records `sha256(bytes)` for integrity and inspection.
-//! State snapshots (oMLX's `GDNCheckpointEntry` shape) carry the chain of their save point.
+//! State snapshots carry the chain of their save point (the shape of oMLX's `GDNCheckpointEntry`,
+//! the recurrent-state checkpoint of its SSD cache).
 //! Entries carry the compatibility signature (model digest, dims, quant, format), so an
 //! entry only ever serves the model that wrote it, and a queued write lands in `pending/`
 //! and is then linked into place, never over an existing file: keys are write-once, so a
-//! superseded writer cannot replace a newer file (#5543). The size cap is global across
-//! models, LRU-trimmed (#5497); the manifest restarts chains intact (#5255).
+//! superseded writer cannot replace a newer file. The size cap is global across models,
+//! LRU-trimmed; the manifest restarts chains intact.
 //!
 //! The manifest is sharded by the chain's first byte (`manifest-<shard>.json`): a tier
 //! holding hundreds of thousands of entries rewrites only the shards its flush touched.
@@ -41,9 +42,9 @@ use serde::{Deserialize, Serialize};
 
 /// The tier's own layout version; a manifest of another format is ignored, not merged.
 /// FORMAT 3: state snapshots carry the slot's token history window (and hydrate is
-/// keyed by chains, C3).
+/// keyed by chains).
 /// FORMAT 4: entries carry the checkpoint's content fingerprint in their signature
-/// (oMLX's key hygiene: a re-quantized pack must never serve from the old tier). A
+/// (key hygiene, as oMLX does it: a re-quantized pack must never serve from the old tier). A
 /// format-3 manifest is still read, and its entries trusted once and re-signed with
 /// the live fingerprint on their way into the index (they were written by this very
 /// pack; the next flush rewrites the shard as v4).
@@ -66,13 +67,13 @@ pub struct ConvDiskCfg {
     /// Spaced prompt checkpoints land on disk every this many save points, plus the last four
     /// of the prompt and every turn end (`--conv-disk-state-stride`; 0: dump every point).
     /// A full-window conversation keeps 32 states at stride 1 and 10 at stride 8, and a revive
-    /// walks back to the deepest kept boundary either way (§368 C6).
+    /// walks back to the deepest kept boundary either way.
     pub state_stride: usize,
-    /// The writer queue's byte ceiling (`--conv-disk-pending-gib`, oMLX's bounded pending
+    /// The writer queue's byte ceiling (`--conv-disk-pending-gib`, like oMLX's bounded pending
     /// buffer): past it a dump steps aside - the blocks are acked back, the chain is left
     /// unclaimed, and a later completion or eviction queues it again. 0: no ceiling.
     pub pending_gib: f64,
-    /// C1 (AC922): host-RAM budget for the bytes of state sidecars already verified this boot
+    /// Host-RAM budget for the bytes of state sidecars already verified this boot
     /// (`--conv-state-cache-mib`): a revive of the same chain skips the disk read and the
     /// ~0.85 s hash, and integrity is not weakened - every cached byte passed verification once
     /// on this boot, and the sidecar is content-addressed, so (chain, key) names fixed bytes.
@@ -81,7 +82,7 @@ pub struct ConvDiskCfg {
 }
 
 impl ConvDiskCfg {
-    /// The cap is global across models, oMLX #5497: one number bounds the whole directory.
+    /// The cap is global across models, as in oMLX: one number bounds the whole directory.
     pub fn cap_bytes(&self) -> u64 {
         (self.gib * (1u64 << 30) as f64) as u64
     }
@@ -121,7 +122,7 @@ pub struct BlockEntry {
     pub last_used_ms: u64,
 }
 
-/// A recurrent-state snapshot at a chain boundary (oMLX's `GDNCheckpointEntry`): keyed by
+/// A recurrent-state snapshot at a chain boundary (like oMLX's `GDNCheckpointEntry`): keyed by
 /// the chain at that point, taken when the engine saves a state (`--prefix-cache-interval`
 /// points and block-aligned prompt ends).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,7 +149,7 @@ pub struct Scanned {
     pub blocks: usize,
     pub states: usize,
     /// The whole directory: this pack's entries plus [`Foreign`]'s. The cap is a wall around
-    /// the directory (oMLX #5497), so this is what [`trim`] measures against.
+    /// the directory (every model's entries in it), so this is what [`trim`] measures against.
     pub bytes: u64,
     /// The part of `bytes` written by another model or an older geometry.
     pub foreign_bytes: u64,
@@ -192,7 +193,7 @@ impl Foreign {
     }
 }
 
-/// What the tier actually gave back, the oMLX `cache/stats.py` counterpart: realized reuse
+/// What the tier actually gave back (the counterpart of oMLX's `cache/stats.py`): realized reuse
 /// must be a number, not an impression. Relaxed adds, all of them on the engine thread.
 #[derive(Default)]
 pub struct ConvStats {
@@ -221,12 +222,12 @@ pub struct ConvStats {
     /// A blob already on disk whose length this pool cannot place, met while indexing a dump
     /// someone left: never entered, so a revive walks past it instead of aborting on it.
     pub blobs_stranded: AtomicU64,
-    /// C1 (`--conv-state-cache-mib`): sidecar reads answered from the verified cache, and the
+    /// `--conv-state-cache-mib`: sidecar reads answered from the verified cache, and the
     /// misses that had to read and hash. A zero budget still counts its misses - the off arm is
     /// the denominator - and can only ever report 0 hits.
     pub state_cache_hit: AtomicU64,
     pub state_cache_miss: AtomicU64,
-    /// Bytes of verified sidecar the C1 cache is holding right now. A gauge, not a counter:
+    /// Bytes of verified sidecar the RAM state cache is holding right now. A gauge, not a counter:
     /// [`ConvTier::stats_snapshot`] fills it from the cache, so it reads 0 in this struct.
     pub state_cache_bytes: u64,
 }
@@ -288,10 +289,10 @@ pub struct StatsSnapshot {
     pub states_repaired: u64,
     /// See [`ConvStats::blobs_stranded`].
     pub blobs_stranded: u64,
-    /// See [`ConvStats::state_cache_hit`] / [`ConvStats::state_cache_miss`] (C1).
+    /// See [`ConvStats::state_cache_hit`] / [`ConvStats::state_cache_miss`].
     pub state_cache_hit: u64,
     pub state_cache_miss: u64,
-    /// Host RAM the C1 cache is holding now (see [`ConvDiskCfg::state_cache_mib`]): a budget is a
+    /// Host RAM the verified-state cache is holding now (see [`ConvDiskCfg::state_cache_mib`]): a budget is a
     /// promise about RAM, and a promise nobody reads is how a cache turns into a leak.
     pub state_cache_bytes: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
@@ -299,7 +300,7 @@ pub struct StatsSnapshot {
 }
 
 /// Hash-keyed blobs shard by the chain's first byte: one flat directory of tens of
-/// thousands of files is the scalability wall oMLX solved with hash subdirectories.
+/// thousands of files does not scale (oMLX solved the same with hash subdirectories).
 pub fn blob_path(dir: &Path, chain: &str) -> PathBuf {
     let shard = chain.get(..2).unwrap_or("00");
     dir.join("blocks").join(shard).join(format!("{chain}.bin"))
@@ -494,7 +495,7 @@ fn fs_shards(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// `--conv-disk` given: make sure the tree exists and report what survived the last run.
-/// C1 reads; C3 hydrates from the returned map.
+/// The state cache reads it; hydration walks the returned map.
 #[allow(clippy::too_many_arguments)]
 pub fn boot(
     dir: &Path,
@@ -597,7 +598,7 @@ enum Job {
     Quit,
 }
 
-/// C1 (AC922): the state sidecars this boot has already verified, kept in host RAM.
+/// The state sidecars this boot has already verified, kept in host RAM.
 ///
 /// A sidecar is content-addressed - the chain names it, the key is the hash of its bytes - so
 /// once a `(chain, key)` pair has passed verification on this boot, its bytes are a fixed fact:
@@ -683,7 +684,7 @@ struct Inner {
     acks: Mutex<Vec<u32>>,
     bytes: Mutex<u64>,
     /// Bytes in the writer queue (materialized or promised): the backpressure gauge
-    /// against `pending_max()` (oMLX's bounded pending buffer).
+    /// against `pending_max()` (a bounded pending buffer, as oMLX has).
     pending: AtomicU64,
     /// Held for the tier's whole life: the exclusive `flock` that makes this boot the only
     /// writer of `cfg.dir`. See [`take_writer`].
@@ -697,7 +698,7 @@ struct Inner {
     /// The writer's handle, taken and joined by [`ConvTier::close`].
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: ConvStats,
-    /// C1: sidecar bytes verified on this boot (see [`StateCache`]).
+    /// Sidecar bytes verified on this boot (see [`StateCache`]).
     state_cache: Mutex<StateCache>,
 }
 
@@ -840,7 +841,7 @@ impl ConvTier {
         if jobs.is_empty() {
             return;
         }
-        // Backpressure (oMLX's capped pending buffer): past the ceiling this dump steps
+        // Backpressure (a capped pending buffer, as oMLX has): past the ceiling this dump steps
         // aside whole - ids ack straight back, chains stay unclaimed, and a later prompt
         // completion or eviction queues the blocks again. The engine thread never waits.
         let n: u64 = jobs
@@ -991,7 +992,7 @@ impl ConvTier {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// C1: the bytes of a sidecar verified earlier on this boot. A hit skips the read and the
+    /// The bytes of a sidecar verified earlier on this boot. A hit skips the read and the
     /// ~0.85 s hash. Every read is counted, including the ones a zero budget declines: the
     /// control arm needs its denominator, or `hit = miss = 0` reads as a boot that never
     /// revived anything instead of a cache that was off.
@@ -1021,7 +1022,7 @@ impl ConvTier {
         }
     }
 
-    /// C1: hold bytes that just passed verification. Never called with unverified bytes: the
+    /// Holds bytes that just passed verification. Never called with unverified bytes: the
     /// one call site gates it on `read_state_verified` returning `Some`.
     pub fn state_remember(&self, chain: &str, key: &str, bytes: &[u8]) {
         if self.inner.cfg.state_cache_mib == 0 {
@@ -1167,7 +1168,8 @@ mod cuda {
     }
 }
 
-/// Link a freshly written file into place: never over an existing one (#5543).
+/// Link a freshly written file into place, never over an existing one: a superseded writer
+/// cannot replace a newer file.
 /// The older file wins, so `Already` means our bytes lost: the index must then keep
 /// describing what is on disk, not what we just gave up on.
 enum Linked {
@@ -1187,7 +1189,7 @@ fn link_once(tmp: &Path, to: &Path) -> std::io::Result<Linked> {
         let _ = fs::remove_file(tmp);
         return Ok(Linked::Already);
     }
-    // oMLX's durability order (`_fsync_parent_dir`): the manifest may name a file only
+    // The durability order oMLX uses (`_fsync_parent_dir`): the manifest may name a file only
     // once the bytes and the directory entry are both on the platter.
     sync_file(tmp);
     fs::rename(tmp, to)?;
@@ -1487,7 +1489,7 @@ fn forget_foreign(inner: &Inner, chain: &str, state: bool) {
     }
 }
 
-/// The cap is the hard wall (oMLX #5497): drop least-recently-used entries, blocks first,
+/// The cap is the hard wall: drop least-recently-used entries, blocks first,
 /// until the tier fits again. `--conv-disk-ttl-min` drops aged entries the same way.
 ///
 /// A neighbour's entries are candidates too - the wall bounds the directory, not this pack's
@@ -1574,7 +1576,7 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
         if let Some(e) = e {
             *inner.bytes.lock().unwrap() -= e.bytes;
             let _ = fs::remove_file(state_path(&inner.cfg.dir, &e.chain));
-            // C1: the chain is gone from the tier, so its verified bytes leave the RAM cache -
+            // The chain is gone from the tier, so its verified bytes leave the RAM cache -
             // a revive that no longer has an index entry never consults it either, but holding
             // 113 MiB for an address this boot can no longer name is exactly the leak the
             // budget exists to avoid.
@@ -1714,7 +1716,7 @@ pub fn chain_run(
     (n, chains)
 }
 
-/// The checkpoint's content fingerprint, oMLX's key hygiene (format/seed/dims in the
+/// The checkpoint's content fingerprint: oMLX's key hygiene (format/seed/dims in the
 /// key, never a false hit) taken one step further: per model file - a split GGUF's
 /// shards or every shard in a directory - `sha256(name || size || mtime || head ||
 /// tail)`, the file digests then hashed in path order into one hex. A full hash of a
@@ -1889,7 +1891,7 @@ pub fn read_verified_window(
     out
 }
 
-/// What one conversation's hydrate needs, decided by walking the index (D1): the run's end,
+/// What one conversation's hydrate needs, decided by walking the index: the run's end,
 /// the deepest boundary with a length-matched state, and the blobs in between, chain-ordered.
 /// `plan` is the same walk `place()` ran inline before: a task takes it once, the engine
 /// re-plans when there is no task yet.
@@ -1930,11 +1932,55 @@ pub struct HydrateDelivery {
     pub failed: Option<HydrateFault>,
 }
 
-/// The read+verify part of a hydrate, run ahead of the engine (D1): a producer thread reads
+/// The token count a revive may resume at a multiple of, so that its prompt steps are the
+/// ones a cold run of the same prompt takes: on a prompt-step grid (`--prompt-step-grid`, the
+/// DGX Spark default) its cell, whose tokens get the same bits whatever other whole cells share
+/// their step; otherwise the prompt step (`--prefill-chunk` within `--max-batch-tokens`), whose
+/// steps a resume at one of its multiples repeats. Rounded up to whole KV blocks (the least
+/// common multiple).
+pub fn revive_unit(grid: usize, step: usize, block: usize) -> usize {
+    let u = if grid > 0 { grid } else { step }.max(1);
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    u / gcd(u, block) * block
+}
+
+/// Where a revive of blocks `start..m` (on disk past what memory resumes) ends: the deepest
+/// block `j` in `start + 1..=m` that sits at a multiple of `unit` tokens and has what the
+/// resume needs (`usable(j)`: a saved state after `j` blocks, or always for a model without
+/// recurrent state); `start` when none does.
+///
+/// Why the alignment: a resume runs the prompt's rest as fresh prompt steps, and a step's sums
+/// depend on how many tokens it holds. A cold run of a 28,811-token prompt on a DGX Spark
+/// (prefix caching off) computes its last 139 tokens in one step after the grid cell that ends
+/// at 28,672; resumed at the block boundary 28,800, the last 11 tokens would run as a step of
+/// their own. Resumed at 28,672, the revive runs the same steps as the cold run, and gives its
+/// bits. The RAM prefix cache gets the same exactness the other way round: its save points end
+/// the cold run's steps (an anchor cuts its chunk), so every point it resumes at was a step's
+/// end; with prefix caching on, a revive at 28,672 still meets that anchor at 28,800.
+pub fn revive_point(
+    start: usize,
+    m: usize,
+    block: usize,
+    unit: usize,
+    mut usable: impl FnMut(usize) -> bool,
+) -> usize {
+    (start + 1..=m)
+        .rev()
+        .find(|&i| (i * block).is_multiple_of(unit.max(1)) && usable(i))
+        .unwrap_or(start)
+}
+
+/// The read+verify part of a hydrate, run ahead of the engine: a producer thread reads
 /// and sha-verifies the plan's windows while the engine keeps stepping, and each `place()`
 /// attempt uploads what is ready, up to its budget. Cross-conversation hydrations overlap
 /// each other and the decode windows: before this, a burst of revive-heavy requests paid
-/// every session's full verify+upload serially on the engine thread (§366, §369).
+/// every session's full verify+upload serially on the engine thread, and every other stream
+/// waited for it.
 /// Pool blocks uploaded between steps are parked in the task, so a `Wait` retry loses
 /// nothing; when the job dies the engine sweeps the parked blocks back (abort + take_ids).
 pub struct HydrateTask {
@@ -1962,12 +2008,14 @@ struct HydrateInner {
 
 impl HydrateTask {
     /// The walk shared by `place()` (re-plan) and [`Self::start`] (one-shot): `None` when
-    /// there is nothing to hydrate (misaligned resume, no chain run, no state match).
+    /// there is nothing to hydrate (misaligned resume, no chain run, no state match). The run
+    /// ends at a multiple of `unit` tokens ([`revive_point`]).
     pub fn plan(
         tier: &ConvTier,
         prompt: &[u32],
         resumed: usize,
         block: usize,
+        unit: usize,
         state_size: Option<u64>,
     ) -> Option<HydratePlan> {
         let len = prompt.len();
@@ -1983,13 +2031,10 @@ impl HydrateTask {
         if m <= start {
             return None;
         }
-        let j = match state_size {
-            None => m,
-            Some(size) => (start + 1..=m)
-                .rev()
-                .find(|&i| tier.state(&chains[i - 1]).is_some_and(|e| e.bytes == size))
-                .unwrap_or(start),
-        };
+        let j = revive_point(start, m, block, unit, |i| match state_size {
+            None => true,
+            Some(size) => tier.state(&chains[i - 1]).is_some_and(|e| e.bytes == size),
+        });
         if j <= start {
             return None;
         }
@@ -2041,7 +2086,8 @@ impl HydrateTask {
             t.room.notify_all();
         };
         // The state sidecar is a full recurrent-state dump (118 MiB on this box), and it is
-        // verified by the same one-thread hash that gates every revive (AC922 §445.6). It and
+        // verified by the same one-thread hash that gates every revive (on an AC922 that hash,
+        // not the disk, is a revive's fixed cost). It and
         // the block windows are independent reads whose verdicts only meet at the plan's end,
         // so they overlap: the wall becomes the larger of the two instead of their sum.
         // A window pushed before a failed sidecar is discarded by `failed`, which `take`
@@ -2054,7 +2100,7 @@ impl HydrateTask {
             let sidecar = state_job.as_ref().map(|(chain, key, bytes)| {
                 let dir = &self.dir;
                 let (chain, key, bytes) = (chain.clone(), key.clone(), *bytes);
-                // C1: the verified cache first. On a miss the verdict comes from
+                // The verified-state cache first. On a miss the verdict comes from
                 // `read_state_verified` unchanged, and success fills the cache.
                 scope.spawn(move || match tier.state_cached(&chain, &key) {
                     Some(b) => {
@@ -2268,9 +2314,9 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8]) {
         // The cold tier's per-revive constant is this function hashing a 118 MiB state
-        // sidecar on one thread (AC922 §445.6): the wall is the schedule's, not the disk's.
-        // Two things were measured on this box before adopting it, both bit-identical to the
-        // 64-word form (a 1219-case diff plus `sha256sum` on real sidecars, AC922 §446.2):
+        // sidecar on one thread: on an AC922 the wall is the schedule's, not the disk's.
+        // Two things were measured there before adopting it, both bit-identical to the
+        // 64-word form (a 1219-case diff plus `sha256sum` on real sidecars):
         // a rolling 16-word schedule, and its rounds expanded by literal index so POWER9
         // keeps that schedule in registers. On a live sidecar: 135 MB/s -> 224 MB/s; the
         // same schedule in a `for i in 0..64` loop reaches only 175 MB/s, because a runtime

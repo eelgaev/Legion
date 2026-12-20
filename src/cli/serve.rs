@@ -1730,32 +1730,42 @@ struct EngineArgs {
     conv_disk_no_restore: bool,
     /// Conversation cold tier, hydrate: read and hash blobs with this many workers. One thread
     /// hashes a full-window conversation in ~46 s on the engine thread; the pool takes that
-    /// wall to a few seconds without changing any verdict (§366).
+    /// wall to a few seconds without changing any verdict (each blob is still checked whole).
     #[arg(long, value_name = "N", default_value_t = 8)]
     conv_disk_verify_threads: usize,
     /// Conversation cold tier, dump: keep one spaced prompt checkpoint every N save points, plus
     /// the last four and every turn end. 32 states per full-window conversation become 10; a
     /// revive walks back to the deepest kept boundary, so the price is at most one stride of
-    /// re-prefill on the thinned tail, never a wrong answer (0: keep every point, §368 C6).
+    /// re-prefill on the thinned tail, never a wrong answer (0: keep every point).
     #[arg(long, value_name = "N", default_value_t = 8)]
     conv_disk_state_stride: usize,
-    /// Conversation cold tier, hydrate (D1): upload at most this many verified blocks per
+    /// Conversation cold tier, hydrate: upload at most this many verified blocks per
     /// placement attempt; the rest of a full-window hydration streams across steps while the
-    /// decode windows keep running (0: upload the whole plan in one attempt, pre-D1 shape).
+    /// decode windows keep running (0: upload the whole plan in one attempt, which stalls the
+    /// other conversations' decoding for the whole upload).
     #[arg(long, value_name = "N", default_value_t = 256)]
     conv_disk_hydrate_budget: usize,
-    /// Conversation cold tier, hydrate (D1): at most this many conversations hydrating at
+    /// Conversation cold tier, hydrate: at most this many conversations hydrating at
     /// once; each parks two verified windows (~1.2 GiB) of host RAM while waiting.
     #[arg(long, value_name = "N", default_value_t = 4)]
     conv_disk_hydrate_tasks: usize,
-    /// Conversation cold tier (oMLX parity): the writer queue's byte ceiling - dumps past
-    /// it step aside (acked back, re-queued by a later completion or eviction) instead of
-    /// growing host RAM without bound when the disk falls behind. 0: no ceiling.
+    /// Conversation cold tier, hydrate: give every pipeline stage its own thread to copy a
+    /// revived conversation's KV blocks into its pool, instead of one thread doing the stages
+    /// in turn. The copies are independent and the pools end with the same bytes; it helps a
+    /// model split over several GPUs whose revive is bound by one core's memcpy (an AC922 with
+    /// four V100s). No effect on one GPU.
+    #[arg(long)]
+    conv_disk_hydrate_fan: bool,
+    /// Conversation cold tier: the writer queue's byte ceiling (a bounded pending buffer, as
+    /// oMLX's SSD cache has). Dumps past it step aside (acked back, re-queued by a later
+    /// completion or eviction) instead of growing host RAM without bound when the disk falls
+    /// behind. 0: no ceiling.
     #[arg(long, value_name = "G", default_value_t = 64.0)]
     conv_disk_pending_gib: f64,
-    /// Conversation cold tier, hydrate (C1, AC922): keep this many MiB of state sidecars that
-    /// have already verified on this boot, so the next revive of the same chain skips the disk
-    /// read and the ~0.85 s hash for one memcpy. Per-process: the first verification of every
+    /// Conversation cold tier, hydrate: keep this many MiB of state sidecars (the saved
+    /// recurrent-state files beside the KV blocks) that have already verified on this boot, so
+    /// the next revive of the same chain skips the disk read and the ~0.85 s hash for one
+    /// memcpy. Per-process: the first verification of every
     /// (chain, key) still runs, so the integrity gate keeps its verdicts. 0 (default): off,
     /// the reads are exactly as today. One state is ~113 MiB on this model: 2048 caches ~18.
     #[arg(long, value_name = "MIB", default_value_t = 0)]
@@ -2619,6 +2629,7 @@ pub async fn run(
                 conv_disk,
                 conv_hydrate_budget: e.conv_disk_hydrate_budget,
                 conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
+                conv_hydrate_fan: e.conv_disk_hydrate_fan,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,

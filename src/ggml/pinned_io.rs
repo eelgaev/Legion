@@ -350,7 +350,7 @@ impl PinnedIo {
     /// Sets `len` bytes of input `t` starting `offset` bytes in to what `fill` writes, through
     /// pinned memory as one queued copy when possible: [`Self::write_with`]'s range form, for a
     /// tensor that holds more than this transfer (a KV pool tensor holds every block, and the
-    /// cold tier's hydrate fills a run of consecutive blocks with one copy, #459.15).
+    /// cold tier's hydrate fills a run of consecutive blocks with one copy).
     fn write_at_with(
         &mut self,
         backend: &mut Backend,
@@ -447,7 +447,7 @@ impl PinnedIo {
     /// as ONE queued copy when the tensor queues copies (`pack` aside: the pieces land in one
     /// pinned range, so the device sees a single contiguous transfer). The cold tier's hydrate of
     /// a run of consecutive KV blocks needs exactly this: the blocks are contiguous in the pool
-    /// tensor and arrive as separate blobs (#459.15 - one synchronize per write is 15-25 µs, and
+    /// tensor and arrive as separate blobs (one synchronize per write is 15-25 µs, and
     /// a full-window revival's ~98 writes per block is the whole 12 s of it).
     pub fn write_bytes_parts_at(
         &mut self,

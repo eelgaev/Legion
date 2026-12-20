@@ -279,46 +279,10 @@ const BOUNCE_MIN_BYTES: usize = 4 << 20;
 /// Bytes of pinned host memory one stage's cold-tier hydrate batches through: the KV part of
 /// this many blocks' worth of blobs goes out in one pass of queued copies (the dataflow's input
 /// fill uses 64 MiB for the same reason, and a full-window block's stage part is ~230 KiB).
+/// Fixed (it was an environment variable for one measurement): every pass starts at
+/// [`PinnedIo::begin`], which waits for the copies the last pass queued, so a bigger buffer
+/// means fewer of those waits, never other bytes in the pool.
 const HYDRATE_PINNED_MAX: usize = 32 << 20;
-
-/// The same size, overridable for measurement: every pass starts at [`PinnedIo::begin`], which
-/// waits for the copies the last pass queued, so a pass costs its gather copy *and* the device
-/// wait for it, one after the other. Whether the revival's 4.15 GB/s is that serialization or
-/// the gather itself is what an arm with a bigger buffer reads: at 256 MiB a pass is 8 blocks'
-/// worth of waits shorter, at 512 MiB the whole window goes out in one pass. Default: unset,
-/// [`HYDRATE_PINNED_MAX`], every byte identical.
-fn hydrate_pinned_max() -> usize {
-    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        std::env::var("LEGION_CONV_HYDRATE_PIN_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|mib| *mib > 0)
-            .and_then(|mib| mib.checked_mul(1 << 20))
-            .unwrap_or(HYDRATE_PINNED_MAX)
-    })
-}
-
-/// Give every stage its own thread for a revive's staging pass instead of running the stages one
-/// after another on the engine thread (`LEGION_CONV_HYDRATE_FAN=1`; default off, and off is the
-/// byte-identical shape of #459.20).
-///
-/// The pricing is in the log line the knob exists to read: a full-window row is 4,085 blocks and
-/// one arm of the ladder moves 67.8 GB of them, always at 4.65 GB/s - which is what one POWER9
-/// core's memcpy of 256 MiB runs at, and 6.8% of the 68.5 GB/s C2C link each of these GPUs has.
-/// The copies for different stages read the same blobs at disjoint byte ranges and write disjoint
-/// pinned rings on disjoint backends, so they are already independent work that one thread happens
-/// to be doing in sequence. Four stages is therefore ~4x, and the threads go to the same per-stage
-/// CPU sets the decode rounds already use, so each one copies from the node that owns its GPU.
-fn hydrate_fanout() -> bool {
-    static FAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FAN.get_or_init(|| {
-        std::env::var("LEGION_CONV_HYDRATE_FAN")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .is_some_and(|v| v > 0)
-    })
-}
 
 /// Split `runs` into the passes one stage can stage without overflowing its pinned buffer: a pass
 /// that overflows falls back to a synchronous copy per piece, which is the cost being removed.
@@ -1565,6 +1529,11 @@ impl Executor {
             .collect()
     }
 
+    /// The packed pool-key caches' rows per pool ([`KvPool::pkey_rows`]), 0 without them.
+    pub fn kv_pkey_rows(&self) -> usize {
+        self.stages.first().map_or(0, |s| s.kv.pkey_rows())
+    }
+
     /// Bytes another KV block takes over every pool (the stages' and the MTP head's own),
     /// the rings aside.
     pub fn kv_block_bytes(&self) -> usize {
@@ -1605,6 +1574,19 @@ impl Executor {
         out
     }
 
+    /// A running sequence's recurrent state bytes in slot `slot`, in
+    /// [`Self::conv_state_snapshot`]'s shape: the cold tier's snapshot at the end of a prompt
+    /// step, taken without a saved-state slot (so without prefix caching). Waits for the
+    /// state's commit, then reads back from the device on the calling (engine) thread.
+    pub fn conv_seq_state_snapshot(&mut self, slot: usize) -> Vec<u8> {
+        self.wait_commit();
+        let mut out = Vec::new();
+        for s in &self.stages {
+            s.rec.append_slot_bytes(slot, &mut out);
+        }
+        out
+    }
+
     /// The cold tier's hydrate of one block: verified blob bytes into pool block `b`
     /// of every stage's pool and the MTP head's own, [`Self::kv_block_bytes`]'s order.
     /// A size mismatch is a foreign layout: refuse, do not write.
@@ -1636,10 +1618,21 @@ impl Executor {
     /// tensors apiece, and each `set_bytes_at` is a `cudaStreamSynchronize` of 15-25 µs even for
     /// a few bytes. That is 0.82 ms and 1.27 GB/s per block, 12-13 s of a four-row storm's revive,
     /// flat in the tier's size, its hydrate budget and its cadence - because the work is one
-    /// engine thread's serial copies, and that thread is the one that decodes (#459.15).
+    /// engine thread's serial copies, and that thread is the one that decodes (measured on an AC922).
     ///
     /// `items` is (pool block, blob) pairs in any order: consecutive ids merge into one run.
-    pub fn conv_hydrate_blocks(&mut self, items: &[(usize, &[u8])]) -> Result<(), String> {
+    ///
+    /// `fan` (`--conv-disk-hydrate-fan`) gives every stage but the last its own thread for the
+    /// staging pass instead of walking the stages one after another on the engine thread. The
+    /// stages' copies read the same blobs at disjoint byte ranges into disjoint pinned buffers on
+    /// disjoint backends, so they are independent; on an AC922 one POWER9 core's memcpy holds a
+    /// four-stage revive at ~4.65 GB/s, which this spreads over one core per stage, pinned to the
+    /// stage's own CPUs. The pool ends with the same bytes either way. One stage: no effect.
+    pub fn conv_hydrate_blocks(
+        &mut self,
+        items: &[(usize, &[u8])],
+        fan: bool,
+    ) -> Result<(), String> {
         if items.is_empty() {
             return Ok(());
         }
@@ -1675,17 +1668,17 @@ impl Executor {
             "the pools must cover the block exactly"
         );
         let n = self.stages.len();
-        let pin_max = hydrate_pinned_max();
+        let pin_max = HYDRATE_PINNED_MAX;
         // Disjoint fields, so a stage's pool, backend and pinned buffer are borrowed together
         // while the MTP head's pool rides on the last stage's transfer (its layout place) - which
-        // is also why that stage stays on the calling thread under [`hydrate_fanout`].
+        // is also why that stage stays on the calling thread under `fan`.
         let stage_cpus: Vec<Vec<u32>> = self
             .stage_cpus
             .iter()
             .map(|c| crate::hw::host_core::off_host_core(c))
             .collect();
         let Self { stages, mtp_kv, .. } = self;
-        if hydrate_fanout() && n >= 2 {
+        if fan && n >= 2 {
             let (last, rest) = stages.split_last_mut().expect("at least two stages");
             // A `move` closure takes `runs` by value, and the loop spawns one per stage; hold the
             // shared read-only view in a binding that is itself `Copy`.
@@ -1705,7 +1698,7 @@ impl Executor {
                 }
                 let li = n - 1;
                 // The last stage's pass carries the MTP head's bytes through the same pinned
-                // ring as the target's, so the planner sizes it by both (#459.15 review).
+                // ring as the target's, so the planner sizes it by both.
                 let groups = pass_groups(runs, per_stage[li] + mtp_per, pin_max);
                 stage_pass(
                     last,
