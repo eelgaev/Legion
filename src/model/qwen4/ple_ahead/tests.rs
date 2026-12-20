@@ -21,6 +21,27 @@ fn held_values_go_to_the_same_rows_only() {
     assert_eq!(a.hits(), 2);
 }
 
+#[test]
+fn big_buffers_are_reused_small_ones_are_not() {
+    let mut a = PleAhead::default();
+    let mut v = a.buffer(SPARE_MIN);
+    assert_eq!(v.len(), SPARE_MIN);
+    v[7] = 3.0;
+    let at = v.as_ptr();
+    a.give_back(v);
+    // The same memory, at a shorter length too (stale values in place: the gather overwrites
+    // them all).
+    let v = a.buffer(SPARE_MIN);
+    assert_eq!((v.as_ptr(), v[7]), (at, 3.0));
+    a.give_back(v);
+    // A small gather: a new buffer, and the big one is dropped.
+    let v = a.buffer(16);
+    assert_eq!(v, vec![0.0; 16]);
+    a.give_back(v);
+    assert_eq!(a.buffer(SPARE_MIN).len(), SPARE_MIN);
+    assert!(a.spare.is_empty());
+}
+
 /// The tiny qwen4exp over two CPU stages, the per-layer n-gram embedding in the first, a
 /// prompt in micro-chunks: rounds of both stages gather the next micro-chunk's rows ahead,
 /// and the logits are bit-identical to the same steps without it.

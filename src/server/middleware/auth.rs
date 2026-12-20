@@ -1,9 +1,22 @@
-//! Optional API-key authentication. With no keys in [`ServerConfig::api_keys`] every request
-//! passes through (today's behaviour); otherwise each request must present one of the keys in
+//! API-key and admin-key authentication.
+//!
+//! Chat routes: with no keys in [`ServerConfig::api_keys`] every request passes through;
+//! otherwise each request must present one of the API keys or an admin key in
 //! `Authorization: Bearer <key>` or `x-api-key: <key>` (Anthropic clients send the latter).
+//!
+//! Admin routes ([`routes::ADMIN_PATHS`], #1406): with `--admin-key` they need an admin key (an
+//! API key gets 403); without one they answer loopback callers only (403 naming `--admin-key`
+//! otherwise), and those still need an API key when the server has some. A loopback request
+//! carrying a proxy's forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`) counts as
+//! remote: a reverse proxy on the same host must not open the admin routes to everyone.
+//!
 //! `GET /health` and the web UI static files (`/`, `/assets/*`) never need a key.
+//!
+//! [`ServerConfig::api_keys`]: crate::server::ServerConfig::api_keys
 
-use axum::extract::{Request, State};
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -13,42 +26,108 @@ use crate::server::error::{AnthropicError, ApiError, ErrorKind, OpenAiError};
 use crate::server::fair_share::{CallerKey, FairShare};
 use crate::server::{AppState, routes};
 
-pub async fn authenticate(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
-    // `--fair-share api-key`: the caller's key, hashed, for the engine's queue. Without
-    // `--api-key` whatever key the client presents; with it, only an accepted one (below).
-    let fair = state.config.fair_share == FairShare::ApiKey;
-    if state.config.api_keys.is_empty() {
-        if fair && let Some(key) = extract_key(req.headers()).map(ShareKey::of) {
-            req.extensions_mut().insert(CallerKey(key));
+/// The 403 an admin route gives a caller from another machine when the server has no admin key.
+pub(crate) const REMOTE_ADMIN: &str = "the admin routes (stats, logs) answer only local callers \
+     unless the server sets --admin-key; start it with --admin-key and send that key";
+/// The 403 an admin route gives an API key that is not an admin key.
+pub(crate) const API_KEY_ON_ADMIN: &str =
+    "this route needs an admin key (--admin-key); an API key is not enough";
+
+/// What [`decide`] lets a request do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Allow,
+    /// 401: no key, or one the server does not know.
+    Unauthorized(&'static str),
+    /// 403: a known key this route does not take, or a remote caller on an admin route.
+    Forbidden(&'static str),
+}
+
+/// The access rule, apart from HTTP: `admin_route` is an [`routes::ADMIN_PATHS`] path,
+/// `loopback` a caller on this machine (not through a forwarding proxy), `key` the presented one.
+pub(crate) fn decide(
+    api_keys: &[String],
+    admin_keys: &[String],
+    admin_route: bool,
+    loopback: bool,
+    key: Option<&str>,
+) -> Access {
+    let admin = key.is_some_and(|k| any_matches(admin_keys, k));
+    let api = key.is_some_and(|k| any_matches(api_keys, k));
+    if admin_route {
+        if admin_keys.is_empty() {
+            if !loopback {
+                return Access::Forbidden(REMOTE_ADMIN);
+            }
+            // A local caller: as on the chat routes (no admin key can match here).
+        } else {
+            return match key {
+                None => Access::Unauthorized("missing admin key"),
+                Some(_) if admin => Access::Allow,
+                Some(_) if api => Access::Forbidden(API_KEY_ON_ADMIN),
+                Some(_) => Access::Unauthorized("invalid admin key"),
+            };
         }
+    }
+    if api_keys.is_empty() || admin || api {
+        return Access::Allow;
+    }
+    match key {
+        None => Access::Unauthorized("missing API key"),
+        Some(_) => Access::Unauthorized("invalid API key"),
+    }
+}
+
+pub async fn authenticate(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    if req.method() == Method::GET && (path == "/health" || routes::webui::is_static_path(&path)) {
+        // The probe, and the web UI's static files: they carry no secrets; the page sends
+        // the key with its API calls.
         return next.run(req).await;
     }
-    if req.method() == Method::GET && req.uri().path() == "/health" {
-        return next.run(req).await;
-    }
-    let path = req.uri().path();
-    // The web UI's static files carry no secrets; the page sends the key with its API calls.
-    if req.method() == Method::GET && routes::webui::is_static_path(path) {
-        return next.run(req).await;
-    }
-    match extract_key(req.headers()) {
-        Some(key) if key_matches(&state, key) => {
-            if fair {
-                let key = ShareKey::of(key);
+    let admin_route = routes::is_admin_path(&path);
+    let config = &state.config;
+    let key = extract_key(req.headers()).map(str::to_owned);
+    match decide(
+        &config.api_keys,
+        &config.admin_keys,
+        admin_route,
+        admin_route && is_local(&req),
+        key.as_deref(),
+    ) {
+        Access::Allow => {
+            // `--fair-share api-key`: the caller's key, hashed, for the engine's queue. Without
+            // `--api-key` whatever key the client presents; with it, only an accepted one.
+            if config.fair_share == FairShare::ApiKey
+                && let Some(key) = key.as_deref().map(ShareKey::of)
+            {
                 req.extensions_mut().insert(CallerKey(key));
             }
             next.run(req).await
         }
-        Some(_) => reject(path, "invalid API key"),
-        None => reject(path, "missing API key"),
+        Access::Unauthorized(message) => reject(&path, ErrorKind::Authentication, message),
+        Access::Forbidden(message) => reject(&path, ErrorKind::Permission, message),
     }
 }
 
-fn key_matches(state: &AppState, provided: &str) -> bool {
-    state
-        .config
-        .api_keys
+/// True when the connection comes from this machine and no proxy says it forwards someone else.
+/// A request without the connection's address (a test's `oneshot`) is not local.
+fn is_local(req: &Request) -> bool {
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return false;
+    };
+    addr.ip().to_canonical().is_loopback() && !forwarded(req.headers())
+}
+
+/// A reverse proxy's forwarding headers.
+fn forwarded(headers: &HeaderMap) -> bool {
+    ["forwarded", "x-forwarded-for", "x-real-ip"]
         .iter()
+        .any(|h| headers.contains_key(*h))
+}
+
+fn any_matches(keys: &[String], provided: &str) -> bool {
+    keys.iter()
         .any(|key| constant_time_eq(key.as_bytes(), provided.as_bytes()))
 }
 
@@ -74,11 +153,11 @@ fn extract_key(headers: &HeaderMap) -> Option<&str> {
     })
 }
 
-/// 401 in the shape the route's front end expects: Anthropic for `/v1/messages*`, OpenAI
-/// for everything else.
-fn reject(path: &str, message: &str) -> Response {
+/// 401 or 403 in the shape the route's front end expects: Anthropic for `/v1/messages*`,
+/// OpenAI for everything else.
+fn reject(path: &str, kind: ErrorKind, message: &str) -> Response {
     let error = ApiError {
-        kind: ErrorKind::Authentication,
+        kind,
         message: message.into(),
         param: None,
     };
@@ -100,66 +179,4 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::http::HeaderName;
-
-    use super::*;
-
-    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        for (name, value) in pairs {
-            h.insert(HeaderName::from_static(name), value.parse().unwrap());
-        }
-        h
-    }
-
-    #[test]
-    fn constant_time_eq_matches_and_rejects() {
-        assert!(constant_time_eq(b"", b""));
-        assert!(constant_time_eq(b"sk-abc123", b"sk-abc123"));
-        assert!(!constant_time_eq(b"sk-abc123", b"sk-abc124"));
-        assert!(!constant_time_eq(b"sk-abc", b"sk-abc123"));
-        assert!(!constant_time_eq(b"sk-abc123", b"sk-abc"));
-        // Same length, differing only in the last byte.
-        assert!(!constant_time_eq(b"sk-abc123", b"sk-abc12x"));
-    }
-
-    #[test]
-    fn bearer_header_is_read() {
-        let h = headers(&[("authorization", "Bearer sk-abc")]);
-        assert_eq!(extract_key(&h), Some("sk-abc"));
-        // The scheme is case-insensitive.
-        let h = headers(&[("authorization", "bearer sk-abc")]);
-        assert_eq!(extract_key(&h), Some("sk-abc"));
-    }
-
-    #[test]
-    fn x_api_key_header_is_read() {
-        let h = headers(&[("x-api-key", "sk-abc")]);
-        assert_eq!(extract_key(&h), Some("sk-abc"));
-    }
-
-    #[test]
-    fn bearer_wins_over_x_api_key() {
-        let h = headers(&[("authorization", "Bearer sk-a"), ("x-api-key", "sk-b")]);
-        assert_eq!(extract_key(&h), Some("sk-a"));
-    }
-
-    #[test]
-    fn non_bearer_or_malformed_headers_fall_through() {
-        let h = headers(&[("authorization", "Basic dXNlcjpwdw==")]);
-        assert_eq!(extract_key(&h), None);
-        let h = headers(&[("authorization", "Bearer")]);
-        assert_eq!(extract_key(&h), None);
-        let h = headers(&[("authorization", "Bearer ")]);
-        assert_eq!(extract_key(&h), None);
-        // A broken `Authorization` does not hide a valid `x-api-key`.
-        let h = headers(&[
-            ("authorization", "Basic dXNlcjpwdw=="),
-            ("x-api-key", "sk-b"),
-        ]);
-        assert_eq!(extract_key(&h), Some("sk-b"));
-        let h = headers(&[]);
-        assert_eq!(extract_key(&h), None);
-    }
-}
+mod tests;

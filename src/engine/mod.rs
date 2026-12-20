@@ -14,6 +14,7 @@ pub mod ring_checkpoints;
 pub mod sampling;
 pub mod sampling_defaults;
 pub mod saved_states;
+pub mod slot_board;
 pub mod stop;
 pub mod switches;
 pub mod tool_parser;
@@ -425,6 +426,12 @@ pub trait Engine: Send + Sync + 'static {
     /// Each replica's state under `--tp-replicas` ([`replicas`]), for `/metrics`; empty for a
     /// single engine.
     fn replica_stats(&self) -> Vec<replicas::ReplicaStats> {
+        Vec::new()
+    }
+
+    /// The dashboard's slots view ([`slot_board`]): one group per engine (per replica under
+    /// `--tp-replicas`), each its `--max-seqs` slots. Empty for engines without one.
+    fn slot_groups(&self) -> Vec<Vec<slot_board::SlotView>> {
         Vec::new()
     }
 

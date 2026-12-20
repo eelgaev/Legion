@@ -226,6 +226,15 @@ fn window_price(len: usize, at: impl Fn(usize) -> Option<f64>, x: usize) -> Opti
     })
 }
 
+/// The price of a lone step of `rows` rows in `c` when that count was stepped at least
+/// [`WINDOW_TRUSTED`] times ([`DepthModel::window_ms`]).
+fn lone_trusted(c: &Costs, rows: usize) -> Option<f64> {
+    c.lone
+        .get(rows)
+        .filter(|m| m.n >= WINDOW_TRUSTED)
+        .map(|m| m.ms)
+}
+
 /// How often a block drafter's drafts are accepted (where every draft before them was) by the
 /// chance the drafter stated for them (DFlash 2: the selector's softmax share of its pick),
 /// in Basalt's bins: each bin's rate starts
@@ -725,29 +734,20 @@ impl DepthModel {
     /// v0.7.3, github.com/jesdga95/basalt, MIT). Before any count is trusted, the lone steps'
     /// averages interpolated, and before any lone step, every step's.
     fn window_ms(&self, rows: usize) -> Option<f64> {
-        let trusted = |c: &Costs| {
-            let at = |i: usize| {
-                c.lone
-                    .get(i)
-                    .filter(|m| m.n >= WINDOW_TRUSTED)
-                    .map(|m| m.ms)
-            };
-            window_price(c.lone.len(), at, rows)
-        };
-        self.nearest(trusted)
+        self.nearest(|c| window_price(c.lone.len(), |i| lone_trusted(c, i), rows))
             .or_else(|| self.nearest(|c| predict(&c.lone, rows)))
             .or_else(|| self.nearest(|c| predict(&c.step, rows)))
     }
 
-    /// Whether a step of `rows` rows is priced from its own steps ([`Self::window_ms`]).
+    /// Whether a step of `rows` rows is priced from its own steps ([`Self::window_ms`]): in
+    /// the bucket [`Self::window_ms`] priced it from, not in another context's, whose 2-row
+    /// steps would otherwise stop the probe of a 2-row window this context only guessed.
     fn window_trusted(&self, rows: usize) -> bool {
         self.nearest(|c| {
-            c.lone
-                .get(rows)
-                .is_some_and(|m| m.n >= WINDOW_TRUSTED)
-                .then_some(())
+            window_price(c.lone.len(), |i| lone_trusted(c, i), rows)
+                .map(|_| lone_trusted(c, rows).is_some())
         })
-        .is_some()
+        .unwrap_or(false)
     }
 
     /// `--spec-fast-climb`: one sequence's depth climbs after [`FAST_CLIMB_CHAINS`] chains

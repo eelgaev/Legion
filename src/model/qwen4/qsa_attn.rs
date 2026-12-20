@@ -283,6 +283,23 @@ pub fn set_scores_mma(on: bool) {
     SCORES_MMA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether [`scores_exact`] takes one F16 product a pool on the tensor cores
+/// ([`set_scores_f16`]).
+static SCORES_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes prompt groups' [`scores_exact`] (and [`score_top_k`]'s candidates) take one F16
+/// product a pool on the tensor cores from now on where they can (`legion serve
+/// --qsa-scores-f16`, #1402): each query row scaled by a power of two and rounded to F16 once,
+/// times the cache's F16 keys, F32 sums; CUDA devices of compute capability 8.0 or newer (others
+/// keep the exact kernel). Not ggml's bits and coarser than [`set_scores_mma`] (which wins when
+/// both are on): the pools picked can shift. With it, [`score_top_k`] is no longer the same
+/// bits as [`scores_exact`] then [`top_k`] in every row: a row whose candidate guess missed is
+/// scored again with the exact products, where [`scores_exact`] (the rank-share path) keeps
+/// the F16 row, so the two paths can pick different pools at a tie the F16 rounding made.
+pub fn set_scores_f16(on: bool) {
+    SCORES_F16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether `dev` would run [`scores_exact`]'s tensor-core kernel (compute capability 8.0+ and
 /// code for it in the binary).
 #[cfg(feature = "cuda")]
@@ -340,7 +357,17 @@ fn scores_exact_rows<'a>(
     let ng = q.ne()[2];
     let mut args = vec![q, keys, w, vis, bias];
     args.extend(cells);
-    let mma = prompt && cells.is_some() && SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed);
+    // The kernel's `mma`: 1 the hi + lo products (--qsa-scores-mma), 2 one F16 product
+    // (--qsa-scores-f16), 0 the exact kernel; prompt groups with keys read in place only.
+    let mma = if !prompt || cells.is_none() {
+        0
+    } else if SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed) {
+        1
+    } else if SCORES_F16.load(std::sync::atomic::Ordering::Relaxed) {
+        2
+    } else {
+        0
+    };
     let (row, cap, k) = match cand {
         Some(k) => (cand_row(n_pool), CAND_CAP, k),
         None => (n_pool, 0, 0),
@@ -350,7 +377,7 @@ fn scores_exact_rows<'a>(
         types::F32,
         [row, ng, 1, 1],
         &args,
-        &[cells.is_some() as i32, mma as i32, cap as i32, k as i32],
+        &[cells.is_some() as i32, mma, cap as i32, k as i32],
     )
 }
 
@@ -407,7 +434,8 @@ fn cand_shape(n_pool: i64, k: i64) -> bool {
 
 /// [`scores_exact`] and [`top_k`] of its rows (#1392) for F16 keys read in place (`cells`), where
 /// [`score_top_k_fit`] holds: returns the scores (a view of F32 `[n_pool, tokens]`, rows
-/// further apart) and the picks (I32 `[k, tokens]`), the same bits as the two ops. On CUDA
+/// further apart) and the picks (I32 `[k, tokens]`), the same bits as the two ops (not with
+/// [`set_scores_f16`], whose candidate misses are scored exactly). On CUDA
 /// (sm_80+) the scores kernel also keeps each row's candidates: every entry at or above a
 /// threshold guessed from a sample of the row's pools; where at least `k` and at most
 /// `CAND_CAP` reach it, they hold the row's top `k`, so the top-k reads them (about `2 k`
@@ -1463,11 +1491,8 @@ fn pass_scratch(stream: *mut c_void, bytes: usize) -> Result<*mut f32, String> {
             return Ok(p as *mut f32);
         }
         let n = bytes.next_power_of_two().max(1 << 20);
-        let mut p = std::ptr::null_mut();
-        if cuda::cudaMalloc(&mut p, n) != 0 {
-            cuda::cudaGetLastError();
-            return Err(format!("qsa_attn: cudaMalloc of {n} bytes"));
-        }
+        // VRAM, or host memory when VRAM is short (#1194).
+        let p = crate::model::core::scratch_mem::alloc(n, "qsa_attn")?;
         map.insert((dev, stream as usize), (p as usize, n));
         Ok(p as *mut f32)
     }
@@ -2393,7 +2418,6 @@ mod cuda {
         pub fn legion_qsa_select_launch(p: *const Select, stream: *mut c_void) -> i32;
         pub fn legion_qsa_attn_launch(p: *const Attn, stream: *mut c_void) -> i32;
         pub fn cudaMemsetAsync(p: *mut c_void, v: i32, n: usize, stream: *mut c_void) -> i32;
-        pub fn cudaMalloc(p: *mut *mut c_void, n: usize) -> i32;
         pub fn cudaGetDevice(dev: *mut i32) -> i32;
         pub fn cudaGetLastError() -> i32;
     }

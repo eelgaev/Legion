@@ -217,7 +217,6 @@ mod cuda {
 
     unsafe extern "C" {
         fn cudaGetDevice(device: *mut c_int) -> c_int;
-        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
         fn cudaGetLastError() -> c_int;
     }
 
@@ -238,11 +237,8 @@ mod cuda {
             if let Some(&p) = map.get(&(dev, stream as usize)) {
                 return Ok(p as *mut c_void);
             }
-            let mut p = std::ptr::null_mut();
-            if cudaMalloc(&mut p, SCRATCH_BYTES) != 0 {
-                cudaGetLastError();
-                return Err(format!("cudaMalloc of {SCRATCH_BYTES} bytes"));
-            }
+            // VRAM, or host memory when VRAM is short (#1194).
+            let p = crate::model::core::scratch_mem::alloc(SCRATCH_BYTES, "shared_q8 small")?;
             map.insert((dev, stream as usize), p as usize);
             Ok(p)
         }
