@@ -216,6 +216,12 @@ pub(crate) fn pieces(units: &[Unit], capturable: impl Fn(&Unit) -> bool) -> Vec<
 /// architectures ggml was compiled for).
 pub(crate) const MMQ_IDS_MAX_TOKENS: i64 = 64;
 
+/// Most tokens of an NVFP4 `mul_mat_id` that ggml-cuda runs on mmvq, which never synchronizes
+/// (`ggml_cuda_mul_mat_id_needs_sync`), on compute capability 7.5+ (`get_mmvq_mmid_max_batch`,
+/// mmvq.cu: 8 for NVFP4 from Turing on, `MMVQ_MAX_BATCH_SIZE` from Ada on): a Basalt pack's
+/// verify steps of 5-8 tokens (#1394), whose routed experts ran directly between captures.
+pub(crate) const NVFP4_MMVQ_IDS_MAX_TOKENS: i64 = 8;
+
 /// Whether ggml-cuda's MMQ takes weights of type `t` (`ggml_cuda_should_use_mmq`, mmq.cu; the
 /// types of its list that Legion loads).
 pub(crate) fn mmq_type(t: ffi::ggml_type) -> bool {
@@ -252,8 +258,9 @@ pub(crate) fn mmq_type(t: ffi::ggml_type) -> bool {
 /// tokens (mmvq on every architecture), or, with `mmq_ids` (the device takes MMQ for any
 /// expert batch under [`MMQ_IDS_MAX_TOKENS`]: see `run.rs`), weights of an [`mmq_type`] and
 /// fewer than [`MMQ_IDS_MAX_TOKENS`] tokens: mmvq or MMQ then, neither of which synchronizes
-/// (`ggml_cuda_mul_mat_id_needs_sync`). Anything else may take the path that reads the expert
-/// ids on the host, so it stays out (#827: on a GB10 every 9-token MTP verify step's MoE
+/// (`ggml_cuda_mul_mat_id_needs_sync`); with `mmq_ids` too, NVFP4 weights of up to
+/// [`NVFP4_MMVQ_IDS_MAX_TOKENS`] tokens (mmvq). Anything else may take the path that reads the
+/// expert ids on the host, so it stays out (#827: on a GB10 every 9-token MTP verify step's MoE
 /// segments ran directly, ~1,000 kernel gaps of 2 µs a step).
 ///
 /// # Safety
@@ -279,6 +286,9 @@ pub(crate) unsafe fn ggml_capturable(node: *const ffi::ggml_tensor, mmq_ids: boo
                         && mmq_type((*w).type_)
                         && (*x).ne[2] < MMQ_IDS_MAX_TOKENS
                         && n.ne[2] < MMQ_IDS_MAX_TOKENS)
+                    || (mmq_ids
+                        && (*w).type_ == ffi::ggml_type_GGML_TYPE_NVFP4
+                        && n.ne[2] <= NVFP4_MMVQ_IDS_MAX_TOKENS)
             }
             ffi::ggml_op_GGML_OP_CUSTOM => false,
             _ => true,

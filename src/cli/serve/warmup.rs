@@ -20,6 +20,11 @@ use legion::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent
 
 /// A request for a prompt of `words` repeated words, greedy, one output token.
 fn request(model: &str, words: usize) -> GenerateRequest {
+    request_for(model, words, 1)
+}
+
+/// A request for a prompt of `words` repeated words, greedy, `max_tokens` output tokens.
+fn request_for(model: &str, words: usize, max_tokens: u32) -> GenerateRequest {
     GenerateRequest {
         model: model.to_string(),
         prompt: Prompt::Text("the ".repeat(words)),
@@ -27,7 +32,7 @@ fn request(model: &str, words: usize) -> GenerateRequest {
             temperature: 0.0,
             ..Default::default()
         },
-        max_tokens: 1,
+        max_tokens,
         stop: Vec::new(),
         ignore_eos: true,
         min_tokens: 0,
@@ -42,18 +47,23 @@ fn request(model: &str, words: usize) -> GenerateRequest {
 /// Runs a prompt of about `tokens` tokens through `engine` and waits for it to finish. Returns
 /// the prompt's token count.
 pub(super) async fn run(engine: &dyn Engine, tokens: usize) -> anyhow::Result<u32> {
+    run_for(engine, tokens, 1).await
+}
+
+/// [`run`], generating `max_tokens` greedy tokens after the prompt.
+async fn run_for(engine: &dyn Engine, tokens: usize, max_tokens: u32) -> anyhow::Result<u32> {
     let model = engine
         .models()
         .first()
         .map(|m| m.id.clone())
         .context("the engine serves no model")?;
     // Most tokenizers make one token of each repeated word; scale once if not.
-    let mut req = request(&model, tokens);
+    let mut req = request_for(&model, tokens, max_tokens);
     if let Ok(n) = engine.count_tokens(&req)
         && n > 0
         && n as usize != tokens
     {
-        req = request(&model, (tokens * tokens / n as usize).max(1));
+        req = request_for(&model, (tokens * tokens / n as usize).max(1), max_tokens);
     }
     let started = Instant::now();
     let mut stream = engine.generate(req)?;
@@ -121,6 +131,153 @@ pub(super) async fn shapes(engine: &dyn Engine, sizes: &[usize]) {
         seconds = started.elapsed().as_secs_f64(),
         "warmup shapes done"
     );
+}
+
+/// Tokens each [`users`] request generates: enough for its decode steps to run as one batch of
+/// every user, and with speculation for their verify steps too.
+pub(super) const USER_TOKENS: u32 = 16;
+
+/// The prompt of [`users`]' request `i`, in words: short, and each a different length.
+pub(super) fn user_words(i: usize) -> usize {
+    32 + 8 * i
+}
+
+/// [`long`]'s prompt for long prompts of `min_tokens` and more (0: none lend the cache) and a
+/// context of `context` tokens: twice the threshold, so its last steps lend the cache too, at
+/// most half the context; 0 when that is not a long prompt.
+pub(super) fn long_tokens(min_tokens: usize, context: Option<u32>) -> usize {
+    let cap = context.map_or(usize::MAX, |c| c as usize / 2);
+    let n = min_tokens.saturating_mul(2).min(cap);
+    if min_tokens == 0 || n < min_tokens {
+        0
+    } else {
+        n
+    }
+}
+
+/// `--expert-cache-refit` (#1194): one long prompt ([`long_tokens`]), which lends the expert
+/// cache and takes it back, as the first long prompt after start would. A failure only logs a
+/// warning.
+pub(super) async fn long(engine: &dyn Engine, min_tokens: usize) {
+    let context = engine.models().first().and_then(|m| m.context_length);
+    let n = long_tokens(min_tokens, context);
+    if n == 0 {
+        return;
+    }
+    // A few decode (and MTP) steps at that depth too: their buffers grow with the context.
+    if let Err(e) = run_for(engine, n, USER_TOKENS).await {
+        tracing::warn!(tokens = n, "warmup long prompt skipped: {e:#}");
+    }
+}
+
+/// `--expert-cache-refit` (#1194): `n` users at once, each a short prompt and [`USER_TOKENS`]
+/// greedy tokens, so the full batch's decode (and verify) steps run before the server takes
+/// requests. A failure only logs a warning. Returns how many finished.
+pub(super) async fn users(engine: &dyn Engine, n: usize) -> usize {
+    let Some(model) = engine.models().first().map(|m| m.id.clone()) else {
+        return 0;
+    };
+    if n == 0 {
+        return 0;
+    }
+    let started = Instant::now();
+    let one = |i: usize| {
+        let req = request_for(&model, user_words(i), USER_TOKENS);
+        async move {
+            let mut stream = engine.generate(req)?;
+            while let Some(event) = stream.next().await {
+                match event {
+                    TokenEvent::Error(e) => anyhow::bail!("warmup user failed: {e}"),
+                    TokenEvent::Finished { .. } => break,
+                    _ => {}
+                }
+            }
+            anyhow::Ok(())
+        }
+    };
+    let results = futures::future::join_all((0..n).map(one)).await;
+    let done = results.iter().filter(|r| r.is_ok()).count();
+    if let Some(Err(e)) = results.iter().find(|r| r.is_err()) {
+        tracing::warn!(users = n, done, "warmup users: {e:#}");
+    }
+    tracing::info!(
+        users = n,
+        done,
+        seconds = started.elapsed().as_secs_f64(),
+        "warmup users done"
+    );
+    done
+}
+
+/// [`staggered`]'s output tokens for user `i` of `n`: the earlier ones keep decoding while the
+/// later ones arrive (about one step each, up to 3 tokens a step with speculation).
+pub(super) fn staggered_tokens(i: usize, n: usize) -> u32 {
+    USER_TOKENS + 3 * n.saturating_sub(i) as u32
+}
+
+/// `--expert-cache-refit` (#1194): `n` users arriving one by one, each once the one before it
+/// has its first output, so the decode (and verify) steps of every batch size from 1 to `n`
+/// run, beside the prompt step of the user arriving, before the server takes requests (a
+/// burst of [`users`] runs only the full batch). A failure only logs a warning. Returns how
+/// many finished.
+pub(super) async fn staggered(engine: &dyn Engine, n: usize) -> usize {
+    let Some(model) = engine.models().first().map(|m| m.id.clone()) else {
+        return 0;
+    };
+    if n == 0 {
+        return 0;
+    }
+    let started = Instant::now();
+    let (mut senders, mut receivers) = (Vec::new(), Vec::new());
+    for _ in 0..n {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        senders.push(Some(tx));
+        receivers.push(Some(rx));
+    }
+    let one = |i: usize, after: Option<tokio::sync::oneshot::Receiver<()>>, out| {
+        let req = request_for(&model, user_words(n + i), staggered_tokens(i, n));
+        async move {
+            let mut out: Option<tokio::sync::oneshot::Sender<()>> = out;
+            if let Some(rx) = after {
+                // The one before failed early: go on.
+                let _ = rx.await;
+            }
+            let mut stream = engine.generate(req)?;
+            while let Some(event) = stream.next().await {
+                match event {
+                    TokenEvent::Error(e) => anyhow::bail!("warmup user failed: {e}"),
+                    TokenEvent::Finished { .. } => break,
+                    TokenEvent::Started { .. } => {}
+                    _ => {
+                        if let Some(tx) = out.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            }
+            anyhow::Ok(())
+        }
+    };
+    let users = (0..n).map(|i| {
+        let after = if i == 0 {
+            None
+        } else {
+            receivers[i - 1].take()
+        };
+        one(i, after, senders[i].take())
+    });
+    let results = futures::future::join_all(users.collect::<Vec<_>>()).await;
+    let done = results.iter().filter(|r| r.is_ok()).count();
+    if let Some(Err(e)) = results.iter().find(|r| r.is_err()) {
+        tracing::warn!(users = n, done, "warmup staggered users: {e:#}");
+    }
+    tracing::info!(
+        users = n,
+        done,
+        seconds = started.elapsed().as_secs_f64(),
+        "warmup staggered users done"
+    );
+    done
 }
 
 #[cfg(test)]

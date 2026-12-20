@@ -1453,6 +1453,103 @@ fn block_window_follows_measured_acceptance() {
 }
 
 #[test]
+fn window_price_interpolates_extends_and_scales_trusted_counts() {
+    let at = |i: usize| match i {
+        2 => Some(20.0),
+        4 => Some(24.0),
+        _ => None,
+    };
+    // Measured, between two, past the largest along their line.
+    assert_eq!(window_price(9, at, 2), Some(20.0));
+    assert_eq!(window_price(9, at, 3), Some(22.0));
+    assert_eq!(window_price(9, at, 8), Some(32.0));
+    // Below the smallest: scaled by the row shape.
+    let one = window_price(9, at, 1).unwrap();
+    assert!((one - 20.0 / 1.14).abs() < 1e-9, "{one}");
+    // A lone count: scaled both ways.
+    let lone = |i: usize| (i == 8).then_some(29.0);
+    let two = window_price(9, lone, 2).unwrap();
+    assert!((two - 29.0 * 1.14 / 1.98).abs() < 1e-9, "{two}");
+    assert_eq!(window_price(9, |_| None, 3), None);
+}
+
+#[test]
+fn block_window_does_not_price_a_count_at_its_graph_building_step() {
+    let mut m = DepthModel::block();
+    // A run of 2-row and 8-row steps; 3- to 7-row ones stepped once each, dear (their graphs
+    // were built then).
+    lone_steady(&mut m, 2, 20.0);
+    lone_steady(&mut m, 8, 29.0);
+    for rows in 3..8 {
+        lone(&mut m, rows, 34.0);
+    }
+    lone_steady(&mut m, 8, 29.0);
+    // Two sure drafts, then unsure ones: 3-7 rows priced on the line of 2 and 8 rows, where
+    // the window stops at 5 drafts. Priced at their single 34 ms steps, the whole block (7)
+    // looked cheapest per token.
+    let chance = [0.999, 0.999, 0.7, 0.7, 0.7, 0.7, 0.7];
+    assert_eq!(m.block_window(&chance), 5);
+    assert!(m.window_trusted(2) && m.window_trusted(8) && !m.window_trusted(4));
+}
+
+#[test]
+fn block_window_probes_a_count_not_measured_yet() {
+    let mut m = DepthModel::block();
+    // Rows so dear that no draft pays, on the line of 1 and 3 rows...
+    lone_steady(&mut m, 1, 10.0);
+    lone_steady(&mut m, 3, 40.0);
+    // ...but 2 rows never stepped: a draft likely accepted gets it measured.
+    let sure = [0.999, 0.999, 0.999];
+    assert_eq!(m.block_window(&sure), 1);
+    // Measured as dear as guessed, it is not taken again.
+    lone_steady(&mut m, 2, 25.0);
+    assert_eq!(m.block_window(&sure), 0);
+}
+
+#[test]
+fn block_window_probes_a_count_only_another_context_measured() {
+    let mut m = DepthModel::block();
+    // A short context stepped 2 rows; the active one only 1 and 3, where 2 rows are a guess.
+    m.set_context(500);
+    lone_steady(&mut m, 2, 25.0);
+    m.set_context(5000);
+    lone_steady(&mut m, 1, 10.0);
+    lone_steady(&mut m, 3, 40.0);
+    assert_eq!(m.window_ms(2), Some(25.0));
+    assert!(!m.window_trusted(2) && m.window_trusted(3));
+    let sure = [0.999, 0.999, 0.999];
+    assert_eq!(m.block_window(&sure), 1);
+}
+
+#[test]
+fn block_window_prices_rows_from_lone_steps_only() {
+    let mut m = DepthModel::block();
+    // One sequence: 2 rows 20 ms, 8 rows 26 ms; sure drafts are verified whole.
+    lone_steady(&mut m, 2, 20.0);
+    lone_steady(&mut m, 8, 26.0);
+    let sure = [0.999; 7];
+    assert_eq!(m.block_window(&sure), 7);
+    // Four sequences' 2-row steps (8 rows in all) run far dearer; the lone window keeps its
+    // prices.
+    for _ in 0..20 {
+        m.record_step(8, 65.0);
+    }
+    assert_eq!(m.window_ms(8), Some(26.0));
+    assert_eq!(m.block_window(&sure), 7);
+}
+
+/// One sequence's step of `rows` rows ([`DepthModel::record_lone_step`]).
+fn lone(m: &mut DepthModel, rows: usize, ms: f64) {
+    m.record_step(rows, ms);
+    m.record_lone_step(rows, ms);
+}
+
+fn lone_steady(m: &mut DepthModel, rows: usize, ms: f64) {
+    lone(m, rows, ms);
+    lone(m, rows, ms);
+}
+
+#[test]
 fn block_chances_skip_drafts_after_an_accepted_stop() {
     let mut m = DepthModel::block();
     for rows in [1, 2, 4, 8, 16] {
