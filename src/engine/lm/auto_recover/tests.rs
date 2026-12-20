@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use super::{
-    AutoRecover, MIN_STEP, capped, is_step_oom, refuse_ranks, smaller_step, smallest_step_error,
+    AutoRecover, MIN_STEP, capped, is_step_oom, refuse_ranks, retry_step, smaller_step,
+    smallest_step_error,
 };
 use crate::model::core::ModelError;
 
@@ -103,4 +104,13 @@ fn refused_with_other_ranks() {
     let node = refuse_ranks(false, true).unwrap();
     assert!(node.contains("--node-rank"));
     assert!(refuse_ranks(true, true).is_some());
+}
+
+/// Only the target's own failed forward pass runs again smaller; an error after it ran (a draft
+/// model's step running out of memory in `finish_step`) does not.
+#[test]
+fn only_the_targets_failed_step_runs_again() {
+    assert_eq!(retry_step(4096, true), 4096);
+    assert_eq!(retry_step(4096, false), 0);
+    assert_eq!(retry_step(0, true), 0);
 }

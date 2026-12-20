@@ -8420,8 +8420,8 @@ struct Worker {
     keep_vram_free: usize,
     /// `--auto-recover-memory` (#1397, [`auto_recover`]); `None`: off.
     auto_recover: Option<auto_recover::AutoRecover>,
-    /// The largest prompt chunk of the last step planned (0: none), for
-    /// [`auto_recover::AutoRecover::shrink`].
+    /// The largest prompt chunk of the last step whose target forward pass failed (0: none, or
+    /// the pass ran), for [`auto_recover::AutoRecover::shrink`].
     last_prompt_step: usize,
     /// The KV tail is lent with no flag for the bounded host tier ([`kv_vmm::tier_default`]).
     kv_tier: bool,
@@ -10211,10 +10211,12 @@ impl Worker {
     ) -> Result<(), String> {
         let batch = decoding.len();
         let mut at = Instant::now();
+        // Set below once the target's forward pass ran (an error before it never retries).
+        self.last_prompt_step = 0;
         let Some(plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
-        self.last_prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
+        let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
         self.clock.lap(host_time::Phase::Plan, &mut at);
         // A step of one prompt's chunk alone that the MTP head takes in right after (not left
         // for the next step, [`DeferredTakeIn`]): its rows stay on the device for the head's
@@ -10350,6 +10352,9 @@ impl Worker {
         self.clock.lap(host_time::Phase::Pack, &mut at);
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
+        // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
+        // error (a draft model's step in `finish_step`) fails the requests.
+        self.last_prompt_step = auto_recover::retry_step(prompt_step, out.is_err());
         self.settle_captures(asked, out.is_ok());
         let out = out?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1e3;

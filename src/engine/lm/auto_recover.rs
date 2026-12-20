@@ -97,6 +97,15 @@ pub(crate) fn smaller_step(tokens: usize) -> Option<usize> {
     Some((tokens / 2 / KV_BLOCK * KV_BLOCK).max(MIN_STEP))
 }
 
+/// The prompt step a failed step may run again smaller ([`AutoRecover::shrink`]): its largest
+/// prompt chunk `tokens` when the target's own forward pass failed (`target_failed`; it then ran
+/// none of the step), else 0. An error after the target ran (a draft model's step in
+/// `finish_step` under `--spec draft`) comes once the target advanced its sequences and
+/// sampled, so running the step again would leave them stuck: it fails the requests.
+pub(crate) fn retry_step(tokens: usize, target_failed: bool) -> usize {
+    if target_failed { tokens } else { 0 }
+}
+
 /// `tokens` within the prompt step cap `cap` (0: no cap).
 pub(crate) fn capped(tokens: usize, cap: usize) -> usize {
     if cap == 0 { tokens } else { tokens.min(cap) }
