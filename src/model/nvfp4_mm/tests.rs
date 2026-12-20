@@ -2127,6 +2127,7 @@ fn cuda_glu_wide_store_bench() {
 /// same check covers the sm_70 kernels on a GPU box).
 #[test]
 fn check_harness_passes_on_the_cpu_ops() {
+    use crate::ggml::Backend;
     let mut cpu = Backend::cpu().unwrap();
     let rows = check::check(
         &mut cpu,
