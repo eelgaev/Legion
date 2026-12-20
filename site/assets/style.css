@@ -371,9 +371,22 @@
   a.tag.on { background: var(--surface-2); }
   /* Negative block margins: the chips do not make the post's date line taller. */
   .post-tags .tag { margin: -4px 0; vertical-align: 1px; }
+  /* A tagged post is drawn by its <li>: the link fills it through ::after, and the chips follow in the flow
+     (above the link's overlay), so any number of chip rows makes the card taller instead of covering the text. */
   .post-list li { position: relative; }
-  .post-list .card.tagged { padding-bottom: 46px; }
-  .card-tags { position: absolute; left: 19px; right: 19px; bottom: 15px; margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .post-list li:has(> .card.tagged) {
+    padding: 16px 18px 15px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 1px 2px var(--shadow-color);
+    &:hover { border-color: var(--accent); }
+  }
+  .post-list .card.tagged {
+    padding: 0; background: none; border: 0; box-shadow: none;
+    &::after { content: ""; position: absolute; inset: 0; border-radius: var(--radius); }
+  }
+  .card-tags { position: relative; z-index: 1; margin: 12px 0 0; display: flex; flex-wrap: wrap; gap: 6px; }
   .tag-bar {
     display: grid;
     gap: 8px;
