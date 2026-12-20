@@ -1563,6 +1563,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// summed as ggml's mmvq does, against the fused op's F16 tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     glm_expert_mv: bool,
+    /// DeepSeek-V4.1-Flash, CUDA, routed experts all in GPU memory (no --experts cache; e.g. two
+    /// GB10s over --tp-peers): steps of up to 8 tokens run them through Legion's expert matvec
+    /// (each chosen expert streamed once; under tensor parallelism the other rank's experts
+    /// skipped) instead of the fused op's GEMM tiles. Changes greedy output vs the default
+    /// (Q8_1-quantized activations summed as ggml's mmvq does, against the fused op's F16
+    /// tiles). Off by default.
+    #[arg(long, help_heading = HEADING)]
+    ds41_expert_mv: bool,
     /// GLM-5.3-Flash, CUDA, --experts cache: the most tokens of a speculative verify step (e.g.
     /// --spec mtp --spec-fixed at k = 2 over 4 sequences: 12 rows) whose routed experts run
     /// through Legion's expert matvec (default 64, all it computes exactly; never below
@@ -2159,6 +2167,7 @@ impl SwitchArgs {
             mmap: self.no_mmap.then_some(false),
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
+            ds41_expert_mv: self.ds41_expert_mv.then_some(true),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {

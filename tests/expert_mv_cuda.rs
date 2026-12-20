@@ -35,6 +35,8 @@ fn experts(ty: u32, k: usize, rows: usize, n_expert: usize, seed: u64) -> Vec<u8
     let block = match ty {
         types::IQ2_XXS => Some(66),
         types::IQ2_S => Some(82),
+        types::IQ1_S => Some(50),
+        types::IQ2_XS => Some(74),
         _ => None,
     };
     if let Some(bytes) = block {
@@ -291,6 +293,36 @@ const CASES: &[Case] = &[
         ty: types::IQ4_XS,
         k: 2048,
         rows: 4096,
+        shared_x: false,
+    },
+    // DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (#1408): gate/up 5120 -> 2304, down 2304 -> 5120, the
+    // down rows 2-byte aligned (IQ2_XS 666 bytes, IQ2_XXS 594, IQ3_XXS 882).
+    Case {
+        name: "gate/up IQ1_S",
+        ty: types::IQ1_S,
+        k: 5120,
+        rows: 2304,
+        shared_x: true,
+    },
+    Case {
+        name: "down IQ2_XS",
+        ty: types::IQ2_XS,
+        k: 2304,
+        rows: 5120,
+        shared_x: false,
+    },
+    Case {
+        name: "down IQ2_XXS 2304",
+        ty: types::IQ2_XXS,
+        k: 2304,
+        rows: 5120,
+        shared_x: false,
+    },
+    Case {
+        name: "down IQ3_XXS 2304",
+        ty: types::IQ3_XXS,
+        k: 2304,
+        rows: 5120,
         shared_x: false,
     },
 ];

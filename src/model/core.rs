@@ -1947,6 +1947,19 @@ impl Model {
             .map(|ep| ep.table(il))
     }
 
+    /// [`Self::tp_ep_table`]'s share for Legion's expert matvec ([`expert_mv::Share`]): the
+    /// router's ids as they are, the other ranks' pairs skipped with their rows 0.
+    pub(crate) fn tp_ep_share<'a>(
+        &'a self,
+        il: usize,
+        up: Tensor<'_>,
+    ) -> Option<expert_mv::Share<'a>> {
+        self.tp_ep
+            .as_ref()
+            .filter(|ep| ep.cuts(up))
+            .map(|ep| ep.share(il))
+    }
+
     /// The communicator, this rank and the rank count when a step of `n` tokens runs its
     /// per-token work on a share of the tokens per rank (`--tp-seq-par`,
     /// [`crate::tp_net::seq_par`]); `None` without (and on a GPU pair).

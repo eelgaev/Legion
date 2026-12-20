@@ -52,6 +52,7 @@ use std::ops::Range;
 use crate::ggml::{Context, Tensor, types};
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::model::core::arch::same_as;
+use crate::model::core::expert_mv;
 use crate::model::core::state::{KvPool, NO_TOKEN};
 use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
@@ -96,6 +97,25 @@ impl EngramParams {
     pub fn width(&self) -> i64 {
         self.cols() as i64 * self.dim
     }
+}
+
+static EXPERT_MV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether graphs built from now on run the routed experts of steps of up to
+/// [`expert_mv::max_tokens`] tokens (decode, small verify steps) through Legion's expert matvec
+/// when every expert is in GPU memory (`legion serve --ds41-expert-mv`, #1408): each chosen
+/// expert streamed once, gate and up in one launch with the clamped SwiGLU, the down matvec,
+/// then the router-weighted sum; under tensor parallelism over machines the other ranks'
+/// experts are skipped ([`expert_mv::Share`]). Instead of the fused op's GEMM tiles, which take
+/// ~4x the experts' bytes' time in a GB10 decode step. The matvec sums Q8_1-quantized
+/// activations as ggml's mmvq does (as llama.cpp's decode does), the fused op F16 ones in
+/// tiles, so greedy output differs from the default: off by default.
+pub fn set_expert_mv(on: bool) {
+    EXPERT_MV.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn expert_mv_on() -> bool {
+    EXPERT_MV.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The DeepSeek-V4.1-Flash hyperparameters beyond [`Hparams`].
@@ -1304,6 +1324,46 @@ impl Model {
         Ok(())
     }
 
+    /// A small step's routed experts `[up, gate, down]` (all in GPU memory) through Legion's
+    /// expert matvec ([`set_expert_mv`]): the per-expert outputs, F32 `[n_embd, n_used, n]`,
+    /// the SwiGLU clamped at `limit`; under tensor parallelism over machines the other ranks'
+    /// experts' rows 0 ([`Model::tp_ep_share`]). `None` where the matvec does not take the step
+    /// or the weights (the caller runs the fused op).
+    fn ds41_expert_mv<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        [up, gate, down]: [Tensor<'a>; 3],
+        x: Tensor<'a>,
+        ids: Tensor<'a>,
+        limit: f32,
+    ) -> Option<Tensor<'a>> {
+        let n = x.ne()[1];
+        let max = expert_mv::max_tokens();
+        if n > max || !x.is_contiguous() || !ids.is_contiguous() {
+            return None;
+        }
+        let x = ctx.reshape_3d(x, x.ne()[0], 1, n);
+        let share = self.tp_ep_share(il, up).unwrap_or(expert_mv::Share {
+            first: 0,
+            map: None,
+        });
+        if !expert_mv::glu_fits_ds41_up_to(gate, up, x, ids, max) {
+            return None;
+        }
+        // The down op's input: the SwiGLU rows of each pair, `[n_ff, n_used, n]`.
+        let act_shape = Context::new(1, 0);
+        let act = act_shape.new_tensor(types::F32, &[gate.ne()[1], ids.ne()[0], n]);
+        if !expert_mv::fits_ds41_up_to(down, act, ids, max)
+            || down.ne()[0] != gate.ne()[1]
+            || down.ne()[2] != gate.ne()[2]
+        {
+            return None;
+        }
+        let act = expert_mv::glu_share_clamped(ctx, gate, up, x, ids, share, limit);
+        Some(expert_mv::mul_mat_id_share(ctx, down, act, ids, share))
+    }
+
     /// The shared expert of layer `il`.
     fn ds41_shexp<'a>(
         &'a self,
@@ -1385,6 +1445,11 @@ impl Model {
         }
         let lw = |s: &str| self.lw(il, &format!("ffn_{s}_exps.weight"));
         let experts = [lw("up")?, lw("gate")?, lw("down")?];
+        if expert_mv_on()
+            && let Some(y) = self.ds41_expert_mv(ctx, il, experts, x, ids, limit)
+        {
+            return Ok(glm_ops::weighted_sum(ctx, y, w));
+        }
         if !moe_ffn::supported_glm(&refs(experts)) {
             return unsupported(experts);
         }

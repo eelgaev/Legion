@@ -13,7 +13,8 @@
 //! Q4_K / Q5_K / Q5_1 / Q6_K / Q8_0 dot products, so results match `mul_mat_id` up to summation order. The CPU
 //! implementation is a plain f32 reference, for tests of the wiring. GLM-5.3-Flash's graphs also
 //! run Project Maya's quants on it ([`maya_type`]: Q2_K, Q3_K, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S,
-//! IQ4_XS, #559), with ggml's per-user vec_dot only.
+//! IQ4_XS, #559), with ggml's per-user vec_dot only; DeepSeek-V4.1-Flash's graphs also IQ1_S and
+//! IQ2_XS ([`ds41_type`], #1408), with IQ rows only 2-byte aligned ([`fits_ds41_up_to`]).
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -140,8 +141,30 @@ pub fn fits_glm_up_to(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>, max: i64) -
 }
 
 fn fits_as(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>, glm: bool, max: i64) -> bool {
+    fits_in(w, x, ids, if glm { Types::Glm } else { Types::Base }, max)
+}
+
+/// [`fits_glm_up_to`] for DeepSeek-V4.1-Flash's graphs (#1408): also [`ds41_type`] stacks, and
+/// rows of the IQ types only 2-byte aligned ([`row2_type`]: an IQ2_XS row of 2304 values is 666
+/// bytes) where a tile of them is still whole 16-byte loads.
+pub fn fits_ds41_up_to(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>, max: i64) -> bool {
+    fits_in(w, x, ids, Types::Ds41, max.min(EXACT_MAX_TOKENS))
+}
+
+/// The weight types a model's graphs route to the op ([`stack_fits_in`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Types {
+    /// Q4_K, Q5_K, Q5_1, Q6_K, Q8_0.
+    Base,
+    /// ... and [`maya_type`]s (GLM-5.3-Flash).
+    Glm,
+    /// ... and [`ds41_type`]s, with [`row2_type`] rows 2-byte aligned (DeepSeek-V4.1-Flash).
+    Ds41,
+}
+
+fn fits_in(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>, types: Types, max: i64) -> bool {
     let (wn, xn, idn) = (w.ne(), x.ne(), ids.ne());
-    stack_fits_as(w, glm)
+    stack_fits_in(w, types)
         && x.ty() == types::F32
         && x.nb()[0] == 4
         && xn[0] == wn[0]
@@ -168,17 +191,57 @@ pub fn maya_type(ty: ffi::ggml_type) -> bool {
     )
 }
 
+/// DeepSeek-V4.1-Flash's expert quants (#1408): [`maya_type`]s, and IQ1_S and IQ2_XS (the
+/// unsloth UD-IQ2_XXS GGUFs' gate/up and down of some layers), with ggml's per-user dot
+/// products. Only DeepSeek's graphs ([`fits_ds41_up_to`]) route the last two here.
+pub fn ds41_type(ty: ffi::ggml_type) -> bool {
+    maya_type(ty) || matches!(ty, types::IQ1_S | types::IQ2_XS)
+}
+
+/// The types whose dot products read a row's bytes 2 at a time at most (ggml's `get_int_b2`
+/// for the IQ formats; the 16-byte tile loads go over whole tiles, not rows): their rows may
+/// start at any even byte ([`launch_check`]).
+fn row2_type(ty: ffi::ggml_type) -> bool {
+    matches!(
+        ty,
+        types::IQ1_S
+            | types::IQ2_XXS
+            | types::IQ2_XS
+            | types::IQ2_S
+            | types::IQ3_XXS
+            | types::IQ3_S
+    )
+}
+
+/// Whether rows of `nb1` bytes of type `ty` are spaced as the kernels read them: 4-byte
+/// multiples, or for [`row2_type`]s 2-byte ones whose tiles (one matrix's, and the SwiGLU op's
+/// two) are whole 16-byte loads.
+fn rows_ok(ty: ffi::ggml_type, nb1: usize) -> bool {
+    nb1.is_multiple_of(4)
+        || (row2_type(ty)
+            && nb1.is_multiple_of(2)
+            && (1..=2).all(|m| (rows_per_cta(nb1, m) * nb1).is_multiple_of(16)))
+}
+
 /// [`fits`]' conditions on the expert stack `w` alone (and that the op is enabled); with `glm`
 /// also [`maya_type`] stacks.
 fn stack_fits_as(w: Tensor<'_>, glm: bool) -> bool {
+    stack_fits_in(w, if glm { Types::Glm } else { Types::Base })
+}
+
+/// [`stack_fits_as`] for the weight types of `types`.
+fn stack_fits_in(w: Tensor<'_>, types: Types) -> bool {
+    let ty = w.ty();
+    let nb1 = w.nb()[1];
     ENABLED.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
         && (matches!(
-            w.ty(),
+            ty,
             types::Q4_K | types::Q5_K | types::Q5_1 | types::Q6_K | types::Q8_0
-        ) || (glm && maya_type(w.ty())))
-        && w.nb()[1].is_multiple_of(4)
-        && w.nb()[1] * MIN_ROWS <= TILE_BYTES
+        ) || (types != Types::Base && maya_type(ty))
+            || (types == Types::Ds41 && ds41_type(ty)))
+        && (nb1.is_multiple_of(4) || (types == Types::Ds41 && rows_ok(ty, nb1)))
+        && nb1 * MIN_ROWS <= TILE_BYTES
         && w.nb()[2].is_multiple_of(16)
         && (w.nb()[1] * w.ne()[1] as usize).is_multiple_of(16)
         && w.ne()[0] % 32 == 0
@@ -480,6 +543,26 @@ pub fn glu_fits_narrow_up_to(
         && 2 * NARROW_ROWS * gate.nb()[1] <= TILE_BYTES
 }
 
+/// [`glu_fits_narrow_up_to`] for DeepSeek-V4.1-Flash's graphs ([`fits_ds41_up_to`]): gate and
+/// up alike, both [`ds41_type`] stacks the op takes, their tile of two matrices whole 16-byte
+/// loads.
+pub fn glu_fits_ds41_up_to(
+    gate: Tensor<'_>,
+    up: Tensor<'_>,
+    x: Tensor<'_>,
+    ids: Tensor<'_>,
+    max: i64,
+) -> bool {
+    let nb1 = gate.nb()[1];
+    GLU.load(Ordering::Relaxed)
+        && fits_ds41_up_to(gate, x, ids, max)
+        && gate.ty() == up.ty()
+        && gate.ne() == up.ne()
+        && gate.nb() == up.nb()
+        && (rows_per_cta(nb1, 2) * nb1).is_multiple_of(16)
+        && 2 * NARROW_ROWS * nb1 <= TILE_BYTES
+}
+
 /// Scratch for the activations as Q8_1, quantized once per step and column; with
 /// [`set_q4k_units`] also the Q4_K per-unit layout ([`scratch_bytes`]).
 fn q8_1_scratch<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>, ids: Tensor<'a>) -> Tensor<'a> {
@@ -622,9 +705,25 @@ pub fn glu_share<'a>(
     ids: Tensor<'a>,
     share: Share<'a>,
 ) -> Tensor<'a> {
+    glu_share_clamped(ctx, gate, up, x, ids, share, 0.0)
+}
+
+/// [`glu_share`] with the SwiGLU clamped at `limit` (see [`glu_tiered_clamped`]; 0: none, the
+/// same node as [`glu_share`]'s).
+pub fn glu_share_clamped<'a>(
+    ctx: &'a Context,
+    gate: Tensor<'a>,
+    up: Tensor<'a>,
+    x: Tensor<'a>,
+    ids: Tensor<'a>,
+    share: Share<'a>,
+    limit: f32,
+) -> Tensor<'a> {
     let xq = q8_1_scratch(ctx, gate, x, ids);
     let more: Vec<Tensor<'a>> = share.map.into_iter().collect();
-    glu_node(ctx, [gate, up], x, ids, xq, &more, &share.params(5))
+    let mut params = share.params(5);
+    params[P_LIMIT] = limit.to_bits() as i32;
+    glu_node(ctx, [gate, up], x, ids, xq, &more, &params)
 }
 
 /// The external param holding the half a split op computes ([`glu_split_clamped`],
@@ -1323,7 +1422,8 @@ fn q8_1_column_bytes(k: usize) -> usize {
 /// the device down with it). [`fits`] keeps graphs within these; this guards every launch.
 /// - `expert_mv_tile` loads each tile in 16-byte pieces from `w + e * nb2 + r0 * nb1` (and
 ///   `w2`'s): both bases 16-aligned, experts 16 bytes apart, rows 4 bytes apart (so a tile of
-///   `rows_per_cta` rows, and the expert's last partial one, are 16-byte multiples).
+///   `rows_per_cta` rows, and the expert's last partial one, are 16-byte multiples), or for the
+///   IQ types 2 bytes apart with whole 16-byte tiles ([`rows_ok`]).
 /// - Both matrices' tiles together fit the loads the kernel keeps in flight ([`TILE_BYTES`]):
 ///   a bigger tile would be computed from shared memory never loaded.
 /// - `quantize_x` gives a warp a 32-value block: K a multiple of 32; X rows of floats.
@@ -1335,7 +1435,7 @@ fn launch_check(o: &Operands, rows_per_cta: usize, smem: usize) -> Result<(), St
     let [_, nb1, nb2, _] = o.w_nb;
     let problem = if !a16(o.w) || !(o.w2.is_null() || a16(o.w2)) {
         "weights not 16-byte aligned"
-    } else if !nb2.is_multiple_of(16) || !nb1.is_multiple_of(4) {
+    } else if !nb2.is_multiple_of(16) || !rows_ok(o.ty, nb1) {
         "expert or row stride breaks 16-byte tile loads"
     } else if !(rows_per_cta * nb1).is_multiple_of(16) || !(o.rows * nb1).is_multiple_of(16) {
         "a tile is not a whole number of 16-byte loads"

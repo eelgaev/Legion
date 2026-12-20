@@ -579,6 +579,9 @@ pub struct Switches {
     /// GLM-5.3-Flash: routed experts in GPU memory through the expert matvec in small steps
     /// ([`crate::model::glm5next::set_expert_mv_device`]).
     pub glm_expert_mv: Option<bool>,
+    /// DeepSeek-V4.1-Flash: routed experts in GPU memory through the expert matvec in small steps
+    /// ([`crate::model::deepseek41::set_expert_mv`]).
+    pub ds41_expert_mv: Option<bool>,
     /// GLM-5.3-Flash: the most tokens of a verify step over tiered experts the expert matvec
     /// takes ([`crate::model::glm5next::set_verify_mv_tokens`]).
     pub glm_verify_mv_tokens: Option<usize>,
@@ -1033,6 +1036,7 @@ impl Switches {
         set(self.ple, qwen4::set_fused_ple);
         use crate::model::glm5next;
         set(self.glm_expert_mv, glm5next::set_expert_mv_device);
+        set(self.ds41_expert_mv, crate::model::deepseek41::set_expert_mv);
         if let Some(n) = self.glm_verify_mv_tokens {
             glm5next::set_verify_mv_tokens(n);
         }
