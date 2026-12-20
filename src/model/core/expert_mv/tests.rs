@@ -940,3 +940,24 @@ fn cpu_ds41_shares_clamped() {
         assert!(rows(other).iter().all(|&v| v == 0.0), "pair {pair}");
     }
 }
+
+/// #1408: a DeepSeek-V4.1 DSpark drafter's MXFP4 experts take the op by their weights and shapes
+/// alone ([`ds41_drafter_fits`], not the target's switches); mismatched stacks do not.
+#[test]
+fn ds41_drafter_experts_fit_by_shape() {
+    let (k, n_ff, n_expert, n_used, n_tok) = (4096i64, 2048i64, 8i64, 2i64, 5i64);
+    let weights = Context::new(8, 0);
+    let gate = weights.new_tensor(types::MXFP4, &[k, n_ff, n_expert]);
+    let up = weights.new_tensor(types::MXFP4, &[k, n_ff, n_expert]);
+    let down = weights.new_tensor(types::MXFP4, &[n_ff, k, n_expert]);
+    let other = weights.new_tensor(types::Q8_0, &[k, n_ff, n_expert]);
+    let narrow = weights.new_tensor(types::MXFP4, &[n_ff, n_ff, n_expert]);
+    let ctx = Context::new(4, 0);
+    let x = ctx.new_tensor(types::F32, &[k, 1, n_tok]);
+    let ids = ctx.new_tensor(types::I32, &[n_used, n_tok]);
+    assert!(ds41_drafter_shape_ok(gate, up, down, x, ids, 8));
+    // Gate and up of different types, a down stack of the wrong width, too many tokens.
+    assert!(!ds41_drafter_shape_ok(gate, other, down, x, ids, 8));
+    assert!(!ds41_drafter_shape_ok(gate, up, narrow, x, ids, 8));
+    assert!(!ds41_drafter_shape_ok(gate, up, down, x, ids, 4));
+}

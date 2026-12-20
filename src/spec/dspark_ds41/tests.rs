@@ -87,6 +87,17 @@ fn reads_its_config() {
     assert_eq!((c.entries(), c.keep()), (2, 64));
 }
 
+/// A drafter with no output groups is a settings error, not a panic (a division by zero).
+#[test]
+fn zero_output_groups_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dspark.gguf");
+    tiny::write_groups(&path, 7, 0).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let err = Config::from_gguf(&g).unwrap_err();
+    assert!(err.contains("inconsistent drafter settings"), "{err}");
+}
+
 /// A block's drafts: as many as asked (up to a block), the same for the same history, and
 /// none until the window before the last token is there.
 #[test]

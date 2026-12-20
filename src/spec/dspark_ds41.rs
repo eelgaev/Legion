@@ -200,7 +200,8 @@ impl Config {
                 .ok_or("metadata `tokenizer.ggml.mask_token_id` is missing")?
                 as u32,
         };
-        if c.n_head % c.o_groups != 0
+        if c.o_groups <= 0
+            || c.n_head % c.o_groups != 0
             || c.n_rot > c.head
             || c.block < 2
             || c.window == 0
@@ -804,7 +805,9 @@ impl Net {
             let x = ctx.reshape_3d(ctx.cont(x), e, 1, nc);
             let id = ctx.view_2d(ids, [c.n_used, nc], ids.nb()[1], at as usize * ids.nb()[1]);
             let id = ctx.cont(id);
-            if self.gpu && !expert_mv::glu_fits_ds41_up_to(gate, up, x, id, MOE_CHUNK) {
+            // The weights and shapes decide, not the target's expert matvec switches: the
+            // drafter's experts have no other GPU path.
+            if self.gpu && !expert_mv::ds41_drafter_fits(gate, up, down, x, id, MOE_CHUNK) {
                 return Err(format!(
                     "block {il}: experts of type {:?} the expert matvec does not take",
                     gate.ty()

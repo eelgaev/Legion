@@ -163,8 +163,18 @@ enum Types {
 }
 
 fn fits_in(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>, types: Types, max: i64) -> bool {
+    on() && shape_fits_in(w, x, ids, types, max)
+}
+
+/// Whether the op is on ([`set_enabled`]) and built (CUDA).
+fn on() -> bool {
+    ENABLED.load(Ordering::Relaxed) && cfg!(feature = "cuda")
+}
+
+/// [`fits_in`]'s conditions on the weights and shapes alone, whatever the switches.
+fn shape_fits_in(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>, types: Types, max: i64) -> bool {
     let (wn, xn, idn) = (w.ne(), x.ne(), ids.ne());
-    stack_fits_in(w, types)
+    stack_shape_ok(w, types)
         && x.ty() == types::F32
         && x.nb()[0] == 4
         && xn[0] == wn[0]
@@ -232,15 +242,18 @@ fn stack_fits_as(w: Tensor<'_>, glm: bool) -> bool {
 
 /// [`stack_fits_as`] for the weight types of `types`.
 fn stack_fits_in(w: Tensor<'_>, types: Types) -> bool {
+    on() && stack_shape_ok(w, types)
+}
+
+/// [`stack_fits_in`]'s conditions on the stack alone, whatever the switches.
+fn stack_shape_ok(w: Tensor<'_>, types: Types) -> bool {
     let ty = w.ty();
     let nb1 = w.nb()[1];
-    ENABLED.load(Ordering::Relaxed)
-        && cfg!(feature = "cuda")
-        && (matches!(
-            ty,
-            types::Q4_K | types::Q5_K | types::Q5_1 | types::Q6_K | types::Q8_0
-        ) || (types != Types::Base && maya_type(ty))
-            || (types == Types::Ds41 && ds41_type(ty)))
+    (matches!(
+        ty,
+        types::Q4_K | types::Q5_K | types::Q5_1 | types::Q6_K | types::Q8_0
+    ) || (types != Types::Base && maya_type(ty))
+        || (types == Types::Ds41 && ds41_type(ty)))
         && (nb1.is_multiple_of(4) || (types == Types::Ds41 && rows_ok(ty, nb1)))
         && nb1 * MIN_ROWS <= TILE_BYTES
         && w.nb()[2].is_multiple_of(16)
@@ -554,14 +567,56 @@ pub fn glu_fits_ds41_up_to(
     ids: Tensor<'_>,
     max: i64,
 ) -> bool {
+    GLU.load(Ordering::Relaxed) && on() && glu_shape_ds41(gate, up, x, ids, max)
+}
+
+/// [`glu_fits_ds41_up_to`]'s conditions on the weights and shapes alone, whatever the switches.
+fn glu_shape_ds41(
+    gate: Tensor<'_>,
+    up: Tensor<'_>,
+    x: Tensor<'_>,
+    ids: Tensor<'_>,
+    max: i64,
+) -> bool {
     let nb1 = gate.nb()[1];
-    GLU.load(Ordering::Relaxed)
-        && fits_ds41_up_to(gate, x, ids, max)
+    shape_fits_in(gate, x, ids, Types::Ds41, max.min(EXACT_MAX_TOKENS))
         && gate.ty() == up.ty()
         && gate.ne() == up.ne()
         && gate.nb() == up.nb()
         && (rows_per_cta(nb1, 2) * nb1).is_multiple_of(16)
         && 2 * NARROW_ROWS * nb1 <= TILE_BYTES
+}
+
+/// Whether a DeepSeek-V4.1 DSpark drafter's routed experts (`gate`, `up` `[k, n_ff, n]`,
+/// `down` `[n_ff, k, n]`) take the SwiGLU op and then the down op (#1408), on CUDA. Not
+/// [`glu_fits_ds41_up_to`]: the drafter's experts (MXFP4) have no other GPU path, so the
+/// target's A/B switches (`--expert-mv ggml` clears [`set_enabled`], `--expert-mv-split-glu`
+/// [`set_glu`]) must not turn them off; only the weights and shapes decide.
+pub fn ds41_drafter_fits(
+    gate: Tensor<'_>,
+    up: Tensor<'_>,
+    down: Tensor<'_>,
+    x: Tensor<'_>,
+    ids: Tensor<'_>,
+    max: i64,
+) -> bool {
+    cfg!(feature = "cuda") && ds41_drafter_shape_ok(gate, up, down, x, ids, max)
+}
+
+/// [`ds41_drafter_fits`] on any build.
+fn ds41_drafter_shape_ok(
+    gate: Tensor<'_>,
+    up: Tensor<'_>,
+    down: Tensor<'_>,
+    x: Tensor<'_>,
+    ids: Tensor<'_>,
+    max: i64,
+) -> bool {
+    glu_shape_ds41(gate, up, x, ids, max)
+        && stack_shape_ok(down, Types::Ds41)
+        && down.ne()[0] == gate.ne()[1]
+        && down.ne()[1] == gate.ne()[0]
+        && down.ne()[2] == gate.ne()[2]
 }
 
 /// Scratch for the activations as Q8_1, quantized once per step and column; with

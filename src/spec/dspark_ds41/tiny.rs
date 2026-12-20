@@ -22,6 +22,11 @@ pub fn mask_token() -> u32 {
 }
 
 pub fn write(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
+    write_groups(path, seed, target::O_GROUPS as u32)
+}
+
+/// [`write`] with `o_groups` output groups in the metadata (malformed-config tests).
+pub fn write_groups(path: impl AsRef<Path>, seed: u64, o_groups: u32) -> Result<(), GgufError> {
     use target::{E, HC, HEAD, N_EXPERT, N_FF, N_HEAD, N_ROT, N_USED, O_GROUPS, O_LORA, Q_LORA};
     let mut g = GgufWriter::new();
     g.set("general.architecture", &Value::String("dflash".into()))?;
@@ -51,7 +56,7 @@ pub fn write(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
     let clamp = Value::Array(vec![Value::F32(1.5); N_LAYER]);
     key("swiglu_clamp_exp", clamp.clone())?;
     key("swiglu_clamp_shexp", clamp)?;
-    key("attention.output_group_count", u(O_GROUPS as u32))?;
+    key("attention.output_group_count", u(o_groups))?;
     key("attention.output_lora_rank", u(O_LORA as u32))?;
     key("attention.compress_ratios", arr(&[0; N_LAYER]))?;
     key("hyper_connection.count", u(HC as u32))?;
