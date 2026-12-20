@@ -552,6 +552,15 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// The bytes a prompt step of `tokens` tokens at the end of a `ctx`-token context holds in
+    /// its compute buffer that grow with the context, beyond what the KV fit's per-1K step
+    /// charges cover (#1410: DeepSeek-V4.1's candidate mask and score chunk, `[ctx, tokens]`
+    /// shaped). The fit on a GPU sharing the host's memory charges each kept prompt graph's
+    /// buffer this much more. 0 by default.
+    fn step_context_bytes(&self, _hp: &Hparams, _ctx: usize, _tokens: usize) -> usize {
+        0
+    }
+
     /// The commit of a verify step's kept tokens into recurrent layer `il` of an architecture
     /// whose recurrent layers run its own ops ([`Recurrent::Kda`]): the nodes that advance the
     /// layer's states by them (see [`super::Replay`]).

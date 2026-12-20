@@ -70,6 +70,20 @@ pub const ARCH: &str = "deepseek41";
 /// (the score tensors' width; graphs are reused within it).
 const SCORE_PAD: usize = 256;
 
+/// What a prompt step of `tokens` tokens at the end of a `ctx`-token context keeps in its
+/// compute buffer that grows with the context (#1410): the candidate mask (an F32 entry per
+/// block of `bs` positions per token, live from the candidate layer to the last masked one)
+/// and one chunk of scores ([`ops::score_chunks`]). `nc`: the most compressed positions a score row
+/// covers (the context at the smallest ratio of an index source, padded).
+pub(crate) fn step_context_bytes(nc: usize, tokens: usize, cand_block: Option<usize>) -> usize {
+    if nc == 0 || tokens == 0 {
+        return 0;
+    }
+    let cand = cand_block.map_or(0, |bs| nc.div_ceil(bs) * tokens * 4);
+    let chunk = ops::score_chunk_queries(nc).min(tokens);
+    cand + nc * chunk * 4
+}
+
 /// Engram: the hashed n-gram lookups of a few layers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngramParams {
@@ -574,6 +588,20 @@ impl Ds41Params {
 }
 
 impl Arch for Ds41Params {
+    /// The candidate mask and one score chunk at the context's end ([`step_context_bytes`]).
+    fn step_context_bytes(&self, _hp: &Hparams, ctx: usize, tokens: usize) -> usize {
+        let ratio = (self.index_source.iter().zip(&self.ratios))
+            .filter(|&(&ix, &r)| ix && r > 0)
+            .map(|(_, &r)| r)
+            .min();
+        let Some(ratio) = ratio else {
+            return 0;
+        };
+        // As `group_pools` pads a step's positions; one more for a verify step's drafts.
+        let nc = (ctx + 1).div_ceil(SCORE_PAD) * SCORE_PAD / ratio;
+        step_context_bytes(nc, tokens, self.candidates.map(|c| c.1))
+    }
+
     fn name(&self) -> &'static str {
         ARCH
     }
@@ -913,7 +941,8 @@ impl Hash<'_> {
 struct Shared<'a> {
     kv_written: Vec<Option<Tensor<'a>>>,
     sel: Vec<Option<Tensor<'a>>>,
-    cand: Vec<Option<Tensor<'a>>>,
+    /// Per group: the candidate mask of each of its score chunks ([`ops::score_chunks`]).
+    cand: Vec<Option<Vec<Tensor<'a>>>>,
 }
 
 impl Model {
@@ -1290,42 +1319,56 @@ impl Model {
             1.0 / ((di * ih) as f32).sqrt(),
             None,
         );
+        let cand_of = p.candidates.filter(|c| c.0 == il).map(|c| (c.1, c.2));
         for (gi, (off, sh)) in pass.groups().enumerate() {
             let ng = sh.tokens() as i64;
             let nc = (sh.n_pool / r) as i64;
             let pos = ctx.view_2d(pass.pos, [ng, 1], ng as usize * es, off as usize * es);
             let qnb = iq.nb();
             let qg = ctx.view_3d(iq, [di, ih, ng], [qnb[1], qnb[2]], off as usize * qnb[2]);
-            let mask = if p.masked(il) {
-                Some(st.cand[gi].expect("the candidate source ran first"))
+            let masks = if p.masked(il) {
+                let (_, bs, _) = p.candidates.expect("masked layers have candidates");
+                let m = st.cand[gi].clone();
+                Some((m.expect("the candidate source ran first"), bs))
             } else {
                 None
             };
-            let score = ops::index_scores(
+            let chunks = ops::score_chunks(sh.n_seqs, sh.n_tok, nc as usize);
+            let picks = ops::index_select(
                 ctx,
-                qg,
-                cols(ctx, w, off, ng),
-                kcache,
-                tables[gi],
-                pos,
-                mask,
-                sh.n_tok as i64,
-                r,
-                2 * d,
-                nc,
-                written,
+                &chunks,
+                ops::IndexIn {
+                    iq: qg,
+                    w: cols(ctx, w, off, ng),
+                    kcache,
+                    table: tables[gi],
+                    pos,
+                    ratio: r,
+                    koff: 2 * d,
+                    nc,
+                    after: written,
+                },
+                masks.as_ref().map(|(m, bs)| (&m[..], *bs)),
+                cand_of,
+                p.top_k.min(nc as usize),
             );
-            tap.tap("index_score", il, score);
-            if let Some((c, bs, tb)) = p.candidates
-                && c == il
-            {
-                let cand = ops::cand_mask(ctx, score, pos, r, bs, tb);
-                tap.tap("cand", il, cand);
-                st.cand[gi] = Some(cand);
+            if let Some(score) = picks.score {
+                tap.tap("index_score", il, score);
             }
-            let sel = ops::topk(ctx, score, p.top_k.min(nc as usize));
-            tap.tap("sel", il, sel);
-            st.sel[gi] = Some(sel);
+            if cand_of.is_some() {
+                if let [c] = picks.cands[..] {
+                    tap.tap("cand", il, c);
+                }
+                st.cand[gi] = Some(picks.cands.clone());
+            }
+            {
+                let mut g = pass.graph.borrow_mut();
+                for &t in &picks.order {
+                    g.expand(t);
+                }
+            }
+            tap.tap("sel", il, picks.sel);
+            st.sel[gi] = Some(picks.sel);
         }
         Ok(())
     }

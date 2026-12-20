@@ -1537,6 +1537,24 @@ pub(crate) fn uma_step_graph_bytes(max_batch_tokens: usize, chunked: bool) -> us
     }
 }
 
+/// What the KV fit on a device of `kind` charges for an architecture's context-long prompt
+/// step bytes (#1410, [`crate::model::core::arch::Arch::step_context_bytes`]): `per_buffer`
+/// for each of the `kept` prompt graphs' buffers (clamped as [`kv_headroom_step`] does) on a
+/// GPU sharing the host's memory, whose buffers come out of the OS's memory; none on discrete
+/// GPUs, whose fixed headroom and measurements stand.
+pub(crate) fn ctx_step_reserve(
+    kind: crate::ggml::DeviceKind,
+    kept: usize,
+    per_buffer: usize,
+) -> usize {
+    match kind {
+        crate::ggml::DeviceKind::IntegratedGpu => {
+            kept.clamp(1, PROMPT_GRAPHS).saturating_mul(per_buffer)
+        }
+        _ => 0,
+    }
+}
+
 /// Prompt graphs each stage keeps (#1183): [`PROMPT_GRAPHS`], unless steps are `big` (over
 /// [`LEAN_STEP_TOKENS`] on one GPU sharing the host's memory, see [`lean_steps`]) and the KV
 /// pool does not fit beside the step buffers of that many: then the most of fewer, down to
@@ -4779,6 +4797,9 @@ struct LoadFacts<'a> {
     compute: &'a [usize],
     /// Whether the KV fit charged chunked step scores ([`paged_step_scores`]).
     chunked_scores: bool,
+    /// The context-long bytes the KV fit charged each kept prompt graph's buffer
+    /// ([`ctx_step_reserve`], #1410).
+    ctx_step_bytes: usize,
     /// Whether the KV fit charged the kept prompt graphs' shared buffers
     /// ([`crate::model::core::prompt_buffers`], #836).
     prompt_buffers_shared: bool,
@@ -4836,7 +4857,8 @@ fn load_report(
                     cfg.uma_free,
                     prompt_graphs,
                     chunked,
-                ) + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
+                ) + ctx_step_reserve(d.kind(), prompt_graphs, f.ctx_step_bytes)
+                    + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
                     + reserve_on(d.kind(), cfg.keep_vram_free);
                 s.kv_reserve_bytes = Some(kv_reserve as u64);
                 if f.mode == ExpertMode::Cache && cfg.residency.cache_bytes.is_none() {
@@ -6507,6 +6529,14 @@ impl LmEngine {
         // The prompt step the fits charge: `--max-batch-tokens`, or a smaller one the big
         // steps' default falls back to (`small_steps`, below).
         let step_tokens = std::cell::Cell::new(cfg.max_batch_tokens);
+        // The context the fits charge context-long step buffers at (#1410,
+        // [`ctx_step_reserve`]): `--ctx-size`, or a smaller one while the largest that fits is
+        // searched for.
+        let fit_ctx = std::cell::Cell::new(cfg.ctx_size);
+        let ctx_step = || {
+            hp.arch
+                .step_context_bytes(&hp, fit_ctx.get(), step_tokens.get())
+        };
         // `--compute-headroom auto` (#1396): the pool starts at one block, the steps' buffers
         // are measured beside it and the pool is then sized to what they leave
         // ([`fit_auto_headroom`]). Until then the fits below keep only the margin free.
@@ -6546,7 +6576,8 @@ impl LmEngine {
                         cfg.uma_free,
                         buffers,
                         chunked,
-                    ) + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
+                    ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
+                        + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
                         + reserve_on(dev.kind(), cfg.keep_vram_free);
                     let free = layout.free_for_split(si, 0);
                     let room = layout
@@ -6797,6 +6828,22 @@ impl LmEngine {
                     reserve_most_ctx(f, host_blocks, spec_k)
                 )));
             }
+            // A context that does not fit on a GPU sharing the host's memory, with step
+            // buffers that grow with the context (#1410): the error names the largest context
+            // that fits beside its own buffers, not the room left beside this one's.
+            let floor_blocks = ctx_blocks.saturating_sub(host_blocks).max(1);
+            if shared && n_blocks < floor_blocks && ctx_step() > 0 {
+                let fits = |tokens: usize| {
+                    fit_ctx.set(tokens);
+                    let blocks = tokens.div_ceil(KV_BLOCK);
+                    Ok::<_, std::convert::Infallible>(
+                        fit_with(ring, false, charged(prompt_graphs)).is_none_or(|f| f.0 >= blocks),
+                    )
+                };
+                let Ok(most) = largest_fitting(floor_blocks * KV_BLOCK, KV_BLOCK, fits);
+                n_blocks = most / KV_BLOCK;
+                fit_ctx.set(cfg.ctx_size);
+            }
             n_blocks = kv_floor(
                 n_blocks,
                 ctx_blocks.saturating_sub(host_blocks).max(1),
@@ -6859,7 +6906,8 @@ impl LmEngine {
                     cfg.uma_free,
                     charged(prompt_graphs),
                     chunked,
-                ) + pair_head_pool
+                ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
+                    + pair_head_pool
                     + reserve_on(dev.kind(), cfg.keep_vram_free);
                 let spill = state_spill(
                     &layout,
@@ -7789,7 +7837,9 @@ impl LmEngine {
             if reserved.iter().any(|&(n, _)| n > 0) {
                 // What the KV fit charged each kept graph on a GPU sharing the host's memory
                 // ([`uma_step_graph_bytes`], at 64K depth), beside what the step took here.
-                let charged = shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked));
+                // Plus the context-long part an architecture's steps hold (#1410).
+                let charged = shared
+                    .then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
                 tracing::info!(
                     tokens,
                     n_past,
@@ -8052,6 +8102,7 @@ impl LmEngine {
                 state_bytes: &stage_state_bytes,
                 compute: &measured_compute,
                 chunked_scores: chunked,
+                ctx_step_bytes: ctx_step(),
                 prompt_buffers_shared: buffers_shared,
                 vision_scratch,
                 ngram,

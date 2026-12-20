@@ -375,6 +375,7 @@ __global__ void index_scores_kernel(const A a) {
     const int64_t nc = a.ne[0], t = blockIdx.y;
     const int     n_tok = a.params[0], ratio = a.params[1], koff = a.params[2], block = a.params[3];
     const bool    masked = a.params[4] != 0;
+    const int     mb     = a.params[5];  // positions per mask entry
     float *       ws = qs + di * ih;
     for (int64_t e = threadIdx.x; e < di * ih; e += blockDim.x) {
         qs[e] = ((const float *) (src(a, 0) + t * a.src_nb[0][2] + (e / di) * a.src_nb[0][1]))[e % di];
@@ -404,7 +405,7 @@ __global__ void index_scores_kernel(const A a) {
         sc += fmaxf(dot, 0.f) * ws[h];
     }
     if (masked) {
-        sc += ((const float *) (src(a, 5) + t * a.src_nb[5][1]))[j];
+        sc += ((const float *) (src(a, 5) + t * a.src_nb[5][1]))[j / mb];
     }
     o[j] = sc;
 }
@@ -425,6 +426,7 @@ __global__ void __launch_bounds__(IDX_KEYS) index_scores_keys_kernel(const A a) 
     const int64_t ih = a.src_ne[0][1], nc = a.ne[0];
     const int     n_tok = a.params[0], ratio = a.params[1], koff = a.params[2], block = a.params[3];
     const bool    masked = a.params[4] != 0;
+    const int     mb     = a.params[5];  // positions per mask entry
     const int64_t tiles = (n_tok + IDX_TQ - 1) / IDX_TQ;
     const int64_t s = blockIdx.y / tiles, t0 = s * n_tok + (blockIdx.y % tiles) * IDX_TQ;
     const int64_t t1 = t0 + IDX_TQ < (s + 1) * n_tok ? t0 + IDX_TQ : (s + 1) * n_tok;
@@ -508,18 +510,18 @@ __global__ void __launch_bounds__(IDX_KEYS) index_scores_keys_kernel(const A a) 
             sc += fmaxf(dot, 0.f) * ws[h];
         }
         if (masked) {
-            sc += ((const float *) (src(a, 5) + t * a.src_nb[5][1]))[j];
+            sc += ((const float *) (src(a, 5) + t * a.src_nb[5][1]))[j / mb];
         }
         o[j] = sc;
     }
 }
 
-// ds4_cand_mask: a block per query. The block maxima go into the output row first (fewer
-// than its positions), then the kept flags in place, then the mask spread from the end.
+// ds4_cand_mask: a block per query. The block maxima go into the output row (an entry per block),
+// then the kept blocks' entries become 0 and the others -inf in place.
 __global__ void cand_mask_kernel(const A a) {
     __shared__ uint32_t hist[256];
     __shared__ int      sh[34];
-    const int64_t nc = a.ne[0], t = blockIdx.x;
+    const int64_t nc = a.src_ne[0][0], t = blockIdx.x;
     const int     ratio = a.params[0], bs = a.params[1], tb = a.params[2];
     const int64_t nb = (nc + bs - 1) / bs;
     const float * sc  = (const float *) (src(a, 0) + t * a.src_nb[0][1]);
@@ -540,19 +542,7 @@ __global__ void cand_mask_kernel(const A a) {
     __syncthreads();
     select_best(
         nb, tb, [&](int64_t b) { return row[b]; }, [](float v) { return above_neg_inf(v); },
-        [&](int64_t b, int, bool pick) { row[b] = pick ? 1.f : 0.f; }, hist, sh);
-    __syncthreads();
-    const int64_t B  = blockDim.x;
-    const int64_t c0 = ((nc - 1) / B) * B;
-    for (int64_t base = c0; base >= 0; base -= B) {
-        const int64_t j = base + threadIdx.x;
-        const float   f = j < nc ? row[j / bs] : 0.f;
-        __syncthreads();
-        if (j < nc) {
-            row[j] = f == 1.f ? 0.f : -INFINITY;
-        }
-        __syncthreads();
-    }
+        [&](int64_t b, int, bool pick) { row[b] = pick ? 0.f : -INFINITY; }, hist, sh);
 }
 
 // ds4_topk: a block per query; the picks in ascending order, -1 after them.

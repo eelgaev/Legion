@@ -2110,3 +2110,43 @@ fn gated_depth_rows_only_without_the_depth_policy() {
     let fixed = SpecConfig { fixed: true, ..cfg };
     assert_eq!(gated_depth_rows(&fixed, &Drafting::Rank0(None), 16, 15), 0);
 }
+
+#[test]
+fn context_long_step_bytes_are_charged_per_kept_buffer_on_shared_memory_only() {
+    use crate::ggml::DeviceKind;
+    let mib = 1usize << 20;
+    // #1410: DeepSeek-V4.1's 656 MiB per buffer at a 204,800-token context, three kept graphs.
+    assert_eq!(
+        ctx_step_reserve(DeviceKind::IntegratedGpu, 3, 656 * mib),
+        3 * 656 * mib
+    );
+    // Clamped as the per-1K charge is: at least one buffer, at most PROMPT_GRAPHS.
+    assert_eq!(ctx_step_reserve(DeviceKind::IntegratedGpu, 0, mib), mib);
+    assert_eq!(
+        ctx_step_reserve(DeviceKind::IntegratedGpu, PROMPT_GRAPHS + 2, mib),
+        PROMPT_GRAPHS * mib
+    );
+    // Discrete GPUs and the CPU keep their own headroom.
+    assert_eq!(ctx_step_reserve(DeviceKind::Gpu, 3, 656 * mib), 0);
+    assert_eq!(ctx_step_reserve(DeviceKind::Cpu, 3, 656 * mib), 0);
+    // Architectures without context-long step buffers charge nothing.
+    assert_eq!(ctx_step_reserve(DeviceKind::IntegratedGpu, 3, 0), 0);
+}
+
+#[test]
+fn the_largest_fitting_context_counts_its_own_step_buffers() {
+    // A linear model of the fit (#1410): `room` bytes beside the fixed reserve, `kv` bytes a
+    // KV block, `step` bytes per block of context in each of `kept` buffers.
+    let mib = 1usize << 20;
+    let (room, kv, kept) = (10_600 * mib, 13 * mib / 4, 3usize);
+    let step = 656 * mib / (204_800 / KV_BLOCK);
+    let fits = |blocks: usize| blocks * kv + kept * step * blocks <= room;
+    let Ok(most) = largest_fitting(262_144, KV_BLOCK, |t| {
+        Ok::<_, std::convert::Infallible>(fits(t / KV_BLOCK))
+    });
+    let most = most / KV_BLOCK;
+    assert!(fits(most) && !fits(most + 1));
+    assert_eq!(most, room / (kv + kept * step));
+    // Without the step buffers the same room holds more: the old "room for" number.
+    assert!(room / kv > most);
+}

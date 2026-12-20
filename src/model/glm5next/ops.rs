@@ -1763,13 +1763,26 @@ pub fn expert_q8() -> bool {
 
 /// The columns of `parts` (F32 `[d, n_i]` each, rows contiguous) side by side: `[d, Σ n_i]`.
 pub fn join_cols<'a>(ctx: &'a Context, parts: &[Tensor<'a>]) -> Tensor<'a> {
+    join_cols_as(ctx, parts, types::F32)
+}
+
+/// [`join_cols`] for parts of any 4-byte type `ty` (the copy moves bytes: I32 picks, #1410).
+pub fn join_cols_as<'a>(
+    ctx: &'a Context,
+    parts: &[Tensor<'a>],
+    ty: crate::ggml::ffi::ggml_type,
+) -> Tensor<'a> {
     match parts {
         [one] => *one,
         // ggml takes fewer than GGML_MAX_SRC sources a node: 10 parts (e.g. 10 sequence groups
         // of a decode step) split too (#1174: aborted at 10 of 16 users).
         _ if parts.len() >= ffi::GGML_MAX_SRC as usize => {
             let (a, b) = parts.split_at(parts.len() / 2);
-            join_cols(ctx, &[join_cols(ctx, a), join_cols(ctx, b)])
+            join_cols_as(
+                ctx,
+                &[join_cols_as(ctx, a, ty), join_cols_as(ctx, b, ty)],
+                ty,
+            )
         }
         _ => {
             let d = parts[0].ne()[0];
@@ -1777,7 +1790,7 @@ pub fn join_cols<'a>(ctx: &'a Context, parts: &[Tensor<'a>]) -> Tensor<'a> {
                 .iter()
                 .map(|p| p.ne()[1..].iter().product::<i64>())
                 .sum();
-            ctx.external(&JOIN_COLS, types::F32, [d, n, 1, 1], parts)
+            ctx.external(&JOIN_COLS, ty, [d, n, 1, 1], parts)
         }
     }
 }

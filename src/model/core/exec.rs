@@ -1703,6 +1703,19 @@ impl Executor {
             let buft = st.backend.buffer_type();
             while st.ready.len() < wanted[s] && bytes > 0 {
                 let free = st.backend.device().memory().0;
+                if !ready_buffers::fits(free, bytes)
+                    && st.backend.device().kind() == crate::ggml::DeviceKind::IntegratedGpu
+                {
+                    // A GPU sharing the host's memory would take the buffer from the OS at the
+                    // first long prompt (#1410: the host ran out of memory 437 s into one).
+                    return Err(ModelError::Layout(format!(
+                        "{} of {} kept prompt graphs' compute buffers of {} MiB fit in the {} MiB                          this GPU (it shares the host's memory) has free; the rest would come                          out of the OS's memory mid-prompt. Lower --ctx-size",
+                        st.ready.len(),
+                        wanted[s],
+                        bytes >> 20,
+                        free >> 20
+                    )));
+                }
                 if !ready_buffers::fits(free, bytes) {
                     tracing::warn!(
                         stage = s,
