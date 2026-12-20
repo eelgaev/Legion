@@ -22,6 +22,7 @@ fn group(n_tok: usize, verify: bool, n_pool: usize) -> GroupShape {
         img: 0,
         spans: false,
         captures: Vec::new(),
+        fold_at: 0,
     }
 }
 

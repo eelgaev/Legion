@@ -399,6 +399,9 @@ pub struct Model {
     /// `--dense-fp8`: whether the graph being built reads the dense projections' FP8 copies
     /// ([`dense_twins`]).
     dense_twins: dense_twins::DenseTwins,
+    /// The fold of the graph being built ([`fold_floor::step_fold`], #1375): where a prompt
+    /// chunk's folded last part starts, for its DeltaNet alpha + beta GEMM.
+    build_fold: fold_floor::BuildFold,
     /// `--dense-fp8-prompt`: the copies' runs read as one matrix by prompt steps
     /// ([`dense_twins::Runs`]), made by the first graph that asks. Before the weights, whose
     /// memory they share.
@@ -698,6 +701,12 @@ pub struct GroupShape {
     pub(crate) spans: bool,
     /// A prompt group's recurrent states saved inside the step ([`capture`]), ascending.
     pub(crate) captures: Vec<capture::Capture>,
+    /// A prompt chunk alone whose last part past its whole grid cells the engine folded into
+    /// their step ([`Executor::set_prompt_fold`], #1375): the offset in the chunk where that
+    /// part starts, which its DeltaNet alpha + beta GEMM runs apart from
+    /// ([`fold_floor::ab_pair_cut`]). 0: no fold, also for a step of the same size cut
+    /// otherwise. Kept apart from the unfolded steps' graphs.
+    pub(crate) fold_at: usize,
 }
 
 impl GroupShape {
@@ -748,6 +757,7 @@ impl GroupShape {
             img,
             spans: img > 0 && n_tok > 1 && arch.is_some_and(|a| a.image_tokens_bidirectional()),
             captures: Vec::new(),
+            fold_at: 0,
         }
     }
 
@@ -1754,6 +1764,7 @@ impl Model {
             host_tier: None,
             joined: Default::default(),
             dense_twins: dense_twins::DenseTwins::from_gguf(gguf, |n| weights.get(n).is_some()),
+            build_fold: Default::default(),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
             host_pins: None,
@@ -1811,6 +1822,7 @@ impl Model {
             host_tier: None,
             joined: Default::default(),
             dense_twins: dense_twins::DenseTwins::from_gguf(gguf, |n| weights.get(n).is_some()),
+            build_fold: Default::default(),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
             host_pins: None,
@@ -2970,14 +2982,15 @@ impl Model {
                 .then(|| {
                     fold_floor::ab_pair_cut(
                         n as usize,
-                        router_cells::cell(),
+                        self.build_fold.get(),
                         joined::prompt_min_tokens() as usize,
                     )
                 })
                 .flatten();
             match cut {
-                // A DeltaNet layer's alpha + beta pair in a step that folded a short last
-                // part into its whole grid cells (#1375): one GEMM over the cells and one over
+                // A DeltaNet layer's alpha + beta pair in a step the fold made of a short last
+                // part and the whole grid cells before it (#1375; not a step of the same size
+                // cut otherwise, `GroupShape::fold_at`): one GEMM over the cells and one over
                 // the part, each the GEMM its own step runs, from the step's one BF16 cast of
                 // `x` (where one was made), so the part keeps the bits cuBLAS gives it alone.
                 Some(at) => {
@@ -4075,6 +4088,7 @@ impl Model {
         // (prompt rows keep BF16 without `--dense-fp8-prompt`).
         let prompt_rows = dense_twins::prompt_rows(shape.iter().map(|g| (g.n_tok, g.verify)));
         let _twins = self.dense_twins.step(n, prompt_rows);
+        let _fold = self.build_fold.step(fold_floor::step_fold(shape));
         let last = layers.end == hp.n_layer;
         let n_out: i64 = if last {
             shape.iter().map(|g| g.out_rows() as i64).sum()

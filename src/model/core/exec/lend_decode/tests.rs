@@ -22,6 +22,7 @@ fn group(slot: usize, n_seqs: usize) -> GroupShape {
         img: 0,
         spans: false,
         captures: Vec::new(),
+        fold_at: 0,
     }
 }
 

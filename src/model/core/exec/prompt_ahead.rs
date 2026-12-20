@@ -47,6 +47,8 @@ pub fn enabled() -> bool {
 pub struct PromptNext {
     pub tokens: usize,
     pub logits: Logits,
+    /// Where the fold took its last part in ([`Executor::set_prompt_fold`]); 0: no fold.
+    pub fold_at: usize,
 }
 
 /// Whether a stage keeps room for a graph built ahead: two kept mixed graphs at least (the
@@ -138,6 +140,7 @@ impl Executor {
         next: Option<PromptNext>,
     ) -> Option<Vec<GroupShape>> {
         let next = next?;
+        let fold_at = next.fold_at;
         // Kept prompt graphs with the running one set aside: one fewer (`build_prompt_ahead`).
         // Not under a compute budget either: it would count the kept buffers without the
         // running graph's, and might drop other graphs than the next step would.
@@ -155,7 +158,14 @@ impl Executor {
         }
         let ahead = next_groups(groups, next, table)?;
         let arch = &*self.model.hp.arch;
-        let next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
+        let mut next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
+        // The shape the next step marks with its fold (`step_here`).
+        if let [g] = &mut next[..]
+            && g.n_seqs == 1
+            && fold_at < g.n_tok
+        {
+            g.fold_at = fold_at;
+        }
         (next.as_slice() != shape && st.kept(&next).is_none()).then_some(next)
     }
 

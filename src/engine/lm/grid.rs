@@ -180,5 +180,20 @@ pub(crate) fn grid_take_folded(len: usize, grid: usize, fold: usize, at_end: boo
     }
 }
 
+/// Where a chunk [`grid_take_folded`] made folded its last part into the whole cells' step:
+/// the offset in the chunk where that part starts (the cells' tokens), for the model's
+/// kernels that run such a part apart ([`crate::model::core::Executor::set_prompt_fold`],
+/// #1375). 0: not folded (no grid, no fold, a chunk of whole cells or of at most one, or one
+/// that does not end the prompt). Only the fold sets it: a chunk of the same size cut
+/// otherwise (`--prefill-even`) is no fold.
+pub(crate) fn fold_at(len: usize, grid: usize, fold: usize, at_end: bool) -> usize {
+    let take = grid_take(len, grid);
+    if take < len && grid_take_folded(len, grid, fold, at_end) == len {
+        take
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests;
