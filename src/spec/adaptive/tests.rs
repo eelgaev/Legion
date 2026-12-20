@@ -44,6 +44,35 @@ fn estimate_and_probe_cadence() {
     assert!(s.select(4, 1, &cfg) > 0, "successful probes recover");
 }
 
+/// #1408: a fixed depth below the gate drafts `k_max` whatever the acceptance, and from
+/// `--spec-max-batch` sequences on the gated depth, as without it.
+#[test]
+fn fixed_below_gate_keeps_the_gate() {
+    let cfg = SpecConfig {
+        fixed_below_gate: true,
+        max_batch: 2,
+        ..Default::default()
+    };
+    let mut s = AdaptiveState::default();
+    for _ in 0..8 {
+        s.record(3, 0);
+    }
+    assert_eq!(s.select(3, 1, &cfg), 3);
+    assert_eq!(s.select(3, 2, &cfg), 0);
+    assert_eq!(s.select(3, 4, &cfg), 0);
+    let deep = SpecConfig {
+        gated_depth: Some(1),
+        ..cfg.clone()
+    };
+    assert_eq!(s.select(3, 4, &deep), 1);
+    // Without it, the same acceptance drafts nothing at one sequence.
+    let plain = SpecConfig {
+        fixed_below_gate: false,
+        ..cfg
+    };
+    assert_eq!(s.select(3, 1, &plain), 0);
+}
+
 #[test]
 fn fixed_bypasses_acceptance_and_load() {
     let cfg = SpecConfig {

@@ -415,6 +415,10 @@ pub struct SpecConfig {
     pub k: usize,
     /// Disable load and acceptance adaptation (`--spec-fixed`).
     pub fixed: bool,
+    /// Drafters whose depth follows acceptance ([`adaptive::adaptive_k`]): draft `k` every step
+    /// below `max_batch` decoding sequences, and as without it from there on (the gate). No
+    /// flag: a model's default (`lm::default_dspark_fixed_k`, #1408).
+    pub fixed_below_gate: bool,
     /// Disable drafts at this many decoding sequences (`--spec-max-batch`).
     pub max_batch: usize,
     /// Whether `--spec-max-batch` was given (the engine may otherwise pick the model's
@@ -517,6 +521,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("max_batch", &self.max_batch)
             .field("max_batch_given", &self.max_batch_given)
             .field("gate_cost_model", &self.gate_cost_model)
+            .field("fixed_below_gate", &self.fixed_below_gate)
             .field("gate_cost_model_given", &self.gate_cost_model_given)
             .field("gate_until", &self.gate_until)
             .field("gate_queued", &self.gate_queued)

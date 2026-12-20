@@ -199,7 +199,7 @@ impl AdaptiveState {
     /// Select once per drafting opportunity. Grammar-constrained sequences must not call
     /// this: their zero depth is unrelated to acceptance and must not advance the probe.
     pub fn select(&mut self, k_max: usize, batch: usize, cfg: &SpecConfig) -> usize {
-        if cfg.fixed {
+        if cfg.fixed || (cfg.fixed_below_gate && batch < cfg.max_batch) {
             self.idle = 0;
             return k_max;
         }
@@ -224,6 +224,7 @@ impl Default for SpecConfig {
             kind: Default::default(),
             k: 0,
             fixed: false,
+            fixed_below_gate: false,
             max_batch: super::DEFAULT_MAX_BATCH,
             max_batch_given: false,
             gate_cost_model: true,

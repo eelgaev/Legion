@@ -78,6 +78,28 @@ fn ds41_dspark_drafts_only_for_one_decoding_sequence() {
     assert_eq!(default_max_batch(ds41, true, true, false, true), None);
 }
 
+/// #1408: a DeepSeek-V4.1-Flash target's DSpark drafter drafts a fixed 3 below its gate; not
+/// at a fixed depth already, nor for other drafters or targets.
+#[test]
+fn ds41_dspark_drafts_a_fixed_depth_below_the_gate() {
+    let ds41 = crate::model::deepseek41::ARCH;
+    assert_eq!(
+        default_dspark_fixed_k(ds41, true, false),
+        Some(DS41_DSPARK_K)
+    );
+    assert_eq!(default_dspark_fixed_k(ds41, true, true), None);
+    assert_eq!(default_dspark_fixed_k(ds41, false, false), None);
+    for arch in [
+        "qwen4exp",
+        "qwen35moe",
+        "gemma4",
+        "glm-dsa",
+        crate::model::muse::ARCH,
+    ] {
+        assert_eq!(default_dspark_fixed_k(arch, true, false), None);
+    }
+}
+
 #[test]
 fn muse_dflash_has_its_own_max_batch_default() {
     let muse = crate::model::muse::ARCH;

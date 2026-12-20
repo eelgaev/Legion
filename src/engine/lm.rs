@@ -721,6 +721,21 @@ pub(crate) fn default_dspark_max_batch(arch: &str, dspark: bool) -> Option<usize
 /// [`default_dspark_max_batch`]'s gate.
 pub(crate) const DS41_DSPARK_MAX_BATCH: usize = 2;
 
+/// The depth a DeepSeek-V4.1-Flash target's DSpark drafter (`dspark`, #1408) drafts at every
+/// step below its gate ([`default_dspark_max_batch`]) where `--spec-k` is not given, if the
+/// model has one: [`DS41_DSPARK_K`]. Not with a fixed depth (`--spec-fixed`,
+/// `--deterministic`), which drafts it at every batch size anyway. Acceptance alone
+/// (`--spec-p-floor`) drafted 2+ on only about half the steps (2.35 tokens a step against 2.55
+/// at a fixed 3), while 3 drafts cost little more than 1 to verify: on two GB10s under tensor
+/// parallelism 1 user decoded 24 tok/s that way and 30.5-31 at a fixed 3 (22.5 without
+/// drafting). Elsewhere `None`: the depth follows acceptance.
+pub(crate) fn default_dspark_fixed_k(arch: &str, dspark: bool, fixed: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark && !fixed).then_some(DS41_DSPARK_K)
+}
+
+/// [`default_dspark_fixed_k`]'s depth.
+pub(crate) const DS41_DSPARK_K: usize = 3;
+
 /// `--spec-gated-depth` where it is not given, if the model has a default of its own (#1377):
 /// where [`default_max_batch`] has one (a Muse Glimmer target's DFlash drafter in one pass, not
 /// at a fixed depth, on one integrated GPU). Two drafts per sequence still pay at 12 and 16
@@ -5802,6 +5817,23 @@ impl LmEngine {
                 model.hp.arch.default_spec_k(),
                 integrated,
                 cfg.spec.kind == crate::spec::SpecKind::Mtp,
+            );
+        }
+        // A DSpark drafter of DeepSeek-V4.1-Flash drafts a fixed depth below its gate (#1408):
+        // `--spec-k` where given, else the model's.
+        if let Some(k) = default_dspark_fixed_k(
+            model.hp.arch.name(),
+            cfg.spec.kind == crate::spec::SpecKind::Dspark,
+            cfg.spec.fixed,
+        ) {
+            if !k_given {
+                cfg.spec.k = k;
+            }
+            cfg.spec.fixed_below_gate = true;
+            tracing::info!(
+                k = cfg.spec.k,
+                "the model's DSpark depth: drafts this many every step below --spec-max-batch \
+                 decoding sequences (--spec-k N sets it)"
             );
         }
         if let Some((plan, _)) = &glm_plan {
