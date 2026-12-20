@@ -297,7 +297,7 @@ function render() {
   drawGpus(s);
   drawMemory();
   drawLinks();
-  if (logsDirty) drawLogs();
+  if (logsDirty && !paused) drawLogs(); // lines keep arriving; Resume draws them
 }
 
 function drawHead(s) {

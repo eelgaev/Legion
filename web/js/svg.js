@@ -213,7 +213,9 @@ export function rawSvg(lines, start) {
   let depth = 0;
   let i = start;
   for (; i < lines.length; i++) {
-    depth += (lines[i].match(/<svg(?=[\s>]|$)/gi) ?? []).length - (lines[i].match(/<\/svg\s*>/gi) ?? []).length;
+    const opens = (lines[i].match(/<svg(?=[\s>/]|$)/gi) ?? []).length;
+    const selfClosed = (lines[i].match(/<svg(?=[\s/])[^<>]*\/>/gi) ?? []).length; // <svg .../> opens nothing
+    depth += opens - selfClosed - (lines[i].match(/<\/svg\s*>/gi) ?? []).length;
     if (depth <= 0) break;
   }
   const block = { type: "code", lang: "svg", text: lines.slice(start, i + 1).join("\n").trim() };
