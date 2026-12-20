@@ -998,7 +998,9 @@ impl Model {
             let h = ops::collapse(ctx, res, mix, None);
             let h = self.ds41_rms(ctx, il, "attn_norm.weight", h)?;
             tap.tap("attn_norm", il, h);
-            let out = self.ds41_attn(pass, il, h, &mut st)?;
+            // Under tensor parallelism over machines this rank's heads' share, summed
+            // ([`crate::tp_net::shard::deepseek41`]); `out` itself without.
+            let out = self.tp_sum(ctx, self.ds41_attn(pass, il, h, &mut st)?);
             tap.tap("attn_out", il, out);
             res = glm_ops::hc_post(ctx, out, None, res, &am);
 
@@ -1008,9 +1010,19 @@ impl Model {
             tap.tap("ffn_norm", il, h);
             let moe = self.ds41_moe(pass, il, h)?;
             tap.tap("ffn_moe_out", il, moe);
-            let sh = self.ds41_shexp(ctx, il, h)?;
-            tap.tap("ffn_shexp", il, sh);
-            res = glm_ops::hc_post(ctx, moe, Some(sh), res, &fm);
+            if self.tp_on() {
+                // This rank's experts' pairs, and the shared expert on the rank that holds it
+                // (rank 0): one sum of both.
+                let ffn = match self.lw(il, "ffn_gate_shexp.weight") {
+                    Ok(_) => ctx.add(moe, self.ds41_shexp(ctx, il, h)?),
+                    Err(_) => moe,
+                };
+                res = glm_ops::hc_post(ctx, self.tp_sum(ctx, ffn), None, res, &fm);
+            } else {
+                let sh = self.ds41_shexp(ctx, il, h)?;
+                tap.tap("ffn_shexp", il, sh);
+                res = glm_ops::hc_post(ctx, moe, Some(sh), res, &fm);
+            }
             tap.tap("l_out", il, res);
             mix = Some(fm.pre);
         }
@@ -1376,12 +1388,18 @@ impl Model {
         if !moe_ffn::supported_glm(&refs(experts)) {
             return unsupported(experts);
         }
+        // Under tensor parallelism over machines this rank holds a share of the experts
+        // ([`crate::tp_net::shard::deepseek41`]): the others' pairs are skipped.
+        let table = self.tp_ep_table(il, experts[0]);
         Ok(moe_ffn::moe_ffn_clamped(
             ctx,
             x,
             ids,
             w,
-            refs(experts),
+            moe_ffn::ExpertRefs {
+                table,
+                ..refs(experts)
+            },
             pair,
             limit,
         ))

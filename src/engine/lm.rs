@@ -5692,6 +5692,11 @@ impl LmEngine {
         }
         if let Some((rank, ranks, place)) = tp_node::moe_ep(&cfg) {
             model.set_tp_moe_ep(rank, ranks, place)?;
+        } else if let Some(t) = &cfg.tp_net
+            && crate::model::deepseek41::params(&model.hp).is_some()
+        {
+            // DeepSeek-V4.1-Flash's shares hold whole experts ([`tp_net::shard::deepseek41`]).
+            model.set_tp_moe_ep(t.rank, t.n_ranks(), None)?;
         }
         if let Some(layers) = &ssd_layers {
             let tier = ssd_tier::build(&cfg, &gguf, &layout, &model.hp, layers)?;

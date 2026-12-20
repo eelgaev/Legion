@@ -1937,6 +1937,16 @@ impl Model {
         Ok(())
     }
 
+    /// The fused expert op's slot table of layer `il` (-1 for the experts other ranks hold)
+    /// when this rank holds a share of the experts whose `ffn_up_exps` is `up`
+    /// ([`Self::set_tp_moe_ep`]); `None` otherwise.
+    pub(crate) fn tp_ep_table<'a>(&'a self, il: usize, up: Tensor<'_>) -> Option<Tensor<'a>> {
+        self.tp_ep
+            .as_ref()
+            .filter(|ep| ep.cuts(up))
+            .map(|ep| ep.table(il))
+    }
+
     /// The communicator, this rank and the rank count when a step of `n` tokens runs its
     /// per-token work on a share of the tokens per rank (`--tp-seq-par`,
     /// [`crate::tp_net::seq_par`]); `None` without (and on a GPU pair).
