@@ -1763,11 +1763,33 @@ pub fn expert_q8() -> bool {
 
 /// The columns of `parts` (F32 `[d, n_i]` each, rows contiguous) side by side: `[d, Σ n_i]`.
 pub fn join_cols<'a>(ctx: &'a Context, parts: &[Tensor<'a>]) -> Tensor<'a> {
-    join_cols_as(ctx, parts, types::F32)
+    join_cols_node(ctx, parts, types::F32)
 }
 
 /// [`join_cols`] for parts of any 4-byte type `ty` (the copy moves bytes: I32 picks, #1410).
+/// Panics on a type of other than 4-byte elements, or on parts of another type than `ty`: the
+/// kernels copy 4 bytes an element, which would write past a narrower destination.
 pub fn join_cols_as<'a>(
+    ctx: &'a Context,
+    parts: &[Tensor<'a>],
+    ty: crate::ggml::ffi::ggml_type,
+) -> Tensor<'a> {
+    assert!(
+        join_cols_type_ok(ty),
+        "join_cols: elements of {ty:?} are not 4 bytes"
+    );
+    for p in parts {
+        assert_eq!(
+            p.ty(),
+            ty,
+            "join_cols: a part of another type than the output"
+        );
+    }
+    join_cols_node(ctx, parts, ty)
+}
+
+/// The join node(s) of [`join_cols`] / [`join_cols_as`], as `ty`.
+fn join_cols_node<'a>(
     ctx: &'a Context,
     parts: &[Tensor<'a>],
     ty: crate::ggml::ffi::ggml_type,
@@ -1778,9 +1800,9 @@ pub fn join_cols_as<'a>(
         // of a decode step) split too (#1174: aborted at 10 of 16 users).
         _ if parts.len() >= ffi::GGML_MAX_SRC as usize => {
             let (a, b) = parts.split_at(parts.len() / 2);
-            join_cols_as(
+            join_cols_node(
                 ctx,
-                &[join_cols_as(ctx, a, ty), join_cols_as(ctx, b, ty)],
+                &[join_cols_node(ctx, a, ty), join_cols_node(ctx, b, ty)],
                 ty,
             )
         }
@@ -1793,6 +1815,12 @@ pub fn join_cols_as<'a>(
             ctx.external(&JOIN_COLS, ty, [d, n, 1, 1], parts)
         }
     }
+}
+
+/// Whether [`join_cols_as`] takes elements of `ty`: 4 bytes each, no blocks (F32, I32).
+pub(crate) fn join_cols_type_ok(ty: crate::ggml::ffi::ggml_type) -> bool {
+    // SAFETY: type queries.
+    unsafe { ffi::ggml_blck_size(ty) == 1 && ffi::ggml_type_size(ty) == 4 }
 }
 
 /// Each column's largest entry's index (the first of ties): I32 `[n]` from F32 `[v, n]`.

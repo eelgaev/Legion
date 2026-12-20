@@ -2099,3 +2099,29 @@ fn cuda_mla_gb_matches_tiled() {
     );
     close(&tiled, &cpu, 1e-4);
 }
+
+#[test]
+fn join_cols_takes_only_four_byte_types_of_its_parts() {
+    // #1410 review: the copy moves 4 bytes an element.
+    assert!(join_cols_type_ok(types::F32));
+    assert!(join_cols_type_ok(types::I32));
+    assert!(!join_cols_type_ok(types::F16));
+    assert!(!join_cols_type_ok(types::Q8_0));
+    let ctx = Context::new(8, 0);
+    let (a, b) = (
+        ctx.new_tensor(types::I32, &[4, 2]),
+        ctx.new_tensor(types::I32, &[4, 3]),
+    );
+    let j = join_cols_as(&ctx, &[a, b], types::I32);
+    assert_eq!((j.ty(), j.ne()), (types::I32, [4, 5, 1, 1]));
+    let f16 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let x = ctx.new_tensor(types::F16, &[4, 2]);
+        join_cols_as(&ctx, &[x, x], types::F16);
+    }));
+    assert!(f16.is_err(), "F16 output");
+    let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let x = ctx.new_tensor(types::F32, &[4, 2]);
+        join_cols_as(&ctx, &[a, x], types::I32);
+    }));
+    assert!(mixed.is_err(), "an F32 part of an I32 join");
+}
