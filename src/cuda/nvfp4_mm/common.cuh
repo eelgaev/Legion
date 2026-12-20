@@ -189,6 +189,11 @@ template <> int launch_mvg<2>(const legion_nvfp4_mm & p, bool glu, int rtw, int 
 template <> int launch_mvg<4>(const legion_nvfp4_mm & p, bool glu, int rtw, int rpt, int sb, int pft, cudaStream_t st);
 int launch_swiglu_mv(const legion_nvfp4_mm & p, int nt, cudaStream_t st);
 
+// sm70.cu (#1405): whether the current device is compute capability 7.x (no BF16 mma.sync), and
+// any of the family's launches there on its own kernels (their tiles, not the host's choice).
+bool below_sm80();
+int launch_sm70(const legion_nvfp4_mm & p, cudaStream_t st);
+
 // pdl_code's answer for every part, per device (defined once, in dispatch.cu): 0 unknown, 1 yes,
 // 2 no. Per device, not per process: one box may hold GPUs of different architectures.
 constexpr int PDL_DEVICES = 64;

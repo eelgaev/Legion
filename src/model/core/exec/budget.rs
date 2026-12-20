@@ -52,6 +52,16 @@ impl Executor {
         self.stages[s].kept_bytes()
     }
 
+    /// The bytes the MTP head's kept draft and take-in graphs hold in their compute buffers
+    /// (each kind's shared buffer, grown to its biggest pass so far).
+    pub fn mtp_buffer_bytes(&self) -> usize {
+        self.mtp_decode.buffer_size()
+            + self.mtp_mixed.buffer_size()
+            + (self.par_mtp.iter())
+                .map(super::par_mtp::ParMtpGraphs::buffer_size)
+                .sum::<usize>()
+    }
+
     /// After stage `s` built a graph (a mixed one when `mixed`): drops its oldest kept mixed
     /// graphs while the kept buffers pass the stage's budget ([`Self::set_compute_budget`]).
     pub(super) fn fit_compute_budget(&mut self, s: usize, mixed: bool) {

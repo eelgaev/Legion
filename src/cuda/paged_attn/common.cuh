@@ -24,7 +24,9 @@
 //   (max_split > 1, --paged-verify-split: small groups such as speculative verify steps), the
 //   same kernel split over the key blocks as decode is, and a combine kernel (#697).
 // - prefill with LEGION_PREFILL_M884 (opt-in; meant for sm_70): one pass with an online softmax
-//   on mma.sync m8n8k4 (paged_prefill_m884, described where it is defined).
+//   on mma.sync m8n8k4 (paged_prefill_m884, described where it is defined); over a q8_0 / q4_0
+//   cache (with --paged-quant-prefill) it dequantizes each chunk to F16 on its way into shared
+//   memory (#1398).
 // - prefill with LEGION_PREFILL_FFMA (opt-in; meant for Turing without tensor cores): one pass
 //   with an online softmax on FP32 FMAs (paged_prefill_ffma, described where it is defined).
 // - prefill on sm_70 and sm_75 otherwise: tensor cores through the portable WMMA API. A CTA takes 64
@@ -547,38 +549,62 @@ __device__ __forceinline__ void load_row(const char * row, int ty, int e, float 
     }
 }
 
-// Values e .. e + 7 (e a multiple of 8) of the row at `row` (bytes) of a cache of type `ty` as
-// eight F16 values: an F16 row's as stored (one 16-byte load), a q8_0 / q4_0 row's dequantized
-// (d * q in F32, rounded to F16 once: the values an F16 copy of the cache holds). The quantized
-// blocks are 2-byte aligned only, so their 8 quants come in four 2-byte loads. The staged
-// prefill kernels (#1398) read quantized caches through this.
-__device__ __forceinline__ uint4 load8_f16(const char * row, int ty, int e) {
-    if (ty == LEGION_KV_F16) {
-        return *(const uint4 *) ((const half *) row + e);
-    }
-    const bool q8 = ty == LEGION_KV_Q8_0;
-    const char * blk = row + (e / QK) * (q8 ? 34 : 18);
-    const float d = __half2float(*(const half *) blk);
-    const int i0 = e % QK;
-    const uint16_t * q = (const uint16_t *) (blk + 2 + (q8 ? i0 : i0 % 16));
-    const int shift = i0 < 16 ? 0 : 4;
-    uint4 r;
-    uint32_t * w = (uint32_t *) &r;
+// The staged prefill kernels (#1398) dequantize q8_0 / q4_0 caches to F16 on their way into
+// shared memory: d * q rounded to F16 once, the values an F16 copy of the cache holds.
+//
+// A whole q8_0 / q4_0 block in aligned 4-byte words (#1398 follow-up: a block a thread, about a
+// third of the registers and loads of 8-value pieces in 2-byte loads). A row's blocks are
+// 2-byte aligned, so the window starts at the word at or just below the block (qw: 9 words for
+// q8_0, 5 for q4_0; the rest zero) and stays inside the row's 4-byte words. Returns 2 when the
+// block starts 2 bytes into qw[0] (its scale is then qw[0]'s upper half and its quants start at
+// qw[1]), else 0.
+__device__ __forceinline__ uint32_t qblock_words(const char * blk, bool q8, uint32_t qw[9]) {
+    const uint32_t * w = (const uint32_t *) ((uintptr_t) blk & ~(uintptr_t) 3);
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const uint16_t x = q[i];
-        float a, b;
-        if (q8) {
-            a = (float) (int8_t) (x & 0xff);
-            b = (float) (int8_t) (x >> 8);
-        } else {
-            a = (float) ((int) ((x >> shift) & 15) - 8);
-            b = (float) ((int) ((x >> (8 + shift)) & 15) - 8);
-        }
-        const half2 h = __floats2half2_rn(d * a, d * b);
-        w[i] = *(const uint32_t *) &h;
+    for (int k = 0; k < 9; k++) {
+        qw[k] = k < 5 || q8 ? w[k] : 0;
     }
-    return r;
+    return (uint32_t) ((uintptr_t) blk & 2);
+}
+
+// qblock_words' block (s: its return value) as 32 F16 values in order (o16: 16 F16 pairs), d * q
+// rounded to F16 once: q is an exact F16 integer (0x6400 | byte,
+// minus 1024 + the bias) and the F16 product of d and q is that rounding (d * q is exact in
+// F32), so a tile of them holds the bits an F16 copy of the cache would (quant_tests checks it
+// bit for bit).
+//
+// qblock_pair: bytes sel picks from x (0x4140: bytes 0, 1; 0x4342: bytes 2, 3), each an
+// unsigned quant plus `bias`, as the F16 pair (d * q, d * q').
+__device__ __forceinline__ uint32_t qblock_pair(uint32_t x, uint32_t sel, float bias, half2 d2) {
+    const uint32_t h = __byte_perm(x, 0x64646464u, sel);
+    const half2 v = __hmul2_rn(__hsub2(*(const half2 *) &h, __float2half2_rn(bias)), d2);
+    return *(const uint32_t *) &v;
+}
+
+__device__ __forceinline__ void qblock_f16(const uint32_t qw[9], uint32_t s, bool q8, uint32_t o16[16]) {
+    const half d = __ushort_as_half((unsigned short) (qw[0] >> (8 * s)));
+    const half2 d2 = __halves2half2(d, d);
+    // Quant word k: bytes 4k .. 4k + 3 of the block's quants.
+    auto qword = [&](int k) { return __funnelshift_rc(qw[k], qw[k + 1], 16 + 8 * s); };
+    auto pair = [&](uint32_t x, uint32_t sel, float bias) { return qblock_pair(x, sel, bias, d2); };
+    if (q8) {
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t x = qword(k) ^ 0x80808080u;
+            o16[2 * k]     = pair(x, 0x4140, 1152.0f);
+            o16[2 * k + 1] = pair(x, 0x4342, 1152.0f);
+        }
+    } else {
+        // q4_0: byte k holds value k (low nibble) and value k + 16 (high nibble).
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const uint32_t x = qword(k), lo = x & 0x0f0f0f0fu, hi = x >> 4 & 0x0f0f0f0fu;
+            o16[2 * k]         = pair(lo, 0x4140, 1032.0f);
+            o16[2 * k + 1]     = pair(lo, 0x4342, 1032.0f);
+            o16[8 + 2 * k]     = pair(hi, 0x4140, 1032.0f);
+            o16[8 + 2 * k + 1] = pair(hi, 0x4342, 1032.0f);
+        }
+    }
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -862,7 +888,11 @@ __device__ __forceinline__ void mma_acc(AccFrag & acc, const FA & a, const FB & 
 // ROWS query rows a CTA: 64, or 32 where 64 rows' tiles do not fit the device's shared memory
 // (head size 512 on Turing's 64 KB a block: 93,184 bytes against 46,592).
 // With Q (the staged variant over q8_0 / q4_0 caches, #1398): a tile of BLK keys x QDC dims of
-// K or V, dequantized to F16, after P.
+// K or V, dequantized to F16. With 64 rows it lies in the score buffer S (17,408 bytes each):
+// a K tile is read before the scores it makes are stored, a V tile after P is made from them,
+// so the variant needs the F16 kernel's shared memory and keeps its 64 rows (and CTAs a
+// multiprocessor) everywhere the F16 kernel does (#1398: heads of 512 on V100 ran 32 rows,
+// twice the K/V traffic and staging per query). With 32 rows S is too small: the tile after P.
 constexpr int QDC = 128;  // dims a staged tile holds (every head size is a multiple)
 
 template <int D, int ROWS = 64, bool STAGED = false>
@@ -874,26 +904,88 @@ struct PrefillSmem {
     static constexpr size_t Q    = 0;
     static constexpr size_t S    = Q + ROWS * QLD * sizeof(half);
     static constexpr size_t P    = S + ROWS * SLD * sizeof(float);
-    static constexpr size_t T    = P + ROWS * PLD * sizeof(half);
-    static constexpr size_t SIZE = T + (STAGED ? BLK * TLD * sizeof(half) : 0);
+    static constexpr size_t END  = P + ROWS * PLD * sizeof(half);
+    // Whether the staged tile lies in S (see above).
+    static constexpr bool   T_IN_S = STAGED && BLK * TLD * sizeof(half) <= ROWS * SLD * sizeof(float);
+    static constexpr size_t T      = T_IN_S ? S : END;
+    static constexpr size_t SIZE   = END + (STAGED && !T_IN_S ? BLK * TLD * sizeof(half) : 0);
 };
 
 // The staged variant (#1398): keys [0, BLK) x dims [e0, e0 + QDC) of the block whose cells start
-// at `cells` (bytes, `cell` bytes a key) of a cache of type `ty`, as F16 into `ts` (TLD halves a
-// key); keys at or past `kend` (positions b * BLK ..) as zeros, since the pool may hold anything
-// there and a zero weight times a NaN would spread. 256 threads, 16 bytes of F16 each per load.
-template <int TLD>
-__device__ __forceinline__ void stage_tile(half * ts, const char * cells, int64_t cell, int ty, int e0, int k0,
-                                           int kend) {
-    constexpr int PER_KEY = QDC / 8;
+// at `cells` (bytes, `cell` bytes a key) of a cache of type `ty`, as F16 into a tile `ts` (TLD
+// halves a key); keys at or past `kend` (positions k0 ..) as zeros, since the pool may hold
+// anything there and a zero weight times a NaN would spread. In two steps, so the next tile's
+// loads run under the current tile's MMAs: fetch issues a tile's loads into registers, put
+// dequantizes them into shared memory (qblock_f16).
+//
+// The tile is 64 keys x 4 blocks of 32 values: a thread takes one block (one q8_0 / q4_0 block
+// in aligned words, qblock_words, with one scale; #1398 follow-up: four 8-value pieces in 2-byte
+// loads took 20 registers and 20 loads), warp w keys 8 w + lane % 8, block lane / 8, so a quarter
+// warp's 16-byte shared stores land on 8 different keys (TLD: conflict-free). Q == 2 (one of K,
+// V F16, the other q8_0 / q4_0): an F16 side's 32 values as stored (16 words).
+template <int TLD, int Q>
+struct TileStage {
+    static_assert(BLK == 64 && QDC == 4 * QK, "8 warps x 8 keys, 4 blocks a key");
+    uint32_t w[Q == 2 ? 16 : 9];
+    // bit 0: the key is visible (else zeros); bit 1: qblock_words' offset; bit 2: q8_0; bit 3:
+    // an F16 side (Q == 2).
+    uint32_t st;
+
+    __device__ __forceinline__ static int key() { return threadIdx.x / 32 * 8 + threadIdx.x % 8; }
+    __device__ __forceinline__ static int blk() { return threadIdx.x % 32 / 8; }
+
+    __device__ __forceinline__ void fetch(const char * cells, int64_t cell, int ty, int e0, int k0, int kend) {
+        const int r = key(), e = e0 + blk() * QK;
+        const char * row = cells + r * cell;
+        const bool on = k0 + r < kend;
+        if constexpr (Q == 2) {
+            if (ty == LEGION_KV_F16) {
+                st = on ? 9 : 8;
+                if (on) {
+                    const uint4 * src = (const uint4 *) ((const half *) row + e);
 #pragma unroll
-    for (int l = 0; l < BLK * PER_KEY / 256; l++) {
-        const int i = threadIdx.x + l * 256;
-        const int r = i / PER_KEY, u = i % PER_KEY;
-        const uint4 x = k0 + r < kend ? load8_f16(cells + r * cell, ty, e0 + u * 8) : make_uint4(0, 0, 0, 0);
-        *(uint4 *) (ts + r * TLD + u * 8) = x;
+                    for (int k = 0; k < 4; k++) {
+                        const uint4 x = src[k];
+                        w[4 * k]     = x.x;
+                        w[4 * k + 1] = x.y;
+                        w[4 * k + 2] = x.z;
+                        w[4 * k + 3] = x.w;
+                    }
+                }
+                return;
+            }
+        }
+        const bool q8 = ty == LEGION_KV_Q8_0;
+        const char * b = row + (e / QK) * (q8 ? 34 : 18);
+        st = (uint32_t) ((uintptr_t) b & 2) | (q8 ? 4u : 0u);
+        if (on) {
+            st |= 1;
+            qblock_words(b, q8, w);
+        }
     }
-}
+
+    __device__ __forceinline__ void put(half * ts) const {
+        uint32_t o[16];
+        if (!(st & 1)) {
+#pragma unroll
+            for (int k = 0; k < 16; k++) {
+                o[k] = 0;
+            }
+        } else if (Q != 2 || !(st & 8)) {
+            qblock_f16(w, st & 2, st & 4, o);
+        } else if constexpr (Q == 2) {
+#pragma unroll
+            for (int k = 0; k < 16; k++) {
+                o[k] = w[k];
+            }
+        }
+        uint4 * dst = (uint4 *) (ts + key() * TLD + blk() * QK);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            dst[k] = make_uint4(o[4 * k], o[4 * k + 1], o[4 * k + 2], o[4 * k + 3]);
+        }
+    }
+};
 
 // ROWS (64 or 32) query rows of one kv head a CTA, 8 warps: RT row tiles of 16 rows, each split
 // over 8 / RT warps by key columns (S) and output dims (P V). Every 16 x 16 tile of S and of
@@ -903,15 +995,15 @@ __device__ __forceinline__ void stage_tile(half * ts, const char * cells, int64_
 //
 // Q (#1398): the variant over q8_0 / q4_0 caches (K and V each, or F16 for one). Each key
 // block's K, then its V, is staged in shared memory QDC dims at a time, dequantized to F16
-// (stage_tile), and the WMMA loads read the tile instead of the pool: the same products in the
+// (TileStage), and the WMMA loads read the tile instead of the pool: the same products in the
 // same order as over an F16 copy of the cache, so prefill no longer needs one (the gather path's
 // span of every sequence, whose size grows with the context). Idea from llama.cpp's flash
 // attention kernels for Volta / Turing (ggml-cuda/fattn-*.cuh, MIT), which dequantize K/V tiles
 // in shared memory as well; the code is Legion's.
-template <int D, int G, bool C = false, int ROWS = 64, bool Q = false>
+template <int D, int G, bool C = false, int ROWS = 64, int Q = 0>
 __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) {
     static_assert(ROWS == 64 || ROWS == 32, "64 or 32 query rows a CTA");
-    using L = PrefillSmem<D, ROWS, Q>;
+    using L = PrefillSmem<D, ROWS, Q != 0>;
     constexpr int QT = ROWS / G;     // tokens per CTA
     constexpr int RT = ROWS / 16;    // row tiles
     constexpr int CW = 8 / RT;       // warps a row tile
@@ -951,11 +1043,24 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
     }
     __syncthreads();
 
-    // Q: the staged tile, and the end of the CTA's visible keys (stage_tile).
+    // Q: the staged tile, the end of the CTA's visible keys (TileStage), and the next tile's
+    // loads in registers: K's first QDC dims of walk entry i (fetch_k), V's dims [dc, dc + QDC)
+    // (fetch_v). Each tile is fetched one step before it is put, so its loads run under the MMAs
+    // (or the softmax) of the step before.
     [[maybe_unused]] half * ts = (half *) (smem + L::T);
     [[maybe_unused]] const int kend = span_limit(p, seq, t_last, n_past + t_last) + 1;
+    [[maybe_unused]] TileStage<L::TLD, Q> tile;
+    [[maybe_unused]] auto fetch_k = [&](int i, int dc) {
+        tile.fetch(wk.cells(p.k, p.k_stage, i, p.k_cell), p.k_cell, p.k_type, head_at<D, C>(p, kvh) + dc,
+                   wk.block(i) * BLK, kend);
+    };
+    [[maybe_unused]] auto fetch_v = [&](int i, int dc) {
+        tile.fetch(wk.cells(p.v, p.v_stage, i, p.v_cell), p.v_cell, p.v_type, head_at<D, C>(p, kvh) + dc,
+                   wk.block(i) * BLK, kend);
+    };
 
-    // S = Q K^T for walk entry i: this warp's 16 rows x SW key columns, into ss.
+    // S = Q K^T for walk entry i: this warp's 16 rows x SW key columns, into ss. Q: `tile` holds
+    // entry i's first K tile (fetch_k(i, 0)).
     auto scores = [&](int i) {
         AccFrag acc[SW / 16];
 #pragma unroll
@@ -963,12 +1068,13 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
             wmma::fill_fragment(acc[n], 0.0f);
         }
         if constexpr (Q) {
-            const char * kc = wk.cells(p.k, p.k_stage, i, p.k_cell);
-            const int k0 = wk.block(i) * BLK;
             for (int dc = 0; dc < D; dc += QDC) {
                 __syncthreads();  // the tile's earlier readers are done
-                stage_tile<L::TLD>(ts, kc, p.k_cell, p.k_type, head_at<D, C>(p, kvh) + dc, k0, kend);
+                tile.put(ts);
                 __syncthreads();
+                if (dc + QDC < D) {
+                    fetch_k(i, dc + QDC);
+                }
 #pragma unroll 4
                 for (int k = 0; k < QDC / 16; k++) {
                     wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
@@ -981,6 +1087,9 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
                         mma_acc(acc[n], a, kb);
                     }
                 }
+            }
+            if constexpr (L::T_IN_S) {
+                __syncthreads();  // every warp's tile reads done before the scores overwrite it
             }
         } else {
             const half * kblk = (const half *) wk.cells(p.k, p.k_stage, i, p.k_cell) + head_at<D, C>(p, kvh);
@@ -1013,10 +1122,20 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
 
     // Pass 1: each row's max and sum of exp.
     float m = -INFINITY, l = 0.0f;
+    if constexpr (Q) {
+        if (wk.i0 < wk.i1) {
+            fetch_k(wk.i0, 0);
+        }
+    }
     for (int i = wk.i0; i < wk.i1; i++) {
         const int b = wk.block(i);
         scores(i);
         __syncthreads();
+        if constexpr (Q) {
+            if (i + 1 < wk.i1) {
+                fetch_k(i + 1, 0);
+            }
+        }
         if (row_on) {
             float x[16];
             float mx = -INFINITY;
@@ -1053,10 +1172,18 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
     for (int n = 0; n < DH / 16; n++) {
         wmma::fill_fragment(o[n], 0.0f);
     }
+    if constexpr (Q) {
+        if (wk.i0 < wk.i1) {
+            fetch_k(wk.i0, 0);
+        }
+    }
     for (int i = wk.i0; i < wk.i1; i++) {
         const int b = wk.block(i);
         scores(i);
         __syncthreads();
+        if constexpr (Q) {
+            fetch_v(i, 0);
+        }
         if (row_on) {
 #pragma unroll
             for (int i = 0; i < 16; i++) {
@@ -1070,13 +1197,17 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
         if constexpr (Q) {
             // V's tile QDC dims at a time; a warp's output dims lie in one tile or span several
             // (each 16-dim fragment in one), and every fragment adds its 16-key steps in order.
-            const char * vc = wk.cells(p.v, p.v_stage, i, p.v_cell);
             for (int dc = 0; dc < D; dc += QDC) {
                 if (dc > 0) {
                     __syncthreads();  // the previous tile read
                 }
-                stage_tile<L::TLD>(ts, vc, p.v_cell, p.v_type, head_at<D, C>(p, kvh) + dc, b * BLK, kend);
+                tile.put(ts);
                 __syncthreads();
+                if (dc + QDC < D) {
+                    fetch_v(i, dc + QDC);
+                } else if (i + 1 < wk.i1) {
+                    fetch_k(i + 1, 0);
+                }
                 if (dh * DH + DH <= dc || dh * DH >= dc + QDC) {
                     continue;  // none of this warp's dims
                 }
@@ -1177,27 +1308,36 @@ __global__ void __launch_bounds__(256) paged_prefill(const legion_paged_attn p) 
 #include "../sm70/paged_vsplit.cuh"
 
 // A prefill group over a q8_0 / q4_0 cache on the WMMA kernel's staged variant (#1398): 64 query
-// rows a CTA where their tiles fit the device's shared memory, else 32 (heads of 256 on Turing's
-// 64 KB a block: 77,824 bytes against 47,616; heads of 512 everywhere).
-template <int D, int G, bool C = false>
-int launch_staged(const legion_paged_attn & p, cudaStream_t st) {
+// rows a CTA where their tiles fit the device's shared memory (the F16 kernel's: the staged tile
+// lies in S), else 32 (heads of 512 on Turing's 64 KB a block: 93,184 bytes against 64,000).
+// Also 32 where one 32-row CTA holds a sequence's tokens (speculative verify steps: 4 tokens of
+// 8 query heads), whose 64-row CTAs would be half empty rows; the same bits either way. Q: 1
+// for q8_0 / q4_0 K and V, 2 for one of them beside an F16 other (TileStage).
+template <int D, int G, bool C, int Q>
+int launch_staged_q(const legion_paged_attn & p, cudaStream_t st) {
     constexpr size_t smem = PrefillSmem<D, 64, true>::SIZE;
     static std::atomic<int8_t> opted_in[GGML_CUDA_MAX_DEVICES];
-    if (legion_device::smem_opt_in(opted_in, paged_prefill<D, G, C, 64, true>, (int) smem)) {
+    if (p.n_tok > 32 / G && legion_device::smem_opt_in(opted_in, paged_prefill<D, G, C, 64, Q>, (int) smem)) {
         constexpr int QT = 64 / G;
-        paged_prefill<D, G, C, 64, true><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), 256, smem, st>>>(p);
+        paged_prefill<D, G, C, 64, Q><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), 256, smem, st>>>(p);
     } else {
         constexpr size_t smem32 = PrefillSmem<D, 32, true>::SIZE;
         static std::atomic<int8_t> opted_in32[GGML_CUDA_MAX_DEVICES];
-        if (!legion_device::smem_opt_in(opted_in32, paged_prefill<D, G, C, 32, true>, (int) smem32)) {
+        if (!legion_device::smem_opt_in(opted_in32, paged_prefill<D, G, C, 32, Q>, (int) smem32)) {
             return 2;
         }
         constexpr int QT32 = 32 / G;
-        paged_prefill<D, G, C, 32, true>
+        paged_prefill<D, G, C, 32, Q>
             <<<dim3((p.n_tok + QT32 - 1) / QT32, p.n_head_kv, p.n_seqs), 256, smem32, st>>>(p);
     }
     t_wq_launches++;
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+template <int D, int G, bool C = false>
+int launch_staged(const legion_paged_attn & p, cudaStream_t st) {
+    return p.k_type == LEGION_KV_F16 || p.v_type == LEGION_KV_F16 ? launch_staged_q<D, G, C, 2>(p, st)
+                                                                   : launch_staged_q<D, G, C, 1>(p, st);
 }
 
 template <int D, int G, bool C = false>
@@ -1207,8 +1347,10 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
         if (p.max_split > 1) {
             paged_combine<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);
         }
-    } else if (const int rc = use_m884() && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 && !p.span
-                                  ? v70::launch<D, G, C>(p, st)
+    } else if (const int rc = use_m884() && !p.span
+                                  ? (p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 ? v70::launch<D, G, C>(p, st)
+                                  : p.k_type == LEGION_KV_F16 || p.v_type == LEGION_KV_F16 ? v70::launch<D, G, C, 2>(p, st)
+                                                                                            : v70::launch<D, G, C, 1>(p, st))
                                   : -1;
                rc >= 0) {
         return rc;
