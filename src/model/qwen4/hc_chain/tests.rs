@@ -715,6 +715,102 @@ fn cuda_rms_mul_mmq_scales_rebuild_xn() {
     }
 }
 
+/// The mixer of a Q8_0 prompt step from the same inputs on `backend` (`on_gpu`: the GPU
+/// kernels): with `rebuilt`, [`rms_mul_mmq_scales`] (blocks and scales, no `xn`), the down and
+/// inject matmuls on its blocks and [`super::super::hc_up_mix::up_mix_rebuilt`]; else
+/// [`rms_mul_mmq`] writing `xn`, the same matmuls and [`super::super::hc_up_mix::up_mix`] on
+/// `xn`. Only the inject's and the mix's results are outputs, so ggml's allocator frees and
+/// reuses the blocks, scales and `xn` as in a real graph (#1375). `e` columns, 4 streams, rank
+/// `rank`, `n` tokens: the bytes of the inject and the mixed values.
+fn mmq_scales_chain_case(
+    backend: &mut Backend,
+    on_gpu: bool,
+    rebuilt: bool,
+    e: i64,
+    rank: i64,
+    n: i64,
+) -> [Vec<u8>; 2] {
+    use super::super::hc_up_mix::{up_mix, up_mix_rebuilt};
+    use crate::model::core::mmq_preq::tests::q8_0_matrix;
+    let (hc, n_inj) = (4i64, 32i64);
+    let k = e * hc;
+    let scale = 1.0 / hc as f32;
+    let ctx = Context::new(64, 64);
+    let x = ctx.new_tensor(types::F32, &[e, hc, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[k]).as_input();
+    let down = ctx.new_tensor(types::Q8_0, &[k, rank]).as_input();
+    let inject = ctx.new_tensor(types::Q8_0, &[k, n_inj]).as_input();
+    let up = ctx.new_tensor(types::Q8_0, &[rank, k]).as_input();
+    let (inj, mixed) = if rebuilt {
+        let (blocks, scales) = rms_mul_mmq_scales(&ctx, x, g, 1e-6);
+        let lo = mmq_preq::mul_mat_cols(&ctx, down, blocks, n);
+        let inj = mmq_preq::mul_mat_cols(&ctx, inject, blocks, n);
+        let lo = lo_act(&ctx, lo, scale, on_gpu);
+        (inj, up_mix_rebuilt(&ctx, up, lo, x, scales, g, hc, scale))
+    } else {
+        let (xn, blocks) = rms_mul_mmq(&ctx, x, g, 1e-6);
+        let lo = mmq_preq::mul_mat(&ctx, down, blocks, xn);
+        let inj = mmq_preq::mul_mat(&ctx, inject, blocks, xn);
+        let lo = lo_act(&ctx, lo, scale, on_gpu);
+        (inj, up_mix(&ctx, up, lo, xn, hc, scale))
+    };
+    let outs = [inj, mixed].map(|t| ctx.cont(t).as_output());
+    let mut graph = ctx.new_graph(64);
+    for t in outs {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((k * n) as usize, 77));
+    let mut gamma = noise(k as usize, 78);
+    gamma[..64].fill(0.0);
+    g.set_f32(&gamma);
+    down.set_bytes(&q8_0_matrix(k as usize, rank as usize, 79));
+    inject.set_bytes(&q8_0_matrix(k as usize, n_inj as usize, 80));
+    up.set_bytes(&q8_0_matrix(rank as usize, k as usize, 81));
+    backend.compute(&graph).unwrap();
+    outs.map(|t| t.bytes())
+}
+
+/// The chain on the norm's scales (only its final results kept) gives the bytes of the chain on
+/// the written `xn` (#1375), on the CPU (the references).
+#[test]
+fn mmq_scales_chain_is_the_xn_chain_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for n in [3, 9] {
+        let ours = mmq_scales_chain_case(&mut cpu, false, true, 128, 64, n);
+        let xn = mmq_scales_chain_case(&mut cpu, false, false, 128, 64, n);
+        assert!(floats(&ours[1]).iter().any(|v| *v != 0.0), "nothing mixed");
+        assert!(ours == xn, "{n} tokens: the scales chain moved");
+    }
+}
+
+/// The same on a GPU, at Qwen4-35B-A3B's width and prompt-step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_mmq_scales_chain_is_the_xn_chain() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for n in [256, 1000] {
+        let ours = mmq_scales_chain_case(&mut gpu, true, true, 2048, 320, n);
+        let xn = mmq_scales_chain_case(&mut gpu, true, false, 2048, 320, n);
+        for (i, what) in ["inject", "mixed"].iter().enumerate() {
+            let diff = floats(&ours[i])
+                .iter()
+                .zip(floats(&xn[i]))
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(diff, 0, "{n} tokens: {diff} {what} values moved");
+        }
+    }
+}
+
 #[test]
 fn rms_mul_mmq_scales_needs_contiguous_streams() {
     let ctx = Context::new(16, 16);
