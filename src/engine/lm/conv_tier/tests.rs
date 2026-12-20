@@ -825,3 +825,22 @@ fn revive_point_stops_at_the_last_aligned_state() {
     // A unit of one block is the old walk: the deepest state.
     assert_eq!(revive_point(0, 450, 64, 64, has), 450);
 }
+
+#[test]
+fn snapshot_due_follows_the_step_that_ran() {
+    // Two stages, paged attention: a lone 6,000-token prompt runs pipelined as 4,096 + 1,904
+    // with 512-token chunks. The first step's end is a revive point; by the 512-token step
+    // alone it was not, and the prompt's end never is.
+    assert!(snapshot_due(4096, 6000, 4096, 512, 512));
+    assert!(!snapshot_due(4096, 6000, 512, 512, 512));
+    assert!(!snapshot_due(6000, 6000, 1904, 512, 512));
+    // 10,000 tokens: 4,096 + 4,096 + 1,808. Only the second end has the rest within a step.
+    assert!(!snapshot_due(4096, 10000, 4096, 512, 512));
+    assert!(snapshot_due(8192, 10000, 4096, 512, 512));
+    // A DGX Spark's 28,811-token prompt on a 4,096-token grid: the last cell's start, not
+    // the block boundary past it.
+    assert!(snapshot_due(28672, 28811, 4096, 16384, 4096));
+    assert!(!snapshot_due(28800, 28811, 128, 16384, 4096));
+    // The default step still counts when a shared step ran smaller.
+    assert!(snapshot_due(4096, 6000, 1024, 2048, 1024));
+}

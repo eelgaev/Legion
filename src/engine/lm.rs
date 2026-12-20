@@ -12421,18 +12421,25 @@ impl Worker {
             }
             // The cold tier's own revive points: the state at the end of this prompt step,
             // when the step ends at a multiple of the revive unit and the prompt's rest fits
-            // in one more step (at most two per prompt: the last whole step's end and the
-            // last cell's). They need no saved-state slot, so the tier revives with prefix
-            // caching off too, and they never cut a step: a cold run's steps stay its own.
+            // in one more step as big as this one ([`conv_tier::snapshot_due`]; the last step
+            // or two of a prompt). They need no saved-state slot, so the tier revives with
+            // prefix caching off too, and they never cut a step: a cold run's steps stay its
+            // own. A state the tier already stores or has queued is not read off the GPUs
+            // again (a repeated prompt with restore off, or past the hydrate limit).
             if self.conv_live()
                 && !self.stateless()
                 && seq.media().is_none()
-                && seq.n_past < seq.prompt.len()
-                && seq.n_past.is_multiple_of(self.conv_unit())
-                && seq.prompt.len() - seq.n_past <= self.max_batch_tokens.min(self.prefill_chunk)
+                && conv_tier::snapshot_due(
+                    seq.n_past,
+                    seq.prompt.len(),
+                    len,
+                    self.max_batch_tokens.min(self.prefill_chunk),
+                    self.conv_unit(),
+                )
             {
                 let chain = conv_tier::chain_of(&seq.cache_key()[..seq.n_past]);
-                if !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
+                let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
+                if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
                     let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
                     if let Some(tier) = &self.conv {
                         tier.queue_state(conv_tier::StateJob {
@@ -13038,6 +13045,10 @@ impl Worker {
         // Block-aligned saved states the step just copied: snapshot and queue them.
         if copied.is_ok() {
             for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
+                // Known to the tier already: no copy for `queue_state` to drop.
+                if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
+                    continue;
+                }
                 let bytes = self.exec.conv_state_snapshot(slot);
                 if let Some(tier) = &self.conv {
                     tier.queue_state(conv_tier::StateJob {

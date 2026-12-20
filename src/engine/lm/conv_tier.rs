@@ -926,6 +926,12 @@ impl ConvTier {
         self.inner.chains.lock().unwrap().contains(chain)
     }
 
+    /// Whether a state for the chain is stored or already queued: the engine skips copying a
+    /// state off the GPUs that [`ConvTier::queue_state`] would drop anyway.
+    pub fn have_state(&self, chain: &str) -> bool {
+        self.inner.state_chains.lock().unwrap().contains(chain)
+    }
+
     pub fn state(&self, chain: &str) -> Option<StateEntry> {
         let e = self.inner.states.lock().unwrap().get(chain).cloned();
         e.filter(|_| state_path(&self.inner.cfg.dir, chain).exists())
@@ -1947,6 +1953,27 @@ pub fn revive_unit(grid: usize, step: usize, block: usize) -> usize {
         a
     };
     u / gcd(u, block) * block
+}
+
+/// Whether the tier snapshots a prompt's state where a prompt step just ended, at `n_past` of
+/// `prompt_len` tokens: inside the prompt, at a multiple of the revive `unit`, and with the
+/// prompt's rest fitting in one more step as big as the one that just ran (`ran` tokens of
+/// this prompt) or the default prompt step (`step`). The step that ran is what counts: a lone
+/// prompt over several stages runs pipelined steps of up to `pipeline_prompt` tokens, past
+/// `--prefill-chunk` (a 6,000-token prompt as 4,096 + 1,904 with 512-token chunks), and with
+/// only the default step to go by its one step end inside the prompt had no snapshot. Every
+/// step end is a point a resume repeats the cold run's steps from; the rest-fits rule only
+/// keeps the copies to the last step or two of a prompt.
+pub fn snapshot_due(
+    n_past: usize,
+    prompt_len: usize,
+    ran: usize,
+    step: usize,
+    unit: usize,
+) -> bool {
+    n_past < prompt_len
+        && n_past.is_multiple_of(unit.max(1))
+        && prompt_len - n_past <= ran.max(step)
 }
 
 /// Where a revive of blocks `start..m` (on disk past what memory resumes) ends: the deepest
