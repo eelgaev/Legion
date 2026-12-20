@@ -1423,7 +1423,8 @@ pub fn qm_launches() -> i64 {
 }
 
 /// Prefill chunks (and speculative verify steps, several tokens per sequence) on sm_70 devices
-/// through the m8n8k4 one-pass kernel (F16 caches), or (`false`) the default: the WMMA kernel
+/// through the m8n8k4 one-pass kernel (F16 caches, and q8_0 / q4_0 ones where the model reads
+/// them in place, [`reads_types`]), or (`false`) the default: the WMMA kernel
 /// there. Other GPUs keep their default (the sm_80+ kernel; WMMA on sm_75). For every thread.
 pub fn set_m884_prefill(on: bool) {
     #[cfg(feature = "cuda")]
@@ -1831,7 +1832,9 @@ fn staged(o: &Operands) -> bool {
 /// model's `--paged-quant-prefill` (`quant_prefill`, [`super::Model::set_quant_prefill`], #1398):
 /// every step over such a cache then reads it in place, prompt steps through the WMMA prefill
 /// kernel's staged variant (each key block's K and V dequantized to F16 in shared memory; with
-/// `--tu-attn-ffma` the FP32 FMA kernel, which dequantizes as it loads), decode steps through
+/// `--tu-attn-ffma` the FP32 FMA kernel, which dequantizes as it loads; with
+/// `--paged-prefill-m884` on sm_70 the m8n8k4 kernel, which dequantizes each chunk on its way
+/// into shared memory), decode steps through
 /// the decode kernel, instead of the gather path, whose F16 span of every sequence grows with
 /// the context. Not the gather path's bits.
 pub fn reads_types(types: super::KvTypes, quant_prefill: bool) -> bool {

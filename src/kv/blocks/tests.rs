@@ -508,3 +508,18 @@ fn slow_blocks_in_use_are_listed_ascending() {
     assert!(pool.slow_used().iter().all(|&b| b >= 3));
     assert!(BlockPool::slotted(2, 2, 16).slow_used().is_empty());
 }
+
+/// #1232: what freeing a block gives [`BlockPool::allocatable`]: below the fast end or the slow
+/// limit, not past it.
+#[test]
+fn frees_allocatable_follows_the_slow_limit() {
+    let mut pool = BlockPool::with_fast(8, 16, 2);
+    pool.set_slow_limit(5);
+    assert!(pool.frees_allocatable(BlockId(0)));
+    assert!(pool.frees_allocatable(BlockId(4)));
+    assert!(!pool.frees_allocatable(BlockId(5)));
+    pool.set_slow_limit(2);
+    assert!(pool.frees_allocatable(BlockId(1)));
+    assert!(!pool.frees_allocatable(BlockId(2)));
+    assert!(BlockPool::slotted(2, 4, 16).frees_allocatable(BlockId(7)));
+}

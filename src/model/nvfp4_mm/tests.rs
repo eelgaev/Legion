@@ -2121,3 +2121,64 @@ fn cuda_glu_wide_store_bench() {
     }
     xpf_reset();
 }
+
+/// The `legion nvfp4-check` harness (#1405) on the CPU ops: every op within its tolerance of the
+/// F64 reference of the decoded weights, at decode and prompt-sized steps (the CUDA run of the
+/// same check covers the sm_70 kernels on a GPU box).
+#[test]
+fn check_harness_passes_on_the_cpu_ops() {
+    let mut cpu = Backend::cpu().unwrap();
+    let rows = check::check(
+        &mut cpu,
+        &[(128, 48)],
+        Some((128, 64)),
+        8,
+        3,
+        &[1, 5, 40],
+        0,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 3 * 2 + 3 * 3);
+    for r in &rows {
+        assert_eq!(r.bad, 0, "{r:?}");
+        assert!(r.outputs > 0 && r.max_err < check::TOL, "{r:?}");
+    }
+}
+
+/// The check's decoding of NVFP4 bytes: sub-block scales (normal, subnormal, 0x7f as zero) times
+/// E2M1 codes, low nibbles first.
+#[test]
+fn check_decode_matches_the_layout() {
+    let mut b = vec![0u8; 36];
+    b[0] = 0x38; // 2^(7 - 7) = 1
+    b[1] = 0x01; // subnormal: 2^-9
+    b[2] = 0x7f; // zero
+    b[3] = 0x41; // 2^(8 - 7) * 1.125 = 2.25
+    b[4] = 0xf7; // element 0: 6, element 8: -6
+    b[12] = 0x02; // sub-block 1, element 0: 1
+    b[28] = 0x10; // sub-block 3, element 8: 0.5
+    let v = check::decode(&b, 64);
+    assert_eq!(v[0], 6.0);
+    assert_eq!(v[8], -6.0);
+    assert_eq!(v[16], 2f32.powi(-9));
+    assert_eq!(v[48 + 8], 0.5 * 2.25);
+    assert_eq!(v.iter().filter(|x| **x != 0.0).count(), 4);
+}
+
+/// sm70.cu's mv / GEMM split (#1405): up to 32 tokens on the mv kernel, so GLM's SSD chunking
+/// check agrees with the kernel a V100 step takes.
+#[test]
+fn sm70_mv_split() {
+    assert!(sm70_mv(1));
+    assert!(sm70_mv(SM70_MV_MAX_TOKENS));
+    assert!(!sm70_mv(SM70_MV_MAX_TOKENS + 1));
+}
+
+/// The checker's routing wants 1 to n_expert distinct experts a token.
+#[test]
+fn check_expert_counts() {
+    assert!(check::expert_counts(8, 1).is_ok());
+    assert!(check::expert_counts(8, 8).is_ok());
+    assert!(check::expert_counts(2, 3).is_err());
+    assert!(check::expert_counts(8, 0).is_err());
+}

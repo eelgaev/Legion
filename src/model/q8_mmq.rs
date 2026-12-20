@@ -32,12 +32,25 @@
 //! narrow weights of verify steps of 9-16 tokens). Consecutive op
 //! nodes on the same input quantize it once ([`quant_run`]). The CPU implementation is a
 //! reference for the tests (the pieces summed in the same order, not the GPU's bits).
+//!
+//! Wide prompt steps (#1375, [`wide_plan`]): where ggml's MMQ runs every tile whole on a CTA of
+//! its own, ggml's CTA `t` takes row tile `t / ntx`, column tile `t % ntx`, so each weight row
+//! tile reads the whole quantized input; once that is past the L2 (a GB10's 24 MB: 4096 values
+//! by 6,198 tokens is 28 MB) it streams from DRAM once per row tile, and a 12,280-token step's
+//! 8192 x 2048 projection ran 57% slower per token than a 4,096-token step's. `mmq_wide`
+//! (from the `mmq_preq` op, which every prompt Q8_0 matmul of a shared or gated
+//! quantization runs on) launches the same tiles, ggml's tile code over all K blocks of each,
+//! with the column tiles in groups whose input fits [`GROUP_BYTES`]: ggml's bits, the input read
+//! about once. `legion serve --q8-mmq-wide-ggml` keeps ggml's order.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 pub mod check;
+
+#[cfg(feature = "cuda")]
+pub(crate) use cuda::mmq_wide;
 
 #[cfg(test)]
 mod tests;
@@ -98,6 +111,53 @@ const WIDTHS_FALLBACK: [i64; 5] = [8, 16, 32, 64, 128];
 /// Whether graphs built from now on may take the op ([`set_q8_mmq`]; on by default since #858,
 /// for the plans it runs faster, [`beats_ggml`]).
 static ON: AtomicBool = AtomicBool::new(true);
+
+/// Whether wide prompt matmuls run their tiles in column groups ([`set_q8_mmq_wide`]; on by
+/// default, #1375).
+static WIDE: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether wide prompt matmuls on a GB10 run ggml's tiles in column groups (`mmq_wide`;
+/// `true`, the default); `false` (`legion serve --q8-mmq-wide-ggml`) keeps ggml's launch.
+pub fn set_q8_mmq_wide(on: bool) {
+    WIDE.store(on, Ordering::Relaxed);
+}
+
+/// Bytes of quantized input a column group of `mmq_wide` holds: well inside a GB10's 24 MB
+/// L2 beside the weight rows streaming through it. A 4,096-token step of a 2048-value input
+/// (9.4 MB) kept ggml's per-token speed on a DGX Spark, 6,198 tokens of a 4096-value one (28 MB)
+/// ran 53% slower per token (Qwen4-35B-A3B's 2048-row output projections, nsys, #1375).
+pub const GROUP_BYTES: i64 = 10 << 20;
+
+/// Column tiles (of 128 columns) per group of `mmq_wide` for inputs of `k` values: those
+/// whose quantized blocks fit [`GROUP_BYTES`], at least one.
+pub fn group_tiles(k: i64) -> i64 {
+    let tile = k_padded(k) / Q8_1_MMQ_VALUES * 128 * Q8_1_MMQ_BYTES as i64;
+    (GROUP_BYTES / tile).max(1)
+}
+
+/// The table index of `mmq_wide`'s kernel (`mm_group<128, fallback>`).
+const WIDE_KERNEL: usize = 80;
+
+/// ggml's MMQ plan of a Q8_0 weight of `rows` rows of `k` values times `n` columns on `sms` SMs
+/// and the column tiles per group, where `mmq_wide` takes it: more than [`MAX_TOKENS`]
+/// columns (tiles 128 wide), every tile whole on a CTA of its own (ggml's grid of a CTA per
+/// tile; with split tiles the pieces would sum in ggml's order only on ggml's grid), more
+/// column tiles than one group (else the order is ggml's anyway), offsets within the kernels'
+/// 32-bit integers.
+pub fn wide_plan(rows: i64, k: i64, n: i64, sms: i64) -> Option<(Plan, i64)> {
+    if n <= MAX_TOKENS || rows <= 0 || k <= 0 || k % QK != 0 || sms <= 0 {
+        return None;
+    }
+    let p = plan(rows, k, n, sms);
+    let g = group_tiles(k);
+    (p.j == 128
+        && !p.split()
+        && p.ntx > g
+        && p.ntx * p.j * rows < 1 << 31
+        && p.tiles() * p.bpt < 1 << 30
+        && k_padded(k) / Q8_1_MMQ_VALUES * n * (Q8_1_MMQ_BYTES as i64 / 4) < 1 << 31)
+        .then_some((p, g))
+}
 
 /// The engine GPU's SMs where it is one the op runs on (compute capability 12.x), else 0.
 static GPU_SMS: AtomicI32 = AtomicI32::new(0);
@@ -733,6 +793,8 @@ mod cuda {
         nzero: i32,
         /// [`fastdiv`] of the K blocks per tile and of the column tiles: `mp`, `l` each.
         div: [u32; 4],
+        /// `mm_group`'s column tiles per group (`mmq_wide`; 0 for the other kernels).
+        group: i32,
     }
 
     /// `legion_q8_fast` of `src/cuda/q8_mmq.cu`.
@@ -771,8 +833,9 @@ mod cuda {
     }
 
     /// Kernels in `legion_q8_mmq_kernels`: the quantization, the matmuls by tile width (split
-    /// with the count, unsplit, split without the count), the fixup launches by tile width.
-    const KERNELS: usize = 80;
+    /// with the count, unsplit, split without the count), the fixup launches by tile width, the
+    /// column-group kernels ([`WIDE_KERNEL`]).
+    const KERNELS: usize = 82;
 
     unsafe extern "C" {
         static legion_q8_mmq_kernels: [*const c_void; KERNELS];
@@ -1032,6 +1095,7 @@ mod cuda {
                 ntiles: p.tiles() as i32,
                 nzero: quant.unwrap_or(0) as i32,
                 div: [bpt_mp, bpt_l, ntx_mp, ntx_l],
+                group: 0,
             };
             if quant.is_some() {
                 let quant_grid = Dim3 {
@@ -1155,10 +1219,105 @@ mod cuda {
                     ntiles: a.ntiles,
                     nzero: 0,
                     div: [0; 4],
+                    group: 0,
                 };
                 launch_fixup(*p, &mut f, stream)?;
             }
             Ok(())
         }
+    }
+
+    /// Bytes MMQ's last tile may read past a 128-column input's blocks (`legion_mmq_preq`'s
+    /// check: a tile's blocks rounded up to the CTA's 4-byte loads).
+    const WIDE_PAD: usize =
+        (128 * Q8_1_MMQ_BYTES).div_ceil(MMQ_THREADS as usize * 4) * (MMQ_THREADS as usize * 4);
+
+    /// `w @ x` into `dst` (F32 `[rows, n]`, contiguous) from `x` already quantized in MMQ's
+    /// layout (`yq`, `yq_bytes`: `mmq_preq`'s blocks) on the column-group
+    /// kernel (see the module docs), where it takes the matmul: switched on, a GB10 (compute
+    /// capability 12.1), a contiguous Q8_0 weight and a [`wide_plan`]. `Ok(false)`: not taken,
+    /// nothing launched (the caller runs ggml's MMQ).
+    ///
+    /// # Safety
+    /// `w` and `dst` are valid tensors in the current device's memory, `yq` holds `yq_bytes` of
+    /// `n` columns of `w.ne[0]` values quantized as `quantize_mmq_q8_1` does for a Q8_0 weight;
+    /// `stream` is a stream of the current device.
+    pub(crate) unsafe fn mmq_wide(
+        w: &ffi::ggml_tensor,
+        yq: *const c_void,
+        yq_bytes: usize,
+        n: i64,
+        dst: &ffi::ggml_tensor,
+        stream: *mut c_void,
+    ) -> Result<bool, String> {
+        if !WIDE.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let mut dev: c_int = 0;
+        // SAFETY: a query of the current device.
+        if unsafe { cudaGetDevice(&mut dev) } != 0 || !(0..DEVICES as c_int).contains(&dev) {
+            return Ok(false);
+        }
+        if crate::hw::per_device::cc(dev as usize) != Some((12, 1)) {
+            return Ok(false);
+        }
+        let sms = crate::hw::per_device::sm_count(dev as usize) as i64;
+        let (k, rows) = (w.ne[0], w.ne[1]);
+        let w_ld = (w.nb[1] / BLOCK_BYTES) as i64;
+        let shapes = w.type_ == types::Q8_0
+            && w.ne[2] == 1
+            && w.ne[3] == 1
+            && w.nb[0] == BLOCK_BYTES
+            && w.nb[1] % BLOCK_BYTES == 0
+            && w_ld >= k / QK
+            && k % ROW_PADDING == 0
+            && dst.ne[0] == rows
+            && dst.ne[1] == n
+            && dst.ne[2] == 1
+            && dst.ne[3] == 1
+            && dst.nb[1] == rows as usize * 4;
+        if !shapes {
+            return Ok(false);
+        }
+        let Some((p, group)) = wide_plan(rows, k, n, sms) else {
+            return Ok(false);
+        };
+        let data = (k / Q8_1_MMQ_VALUES * n) as usize * Q8_1_MMQ_BYTES;
+        if yq_bytes < data + WIDE_PAD || p.nty * TILE_ROWS * w_ld >= 1 << 31 {
+            return Ok(false);
+        }
+        let kernel = WIDE_KERNEL + p.fallback as usize;
+        let smem = p.smem();
+        opt_in(dev, kernel, smem)?;
+        let mut a = Params {
+            w: w.data as *const c_void,
+            x: std::ptr::null(),
+            yq: yq as *mut c_void,
+            cnt: std::ptr::null_mut(),
+            part: std::ptr::null_mut(),
+            dst: dst.data as *mut f32,
+            x_ld: 0,
+            w_ld: w_ld as i32,
+            k: k as i32,
+            k_pad: k as i32,
+            n: n as i32,
+            rows: rows as i32,
+            ntiles: p.tiles() as i32,
+            nzero: 0,
+            div: [0; 4],
+            group: group as i32,
+        };
+        let grid = Dim3 {
+            x: p.tiles() as u32,
+            y: 1,
+            z: 1,
+        };
+        let block = Dim3 {
+            x: 32,
+            y: MMQ_THREADS / 32,
+            z: 1,
+        };
+        launch(kernel, grid, block, smem, &mut a, stream)?;
+        Ok(true)
     }
 }

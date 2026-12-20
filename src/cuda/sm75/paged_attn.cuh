@@ -45,8 +45,46 @@ constexpr size_t SMEM = (size_t) (ROWS + BLK) * LD * sizeof(float);
 static_assert(BLK == 64, "lanes take keys lane and lane + 32");
 static_assert(SMEM <= 48 * 1024, "no shared memory opt-in needed");
 
-// Q (#1398): over a q8_0 / q4_0 cache (K and V each, or F16 for one), each 8-value piece
-// dequantized to F16 as it is loaded (load8_f16), then converted to F32 as F16 pieces are.
+// Q (#1398): over a q8_0 / q4_0 cache (K and V each, or F16 for one). A thread takes 16 values
+// of one key a chunk (half a q8_0 / q4_0 block: its scale word and 5 aligned words of quants,
+// #1398 follow-up: 2-byte loads took 10 loads and 8 registers), held raw until the store
+// dequantizes them to F16 (qhalf_f16: qblock_f16's values) and converts them to F32 as F16
+// pieces are.
+static_assert(KLOADS == 2 && CH == 2 * QK, "a thread's chunk values: half a block");
+
+// The raw words of values e .. e + 15 (e a multiple of 16) of a q8_0 / q4_0 row: qb[0..4] the
+// aligned words from the one at or just below the half's quants (q8_0: from word 4 of
+// qblock_words' window for the upper half; q4_0: both halves share the block's 16 bytes),
+// qb[5] the scale's word. Returns qblock_words' offset (0 or 2) | 4 for the upper half.
+__device__ __forceinline__ uint32_t qhalf_words(const char * row, bool q8, int e, uint32_t qb[6]) {
+    const char * blk = row + (e / QK) * (q8 ? 34 : 18);
+    const uint32_t * w = (const uint32_t *) ((uintptr_t) blk & ~(uintptr_t) 3);
+    const bool upper = e % QK != 0;
+    const int base = q8 && upper ? 4 : 0;
+#pragma unroll
+    for (int k = 0; k < 5; k++) {
+        qb[k] = w[base + k];
+    }
+    qb[5] = w[0];
+    return (uint32_t) ((uintptr_t) blk & 2) | (upper ? 4u : 0u);
+}
+
+// qhalf_words' 16 values as F16 (o16: 8 F16 pairs in order), qblock_f16's values.
+__device__ __forceinline__ void qhalf_f16(const uint32_t qb[6], uint32_t st, bool q8, uint32_t o16[8]) {
+    const uint32_t s = st & 2;
+    const half d = __ushort_as_half((unsigned short) (qb[5] >> (8 * s)));
+    const half2 d2 = __halves2half2(d, d);
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        uint32_t x = __funnelshift_rc(qb[k], qb[k + 1], 16 + 8 * s);
+        // q8_0: bytes 4k .. of the half's quants; q4_0: the half's nibbles of bytes 4k ...
+        x = q8 ? x ^ 0x80808080u : (st & 4 ? x >> 4 : x) & 0x0f0f0f0fu;
+        const float bias = q8 ? 1152.0f : 1032.0f;
+        o16[2 * k]     = qblock_pair(x, 0x4140, bias, d2);
+        o16[2 * k + 1] = qblock_pair(x, 0x4342, bias, d2);
+    }
+}
+
 template <int D, int G, bool C = false, bool Q = false>
 __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_ffma(const legion_paged_attn p) {
     constexpr int NC = D / CH;      // chunks of K, and of V, per key block
@@ -78,8 +116,14 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_ffma(const legion_pa
     // row i / 16, dims 4 (i % 16)... Keys at or past k_end are zero (the pool may hold anything
     // there, and 0 times a NaN would spread).
     const int n_chunks = (wk.i1 - wk.i0) * 2 * NC;
-    uint4  pre[KLOADS];
+    [[maybe_unused]] uint4 pre[Q ? 1 : KLOADS];
     float4 qpre[QLOADS];
+    // Q: the thread's key kr and its values 16 km .. 16 km + 15 of the chunk (8 keys a quarter
+    // warp: conflict-free float4 stores), raw (qhalf_words, or an F16 side's 8 words). qst: bit
+    // 0, the key is visible (else zeros); bits 1-2, qhalf_words'; bit 3, q8_0; bit 4, F16.
+    [[maybe_unused]] uint32_t qb[Q ? 8 : 1];
+    [[maybe_unused]] uint32_t qst = 0;
+    [[maybe_unused]] const int kr = threadIdx.x % BLK, km = threadIdx.x / BLK;
     auto fetch = [&](int j) {
         if (j >= n_chunks) {
             return;
@@ -88,16 +132,24 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_ffma(const legion_pa
         const int b = wk.block(wi);
         const bool is_k = part < NC;
         if constexpr (Q) {
-            // q8_0 / q4_0 (#1398): dequantized to F16 as they are loaded (load8_f16).
+            // q8_0 / q4_0 (#1398): raw words, dequantized by store.
             const char * cells = is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell);
             const int64_t cell = is_k ? p.k_cell : p.v_cell;
             const int ty = is_k ? p.k_type : p.v_type;
-            const int e0 = head_at<D, C>(p, kvh) + (part % NC) * CH;
-#pragma unroll
-            for (int l = 0; l < KLOADS; l++) {
-                const int i = threadIdx.x + l * NW * 32;
-                const int r = i / (CH / 8), u = i % (CH / 8);
-                pre[l] = b * BLK + r < k_end ? load8_f16(cells + r * cell, ty, e0 + u * 8) : make_uint4(0, 0, 0, 0);
+            const int e = head_at<D, C>(p, kvh) + (part % NC) * CH + km * 16;
+            const char * row = cells + kr * cell;
+            qst = 0;
+            if (b * BLK + kr < k_end) {
+                if (ty == LEGION_KV_F16) {
+                    qst = 1 | 16;
+                    const uint4 * src = (const uint4 *) ((const half *) row + e);
+                    const uint4 x = src[0], y = src[1];
+                    qb[0] = x.x, qb[1] = x.y, qb[2] = x.z, qb[3] = x.w;
+                    qb[4] = y.x, qb[5] = y.y, qb[6] = y.z, qb[7] = y.w;
+                } else {
+                    const bool q8 = ty == LEGION_KV_Q8_0;
+                    qst = 1 | (q8 ? 8 : 0) | qhalf_words(row, q8, e, qb);
+                }
             }
         } else {
             const half * src = (const half *) (is_k ? wk.cells(p.k, p.k_stage, wi, p.k_cell) : wk.cells(p.v, p.v_stage, wi, p.v_cell)) +
@@ -121,15 +173,39 @@ __global__ void __launch_bounds__(NW * 32, 1) paged_prefill_ffma(const legion_pa
         }
     };
     auto store = [&](int j) {
+        if constexpr (Q) {
+            uint32_t h[8];
+            if (!(qst & 1)) {
 #pragma unroll
-        for (int l = 0; l < KLOADS; l++) {
-            const int i = threadIdx.x + l * NW * 32;
-            const int r = i / (CH / 8), u = i % (CH / 8);
-            const half2 * h = (const half2 *) &pre[l];
-            const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
-            const float2 c = __half22float2(h[2]), d = __half22float2(h[3]);
-            *(float4 *) (kv + r * LD + u * 8)     = make_float4(a.x, a.y, b.x, b.y);
-            *(float4 *) (kv + r * LD + u * 8 + 4) = make_float4(c.x, c.y, d.x, d.y);
+                for (int k = 0; k < 8; k++) {
+                    h[k] = 0;
+                }
+            } else if (qst & 16) {
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    h[k] = qb[k];
+                }
+            } else {
+                qhalf_f16(qb, qst, qst & 8, h);
+            }
+            float * dst = kv + kr * LD + km * 16;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float2 a = __half22float2(*(const half2 *) &h[2 * k]);
+                const float2 c = __half22float2(*(const half2 *) &h[2 * k + 1]);
+                *(float4 *) (dst + 4 * k) = make_float4(a.x, a.y, c.x, c.y);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < KLOADS; l++) {
+                const int i = threadIdx.x + l * NW * 32;
+                const int r = i / (CH / 8), u = i % (CH / 8);
+                const half2 * h = (const half2 *) &pre[l];
+                const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
+                const float2 c = __half22float2(h[2]), d = __half22float2(h[3]);
+                *(float4 *) (kv + r * LD + u * 8)     = make_float4(a.x, a.y, b.x, b.y);
+                *(float4 *) (kv + r * LD + u * 8 + 4) = make_float4(c.x, c.y, d.x, d.y);
+            }
         }
         if (j % (2 * NC) < NC) {
 #pragma unroll
