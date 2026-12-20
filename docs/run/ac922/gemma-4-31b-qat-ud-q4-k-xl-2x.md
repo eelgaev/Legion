@@ -41,8 +41,15 @@ The README row is the MTP command.
 
 - The greedy picks and the norms of steps of up to 64 rows (decode, verify, short prompts) run as Legion kernels
   that spread each row over many blocks, instead of ggml's one block a row: each post-norm with its residual add
-  and the pre-norm that follows it in one kernel. Same output; on by default for Gemma 4 under `--tp`.
-  `--no-meta-argmax --no-meta-norm-add` keep ggml's kernels.
+  and the pre-norm (or final norm) that follows it in one kernel, in the MTP assistant's draft passes too. Same
+  output; on by default for Gemma 4 under `--tp`. `--no-meta-argmax --no-meta-norm-add` keep ggml's kernels.
+
+- In steps of up to 8 rows each GPU runs a layer's Q, K and V projections (and the FFN's gate and up) as one
+  launch over one quantization of their shared input, instead of a quantize and a matvec for each. Every
+  output is computed as ggml's matvec computes it, so the same output; on by default for Gemma 4 under `--tp`.
+  `--no-meta-group-mv` keeps ggml's launches. A `--gpus 2` layer split does the same (the FFN's gate and up
+  from 2 rows); `--no-q8-group` keeps ggml's launches there. The per-GPU executors (`--tp-per-gpu`) keep
+  ggml's launches.
 
 - `--max-seqs 16 --ctx-size 262144` gives each of the 16 sequences its own context of up to 262,144 tokens.
   That is 4,194,304 tokens of KV cache in all.

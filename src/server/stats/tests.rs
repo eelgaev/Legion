@@ -226,7 +226,7 @@ fn a_request_goes_queued_prefill_decode_and_leaves() {
     let r = hub.begin();
     let now = Instant::now();
     let row = |hub: &StatsHub, at: Instant| {
-        hub.snapshot(&EngineStats::default(), Err("test".into()), at)
+        hub.snapshot(&EngineStats::default(), &[], Err("test".into()), at)
             .requests
     };
     let rows = row(&hub, now);
@@ -272,6 +272,7 @@ fn a_snapshot_without_a_sampler_says_why() {
             prompt_tokens: 5,
             ..EngineStats::default()
         },
+        &[],
         Err("NVML: not found".into()),
         Instant::now(),
     );
@@ -281,6 +282,9 @@ fn a_snapshot_without_a_sampler_says_why() {
     assert!(!s.hw.sampling);
     assert_eq!(s.hw.reason.as_deref(), Some("NVML: not found"));
     assert!(s.gpus.is_empty());
+    // No slots view from the engine: none in the snapshot, and no warm count.
+    assert!(s.slots.is_empty());
+    assert_eq!(s.engine.warm, None);
 }
 
 #[test]
@@ -291,7 +295,7 @@ fn latencies_land_in_the_snapshot() {
         hub.ttft.record(now, 0.2);
         hub.itl.record(now, 0.02);
     }
-    let s = hub.snapshot(&EngineStats::default(), Err(String::new()), now);
+    let s = hub.snapshot(&EngineStats::default(), &[], Err(String::new()), now);
     assert_eq!(s.latency.ttft_samples, 10);
     assert_eq!(s.latency.itl_samples, 10);
     let p50 = s.latency.ttft_p50_ms.unwrap();
@@ -332,4 +336,105 @@ fn slots_number_admitted_requests_and_keep_the_last_prompt() {
     hub.end(&d);
     assert_eq!(hub.slots(0)[0].request, Some(c.id));
     assert_eq!(hub.slots(0)[1].request, Some(b.id));
+}
+
+#[test]
+fn slots_join_their_request_rows_and_count_warm() {
+    use crate::engine::slot_board::{SlotState, SlotView};
+    let hub = StatsHub::new(None);
+    let r = hub.begin();
+    r.started(5840);
+    let first = r.start + Duration::from_millis(210);
+    r.output(first);
+    r.output(first + Duration::from_millis(500));
+    let now = first + Duration::from_secs(1);
+    let decode = SlotView {
+        state: SlotState::Decode,
+        request: Some(r.id()),
+        context: 6052,
+        prompt: 5840,
+        generated: 212,
+        kv_slot: Some(0),
+        ..SlotView::default()
+    };
+    let warm = SlotView {
+        state: SlotState::Warm,
+        request: Some(9),
+        context: 2300,
+        prompt: 2000,
+        generated: 300,
+        idle_ms: Some(62_000),
+        ..SlotView::default()
+    };
+    // Two replicas: the second's slot 0 is warm.
+    let groups = vec![
+        vec![decode, SlotView::default()],
+        vec![warm, SlotView::default()],
+    ];
+    let s = hub.snapshot(&EngineStats::default(), &groups, Err(String::new()), now);
+    assert_eq!(s.slots.len(), 4);
+    assert_eq!(s.engine.warm, Some(1));
+    let d = &s.slots[0];
+    assert_eq!((d.group, d.slot, d.state.as_str()), (0, 0, "decode"));
+    assert_eq!(d.request, Some(r.id()));
+    assert_eq!(d.context_tokens, 6052);
+    assert_eq!((d.prompt_tokens, d.generated), (Some(5840), Some(212)));
+    assert_eq!(d.ttft_ms, Some(210));
+    assert_eq!(d.age_ms, Some(1210));
+    assert!(d.tok_s.is_some());
+    assert_eq!(d.kv_slot, Some(0));
+    let f = &s.slots[1];
+    assert_eq!((f.group, f.slot, f.state.as_str()), (0, 1, "free"));
+    assert_eq!((f.request, f.prompt_tokens, f.age_ms), (None, None, None));
+    let w = &s.slots[2];
+    assert_eq!((w.group, w.slot, w.state.as_str()), (1, 0, "warm"));
+    // A warm slot: no rate or TTFT; its age is the time since it finished.
+    assert_eq!((w.tok_s, w.ttft_ms, w.age_ms), (None, None, Some(62_000)));
+    assert_eq!(w.request, Some(9));
+}
+
+#[test]
+fn snapshots_without_slots_still_parse_and_new_ones_name_them() {
+    // A snapshot from a server before the slots view: no `slots`, no `warm`.
+    let mut v = serde_json::to_value(Snapshot::default()).unwrap();
+    let o = v.as_object_mut().unwrap();
+    o.remove("slots");
+    o["engine"].as_object_mut().unwrap().remove("warm");
+    let old: Snapshot = serde_json::from_value(v).unwrap();
+    assert!(old.slots.is_empty());
+    assert_eq!(old.engine.warm, None);
+    let new = serde_json::to_value(Snapshot {
+        slots: vec![crate::dashboard::snapshot::SlotSnap {
+            state: "free".into(),
+            ..Default::default()
+        }],
+        ..Snapshot::default()
+    })
+    .unwrap();
+    let slot = &new["slots"][0];
+    for key in [
+        "group",
+        "slot",
+        "state",
+        "request",
+        "context_tokens",
+        "prompt_tokens",
+        "generated",
+        "tok_s",
+        "ttft_ms",
+        "age_ms",
+        "ring",
+        "kv_slot",
+    ] {
+        assert!(slot.get(key).is_some(), "{key}");
+    }
+    assert!(new["engine"].get("warm").is_some());
+}
+
+#[test]
+fn the_request_number_reaches_the_engine_thread_local() {
+    use crate::dashboard::hub::{current_request, with_request};
+    assert_eq!(current_request(), 0);
+    assert_eq!(with_request(42, current_request), 42);
+    assert_eq!(current_request(), 0);
 }

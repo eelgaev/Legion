@@ -36,6 +36,7 @@ pub(crate) mod gdn_mma;
 pub(crate) mod gdn_scan;
 pub(crate) mod graph_size;
 pub(crate) mod grid_y;
+pub(crate) mod kernel_preload;
 #[cfg(feature = "cuda")]
 pub use gdn::bench as gdn_bench;
 pub use gdn::set_gdn;
@@ -52,6 +53,7 @@ pub use paged::d512_bench as paged_d512_bench;
 pub use paged::grid_bench as paged_grid_bench;
 pub use paged::qm_bench as paged_qm_bench;
 pub use paged::wmma_bench as paged_split_bench;
+pub(crate) mod scratch_mem;
 pub(crate) mod shape_diff;
 pub(crate) mod shared_q8;
 pub use shared_q8::set_shared_q8;
@@ -75,7 +77,7 @@ pub(crate) mod mmq_preq;
 pub use mmq_preq::set_mmq_preq;
 pub(crate) mod norm_rope;
 pub mod nvfp4_once;
-pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once};
+pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once, set_nvfp4_once_down};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
 pub(crate) mod head_split;
@@ -129,11 +131,11 @@ mod window_attn;
 
 pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
 pub use exec::{
-    ChainOutput, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, Pool, PromptNext,
-    Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire, from_wire_with,
-    prompt_buffer_reserve, prompt_buffers, prompt_buffers_sharing, prompt_graphs_as_reserved,
-    set_mtp_kept_graphs, set_prompt_buffer_reserve, set_prompt_build_ahead, set_prompt_step_stats,
-    set_verify_kept_graphs, verify_kept_graphs,
+    ChainOutput, ComputeRelease, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, Pool,
+    PromptNext, Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire,
+    from_wire_with, prompt_buffer_reserve, prompt_buffers, prompt_buffers_sharing,
+    prompt_graphs_as_reserved, set_mtp_kept_graphs, set_prompt_buffer_reserve,
+    set_prompt_build_ahead, set_prompt_step_stats, set_verify_kept_graphs, verify_kept_graphs,
 };
 pub use kv_type::{KvType, KvTypes};
 pub use linear::{FfnFusion, Fp8Act, Linear, Nvfp4A4, Nvfp4Act, Nvfp4Mm};
@@ -1570,6 +1572,9 @@ pub struct Pass<'a> {
     /// the last layer is what that head reads, not a draft model's tap (qwen4exp's
     /// hyper-connection streams against a block input).
     pub(crate) mtp: bool,
+    /// The final norm of the layers' output, when the architecture's last layer already made
+    /// it (Gemma 4 with `--meta-norm-add`, the same bits as the norm here); taken by the step.
+    pub(crate) final_norm: std::cell::Cell<Option<Tensor<'a>>>,
 }
 
 impl<'a> Pass<'a> {
@@ -1936,6 +1941,29 @@ impl Model {
         )?);
         tp_ep::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The fused expert op's slot table of layer `il` (-1 for the experts other ranks hold)
+    /// when this rank holds a share of the experts whose `ffn_up_exps` is `up`
+    /// ([`Self::set_tp_moe_ep`]); `None` otherwise.
+    pub(crate) fn tp_ep_table<'a>(&'a self, il: usize, up: Tensor<'_>) -> Option<Tensor<'a>> {
+        self.tp_ep
+            .as_ref()
+            .filter(|ep| ep.cuts(up))
+            .map(|ep| ep.table(il))
+    }
+
+    /// [`Self::tp_ep_table`]'s share for Legion's expert matvec ([`expert_mv::Share`]): the
+    /// router's ids as they are, the other ranks' pairs skipped with their rows 0.
+    pub(crate) fn tp_ep_share<'a>(
+        &'a self,
+        il: usize,
+        up: Tensor<'_>,
+    ) -> Option<expert_mv::Share<'a>> {
+        self.tp_ep
+            .as_ref()
+            .filter(|ep| ep.cuts(up))
+            .map(|ep| ep.share(il))
     }
 
     /// The communicator, this rank and the rank count when a step of `n` tokens runs its
@@ -2570,9 +2598,25 @@ impl Model {
 
     /// Makes the MoE routers' BF16 copies ([`router_bf16`]) now, where small steps' router ops
     /// would read them, rather than in the first graph that asks: the loader calls it before
-    /// the caches are sized to the memory left.
-    pub fn prepare_router_bf16(&self) {
-        self.router_copies();
+    /// the caches are sized to the memory left. Then checks the prompt steps' TF32 router chain
+    /// against the linked cuBLAS once, on the first router that would take it
+    /// ([`router_tf32::check_cublas`] on its GPU's backend among `gpus`).
+    pub fn prepare_router_bf16(&self, gpus: &mut [Backend]) {
+        if self.router_copies().is_none() {
+            return;
+        }
+        let name = "ffn_gate_inp.weight";
+        let first = (0..self.hp.n_layer).find_map(|il| {
+            let w = self
+                .plain_weight(il, name)
+                .filter(|w| w.ty() == types::F32)?;
+            let b = self.router_bf16(il, w)?;
+            router_tf32::wants_check(b).map(|_| (il, b))
+        });
+        if let Some((il, b)) = first {
+            let ctx = Context::new(64, 64);
+            router_tf32::check_cublas(&ctx, gpus, b, |x| self.lmm(&ctx, il, name, x));
+        }
     }
 
     /// Whether every MoE router of the main pass ([`Hparams::n_layer`]) gets its logits in steps
@@ -3071,6 +3115,35 @@ impl Model {
             }
         }
         q8_group::takes(&ws, x).then(|| q8_group::mul_mat(ctx, &ws, x))
+    }
+
+    /// Layer `il`'s Q4_0 projections `names` of `x` (2 to [`q8_group::MAX_WEIGHTS`] plain
+    /// weights: no scale, no FP8 activation scale) in one [`q8_group`] op where it takes them
+    /// ([`q8_group::PART_Q40`], [`q8_group::takes_q40`]; #1359): steps of 1-8 tokens on a V100,
+    /// where [`Self::lmm`] runs each on ggml's quantize + mmvq pair, whose bits each result has.
+    /// `None`: run [`Self::lmm`] for each.
+    pub(crate) fn lmm_q40<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: &[&str],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        if !q8_group::part(self.hp.arch.name(), q8_group::PART_Q40) {
+            return None;
+        }
+        let mut ws = Vec::with_capacity(names.len());
+        for name in names {
+            let full = format!("blk.{il}.{name}");
+            let base = full.strip_suffix(".weight").unwrap_or(&full);
+            if linear::scale_name(&full).is_some_and(|s| self.w(&s).is_ok())
+                || self.w(&format!("{base}.input_scale")).is_ok()
+            {
+                return None;
+            }
+            ws.push(self.w(&full).ok()?);
+        }
+        q8_group::takes_q40(&ws, x).then(|| q8_group::mul_mat(ctx, &ws, x))
     }
 
     /// [`Self::lmm_dense`] for 2-3 int8-row weights (a Basalt pack's, [`crate::model::i8_mm`])
@@ -4042,6 +4115,7 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: opts.mtp,
+            final_norm: Default::default(),
         };
         let arch = &hp.arch;
         let x = match inputs.res_in {
@@ -4078,11 +4152,14 @@ impl Model {
         let (x, mut hidden) = arch.layers(self, &pass, x, opts.hidden, layers.clone())?;
         // Some architectures' MTP heads read the last layer's output after the final norm
         // (llama.cpp's `h_nextn`), so that is what a capture of the last layer returns; logits
-        // reuse it.
-        let mut final_norm = None;
+        // reuse it. The layers may have made it already ([`Pass::final_norm`]).
+        let mut final_norm = pass.final_norm.take().filter(|_| last);
         let normed = arch.capture_normed() || (opts.mtp && arch.mtp_capture_normed());
         if normed && last && opts.hidden.contains(&(hp.n_layer - 1)) {
-            let normed = ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?);
+            let normed = match final_norm {
+                Some(t) => t,
+                None => ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?),
+            };
             for (il, t) in hidden.iter_mut() {
                 if *il + 1 == hp.n_layer {
                     *t = normed;
@@ -6674,10 +6751,15 @@ impl Model {
                     }
                     sh
                 }
-                None => ctx.swiglu_split(
-                    self.lmm_q(ctx, il, names[0], h, hq)?,
-                    self.lmm_q(ctx, il, names[1], h, hq)?,
-                ),
+                // A Basalt pack's int8-row gate and up in decode and verify steps: one launch
+                // for both (#1394; as Basalt's shared expert reads them), the values two give.
+                None => match self.lmm_dense_i8(ctx, il, &names, h).as_deref() {
+                    Some(&[gate, up]) => ctx.swiglu_split(gate, up),
+                    _ => ctx.swiglu_split(
+                        self.lmm_q(ctx, il, names[0], h, hq)?,
+                        self.lmm_q(ctx, il, names[1], h, hq)?,
+                    ),
+                },
             },
         };
         let sh = self.lmm(ctx, il, "ffn_down_shexp.weight", sh)?;

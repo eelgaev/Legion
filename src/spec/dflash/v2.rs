@@ -149,6 +149,11 @@ pub struct Walk {
     pub tokens: Vec<u32>,
     /// Per position, `(candidate token, probability)` pairs.
     pub probs: Option<Vec<Vec<(u32, f32)>>>,
+    /// Per position, the picked candidate's share of `softmax(scores)` over the candidates (at
+    /// temperature 1, whatever the draft temperature): the drafter's stated chance for its
+    /// draft, as Basalt's DFlash 2 candidate path reports it (`dense_ops_candidates.cuh`,
+    /// github.com/jesdga95/basalt, MIT). The block window (`--spec-block-window`) reads it.
+    pub confidence: Vec<f32>,
 }
 
 impl Selector {
@@ -210,6 +215,7 @@ impl Selector {
         let mut prev = anchor;
         let mut tokens = Vec::with_capacity(n);
         let mut probs = (temperature > 0.0).then(Vec::new);
+        let mut confidence = Vec::with_capacity(n);
         for p in 0..n {
             // The device's top-k comes in no particular order: best logit first (lower token
             // on a tie), so that ties between scores resolve the same on every backend.
@@ -249,9 +255,20 @@ impl Selector {
                     pick
                 }
             };
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = scores.iter().map(|&s| (s - max).exp()).sum();
+            confidence.push(if sum > 0.0 {
+                (scores[pick] - max).exp() / sum
+            } else {
+                0.0
+            });
             prev = cand[pick];
             tokens.push(prev);
         }
-        Walk { tokens, probs }
+        Walk {
+            tokens,
+            probs,
+            confidence,
+        }
     }
 }

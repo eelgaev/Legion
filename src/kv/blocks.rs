@@ -250,6 +250,13 @@ impl BlockPool {
         }
     }
 
+    /// Whether freeing `b` makes it [`Self::allocatable`] ([`Self::decref`]): a slotted pool's
+    /// block, or one below the fast blocks' end or the slow limit (one past the limit waits for
+    /// the limit to rise).
+    pub fn frees_allocatable(&self, b: BlockId) -> bool {
+        self.slot_blocks > 0 || b.0 < self.fast || b.0 < self.slow_limit
+    }
+
     pub fn ref_count(&self, b: BlockId) -> u32 {
         self.ref_counts[b.0 as usize]
     }

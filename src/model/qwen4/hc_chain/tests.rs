@@ -561,3 +561,263 @@ fn cuda_combine_rms_q8_writes_the_quantize_ops_blocks() {
         assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
     }
 }
+
+/// [`rms_mul_mmq`] on `backend` for `e` columns, 4 streams, `n` tokens: (its xn and MMQ blocks,
+/// [`rms_mul`]'s xn and [`shared_q8::blocks`] of a copy of it), the blocks without the padding.
+/// The first 64 values of gamma are zero, so a group of zeros (amax 0) is in every token.
+fn mmq_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 4] {
+    use crate::model::core::shared_q8;
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[e, 4, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[e * 4]).as_input();
+    let (xn, xq) = rms_mul_mmq(&ctx, x, g, 1e-6);
+    let ours_q = ctx.cont(xq).as_output();
+    let ours = ctx.cont(xn).as_output();
+    let plain = ctx.cont(ctx.reshape_2d(rms_mul(&ctx, x, g, 1e-6), e * 4, n));
+    let theirs_q = shared_q8::blocks(&ctx, plain).as_output();
+    let theirs = plain.as_output();
+    let mut graph = ctx.new_graph(64);
+    for t in [ours_q, ours, theirs_q, theirs] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((e * 4 * n) as usize, 77));
+    let mut gamma = noise((e * 4) as usize, 78);
+    gamma[..64].fill(0.0);
+    g.set_f32(&gamma);
+    backend.compute(&graph).unwrap();
+    let data = (e * 4 / mmq_preq::BLOCK * n) as usize * mmq_preq::BLOCK_BYTES;
+    [
+        ours.bytes(),
+        ours_q.bytes()[..data].to_vec(),
+        theirs.bytes(),
+        theirs_q.bytes()[..data].to_vec(),
+    ]
+}
+
+/// The norm's own MMQ blocks are the shared quantize op's of its output (the CPU reference of
+/// ggml's `quantize_mmq_q8_1`), its F32 values unchanged.
+#[test]
+fn rms_mul_mmq_writes_the_shared_quantize_blocks_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for (e, n) in [(2048, 3), (128, 5)] {
+        let [xn, q, xn2, q2] = mmq_case(&mut cpu, e, n);
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: MMQ blocks");
+    }
+}
+
+/// The same on a GPU against ggml-cuda's own `quantize_mmq_q8_1`, bit for bit, at
+/// Qwen4-35B-A3B's width and prompt-step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rms_mul_mmq_writes_ggmls_mmq_blocks() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (e, n) in [(2048, 256), (2048, 1000), (128, 5)] {
+        let [xn, q, xn2, q2] = mmq_case(&mut gpu, e, n);
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: MMQ blocks");
+    }
+}
+
+#[test]
+fn rms_mul_mmq_needs_rows_of_512() {
+    let ctx = Context::new(16, 16);
+    let g = ctx.new_tensor(types::F32, &[2048 * 4]);
+    let x = ctx.new_tensor(types::F32, &[2048, 4, 300]);
+    assert!(!rms_mul_mmq_fits(x, g, false));
+    assert_eq!(rms_mul_mmq_fits(x, g, true), cfg!(feature = "cuda"));
+    let (g2, x2) = (
+        ctx.new_tensor(types::F32, &[96 * 4]),
+        ctx.new_tensor(types::F32, &[96, 4, 300]),
+    );
+    assert!(!rms_mul_mmq_fits(x2, g2, true));
+}
+
+/// [`rms_mul_mmq_scales`] and [`rms_mul_mmq`] on `backend` for `e` columns, 4 streams, `n`
+/// tokens: (the scales op's blocks, `xn` rebuilt from its scales as the up-mix rebuilds it,
+/// [`rms_mul_mmq`]'s blocks and `xn`), the blocks without the padding. The first 64 values of
+/// gamma are zero, as in [`mmq_case`].
+fn mmq_scales_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 4] {
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[e, 4, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[e * 4]).as_input();
+    let (blocks, scales) = rms_mul_mmq_scales(&ctx, x, g, 1e-6);
+    let (blocks, scales) = (blocks.as_output(), scales.as_output());
+    let (xn, xq) = rms_mul_mmq(&ctx, x, g, 1e-6);
+    let theirs_q = ctx.cont(xq).as_output();
+    let theirs = ctx.cont(xn).as_output();
+    let mut graph = ctx.new_graph(64);
+    for t in [blocks, theirs_q, theirs] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let xs = noise((e * 4 * n) as usize, 77);
+    let mut gamma = noise((e * 4) as usize, 78);
+    gamma[..64].fill(0.0);
+    x.set_f32(&xs);
+    g.set_f32(&gamma);
+    backend.compute(&graph).unwrap();
+    let sc = floats(&scales.bytes());
+    let e = e as usize;
+    let rebuilt: Vec<u8> = (0..xs.len())
+        .flat_map(|j| {
+            let (i, r) = (j % (4 * e), j / e);
+            ((xs[j] * sc[r]) * gamma[i]).to_ne_bytes()
+        })
+        .collect();
+    let data = (e as i64 * 4 / mmq_preq::BLOCK * n) as usize * mmq_preq::BLOCK_BYTES;
+    [
+        blocks.bytes()[..data].to_vec(),
+        rebuilt,
+        theirs_q.bytes()[..data].to_vec(),
+        theirs.bytes(),
+    ]
+}
+
+/// The norm writing scales in place of `xn` writes [`rms_mul_mmq`]'s blocks, and `xn` rebuilt
+/// from its scales as `(x · scale) · gamma` is [`rms_mul_mmq`]'s `xn` bit for bit (#1375).
+#[test]
+fn rms_mul_mmq_scales_rebuild_xn_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for (e, n) in [(2048, 3), (128, 5)] {
+        let [q, xn, q2, xn2] = mmq_scales_case(&mut cpu, e, n);
+        assert_eq!(q, q2, "{e}x{n}: MMQ blocks");
+        assert_eq!(xn, xn2, "{e}x{n}: rebuilt xn");
+    }
+}
+
+/// The same on a GPU, at Qwen4-35B-A3B's width and prompt-step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rms_mul_mmq_scales_rebuild_xn() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (e, n) in [(2048, 256), (2048, 1000), (128, 5)] {
+        let [q, xn, q2, xn2] = mmq_scales_case(&mut gpu, e, n);
+        assert_eq!(q, q2, "{e}x{n}: MMQ blocks");
+        assert_eq!(xn, xn2, "{e}x{n}: rebuilt xn");
+    }
+}
+
+/// The mixer of a Q8_0 prompt step from the same inputs on `backend` (`on_gpu`: the GPU
+/// kernels): with `rebuilt`, [`rms_mul_mmq_scales`] (blocks and scales, no `xn`), the down and
+/// inject matmuls on its blocks and [`super::super::hc_up_mix::up_mix_rebuilt`]; else
+/// [`rms_mul_mmq`] writing `xn`, the same matmuls and [`super::super::hc_up_mix::up_mix`] on
+/// `xn`. Only the inject's and the mix's results are outputs, so ggml's allocator frees and
+/// reuses the blocks, scales and `xn` as in a real graph (#1375). `e` columns, 4 streams, rank
+/// `rank`, `n` tokens: the bytes of the inject and the mixed values.
+fn mmq_scales_chain_case(
+    backend: &mut Backend,
+    on_gpu: bool,
+    rebuilt: bool,
+    e: i64,
+    rank: i64,
+    n: i64,
+) -> [Vec<u8>; 2] {
+    use super::super::hc_up_mix::{up_mix, up_mix_rebuilt};
+    use crate::model::core::mmq_preq::tests::q8_0_matrix;
+    let (hc, n_inj) = (4i64, 32i64);
+    let k = e * hc;
+    let scale = 1.0 / hc as f32;
+    let ctx = Context::new(64, 64);
+    let x = ctx.new_tensor(types::F32, &[e, hc, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[k]).as_input();
+    let down = ctx.new_tensor(types::Q8_0, &[k, rank]).as_input();
+    let inject = ctx.new_tensor(types::Q8_0, &[k, n_inj]).as_input();
+    let up = ctx.new_tensor(types::Q8_0, &[rank, k]).as_input();
+    let (inj, mixed) = if rebuilt {
+        let (blocks, scales) = rms_mul_mmq_scales(&ctx, x, g, 1e-6);
+        let lo = mmq_preq::mul_mat_cols(&ctx, down, blocks, n);
+        let inj = mmq_preq::mul_mat_cols(&ctx, inject, blocks, n);
+        let lo = lo_act(&ctx, lo, scale, on_gpu);
+        (inj, up_mix_rebuilt(&ctx, up, lo, x, scales, g, hc, scale))
+    } else {
+        let (xn, blocks) = rms_mul_mmq(&ctx, x, g, 1e-6);
+        let lo = mmq_preq::mul_mat(&ctx, down, blocks, xn);
+        let inj = mmq_preq::mul_mat(&ctx, inject, blocks, xn);
+        let lo = lo_act(&ctx, lo, scale, on_gpu);
+        (inj, up_mix(&ctx, up, lo, xn, hc, scale))
+    };
+    let outs = [inj, mixed].map(|t| ctx.cont(t).as_output());
+    let mut graph = ctx.new_graph(64);
+    for t in outs {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((k * n) as usize, 77));
+    let mut gamma = noise(k as usize, 78);
+    gamma[..64].fill(0.0);
+    g.set_f32(&gamma);
+    down.set_bytes(&q8_0_matrix(k as usize, rank as usize, 79));
+    inject.set_bytes(&q8_0_matrix(k as usize, n_inj as usize, 80));
+    up.set_bytes(&q8_0_matrix(rank as usize, k as usize, 81));
+    backend.compute(&graph).unwrap();
+    outs.map(|t| t.bytes())
+}
+
+/// The chain on the norm's scales (only its final results kept) gives the bytes of the chain on
+/// the written `xn` (#1375), on the CPU (the references).
+#[test]
+fn mmq_scales_chain_is_the_xn_chain_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for n in [3, 9] {
+        let ours = mmq_scales_chain_case(&mut cpu, false, true, 128, 64, n);
+        let xn = mmq_scales_chain_case(&mut cpu, false, false, 128, 64, n);
+        assert!(floats(&ours[1]).iter().any(|v| *v != 0.0), "nothing mixed");
+        assert!(ours == xn, "{n} tokens: the scales chain moved");
+    }
+}
+
+/// The same on a GPU, at Qwen4-35B-A3B's width and prompt-step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_mmq_scales_chain_is_the_xn_chain() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for n in [256, 1000] {
+        let ours = mmq_scales_chain_case(&mut gpu, true, true, 2048, 320, n);
+        let xn = mmq_scales_chain_case(&mut gpu, true, false, 2048, 320, n);
+        for (i, what) in ["inject", "mixed"].iter().enumerate() {
+            let diff = floats(&ours[i])
+                .iter()
+                .zip(floats(&xn[i]))
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(diff, 0, "{n} tokens: {diff} {what} values moved");
+        }
+    }
+}
+
+#[test]
+fn rms_mul_mmq_scales_needs_contiguous_streams() {
+    let ctx = Context::new(16, 16);
+    let g = ctx.new_tensor(types::F32, &[2048 * 4]);
+    let x = ctx.new_tensor(types::F32, &[2048, 4, 300]);
+    assert_eq!(rms_mul_mmq_scales_fits(x, g, true), cfg!(feature = "cuda"));
+    let wide = ctx.new_tensor(types::F32, &[4096, 4, 300]);
+    let view = ctx.view_3d(wide, [2048, 4, 300], [4096 * 4, 4096 * 16], 0);
+    assert!(!rms_mul_mmq_scales_fits(view, g, true));
+}

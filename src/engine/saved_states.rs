@@ -111,6 +111,11 @@ impl SavedStates {
         self.slots[slot].take().and_then(|s| s.tail)
     }
 
+    /// The tail blocks the entries hold ([`Saved::tail`]): what [`Self::drop_tails`] gives back.
+    pub fn tails(&self) -> impl Iterator<Item = BlockId> + '_ {
+        self.slots.iter().flatten().filter_map(|s| s.tail)
+    }
+
     /// Drops every entry holding a tail block, returning the blocks (the caller gives their
     /// references back): the KV cache needs them.
     pub fn drop_tails(&mut self) -> Vec<BlockId> {

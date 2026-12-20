@@ -235,6 +235,7 @@ impl Default for SpecConfig {
             pad_longest: false,
             chain_stop: false,
             fast_climb: false,
+            block_window: false,
             max_rows: 0,
             p_floor: 0.5,
             draft: None,

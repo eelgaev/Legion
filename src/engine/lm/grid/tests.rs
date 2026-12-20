@@ -335,6 +335,35 @@ fn resident_rows_drop_the_first_cell_on_the_same_cuts() {
 }
 
 #[test]
+fn resident_rows_beside_decoding_rows_keep_the_shared_step() {
+    use super::{first_cell_kept, shared_step_cap};
+    let cell = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    // The worker's two caps: the first-cell cap drops with resident rows, the shared step's
+    // limit stays one cell (`prompt_shared_cell`).
+    let shared = cell;
+    let decoding = 8;
+    for resident in [false, true] {
+        let first = first_cell_kept(cell, resident);
+        // A long prompt beside 8 decoding rows (`plan_step`): the step and the chunk one cell,
+        // the prompt the cell less the decoding rows, first chunk or not.
+        let max_batch = shared_step_cap(BIG_STEP, shared, true);
+        let chunk = shared_step_cap(BIG_STEP, shared, true);
+        let budget = max_batch - decoding;
+        for stepped in [false, true] {
+            assert_eq!(first_take(chunk.min(budget), first, stepped), 4_088);
+        }
+    }
+    // The same prompt alone: resident rows take the whole step from its first chunk.
+    let first = first_cell_kept(cell, true);
+    let take = first_take(shared_step_cap(BIG_STEP, shared, false), first, false);
+    assert_eq!(take, BIG_STEP);
+    assert_eq!(
+        first_take(shared_step_cap(BIG_STEP, shared, false), cell, false),
+        cell
+    );
+}
+
+#[test]
 fn next_chunk_reads_ahead_a_whole_step_after_the_first_cell() {
     assert_eq!(next_chunk_len(4096, BIG_STEP, 4096), BIG_STEP);
     assert_eq!(next_chunk_len(BIG_STEP, BIG_STEP, 4096), BIG_STEP);

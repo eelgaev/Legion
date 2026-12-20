@@ -32,7 +32,7 @@ async fn take(state: &AppState) -> Snapshot {
     // Starting NVML can take a moment: off the async threads.
     tokio::task::spawn_blocking(move || {
         let hw = hub.attach();
-        hub.snapshot(&engine.stats(), hw, Instant::now())
+        hub.snapshot(&engine.stats(), &engine.slot_groups(), hw, Instant::now())
     })
     .await
     .unwrap_or_default()

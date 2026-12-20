@@ -439,3 +439,39 @@ fn gpu_sms_split_keeps_gb10_apart_from_volta() {
     assert_eq!(gpu_sms_split(Some((8, 9)), 128), (0, 0));
     assert_eq!(gpu_sms_split(None, 80), (0, 0));
 }
+
+#[test]
+fn wide_groups_fit_their_bytes() {
+    // 144 bytes per 128 values per column, 128 columns a tile.
+    assert_eq!(group_tiles(2048), 35);
+    assert_eq!(group_tiles(4096), 17);
+    assert_eq!(group_tiles(512), 142);
+    for k in [256, 512, 2048, 4096, 8192, 10240, 1 << 20] {
+        let g = group_tiles(k);
+        assert!(g >= 1);
+        let tile = k_padded(k) / 128 * 128 * 144;
+        assert!(g == 1 || g * tile <= GROUP_BYTES, "k {k}");
+        assert!((g + 1) * tile > GROUP_BYTES, "k {k}");
+    }
+}
+
+#[test]
+fn wide_plan_takes_whole_tile_grids_past_one_group() {
+    // Qwen4-35B-A3B's 2048-row output projections (4096 values) at a 4,096-token step: 32
+    // column tiles, 512 tiles on 48 SMs fill their waves to 97% (a CTA per tile).
+    let (p, g) = wide_plan(2048, 4096, 4096, 48).expect("taken");
+    assert_eq!((p.j, p.ntx, p.nty, p.ctas, g), (128, 32, 16, 512, 17));
+    assert!(!p.split());
+    // One group's worth of column tiles: ggml's order already.
+    assert_eq!(wide_plan(8192, 2048, 4096, 48), None);
+    assert!(wide_plan(8192, 2048, 12280, 48).is_some());
+    // Verify-sized steps stay on the small op or ggml.
+    assert_eq!(wide_plan(2048, 4096, 255, 48), None);
+    // Split tiles (3 row tiles x 36 column tiles on 48 SMs: 75% of 3 waves): ggml's grid only.
+    assert!(plan(384, 4096, 4500, 48).split());
+    assert_eq!(wide_plan(384, 4096, 4500, 48), None);
+    // Rows not a multiple of 128 take the fallback kernel where the tiles are whole.
+    let (p, _) = wide_plan(260, 2048, 9216, 48).expect("taken");
+    assert!(p.fallback && !p.split());
+    assert_eq!(wide_plan(0, 4096, 9000, 48), None);
+}
