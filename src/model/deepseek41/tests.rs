@@ -717,3 +717,178 @@ fn cuda_tiny_matches_the_cpu() {
         "token by token on the GPU, {until} queries: {d} > {tol}"
     );
 }
+
+/// One step's groups of a sequence in slot 0 of `exec` (blocks 0..16), `logits` rows.
+fn one_seq_step(
+    exec: &mut crate::model::core::Executor,
+    tokens: &[u32],
+    n_past: usize,
+    logits: crate::model::core::Logits,
+    verify: bool,
+) -> crate::model::core::StepOutput {
+    use crate::model::core::{Group, SeqInput};
+    let blocks: Vec<u32> = (0..16).collect();
+    exec.step(&[Group {
+        slot: 0,
+        verify,
+        seqs: vec![SeqInput {
+            tokens,
+            n_past,
+            blocks: &blocks,
+            ring: 0,
+            logits,
+            media: None,
+        }],
+    }])
+    .unwrap()
+}
+
+/// The tiny model in an executor of 16 blocks and 2 slots, the paged ops.
+fn tiny_exec(g: &GgufFile) -> crate::model::core::Executor {
+    use crate::model::core::{Attention, Executor};
+    let b = backend();
+    let m = Model::load(g, |_| b.buffer_type()).unwrap();
+    let n_layer = m.hp.n_layer;
+    let mut exec =
+        Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 16, 2, 0, None, Default::default())
+            .unwrap();
+    exec.set_attention(Attention::Paged);
+    exec
+}
+
+/// A DFlash / DSpark drafter's taps (#1408): a captured layer's rows are the mean of that
+/// layer's output streams (`l_out`), not normed, every row of a prompt chunk and of a decode
+/// step; the logits are those of a step without captures.
+#[test]
+fn tiny_captures_are_the_layer_outputs_stream_means() {
+    use crate::model::core::Logits;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_gguf(&dir, tiny::Tables::Inline);
+    let p = prompt();
+    let layers = [1usize, 3, 4];
+    let mut b = backend();
+    let (_, trace) = Model::load(&g, |_| b.buffer_type())
+        .unwrap()
+        .prompt_trace(&mut b, &p)
+        .unwrap();
+    let (e, hc, n) = (tiny::E as usize, tiny::HC as usize, p.len());
+    let mean = |il: usize| -> Vec<f32> {
+        let t = trace
+            .iter()
+            .find(|t| t.name == format!("l_out-{il}"))
+            .expect("an l_out tap");
+        assert_eq!(t.ne[..3], [e as i64, hc as i64, n as i64]);
+        (0..n * e)
+            .map(|i| {
+                let (tok, c) = (i / e, i % e);
+                (0..hc).map(|s| t.data[(tok * hc + s) * e + c]).sum::<f32>() / hc as f32
+            })
+            .collect()
+    };
+
+    let mut plain = tiny_exec(&g);
+    let base = one_seq_step(&mut plain, &p, 0, Logits::All, false);
+    let mut exec = tiny_exec(&g);
+    exec.capture_hidden(layers.to_vec());
+    let out = one_seq_step(&mut exec, &p, 0, Logits::All, false);
+    assert_eq!(out.hidden.len(), layers.len());
+    for (h, &il) in out.hidden.iter().zip(&layers) {
+        let want = mean(il);
+        let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!(scale > 0.1, "layer {il}: a real output ({scale})");
+        let d = max_diff(h, &want);
+        assert!(d <= 1e-5 * scale, "layer {il}: {d} of {scale}");
+    }
+    assert_eq!(out.rows, base.rows, "captures change the logits");
+
+    // A decode step's rows: one each, the stream mean of a step without captures' trace.
+    let next = out.argmax[n - 1];
+    let step = one_seq_step(&mut exec, &[next], n, Logits::Greedy, false);
+    assert!(step.hidden.iter().all(|h| h.len() == e));
+    let mut longer = p.clone();
+    longer.push(next);
+    let (_, trace) = Model::load(&g, |_| b.buffer_type())
+        .unwrap()
+        .prompt_trace(&mut b, &longer)
+        .unwrap();
+    for (h, &il) in step.hidden.iter().zip(&layers) {
+        let t = trace
+            .iter()
+            .find(|t| t.name == format!("l_out-{il}"))
+            .unwrap();
+        let last: Vec<f32> = (0..e)
+            .map(|c| (0..hc).map(|s| t.data[(n * hc + s) * e + c]).sum::<f32>() / hc as f32)
+            .collect();
+        let scale = last.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let d = max_diff(h, &last);
+        assert!(d <= 2e-4 * scale, "decode step, layer {il}: {d} of {scale}");
+    }
+}
+
+/// Verify steps roll back (#1408): a sequence decoded through verify steps whose drafts are
+/// partly rejected gives the logits and tokens of plain one-token decoding. The window,
+/// compressed and index caches are per position (rejected cells are written again before any
+/// query reads them), and the Engram token history only takes in the accepted tokens
+/// ([`Executor::commit`]).
+#[test]
+fn tiny_verify_steps_roll_back_rejected_drafts() {
+    use crate::model::core::Logits;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_gguf(&dir, tiny::Tables::Inline);
+    let p = prompt();
+    let n_new = 24;
+    let nv = tiny::n_vocab() as usize;
+
+    // Plain decoding: the reference tokens and each one's logits row.
+    let mut plain = tiny_exec(&g);
+    let out = one_seq_step(&mut plain, &p, 0, Logits::Last, false);
+    let mut toks = p.clone();
+    let mut rows: Vec<Vec<f32>> = Vec::new();
+    let mut next = out.argmax[0];
+    for _ in 0..n_new {
+        toks.push(next);
+        let o = one_seq_step(&mut plain, &[next], toks.len() - 1, Logits::All, false);
+        rows.push(o.rows[0].clone());
+        next = o.argmax[0];
+    }
+    toks.push(next);
+    let scale = rows.iter().flatten().fold(0f32, |a, v| a.max(v.abs()));
+
+    // Verify steps of [last, 3 drafts]: drafts right up to a point, then wrong tokens, so
+    // every step rejects some (and one accepts all).
+    let mut exec = tiny_exec(&g);
+    exec.enable_spec(4).unwrap();
+    let out = one_seq_step(&mut exec, &p, 0, Logits::Last, false);
+    assert_eq!(out.argmax[0], toks[p.len()]);
+    let mut at = p.len();
+    let mut round = 0usize;
+    while at < p.len() + n_new - 4 {
+        let right = round % 4;
+        let mut feed = vec![toks[at]];
+        for j in 0..3 {
+            let t = toks[at + 1 + j];
+            feed.push(if j < right {
+                t
+            } else {
+                (t + 1 + j as u32) % nv as u32
+            });
+        }
+        let o = one_seq_step(&mut exec, &feed, at, Logits::All, true);
+        // Row j of the step is the logits after feed[..=j]; accepted while the drafts match.
+        let mut keep = 1;
+        while keep < feed.len() && feed[keep] == o.argmax[keep - 1] {
+            keep += 1;
+        }
+        assert_eq!(keep, 1 + right.min(3), "round {round}: accepted drafts");
+        for j in 0..keep {
+            let d = max_diff(&o.rows[j], &rows[at - p.len() + j]);
+            assert!(d <= 2e-4 * scale, "round {round}, row {j}: {d} of {scale}");
+            assert_eq!(o.argmax[j], toks[at + 1 + j], "round {round}, row {j}");
+        }
+        exec.commit(&[(0, keep)]).unwrap();
+        exec.wait_commit();
+        at += keep;
+        round += 1;
+    }
+    assert!(round >= 6, "{round} rounds");
+}

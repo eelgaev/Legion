@@ -708,6 +708,19 @@ pub(crate) fn default_max_batch(
 /// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
 pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
 
+/// `--spec-max-batch` where it is not given for a DeepSeek-V4.1-Flash target's DSpark drafter
+/// (`dspark`, #1408): [`DS41_DSPARK_MAX_BATCH`], drafts only while one sequence decodes. A
+/// verify step of 2+ sequences leaves the experts' matvec range (8 rows): on two GB10s under
+/// tensor parallelism 4 users decoded 23.9 tok/s drafting and 55.6 without, 1 user 24.2
+/// drafting and 22.5 without. `--spec-fixed` (and `--deterministic`) still draft at every
+/// batch size, as the gate leaves fixed depths.
+pub(crate) fn default_dspark_max_batch(arch: &str, dspark: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark).then_some(DS41_DSPARK_MAX_BATCH)
+}
+
+/// [`default_dspark_max_batch`]'s gate.
+pub(crate) const DS41_DSPARK_MAX_BATCH: usize = 2;
+
 /// `--spec-gated-depth` where it is not given, if the model has a default of its own (#1377):
 /// where [`default_max_batch`] has one (a Muse Glimmer target's DFlash drafter in one pass, not
 /// at a fixed depth, on one integrated GPU). Two drafts per sequence still pay at 12 and 16
@@ -6218,12 +6231,18 @@ impl LmEngine {
                 cfg.spec.fixed,
                 integrated && one_gpu,
             )
+            .or_else(|| {
+                default_dspark_max_batch(
+                    hp.arch.name(),
+                    cfg.spec.kind == crate::spec::SpecKind::Dspark,
+                )
+            })
         {
             cfg.spec.max_batch = n;
             tracing::info!(
                 max_batch = n,
-                "the model's --spec-max-batch default on this integrated GPU: DFlash drafts \
-                 below this many decoding sequences (--spec-max-batch N sets it)"
+                "the model's --spec-max-batch default: its drafter drafts below this many \
+                 decoding sequences (--spec-max-batch N sets it)"
             );
         }
         // `--spec-gated-depth` not given: the model's default where it has one (#1377).

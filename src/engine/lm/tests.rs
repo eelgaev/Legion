@@ -68,6 +68,17 @@ fn block_drafters_draft_ungated_on_one_integrated_gpu() {
 }
 
 #[test]
+fn ds41_dspark_drafts_only_for_one_decoding_sequence() {
+    let ds41 = crate::model::deepseek41::ARCH;
+    assert_eq!(default_dspark_max_batch(ds41, true), Some(2));
+    // Another drafter, another target: the general gate.
+    assert_eq!(default_dspark_max_batch(ds41, false), None);
+    assert_eq!(default_dspark_max_batch("qwen4exp", true), None);
+    // Muse's default is not this one's.
+    assert_eq!(default_max_batch(ds41, true, true, false, true), None);
+}
+
+#[test]
 fn muse_dflash_has_its_own_max_batch_default() {
     let muse = crate::model::muse::ARCH;
     assert_eq!(

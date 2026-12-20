@@ -62,6 +62,11 @@ pub type DsparkOptions = DflashOptions;
 /// `--spec dspark`: makes the engine's drafter from `--spec-draft`.
 pub fn factory(opts: DsparkOptions) -> ModelDrafterFactory {
     Arc::new(move |info: &TargetInfo| {
+        // A DeepSeek-V4.1 drafter (blocks of the target's kind, #1408): a network of its own.
+        if crate::spec::dspark_ds41::is_ds41(info.draft.as_deref()) {
+            return crate::spec::dspark_ds41::Ds41Dspark::load(info, opts.temperature)
+                .map(|d| Box::new(d) as Box<dyn ModelDrafter>);
+        }
         DsparkDrafter::load(info, opts.clone()).map(|d| Box::new(d) as Box<dyn ModelDrafter>)
     })
 }

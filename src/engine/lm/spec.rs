@@ -98,6 +98,14 @@ impl Drafting {
                 target, opts,
             )?)));
         }
+        // A DeepSeek-V4.1 DSpark drafter (#1408): a network of its own.
+        if cfg.kind == SpecKind::Dspark
+            && crate::spec::dspark_ds41::is_ds41(target.draft.as_deref())
+        {
+            return Ok(Drafting::Model(Box::new(
+                crate::spec::dspark_ds41::Ds41Dspark::load(target, cfg.draft_temperature)?,
+            )));
+        }
         if cfg.kind == SpecKind::Dspark {
             let mut opts = DsparkOptions {
                 temperature: cfg.draft_temperature,

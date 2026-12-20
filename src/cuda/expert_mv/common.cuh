@@ -6,7 +6,8 @@
 //   quantize_x, and the per-type entry points' declarations (launch_type).
 // - kernels.cuh: the kernel templates and the per-type launch code (launch_any).
 // - q4_k.cu, q5_k.cu, q5_1.cu, q6_k.cu, q8_0.cu, k_low.cu (Q2_K, Q3_K), iq2.cu (IQ2_XXS, IQ2_S),
-//   iq3.cu (IQ3_XXS, IQ3_S, IQ4_XS), iq_low.cu (IQ1_S, IQ2_XS: DeepSeek-V4.1-Flash's):
+//   iq3.cu (IQ3_XXS, IQ3_S, IQ4_XS), iq_low.cu (IQ1_S, IQ2_XS: DeepSeek-V4.1-Flash's), mxfp4.cu
+//   (MXFP4: DeepSeek-V4.1-Flash's DSpark drafter's):
 //   launch_type<type> for their types, the kernels compiled there.
 // - dispatch.cu: the extern "C" entry points (quantize_x's launch, the switch over the type)
 //   and stage_copy.
@@ -190,7 +191,7 @@ struct legion_expert_stage {
 
 // `type`: ggml_type of the weights, Q4_K, Q5_K, Q5_1, Q6_K or Q8_0, or (GLM-5.3-Flash's Maya
 // quants, the per-user dot products only) Q2_K, Q3_K, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, and
-// (DeepSeek-V4.1-Flash's) IQ1_S, IQ2_XS. Runs quantize_x, then the expert kernels
+// (DeepSeek-V4.1-Flash's) IQ1_S, IQ2_XS, MXFP4. Runs quantize_x, then the expert kernels
 // (`steps`), for the pairs of `part`.
 // `smem`: expert_mv_tile's dynamic shared memory (rows_per_cta * w_nb1, twice with w2). Returns a
 // cudaError_t.
@@ -259,6 +260,8 @@ __device__ __forceinline__ float vec_dot(const void * vbq, const block_q8_1 * bq
         return vec_dot_iq1_s_q8_1(vbq, bq8_1, kbx, iqs);
     } else if constexpr (type == GGML_TYPE_IQ2_XS) {
         return vec_dot_iq2_xs_q8_1(vbq, bq8_1, kbx, iqs);
+    } else if constexpr (type == GGML_TYPE_MXFP4) {
+        return vec_dot_mxfp4_q8_1(vbq, bq8_1, kbx, iqs);
     } else {
         return vec_dot_q8_0_q8_1(vbq, bq8_1, kbx, iqs);
     }
@@ -583,12 +586,14 @@ __host__ __device__ constexpr int vdr() {
            type == GGML_TYPE_IQ4_XS ? VDR_IQ4_XS_Q8_1_MMVQ :
            type == GGML_TYPE_IQ1_S ? VDR_IQ1_S_Q8_1_MMVQ :
            type == GGML_TYPE_IQ2_XS ? VDR_IQ2_XS_Q8_1_MMVQ :
+           type == GGML_TYPE_MXFP4 ? VDR_MXFP4_Q8_1_MMVQ :
                                     VDR_Q8_0_Q8_1_MMVQ;
 }
 
 // Types with a `Unit` (the decoded-once dot products, DOTS 1 and 2). The others (GLM-5.3-Flash's
 // Maya quants: Q2_K, Q3_K and the IQ types, #559; DeepSeek-V4.1-Flash's IQ1_S and IQ2_XS, #1408)
-// always take the per-user vec_dot (DOTS 0), whose loads are at most 2-byte (get_int_b2) for the
+// and MXFP4 (its DSpark drafter's experts, byte loads: 17-byte blocks) always take the per-user
+// vec_dot (DOTS 0), whose loads are at most 2-byte (get_int_b2) for the
 // IQ types: their rows may be only 2-byte aligned (an IQ2_XS row of 2304 values is 666 bytes).
 template <ggml_type type>
 __host__ __device__ constexpr bool has_unit() {
@@ -1116,5 +1121,6 @@ template <> int launch_type<GGML_TYPE_IQ3_S>(const legion_expert_mv & p, int sme
 template <> int launch_type<GGML_TYPE_IQ4_XS>(const legion_expert_mv & p, int smem, cudaStream_t stream);
 template <> int launch_type<GGML_TYPE_IQ1_S>(const legion_expert_mv & p, int smem, cudaStream_t stream);
 template <> int launch_type<GGML_TYPE_IQ2_XS>(const legion_expert_mv & p, int smem, cudaStream_t stream);
+template <> int launch_type<GGML_TYPE_MXFP4>(const legion_expert_mv & p, int smem, cudaStream_t stream);
 
 }  // namespace legion_emv

@@ -114,6 +114,7 @@ extern "C" int legion_expert_mv_launch(int type, const legion_expert_mv * p, int
         case GGML_TYPE_IQ4_XS: return launch_steps<GGML_TYPE_IQ4_XS>(*p, smem, s);
         case GGML_TYPE_IQ1_S: return launch_steps<GGML_TYPE_IQ1_S>(*p, smem, s);
         case GGML_TYPE_IQ2_XS: return launch_steps<GGML_TYPE_IQ2_XS>(*p, smem, s);
+        case GGML_TYPE_MXFP4: return launch_steps<GGML_TYPE_MXFP4>(*p, smem, s);
         default: return cudaErrorInvalidValue;
     }
 }

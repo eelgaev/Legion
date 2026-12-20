@@ -707,12 +707,7 @@ impl Arch for Ds41Params {
         capture: &[usize],
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
-        if !capture.is_empty() {
-            return Err(ModelError::Unsupported(format!(
-                "hidden-state captures {capture:?} of DeepSeek-V4.1-Flash"
-            )));
-        }
-        Ok((m.ds41_layers(pass, x, layers)?, Vec::new()))
+        m.ds41_layers(pass, x, layers, capture)
     }
 
     /// The last layer ends in the collapsed streams, normed, at the output rows.
@@ -730,8 +725,10 @@ impl Arch for Ds41Params {
         Ok(Some((logits, glm_ops::argmax(ctx, logits))))
     }
 
+    /// A DSpark drafter of its own kind reads the stream means of its target layers
+    /// ([`crate::spec::dspark_ds41`], #1408).
     fn external_drafters(&self) -> bool {
-        false
+        true
     }
 
     /// The head's [`glm_ops::argmax`] takes the first of the largest (#695).
@@ -976,12 +973,17 @@ impl Model {
     }
 
     /// The layers over the streams `x` (`[n_embd · hc, n]`); ends in the head's input.
+    /// Also returns the mean of the output streams of each layer in `capture`, every row
+    /// ([`glm_ops::stream_mean`], not normed: llama.cpp's `build_hc_mean` of the next layer's
+    /// input, a DFlash drafter's taps), the way GLM-5.3-Flash gives them (#1382).
+    #[allow(clippy::type_complexity)]
     fn ds41_layers<'a>(
         &'a self,
         pass: &Pass<'a>,
         x: Tensor<'a>,
         layers: Range<usize>,
-    ) -> Result<Tensor<'a>, ModelError> {
+        capture: &[usize],
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let p = self.ds41();
         let hp = &self.hp;
@@ -1005,6 +1007,7 @@ impl Model {
         let mut res = ctx.reshape_3d(x, hp.n_embd, p.hc, pass.n);
         // The first attention reads stream 0 alone.
         let mut mix: Option<Tensor<'a>> = None;
+        let mut taps = Vec::with_capacity(capture.len());
         for il in layers {
             if let Some(li) = p
                 .engram
@@ -1044,12 +1047,15 @@ impl Model {
                 res = glm_ops::hc_post(ctx, moe, Some(sh), res, &fm);
             }
             tap.tap("l_out", il, res);
+            if capture.contains(&il) {
+                taps.push((il, glm_ops::stream_mean(ctx, res)));
+            }
             mix = Some(fm.pre);
         }
         let x = ops::collapse(ctx, res, mix, pass.out_rows);
         let x = glm_ops::rms_norm(ctx, x, Some(self.w("output_norm.weight")?), hp.rms_eps);
         tap.tap("result_norm", 0, x);
-        Ok(x)
+        Ok((x, taps))
     }
 
     /// Engram `li` (layer `il`) over the streams `res`.

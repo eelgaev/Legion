@@ -85,6 +85,7 @@ pub mod dflash;
 pub mod draft;
 pub mod draft_vocab;
 pub mod dspark;
+pub mod dspark_ds41;
 pub mod eagle3;
 pub mod mtp_ngram;
 pub mod ngram;

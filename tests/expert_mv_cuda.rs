@@ -325,6 +325,21 @@ const CASES: &[Case] = &[
         rows: 5120,
         shared_x: false,
     },
+    // Its DSpark drafter's MXFP4 experts: 17-byte blocks, rows of 2720 and 1224 bytes.
+    Case {
+        name: "gate/up MXFP4",
+        ty: types::MXFP4,
+        k: 5120,
+        rows: 2304,
+        shared_x: true,
+    },
+    Case {
+        name: "down MXFP4",
+        ty: types::MXFP4,
+        k: 2304,
+        rows: 5120,
+        shared_x: false,
+    },
 ];
 
 /// Where the experts live: VRAM, pinned host memory (as #37's host arena: read in place at the

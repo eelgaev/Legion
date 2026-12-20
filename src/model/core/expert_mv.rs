@@ -193,9 +193,10 @@ pub fn maya_type(ty: ffi::ggml_type) -> bool {
 
 /// DeepSeek-V4.1-Flash's expert quants (#1408): [`maya_type`]s, and IQ1_S and IQ2_XS (the
 /// unsloth UD-IQ2_XXS GGUFs' gate/up and down of some layers), with ggml's per-user dot
-/// products. Only DeepSeek's graphs ([`fits_ds41_up_to`]) route the last two here.
+/// products, and MXFP4 (the DSpark drafter's experts, #1408). Only DeepSeek's graphs
+/// ([`fits_ds41_up_to`]) route these three here.
 pub fn ds41_type(ty: ffi::ggml_type) -> bool {
-    maya_type(ty) || matches!(ty, types::IQ1_S | types::IQ2_XS)
+    maya_type(ty) || matches!(ty, types::IQ1_S | types::IQ2_XS | types::MXFP4)
 }
 
 /// The types whose dot products read a row's bytes 2 at a time at most (ggml's `get_int_b2`
