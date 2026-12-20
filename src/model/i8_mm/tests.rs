@@ -243,6 +243,10 @@ fn cuda_matches_the_cpu() {
         (2048, 4096, 4),
         (4096, 2048, 3),
         (2048, 8192, 8),
+        // k not a whole number of 512-code chunks, rows that leave a CTA's warps idle (#1394)
+        (640, 17, 3),
+        (640, 17, 5),
+        (640, 17, 7),
         (2048, 512, 9),
         (2048, 384, 33),
         (4096, 256, 64),
