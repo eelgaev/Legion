@@ -45,6 +45,7 @@ let refused = null; // the AdminError that stopped the streams
 let level = 3;
 let search = "";
 let logsDirty = true;
+let logsRedraw = true; // a rebuilt panel or a filter change: draw even while paused
 let frame = 0;
 
 // ---------- DOM helpers ----------
@@ -221,7 +222,7 @@ function build() {
       helpCard(),
     ),
   );
-  logsDirty = true;
+  logsDirty = logsRedraw = true;
   schedule();
 }
 
@@ -297,7 +298,7 @@ function render() {
   drawGpus(s);
   drawMemory();
   drawLinks();
-  if (logsDirty && !paused) drawLogs(); // lines keep arriving; Resume draws them
+  if (logsDirty && (!paused || logsRedraw)) drawLogs(); // paused: new lines wait for Resume
 }
 
 function drawHead(s) {
@@ -797,7 +798,7 @@ function logsCard() {
           onclick: (e) => {
             level = i + 1;
             e.currentTarget.parentElement.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.level) === level)));
-            logsDirty = true;
+            logsDirty = logsRedraw = true;
             schedule();
           },
         },
@@ -805,7 +806,7 @@ function logsCard() {
       ),
     ),
   );
-  const input = h("input", { type: "search", placeholder: "Search logs", "aria-label": "Search logs", oninput: (e) => ((search = e.target.value), (logsDirty = true), schedule()) });
+  const input = h("input", { type: "search", placeholder: "Search logs", "aria-label": "Search logs", oninput: (e) => ((search = e.target.value), (logsDirty = logsRedraw = true), schedule()) });
   input.value = search;
   const followBtn = h(
     "button",
@@ -817,7 +818,7 @@ function logsCard() {
       onclick: (e) => {
         follow_ = !follow_;
         e.currentTarget.setAttribute("aria-pressed", String(follow_));
-        logsDirty = true;
+        logsDirty = logsRedraw = true;
         schedule();
       },
     },
@@ -835,7 +836,7 @@ function logsCard() {
 const clock = (t) => new Date(t).toLocaleTimeString([], { hour12: false });
 
 function drawLogs() {
-  logsDirty = false;
+  logsDirty = logsRedraw = false;
   const list = slot("logs");
   if (!list) return;
   const lines = dash.visibleLogs(level, search);
