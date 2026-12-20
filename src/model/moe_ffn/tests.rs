@@ -55,6 +55,7 @@ fn random_blocks(ty: ffi::ggml_type, n: usize, seed: u64) -> Option<Vec<u8>> {
         types::IQ2_S => (256, 82),
         types::IQ2_XS => (256, 74),
         types::IQ1_M => (256, 56),
+        types::IQ1_S => (256, 50),
         types::Q2_0 => (64, 18),
         // Project Maya's GLM-5.3-Flash formats (#559).
         types::IQ3_XXS => (256, 98),
@@ -356,6 +357,20 @@ fn cases() -> Vec<Case> {
             n_tok: 5,
             ..base
         },
+        // The unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS's IQ1_S gate/up (#1408).
+        Case {
+            gu: types::IQ1_S,
+            down: types::IQ2_S,
+            n_ff: 256,
+            ..base
+        },
+        Case {
+            gu: types::IQ1_S,
+            down: types::IQ3_XXS,
+            n_ff: 256,
+            n_tok: 5,
+            ..base
+        },
     ]
 }
 
@@ -371,9 +386,14 @@ fn cpu_matches_oracle_and_graph_path() {
         let r = rel(&op, &want);
         assert!(r < 1e-5, "{label}: op vs oracle {r:e}");
         // ggml's CPU path quantizes the activations (Q8_K / Q8_0): a wiring check only.
-        // Random Q2_K blocks' mins cancel much of each sum: a looser bound there.
+        // Random Q2_K blocks' mins cancel much of each sum, and random IQ1_S blocks' 1.5-bit
+        // codes (Q8_K activations round as much as they): a looser bound there.
         let g = rel(&graph, &want);
-        let tol = if c.gu == types::Q2_K { 5e-2 } else { 2e-2 };
+        let tol = if matches!(c.gu, types::Q2_K | types::IQ1_S) {
+            5e-2
+        } else {
+            2e-2
+        };
         assert!(g < tol, "{label}: graph path vs oracle {g:e}");
     }
 }
@@ -1243,6 +1263,7 @@ fn maya_types_are_glm_only() {
         // Not a Maya quant: DeepSeek-V4.1-Flash's (#584), also through supported_glm only.
         (types::IQ2_XS, types::IQ2_XXS),
         (types::IQ1_M, types::IQ2_XS),
+        (types::IQ1_S, types::IQ2_S),
     ] {
         assert_eq!(check(gu, down), (false, true), "{gu}/{down}");
     }

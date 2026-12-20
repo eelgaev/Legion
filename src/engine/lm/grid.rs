@@ -77,7 +77,11 @@ pub(crate) fn first_take(take: usize, first_cell: usize, stepped: bool) -> usize
 /// in RAM, `--ngram-ram all`). The cap is there for rows read from the SSD, which the first
 /// step's fill waits for; resident rows are gathered while the step before computes, so a
 /// prompt's first chunk takes a whole step: an 8,253-token prompt runs as 8,192 + 61 instead
-/// of 4,096 + 4,096 + 61 (#1375). The cuts stay on the grid, so the bits are the same.
+/// of 4,096 + 4,096 + 61 (#1375). The cuts stay on the grid, so the bits are the same. Only
+/// the first-cell cap: steps shared with decoding rows or other prompts keep their one-cell
+/// limit ([`shared_step_cap`] with the grid cell itself, [`LmConfig::prompt_shared_cell`]).
+///
+/// [`LmConfig::prompt_shared_cell`]: crate::engine::lm::LmConfig::prompt_shared_cell
 pub(crate) fn first_cell_kept(first_cell: usize, rows_resident: bool) -> usize {
     if rows_resident { 0 } else { first_cell }
 }

@@ -188,11 +188,12 @@ pub fn linear_io<'a>(
         );
     }
     let n = if h == 1 { ne[1] } else { ne[2] };
-    let gb10 = gb10_kernels(
-        GB10_LINEAR.load(Ordering::Relaxed),
+    let gemv = gemv_takes(
         GB10_GEMV.load(Ordering::Relaxed),
-        n,
+        BF16_MV.load(Ordering::Relaxed),
+        w.ty() == types::BF16,
     );
+    let gb10 = gb10_kernels(GB10_LINEAR.load(Ordering::Relaxed), gemv, n);
     let w = if w.ty() == types::Q6_K && q6k_f16_takes(gb10, Q6K_F16.load(Ordering::Relaxed), n) {
         wf16(ctx, w)
     } else {
@@ -214,11 +215,7 @@ pub fn linear_io<'a>(
             kernel.param(),
             out_f16 as i32,
             // the GB10 GEMV's alone (above 8 tokens params[2] is on without it)
-            if GB10_GEMV.load(Ordering::Relaxed) {
-                bf16_gemv() as i32
-            } else {
-                0
-            },
+            if gemv { bf16_gemv() as i32 } else { 0 },
             if GB10_GEMV.load(Ordering::Relaxed) && w.ty() == types::Q6_K {
                 q6k_mv_param(q6k_mv(), k, m, w.nb()[1] as i64)
             } else if GB10_GEMV.load(Ordering::Relaxed) && w.ty() == types::F32 {
@@ -568,6 +565,24 @@ pub fn set_gb10_gemv(on: bool) {
     GB10_GEMV.store(on, Ordering::Relaxed);
 }
 
+static BF16_MV: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`linear`]s of BF16 weights built from now on take [`bf16_gemv`]'s decode GEMV (8
+/// tokens or fewer) on [`set_gb10_linear`]'s kernels even with [`set_gb10_gemv`] off (#1405, on
+/// for V100s). The plain linear_mv there reads each token's x from L1 one float at a time and
+/// runs ~1/4 of HBM at 1 token, 4x the time at 4 tokens (`legion lin-bench --gemv` on a V100:
+/// GLM-5.3-Flash's BF16 output head 5.9 -> 1.7 ms at 1 token, 21.2 -> 5.6 at 4 on
+/// linear_mv_bf16). The same bits either way.
+pub fn set_bf16_mv(on: bool) {
+    BF16_MV.store(on, Ordering::Relaxed);
+}
+
+/// Whether a [`linear`] takes the GB10 decode GEMVs: all weights with [`set_gb10_gemv`]
+/// (`gemv`), BF16 ones (`bf16`) with [`set_bf16_mv`] (`bf16_mv`) too.
+pub(crate) fn gemv_takes(gemv: bool, bf16_mv: bool, bf16: bool) -> bool {
+    gemv || (bf16_mv && bf16)
+}
+
 /// [`bf16_gemv`] before the first read: the environment's choice.
 const BF16_GEMV_UNSET: u8 = u8::MAX;
 
@@ -578,7 +593,12 @@ static BF16_GEMV: AtomicU8 = AtomicU8::new(BF16_GEMV_UNSET);
 /// loaded contiguously a few steps ahead and handed to the summing lane through shared memory,
 /// x in float4s); 2, the default, linear_mv_bf16 at 1 token and linear_mv_bf16x at 2-8 (x
 /// copied to shared memory once per block, conflict free, instead of each warp reading it from
-/// L1). Every lane sums the same values in the same order in all three: the same bits.
+/// L1); on a V100, 2 instead takes linear_mv_bf16p at 1-8 tokens on one matrix of 1024+-value
+/// rows whose x fits a block (all of x copied to shared memory once a block, blocks filling the
+/// SMs once, #1405: the output head ~1.87 -> 1.46 ms at 1 token, 2.69 -> 1.58 at 4), and
+/// linear_mv_bf16k at 2-8 tokens where x doesn't fit (x a step at a time, 4 rows a warp: 4096
+/// rows of 8192 values ~0.153 -> 0.108 ms at 4 tokens, the head ~3.2 -> 2.6-3.0 at 8). Every lane
+/// sums the same values in the same order in all of them: the same bits.
 /// 3 (an opt-in) is 2 plus linear_mv_bf16x at 9-16 tokens on one matrix of 2048+-value rows,
 /// which otherwise take the GEMM (x rounded to F16, sums by K tiles): outputs move.
 /// `LEGION_DEBUG_GLM_BF16_GEMV` picks one for A/B runs.

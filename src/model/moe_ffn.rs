@@ -227,14 +227,19 @@ pub fn supported(e: &ExpertRefs<'_>) -> bool {
 /// [`supported`] for GLM-5.3-Flash and DeepSeek-V4.1-Flash, which also take Project Maya's quants
 /// ([`crate::model::core::expert_mv::maya_type`]: Q2_K, Q3_K, IQ3_XXS, IQ3_S and IQ4_XS on top of
 /// the IQ2 formats, #559) and IQ2_XS (DeepSeek-V4.1-Flash GSQ-RCO GGUFs mix it into their
-/// IQ2_XXS / IQ1_M experts, #584). Other models keep their checks as before.
+/// IQ2_XXS / IQ1_M experts, #584) and IQ1_S (the unsloth DeepSeek-V4.1-Flash-1214 GGUFs, #1408).
+/// Other models keep their checks as before.
 pub fn supported_glm(e: &ExpertRefs<'_>) -> bool {
     supported_as(e, true)
 }
 
 fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
     let [n_embd, n_ff, _, _] = e.up.ne();
-    let maya = |t| glm && (crate::model::core::expert_mv::maya_type(t) || t == types::IQ2_XS);
+    let maya = |t| {
+        glm && (crate::model::core::expert_mv::maya_type(t)
+            || t == types::IQ2_XS
+            || t == types::IQ1_S)
+    };
     let ok_type = |t| {
         maya(t)
             || matches!(

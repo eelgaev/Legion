@@ -125,6 +125,11 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     setup(cfg, false)?;
     let wctx = Context::new(2, 0);
     let w = weights(&wctx, gpu, cfg)?;
+    // The model's default: the op only after the live check against this cuBLAS passed.
+    let cctx = Context::new(64, 64);
+    super::check_cublas(&cctx, std::slice::from_mut(gpu), w[1], |t| {
+        Ok::<_, String>(cctx.mul_mat(w[0], t))
+    });
     let mut out = Vec::new();
     for &n in &cfg.cols {
         let ctxs = [Context::new(256, 256), Context::new(256, 256)];

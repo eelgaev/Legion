@@ -142,8 +142,13 @@ __global__ void __launch_bounds__(256) nvfp4_read_probe(const uint8_t * w0, cons
 
 }  // namespace
 
+// Each launch below goes to sm70.cu's kernels on compute capability 7.x (#1405), whose GPUs have
+// no BF16 mma.sync for the kernels the host picked.
 int legion_nvfp4_gemm_launch(const legion_nvfp4_mm * p, int mi, int nt, int variant, void * stream) {
     const cudaStream_t st = (cudaStream_t) stream;
+    if (legion_nvfp4::below_sm80()) {
+        return legion_nvfp4::launch_sm70(*p, st);
+    }
     return mi == 1   ? legion_nvfp4::launch_gemm<1>(*p, nt, variant, st)
            : mi == 2 ? legion_nvfp4::launch_gemm<2>(*p, nt, variant, st)
                      : -1;
@@ -151,6 +156,9 @@ int legion_nvfp4_gemm_launch(const legion_nvfp4_mm * p, int mi, int nt, int vari
 
 int legion_nvfp4_mv_launch(const legion_nvfp4_mm * p, int nt, int rtw, int kw, int rpt, void * stream) {
     const cudaStream_t st = (cudaStream_t) stream;
+    if (legion_nvfp4::below_sm80()) {
+        return legion_nvfp4::launch_sm70(*p, st);
+    }
     switch (nt) {
         case 1: return legion_nvfp4::launch_mv<1>(*p, rtw, kw, rpt, st);
         case 2: return legion_nvfp4::launch_mv<2>(*p, rtw, kw, rpt, st);
@@ -165,6 +173,9 @@ int legion_nvfp4_mvg_launch(const legion_nvfp4_mm * p, int nt, int rtw, int rpt,
     if (!p->plan) {
         return -1;
     }
+    if (legion_nvfp4::below_sm80()) {
+        return legion_nvfp4::launch_sm70(*p, st);
+    }
     const bool glu = p->w2 != nullptr;
     switch (nt) {
         case 1: return legion_nvfp4::launch_mvg<1>(*p, glu, rtw, rpt, sb, pft, st);
@@ -175,10 +186,16 @@ int legion_nvfp4_mvg_launch(const legion_nvfp4_mm * p, int nt, int rtw, int rpt,
 }
 
 int legion_nvfp4_swiglu_gemm_launch(const legion_nvfp4_mm * p, int nt, int variant, void * stream) {
+    if (legion_nvfp4::below_sm80()) {
+        return legion_nvfp4::launch_sm70(*p, (cudaStream_t) stream);
+    }
     return legion_nvfp4::launch_swiglu_gemm(*p, nt, variant, (cudaStream_t) stream);
 }
 
 int legion_nvfp4_swiglu_mv_launch(const legion_nvfp4_mm * p, int nt, void * stream) {
+    if (legion_nvfp4::below_sm80()) {
+        return legion_nvfp4::launch_sm70(*p, (cudaStream_t) stream);
+    }
     return legion_nvfp4::launch_swiglu_mv(*p, nt, (cudaStream_t) stream);
 }
 

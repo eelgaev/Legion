@@ -336,7 +336,6 @@ mod cuda {
             stream: *mut c_void,
         ) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
-        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     }
 
     /// Threads of a top-k part CTA.
@@ -364,15 +363,13 @@ mod cuda {
         {
             return Ok(p as *mut c_void);
         }
-        let mut p = std::ptr::null_mut();
-        // SAFETY: a plain allocation on the current device, kept for the process.
-        match unsafe { cudaMalloc(&mut p, super::TOPK_PART_BYTES) } {
-            0 => {
-                parts.push((dev, stream as usize, p as usize));
-                Ok(p)
-            }
-            e => Err(format!("dflash_topk: cudaMalloc: CUDA error {e}")),
-        }
+        // SAFETY: a plain allocation on the current device, kept for the process: VRAM, or
+        // host memory when VRAM is short (#1194).
+        let p = unsafe {
+            crate::model::core::scratch_mem::alloc(super::TOPK_PART_BYTES, "dflash_topk")
+        }?;
+        parts.push((dev, stream as usize, p as usize));
+        Ok(p)
     }
 
     /// Launches kernel `which` on `grid` CTAs of `threads` threads with `p`.

@@ -52,6 +52,7 @@ use std::ops::Range;
 use crate::ggml::{Context, Tensor, types};
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::model::core::arch::same_as;
+use crate::model::core::expert_mv;
 use crate::model::core::state::{KvPool, NO_TOKEN};
 use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
@@ -96,6 +97,25 @@ impl EngramParams {
     pub fn width(&self) -> i64 {
         self.cols() as i64 * self.dim
     }
+}
+
+static EXPERT_MV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether graphs built from now on run the routed experts of steps of up to
+/// [`expert_mv::max_tokens`] tokens (decode, small verify steps) through Legion's expert matvec
+/// when every expert is in GPU memory (`legion serve --ds41-expert-mv`, #1408): each chosen
+/// expert streamed once, gate and up in one launch with the clamped SwiGLU, the down matvec,
+/// then the router-weighted sum; under tensor parallelism over machines the other ranks'
+/// experts are skipped ([`expert_mv::Share`]). Instead of the fused op's GEMM tiles, which take
+/// ~4x the experts' bytes' time in a GB10 decode step. The matvec sums Q8_1-quantized
+/// activations as ggml's mmvq does (as llama.cpp's decode does), the fused op F16 ones in
+/// tiles, so greedy output differs from the default: off by default.
+pub fn set_expert_mv(on: bool) {
+    EXPERT_MV.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn expert_mv_on() -> bool {
+    EXPERT_MV.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The DeepSeek-V4.1-Flash hyperparameters beyond [`Hparams`].
@@ -320,14 +340,20 @@ pub(crate) fn hparams(g: &GgufFile) -> Result<Hparams, ModelError> {
         Rope::plain(n_rot, cbase)
     };
 
-    let engram = if flag("engram.present", false) {
-        let layers = layer_list(&["engram.layer_ids"])?;
+    // The older files' keys, or llama.cpp's PLE layout's (the tensors of which
+    // `crate::gguf` opens under the older names).
+    let un = |names: &[&str]| -> Result<u64, ModelError> {
+        let k = find(names).ok_or_else(|| ModelError::Metadata(key(names[0])))?;
+        g.get_u64(&k).ok_or(ModelError::Metadata(k))
+    };
+    let engram = if flag("engram.present", false) || g.get(&key("ple.layers")).is_some() {
+        let layers = layer_list(&["engram.layer_ids", "ple.layers"])?;
         let mut e = EngramParams {
             layers: layers.clone(),
-            ngram: u("engram_max_ngram_size")? as usize,
-            heads: u("engram_n_heads")? as usize,
-            dim: u("engram_head_dim")? as i64,
-            pad: u("engram_pad_token_id")? as u32,
+            ngram: un(&["engram_max_ngram_size", "ple.ngram_size"])? as usize,
+            heads: un(&["engram_n_heads", "ple.heads_per_ngram"])? as usize,
+            dim: un(&["engram_head_dim", "embedding_length_per_layer_input"])? as i64,
+            pad: un(&["engram_pad_token_id", "engram.pad_token_id"])? as u32,
             tables: Vec::new(),
         };
         if e.ngram < 2 || e.heads == 0 || layers.is_empty() || layers.iter().any(|&l| l >= n_layer)
@@ -992,7 +1018,9 @@ impl Model {
             let h = ops::collapse(ctx, res, mix, None);
             let h = self.ds41_rms(ctx, il, "attn_norm.weight", h)?;
             tap.tap("attn_norm", il, h);
-            let out = self.ds41_attn(pass, il, h, &mut st)?;
+            // Under tensor parallelism over machines this rank's heads' share, summed
+            // ([`crate::tp_net::shard::deepseek41`]); `out` itself without.
+            let out = self.tp_sum(ctx, self.ds41_attn(pass, il, h, &mut st)?);
             tap.tap("attn_out", il, out);
             res = glm_ops::hc_post(ctx, out, None, res, &am);
 
@@ -1002,9 +1030,19 @@ impl Model {
             tap.tap("ffn_norm", il, h);
             let moe = self.ds41_moe(pass, il, h)?;
             tap.tap("ffn_moe_out", il, moe);
-            let sh = self.ds41_shexp(ctx, il, h)?;
-            tap.tap("ffn_shexp", il, sh);
-            res = glm_ops::hc_post(ctx, moe, Some(sh), res, &fm);
+            if self.tp_on() {
+                // This rank's experts' pairs, and the shared expert on the rank that holds it
+                // (rank 0): one sum of both.
+                let ffn = match self.lw(il, "ffn_gate_shexp.weight") {
+                    Ok(_) => ctx.add(moe, self.ds41_shexp(ctx, il, h)?),
+                    Err(_) => moe,
+                };
+                res = glm_ops::hc_post(ctx, self.tp_sum(ctx, ffn), None, res, &fm);
+            } else {
+                let sh = self.ds41_shexp(ctx, il, h)?;
+                tap.tap("ffn_shexp", il, sh);
+                res = glm_ops::hc_post(ctx, moe, Some(sh), res, &fm);
+            }
             tap.tap("l_out", il, res);
             mix = Some(fm.pre);
         }
@@ -1286,6 +1324,46 @@ impl Model {
         Ok(())
     }
 
+    /// A small step's routed experts `[up, gate, down]` (all in GPU memory) through Legion's
+    /// expert matvec ([`set_expert_mv`]): the per-expert outputs, F32 `[n_embd, n_used, n]`,
+    /// the SwiGLU clamped at `limit`; under tensor parallelism over machines the other ranks'
+    /// experts' rows 0 ([`Model::tp_ep_share`]). `None` where the matvec does not take the step
+    /// or the weights (the caller runs the fused op).
+    fn ds41_expert_mv<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        [up, gate, down]: [Tensor<'a>; 3],
+        x: Tensor<'a>,
+        ids: Tensor<'a>,
+        limit: f32,
+    ) -> Option<Tensor<'a>> {
+        let n = x.ne()[1];
+        let max = expert_mv::max_tokens();
+        if n > max || !x.is_contiguous() || !ids.is_contiguous() {
+            return None;
+        }
+        let x = ctx.reshape_3d(x, x.ne()[0], 1, n);
+        let share = self.tp_ep_share(il, up).unwrap_or(expert_mv::Share {
+            first: 0,
+            map: None,
+        });
+        if !expert_mv::glu_fits_ds41_up_to(gate, up, x, ids, max) {
+            return None;
+        }
+        // The down op's input: the SwiGLU rows of each pair, `[n_ff, n_used, n]`.
+        let act_shape = Context::new(1, 0);
+        let act = act_shape.new_tensor(types::F32, &[gate.ne()[1], ids.ne()[0], n]);
+        if !expert_mv::fits_ds41_up_to(down, act, ids, max)
+            || down.ne()[0] != gate.ne()[1]
+            || down.ne()[2] != gate.ne()[2]
+        {
+            return None;
+        }
+        let act = expert_mv::glu_share_clamped(ctx, gate, up, x, ids, share, limit);
+        Some(expert_mv::mul_mat_id_share(ctx, down, act, ids, share))
+    }
+
     /// The shared expert of layer `il`.
     fn ds41_shexp<'a>(
         &'a self,
@@ -1367,15 +1445,26 @@ impl Model {
         }
         let lw = |s: &str| self.lw(il, &format!("ffn_{s}_exps.weight"));
         let experts = [lw("up")?, lw("gate")?, lw("down")?];
+        if expert_mv_on()
+            && let Some(y) = self.ds41_expert_mv(ctx, il, experts, x, ids, limit)
+        {
+            return Ok(glm_ops::weighted_sum(ctx, y, w));
+        }
         if !moe_ffn::supported_glm(&refs(experts)) {
             return unsupported(experts);
         }
+        // Under tensor parallelism over machines this rank holds a share of the experts
+        // ([`crate::tp_net::shard::deepseek41`]): the others' pairs are skipped.
+        let table = self.tp_ep_table(il, experts[0]);
         Ok(moe_ffn::moe_ffn_clamped(
             ctx,
             x,
             ids,
             w,
-            refs(experts),
+            moe_ffn::ExpertRefs {
+                table,
+                ..refs(experts)
+            },
             pair,
             limit,
         ))

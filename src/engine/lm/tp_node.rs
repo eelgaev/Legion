@@ -277,7 +277,9 @@ pub(super) fn start(
         return Ok((gguf, None));
     };
     let n = t.n_ranks();
-    let share = if t.moe_ep {
+    // DeepSeek-V4.1-Flash always shares its experts out whole ([`tp_net::shard::deepseek41`]).
+    let ds41 = gguf.architecture().as_deref() == Some(crate::model::deepseek41::ARCH);
+    let share = if t.moe_ep && !ds41 {
         if gguf.architecture().as_deref() != Some("qwen4exp") {
             return Err(device("--tp-moe-ep: Qwen3.8-Flash-Next (qwen4exp) only"));
         }
