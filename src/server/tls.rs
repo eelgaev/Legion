@@ -32,7 +32,8 @@ pub(super) async fn serve(addr: SocketAddr, state: AppState, tls: TlsConfig) -> 
     let server = axum_server::from_tcp_rustls(listener, config)?
         .map(|acceptor| acceptor.acceptor(NoDelayAcceptor))
         .handle(handle.clone())
-        .serve(router(state).into_make_service());
+        // The peer's address, for the admin routes' loopback rule (`middleware/auth.rs`).
+        .serve(router(state).into_make_service_with_connect_info::<SocketAddr>());
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result?,

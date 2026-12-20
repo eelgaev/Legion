@@ -336,17 +336,22 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml's quantize + matvec launch pair for each. On by default for qwen4exp
     /// (Qwen3.8-Flash-Next), with ggml's greedy text; this flag takes the op on every
     /// architecture (the DeltaNet pair as one launch where no mixer wrote the quantized input,
-    /// which can move the text through ggml-cuda's layout-dependent MoE fusions).
+    /// which can move the text through ggml-cuda's layout-dependent MoE fusions). On compute
+    /// capability 7.x (V100) Q4_0 projections of one input take it too (Gemma 4 QAT GGUFs'
+    /// attention Q, K and V, and at 2-8 tokens the FFN's gate and up; #1359), on by default
+    /// for Gemma 4 in stage graphs (one GPU, a --gpus layer split; not --tp), with ggml's bits.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_q8_group")]
     q8_group: bool,
-    /// Keeps ggml's quantize + matvec launch pair for every Q8_0 projection (see --q8-group).
+    /// Keeps ggml's quantize + matvec launch pair for every Q8_0 (and Q4_0) projection (see
+    /// --q8-group).
     #[arg(long, help_heading = HEADING)]
     no_q8_group: bool,
     /// Diagnostics for --q8-group (#819): which of its parts run, a bit mask (1 DeltaNet qkv and
     /// gate, 2 DeltaNet beta and alpha in the same launch, 4 attention Q, K and V, 8 the shared
     /// expert, 16 the hyper-connection mixer's Q8_1 blocks, 32 the routed experts' gate and up
     /// reading them, 64 the shared expert's SwiGLU writing its Q8_1 blocks for the down
-    /// projection), in place of the default's (127, on qwen4exp) or --q8-group's (all).
+    /// projection, 128 Q4_0 projections), picked from the default's (127 on qwen4exp, 128 on
+    /// gemma4) or --q8-group's (all).
     #[arg(long, hide = true, value_name = "MASK")]
     q8_group_parts: Option<u8>,
     /// CUDA, compute capability 9.0+: the small BF16 matmuls of 2-16 tokens that Legion's dense
@@ -964,6 +969,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_mma: bool,
+    /// qwen4exp prompt steps on compute capability 8.0+ (Volta keeps the exact kernel): the
+    /// sparse-attention indexer's pool scores as one F16 tensor-core product each (queries
+    /// rounded to F16 once, keys the cache's F16, F32 sums), the top-k candidates made in the
+    /// same pass. Coarser than --qsa-scores-mma (which wins when both are given), as Basalt's
+    /// BF16 block scores: the pools picked can shift, so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    qsa_scores_f16: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the
     /// mma.m16n8k16 kernel, which has none, and say so once): the hi and lo m8n8k4 products
     /// accumulate in chains across K steps (adapted from Strata-AC922), 17% faster at 32K. Opt-in:
@@ -1209,6 +1221,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// the same. For comparisons.
     #[arg(long, value_enum, help_heading = HEADING, value_name = "MODE")]
     q8_mmq_fixup: Option<legion::model::q8_mmq::Fixup>,
+    /// Q8_0 prompt matmuls whose quantized input is past the GPU's L2 (prompt steps of over ~2K
+    /// tokens on a 4096-value input, ~4.5K on a 2048-value one) on a GB10 (compute capability
+    /// 12.1; no effect elsewhere): run ggml's MMQ with ggml's tile order, instead of Legion's
+    /// launch of the same tiles in column groups that keep a group's input in L2 (the default
+    /// where ggml runs every tile whole on one CTA: ggml's tile code, so the same output). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    q8_mmq_wide_ggml: bool,
     /// Q4_K, Q5_K, Q6_K and Q8_0 prompt matmuls on Turing GPUs without tensor cores (GTX 16xx,
     /// MX450, MX550; no effect elsewhere): all on ggml's MMQ, whose int8 MMA these GPUs run
     /// without tensor cores, instead of Legion's dp4a op (the default: ggml's quantization,
@@ -1480,6 +1500,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// --meta-norm-add): the same bits, a little slower decode. For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_meta_norm_add: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Q4_0 weights on V100s
+    /// (Gemma 4 QAT GGUFs): a decode or verify step's matvecs of one input (attention Q, K and
+    /// V; the FFN's gate and up) as one Legion launch per GPU, the input quantized once,
+    /// instead of ggml's quantize + matvec pair for each (#1359). Every output is computed as
+    /// ggml's matvec computes it, so the same bits. On by default for Gemma 4; this flag turns
+    /// it on for other models.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_group_mv")]
+    meta_group_mv: bool,
+    /// Keeps ggml's quantize + matvec pair per weight on a meta device (see --meta-group-mv):
+    /// the same bits, slower decode. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_group_mv: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -2007,6 +2039,7 @@ impl SwitchArgs {
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
+            qsa_scores_f16: self.qsa_scores_f16.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_attn_half: self.qsa_attn_half,
             qsa_attn_pass: self.qsa_attn_pass,
@@ -2056,6 +2089,7 @@ impl SwitchArgs {
             },
             q8_mmq_stream: self.q8_mmq_stream.then_some(true),
             q8_mmq_fixup: self.q8_mmq_fixup,
+            q8_mmq_wide: self.q8_mmq_wide_ggml.then_some(false),
             tu_mmq: self.tu_mmq_ggml.then_some(false),
             q40_mm: self.q40_mm_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
@@ -2097,6 +2131,11 @@ impl SwitchArgs {
                 Some(false)
             } else {
                 self.meta_norm_add.then_some(true)
+            },
+            meta_group_mv: if self.no_meta_group_mv {
+                Some(false)
+            } else {
+                self.meta_group_mv.then_some(true)
             },
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,

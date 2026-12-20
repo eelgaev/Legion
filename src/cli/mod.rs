@@ -30,6 +30,7 @@ mod mmid_group_bench;
 mod mmq_ids_bench;
 mod model_path;
 mod nvfp4_a4_bench;
+mod nvfp4_check;
 mod nvfp4_gemm_bench;
 mod nvfp4_mv_bench;
 mod nvfp4_mvq_bench;
@@ -138,6 +139,10 @@ enum Command {
     /// Check and time the NVFP4 prefill expert GEMM's tiles and stages (development).
     #[command(hide = true)]
     Nvfp4GemmBench(nvfp4_gemm_bench::Nvfp4GemmBenchArgs),
+    /// Check the NVFP4 matmul ops against a host reference of the decoded weights, and time
+    /// them (development).
+    #[command(hide = true)]
+    Nvfp4Check(nvfp4_check::Nvfp4CheckArgs),
     /// Check and time the dense W4A4 NVFP4 GEMM's TMA-fed tiles at prefill shapes
     /// (development).
     #[command(hide = true)]
@@ -318,6 +323,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::MmidGroupBench(args) => mmid_group_bench::run(args),
         Command::Nvfp4MvBench(args) => nvfp4_mv_bench::run(args),
         Command::Nvfp4GemmBench(args) => nvfp4_gemm_bench::run(args),
+        Command::Nvfp4Check(args) => nvfp4_check::run(args),
         Command::Nvfp4A4Bench(args) => nvfp4_a4_bench::run(args),
         Command::GdnBench(args) => gdn_bench::run(args),
         Command::DenseMvBench(args) => dense_mv_bench::run(args),

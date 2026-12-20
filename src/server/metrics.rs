@@ -486,6 +486,10 @@ impl Engine for MeteredEngine {
         self.inner.replica_stats()
     }
 
+    fn slot_groups(&self) -> Vec<Vec<crate::engine::slot_board::SlotView>> {
+        self.inner.slot_groups()
+    }
+
     fn count_tokens(&self, req: &GenerateRequest) -> Result<u32, EngineError> {
         self.inner.count_tokens(req)
     }
@@ -498,11 +502,23 @@ impl Engine for MeteredEngine {
     }
 
     fn generate(&self, req: GenerateRequest) -> Result<TokenStream, EngineError> {
-        let stream = self.inner.generate(req)?;
+        let (stream, live) = match &self.stats {
+            Some(stats) => {
+                // Tracked before the engine queues it, so its sequence carries the request's
+                // number (the dashboard's slots view, #1406).
+                let live = stats.begin();
+                match crate::dashboard::hub::with_request(live.id(), || self.inner.generate(req)) {
+                    Ok(s) => (s, Some((stats.clone(), live))),
+                    Err(e) => {
+                        stats.end(&live);
+                        return Err(e);
+                    }
+                }
+            }
+            None => (self.inner.generate(req)?, None),
+        };
         let mut timing = StreamTiming::new(self.metrics.clone());
-        if let Some(stats) = &self.stats {
-            timing.live = Some((stats.clone(), stats.begin()));
-        }
+        timing.live = live;
         Ok(Box::pin(stream.inspect(move |ev| timing.observe(ev))))
     }
 }

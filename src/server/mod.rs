@@ -138,7 +138,9 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     let in_flight = state.in_flight.clone();
     let closing = state.in_flight.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+    // The peer's address, for the admin routes' loopback rule (`middleware/auth.rs`).
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown_signal().await;
         tracing::info!("shutting down, {} requests in flight", in_flight.count());
         let _ = signalled_tx.send(());

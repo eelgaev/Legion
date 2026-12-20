@@ -529,7 +529,8 @@ __global__ void __launch_bounds__(128) linear_mv_bf16_short(const Lin p) {
 // float4 reads of their own blocks are conflict free. The weights come in as in linear_mv_bf16
 // (contiguous loads U steps ahead, through the warp's 2 KB of shared memory to the summing lane),
 // one step at a time. Each lane sums its blocks in linear_mv's order for each token (a block's
-// two halves in turn), so every output keeps linear_mv's bits (params[6] 2, the default; sm_80+).
+// two halves in turn), so every output keeps linear_mv's bits (params[6] 2, the default). On
+// sm_70 (#1405) x is copied with plain loads and stores instead of cp.async (same stages and barriers).
 // `legion lin-bench --gemv` on a GB10 (GLM-5.3-Flash NVFP4's BF16 shapes): 200-250 GB/s at 8
 // tokens (linear_mv_bf16 71-108), 235-252 at 4 for rows of 1536+ values (138-195), the same
 // output bits everywhere; the MLA's k_b (256-value rows, 32 heads) stays at 70-130.
@@ -572,7 +573,7 @@ template <int N, int U, int TG, int D>
 __global__ void __launch_bounds__(128) linear_mv_bf16x(const Lin p) {
     static_assert(N % TG == 0 && D >= 2, "linear_mv_bf16x: TG divides N, 2+ stages");
     pdl_wait();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     __shared__ uint4 sm[4][128];
     __shared__ float4 sx[D][TG * 256];
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -601,12 +602,19 @@ __global__ void __launch_bounds__(128) linear_mv_bf16x(const Lin p) {
                 const int idx = e * 128 + tid, tt = idx / 256, f = idx % 256;
                 if (t0 + tt < nt && g * 32 + f / 8 < nb) {
                     const float4 * src = (const float4 *) (xb + (int64_t) (t0 + tt) * p.x_nbt) + g * 256 + f;
+#if __CUDA_ARCH__ >= 800
                     const uint32_t a = (uint32_t) __cvta_generic_to_shared(d + tt * 256 + bf16_xsw(f));
                     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(src));
+#else
+                    // sm_70 (#1405): a plain copy, read after the barrier of the stage it fills
+                    d[tt * 256 + bf16_xsw(f)] = __ldg(src);
+#endif
                 }
             }
         }
+#if __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\n" ::);
+#endif
     };
     uint4 reg[U][4];
     if (act) {
@@ -667,7 +675,9 @@ __global__ void __launch_bounds__(128) linear_mv_bf16x(const Lin p) {
 #pragma unroll
             for (int tg = 0; tg < N / TG; tg++) {
                 if (tg < ntg) {
+#if __CUDA_ARCH__ >= 800
                     asm volatile("cp.async.wait_group %0;\n" ::"n"(D - 2));
+#endif
                     __syncthreads();
                     stage(st + D - 1);
                     if (on) {
@@ -689,7 +699,7 @@ __global__ void __launch_bounds__(128) linear_mv_bf16x(const Lin p) {
         bf16_store<N>(p, r, i, lane, acc);
     }
 #else
-    __trap();  // dev_sm80() only
+    __trap();  // sm_70+ only
 #endif
 }
 
@@ -2390,9 +2400,10 @@ int launch_linear(const A & a, cudaStream_t st) {
             }
         }
     } else if (p.n <= 16 && wt == T_BF16 && a.params[2] && x16 && !hin && !oh && a.params[6] >= 1 &&
-               (p.n <= 8 || bf16x_wide(a.params[6], p)) && (p.n == 1 || a.params[6] == 1 || dev_sm80())) {
+               (p.n <= 8 || bf16x_wide(a.params[6], p))) {
         // params[2]: the GB10 kernels with their GEMV; params[6] (ops::bf16_gemv): the BF16 GEMV,
-        // 1 linear_mv_bf16, 2+ linear_mv_bf16x at 2-8 tokens, 3 also at 9-16 (an opt-in)
+        // 1 linear_mv_bf16, 2+ linear_mv_bf16x at 2-8 tokens, 3 also at 9-16 (an opt-in);
+        // V100s too (#1405, ops::set_bf16_mv: linear_mv_bf16x copies x without cp.async there)
         const dim3 grid((unsigned) ((p.m + 3) / 4), (unsigned) p.h);
         // `legion lin-bench --gemv` on a GB10 picked the stages: 2 tokens a stage 3 deep for rows
         // under 2048 values (and 9+ tokens), 4 tokens a stage 2 deep otherwise, one weight step
@@ -2410,7 +2421,9 @@ int launch_linear(const A & a, cudaStream_t st) {
             } else {
                 launch_pdl(linear_mv_bf16_short<16>, gs, 128, 0, st, p);
             }
-        } else if (p.n >= 2 && a.params[6] >= 2 && !(p.n == 2 && p.k < 512)) {
+        } else if (p.n >= 2 && a.params[6] >= 2 && !(p.n == 2 && p.k < 512) && (p.h == 1 || dev_sm80())) {
+            // (on V100 the MLA's per-head k_b / v_b, 256-512-value rows, stay on linear_mv_bf16:
+            // k_b 0.41 vs 0.65 of the plain linear_mv's time at 4 tokens, #1405)
             if (p.k < 2048 || p.n > 8) {
                 launch_bf16x<2, 2, 3>(p, grid, st);
             } else if (p.n > 4) {
