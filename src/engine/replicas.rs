@@ -253,7 +253,13 @@ impl<R: Replica> ReplicaEngine<R> {
 
 impl<R: Replica> Engine for ReplicaEngine<R> {
     fn models(&self) -> Vec<ModelInfo> {
-        self.replicas[0].models()
+        // Every replica serves the same model; its sequences are all of theirs.
+        let n = self.replicas.len() as u32;
+        let mut models = self.replicas[0].models();
+        for m in &mut models {
+            m.max_seqs = m.max_seqs.map(|s| s.saturating_mul(n));
+        }
+        models
     }
 
     fn check_response_format(
@@ -304,6 +310,10 @@ impl<R: Replica> Engine for ReplicaEngine<R> {
                 stats: r.stats(),
             })
             .collect()
+    }
+
+    fn slot_groups(&self) -> Vec<Vec<crate::engine::slot_board::SlotView>> {
+        self.replicas.iter().flat_map(|r| r.slot_groups()).collect()
     }
 }
 

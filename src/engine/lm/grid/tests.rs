@@ -1,5 +1,5 @@
 use super::{
-    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fold_min, grid_take,
+    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fold_min, fold_min_with, grid_take,
     grid_take_folded, next_chunk_len, router_miss,
 };
 
@@ -141,6 +141,30 @@ fn the_fold_needs_the_router_kernel() {
     );
 }
 
+/// `--prompt-fold-min` (#1392 part 6): a lower floor folds short last parts too, only where
+/// the fold runs at all; the default floor is the grid's own.
+#[test]
+fn a_lower_fold_floor_folds_short_last_parts() {
+    assert_eq!(fold_min_with(true, FOLD_MIN_TOKENS), fold_min(true));
+    assert_eq!(fold_min_with(false, 1), 0);
+    assert_eq!(fold_min_with(true, 0), 1);
+    let fold = fold_min_with(true, 1);
+    // An 8,253-token prompt after its first cell: 4,157 tokens in one step, not 4,096 + 61.
+    assert_eq!(ends_folded(8253 - 4096, BIG_STEP, 4096, fold), [4157]);
+    assert_eq!(
+        ends_folded(8253 - 4096, BIG_STEP, 4096, FOLD_MIN_TOKENS),
+        [4096, 4157]
+    );
+    // A step full of cells leaves its last part alone (no room).
+    assert_eq!(
+        ends_folded(16_384 + 20, BIG_STEP, 4096, fold),
+        [16_384, 16_404]
+    );
+    // Only the last part folds; a chunk that does not end the prompt keeps whole cells.
+    assert_eq!(grid_take_folded(4157, 4096, fold, false), 4096);
+    assert_eq!(grid_take_folded(4157, 4096, fold, true), 4157);
+}
+
 /// Over machines the fold needs every rank's routers on Legion's kernel (#1183): rank 1 of a
 /// split by layers holds routers rank 0 never sees, so its hello's miss turns the fold off.
 #[test]
@@ -278,6 +302,65 @@ fn first_cell_cuts_stay_on_the_default_steps_cuts() {
             assert!(end % grid == 0 || end == prompt || def.contains(&end));
         }
     }
+}
+
+#[test]
+fn resident_rows_drop_the_first_cell_on_the_same_cuts() {
+    use super::first_cell_kept;
+    let (grid, fold) = (
+        crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED,
+        FOLD_MIN_TOKENS,
+    );
+    // Rows from the SSD keep the cap; resident rows drop it.
+    assert_eq!(first_cell_kept(grid, false), grid);
+    assert_eq!(first_cell_kept(grid, true), 0);
+    assert_eq!(first_cell_kept(0, false), 0);
+    // 8,253 tokens without the cap: 8,192 + 61, ends the 4,096-token steps have too.
+    let first = first_cell_kept(grid, true);
+    assert_eq!(
+        ends_first(8_253, BIG_STEP, grid, fold, first),
+        vec![8_192, 8_253]
+    );
+    // 32,730: 16,384 + 16,346 (12,288 of cells and their 4,058-token last part).
+    assert_eq!(
+        ends_first(32_730, BIG_STEP, grid, fold, first),
+        vec![16_384, 32_730]
+    );
+    for prompt in [1_972, 4_096, 8_253, 12_000, 32_730, 122_217] {
+        let def = ends(prompt, grid, grid);
+        for end in ends_first(prompt, BIG_STEP, grid, fold, first) {
+            assert!(end % grid == 0 || end == prompt || def.contains(&end));
+        }
+    }
+}
+
+#[test]
+fn resident_rows_beside_decoding_rows_keep_the_shared_step() {
+    use super::{first_cell_kept, shared_step_cap};
+    let cell = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    // The worker's two caps: the first-cell cap drops with resident rows, the shared step's
+    // limit stays one cell (`prompt_shared_cell`).
+    let shared = cell;
+    let decoding = 8;
+    for resident in [false, true] {
+        let first = first_cell_kept(cell, resident);
+        // A long prompt beside 8 decoding rows (`plan_step`): the step and the chunk one cell,
+        // the prompt the cell less the decoding rows, first chunk or not.
+        let max_batch = shared_step_cap(BIG_STEP, shared, true);
+        let chunk = shared_step_cap(BIG_STEP, shared, true);
+        let budget = max_batch - decoding;
+        for stepped in [false, true] {
+            assert_eq!(first_take(chunk.min(budget), first, stepped), 4_088);
+        }
+    }
+    // The same prompt alone: resident rows take the whole step from its first chunk.
+    let first = first_cell_kept(cell, true);
+    let take = first_take(shared_step_cap(BIG_STEP, shared, false), first, false);
+    assert_eq!(take, BIG_STEP);
+    assert_eq!(
+        first_take(shared_step_cap(BIG_STEP, shared, false), cell, false),
+        cell
+    );
 }
 
 #[test]

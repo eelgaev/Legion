@@ -5,10 +5,12 @@
 //! chains [`Config::copies`] mixers (each one's new streams the next one's) with down weights of
 //! their own, as a step's layers. [`check`] compares the rebuilt B operand with `xnb` value for
 //! value (one-hot down weights) and the output with cuBLAS's. Used by the hidden `legion
-//! hc-down-bench` subcommand (a build tree's binary on the GPU box).
+//! hc-down-bench` subcommand (a build tree's binary on the GPU box). Each of the kernels'
+//! pipelines ([`super::PIPES`], #1392) is timed and checked as well: every one must give pipeline
+//! 0's bits.
 
 use super::super::hc_norm;
-use super::{M, force_nt, mul_mat};
+use super::{M, PIPES, force_nt, force_pipe, mul_mat};
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 use crate::model::nvfp4_mm::bf16_bits;
 
@@ -17,6 +19,8 @@ use crate::model::nvfp4_mm::bf16_bits;
 pub struct Config {
     /// Values per stream (qwen4exp: 2,560 in 4 streams).
     pub e: i64,
+    /// Rows of the down weight (the rank: 320, or Qwen4-35B-A3B's 256).
+    pub rank: i64,
     /// Tokens of the step.
     pub tokens: Vec<i64>,
     /// Mixers a graph chains, each with its own down weight.
@@ -29,6 +33,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             e: 2560,
+            rank: M,
             tokens: vec![4096, 3971],
             copies: 8,
             rounds: 10,
@@ -36,13 +41,30 @@ impl Default for Config {
     }
 }
 
-/// The graphs [`run`] times.
-const VARIANTS: [&str; 7] = ["main", "rebuilt", "nt2", "nt3", "nt4", "norm_xnb", "norm"];
+/// The graphs [`run`] times besides the rebuilt GEMM's ([`gemm_variants`]).
+const VARIANTS: [&str; 3] = ["main", "norm_xnb", "norm"];
+
+/// The rebuilt GEMM's variants: `p<pipe>` (token tile by step size) and `p<pipe>nt<NT>` for
+/// every pipeline, with the pipeline and token tile each forces.
+pub fn gemm_variants() -> Vec<(String, i32, i32)> {
+    let mut v = Vec::new();
+    for p in 0..PIPES {
+        for nt in [0, 2, 3, 4] {
+            let name = if nt == 0 {
+                format!("p{p}")
+            } else {
+                format!("p{p}nt{nt}")
+            };
+            v.push((name, p, nt));
+        }
+    }
+    v
+}
 
 /// One variant at one token count.
 #[derive(Clone, Debug)]
 pub struct Row {
-    pub variant: &'static str,
+    pub variant: String,
     pub tokens: i64,
     /// Best mean time per mixer over the rounds (seconds).
     pub secs: f64,
@@ -52,7 +74,7 @@ pub struct Row {
 #[derive(Clone, Debug)]
 pub struct Check {
     pub tokens: i64,
-    pub what: &'static str,
+    pub what: String,
     pub values: usize,
     /// Values that differ (bit for bit, or for `vs_cublas` none: see `rel`).
     pub differing: usize,
@@ -89,7 +111,7 @@ fn weights<'a>(ctx: &'a Context, gpu: &Backend, cfg: &Config) -> Result<Weights<
             [
                 ctx.new_tensor(types::F32, &[k]),
                 ctx.new_tensor(types::F32, &[k, 4]),
-                ctx.new_tensor(types::BF16, &[k, M]),
+                ctx.new_tensor(types::BF16, &[k, cfg.rank]),
             ]
         })
         .collect();
@@ -110,7 +132,9 @@ fn weights<'a>(ctx: &'a Context, gpu: &Backend, cfg: &Config) -> Result<Weights<
                 .collect::<Vec<_>>(),
         );
         down.set_bytes(&bf16_bytes(
-            noise((k * M) as usize, s + 3).into_iter().map(|v| 0.02 * v),
+            noise((k * cfg.rank) as usize, s + 3)
+                .into_iter()
+                .map(|v| 0.02 * v),
         ));
     }
     Ok(Weights { sets })
@@ -176,30 +200,41 @@ fn build<'a>(ctx: &'a Context, w: &Weights<'a>, i: &Inputs<'a>, variant: &str) -
 fn check_config(cfg: &Config) -> Result<(), String> {
     if cfg.copies == 0
         || cfg.rounds == 0
+        || cfg.e <= 0
         || cfg.e % super::BK != 0
+        || !super::RANKS.contains(&cfg.rank)
         || cfg.tokens.iter().any(|&n| n < 1)
     {
         return Err(format!(
-            "copies > 0, rounds > 0, e a multiple of 32, tokens > 0: {cfg:?}"
+            "copies > 0, rounds > 0, e > 0 and a multiple of 32, rank 320 or 256, tokens > 0: {cfg:?}"
         ));
     }
     Ok(())
 }
 
 /// Every variant at every token count of `cfg` on `gpu`; the variants take turns within a
-/// round, the best round counts. The token tile is back to its choice by step size afterwards.
+/// round, the best round counts. The token tile and pipeline are back to their defaults
+/// afterwards.
 pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
     check_config(cfg)?;
     let wctx = Context::new(3 * cfg.copies + 4, 0);
     let w = weights(&wctx, gpu, cfg)?;
+    // (name, graph variant, pipeline, token tile)
+    let mut variants: Vec<(String, &str, i32, i32)> = VARIANTS
+        .iter()
+        .map(|v| (v.to_string(), *v, -1, 0))
+        .collect();
+    for (name, p, nt) in gemm_variants() {
+        variants.push((name, "rebuilt", p, nt));
+    }
     let mut rows = Vec::new();
     for &n in &cfg.tokens {
         let mut graphs = Vec::new();
-        let ctxs: Vec<Context> = VARIANTS
+        let ctxs: Vec<Context> = variants
             .iter()
             .map(|_| Context::new(32 * cfg.copies + 32, 16 * cfg.copies + 16))
             .collect();
-        for (ctx, v) in ctxs.iter().zip(VARIANTS) {
+        for (ctx, (_, v, _, _)) in ctxs.iter().zip(&variants) {
             let i = inputs(ctx, cfg, n);
             let graph = build(ctx, &w, &i, v);
             ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
@@ -207,28 +242,25 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
             fill(&i, cfg, n);
             graphs.push(graph);
         }
-        let mut best = vec![f64::MAX; VARIANTS.len()];
+        let mut best = vec![f64::MAX; variants.len()];
         for round in 0..=cfg.rounds {
-            for (vi, v) in VARIANTS.iter().enumerate() {
-                force_nt(match *v {
-                    "nt2" => 2,
-                    "nt3" => 3,
-                    "nt4" => 4,
-                    _ => 0,
-                });
+            for (vi, (name, _, p, nt)) in variants.iter().enumerate() {
+                force_pipe(*p);
+                force_nt(*nt);
                 let t = std::time::Instant::now();
                 let r = gpu.compute(&graphs[vi]);
                 let secs = t.elapsed().as_secs_f64();
                 force_nt(0);
-                r.map_err(|e| format!("{n} tokens {v}: {e}"))?;
+                force_pipe(-1);
+                r.map_err(|e| format!("{n} tokens {name}: {e}"))?;
                 if round > 0 {
                     best[vi] = best[vi].min(secs / cfg.copies as f64);
                 }
             }
         }
-        for (vi, v) in VARIANTS.iter().enumerate() {
+        for (vi, (name, _, _, _)) in variants.iter().enumerate() {
             rows.push(Row {
-                variant: v,
+                variant: name.clone(),
                 tokens: n,
                 secs: best[vi],
             });
@@ -239,13 +271,15 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
 
 /// At every token count of `cfg`, one mixer: the norm without `xnb` writes main's streams,
 /// scales and inject weights (bit for bit); [`super::mul_mat`] with one-hot down weights (row
-/// `r` of weight `j` reads column `j · 320 + r`) gives `xnb`'s values for every column and token
-/// (each token tile forced in turn); with a random down weight, its distance to cuBLAS's GEMM
-/// of `xnb`.
+/// `r` of weight `j` reads column `j · rank + r`) gives `xnb`'s values for every column and
+/// token (each pipeline and token tile forced in turn); with a random down weight, its distance
+/// to cuBLAS's GEMM of `xnb`, and each pipeline and token tile's output against pipeline 0's
+/// with the tile chosen by step size, bit for bit (#1392).
 pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
     check_config(cfg)?;
     let k = cfg.e * 4;
-    let hot_n = ((k + M - 1) / M) as usize;
+    let m = cfg.rank;
+    let hot_n = ((k + m - 1) / m) as usize;
     let wctx = Context::new(hot_n + 8, 0);
     let w = weights(
         &wctx,
@@ -257,14 +291,14 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
     )?;
     let hctx = Context::new(hot_n + 1, 0);
     let hot: Vec<Tensor<'_>> = (0..hot_n)
-        .map(|_| hctx.new_tensor(types::BF16, &[k, M]))
+        .map(|_| hctx.new_tensor(types::BF16, &[k, m]))
         .collect();
     hctx.alloc_tensors(gpu.buffer_type())
         .map_err(|e| e.to_string())?;
     for (j, h) in hot.iter().enumerate() {
-        let mut v = vec![0f32; (k * M) as usize];
-        for r in 0..M {
-            v[(r * k + (j as i64 * M + r) % k) as usize] = 1.0;
+        let mut v = vec![0f32; (k * m) as usize];
+        for r in 0..m {
+            v[(r * k + (j as i64 * m + r) % k) as usize] = 1.0;
         }
         h.set_bytes(&bf16_bytes(v.into_iter()));
     }
@@ -301,17 +335,21 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
         ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
             .map_err(|e| e.to_string())?;
         fill(&i, cfg, n);
-        for nt in [0, 2, 3, 4] {
+        // The output of pipeline 0 with the tile by step size, which the others must equal.
+        let mut lo_first: Option<Vec<u8>> = None;
+        for (name, pipe, nt) in gemm_variants() {
+            force_pipe(pipe);
             force_nt(nt);
             let r = gpu.compute(&graph);
             force_nt(0);
-            r.map_err(|e| format!("{n} tokens: {e}"))?;
-            if nt == 0 {
+            force_pipe(-1);
+            r.map_err(|e| format!("{n} tokens {name}: {e}"))?;
+            if lo_first.is_none() {
                 for (what, x, y) in &parts {
                     let (x, y) = (x.bytes(), y.bytes());
                     out.push(Check {
                         tokens: n,
-                        what: *what,
+                        what: what.to_string(),
                         values: x.len() / 4,
                         differing: x
                             .as_chunks::<4>()
@@ -330,10 +368,26 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
                 });
                 out.push(Check {
                     tokens: n,
-                    what: "vs_cublas",
+                    what: "vs_cublas".into(),
                     values: x.len(),
                     differing: x.iter().zip(&y).filter(|(p, q)| p != q).count(),
                     rel: (num / den.max(f64::MIN_POSITIVE)).sqrt(),
+                });
+                lo_first = Some(lo.bytes());
+            } else if let Some(first) = &lo_first {
+                let x = lo.bytes();
+                out.push(Check {
+                    tokens: n,
+                    what: format!("lo_{name}"),
+                    values: x.len() / 4,
+                    differing: x
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(first.as_chunks::<4>().0)
+                        .filter(|(p, q)| p != q)
+                        .count(),
+                    rel: 0.0,
                 });
             }
             let want = xnb.to_f32();
@@ -342,11 +396,11 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
             for (j, h) in hot_lo.iter().enumerate() {
                 let got = h.to_f32();
                 for t in 0..n {
-                    for r in 0..M {
-                        let col = (j as i64 * M + r) % k;
+                    for r in 0..m {
+                        let col = (j as i64 * m + r) % k;
                         values += 1;
                         // Equal values: a one-hot sum turns -0 into +0.
-                        if got[(t * M + r) as usize] != want[(t * k + col) as usize] {
+                        if got[(t * m + r) as usize] != want[(t * k + col) as usize] {
                             differing += 1;
                         }
                     }
@@ -354,7 +408,7 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
             }
             out.push(Check {
                 tokens: n,
-                what: ["xnb", "xnb_nt2", "xnb_nt3", "xnb_nt4"][(nt.max(1) - 1) as usize],
+                what: format!("xnb_{name}"),
                 values,
                 differing,
                 rel: 0.0,

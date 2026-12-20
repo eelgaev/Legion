@@ -20,6 +20,8 @@
 
 #include <cstdint>
 
+#include "launch_pdl.cuh"
+
 extern "C" {
 
 struct legion_hc_mix16 {
@@ -43,6 +45,7 @@ namespace {
 
 template <bool RB, bool W16>
 __global__ void hc_mix16_kernel(const legion_hc_mix16 p) {
+    pdl_enter();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (ir >= p.e * p.n) {
         return;
@@ -73,6 +76,7 @@ __global__ void hc_mix16_kernel(const legion_hc_mix16 p) {
 // float4 loads and stores, each value's sum the kernel's above (the same expressions in the same
 // order, so the same bits), a quarter of the threads.
 __global__ void hc_pre_x4_kernel(const legion_hc_mix16 p) {
+    pdl_enter();
     const int64_t e4 = p.e / 4;
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (ir >= e4 * p.n) {
@@ -122,17 +126,17 @@ extern "C" int legion_hc_mix16_launch(const legion_hc_mix16 * p, void * stream) 
         const auto a16 = [](const void * q) { return ((uintptr_t) q) % 16 == 0; };
         if (p->e % 4 == 0 && a16(p->xn) && a16(p->gate) && a16(p->mixed)) {
             const int64_t b4 = (p->e / 4 * p->n + threads - 1) / threads;
-            hc_pre_x4_kernel<<<(unsigned) b4, threads, 0, st>>>(*p);
+            launch_pdl(hc_pre_x4_kernel, dim3((unsigned) b4), threads, 0, st, *p);
         } else {
-            hc_mix16_kernel<false, false><<<(unsigned) blocks, threads, 0, st>>>(*p);
+            launch_pdl(hc_mix16_kernel<false, false>, dim3((unsigned) blocks), threads, 0, st, *p);
         }
     } else if (p->mixed16 == nullptr) {
         // F32 only, rebuilt (#836).
-        hc_mix16_kernel<true, false><<<(unsigned) blocks, threads, 0, st>>>(*p);
+        launch_pdl(hc_mix16_kernel<true, false>, dim3((unsigned) blocks), threads, 0, st, *p);
     } else if (rb) {
-        hc_mix16_kernel<true, true><<<(unsigned) blocks, threads, 0, st>>>(*p);
+        launch_pdl(hc_mix16_kernel<true, true>, dim3((unsigned) blocks), threads, 0, st, *p);
     } else {
-        hc_mix16_kernel<false, true><<<(unsigned) blocks, threads, 0, st>>>(*p);
+        launch_pdl(hc_mix16_kernel<false, true>, dim3((unsigned) blocks), threads, 0, st, *p);
     }
     return (int) cudaGetLastError();
 }

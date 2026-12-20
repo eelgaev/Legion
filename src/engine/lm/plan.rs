@@ -109,6 +109,9 @@ pub(super) struct ContextPlan {
     pub kv_host_tier_tokens: usize,
     /// Tokens of a lent tail whose KV host memory can keep ([`spill_tokens`]).
     pub kv_spill_tokens: usize,
+    /// `--compute-headroom`: the VRAM the KV pool's fit kept free per GPU for compute buffers
+    /// (on a GPU sharing the host's memory, the fixed part of its reserve).
+    pub compute_headroom: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -225,6 +228,7 @@ pub(super) fn log(p: &MemoryPlan) {
         kv_pool_tokens = c.kv_pool_tokens,
         kv_host_tier_tokens = c.kv_host_tier_tokens,
         kv_spill_tokens = c.kv_spill_tokens,
+        compute_headroom_mib = mib(c.compute_headroom),
         "memory plan"
     );
     for g in &p.gpus {

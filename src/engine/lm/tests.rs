@@ -85,6 +85,25 @@ fn muse_dflash_has_its_own_max_batch_default() {
     assert_eq!(default_max_batch("gemma4", true, true, false, true), None);
 }
 
+/// #1377: a Muse Glimmer target's DFlash drafter (one pass, adaptive depth, one integrated GPU)
+/// drafts two deep past its gate; elsewhere the gate drafts nothing.
+#[test]
+fn muse_dflash_gated_depth_default() {
+    let muse = crate::model::muse::ARCH;
+    assert_eq!(
+        default_gated_depth(muse, true, true, false, true),
+        Some(MUSE_DFLASH_GATED_DEPTH)
+    );
+    assert_eq!(default_gated_depth(muse, false, true, false, true), None);
+    assert_eq!(default_gated_depth(muse, true, false, false, true), None);
+    assert_eq!(default_gated_depth(muse, true, true, true, true), None);
+    assert_eq!(default_gated_depth(muse, true, true, false, false), None);
+    assert_eq!(
+        default_gated_depth("qwen4exp", true, true, false, true),
+        None
+    );
+}
+
 #[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
@@ -422,18 +441,28 @@ fn managed_kv_memory_needs_ggml_unified_memory_set() {
 fn kv_pool_leaves_room_on_shared_memory() {
     use crate::ggml::DeviceKind;
     assert_eq!(
-        kv_headroom(DeviceKind::Gpu, 8192, UMA_HEADROOM),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::Gpu, 8192, UMA_HEADROOM),
         COMPUTE_HEADROOM
     );
     let gib = 1usize << 30;
     // 16 GiB for the OS beside the compute headroom, the fixed buffers and 1.5 GiB per 1K
     // step tokens.
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 1024, UMA_HEADROOM),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            1024,
+            UMA_HEADROOM
+        ),
         (2 + 16 + 2) * gib + gib * 3 / 2
     );
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 4096, UMA_HEADROOM),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            4096,
+            UMA_HEADROOM
+        ),
         (2 + 16 + 2 + 6) * gib
     );
     assert_eq!(
@@ -448,18 +477,257 @@ fn uma_free_moves_only_the_shared_memory_reserve() {
     let gib = 1usize << 30;
     // --uma-free-gib 8 (#1172): the OS's share drops by 8 GiB, the step buffers' stays.
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 4096, 8 * gib),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::IntegratedGpu, 4096, 8 * gib),
         (2 + 8 + 2 + 6) * gib
     );
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 4096, 0),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::IntegratedGpu, 4096, 0),
         (2 + 2 + 6) * gib
     );
     // Discrete GPUs keep only the compute headroom.
     assert_eq!(
-        kv_headroom(DeviceKind::Gpu, 4096, 8 * gib),
+        kv_headroom(COMPUTE_HEADROOM, DeviceKind::Gpu, 4096, 8 * gib),
         COMPUTE_HEADROOM
     );
+}
+
+#[test]
+fn keep_vram_free_only_on_discrete_gpus() {
+    use crate::ggml::DeviceKind;
+    let gib = 1usize << 30;
+    assert_eq!(reserve_on(DeviceKind::Gpu, gib), gib);
+    assert_eq!(reserve_on(DeviceKind::IntegratedGpu, gib), 0);
+    assert_eq!(reserve_on(DeviceKind::Cpu, gib), 0);
+    let cfg = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    assert_eq!(cfg.keep_vram_free, 0);
+    assert!(!cfg.compute_headroom_auto);
+}
+
+#[test]
+fn explicit_kv_pool_never_takes_the_keep_vram_free() {
+    let gib = 1usize << 30;
+    // #1399: with --keep-vram-free a given pool past the fit is refused, naming both.
+    assert_eq!(kv_explicit(200, Some(200), false, gib), Ok(200));
+    assert_eq!(kv_explicit(300, None, false, gib), Ok(300));
+    let e = kv_explicit(300, Some(200), false, gib).unwrap_err();
+    assert!(
+        e.contains(&format!("--kv-cache-tokens {}", 300 * KV_BLOCK)),
+        "{e}"
+    );
+    assert!(e.contains("--keep-vram-free (1024 MiB)"), "{e}");
+    assert!(
+        e.contains(&format!("room for {} tokens", 200 * KV_BLOCK)),
+        "{e}"
+    );
+}
+
+#[test]
+fn reserve_most_ctx_counts_the_host_tier() {
+    // #1399: without a host tier the VRAM-only estimate, as before.
+    assert_eq!(reserve_most_ctx(100, 0, 0), 100 * KV_BLOCK);
+    assert_eq!(reserve_most_ctx(100, 0, 3), 100 * KV_BLOCK - 3);
+    // The host tier's blocks count with the fitting GPU blocks before the draft's tokens.
+    assert_eq!(reserve_most_ctx(100, 50, 3), 150 * KV_BLOCK - 3);
+    assert_eq!(reserve_most_ctx(0, 0, 3), 0);
+}
+
+#[test]
+fn lent_micro_cap_never_runs_the_full_step_into_the_reserve() {
+    // As before without a reserve: the full step fits, a cap, or too small for one.
+    assert_eq!(lent_micro_cap(4096, 4096, false), 0);
+    assert_eq!(lent_micro_cap(4096, 1280, false), 1280);
+    assert_eq!(lent_micro_cap(4096, 256, false), 0);
+    // #1399: with --keep-vram-free short of the smallest chunk, the smallest, not the full one.
+    assert_eq!(lent_micro_cap(4096, 256, true), MIN_LENT_MICRO);
+    assert_eq!(lent_micro_cap(4096, 1280, true), 1280);
+    assert_eq!(lent_micro_cap(MIN_LENT_MICRO, 256, true), 0);
+}
+
+#[test]
+fn lend_free_never_counts_the_keep_vram_free() {
+    use crate::ggml::DeviceKind;
+    let gib = 1usize << 30;
+    // #1399: no reserve, as before.
+    assert_eq!(lend_free(8 * gib, gib, DeviceKind::Gpu, 0), 7 * gib);
+    assert_eq!(lend_free(8 * gib, gib, DeviceKind::Gpu, 2 * gib), 5 * gib);
+    // Only on discrete GPUs.
+    assert_eq!(
+        lend_free(8 * gib, gib, DeviceKind::IntegratedGpu, 2 * gib),
+        7 * gib
+    );
+    assert_eq!(lend_free(gib, gib, DeviceKind::Gpu, 2 * gib), 0);
+}
+
+#[test]
+fn keep_vram_free_is_never_spent_by_the_context_floor() {
+    // Without a reserve the floor raises a short pool as before; with one the load refuses.
+    assert!(!reserve_spent(0, 100, 200));
+    assert!(reserve_spent(1 << 30, 100, 200));
+    assert!(!reserve_spent(1 << 30, 200, 200));
+}
+
+#[test]
+fn auto_headroom_only_where_measured() {
+    let mut cfg = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    // Not asked for: never.
+    assert!(!auto_headroom_fit(&cfg, false, true));
+    cfg.compute_headroom_auto = true;
+    assert!(auto_headroom_fit(&cfg, false, true));
+    // Not beside the expert cache, not on a GPU sharing the host's memory.
+    assert!(!auto_headroom_fit(&cfg, true, true));
+    assert!(!auto_headroom_fit(&cfg, false, false));
+    // Not with a given pool, a given host tier, managed memory or tensor parallelism.
+    let with = |f: &dyn Fn(&mut LmConfig)| {
+        let mut c = cfg.clone();
+        f(&mut c);
+        auto_headroom_fit(&c, false, true)
+    };
+    assert!(!with(&|c| c.kv_cache_tokens = Some(65536)));
+    assert!(!with(&|c| c.kv_host_tokens = Some(65536)));
+    assert!(with(&|c| c.kv_host_tokens = Some(0)));
+    assert!(!with(&|c| c.kv_memory = KvMemory::Managed));
+    assert!(!with(&|c| c.tp = 2));
+    // Where it would measure, asked for or not.
+    let mut plain = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    assert!(auto_headroom_applies(&plain, false, true));
+    plain.kv_cache_tokens = Some(65536);
+    assert!(!auto_headroom_applies(&plain, false, true));
+}
+
+#[test]
+fn headroom_sums_saturate() {
+    use crate::ggml::DeviceKind;
+    assert_eq!(
+        kv_headroom(usize::MAX, DeviceKind::IntegratedGpu, 4096, usize::MAX),
+        usize::MAX
+    );
+    assert_eq!(auto_headroom_bytes(usize::MAX, 1, 1, 1, 1), usize::MAX);
+    assert_eq!(
+        auto_headroom_blocks(&[(1 << 30, usize::MAX, 1 << 20)], usize::MAX, 100, 1),
+        None
+    );
+}
+
+#[test]
+fn auto_headroom_sizes_the_pool_to_what_the_steps_leave() {
+    let mib = 1usize << 20;
+    let gib = 1usize << 30;
+    // Two kept prompt graphs, a decode and a verify batch, the MTP head's passes, the vision
+    // tower's scratch and the margin.
+    assert_eq!(
+        auto_headroom_bytes(300 * mib, 50 * mib, 0, 0, 0),
+        650 * mib + AUTO_MARGIN
+    );
+    assert_eq!(
+        auto_headroom_bytes(300 * mib, 50 * mib, 80 * mib, 20 * mib, 100 * mib),
+        850 * mib + AUTO_MARGIN
+    );
+    // One GPU, 4 GiB free beside a 1 GiB headroom: 3 GiB of 1 MiB blocks.
+    let per = mib;
+    let one = [(4 * gib, gib, per)];
+    assert_eq!(auto_headroom_blocks(&one, 0, usize::MAX, 64), Some(3072));
+    // --keep-vram-free 1G takes another GiB.
+    assert_eq!(auto_headroom_blocks(&one, gib, usize::MAX, 64), Some(2048));
+    // At most the automatic pool, at least a context.
+    assert_eq!(auto_headroom_blocks(&one, 0, 1000, 64), Some(1000));
+    assert_eq!(auto_headroom_blocks(&one, 0, 10, 64), Some(64));
+    // The tightest stage decides; a context that does not fit: none.
+    let two = [(4 * gib, gib, per), (3 * gib, gib, per)];
+    assert_eq!(auto_headroom_blocks(&two, 0, usize::MAX, 64), Some(2048));
+    assert_eq!(auto_headroom_blocks(&one, gib, usize::MAX, 2049), None);
+    assert_eq!(
+        auto_headroom_blocks(&[(gib, gib, per)], 0, usize::MAX, 1),
+        None
+    );
+}
+
+#[test]
+fn auto_headroom_finds_the_largest_fitting_context() {
+    // Step buffers that grow with the context as the KV cache does (a gathered quantized
+    // cache on a 6 GB card): 5 GiB free, 1 MiB of KV and 0.5 MiB of buffers per 16 tokens.
+    let mib = 1usize << 20;
+    let fits = |ctx: usize| -> Result<bool, ()> {
+        let blocks = ctx.div_ceil(16);
+        Ok(blocks * mib + blocks * mib / 2 <= 5 * 1024 * mib)
+    };
+    let most = largest_fitting(135_168, 1024, fits).unwrap();
+    assert_eq!(most % 1024, 0);
+    assert!(fits(most).unwrap() && !fits(most + 1024).unwrap(), "{most}");
+    // None fits, or the search stops at the asked context (exclusive).
+    assert_eq!(largest_fitting(65_536, 1024, |_| Ok::<_, ()>(false)), Ok(0));
+    assert_eq!(
+        largest_fitting(65_536, 1024, |_| Ok::<_, ()>(true)),
+        Ok(64_512)
+    );
+    // Errors pass through.
+    assert_eq!(
+        largest_fitting(65_536, 1024, |_| Err::<bool, _>("x")),
+        Err("x")
+    );
+    // An unaligned asked context: the last aligned one below it is tried too.
+    assert_eq!(
+        largest_fitting(2_500, 1024, |c| Ok::<_, ()>(c <= 2_048)),
+        Ok(2_048)
+    );
+    assert_eq!(
+        largest_fitting(2_048, 1024, |c| Ok::<_, ()>(c <= 2_048)),
+        Ok(1_024)
+    );
+    let e = auto_no_room(135_168, 0, 0, 0);
+    assert!(
+        e.contains("more than could be allocated") && e.contains("fits is 0"),
+        "{e}"
+    );
+    // The error names the largest context and the measured need.
+    let e = auto_no_room(135_168, 45_056, 11_498 * mib, 1024 * mib);
+    assert!(
+        e.contains("135168-token") && e.contains("fits is 45056"),
+        "{e}"
+    );
+    assert!(e.contains("11498 MiB") && e.contains("(1024 MiB)"), "{e}");
+}
+
+#[test]
+fn compute_headroom_sizes_the_kv_reserve() {
+    use crate::ggml::DeviceKind;
+    let gib = 1usize << 30;
+    let mib = 1usize << 20;
+    // The default is the old fixed 2 GiB, so default loads size the pool as before.
+    assert_eq!(COMPUTE_HEADROOM, 2 * gib);
+    assert_eq!(
+        LmConfig::new("m.gguf", DeviceChoice::Cuda).compute_headroom,
+        COMPUTE_HEADROOM
+    );
+    // --compute-headroom on a discrete GPU: all of the reserve, whatever the step or kept
+    // graphs.
+    for h in [128 * mib, 512 * mib, gib, 3 * gib] {
+        assert_eq!(kv_headroom(h, DeviceKind::Gpu, 8192, UMA_HEADROOM), h);
+        assert_eq!(
+            kv_headroom_step(h, DeviceKind::Gpu, 16384, UMA_HEADROOM, 1, true),
+            h
+        );
+    }
+    // On a GPU sharing the host's memory it replaces only the fixed 2 GiB: the OS's share and
+    // the step charge stay.
+    assert_eq!(
+        kv_headroom(512 * mib, DeviceKind::IntegratedGpu, 4096, UMA_HEADROOM) + 2 * gib,
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            4096,
+            UMA_HEADROOM
+        ) + 512 * mib
+    );
+    assert_eq!(
+        kv_headroom(0, DeviceKind::IntegratedGpu, 4096, 0),
+        (2 + 6) * gib
+    );
+    // A smaller reserve leaves more of the same free memory to the pool: 1.5 GiB more room at
+    // 512 MiB on a discrete GPU; a reserve above the free memory leaves none.
+    let free = 6 * gib;
+    let room = |h: usize| free.saturating_sub(kv_headroom(h, DeviceKind::Gpu, 512, UMA_HEADROOM));
+    assert_eq!(room(512 * mib) - room(COMPUTE_HEADROOM), 3 * gib / 2);
+    assert_eq!(room(8 * gib), 0);
 }
 
 #[test]
@@ -636,11 +904,11 @@ mod stage_trim;
 
 #[test]
 fn explicit_kv_pool_respects_the_reserve_on_shared_memory() {
-    assert_eq!(kv_explicit(100, Some(200), true), Ok(100));
-    assert_eq!(kv_explicit(300, None, true), Ok(300));
+    assert_eq!(kv_explicit(100, Some(200), true, 0), Ok(100));
+    assert_eq!(kv_explicit(300, None, true, 0), Ok(300));
     // Discrete GPUs: the user's call.
-    assert_eq!(kv_explicit(300, Some(200), false), Ok(300));
-    let e = kv_explicit(300, Some(200), true).unwrap_err();
+    assert_eq!(kv_explicit(300, Some(200), false, 0), Ok(300));
+    let e = kv_explicit(300, Some(200), true, 0).unwrap_err();
     assert!(e.contains("room for"), "{e}");
     // The automatic path's hint no longer points at --kv-cache-tokens.
     assert!(
@@ -688,19 +956,40 @@ fn draft_vocab_applies_to_qwen4exp_qwen35_and_glm_mtp_and_dflash_only() {
 
 #[test]
 fn draft_vocab_list_applies_to_the_qwen4exp_mtp_head_on_one_machine() {
-    assert_eq!(draft_vocab_list_unused(true, "qwen4exp", true), None);
+    assert_eq!(draft_vocab_list_unused(true, false, "qwen4exp", true), None);
     assert!(
-        draft_vocab_list_unused(false, "qwen4exp", true)
+        draft_vocab_list_unused(false, false, "qwen4exp", true)
             .unwrap()
             .contains("without --spec mtp")
     );
-    assert!(draft_vocab_list_unused(true, "glm5-next", true).is_some());
-    assert!(draft_vocab_list_unused(true, "qwen35", true).is_some());
+    assert!(draft_vocab_list_unused(true, false, "glm5-next", true).is_some());
+    assert!(draft_vocab_list_unused(true, false, "qwen35", true).is_some());
     assert!(
-        draft_vocab_list_unused(true, "qwen4exp", false)
+        draft_vocab_list_unused(true, false, "qwen4exp", false)
             .unwrap()
             .contains("one machine")
     );
+}
+
+#[test]
+fn draft_vocab_list_applies_to_dflash_drafters_on_one_machine() {
+    assert_eq!(draft_vocab_list_unused(false, true, "qwen4exp", true), None);
+    assert_eq!(draft_vocab_list_unused(false, true, "qwen35", true), None);
+    assert!(
+        draft_vocab_list_unused(false, true, "qwen4exp", false)
+            .unwrap()
+            .contains("one machine")
+    );
+}
+
+#[test]
+fn a_dflash_list_that_cannot_be_read_is_left_to_the_drafter() {
+    // Not fatal here: the drafter decides once it knows whether it borrows the head.
+    let e = dflash_list_rows("builtin", 0, 1000).unwrap_err();
+    assert!(e.starts_with("--spec-draft-vocab-list: "), "{e}");
+    assert!(dflash_list_rows("/nonexistent/list.txt", 0, 1000).is_err());
+    let rows = dflash_list_rows("builtin", 0, crate::spec::draft_vocab::QWEN4_VOCAB).unwrap();
+    assert!(rows.is_some_and(|r| !r.is_empty()));
 }
 
 #[test]
@@ -735,6 +1024,116 @@ fn glm_skips_its_mtp_layer_when_not_drafting() {
     assert!(unused_mtp_tensors(names, "glm5-next", 45, true).is_empty());
     assert!(unused_mtp_tensors(names, "qwen35moe", 45, false).is_empty());
     assert!(unused_mtp_tensors(names, "qwen4exp", 45, false).is_empty());
+}
+
+/// A qwen4exp GGUF's own MTP layer stays unread when `--spec-draft` names the head (#1394).
+#[test]
+fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
+    let names = [
+        "token_embd.weight",
+        "blk.39.ffn_down_exps.weight",
+        "blk.40.nextn.eh_proj.weight",
+        "blk.40.ffn_down_exps.weight",
+        "output.weight",
+    ];
+    assert_eq!(
+        replaced_mtp_tensors(names, "qwen4exp", 40, true),
+        ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"]
+    );
+    // No named head, or another architecture: nothing skipped.
+    assert!(replaced_mtp_tensors(names, "qwen4exp", 40, false).is_empty());
+    assert!(replaced_mtp_tensors(names, "glm5-next", 40, true).is_empty());
+}
+
+/// Placement budgets the head `--spec-draft` names, not the model's own (#1394): the model's
+/// MTP layer leaves the planned tensors; the named head's tensors (all of them, as
+/// `load_mtp` loads them) count on the stage its load puts them on.
+#[test]
+fn placement_budgets_the_named_mtp_head() {
+    let t = |name: &str, size: u64| crate::gguf::TensorInfo {
+        name: name.into(),
+        ggml_type: crate::ggml::types::F32,
+        shape: vec![size / 4],
+        file_index: 0,
+        offset: 0,
+        size,
+    };
+    let model = vec![
+        t("token_embd.weight", 100),
+        t("blk.39.ffn_down_exps.weight", 10),
+        t("blk.40.nextn.eh_proj.weight", 20),
+        t("blk.40.ffn_down_exps.weight", 30),
+        t("output.weight", 100),
+    ];
+    let names =
+        |v: &[crate::gguf::TensorInfo]| v.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&without_replaced_head(model.clone(), "qwen4exp", 40, true)),
+        [
+            "token_embd.weight",
+            "blk.39.ffn_down_exps.weight",
+            "output.weight"
+        ]
+    );
+    // No named head, or another architecture: the model's tensors as they are.
+    assert_eq!(
+        without_replaced_head(model.clone(), "qwen4exp", 40, false),
+        model
+    );
+    assert_eq!(
+        without_replaced_head(model.clone(), "glm5-next", 40, true),
+        model
+    );
+
+    // A head GGUF with its own embeddings and an extra lower block: everything lands on the
+    // last stage (1 of 2), as `Layout::mtp_device_stage` puts it, the embeddings included.
+    let head = vec![
+        t("token_embd.weight", 100),
+        t("blk.3.attn_norm.weight", 7),
+        t("blk.40.nextn.eh_proj.weight", 200),
+        t("output.weight", 100),
+    ];
+    let last = |_: &str| Some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 1), 407);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 0), 0);
+    // A tensor the load keeps in host memory counts on no stage.
+    let host_embd = |n: &str| (n != "token_embd.weight").then_some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, host_embd, 1), 307);
+}
+
+/// A qwen4exp `--spec-draft` head may carry only its MTP block and the shared tensors (#1394):
+/// the forms of Basalt packs, safetensors heads and head GGUFs pass, anything else is refused
+/// by name.
+#[test]
+fn a_named_head_carries_only_its_mtp_block() {
+    // A Basalt pack's / a safetensors head's synthetic head: the block alone.
+    assert_eq!(
+        named_head_problem(
+            ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"],
+            40
+        ),
+        None
+    );
+    // A head GGUF with its own embeddings and output head (Flash-Next's unshared head).
+    assert_eq!(
+        named_head_problem(
+            [
+                "token_embd.weight",
+                "blk.48.nextn.eh_proj.weight",
+                "output.weight"
+            ],
+            48
+        ),
+        None
+    );
+    // A lower or a later block, an unknown tensor, no block at all: refused, naming it.
+    let lower = named_head_problem(["blk.40.nextn.eh_proj.weight", "blk.0.attn_q.weight"], 40);
+    assert!(lower.unwrap().contains("`blk.0.attn_q.weight`"));
+    let later = named_head_problem(["blk.40.nextn.eh_proj.weight", "blk.41.attn_q.weight"], 40);
+    assert!(later.unwrap().contains("`blk.41.attn_q.weight`"));
+    let other = named_head_problem(["blk.40.nextn.eh_proj.weight", "rope_freqs.weight"], 40);
+    assert!(other.unwrap().contains("`rope_freqs.weight`"));
+    assert!(named_head_problem(["output.weight"], 40).is_some());
 }
 
 /// `--spec mtp` without `--spec-k` drafts with the MTP head: `k` is still 0 when the load
@@ -1292,35 +1691,81 @@ fn fewer_kept_prompt_graphs_leave_less_step_room() {
     assert_eq!(UMA_STEP_BYTES_PER_1K, 3 * gib / 2);
     for t in [1024, 4096, 8192, 16384] {
         assert_eq!(
-            kv_headroom_kept(DeviceKind::IntegratedGpu, t, UMA_HEADROOM, PROMPT_GRAPHS),
-            kv_headroom(DeviceKind::IntegratedGpu, t, UMA_HEADROOM)
+            kv_headroom_kept(
+                COMPUTE_HEADROOM,
+                DeviceKind::IntegratedGpu,
+                t,
+                UMA_HEADROOM,
+                PROMPT_GRAPHS
+            ),
+            kv_headroom(COMPUTE_HEADROOM, DeviceKind::IntegratedGpu, t, UMA_HEADROOM)
         );
     }
     // 8K steps: 12 GiB of step room with three kept graphs, 8 x (2 x 434 + 234) MiB with two,
     // 8 x (434 + 234) MiB with one.
     assert_eq!(
-        kv_headroom(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM
+        ),
         (2 + 16 + 2 + 12) * gib
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 2),
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            2
+        ),
         (2 + 16 + 2) * gib + 8 * 1102 * mib
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 1),
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            1
+        ),
         (2 + 16 + 2) * gib + 8 * 668 * mib
     );
     // Out of range counts clamp; other devices keep the compute headroom only.
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 0),
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 1)
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            0
+        ),
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            1
+        )
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM, 9),
-        kv_headroom(DeviceKind::IntegratedGpu, 8192, UMA_HEADROOM)
+        kv_headroom_kept(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM,
+            9
+        ),
+        kv_headroom(
+            COMPUTE_HEADROOM,
+            DeviceKind::IntegratedGpu,
+            8192,
+            UMA_HEADROOM
+        )
     );
     assert_eq!(
-        kv_headroom_kept(DeviceKind::Gpu, 8192, UMA_HEADROOM, 1),
+        kv_headroom_kept(COMPUTE_HEADROOM, DeviceKind::Gpu, 8192, UMA_HEADROOM, 1),
         COMPUTE_HEADROOM
     );
 }
@@ -1344,8 +1789,8 @@ fn chunked_scores_charge_less_only_past_a_chunk() {
     for t in [1, 1024, 3000, LEAN_STEP_TOKENS] {
         for kept in 0..=PROMPT_GRAPHS + 1 {
             assert_eq!(
-                kv_headroom_step(igpu, t, UMA_HEADROOM, kept, true),
-                kv_headroom_kept(igpu, t, UMA_HEADROOM, kept),
+                kv_headroom_step(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept, true),
+                kv_headroom_kept(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept),
                 "{t} tokens, {kept} kept"
             );
         }
@@ -1358,8 +1803,8 @@ fn chunked_scores_charge_less_only_past_a_chunk() {
     for t in [8192, 12288, 16384] {
         for kept in 1..=PROMPT_GRAPHS {
             assert_eq!(
-                kv_headroom_step(igpu, t, UMA_HEADROOM, kept, false),
-                kv_headroom_kept(igpu, t, UMA_HEADROOM, kept)
+                kv_headroom_step(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept, false),
+                kv_headroom_kept(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept)
             );
         }
         assert_eq!(uma_step_graph_bytes(t, false), t / 1024 * 434 * mib);
@@ -1374,28 +1819,35 @@ fn chunked_scores_charge_less_only_past_a_chunk() {
     // A partial 1K counts whole, as the unchunked charge does.
     assert_eq!(uma_step_graph_bytes(4097, true), (4 * 434 + 394) * mib);
     assert_eq!(
-        kv_headroom_step(igpu, 16384, UMA_HEADROOM, 1, true),
+        kv_headroom_step(COMPUTE_HEADROOM, igpu, 16384, UMA_HEADROOM, 1, true),
         (2 + 16 + 2) * gib + (4 * 434 + 12 * 394 + 16 * 234) * mib
     );
     assert_eq!(
-        kv_headroom_step(igpu, 8192, UMA_HEADROOM, 2, true),
+        kv_headroom_step(COMPUTE_HEADROOM, igpu, 8192, UMA_HEADROOM, 2, true),
         (2 + 16 + 2) * gib + (2 * (4 * 434 + 4 * 394) + 8 * 234) * mib
     );
     assert_eq!(
-        kv_headroom_step(igpu, 8192, UMA_HEADROOM, 3, true),
+        kv_headroom_step(COMPUTE_HEADROOM, igpu, 8192, UMA_HEADROOM, 3, true),
         (2 + 16 + 2) * gib + (3 * (4 * 434 + 4 * 394) + 8 * 234) * mib
     );
     for t in [8192, 12288, 16384] {
         for kept in 1..=PROMPT_GRAPHS {
             assert!(
-                kv_headroom_step(igpu, t, UMA_HEADROOM, kept, true)
-                    < kv_headroom_kept(igpu, t, UMA_HEADROOM, kept)
+                kv_headroom_step(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept, true)
+                    < kv_headroom_kept(COMPUTE_HEADROOM, igpu, t, UMA_HEADROOM, kept)
             );
         }
     }
     // Other devices keep the compute headroom only.
     assert_eq!(
-        kv_headroom_step(DeviceKind::Gpu, 16384, UMA_HEADROOM, 1, true),
+        kv_headroom_step(
+            COMPUTE_HEADROOM,
+            DeviceKind::Gpu,
+            16384,
+            UMA_HEADROOM,
+            1,
+            true
+        ),
         COMPUTE_HEADROOM
     );
 }
@@ -1412,6 +1864,43 @@ fn big_steps_keep_the_most_prompt_graphs_that_fit() {
     assert_eq!(lean_prompt_graphs(true, |k| k <= 1), 1);
     // None fits: three, and the load fails as before.
     assert_eq!(lean_prompt_graphs(true, |_| false), PROMPT_GRAPHS);
+}
+
+#[test]
+fn lean_steps_allowed_with_the_expert_cache() {
+    // #1404: the expert cache no longer rules it out; a TP pair or a host KV tier do.
+    assert!(lean_allowed(false, None));
+    assert!(lean_allowed(false, Some(0)));
+    assert!(!lean_allowed(true, None));
+    assert!(!lean_allowed(false, Some(40960)));
+    // The big steps' default falls back to the default steps below one kept graph, with the
+    // expert cache below three (faster there than fewer graphs at the big step).
+    assert_eq!(big_step_graphs(false), 1);
+    assert_eq!(big_step_graphs(true), PROMPT_GRAPHS);
+}
+
+#[test]
+fn tiered_pool_on_a_gb10_fits_with_two_kept_graphs_at_16k() {
+    // #1404's refused load: Flash-Next NVFP4 with the expert cache on a GB10, 16,384-token
+    // chunked steps, 42.16 GiB free, 0.88 GiB of states, a 40,960-token pool of ~2,010 MiB.
+    let gib = |g: f64| (g * (1u64 << 30) as f64) as usize;
+    let reserve = |kept| {
+        kv_headroom_step(
+            COMPUTE_HEADROOM,
+            crate::ggml::DeviceKind::IntegratedGpu,
+            16384,
+            UMA_HEADROOM,
+            kept,
+            true,
+        )
+    };
+    // Three kept graphs: the 42.59 GiB reserve the refused load logged.
+    assert_eq!(reserve(PROMPT_GRAPHS), gib(42.59375));
+    let room = |kept| gib(42.16).saturating_sub(reserve(kept) + gib(0.88));
+    assert_eq!(room(PROMPT_GRAPHS), 0);
+    let pool = 2010usize << 20;
+    let fits = |kept: usize| room(kept) >= pool;
+    assert_eq!(lean_prompt_graphs(true, fits), 2);
 }
 
 #[test]
@@ -1527,4 +2016,64 @@ fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
     }
     let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
     assert!(matches!(e, LoadError::Device(m) if m == "x"));
+}
+
+/// #1377: past `--spec-max-batch`, a verify step of a drafter following acceptance pads each
+/// sequence to `--spec-gated-depth` drafts, not the whole `spec_k`; below it, under the depth
+/// policy or at a fixed depth, `spec_k` as before.
+#[test]
+fn gated_steps_pad_to_the_gated_depth() {
+    let cfg = SpecConfig {
+        max_batch: 11,
+        gated_depth: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(gated_pad_k(15, 10, &cfg, false), 15);
+    assert_eq!(gated_pad_k(15, 11, &cfg, false), 1);
+    assert_eq!(gated_pad_k(15, 16, &cfg, false), 1);
+    assert_eq!(
+        verify_rows(1, None, gated_pad_k(15, 16, &cfg, false), false),
+        2
+    );
+    assert_eq!(gated_pad_k(15, 16, &cfg, true), 15);
+    let fixed = SpecConfig {
+        fixed: true,
+        ..cfg.clone()
+    };
+    assert_eq!(gated_pad_k(15, 16, &fixed, false), 15);
+    let none = SpecConfig {
+        gated_depth: None,
+        ..cfg
+    };
+    assert_eq!(gated_pad_k(15, 16, &none, false), 0);
+}
+
+/// #1377 review: `--spec-gated-depth` and `--spec-gate-queued` are for model drafters only;
+/// n-gram drafters (and no drafter) keep the gate as before.
+#[test]
+fn gate_options_only_for_model_drafters() {
+    assert!(!gate_options_apply(&Drafting::Off));
+    let ngram: crate::spec::TokenDrafterFactory =
+        std::sync::Arc::new(|| Box::new(crate::spec::ngram::NgramDrafter::default()));
+    assert!(!gate_options_apply(&Drafting::Tokens(ngram)));
+    assert!(gate_options_apply(&Drafting::Rank0(None)));
+    assert!(gate_options_apply(&Drafting::Rank0(Some(16))));
+}
+
+/// #1377 review: the gated-depth head-row floor only where that depth is used (no depth
+/// policy, no fixed depth).
+#[test]
+fn gated_depth_rows_only_without_the_depth_policy() {
+    let cfg = SpecConfig {
+        max_batch: 11,
+        gated_depth: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(gated_depth_rows(&cfg, &Drafting::Rank0(None), 16, 15), 48);
+    assert_eq!(
+        gated_depth_rows(&cfg, &Drafting::Rank0(Some(16)), 16, 15),
+        0
+    );
+    let fixed = SpecConfig { fixed: true, ..cfg };
+    assert_eq!(gated_depth_rows(&fixed, &Drafting::Rank0(None), 16, 15), 0);
 }

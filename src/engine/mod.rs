@@ -6,6 +6,7 @@
 
 pub mod lm;
 pub mod mock;
+pub mod model_meta;
 pub mod queue;
 pub mod reasoning;
 pub mod replicas;
@@ -13,6 +14,7 @@ pub mod ring_checkpoints;
 pub mod sampling;
 pub mod sampling_defaults;
 pub mod saved_states;
+pub mod slot_board;
 pub mod stop;
 pub mod switches;
 pub mod tool_parser;
@@ -36,6 +38,13 @@ pub struct ModelInfo {
     /// The sampling defaults the model declares (see [`sampling_defaults`]).
     #[serde(skip)]
     pub sampling: sampling_defaults::ModelSampling,
+    /// Sequences served at once (`--max-seqs`, all replicas'): `/props`' `total_slots` and
+    /// `/slots`' entries. `None` when the engine does not say.
+    pub max_seqs: Option<u32>,
+    /// What the checkpoint says about itself (`/v1/models`' `meta`, `/props`; #1395), shared:
+    /// `models()` runs on every request.
+    #[serde(skip)]
+    pub meta: std::sync::Arc<model_meta::ModelMeta>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,8 +429,25 @@ pub trait Engine: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The dashboard's slots view ([`slot_board`]): one group per engine (per replica under
+    /// `--tp-replicas`), each its `--max-seqs` slots. Empty for engines without one.
+    fn slot_groups(&self) -> Vec<Vec<slot_board::SlotView>> {
+        Vec::new()
+    }
+
     /// The server's startup warmup prompts begin (`true`) or are over (`false`). An engine
     /// that learns from what its requests route to may leave the warmup's synthetic prompts
     /// out; the others ignore it.
     fn set_warming(&self, _on: bool) {}
+
+    /// Whether the engine builds its expert cache again at the VRAM measured after the server's
+    /// full startup warmup (#1194): the warmup then also runs a long prompt and a batch of
+    /// users ([`Self::refit_after_warmup`]).
+    fn refits_cache(&self) -> bool {
+        false
+    }
+
+    /// That full warmup ran: the engine builds its expert cache again once the warmup is over
+    /// ([`Self::set_warming`] off). Without this call the cache stays as loaded.
+    fn refit_after_warmup(&self) {}
 }

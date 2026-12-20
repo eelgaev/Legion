@@ -495,8 +495,37 @@ curl -s localhost:8090/v1/responses -H 'content-type: application/json' \
 
 ## `/v1/models`
 
+Also at `/models` (llama.cpp's path); `/v1/models/{id}` returns one entry, and an unknown id is a
+404 with an OpenAI error (`type: "invalid_request_error"`, `code: "model_not_found"`,
+`param: "model"`), like vLLM's.
+
 ### Fields honoured
 None. This is a `GET` endpoint.
+
+### What an entry carries
+
+Each entry has OpenAI's `id`, `object`, `created`, `owned_by`, Legion's `capabilities`, and what
+other servers' clients read (#1395). A value Legion does not know is left out, never guessed.
+
+| Field | Read by | Value |
+| :--- | :--- | :--- |
+| `max_model_len` | vLLM, SGLang, Atlas | The per-sequence context: `--ctx-size`, or the model's native context when `--ctx-size 0`. |
+| `context_length` | llama.cpp router mode, OpenRouter | The same value. |
+| `root` | vLLM, SGLang | The checkpoint's file or directory NAME (never a path), else the model id. |
+| `parent` | vLLM, SGLang | Always `null` (they list LoRA adapters under their base model; Legion has none). |
+| `permission` | vLLM (legacy OpenAI) | One default `model_permission` object, `id` `modelperm-<id>`. |
+| `architecture` | llama.cpp, Strata | `input_modalities` `["text"]`, or `["text", "image"]` with a vision tower; `output_modalities` `["text"]`. |
+| `meta.n_ctx` | llama.cpp, Strata | The per-sequence context, as `max_model_len`. |
+| `meta.n_ctx_train` | llama.cpp | The model's native context (GGUF `<arch>.context_length`; a safetensors checkpoint's `max_position_embeddings`). |
+| `meta.n_vocab` | llama.cpp | Tokens in the vocabulary. |
+| `meta.vocab_type` | llama.cpp | llama.cpp's `llama_vocab_type`: 1 SPM, 2 BPE, 3 WPM, 4 UGM, 5 RWKV. |
+| `meta.n_embd` | llama.cpp | The input embedding width. |
+| `meta.n_params` | llama.cpp | Elements of all weight tensors. |
+| `meta.size` | llama.cpp | Bytes of all weight tensors. |
+| `meta.ftype` | llama.cpp | GGUF `general.file_type` (GGUF files only). |
+
+With `--served-model-name`, every alias is an entry of its own (its own `permission` id, the
+same `root`).
 
 ### Example
 
@@ -505,7 +534,7 @@ None. This is a `GET` endpoint.
 curl -s localhost:8090/v1/models
 ```
 
-**Response**
+**Response** (the mock engine: no checkpoint, so `meta` holds only the context)
 ```json
 {
   "object": "list",
@@ -515,12 +544,91 @@ curl -s localhost:8090/v1/models
       "object": "model",
       "created": 1792166596,
       "owned_by": "legion",
-      "capabilities": [
-        "vision"
-      ]
+      "capabilities": ["vision"],
+      "max_model_len": 32768,
+      "context_length": 32768,
+      "root": "mock",
+      "parent": null,
+      "permission": [
+        {
+          "id": "modelperm-mock",
+          "object": "model_permission",
+          "created": 1792166596,
+          "allow_create_engine": false,
+          "allow_sampling": true,
+          "allow_logprobs": true,
+          "allow_search_indices": false,
+          "allow_view": true,
+          "allow_fine_tuning": false,
+          "organization": "*",
+          "group": null,
+          "is_blocking": false
+        }
+      ],
+      "architecture": {
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"]
+      },
+      "meta": { "n_ctx": 32768 }
     }
   ]
 }
+```
+
+A GGUF model's `meta` has every field, e.g.
+`{"n_ctx": 65536, "n_ctx_train": 262144, "n_vocab": 248320, "vocab_type": 2, "n_embd": 2048, "n_params": ..., "size": ..., "ftype": 15}`.
+
+---
+
+## `/props`
+
+llama.cpp's server info, for front ends written against llama.cpp. Same API-key rule as
+`/v1/models`.
+
+| Field | Value |
+| :--- | :--- |
+| `default_generation_settings.n_ctx` | The per-sequence context. |
+| `default_generation_settings.params` | The sampling defaults the server applies to a request that omits them (see `--sampling-defaults`), in llama.cpp's names: `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`. |
+| `total_slots` | Sequences served at once (`--max-seqs`, all replicas'). |
+| `model_alias` | The served name (the first `--served-model-name`, else the model id). |
+| `model_path` | The checkpoint's file NAME only, no directory; left out when unknown. |
+| `modalities` | `{"vision": <bool>, "audio": false}`. |
+| `chat_template` | The template the server renders with; left out without one. |
+| `build_info` | `<version>-<git commit>`. |
+
+**Response** (mock engine)
+```json
+{
+  "default_generation_settings": {
+    "n_ctx": 32768,
+    "params": {
+      "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+      "presence_penalty": 0.0, "frequency_penalty": 0.0, "repeat_penalty": 1.0
+    }
+  },
+  "total_slots": 64,
+  "model_alias": "mock",
+  "modalities": { "vision": true, "audio": false },
+  "build_info": "0.1.0-783614b"
+}
+```
+
+---
+
+## `/slots`
+
+llama.cpp's per-slot state: one entry per sequence slot (`--max-seqs`). Legion has no fixed
+slot ids, so an admitted request takes the lowest free slot and keeps it until it ends; idle
+slots pad the list up to `--max-seqs`. `n_prompt_tokens` is the prompt of the running or last
+request in that slot (a context meter divides it by `n_ctx`). Same API-key rule as
+`/v1/models`.
+
+**Response** (mock engine, `max_batch` 2, one request running)
+```json
+[
+  { "id": 0, "n_ctx": 32768, "is_processing": true, "n_prompt_tokens": 2 },
+  { "id": 1, "n_ctx": 32768, "is_processing": false, "n_prompt_tokens": 0 }
+]
 ```
 
 ---

@@ -64,3 +64,25 @@ pub(super) fn micro_sizes(n: usize, micro: usize, taper: usize) -> Vec<usize> {
     v.extend(ramp.iter().rev());
     v
 }
+
+/// The micro-chunks of a prompt chunk of `n` tokens that the engine planned as consecutive
+/// steps ending at `cuts` (offsets into the chunk, ascending, strictly inside it): each part
+/// cut as [`micro_sizes`] cuts a step of its own, so every micro-chunk is one such a step
+/// would run. `None` when `cuts` are not strictly inside the chunk in order.
+pub(super) fn cut_sizes(
+    n: usize,
+    cuts: &[usize],
+    micro: usize,
+    taper: usize,
+) -> Option<Vec<usize>> {
+    let mut at = 0;
+    let mut v = Vec::new();
+    for &c in cuts.iter().chain(std::iter::once(&n)) {
+        if c <= at || c > n {
+            return None;
+        }
+        v.extend(micro_sizes(c - at, micro, taper));
+        at = c;
+    }
+    Some(v)
+}

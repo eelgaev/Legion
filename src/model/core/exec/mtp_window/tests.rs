@@ -68,3 +68,34 @@ fn queued_inputs_on_the_cpu_are_set_at_once() {
     assert_eq!(a.to_i32(), [4, 5, 6]);
     assert_eq!(b.to_f32(), [0.5, -1.0]);
 }
+
+/// A head that writes no cache: its cell inputs are left as they are, the others written.
+#[test]
+fn unread_inputs_are_left_alone() {
+    use crate::ggml::{Context, types};
+    let mut backend = Backend::cpu().unwrap();
+    let ctx = Context::new(3, 0);
+    let cells = ctx.new_tensor(types::I32, &[2]).named("cells");
+    let ring = ctx.new_tensor(types::I32, &[2]).named("ring_cells");
+    let pos = ctx.new_tensor(types::I32, &[2]).named("pos");
+    ctx.alloc_tensors(backend.buffer_type()).unwrap();
+    for t in [cells, ring, pos] {
+        t.set_i32(&[-1, -1]);
+    }
+    let mut io = PinnedIo::default();
+    io.begin(&mut backend, 1 << 20);
+    let mut sink = Unread {
+        inner: Queued {
+            io: &mut io,
+            backend: &mut backend,
+        },
+        skip: [cells.raw(), ring.raw()],
+    };
+    for t in [cells, ring, pos] {
+        sink.i32(t, &[3, 4]);
+    }
+    io.finish(&mut backend);
+    assert_eq!(cells.to_i32(), [-1, -1]);
+    assert_eq!(ring.to_i32(), [-1, -1]);
+    assert_eq!(pos.to_i32(), [3, 4]);
+}

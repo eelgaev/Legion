@@ -1,4 +1,6 @@
-use super::{ComputeAllocator, Context, Graph, Placement, forget_plan, unplanned};
+use super::{
+    ComputeAllocator, Context, Graph, Placement, forget_plan, mul_mat_pool_bytes, unplanned,
+};
 use crate::ggml::{Backend, BufferType, ffi, types};
 
 /// Each node's offset in its compute buffer: the graph's memory layout.
@@ -952,4 +954,22 @@ fn set_f32_strided_writes_runs_as_a_gather_would() {
     t.set_f32_strided(5, 1, 1, 4, &[-1.0], 1);
     want[5] = -1.0;
     assert_eq!(t.to_f32(), want);
+}
+
+#[test]
+fn f16_products_by_f32_take_pool_scratch() {
+    let (f16, bf16, f32, q8) = (
+        ffi::ggml_type_GGML_TYPE_F16,
+        ffi::ggml_type_GGML_TYPE_BF16,
+        ffi::ggml_type_GGML_TYPE_F32,
+        ffi::ggml_type_GGML_TYPE_Q8_0,
+    );
+    assert_eq!(mul_mat_pool_bytes(f16, f32, 32, 1000), 2000);
+    // BF16 may compute in F32 (src0 converted): not counted.
+    assert_eq!(mul_mat_pool_bytes(bf16, f32, 32, 1000), 0);
+    // Few columns: vector kernels, no scratch.
+    assert_eq!(mul_mat_pool_bytes(f16, f32, 16, 1000), 0);
+    assert_eq!(mul_mat_pool_bytes(f16, f16, 32, 1000), 0);
+    assert_eq!(mul_mat_pool_bytes(q8, f32, 32, 1000), 0);
+    assert_eq!(mul_mat_pool_bytes(f32, f32, 32, 1000), 0);
 }

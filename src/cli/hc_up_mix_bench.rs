@@ -46,6 +46,13 @@ pub struct HcUpMixBenchArgs {
     /// timing; fails on any differing value.
     #[arg(long)]
     check: bool,
+    /// Time Qwen4-35B-A3B's BF16-stream mixer (2,048 values a token, rank 256) with an int8
+    /// quantize of its values for int8 GEMMs (a Basalt pack's) instead: the mixes alone, then
+    /// each quantize as its own kernel, then the mix writing the int8 rows itself, whose bits
+    /// are compared with the separate kernel's. `--codes dot`: the quantize with the shared
+    /// expert gate's dot.
+    #[arg(long, value_parser = ["plain", "dot"])]
+    codes: Option<String>,
 }
 
 /// What ran, as `kernel` or `kernel:options` for up_mix_bf16_reg.
@@ -78,6 +85,47 @@ pub fn run(args: HcUpMixBenchArgs) -> anyhow::Result<()> {
     }
     if let Some(r) = args.reference {
         cfg.reference = r;
+    }
+    if let Some(c) = &args.codes {
+        cfg.e = 2048;
+        cfg.rank = 256;
+        let rows = bench::codes(&mut gpu, &cfg, c == "dot").map_err(anyhow::Error::msg)?;
+        println!(
+            "{:>6} {:>4} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>9} {:>18}",
+            "tokens",
+            "dot",
+            "mix med",
+            "sep med",
+            "fused med",
+            "mix min",
+            "sep min",
+            "fused min",
+            "bytes",
+            "differing",
+            "fused hash"
+        );
+        for r in &rows {
+            println!(
+                "{:>6} {:>4} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>10} {:>9} {:>18x}",
+                r.tokens,
+                r.dot,
+                r.median[0] * 1e6,
+                r.median[1] * 1e6,
+                r.median[2] * 1e6,
+                r.min[0] * 1e6,
+                r.min[1] * 1e6,
+                r.min[2] * 1e6,
+                r.bytes,
+                r.differing,
+                r.hash
+            );
+        }
+        let bad = rows.iter().filter(|r| r.differing > 0).count();
+        anyhow::ensure!(
+            bad == 0,
+            "{bad} token counts: fused int8 rows differ from the kernel's"
+        );
+        return Ok(());
     }
     if args.check {
         let checks = bench::check(&mut gpu, &cfg).map_err(anyhow::Error::msg)?;

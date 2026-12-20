@@ -71,3 +71,100 @@ fn rows_of_the_whole_vocabulary_are_none() {
         Some(vec![0, 1, 2, 4, 5, 6, 7, 8, 9])
     );
 }
+
+#[test]
+fn parse_conv_takes_off_on_and_counts() {
+    assert_eq!(parse_conv("off").unwrap(), 0);
+    assert_eq!(parse_conv("on").unwrap(), CONV_ON);
+    assert_eq!(parse_conv("256").unwrap(), 256);
+    assert!(parse_conv("yes").is_err());
+    assert!(parse_conv("70000").is_err());
+}
+
+#[test]
+fn conv_keeps_the_latest_distinct_tokens_outside_the_list() {
+    // Tokens 0..10 listed; 10.. outside.
+    let listed: Vec<u32> = (0..10).collect();
+    let mut c = ConvVocab::new(3, &listed, 100);
+    assert_eq!(c.update(1, &[1, 20, 2, 21, 20]), &[21, 20]);
+    // Only the new tokens are taken in; a used one moves to the newest end.
+    assert_eq!(c.update(1, &[1, 20, 2, 21, 20, 21, 5]), &[20, 21]);
+    assert_eq!(
+        c.update(1, &[1, 20, 2, 21, 20, 21, 5, 30, 31]),
+        &[21, 30, 31]
+    );
+    // Another sequence has its own rows.
+    assert_eq!(c.update(2, &[40, 3]), &[40]);
+    // A shorter conversation starts the sequence again.
+    assert_eq!(c.update(1, &[50]), &[50]);
+    c.release(1);
+    assert_eq!(c.update(1, &[]), &[] as &[u32]);
+}
+
+#[test]
+fn conv_takes_a_long_prompt_from_its_end() {
+    let mut c = ConvVocab::new(2, &[0], 1000);
+    let prompt: Vec<u32> = (1..900).collect();
+    assert_eq!(c.update(7, &prompt), &[898, 899]);
+}
+
+#[test]
+fn conv_inputs_pad_and_mask_each_row() {
+    let (ids, tok, mask) = conv_inputs(&[vec![5, 6], vec![], vec![9, 8, 7]], 2, 3);
+    assert_eq!(ids, vec![5, 6, 0, 0, 9, 8]);
+    assert_eq!(tok, vec![5.0, 6.0, 0.0, 0.0, 9.0, 8.0]);
+    assert_eq!(&mask[..2], &[0.0, 0.0]);
+    assert!(mask[2..4].iter().all(|m| *m == f32::NEG_INFINITY));
+    assert_eq!(&mask[4..], &[0.0, 0.0]);
+    // Fewer rows than outputs: the rest padded.
+    let (_, _, mask) = conv_inputs(&[], 1, 2);
+    assert!(mask.iter().all(|m| *m == f32::NEG_INFINITY));
+}
+
+#[test]
+fn conv_rebuilds_from_a_rewritten_history() {
+    let listed: Vec<u32> = (0..10).collect();
+    let fresh = |tokens: &[u32]| ConvVocab::new(3, &listed, 100).update(1, tokens).to_vec();
+    let mut c = ConvVocab::new(3, &listed, 100);
+    let a = [1, 20, 2, 21, 22, 23];
+    assert_eq!(c.update_from(1, &a, 0), &[21, 22, 23]);
+    // Plain decode: the step re-runs the last token taken in (start = seen - 1).
+    let b = [1, 20, 2, 21, 22, 23, 24, 5];
+    assert_eq!(c.update_from(1, &b, 5), fresh(&b).as_slice());
+    // A suffix replaced from position 3 on, as long and longer: rebuilt, not kept.
+    let r = [1, 20, 2, 40, 41, 3, 4, 5, 6];
+    assert_eq!(c.update_from(1, &r, 3), &[20, 40, 41]);
+    assert_eq!(c.update_from(1, &r, 3), fresh(&r).as_slice());
+    // Only the last token taken in replaced (start at it): rebuilt too.
+    let mut s = r;
+    s[8] = 42;
+    assert_eq!(c.update_from(1, &s, 8), fresh(&s).as_slice());
+    // Step by step or from scratch: the same rows.
+    let mut d = ConvVocab::new(3, &listed, 100);
+    let long: Vec<u32> = (0..40)
+        .map(|i| [12, 3, 13, 14, 12, 15][i % 6] + i as u32 % 4)
+        .collect();
+    for end in 1..=long.len() {
+        assert_eq!(
+            d.update_from(1, &long[..end], end.saturating_sub(2)),
+            fresh(&long[..end]).as_slice(),
+            "{end}"
+        );
+    }
+}
+
+#[test]
+fn a_take_in_only_rollback_rebuilds_the_next_drafts_rows() {
+    let listed: Vec<u32> = (0..10).collect();
+    let mut c = ConvVocab::new(3, &listed, 100);
+    assert_eq!(c.update_from(1, &[20, 21, 22, 1], 0), &[20, 21, 22]);
+    // Rows from position 1 on rejected and taken in again, no drafts asked.
+    let taken = [20, 30, 22, 1];
+    c.rewind(1, &taken, 1);
+    assert_eq!(c.update_from(1, &[20, 30, 22, 1, 2], 3), &[20, 30, 22]);
+    // Plain decode taken in without drafts keeps the rows.
+    let mut d = ConvVocab::new(3, &listed, 100);
+    d.update_from(1, &[20, 21, 22, 1], 0);
+    d.rewind(1, &[20, 21, 22, 1, 23], 3);
+    assert_eq!(d.update_from(1, &[20, 21, 22, 1, 23, 2], 4), &[21, 22, 23]);
+}

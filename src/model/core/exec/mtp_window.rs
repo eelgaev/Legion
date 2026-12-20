@@ -16,7 +16,7 @@
 use std::ops::Range;
 
 use crate::ggml::pinned_io::PinnedIo;
-use crate::ggml::{Backend, Tensor};
+use crate::ggml::{Backend, Tensor, ffi};
 use crate::model::core::InputSink;
 
 #[cfg(test)]
@@ -48,6 +48,45 @@ impl InputSink for Queued<'_> {
 
     fn pools(&mut self, p: &crate::ggml::pinned_io::pools::PoolTables<'_, '_>) -> bool {
         self.io.write_pools(self.backend, p)
+    }
+}
+
+/// [`Queued`] but for the inputs no op of the pass reads, left as they are: the cache cells of
+/// a head that writes no cache (`Arch::mtp_shares_kv`: it reads the target's), which its graph
+/// keeps only so they get memory (#1361). On a meta backend each write is a copy per device,
+/// ~6 µs of host time each on a POWER9 with both GPUs idle between two passes.
+pub(super) struct Unread<'p> {
+    pub inner: Queued<'p>,
+    pub skip: [*mut ffi::ggml_tensor; 2],
+}
+
+impl Unread<'_> {
+    fn reads(&self, t: Tensor<'_>) -> bool {
+        !self.skip.contains(&t.raw())
+    }
+}
+
+impl InputSink for Unread<'_> {
+    fn i32(&mut self, t: Tensor<'_>, values: &[i32]) {
+        if self.reads(t) {
+            self.inner.i32(t, values);
+        }
+    }
+
+    fn f32(&mut self, t: Tensor<'_>, values: &[f32]) {
+        if self.reads(t) {
+            self.inner.f32(t, values);
+        }
+    }
+
+    fn bytes(&mut self, t: Tensor<'_>, bytes: &[u8]) {
+        if self.reads(t) {
+            self.inner.bytes(t, bytes);
+        }
+    }
+
+    fn pools(&mut self, p: &crate::ggml::pinned_io::pools::PoolTables<'_, '_>) -> bool {
+        self.inner.pools(p)
     }
 }
 

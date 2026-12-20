@@ -86,7 +86,7 @@ pub(super) enum Schedule {
 
 /// Kernels in `legion_gdn_mma_kernels`.
 #[cfg(feature = "cuda")]
-const KERNELS: usize = 12;
+const KERNELS: usize = 14;
 
 /// The table's [`Schedule::WideTwo`] with the gated output norm (`gdn_split<128, 16, 1, 1, 2,
 /// true>`, the same shared memory; [`gdn_mma_gn`]).
@@ -124,6 +124,86 @@ const AHEAD_SMEM: usize =
 /// [`AHEAD_CODES_KERNEL`]'s: [`AHEAD_SMEM`] and [`CODES_SMEM`]'s ring and slots.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const AHEAD_CODES_SMEM: usize = AHEAD_SMEM + CODES_SMEM - 85376;
+
+/// [`AHEAD_GN_KERNEL`] with the layer's conv folded in (`gdn_ahead<false, true>`, #1392 part 4;
+/// [`gdn_mma_gn_conv`]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const AHEAD_CONV_KERNEL: usize = 12;
+
+/// The taps of the conv [`AHEAD_CONV_KERNEL`] takes.
+const CONV_TAPS: i64 = 4;
+
+/// [`AHEAD_CONV_KERNEL`]'s dynamic shared memory, as `gdn_mma.cu`'s `ahead_conv_shared`
+/// (static_asserted there): [`AHEAD_SMEM`]'s matrices and small arrays, one buffer of a chunk's
+/// raw q, k and v rows with the 3 inputs before it (19 x 128 each), g and beta, the conv's v
+/// values, two z buffers (16 x 128 each) and the taps (3 x 4 x 128), F32.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const AHEAD_CONV_SMEM: usize = 4 * 4 * 16 * 128
+    + 2 * 4 * 16 * 16
+    + 4 * (16 * 16 + 2 * 16)
+    + 4 * (3 * 19 * 128 + 2 * 16 + 3 * 16 * 128 + 3 * 4 * 128);
+
+/// [`AHEAD_CONV_KERNEL`] split into producers and consumers over one co-resident grid
+/// (`gdn_pipe`, #1392; [`set_gdn_pipe`]): the same bits.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_KERNEL: usize = 13;
+
+/// [`PIPE_KERNEL`]'s dynamic shared memory, the larger of `gdn_mma.cu`'s `pipe_prod_shared` (a
+/// producer: q and k as BF16 halves, 4 value heads' P, inverse, Gram, prefix and beta, the raw
+/// rows of q, k and 4 v heads, 19 x 128 each, their gates and conv taps) and `pipe_cons_shared`
+/// (static_asserted there).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_SMEM: usize = 100352;
+
+/// [`PIPE_KERNEL`]'s warps a CTA: 16 compute warps and a loader warp (a consumer) or a
+/// publisher warp (a producer).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_WARPS: u32 = 17;
+
+/// Chunk slots in [`PIPE_KERNEL`]'s ring (`PIPE_RING`): how far its producers may run ahead.
+const PIPE_RING: usize = 8;
+
+/// Bytes of a ring slot's part for a key head (`pipe_qk`: q and k, BF16 halves, 16 x 128) and
+/// for a value head (`pipe_head`: P and the inverse as BF16 halves, prefix, beta, and the
+/// conv's v values, 16 x 128 F32).
+const PIPE_QK: usize = 16384;
+const PIPE_HEAD: usize = 10368;
+
+/// Most value heads a key head [`PIPE_KERNEL`] takes (`PIPE_R`).
+const PIPE_R: i64 = 4;
+
+/// Fewest producer CTAs (SMs past the value heads) [`PIPE_KERNEL`] runs with; fewer and the
+/// prepare side would hold the consumers back, so [`AHEAD_CONV_KERNEL`] runs instead.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_MIN_PRODUCERS: i64 = 8;
+
+/// [`PIPE_KERNEL`]'s scratch for `h` value and `h_k` key heads: the ring's bytes, then the
+/// flags' (zeroed before each launch).
+pub(super) fn pipe_bytes(h: i64, h_k: i64) -> (usize, usize) {
+    let slot = h_k as usize * PIPE_QK + h as usize * PIPE_HEAD;
+    (
+        PIPE_RING * slot,
+        4 * (PIPE_RING * h_k as usize + h as usize),
+    )
+}
+
+/// Whether [`gdn_mma_gn_conv`] nodes made from now on carry [`PIPE_KERNEL`]'s scratch and run
+/// it where the GPU has the SMs (on by default, `legion serve --no-gdn-pipe` turns it off).
+static PIPE: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether the folded conv's delta rule runs split into producers (the conv, norms, gates,
+/// Gram, inverse and P of the chunks, on the SMs the heads leave idle) and consumers (the state's
+/// recurrence), `gdn_pipe` (#1392: the same bits; `legion serve --no-gdn-pipe` turns it off for
+/// comparisons). For graphs built from now on.
+pub fn set_gdn_pipe(on: bool) {
+    PIPE.store(on, Ordering::Relaxed);
+}
+
+/// Whether a folded conv's node of `h` value and `h_k` key heads takes [`PIPE_KERNEL`]'s
+/// scratch: switched on, whole value heads a key head, at most [`PIPE_R`] of them.
+pub(super) fn pipe_fits(h: i64, h_k: i64) -> bool {
+    PIPE.load(Ordering::Relaxed) && h_k > 0 && h % h_k == 0 && h / h_k <= PIPE_R
+}
 
 /// Most value heads [`CODES_KERNEL`] takes (`CODES_HEADS` in `gdn_mma.cu`): one GPU's heads of
 /// Qwen3.8-Flash-Next.
@@ -433,7 +513,8 @@ pub(super) fn gdn_mma<'a>(
 /// * h, n_tokens * n_seqs]`. The norm (one sequence, [`GN_KERNEL`] only): token t's z row at `z
 /// + t * z_ld`, `norm_w` `head_v` floats, BF16 rows `[128 * h, n_tokens]` to `gout`; with
 /// [`CODES_KERNEL`] instead the rows' FP8 codes and scales to `codes` and `scales`, `slots`
-/// (`[h, n_tokens]` words, zeroed) the CTAs' amaxes ([`codes_layout`]).
+/// (`[h, n_tokens]` words, zeroed) the CTAs' amaxes ([`codes_layout`]); with `f32_out`
+/// nonzero the norm's F32 values to `dst` instead of `gout` ([`norm_f32_on`]).
 #[cfg(any(feature = "cuda", test))]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[repr(C)]
@@ -462,9 +543,18 @@ pub(super) struct Args {
     eps: f32,
     silu: i32,
     head_v: i32,
+    f32_out: i32,
     codes: *mut u8,
     scales: *mut f32,
     slots: *mut u32,
+    conv_w: *const f32,
+    conv_state: *const f32,
+    conv_hist: *mut f32,
+    conv_kc: i32,
+    conv_vc: i32,
+    conv_eps: f32,
+    conv_scale: f32,
+    pipe: *mut c_void,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -491,8 +581,9 @@ mod launch {
     use std::sync::atomic::{AtomicI8, AtomicI32, Ordering};
 
     use super::{
-        AHEAD, AHEAD_CODES_KERNEL, AHEAD_CODES_SMEM, AHEAD_GN_KERNEL, AHEAD_SMEM, Args,
-        CODES_HEADS, CODES_KERNEL, CODES_SMEM, FORCE, GN_KERNEL, KERNELS, Ran, STAGED, Schedule,
+        AHEAD, AHEAD_CODES_KERNEL, AHEAD_CODES_SMEM, AHEAD_CONV_KERNEL, AHEAD_CONV_SMEM,
+        AHEAD_GN_KERNEL, AHEAD_SMEM, Args, CODES_HEADS, CODES_KERNEL, CODES_SMEM, FORCE, GN_KERNEL,
+        KERNELS, PIPE_KERNEL, PIPE_MIN_PRODUCERS, PIPE_SMEM, PIPE_WARPS, Ran, STAGED, Schedule,
         staged_for,
     };
 
@@ -520,6 +611,78 @@ mod launch {
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int) -> c_int;
         fn cudaGetLastError() -> c_int;
+        fn cudaLaunchKernelExC(
+            config: *const LaunchConfig,
+            func: *const c_void,
+            args: *mut *mut c_void,
+        ) -> c_int;
+        fn cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            blocks: *mut c_int,
+            func: *const c_void,
+            block_size: c_int,
+            smem: usize,
+        ) -> c_int;
+    }
+
+    /// `cudaLaunchAttribute`: the id, padding to 8 bytes, a 64-byte value union.
+    #[repr(C, align(8))]
+    struct LaunchAttribute {
+        id: c_int,
+        pad: [u8; 4],
+        val: [u32; 16],
+    }
+
+    /// `cudaLaunchConfig_t`.
+    #[repr(C)]
+    struct LaunchConfig {
+        grid: Dim3,
+        block: Dim3,
+        dynamic_smem: usize,
+        stream: *mut c_void,
+        attrs: *mut LaunchAttribute,
+        num_attrs: u32,
+    }
+
+    // The runtime's layouts (CUDA 12+): a 72-byte attribute, a 56-byte config.
+    const _: () = assert!(std::mem::size_of::<LaunchAttribute>() == 72);
+    const _: () = assert!(std::mem::size_of::<LaunchConfig>() == 56);
+
+    /// `cudaLaunchAttributeCooperative`.
+    const LAUNCH_ATTR_COOPERATIVE: c_int = 2;
+    /// `cudaDevAttrCooperativeLaunch`.
+    const DEV_ATTR_COOPERATIVE: c_int = 95;
+
+    /// Each device's co-resident [`PIPE_KERNEL`] CTAs (its blocks an SM at [`PIPE_SMEM`] times
+    /// its SMs): 0 not yet read, -1 none (no cooperative launch, or the queries failed).
+    static PIPE_RESIDENT: [AtomicI32; DEVICES] = [const { AtomicI32::new(0) }; DEVICES];
+
+    /// [`PIPE_RESIDENT`] of device `dev` (opted in already), read once.
+    fn pipe_resident(dev: usize, sms: i64) -> i64 {
+        let slot = &PIPE_RESIDENT[dev];
+        let mut n = slot.load(Ordering::Relaxed);
+        if n == 0 {
+            let (mut coop, mut per_sm) = (0, 0);
+            // SAFETY: plain queries of a kernel of the table and the current device.
+            n = unsafe {
+                if cudaDeviceGetAttribute(&mut coop, DEV_ATTR_COOPERATIVE, dev as c_int) == 0
+                    && coop != 0
+                    && cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &mut per_sm,
+                        legion_gdn_mma_kernels[PIPE_KERNEL],
+                        32 * PIPE_WARPS as c_int,
+                        PIPE_SMEM,
+                    ) == 0
+                    && per_sm > 0
+                {
+                    (per_sm as i64 * sms).min(i32::MAX as i64) as i32
+                } else {
+                    cudaGetLastError();
+                    -1
+                }
+            };
+            slot.store(n, Ordering::Relaxed);
+        }
+        n as i64
     }
 
     const DEV_ATTR_SMS: c_int = 16;
@@ -579,6 +742,8 @@ mod launch {
             CODES_KERNEL => CODES_SMEM,
             AHEAD_GN_KERNEL => AHEAD_SMEM,
             AHEAD_CODES_KERNEL => AHEAD_CODES_SMEM,
+            AHEAD_CONV_KERNEL => AHEAD_CONV_SMEM,
+            PIPE_KERNEL => PIPE_SMEM,
             _ => s.smem(),
         }
     }
@@ -624,20 +789,68 @@ mod launch {
         }
     }
 
+    /// Whether the current device would run [`PIPE_KERNEL`] for `h` value and `h_k` key heads
+    /// ([`run`]'s gate, given the node's scratch and aligned taps): at least
+    /// [`PIPE_MIN_PRODUCERS`] SMs past the heads, its shared memory opted in and the grid
+    /// co-resident under a cooperative launch. The GPU tests skip pipe-only cases elsewhere.
+    #[cfg(test)]
+    pub(super) fn pipe_runs(h: i64, h_k: i64) -> bool {
+        let Ok((dev, sms)) = device() else {
+            return false;
+        };
+        let ctas = h + (sms - h).min(4 * h_k);
+        h + PIPE_MIN_PRODUCERS <= sms
+            && opt_in(dev, Schedule::WideTwo, PIPE_KERNEL)
+            && ctas <= pipe_resident(dev, sms)
+    }
+
     /// Launches `a` on `stream` with ggml's schedule for the current device; whole heads on
     /// [`Schedule::WideTwo`] where [`STAGED`] is on, on a device [`staged_for`] picks, and
     /// [`Args::staged_aligned`]. With `gn` (a gated output norm in `a`), [`GN_KERNEL`] where
     /// that schedule is picked and [`Args::gn_aligned`], and with `codes` too (`a`'s codes,
     /// scales and zeroed slots) [`CODES_KERNEL`] where its grid is co-resident: at most
     /// [`CODES_HEADS`] heads, one CTA an SM; their gdn_ahead forms where [`AHEAD`] is on.
-    /// Returns which ran.
+    /// With `conv` (`a`'s q, k and v the conv's raw input, [`super::gdn_mma_gn_conv`]) always
+    /// [`AHEAD_CONV_KERNEL`] on whole heads (nothing else reads those rows), or with `a.pipe`
+    /// (its scratch, flags zeroed) [`PIPE_KERNEL`] over all SMs where they leave at least
+    /// [`PIPE_MIN_PRODUCERS`] producers. Returns which ran.
     pub(super) fn run(
         a: &mut Args,
         stream: *mut c_void,
         gn: bool,
         codes: bool,
+        conv: bool,
     ) -> Result<Ran, String> {
         let (dev, sms) = device()?;
+        if conv {
+            let s = Schedule::WideTwo;
+            let k = AHEAD_CONV_KERNEL;
+            if !(gn && !codes && a.staged_aligned() && a.gn_aligned()) {
+                return Err(
+                    "gdn_mma: the folded conv needs aligned rows and the norm's rows".into(),
+                );
+            }
+            // At most 4 producers a key head: a producer's next item is then fewer chunks ahead
+            // than the ring's slots (the kernel's waits cannot close a cycle). The CTAs spin on
+            // each other's flags, so the launch is cooperative (all of them resident at once, or
+            // no launch) and only where the device admits that many co-resident CTAs.
+            let ctas = a.h + (sms - a.h).min(4 * a.h_k);
+            if !a.pipe.is_null()
+                && a.h + PIPE_MIN_PRODUCERS <= sms
+                && (a.conv_w as usize).is_multiple_of(16)
+                && opt_in(dev, s, PIPE_KERNEL)
+                && ctas <= pipe_resident(dev, sms)
+            {
+                return launch_pipe(a, stream, ctas).map(|()| Ran::Norm);
+            }
+            if !opt_in(dev, s, k) {
+                return Err(format!(
+                    "gdn_mma: the GPU cannot give {} bytes of shared memory",
+                    smem(s, k)
+                ));
+            }
+            return launch(a, stream, s, k).map(|()| Ran::Norm);
+        }
         let s = match forced() {
             Some(s) => s,
             None => match Schedule::pick(a.h, a.n_seqs, sms) {
@@ -680,6 +893,61 @@ mod launch {
                 smem(s, k)
             ));
         }
+        launch(a, stream, s, k)?;
+        Ok(match (gn, codes) {
+            (_, true) => Ran::Codes,
+            (true, false) => Ran::Norm,
+            (false, false) => Ran::Plain,
+        })
+    }
+
+    /// Launches [`PIPE_KERNEL`] on `a` (opted in already) with `ctas` CTAs (at most
+    /// [`pipe_resident`]) as a cooperative kernel, so they are all resident at once (the
+    /// runtime refuses the launch otherwise; it never starts a part of the grid): the first
+    /// `a.h` the consumers, the rest producers.
+    fn launch_pipe(a: &mut Args, stream: *mut c_void, ctas: i64) -> Result<(), String> {
+        let mut coop = LaunchAttribute {
+            id: LAUNCH_ATTR_COOPERATIVE,
+            pad: [0; 4],
+            val: [0; 16],
+        };
+        coop.val[0] = 1;
+        let config = LaunchConfig {
+            grid: Dim3 {
+                x: ctas as u32,
+                y: 1,
+                z: 1,
+            },
+            block: Dim3 {
+                x: 32,
+                y: PIPE_WARPS,
+                z: 1,
+            },
+            dynamic_smem: PIPE_SMEM,
+            stream,
+            attrs: &mut coop,
+            num_attrs: 1,
+        };
+        #[cfg(test)]
+        super::LAST_KERNEL.store(PIPE_KERNEL as i8, Ordering::Relaxed);
+        let mut argv = [(a as *mut Args).cast::<c_void>()];
+        // SAFETY: as `launch`'s; the scratch is the node's own rows; the config and its
+        // attribute outlive the call.
+        match unsafe {
+            cudaLaunchKernelExC(
+                &config,
+                legion_gdn_mma_kernels[PIPE_KERNEL],
+                argv.as_mut_ptr(),
+            )
+        } {
+            0 => Ok(()),
+            e => Err(format!("gdn_mma: CUDA error {e}")),
+        }
+    }
+
+    /// Launches kernel `k` of the table on `a` with schedule `s`'s grid, block and the kernel's
+    /// shared memory (opted in already).
+    fn launch(a: &mut Args, stream: *mut c_void, s: Schedule, k: usize) -> Result<(), String> {
         let grid = Dim3 {
             x: s.grid(a.h, a.n_seqs) as u32,
             y: 1,
@@ -705,11 +973,7 @@ mod launch {
                 stream,
             )
         } {
-            0 => Ok(match (gn, codes) {
-                (_, true) => Ran::Codes,
-                (true, false) => Ran::Norm,
-                (false, false) => Ran::Plain,
-            }),
+            0 => Ok(()),
             e => Err(format!("gdn_mma: CUDA error {e}")),
         }
     }
@@ -745,14 +1009,19 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
     // SAFETY: a node made by `gdn_mma` (its shapes passed `shapes_fit`), device tensors of the
     // stream's device.
     unsafe {
+        if !dst.src[CONV_SRC].is_null() {
+            return cuda_gdn_mma_conv(dst, stream);
+        }
         let [q, k, v, g, beta, s0] = [0, 1, 2, 3, 4, 5].map(|i| &*dst.src[i]);
         let (s_v, h, nt, ns) = (v.ne[0], v.ne[1], v.ne[2], v.ne[3]);
         let out = dst.data as *mut f32;
-        // A node of `gdn_mma_gn` whose norm `norm_on` (or `codes_on`) switched on: z and the
-        // norm's weight.
+        // A node of `gdn_mma_gn` whose norm `norm_on` (or `codes_on`, `norm_f32_on`) switched
+        // on: z and the norm's weight.
         let params = crate::ggml::external_params(dst);
         let mode = if dst.src[6].is_null() { 0 } else { params[0] };
-        let gn = (mode == NORM_ROWS || mode == NORM_CODES).then(|| (&*dst.src[6], &*dst.src[7]));
+        let gn =
+            matches!(mode, NORM_ROWS | NORM_CODES | NORM_F32).then(|| (&*dst.src[6], &*dst.src[7]));
+        let f32_out = mode == NORM_F32;
         let (silu, eps) = (params[1] != 0, f32::from_bits(params[2] as u32));
         let gout = out.add((s_v * h * nt * ns + s_v * s_v * h * ns) as usize);
         // `codes_on`: the packed activations and the slots in the tokens' F32 rows, which the
@@ -803,11 +1072,20 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             eps,
             silu: i32::from(silu),
             head_v: s_v as i32,
+            f32_out: i32::from(f32_out),
             codes: codes.map_or(std::ptr::null_mut(), |c| c.0),
             scales: codes.map_or(std::ptr::null_mut(), |c| c.1),
             slots: codes.map_or(std::ptr::null_mut(), |c| c.2),
+            conv_w: std::ptr::null(),
+            conv_state: std::ptr::null(),
+            conv_hist: std::ptr::null_mut(),
+            conv_kc: 0,
+            conv_vc: 0,
+            conv_eps: 0.0,
+            conv_scale: 0.0,
+            pipe: std::ptr::null_mut(),
         };
-        let ran = launch::run(&mut a, stream, gn.is_some(), codes.is_some())?;
+        let ran = launch::run(&mut a, stream, gn.is_some(), codes.is_some(), false)?;
         #[cfg(test)]
         if codes.is_some() {
             CODES_RAN.store(ran as i8, Ordering::Relaxed);
@@ -815,15 +1093,18 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         if let Some((z, w)) = gn
             && ran == Ran::Plain
         {
-            // The norm from the tokens' F32 outputs, as `fused::gated_norm_bf16`.
-            super::fused::gated_norm_bf16_rows(
+            // The norm from the tokens' F32 outputs, as `fused::gated_norm_bf16`; with
+            // `norm_f32_on` its F32 values over those outputs in place (each thread reads its
+            // value before it writes it).
+            super::fused::gated_norm_rows(
                 (out, s_v * h),
                 (z.data as *const f32, (z.nb[1] / 4) as i64),
                 w.data as *const f32,
-                gout.cast(),
+                if f32_out { out.cast() } else { gout.cast() },
                 (s_v as i32, h as i32, nt as i32),
                 silu,
                 eps,
+                !f32_out,
                 stream,
             )?;
         }
@@ -840,6 +1121,245 @@ unsafe fn cuda_gdn_mma(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// A [`gdn_mma_gn_conv`] node's launch: [`AHEAD_CONV_KERNEL`] over the conv's raw input, the
+/// norm's BF16 rows ([`norm_on`]), its F32 values ([`norm_f32_on`]) or, with the norm off, the
+/// tokens' F32 outputs; codes are not taken ([`codes_on`] leaves such a node alone).
+///
+/// # Safety
+/// `dst` is a node made by [`gdn_mma_gn_conv`], device tensors of the stream's device.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_gdn_mma_conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe {
+        let [x, conv_w, v, g, beta, s0, z, norm_w, conv_state] =
+            [0, 1, 2, 3, 4, 5, 6, 7, CONV_SRC].map(|i| &*dst.src[i]);
+        let (s_v, h, nt) = (v.ne[0], v.ne[1], v.ne[2]);
+        let out = dst.data as *mut f32;
+        let params = crate::ggml::external_params(dst);
+        let (mode, n_k) = (params[0], params[4] as i64);
+        if mode == NORM_CODES {
+            return Err("gdn_mma: a folded conv's node takes no codes".into());
+        }
+        let (silu, eps) = (params[1] != 0, f32::from_bits(params[2] as u32));
+        let (rows, half) = (nt + s_v, (nt + 1) / 2);
+        let width = (s_v * h) as usize;
+        let x_ld = (x.nb[1] / 4) as i64;
+        // `gdn_mma_gn_conv`'s scratch rows for the pipe kernel (parameter 6), after the
+        // history's: the ring at the first 256-byte boundary, then the flags, zeroed.
+        let pipe = if params[PIPE_PARAM] != 0 {
+            let hist = ((CONV_TAPS - 1) * x.ne[0]) as usize;
+            let at =
+                out.add((rows + half) as usize * width + hist.div_ceil(width) * width) as *mut u8;
+            let at = at.add(at.align_offset(256));
+            let (ring, flags) = pipe_bytes(h, n_k);
+            let e = cudaMemsetAsync(at.add(ring).cast(), 0, flags, stream);
+            if e != 0 {
+                return Err(format!("gdn_mma: cudaMemsetAsync failed ({e})"));
+            }
+            at.cast::<c_void>()
+        } else {
+            std::ptr::null_mut()
+        };
+        let mut a = Args {
+            q: x.data as *const f32,
+            k: (x.data as *const f32).add((HEAD * n_k) as usize),
+            v: v.data as *const f32,
+            g: g.data as *const f32,
+            beta: beta.data as *const f32,
+            state: s0.data as *const f32,
+            dst: out,
+            state_out: out.add(nt as usize * width),
+            h,
+            h_k: n_k,
+            n_tokens: nt,
+            n_seqs: 1,
+            rq3: 1,
+            sq: [HEAD, x_ld, x_ld * nt],
+            sv: gdn_scan::strides(v),
+            sb: gdn_scan::strides(beta),
+            // ggml: 1.0f / sqrtf((float) S_v)
+            scale: 1.0 / (s_v as f32).sqrt(),
+            z: z.data as *const f32,
+            z_ld: (z.nb[1] / 4) as i64,
+            norm_w: norm_w.data as *const f32,
+            gout: out.add(rows as usize * width).cast(),
+            eps,
+            silu: i32::from(silu),
+            head_v: s_v as i32,
+            f32_out: match mode {
+                NORM_F32 => 1,
+                NORM_ROWS => 0,
+                _ => 2,
+            },
+            codes: std::ptr::null_mut(),
+            scales: std::ptr::null_mut(),
+            slots: std::ptr::null_mut(),
+            conv_w: conv_w.data as *const f32,
+            conv_state: conv_state.data as *const f32,
+            conv_hist: out.add((rows + half) as usize * width),
+            conv_kc: (HEAD * n_k) as i32,
+            conv_vc: (2 * HEAD * n_k) as i32,
+            conv_eps: f32::from_bits(params[5] as u32),
+            // delta_prep's scale: 1 / sqrt(head_k).
+            conv_scale: 1.0 / (HEAD as f32).sqrt(),
+            pipe,
+        };
+        launch::run(&mut a, stream, true, false, true).map(|_| ())
+    }
+}
+
+/// The source slot of a [`gdn_mma_gn_conv`] node's conv state (null in other nodes).
+const CONV_SRC: usize = 8;
+
+/// The parameter of a [`gdn_mma_gn_conv`] node that says it carries [`PIPE_KERNEL`]'s scratch.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_PARAM: usize = 6;
+
+/// Rows of `width` floats a [`gdn_mma_gn_conv`] node of `h` value and `h_k` key heads adds for
+/// [`PIPE_KERNEL`]'s scratch: the ring and flags of [`pipe_bytes`] and 256 bytes to align them.
+fn pipe_rows(h: i64, h_k: i64, width: i64) -> i64 {
+    let (ring, flags) = pipe_bytes(h, h_k);
+    (ring + flags + 256).div_ceil(4 * width as usize) as i64
+}
+
+/// Whether graphs built from now on fold a gated DeltaNet layer's conv into the delta
+/// rule ([`gdn_mma_gn_conv`]; on by default, `legion serve --no-gdn-conv-fold` turns it off).
+static CONV_FOLD: AtomicBool = AtomicBool::new(true);
+
+/// Sets whether graphs built from now on fold the conv into the delta rule where
+/// [`conv_fits`] (#1392 part 4: the same bits as the conv's own kernel, then the delta rule;
+/// `legion serve --no-gdn-conv-fold` turns it off for comparisons).
+pub fn set_gdn_conv_fold(on: bool) {
+    CONV_FOLD.store(on, Ordering::Relaxed);
+}
+
+/// Whether [`gdn_mma_gn_conv`] takes a prompt group whose conv input is `x` (F32 `[2 * 128 *
+/// n_k + 128 * n_v, nt, 1]`, rows contiguous) with kernel `conv_w` (F32 `[4, C]`) and state
+/// `conv_state` (F32 `[3, C, 1]`): switched on ([`set_gdn_conv_fold`]), `gdn_ahead` on and no
+/// schedule forced, the group's q, k and v views of `x` (`qkv`) as [`gn_fits`] takes them on a
+/// device [`staged_for`] picks (compute capability 12.x, where it was measured), with 16-byte
+/// aligned rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn conv_fits(
+    x: Tensor<'_>,
+    conv_w: Tensor<'_>,
+    conv_state: Tensor<'_>,
+    qkv: [Tensor<'_>; 5],
+    state: Tensor<'_>,
+    z: Tensor<'_>,
+    norm_w: Tensor<'_>,
+) -> bool {
+    let [c, nt, ns, _] = x.ne();
+    let [q, _, v, ..] = qkv;
+    let n_k = q.ne()[1];
+    CONV_FOLD.load(Ordering::Relaxed)
+        && AHEAD.load(Ordering::Relaxed)
+        && FORCE.load(Ordering::Relaxed) < 0
+        && gn_fits(qkv, state, z, norm_w)
+        && staged_for(state.cuda_device())
+        && ns == 1
+        && c == 2 * HEAD * n_k + HEAD * v.ne()[1]
+        && x.ty() == types::F32
+        && x.nb()[0] == 4
+        && x.nb()[1] % 16 == 0
+        // SAFETY: a valid tensor: its offset into the allocation it views (16-byte aligned).
+        && unsafe { (*x.raw()).view_offs } % 16 == 0
+        && q.nb()[2] == x.nb()[1]
+        && conv_w.ty() == types::F32
+        && conv_w.is_contiguous()
+        && conv_w.ne()[..2] == [CONV_TAPS, c]
+        && conv_state.ty() == types::F32
+        && conv_state.ne()[..3] == [CONV_TAPS - 1, c, 1]
+        && conv_state.nb()[0] == 4
+        && conv_state.nb()[1] == (CONV_TAPS - 1) as usize * 4
+        && [conv_w, conv_state]
+            .iter()
+            .all(|t| !t.is_host() && !t.is_meta())
+        && nt >= CONV_TAPS
+}
+
+/// [`gdn_mma_gn`] over the conv's raw input `x` (the qkv projection's rows, F32 `[C, nt, 1]`):
+/// the delta rule's kernel runs the layer's causal conv (kernel `conv_w`, history
+/// `conv_state`), its SiLU and the q and k heads' l2 norm (`conv_eps`) itself, the bits of
+/// `fused::conv_silu_norm` then [`gdn_mma_gn`] (#1392 part 4: the conv's own pass, which wrote
+/// and read every row once more, is gone). `qkv` are the views of `x` the unfolded op would
+/// take of the conv's output (q, k, v) and the gates g and beta. Returns the node (its rows
+/// as [`gdn_mma_gn`]'s; its norm off until [`norm_on`] or [`norm_f32_on`], when it writes the
+/// tokens' F32 outputs), the BF16 rows and the conv's next history (`[3, C, 1]`, for the
+/// caller to copy into the state). Only where [`conv_fits`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gdn_mma_gn_conv<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    conv_w: Tensor<'a>,
+    conv_state: Tensor<'a>,
+    qkv: [Tensor<'a>; 5],
+    state: Tensor<'a>,
+    z: Tensor<'a>,
+    norm_w: Tensor<'a>,
+    (eps, silu, conv_eps): (f32, bool, f32),
+) -> (Tensor<'a>, Tensor<'a>, Tensor<'a>) {
+    assert!(
+        conv_fits(x, conv_w, conv_state, qkv, state, z, norm_w),
+        "gdn_mma_gn_conv: shapes"
+    );
+    let [q, _, v, g, beta] = qkv;
+    let [s_v, h, nt, _] = v.ne();
+    let c = x.ne()[0];
+    let width = s_v * h;
+    // F32 rows: the tokens', the states', the BF16 rows two to a row, the history, then (where
+    // `pipe_fits`) the pipe kernel's scratch.
+    let (rows, half) = (nt + s_v, (nt + 1) / 2);
+    let hist = (CONV_TAPS - 1) * c;
+    let n_k = q.ne()[1];
+    let pipe = pipe_fits(h, n_k);
+    let scratch = if pipe { pipe_rows(h, n_k, width) } else { 0 };
+    let out = ctx.external_with(
+        &GDN_MMA,
+        types::F32,
+        [
+            width,
+            rows + half + (hist + width - 1) / width + scratch,
+            1,
+            1,
+        ],
+        &[x, conv_w, v, g, beta, state, z, norm_w, conv_state],
+        &[
+            0,
+            i32::from(silu),
+            eps.to_bits() as i32,
+            1,
+            n_k as i32,
+            conv_eps.to_bits() as i32,
+            i32::from(pipe),
+        ],
+    );
+    let es = out.element_size();
+    let tail = ctx.view_2d(
+        out,
+        [width, half],
+        out.nb()[1],
+        rows as usize * width as usize * es,
+    );
+    let bf = ctx.reinterpret(tail, types::BF16, [width, 2 * half, 1, 1]);
+    let history = ctx.view_3d(
+        out,
+        [CONV_TAPS - 1, c, 1],
+        [(CONV_TAPS - 1) as usize * es, hist as usize * es],
+        (rows + half) as usize * width as usize * es,
+    );
+    (out, ctx.view_2d(bf, [width, nt], bf.nb()[1], 0), history)
+}
+
+/// Whether `node` is a [`gdn_mma_gn_conv`] node.
+pub(super) fn is_conv(node: Tensor<'_>) -> bool {
+    // SAFETY: a valid tensor of the caller's context.
+    unsafe {
+        crate::ggml::op_of(node.raw()).is_some_and(|op| std::ptr::eq(op, &GDN_MMA))
+            && !(*node.raw()).src[CONV_SRC].is_null()
     }
 }
 
@@ -915,15 +1435,27 @@ pub(super) fn gdn_mma_gn<'a>(
     (out, ctx.view_2d(bf, [s_v * h, nt], bf.nb()[1], 0))
 }
 
-/// Parameter 0 of a [`gdn_mma_gn`] node: the norm off (0), its BF16 rows ([`norm_on`]), or its
-/// FP8 codes ([`codes_on`]).
+/// Parameter 0 of a [`gdn_mma_gn`] node: the norm off (0), its BF16 rows ([`norm_on`]), its
+/// FP8 codes ([`codes_on`]), or its F32 values in the tokens' rows ([`norm_f32_on`]).
 const NORM_ROWS: i32 = 1;
 const NORM_CODES: i32 = 2;
+const NORM_F32: i32 = 3;
 
 /// Switches the norm of a [`gdn_mma_gn`] node on: a reader takes its BF16 rows.
 pub(super) fn norm_on(node: Tensor<'_>) {
     // SAFETY: an external op node of `gdn_mma_gn`; parameter 0 is its norm switch.
     unsafe { crate::ggml::set_external_param(node.raw(), 0, NORM_ROWS) };
+}
+
+/// Switches the norm of a [`gdn_mma_gn`] node on as F32 values (#1392, a Basalt pack's int8
+/// `ssm_out`): the tokens' F32 rows (the node's first `[128 * h, n_tokens]` floats, where the
+/// delta rule's outputs would be) then hold the norm's values, `y * g` of
+/// `fused::gated_norm`, the bits of ggml's `mul(rms_norm(o), w)` times `sigmoid(z)` (or SiLU)
+/// that `i8_mm::gate_quantize` computes. Nothing may read the delta rule's outputs then; the
+/// BF16 rows are not written.
+pub(super) fn norm_f32_on(node: Tensor<'_>) {
+    // SAFETY: an external op node of `gdn_mma_gn`; parameter 0 is its norm switch.
+    unsafe { crate::ggml::set_external_param(node.raw(), 0, NORM_F32) };
 }
 
 /// `--dense-fp8-prompt` (#1183): switches the norm of a [`gdn_mma_gn`] node on as the packed

@@ -57,6 +57,9 @@ const K_SCATTER: usize = 2;
 
 const CUBLAS_WORKSPACE: usize = 4 << 20;
 
+/// Weight rows an `mmvq` CTA computes (`MV_RPB` of `src/cuda/mmid_group.cu`).
+const MV_RPB: usize = 4;
+
 unsafe extern "C" {
     static legion_mmid_group_kernels: [*const c_void; KERNELS];
     fn cudaLaunchKernel(
@@ -69,8 +72,6 @@ unsafe extern "C" {
     ) -> c_int;
     fn cudaGetDevice(device: *mut c_int) -> c_int;
     fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
-    fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
-    fn cudaFree(p: *mut c_void) -> c_int;
     fn cudaMallocHost(p: *mut *mut c_void, bytes: usize) -> c_int;
     fn cudaFreeHost(p: *mut c_void) -> c_int;
     fn cudaMemcpyAsync(
@@ -180,12 +181,15 @@ impl State {
             // SAFETY: the old buffer is unused (the stream synced); a fresh allocation.
             unsafe {
                 if !self.dev.is_null() {
-                    check(cudaFree(self.dev.cast()), "free")?;
+                    check(
+                        crate::model::core::scratch_mem::free(self.dev.cast()),
+                        "free",
+                    )?;
                     self.dev = std::ptr::null_mut();
                     self.dev_cap = 0;
                 }
-                let mut p = std::ptr::null_mut();
-                check(cudaMalloc(&mut p, cap), "device scratch")?;
+                // VRAM, or host memory when VRAM is short (#1194).
+                let p = crate::model::core::scratch_mem::alloc(cap, "mmid_group")?;
                 self.dev = p.cast();
             }
             self.dev_cap = cap;
@@ -227,8 +231,10 @@ impl State {
                     "cublasSetMathMode",
                 )?;
                 check(cublasSetStream_v2(h, stream), "cublasSetStream")?;
-                let mut ws = std::ptr::null_mut();
-                check(cudaMalloc(&mut ws, CUBLAS_WORKSPACE), "cuBLAS workspace")?;
+                let ws = crate::model::core::scratch_mem::alloc(
+                    CUBLAS_WORKSPACE,
+                    "mmid_group cuBLAS workspace",
+                )?;
                 check(
                     cublasSetWorkspace_v2(h, ws, CUBLAS_WORKSPACE),
                     "cublasSetWorkspace",
@@ -295,6 +301,11 @@ pub(super) unsafe fn run(o: &Operands, stream: *mut c_void) -> Result<(), String
     };
     if !o.ids_nb1.is_multiple_of(4) {
         return Err("mmid_group: ids rows not int aligned".into());
+    }
+    // `mmq` reads Q4_K / Q5_K blocks 16 bytes at a time (rows and experts are whole 16-byte
+    // multiples, [`super::fits_shape`]).
+    if !(o.w as usize).is_multiple_of(16) {
+        return Err("mmid_group: expert stack not 16-byte aligned".into());
     }
     let mut dev = 0;
     // SAFETY: a plain query.
@@ -407,7 +418,7 @@ pub(super) unsafe fn run(o: &Operands, stream: *mut c_void) -> Result<(), String
         let warps = if i == 0 { 4 } else { 2 };
         launch(
             kbase + i,
-            dim(o.rows / 2, list.len()),
+            dim(o.rows.div_ceil(MV_RPB), list.len()),
             dim(32, warps),
             &mut [pp(&mut p)],
             stream,

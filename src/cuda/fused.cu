@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include "conv_silu.cuh"
+#include "launch_pdl.cuh"
 #include "nvfp4_plan.cuh"
 #include "router_select.cuh"
 
@@ -52,6 +53,10 @@ struct legion_hc_norm {
     float * inject;     // [n_inj, n_tok] contiguous
     int32_t e, hc, n_inj, n_tok;
     float eps;
+    // [e * hc, n_tok] contiguous: xn rounded to BF16 (__float2bfloat16, as ggml-cuda rounds it
+    // for a BF16 weight's cuBLAS GEMM), for the mixer's BF16 down matmul (#1392); null: not
+    // written.
+    __nv_bfloat16 * xnb;
 };
 
 int legion_hc_norm_launch(const legion_hc_norm * p, void * stream);
@@ -390,6 +395,7 @@ __global__ void conv_silu_kernel(legion_conv_silu p) {
         }
     }
 #endif
+    pdl_enter();
     if (c >= p.C) {
         return;
     }
@@ -583,6 +589,9 @@ __global__ void __launch_bounds__(HC_THREADS) hc_norm_kernel(legion_hc_norm p) {
         if constexpr (FMA) {
             const float y = __fmul_rn(__fmul_rn(x[k], sc), p.g[k]);
             xn[k] = y;
+            if (p.xnb) {
+                p.xnb[t * n + k] = __float2bfloat16(y);
+            }
 #pragma unroll
             for (int j = 0; j < HC_INJ_MAX; j++) {
                 if (j < p.n_inj) {
@@ -592,6 +601,9 @@ __global__ void __launch_bounds__(HC_THREADS) hc_norm_kernel(legion_hc_norm p) {
         } else {
             const float y = (x[k] * sc) * p.g[k];
             xn[k] = y;
+            if (p.xnb) {
+                p.xnb[t * n + k] = __float2bfloat16(y);
+            }
 #pragma unroll
             for (int j = 0; j < HC_INJ_MAX; j++) {
                 if (j < p.n_inj) {
@@ -743,6 +755,7 @@ __global__ void __launch_bounds__(HC_THREADS) hc_post_norm_kernel(legion_hc_post
 // computes the token's g and beta. 256 threads, as ggml's rms_norm block: thread
 // i holds column i of the head (none past head_k), warp sums, then a warp sum of the 8 warps'.
 __global__ void delta_prep_kernel(legion_delta_prep p) {
+    pdl_enter();
     __shared__ float s_sum[PREP_BLOCK / 32];
     const int h = blockIdx.x + (p.gates_only ? 2 * p.n_k : 0);
     const int t = blockIdx.y;
@@ -1981,7 +1994,7 @@ int legion_delta_prep_launch(const legion_delta_prep * p, void * stream) {
         return -1;
     }
     const int heads = p->gates_only ? 0 : 2 * p->n_k;
-    delta_prep_kernel<<<dim3(heads + 1, p->n_tok), PREP_BLOCK, 0, (cudaStream_t) stream>>>(*p);
+    launch_pdl(delta_prep_kernel, dim3(heads + 1, p->n_tok), PREP_BLOCK, 0, (cudaStream_t) stream, *p);
     return (int) cudaGetLastError();
 }
 
@@ -2410,9 +2423,9 @@ int legion_conv_silu_launch(const legion_conv_silu * p, void * stream) {
     }
     const dim3 grid(p->grid[0], p->grid[1], p->grid[2]);
     if (__atomic_load_n(&g_stream_hints, __ATOMIC_RELAXED) & 2) {
-        conv_silu_kernel<true><<<grid, p->block, 0, (cudaStream_t) stream>>>(*p);
+        launch_pdl(conv_silu_kernel<true>, grid, p->block, 0, (cudaStream_t) stream, *p);
     } else {
-        conv_silu_kernel<false><<<grid, p->block, 0, (cudaStream_t) stream>>>(*p);
+        launch_pdl(conv_silu_kernel<false>, grid, p->block, 0, (cudaStream_t) stream, *p);
     }
     return (int) cudaGetLastError();
 }

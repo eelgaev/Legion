@@ -110,7 +110,8 @@ impl KvRing {
 /// layer instead of ~268 MB, and the GPU's address translation no longer thrashes, which on a
 /// GB10 slowed every later kernel's weight reads by ~5% at that depth. The scratch cells are
 /// then the last of `kpool` cells each, so every pool key written keeps its own rows. The
-/// pooled half of the indexer cache stays (unused).
+/// indexer cache then holds the raw keys alone, `[indexer dim, cells + scratch]` (its pooled
+/// half would go unused: half its bytes, 256 a cell and layer for 128-wide keys).
 pub struct KvPool {
     /// The tiered caches again, in the alias meta buffer over the same memory
     /// ([`KvTier::alias`]); the MTP head's slot views read them. Dropped before `tiers`.
@@ -193,8 +194,20 @@ impl std::fmt::Debug for SplitTier {
 }
 
 /// Views per cache a step may take of a tensor-parallel host tier's buffer (see
-/// `KvPool::split_tier`): a multiple of 16.
+/// `KvPool::split_tier`), or of a tensor-parallel pool's own buffer (its sliding-window rings,
+/// `KvPool::new_tiered`): a multiple of [`META_VIEWS_PER_TENSOR`].
 const SPLIT_TIER_VIEWS: usize = 256;
+
+/// The views of its tensors a meta buffer keeps room for between two graph rebuilds, per
+/// statically allocated tensor (`compute_headroom` in ggml-backend-meta.cpp's
+/// `ggml_backend_meta_buffer_type_alloc_buffer_n`): past them `ggml_new_object` aborts.
+const META_VIEWS_PER_TENSOR: usize = 16;
+
+/// Empty tensors to add to a meta buffer's `tensors` statically allocated tensors so that its
+/// view pool ([`META_VIEWS_PER_TENSOR`] per tensor) holds `views` views per one of them.
+pub(crate) fn view_room_pad(tensors: usize, views: usize) -> usize {
+    tensors * (views.div_ceil(META_VIEWS_PER_TENSOR).max(1) - 1)
+}
 
 /// Scratch rows of the indexer cache (see [`KvPool`]).
 pub const QSA_SCRATCH: usize = 256;
@@ -337,7 +350,18 @@ impl KvPool {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
         let tier = tier.filter(|t| host_blocks > 0 || t.alias.is_some());
-        let ctx = Context::new(4 * layers.len().max(1), 0);
+        // Tensor parallelism: room for the empty tensors that widen the buffer's view pool
+        // (below).
+        let meta = buft.is_meta();
+        let made = 4 * layers.len().max(1);
+        let ctx = Context::new(
+            if meta {
+                made + view_room_pad(made, SPLIT_TIER_VIEWS)
+            } else {
+                made
+            },
+            0,
+        );
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
@@ -405,7 +429,9 @@ impl KvPool {
             }
             if hp.arch.indexed(il) {
                 let scratch = (QSA_SCRATCH * pkey.max(1)) as i64;
-                ctx.new_tensor(types::F16, &[2 * idx_dim, cells + scratch])
+                // With packed pool keys the raw keys alone: the pooled half would go unused.
+                let idx_row = if pkey > 0 { idx_dim } else { 2 * idx_dim };
+                ctx.new_tensor(types::F16, &[idx_row, cells + scratch])
                     .named(&format!("cache_idx-{il}"));
                 if pkey > 0 {
                     // The last scratch key reaches `kpool - 1` rows past the scratch cells.
@@ -435,6 +461,21 @@ impl KvPool {
                     .named("stage_k");
                 ctx.new_tensor(types.v.ggml(), &[widest, cells])
                     .named("stage_v");
+            }
+        }
+        // A meta buffer keeps the per-device copies of graphs' views of its tensors in a pool of
+        // 16 per tensor, cleared only when a graph rebuilds (see `Self::split_tier`). Every
+        // step's graph views each sliding-window ring's K and V (its writes at least), and
+        // `--meta-co-init` initializes a step's kept graphs together (up to
+        // `ggml::co_init::RECENT` of them and the verify graphs of each draft depth): 16 per
+        // tensor overflowed (Gemma 4 31B with --tp 2 and MTP, 100 ring tensors: an abort in
+        // `ggml_new_object` once enough step shapes were kept). Empty tensors after the caches
+        // raise it to [`SPLIT_TIER_VIEWS`] per tensor, as for the host tier's.
+        if meta {
+            let tensors = Self::count_tensors(&ctx);
+            for i in 0..view_room_pad(tensors, SPLIT_TIER_VIEWS) {
+                ctx.new_tensor(types::I8, &[0])
+                    .named(&format!("view_room_pool-{i}"));
             }
         }
         // Nothing to allocate (every cache tiered): 0 bytes, no buffer. With rings, a decode
@@ -801,7 +842,7 @@ impl KvPool {
                 let idx = self
                     .ctx
                     .tensor(&format!("cache_idx-{il}"))
-                    .map_or(0, |_| 2 * self.idx_dim as usize * 2)
+                    .map_or(0, |t| t.nb()[1])
                     + self
                         .ctx
                         .tensor(&format!("cache_pkey-{il}"))
@@ -828,8 +869,8 @@ impl KvPool {
                 }
                 r => out.push(self.types.v.bytes(dim + r as usize, row)),
             }
-            if self.ctx.tensor(&format!("cache_idx-{il}")).is_some() {
-                out.push(2 * self.idx_dim as usize * 2);
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                out.push(t.nb()[1]);
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
                 out.push(t.nb()[1]);
@@ -937,13 +978,13 @@ impl KvPool {
         }
     }
 
-    /// Bytes per cell of an indexed layer's caches: the indexer cache row and, with the packed
-    /// pool keys, the cell's share of them.
+    /// Bytes per cell of an indexed layer's caches: the indexer cache row (raw and pool key)
+    /// or, with the packed pool keys, the raw key and the cell's share of the pool keys.
     fn idx_cell_bytes(hp: &Hparams) -> usize {
-        let row = 2 * hp.arch.index_dim() as usize * 2;
+        let key = hp.arch.index_dim() as usize * 2;
         match Self::pkey_pool(hp) {
-            0 => row,
-            k => row + hp.arch.index_dim() as usize * 2 / k,
+            0 => 2 * key,
+            k => key + key / k,
         }
     }
 
@@ -952,8 +993,8 @@ impl KvPool {
     /// whose last cell is `c`, rows overlapping: see [`KvPool`]), else the cache's other half.
     pub fn idx_rows<'a>(&'a self, ctx: &'a Context, il: usize) -> (Tensor<'a>, Tensor<'a>) {
         let t = self.tensor("idx", il);
-        let [w, rows, ..] = t.ne();
-        let d = w / 2;
+        let rows = t.ne()[1];
+        let d = self.idx_dim;
         let nb1 = t.nb()[1];
         let half = d as usize * t.element_size();
         let raw = ctx.view_2d(t, [d, rows], nb1, 0);
@@ -1015,24 +1056,34 @@ impl KvPool {
         plain.then(|| (self.tensor("k", il), self.tensor("v", il)))
     }
 
-    /// Layer `il`'s indexer cache (`[2 × indexer dim, rows]` F16) for a kernel that writes it
-    /// directly: `None` in host memory or with a host tier.
+    /// Layer `il`'s indexer cache (F16 `[2 × indexer dim, rows]`, or `[indexer dim, rows]` with
+    /// packed pool keys) for a kernel that writes it directly: `None` in host memory or with a
+    /// host tier.
     pub fn direct_idx(&self, il: usize) -> Option<Tensor<'_>> {
         (!self.host && self.tiers.is_empty()).then(|| self.tensor("idx", il))
     }
 
-    /// Writes `rows` (F32 `[2 × indexer dim, n]`: raw key | zeros) to cells `cells` of layer
-    /// `il`'s indexer cache.
+    /// Writes the raw keys `raw` (F32 `[indexer dim, n]`) to cells `cells` of layer `il`'s
+    /// indexer cache: with a zero pool-key half (ggml's `fill` and `concat`, as llama.cpp writes
+    /// the rows) where the cache has one, alone with packed pool keys.
     pub fn idx_write<'a>(
         &'a self,
         ctx: &'a Context,
         graph: &mut Graph<'a>,
         il: usize,
-        rows: Tensor<'a>,
+        raw: Tensor<'a>,
         cells: Tensor<'a>,
     ) {
-        debug_assert_eq!(rows.ne()[0], 2 * self.idx_dim);
-        graph.expand(ctx.set_rows(self.tensor("idx", il), rows, cells));
+        let [d, n, ..] = raw.ne();
+        debug_assert_eq!(d, self.idx_dim);
+        let cache = self.tensor("idx", il);
+        let rows = if cache.ne()[0] == 2 * d {
+            let zeros = ctx.fill(ctx.new_tensor(types::F32, &[d, n]), 0.0);
+            ctx.concat(raw, zeros, 0)
+        } else {
+            raw
+        };
+        graph.expand(ctx.set_rows(cache, rows, cells));
     }
 
     pub fn n_blocks(&self) -> usize {
@@ -1051,7 +1102,8 @@ impl KvPool {
         (self.tensor("k", src), self.tensor("v", src))
     }
 
-    /// Layer `il`'s indexer cache (`[2 × index_dim, cells + scratch]`).
+    /// Layer `il`'s indexer cache (`[2 × index_dim, cells + scratch]`; `[index_dim, ...]` with
+    /// packed pool keys).
     pub fn idx_cache(&self, il: usize) -> Tensor<'_> {
         self.tensor("idx", il)
     }
@@ -1083,6 +1135,21 @@ impl KvPool {
             .unwrap_or_else(|| panic!("layer {il} has no KV cache"))
     }
 
+    /// How many tensors `ctx` holds.
+    fn count_tensors(ctx: &Context) -> usize {
+        use crate::ggml::ffi;
+        let mut n = 0;
+        // SAFETY: walks a live context's tensors.
+        unsafe {
+            let mut t = ffi::ggml_get_first_tensor(ctx.raw());
+            while !t.is_null() {
+                n += 1;
+                t = ffi::ggml_get_next_tensor(ctx.raw(), t);
+            }
+        }
+        n
+    }
+
     /// A tensor-parallel cache's tiered tensors, whole (`cells` rows), in the tier's meta
     /// buffer: each GPU's slice maps its own VRAM and host rows.
     ///
@@ -1095,7 +1162,7 @@ impl KvPool {
         caches: &[CacheTensor],
         cells: i64,
     ) -> Result<Context, GgmlError> {
-        let pad = caches.len() * (SPLIT_TIER_VIEWS / 16 - 1);
+        let pad = view_room_pad(caches.len(), SPLIT_TIER_VIEWS);
         let ctx = Context::new(caches.len().max(1) + pad, 0);
         for (name, ty, row, extra) in caches {
             ctx.new_tensor(*ty, &[*row, cells + extra]).named(name);
@@ -1486,6 +1553,34 @@ pub struct StatePool {
 /// A missing predecessor in [`StatePool`]'s token history (before the sequence start).
 pub const NO_TOKEN: u32 = u32::MAX;
 
+/// Whether pools made from now on keep gated DeltaNet layers' delta-rule states in BF16.
+static GDN_STATE_BF16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether pools made from now on (and the sizes [`StatePool::slot_bytes`] gives) keep the
+/// delta-rule states of gated DeltaNet layers in BF16 instead of F32 (`legion serve --gdn-state
+/// bf16`, #1375; the same idea as vLLM's `mamba_ssm_cache_dtype`, which keeps the state in the
+/// model's dtype). Half the bytes a decode step reads and writes per layer and sequence. The
+/// kernels widen it to F32, run the same arithmetic and round it to nearest even when they store
+/// it, once per stored state: a decode step after its token, an MTP commit after its kept tokens
+/// (its verify rows run the window in F32 from the stored state, as the commit does), a prompt step
+/// at its end (it runs on an F32 copy). Output-moving; off by default (F32, the same bits as before). Mamba-2 and KDA states
+/// stay F32. Set before the model loads.
+pub fn set_gdn_state_bf16(on: bool) {
+    GDN_STATE_BF16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The type of `hp`'s delta-rule states in pools made now: BF16 for gated DeltaNet layers with
+/// [`set_gdn_state_bf16`], else F32.
+pub fn ssm_state_type(hp: &Hparams) -> crate::ggml::ffi::ggml_type {
+    if GDN_STATE_BF16.load(std::sync::atomic::Ordering::Relaxed)
+        && hp.arch.recurrent() == super::Recurrent::DeltaNet
+    {
+        types::BF16
+    } else {
+        types::F32
+    }
+}
+
 impl StatePool {
     pub fn new(hp: &Hparams, buft: BufferType, n_slots: usize) -> Result<Self, GgmlError> {
         Self::new_layers(hp, buft, n_slots, 0..hp.n_layer)
@@ -1509,10 +1604,18 @@ impl StatePool {
         let conv_dim = hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state;
         let [a, b, c] = hp.ssm_state_ne();
         let s = n_slots as i64;
+        let state_ty = ssm_state_type(hp);
         for &il in &rec {
             // Slots in dim 3, as for the delta-rule state.
             ctx.new_tensor(types::F32, &[hp.ssm_d_conv - 1, conv_dim, 1, s])
                 .named(&format!("conv_state-{il}"));
+            if state_ty != types::F32 {
+                // BF16 states (#1375): decode steps advance them in place (`gdn::decode`), so
+                // no landing room for their rows.
+                ctx.new_tensor(state_ty, &[a, b, c, s])
+                    .named(&format!("ssm_state-{il}"));
+                continue;
+            }
             // The delta-rule (or SSM) states sit right after room for `n_slots` output rows of
             // gated_delta_net (ssm_scan), so a decode step's output can be placed with its
             // final states landing on slots 0.. (see `decode_output`).
@@ -1567,7 +1670,8 @@ impl StatePool {
             .iter()
             .map(|&il| {
                 let landing = self.ctx.tensor(&format!("ssm_landing-{il}"));
-                self.conv(il).nbytes() + landing.map_or(0, |t| t.nbytes())
+                self.conv(il).nbytes()
+                    + landing.map_or_else(|| self.ssm(il).nbytes(), |t| t.nbytes())
             })
             .sum::<usize>()
             + self.ple_layer.map_or(0, |il| self.ple(il).nbytes())
@@ -1590,7 +1694,13 @@ impl StatePool {
             Some(c) if layers.contains(&c.layer) => 4 * (c.history * c.width) as usize,
             _ => 0,
         };
-        n_rec * 4 * ((hp.ssm_d_conv - 1) * conv_dim + state) as usize + ple
+        // The delta-rule state in its type ([`ssm_state_type`]); the conv history F32.
+        let state_es = if ssm_state_type(hp) == types::BF16 {
+            2
+        } else {
+            4
+        };
+        n_rec * (4 * ((hp.ssm_d_conv - 1) * conv_dim) as usize + state_es * state as usize) + ple
     }
 
     pub fn n_slots(&self) -> usize {
@@ -1706,11 +1816,17 @@ impl StatePool {
     /// The op then reads and writes the same state memory. That is sound for ggml's CUDA
     /// kernel, where every thread loads its part of the state before the token loop and stores
     /// the same part after it.
+    ///
+    /// False for BF16 states (#1375), which have no landing room: their one-token steps advance
+    /// them in place (`gdn::decode`), and other ops' F32 states are copied (rounded) back.
     pub fn decode_output(&self, il: usize, out: Tensor<'_>, n_rows: usize) -> bool {
-        let landing = self
-            .ctx
-            .tensor(&format!("ssm_landing-{il}"))
-            .unwrap_or_else(|| panic!("layer {il} has no recurrent state"));
+        let Some(landing) = self.ctx.tensor(&format!("ssm_landing-{il}")) else {
+            assert!(
+                self.layers.contains(&il),
+                "layer {il} has no recurrent state"
+            );
+            return false;
+        };
         if landing.is_host() || n_rows > self.n_slots {
             return false;
         }

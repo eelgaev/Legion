@@ -2,17 +2,24 @@
 //! with BF16 streams (#1183): main's path (the norm writes the BF16 xn, cuBLAS reads it) against
 //! the down matmul that rebuilds xn from the streams, timed on one GPU (a development tool, so a
 //! build tree's release binary can measure the box it runs on; pick the GPU with
-//! `CUDA_VISIBLE_DEVICES`). `--check` compares the rebuilt values with the norm's xn instead.
+//! `CUDA_VISIBLE_DEVICES`). `--check` compares the rebuilt values with the norm's xn instead,
+//! and every pipeline's output with pipeline 0's (#1392).
 
 use clap::Args;
 use legion::model::qwen4::hc_down::MIN_TOKENS;
-use legion::model::qwen4::hc_down::bench::{self, Config};
+use legion::model::qwen4::hc_down::bench::{self, Config, gemm_variants};
 
 #[derive(Args)]
 pub struct HcDownBenchArgs {
     /// Token counts of the step, comma separated (default 4096 and 3971).
     #[arg(long, value_delimiter = ',')]
     tokens: Vec<i64>,
+    /// Values per stream (Qwen3.8-Flash-Next 2560, Qwen4-35B-A3B 2048).
+    #[arg(long, default_value_t = 2560)]
+    e: i64,
+    /// Rows of the down weight (Qwen3.8-Flash-Next 320, Qwen4-35B-A3B 256).
+    #[arg(long, default_value_t = 320)]
+    rank: i64,
     /// Mixers per timed graph, chained, each with a down weight of its own.
     #[arg(long, default_value_t = 8)]
     copies: usize,
@@ -29,6 +36,8 @@ pub struct HcDownBenchArgs {
 pub fn run(args: HcDownBenchArgs) -> anyhow::Result<()> {
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
+        e: args.e,
+        rank: args.rank,
         copies: args.copies,
         rounds: args.rounds,
         ..Config::default()
@@ -81,8 +90,8 @@ pub fn run(args: HcDownBenchArgs) -> anyhow::Result<()> {
         // The GEMMs alone: each path less its norm.
         let cublas = main - of("norm_xnb");
         println!("{n:>6} gemm cuBLAS {:>9.1} µs", cublas * 1e6);
-        for v in ["rebuilt", "nt2", "nt3", "nt4"] {
-            let g = of(v) - of("norm");
+        for (v, _, _) in gemm_variants() {
+            let g = of(&v) - of("norm");
             println!(
                 "{n:>6} gemm {v:<6} {:>9.1} µs {:>8.3} of cuBLAS",
                 g * 1e6,

@@ -172,6 +172,9 @@ impl Engine for MockEngine {
             context_length: Some(self.cfg.context_length),
             vision: self.cfg.vision,
             sampling: self.cfg.sampling.clone(),
+            max_seqs: Some(self.cfg.max_batch.max(1) as u32),
+            // No checkpoint: every meta field unknown.
+            meta: Default::default(),
         }]
     }
 

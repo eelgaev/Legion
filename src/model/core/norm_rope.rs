@@ -227,7 +227,8 @@ pub(crate) fn kv_append<'a>(
 }
 
 /// Whether [`idx_append`] takes these tensors: on a GPU, switched on, `raw` F32 `[d, n]` with
-/// contiguous rows, `cache` F16 `[2 d, cells]`, `cells` I32 `[n]`.
+/// contiguous rows, `cache` F16 `[2 d, cells]` (or `[d, cells]`: no pool-key half), `cells`
+/// I32 `[n]`.
 pub(crate) fn idx_append_fits(raw: Tensor<'_>, cache: Tensor<'_>, cells: Tensor<'_>) -> bool {
     APPEND_ON.load(Ordering::Relaxed)
         && device_only(&[raw, cache, cells])
@@ -237,7 +238,7 @@ pub(crate) fn idx_append_fits(raw: Tensor<'_>, cache: Tensor<'_>, cells: Tensor<
 fn idx_append_shapes(raw: Tensor<'_>, cache: Tensor<'_>, cells: Tensor<'_>) -> bool {
     let [d, n, ..] = raw.ne();
     f32_heads(raw, d, n, 1)
-        && f16_cache(cache, 2 * d)
+        && (f16_cache(cache, 2 * d) || f16_cache(cache, d))
         && cells.ty() == types::I32
         && cells.is_contiguous()
         && cells.elements() as i64 == n
@@ -245,7 +246,8 @@ fn idx_append_shapes(raw: Tensor<'_>, cache: Tensor<'_>, cells: Tensor<'_>) -> b
 
 /// Writes the indexer cache rows of a step: for token `t`, row `cells[t]` of `cache` (F16
 /// `[2 d, cells]`) becomes `raw`'s row `t` (F32 `[d, n]`) and `d` zeros (ggml's `fill`,
-/// `concat` and `set_rows`, bit for bit). Returns the node to expand, as [`kv_append`].
+/// `concat` and `set_rows`, bit for bit); of a `[d, cells]` cache (packed pool keys elsewhere),
+/// the row alone (ggml's `set_rows`). Returns the node to expand, as [`kv_append`].
 pub(crate) fn idx_append<'a>(
     ctx: &'a Context,
     raw: Tensor<'a>,
@@ -549,7 +551,7 @@ unsafe fn cpu_idx_append(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let x = (raw.data as *const u8).add(t * raw.nb[1]) as *const f32;
             let x = std::slice::from_raw_parts(x, d);
             let row = (cache.data as *mut u8).add(cells[t] as usize * cache.nb[1]) as *mut u16;
-            let row = std::slice::from_raw_parts_mut(row, 2 * d);
+            let row = std::slice::from_raw_parts_mut(row, cache.ne[0] as usize);
             for (i, o) in row.iter_mut().enumerate() {
                 *o = ffi::ggml_fp32_to_fp16(if i < d { x[i] } else { 0.0 });
             }
@@ -650,6 +652,7 @@ struct IdxAppendC {
     cells: *const i32,
     d: i32,
     n_tok: i32,
+    cols: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -767,6 +770,7 @@ unsafe fn cuda_idx_append(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             cells: cells.data as *const i32,
             d: raw.ne[0] as i32,
             n_tok: raw.ne[1] as i32,
+            cols: cache.ne[0] as i32,
         };
         launched("idx_append", legion_idx_append_launch(&c, stream))
     }

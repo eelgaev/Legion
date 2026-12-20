@@ -265,3 +265,12 @@ fn fused_parts_and_argmax_parts() {
     assert_eq!(argmax_parts(4), 32);
     assert_eq!(argmax_parts(16), 32);
 }
+
+/// The split argmax and norm ops are Gemma 4's default only (#1361).
+#[test]
+fn on_by_default_for_gemma4_only() {
+    assert!(default_on("gemma4"));
+    for arch in ["qwen4exp", "qwen35", "glm5-next", "gemma3", ""] {
+        assert!(!default_on(arch), "{arch}");
+    }
+}

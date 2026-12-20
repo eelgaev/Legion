@@ -1,5 +1,6 @@
 //! Gemma 4's small decode-step ops as Legion kernels on a tensor-parallel meta device (#1131):
-//! `legion serve --meta-argmax` and `--meta-norm-add`, off by default.
+//! `legion serve --meta-argmax` and `--meta-norm-add`, on by default for Gemma 4 (#1361,
+//! [`default_on`]; `--no-meta-argmax` / `--no-meta-norm-add` keep ggml's kernels).
 //!
 //! On a meta device (`--tp` on one machine) every node runs as a ggml-cuda kernel on each GPU,
 //! and two of those use a handful of the GPU's SMs on a decode step of Gemma 4 31B over two
@@ -49,6 +50,29 @@ pub fn set_meta_norm_add(on: bool) {
     NORM_ADD.store(on, Ordering::Relaxed);
     if on {
         crate::ggml::meta_ext::set_enabled(true);
+    }
+}
+
+/// Whether a model of architecture `arch` takes [`set_meta_argmax`] and [`set_meta_norm_add`]
+/// where `--meta-argmax` / `--meta-norm-add` (or their `--no-` forms) are not given: Gemma 4
+/// (#1361). Both keep ggml's bits; on Gemma 4 31B over two V100s (`--tp 2`, MTP k=3) they took
+/// det 1-user decode from 96.7 to 99.5 tok/s, prefill flat. They act on meta devices only
+/// (`--tp` on one machine); other architectures keep ggml's kernels.
+pub fn default_on(arch: &str) -> bool {
+    arch == "gemma4"
+}
+
+/// Applies [`default_on`] for `arch` to the switches not given (`argmax` / `norm_add`
+/// `None`), before the meta backends are made.
+pub fn apply_defaults(arch: &str, argmax: Option<bool>, norm_add: Option<bool>) {
+    if !default_on(arch) {
+        return;
+    }
+    if argmax.is_none() {
+        set_meta_argmax(true);
+    }
+    if norm_add.is_none() {
+        set_meta_norm_add(true);
     }
 }
 

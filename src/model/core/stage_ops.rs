@@ -34,10 +34,15 @@ pub(crate) const PURE: &[&str] = &[
     "hc_lo_act",
     "hc_combine",
     "hc_rms_mul",
+    // The grouped norm's scales node (#1375): memory the norm writes, its launch enqueues
+    // nothing.
+    "hc_rms_scales",
     // The combine and the grouped norm of decode steps in one kernel (#1375).
     "hc_combine_rms",
     // The inject matmul of decode steps (`--hc-inject-mv`, #1375): one kernel.
     "hc_inject_mv",
+    // A Basalt pack's one-token mixer from its FP8 rows (#1392): two kernels on the stream.
+    "hc_pack8",
     // One-token Q8_0 mixer matvecs on a GB10 (#1228): one kernel each, picked by the node's
     // shapes and parameters. Left out, each cut a decode step's capture (C=1 3% slower).
     "hc_mv1_down",
@@ -105,6 +110,8 @@ pub(crate) const PURE: &[&str] = &[
     // the shapes and by settings fixed at startup, an expert op's plan kept in its own node
     // (#836). Left out, each one cut a decode step's capture in two (~2 us a cut on a GB10).
     "dense_mv",
+    // The same on BF16 values stored as FP8 (a Basalt pack's mixers, #1392).
+    "dense_mv_w8",
     // Q8_0 matvecs of one input quantized once (#819): the quantization and the matvec (with
     // or without the SwiGLU), kernels picked by the shapes.
     "q8_group",
@@ -180,7 +187,16 @@ pub(crate) const SMALL: &[&str] = &[
 /// another stream. Left out, each one cut a verify step's capture: on Qwen3.8-27B NVFP4 with
 /// DFlash on a DGX Spark (GB10) a verify step ran as ~380 captures of 1-7 kernels around
 /// them, a 2-3 µs gap at each cut. Prompt steps keep them between their captures, as before.
-pub(crate) const SMALL_MM: &[&str] = &["nvfp4_mvq", "fp8_mm"];
+///
+/// The same for a Basalt pack's int8-row matmuls (#1394, `crate::model::i8_mm`): `i8_mm` (the
+/// GEMV, or the register-fed or skinny GEMM: one kernel picked by the node's shapes and
+/// parameters, settings fixed at startup and the device's SM count; a GEMM's shared memory
+/// opt-in set once, at its first launch, in a direct run), `i8_quant` and `i8_gate` (one kernel
+/// each). Left out, every int8 projection cut a decode and a verify step's capture: an 8-row
+/// verify step of Qwen4-35B-A3B on its pack ran as ~120 small captures between ~480 direct
+/// launches on a DGX Spark (GB10); with them (and the 5-8 token NVFP4 experts,
+/// [`crate::ggml::stage_graph::ggml_capturable`]) it is one capture.
+pub(crate) const SMALL_MM: &[&str] = &["nvfp4_mvq", "fp8_mm", "i8_mm", "i8_quant", "i8_gate"];
 
 /// Inkling-2's own ops (#1221, `src/cuda/inkling2.cu`), captured in small steps only, as
 /// [`SMALL`]: each launcher enqueues one `cudaLaunchKernelEx` (a prompt step's conv two; a

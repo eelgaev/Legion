@@ -1627,6 +1627,8 @@ fn cpu_scores_dec_reads_cells_and_masks() {
 
 /// `--qsa-scores-mma` asks for the tensor-core scores only for prompt groups with keys read
 /// through the cells: decode and verify steps (`prompt` false) keep the exact kernel (#1238).
+/// The same for `--qsa-scores-f16` (#1402, kernel mode 2); `--qsa-scores-mma` wins over it.
+/// One test for both: the switches are process-wide.
 #[test]
 fn scores_exact_mma_only_for_prompts() {
     let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 8i64, 70i64, 300i64);
@@ -1646,6 +1648,18 @@ fn scores_exact_mma_only_for_prompts() {
     set_scores_mma(false);
     let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
     assert_eq!((mma(decode), mma(prompt), mma(off)), (0, 1, 0));
+    set_scores_f16(true);
+    let decode = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false);
+    let prompt = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    set_scores_mma(true);
+    let both = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    set_scores_mma(false);
+    set_scores_f16(false);
+    let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    assert_eq!(
+        (mma(decode), mma(prompt), mma(both), mma(off)),
+        (0, 2, 1, 0)
+    );
 }
 
 /// [`score_top_k`] (#1392) on the CPU: the scores and picks of [`scores_exact`] then [`top_k`],

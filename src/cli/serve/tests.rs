@@ -258,6 +258,20 @@ fn expert_cache_reserve_flag() {
 }
 
 #[test]
+fn expert_cache_refit_follows_the_servers_warmup() {
+    // No flag: `legion serve` refits (unless LEGION_DEBUG_REFIT=0, which tests do not set),
+    // the model flags alone (`legion run`, no startup warmup) and the default do not.
+    let argv = ["legion", "serve"];
+    match crate::cli::try_parse(argv).unwrap().command {
+        Command::Serve(args) => assert!(args.engine.residency().refit),
+        _ => unreachable!("the parser returned a command other than serve"),
+    }
+    assert!(!residency(&[]).refit);
+    assert!(!ResidencyConfig::default().refit);
+    assert!(crate::cli::try_parse(["legion", "serve", "--expert-cache-refit"]).is_err());
+}
+
+#[test]
 fn spec_flags() {
     assert!(!spec(&[]).unwrap().enabled());
     let c = spec(&["--spec", "ngram", "--spec-k", "6"]).unwrap();
@@ -365,6 +379,23 @@ fn spec_draft_vocab_list_flag() {
         parse(&["--spec-draft-vocab-list", "list.txt"]).as_deref(),
         Some("list.txt")
     );
+}
+
+#[test]
+fn spec_draft_vocab_conv_flag() {
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        match crate::cli::try_parse(argv).map(|c| c.command) {
+            Ok(Command::Serve(args)) => Some(args.engine.spec_draft_vocab_conv),
+            Ok(_) => unreachable!("the parser returned a command other than serve"),
+            Err(_) => None,
+        }
+    };
+    assert_eq!(parse(&[]), Some(0));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "off"]), Some(0));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "on"]), Some(256));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "256"]), Some(256));
+    assert_eq!(parse(&["--spec-draft-vocab-conv", "maybe"]), None);
 }
 
 #[test]
@@ -681,6 +712,19 @@ fn deterministic_flag() {
 }
 
 #[test]
+fn deterministic_drafts_the_whole_fixed_depth() {
+    // #1261: the MTP head's confidence floor is 0 under --deterministic, so the verify steps'
+    // drafts do not follow the draft head; 0.5 without it; a given --spec-p-min wins.
+    let p_min = |argv: &[&str]| serve_args(argv).engine.spec().unwrap().p_min;
+    assert_eq!(p_min(&["--spec", "mtp"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-fixed"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--deterministic"]), 0.0);
+    let given = ["--spec", "mtp", "--deterministic", "--spec-p-min", "0.3"];
+    assert_eq!(p_min(&given), 0.3);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-p-min", "0.6"]), 0.6);
+}
+
+#[test]
 fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
     use clap::{CommandFactory, FromArgMatches};
 
@@ -905,6 +949,89 @@ fn prefix_debug_flags_default_off() {
 }
 
 #[test]
+fn byte_size_parses_units() {
+    let mib = 1usize << 20;
+    let gib = 1usize << 30;
+    for (s, want) in [
+        ("128M", 128 * mib),
+        ("512M", 512 * mib),
+        ("1G", gib),
+        ("3G", 3 * gib),
+        ("2147483648", 2 * gib),
+        ("0", 0),
+        ("512MiB", 512 * mib),
+        ("1GiB", gib),
+        ("1gib", gib),
+        ("256mb", 256 * mib),
+        ("64k", 64 << 10),
+        ("1T", 1 << 40),
+        ("1.5G", 3 * gib / 2),
+        ("0.5GiB", 512 * mib),
+        ("100B", 100),
+        (" 1G ", gib),
+        ("1 G", gib),
+    ] {
+        assert_eq!(byte_size(s), Ok(want), "{s}");
+    }
+    for bad in [
+        "", "G", "-1G", "1X", "1GG", "1.2.3G", "abc", ".", "1e9", "nan", "inf",
+    ] {
+        assert!(byte_size(bad).is_err(), "{bad:?}");
+    }
+    assert!(byte_size("99999999999999999999").is_err());
+    assert!(byte_size("20000000000T").is_err());
+}
+
+#[test]
+fn compute_headroom_flag() {
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        crate::cli::try_parse(argv).map(|c| match c.command {
+            Command::Serve(args) => (args.engine.compute_headroom, args.engine.keep_vram_free),
+            _ => unreachable!("the parser returned a command other than serve"),
+        })
+    };
+    // Not given: the engine's 2 GiB and no reserve.
+    assert_eq!(parse(&[]).unwrap(), (None, None));
+    for (s, want) in [
+        ("auto", HeadroomArg::Auto),
+        ("AUTO", HeadroomArg::Auto),
+        ("128M", HeadroomArg::Bytes(128 << 20)),
+        ("1G", HeadroomArg::Bytes(1 << 30)),
+        ("1GiB", HeadroomArg::Bytes(1 << 30)),
+        ("536870912", HeadroomArg::Bytes(512 << 20)),
+    ] {
+        assert_eq!(
+            parse(&["--compute-headroom", s]).unwrap().0,
+            Some(want),
+            "{s}"
+        );
+    }
+    assert!(parse(&["--compute-headroom", "lots"]).is_err());
+    assert!(parse(&["--compute-headroom", "autox"]).is_err());
+    assert_eq!(
+        parse(&["--compute-headroom", "auto", "--keep-vram-free", "1G"]).unwrap(),
+        (Some(HeadroomArg::Auto), Some(1 << 30))
+    );
+    assert_eq!(
+        parse(&["--keep-vram-free", "512MiB"]).unwrap().1,
+        Some(512 << 20)
+    );
+    assert!(parse(&["--keep-vram-free", "auto"]).is_err());
+    // Absurd sizes are refused, naming the flag.
+    for flag in ["--keep-vram-free", "--compute-headroom"] {
+        assert!(parse(&[flag, "1T"]).is_ok(), "{flag}");
+        let e = parse(&[flag, "18446744073709551615"])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(flag), "{e}");
+        assert!(parse(&[flag, "2T"]).is_err(), "{flag}");
+    }
+    assert_eq!(vram_size("1T"), Ok(1 << 40));
+    assert!(vram_size("1025G").is_err());
+}
+
+#[test]
 fn uma_free_gib_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
@@ -1027,4 +1154,74 @@ fn paged_quant_decode_flag() {
         !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
             .paged_quant_decode
     );
+}
+
+#[test]
+fn paged_quant_prefill_flag() {
+    let model = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        match crate::cli::try_parse(argv).unwrap().command {
+            Command::Serve(args) => args.engine.model.paged_quant_prefill,
+            _ => unreachable!("the parser returned a command other than serve"),
+        }
+    };
+    assert!(!model(&[]));
+    assert!(model(&["--paged-quant-prefill"]));
+    assert!(
+        !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
+            .paged_quant_prefill
+    );
+}
+
+#[test]
+fn auto_recover_memory_flag() {
+    use std::time::Duration;
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        crate::cli::try_parse(argv).map(|c| match c.command {
+            Command::Serve(args) => args.engine.auto_recover_memory,
+            _ => unreachable!("the parser returned a command other than serve"),
+        })
+    };
+    // Off by default.
+    assert_eq!(parse(&[]).unwrap(), None);
+    for (s, want) in [
+        ("30s", Duration::from_secs(30)),
+        ("2m", Duration::from_secs(120)),
+        ("500ms", Duration::from_millis(500)),
+        ("1.5m", Duration::from_secs(90)),
+        ("45", Duration::from_secs(45)),
+        ("1h", Duration::from_secs(3600)),
+        (" 10 S ", Duration::from_secs(10)),
+    ] {
+        assert_eq!(
+            parse(&["--auto-recover-memory", s]).unwrap(),
+            Some(want),
+            "{s}"
+        );
+    }
+    for bad in [
+        "", "0", "0s", "-1s", "abc", "1x", "1.2.3s", "nan", "2d", "25h",
+    ] {
+        let e = parse(&["--auto-recover-memory", bad]);
+        assert!(e.is_err(), "{bad:?}");
+        assert!(
+            e.unwrap_err().to_string().contains("--auto-recover-memory"),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn admin_keys_are_repeatable_and_empty_ones_dropped() {
+    // #1406: --admin-key is its own list, apart from --api-key.
+    let c = serve_args(&["--admin-key", "a1", "--admin-key", "a2", "--api-key", "k"])
+        .server
+        .config()
+        .unwrap();
+    assert_eq!(c.admin_keys, ["a1", "a2"]);
+    assert_eq!(c.api_keys, ["k"]);
+    // An empty key (an empty LEGION_ADMIN_KEY) sets none.
+    let c = serve_args(&["--admin-key", ""]).server.config().unwrap();
+    assert!(c.admin_keys.is_empty());
 }

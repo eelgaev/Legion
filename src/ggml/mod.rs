@@ -23,6 +23,7 @@ mod ops_vision;
 mod padded;
 pub mod pinned_io;
 mod plan_peak;
+mod pool_room;
 pub mod post_alloc;
 mod rows_at;
 pub mod stage_graph;
@@ -85,6 +86,7 @@ pub mod types {
     pub const IQ2_S: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ2_S;
     pub const IQ2_XS: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ2_XS;
     pub const IQ1_M: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ1_M;
+    pub const IQ1_S: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ1_S;
     pub const Q2_0: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q2_0;
     // Project Maya's GLM-5.3-Flash formats (#559).
     pub const Q2_K: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q2_K;
@@ -104,6 +106,16 @@ pub enum GgmlError {
     Init(String),
     #[error("could not allocate {bytes} bytes in `{buffer}`")]
     Alloc { bytes: usize, buffer: String },
+    /// A kept graph whose scratch in ggml-cuda's memory pool cannot fit (`pool_room`).
+    #[error(
+        "out of GPU memory on {device}: the step needs at least {need_mib} MiB of scratch \
+         and {free_mib} MiB are free; a shorter prompt or context fits"
+    )]
+    PoolFull {
+        device: String,
+        need_mib: usize,
+        free_mib: usize,
+    },
     #[error("could not map the file: {0}")]
     Map(String),
     #[error("graph compute failed (ggml status {0})")]

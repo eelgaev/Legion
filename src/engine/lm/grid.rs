@@ -41,8 +41,8 @@ pub const BIG_STEP: usize = 16384;
 /// (`remote`). A prompt alone in its steps then gets the 4,096-token steps' bits (the grid,
 /// [`crate::model::core::router_cells`] for the routers' cuBLAS matmuls), and each step reads
 /// every routed expert once for up to four times the tokens. A prompt's first chunk takes one
-/// cell ([`first_take`]). Qwen4-35B-A3B NVFP4 on one GB10: prefill +2-3% at 32K / 123K for
-/// ~9 GiB more step buffers.
+/// cell ([`first_take`]) unless its n-gram rows are resident ([`first_cell_kept`]).
+/// Qwen4-35B-A3B NVFP4 on one GB10: prefill +2-3% at 32K / 123K for ~9 GiB more step buffers.
 pub(crate) fn big_steps_default(
     arch: Option<&str>,
     n_expert: i64,
@@ -68,6 +68,20 @@ pub(crate) fn first_take(take: usize, first_cell: usize, stepped: bool) -> usize
     }
 }
 
+/// The first-cell cap ([`first_take`]) a loaded model keeps: `first_cell`, or 0 (none) where
+/// its per-layer n-gram rows are resident (`rows_resident`: no such table, or the whole table
+/// in RAM, `--ngram-ram all`). The cap is there for rows read from the SSD, which the first
+/// step's fill waits for; resident rows are gathered while the step before computes, so a
+/// prompt's first chunk takes a whole step: an 8,253-token prompt runs as 8,192 + 61 instead
+/// of 4,096 + 4,096 + 61 (#1375). The cuts stay on the grid, so the bits are the same. Only
+/// the first-cell cap: steps shared with decoding rows or other prompts keep their one-cell
+/// limit ([`shared_step_cap`] with the grid cell itself, [`LmConfig::prompt_shared_cell`]).
+///
+/// [`LmConfig::prompt_shared_cell`]: crate::engine::lm::LmConfig::prompt_shared_cell
+pub(crate) fn first_cell_kept(first_cell: usize, rows_resident: bool) -> usize {
+    if rows_resident { 0 } else { first_cell }
+}
+
 /// A step's token budget (or prompt chunk) `tokens` under [`big_steps_default`]: a step shared
 /// with decoding rows or other prompts (`shared`) takes at most one grid cell (`first_cell`,
 /// the default step's size), so its prompts are cut where the default steps cut them (a
@@ -91,8 +105,20 @@ pub(crate) fn next_chunk_len(len: usize, chunk: usize, first_cell: usize) -> usi
 
 /// The fold's floor for [`grid_take_folded`]:[`FOLD_MIN_TOKENS`] where every MoE router of the
 /// main pass runs on Legion's kernel (`legion_router`), else 0 (no fold: the grid alone).
+/// (The engine takes `--prompt-fold-min` through [`fold_min_with`]; the tests use this one.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fold_min(legion_router: bool) -> usize {
-    if legion_router { FOLD_MIN_TOKENS } else { 0 }
+    fold_min_with(legion_router, FOLD_MIN_TOKENS)
+}
+
+/// [`fold_min`] with the floor `floor` (`legion serve --prompt-fold-min`, #1392 part 6) in
+/// place of [`FOLD_MIN_TOKENS`]. A floor below it folds a last part that alone would run on
+/// the small-step kernels (an 8,253-token prompt: 4,096 + 4,157, not 4,096 + 4,096 + 61), so
+/// that part's tokens get the big-step kernels' bits and the greedy output can move; the
+/// prompt skips a step that reads nearly every routed expert for a few tokens. The cells'
+/// tokens keep their bits.
+pub(crate) fn fold_min_with(legion_router: bool, floor: usize) -> usize {
+    if legion_router { floor.max(1) } else { 0 }
 }
 
 /// Why the fold is off where the model's MoE routers can sit on more than one rank: this

@@ -65,6 +65,9 @@ const MODE_REPLAY: i32 = 16;
 /// ninth and the counters' address (already at the group's first counter) goes in the third and
 /// fourth params; the counters are a pool's own buffer, at a fixed address.
 const MODE_PAD: i32 = 32;
+/// With [`MODE_ROWS`] | [`MODE_STATE`]: a one-token step on the [`decode`] kernel that writes
+/// its final states over the input states (a BF16 state, #1375) instead of to the output's tail.
+const MODE_DECODE: i32 = 64;
 
 /// Whether graphs built from now on use [`rows`] and [`commit`].
 static GDN_ON: AtomicBool = AtomicBool::new(true);
@@ -228,8 +231,10 @@ fn shapes_fit(
     state: Tensor<'_>,
 ) -> bool {
     let (qn, vn) = (q.ne(), v.ne());
-    let all = [q, k, v, g, beta, state];
-    all.iter().all(|t| t.ty() == types::F32)
+    let inputs = [q, k, v, g, beta];
+    inputs.iter().all(|t| t.ty() == types::F32)
+        // An F32 state, or a BF16 one (`--gdn-state bf16`, [`super::state::set_gdn_state_bf16`]).
+        && state_type_fits(state)
         && qn[0] == S
         && vn[0] == S
         && k.ne() == qn
@@ -247,6 +252,25 @@ fn shapes_fit(
         && beta.is_contiguous()
         && state.is_contiguous()
         && state.elements() as i64 == S * S * vn[1] * vn[3]
+}
+
+/// Whether the kernel takes `state`'s type: F32, or BF16 (#1375: each lane widens its rows to
+/// F32 on load and rounds them to nearest even on store, the arithmetic in between unchanged).
+fn state_type_fits(state: Tensor<'_>) -> bool {
+    state.ty() == types::F32 || state.ty() == types::BF16
+}
+
+/// `state` (a delta-rule state of the pool, F32 or BF16) as F32, for the ops that read F32
+/// states only (ggml's `gated_delta_net`, the prompt kernels): itself when it is F32, else a
+/// widened copy (a node of the step; the op's final states then go back over the BF16 slots
+/// through a copy, which rounds them to nearest even). With `--gdn-state bf16` a prompt step
+/// thus runs its tokens' recurrence in F32 and rounds the state once, at its end.
+pub(super) fn f32_state<'a>(ctx: &'a Context, state: Tensor<'a>) -> Tensor<'a> {
+    if state.ty() == types::F32 {
+        state
+    } else {
+        ctx.cast(state, types::F32)
+    }
 }
 
 fn node<'a>(ctx: &'a Context, mode: i32, ne: [i64; 4], args: [Tensor<'a>; 6]) -> Tensor<'a> {
@@ -528,6 +552,10 @@ pub(super) fn commit_replay<'a>(
 /// node shape (F32 `[S * H, n_seqs + S * n_seqs]`: the rows, then the final states) and bits.
 /// The input states are only read, so the output may be placed over them (`decode_output`):
 /// each CTA reads its part of the states before it writes it.
+///
+/// A BF16 state (`--gdn-state bf16`, #1375) is advanced in place instead: the node is the rows
+/// alone (F32 `[S * H, n_seqs]`), and the final states, rounded to BF16, go over `state` (each
+/// CTA reads its part before it writes it, as above).
 pub(super) fn decode<'a>(
     ctx: &'a Context,
     q: Tensor<'a>,
@@ -539,6 +567,14 @@ pub(super) fn decode<'a>(
 ) -> Tensor<'a> {
     let [_, h, nt, ns] = v.ne();
     assert_eq!(nt, 1, "gdn decode: one token per sequence");
+    if state.ty() == types::BF16 {
+        return node(
+            ctx,
+            MODE_ROWS | MODE_STATE | MODE_DECODE,
+            [S * h, ns, 1, 1],
+            [q, k, v, g, beta, state],
+        );
+    }
     node(
         ctx,
         MODE_ROWS | MODE_STATE | MODE_TAIL,
@@ -667,6 +703,7 @@ unsafe fn cpu_gdn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             sb: a.sb,
         };
         let state = (*dst.src[5]).data as *mut f32;
+        let bf16 = (*dst.src[5]).type_ == types::BF16;
         let rows = dst.data as *mut f32;
         let n = a.s_v;
         // The final states: over the input states, or in the output's tail.
@@ -674,6 +711,29 @@ unsafe fn cpu_gdn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             rows.add(n * a.h * a.n_tokens * a.n_seqs)
         } else {
             state
+        };
+        // State `i` (a head of a sequence, `n * n` values) of `at` into `s` / from `s` to `at`:
+        // F32, or a BF16 state widened on load and rounded to nearest even on store (#1375). A
+        // tail (`MODE_TAIL`) is F32 only.
+        let load = |at: *const f32, i: usize, s: &mut [f32]| {
+            if bf16 {
+                let b = std::slice::from_raw_parts((at as *const u16).add(i * n * n), n * n);
+                for (x, &h) in s.iter_mut().zip(b) {
+                    *x = f32::from_bits((h as u32) << 16);
+                }
+            } else {
+                std::ptr::copy_nonoverlapping(at.add(i * n * n), s.as_mut_ptr(), n * n);
+            }
+        };
+        let store = |at: *mut f32, i: usize, s: &[f32]| {
+            if bf16 && at == state {
+                let b = std::slice::from_raw_parts_mut((at as *mut u16).add(i * n * n), n * n);
+                for (h, &x) in b.iter_mut().zip(s) {
+                    *h = crate::hf::nvfp4::f32_to_bf16(x);
+                }
+            } else {
+                std::ptr::copy_nonoverlapping(s.as_ptr(), at.add(i * n * n), n * n);
+            }
         };
         let scale = 1.0 / (n as f32).sqrt();
         let keep =
@@ -692,14 +752,17 @@ unsafe fn cpu_gdn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let r = r.from(from);
                 for h in 0..a.h {
                     let at = (h, seq, h % a.neqk1, seq / a.rq3);
-                    let st = state.add((seq * a.h + h) * n * n);
+                    let st = seq * a.h + h;
                     // The deferred commit's tokens first, its state over the slot (unless the
                     // step leaves it), the rows.
-                    std::ptr::copy_nonoverlapping(st, s.as_mut_ptr(), n * n);
+                    load(state, st, &mut s);
                     if kp > 0 {
                         cpu_steps(&mut s, n, &r, (h, seq, at.2, seq), kp, scale, None);
                         if !leave {
-                            std::ptr::copy_nonoverlapping(s.as_ptr(), st, n * n);
+                            store(state, st, &s);
+                            // The rows go on from the state as stored (a BF16 one rounded): the
+                            // bits of a separate commit and verify step.
+                            load(state, st, &mut s);
                         }
                     }
                     let mut row = |t: usize| rows.add(((seq * a.n_tokens + t) * a.h + h) * n);
@@ -716,7 +779,7 @@ unsafe fn cpu_gdn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         for job in (ith..a.h * a.n_seqs).step_by(nth) {
             let (h, seq) = (job % a.h, job / a.h);
             let at = (h, seq, h % a.neqk1, seq / a.rq3);
-            let st = state.add((seq * a.h + h) * n * n);
+            let st = seq * a.h + h;
             // A count word (`count_word`): the kept tokens from its start token on.
             let (from, n_tokens) = match keep {
                 Some(kp) => {
@@ -730,14 +793,13 @@ unsafe fn cpu_gdn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 continue;
             }
             // Transposed, as ggml stores it: column c at c * n.
-            std::ptr::copy_nonoverlapping(st, s.as_mut_ptr(), n * n);
+            load(state, st, &mut s);
             let mut row = |t: usize| rows.add(((seq * a.n_tokens + t) * a.h + h) * n);
             let rows_to =
                 (mode & MODE_ROWS != 0).then_some(&mut row as &mut dyn FnMut(usize) -> *mut f32);
             cpu_steps(&mut s, n, &x.from(from), at, n_tokens, scale, rows_to);
             if mode & MODE_STATE != 0 {
-                let o = out.add((seq * a.h + h) * n * n);
-                std::ptr::copy_nonoverlapping(s.as_ptr(), o, n * n);
+                store(out, st, &s);
             }
         }
     }
@@ -834,6 +896,7 @@ struct LegionGdn {
     arrive: *mut i32,
     replay_variant: i32,
     pad: *const i32,
+    state_bf16: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -951,6 +1014,7 @@ unsafe fn cuda_gdn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             arrive: std::ptr::null_mut(),
             replay_variant: 0,
             pad: std::ptr::null(),
+            state_bf16: i32::from((*dst.src[5]).type_ == types::BF16),
         };
         if mode & MODE_REPLAY != 0 {
             let r = &*dst.src[7];
@@ -968,7 +1032,7 @@ unsafe fn cuda_gdn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
                 p.arrive = ((*dst.src[8]).data as *mut i32).add(params[1] as usize);
             }
         }
-        let r = if mode & MODE_TAIL != 0 {
+        let r = if mode & (MODE_TAIL | MODE_DECODE) != 0 {
             legion_gdn_decode_launch(&p, DECODE_VARIANT.load(Ordering::Relaxed), stream)
         } else {
             legion_gdn_launch(&p, stream)

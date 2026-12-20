@@ -48,3 +48,19 @@ fn scored_tails_split_with_their_rows_in_each_micro_chunk() {
     assert_eq!(micro_logits(Logits::Greedy, 10, 4, 8), Logits::None);
     assert_eq!(micro_logits(Logits::Greedy, 10, 8, 10), Logits::Greedy);
 }
+
+#[test]
+fn cut_sizes_cut_each_part_as_a_step_of_its_own() {
+    // A 343-token prompt whose last full block ends at 256: the two steps' micro-chunks.
+    assert_eq!(cut_sizes(343, &[256], 512, 0), Some(vec![256, 87]));
+    // 1,365 tokens cut at 1,280: the first part as a 1,280-token step, then the rest.
+    assert_eq!(
+        cut_sizes(1365, &[1280], 512, 0),
+        Some(vec![512, 512, 256, 85])
+    );
+    assert_eq!(cut_sizes(100, &[], 512, 0), Some(vec![100]));
+    // Cuts outside the chunk or out of order: none.
+    assert_eq!(cut_sizes(343, &[0], 512, 0), None);
+    assert_eq!(cut_sizes(343, &[343], 512, 0), None);
+    assert_eq!(cut_sizes(343, &[200, 100], 512, 0), None);
+}

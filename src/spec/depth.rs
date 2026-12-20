@@ -138,6 +138,132 @@ impl Calibration {
         }
         b as f32 / BUCKETS as f32
     }
+
+    /// Each bucket's acceptance.
+    fn rates(&self) -> [f32; BUCKETS] {
+        std::array::from_fn(|b| self.accepted[b] / self.judged[b])
+    }
+}
+
+/// The chain stop (`--spec-chain-stop`, [`DepthModel::chain_stop`]): a head drafts on while the
+/// chance that its chain is accepted through the next draft, the product of each draft's
+/// acceptance at its confidence ([`Calibration`]), pays for that draft. A draft only gains a
+/// token where every draft before it was accepted, but costs its pass and its verify row
+/// either way; the confidence floor ([`DepthModel::confidence_floor`]) prices each draft on its
+/// own and lets a long chain of middling drafts through. Basalt's MTP drafter (v0.7.3,
+/// github.com/jesdga95/basalt, MIT) stops a wide window on the head's confidence the same way;
+/// here the stop is priced from the measured costs and acceptance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChainStop {
+    /// Acceptance by confidence bucket of the head's first drafts, and of all its drafts (for
+    /// the further ones).
+    first: [f32; BUCKETS],
+    later: [f32; BUCKETS],
+    /// The least chance of the chain being accepted through a draft that pays for the draft:
+    /// what a draft costs (its share of the pass, its verify row), in tokens.
+    pub floor: f32,
+}
+
+impl ChainStop {
+    /// The chance that a draft at `confidence` is accepted where every draft before it was:
+    /// from the head's first drafts for the `first`, from its further ones otherwise.
+    pub fn acceptance(&self, first: bool, confidence: f32) -> f32 {
+        let table = if first { &self.first } else { &self.later };
+        table[Calibration::bucket(confidence)]
+    }
+
+    /// The chain's chance after a draft at `confidence` (`chance`: before it, 1 for the first
+    /// draft), and whether it still pays for the draft.
+    pub fn next(&self, chance: f32, first: bool, confidence: f32) -> (f32, bool) {
+        let chance = chance * self.acceptance(first, confidence);
+        (chance, chance >= self.floor)
+    }
+}
+
+/// Upper edges of [`Chances`]' bins of a stated chance (the last bin runs to 1): finest near 1,
+/// where long windows are decided. Basalt's DFlash 2 draft policy (`src/spec/draft_policy.cpp`,
+/// v0.7.3, github.com/jesdga95/basalt, MIT).
+const CHANCE_EDGES: [f32; 8] = [0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.995];
+/// Bins of [`Chances`].
+const CHANCE_BINS: usize = CHANCE_EDGES.len() + 1;
+/// Per draft judged, the weight a [`Chances`] bin keeps of what it knew (Basalt's 0.98).
+const CHANCE_DECAY: f32 = 0.98;
+/// Weight of the stated chance as a bin's prior, in drafts (Basalt's 10).
+const CHANCE_PRIOR: f32 = 10.0;
+/// Steps of a row count after which [`DepthModel::block_window`] prices it from its own steps
+/// (the first builds the count's graph; the second replaces a dearer first, [`Mean::add`]).
+const WINDOW_TRUSTED: u32 = 2;
+/// What each row past the first adds to a step, relative to a 1-row step, for row counts
+/// [`DepthModel::block_window`] has no line for: Basalt's `kResidentRow` (all weights on the
+/// card).
+const WINDOW_ROW_SHAPE: f64 = 0.14;
+/// The chance of the whole window at which [`DepthModel::block_window`] takes one draft more
+/// when that row count is not priced from its own steps yet, so that a guessed price cannot
+/// keep it from ever being measured (Basalt's `kProbeChance`).
+const WINDOW_PROBE_CHANCE: f64 = 0.85;
+
+/// A step of `x` rows priced from the trusted row counts `at(i)`, `i < len`
+/// ([`DepthModel::window_ms`]): measured; interpolated between two; past the largest along the
+/// line of the two largest (never down); below the smallest, or past a lone one, scaled by
+/// [`WINDOW_ROW_SHAPE`].
+fn window_price(len: usize, at: impl Fn(usize) -> Option<f64>, x: usize) -> Option<f64> {
+    if let Some(v) = at(x) {
+        return Some(v);
+    }
+    let shape = |r: usize| 1.0 + WINDOW_ROW_SHAPE * r.saturating_sub(1) as f64;
+    let mut below = (1..x.min(len)).rev().filter_map(|i| Some((i, at(i)?)));
+    let lo = below.next();
+    let lo2 = below.next();
+    let hi = (x + 1..len).find_map(|i| Some((i, at(i)?)));
+    Some(match (lo, lo2, hi) {
+        (Some((i, a)), _, Some((j, b))) => a + (b - a) * (x - i) as f64 / (j - i) as f64,
+        (Some((i, a)), Some((h, b)), None) => {
+            a + ((a - b) / (i - h) as f64).max(0.0) * (x - i) as f64
+        }
+        (Some((i, a)), None, None) => a * shape(x) / shape(i),
+        (None, _, Some((j, b))) => b * shape(x) / shape(j),
+        (None, _, None) => return None,
+    })
+}
+
+/// The price of a lone step of `rows` rows in `c` when that count was stepped at least
+/// [`WINDOW_TRUSTED`] times ([`DepthModel::window_ms`]).
+fn lone_trusted(c: &Costs, rows: usize) -> Option<f64> {
+    c.lone
+        .get(rows)
+        .filter(|m| m.n >= WINDOW_TRUSTED)
+        .map(|m| m.ms)
+}
+
+/// How often a block drafter's drafts are accepted (where every draft before them was) by the
+/// chance the drafter stated for them (DFlash 2: the selector's softmax share of its pick),
+/// in Basalt's bins: each bin's rate starts
+/// at the stated chance, worth [`CHANCE_PRIOR`] drafts, and follows the drafts judged in it,
+/// decayed by [`CHANCE_DECAY`] per draft. [`DepthModel::block_window`] prices a block's
+/// windows with it.
+#[derive(Debug, Clone, Default)]
+struct Chances {
+    accepted: [f32; CHANCE_BINS],
+    judged: [f32; CHANCE_BINS],
+}
+
+impl Chances {
+    fn bin(chance: f32) -> usize {
+        CHANCE_EDGES.iter().take_while(|&&e| chance >= e).count()
+    }
+
+    fn record(&mut self, chance: f32, accepted: bool) {
+        let b = Self::bin(chance);
+        self.accepted[b] = CHANCE_DECAY * self.accepted[b] + f32::from(u8::from(accepted));
+        self.judged[b] = CHANCE_DECAY * self.judged[b] + 1.0;
+    }
+
+    /// The acceptance of a draft stated at `chance`.
+    fn rate(&self, chance: f32) -> f32 {
+        let b = Self::bin(chance);
+        let c = chance.clamp(0.0, 1.0);
+        (self.accepted[b] + CHANCE_PRIOR * c) / (self.judged[b] + CHANCE_PRIOR)
+    }
 }
 
 /// Per step that reached a draft position, the weight [`DraftLength`] keeps of what it knew.
@@ -203,6 +329,12 @@ const HOLD_MIN_CHAINS: f32 = 8.0;
 /// Chains (decayed) one sequence ran under its current cap before a climb from it is priced
 /// from them ([`DepthModel::climb_pays`]); fewer: no climb yet.
 const SOLO_MIN_CHAINS: f32 = 4.0;
+/// With `--spec-fast-climb` ([`DepthModel::fast_climb`]): chains (decayed) one sequence ran
+/// under its current cap, every one accepted through all its drafts, before it may climb: two
+/// (decayed by [`FULL_DECAY`], 1.95).
+const FAST_CLIMB_CHAINS: f32 = 1.9;
+/// The share of those chains accepted through all their drafts that counts as every one.
+const FAST_CLIMB_FULL: f32 = 0.99;
 /// Choices a batch of several sequences runs at a depth before it probes the depth above, while
 /// its chains under a cap that allows the further draft are not measured yet
 /// ([`DepthModel::choose`]).
@@ -290,6 +422,9 @@ impl SoloCap {
 #[derive(Debug, Clone, Default)]
 struct Costs {
     step: Vec<Mean>,
+    /// By rows, the steps of one decoding sequence ([`DepthModel::record_lone_step`]): what
+    /// [`DepthModel::block_window`] prices a lone sequence's window at.
+    lone: Vec<Mean>,
     /// Block drafters ([`DepthModel::block`]): by verify shape, the steps that ran the shape of
     /// the step before (a shape's price, [`DepthModel::shape_ms`]).
     steady: Vec<Mean>,
@@ -467,9 +602,14 @@ pub struct DepthModel {
     pure: bool,
     /// When [`Self::tick`] last ran.
     ticked: Option<Instant>,
+    /// One sequence climbs after [`FAST_CLIMB_CHAINS`] chains under its cap when every one was
+    /// accepted through all its drafts ([`Self::fast_climb`]).
+    fast_climb: bool,
     /// What one sequence's whole cycle, from one choice to the next, took more than its
     /// modelled step cost ([`Self::record_cycle`]).
     host: Mean,
+    /// A block drafter's drafts' acceptance by their stated chance ([`Self::block_window`]).
+    chances: Chances,
 }
 
 impl DepthModel {
@@ -505,7 +645,119 @@ impl DepthModel {
             pure: false,
             host: Mean::default(),
             ticked: None,
+            fast_climb: false,
+            chances: Chances::default(),
         }
+    }
+
+    /// Whether this prices a block drafter ([`Self::block`]).
+    pub fn is_block(&self) -> bool {
+        self.block
+    }
+
+    /// The drafts a lone sequence's verify step keeps of a block drafter's block, whose drafts
+    /// the drafter stated `chance` for (`--spec-block-window`): the window of `1 + t` tokens
+    /// with the most expected tokens per millisecond, Basalt's DFlash 2 window (`window` in
+    /// `src/spec/draft_policy.cpp`, v0.7.3, github.com/jesdga95/basalt, MIT). A window keeps
+    /// `1 + q(c_0) + q(c_0) q(c_1) + ...` tokens ([`Chances`]: the acceptance of drafts
+    /// stated about as sure), and costs the verify step of its rows, as every step of that many
+    /// rows took (its switch steps included: the window moves with every block), and the next
+    /// pass. A block whose drafts are sure (a count, a copy) is verified whole at once; one
+    /// that is not (prose) only as far as its drafts pay, and a miss costs one step. Row counts
+    /// not stepped often enough yet are priced from the others ([`Self::window_ms`]), and one
+    /// draft more is taken to measure such a count when the window with it is likely accepted
+    /// whole ([`WINDOW_PROBE_CHANCE`]). All of them before any step is measured.
+    pub fn block_window(&self, chance: &[f32]) -> usize {
+        let Some(at_one) = self.window_ms(1) else {
+            return chance.len();
+        };
+        let pass = self.pass_ms(1).unwrap_or(0.0);
+        let (mut tokens, mut all) = (1.0f64, 1.0f64);
+        let (mut best, mut best_t) = (tokens / (at_one + pass), 0);
+        for (t, &c) in chance.iter().enumerate() {
+            all *= f64::from(self.chances.rate(c));
+            tokens += all;
+            let Some(ms) = self.window_ms(t + 2) else {
+                break;
+            };
+            let r = tokens / (ms + pass);
+            if r > best {
+                (best, best_t) = (r, t + 1);
+            }
+        }
+        // A row count priced only by guess is taken when the window with one draft more is
+        // likely accepted whole, so it gets measured (Basalt's probe in `DraftPolicy::window`).
+        if best_t < chance.len() && !self.window_trusted(best_t + 2) {
+            let joint: f64 = (chance[..=best_t].iter())
+                .map(|&c| f64::from(self.chances.rate(c)))
+                .product();
+            if joint >= WINDOW_PROBE_CHANCE {
+                best_t += 1;
+            }
+        }
+        best_t
+    }
+
+    /// What [`Self::block_window`] weighed for `chance` (`LEGION_DEBUG_DRAFT_LOG`): per window of
+    /// `1 + t` rows, `rows:rate:tokens:ms`.
+    pub fn block_window_debug(&self, chance: &[f32]) -> String {
+        let pass = self.pass_ms(1).unwrap_or(0.0);
+        let mut s = format!("pass={pass:.2}");
+        let mut tokens = 1.0f64;
+        let mut all = 1.0f64;
+        for t in 0..=chance.len() {
+            let rate = if t == 0 {
+                1.0
+            } else {
+                f64::from(self.chances.rate(chance[t - 1]))
+            };
+            if t > 0 {
+                all *= rate;
+                tokens += all;
+            }
+            let ms = self.window_ms(t + 1).unwrap_or(f64::NAN);
+            s += &format!(" {}:{rate:.3}:{tokens:.2}:{ms:.2}", t + 1);
+        }
+        s
+    }
+
+    /// Predicted time of a step of `rows` rows from every step of one sequence with that many
+    /// rows (switch steps included, [`Self::record_lone_step`]), counting only row counts
+    /// stepped at least
+    /// [`WINDOW_TRUSTED`] times: a count's first step builds its graph (on a GB10 with
+    /// Qwen4-35B-A3B and DFlash 2, 3- to 7-row firsts took 29-34 ms against 29 ms for a run of
+    /// 8-row steps and 20 ms for 2-row ones), and a window priced at it was never taken again,
+    /// so the window stayed at the whole block on json, code and prose alike. Between trusted
+    /// counts the price is interpolated; past the largest it goes on along the line of the two
+    /// largest (the cost of a row), below the smallest (or with one) along
+    /// [`WINDOW_ROW_SHAPE`]: Basalt's `DraftPolicy::base_from` (`src/spec/draft_policy.cpp`,
+    /// v0.7.3, github.com/jesdga95/basalt, MIT). Before any count is trusted, the lone steps'
+    /// averages interpolated, and before any lone step, every step's.
+    fn window_ms(&self, rows: usize) -> Option<f64> {
+        self.nearest(|c| window_price(c.lone.len(), |i| lone_trusted(c, i), rows))
+            .or_else(|| self.nearest(|c| predict(&c.lone, rows)))
+            .or_else(|| self.nearest(|c| predict(&c.step, rows)))
+    }
+
+    /// Whether a step of `rows` rows is priced from its own steps ([`Self::window_ms`]): in
+    /// the bucket [`Self::window_ms`] priced it from, not in another context's, whose 2-row
+    /// steps would otherwise stop the probe of a 2-row window this context only guessed.
+    fn window_trusted(&self, rows: usize) -> bool {
+        self.nearest(|c| {
+            window_price(c.lone.len(), |i| lone_trusted(c, i), rows)
+                .map(|_| lone_trusted(c, rows).is_some())
+        })
+        .unwrap_or(false)
+    }
+
+    /// `--spec-fast-climb`: one sequence's depth climbs after [`FAST_CLIMB_CHAINS`] chains
+    /// under its cap instead of [`SOLO_MIN_CHAINS`] where every one of them was accepted
+    /// through all its drafts (the climb is still priced, [`Self::climb_pays`]). A reply that
+    /// copies or counts fills each cap it gets, and climbing a depth per ~5 steps from depth 2
+    /// took some 30 of its ~35 steps to reach 8 (a GB10 with Qwen4-35B-A3B on a Basalt pack).
+    pub fn fast_climb(mut self, on: bool) -> Self {
+        self.fast_climb = on;
+        self
     }
 
     /// The next [`Self::choose`] is for sequence `id` drafting alone. A sequence other than the
@@ -596,6 +848,20 @@ impl DepthModel {
         confidence: &[f32],
         accepted: usize,
     ) {
+        self.record_drafts_judged(cap, drafted, drafted, confidence, accepted);
+    }
+
+    /// [`Self::record_drafts`] where only the first `judged` of the drafts were verified (an
+    /// accepted end-of-generation token ends the step before the drafts after it): the block
+    /// chances ([`Self::block_window`]) learn from those alone.
+    pub fn record_drafts_judged(
+        &mut self,
+        cap: usize,
+        drafted: usize,
+        judged: usize,
+        confidence: &[f32],
+        accepted: usize,
+    ) {
         self.length.record(cap, drafted);
         let full = if self.batch > 1 {
             &mut self.full_batch
@@ -618,6 +884,16 @@ impl DepthModel {
         if let Some(&c) = confidence.first() {
             self.first.record(c, accepted > 0);
         }
+        // The drafts verified: up to the first rejected one, of those made.
+        if self.block {
+            for (i, &c) in confidence
+                .iter()
+                .enumerate()
+                .take(judged.min(drafted).min(accepted + 1))
+            {
+                self.chances.record(c, i < accepted);
+            }
+        }
     }
 
     /// The steps measured and chosen for from now on read a context of `span` positions (the
@@ -627,6 +903,23 @@ impl DepthModel {
         if self.buckets.len() <= self.active {
             self.buckets.resize(self.active + 1, Costs::default());
         }
+    }
+
+    /// A target step of `rows` rows (decode or verify, no prompt chunk) of one decoding sequence
+    /// took `ms` (given to [`Self::record_step`] as well). [`Self::block_window`] prices a lone
+    /// sequence's window from these alone: a step of several sequences with as many rows in all
+    /// runs far dearer (4 sequences' 2-row steps: about 65 ms against 31 for one sequence's 8
+    /// rows on a GB10 with Qwen4-35B-A3B and DFlash 2), and after 4 users the last one's window
+    /// was cut at those prices.
+    pub fn record_lone_step(&mut self, rows: usize, ms: f64) {
+        if rows == 0 || !ms.is_finite() {
+            return;
+        }
+        let costs = &mut self.buckets[self.active];
+        if costs.lone.len() <= rows {
+            costs.lone.resize(rows + 1, Mean::default());
+        }
+        costs.lone[rows].add(ms);
     }
 
     /// A target step of `rows` rows (decode or verify, no prompt chunk) took `ms`.
@@ -862,21 +1155,39 @@ impl DepthModel {
         k: usize,
         ceiling: f32,
     ) -> f32 {
-        let b = gains.len().max(1);
-        let floor = match (self.pass_ms(b), self.throughput(gains, k)) {
-            // Per sequence: its share of the pass, and its own row, in the batch's time.
-            (Some(pass), Some(tokens_per_ms)) => {
-                let row = if self.pad_longest && b == 1 {
-                    self.added_row_ms(b, k)
-                } else {
-                    self.row_ms(b * (1 + k))
-                }
-                .unwrap_or(0.0);
-                calibration.floor((pass * tokens_per_ms / b as f64 + row * tokens_per_ms) as f32)
-            }
-            _ => ceiling,
+        let floor = match self.draft_cost(gains, k) {
+            Some(cost) => calibration.floor(cost),
+            None => ceiling,
         };
         floor.clamp(MIN_CONFIDENCE.min(ceiling), ceiling)
+    }
+
+    /// What a further draft costs a sequence at depth `k`, in tokens of the batch's time: its
+    /// share of the pass and its own verify row. `None` until a pass and a step are measured.
+    fn draft_cost(&self, gains: &[Vec<f32>], k: usize) -> Option<f32> {
+        let b = gains.len().max(1);
+        let pass = self.pass_ms(b)?;
+        let tokens_per_ms = self.throughput(gains, k)?;
+        let row = if self.pad_longest && b == 1 {
+            self.added_row_ms(b, k)
+        } else {
+            self.row_ms(b * (1 + k))
+        }
+        .unwrap_or(0.0);
+        Some((pass * tokens_per_ms / b as f64 + row * tokens_per_ms) as f32)
+    }
+
+    /// The chain stop at depth `k` ([`ChainStop`], `--spec-chain-stop`): the head's measured
+    /// acceptance by confidence, and a draft's cost ([`Self::confidence_floor`]'s, at most
+    /// `ceiling`, `--spec-p-min`) as the least chance of its chain being accepted through it.
+    /// `None` until a pass and a step are measured (the confidence floors alone stop drafts).
+    pub fn chain_stop(&self, gains: &[Vec<f32>], k: usize, ceiling: f32) -> Option<ChainStop> {
+        let cost = self.draft_cost(gains, k)?;
+        Some(ChainStop {
+            first: self.first.rates(),
+            later: self.calibration.rates(),
+            floor: cost.min(ceiling),
+        })
     }
 
     /// The depth for the next step, at most `k_max`, of the batch whose sequences gain
@@ -1198,7 +1509,8 @@ impl DepthModel {
     /// [`Self::climb_pays`] for one sequence at depth `cur`.
     fn solo_climb_pays(&self, cur: usize, probe: bool) -> bool {
         let s = self.solo[cur.min(MAX_GAIN_DEPTH)];
-        if s.n < SOLO_MIN_CHAINS {
+        let all_full = self.fast_climb && s.n >= FAST_CLIMB_CHAINS && s.full >= FAST_CLIMB_FULL;
+        if s.n < SOLO_MIN_CHAINS && !all_full {
             return false;
         }
         let own = self.own[(cur + 1).min(MAX_GAIN_DEPTH)] >= SOLO_MIN_CHAINS;

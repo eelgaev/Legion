@@ -17,7 +17,11 @@
 //                                                   reduction, then (scale * x) * g; with `xq`
 //                                                   also y's Q8_1 blocks as ggml's quantize_q8_1
 //                                                   (quantize.cu) writes them for its mmvq, a
-//                                                   warp per block of 32 values (#1228)
+//                                                   warp per block of 32 values (#1228); or
+//                                                   as ggml's quantize_mmq_q8_1 writes them for
+//                                                   a Q8_0 weight's MMQ (#1375), then with `sc`
+//                                                   each row's scale in place of y, which the
+//                                                   up-mix rebuilds as (x * scale) * g
 //
 // Adapted from ggml (MIT): ggml/src/ggml-cuda/{scale.cu,unary.cu,unary.cuh,dsv4-hc.cu,norm.cu,
 // mmvf.cu,quantize.cu,common.cuh}.
@@ -29,6 +33,7 @@
 #include <cstdint>
 
 #include "hc_lo_act.cuh"
+#include "launch_pdl.cuh"
 
 extern "C" {
 
@@ -50,6 +55,14 @@ struct legion_hc_chain {
     const void * pf[2];
     int64_t      pf_bytes[2];
     int32_t      pf_ctas;  // combine_rms: CTAs after the streams' that only prefetch (0: none)
+    // rms_mul: xq holds y's blocks in MMQ's layout for a Q8_0 weight instead (block_q8_1_mmq,
+    // D4: token t's values 128 b .. 128 b + 127 at block b * n + t), as ggml's quantize_mmq_q8_1
+    // writes them (#1375); e * hc a multiple of 512.
+    int32_t      xq_mmq;
+    // rms_mul with xq_mmq: null, or each row's norm scale ([n][hc], rsqrt(mean(x^2) + eps)) is
+    // written here and y itself is not (dst unused): a reader rebuilds y as (x * scale) * g,
+    // the two rounded multiplies here, so the same bits (#1375, as hc_post_norm's scale_at).
+    float *      sc;
 };
 
 int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream);
@@ -64,11 +77,17 @@ namespace {
 
 constexpr int WARP = 32;
 
+// ggml's block_q8_1_mmq (mmq.cuh): values per block (QK8_1_MMQ) and bytes (4 F32 scales, then
+// 128 int8, the D4 layout ggml uses for Q8_0 weights).
+constexpr int64_t MMQ_VALS        = 128;
+constexpr int64_t MMQ_BLOCK_BYTES = 144;
+
 // ggml's scale_f32 then ggml_cuda_op_silu_single (legion_hc_lo_act, hc_lo_act.cuh), one value a
 // thread (in place: x may be dst). Rows of `e` values `x1` floats apart (x1 == e: contiguous;
 // x1 > e: the rows of a merged down + inject matmul's down part, #1228).
 __global__ void lo_act_kernel(const float * x, float * dst, const float scale, const float bias,
                               const int64_t n, const int64_t e, const int64_t x1) {
+    pdl_enter();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
@@ -81,6 +100,7 @@ __global__ void lo_act_kernel(const float * x, float * dst, const float scale, c
 // same values here in registers), then dsv4_hc_post_f32<false>: one value a thread in ggml's
 // order (i0 fastest, then the stream, then the token).
 __global__ void combine_kernel(const legion_hc_chain p, const float bias) {
+    pdl_enter();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (ir >= p.e * p.hc * p.n) {
         return;
@@ -111,6 +131,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 // `blockIdx.y`), dst contiguous.
 template <int block_size>
 __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_chain p) {
+    pdl_enter();
     __shared__ float s_sum[WARP];
     const int     tid   = threadIdx.x;
     const int     ncols = (int) p.e;
@@ -147,6 +168,38 @@ __global__ void __launch_bounds__(block_size) rms_mul_kernel(const legion_hc_cha
     if (p.xq == nullptr) {
         for (int col = tid; col < ncols; col += block_size) {
             dstc[col] = scale * xc[col] * mulc[col];
+        }
+        return;
+    }
+    if (p.xq_mmq) {
+        // ggml's quantize_mmq_q8_1 (D4) of the values just written: one value a lane, a warp
+        // one group of 32 (e a multiple of 32, so a group never spans two streams). ggml's
+        // arithmetic: amax over the group (fmaxf is exact, so the butterfly over 32 lanes gives
+        // ggml's max over 8 lanes of 4), d_inv = 127 / amax, q = roundf(x * d_inv),
+        // d = 1 / d_inv; the same compiler flags, so the same bytes.
+        int8_t * yq = (int8_t *) p.xq;
+        if (p.sc != nullptr && tid == 0) {
+            p.sc[tok * p.hc + row] = scale;
+        }
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = scale * xc[col] * mulc[col];
+            if (p.sc == nullptr) {
+                dstc[col] = xi;
+            }
+            float amax = fabsf(xi);
+#pragma unroll
+            for (int m = WARP / 2; m >= 1; m /= 2) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+            }
+            const float d_inv = 127.0f / amax;
+            const signed char q = roundf(xi * d_inv);
+            const float d = 1.0f / d_inv;
+            const int64_t k = row * p.e + col;
+            int8_t * blk = yq + ((k / MMQ_VALS) * p.n + tok) * MMQ_BLOCK_BYTES;
+            blk[16 + k % MMQ_VALS] = q;
+            if (k % QK8_1 == 0) {
+                ((float *) blk)[(k % MMQ_VALS) / QK8_1] = d;
+            }
         }
         return;
     }
@@ -202,6 +255,7 @@ __device__ __forceinline__ void prefetch_mixer(const legion_hc_chain & p) {
 // row (dst + e * hc * n) from the values it wrote. So both outputs have the two kernels' bits.
 template <int block_size>
 __global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc_chain p, const float bias) {
+    pdl_enter();
     __shared__ float s_sum[WARP];
     if (blockIdx.x >= p.hc) {
         prefetch_mixer(p);
@@ -279,6 +333,7 @@ __global__ void __launch_bounds__(block_size) combine_rms_kernel(const legion_hc
 // every output has the bits ggml-cuda's mmvf gives it at 1-3 tokens; from 4 tokens ggml-cuda runs
 // cuBLAS (TF32 split-K) instead, so there the bits move. The loads of 8 pairs are issued ahead.
 __global__ void __launch_bounds__(256) inject_mv_kernel(const legion_hc_chain p) {
+    pdl_enter();
     __shared__ float buf_iw[WARP];
     const int     tid  = threadIdx.x;
     const int64_t row  = blockIdx.x;
@@ -319,7 +374,7 @@ extern "C" int legion_hc_inject_mv_launch(const legion_hc_chain * p, void * stre
         return (int) cudaErrorInvalidValue;
     }
     const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);
-    inject_mv_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    launch_pdl(inject_mv_kernel, grid, 256, 0, (cudaStream_t) stream, *p);
     return (int) cudaGetLastError();
 }
 
@@ -335,8 +390,8 @@ extern "C" int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream)
     }
     constexpr int threads = 256;
     const int64_t blocks = (p->n + threads - 1) / threads;
-    lo_act_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(p->x, p->dst, p->scale,
-                                                                            p->bias, p->n, e, x1);
+    launch_pdl(lo_act_kernel, dim3((unsigned) blocks), threads, 0, (cudaStream_t) stream, p->x, p->dst, p->scale,
+               p->bias, p->n, e, x1);
     return (int) cudaGetLastError();
 }
 
@@ -346,22 +401,23 @@ extern "C" int legion_hc_combine_launch(const legion_hc_chain * p, void * stream
     }
     constexpr int threads = 256;
     const int64_t blocks = (p->e * p->hc * p->n + threads - 1) / threads;
-    combine_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(*p, p->bias);
+    launch_pdl(combine_kernel, dim3((unsigned) blocks), threads, 0, (cudaStream_t) stream, *p, p->bias);
     return (int) cudaGetLastError();
 }
 
 extern "C" int legion_hc_rms_mul_launch(const legion_hc_chain * p, void * stream) {
     if (p->e < 1 || p->hc < 1 || p->n < 1 || p->hc > 65535 || p->n > 65535 ||
-        (p->xq != nullptr && p->e % QK8_1 != 0)) {
+        (p->xq != nullptr && p->e % QK8_1 != 0) ||
+        (p->xq_mmq && (p->xq == nullptr || p->e * p->hc % 512 != 0)) || (p->sc != nullptr && !p->xq_mmq)) {
         return (int) cudaErrorInvalidValue;
     }
     const dim3 grid((unsigned) p->hc, (unsigned) p->n, 1);
     const auto st = (cudaStream_t) stream;
     // ggml's choice (rms_norm_f32_cuda / rms_norm_mul_f32_cuda): 256 threads under 1024 columns.
     if (p->e < 1024) {
-        rms_mul_kernel<256><<<grid, 256, 0, st>>>(*p);
+        launch_pdl(rms_mul_kernel<256>, grid, 256, 0, st, *p);
     } else {
-        rms_mul_kernel<1024><<<grid, 1024, 0, st>>>(*p);
+        launch_pdl(rms_mul_kernel<1024>, grid, 1024, 0, st, *p);
     }
     return (int) cudaGetLastError();
 }
@@ -376,9 +432,9 @@ extern "C" int legion_hc_combine_rms_launch(const legion_hc_chain * p, void * st
     const auto st = (cudaStream_t) stream;
     // rms_mul's block size.
     if (p->e < 1024) {
-        combine_rms_kernel<256><<<grid, 256, 0, st>>>(*p, p->bias);
+        launch_pdl(combine_rms_kernel<256>, grid, 256, 0, st, *p, p->bias);
     } else {
-        combine_rms_kernel<1024><<<grid, 1024, 0, st>>>(*p, p->bias);
+        launch_pdl(combine_rms_kernel<1024>, grid, 1024, 0, st, *p, p->bias);
     }
     return (int) cudaGetLastError();
 }

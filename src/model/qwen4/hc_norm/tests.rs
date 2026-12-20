@@ -74,7 +74,7 @@ fn hc_norm_case(
     let x = ctx.new_tensor(types::F32, &[e, hc, n]).as_input();
     let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
     let w = ctx.new_tensor(types::F32, &[e * hc, n_inj]).as_input();
-    let (xn, inj) = hc_norm(&ctx, x, g, w, 1e-6);
+    let (xn, inj, _) = hc_norm(&ctx, x, g, w, 1e-6, false);
     let (xn, inj) = (ctx.cont(xn).as_output(), ctx.cont(inj).as_output());
     let cxn = ctx.reshape_2d(
         ctx.mul(ctx.rms_norm(x, 1e-6), ctx.reshape_2d(g, e, hc)),
@@ -150,7 +150,7 @@ fn post_norm_case(backend: &mut Backend, e: i64, hc: i64, n_inj: i64, n: i64) ->
     );
     let post = ctx.scale(ctx.sigmoid(ctx.scale(inj, 1.0 / hc as f32)), 2.0);
     let cr = ctx.hc_post(out, res, post);
-    let (cxn, cij) = hc_norm(&ctx, cr, g, w, 1e-6);
+    let (cxn, cij, _) = hc_norm(&ctx, cr, g, w, 1e-6, false);
     let (cr, cxn, cij) = (
         ctx.cont(cr).as_output(),
         ctx.cont(cxn).as_output(),
@@ -591,6 +591,100 @@ fn cuda_hc_post_norm_xnb_gives_ggmls_down_projection() {
         }
     }
     force_generic_post_norm(false);
+}
+
+/// `hc_norm` without and with its BF16 xn on the same streams, on `backend`, and the down
+/// projection `mul_mat(down, ·)` (BF16 `[e · hc, m]`) of the F32 xn and of the BF16 one:
+/// (xn, inject) bits of each node, xn, the BF16 xn's bytes, and the two projections' bits.
+struct NormXnb {
+    plain: [Vec<u32>; 2],
+    with: [Vec<u32>; 2],
+    xn: Vec<f32>,
+    xnb: Vec<u8>,
+    lo: Vec<u32>,
+    lob: Vec<u32>,
+}
+
+fn norm_xnb_case(backend: &mut Backend, e: i64, hc: i64, n_inj: i64, n: i64, m: i64) -> NormXnb {
+    let ctx = Context::new(64, 64);
+    let x = ctx.new_tensor(types::F32, &[e, hc, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
+    let w = ctx.new_tensor(types::F32, &[e * hc, n_inj]).as_input();
+    let down = ctx.new_tensor(types::BF16, &[e * hc, m]).as_input();
+    let (xn, inj, none) = hc_norm(&ctx, x, g, w, 1e-6, false);
+    assert!(none.is_none());
+    let (qxn, qinj, xb) = hc_norm(&ctx, x, g, w, 1e-6, true);
+    let xb = xb.expect("xnb");
+    assert_eq!((xb.ty(), xb.ne()), (types::BF16, [e * hc, n, 1, 1]));
+    let lo = ctx.mul_mat(down, xn).as_output();
+    let lob = ctx.mul_mat(down, xb).as_output();
+    let outs = [xn, inj, qxn, qinj].map(|t| ctx.cont(t).as_output());
+    let xb = ctx.cont(xb).as_output();
+    let mut graph = ctx.new_graph(64);
+    for t in outs.iter().chain([&lo, &lob, &xb]) {
+        graph.expand(*t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((e * hc * n) as usize, 61));
+    g.set_f32(&noise((e * hc) as usize, 62));
+    w.set_f32(&noise((e * hc * n_inj) as usize, 63));
+    let d: Vec<u8> = noise((e * hc * m) as usize, 64)
+        .iter()
+        .flat_map(|&v| crate::model::nvfp4_mm::bf16_bits(0.05 * v).to_ne_bytes())
+        .collect();
+    down.set_bytes(&d);
+    backend.compute(&graph).unwrap();
+    let bits = |t: Tensor<'_>| t.to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    NormXnb {
+        plain: [bits(outs[0]), bits(outs[1])],
+        with: [bits(outs[2]), bits(outs[3])],
+        xn: outs[0].to_f32(),
+        xnb: xb.bytes(),
+        lo: bits(lo),
+        lob: bits(lob),
+    }
+}
+
+/// `hc_norm`'s BF16 xn changes nothing else the op writes, is xn rounded as ggml rounds it, and
+/// the down projection from it is ggml's from the F32 xn (#1392).
+#[test]
+fn hc_norm_xnb_is_xn_rounded_on_the_cpu() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    for (e, hc, n_inj, n) in [(256, 4, 4, 9), (64, 2, 3, 3)] {
+        let c = norm_xnb_case(&mut backend, e, hc, n_inj, n, 32);
+        assert!(c.plain == c.with, "{e}x{hc}x{n}: outputs moved");
+        assert!(c.xnb == bf16_bytes(&c.xn), "{e}x{hc}x{n}: xnb");
+        assert!(c.lo == c.lob, "{e}x{hc}x{n}: down projection moved");
+    }
+}
+
+/// On sm_80+ the layer-0 (and after the PLE) mixer's down projection from `hc_norm`'s BF16 xn
+/// is bit for bit ggml's cuBLAS BF16 GEMM of the F32 xn, and the op's other outputs do not move
+/// (Qwen4-35B-A3B's 2048-wide streams, rank 256; #1392).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_hc_norm_xnb_gives_ggmls_down_projection() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    if !crate::model::fp8::bf16_mma() {
+        println!("no BF16 tensor cores: skipped");
+        return;
+    }
+    for (e, rank) in [(2560, 320), (2048, 256)] {
+        for n in [XNB_MIN_TOKENS, 300, 2058, 4096] {
+            let c = norm_xnb_case(&mut gpu, e, 4, 4, n, rank);
+            assert!(c.plain == c.with, "{e}, {n} tokens: outputs moved");
+            assert!(c.xnb == bf16_bytes(&c.xn), "{e}, {n} tokens: xnb");
+            assert!(c.lo == c.lob, "{e}, {n} tokens: the down projection moved");
+        }
+    }
 }
 
 /// `hc_post_norm` with and without `quant` on the same inputs, and ggml's quantization of the

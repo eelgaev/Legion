@@ -13,6 +13,13 @@ use legion::model::qwen4::hc::L2Prefetch;
 /// the flags after the flattened struct).
 const HEADING: &str = "Kernel and load switches";
 
+/// `--gdn-state`'s types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(in crate::cli) enum GdnState {
+    F32,
+    Bf16,
+}
+
 #[derive(clap::Args)]
 pub(in crate::cli) struct SwitchArgs {
     /// CUDA, gated DeltaNet layers (Qwen3.5 / 3.6, Qwen3.8-Flash-Next): the output norm and its
@@ -80,6 +87,21 @@ pub(in crate::cli) struct SwitchArgs {
     /// same order, so the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_ahead: bool,
+    /// CUDA, compute capability 12.x, gated DeltaNet layers of MoE models (Qwen4-35B-A3B and
+    /// Qwen3.8-Flash-Next on a GB10), prompt steps: the causal conv as its own pass over the qkv
+    /// projection's rows, instead of the default, where the delta rule's kernel runs the conv,
+    /// its SiLU and the q and k norms from those rows itself (the same arithmetic, so the same
+    /// bits; one pass over the rows less). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_gdn_conv_fold: bool,
+    /// CUDA, compute capability 12.x, gated DeltaNet layers, prompt steps with the conv folded
+    /// in: that kernel as one CTA a value head doing every step of a chunk, instead of the
+    /// default, where the SMs the heads leave idle run the parts that do not depend on the
+    /// recurrent state (the conv, norms, gates, the chunk's Gram, its inverse and P) a few
+    /// chunks ahead, and the heads' CTAs only the state's recurrence and the output norm (the
+    /// same arithmetic, so the same bits). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_gdn_pipe: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -113,6 +135,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// rows are the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_pad_skip: bool,
+    /// Gated DeltaNet layers (Qwen3.5+, Qwen4-35B-A3B, Qwen3.8-Flash-Next): the type the
+    /// recurrent (delta-rule) states are kept in between steps, `f32` (default) or `bf16` (the
+    /// same idea as vLLM's mamba_ssm_cache_dtype set to the model's dtype). BF16 halves the state
+    /// bytes a decode or verify step reads and writes per layer and sequence and the state memory
+    /// per sequence (saved prefix states too); the kernels still compute in F32 and round the
+    /// state to nearest even when they store it (once a step: a decode step per token, an MTP
+    /// commit after its kept tokens, a prompt step at its end). Output-moving. Not with tensor parallelism.
+    #[arg(long, value_enum, help_heading = HEADING, value_name = "TYPE")]
+    gdn_state: Option<GdnState>,
     /// CUDA, gated DeltaNet layers, MTP replay commits: a commit graph per set of runs of slots
     /// keeping the same count, with a delta-rule launch and a conv window copy per run and
     /// layer, instead of the default one graph for every slot (one launch of each per layer,
@@ -305,17 +336,22 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml's quantize + matvec launch pair for each. On by default for qwen4exp
     /// (Qwen3.8-Flash-Next), with ggml's greedy text; this flag takes the op on every
     /// architecture (the DeltaNet pair as one launch where no mixer wrote the quantized input,
-    /// which can move the text through ggml-cuda's layout-dependent MoE fusions).
+    /// which can move the text through ggml-cuda's layout-dependent MoE fusions). On compute
+    /// capability 7.x (V100) Q4_0 projections of one input take it too (Gemma 4 QAT GGUFs'
+    /// attention Q, K and V, and at 2-8 tokens the FFN's gate and up; #1359), on by default
+    /// for Gemma 4 in stage graphs (one GPU, a --gpus layer split; not --tp), with ggml's bits.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_q8_group")]
     q8_group: bool,
-    /// Keeps ggml's quantize + matvec launch pair for every Q8_0 projection (see --q8-group).
+    /// Keeps ggml's quantize + matvec launch pair for every Q8_0 (and Q4_0) projection (see
+    /// --q8-group).
     #[arg(long, help_heading = HEADING)]
     no_q8_group: bool,
     /// Diagnostics for --q8-group (#819): which of its parts run, a bit mask (1 DeltaNet qkv and
     /// gate, 2 DeltaNet beta and alpha in the same launch, 4 attention Q, K and V, 8 the shared
     /// expert, 16 the hyper-connection mixer's Q8_1 blocks, 32 the routed experts' gate and up
     /// reading them, 64 the shared expert's SwiGLU writing its Q8_1 blocks for the down
-    /// projection), in place of the default's (127, on qwen4exp) or --q8-group's (all).
+    /// projection, 128 Q4_0 projections), picked from the default's (127 on qwen4exp, 128 on
+    /// gemma4) or --q8-group's (all).
     #[arg(long, hide = true, value_name = "MASK")]
     q8_group_parts: Option<u8>,
     /// CUDA, compute capability 9.0+: the small BF16 matmuls of 2-16 tokens that Legion's dense
@@ -432,6 +468,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// moves the output (other bits than cuBLAS's).
     #[arg(long, help_heading = HEADING)]
     legion_router: bool,
+    /// Keep ggml-cuda's cuBLAS matmuls for the F32 MoE routers' logits in prompt steps. By
+    /// default, where a router's F32 values are all exact in BF16 (see --no-router-bf16), every
+    /// whole --prompt-step-grid cell of a step runs in one TF32 tensor-core launch that sums each
+    /// logit in cuBLAS's order (its TF32 products over K slices in order, the slices' sums added
+    /// in order, as its split-K kernel does), so with cuBLAS's
+    /// bits, and the step's last part stays on cuBLAS; no per-cell launches or concats. Only on
+    /// GPUs, router shapes and call sizes checked bit for bit against cuBLAS (a DGX Spark with
+    /// Qwen4-35B-A3B's router at 4,096-token cells), and only after a one-time check at load
+    /// against the linked cuBLAS passes (every logit of one call); everything else keeps cuBLAS
+    /// (#1402). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_router_tf32: bool,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
     /// step that leaves its n-gram rows to its compute: issue the rows' reads only when the
     /// step writes them, after its first layers are launched. By default the step's input fill
@@ -933,6 +981,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_mma: bool,
+    /// qwen4exp prompt steps on compute capability 8.0+ (Volta keeps the exact kernel): the
+    /// sparse-attention indexer's pool scores as one F16 tensor-core product each (queries
+    /// rounded to F16 once, keys the cache's F16, F32 sums), the top-k candidates made in the
+    /// same pass. Coarser than --qsa-scores-mma (which wins when both are given), as Basalt's
+    /// BF16 block scores: the pools picked can shift, so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    qsa_scores_f16: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the
     /// mma.m16n8k16 kernel, which has none, and say so once): the hi and lo m8n8k4 products
     /// accumulate in chains across K steps (adapted from Strata-AC922), 17% faster at 32K. Opt-in:
@@ -1099,26 +1154,39 @@ pub(in crate::cli) struct SwitchArgs {
     /// as MMQ on that GPU (`legion mmq-ids-bench` checks them). Off by default.
     #[arg(long, help_heading = HEADING)]
     expert_mmq: bool,
-    /// Q4_K, Q5_K and Q6_K expert matmuls of prompt steps of 64-1024 tokens on a V100 whose
-    /// expert cache holds every expert (no effect elsewhere): run them on Legion's grouped op
-    /// instead of ggml-cuda's per-expert loop (which reads the expert ids on the host and
-    /// launches a few kernels per routed expert). The op reads the ids once and runs every
-    /// expert with the kernel and summation order ggml's loop picks for its token count, so the
-    /// outputs keep ggml's bits (`legion mmid-group-bench` checks them). Off by default.
-    #[arg(long, help_heading = HEADING)]
+    /// The default since #1369; accepted for older command lines (see --no-expert-grouped).
+    #[arg(long, hide = true, conflicts_with = "no_expert_grouped")]
     expert_grouped: bool,
+    /// Q4_K, Q5_K and Q6_K expert matmuls of prompt steps of 64-1024 tokens on a V100 whose
+    /// expert cache holds every expert (no effect elsewhere): keep them on ggml-cuda's
+    /// per-expert loop (which reads the expert ids on the host and launches a few kernels per
+    /// routed expert) instead of Legion's grouped op (the default: the ids read once, every
+    /// expert run with the kernel and summation order ggml's loop picks for its token count, so
+    /// the same bits; `legion mmid-group-bench` checks them). The same output either way; for
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_expert_grouped: bool,
     /// NVFP4 expert FFNs of 2-8 tokens (MTP verify steps) on compute capability 12.x (GB10;
     /// RTX 50, whose bits want a `legion nvfp4-once-bench` run first; no effect elsewhere):
     /// run Legion's ops that read each routed expert's weights once per step for all its tokens
     /// instead of ggml's MMVQ (once per token): gate and up with their per-expert scales and
-    /// the SwiGLU in one op, then the down matmul. MMVQ's bits, with the scales too. Each
-    /// expert's work picks its kernel body on the GPU from how many of the step's tokens chose
-    /// it. Faster than ggml when a step's tokens share their experts (0.78-0.91x per layer at
-    /// 3-8 tokens on 10 experts); with spread routing 0.90-0.99x at 5-8 tokens but up to 2%
-    /// slower at 2-4 tokens, the size of a C=1 verify step (`legion nvfp4-once-bench`), so off
-    /// by default.
+    /// the SwiGLU in one op, then the down matmul. MMVQ's bits, with the scales too. The
+    /// experts' rows stream into shared memory by the TMA unit (#1394): 0.92-0.995x ggml's FFN
+    /// time per layer at 2-8 tokens on Qwen4-35B-A3B's experts (`legion nvfp4-once-bench`), but
+    /// in a served 8-row verify step the gate and up op only matches ggml and the router that
+    /// writes the ops' routing plan costs as much as the down gains, so off by default (see
+    /// --nvfp4-once-down).
     #[arg(long, help_heading = HEADING)]
     nvfp4_once: bool,
+    /// Only the down projections of --nvfp4-once's 2-8-token steps on its op (compute
+    /// capability 12.x; no effect elsewhere or with --nvfp4-once): each routed expert's rows
+    /// streamed once into shared memory, in place of ggml's MMVQ, whose warps leave half their
+    /// lanes idle on rows of 512 values or fewer (Qwen4-35B-A3B's). Gate and up stay on ggml,
+    /// the router as it is. MMVQ's bits, with the scales too: on an 8-row verify step of
+    /// Qwen4-35B-A3B on a GB10 the down projection takes 92.6 instead of 100 us a layer and
+    /// the step 0.4-1.2% less time.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_once_down: bool,
     /// NVFP4 expert FFNs of one token (decode steps) on compute capability 12.x (GB10; RTX 50,
     /// whose bits want a `legion nvfp4-once-bench --toks 1` run first; no effect elsewhere):
     /// Legion's one-token kernels instead of ggml's MMVQ, for every expert row of up to 4032
@@ -1148,12 +1216,13 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, hide = true, conflicts_with = "q8_mmq_ggml")]
     q8_mmq: bool,
     /// Q8_0 matmuls of 9-255 tokens (multi-sequence decode, MTP verify) on compute capability
-    /// 12.x GPUs (GB10; no effect elsewhere) inside stage graphs: all on ggml's MMQ (quantize,
-    /// tiles, stream-k fixup: three launches), instead of the shapes Legion's op runs faster
-    /// (the default since #858: ggml's own tile code on ggml's grid, the split tiles' pieces
-    /// added in ggml's fixup order, the input quantized once for the matmuls that read it;
-    /// today a 10240-value weight of 320 rows at 9-16 tokens, `legion q8-mmq-check`) on the
-    /// op. The same output either way; for comparisons.
+    /// 12.x GPUs (GB10) and V100s (no effect elsewhere) inside stage graphs: all on ggml's MMQ
+    /// (quantize, tiles, stream-k fixup: three launches), instead of the shapes Legion's op runs
+    /// faster (the default since #858: ggml's own tile code on ggml's grid, the split tiles'
+    /// pieces added in ggml's fixup order, the input quantized once for the matmuls that read
+    /// it; today on a GB10 a 10240-value weight of 320 rows at 9-16 tokens, on a V100 weights of
+    /// up to 640 rows at 9-16 tokens, `legion q8-mmq-check`) on the op. The same output either
+    /// way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q8_mmq_ggml: bool,
     /// Q8_0 matmuls on Legion's op (see --q8-mmq-ggml): run the op's matmul on Legion's
@@ -1173,6 +1242,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// the same. For comparisons.
     #[arg(long, value_enum, help_heading = HEADING, value_name = "MODE")]
     q8_mmq_fixup: Option<legion::model::q8_mmq::Fixup>,
+    /// Q8_0 prompt matmuls whose quantized input is past the GPU's L2 (prompt steps of over ~2K
+    /// tokens on a 4096-value input, ~4.5K on a 2048-value one) on a GB10 (compute capability
+    /// 12.1; no effect elsewhere): run ggml's MMQ with ggml's tile order, instead of Legion's
+    /// launch of the same tiles in column groups that keep a group's input in L2 (the default
+    /// where ggml runs every tile whole on one CTA: ggml's tile code, so the same output). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    q8_mmq_wide_ggml: bool,
     /// Q4_K, Q5_K, Q6_K and Q8_0 prompt matmuls on Turing GPUs without tensor cores (GTX 16xx,
     /// MX450, MX550; no effect elsewhere): all on ggml's MMQ, whose int8 MMA these GPUs run
     /// without tensor cores, instead of Legion's dp4a op (the default: ggml's quantization,
@@ -1214,6 +1291,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_hc_up_mix_stage: bool,
+    /// The same kernel on a model with int8-row projections (a Basalt pack), 2,048+ token steps:
+    /// keep the int8 quantize of the mixed values as a kernel of its own, reading them back from
+    /// memory, instead of the mix writing their int8 rows (codes and scales) itself while they
+    /// are in L2 (the default: the same expressions, so the same output). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_hc_up_mix_codes: bool,
     /// qwen4exp prompt steps where --hc-bf16's down matmul kernel runs (2,048+ tokens): keep
     /// the gate's scale and SiLU and the BF16 rounding of the up-mix's input as kernels of their
     /// own after that matmul, instead of the matmul doing both in its epilogue (the default:
@@ -1224,7 +1307,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10) where the up-mix kernel
     /// runs, of 64+ tokens on a V100 (7.0) where the F16 mix of --hc-mix-f16 runs, and of 128+
     /// tokens on compute capability 8.0+ GPUs with BF16 mixer weights under --hc-mix-rebuild-bf16;
-    /// no effect elsewhere: the combine-and-norm writes the normed streams (4 x n_embd floats a
+    /// no effect elsewhere: the combine-and-norm (with a GGUF's Q8_0 mixers, the grouped norm
+    /// that writes their MMQ blocks) writes the normed streams (4 x n_embd floats a
     /// token) for that kernel (or ggml's hc_pre) to read, instead of each stream's norm scale with the kernel rebuilding the
     /// normed values from the streams (the default: the norm's own two multiplies, so the same
     /// output). For comparisons.
@@ -1292,6 +1376,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// For comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_pre_ggml: bool,
+    /// Basalt .basalt packs: decode and verify steps of 1-16 tokens run each hyper-connection
+    /// mixer's down and up matmuls on the BF16 copies the loader makes of the pack's FP8 mixer
+    /// rows (ggml-cuda's kernels) instead of kernels that read the FP8 rows as stored and rebuild
+    /// those BF16 values in registers (the default: the same arithmetic in the same order, so the
+    /// same output, from half the weight bytes). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    hc_pack_bf16: bool,
     /// Prompt steps of 256+ tokens on compute capability 12.x GPUs (GB10; no effect elsewhere)
     /// with Q8_0 output projections behind a sigmoid gate (gated attention's attn_output, a
     /// sigmoid-gated DeltaNet layer's ssm_out): ggml's gate (writing the gated values) and the
@@ -1307,8 +1398,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// Prompt steps of 256+ tokens on compute capability 12.x GPUs (GB10; no effect elsewhere):
     /// every Q8_0 projection of a layer input that several read (a DeltaNet layer's attn_qkv and
     /// attn_gate, an attention layer's attn_q, attn_k and attn_v, the shared expert's gate and
-    /// up) quantizes it on its own, as ggml's mul_mat does, instead of once for all of them with
-    /// ggml's own quantization kernel (the same bytes, so the same output). For comparisons.
+    /// up, a qwen4exp GGUF's hyper-connection mixer down and inject) quantizes it on its own, as
+    /// ggml's mul_mat does, instead of once for all of them with ggml's own quantization kernel
+    /// (for the mixer: its norm writes the blocks with that kernel's arithmetic; the same bytes,
+    /// so the same output). For comparisons.
     #[arg(long, help_heading = HEADING)]
     shared_quant_ggml: bool,
     /// Steps of 9-255 tokens (multi-sequence decode, MTP verify) on compute capability 12.x GPUs
@@ -1410,18 +1503,40 @@ pub(in crate::cli) struct SwitchArgs {
     /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the greedy picks of
     /// the verify step and of the MTP draft passes as Legion's split argmax (each row over 32 to
     /// 64 blocks, then joined in order) instead of ggml's one block a row (#1131). The same
-    /// picks, ties included, so the same output. Off by default.
-    #[arg(long, help_heading = HEADING)]
+    /// picks, ties included, so the same output. On by default for Gemma 4 (#1361); this flag
+    /// is accepted for older launch scripts.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_argmax")]
     meta_argmax: bool,
+    /// Keeps ggml's one-block-a-row argmax for Gemma 4's greedy picks on a meta device (see
+    /// --meta-argmax): the same picks, a little slower decode. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_argmax: bool,
     /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the post-attention
     /// and post-FFN norms of steps of up to 64 rows (decode, verify, short prompts) with their
     /// residual add as one Legion kernel that spreads each row over several blocks, instead of
     /// ggml's fused norm on one block a row (#1131). The norm that reads the new residual next
     /// (the FFN's pre-norm, the next layer's attention pre-norm behind the layer scale, or the
     /// final norm) runs in the same kernel; the MTP assistant's layers too. Every block sums each
-    /// row in ggml's order, so the same bits. Off by default.
-    #[arg(long, help_heading = HEADING)]
+    /// row in ggml's order, so the same bits. On by default for Gemma 4 (#1361); this flag is
+    /// accepted for older launch scripts.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_norm_add")]
     meta_norm_add: bool,
+    /// Keeps ggml's fused norms for Gemma 4's post norms on a meta device (see
+    /// --meta-norm-add): the same bits, a little slower decode. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_norm_add: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device), Q4_0 weights on V100s
+    /// (Gemma 4 QAT GGUFs): a decode or verify step's matvecs of one input (attention Q, K and
+    /// V; the FFN's gate and up) as one Legion launch per GPU, the input quantized once,
+    /// instead of ggml's quantize + matvec pair for each (#1359). Every output is computed as
+    /// ggml's matvec computes it, so the same bits. On by default for Gemma 4; this flag turns
+    /// it on for other models.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_group_mv")]
+    meta_group_mv: bool,
+    /// Keeps ggml's quantize + matvec pair per weight on a meta device (see --meta-group-mv):
+    /// the same bits, slower decode. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_group_mv: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -1461,6 +1576,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// summed as ggml's mmvq does, against the fused op's F16 tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     glm_expert_mv: bool,
+    /// DeepSeek-V4.1-Flash, CUDA, routed experts all in GPU memory (no --experts cache; e.g. two
+    /// GB10s over --tp-peers): steps of up to 8 tokens run them through Legion's expert matvec
+    /// (each chosen expert streamed once; under tensor parallelism the other rank's experts
+    /// skipped) instead of the fused op's GEMM tiles. Changes greedy output vs the default
+    /// (Q8_1-quantized activations summed as ggml's mmvq does, against the fused op's F16
+    /// tiles). Off by default.
+    #[arg(long, help_heading = HEADING)]
+    ds41_expert_mv: bool,
     /// GLM-5.3-Flash, CUDA, --experts cache: the most tokens of a speculative verify step (e.g.
     /// --spec mtp --spec-fixed at k = 2 over 4 sequences: 12 rows) whose routed experts run
     /// through Legion's expert matvec (default 64, all it computes exactly; never below
@@ -1699,6 +1822,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// --mtp-take-in-now; the default on V100s). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mtp_take_in_now: bool,
+    /// Take a prompt's earlier chunks into the MTP head after the prompt's first token instead
+    /// of right after each chunk's step: a step of one prompt's chunk alone copies its rows
+    /// into a buffer on the GPU (up to an eighth of the free memory per prompt), and the head
+    /// runs the same passes on them before its first drafts. The default on an integrated GPU
+    /// (a GB10: an 8K-token prompt's first token ~20 ms sooner, a 123K one's ~0.3 s); the same
+    /// drafts and output. A prompt that ends at its first token skips them where no later
+    /// prompt can reuse its blocks (no prefix cache).
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_mtp_take_in_later")]
+    mtp_take_in_later: bool,
+    /// Take every chunk of a prompt into the MTP head right after its step, before the prompt's
+    /// first token (see --mtp-take-in-later; the default on discrete GPUs). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_mtp_take_in_later: bool,
     /// qwen4exp MTP head, CUDA: its prompt take-ins build the head's input (the normed embedding
     /// per stream beside the normed streams) with ggml's six nodes and quantize it for the
     /// input matmul in a pass of their own, instead of one Legion op that writes the matmul's
@@ -1795,11 +1931,14 @@ impl SwitchArgs {
             gdn_mma: self.gdn_mma.then_some(true),
             gdn_staged: self.gdn_prompt_ggml.then_some(false),
             gdn_ahead: self.no_gdn_ahead.then_some(false),
+            gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
+            gdn_pipe: self.no_gdn_pipe.then_some(false),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
             gdn_replay_few: self.no_gdn_replay_few.then_some(false),
             gdn_pad_skip: self.no_gdn_pad_skip.then_some(false),
+            gdn_state_bf16: self.gdn_state.map(|t| t == GdnState::Bf16),
             gdn_commit_slots: self.gdn_commit_runs.then_some(false),
             gdn_commit_in_verify: if self.no_gdn_commit_in_verify {
                 Some(false)
@@ -1863,6 +2002,7 @@ impl SwitchArgs {
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),
+            router_tf32: self.no_router_tf32.then_some(false),
             ple_early_reads: self.no_ple_early_reads.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
@@ -1933,6 +2073,7 @@ impl SwitchArgs {
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
+            qsa_scores_f16: self.qsa_scores_f16.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_attn_half: self.qsa_attn_half,
             qsa_attn_pass: self.qsa_attn_pass,
@@ -1959,8 +2100,13 @@ impl SwitchArgs {
             hc_xn16: self.hc_xn_f32.then_some(false),
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
-            mmid_group: self.expert_grouped.then_some(true),
+            mmid_group: if self.no_expert_grouped {
+                Some(false)
+            } else {
+                self.expert_grouped.then_some(true)
+            },
             nvfp4_once: self.nvfp4_once.then_some(true),
+            nvfp4_once_down: self.nvfp4_once_down.then_some(true),
             nvfp4_mv1: if self.no_nvfp4_mv1 {
                 Some(false)
             } else {
@@ -1978,12 +2124,14 @@ impl SwitchArgs {
             },
             q8_mmq_stream: self.q8_mmq_stream.then_some(true),
             q8_mmq_fixup: self.q8_mmq_fixup,
+            q8_mmq_wide: self.q8_mmq_wide_ggml.then_some(false),
             tu_mmq: self.tu_mmq_ggml.then_some(false),
             q40_mm: self.q40_mm_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
             hc_up_mix_bf16: self.no_hc_up_mix_bf16.then_some(false),
             hc_up_mix_ldmatrix: self.no_hc_up_mix_ldmatrix.then_some(false),
             hc_up_mix_stage: self.no_hc_up_mix_stage.then_some(false),
+            hc_up_mix_codes: self.no_hc_up_mix_codes.then_some(false),
             hc_down_lob: self.no_hc_down_lob.then_some(false),
             hc_xn_rebuild: self.hc_xn_written.then_some(false),
             hc_streams_bf16: self.hc_streams_bf16.then_some(true),
@@ -1993,6 +2141,7 @@ impl SwitchArgs {
             hc_chain: self.hc_chain_ggml.then_some(false),
             hc_inject_mv: self.hc_inject_mv.then_some(true),
             hc_pre: self.hc_pre_ggml.then_some(false),
+            hc_pack8: self.hc_pack_bf16.then_some(false),
             gate_q8: self.gate_quant_ggml.then_some(false),
             gate_norm: self.gate_norm_ggml.then_some(false),
             shared_quant: self.shared_quant_ggml.then_some(false),
@@ -2008,8 +2157,21 @@ impl SwitchArgs {
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
             meta_co_init: self.meta_co_init.then_some(true),
-            meta_argmax: self.meta_argmax.then_some(true),
-            meta_norm_add: self.meta_norm_add.then_some(true),
+            meta_argmax: if self.no_meta_argmax {
+                Some(false)
+            } else {
+                self.meta_argmax.then_some(true)
+            },
+            meta_norm_add: if self.no_meta_norm_add {
+                Some(false)
+            } else {
+                self.meta_norm_add.then_some(true)
+            },
+            meta_group_mv: if self.no_meta_group_mv {
+                Some(false)
+            } else {
+                self.meta_group_mv.then_some(true)
+            },
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
             mtp_moe_fused_rows: self.mtp_moe_fused_rows,
@@ -2019,6 +2181,7 @@ impl SwitchArgs {
             mmap: self.no_mmap.then_some(false),
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
+            ds41_expert_mv: self.ds41_expert_mv.then_some(true),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {
@@ -2054,6 +2217,11 @@ impl SwitchArgs {
                 Some(true)
             } else {
                 self.no_mtp_take_in_now.then_some(false)
+            },
+            mtp_take_in_later: if self.mtp_take_in_later {
+                Some(true)
+            } else {
+                self.no_mtp_take_in_later.then_some(false)
             },
             mtp_in_ggml: self.mtp_in_ggml.then_some(true),
             qsa_pool_pad_steps: self.qsa_pool_pad_steps.map(usize::from),
