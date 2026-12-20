@@ -926,10 +926,11 @@ fn cpu_ds41_shares_clamped() {
     let (whole_act, whole) = run(&all, false, limit);
     let (free_act, _) = run(&all, false, 0.0);
     // The clamp bites: some SwiGLU row differs from the unclamped one, none is past what the
-    // clamped gate and up allow (silu(limit) * limit).
+    // clamped gate and up allow (|silu| at most silu(limit) or its minimum, -0.2785, times
+    // limit).
     assert!(whole_act.iter().zip(&free_act).any(|(a, b)| a != b));
-    let bound = limit / (1.0 + (-limit).exp()) * limit;
-    assert!(whole_act.iter().all(|v| *v <= bound + 1e-6));
+    let bound = (limit / (1.0 + (-limit).exp())).max(0.2785) * limit;
+    assert!(whole_act.iter().all(|v| v.abs() <= bound + 1e-6));
     let (a, b) = (run(&all[..3], true, limit).1, run(&all[3..], true, limit).1);
     for (pair, &e) in ids.iter().enumerate() {
         let rows = |v: &[f32]| v[pair * k..][..k].to_vec();
