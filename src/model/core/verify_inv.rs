@@ -63,6 +63,14 @@ pub(crate) fn step(shape: &[GroupShape]) -> Guard {
     Guard { prev }
 }
 
+/// Marks (or unmarks) the graph this thread builds until the guard drops, whatever its shape
+/// (tests of the kernels [`step`] picks).
+#[cfg(test)]
+pub(crate) fn mark(on: bool) -> Guard {
+    let prev = ACTIVE.with(|a| a.replace(on));
+    Guard { prev }
+}
+
 /// Puts back the previous state ([`step`]).
 pub(crate) struct Guard {
     prev: bool,
@@ -78,11 +86,39 @@ impl Drop for Guard {
 /// bits wherever it sits ([`crate::model::dense_mv::MAX_TOKENS`]).
 const CHUNK: i64 = crate::model::dense_mv::MAX_TOKENS;
 
+/// How [`mul_mat`] runs a matmul of `n` columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// ggml's `mul_mat` as it is (at most [`CHUNK`] columns, or not a plain F32/F16/BF16 one).
+    Ggml,
+    /// Wide chains in the one fixed order ([`crate::model::dense_mv::chain_order`]) over pieces
+    /// of these column counts, in order: each [`CHUNK`] + 1 to
+    /// [`crate::model::dense_mv::WIDE_CHAIN_MAX_TOKENS`], as even as they go.
+    Chain(Vec<i64>),
+    /// This many matmuls of [`CHUNK`] columns over the columns padded with zeros.
+    Chunks(i64),
+}
+
+/// [`Route`] for `n` columns: `plain` a 2D F32/F16/BF16 matmul [`mul_mat`] may take, `chain` a
+/// BF16 one whose pieces the wide chain fits ([`crate::model::dense_mv::fits_wide_chain_cols`]).
+/// Every width over [`CHUNK`] takes it, however many sequences make the step (#1394: three at
+/// `--spec-k 16` are 51 columns).
+pub(crate) fn route(plain: bool, chain: bool, n: i64) -> Route {
+    if !plain || n <= CHUNK {
+        return Route::Ggml;
+    }
+    if chain {
+        let max = crate::model::dense_mv::WIDE_CHAIN_MAX_TOKENS;
+        let pieces = (n + max - 1) / max;
+        let (base, extra) = (n / pieces, n % pieces);
+        return Route::Chain((0..pieces).map(|i| base + i64::from(i < extra)).collect());
+    }
+    Route::Chunks((n + CHUNK - 1) / CHUNK)
+}
+
 /// `w @ x` for [`crate::ggml::Context::mul_mat`] in a wide verify step's graph ([`active`]),
-/// where ggml-cuda would run it on cuBLAS: a 2D F32, F16 or BF16 `w` on a GPU over 2D `x` of
-/// [`CHUNK`] + 1 to [`crate::model::dense_mv::WIDE_CHAIN_MAX_TOKENS`] columns. A BF16 `w` the
-/// wide chain fits runs there; any other runs as matmuls of [`CHUNK`] columns each over `x`
-/// padded with zero columns, the last ones dropped. `None`: ggml's `mul_mat` as it is.
+/// where ggml-cuda would run it on cuBLAS: a 2D F32, F16 or BF16 `w` on a GPU over 2D F32 `x`
+/// of more than [`CHUNK`] columns, as [`route`] says. `None`: ggml's `mul_mat` as it is.
 pub(crate) fn mul_mat<'a>(
     ctx: &'a crate::ggml::Context,
     w: Tensor<'a>,
@@ -93,23 +129,58 @@ pub(crate) fn mul_mat<'a>(
     if !active() {
         return None;
     }
-    let [k, m, w2, w3] = w.ne();
+    let [k, _, w2, w3] = w.ne();
     let [_, n, x2, x3] = x.ne();
-    let plain = matches!(w.ty(), types::F32 | types::F16 | types::BF16);
-    if !plain
-        || [w2, w3, x2, x3] != [1, 1, 1, 1]
-        || !(CHUNK + 1..=dense_mv::WIDE_CHAIN_MAX_TOKENS).contains(&n)
-        || x.ty() != types::F32
-        || w.is_host()
-        || w.is_meta()
-        || k <= 0
-    {
-        return None;
+    let plain = matches!(w.ty(), types::F32 | types::F16 | types::BF16)
+        && [w2, w3, x2, x3] == [1, 1, 1, 1]
+        && x.ty() == types::F32
+        && !w.is_host()
+        && !w.is_meta()
+        && k > 0;
+    let chain = plain
+        && w.ty() == types::BF16
+        && dense_mv::fits_wide_chain_cols(w, x)
+        && dense_mv::device_supported();
+    match route(plain, chain, n) {
+        Route::Ggml => None,
+        Route::Chain(pieces) => Some(chain_pieces(ctx, w, x, &pieces)),
+        Route::Chunks(chunks) => Some(chunked(ctx, w, x, chunks)),
     }
-    if w.ty() == types::BF16 && dense_mv::fits_wide_chain(w, x) && dense_mv::device_supported() {
-        return Some(dense_mv::mul_mat_wide_chain(ctx, w, x));
+}
+
+/// [`Route::Chain`]: a wide chain over each piece of `x`'s columns, in order, the results
+/// side by side (F32 `[m, n]`).
+pub(crate) fn chain_pieces<'a>(
+    ctx: &'a crate::ggml::Context,
+    w: Tensor<'a>,
+    x: Tensor<'a>,
+    pieces: &[i64],
+) -> Tensor<'a> {
+    let (k, nb1) = (x.ne()[0], x.nb()[1]);
+    let mut out: Option<Tensor<'a>> = None;
+    let mut col = 0;
+    for &p in pieces {
+        let part = ctx.view_2d(x, [k, p], nb1, col as usize * nb1);
+        let r = crate::model::dense_mv::mul_mat_wide_chain(ctx, w, part);
+        out = Some(match out {
+            Some(o) => ctx.concat(o, r, 1),
+            None => r,
+        });
+        col += p;
     }
-    let chunks = (n + CHUNK - 1) / CHUNK;
+    out.expect("at least one piece")
+}
+
+/// [`Route::Chunks`]: `chunks` matmuls of [`CHUNK`] columns of `x` padded with zero columns,
+/// the padding's results dropped (F32 `[m, n]`, contiguous).
+pub(crate) fn chunked<'a>(
+    ctx: &'a crate::ggml::Context,
+    w: Tensor<'a>,
+    x: Tensor<'a>,
+    chunks: i64,
+) -> Tensor<'a> {
+    let [k, n, _, _] = x.ne();
+    let m = w.ne()[1];
     let x = if x.is_contiguous() { x } else { ctx.cont(x) };
     let xp = ctx.pad(x, [0, (chunks * CHUNK - n) as i32, 0, 0]);
     let row = xp.nb()[1];
@@ -123,5 +194,5 @@ pub(crate) fn mul_mat<'a>(
         });
     }
     let out = out.expect("at least one chunk");
-    Some(ctx.cont(ctx.view_2d(out, [m, n], out.nb()[1], 0)))
+    ctx.cont(ctx.view_2d(out, [m, n], out.nb()[1], 0))
 }

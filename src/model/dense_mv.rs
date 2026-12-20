@@ -345,8 +345,14 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
 /// (`[k, n]`, values contiguous, columns 8-byte aligned) of [`MAX_TOKENS`] + 1 to
 /// [`WIDE_CHAIN_MAX_TOKENS`] tokens.
 pub fn fits_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    fits_wide_chain_cols(w, x) && (MAX_TOKENS + 1..=WIDE_CHAIN_MAX_TOKENS).contains(&x.ne()[1])
+}
+
+/// [`fits_wide_chain`] at any token count: whether `x`'s pieces of [`MAX_TOKENS`] + 1 to
+/// [`WIDE_CHAIN_MAX_TOKENS`] columns would fit (#1394: wider verify steps run as such pieces).
+pub fn fits_wide_chain_cols(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     let [k, m, w2, w3] = w.ne();
-    let [xk, n, x2, x3] = x.ne();
+    let [xk, _, x2, x3] = x.ne();
     let (wnb, xnb) = (w.nb(), x.nb());
     w.ty() == types::BF16
         && x.ty() == types::F32
@@ -363,7 +369,17 @@ pub fn fits_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && wnb[1..].iter().all(|b| b % 4 == 0)
         && xnb[0] == 4
         && xnb[1] % 8 == 0
-        && (MAX_TOKENS + 1..=WIDE_CHAIN_MAX_TOKENS).contains(&n)
+}
+
+/// The order a wide chain of `[k, m]` weights sums `n` tokens in: one chain over `k` in a wide
+/// verify step's graph ([`crate::model::core::verify_inv`], #1394: the same sums whatever the
+/// step's size, so a row's bits do not depend on how many sequences verify beside it), else
+/// cuBLAS's order on a GB10 where [`wide_chain_order`] knows it, else one chain.
+pub fn chain_order(k: i64, m: i64, n: i64) -> WideOrder {
+    if crate::model::core::verify_inv::active() {
+        return WideOrder::default();
+    }
+    wide_chain_order(k, m, n).unwrap_or_default()
 }
 
 /// Whether `w @ x` takes a wide chain ([`mul_mat_wide_chain`]): [`fits_wide_chain`], the op on
@@ -442,11 +458,10 @@ pub struct WideOrder {
     pub kred: i32,
 }
 
-/// `w @ x` (F32 `[m, n]`) as a wide chain ([`fits_wide_chain`]), in cuBLAS's order on a GB10
-/// where [`wide_chain_order`] knows it, else one chain over `k`.
+/// `w @ x` (F32 `[m, n]`) as a wide chain ([`fits_wide_chain`]) in [`chain_order`].
 pub fn mul_mat_wide_chain<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
     let [k, m, _, _] = w.ne();
-    let o = wide_chain_order(k, m, x.ne()[1]).unwrap_or_default();
+    let o = chain_order(k, m, x.ne()[1]);
     mul_mat_wide_chain_order(ctx, w, x, o)
 }
 
@@ -470,7 +485,7 @@ pub fn mul_mat_wide_chain_order<'a>(
 pub fn takes_wide_chains(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
     let order = |w: Tensor<'_>| {
         let [k, m, _, _] = w.ne();
-        wide_chain_order(k, m, x.ne()[1]).unwrap_or_default()
+        chain_order(k, m, x.ne()[1])
     };
     (1..=MAX_WEIGHTS).contains(&ws.len())
         && ws.iter().all(|&w| takes_wide_chain(w, x))
@@ -497,7 +512,7 @@ pub fn mul_mat_wide_chains<'a>(
     let n = x.ne()[1];
     let order = |w: Tensor<'_>| {
         let [k, m, _, _] = w.ne();
-        wide_chain_order(k, m, n).unwrap_or_default()
+        chain_order(k, m, n)
     };
     let o = order(ws[0]);
     for &w in ws {
