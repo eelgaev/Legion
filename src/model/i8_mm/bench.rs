@@ -8,8 +8,8 @@
 //! tree's binary on the GPU box).
 
 use super::{
-    FEW_MAX_N, FEW_OFF, FEW_ROWS, GEMV_MAX_N, Gemm, force_few, force_gemm, force_gemv_rows,
-    mul_mat, mul_mat_xq, quantize,
+    FEW_MAX_N, FEW_OFF, FEW_ROWS, GEMV_MAX_N, GEMV_SX, Gemm, force_few, force_gemm,
+    force_gemv_rows, mul_mat, mul_mat_xq, quantize,
 };
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, types};
 
@@ -227,7 +227,15 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
 }
 
 /// The GEMV's rows a warp [`gemv`] times, in order; the first is the reference for the bits.
-pub const GEMV_VARIANTS: [(&str, u8); 3] = [("rows1", 1), ("rows2", 2), ("rows4", 4)];
+pub const GEMV_VARIANTS: [(&str, u8); 7] = [
+    ("rows1", 1),
+    ("rows2", 2),
+    ("rows4", 4),
+    ("sx1", GEMV_SX | 1),
+    ("sx2", GEMV_SX | 2),
+    ("sx4", GEMV_SX | 4),
+    ("pick", 0),
+];
 
 /// The F32 GEMV of 1-8 tokens (decode and verify steps, #1394) at one, two and four rows a warp
 /// ([`force_gemv_rows`]), over the shapes and token counts of `cfg` (tokens past

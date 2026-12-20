@@ -29,6 +29,40 @@ pub struct Snapshot {
     /// (empty otherwise). The other ranks' GPUs are in `gpus`, with their `rank`.
     #[serde(default)]
     pub ranks: Vec<RankSnap>,
+    /// The engine's sequence slots (#1406): `--max-seqs` per engine, in `group` then `slot`
+    /// order; empty from a server without them (then `requests` is all there is).
+    #[serde(default)]
+    pub slots: Vec<SlotSnap>,
+}
+
+/// One sequence slot: what holds it and its tokens.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SlotSnap {
+    /// The engine it belongs to: the replica under `--tp-replicas`, else 0.
+    pub group: u32,
+    /// Its number within the group, 0 to `--max-seqs` - 1.
+    pub slot: u32,
+    /// `prefill`, `decode` (running), `warm` (finished, its cache kept for the next prompt
+    /// sharing its tokens) or `free`.
+    pub state: String,
+    /// The request's number (the `requests` rows' `id`); a warm slot's is its last request's.
+    /// `null` when free (or for a request the server did not number).
+    pub request: Option<u64>,
+    /// Tokens whose K/V the slot holds (of `header.ctx_size`).
+    pub context_tokens: u32,
+    /// The prompt's tokens and the tokens generated (a warm slot's last request's); `null`
+    /// when free.
+    pub prompt_tokens: Option<u32>,
+    pub generated: Option<u32>,
+    /// A running slot's request: its decode rate, time to first token and age, from its
+    /// `requests` row (`null` before its first token, or when not running).
+    pub tok_s: Option<f64>,
+    pub ttft_ms: Option<u64>,
+    /// Running: the request's age; warm: the time since it finished; `null` when free.
+    pub age_ms: Option<u64>,
+    /// The sliding-window ring and the KV-cache slot it holds, for models with them.
+    pub ring: Option<u32>,
+    pub kv_slot: Option<u32>,
 }
 
 /// One rank of tensor parallelism over machines.
@@ -96,6 +130,10 @@ pub struct EngineSnap {
     pub ngram_cache_hits: u64,
     #[serde(default)]
     pub ngram_hot_rows: u64,
+    /// Finished sequences kept warm for prefix caching (their slot, KV and ring stay; #1406);
+    /// `null` from an engine without a slots view.
+    #[serde(default)]
+    pub warm: Option<u32>,
     pub spec: SpecSnap,
     /// Model bytes by kind of step (required traffic, not measured).
     pub prefill: PhaseBytes,

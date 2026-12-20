@@ -292,8 +292,22 @@ pub fn bf16_nvfp4_scale2(bf16: &[u8]) -> f32 {
 /// get the E4M3 scale `amax16 / 6 / scale2` and the E2M1 codes of `x / (scale · scale2)`, both
 /// rounded to nearest even and saturated. Dequantized, an element is `e2m1 · e4m3 · scale2`.
 pub fn quantize_bf16_nvfp4(bf16: &[u8], rows: usize, k: usize, scale2: f32) -> Vec<u8> {
-    use crate::model::nvfp4_a4::{e2m1, e4m3, e4m3_value};
     assert_eq!(k % BLOCK, 0, "NVFP4 rows hold whole 64-element blocks");
+    let (weight, scale) = quantize_bf16_modelopt(bf16, rows, k, scale2);
+    repack_nvfp4(&weight, &scale, rows, k)
+}
+
+/// [`quantize_bf16_nvfp4`] in ModelOpt's checkpoint layout: the `weight` (U8 `[rows, k/2]`,
+/// element `2i` in the low nibble) and `weight_scale` (E4M3 `[rows, k/16]`) bytes an NVFP4
+/// safetensors checkpoint stores, with `scale2` as its `weight_scale_2`.
+pub fn quantize_bf16_modelopt(
+    bf16: &[u8],
+    rows: usize,
+    k: usize,
+    scale2: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    use crate::model::nvfp4_a4::{e2m1, e4m3, e4m3_value};
+    assert_eq!(k % SUB, 0, "NVFP4 rows hold whole 16-element sub-blocks");
     assert_eq!(bf16.len(), rows * k * 2);
     let n = rows * k;
     // ModelOpt's layout first: two codes a byte (element 2i low), one E4M3 per 16 elements.
@@ -311,7 +325,7 @@ pub fn quantize_bf16_nvfp4(bf16: &[u8], rows: usize, k: usize, scale2: f32) -> V
             weight[s * SUB / 2 + j] = e2m1(pair[0] / d) | e2m1(pair[1] / d) << 4;
         }
     }
-    repack_nvfp4(&weight, &scale, rows, k)
+    (weight, scale)
 }
 
 /// Threads one quantized stack uses at load (the loader converts a few tensors at once).

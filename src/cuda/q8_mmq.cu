@@ -48,6 +48,7 @@ struct legion_q8_mmq {
     uint32_t bpt_l;
     uint32_t ntx_mp;     // and of the column tiles
     uint32_t ntx_l;
+    int32_t group;       // `mm_group`: column tiles per group
 };
 
 // The fast kernels' launch (sm80/q8_mmq_fast.cuh): ggml's grid and tiles, ggml's bits.
@@ -382,6 +383,60 @@ __global__ void mm(const legion_q8_mmq p) {
     }
 }
 
+// A grid of a CTA per tile (no split tiles), wide prompt steps (#1375): the tiles ggml's
+// mul_mat_q runs, each whole (ggml's mul_mat_q_process_tile over all K blocks, so ggml's bits),
+// in another order. ggml's CTA t takes tile (t / ntx, t % ntx): consecutive CTAs walk the
+// column tiles of one weight row tile, so every row tile reads the whole quantized input, which
+// past the L2 (a 6,198-token step of a 4096-value input: 28 MB) comes from DRAM again for each
+// row tile. Here the column tiles go in groups of p.group: a group's CTAs walk its column tiles
+// row tile by row tile (the same order inside the group), so a group's input stays in L2 while
+// the weight streams through once per group.
+template <int J, bool fallback>
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(TYPE, J, fallback, PREC), ggml_cuda_mmq_get_occupancy(TYPE, J, fallback, PREC))
+__global__ void mm_group(const legion_q8_mmq p) {
+    if (ggml_cuda_mmq_get_config(TYPE, J, fallback, PREC).type == GGML_TYPE_COUNT) {
+        NO_DEVICE_CODE;
+        return;
+    }
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(TYPE, J, fallback, PREC);
+    constexpr int nwarps    = nthreads / warp_size;
+    constexpr int qk        = ggml_cuda_type_traits<TYPE>::qk;
+    constexpr int I         = ggml_cuda_mmq_get_I(TYPE, J, fallback, PREC);
+    constexpr int sz        = sizeof(block_q8_1_mmq) / sizeof(int);
+
+    extern __shared__ int ids_dst_shared[];
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
+        const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
+        if (j0 + nwarps*warp_size > J && j >= J) {
+            break;
+        }
+        ids_dst_shared[j] = j;
+    }
+    __syncthreads();
+
+    const int bpt = p.k / qk;
+    const int ntx = (p.n + J - 1) / J;
+    const int nty = (p.rows + I - 1) / I;
+    const int per = p.group * nty;               // tiles of a whole group
+    const int g   = blockIdx.x / per;
+    const int r   = blockIdx.x - g * per;
+    const int gw  = min(p.group, ntx - g * p.group); // the last group's column tiles
+    const int it  = r / gw;
+    const int jt  = g * p.group + (r - it * gw);
+
+    const int * y = (const int *) p.yq;
+    const int offset_y   = jt*J*sz;
+    const int offset_dst = jt*J*p.rows + it*I;
+    const int tile_x_max_i = p.rows - it*I - 1;
+    const int tile_y_max_j = p.n    - jt*J - 1;
+    const int offset_x = it*I*p.w_ld;
+    mul_mat_q_process_tile<TYPE, J, fallback, false, PREC>
+        (p.w, offset_x, y + offset_y, ids_dst_shared, p.dst + offset_dst, p.part, nullptr,
+         p.w_ld, p.n, p.rows, tile_x_max_i, tile_y_max_j, 0, bpt);
+}
+
 // The fixup of split tiles as a launch of its own after `mm<J, fallback, true, false>` or
 // `fast` without the count (#858): ggml's mul_mat_q_stream_k_fixup (mmq.cuh, MIT) for a dense
 // matmul. Grid (CTAs of the matmul, 128 / 32), 32 x 4 threads: the CTA b holding a tile's end
@@ -533,13 +588,16 @@ __global__ void __launch_bounds__(128) split_fixup(const legion_q8_mmq p) {
     reinterpret_cast<const void *>(&split_fixup<128>)
 
 // ... then the 21 split-tile kernels without the count (43-63: ggml's mul_mat_q, the pieces
-// left for `split_fixup`), then `split_fixup<J>` for J = 8, 16, ..., 128 (64 + J / 8 - 1).
-extern "C" const void * const legion_q8_mmq_kernels[80] = {
+// left for `split_fixup`), then `split_fixup<J>` for J = 8, 16, ..., 128 (64 + J / 8 - 1), then
+// `mm_group<128, false>` and `mm_group<128, true>` (80, 81: prompt steps take 128 columns).
+extern "C" const void * const legion_q8_mmq_kernels[82] = {
     reinterpret_cast<const void *>(&quantize),
     LEGION_Q8_MMQ_KERNELS(true, true),
     LEGION_Q8_MMQ_KERNELS(false, true),
     LEGION_Q8_MMQ_KERNELS(true, false),
     LEGION_Q8_FIXUP_KERNELS,
+    reinterpret_cast<const void *>(&mm_group<128, false>),
+    reinterpret_cast<const void *>(&mm_group<128, true>),
 };
 
 // The fast path (#858): `fquant`, then `fast<J, 8>` for J = 8, 16, ..., 128 (index J / 8, all

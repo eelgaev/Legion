@@ -89,10 +89,25 @@ unsafe extern "C" fn compute(
     let orig: GraphCompute = unsafe {
         std::mem::transmute::<usize, GraphCompute>(*CUDA_COMPUTE.get().expect("meta_ext: unset"))
     };
+    use crate::model::core::q8_group::meta as group;
     // SAFETY: ggml passes a live backend and graph; node indices in range.
     unsafe {
         let n = ffi::ggml_graph_n_nodes(g);
-        let first = (0..n).find(|&i| op_of(ffi::ggml_graph_node(g, i)).is_some());
+        let grouping = group::enabled();
+        if grouping {
+            // `group::run_at` reads the current device's compute capability.
+            cuda::legion_cuda_set_device(backend);
+        }
+        // Node `i` starts an external op (`Some(0)`) or a run of `len` matvecs of one input
+        // that one launch computes (`Some(len)`, #1359).
+        let unit = |i: i32| -> Option<i32> {
+            if op_of(ffi::ggml_graph_node(g, i)).is_some() {
+                return Some(0);
+            }
+            let len = if grouping { group::run_at(g, i, n) } else { 0 };
+            (len > 0).then_some(len)
+        };
+        let first = (0..n).find(|&i| unit(i).is_some());
         let Some(first) = first else {
             return orig(backend, g);
         };
@@ -100,23 +115,47 @@ unsafe extern "C" fn compute(
         let stream = cuda::legion_cuda_stream(backend);
         let _scope = cuda::BackendScope::enter(backend, g);
         let segment = |i0: i32, i1: i32| -> ffi::ggml_status {
-            if i0 >= i1 {
+            // Nodes ggml-cuda computes nothing for (views, reshapes; e.g. the views of an
+            // external op's output before a matvec run) need no graph launch of their own.
+            if (i0..i1).all(|i| no_op(ffi::ggml_graph_node(g, i))) {
                 return ffi::ggml_status_GGML_STATUS_SUCCESS;
             }
             let mut v = super::graph_uid::View::of(g, i0, i1);
             orig(backend, v.raw())
         };
         let mut start = 0;
-        for i in first..n {
-            let node = ffi::ggml_graph_node(g, i);
-            let Some(op) = op_of(node) else {
+        let mut i = first;
+        while i < n {
+            let Some(len) = unit(i) else {
+                i += 1;
                 continue;
             };
             let s = segment(start, i);
             if s != ffi::ggml_status_GGML_STATUS_SUCCESS {
                 return s;
             }
+            if len > 0 {
+                match group::run(g, i, len, stream) {
+                    Ok(true) => {
+                        start = i + len;
+                        i += len;
+                    }
+                    // No slot for this stream: ggml runs the nodes.
+                    Ok(false) => {
+                        start = i;
+                        i += len;
+                    }
+                    Err(e) => {
+                        tracing::error!("matvec run on a meta device: {e}");
+                        return ffi::ggml_status_GGML_STATUS_FAILED;
+                    }
+                }
+                continue;
+            }
+            let node = ffi::ggml_graph_node(g, i);
+            let op = op_of(node).expect("an external op");
             start = i + 1;
+            i += 1;
             if (*node).flags & ffi::ggml_tensor_flag_GGML_TENSOR_FLAG_COMPUTE as i32 == 0 {
                 continue;
             }
@@ -130,6 +169,28 @@ unsafe extern "C" fn compute(
             }
         }
         segment(start, n)
+    }
+}
+
+/// Whether ggml-cuda computes nothing for `node` (as its graph compute skips it): no compute
+/// flag, no elements, or a view, reshape, permute, transpose or leaf-like `NONE`.
+///
+/// # Safety
+/// `node` is a live tensor.
+#[cfg(feature = "cuda")]
+unsafe fn no_op(node: *const ffi::ggml_tensor) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        (*node).flags & ffi::ggml_tensor_flag_GGML_TENSOR_FLAG_COMPUTE as i32 == 0
+            || ffi::ggml_is_empty(node)
+            || matches!(
+                (*node).op,
+                ffi::ggml_op_GGML_OP_NONE
+                    | ffi::ggml_op_GGML_OP_VIEW
+                    | ffi::ggml_op_GGML_OP_RESHAPE
+                    | ffi::ggml_op_GGML_OP_PERMUTE
+                    | ffi::ggml_op_GGML_OP_TRANSPOSE
+            )
     }
 }
 

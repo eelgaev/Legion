@@ -14,14 +14,17 @@
 //! whose cuBLAS kernel can sum in another order) stays on cuBLAS and its logits are copied in
 //! after them: the same logits, no concats.
 //!
-//! On by default where it gives cuBLAS's bits (a GB10 and the listed shapes and call sizes);
-//! `legion serve --no-router-tf32` keeps ggml's matmuls. `--legion-router` (other bits) wins
+//! On by default where it gives cuBLAS's bits (a GB10 and the listed shapes and call sizes) and
+//! the linked cuBLAS still has them: the load runs the op and cuBLAS once on the model's first
+//! router at one listed call size ([`check_cublas`]) and keeps cuBLAS for the run if a single
+//! logit differs (a cuBLAS that picks another kernel). `legion serve --no-router-tf32` keeps
+//! ggml's matmuls. `--legion-router` (other bits) wins
 //! over it. The CPU implementation is a reference: TF32 products of the widened BF16 weights
 //! and the rounded activations summed in F32 in order (slices aside).
 
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
-use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::ggml::{ComputeAllocator, Context, ExternalOp, Tensor, ffi, types};
 
 pub mod bench;
 #[cfg(test)]
@@ -67,6 +70,16 @@ const MODE_ALL: u8 = 1;
 const MODE_OFF: u8 = 2;
 
 static MODE: AtomicU8 = AtomicU8::new(MODE_BITWISE);
+
+/// [`CHECK`]: the live check against cuBLAS ([`check_cublas`]) has not run.
+const CHECK_NONE: u8 = 0;
+/// [`CHECK`]: every logit of the check had cuBLAS's bits.
+const CHECK_PASSED: u8 = 1;
+/// [`CHECK`]: some differed, or the check could not run: cuBLAS for the run.
+const CHECK_FAILED: u8 = 2;
+
+/// The live check's outcome; [`MODE_BITWISE`] takes routers only after it passed.
+static CHECK: AtomicU8 = AtomicU8::new(CHECK_NONE);
 
 /// The rounding graphs built from now on take ([`ROUND`] unless a tool set another).
 static ROUNDING: AtomicI32 = AtomicI32::new(ROUND);
@@ -179,10 +192,26 @@ pub fn device_supported() -> bool {
     false
 }
 
+/// Whether the op takes a router in `mode` ([`MODE`]) with the live check at `check`
+/// ([`CHECK`]) on a GPU of compute capability `cc` (asked only by default): every router for
+/// the tools ([`force`]), by default a GB10 ([`BITWISE_CC`]) once the check passed.
+pub(crate) fn mode_takes(mode: u8, check: u8, cc: impl FnOnce() -> Option<i32>) -> bool {
+    match mode {
+        MODE_ALL => true,
+        MODE_BITWISE => check == CHECK_PASSED && cc() == Some(BITWISE_CC),
+        _ => false,
+    }
+}
+
 /// Whether the router's BF16 copy `w` can take the op: switched on, a CUDA build, the copy in
 /// one GPU's memory, [`fits_weight`], a GPU that runs it, and by default a GB10
-/// ([`BITWISE_CC`]).
+/// ([`BITWISE_CC`]) whose cuBLAS passed the live check ([`check_cublas`]).
 pub fn takes_weight(w: Tensor<'_>) -> bool {
+    takes_weight_at(w, CHECK.load(Ordering::Relaxed))
+}
+
+/// [`takes_weight`] with the live check at `check`.
+fn takes_weight_at(w: Tensor<'_>, check: u8) -> bool {
     let mode = MODE.load(Ordering::Relaxed);
     mode != MODE_OFF
         && cfg!(feature = "cuda")
@@ -190,10 +219,145 @@ pub fn takes_weight(w: Tensor<'_>) -> bool {
         && !w.is_meta()
         && fits_weight(w)
         && device_supported()
-        && (mode == MODE_ALL
-            || w.cuda_device().is_some_and(|dev| {
-                crate::hw::per_device::compute_capability(dev) == Some(BITWISE_CC)
-            }))
+        && mode_takes(mode, check, || {
+            w.cuda_device()
+                .and_then(crate::hw::per_device::compute_capability)
+        })
+}
+
+/// The call size (tokens) and `k` slices at which the live check runs the `[k, m]` router: the
+/// grid cell (`cell` tokens, 0: none) where [`BITWISE`] lists it, else the shape's first listed
+/// call size; `None`: the shape is not listed.
+pub(crate) fn check_call(k: i64, m: i64, cell: usize) -> Option<(i64, i32)> {
+    let cell = cell as i64;
+    if let Some(kslice) = (cell > 0).then(|| bitwise(k, m, cell)).flatten() {
+        return Some((cell, kslice));
+    }
+    BITWISE
+        .iter()
+        .find(|&&(bk, bm, ..)| bk == k && bm == m)
+        .map(|&(_, _, lo, _, kslice)| (lo, kslice))
+}
+
+/// The logits of `op` whose bits differ from cuBLAS's `reference` (all of them when the counts
+/// differ): the live check passes at 0.
+pub(crate) fn differing(reference: &[f32], op: &[f32]) -> usize {
+    if reference.len() != op.len() {
+        return reference.len().max(op.len());
+    }
+    reference
+        .iter()
+        .zip(op)
+        .filter(|(r, o)| r.to_bits() != o.to_bits())
+        .count()
+}
+
+/// The live check's outcome ([`CHECK`]) from its result: passed only if it ran and no logit
+/// differed.
+pub(crate) fn check_outcome<E>(differ: &Result<usize, E>) -> u8 {
+    match differ {
+        Ok(0) => CHECK_PASSED,
+        _ => CHECK_FAILED,
+    }
+}
+
+/// The call size and `k` slices at which [`check_cublas`] would check the router's BF16 copy
+/// `w`: the op in its default mode, not checked yet, `w` taken once it passes and a listed
+/// shape ([`check_call`] on the grid); `None`: no check for `w`.
+pub fn wants_check(w: Tensor<'_>) -> Option<(i64, i32)> {
+    if MODE.load(Ordering::Relaxed) != MODE_BITWISE
+        || CHECK.load(Ordering::Relaxed) != CHECK_NONE
+        || !takes_weight_at(w, CHECK_PASSED)
+    {
+        return None;
+    }
+    check_call(w.ne()[0], w.ne()[1], super::router_cells::cell())
+}
+
+/// Distinct tokens in the live check's activations ([`check_input`]), repeated over the call.
+const CHECK_TOKENS: usize = 256;
+
+/// Hidden-state-like activations of the live check, `n` tokens of `k` values: deterministic
+/// values in [-1, 1) with a few large ones per token, [`CHECK_TOKENS`] distinct tokens repeated
+/// (a cheap 32 MB at 4,096 tokens; every tile and `k` slice still sums in its order).
+fn check_input(k: usize, n: usize) -> Vec<f32> {
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let base: Vec<f32> = (0..k * CHECK_TOKENS.min(n))
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+            if i % 509 == 7 { v * 300.0 } else { v }
+        })
+        .collect();
+    base.iter().copied().cycle().take(k * n).collect()
+}
+
+/// The one-time live check of the linked cuBLAS (#1402): [`BITWISE`] was measured against one
+/// cuBLAS, and another can pick another kernel. Runs the op on the router's BF16 copy `w` and
+/// `mm` (the F32 router's matmul, cuBLAS) on the same activations at one listed call size
+/// ([`wants_check`]; Qwen4-35B-A3B: 4,096 tokens, ~32 MB) in `ctx` on `w`'s GPU (its backend
+/// among `gpus`, named `CUDA<n>`, else a new one), and compares every logit's bits. The op stays on only if none differs; otherwise (or if the check cannot
+/// run) one line says so and the routers keep cuBLAS for the run. Does nothing where
+/// [`wants_check`] is `None`. Returns whether the op is on by default after it.
+pub fn check_cublas<'a, E: std::fmt::Display>(
+    ctx: &'a Context,
+    gpus: &mut [crate::ggml::Backend],
+    w: Tensor<'a>,
+    mm: impl FnOnce(Tensor<'a>) -> Result<Tensor<'a>, E>,
+) -> bool {
+    let Some((n, kslice)) = wants_check(w) else {
+        return CHECK.load(Ordering::Relaxed) == CHECK_PASSED;
+    };
+    let [k, m] = [w.ne()[0], w.ne()[1]];
+    let start = std::time::Instant::now();
+    let differ = (|| -> Result<usize, String> {
+        let dev = w
+            .cuda_device()
+            .ok_or("the router copy is on no CUDA device")?;
+        let name = format!("CUDA{dev}");
+        let mut own = None;
+        let gpu = match gpus.iter_mut().find(|b| b.name() == name) {
+            Some(b) => b,
+            None => {
+                own.insert(crate::ggml::backend_by_name(&name).map_err(|e| format!("{name}: {e}"))?)
+            }
+        };
+        let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+        let reference = mm(x).map_err(|e| e.to_string())?;
+        let params = [ROUNDING.load(Ordering::Relaxed), kslice];
+        let op = ctx.external_with(&ROUTER_TF32, types::F32, [m, n, 1, 1], &[w, x], &params);
+        let outs = [reference, op].map(|t| t.as_output());
+        let mut graph = ctx.new_graph(64);
+        for t in outs {
+            graph.expand(t);
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .map_err(|e| e.to_string())?;
+        x.set_f32(&check_input(k as usize, n as usize));
+        gpu.compute(&graph).map_err(|e| e.to_string())?;
+        Ok(differing(&outs[0].to_f32(), &outs[1].to_f32()))
+    })();
+    let outcome = check_outcome(&differ);
+    CHECK.store(outcome, Ordering::Relaxed);
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    match differ {
+        Ok(0) => tracing::info!(
+            "router_tf32: cuBLAS's bits in all {} logits of a {n}-token check ({ms:.0} ms): on",
+            m * n
+        ),
+        Ok(d) => tracing::warn!(
+            "router_tf32: {d} of {} logits differ from this cuBLAS's in a {n}-token check: the \
+             routers keep cuBLAS's matmuls",
+            m * n
+        ),
+        Err(e) => tracing::warn!(
+            "router_tf32: the {n}-token check against cuBLAS failed ({e}): the routers keep \
+             cuBLAS's matmuls"
+        ),
+    }
+    outcome == CHECK_PASSED
 }
 
 /// The router logits (F32 `[m, n]`) of a step's activations `x` (`[k, n]`) with the bits of

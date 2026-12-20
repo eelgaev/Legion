@@ -86,6 +86,7 @@ pub mod types {
     pub const IQ2_S: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ2_S;
     pub const IQ2_XS: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ2_XS;
     pub const IQ1_M: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ1_M;
+    pub const IQ1_S: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_IQ1_S;
     pub const Q2_0: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q2_0;
     // Project Maya's GLM-5.3-Flash formats (#559).
     pub const Q2_K: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q2_K;

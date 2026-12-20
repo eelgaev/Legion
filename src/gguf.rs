@@ -12,12 +12,14 @@ use std::ptr::NonNull;
 use crate::ggml::{self, ffi};
 
 mod companion;
+mod engram_ple;
 mod split;
 mod synth;
 mod unmerge;
 
 pub use companion::companion_path;
 
+pub use engram_ple::TABLE as PLE_TABLE;
 pub use synth::{Compute, FileRange, Nvfp4Source, Nvfp4Stack, Recipe};
 
 #[derive(Debug, thiserror::Error)]
@@ -271,7 +273,7 @@ impl GgufFile {
             crate::model_file::Format::Safetensors => crate::hf::open(path, hf),
             crate::model_file::Format::Basalt => crate::basalt::open(path),
             crate::model_file::Format::Gguf => {
-                unmerge::apply(companion::attach(split::open(path)?)?)
+                engram_ple::apply(unmerge::apply(companion::attach(split::open(path)?)?)?)
             }
         }
     }

@@ -165,14 +165,17 @@ fn forcing_a_family_and_the_defaults() {
     force_family(Some(Family::Tiles));
     assert_eq!(family(false, 4), Family::Tiles);
     force_family(None);
-    // The defaults: the hybrid at 4 CTAs an SM for the SwiGLU, the warp kernel at 8 CTAs for
-    // the down projection, one pair a pass at 2 tokens.
+    // The defaults: the ring for both ops; where it does not fit, the hybrid at 4 CTAs an SM
+    // for the SwiGLU, the warp kernel at 8 CTAs for the down projection, one pair a pass at 2
+    // tokens.
+    assert_eq!(default_family(true, 3), Family::Ring(DEFAULT_RING));
+    assert_eq!(default_family(false, 8), Family::Ring(DEFAULT_RING));
     assert_eq!(
-        default_family(true, 3),
+        warp_family(true, 3),
         Family::Hybrid(Hybrid { umax: 4, occ: 4 })
     );
-    assert_eq!(default_family(false, 2), Family::Warp(w(1, false, false)));
-    assert_eq!(default_family(false, 3), Family::Warp(w(2, false, false)));
+    assert_eq!(warp_family(false, 2), Family::Warp(w(1, false, false)));
+    assert_eq!(warp_family(false, 3), Family::Warp(w(2, false, false)));
     for n in 2..=8 {
         assert_eq!(family(true, n), default_family(true, n), "{n} tokens");
         assert_eq!(family(false, n), default_family(false, n), "{n} tokens");
@@ -281,6 +284,81 @@ fn one_token_kernels_follow_the_hybrids_in_the_table() {
     assert_eq!(o(2, true).launched(8), o(2, true));
     assert_eq!(o(2, true).launched(10), o(2, false));
     assert_eq!(o(2, false).launched(8), o(2, false));
+}
+
+#[test]
+fn ring_kernels_follow_the_one_token_kernels_in_the_table() {
+    let first = 1 + 12 * TILES.len() + 32 + 18 + 30;
+    let mut seen = Vec::new();
+    for glu in [false, true] {
+        for half in [false, true] {
+            for ctas in RING_CTAS {
+                seen.push(Ring { slot_kib: 16, ctas }.kernel(glu, half));
+            }
+        }
+    }
+    assert_eq!(seen, (first..first + 12).collect::<Vec<_>>());
+    assert_eq!(
+        Ring {
+            slot_kib: 16,
+            ctas: 1
+        }
+        .name(),
+        "r 16k o1"
+    );
+}
+
+#[test]
+fn ring_shapes_fit_the_shared_memory_and_divide_the_rows() {
+    let r = |slot_kib, ctas| Ring { slot_kib, ctas };
+    // Qwen4-35B-A3B's gate and up (2048 wide, 512 rows, 32 blocks: 1152 B a row) on the SwiGLU
+    // op and its down (512 wide, 2048 rows, 8 blocks: half warps).
+    let s = r(16, 1).shape(2, 2048, 512).unwrap();
+    assert_eq!((s.rows, s.half), (4, false));
+    assert_eq!(s.slots, 92 * 1024 / (2 * 4 * 1152));
+    assert_eq!(s.smem, s.slots * 2 * 4 * 1152);
+    assert_eq!(r(32, 1).shape(2, 2048, 512).unwrap().rows, 8);
+    let d = r(16, 1).shape(1, 512, 2048).unwrap();
+    assert_eq!((d.rows, d.half), (32, true));
+    // At most RING_SLOTS slots, at least two, and 2 CTAs an SM in 44 KiB each.
+    let small = r(8, 1).shape(1, 512, 2048).unwrap();
+    assert_eq!((small.rows, small.slots), (16, RING_SLOTS));
+    let two = r(32, 2).shape(2, 2048, 512).unwrap();
+    assert!(two.smem <= 44 * 1024 && two.slots >= 2);
+    for ring in rings() {
+        for (mats, k, rows) in [
+            (2, 2048, 512),
+            (1, 512, 2048),
+            (2, 2560, 640),
+            (1, 640, 2560),
+        ] {
+            let s = ring.shape(mats, k, rows).unwrap();
+            assert!(rows % s.rows == 0 && s.rows >= 4 && s.rows.is_power_of_two());
+            // Every copy whole 16-byte units, every slot 16-byte aligned.
+            assert_eq!(s.rows * k / 64 * 36 % 16, 0);
+            assert!(s.slots >= 2 && s.slots <= RING_SLOTS);
+            assert!(s.smem <= ring_budget(ring.ctas));
+            assert_eq!(s.half, k / 64 <= 8);
+        }
+    }
+    // Rows longer than RING_MAX_BLOCKS blocks, or row counts not a multiple of 4: no shape.
+    assert_eq!(r(16, 1).shape(1, 64 * 65, 512), None);
+    assert_eq!(r(16, 1).shape(1, 2048, 30), None);
+}
+
+#[test]
+fn forcing_a_ring_round_trips() {
+    for ring in rings().into_iter().chain([Ring {
+        slot_kib: 24,
+        ctas: 2,
+    }]) {
+        // encode / decode directly: forcing_a_family_and_the_defaults owns the forced globals
+        // (tests run in parallel).
+        assert_eq!(
+            decode(encode(Some(Family::Ring(ring)))),
+            Some(Family::Ring(ring))
+        );
+    }
 }
 
 #[test]
