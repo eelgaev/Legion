@@ -4,7 +4,8 @@
 
 `--model` is the downloaded snapshot of `RadixArk/Qwen4-35B-A3B-NVFP4` (routed experts NVFP4, the per-layer n-gram
 table FP8, the rest BF16, an MTP head with BF16 experts), read as shipped. The n-gram table is read from the file, not
-copied to the GPU.
+copied to the GPU. Use the current snapshot (2026-12-07 or later, with Qwen's MTP update): one downloaded before then
+carries the first MTP head, and the MTP rows below are much slower with it.
 
 ## Legion, no drafting
 
@@ -29,10 +30,12 @@ output as with `--no-mmproj` (the same 8K-prompt reply).
 
 ## Legion, MTP
 
-The same command plus the checkpoint's own MTP head:
+The same command plus the checkpoint's own MTP head and four drafting flags (the README row; the flags are opt-in,
+see below):
 
 ```sh
-  --spec mtp
+  --spec mtp \
+  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on
 ```
 
 The draft depth follows the measured step times (up to 8 drafts on a GB10). Adding `--deterministic --spec-k 3`
@@ -48,15 +51,52 @@ names), and the drafts' probabilities are over the list's tokens, so the drafted
 reply checked. Adding `--spec-draft-vocab 32768` or `65536` (the list plus the vocabulary's first tokens) measured
 the same.
 
+The MTP head: Qwen updated it on 2026-12-07 (RadixArk synced it the same day); the first head's drafts fall off
+after the third, the updated one keeps going. Current snapshots carry it; re-download if yours predates it. An older
+snapshot can also take the updated head from another file with `--spec-draft` (a current RadixArk or Qwen
+snapshot, the head-only `eelgaev/Qwen4-35B-A3B-MTP-1207`, or a Basalt pack). With it, the four flags of the
+command above pay:
+
+One Spark, 2026-12-19, 1 user unless noted (tok/s, median of 1-3 servers):
+
+| | count / json | lru / ipv4 | cache / story | 3 chats | 4 / 16 users |
+|--|--|--|--|--|--|
+| first head | 93.5 / 74.7 | 71.2 / 76.2 | 59.0 / 55.1 | 66.5 / 71.4 / 67.9 | 149.2 / 319.2 |
+| first head + the four flags | 94.7 / 80.4 | 78.9 / 88.9 | 65.8 / 56.5 | 64.7 / 76.0 / 67.5 | 148.9 / 316.4 |
+| 12-07 head | 125.7 / 111.9 | 91.3 / 100.8 | 65.9 / 51.6 | 68.5 / 92.2 / 80.5 | 148.6 / 325.9 |
+| **12-07 head + the four flags** | **207.2 / 122.6** | **97.3 / 124.5** | 72.8 / 56.4 | 72.8 / 119.0 / 83.7 | 155.8 / 320.4 |
+
+Prefill is the same (8K: 4,592 / 4,596 tok/s). Every token is still verified by the model: at a fixed width
+(`--spec-fixed --spec-k 3 --spec-p-min 0`) the text is the same with either head (9 replies checked).
+
+A smaller copy of the head-only one: `legion st mtp-nvfp4 Qwen4-35B-A3B-MTP-1207 OUT_DIR` writes it with only the
+routed experts in NVFP4, as this checkpoint keeps its own layers' (everything else stays BF16), 0.56 GB instead of
+1.72; with `--spec-draft OUT_DIR` the load reports 22.71 GiB of weights instead of 23.79. One Spark, 2026-12-19, this
+checkpoint at its first revision, two servers each, `--spec mtp` with the four flags above:
+
+| `--spec-draft` | count / json | lru / ipv4 | cache / story | 3 chats | 4 users | 16 users |
+|--|--|--|--|--|--:|--:|
+| the BF16 head | 200.4 / 114.1 | 101.5 / 116.1 | 71.1 / 51.7 | 71.3 / 102.7 / 79.3 | 142.8 | 304.1 |
+| its NVFP4 copy | 198.9 / 111.8 | 94.3 / 111.2 | 68.7 / 52.2 | 69.6 / 107.3 / 81.2 | 139.6 | 313.4 |
+
+At the fixed width the text is the same with either (all 9 replies checked) and the speed too (within 2%).
+
 ## Legion, DFlash 2
 
 The first command plus RadixArk's DFlash 2 drafter, `RadixArk/Qwen4-35B-A3B-Dflash2` (the downloaded snapshot, BF16
-safetensors as shipped):
+safetensors as shipped), quantized to Q8_0 at load, drafting over the MTP draft list:
 
 ```sh
   --spec dflash \
-  --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2
+  --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --spec-draft-weights q8_0 \
+  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-block-window on
 ```
+
+One Spark, 2026-12-19, the client of the measurements below: with `--spec-draft-weights q8_0` alone, 60.9 / 113.8 /
+85.1 tok/s on the 3 chats, 143.2 at 4 users and 297.0 at 16 (2 servers); with the vocabulary flags too, 67.2 / 116.1 /
+84.8, 143.7 and 301.1 (3 servers), and counting goes 186 -> 208 tok/s. The Q8_0 drafter is what the Basalt pack
+ships (the same tensors); against the BF16 drafter as stored it is 2-4% faster (2026-12-19, same text).
 
 ## Legion, fast (opt-in, output-moving)
 
@@ -251,6 +291,56 @@ meanwhile (the same bits; 8K 5,590 -> 5,715 in one session, 32K and 123K within 
 4,096 + 4,096 + 61, 8K 5,928 (6,241 for a second 8K prompt, Basalt's 6,608 is one request of its own fixture), 32K and
 123K unchanged; it changes the last 61 tokens' bits, so the 8K long answer's text differs.
 
+### Prefill against Basalt
+
+The fastest prompt command on the pack (every flag after `--prefix-cache-states 0` is opt-in; `--nvfp4-a4
+experts`, `--nvfp4-expert-rows-bf16`, `--hc-bf16`, `--qsa-attn-half union`, `--prompt-fold-min 1`,
+`--qsa-scores-f16` and `--legion-router` move the output, while `--nvfp4-a4-expert-stationary`,
+`--nvfp4-a4-gateup-stationary` and `--ngram-ram all` keep the bits of the flags before them):
+
+```sh
+legion serve \
+  --model Qwen4-35B-A3B-NVFP4.basalt \
+  --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 131072 \
+  --prefix-cache-states 0 \
+  --nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary \
+  --hc-bf16 \
+  --qsa-attn-half union \
+  --prompt-fold-min 1 \
+  --ngram-ram all \
+  --qsa-scores-f16 \
+  --legion-router
+```
+
+On top of the prefill flags: `--qsa-attn-half union` keeps the sparse attention's softmax weights in F16 and has
+each block of 8 neighbouring tokens read the union of their selected keys once (Basalt's union_attn idea),
+`--prompt-fold-min 1` is the fold above, `--ngram-ram all` keeps the n-gram table in RAM (10.7 GiB, as Basalt's
+`--ple-io ram`; it only pays when the pack sits on slow storage), `--qsa-scores-f16` takes the indexer's pool scores
+as one F16 tensor-core product each (Basalt takes its block scores in BF16; the scores kernel 1.6x faster at 32K,
+123K prefill 0.6-0.8 s shorter) and `--legion-router` runs the MoE router as one fixed-order kernel instead of
+cuBLAS TF32.
+
+One Spark (GB10), the pack read over NFS, 2026-12-18, Basalt v0.7.3 `serve --kv int8 --max-context 131072 --ple-io
+ram --vision dynamic --max-running 16 --spec 0` on the same pack, the same client, a server each, three sessions
+(prefill tok/s, one request each, after a 2K warm-up):
+
+| session | engine | 8K | 32K | 123K |
+|--|--|--:|--:|--:|
+| 1 | Basalt 0.7.3 | 7,113 | 7,266 | 6,768 |
+| 1 | Legion, the command above | **7,344** | **7,323** | **6,953** |
+| 2 | Basalt 0.7.3 | 7,091 | 7,247 | 6,786 |
+| 2 | Legion, the command above | **7,306** | **7,327** | **6,956** |
+| 3 | Basalt 0.7.3 | 6,999 | 7,249 | 6,742 |
+| 3 | Legion, the command above | **7,278** | **7,350** | **6,961** |
+
+With the command above: 3 chats 60.0-60.5 tok/s (Basalt 56.7-56.8), 4 users 142-143 (Basalt 103-104). Against the
+docs command (exact): first-token top-1 87.5%, mean KL 0.13; decode positions 100% / 0.021; tasks 89%
+vs 91% (100 questions). Without `--legion-router` the 32K row is a tie with Basalt (7,245-7,280 vs 7,225-7,284).
+
 Against the safetensors checkpoint (#413's binary; 23 prompts, the first token's top 20 log-probabilities, then 64
 greedy tokens):
 first-token top-1 agreement 83% (mean KL 0.17 nats), decode positions 96.6% (mean KL 0.03); both tokenizers give the
@@ -293,6 +383,23 @@ requests: temperature 0, thinking off (`chat_template_kwargs {"enable_thinking":
   first token, after a 2K warm-up request.
 - **Long context:** text from four public-domain novels with a passphrase inserted at 40-60% depth and a question
   about it at the end, 256 tokens out; prefill as above, decode the 255 tokens after the first.
+
+Rerun 2026-12-19 (the README rows): the current RadixArk snapshot (2026-12-07, Qwen's updated MTP head) on the test
+box's own disk, Legion main `3a589340` (three servers of each command, the median per cell) and vLLM 0.35.0rc1 (two
+servers each, the same snapshot; its 123K cell is the second 123K request, since the first pays Triton/CuTeDSL
+compiles). Structured / code / prose are two 256-token prompts each (count / json, lru / ipv4, cache / story).
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | count / json | lru / ipv4 | cache / story |
+|--|--|--:|--:|--:|--:|--:|--|--|--|
+| no drafting | 38.9 / 39.0 / 39.2 | 113.6 | 273.4 | 4,651 | 5,049 | 4,749 | 38.8 / 38.6 | 38.7 / 38.6 | 38.7 / 39.0 |
+| MTP + the four flags | 72.7 / 108.5 / 80.9 | 154.1 | 320.0 | 4,627 | 5,008 | 4,741 | 206.2 / 122.2 | 106.0 / 118.2 | 69.6 / 56.0 |
+| DFlash 2 command | 67.2 / 116.1 / 84.8 | 143.7 | 301.1 | 4,630 | 4,990 | 4,746 | 208.4 / 126.8 | 102.8 / 124.2 | 67.4 / 50.7 |
+| vLLM, no drafting | 40.3 / 40.5 / 40.5 | 119.2 | 281.6 | 5,786 | 5,800 | 5,320 | 40.4 / 40.5 | 40.5 / 40.5 | 40.4 / 40.3 |
+| vLLM, MTP n=2 | 57.5 / 70.5 / 60.3 | 136.0 | 319.9 | 5,740 | 5,654 | 5,078 | 77.3 / 70.7 | 68.3 / 73.8 | 55.0 / 49.3 |
+
+Mean accepted length (prompt classes / chats / 4 users / 16 users): MTP 3.6-3.7 / 3.2-3.4 / 1.9-2.0 / 1.9, DFlash 2
+3.5 / 3.1-3.3 / 2.0 / 1.9, vLLM MTP 2.0-3.0. vLLM's prefill is 19-36% above its 2026-12-06 cells at 8K and 32K (same
+version, a different session).
 
 Rerun 2026-12-15 on main `1e65d154` (the README rows, after the GDN conv fold, the hc down pipeline and the
 16-user decode changes): three servers of each Legion command, the median per cell, each with `--ngram-ram all`
@@ -370,6 +477,10 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--spec` (`mtp`): Speculative decoding with the checkpoint's own multi-token-prediction head. The head's experts are BF16 in the file and are requantized to Q8_0 at load (54 MiB); drafts use a 4-bit copy of the output head. Every draft is verified by the full model.
 - `--spec` (`dflash`, DFlash 2 command): Speculative decoding with a block-diffusion drafter: one pass of a small model that reads the target's hidden states drafts up to 7 tokens, and one verify step checks them. Output-moving: the verify steps round differently from plain decode.
 - `--spec-draft` (`RadixArk/Qwen4-35B-A3B-Dflash2`): The drafter, RadixArk's DFlash 2 checkpoint for this model (5 layers, blocks of 8, Apache-2.0).
+- `--spec-draft-weights` (`q8_0`, DFlash 2 command): the drafter's BF16 matrices quantized to Q8_0 at load (half the bytes a draft pass reads). Drafts only, every token is still verified by the full model; at 4 and 16 users the drafts shape the verify batches, so the text can move.
+- `--spec-draft-vocab-list` (`builtin`), `--spec-draft-vocab-conv` (`on`): drafts are scored over a list of 24,000 tokens (Basalt's Qwen4 MTP draft vocabulary) plus the conversation's last 256 tokens, from a 4-bit copy of those output-head rows. A token outside them is never drafted; the text can move, as with any drafting change.
+- `--spec-pad-longest`, `--spec-chain-stop` (`on`, MTP command): a verify step pads its sequences only to its longest draft (a lone sequence drafts up to `--spec-k`), and a sequence's drafts stop where the chance of its chain being accepted through the next draft falls below what that draft costs (after Basalt's MTP drafter).
+- `--spec-block-window` (`on`, DFlash 2 command): while one sequence decodes, it drafts the whole block and the verify step takes the window with the most expected tokens per millisecond (Basalt's DFlash 2 window policy); several sequences keep the depth policy.
 
 ## Optional
 

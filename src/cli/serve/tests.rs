@@ -258,6 +258,20 @@ fn expert_cache_reserve_flag() {
 }
 
 #[test]
+fn expert_cache_refit_follows_the_servers_warmup() {
+    // No flag: `legion serve` refits (unless LEGION_DEBUG_REFIT=0, which tests do not set),
+    // the model flags alone (`legion run`, no startup warmup) and the default do not.
+    let argv = ["legion", "serve"];
+    match crate::cli::try_parse(argv).unwrap().command {
+        Command::Serve(args) => assert!(args.engine.residency().refit),
+        _ => unreachable!("the parser returned a command other than serve"),
+    }
+    assert!(!residency(&[]).refit);
+    assert!(!ResidencyConfig::default().refit);
+    assert!(crate::cli::try_parse(["legion", "serve", "--expert-cache-refit"]).is_err());
+}
+
+#[test]
 fn spec_flags() {
     assert!(!spec(&[]).unwrap().enabled());
     let c = spec(&["--spec", "ngram", "--spec-k", "6"]).unwrap();
@@ -695,6 +709,19 @@ fn deterministic_flag() {
     assert!(check(&["--deterministic", "--expert-mv-vram", "0"]).is_ok());
     let ok = serve_args(&["--deterministic", "--spec", "mtp", "--spec-fixed"]);
     assert!(ok.engine.spec().unwrap().fixed);
+}
+
+#[test]
+fn deterministic_drafts_the_whole_fixed_depth() {
+    // #1261: the MTP head's confidence floor is 0 under --deterministic, so the verify steps'
+    // drafts do not follow the draft head; 0.5 without it; a given --spec-p-min wins.
+    let p_min = |argv: &[&str]| serve_args(argv).engine.spec().unwrap().p_min;
+    assert_eq!(p_min(&["--spec", "mtp"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-fixed"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--deterministic"]), 0.0);
+    let given = ["--spec", "mtp", "--deterministic", "--spec-p-min", "0.3"];
+    assert_eq!(p_min(&given), 0.3);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-p-min", "0.6"]), 0.6);
 }
 
 #[test]
@@ -1144,4 +1171,18 @@ fn paged_quant_prefill_flag() {
         !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
             .paged_quant_prefill
     );
+}
+
+#[test]
+fn admin_keys_are_repeatable_and_empty_ones_dropped() {
+    // #1406: --admin-key is its own list, apart from --api-key.
+    let c = serve_args(&["--admin-key", "a1", "--admin-key", "a2", "--api-key", "k"])
+        .server
+        .config()
+        .unwrap();
+    assert_eq!(c.admin_keys, ["a1", "a2"]);
+    assert_eq!(c.api_keys, ["k"]);
+    // An empty key (an empty LEGION_ADMIN_KEY) sets none.
+    let c = serve_args(&["--admin-key", ""]).server.config().unwrap();
+    assert!(c.admin_keys.is_empty());
 }

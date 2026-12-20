@@ -354,6 +354,9 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// qwen4exp's prompt indexer scores as one F16 tensor-core product each
+    /// ([`crate::model::qwen4::qsa_attn::set_scores_f16`]).
+    pub qsa_scores_f16: Option<bool>,
     /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
     /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
     pub qsa_attn_pass: Option<i32>,
@@ -443,6 +446,9 @@ pub struct Switches {
     /// How the op adds up split tiles' pieces, all with MMQ's bits
     /// ([`crate::model::q8_mmq::set_q8_mmq_fixup`]).
     pub q8_mmq_fixup: Option<crate::model::q8_mmq::Fixup>,
+    /// Wide Q8_0 prompt matmuls' tiles in column groups, MMQ's bits
+    /// ([`crate::model::q8_mmq::set_q8_mmq_wide`]).
+    pub q8_mmq_wide: Option<bool>,
     /// Prompt matmuls on Turing GPUs without tensor cores on Legion's dp4a op with MMQ's bits
     /// ([`crate::model::tu_mmq::set_tu_mmq`]).
     pub tu_mmq: Option<bool>,
@@ -553,6 +559,11 @@ pub struct Switches {
     /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
     /// `--meta-norm-add` / `--no-meta-norm-add`).
     pub meta_norm_add: Option<bool>,
+    /// Q4_0 matvecs of one input as one launch on a meta device
+    /// ([`crate::model::core::q8_group::meta::set_meta_group_mv`]; on for Gemma 4 when not
+    /// given, [`crate::model::core::q8_group::meta::default_on`], `--meta-group-mv` /
+    /// `--no-meta-group-mv`).
+    pub meta_group_mv: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -683,7 +694,7 @@ fn apply_stage_graphs(on: bool) {
 }
 
 impl Switches {
-    /// Sets the process-wide state for what is `Some`.
+    /// Sets the process-wide state for what is `Some` (`qsa_scores_f16`: off for `None` too).
     pub fn apply(&self) {
         use crate::model::core::{self, expert_mv};
         use crate::model::qwen4::{self, qsa_attn};
@@ -767,6 +778,10 @@ impl Switches {
         set(
             self.meta_norm_add,
             crate::model::gemma4::meta_ops::set_meta_norm_add,
+        );
+        set(
+            self.meta_group_mv,
+            crate::model::core::q8_group::meta::set_meta_group_mv,
         );
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
@@ -945,6 +960,9 @@ impl Switches {
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
+        // Off unless this load asks for it: a load that failed after setting it must not leave
+        // F16 scores on for the next one.
+        qsa_attn::set_scores_f16(self.qsa_scores_f16 == Some(true));
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
         if let Some(h) = self.qsa_attn_half {
             qsa_attn::set_attn_half(h);
@@ -988,6 +1006,7 @@ impl Switches {
         if let Some(f) = self.q8_mmq_fixup {
             crate::model::q8_mmq::set_q8_mmq_fixup(f);
         }
+        set(self.q8_mmq_wide, crate::model::q8_mmq::set_q8_mmq_wide);
         set(self.tu_mmq, crate::model::tu_mmq::set_tu_mmq);
         set(self.q40_mm, crate::model::q40_mm::set_q40_mm);
         set(self.hc_up_mix, qwen4::set_up_mix);

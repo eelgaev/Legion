@@ -42,7 +42,8 @@ end up running the code: the sm70 kernels also run on newer GPUs when the dispat
 
 The other files have no architecture-specific code (`fused.cu`, `dflash_draft.cu`, `expert_mv/` (split by weight type into its own translation units, #955),
 `dequant.cu`, `shim.cu`, `gdn_scan.cu`) or one family only (`nvfp4_mm/` (split into the GEMM,
-mv and grouped-mv parts by tile width, #955), `gdn_mma.cu`, sm_80+), and stay whole. `gdn_mma.cu` is Legion's port of ggml-cuda's chunked gated delta rule
+mv and grouped-mv parts by tile width, #955; on compute capability 7.x `dispatch.cu` hands every
+launch to `sm70.cu`'s WMMA and SIMT kernels instead, #1405), `gdn_mma.cu`, sm_80+), and stay whole. `gdn_mma.cu` is Legion's port of ggml-cuda's chunked gated delta rule
 (`--gdn-mma`), kernels only and without any ggml-cuda header: `src/model/core/gdn_mma.rs`
 picks the schedule, gives the kernels their shared memory and launches them from the
 `legion_gdn_mma_kernels` table. `gdn_scan.cu` is plain SIMT code that the Rust side picks on 7.x GPUs only (ggml's bits

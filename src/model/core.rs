@@ -35,6 +35,7 @@ pub(crate) mod gdn_mma;
 pub(crate) mod gdn_scan;
 pub(crate) mod graph_size;
 pub(crate) mod grid_y;
+pub(crate) mod kernel_preload;
 #[cfg(feature = "cuda")]
 pub use gdn::bench as gdn_bench;
 pub use gdn::set_gdn;
@@ -51,6 +52,7 @@ pub use paged::d512_bench as paged_d512_bench;
 pub use paged::grid_bench as paged_grid_bench;
 pub use paged::qm_bench as paged_qm_bench;
 pub use paged::wmma_bench as paged_split_bench;
+pub(crate) mod scratch_mem;
 pub(crate) mod shape_diff;
 pub(crate) mod shared_q8;
 pub use shared_q8::set_shared_q8;
@@ -2966,6 +2968,35 @@ impl Model {
             }
         }
         q8_group::takes(&ws, x).then(|| q8_group::mul_mat(ctx, &ws, x))
+    }
+
+    /// Layer `il`'s Q4_0 projections `names` of `x` (2 to [`q8_group::MAX_WEIGHTS`] plain
+    /// weights: no scale, no FP8 activation scale) in one [`q8_group`] op where it takes them
+    /// ([`q8_group::PART_Q40`], [`q8_group::takes_q40`]; #1359): steps of 1-8 tokens on a V100,
+    /// where [`Self::lmm`] runs each on ggml's quantize + mmvq pair, whose bits each result has.
+    /// `None`: run [`Self::lmm`] for each.
+    pub(crate) fn lmm_q40<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: &[&str],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        if !q8_group::part(self.hp.arch.name(), q8_group::PART_Q40) {
+            return None;
+        }
+        let mut ws = Vec::with_capacity(names.len());
+        for name in names {
+            let full = format!("blk.{il}.{name}");
+            let base = full.strip_suffix(".weight").unwrap_or(&full);
+            if linear::scale_name(&full).is_some_and(|s| self.w(&s).is_ok())
+                || self.w(&format!("{base}.input_scale")).is_ok()
+            {
+                return None;
+            }
+            ws.push(self.w(&full).ok()?);
+        }
+        q8_group::takes_q40(&ws, x).then(|| q8_group::mul_mat(ctx, &ws, x))
     }
 
     /// [`Self::lmm_dense`] for 2-3 int8-row weights (a Basalt pack's, [`crate::model::i8_mm`])
