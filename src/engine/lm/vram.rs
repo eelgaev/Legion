@@ -49,6 +49,14 @@ pub(super) fn refit_budget(free: usize, keep: usize) -> u64 {
     free.saturating_sub(keep) as u64
 }
 
+/// The refit's room for the MTP head's pass buffers on the last GPU beyond what the stage's
+/// load-time compute room already holds: the warmup's passes grew them to `warm` bytes, and
+/// the load counted `load` of them (the full batch's measured draft and take-in passes with
+/// `--spec-gate-cost-model off`, else 0). The same buffers either way, so the larger stays.
+pub(super) fn refit_mtp_extra(load: usize, warm: usize) -> usize {
+    warm.saturating_sub(load)
+}
+
 /// Whether the refit builds the cache again: some GPU's measured budget
 /// (`estimate`, per stage, `None` on the CPU) moves by [`REFIT_MIN`] or more from the load's
 /// (`load`), and the cache does not already hold every expert (`all`) when it would only grow.

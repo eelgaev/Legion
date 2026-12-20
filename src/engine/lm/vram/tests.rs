@@ -191,6 +191,17 @@ fn refit_budget_is_the_free_vram_beside_the_step_buffers() {
 }
 
 #[test]
+fn refit_counts_the_mtp_buffers_once() {
+    // `--spec-gate-cost-model off`: the load counted the full batch's passes; the warmup's
+    // smaller ones need nothing more, bigger ones only the difference.
+    assert_eq!(refit_mtp_extra(300 * MIB, 200 * MIB), 0);
+    assert_eq!(refit_mtp_extra(300 * MIB, 300 * MIB), 0);
+    assert_eq!(refit_mtp_extra(300 * MIB, 350 * MIB), 50 * MIB);
+    // Gated drafts: the load counted none, the warmup's buffers are kept whole.
+    assert_eq!(refit_mtp_extra(0, 200 * MIB), 200 * MIB);
+}
+
+#[test]
 fn refit_only_when_a_budget_moves_enough() {
     let m = |x: u64| x << 20;
     let load = [m(9000), m(9500)];

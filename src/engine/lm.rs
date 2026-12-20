@@ -4307,6 +4307,9 @@ pub(super) struct Refit {
     headroom: usize,
     keep_vram_free: usize,
     compute: Vec<usize>,
+    /// The MTP head's full-batch draft and take-in buffers that [`Self::compute`]'s last stage
+    /// already holds (`--spec-gate-cost-model off`, else 0).
+    mtp_head: usize,
     /// Per stage: one prompt step's compute buffer that `--expert-cache-fill-prompt-room` gave
     /// the cache at load (0 where it did not): the refit keeps it free, so that a short
     /// prompt's steps (no lend) run in VRAM as beside the reserve.
@@ -4327,15 +4330,19 @@ impl Refit {
     /// Per stage: what stays free beside the cache for the step compute buffers, as at load
     /// (the measured buffers and their margin, or the fixed headroom), one prompt step's room
     /// ([`Self::prompt`]), the MTP head's pass buffers on the last stage as the warmup grew
-    /// them (`mtp`; the rebuild frees them), `--keep-vram-free` and [`vram::REFIT_KEEP`],
-    /// without the reserve.
+    /// them (`mtp`; the rebuild frees them) past what the load's room already held of them
+    /// ([`Self::mtp_head`]), `--keep-vram-free` and [`vram::REFIT_KEEP`], without the reserve.
     fn keep(&self, i: usize, d: crate::ggml::Device, mtp: usize) -> usize {
         let last = i + 1 == self.layout.stages.len();
         self.compute
             .get(i)
             .map_or(self.headroom, |&b| b + COMPUTE_MARGIN)
             + self.prompt.get(i).copied().unwrap_or(0)
-            + if last { mtp } else { 0 }
+            + if last {
+                vram::refit_mtp_extra(self.mtp_head, mtp)
+            } else {
+                0
+            }
             + reserve_on(d.kind(), self.keep_vram_free)
             + vram::REFIT_KEEP
     }
@@ -7458,6 +7465,7 @@ impl LmEngine {
                     headroom: cfg.compute_headroom,
                     keep_vram_free: cfg.keep_vram_free,
                     compute: cache_compute.clone(),
+                    mtp_head,
                     prompt,
                     step_budget,
                     long: long.clone(),
