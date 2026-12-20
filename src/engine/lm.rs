@@ -1783,6 +1783,10 @@ pub struct LmConfig {
     /// attention, so the host part crosses the link once per layer rather than once per tile
     /// of query rows (#1153; the same bits). 0: attention reads the slot in place.
     pub kv_slot_stage_rows: usize,
+    /// With [`Self::kv_slot_stage_rows`] (#1409, `--kv-slot-stage-full`): size the compute
+    /// buffers for a copy of the whole context, the VRAM KV blocks giving up the difference,
+    /// instead of copying only spans whose copy fits in the buffers sized without copies.
+    pub kv_slot_stage_full: bool,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -2359,6 +2363,7 @@ impl LmConfig {
             kv_stage_tokens: 16384,
             kv_slots: KvSlots::Auto,
             kv_slot_stage_rows: KV_SLOT_STAGE_ROWS,
+            kv_slot_stage_full: false,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -2933,12 +2938,13 @@ fn fit_tp_slots(
     let slot_blocks = (asked + spec_k).div_ceil(KV_BLOCK).next_multiple_of(ROUND);
     exec.set_kv_slot_blocks(slot_blocks);
     let (small, slope, last, slopes) = line(exec)?;
-    let compute = small + (slope * asked.saturating_sub(c0) as f64) as usize;
+    let mut compute = small + (slope * asked.saturating_sub(c0) as f64) as usize;
     // Prompt steps' copies of their spans (#1153): measured again with them, they are made
     // only up to the span whose buffers with them take no more than these buffers sized for
     // the asked context, so they never take room from the cache or the rings. Switched on
     // with the slots' VRAM part (`LmEngine::load`).
     let mut upto = 0;
+    let mut copies_grown = false;
     if cfg.kv_slot_stage_rows > 0 && c1 > c0 {
         exec.set_kv_slot_stage(cfg.kv_slot_stage_rows, 0, usize::MAX);
         let (_, _, with, with_slopes) = line(exec)?;
@@ -2948,6 +2954,20 @@ fn fit_tp_slots(
         let span =
             |i: usize| slot_stage_span((last[i], slopes[i]), (with[i], with_slopes[i]), c, asked);
         upto = (0..4).filter(|&i| with[i] > 0).map(span).min().unwrap_or(0);
+        if cfg.kv_slot_stage_full && upto < asked {
+            // #1409: a span past `upto` was read in place, its host part over the link once per
+            // tile of query rows (Gemma 4 31B, two V100s: no first token for a 260K prompt in
+            // 18 minutes). Opt-in: size the buffers for a copy of the whole context; the KV
+            // blocks in VRAM give up the difference (slower decode at mid-length contexts).
+            let at = |b: usize, s: f64| b as f64 + s * (asked as f64 - c.1 as f64);
+            let more = (0..4)
+                .filter(|&i| with[i] > 0)
+                .map(|i| at(with[i], with_slopes[i]) - at(last[i], slopes[i]))
+                .fold(0.0f64, f64::max);
+            compute += more.max(0.0) as usize;
+            upto = asked;
+            copies_grown = more > 0.0;
+        }
     }
     exec.set_kv_slot_stage(0, 0, upto);
     let per = exec.kv_block_bytes().max(1);
@@ -2966,6 +2986,12 @@ fn fit_tp_slots(
             })?;
         }
         device = room();
+    }
+    // The grown copies can leave this estimate (made beside the probe cache's buffers) no
+    // whole chunk; the load's measured lend (`lend_kv_slots_more`) then adds what the GPUs
+    // really have free past the buffers.
+    if copies_grown && !spilled && device < ROUND {
+        device = ROUND;
     }
     let fixed = (device / n_seqs / ROUND * ROUND).min(slot_blocks);
     // #1159: where the slots do not all fit, the VRAM is not split into a fixed share per slot

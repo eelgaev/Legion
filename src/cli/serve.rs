@@ -1704,6 +1704,15 @@ struct EngineArgs {
     /// part in place.
     #[arg(long, value_name = "N", default_value_t = legion::engine::lm::KV_SLOT_STAGE_ROWS)]
     kv_slot_stage_rows: usize,
+    /// Model engine, with --kv-slot-stage-rows (#1409, opt-in): size the compute buffers for a
+    /// copy of the whole --ctx-size span, so prompt steps past the default copy limit (the
+    /// longest span whose copy fits in the buffers sized without copies) copy too instead of
+    /// reading the host part in place once per tile of query rows. The VRAM KV blocks give up
+    /// the difference. Gemma 4 31B under --tp 2 on two V100s at 262144, 4 sequences: shared
+    /// VRAM KV 45,056 -> 16,384 tokens; 128K prefill 287 -> 461 tok/s, but decode at a 32K
+    /// context 104 -> 76 tok/s (more of it read over the link). Same output bits.
+    #[arg(long)]
+    kv_slot_stage_full: bool,
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
     /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
     #[arg(long, value_name = "N")]
@@ -2538,6 +2547,7 @@ pub async fn run(
                 kv_stage_tokens: e.kv_stage_tokens,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
+                kv_slot_stage_full: e.kv_slot_stage_full,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,
