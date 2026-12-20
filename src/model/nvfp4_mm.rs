@@ -307,18 +307,54 @@ pub fn dense_mv_max_n() -> i64 {
 /// Whether `w · x` can take these ops on `w`'s device: an NVFP4 weight (one matrix, or stacked
 /// experts) with `k` a multiple of 64, on the CPU or on a GPU with BF16 tensor cores (sm_80+).
 pub fn supports(w: Tensor<'_>) -> bool {
-    let [k, _, _, w3] = w.ne();
-    w.ty() == types::NVFP4
-        && k % 64 == 0
-        && w3 == 1
-        && w.nb()[1] as i64 == k / 64 * BLOCK_BYTES
-        && (w.is_host() || device_supported())
+    supports_layout(w) && (w.is_host() || device_supported())
 }
 
 /// Whether this process's GPU runs the kernels on device-resident weights (BF16 tensor cores,
 /// sm_80+; probed on the current device): [`supports`] is false for them elsewhere.
 pub fn device_supported() -> bool {
     crate::model::fp8::bf16_mma()
+}
+
+/// [`supports`], or a device-resident weight of that layout on a GPU of compute capability 7.x
+/// (V100, Turing; [`sm70_device`]), where every op of this module runs on the kernels of
+/// `src/cuda/nvfp4_mm/sm70.cu` (#1405): WMMA F16 tiles of exactly decoded weights at prompt
+/// steps, a warp per row in F32 at decode steps (other sums than the sm_80+ kernels', the
+/// same values up to F32 rounding). GLM-5.3-Flash's NVFP4 paths ask this one; the other models
+/// keep [`supports`], so nothing changes for them on any GPU.
+pub fn takes(w: Tensor<'_>) -> bool {
+    supports(w) || (sm70_device() && supports_layout(w))
+}
+
+/// The most tokens a step (grouped: per expert, the step's tokens) that takes sm70.cu's
+/// `nvfp4_mv70` instead of its WMMA GEMM (`SM70_MV_MAX` there; keep the two equal).
+pub const SM70_MV_MAX_TOKENS: i64 = 32;
+
+/// Whether a step of `n_step` tokens takes sm70.cu's mv kernel ([`SM70_MV_MAX_TOKENS`]) on a
+/// [`sm70_device`], where the host's sm_80 kernel pick does not apply.
+pub fn sm70_mv(n_step: i64) -> bool {
+    n_step <= SM70_MV_MAX_TOKENS
+}
+
+/// [`supports`]'s weight layout alone.
+fn supports_layout(w: Tensor<'_>) -> bool {
+    let [k, _, _, w3] = w.ne();
+    w.ty() == types::NVFP4 && k % 64 == 0 && w3 == 1 && w.nb()[1] as i64 == k / 64 * BLOCK_BYTES
+}
+
+/// Whether the current GPU is compute capability 7.x, where the CUDA launches of this module
+/// take the sm_70 kernels ([`takes`]).
+pub fn sm70_device() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        unsafe extern "C" {
+            fn legion_nvfp4_sm70_device() -> i32;
+        }
+        // SAFETY: a device attribute query.
+        unsafe { legion_nvfp4_sm70_device() != 0 }
+    }
+    #[cfg(not(feature = "cuda"))]
+    false
 }
 
 /// `x` (F32 or BF16) as contiguous BF16, the kernels' input (one cast shared by the matmuls of
@@ -411,7 +447,7 @@ pub fn mul_mat_act<'a>(
     act: Act,
 ) -> Tensor<'a> {
     assert!(
-        supports(w) && w.ne()[2] == 1,
+        takes(w) && w.ne()[2] == 1,
         "unsupported NVFP4 weight {:?}",
         w.ne()
     );
@@ -707,7 +743,7 @@ fn id_node<'a>(
     tile: i32,
     from: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
-    assert!(supports(w), "unsupported NVFP4 experts {:?}", w.ne());
+    assert!(takes(w), "unsupported NVFP4 experts {:?}", w.ne());
     let [k, m, n_expert, _] = w.ne();
     let [n_used, n_tok, _, _] = ids.ne();
     let [xk, n_x, xt, _] = x.ne();
@@ -820,7 +856,7 @@ fn glu<'a>(
     gelu: bool,
 ) -> Tensor<'a> {
     assert!(
-        supports(wg) && supports(wu) && wg.ne() == wu.ne() && wg.ne()[2] == 1,
+        takes(wg) && takes(wu) && wg.ne() == wu.ne() && wg.ne()[2] == 1,
         "unsupported NVFP4 gate / up {:?} {:?}",
         wg.ne(),
         wu.ne()
@@ -1084,7 +1120,7 @@ fn swiglu_id_full<'a>(
     rows: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     assert!(
-        supports(wg) && supports(wu) && wg.ne() == wu.ne() && wg.nb() == wu.nb(),
+        takes(wg) && takes(wu) && wg.ne() == wu.ne() && wg.nb() == wu.nb(),
         "unsupported NVFP4 gate / up experts {:?} {:?}",
         wg.ne(),
         wu.ne()
@@ -2761,6 +2797,7 @@ pub fn force_grouped_tiles(nt: Option<i32>, tiles: Option<i32>) {
 }
 
 pub mod bench;
+pub mod check;
 pub mod dense_bench;
 pub mod gemm_bench;
 

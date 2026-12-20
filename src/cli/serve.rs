@@ -350,6 +350,10 @@ pub(super) struct ModelArgs {
     pub expert_cache_gib: Option<f64>,
     /// VRAM in MiB per GPU that the expert cache leaves free beside the measured step compute
     /// buffers, for ggml's CUDA pools and cuBLAS workspaces; long prompts keep it free too.
+    /// With the automatic size on a layer split over discrete GPUs it only sizes the cache the
+    /// load builds: the startup warmup then also runs a long prompt and --max-seqs users (at
+    /// once and one by one), and the cache is built again at what each GPU's free VRAM leaves
+    /// beside the step buffers, one prompt step and 256 MiB.
     #[arg(long, value_name = "MIB", default_value_t = legion::residency::CACHE_RESERVE >> 20)]
     pub expert_cache_reserve_mib: u64,
     /// The expert cache also takes the VRAM kept free for prompt steps' compute buffers, on
@@ -630,7 +634,8 @@ pub(super) struct ModelArgs {
     /// m8n8k4 one-pass flash-attention kernel instead of the WMMA kernel (2.5-3x faster per
     /// layer on a V100). Greedy output differs from the default by rounding order (P rounded
     /// to F16 against the running max, one pass, 64-wide MMA chains against WMMA's 16-wide).
-    /// F16 caches only; other GPUs ignore it.
+    /// F16 caches, and q8_0 / q4_0 with --paged-quant-prefill (each chunk dequantized to F16 on
+    /// its way into shared memory, the cache read once per key tile); other GPUs ignore it.
     #[arg(long, env = "LEGION_PAGED_PREFILL_M884")]
     pub paged_prefill_m884: bool,
     /// On Turing GPUs without tensor cores (GTX 16xx, MX450, MX550): prompt attention through a
@@ -1224,6 +1229,8 @@ impl ModelArgs {
                 .map(|g| (g.max(0.0) * (1u64 << 30) as f64) as u64),
             cache_reserve: self.expert_cache_reserve_mib << 20,
             lend_reserve: None,
+            // Set by `legion serve`, whose startup warmup the refit follows (`EngineArgs`).
+            refit: false,
             fill_prompt_room: if self.no_expert_cache_fill_prompt_room {
                 Some(false)
             } else {
@@ -1471,6 +1478,19 @@ struct EngineArgs {
     /// as before; set, it can change where experts go.
     #[arg(long, value_name = "SIZE", value_parser = vram_size)]
     keep_vram_free: Option<usize>,
+    /// Model engine: after IDLE with no request running or queued (such as 30s, 2m or 500ms;
+    /// a plain number is seconds), give the compute working memory the steps keep back to the
+    /// GPU: the step graphs' compute buffers, which after a long prompt hold a GiB or more.
+    /// The KV cache, the weights and saved states stay. The next request takes it back (its
+    /// first steps build their graphs again, a little slower). If another program took that
+    /// memory meanwhile, a prompt step that no longer fits runs in smaller steps (halved down
+    /// to 256 tokens) instead of failing; only a 256-token step that does not fit fails, with
+    /// an error saying so. For GPUs shared with other programs (a game, a video encoder).
+    /// ggml's own CUDA memory pool and cuBLAS workspaces stay. Not with --tp-per-gpu,
+    /// --tp-rank or --node-rank (the other ranks would keep theirs). Off by default; set,
+    /// greedy text can differ after a release (the graphs are planned anew).
+    #[arg(long, value_name = "IDLE", value_parser = idle_duration)]
+    auto_recover_memory: Option<std::time::Duration>,
     /// Model engine: prompts read at once, each in a recurrent-state slot of its own above the
     /// --max-seqs decode slots (states sized for --max-seqs plus this). A burst of requests
     /// with short prompts starts decoding in fewer steps with more slots: at 4, sixteen
@@ -1817,6 +1837,9 @@ struct EngineArgs {
     /// the MTP head is a GGUF of its own; without it, `--spec mtp` on a Qwen3.8-Flash-Next
     /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped). A Basalt
     /// pack holds its own DFlash 2 drafter: with the pack as `--model`, `--spec dflash` reads it.
+    /// For `--spec mtp` on a Qwen4-35B-A3B model it may also be a safetensors checkpoint
+    /// directory (a head-only one too) or a Basalt pack: that MTP head drafts in place of the
+    /// model's own (e.g. Qwen's 2026-12-07 MTP update for a GGUF made before it).
     #[arg(long)]
     spec_draft: Option<PathBuf>,
     #[command(flatten)]
@@ -1826,8 +1849,11 @@ struct EngineArgs {
     /// Model engine, `--spec mtp`: stop a sequence's drafts at the first one the MTP head
     /// gives less than this probability. Without `--spec-fixed` it is a ceiling: the depth
     /// policy lowers it to what a draft pass costs against the time per token.
-    #[arg(long, default_value_t = 0.5)]
-    spec_p_min: f32,
+    /// Default 0.5; 0 with --deterministic, so every step verifies --spec-k drafts whatever
+    /// the head's probabilities are, and greedy text does not follow the draft head
+    /// (--spec-draft-vocab, --spec-draft-lm-head, a draft vocabulary list).
+    #[arg(long, value_name = "P")]
+    spec_p_min: Option<f32>,
     /// Model engine, `--spec mtp`: where the sequence's last N or more tokens occurred earlier
     /// in its context (a prompt it repeats or quotes, code it edits), draft the continuation of
     /// that occurrence instead of the MTP head's drafts, up to --spec-k deep and without head
@@ -1869,9 +1895,9 @@ struct EngineArgs {
     /// scores the list's tokens and the vocabulary's first N. Drafts only: every token is verified
     /// by the full model, but the drafts and their probabilities (over the list's tokens, which
     /// --spec-p-min and the depth policy see) change the draft depth and the verify steps'
-    /// width, so the text can differ, also with --deterministic (byte-identical only at a fixed
-    /// width: --spec-fixed --spec-p-min 0); a token outside the list is never drafted. One machine
-    /// only (not with --tp-rank or a model split over nodes).
+    /// width, so the text can differ (byte-identical only at a fixed width with --spec-p-min 0:
+    /// --deterministic, or --spec-fixed --spec-p-min 0); a token outside the list is never
+    /// drafted. One machine only (not with --tp-rank or a model split over nodes).
     /// With --spec dflash (a DFlash or DFlash 2 drafter that uses the target's output head, as
     /// the one in a Basalt pack of Qwen4-35B-A3B does): the drafter scores its block over the
     /// list's rows in the same way, as Basalt's DFlash 2 does with its pack's draft vocabulary.
@@ -1973,6 +1999,8 @@ impl EngineArgs {
     fn residency(&self) -> ResidencyConfig {
         ResidencyConfig {
             deterministic: self.deterministic,
+            // The expert cache's refit (#1194) follows the startup warmup.
+            refit: refit_enabled(),
             ..self.model.residency()
         }
     }
@@ -2050,6 +2078,7 @@ impl EngineArgs {
             pad_longest: self.adaptive_settings.spec_pad_longest,
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
+            block_window: self.adaptive_settings.spec_block_window,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,
@@ -2066,7 +2095,9 @@ impl EngineArgs {
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
-            p_min: self.spec_p_min,
+            // --deterministic (#1261): every draft of the fixed depth, so the verify steps'
+            // contents do not follow the draft head's probabilities.
+            p_min: (self.spec_p_min).unwrap_or(if self.deterministic { 0.0 } else { 0.5 }),
             mtp_ngram: self.spec_mtp_ngram,
             mtp_ngram_k: self.spec_mtp_ngram_k.map_or(0, usize::from),
             ..Default::default()
@@ -2091,6 +2122,19 @@ struct ServerArgs {
     /// the server stays open, as before.
     #[arg(long, env = "LEGION_API_KEY")]
     api_key: Vec<String>,
+    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream and
+    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI). May be given several
+    /// times; any key matches. An admin key also works wherever an --api-key does; an --api-key
+    /// gets 403 on the admin routes. Without an admin key the admin routes answer callers on
+    /// this machine only (not through a reverse proxy that sends Forwarded, X-Forwarded-For or
+    /// X-Real-IP). `serve --tui` needs none.
+    #[arg(
+        long,
+        env = "LEGION_ADMIN_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
+    admin_key: Vec<String>,
     /// Allow this origin in CORS responses, e.g. `http://localhost:3000` (repeatable); `*`
     /// allows any origin. Browser frontends on another origin need this. Without it the
     /// server sends no CORS headers at all.
@@ -2249,6 +2293,13 @@ impl ServerArgs {
             tls,
             default_max_tokens: self.default_max_tokens,
             api_keys: self.api_key.clone(),
+            // An empty LEGION_ADMIN_KEY sets no key (it would lock the admin routes for good).
+            admin_keys: self
+                .admin_key
+                .iter()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect(),
             cors_origins: self.cors.clone(),
             webui: !self.no_webui,
             max_request_mb: self.max_request_mb,
@@ -2493,6 +2544,7 @@ pub async fn run(
                 compute_headroom_given: matches!(e.compute_headroom, Some(HeadroomArg::Bytes(_))),
                 compute_headroom_auto: e.compute_headroom == Some(HeadroomArg::Auto),
                 keep_vram_free: e.keep_vram_free.unwrap_or(0),
+                auto_recover_memory: e.auto_recover_memory,
                 kv_memory: e.kv_memory,
                 kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,
@@ -2556,6 +2608,7 @@ pub async fn run(
                     && e.prompt_step_grid == 0,
                 // The loader sets it with the big steps' default.
                 prompt_first_cell: 0,
+                prompt_shared_cell: 0,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,
@@ -2701,8 +2754,29 @@ pub async fn run(
     } else {
         Ok(())
     };
+    // The expert cache's refit (#1194): the steps that allocate on first use run now, a long
+    // prompt (which lends the cache) and a full batch of users, so what they take is in use
+    // when the engine measures the free VRAM for the cache.
+    let refit = kind == EngineKind::Model && engine.refits_cache();
+    let refit = refit && warmed.is_ok();
+    if refit {
+        let min = if e.model.prefill_staging {
+            e.long_prompt_tokens
+        } else {
+            0
+        };
+        warmup::long(engine.as_ref(), min).await;
+        warmup::users(engine.as_ref(), e.max_seqs).await;
+        warmup::staggered(engine.as_ref(), e.max_seqs).await;
+        engine.refit_after_warmup();
+    }
     engine.set_warming(false);
     warmed?;
+    // The engine refits the cache when it sees the warmup over, before its next request: this
+    // one, so the first client does not wait for it.
+    if refit && let Err(e) = warmup::run(engine.as_ref(), 16).await {
+        tracing::warn!("expert cache refit: {e:#}");
+    }
     if interactive {
         if !reported {
             let model = engine
@@ -2779,6 +2853,13 @@ pub async fn run(
         d.stop();
     }
     served
+}
+
+/// The expert cache's refit after the startup warmup (#1194), on unless
+/// `LEGION_DEBUG_REFIT=0` (A/B runs: the cache stays as the load sized it from
+/// `--expert-cache-reserve-mib`, and the warmup runs no long prompt or users).
+fn refit_enabled() -> bool {
+    std::env::var_os("LEGION_DEBUG_REFIT").is_none_or(|v| v != "0")
 }
 
 /// `--tp-replicas`: loads `n` copies of the model, replica r on the --tp group from CUDA r×tp,
@@ -2977,6 +3058,38 @@ fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
     } else {
         vram_size(value).map(HeadroomArg::Bytes)
     }
+}
+
+/// `--auto-recover-memory`'s IDLE: a number (decimals allowed) with `ms`, `s`, `m` or `h`, or
+/// plain seconds: `30s`, `2m`, `500ms`, `1.5m`, `45`. More than zero, at most a day.
+fn idle_duration(value: &str) -> Result<std::time::Duration, String> {
+    let v = value.trim();
+    let split = v
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(v.len());
+    let (num, unit) = v.split_at(split);
+    let secs = match unit.trim().to_ascii_lowercase().as_str() {
+        "ms" => 1e-3,
+        "" | "s" => 1.0,
+        "m" | "min" => 60.0,
+        "h" => 3600.0,
+        _ => {
+            return Err(format!(
+                "unknown unit in {value:?}: give a time such as 500ms, 30s, 2m or 1h"
+            ));
+        }
+    };
+    let n: f64 = num
+        .parse()
+        .map_err(|_| format!("{value:?} is not a time such as 500ms, 30s, 2m or 1h"))?;
+    let total = n * secs;
+    if total.is_nan() || total <= 0.0 {
+        return Err(format!("{value:?}: give a time of more than zero"));
+    }
+    if total > 86_400.0 {
+        return Err(format!("{value:?} is more than a day"));
+    }
+    Ok(std::time::Duration::from_secs_f64(total))
 }
 
 /// The most `--compute-headroom` and `--keep-vram-free` take: 1 TiB, far past any GPU, so the

@@ -151,11 +151,15 @@ fn w4a4_ops_follow_the_small_step_mark() {
     assert!(!listed("tp_all_reduce", true) && !listed("tp_all_reduce", false));
 }
 
-/// The verify step's dense matmuls (`nvfp4_mvq`, `fp8_mm`) are captured in small steps only
-/// (#689), like the W4A4 ops, and are in none of the other lists.
+/// The verify step's dense matmuls (`nvfp4_mvq`, `fp8_mm`, #689; a Basalt pack's int8 ones,
+/// #1394) are captured in small steps only, like the W4A4 ops, and are in none of the other
+/// lists.
 #[test]
 fn verify_matmuls_follow_the_small_step_mark() {
-    assert_eq!(SMALL_MM, &["nvfp4_mvq", "fp8_mm"][..]);
+    assert_eq!(
+        SMALL_MM,
+        &["nvfp4_mvq", "fp8_mm", "i8_mm", "i8_quant", "i8_gate"][..]
+    );
     for name in SMALL_MM {
         assert!(
             !PURE.contains(name) && !SMALL.contains(name) && !COMMIT.contains(name),

@@ -194,8 +194,20 @@ impl std::fmt::Debug for SplitTier {
 }
 
 /// Views per cache a step may take of a tensor-parallel host tier's buffer (see
-/// `KvPool::split_tier`): a multiple of 16.
+/// `KvPool::split_tier`), or of a tensor-parallel pool's own buffer (its sliding-window rings,
+/// `KvPool::new_tiered`): a multiple of [`META_VIEWS_PER_TENSOR`].
 const SPLIT_TIER_VIEWS: usize = 256;
+
+/// The views of its tensors a meta buffer keeps room for between two graph rebuilds, per
+/// statically allocated tensor (`compute_headroom` in ggml-backend-meta.cpp's
+/// `ggml_backend_meta_buffer_type_alloc_buffer_n`): past them `ggml_new_object` aborts.
+const META_VIEWS_PER_TENSOR: usize = 16;
+
+/// Empty tensors to add to a meta buffer's `tensors` statically allocated tensors so that its
+/// view pool ([`META_VIEWS_PER_TENSOR`] per tensor) holds `views` views per one of them.
+pub(crate) fn view_room_pad(tensors: usize, views: usize) -> usize {
+    tensors * (views.div_ceil(META_VIEWS_PER_TENSOR).max(1) - 1)
+}
 
 /// Scratch rows of the indexer cache (see [`KvPool`]).
 pub const QSA_SCRATCH: usize = 256;
@@ -338,7 +350,18 @@ impl KvPool {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
         let tier = tier.filter(|t| host_blocks > 0 || t.alias.is_some());
-        let ctx = Context::new(4 * layers.len().max(1), 0);
+        // Tensor parallelism: room for the empty tensors that widen the buffer's view pool
+        // (below).
+        let meta = buft.is_meta();
+        let made = 4 * layers.len().max(1);
+        let ctx = Context::new(
+            if meta {
+                made + view_room_pad(made, SPLIT_TIER_VIEWS)
+            } else {
+                made
+            },
+            0,
+        );
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
@@ -438,6 +461,21 @@ impl KvPool {
                     .named("stage_k");
                 ctx.new_tensor(types.v.ggml(), &[widest, cells])
                     .named("stage_v");
+            }
+        }
+        // A meta buffer keeps the per-device copies of graphs' views of its tensors in a pool of
+        // 16 per tensor, cleared only when a graph rebuilds (see `Self::split_tier`). Every
+        // step's graph views each sliding-window ring's K and V (its writes at least), and
+        // `--meta-co-init` initializes a step's kept graphs together (up to
+        // `ggml::co_init::RECENT` of them and the verify graphs of each draft depth): 16 per
+        // tensor overflowed (Gemma 4 31B with --tp 2 and MTP, 100 ring tensors: an abort in
+        // `ggml_new_object` once enough step shapes were kept). Empty tensors after the caches
+        // raise it to [`SPLIT_TIER_VIEWS`] per tensor, as for the host tier's.
+        if meta {
+            let tensors = Self::count_tensors(&ctx);
+            for i in 0..view_room_pad(tensors, SPLIT_TIER_VIEWS) {
+                ctx.new_tensor(types::I8, &[0])
+                    .named(&format!("view_room_pool-{i}"));
             }
         }
         // Nothing to allocate (every cache tiered): 0 bytes, no buffer. With rings, a decode
@@ -1097,6 +1135,21 @@ impl KvPool {
             .unwrap_or_else(|| panic!("layer {il} has no KV cache"))
     }
 
+    /// How many tensors `ctx` holds.
+    fn count_tensors(ctx: &Context) -> usize {
+        use crate::ggml::ffi;
+        let mut n = 0;
+        // SAFETY: walks a live context's tensors.
+        unsafe {
+            let mut t = ffi::ggml_get_first_tensor(ctx.raw());
+            while !t.is_null() {
+                n += 1;
+                t = ffi::ggml_get_next_tensor(ctx.raw(), t);
+            }
+        }
+        n
+    }
+
     /// A tensor-parallel cache's tiered tensors, whole (`cells` rows), in the tier's meta
     /// buffer: each GPU's slice maps its own VRAM and host rows.
     ///
@@ -1109,7 +1162,7 @@ impl KvPool {
         caches: &[CacheTensor],
         cells: i64,
     ) -> Result<Context, GgmlError> {
-        let pad = caches.len() * (SPLIT_TIER_VIEWS / 16 - 1);
+        let pad = view_room_pad(caches.len(), SPLIT_TIER_VIEWS);
         let ctx = Context::new(caches.len().max(1) + pad, 0);
         for (name, ty, row, extra) in caches {
             ctx.new_tensor(*ty, &[*row, cells + extra]).named(name);
