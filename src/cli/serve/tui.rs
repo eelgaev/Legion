@@ -121,7 +121,12 @@ pub(super) fn start(state: &AppState) -> Option<Dashboard> {
             let result = term::run(&mut app, |app| {
                 if last.is_none_or(|t| t.elapsed() >= EVERY) {
                     last = Some(Instant::now());
-                    let snap = hub.snapshot(&engine.stats(), hub.attach(), Instant::now());
+                    let snap = hub.snapshot(
+                        &engine.stats(),
+                        &engine.slot_groups(),
+                        hub.attach(),
+                        Instant::now(),
+                    );
                     app.push_snapshot(snap);
                 }
                 let lines = logs::ring().since(seq, 5);

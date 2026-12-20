@@ -343,3 +343,32 @@ fn a_take_in_past_a_gap_or_before_the_waiting_positions_does_not_join() {
     // Position 9: before them.
     assert!(waiting().join(9, 1, &[0; 9], &[0.0; 2], 2).is_err());
 }
+
+/// Rank 1 with a `--spec-draft` head (#1394): the split comes from the model's tensors (both
+/// ranks have them), the fit from what rank 1 loads, a smaller named head here.
+#[test]
+fn a_named_head_fits_on_its_own_bytes() {
+    let model = vec![
+        tensor("blk.0.attn_q.weight", 100),
+        tensor("blk.1.attn_q.weight", 100),
+        tensor("blk.2.nextn.eh_proj.weight", 500),
+        tensor("output.weight", 10),
+    ];
+    let local = vec![
+        tensor("blk.0.attn_q.weight", 100),
+        tensor("blk.1.attn_q.weight", 100),
+        tensor("blk.2.nextn.eh_proj.weight", 50),
+        tensor("output.weight", 10),
+    ];
+    let split = auto_split(&model, 2, true, false);
+    assert_eq!(split, auto_split(&local, 2, true, false));
+    let (b, f, l) = byte_shares(&model, 2, true);
+    let (lb, lf, ll) = byte_shares(&local, 2, true);
+    assert_eq!(rank_need(&b, f, l, split, 1), 100 + 500 + 10);
+    assert_eq!(rank_need(&lb, lf, ll, split, 1), 100 + 50 + 10);
+    // Rank 0 holds no head: the same either way.
+    assert_eq!(
+        rank_need(&b, f, l, split, 0),
+        rank_need(&lb, lf, ll, split, 0)
+    );
+}

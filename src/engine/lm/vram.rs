@@ -32,6 +32,45 @@ pub(super) fn kv_fit(room: usize, per: usize, share: CacheShare) -> (usize, usiz
     (room / per, full)
 }
 
+/// The least a GPU's budget must move for the expert cache's refit (#1194) to build the cache again
+/// ([`refit_worth`]): about 40 slots of Qwen3.8-Flash-Next's, below the noise of what the
+/// warmup leaves allocated.
+pub(super) const REFIT_MIN: u64 = 64 << 20;
+
+/// What the refit keeps free on each GPU beside the step compute buffers: the
+/// steady-state free VRAM #1194 aims at (the driver's own room), and room for the pool growth
+/// and kernel scratch of step shapes the warmup did not run.
+pub(super) const REFIT_KEEP: usize = 256 << 20;
+
+/// The refit: the cache's budget on a GPU with `free` bytes free (the old cache's
+/// slots and the kept step graphs' buffers counted free), `keep` of them for the step compute
+/// buffers beside it. No reserve: what the warmup's steps allocated on first use is not free.
+pub(super) fn refit_budget(free: usize, keep: usize) -> u64 {
+    free.saturating_sub(keep) as u64
+}
+
+/// The refit's room for the MTP head's pass buffers on the last GPU beyond what the stage's
+/// load-time compute room already holds: the warmup's passes grew them to `warm` bytes, and
+/// the load counted `load` of them (the full batch's measured draft and take-in passes with
+/// `--spec-gate-cost-model off`, else 0). The same buffers either way, so the larger stays.
+pub(super) fn refit_mtp_extra(load: usize, warm: usize) -> usize {
+    warm.saturating_sub(load)
+}
+
+/// Whether the refit builds the cache again: some GPU's measured budget
+/// (`estimate`, per stage, `None` on the CPU) moves by [`REFIT_MIN`] or more from the load's
+/// (`load`), and the cache does not already hold every expert (`all`) when it would only grow.
+pub(super) fn refit_worth(load: &[u64], estimate: &[Option<u64>], all: bool) -> bool {
+    let mut shrink = false;
+    let mut grow = false;
+    for (&l, e) in load.iter().zip(estimate) {
+        let Some(e) = *e else { continue };
+        shrink |= e + REFIT_MIN <= l;
+        grow |= e >= l + REFIT_MIN;
+    }
+    shrink || (grow && !all)
+}
+
 /// The expert cache's bytes on `device`, `free` bytes free once the weights, the KV pool and
 /// the states are in, `keep` of them for the step compute buffers and the reserve beside them:
 /// `asked` (`--expert-cache-gib`, per GPU) or else all the rest. An asked size past the rest

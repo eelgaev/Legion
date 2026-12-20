@@ -438,3 +438,158 @@ fn cpu_swiglu_down_is_swiglu_then_the_down_matvec() {
     assert_eq!(a.len(), rows * n);
     assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()));
 }
+
+/// A Q4_0 matrix of `rows` rows of `k` values: random nibbles, scales in [0.002, 0.012).
+fn q4_0_matrix(k: usize, rows: usize, seed: u64) -> Vec<u8> {
+    let blocks = k * rows / 32;
+    let qs = noise(blocks * 16, seed);
+    let ds = noise(blocks, seed + 1);
+    let mut out = Vec::with_capacity(blocks * meta::Q4_0_BYTES);
+    for (b, d) in ds.iter().enumerate() {
+        // SAFETY: a plain conversion.
+        let h = unsafe { ffi::ggml_fp32_to_fp16(0.007 + 0.005 * d) };
+        out.extend_from_slice(&h.to_le_bytes());
+        for q in &qs[b * 16..(b + 1) * 16] {
+            out.push(((q + 1.0) * 128.0).min(255.0) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn fits_q4_0_weights_of_1_to_8_columns() {
+    // Gemma 4 31B's attention Q, K and V and FFN gate and up (#1359).
+    let ctx = Context::new(64, 0);
+    let q = ctx.new_tensor(types::Q4_0, &[5376, 8192]);
+    let k = ctx.new_tensor(types::Q4_0, &[5376, 4096]);
+    let col = |n: i64| ctx.new_tensor(types::F32, &[5376, n]);
+    for n in 1..=MAX_TOKENS {
+        assert!(fits_all_q40(&[q, k, k], col(n)), "{n} columns");
+    }
+    assert!(!fits_q40(q, col(9)));
+    assert!(!fits_all_q40(&[q], col(2)));
+    // The Q8_0 rules take neither, the Q4_0 ones no Q8_0 weight nor a mix.
+    assert!(!fits(q, col(2)));
+    let q8 = ctx.new_tensor(types::Q8_0, &[5376, 4096]);
+    assert!(!fits_q40(q8, col(2)));
+    assert!(!fits_all_q40(&[q, q8], col(2)));
+    // Odd rows from two columns, a mismatched k.
+    let odd = ctx.new_tensor(types::Q4_0, &[5376, 4095]);
+    assert!(fits_q40(odd, col(1)));
+    assert!(!fits_q40(odd, col(2)));
+    assert!(!fits_q40(
+        ctx.new_tensor(types::Q4_0, &[2560, 4096]),
+        col(2)
+    ));
+    // One column with a short row: ggml's small-K variant (Q4_0: under 64 blocks).
+    let short = ctx.new_tensor(types::Q4_0, &[1024, 256]);
+    assert!(!fits_q40(short, ctx.new_tensor(types::F32, &[1024, 1])));
+    assert!(fits_q40(short, ctx.new_tensor(types::F32, &[1024, 2])));
+    assert!(fits_q40(
+        ctx.new_tensor(types::Q4_0, &[2048, 256]),
+        ctx.new_tensor(types::F32, &[2048, 1])
+    ));
+}
+
+#[test]
+fn q4_0_only_on_7x_and_off_without_a_gpu() {
+    assert!(q40_cc(70) && q40_cc(75));
+    assert!(!q40_cc(80) && !q40_cc(86) && !q40_cc(121));
+    let ctx = Context::new(4, 0);
+    let a = ctx.new_tensor(types::Q4_0, &[5376, 64]);
+    let b = ctx.new_tensor(types::Q4_0, &[5376, 32]);
+    let x = ctx.new_tensor(types::F32, &[5376, 3]);
+    assert!(fits_all_q40(&[a, b], x));
+    assert!(!takes_q40(&[a, b], x));
+}
+
+#[test]
+fn q4_0_part_by_default_on_gemma4_only() {
+    assert!(part_in(Mode::Default, NO_MASK, "gemma4", PART_Q40));
+    assert!(!part_in(Mode::Default, NO_MASK, "qwen4exp", PART_Q40));
+    assert!(!part_in(Mode::Default, NO_MASK, "qwen35", PART_Q40));
+    assert!(part_in(Mode::All, NO_MASK, "qwen35", PART_Q40));
+    assert!(!part_in(Mode::Off, NO_MASK, "gemma4", PART_Q40));
+    // The mask picks among the architecture's parts: Gemma 4 runs none of the Q8_0 ones.
+    assert!(part_in(Mode::Default, PART_Q40, "gemma4", PART_Q40));
+    assert!(!part_in(Mode::Default, 127, "gemma4", PART_Q40));
+    assert!(!part_in(Mode::Default, u8::MAX, "gemma4", PART_ATTN));
+    assert!(!part_in(Mode::Default, u8::MAX, "qwen4exp", PART_Q40));
+}
+
+/// `mul_mat` of Q4_0 weights on the CPU against the product of the dequantized weights and the
+/// Q8_1-quantized input in f64.
+#[test]
+fn cpu_mul_mat_of_q4_0_is_the_dequantized_product() {
+    let (k, n) = (2048usize, 3usize);
+    let rows = [64usize, 32, 32];
+    let wbs: Vec<Vec<u8>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| q4_0_matrix(k, r, 11 + i as u64))
+        .collect();
+    let x = noise(k * n, 9);
+
+    let ctx = Context::new(16, 16);
+    let ws: Vec<_> = rows
+        .iter()
+        .map(|&r| {
+            ctx.new_tensor(types::Q4_0, &[k as i64, r as i64])
+                .as_input()
+        })
+        .collect();
+    let xt = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
+    let ys: Vec<_> = mul_mat(&ctx, &ws, xt)
+        .into_iter()
+        .map(|y| ctx.cont(y).as_output())
+        .collect();
+    let mut graph = ctx.new_graph(32);
+    for &y in &ys {
+        graph.expand(y);
+    }
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    for (w, wb) in ws.iter().zip(&wbs) {
+        w.set_bytes(wb);
+    }
+    xt.set_f32(&x);
+    backend.compute(&graph).unwrap();
+
+    for ((y, wb), &m) in ys.iter().zip(&wbs).zip(&rows) {
+        let got = y.to_f32();
+        assert_eq!(got.len(), m * n);
+        let mut worst = 0f64;
+        for r in 0..m {
+            for j in 0..n {
+                let (mut want, mut mag) = (0f64, 0f64);
+                for b in 0..k / 32 {
+                    let (dx, qx) = quantize_block(&x[j * k + b * 32..j * k + b * 32 + 32]);
+                    let blk = &wb[(r * k / 32 + b) * meta::Q4_0_BYTES..];
+                    // SAFETY: a plain conversion.
+                    let dw =
+                        unsafe { ffi::ggml_fp16_to_fp32(u16::from_le_bytes([blk[0], blk[1]])) };
+                    for v in 0..32 {
+                        let byte = blk[2 + v % 16];
+                        let nib = if v < 16 { byte & 15 } else { byte >> 4 };
+                        let t = dw as f64 * nib as f64 * dx as f64 * qx[v] as f64;
+                        want += t;
+                        mag += t.abs();
+                    }
+                    // ggml's `- 8 * s8`: s8 the block's F16 sum of the input values.
+                    let s: f32 = x[j * k + b * 32..j * k + b * 32 + 32].iter().sum();
+                    // SAFETY: plain conversions.
+                    let s8 = unsafe { ffi::ggml_fp16_to_fp32(ffi::ggml_fp32_to_fp16(s)) };
+                    let t = 8.0 * dw as f64 * s8 as f64;
+                    want -= t;
+                    mag += t.abs();
+                }
+                // F32 sums of k / 32 block terms: off by a few ulps of their magnitude.
+                let g = got[j * m + r] as f64;
+                worst = worst.max((g - want).abs() / mag);
+            }
+        }
+        assert!(worst < 1e-5, "rel {worst:e}");
+    }
+}

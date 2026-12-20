@@ -156,7 +156,7 @@ namespace {
 
 // GGML_TYPE_*
 constexpr int T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14;
-constexpr int T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ2_S = 22, T_IQ1_M = 29, T_Q2_0 = 42;
+constexpr int T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ2_S = 22, T_IQ1_S = 19, T_IQ1_M = 29, T_Q2_0 = 42;
 constexpr int T_Q2_K = 10, T_Q3_K = 11, T_IQ3_XXS = 18, T_IQ3_S = 21, T_IQ4_XS = 23;
 
 constexpr int BK = 64;   // K step (halves): 8 16-byte chunks per smem row
@@ -728,6 +728,40 @@ template <> struct Piece<T_IQ1_M> {
 #pragma unroll
             for (int j = 0; j < 8; j++) {
                 val[8 * il + j] = d * (q[j] + delta);
+            }
+        }
+    }
+    __device__ __forceinline__ void part(int i, uint32_t * o) const { put4(val + 4 * i, o); }
+};
+
+// IQ1_S: 50 bytes per 256: d (half), qs[32], qh[8] (u16 per 32 values: 3 grid-index high bits
+// per group of 8, a 3-bit scale in bits 12-14, the delta's sign in bit 15). Blocks are only
+// 2-byte aligned: byte loads. As ggml's CUDA dequantize_block_iq1_s (MIT).
+template <> struct Piece<T_IQ1_S> {
+    uint32_t qs;
+    uint16_t qh, d;
+    float val[32];
+    __device__ __forceinline__ void fetch(const uint8_t * row, int64_t k) {
+        const uint8_t * b = row + (k / 256) * 50;
+        const int ib = (int) (k % 256) / 32;
+        d = (uint16_t) b[0] | ((uint16_t) b[1] << 8);
+        qs = (uint32_t) b[2 + 4 * ib] | ((uint32_t) b[3 + 4 * ib] << 8) | ((uint32_t) b[4 + 4 * ib] << 16) |
+             ((uint32_t) b[5 + 4 * ib] << 24);
+        qh = (uint16_t) b[34 + 2 * ib] | ((uint16_t) b[35 + 2 * ib] << 8);
+    }
+    __device__ __forceinline__ void prepare(int64_t) {
+        const float dl = __half2float(__ushort_as_half(d)) * (2 * ((qh >> 12) & 7) + 1);
+        const float delta = qh & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
+#pragma unroll
+        for (int il = 0; il < 4; il++) {
+            uint32_t g[2];
+            g[0] = iq1s_grid_gpu[((qs >> (8 * il)) & 0xFF) | (((qh >> 3 * il) & 7) << 8)];
+            g[1] = (g[0] >> 4) & 0x0f0f0f0f;
+            g[0] &= 0x0f0f0f0f;
+            const int8_t * q = (const int8_t *) g;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                val[8 * il + j] = dl * (q[j] + delta);
             }
         }
     }
@@ -1668,6 +1702,7 @@ int launch_typed(const legion_moe_args & a, int wtype, dim3 grid, cudaStream_t s
         case T_IQ2_XXS: return launch_gemm<T_IQ2_XXS, K>(a, grid, st);
         case T_IQ2_S: return launch_gemm<T_IQ2_S, K>(a, grid, st);
         case T_IQ2_XS: return launch_gemm<T_IQ2_XS, K>(a, grid, st);
+        case T_IQ1_S: return launch_gemm<T_IQ1_S, K>(a, grid, st);
         case T_IQ1_M: return launch_gemm<T_IQ1_M, K>(a, grid, st);
         case T_Q2_0: return launch_gemm<T_Q2_0, K>(a, grid, st);
         case T_Q2_K: return launch_gemm<T_Q2_K, K>(a, grid, st);

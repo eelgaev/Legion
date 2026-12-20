@@ -374,6 +374,27 @@ fn the_default_host_budget_is_an_eighth_of_available_memory_at_most_the_tail() {
     assert_eq!(default_host_budget(3 * gib, 0), 0);
 }
 
+#[test]
+fn cached_chats_never_make_a_mapped_tier_tail_grow() {
+    // #1232: the tail is mapped and the last batch's cached replies hold its blocks; the next
+    // batch's 4 x 17 blocks fit once they are evicted: evict, map nothing more.
+    assert!(tier_evicts(true, 68, 0, 70));
+    assert!(tier_evicts(true, 68, 30, 38));
+    // Saved reply tails count with the cached chats (the eviction drops them too): 64 radix
+    // blocks + 4 tails cover 65.
+    assert!(tier_evicts(true, 65, 0, 64 + 4));
+    // Room already (the caller only asks when short): nothing to lose either way.
+    assert!(tier_evicts(true, 4, 10, 0));
+    // The sequences need more than the cached chats free: the tail grows, nothing evicted.
+    assert!(!tier_evicts(true, 68, 10, 57));
+    // A reply without max_tokens asks for the whole context: never evicts the cache for it.
+    assert!(!tier_evicts(true, 256, 0, 200));
+    // Nothing mapped yet: the first mapping keeps the cached chats, as before.
+    assert!(!tier_evicts(false, 68, 0, 70));
+    // No overflow.
+    assert!(tier_evicts(true, usize::MAX, usize::MAX, 1));
+}
+
 /// #1399: a grow keeps `--keep-vram-free` free. With host memory to fall back on it joins the
 /// step buffers' reserve; without, it is the floor that fails the grow. Both 0: as before.
 #[test]

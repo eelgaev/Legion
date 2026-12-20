@@ -428,6 +428,57 @@ fn tiny_engram_tables_from_their_own_gguf_match_one_file() {
     assert_eq!(inline, separate);
 }
 
+/// The Engram in llama.cpp's PLE layout (one shared table, the hash parameters as metadata,
+/// `engram_kv` / `engram_gate`) parses as the older layout and gives its logits: the same up to
+/// the rounding of `engram_q · engram_k` taken ahead.
+#[test]
+fn tiny_engram_in_the_ple_layout_matches_the_older_one() {
+    let mut b = backend();
+    let p: Vec<u32> = prompt()[..24].to_vec();
+    let mut run = |tables| {
+        let dir = tempfile::tempdir().unwrap();
+        let g = tiny_gguf(&dir, tables);
+        let hp = parse(&g).unwrap();
+        let e = params(&hp).unwrap().engram.clone().unwrap();
+        let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+        (e, m.prompt_logits_all(&mut b, &p).unwrap())
+    };
+    let (old, want) = run(tiny::Tables::Inline);
+    let (ple, got) = run(tiny::Tables::Ple);
+    assert_eq!(old, ple);
+    let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+    let d = max_diff(&want, &got);
+    assert!(d <= 1e-5 * scale, "{d} (scale {scale})");
+}
+
+/// The PLE layout's tensors open under the older names, at the shared table's bytes.
+#[test]
+fn ple_layout_opens_as_per_layer_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_gguf(&dir, tiny::Tables::Ple);
+    assert!(g.tensor(crate::gguf::PLE_TABLE).is_none());
+    let row = 4 * tiny::ENGRAM_DIM as u64;
+    let rows = |li: usize| tiny::PRIMES[li].iter().sum::<i64>() as u64;
+    let a = g.tensor("blk.1.engram_embd.weight").unwrap();
+    let b = g.tensor("blk.3.engram_embd.weight").unwrap();
+    assert_eq!(a.shape, [tiny::ENGRAM_DIM as u64, rows(0)]);
+    assert_eq!(b.shape, [tiny::ENGRAM_DIM as u64, rows(1)]);
+    assert_eq!(b.offset, a.offset + rows(0) * row);
+    for name in [
+        "blk.1.engram_wkv.weight",
+        "blk.1.engram_q.weight",
+        "blk.1.engram_k.weight",
+        "engram_token_map.weight",
+        "engram_offsets.weight",
+    ] {
+        assert!(g.tensor(name).is_some(), "{name}");
+    }
+    assert!(g.tensor("blk.1.engram_kv.weight").is_none());
+    let hp = Hparams::from_gguf(&g).unwrap();
+    let (parts, _) = engram::lookup_table(&g, &hp).expect("one lookup table");
+    assert_eq!(parts[1].offset, b.offset);
+}
+
 /// The layers that are not kv sources read their window only, so their caches are rings: the
 /// tiny model's layers 0, 2, 4 and 5 are, the sources 1 and 3 are not.
 #[test]
