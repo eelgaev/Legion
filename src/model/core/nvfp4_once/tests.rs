@@ -352,15 +352,12 @@ fn forcing_a_ring_round_trips() {
         slot_kib: 24,
         ctas: 2,
     }]) {
-        force_family(Some(Family::Ring(ring)));
-        assert_eq!(family(true, 8), Family::Ring(ring));
-        force_matmul_family(Some(Family::Ring(ring)));
-        assert_eq!(family(false, 8), Family::Ring(ring));
-        force_matmul_family(None);
-    }
-    force_family(None);
-    for n in 2..=8 {
-        assert_eq!(family(true, n), default_family(true, n), "{n} tokens");
+        // encode / decode directly: forcing_a_family_and_the_defaults owns the forced globals
+        // (tests run in parallel).
+        assert_eq!(
+            decode(encode(Some(Family::Ring(ring)))),
+            Some(Family::Ring(ring))
+        );
     }
 }
 
