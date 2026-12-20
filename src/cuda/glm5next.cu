@@ -2641,20 +2641,9 @@ bool dev_sm80() {
     return cc[d] >= 8;
 }
 
-// Whether the current device is compute capability 7.0 (V100; cached per device).
+// Whether the current device is compute capability 7.0 (V100; legion_device caches it per device).
 bool dev_sm70() {
-    static int cc[64];
-    int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) {
-        return false;
-    }
-    if (cc[d] == 0) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d);
-        cc[d] = major > 0 ? major * 10 + minor : -1;
-    }
-    return cc[d] == 70;
+    return legion_device::compute_capability() == 70;
 }
 
 int launch_linear(const A & a, cudaStream_t st) {

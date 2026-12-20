@@ -48,6 +48,13 @@ impl PairState {
         }
     }
 
+    /// Bytes of the helper graphs' compute buffers, over every stage.
+    pub(super) fn helps_bytes(&self) -> usize {
+        (self.helps.iter().flatten())
+            .map(|(_, k)| k.allocator_size())
+            .sum()
+    }
+
     /// Drops the helper graphs (the stages' graphs are dropped).
     pub(super) fn forget_graphs(&mut self) {
         for h in &mut self.helps {

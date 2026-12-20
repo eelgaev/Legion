@@ -1381,7 +1381,6 @@ unsafe fn codes_counters(runs: usize, stream: *mut c_void) -> Result<*mut u32, S
     use std::os::raw::c_int;
     unsafe extern "C" {
         fn cudaGetDevice(device: *mut c_int) -> c_int;
-        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
         fn cudaMemsetAsync(p: *mut c_void, v: c_int, n: usize, s: *mut c_void) -> c_int;
     }
     static BUFS: std::sync::Mutex<Vec<(c_int, usize, usize)>> = std::sync::Mutex::new(Vec::new());
@@ -1401,12 +1400,12 @@ unsafe fn codes_counters(runs: usize, stream: *mut c_void) -> Result<*mut u32, S
         {
             Some(&(_, _, p)) => p as *mut c_void,
             None => {
-                let mut p = std::ptr::null_mut();
-                // SAFETY: a plain allocation on the current device, kept for the process.
-                match unsafe { cudaMalloc(&mut p, CODES_MAX_RUNS * 4) } {
-                    0 => bufs.push((dev, stream as usize, p as usize)),
-                    e => return Err(format!("hc_up_mix: cudaMalloc: CUDA error {e}")),
-                }
+                // SAFETY: a plain allocation on the current device, kept for the process:
+                // VRAM, or host memory when VRAM is short (#1194).
+                let p = unsafe {
+                    crate::model::core::scratch_mem::alloc(CODES_MAX_RUNS * 4, "hc_up_mix")
+                }?;
+                bufs.push((dev, stream as usize, p as usize));
                 p
             }
         }

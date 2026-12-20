@@ -76,6 +76,28 @@ pub(crate) fn quantize<'a>(ctx: &'a Context, x: Tensor<'a>) -> Shared<'a> {
     }
 }
 
+/// Whether sharing is switched on (`--shared-quant-ggml` off).
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// `x` (F32 `[k, n]`, contiguous, `k` a multiple of 512) and `xq`, its blocks as [`quantize`]
+/// makes them ([`mmq_preq::q8_1_bytes`] at least), written by the op that wrote `x` (the
+/// mixer's norm, #1375): no quantize node.
+pub(crate) fn with_blocks<'a>(x: Tensor<'a>, xq: Tensor<'a>) -> Shared<'a> {
+    let [k, n, n2, n3] = x.ne();
+    assert!(
+        x.ty() == types::F32 && x.is_contiguous() && k % 512 == 0 && n2 == 1 && n3 == 1,
+        "shared_q8: x {:?}",
+        x.ne()
+    );
+    assert!(
+        xq.nbytes() >= mmq_preq::q8_1_bytes(k, n),
+        "shared_q8: blocks"
+    );
+    Shared { x, xq: Some(xq) }
+}
+
 /// `x` (see [`small::takes_input`]) shared by its projections in a small step: each reads the
 /// blocks the first of them writes to the scratch buffer ([`small::mul_mat`]).
 pub(crate) fn small<'a>(x: Tensor<'a>) -> Shared<'a> {

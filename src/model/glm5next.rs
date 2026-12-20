@@ -1387,11 +1387,16 @@ impl Model {
             let a4_mv = !self.linear.nvfp4_a4_batch(n_step, true)
                 || n_step <= crate::model::nvfp4_a4::MV_MAX_TOKENS;
             let pairs = hp.n_expert_used * n_step;
+            // On 7.x the launches ignore that pick and go by the step's tokens (sm70.cu).
             let staged_mv = a4_mv
-                && matches!(
-                    nvfp4_mm::pick_grouped(hp.n_embd, 0, pairs, hp.n_expert),
-                    nvfp4_mm::Kernel::Mv { .. }
-                );
+                && if nvfp4_mm::sm70_device() {
+                    nvfp4_mm::sm70_mv(n_step)
+                } else {
+                    matches!(
+                        nvfp4_mm::pick_grouped(hp.n_embd, 0, pairs, hp.n_expert),
+                        nvfp4_mm::Kernel::Mv { .. }
+                    )
+                };
             let chunks = ssd.pieces(n_step as usize, decoding && staged_mv);
             let chunks = chunks.filter(|&k| {
                 let fits = k * piece <= room;

@@ -11,6 +11,13 @@
 //! and adds every pair's products from the same registers, each pair's sum in ggml's warp layout
 //! and order (see the kernel file), so each output keeps ggml's bits.
 //!
+//! The default kernel for steps of 2-8 tokens is the [`Ring`] kernel (#1394): each (expert,
+//! region of rows) item's weights come into a shared-memory ring by bulk copies of the TMA
+//! unit, a producer warp keeping the ring's free slots loading while 8 warps add every pair's
+//! products from shared memory, so many more weight bytes are in flight than with per-warp
+//! register loads (ggml's MMVQ and the warp kernels below read a verify step's ~30 distinct
+//! experts a layer at ~78% of a GB10's streaming speed).
+//!
 //! Two ops: [`mul_mat_id`] (one matmul, times the per-expert scale of NVFP4 checkpoints when
 //! there is one) and [`swiglu_id`] (the gate and up matmuls of the same experts on one
 //! quantization of `x`, each times its scale, then `silu(gate) * up`): the bits of the graph
@@ -90,6 +97,8 @@ const BLOCK_BYTES: usize = 36;
 pub const ONE_MAX_BLOCKS: i64 = 63;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// The down projections of steps of 2-8 tokens on the op without `--nvfp4-once` (#1394).
+static DOWN: AtomicBool = AtomicBool::new(false);
 /// One-token steps: 0 by row length ([`one_by_default`]), 1 always, 2 never.
 static ONE: AtomicU8 = AtomicU8::new(0);
 static GPU: AtomicBool = AtomicBool::new(false);
@@ -105,6 +114,14 @@ pub fn set_nvfp4_mv1(on: bool) {
 /// or ggml's MMVQ (the default).
 pub fn set_nvfp4_once(on: bool) {
     ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether graphs built from now on take the op for the down projections of steps of 2-8
+/// tokens (expert matmuls of one input per pair) where `--nvfp4-once` is off (`legion serve
+/// --nvfp4-once-down`, #1394): the [`Ring`] kernel in place of ggml's MMVQ, whose 512-wide
+/// rows (8 blocks) keep half of each warp idle; gate and up stay on ggml.
+pub fn set_nvfp4_once_down(on: bool) {
+    DOWN.store(on, Ordering::Relaxed);
 }
 
 /// Back to the default for one-token steps ([`one_by_default`]): for tests.
@@ -193,7 +210,14 @@ pub fn plan_shape(n_used: i64, n: i64) -> bool {
 /// step's size, a GB10, the step's shape check ([`fits_shape`] or [`fits_one`]) and
 /// [`scale_fits`].
 pub fn usable(w: Tensor<'_>, scale: Option<Tensor<'_>>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
-    scale_fits(w, scale) && takes(w, x, ids)
+    scale_fits(w, scale) && (takes(w, x, ids) || takes_down(w, x, ids))
+}
+
+/// Whether `--nvfp4-once-down` ([`set_nvfp4_once_down`]) takes `mul_mat_id(w, x, ids)`: a
+/// step of 2-8 tokens ([`fits_shape`]) with one input per pair (a down projection), on a GPU
+/// that takes the ops.
+fn takes_down(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
+    DOWN.load(Ordering::Relaxed) && x.ne()[1] > 1 && fits_shape(w, x, ids) && gpu_ok(w)
 }
 
 /// Whether [`swiglu_id`] takes the gate and up matmuls `(weight, scale)` of `x`: switched on, a
@@ -548,23 +572,145 @@ impl Hybrid {
     }
 }
 
-/// The kernel family of a launch: the tiles, a [`Warp`] or a [`Hybrid`] kernel.
+/// A ring kernel (the kernels' `mvr`, #1394): work items of (distinct expert, a region of rows)
+/// whose weights the TMA unit copies into a ring of shared-memory slots, one producer warp
+/// keeping every free slot loading while 8 warps compute the oldest full one with ggml's
+/// per-pair sums. Every one gives the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring {
+    /// Bytes of an item's slot at most, in KiB (the region's rows: the most that fit, a power
+    /// of two dividing the rows).
+    pub slot_kib: u32,
+    /// CTAs an SM: 1 (a ring of up to 92 KiB), 2 (44 KiB each) or 3 (28 KiB each).
+    pub ctas: u32,
+}
+
+/// The [`Ring`] kernels' slot sizes and CTAs an SM (any slot size runs; these are the ones the
+/// bench times).
+pub const RING_SLOT_KIB: [u32; 3] = [8, 16, 32];
+pub const RING_CTAS: [u32; 3] = [1, 2, 3];
+
+/// Most item slots of a ring (the kernel's `RING_SLOTS`).
+const RING_SLOTS: usize = 16;
+
+/// Most NVFP4 blocks of a row the ring kernels take (the kernel's `RING_ITERS` K steps of 16).
+pub const RING_MAX_BLOCKS: usize = 64;
+
+/// A ring launch's shape: rows of an item, item slots, dynamic shared memory, and whether half
+/// warps take an output each (rows of at most 8 blocks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingShape {
+    pub rows: usize,
+    pub slots: usize,
+    pub smem: usize,
+    pub half: bool,
+}
+
+impl Ring {
+    /// Its shape for `mats` matmuls (1, or 2 for the SwiGLU op) of `rows` rows of `k` values:
+    /// the biggest power-of-two region (at least 4 rows, so every copy is whole 16-byte units)
+    /// dividing `rows` whose slot fits `slot_kib`, as many slots as the CTA's shared memory
+    /// holds (at least 2); `None` when none fits or a row is longer than [`RING_MAX_BLOCKS`].
+    pub fn shape(self, mats: usize, k: usize, rows: usize) -> Option<RingShape> {
+        let blocks = k / QK as usize;
+        if blocks == 0 || blocks > RING_MAX_BLOCKS || !k.is_multiple_of(QK as usize) {
+            return None;
+        }
+        let row_bytes = blocks * BLOCK_BYTES;
+        let budget = ring_budget(self.ctas);
+        let target = (self.slot_kib as usize) << 10;
+        let mut r = 4;
+        if !rows.is_multiple_of(r) || mats * r * row_bytes > budget / 2 {
+            return None;
+        }
+        while rows.is_multiple_of(2 * r) && mats * 2 * r * row_bytes <= target.min(budget / 2) {
+            r *= 2;
+        }
+        let slot = mats * r * row_bytes;
+        let slots = (budget / slot).min(RING_SLOTS);
+        Some(RingShape {
+            rows: r,
+            slots,
+            smem: slots * slot,
+            half: blocks <= 8,
+        })
+    }
+
+    /// Its kernel in `legion_nvfp4_once_kernels` for the op (`glu`) and `half` warps: after
+    /// the [`One`] ones.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    fn kernel(self, glu: bool, half: bool) -> usize {
+        1 + 12 * TILES.len()
+            + 2 * 4 * WARP_USERS.len()
+            + 2 * HYBRID_UMAX.len() * HYBRID_OCC.len()
+            + 2 * ONE_ROWS.len() * 5
+            + 6 * usize::from(glu)
+            + 3 * usize::from(half)
+            + self.ctas.clamp(1, 3) as usize
+            - 1
+    }
+
+    /// Short name for the bench: `r 16k o1`.
+    pub fn name(self) -> String {
+        format!("r {}k o{}", self.slot_kib, self.ctas)
+    }
+}
+
+/// Bytes of a [`Ring`] CTA's ring at `ctas` CTAs an SM (1-3; a GB10 SM's 100 KiB less each
+/// CTA's static shared memory and reserve).
+pub fn ring_budget(ctas: u32) -> usize {
+    match ctas {
+        0 | 1 => 92 << 10,
+        2 => 44 << 10,
+        _ => 28 << 10,
+    }
+}
+
+/// The [`Ring`] kernels, in the bench's order.
+pub fn rings() -> Vec<Ring> {
+    RING_CTAS
+        .iter()
+        .flat_map(|&ctas| {
+            RING_SLOT_KIB
+                .iter()
+                .map(move |&slot_kib| Ring { slot_kib, ctas })
+        })
+        .collect()
+}
+
+/// The kernel family of a launch: the tiles, a [`Warp`], a [`Hybrid`] or a [`Ring`] kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Tiles,
     Warp(Warp),
     Hybrid(Hybrid),
+    Ring(Ring),
 }
 
-/// The kernel family of a launch when none is forced. The SwiGLU op: the hybrid kernel at
-/// most 4 pairs a pass, 4 CTAs an SM (its 122 registers a thread let a warp keep more loads in
-/// flight than at 8 or 6 CTAs). The down projection (one K step of 640 values a row, so short
-/// items where more warps an SM count): the warp-item kernel at 8 CTAs an SM, one pair a pass
-/// at 2 tokens, two above. Per layer 0.78-0.97x ggml at 6-8 tokens, 0.82-1.01x at 4, and
-/// 0.96-1.01x at 2 (`legion nvfp4-once-bench` on a GB10, #836), where the tiles were
-/// 0.77-1.21x and #1030's default 0.82-1.10x.
+/// The kernel family of a launch when none is forced: the [`Ring`] kernel, 16 KiB slots at 2
+/// CTAs an SM, for both ops at 2-8 tokens (#1394; Qwen4-35B-A3B's experts on a GB10, a pool of
+/// 32 experts (about a verify step's sharing): 0.91x ggml's FFN time per layer at 8 tokens,
+/// 0.95-0.98x at 2-6; where a ring does not fit the weights, [`warp_family`]).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn default_family(glu: bool, n_tok: usize) -> Family {
+fn default_family(_glu: bool, _n_tok: usize) -> Family {
+    Family::Ring(DEFAULT_RING)
+}
+
+/// [`default_family`]'s ring.
+pub const DEFAULT_RING: Ring = Ring {
+    slot_kib: 16,
+    ctas: 2,
+};
+
+/// The warp kernels' family where a [`Ring`] does not fit (#836's default). The SwiGLU op: the
+/// hybrid kernel at most 4 pairs a pass, 4 CTAs an SM (its 122 registers a thread let a warp
+/// keep more loads in flight than at 8 or 6 CTAs). The down projection (one K step of 640
+/// values a row, so short items where more warps an SM count): the warp-item kernel at 8 CTAs
+/// an SM, one pair a pass at 2 tokens, two above. Per layer 0.78-0.97x ggml at 6-8 tokens,
+/// 0.82-1.01x at 4, and 0.96-1.01x at 2 (`legion nvfp4-once-bench` on a GB10, #836), where the
+/// tiles were 0.77-1.21x and #1030's default 0.82-1.10x.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn warp_family(glu: bool, n_tok: usize) -> Family {
     if glu {
         Family::Hybrid(Hybrid { umax: 4, occ: 4 })
     } else {
@@ -592,8 +738,16 @@ fn encode(f: Option<Family>) -> usize {
         Some(Family::Hybrid(h)) => {
             2 + warps().len() + hybrids().iter().position(|&x| x == h).unwrap_or(0)
         }
+        // Any slot size: the size in bits 2.., CTAs an SM less 1 in bits 0-1, above the
+        // table's codes.
+        Some(Family::Ring(r)) => {
+            RING_CODE + ((r.slot_kib as usize) << 2) + (r.ctas.clamp(1, 3) - 1) as usize
+        }
     }
 }
+
+/// The first [`encode`] code of the [`Ring`] kernels.
+const RING_CODE: usize = 1 << 16;
 
 /// [`encode`]'s family back (`None` for 0).
 fn decode(v: usize) -> Option<Family> {
@@ -601,6 +755,10 @@ fn decode(v: usize) -> Option<Family> {
     match v {
         0 => None,
         1 => Some(Family::Tiles),
+        i if i >= RING_CODE => Some(Family::Ring(Ring {
+            slot_kib: ((i - RING_CODE) >> 2) as u32,
+            ctas: 1 + ((i - RING_CODE) & 3) as u32,
+        })),
         i if i - 2 < n_warps => Some(Family::Warp(warps()[i - 2])),
         i => Some(
             hybrids()
@@ -853,6 +1011,22 @@ unsafe fn cpu_nvfp4_once(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
+/// Consumer warps of a [`Ring`] CTA (the kernel's `RING_WARPS`; one more warp copies).
+#[cfg(feature = "cuda")]
+const RING_WARPS: u32 = 8;
+
+/// The [`Ring`] kernel's shape for the operands `o`, if it takes them: [`Ring::shape`], each
+/// weight stack's rows contiguous (a region is one copy) and every copy's source 16-byte
+/// aligned.
+#[cfg(feature = "cuda")]
+fn ring_fit(r: Ring, o: &Operands) -> Option<RingShape> {
+    let shape = r.shape(1 + usize::from(o.glu), o.k, o.rows)?;
+    let row_bytes = o.k / QK as usize * BLOCK_BYTES;
+    let aligned = |w: *const u8| w.is_null() || (w as usize).is_multiple_of(16);
+    (o.w_nb[1] == row_bytes && o.w_nb[2].is_multiple_of(16) && aligned(o.w) && aligned(o.wg))
+        .then_some(shape)
+}
+
 /// `legion_nvfp4_once` of `src/cuda/nvfp4_once.cu`.
 #[cfg(feature = "cuda")]
 #[repr(C)]
@@ -877,6 +1051,8 @@ struct Params {
     wg: *const c_void,
     s_w: *const f32,
     s_g: *const f32,
+    ring_rows: i32,
+    ring_slots: i32,
 }
 
 /// This device's routing plan in `src/cuda/nvfp4_once.cu` (for [`super::fused::router_planned`]'s
@@ -914,6 +1090,8 @@ unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         wg: o.wg as *const c_void,
         s_w: o.s_w as *const f32,
         s_g: o.s_g as *const f32,
+        ring_rows: 0,
+        ring_slots: 0,
     };
     let block = launch::Dim3 {
         x: 32,
@@ -939,7 +1117,15 @@ unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         };
         return launch::launch(one.kernel(o.glu, blocks), grid, block, &mut p, stream);
     }
-    let family = family(o.glu, o.n_tok);
+    let mut family = family(o.glu, o.n_tok);
+    // A ring kernel where its shape and the weights' layout fit, else the warp kernels.
+    let ring = match family {
+        Family::Ring(r) => ring_fit(r, &o),
+        _ => None,
+    };
+    if matches!(family, Family::Ring(_)) && ring.is_none() {
+        family = warp_family(o.glu, o.n_tok);
+    }
     // The warp kernels' routing plan: the router's if it wrote one, else one more z slice of
     // the quantization, whose first CTA writes it.
     let own_plan =
@@ -956,8 +1142,25 @@ unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         &mut p,
         stream,
     )?;
+    if let (Family::Ring(r), Some(shape)) = (family, ring) {
+        // One wave of CTAs (`ctas` an SM) takes the (distinct expert, region) items in turn.
+        p.ring_rows = shape.rows as i32;
+        p.ring_slots = shape.slots as i32;
+        let grid = launch::Dim3 {
+            x: (launch::sms() * r.ctas.clamp(1, 3) as usize) as u32,
+            y: 1,
+            z: 1,
+        };
+        let block = launch::Dim3 {
+            x: 32,
+            y: RING_WARPS + 1,
+            z: 1,
+        };
+        let kernel = r.kernel(o.glu, shape.half);
+        return launch::launch_smem(kernel, grid, block, shape.smem, &mut p, stream);
+    }
     let warp_kernel = match family {
-        Family::Tiles => None,
+        Family::Tiles | Family::Ring(_) => None,
         Family::Warp(w) => Some(w.kernel(o.glu)),
         Family::Hybrid(h) => Some(h.kernel(o.glu)),
     };
@@ -1032,7 +1235,8 @@ mod launch {
         + 4 * 3 * super::TILES.len()
         + 2 * super::WARP_USERS.len() * 4
         + 2 * super::HYBRID_UMAX.len() * super::HYBRID_OCC.len()
-        + 2 * super::ONE_ROWS.len() * 5;
+        + 2 * super::ONE_ROWS.len() * 5
+        + 2 * 2 * super::RING_CTAS.len();
 
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization,
@@ -1054,6 +1258,7 @@ mod launch {
             dynamic_smem: usize,
         ) -> c_int;
         fn cudaGetLastError() -> c_int;
+        fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int) -> c_int;
         fn legion_nvfp4_once_plan(ptr: *mut *mut c_void) -> c_int;
     }
 
@@ -1173,6 +1378,70 @@ mod launch {
         p: &mut super::Params,
         stream: *mut c_void,
     ) -> Result<(), String> {
+        launch_smem(kernel, grid, block, 0, p, stream)
+    }
+
+    const FUNC_ATTR_MAX_DYNAMIC_SMEM: c_int = 8;
+
+    /// The dynamic shared memory each kernel was opted into per device.
+    static OPTED: [[AtomicI32; KERNELS]; DEVICES] =
+        [const { [const { AtomicI32::new(0) }; KERNELS] }; DEVICES];
+
+    /// The current device's SMs, read once per device; 48 (a GB10's) if unknown.
+    pub(super) fn sms() -> usize {
+        static SMS: [AtomicI32; DEVICES] = [const { AtomicI32::new(0) }; DEVICES];
+        let Some(dev) = device() else {
+            return 48;
+        };
+        let mut n = SMS[dev].load(Ordering::Relaxed);
+        if n == 0 {
+            let mut sms = 0;
+            // SAFETY: a plain query of the current device.
+            n = unsafe {
+                if cudaDeviceGetAttribute(&mut sms, DEV_ATTR_SM_COUNT, dev as c_int) == 0 {
+                    sms.max(1)
+                } else {
+                    cudaGetLastError();
+                    48
+                }
+            };
+            SMS[dev].store(n, Ordering::Relaxed);
+        }
+        n as usize
+    }
+
+    /// [`launch`] with `smem` bytes of dynamic shared memory (the kernel opted into it first
+    /// where that is more than the default 48 KiB).
+    pub(super) fn launch_smem(
+        kernel: usize,
+        grid: Dim3,
+        block: Dim3,
+        smem: usize,
+        p: &mut super::Params,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if smem > 0 {
+            let dev = device().ok_or("nvfp4_once: no current CUDA device")?;
+            let opted = &OPTED[dev][kernel];
+            if smem as i32 > opted.load(Ordering::Relaxed) {
+                // SAFETY: an attribute of a kernel of the table, within the device's opt-in.
+                if unsafe {
+                    cudaFuncSetAttribute(
+                        legion_nvfp4_once_kernels[kernel],
+                        FUNC_ATTR_MAX_DYNAMIC_SMEM,
+                        smem as c_int,
+                    )
+                } != 0
+                {
+                    // SAFETY: clears the error just reported.
+                    unsafe { cudaGetLastError() };
+                    return Err(format!(
+                        "nvfp4_once: cannot opt into {smem} B shared memory"
+                    ));
+                }
+                opted.store(smem as i32, Ordering::Relaxed);
+            }
+        }
         let mut argv = [(p as *mut super::Params).cast::<c_void>()];
         let mut attr = LaunchAttribute {
             id: ATTR_PROGRAMMATIC_STREAM_SERIALIZATION,
@@ -1183,7 +1452,7 @@ mod launch {
         let config = LaunchConfig {
             grid,
             block,
-            dynamic_smem: 0,
+            dynamic_smem: smem,
             stream,
             attrs: &mut attr,
             num_attrs: u32::from(compute_capability().is_some_and(|cc| cc / 10 == 12)),
