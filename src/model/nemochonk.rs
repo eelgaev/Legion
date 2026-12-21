@@ -605,6 +605,11 @@ impl Arch for NemoChonkParams {
         self.n_stream
     }
 
+    /// The MTP head reads and returns one stream (`n_embd` wide), not the residual's three.
+    fn mtp_streams(&self) -> i64 {
+        1
+    }
+
     /// The routed experts are up and down only (squared ReLU at the latent width).
     fn routed_gate(&self) -> bool {
         false
