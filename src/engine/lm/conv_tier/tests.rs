@@ -961,3 +961,102 @@ fn plan_tag_retires_the_one_step_blocks() {
     assert!(map.contains_key(chain));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn det_salt_keeps_the_default_addresses() {
+    let t: Vec<u32> = (0..200).collect();
+    // Without --deterministic: no salt, the addresses of before.
+    let none = det_salt(false, t.len());
+    assert!(none.is_empty());
+    assert_eq!(block_chains_salted(&none, &t, 64), block_chains(&t, 64));
+    assert_eq!(chain_of_salted(&none, &t[..128]), chain_of(&t[..128]));
+    assert_eq!(det_tag(false, "plan"), "");
+    // Salted: other addresses, per prompt length, and the walk and the state agree.
+    let salt = det_salt(true, t.len());
+    let c = block_chains_salted(&salt, &t, 64);
+    assert_eq!(c.len(), 3);
+    assert_ne!(c[0], block_chains(&t, 64)[0]);
+    assert_ne!(c, block_chains_salted(&det_salt(true, 201), &t, 64));
+    assert_eq!(c[1], chain_of_salted(&salt, &t[..128]));
+    let (n, run) = chain_run_salted(&salt, &t, 64, |x| c.iter().any(|y| y == x));
+    assert_eq!((n, run), (3, c));
+    // Other step settings: another digest.
+    assert!(det_tag(true, "512 512").starts_with("-det"));
+    assert_ne!(det_tag(true, "512 512"), det_tag(true, "512 1024"));
+    // Only a lone prompt's steps feed the tier under --deterministic.
+    assert!(det_step_fit(true, 0, 1));
+    assert!(!det_step_fit(true, 1, 1));
+    assert!(!det_step_fit(true, 0, 2));
+    assert!(det_step_fit(false, 3, 2));
+}
+
+/// The step ends a lone lent prompt reaches from `n_past` (`lent_plan` from a resume).
+fn lent_ends(n_past: usize, prompt_len: usize) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut at = n_past;
+    while at < prompt_len {
+        at = (at + lent_cap(262_144, at, prompt_len, 512, 2048, false)).min(prompt_len);
+        ends.push(at);
+    }
+    ends
+}
+
+/// What a lone prompt `w` leaves on the tier (salted for `det`): its blocks, and the states at
+/// its step ends that [`snapshot_due`] takes (two V100s, lent expert cache, 512-token unit).
+fn written(w: &[u32], det: bool) -> (HashSet<String>, HashSet<String>) {
+    let salt = det_salt(det, w.len());
+    let blocks = block_chains_salted(&salt, w, 64).into_iter().collect();
+    let mut states = HashSet::new();
+    let mut at = 0;
+    for end in lent_ends(0, w.len()) {
+        if snapshot_due(end, w.len(), end - at, 512, 512) {
+            states.insert(chain_of_salted(&salt, &w[..end]));
+        }
+        at = end;
+    }
+    (blocks, states)
+}
+
+/// Where prompt `p` resumes from the tier, as `HydrateTask::plan` walks it.
+fn resumes_at(p: &[u32], det: bool, tier: &(HashSet<String>, HashSet<String>)) -> usize {
+    let salt = det_salt(det, p.len());
+    let (n, chains) = chain_run_salted(&salt, p, 64, |c| tier.0.contains(c));
+    let m = n.min((p.len() - 1) / 64);
+    revive_point(0, m, 64, 512, |i| tier.1.contains(&chains[i - 1])) * 64
+}
+
+#[test]
+fn det_revive_runs_the_cold_steps() {
+    let a: Vec<u32> = (0..28_811u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) % 151_000)
+        .collect();
+    // The same prompt again (a retry, a rerun after a restart): it resumes where its cold run
+    // ended a step, and the rest runs the cold run's last step.
+    let cold = lent_ends(0, a.len());
+    assert_eq!(cold, vec![26_624, 28_811]);
+    let tier = written(&a, true);
+    let at = resumes_at(&a, true, &tier);
+    assert_eq!(at, 26_624);
+    assert!(cold.contains(&at));
+    assert_eq!(
+        lent_ends(at, a.len()),
+        cold[cold.iter().position(|&e| e == at).unwrap() + 1..]
+    );
+    // A longer prompt over the same prefix (a chat's next turn) cuts its one lent step
+    // elsewhere (37,888), so its cold run computes the shared prefix in another step: A's
+    // blocks are not its cold bits. Unsalted, the walk would revive it from A's state at
+    // 26,624, which is no step end of its cold run.
+    let b: Vec<u32> = a.iter().copied().chain(1..=11_189).collect();
+    let cold_b = lent_ends(0, b.len());
+    assert_eq!(cold_b, vec![37_888, 40_000]);
+    let shared = written(&a, false);
+    let unsalted = resumes_at(&b, false, &shared);
+    assert_eq!(unsalted, 26_624);
+    assert!(!cold_b.contains(&unsalted));
+    // Under --deterministic the length salts every address: B finds nothing of A's and runs
+    // cold, the steps above.
+    assert_eq!(resumes_at(&b, true, &tier), 0);
+    // B's own revive, once a lone run of B wrote it, resumes at B's own cut.
+    let tier_b = written(&b, true);
+    assert_eq!(resumes_at(&b, true, &tier_b), 37_888);
+}

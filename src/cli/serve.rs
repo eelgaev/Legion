@@ -1717,6 +1717,9 @@ struct EngineArgs {
     /// Conversation cold tier: keep content-addressed KV blocks and recurrent-state
     /// checkpoints under this directory (docs/conv-tier.md), so a restart or an
     /// eviction resumes from a disk read instead of a prefill storm. Unset: the tier is off.
+    /// With --deterministic a revive still gives the cold prefill's bytes: the tier then
+    /// revives only a request alone in its wave, from what a lone prompt of the same length
+    /// wrote (a chat's next, longer turn prefills cold), and refuses --prefill-even.
     #[arg(long, value_name = "DIR")]
     conv_disk: Option<std::path::PathBuf>,
     /// The tier's global size cap across every model, GiB (`--conv-disk`'s ledger, LRU-trimmed).
@@ -1855,7 +1858,8 @@ struct EngineArgs {
     /// changes the sums (#49), so it also admits requests in waves (see
     /// --deterministic-gather-ms): requests sent together give the same bytes every run, and
     /// a request sent while others run waits for them to finish. Refuses a positive
-    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target and --ttft-target.
+    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target and --ttft-target. Keeps
+    /// --conv-disk's revives exact (see there).
     #[arg(long)]
     deterministic: bool,
     /// With --deterministic: an idle server gathers requests until none has arrived for this
@@ -2020,11 +2024,17 @@ struct EngineArgs {
 impl EngineArgs {
     /// Refuses settings incompatible with repeatable deterministic waves.
     fn check_deterministic(&self, switches: &Switches) -> anyhow::Result<()> {
+        // The cold tier keeps its revives exact under --deterministic (docs/conv-tier.md): it
+        // resumes only where a cold run ends a step, from what a lone prompt of the same length
+        // wrote. --prefill-even's equal steps leave no such point.
         anyhow::ensure!(
-            !self.deterministic || self.conv_disk.is_none() || self.conv_disk_no_restore,
-            "--deterministic cannot hydrate the conversation cold tier: a disk prefix resume \
-             lets earlier requests change which prompt steps run, the same guarantee \
-             --prefix-cache-states gives up; use --conv-disk-no-restore for dump-only"
+            !self.deterministic
+                || self.conv_disk.is_none()
+                || self.conv_disk_no_restore
+                || !self.prefill_even,
+            "--deterministic with --conv-disk cannot use --prefill-even: its equal steps follow \
+             the prompt's length, so a revive would run other steps than the cold prefill; drop \
+             --prefill-even, or use --conv-disk-no-restore for dump-only"
         );
         anyhow::ensure!(
             !self.deterministic || switches.expert_mv_vram.unwrap_or(0) == 0,

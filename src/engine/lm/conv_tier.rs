@@ -1664,7 +1664,14 @@ fn flush(inner: &Inner, dirty: &mut HashSet<String>) {
 /// one snapshot per block a prompt of `tokens` length would have. Cheap enough to run on
 /// the engine thread per prompt (`4 bytes × tokens` hashed once, streamed).
 pub fn block_chains(tokens: &[u32], block: usize) -> Vec<String> {
+    block_chains_salted(&[], tokens, block)
+}
+
+/// [`block_chains`] with `salt` hashed ahead of the tokens ([`det_salt`]); an empty salt gives
+/// exactly [`block_chains`]' addresses.
+pub fn block_chains_salted(salt: &[u8], tokens: &[u32], block: usize) -> Vec<String> {
     let mut h = Sha256::new();
+    h.update(salt);
     let mut out = Vec::with_capacity(tokens.len() / block);
     for chunk in tokens.chunks(block) {
         let mut le = Vec::with_capacity(chunk.len() * 4);
@@ -1681,11 +1688,62 @@ pub fn block_chains(tokens: &[u32], block: usize) -> Vec<String> {
 
 /// The chain of one exact prefix: the address of a state saved after `tokens`.
 pub fn chain_of(tokens: &[u32]) -> String {
+    chain_of_salted(&[], tokens)
+}
+
+/// [`chain_of`] with `salt` hashed ahead of the tokens ([`det_salt`]): the same address as the
+/// last of [`block_chains_salted`] for a whole-block prefix.
+pub fn chain_of_salted(salt: &[u8], tokens: &[u32]) -> String {
     let mut le = Vec::with_capacity(tokens.len() * 4);
     for t in tokens {
         le.extend_from_slice(&t.to_le_bytes());
     }
-    sha256_hex(&le)
+    let mut h = Sha256::new();
+    h.update(salt);
+    h.update(&le);
+    h.finish_hex()
+}
+
+/// The chains' salt under `--deterministic` (empty without): the prompt's whole length.
+///
+/// Why: a revive gives the cold run's bits only if the blocks and the state it reads were
+/// computed in the steps a cold run of this prompt takes. A lone prompt's steps are a function
+/// of its length and the step settings (which the signature carries, [`det_tag`]), not of its
+/// tokens: the lent cut ([`lent_cut`]), the pipelined micro-chunks and the host expert tier's
+/// passes all follow the length. Two prompts that share a prefix but not a length can split
+/// that prefix into other steps, so one's blocks are not the other's cold bits. Salted with the
+/// length, a prompt revives only what a prompt of its own length wrote; since `--deterministic`
+/// gives a request the same bytes whatever ran before, those are its own cold bytes. Without
+/// `--deterministic` the addresses stay unsalted, as before: prefixes are shared across lengths.
+pub fn det_salt(deterministic: bool, prompt_len: usize) -> Vec<u8> {
+    if !deterministic {
+        return Vec::new();
+    }
+    let mut salt = b"legion-det-len\0".to_vec();
+    salt.extend_from_slice(&(prompt_len as u64).to_le_bytes());
+    salt
+}
+
+/// The signature digest's part under `--deterministic` ([`Signature::digest`]): `-det` and a
+/// short hash of the step settings (`plan`, the engine's resolved prompt-step sizes, grid,
+/// pipelining and long-prompt settings). Blocks written without `--deterministic` (other graph
+/// memory plans, so possibly other bits, and unsalted addresses) or under other step settings
+/// are foreign to such a boot. Empty without `--deterministic`: the digest is as before.
+pub fn det_tag(deterministic: bool, plan: &str) -> String {
+    if deterministic {
+        format!("-det{}", &sha256_hex(plan.as_bytes())[..12])
+    } else {
+        String::new()
+    }
+}
+
+/// Under `--deterministic`, whether a prompt step left its prompts' blocks and states fit for the
+/// tier: the step ran the lone-prompt plan (no decoding rows, one prompt, as a cold run of a
+/// request alone in its wave does). A step shared with other rows cuts and sums its prompts
+/// otherwise, so what it computed (and every later block of those prompts, which attends to
+/// it) is not a lone cold run's bits. Always true without `--deterministic`.
+pub fn det_step_fit(deterministic: bool, decoding: usize, prefilling: usize) -> bool {
+    !deterministic || (decoding == 0 && prefilling == 1)
 }
 
 /// The count of leading whole blocks whose chains `accept` takes, with the same
@@ -1699,9 +1757,20 @@ pub fn chain_of(tokens: &[u32]) -> String {
 pub fn chain_run(
     tokens: &[u32],
     block: usize,
+    accept: impl FnMut(&str) -> bool,
+) -> (usize, Vec<String>) {
+    chain_run_salted(&[], tokens, block, accept)
+}
+
+/// [`chain_run`] over [`block_chains_salted`]' addresses.
+pub fn chain_run_salted(
+    salt: &[u8],
+    tokens: &[u32],
+    block: usize,
     mut accept: impl FnMut(&str) -> bool,
 ) -> (usize, Vec<String>) {
     let mut h = Sha256::new();
+    h.update(salt);
     let mut chains = Vec::new();
     for chunk in tokens.chunks(block) {
         if chunk.len() != block {
@@ -2097,6 +2166,7 @@ impl HydrateTask {
         block: usize,
         unit: usize,
         state_size: Option<u64>,
+        salt: &[u8],
     ) -> Option<HydratePlan> {
         let len = prompt.len();
         let start = resumed / block;
@@ -2104,7 +2174,7 @@ impl HydrateTask {
         if !resumed.is_multiple_of(block) || start >= cap {
             return None;
         }
-        let (n, mut chains) = chain_run(prompt, block, |c| tier.block(c).is_some());
+        let (n, mut chains) = chain_run_salted(salt, prompt, block, |c| tier.block(c).is_some());
         let m = n.min(cap).max(start);
         chains.truncate(m);
         tier.stats().note_walk(m as u64);

@@ -712,6 +712,29 @@ fn deterministic_flag() {
 }
 
 #[test]
+fn deterministic_takes_the_conv_tier_without_prefill_even() {
+    let check = |argv: &[&str]| {
+        let a = serve_args(argv);
+        let switches = a.engine.model.switches.switches();
+        a.engine.check_deterministic(&switches)
+    };
+    // The pair runs: revives stay exact (docs/conv-tier.md).
+    assert!(check(&["--deterministic", "--conv-disk", "d"]).is_ok());
+    // --prefill-even's equal steps leave no exact revive point: refused, naming the flag...
+    let e = check(&["--deterministic", "--conv-disk", "d", "--prefill-even"]).unwrap_err();
+    assert!(e.to_string().contains("--prefill-even"), "{e}");
+    // ...but not for a dump-only tier, nor without --deterministic.
+    let dump_only = [
+        "--deterministic",
+        "--conv-disk",
+        "d",
+        "--conv-disk-no-restore",
+    ];
+    assert!(check(&[&dump_only[..], &["--prefill-even"]].concat()).is_ok());
+    assert!(check(&["--conv-disk", "d", "--prefill-even"]).is_ok());
+}
+
+#[test]
 fn deterministic_drafts_the_whole_fixed_depth() {
     // #1261: the MTP head's confidence floor is 0 under --deterministic, so the verify steps'
     // drafts do not follow the draft head; 0.5 without it; a given --spec-p-min wins.

@@ -512,7 +512,9 @@ the 200 ms default. Two identical requests sent together may still get each othe
 different
 `--max-batch-tokens`, `--prefill-chunk`, `--moe-kernel`, GPU count or device gives other (equally
 valid) bytes; keep them equal between runs. `scripts/determinism.py` sends a fixed request
-sequence and byte-compares runs.
+sequence and byte-compares runs. The conversation cold tier (`--conv-disk`) keeps this: under
+`--deterministic` it revives only a request alone in its wave, from what a lone prompt of the same
+length wrote, so a revive gives the cold run's bytes ([conv-tier.md](conv-tier.md#with---deterministic)).
 
 Measured on Qwen3.8-Flash-Next UD-Q4_K_XL, two V100s (#327), one request at a time, 10K and 123K
 prompts plus three chats, server restarted between runs: byte-identical with

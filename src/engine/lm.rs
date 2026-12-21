@@ -8406,7 +8406,23 @@ impl LmEngine {
                         };
                         let plan =
                             conv_tier::plan_tag(cfg.long_prompts.min_tokens, cfg.prefill_even);
-                        format!("{cells}{plan}")
+                        // `--deterministic`: its own blocks, under its own step settings.
+                        let det = conv_tier::det_tag(
+                            cfg.residency.deterministic,
+                            &format!(
+                                "{} {} {} {} {} {} {} {} {:?}",
+                                cfg.max_batch_tokens.max(1),
+                                cfg.prefill_chunk.max(1),
+                                cfg.prompt_grid,
+                                prompt_grid_fold,
+                                cfg.prompt_first_cell,
+                                cfg.prompt_shared_cell,
+                                micro,
+                                pipeline_prompt,
+                                long_prompts,
+                            ),
+                        );
+                        format!("{cells}{plan}{det}")
                     },
                     quant: format!("{:?}", exec.kv_types()),
                     block_bytes: exec.kv_block_bytes() as u64,
@@ -8543,6 +8559,8 @@ impl LmEngine {
             hydrate_budget: cfg.conv_hydrate_budget,
             hydrate_tasks: cfg.conv_hydrate_tasks,
             hydrate_fan: cfg.conv_hydrate_fan,
+            conv_det: cfg.residency.deterministic,
+            conv_alone: false,
             parked: std::collections::HashMap::new(),
             dropped: Vec::new(),
             gather: cfg.deterministic_gather,
@@ -9067,6 +9085,13 @@ struct Worker {
     hydrate_tasks: usize,
     /// [`LmConfig::conv_hydrate_fan`].
     hydrate_fan: bool,
+    /// The cold tier under `--deterministic`: chains salted with the prompt's length
+    /// ([`conv_tier::det_salt`]), dumps only from lone prompt steps
+    /// ([`conv_tier::det_step_fit`]), revives only for a request admitted alone.
+    conv_det: bool,
+    /// Under [`Self::conv_det`]: the request being admitted is the only one (nothing decoding,
+    /// prefilling or waiting beside it), so it runs its prompt alone, as its cold run would.
+    conv_alone: bool,
     /// Live hydrations: task address -> (handle for the step-head sweep, pool blocks
     /// uploaded and parked between steps). Entries die with their task: finalized,
     /// aborted, or swept after the job holding it vanished.
@@ -9308,6 +9333,9 @@ struct Seq<'t> {
     /// A resumed preemption's live cold-tier hydration ([`Job::hydrate`]): a preempted
     /// sequence re-places through [`Worker::resume`], which may still owe uploads.
     hydrate: Option<Arc<conv_tier::HydrateTask>>,
+    /// Under `--deterministic`: a prompt step of this sequence was shared with other rows
+    /// ([`conv_tier::det_step_fit`]), so its blocks and states stay off the cold tier.
+    conv_shared: bool,
     started: Instant,
     /// The engine's model bytes when the sequence was admitted (#391): the request-done line
     /// reports the steps since.
@@ -9622,6 +9650,13 @@ impl Worker {
                         .chain(prefilling.iter())
                         .map(|s| s.ticket.scheduling().share_key);
                     let (item, ticket) = waiting.pop(self.max_seqs, running).unwrap();
+                    // `--deterministic`: the cold tier revives only a request alone in its
+                    // wave ([`Worker::place`]).
+                    self.conv_alone = decoding.is_empty()
+                        && !pipe.is_active()
+                        && prefilling.is_empty()
+                        && waiting.is_empty()
+                        && carried.is_empty();
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
@@ -10017,6 +10052,7 @@ impl Worker {
                 .then(|| crate::spec::mtp_ngram::MtpNgram::new(self.spec_config.mtp_ngram)),
             draft_ngram: None,
             hydrate: None,
+            conv_shared: false,
             ticket,
             need,
             resuming: false,
@@ -10154,6 +10190,8 @@ impl Worker {
             && resumed % KV_BLOCK == 0
             && (len - 1) / KV_BLOCK > resumed / KV_BLOCK
             && self.parked.len() < self.hydrate_tasks
+            // `--deterministic`: only a request that runs alone, as its cold run does.
+            && (!self.conv_det || self.conv_alone)
             && let Some(plan) =
                 conv_tier::HydrateTask::plan(
                     tier,
@@ -10162,6 +10200,7 @@ impl Worker {
                     KV_BLOCK,
                     self.conv_unit(),
                     state_size,
+                    &conv_tier::det_salt(self.conv_det, len),
                 )
         {
             let t = conv_tier::HydrateTask::start(tier, plan);
@@ -10353,6 +10392,11 @@ impl Worker {
                 conv_state_bytes = if p_end > have { d.state } else { None };
                 st.tokens_hydrated
                     .fetch_add(ids.len() as u64 * KV_BLOCK as u64, Ordering::Relaxed);
+                // A revive is a use: its blocks and state go to the head of
+                // `--conv-disk-gib`'s least-recently-used order (only writes did before).
+                if let (Some(tier), Some(t)) = (&self.conv, hydrate.as_ref()) {
+                    tier.touch(&t.plan_ref().chains);
+                }
                 self.parked.remove(&key);
                 *hydrate = None;
                 tracing::info!(blocks = ids.len(), tokens = resumed, "conv tier: hydrated");
@@ -10852,7 +10896,13 @@ impl Worker {
     /// ordered but a device may not have finished writing. A chain the tier does not have
     /// is not an error - `chain_run` stops the walk there - so the reserved chains are
     /// simply dumped by whichever completion comes after their writes settle.
-    fn conv_dump_blocks(&mut self, tokens: &[u32], blocks: &[BlockId], reserve: usize) {
+    fn conv_dump_blocks(
+        &mut self,
+        tokens: &[u32],
+        blocks: &[BlockId],
+        reserve: usize,
+        salt: &[u8],
+    ) {
         if !self.conv_live() {
             return;
         }
@@ -10865,7 +10915,7 @@ impl Worker {
         if n == 0 {
             return;
         }
-        let chains = conv_tier::block_chains(&tokens[..n * KV_BLOCK], KV_BLOCK);
+        let chains = conv_tier::block_chains_salted(salt, &tokens[..n * KV_BLOCK], KV_BLOCK);
         let mut jobs = Vec::new();
         for bi in 0..n {
             if tier.have(&chains[bi]) {
@@ -10958,7 +11008,11 @@ impl Worker {
         // stale, under a hash of its own bytes (so every later check passes). Only a save
         // point at or past the run's first position can overlap it.
         let reserve = usize::from(seq.take_in.as_ref().is_some_and(|t| state_at > t.start)) * 2;
-        self.conv_dump_blocks(tokens, seq.table.blocks(), reserve);
+        let conv_fit = !(self.conv_det && seq.conv_shared);
+        let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+        if conv_fit {
+            self.conv_dump_blocks(tokens, seq.table.blocks(), reserve, &salt);
+        }
         // Past the prompt's partial block (which the radix tree never holds), so only this
         // sequence holds it.
         let tail = (!state_at.is_multiple_of(KV_BLOCK)).then(|| {
@@ -10973,9 +11027,12 @@ impl Worker {
                 }
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
                 // The cold tier snapshots block-aligned saves once the step's copy lands.
-                if self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
-                    self.conv_saves
-                        .push((s.slot, conv_tier::chain_of(tokens), state_at as u64));
+                if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
+                    self.conv_saves.push((
+                        s.slot,
+                        conv_tier::chain_of_salted(&salt, tokens),
+                        state_at as u64,
+                    ));
                 }
             }
             None => {
@@ -12086,6 +12143,13 @@ impl Worker {
         // decoding rows or other prompts keeps the default step's size (one grid cell), so it
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
+        // `--deterministic` with the cold tier: prompts of a step not run alone keep their
+        // blocks and states off the tier (a lone cold run of them takes other steps).
+        if !conv_tier::det_step_fit(self.conv_det, decoding.len(), prefilling.len()) {
+            for s in prefilling.iter_mut() {
+                s.conv_shared = true;
+            }
+        }
         let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
         // The cold tier's revive point inside a lone long prompt ([`conv_tier::lent_cut`]):
         // its big step would hold the whole prompt, so no step end (and no state) inside it.
@@ -12529,7 +12593,10 @@ impl Worker {
                     // miss: the saved RAM and disk go to more conversations.
                     // Only at the revive unit's multiples ([`conv_tier::revive_point`]): a
                     // state anywhere else is never resumed from.
-                    if self.conv_live() && seq.n_past.is_multiple_of(self.conv_unit()) {
+                    if self.conv_live()
+                        && !(self.conv_det && seq.conv_shared)
+                        && seq.n_past.is_multiple_of(self.conv_unit())
+                    {
                         let stride = self.conv.as_ref().expect("checked").cfg().state_stride;
                         let step = self.prefix_interval.div_ceil(KV_BLOCK) * KV_BLOCK;
                         let keep = kind != SaveKind::Spaced
@@ -12538,7 +12605,9 @@ impl Worker {
                             || seq.prompt.len().saturating_sub(seq.n_past) <= 4 * step
                             || seq.n_past % (stride * step) == 0;
                         if keep {
-                            let chain = conv_tier::chain_of(&seq.cache_key()[..seq.n_past]);
+                            let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                            let chain =
+                                conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
                             self.conv_saves.push((s.slot, chain, seq.n_past as u64));
                         }
                     }
@@ -12554,6 +12623,7 @@ impl Worker {
             if self.conv_live()
                 && !self.stateless()
                 && seq.media().is_none()
+                && !(self.conv_det && seq.conv_shared)
                 && conv_tier::snapshot_due(
                     seq.n_past,
                     seq.prompt.len(),
@@ -12562,7 +12632,8 @@ impl Worker {
                     self.conv_unit(),
                 )
             {
-                let chain = conv_tier::chain_of(&seq.cache_key()[..seq.n_past]);
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
                 let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
                 if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
                     let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
@@ -12600,7 +12671,10 @@ impl Worker {
             // (`conv_dump_blocks`' `reserve`), and the walk simply stops a chain short, the
             // way it stops at any chain the tier never kept.
             let reserve = usize::from(seq.take_in.is_some()) * 2;
-            self.conv_dump_blocks(seq.cache_key(), seq.table.blocks(), reserve);
+            if !(self.conv_det && seq.conv_shared) {
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                self.conv_dump_blocks(seq.cache_key(), seq.table.blocks(), reserve, &salt);
+            }
             // The ring at the end of the prompt, for the next turn of a chat (which resumes
             // there: the reply's reasoning is not in its prompt) once the reply has gone
             // past what the ring holds.
