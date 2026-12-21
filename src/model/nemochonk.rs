@@ -44,8 +44,10 @@
 //! `--spec mtp` drafts with the MTP head (block `n_layer`) of a GGUF of its own ([`mtp`]). Its
 //! verify steps leave the DeltaProduct layers' conv history and states as they were and store
 //! each token's conv inputs, decay and betas; the commit replays the kept tokens from them
-//! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so greedy text is that of plain
-//! decoding.
+//! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so the recurrent state after a
+//! commit is the one plain decoding of the kept tokens leaves. Greedy text is not byte-identical
+//! to plain decoding: a verify step sums its rows in another order than a one-token step, so
+//! near-tied tokens can differ (#49, as Legion's other spec modes).
 //!
 //! Not yet: the vision tower, contexts past [`MAX_CTX`].
 
@@ -685,8 +687,8 @@ impl Model {
             let out = ctx.reshape_2d(out, 1, e * n);
             ctx.add(ctx.mul_mat(mix, streams), ctx.mul_mat(w, out))
         };
-        // Small CUDA steps: each stream update and the reads after it in one op ([`hc`], ggml's
-        // bits); the reads of a layer's first sub-layer come from the previous layer's last
+        // `--nc-hc`, small CUDA steps: each stream update and the reads after it in one op
+        // ([`hc`]); the reads of a layer's first sub-layer come from the previous layer's last
         // update (`pre`), except in a stage's first layer.
         let fuse = hc::takes(e, n);
         let first_reads = |il: usize| -> Result<Vec<hc::Read<'a>>, ModelError> {
