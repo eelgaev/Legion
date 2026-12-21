@@ -12,11 +12,28 @@
 //! and after), the reasoning ends where the first block starts and the blocks go out as text,
 //! for the tool parser. Anything else after a block (more reasoning, `</think>`, a cut-off
 //! block) releases it as reasoning, as before, so a reply that closes its reasoning is split
-//! as it always was. llama.cpp's Qwen3-Coder parser and vLLM's qwen3 parser end the reasoning
+//! as it always was. For Fara1.5 only ([`ReasoningParser::with_lenient_calls`]), a bare
+//! `<function=` call counts as a block too, stray close tags between blocks count as
+//! whitespace, and the reply's last block may be left open when the text from the first
+//! block on gives the tool parser something (a call, or an answer it keeps, the tool parser's
+//! check); otherwise it all stays reasoning.
+//! llama.cpp's Qwen3-Coder parser and vLLM's qwen3 parser end the reasoning
 //! at a `<tool_call>` too (MIT / Apache-2.0); this keeps the narrower case of a reply that
 //! never closes it.
 
+use std::sync::Arc;
+
 use super::TokenEvent;
+
+/// Whether text reads as at least one tool call ([`ReasoningParser::with_lenient_calls`]).
+#[derive(Clone)]
+pub struct CallCheck(pub Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for CallCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CallCheck")
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReasoningParser {
@@ -30,16 +47,30 @@ pub struct ReasoningParser {
     /// The open and close tags of a tool call that ends the reasoning when the reply ends
     /// after it ([`Self::with_calls`]); `None`: calls in the reasoning stay reasoning.
     calls: Option<(String, String)>,
+    /// A bare call's open and close tags ([`Self::with_lenient_calls`]); `None`: as before.
+    lenient: Option<(String, String)>,
+    /// Whether a last block left open reads as a call ([`Self::with_lenient_calls`]).
+    reads: Option<CallCheck>,
 }
 
 /// What the held text, starting with a call's open tag, is ([`ReasoningParser::call_run`]).
 #[derive(Debug, PartialEq)]
 enum Run {
-    /// Calls that may still end the reasoning: held. `complete`: every block is closed and only
-    /// whitespace follows them.
-    Hold { complete: bool },
+    /// Calls that may still end the reasoning: held.
+    Hold(Held),
     /// Not calls that end the reasoning: the first `n` bytes are reasoning.
     Reasoning(usize),
+}
+
+/// How held calls end ([`Run::Hold`]).
+#[derive(Debug, PartialEq)]
+enum Held {
+    /// Every block is closed and only whitespace follows them.
+    Complete,
+    /// The last block is still open.
+    Open,
+    /// The blocks are closed and the start of another tag follows.
+    Partial,
 }
 
 impl ReasoningParser {
@@ -58,6 +89,8 @@ impl ReasoningParser {
             strip_pending: false,
             held: String::new(),
             calls: None,
+            lenient: None,
+            reads: None,
         }
     }
 
@@ -65,6 +98,22 @@ impl ReasoningParser {
     /// the reasoning: they go out as text, for the tool parser (see the module docs).
     pub fn with_calls(mut self, open: impl Into<String>, close: impl Into<String>) -> Self {
         self.calls = Some((open.into(), close.into()));
+        self
+    }
+
+    /// Fara1.5's calls ([`crate::engine::tool_parser::ToolQuirks`], with [`Self::with_calls`]):
+    /// a bare `open`...`close` call (`<function=`...`</function>`) ends the reasoning like a
+    /// complete block, stray close tags between blocks are skipped, and the reply's last block
+    /// may be left open at its end when `reads` says the text from the first block on is a
+    /// call (see the module docs).
+    pub fn with_lenient_calls(
+        mut self,
+        open: impl Into<String>,
+        close: impl Into<String>,
+        reads: CallCheck,
+    ) -> Self {
+        self.lenient = Some((open.into(), close.into()));
+        self.reads = Some(reads);
         self
     }
 
@@ -95,7 +144,7 @@ impl ReasoningParser {
                 let before: String = self.held.drain(..at).collect();
                 self.emit(&mut events, before);
                 match self.call_run() {
-                    Run::Hold { .. } => return events,
+                    Run::Hold(_) => return events,
                     Run::Reasoning(n) => {
                         let text: String = self.held.drain(..n).collect();
                         self.emit(&mut events, text);
@@ -127,6 +176,12 @@ impl ReasoningParser {
                     Some((open, _)) if self.inside => longest_suffix_prefix(&self.held, open),
                     _ => 0,
                 };
+                let call = match &self.lenient {
+                    Some((bare, _)) if self.inside => {
+                        call.max(longest_suffix_prefix(&self.held, bare))
+                    }
+                    _ => call,
+                };
                 longest_suffix_prefix(&self.held, tag).max(call)
             };
             let cut = self.held.len() - keep;
@@ -140,7 +195,14 @@ impl ReasoningParser {
     /// it ([`Self::with_calls`]) and no close comes before the tag.
     fn call_start(&self) -> Option<usize> {
         let (open, _) = self.calls.as_ref().filter(|_| self.inside)?;
-        let at = self.held.find(open.as_str())?;
+        let at = self.held.find(open.as_str());
+        let at = match &self.lenient {
+            Some((bare, _)) => match (at, self.held.find(bare.as_str())) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            None => at,
+        }?;
         let close = self.held.find(self.end_tag.as_str());
         close.is_none_or(|c| at < c).then_some(at)
     }
@@ -153,28 +215,56 @@ impl ReasoningParser {
         let Some((open, close)) = &self.calls else {
             return Run::Reasoning(self.held.len());
         };
+        let bare = self.lenient.as_ref();
         let text = self.held.as_str();
         let mut at = 0;
         loop {
-            let body = at + open.len();
+            // A bare call (lenient) also ends at its own close.
+            let bare_here = bare.filter(|(b, _)| text[at..].starts_with(b.as_str()));
+            let body = at + bare_here.map_or(open.len(), |(b, _)| b.len());
             let end = text[body..].find(self.end_tag.as_str()).map(|e| body + e);
-            match text[body..].find(close.as_str()).map(|k| body + k) {
-                Some(k) if end.is_none_or(|e| k < e) => at = k + close.len(),
+            let closed = text[body..]
+                .find(close.as_str())
+                .map(|k| (body + k, close.len()));
+            let closed = match bare_here {
+                Some((_, bc)) => {
+                    let func = text[body..].find(bc.as_str()).map(|k| (body + k, bc.len()));
+                    closed.into_iter().chain(func).min()
+                }
+                None => closed,
+            };
+            match closed {
+                Some((k, len)) if end.is_none_or(|e| k < e) => at = k + len,
                 _ => {
                     return match end {
                         Some(e) => Run::Reasoning(e),
-                        None => Run::Hold { complete: false },
+                        None => Run::Hold(Held::Open),
                     };
                 }
             }
-            let rest = text[at..].trim_start();
-            if rest.is_empty() {
-                return Run::Hold { complete: true };
+            let mut rest = text[at..].trim_start();
+            if let Some((_, bc)) = bare {
+                // Stray close tags between blocks (lenient): skipped like whitespace.
+                while let Some(r) = [close, bc]
+                    .iter()
+                    .find_map(|t| rest.strip_prefix(t.as_str()))
+                {
+                    rest = r.trim_start();
+                }
             }
-            if rest.starts_with(open.as_str()) {
+            if rest.is_empty() {
+                return Run::Hold(Held::Complete);
+            }
+            if rest.starts_with(open.as_str())
+                || bare.is_some_and(|(b, _)| rest.starts_with(b.as_str()))
+            {
                 at = text.len() - rest.len();
-            } else if open.starts_with(rest) {
-                return Run::Hold { complete: false };
+            } else if open.starts_with(rest)
+                || bare.is_some_and(|(b, bc)| {
+                    b.starts_with(rest) || bc.starts_with(rest) || close.starts_with(rest)
+                })
+            {
+                return Run::Hold(Held::Partial);
             } else {
                 return Run::Reasoning(at);
             }
@@ -185,8 +275,17 @@ impl ReasoningParser {
     /// `Reasoning`, except complete calls that end it ([`Self::with_calls`]): they are `Text`.
     pub fn finish(&mut self) -> Vec<TokenEvent> {
         let mut events = Vec::new();
-        if self.call_start() == Some(0) && self.call_run() == (Run::Hold { complete: true }) {
-            self.inside = false;
+        if self.call_start() == Some(0) {
+            let ends = match (self.call_run(), &self.reads) {
+                (Run::Hold(Held::Complete), None) => true,
+                // Fara1.5: a last block left open too, and only blocks that read as a call
+                // (the rest stays reasoning rather than being dropped as broken markup).
+                (Run::Hold(Held::Complete | Held::Open), Some(reads)) => (reads.0)(&self.held),
+                _ => false,
+            };
+            if ends {
+                self.inside = false;
+            }
         }
         let rest = std::mem::take(&mut self.held);
         self.emit(&mut events, rest);

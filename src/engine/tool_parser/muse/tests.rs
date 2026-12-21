@@ -235,3 +235,106 @@ fn a_next_turn_the_model_writes_is_dropped() {
     let reply = " to=user<|message|>Hi.<|eot|><|start|>user<|message|>more<|eot|>";
     assert_eq!(run(&[reply], &[]).1, "Hi.");
 }
+
+#[test]
+fn commentary_is_text_before_a_call() {
+    // Muse Glimmer 1.5 may tell the user what it is about to do before a tool call.
+    let reply = " to=self<|message|>Need the weather.<|eom|>\
+                 <|start|>assistant to=commentary<|message|>Checking Paris.<|eom|>\
+                 <|start|>assistant to=get_weather<|message|><atem:function_calls>\n\
+                 <atem:invoke name=\"get_weather\">\n\
+                 <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eot|>";
+    let (thought, text, calls) = run(&[reply], &tools());
+    assert_eq!(thought, "Need the weather.");
+    assert_eq!(text, "Checking Paris.");
+    assert_eq!(
+        calls,
+        vec![("get_weather".into(), json!({"city": "Paris"}))]
+    );
+}
+
+#[test]
+fn commentary_streams_before_its_message_ends() {
+    // Text to `commentary` is sent as it comes, not held to the message's end like a call.
+    let mut parser = MuseParser::new(&tools());
+    let events = parser.push(
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>Checking Paris",
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            TokenEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Checking Paris");
+    let mut events = parser.push(
+        ".<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n\
+         <atem:invoke name=\"get_weather\">\n\
+         <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+         </atem:invoke>\n</atem:function_calls>",
+    );
+    events.extend(parser.finish());
+    assert!(matches!(&events[0], TokenEvent::Text(t) if t == "."));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TokenEvent::ToolCall(c) if c.name == "get_weather"))
+    );
+}
+
+#[test]
+fn a_tool_named_commentary_is_still_called() {
+    let mut tools = tools();
+    tools.push(Tool {
+        name: "commentary".into(),
+        description: None,
+        parameters: json!({"type": "object", "properties": {"note": {"type": "string"}}}),
+        strict: false,
+    });
+    let reply = " to=commentary<|message|><atem:function_calls>\n\
+                 <atem:invoke name=\"commentary\">\n\
+                 <atem:parameter name=\"note\">hi</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eot|>";
+    let (_, text, calls) = run(&[reply], &tools);
+    assert_eq!(text, "");
+    assert_eq!(calls, vec![("commentary".into(), json!({"note": "hi"}))]);
+}
+
+#[test]
+fn commentary_is_held_to_its_end_with_stop_strings() {
+    // A request with stop strings: commentary waits for its `<|eom|>`, as before 1.5.
+    let mut parser = MuseParser::new(&tools());
+    super::super::ToolParser::hold_for_stops(&mut parser);
+    let events = parser.push(" to=commentary<|message|>Checking Paris");
+    assert!(events.is_empty(), "{events:?}");
+    let events = parser.push(".<|eom|>");
+    assert!(matches!(&events[..], [TokenEvent::Text(t)] if t == "Checking Paris."));
+}
+
+#[test]
+fn a_call_block_written_to_commentary_is_still_a_call() {
+    // As when every message to `commentary` was held: a call block in it is the call.
+    let reply = " to=commentary<|message|> <atem:function_calls>\n\
+                 <atem:invoke name=\"get_weather\">\n\
+                 <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eot|>";
+    for pieces in [vec![reply], reply.split_inclusive(['<', '>']).collect()] {
+        let (_, text, calls) = run(&pieces, &tools());
+        assert_eq!(text, "");
+        assert_eq!(
+            calls,
+            vec![("get_weather".into(), json!({"city": "Paris"}))]
+        );
+    }
+    // Whitespace alone, or the start of the tag cut by the reply's end, stays text.
+    assert_eq!(
+        run(&[" to=commentary<|message|> <atem:fun"], &tools()).1,
+        " <atem:fun"
+    );
+    assert_eq!(
+        run(&[" to=commentary<|message|> \n<|eom|>"], &tools()).1,
+        " \n"
+    );
+}

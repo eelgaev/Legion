@@ -207,6 +207,10 @@ pub const EFFORT_KWARG: &str = "legion.reasoning_effort";
 /// Without it nothing changes.
 pub const BUDGET_KWARG: &str = "legion.thinking_budget";
 
+/// The request's `tool_choice` when it is `"none"`, carried like [`BUDGET_KWARG`] and taken out
+/// before rendering: `--tool-grammar` then leaves the calls unconstrained.
+pub const TOOL_CHOICE_KWARG: &str = "legion.tool_choice";
+
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
     /// Model id, already resolved against [`Engine::models`].

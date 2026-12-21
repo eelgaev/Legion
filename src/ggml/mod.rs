@@ -23,7 +23,7 @@ mod ops_vision;
 mod padded;
 pub mod pinned_io;
 mod plan_peak;
-mod pool_room;
+pub(crate) mod pool_room;
 pub mod post_alloc;
 mod rows_at;
 pub mod stage_graph;
