@@ -636,7 +636,10 @@ functions (unless `--undeclared-tool-calls call`) and stray `</parameter>`, `</f
 `</tool_call>` tags. No call markup reaches the content, streamed or not; the finish reason is
 `tool_calls` when a call parsed and `stop` otherwise. A bare call, or one left open, that ends a reply
 inside its open reasoning ends the reasoning and is called when it parses (it stays reasoning when it
-does not), as complete `<tool_call>` blocks already do. Every other model parses exactly as described above.
+does not), as complete `<tool_call>` blocks already do. When Fara answers only through a call to a
+function it made up (`answer`, `assistant`, ...), so the reply would be blank, that call's answer (its
+longest parameter value, else its text) becomes the reply's content, never the markup. With
+`--tool-grammar`, Fara's calls are constrained also when it opens them before its reasoning closes. Every other model parses exactly as described above.
 
 GPU throughput of constrained requests (for example 32 concurrent JSON schema requests against the
 same batch unconstrained) has not been measured yet.

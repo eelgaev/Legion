@@ -446,6 +446,9 @@ fn answers_through_undeclared_functions_become_the_text() {
     }
     let main = shapes[0].0;
     check(plain, main, &[text(main)], false);
+    // An action word is not an answer.
+    let action = "<tool_call>\n<function=assistant>\n<parameter=action>\nstop\n</parameter>\n</function>\n</tool_call>";
+    check(lenient, action, &[], false);
     // A declared function's broken call is not an answer.
     check(
         lenient,

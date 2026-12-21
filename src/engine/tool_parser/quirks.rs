@@ -282,7 +282,9 @@ fn undeclared_answer(body: &str, tools: &[Tool]) -> Option<String> {
             rest[..stop].trim()
         }
     };
-    (!answer.is_empty()).then(|| answer.to_string())
+    // A lone lowercase word (`stop`, `reply`, `direct`) is an action name, not an answer.
+    let keyword = answer.bytes().all(|c| c.is_ascii_lowercase() || c == b'_');
+    (!keyword).then(|| answer.to_string())
 }
 
 /// Where `tag` first starts in `text` (a call's text after its open tag) as markup: not

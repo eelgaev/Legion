@@ -379,13 +379,17 @@ impl ChatFormat {
             return parser;
         }
         // Fara1.5 ([`ToolQuirks`]): its bare and unclosed calls end the reasoning too, when
-        // its own tool parser reads a call in them.
+        // its own tool parser gets something out of them: a call, or the answer of a call to
+        // a function it made up (the reply's text then). A trial run: its warnings are not
+        // logged (the real parser logs them).
         let tools = tools.to_vec();
         let reads = CallCheck(Arc::new(move |text: &str| {
-            let mut p = Qwen3CoderParser::lenient(&tools, call_undeclared);
-            p.push(text);
-            p.finish();
-            p.had_calls()
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                let mut p = Qwen3CoderParser::lenient(&tools, call_undeclared);
+                let mut events = p.push(text);
+                events.extend(p.finish());
+                p.had_calls() || !events.is_empty()
+            })
         }));
         parser.with_lenient_calls("<function=", "</function>", reads)
     }

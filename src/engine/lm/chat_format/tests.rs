@@ -590,7 +590,7 @@ fn fara_calls_in_open_reasoning_end_it_through_both_parsers() {
     for reply in [
         "maybe <function=remember> later".to_string(),
         "maybe <tool_call>\n<function=remember>\nlater".to_string(),
-        "x\n<function=answer>\nHi\n</function>".to_string(),
+        "x\n<function=assistant>\n<parameter=action>\nstop\n</parameter>\n</function>".to_string(),
         format!("{call}\nand then more"),
         format!("{call}\n</think>"),
     ] {
@@ -605,6 +605,36 @@ fn fara_calls_in_open_reasoning_end_it_through_both_parsers() {
             s(&thought, "", vec![]),
             "{reply:?}"
         );
+    }
+
+    // Fara answering through a function it made up at the end of its open reasoning (shapes
+    // from a real run): the answer is the reply's text, the markup is gone.
+    for (reply, answer) in [
+        (
+            "Greet.\n<tool_call>\n<function=assistant>\n<parameter=action>\nreply\n</parameter>\n<parameter=text>\nHello, how can I help you today?\n</parameter>\n</function>\n</tool_call>",
+            "Hello, how can I help you today?",
+        ),
+        (
+            "Greet.\n<tool_call>\n<function=answer>direct\n</parameter>\n<parameter=answer_text>\nHi! What can I help you with today?\n</parameter>\n</function>\n</tool_call>",
+            "Hi! What can I help you with today?",
+        ),
+        (
+            "Greet.\n<tool_call>\n<function=answer>\nHi! How can I help you today?\n</answer>\n</tool_call>",
+            "Hi! How can I help you today?",
+        ),
+        ("Greet.\n<function=answer>\nHi\n</function>", "Hi"),
+    ] {
+        assert_eq!(
+            every_split(&fara, true, reply),
+            s("Greet.\n", answer, vec![]),
+            "{reply:?}"
+        );
+        // Main: a complete block ends the reasoning and stays text (#1267), a bare one is reasoning.
+        let main = match reply.find("<tool_call>") {
+            Some(at) => s(&reply[..at], &reply[at..], vec![]),
+            None => s(reply, "", vec![]),
+        };
+        assert_eq!(every_split(&qwen, true, reply), main, "{reply:?}");
     }
 
     // After the reasoning closed: the tool parser alone, as before.

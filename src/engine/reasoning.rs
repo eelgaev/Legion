@@ -15,7 +15,8 @@
 //! as it always was. For Fara1.5 only ([`ReasoningParser::with_lenient_calls`]), a bare
 //! `<function=` call counts as a block too, stray close tags between blocks count as
 //! whitespace, and the reply's last block may be left open when the text from the first
-//! block on reads as a call (the tool parser's check); otherwise it all stays reasoning.
+//! block on gives the tool parser something (a call, or an answer it keeps, the tool parser's
+//! check); otherwise it all stays reasoning.
 //! llama.cpp's Qwen3-Coder parser and vLLM's qwen3 parser end the reasoning
 //! at a `<tool_call>` too (MIT / Apache-2.0); this keeps the narrower case of a reply that
 //! never closes it.
