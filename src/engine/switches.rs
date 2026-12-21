@@ -594,6 +594,9 @@ pub struct Switches {
     /// NemoChonk: ggml's nodes for the routed experts of small steps
     /// ([`crate::model::nemochonk::experts::set_ggml`]).
     pub nc_experts_ggml: Option<bool>,
+    /// NemoChonk: ggml's nodes for the hyper-connection updates of small steps
+    /// ([`crate::model::nemochonk::set_hc_ggml`]).
+    pub nc_hc_ggml: Option<bool>,
     /// GLM-5.3-Flash: the most tokens of a verify step over tiered experts the expert matvec
     /// takes ([`crate::model::glm5next::set_verify_mv_tokens`]).
     pub glm_verify_mv_tokens: Option<usize>,
@@ -1056,6 +1059,7 @@ impl Switches {
             self.nc_experts_ggml,
             crate::model::nemochonk::experts::set_ggml,
         );
+        set(self.nc_hc_ggml, crate::model::nemochonk::set_hc_ggml);
         if let Some(n) = self.glm_verify_mv_tokens {
             glm5next::set_verify_mv_tokens(n);
         }

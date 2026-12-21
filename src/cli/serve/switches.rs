@@ -1607,6 +1607,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     nc_experts_ggml: bool,
+    /// NemoChonk, CUDA: keep ggml's nodes for the hyper-connection stream updates and reads of
+    /// steps of up to 16 tokens instead of Legion's one op per update (the same bits). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    nc_hc_ggml: bool,
     /// GLM-5.3-Flash, CUDA, --experts cache: the most tokens of a speculative verify step (e.g.
     /// --spec mtp --spec-fixed at k = 2 over 4 sequences: 12 rows) whose routed experts run
     /// through Legion's expert matvec (default 64, all it computes exactly; never below
@@ -2208,6 +2213,7 @@ impl SwitchArgs {
             glm_expert_mv: self.glm_expert_mv.then_some(true),
             ds41_expert_mv: self.ds41_expert_mv.then_some(true),
             nc_experts_ggml: self.nc_experts_ggml.then_some(true),
+            nc_hc_ggml: self.nc_hc_ggml.then_some(true),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {

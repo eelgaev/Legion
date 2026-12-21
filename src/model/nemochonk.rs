@@ -51,6 +51,8 @@
 
 pub mod check;
 pub mod experts;
+mod hc;
+pub use hc::set_ggml as set_hc_ggml;
 mod mtp;
 mod sparse;
 #[cfg(test)]
@@ -684,49 +686,105 @@ impl Model {
             let out = ctx.reshape_2d(out, 1, e * n);
             ctx.add(ctx.mul_mat(mix, streams), ctx.mul_mat(w, out))
         };
+        // Small CUDA steps: each stream update and the reads after it in one op ([`hc`], ggml's
+        // bits); the reads of a layer's first sub-layer come from the previous layer's last
+        // update (`pre`), except in a stage's first layer.
+        let fuse = hc::takes(e, n);
+        let first_reads = |il: usize| -> Result<Vec<hc::Read<'a>>, ModelError> {
+            let w = |name: &str| self.lw(il, name);
+            let mut reads = vec![hc::Read {
+                w: w("hc_attn_read.weight")?,
+                norm: Some(w("attn_norm.weight")?),
+            }];
+            if matches!(p.ffn[il], Ffn::Moe(_)) {
+                reads.push(hc::Read {
+                    w: w("hc_moe_read.weight")?,
+                    norm: Some(w("ffn_pre_exp_norm.weight")?),
+                });
+            }
+            Ok(reads)
+        };
+        let mut pre: Option<Vec<Tensor<'a>>> = None;
         for il in layers.clone() {
             let w = |name: &str| self.lw(il, name);
-            let cur = normed(
-                read(streams, w("hc_attn_read.weight")?),
-                w("attn_norm.weight")?,
-            );
-            pass.tap.tap("attn_norm", il, cur);
             let moe = matches!(p.ffn[il], Ffn::Moe(_));
-            // The router's input, from the streams before this layer's attention.
-            let routed = if moe {
-                Some(normed(
-                    read(streams, w("hc_moe_read.weight")?),
-                    w("ffn_pre_exp_norm.weight")?,
-                ))
-            } else {
-                None
+            let (cur, routed) = match pre.take() {
+                Some(reads) => (reads[0], reads.get(1).copied()),
+                None => {
+                    let cur = normed(
+                        read(streams, w("hc_attn_read.weight")?),
+                        w("attn_norm.weight")?,
+                    );
+                    // The router's input, from the streams before this layer's attention.
+                    let routed = if moe {
+                        Some(normed(
+                            read(streams, w("hc_moe_read.weight")?),
+                            w("ffn_pre_exp_norm.weight")?,
+                        ))
+                    } else {
+                        None
+                    };
+                    (cur, routed)
+                }
             };
+            pass.tap.tap("attn_norm", il, cur);
             pass.graph.borrow_mut().expand(cur);
             let out = match p.mixers[il] {
                 Mixer::Gdp => self.nemochonk_gdp(pass, il, cur)?,
                 Mixer::Attention => self.nemochonk_attention(pass, il, cur, true)?,
             };
-            streams = write(
-                streams,
-                w("hc_attn_mix.weight")?,
-                w("hc_attn_write.weight")?,
-                out,
-            );
+            // The last update of this layer reads the next layer's inputs.
+            let next_reads = if fuse && il + 1 < layers.end {
+                first_reads(il + 1)?
+            } else {
+                Vec::new()
+            };
+            let mut last = (w("hc_attn_mix.weight")?, w("hc_attn_write.weight")?, out);
             if p.ffn[il] != Ffn::None {
-                let cur = normed(
-                    read(streams, w("hc_ffn_read.weight")?),
-                    w("ffn_norm.weight")?,
-                );
+                let cur = if fuse {
+                    let (s, reads) = hc::update(
+                        ctx,
+                        streams,
+                        last.0,
+                        last.1,
+                        last.2,
+                        &[hc::Read {
+                            w: w("hc_ffn_read.weight")?,
+                            norm: Some(w("ffn_norm.weight")?),
+                        }],
+                        hp.rms_eps,
+                    );
+                    streams = s;
+                    reads[0]
+                } else {
+                    streams = write(streams, last.0, last.1, last.2);
+                    normed(
+                        read(streams, w("hc_ffn_read.weight")?),
+                        w("ffn_norm.weight")?,
+                    )
+                };
                 let out = match routed {
                     Some(routed) => self.nemochonk_moe(pass, il, cur, routed, n)?,
                     None => self.nemochonk_relu_sqr(ctx, il, "ffn_up", "ffn_down", cur)?,
                 };
-                streams = write(
+                last = (w("hc_ffn_mix.weight")?, w("hc_ffn_write.weight")?, out);
+            }
+            if fuse {
+                let (s, reads) = hc::update(
+                    ctx,
                     streams,
-                    w("hc_ffn_mix.weight")?,
-                    w("hc_ffn_write.weight")?,
-                    out,
+                    last.0,
+                    last.1,
+                    last.2,
+                    &next_reads,
+                    hp.rms_eps,
                 );
+                streams = s;
+                if !reads.is_empty() {
+                    pre = Some(reads);
+                }
+            } else {
+                streams = write(streams, last.0, last.1, last.2);
             }
             pass.tap.tap("l_out", il, streams);
         }

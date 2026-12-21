@@ -84,7 +84,12 @@ pub fn set_ggml(on: bool) {
 }
 
 fn on() -> bool {
-    CUDA.load(Ordering::Relaxed) && !OFF.load(Ordering::Relaxed)
+    on_cuda() && !OFF.load(Ordering::Relaxed)
+}
+
+/// Whether graphs built from now on run on CUDA ([`set_cuda`]).
+pub(super) fn on_cuda() -> bool {
+    CUDA.load(Ordering::Relaxed)
 }
 
 /// Whether the ops take `up` and `down` (`[k, rows, n_expert]` each) for `x` (F32 `[k_up, 1,
