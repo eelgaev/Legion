@@ -31,9 +31,9 @@ pub enum GgufCommand {
     },
     /// Compare two GGUF models: metadata and tensors.
     Diff { a: PathBuf, b: PathBuf },
-    /// Check a DeepSeek-V4.1-Flash GGUF (or safetensors checkpoint directory) without loading
-    /// it: every tensor the graph reads (name, shape, type) and the Engram tables, its own
-    /// file's included. CPU only, no mapping.
+    /// Check a DeepSeek-V4.1-Flash GGUF (or safetensors checkpoint directory) or a NemoChonk
+    /// GGUF without loading it: every tensor the graph reads (name, shape, type) and, for
+    /// DeepSeek, the Engram tables, its own file's included. CPU only, no mapping.
     Check {
         path: PathBuf,
         /// Tokens hashed through each Engram layer whose table rows are read and dequantized.
@@ -83,7 +83,11 @@ fn check(path: &Path, samples: usize, engram_io: Option<TableIo>) -> anyhow::Res
         io,
         ..Default::default()
     });
-    let r = legion::model::deepseek41::check::check_with(&g, samples, table.as_ref())?;
+    let r = if g.architecture().as_deref() == Some(legion::model::nemochonk::ARCH) {
+        legion::model::nemochonk::check::check(&g)?
+    } else {
+        legion::model::deepseek41::check::check_with(&g, samples, table.as_ref())?
+    };
     let types: Vec<_> = r.types.iter().map(|(t, n)| format!("{t} {n}")).collect();
     println!("types: {}", types.join(", "));
     println!("{} tensors the graph reads checked", r.checked);

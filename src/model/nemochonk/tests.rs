@@ -1,0 +1,125 @@
+use super::*;
+use crate::ggml::Backend;
+
+fn tiny_model(dir: &tempfile::TempDir, seed: u64, top_k: u32) -> GgufFile {
+    let path = dir.path().join(format!("tiny-{seed}-{top_k}.gguf"));
+    tiny::write(&path, seed, top_k).unwrap();
+    GgufFile::open(&path).unwrap()
+}
+
+#[test]
+fn parses_the_tiny_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 3, 4096);
+    let hp = Hparams::from_gguf(&g).unwrap();
+    assert_eq!(hp.arch.name(), ARCH);
+    let p = params(&hp).unwrap();
+    let mixers: Vec<bool> = p.mixers.iter().map(|&m| m == Mixer::Attention).collect();
+    assert_eq!(mixers, tiny::MIXERS.to_vec());
+    assert_eq!(
+        p.ffn,
+        vec![
+            Ffn::Dense(tiny::N_FF),
+            Ffn::None,
+            Ffn::Moe(tiny::N_FF_EXP),
+            Ffn::Moe(tiny::N_FF_EXP),
+            Ffn::None,
+            Ffn::Moe(tiny::N_FF_EXP),
+        ]
+    );
+    assert_eq!(p.gdp.d_value, tiny::D_VALUE);
+    assert_eq!(p.indexer.top_k, 4096);
+    assert!(!p.bias_on_logits && p.weights_norm);
+    assert_eq!(hp.n_head_kv, 1);
+    assert_eq!(hp.n_vocab, tiny::n_vocab());
+    // The recurrent slots' arithmetic: the conv's channels and `[128, 128, heads]` states.
+    assert_eq!(
+        hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state,
+        p.gdp.conv_channels()
+    );
+    assert_eq!(hp.ssm_d_inner / hp.ssm_dt_rank, tiny::D_KEY);
+    assert!(hp.arch.is_recurrent(&hp, 0));
+    assert!(!hp.arch.is_recurrent(&hp, 2));
+    assert!(hp.arch.indexed(2) && !hp.arch.indexed(1));
+}
+
+#[test]
+fn checks_the_tiny_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 3, 4096);
+    let r = check::check(&g).unwrap();
+    assert!(r.ok(), "{r:?}");
+    assert!(r.unread.is_empty(), "{:?}", r.unread);
+    assert!(r.cuda_types.is_empty(), "{:?}", r.cuda_types);
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
+    assert_eq!(a.len(), b.len());
+    let diff = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    (diff, a.iter().fold(0f32, |m, v| m.max(v.abs())))
+}
+
+/// A prompt in one pass and the same tokens as a short prompt then one token per step (the
+/// conv history, the DeltaProduct states and the KV cache carried between steps): the same
+/// logits at every position.
+#[test]
+fn decode_matches_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 5, 4096);
+    let mut b = Backend::cpu().unwrap();
+    b.set_threads(2);
+    let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+    let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
+    let whole = m.prompt_logits_all(&mut b, &toks).unwrap();
+    let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+    let mut alloc = None;
+    let mut got = m
+        .forward(&mut b, &mut alloc, &mut st, &toks[..5], true)
+        .unwrap();
+    for &t in &toks[5..] {
+        got.extend(m.forward(&mut b, &mut alloc, &mut st, &[t], false).unwrap());
+    }
+    let (diff, scale) = max_diff(&whole, &got);
+    assert!(
+        diff <= 2e-3 * scale.max(1.0),
+        "max |diff| {diff} of {scale}"
+    );
+}
+
+/// With an indexer budget below the gathered span but above the prompt, the selection (the
+/// lightning indexer, its top-k and the mask) keeps every visible key: the logits of the
+/// model that never selects.
+#[test]
+fn selection_within_budget_is_dense() {
+    let dir = tempfile::tempdir().unwrap();
+    let dense = tiny_model(&dir, 7, 4096);
+    let sparse = tiny_model(&dir, 7, 32);
+    let mut b = Backend::cpu().unwrap();
+    b.set_threads(2);
+    let toks: Vec<u32> = (0..24).map(|i| (i * 7 + 3) % 50).collect();
+    let md = Model::load(&dense, |_| b.buffer_type()).unwrap();
+    let want = md.prompt_logits_all(&mut b, &toks).unwrap();
+    let ms = Model::load(&sparse, |_| b.buffer_type()).unwrap();
+    let got = ms.prompt_logits_all(&mut b, &toks).unwrap();
+    let (diff, scale) = max_diff(&want, &got);
+    assert!(
+        diff <= 1e-4 * scale.max(1.0),
+        "max |diff| {diff} of {scale}"
+    );
+}
+
+/// Long contexts take prompt steps whose dense scores fit; short ones keep the defaults.
+#[test]
+fn prompt_steps_fit_the_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 3, 2048);
+    let hp = Hparams::from_gguf(&g).unwrap();
+    assert_eq!(prompt_step_cap(&hp, 2048), None);
+    // 4 GiB over ctx × 2 heads × 4 bytes.
+    assert_eq!(prompt_step_cap(&hp, 1 << 16), Some(8192));
+    assert_eq!(prompt_step_cap(&hp, 1 << 24), Some(256));
+}

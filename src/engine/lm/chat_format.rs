@@ -5,8 +5,8 @@ use super::think_budget::Marks;
 use crate::engine::Tool;
 use crate::engine::reasoning::ReasoningParser;
 use crate::engine::tool_parser::{
-    Gemma4Parser, GlmParser, InklingParser, KimiParser, MuseParser, Qwen3CoderParser, ToolParser,
-    inkling, kimi, muse,
+    Gemma4Parser, GlmParser, InklingParser, KimiParser, MistralParser, MuseParser,
+    Qwen3CoderParser, ToolParser, inkling, kimi, mistral, muse,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -57,6 +57,10 @@ pub(super) struct ChatFormat {
     /// Qwen3-Coder `<tool_call>` blocks that end a reply inside its `<think>` block end the
     /// reasoning when the request has tools (#1267, [`ReasoningParser::with_calls`]).
     calls_end_reasoning: bool,
+    /// The template writes the BOS token itself (NemoChonk's `{{ bos_token }}`): a chat prompt
+    /// that starts with it gets no second one from the tokenizer, as llama.cpp's chat
+    /// rendering drops the template's when the vocabulary adds its own.
+    template_bos: bool,
 }
 
 /// The architectures (`general.architecture`) whose replies after a closed think block have
@@ -110,6 +114,7 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
+                template_bos: false,
             };
         }
         // Kimi-K3: XTML, `<|open|>think<|sep|>...<|close|>think<|sep|>` then
@@ -135,6 +140,7 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
+                template_bos: false,
             };
         }
         // Muse Glimmer: messages `<|start|>assistant to=RECIPIENT<|message|>...` ending in
@@ -160,6 +166,36 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
+                template_bos: false,
+            };
+        }
+        // Mistral (NemoChonk): `[THINK]...[/THINK]` then the answer or
+        // `[TOOL_CALLS]NAME[ARGS]{...}` calls, the markup control tokens.
+        let markup: Option<Vec<u32>> = mistral::MARKUP.iter().map(|t| tok.token_id(t)).collect();
+        if let Some(shown) = markup {
+            return Self {
+                reasoning: (mistral::THINK, mistral::END_THINK),
+                // Earlier turns' reasoning is closed in the prompt; the model opens its own.
+                prompt_reasoning: PromptReasoning::FromPrompt,
+                tools: |tools, call_undeclared| {
+                    Box::new(MistralParser::new(tools, call_undeclared))
+                },
+                extra_stop_tokens: Vec::new(),
+                not_stop: Vec::new(),
+                strict_tools: None,
+                shown,
+                think_tags: None,
+                tool_tags: Vec::new(),
+                show_tags: false,
+                framed: false,
+                qwen_think: false,
+                think: Marks::tags(tok, mistral::THINK, mistral::END_THINK, mistral::END_THINK),
+                stray_close: tok
+                    .token_id(mistral::THINK)
+                    .zip(tok.token_id(mistral::END_THINK)),
+                stop_on_close: false,
+                calls_end_reasoning: false,
+                template_bos: true,
             };
         }
         let gemma4 = ["<|channel>", "<channel|>", "<|tool_call>"]
@@ -246,6 +282,7 @@ impl ChatFormat {
             show_tags: false,
             stop_on_close: false,
             calls_end_reasoning: !gemma4 && !glm && reasoning.0 == "<think>",
+            template_bos: false,
         }
     }
 
@@ -260,6 +297,11 @@ impl ChatFormat {
     /// `--stop-on-reasoning-close` is on and this format has one ([`super::reasoning_stop`]).
     pub(super) fn reasoning_stop(&self) -> Option<(u32, u32)> {
         self.stray_close.filter(|_| self.stop_on_close)
+    }
+
+    /// Whether the template writes the BOS token itself ([`Self::template_bos`]).
+    pub(super) fn template_bos(&self) -> bool {
+        self.template_bos
     }
 
     /// The markers a thinking budget follows in this format, if it has them.

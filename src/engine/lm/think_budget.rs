@@ -297,6 +297,9 @@ pub(super) enum Switch {
     Effort,
     /// GLM-5.3's `reasoning_effort`: `low` or `high`, anything else is its Max ([`low_high`]).
     LowHigh,
+    /// NemoChonk's `reasoning_effort`: `low`, `high` or `max`, anything else an error of the
+    /// template ([`low_high_max`]).
+    LowHighMax,
     /// Muse Glimmer's `reasoning_strength`, `low` or `high` ([`strength`]).
     Strength,
     /// None: the effort becomes a budget ([`effort_budget`]).
@@ -311,7 +314,9 @@ impl Switch {
         } else if src.contains("enable_thinking") {
             Self::Native
         } else if src.contains("reasoning_effort") {
-            if src.contains("['low', 'high']") {
+            if src.contains("['low', 'high', 'max']") {
+                Self::LowHighMax
+            } else if src.contains("['low', 'high']") {
                 Self::LowHigh
             } else {
                 Self::Effort
@@ -345,6 +350,7 @@ pub(super) fn effort_kwargs(
         _ if framed => Some(effort),
         Switch::Effort => Some(effort),
         Switch::LowHigh => effort.as_str().and_then(low_high).map(Into::into),
+        Switch::LowHighMax => effort.as_str().and_then(low_high_max).map(Into::into),
         _ => None,
     };
     if let Some(value) = value {
@@ -358,6 +364,18 @@ pub(super) fn low_high(effort: &str) -> Option<&'static str> {
     match effort {
         "none" | "minimal" | "low" => Some("low"),
         "medium" | "high" => Some("high"),
+        _ => None,
+    }
+}
+
+/// NemoChonk's `reasoning_effort` for an OpenAI effort: its template takes `low`, `high` and
+/// `max` and refuses anything else, so the others map to the nearest; an unknown one sets
+/// nothing (the template's own default).
+pub(super) fn low_high_max(effort: &str) -> Option<&'static str> {
+    match effort {
+        "none" | "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "max" => Some("max"),
         _ => None,
     }
 }

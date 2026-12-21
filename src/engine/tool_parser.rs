@@ -15,17 +15,20 @@
 //! Gemma 4's (`<|tool_call>call:NAME{...}<tool_call|>`) is in [`gemma4`], GLM's
 //! (`<tool_call>NAME<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`) in [`glm`],
 //! Inkling-2's message framing and JSON calls in [`inkling`], Muse Glimmer's messages and ATEM
-//! calls in [`muse`], Kimi-K3's XTML framing and calls in [`kimi`].
+//! calls in [`muse`], Kimi-K3's XTML framing and calls in [`kimi`], Mistral's
+//! (`[TOOL_CALLS]NAME[ARGS]{...}`, NemoChonk) in [`mistral`].
 
 mod gemma4;
 mod glm;
 pub mod inkling;
 pub mod kimi;
+pub mod mistral;
 pub mod muse;
 pub use gemma4::Gemma4Parser;
 pub use glm::GlmParser;
 pub use inkling::InklingParser;
 pub use kimi::KimiParser;
+pub use mistral::MistralParser;
 pub use muse::MuseParser;
 
 use serde_json::{Map, Value};

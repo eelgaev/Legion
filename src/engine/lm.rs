@@ -5522,6 +5522,25 @@ impl LmEngine {
             );
         }
 
+        // NemoChonk past its indexer's budget: prompt steps whose dense scores fit (its sparse
+        // attention runs on the gather path).
+        if cfg.prompt_steps_auto
+            && let Some(cap) = crate::model::nemochonk::prompt_step_cap(
+                &crate::model::core::Hparams::from_gguf(&gguf)?,
+                cfg.ctx_size,
+            )
+            && cap < cfg.max_batch_tokens
+        {
+            cfg.max_batch_tokens = cap;
+            cfg.prefill_chunk = cfg.prefill_chunk.min(cap);
+            tracing::info!(
+                max_batch_tokens = cap,
+                ctx_size = cfg.ctx_size,
+                "prompt steps: NemoChonk's long-context attention scores fit (--max-batch-tokens \
+                 chooses)"
+            );
+        }
+
         let layout = layout::Layout::plan(&cfg, &gguf)?;
         // A GPU this binary has no code of its architecture for fails here, before any weight
         // is read, not mid-serve (#1201).
@@ -8557,7 +8576,16 @@ impl LmEngine {
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
                 && self.chat_format.trims_content(&text),
         };
-        let tokens = self.tokenizer.encode_with(&text, true, true);
+        // A template that writes the BOS token itself (NemoChonk) gets no second one.
+        let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
+            && self.chat_format.template_bos()
+            && self.tokenizer.add_bos()
+            && self
+                .tokenizer
+                .bos_id()
+                .and_then(|b| self.tokenizer.token_text(b))
+                .is_some_and(|b| !b.is_empty() && text.starts_with(b));
+        let tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),

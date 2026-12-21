@@ -1,0 +1,927 @@
+//! NemoChonk (`nemochonk` in GGUF: Mistral 5 Nano, NemoChonk-Nano-95B-A7B, co-trained by Mistral
+//! AI and NVIDIA). A hybrid MoE over three hyper-connection streams:
+//!
+//! - **Streams**: the residual is `hyper_connection.count` (3) copies of the hidden state. Every
+//!   sub-layer reads one weighted sum of them (`hc_*_read`, then its RMS norm) and writes its
+//!   output back as `streams = mix · streams + write ⊗ out` (`hc_*_mix`, `hc_*_write`); the
+//!   weights are static (learned vectors and a 3 × 3 matrix, not computed per token). The final
+//!   norm reads `hc_head_read`'s sum.
+//! - **Gated DeltaProduct layers** (most layers, no KV heads): q, k (`r` = 3 Householder keys
+//!   per token), v (`r` values of 64 dims per head) through a causal conv of width 4 and SiLU,
+//!   L2-normed q and k, a per-head decay (`softplus(alpha + dt_bias) · A`) and `r` betas. Each
+//!   token is `r` delta-rule updates of a 128 × 128 state per head: the decay on the first, the
+//!   query read on the last (llama.cpp runs them as `r` steps of the gated DeltaNet op, values
+//!   padded to the state's 128 dims; so does this module). The output is gated by
+//!   `silu(attn_gate · x)`, RMS-normed per head and projected out.
+//! - **Attention layers** (every few layers): multi-query attention, 16 heads of 256 over one KV
+//!   head, no positional encoding. A DSA lightning indexer (4 heads of 128, LayerNorm'd queries
+//!   and keys) picks each token's `indexer.top_k` (2048) positions once the cache is longer than
+//!   that; shorter caches attend densely, which is what the selection would pick.
+//! - **FFN**: a few dense squared-ReLU MLPs at both ends; elsewhere a latent MoE (512 experts,
+//!   10 used, sigmoid router with a selection bias, renormalized and scaled weights) whose
+//!   experts run at the latent width (768) between `ffn_latent_down` and `ffn_latent_up`, an
+//!   RMS norm of the experts' sum, and a squared-ReLU shared expert. The router and the latent
+//!   projection read their own stream sum (`hc_moe_read`, `ffn_pre_exp_norm`), taken before the
+//!   layer's attention; the shared expert reads the FFN's. Every squared ReLU is soft-clamped
+//!   first: `relu(16 · tanh(x / 16))²`.
+//!
+//! The graph follows llama.cpp's `src/models/nemochonk.cpp` and `llm_graph_context`'s
+//! `build_ffn` / `build_moe_ffn` / `build_top_k_mask` (MIT; NemoChonk support by Xuan-Son
+//! Nguyen, ggml-org/llama.cpp#35028), op for op; weight matmuls go through
+//! [`crate::model::core::Linear`]. The recurrent layers keep their conv history and states in
+//! the core's recurrent slots ([`Recurrent::Kda`]'s `[128, 128, heads]` states), the attention
+//! layers use the paged KV pool and an indexer key cache.
+//!
+//! Not yet: the MTP head (block `n_layer`), sparse attention on the paged kernels (a step with
+//! a sequence past the indexer's budget gathers its keys instead, [`NemoChonkParams::paged_for`],
+//! so the context is capped at [`MAX_CTX`] and long contexts take smaller prompt steps,
+//! [`prompt_step_cap`]), speculative verify steps, pipeline stages, the vision tower.
+
+pub mod check;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(crate) mod tiny;
+
+use std::ops::Range;
+
+use crate::ggml::{Context, Tensor, types};
+use crate::gguf::GgufFile;
+use crate::model::core::arch::same_as;
+use crate::model::core::state::KvPool;
+use crate::model::core::{
+    Arch, ArchRef, AttnInputs, Group, Hparams, KV_BLOCK, Model, ModelError, Pass, Recurrent, cols,
+    concat_cols,
+};
+
+/// The GGUF architecture (llama.cpp's).
+pub const ARCH: &str = "nemochonk";
+
+/// The longest context served (the GGUF says 1M): a step whose sequences see more than the
+/// indexer's budget gathers its keys and masks a dense attention ([`Arch::sparse_mask`]),
+/// whose scores grow with tokens times context.
+pub const MAX_CTX: u64 = 262_144;
+
+/// Bytes a prompt step's dense attention scores (`[context, tokens, heads]`, F32) may take,
+/// for [`prompt_step_cap`].
+const STEP_SCORE_BYTES: usize = 4 << 30;
+
+/// The most tokens a prompt step of a `ctx`-token context takes by default, where it is less
+/// than the serve default: the gather path's scores of a step (`ctx × tokens × heads` F32)
+/// within [`STEP_SCORE_BYTES`], a power of two of at least 256 tokens. `None` for another
+/// architecture or a context within the indexer's budget (every step pages).
+pub fn prompt_step_cap(hp: &Hparams, ctx: usize) -> Option<usize> {
+    let p = params(hp)?;
+    if ctx <= p.indexer.top_k {
+        return None;
+    }
+    let per_token = ctx * hp.n_head as usize * 4;
+    let fit = (STEP_SCORE_BYTES / per_token.max(1)).max(1);
+    let pow2 = 1usize << (usize::BITS - 1 - fit.leading_zeros());
+    Some(pow2.max(256))
+}
+
+/// What one main-pass layer's mixer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mixer {
+    /// Gated DeltaProduct (recurrent).
+    Gdp,
+    /// Multi-query attention with the lightning indexer.
+    Attention,
+}
+
+/// What follows a layer's mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ffn {
+    /// Nothing (the mixer alone).
+    None,
+    /// A dense squared-ReLU MLP of this width.
+    Dense(i64),
+    /// The latent MoE with experts of this width, plus the shared expert.
+    Moe(i64),
+}
+
+/// The Gated DeltaProduct layers' shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gdp {
+    /// Heads (`ssm.group_count`).
+    pub heads: i64,
+    /// Key (and query, and state) dims per head (`ssm.state_size`).
+    pub d_key: i64,
+    /// Value dims per head (`ssm.inner_size / heads`).
+    pub d_value: i64,
+    /// Householder updates per token (llama.cpp's `ssm_householder_count`, 3).
+    pub rank: i64,
+    /// Conv kernel width.
+    pub d_conv: i64,
+    /// Lower clamp of the log decay (`ssm.decay_min`; 0: none).
+    pub decay_min: f32,
+}
+
+impl Gdp {
+    /// Channels of the conv: q, the `rank` keys and the `rank` values of every head.
+    pub fn conv_channels(&self) -> i64 {
+        self.heads * (self.d_key + self.rank * (self.d_key + self.d_value))
+    }
+}
+
+/// The DSA lightning indexer's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Indexer {
+    pub n_head: i64,
+    pub head_dim: i64,
+    /// Positions each token attends to once its cache is longer.
+    pub top_k: usize,
+}
+
+/// The NemoChonk specifics of [`Hparams`] (its [`Hparams::arch`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NemoChonkParams {
+    /// Per main-pass layer.
+    pub mixers: Vec<Mixer>,
+    /// Per layer, the MTP head's (block `n_layer`) included.
+    pub ffn: Vec<Ffn>,
+    /// Hyper-connection streams.
+    pub n_stream: i64,
+    pub gdp: Gdp,
+    pub indexer: Indexer,
+    /// Width the routed experts run at (`moe_latent_size`).
+    pub latent: i64,
+    /// Renormalize the selected experts' weights to sum 1.
+    pub weights_norm: bool,
+    /// Multiplier of the routed experts' weights.
+    pub weights_scale: f32,
+    /// The router's selection bias is added to the logits, not to the sigmoid scores
+    /// (`router_bias_space` `logit`).
+    pub bias_on_logits: bool,
+    /// The squared ReLUs' soft clamp (`relu(c · tanh(x / c))²`; llama.cpp's `relu_clamp`).
+    pub relu_clamp: f32,
+    /// Epsilon of the indexer's layer norms (`attention.layer_norm_epsilon`).
+    pub norm_eps: f32,
+    /// MTP layers after the main pass's.
+    pub nextn: usize,
+}
+
+/// Reads a per-layer key that is either one number for every layer or an array.
+fn per_layer(g: &GgufFile, key: &str, n: usize) -> Result<Vec<u64>, ModelError> {
+    let v = g.get(key).ok_or_else(|| ModelError::Metadata(key.into()))?;
+    match v.as_array() {
+        Some(a) => {
+            let out: Option<Vec<u64>> = a.iter().map(|x| x.as_u64()).collect();
+            let out = out.ok_or_else(|| ModelError::Metadata(key.into()))?;
+            if out.len() < n {
+                return Err(ModelError::Metadata(key.into()));
+            }
+            Ok(out)
+        }
+        None => {
+            let x = v.as_u64().ok_or_else(|| ModelError::Metadata(key.into()))?;
+            Ok(vec![x; n])
+        }
+    }
+}
+
+/// [`Hparams`] of a `nemochonk` GGUF, with llama.cpp's checks
+/// (`llama_model_nemochonk::load_arch_hparams`).
+pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
+    let key = |k: &str| format!("{ARCH}.{k}");
+    let u = |k: &str| -> Result<u64, ModelError> {
+        g.get_u64(&key(k))
+            .ok_or_else(|| ModelError::Metadata(key(k)))
+    };
+    let f = |k: &str| -> Option<f32> { g.get(&key(k)).and_then(|v| v.as_f64()).map(|v| v as f32) };
+    let bad =
+        |what: &str| ModelError::Layout(format!("unsupported NemoChonk configuration: {what}"));
+    let n_all = u("block_count")? as usize;
+    let nextn = g.get_u64(&key("nextn_predict_layers")).unwrap_or(0) as usize;
+    if nextn > 1 || nextn >= n_all {
+        return Err(bad("layer count"));
+    }
+    let n_layer = n_all - nextn;
+    let head_kv = per_layer(g, &key("attention.head_count_kv"), n_all)?;
+    let n_ff = per_layer(g, &key("feed_forward_length"), n_all)?;
+    let n_ff_exp = per_layer(g, &key("expert_feed_forward_length"), n_all)?;
+    let n_head = u("attention.head_count")? as i64;
+    let head_dim = u("attention.key_length")? as i64;
+    if g.get_u64(&key("attention.value_length"))
+        .is_some_and(|v| v as i64 != head_dim)
+    {
+        return Err(bad("value length"));
+    }
+    let mixers: Vec<Mixer> = (0..n_layer)
+        .map(|il| match head_kv[il] {
+            0 => Ok(Mixer::Gdp),
+            1 => Ok(Mixer::Attention),
+            _ => Err(bad("attention layers with more than one KV head")),
+        })
+        .collect::<Result<_, _>>()?;
+    let ffn: Vec<Ffn> = (0..n_all)
+        .map(|il| match (n_ff[il], n_ff_exp[il]) {
+            (0, 0) => Ffn::None,
+            (d, 0) => Ffn::Dense(d as i64),
+            (0, e) => Ffn::Moe(e as i64),
+            _ => Ffn::Dense(-1),
+        })
+        .collect();
+    if ffn.contains(&Ffn::Dense(-1)) {
+        return Err(bad("a layer with both a dense and a MoE FFN"));
+    }
+    // The MTP head is an attention and MoE layer.
+    for il in n_layer..n_all {
+        if head_kv[il] == 0 || !matches!(ffn[il], Ffn::Moe(_)) {
+            return Err(bad("the MTP layer is not attention + MoE"));
+        }
+    }
+    let gdp = Gdp {
+        heads: u("ssm.group_count")? as i64,
+        d_key: u("ssm.state_size")? as i64,
+        d_value: 0,
+        rank: 3,
+        d_conv: u("ssm.conv_kernel")? as i64,
+        decay_min: f("ssm.decay_min").unwrap_or(0.0),
+    };
+    let d_inner = u("ssm.inner_size")? as i64;
+    let dt_rank = u("ssm.time_step_rank")? as i64;
+    let gdp = Gdp {
+        d_value: d_inner / gdp.heads.max(1),
+        ..gdp
+    };
+    if gdp.d_key != 128
+        || dt_rank != gdp.heads
+        || gdp.heads == 0
+        || gdp.heads > 256
+        || d_inner != 64 * gdp.heads
+        || gdp.d_conv != 4
+    {
+        return Err(bad("DeltaProduct layer shape"));
+    }
+    let n_stream = u("hyper_connection.count")? as i64;
+    if n_stream != 3 {
+        return Err(bad("hyper-connection streams"));
+    }
+    // 2: sigmoid (llama.cpp's LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID).
+    if u("expert_gating_func")? != 2 || u("expert_shared_count")? != 1 {
+        return Err(bad("router"));
+    }
+    let bias_on_logits = match g
+        .get(&key("router_bias_space"))
+        .as_ref()
+        .and_then(|v| v.as_str().map(str::to_owned))
+    {
+        Some(s) if s == "logit" => true,
+        Some(s) if s == "score" => false,
+        _ => return Err(ModelError::Metadata(key("router_bias_space"))),
+    };
+    let indexer = Indexer {
+        n_head: u("attention.indexer.head_count")? as i64,
+        head_dim: u("attention.indexer.key_length")? as i64,
+        top_k: u("attention.indexer.top_k")? as usize,
+    };
+    if indexer.top_k == 0 || indexer.n_head == 0 || indexer.head_dim == 0 {
+        return Err(bad("indexer"));
+    }
+    let n_vocab = g
+        .tensor("token_embd.weight")
+        .map(|t| t.shape[1] as i64)
+        .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
+    let rms_eps = f("attention.layer_norm_rms_epsilon")
+        .ok_or_else(|| ModelError::Metadata(key("attention.layer_norm_rms_epsilon")))?;
+    let norm_eps = f("attention.layer_norm_epsilon")
+        .ok_or_else(|| ModelError::Metadata(key("attention.layer_norm_epsilon")))?;
+    let n_expert = u("expert_count")? as i64;
+    let n_expert_used = u("expert_used_count")? as i64;
+    if n_expert_used == 0 || n_expert_used > n_expert {
+        return Err(bad("expert counts"));
+    }
+    // The recurrent slots ([`crate::model::core::StatePool`]) size their conv history as
+    // `ssm_d_inner + 2 · ssm_n_group · ssm_d_state` channels and, for KDA-kind layers, their
+    // states as `[d, d, ssm_dt_rank]` with `d = ssm_d_inner / ssm_dt_rank`: the DeltaProduct's
+    // 128-dim states per head (the values padded to the keys' size, as the op runs them), and
+    // conv channels spelled through `ssm_n_group` (the shape's own numbers are in [`Gdp`]).
+    let state_inner = gdp.d_key * gdp.heads;
+    let rest = gdp.conv_channels() - state_inner;
+    if rest % (2 * gdp.d_key) != 0 {
+        return Err(bad("conv channels"));
+    }
+    let native = u("context_length")?;
+    static CAPPED: std::sync::Once = std::sync::Once::new();
+    if native > MAX_CTX {
+        CAPPED.call_once(|| {
+            tracing::info!(
+                native,
+                cap = MAX_CTX,
+                "NemoChonk: context capped (attention past the indexer's budget runs dense on the \
+             gather path for now)"
+            )
+        });
+    }
+    Ok(Hparams {
+        n_layer,
+        n_embd: u("embedding_length")? as i64,
+        n_head,
+        n_head_kv: 1,
+        head_dim,
+        // No RoPE: the attention layers are position-free.
+        n_rot: 0,
+        rope_sections: [0; 4],
+        rope_freq_base: f("rope.freq_base").unwrap_or(10_000.0),
+        n_ctx_train: native.min(MAX_CTX) as i32,
+        rms_eps,
+        moe: true,
+        n_expert,
+        n_expert_used,
+        // Unused: `mixers` says which layers are which.
+        full_attention_interval: 1,
+        ssm_d_conv: gdp.d_conv,
+        ssm_d_state: gdp.d_key,
+        ssm_n_group: rest / (2 * gdp.d_key),
+        ssm_dt_rank: gdp.heads,
+        ssm_d_inner: state_inner,
+        n_vocab,
+        arch: ArchRef::new(NemoChonkParams {
+            mixers,
+            ffn,
+            n_stream,
+            gdp,
+            indexer,
+            latent: u("moe_latent_size")? as i64,
+            weights_norm: g
+                .get(&key("expert_weights_norm"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            weights_scale: f("expert_weights_scale").unwrap_or(0.0),
+            bias_on_logits,
+            relu_clamp: 16.0,
+            norm_eps,
+            nextn,
+        }),
+    })
+}
+
+/// The NemoChonk hyperparameters of `hp`, if it is a NemoChonk model.
+pub fn params(hp: &Hparams) -> Option<&NemoChonkParams> {
+    hp.arch.as_any().downcast_ref::<NemoChonkParams>()
+}
+
+impl NemoChonkParams {
+    /// Whether some group of `pass` gathers its keys over a span longer than the indexer picks
+    /// from (the selection then masks the attention).
+    fn sparse_step(&self, pass: &Pass<'_>) -> bool {
+        pass.attn
+            .iter()
+            .zip(pass.shape)
+            .any(|(a, sh)| matches!(a, AttnInputs::Gather { .. }) && sh.n_kv > self.indexer.top_k)
+    }
+}
+
+impl Arch for NemoChonkParams {
+    fn name(&self) -> &'static str {
+        ARCH
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn same(&self, other: &dyn Arch) -> bool {
+        same_as(self, other)
+    }
+
+    fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
+        self.mixers.get(il) == Some(&Mixer::Gdp)
+    }
+
+    fn is_attention(&self, _hp: &Hparams, il: usize) -> bool {
+        self.mixers.get(il).is_none_or(|&m| m == Mixer::Attention)
+    }
+
+    fn recurrent(&self) -> Recurrent {
+        // `[128, 128, heads]` states run by this module's own ops.
+        Recurrent::Kda
+    }
+
+    fn index_dim(&self) -> i64 {
+        self.indexer.head_dim
+    }
+
+    fn indexed(&self, il: usize) -> bool {
+        self.mixers.get(il) == Some(&Mixer::Attention)
+    }
+
+    /// Paged (dense) attention while every sequence of the step sees at most the indexer's
+    /// budget of positions, which is exactly the selection's attention; past it the step
+    /// gathers its keys and masks them with the indexer's selection ([`Self::sparse_mask`]).
+    fn paged_for(&self, m: &Model, kv: &KvPool, groups: &[Group<'_>]) -> bool {
+        m.paged_default(kv)
+            && groups.iter().all(|g| {
+                g.seqs
+                    .iter()
+                    .all(|s| s.n_past + s.tokens.len() <= self.indexer.top_k)
+            })
+    }
+
+    fn layers<'a>(
+        &self,
+        m: &'a Model,
+        pass: &Pass<'a>,
+        x: Tensor<'a>,
+        capture: &[usize],
+        layers: Range<usize>,
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
+        if layers != (0..m.hp.n_layer) {
+            return Err(ModelError::Unsupported(
+                "NemoChonk over pipeline stages".into(),
+            ));
+        }
+        // No RoPE reads the positions; keep them in the graph so the input gets memory.
+        pass.graph.borrow_mut().expand(pass.pos);
+        m.nemochonk_layers(pass, x, capture)
+    }
+
+    fn capture_normed(&self) -> bool {
+        true
+    }
+
+    fn sparse_mask<'a>(
+        &self,
+        m: &'a Model,
+        pass: &Pass<'a>,
+        il: usize,
+        gi: usize,
+        iq: Tensor<'a>,
+        mask: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        m.nemochonk_mask(pass, il, gi, iq, mask)
+    }
+}
+
+impl Model {
+    fn nemochonk(&self) -> &NemoChonkParams {
+        params(&self.hp).expect("a NemoChonk model")
+    }
+
+    /// The main pass's layers over the embeddings `x`: the hyper-connection streams through
+    /// every layer, then the head's read of them (before the final norm, which the core
+    /// applies). A capture of the last layer is that read (normed by the core,
+    /// [`Arch::capture_normed`]).
+    #[allow(clippy::type_complexity)]
+    fn nemochonk_layers<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        x: Tensor<'a>,
+        capture: &[usize],
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
+        let ctx = pass.ctx;
+        let hp = &self.hp;
+        let p = self.nemochonk();
+        let (e, n, hc) = (hp.n_embd, pass.n, p.n_stream);
+        // [hc, e · n]: the streams of an element side by side.
+        let mut streams = ctx.repeat_4d(ctx.reshape_2d(x, 1, e * n), [hc, e * n, 1, 1]);
+        let read = |streams: Tensor<'a>, w: Tensor<'a>| -> Tensor<'a> {
+            ctx.reshape_2d(ctx.mul_mat(w, streams), e, n)
+        };
+        let normed =
+            |sum: Tensor<'a>, norm: Tensor<'a>| ctx.mul(ctx.rms_norm(sum, hp.rms_eps), norm);
+        let write = |streams: Tensor<'a>, mix: Tensor<'a>, w: Tensor<'a>, out: Tensor<'a>| {
+            let w = ctx.reshape_2d(w, 1, hc);
+            let out = ctx.reshape_2d(out, 1, e * n);
+            ctx.add(ctx.mul_mat(mix, streams), ctx.mul_mat(w, out))
+        };
+        for il in 0..hp.n_layer {
+            let w = |name: &str| self.lw(il, name);
+            let cur = normed(
+                read(streams, w("hc_attn_read.weight")?),
+                w("attn_norm.weight")?,
+            );
+            pass.tap.tap("attn_norm", il, cur);
+            let moe = matches!(p.ffn[il], Ffn::Moe(_));
+            // The router's input, from the streams before this layer's attention.
+            let routed = if moe {
+                Some(normed(
+                    read(streams, w("hc_moe_read.weight")?),
+                    w("ffn_pre_exp_norm.weight")?,
+                ))
+            } else {
+                None
+            };
+            pass.graph.borrow_mut().expand(cur);
+            let out = match p.mixers[il] {
+                Mixer::Gdp => self.nemochonk_gdp(pass, il, cur)?,
+                Mixer::Attention => self.nemochonk_attention(pass, il, cur)?,
+            };
+            streams = write(
+                streams,
+                w("hc_attn_mix.weight")?,
+                w("hc_attn_write.weight")?,
+                out,
+            );
+            if p.ffn[il] != Ffn::None {
+                let cur = normed(
+                    read(streams, w("hc_ffn_read.weight")?),
+                    w("ffn_norm.weight")?,
+                );
+                let out = match routed {
+                    Some(routed) => self.nemochonk_moe(pass, il, cur, routed)?,
+                    None => self.nemochonk_relu_sqr(ctx, il, "ffn_up", "ffn_down", cur)?,
+                };
+                streams = write(
+                    streams,
+                    w("hc_ffn_mix.weight")?,
+                    w("hc_ffn_write.weight")?,
+                    out,
+                );
+            }
+            pass.tap.tap("l_out", il, streams);
+        }
+        let out = read(streams, self.w("hc_head_read.weight")?);
+        let hidden = if capture.contains(&(hp.n_layer - 1)) {
+            vec![(hp.n_layer - 1, out)]
+        } else {
+            Vec::new()
+        };
+        if let Some(&il) = capture.iter().find(|&&il| il + 1 != hp.n_layer) {
+            return Err(ModelError::Unsupported(format!(
+                "a capture of NemoChonk layer {il} (only the last)"
+            )));
+        }
+        Ok((out, hidden))
+    }
+
+    /// `relu(c · tanh(x / c))²` (llama.cpp's `build_relu_clamp` then `sqr`).
+    fn nemochonk_act<'a>(&self, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
+        let c = self.nemochonk().relu_clamp;
+        let x = if c > 0.0 {
+            ctx.scale(ctx.tanh(ctx.scale(x, 1.0 / c)), c)
+        } else {
+            x
+        };
+        ctx.sqr(ctx.relu(x))
+    }
+
+    /// `down · act(up · h)` for layer `il`'s weights `<up>.weight` and `<down>.weight`.
+    fn nemochonk_relu_sqr<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        up: &str,
+        down: &str,
+        h: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let act = self.nemochonk_act(ctx, self.lmm(ctx, il, &format!("{up}.weight"), h)?);
+        self.lmm(ctx, il, &format!("{down}.weight"), act)
+    }
+
+    /// The latent MoE (`build_moe` and `build_moe_ffn`): the router and the latent projection
+    /// of `routed`, the experts at the latent width, the weighted sum's RMS norm and its
+    /// projection back up, plus the shared expert of `x`.
+    fn nemochonk_moe<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        x: Tensor<'a>,
+        routed: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let (ctx, tap, n) = (pass.ctx, &pass.tap, pass.n);
+        let hp = &self.hp;
+        let p = self.nemochonk();
+        let (n_expert, used) = (hp.n_expert, hp.n_expert_used);
+        let logits = self.lmm(ctx, il, "ffn_gate_inp.weight", routed)?;
+        let latent = self.lmm(ctx, il, "ffn_latent_down.weight", routed)?;
+        tap.tap("ffn_moe_logits", il, logits);
+        let probs = ctx.sigmoid(logits);
+        let biased = if p.bias_on_logits { logits } else { probs };
+        let selection = ctx.add(biased, self.lw(il, "exp_probs_b.bias")?);
+        let selected = ctx.argsort_top_k(selection, used as i32);
+        tap.tap("ffn_moe_topk", il, selected);
+        let mut w = ctx.get_rows(ctx.reshape_3d(probs, 1, n_expert, n), selected);
+        if p.weights_norm {
+            let w2 = ctx.reshape_2d(w, used, n);
+            let sum = ctx.clamp(ctx.sum_rows(w2), 6.103_515_6e-5, f32::INFINITY);
+            w = ctx.reshape_3d(ctx.div(w2, sum), 1, used, n);
+        }
+        if p.weights_scale != 0.0 && p.weights_scale != 1.0 {
+            w = ctx.scale(w, p.weights_scale);
+        }
+        tap.tap("ffn_moe_weights", il, w);
+        let width = latent.ne()[0];
+        let xl = ctx.reshape_3d(latent, width, 1, n);
+        let up = self.lmm_id(ctx, il, "ffn_up_exps.weight", xl, selected)?;
+        let act = self.nemochonk_act(ctx, up);
+        let down = self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?;
+        let weighted = ctx.mul(down, w); // [width, used, n]
+        pass.graph.borrow_mut().expand(weighted);
+        let nb = weighted.nb();
+        let views: Vec<Tensor<'a>> = (0..used as usize)
+            .map(|e| ctx.view_2d(weighted, [width, n], nb[2], e * nb[1]))
+            .collect();
+        for v in &views {
+            pass.graph.borrow_mut().expand(*v);
+        }
+        let mut sum = views[0];
+        for v in &views[1..] {
+            sum = ctx.add(sum, *v);
+            pass.graph.borrow_mut().expand(sum);
+        }
+        if used == 1 {
+            sum = ctx.cont(sum);
+        }
+        let sum = ctx.mul(
+            ctx.rms_norm(sum, hp.rms_eps),
+            self.lw(il, "ffn_routed_norm.weight")?,
+        );
+        tap.tap("ffn_moe_out", il, sum);
+        let shared = self.nemochonk_relu_sqr(ctx, il, "ffn_up_shexp", "ffn_down_shexp", x)?;
+        let up = self.lmm(ctx, il, "ffn_latent_up.weight", sum)?;
+        Ok(ctx.add(shared, up))
+    }
+
+    /// Multi-query attention without positions (`build_mqa`): this step's K, V and indexer
+    /// keys written to the caches, the attention dense or masked by the indexer's selection.
+    fn nemochonk_attention<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let (ctx, tap, n) = (pass.ctx, &pass.tap, pass.n);
+        let hp = &self.hp;
+        let p = self.nemochonk();
+        let d = hp.head_dim;
+        let q = ctx.reshape_3d(self.lmm(ctx, il, "attn_q.weight", h)?, d, hp.n_head, n);
+        let k = ctx.reshape_3d(self.lmm(ctx, il, "attn_k.weight", h)?, d, 1, n);
+        let v = ctx.reshape_3d(self.lmm(ctx, il, "attn_v.weight", h)?, d, 1, n);
+        tap.tap("Qcur", il, q);
+        tap.tap("Kcur", il, k);
+        tap.tap("Vcur", il, v);
+        pass.kv
+            .write(ctx, &mut pass.graph.borrow_mut(), il, k, v, pass.cells);
+        // The indexer's keys of every step, for the steps that select.
+        let layer_norm = |x: Tensor<'a>, name: &str| -> Result<Tensor<'a>, ModelError> {
+            Ok(ctx.add(
+                ctx.mul(
+                    ctx.norm(x, p.norm_eps),
+                    self.lw(il, &format!("{name}.weight"))?,
+                ),
+                self.lw(il, &format!("{name}.bias"))?,
+            ))
+        };
+        let ik = layer_norm(
+            self.lmm(ctx, il, "indexer.attn_k.weight", h)?,
+            "indexer.k_norm",
+        )?;
+        pass.kv
+            .idx_write(ctx, &mut pass.graph.borrow_mut(), il, ik, pass.cells);
+        let iq = if p.sparse_step(pass) {
+            // The queries `[heads × dim, n]` and the head weights `[heads, n]`, one tensor.
+            let q = self.lmm(
+                ctx,
+                il,
+                "indexer.attn_q_b.weight",
+                layer_norm(h, "indexer.q_norm")?,
+            )?;
+            let ix = p.indexer;
+            let w = ctx.scale(
+                self.lmm(ctx, il, "indexer.proj.weight", h)?,
+                1.0 / ((ix.head_dim * ix.n_head) as f32).sqrt(),
+            );
+            Some(ctx.concat(q, w, 0))
+        } else {
+            None
+        };
+        let o = self.attend(pass, il, q, iq)?;
+        let out = self.lmm(ctx, il, "attn_output.weight", o)?;
+        tap.tap("attn_out", il, out);
+        Ok(out)
+    }
+
+    /// The gather path's mask of group `gi` of attention layer `il` (`build_indexer_mask` and
+    /// `build_top_k_mask`): where the group's span is longer than the indexer's budget, the
+    /// lightning indexer's scores of its cached keys, their `top_k`, every other key masked.
+    fn nemochonk_mask<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        gi: usize,
+        iq: Tensor<'a>,
+        mask: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let ctx = pass.ctx;
+        let ix = self.nemochonk().indexer;
+        let (off, sh) = pass.groups().nth(gi).expect("group index");
+        if sh.n_kv <= ix.top_k {
+            return Ok(mask);
+        }
+        let AttnInputs::Gather { blocks, .. } = pass.attn[gi] else {
+            unreachable!("a sparse mask of a gather group")
+        };
+        let (nt, ns) = (sh.n_tok as i64, sh.n_seqs as i64);
+        let (ng, n_kv) = (nt * ns, sh.n_kv as i64);
+        let (dim, heads) = (ix.head_dim, ix.n_head);
+        let iq = cols(ctx, iq, off, ng);
+        let row = iq.nb()[1];
+        let q = ctx.cont(ctx.view_4d(
+            iq,
+            [dim, heads, nt, ns],
+            [dim as usize * 4, row, row * nt as usize],
+            0,
+        ));
+        let w = ctx.cont(ctx.view_4d(
+            iq,
+            [heads, nt, 1, ns],
+            [row, row * nt as usize, row * nt as usize],
+            (dim * heads) as usize * 4,
+        ));
+        let keys = self.nemochonk_keys(pass, il, blocks, n_kv, ns);
+        let [_, mt, m2, m3] = mask.ne();
+        debug_assert!(
+            mt == nt && m2 == 1 && m3 == ns,
+            "a gather mask [n_kv, n_tok, 1, n_seqs]"
+        );
+        let mask16 = if mask.ty() == types::F16 {
+            mask
+        } else {
+            ctx.cast(mask, types::F16)
+        };
+        let scores = ctx.lightning_indexer(q, keys, w, mask16);
+        pass.tap.tap("indexer_score", il, scores);
+        let top = ctx.top_k(scores, ix.top_k as i32);
+        pass.tap.tap("indexer_top_k", il, top);
+        // The keys of `top` unmasked in a row of -inf, plus the causal mask.
+        let all = ctx.fill(mask, f32::NEG_INFINITY);
+        let anb = all.nb();
+        let all = ctx.view_4d(all, [1, n_kv, nt, ns], [anb[0], anb[1], anb[2]], 0);
+        let k = ix.top_k as i64;
+        let tnb = top.nb();
+        let top = ctx.view_4d(
+            top,
+            [k, nt, ns, 1],
+            [tnb[1], tnb[2], tnb[3] * ns as usize],
+            0,
+        );
+        let zeros = ctx.fill(ctx.new_tensor(types::F32, &[1, k, nt, ns]), 0.0);
+        let sel = ctx.set_rows(all, zeros, top);
+        let snb = sel.nb();
+        let sel = ctx.view_4d(sel, [n_kv, nt, 1, ns], [snb[2], snb[3], snb[3]], 0);
+        Ok(ctx.add(sel, mask))
+    }
+
+    /// Layer `il`'s cached indexer keys over a gather group's spans (`blocks` as the K/V
+    /// gather reads them): F16 `[dim, 1, n_kv, n_seqs]`.
+    fn nemochonk_keys<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        blocks: Tensor<'a>,
+        n_kv: i64,
+        ns: i64,
+    ) -> Tensor<'a> {
+        let ctx = pass.ctx;
+        let dim = self.nemochonk().indexer.head_dim;
+        let t = pass.kv.idx_cache(il);
+        let row = t.ne()[0];
+        let cells = (pass.kv.n_blocks() * KV_BLOCK) as i64;
+        let body = ctx.view_2d(t, [row, cells], t.nb()[1], 0);
+        // As I32 pairs of F16, so get_rows copies the bits (as `KvPool::read`).
+        let rows = if blocks.ne()[0] == n_kv * ns {
+            ctx.get_rows(
+                ctx.reinterpret(body, types::I32, [row / 2, cells, 1, 1]),
+                blocks,
+            )
+        } else {
+            let b = KV_BLOCK as i64;
+            ctx.get_rows(
+                ctx.reinterpret(body, types::I32, [row * b / 2, cells / b, 1, 1]),
+                blocks,
+            )
+        };
+        let f = ctx.reinterpret(rows, types::F16, [row, n_kv * ns, 1, 1]);
+        let raw = ctx.view_2d(f, [dim, n_kv * ns], f.nb()[1], 0);
+        ctx.reshape_4d(ctx.cont(raw), [dim, 1, n_kv, ns])
+    }
+
+    /// A Gated DeltaProduct layer (`build_gdp`): q, k, v through the conv with the slot's
+    /// history, `rank` delta-rule steps per token from the slot's state, the gated, per-head
+    /// RMS-normed output projected out.
+    fn nemochonk_gdp<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let (ctx, tap, n) = (pass.ctx, &pass.tap, pass.n);
+        let hp = &self.hp;
+        let g = self.nemochonk().gdp;
+        let (heads, d, v, r) = (g.heads, g.d_key, g.d_value, g.rank);
+        let channels = g.conv_channels();
+        let qkv = ctx.concat(
+            ctx.concat(
+                self.lmm(ctx, il, "attn_q.weight", h)?,
+                self.lmm(ctx, il, "attn_k.weight", h)?,
+                0,
+            ),
+            self.lmm(ctx, il, "attn_v.weight", h)?,
+            0,
+        );
+        let beta = ctx.sigmoid(self.lmm(ctx, il, "ssm_beta.weight", h)?);
+        let a = self
+            .lw(il, "ssm_a.weight")
+            .or_else(|_| self.lw(il, "ssm_a"))?;
+        let mut decay = ctx.mul(
+            ctx.softplus(ctx.add(
+                self.lmm(ctx, il, "ssm_alpha.weight", h)?,
+                self.lw(il, "ssm_dt.bias")?,
+            )),
+            a,
+        );
+        if g.decay_min < 0.0 {
+            decay = ctx.clamp(decay, g.decay_min, 0.0);
+        }
+        let conv_w = self.lw(il, "ssm_conv1d.weight")?;
+        let l2 =
+            |x: Tensor<'a>| ctx.scale(ctx.rms_norm(x, 1e-6 / d as f32), 1.0 / (d as f32).sqrt());
+        let mut outs = Vec::new();
+        for (off, sh) in pass.groups() {
+            if sh.verify {
+                return Err(ModelError::Unsupported(
+                    "speculative verify steps on NemoChonk".into(),
+                ));
+            }
+            let (nt, ns) = (sh.n_tok as i64, sh.n_seqs as i64);
+            let ng = nt * ns;
+            let x = ctx.reshape_3d(cols(ctx, qkv, off, ng), channels, nt, ns);
+            // {d_conv - 1 + nt, channels, ns}; the last d_conv - 1 columns are the next step's
+            // history.
+            let conv_state = pass.rec.conv_slots(ctx, il, sh.slot, sh.n_seqs);
+            let conv_x = ctx.concat(conv_state, ctx.cont(ctx.transpose(x)), 0);
+            let cnb = conv_x.nb();
+            let history = ctx.view_3d(
+                conv_x,
+                conv_state.ne()[..3].try_into().unwrap(),
+                [cnb[1], cnb[2]],
+                nt as usize * cnb[0],
+            );
+            pass.graph.borrow_mut().expand(ctx.cpy(history, conv_state));
+            let mixed = ctx.silu(ctx.ssm_conv(conv_x, conv_w));
+            tap.tap("conv_output_silu", il, mixed);
+            let es = mixed.element_size();
+            let tok = mixed.nb()[1];
+            let part = |offset: i64, width: i64, steps: i64| {
+                ctx.view_4d(
+                    mixed,
+                    [width, heads, steps, ng],
+                    [width as usize * es, (width * heads) as usize * es, tok],
+                    offset as usize * es,
+                )
+            };
+            // The query on each token's last step, the decay on its first.
+            let q = ctx.pad_ext(l2(part(0, d, 1)), [0, 0, (r - 1) as i32, 0], [0; 4]);
+            let k = l2(part(heads * d, d, r));
+            let value = ctx.pad(part(heads * d * (1 + r), v, r), [(d - v) as i32, 0, 0, 0]);
+            let gg = ctx.reshape_3d(cols(ctx, decay, off, ng), heads, 1, ng);
+            let gg = ctx.pad(gg, [0, (r - 1) as i32, 0, 0]);
+            let bg = cols(ctx, beta, off, ng);
+            let steps = nt * r;
+            let state = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
+            let out = ctx.gated_delta_net(
+                ctx.reshape_4d(q, [d, heads, steps, ns]),
+                ctx.reshape_4d(k, [d, heads, steps, ns]),
+                ctx.reshape_4d(value, [d, heads, steps, ns]),
+                ctx.reshape_4d(gg, [1, heads, steps, ns]),
+                ctx.reshape_4d(bg, [1, heads, steps, ns]),
+                state,
+                1,
+            );
+            let row = (d * heads) as usize * 4;
+            let sn = state.ne();
+            let final_state = ctx.view_4d(
+                out,
+                sn,
+                [
+                    sn[0] as usize * 4,
+                    (sn[0] * sn[1]) as usize * 4,
+                    (sn[0] * sn[1] * sn[2]) as usize * 4,
+                ],
+                row * (steps * ns) as usize,
+            );
+            pass.graph.borrow_mut().expand(ctx.cpy(final_state, state));
+            // Each token's last step, its first `v` dims per head.
+            let o = ctx.view_3d(
+                out,
+                [v, heads, ng],
+                [d as usize * 4, r as usize * row],
+                (r - 1) as usize * row,
+            );
+            outs.push(ctx.cont_2d(o, v * heads, ng));
+        }
+        let o = concat_cols(ctx, outs);
+        let o = ctx.mul(o, ctx.silu(self.lmm(ctx, il, "attn_gate.weight", h)?));
+        let o = ctx.rms_norm(ctx.reshape_3d(o, v, heads, n), hp.rms_eps);
+        let o = ctx.mul(
+            ctx.reshape_2d(o, v * heads, n),
+            self.lw(il, "ssm_norm.weight")?,
+        );
+        let out = self.lmm(ctx, il, "attn_output.weight", o)?;
+        tap.tap("gdp_out", il, out);
+        Ok(out)
+    }
+}

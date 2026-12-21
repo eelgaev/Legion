@@ -228,6 +228,7 @@ const TABLE: &[Row] = &[
     ("inkling2", Some(1.0), None, None, None, None, None),
     ("muse-glimmer", Some(1.0), Some(0.95), Some(64), Some(0.0), None, None),
     ("kimi-k3", None, None, None, None, None, None),
+    ("nemochonk", Some(1.0), Some(1.0), None, Some(0.005), None, None),
 ];
 
 #[test]

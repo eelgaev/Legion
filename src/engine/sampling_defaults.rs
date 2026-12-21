@@ -205,6 +205,14 @@ impl SamplingLayer {
             // 1.0; top_p 0.95 single-step, 1.0 agentic) and generation_config.json sets no
             // sampling (https://huggingface.co/moonshotai/Kimi-K3, read 2026-12-19).
             model::kimik3::ARCH => Self::default(),
+            // NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano): temperature 1.0, top_p 1.0,
+            // min_p 0.005, on the model card and in unsloth's GGUF (`general.sampling.*`)
+            // (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview, read
+            // 2026-12-21).
+            model::nemochonk::ARCH => Self {
+                min_p: Some(0.005),
+                ..tp(1.0, 1.0)
+            },
             // Qwen3's model card (thinking mode).
             "qwen3" | "qwen3moe" => tpk(0.6, 0.95, 20),
             _ => Self::default(),

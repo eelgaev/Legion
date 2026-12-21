@@ -418,6 +418,10 @@ fn the_effort_goes_to_the_templates_switch_or_becomes_a_budget() {
         Switch::LowHigh
     );
     assert_eq!(
+        Switch::of("{% if effort not in ['low', 'high', 'max'] %}{{ raise_exception('x') }}"),
+        Switch::LowHighMax
+    );
+    assert_eq!(
         Switch::of("{% set rs = reasoning_strength %}"),
         Switch::Strength
     );
@@ -624,4 +628,16 @@ fn muse_takes_the_effort_as_strength() {
     let mut kwargs = Kwargs::new();
     effort_kwargs(&mut kwargs, None, Switch::of(src), true);
     assert!(kwargs.is_empty());
+}
+
+/// NemoChonk's levels: every OpenAI effort lands on one its template takes.
+#[test]
+fn low_high_max_levels() {
+    assert_eq!(low_high_max("none"), Some("low"));
+    assert_eq!(low_high_max("low"), Some("low"));
+    assert_eq!(low_high_max("medium"), Some("high"));
+    assert_eq!(low_high_max("high"), Some("high"));
+    assert_eq!(low_high_max("xhigh"), Some("max"));
+    assert_eq!(low_high_max("max"), Some("max"));
+    assert_eq!(low_high_max("ultra"), None);
 }

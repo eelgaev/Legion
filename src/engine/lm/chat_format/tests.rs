@@ -93,6 +93,41 @@ fn qwen_and_nemotron_keep_think_and_coder_parsers() {
     }
 }
 
+/// NemoChonk's Mistral markup: `[THINK]` reasoning, `[TOOL_CALLS]NAME[ARGS]{...}` calls, the
+/// four control tokens printed for the parsers.
+#[test]
+fn mistral_markup_takes_its_parsers() {
+    let tok = tokenizer(
+        &[
+            "</s>",
+            "[THINK]",
+            "[/THINK]",
+            "[TOOL_CALLS]",
+            "[ARGS]",
+            "[INST]",
+        ],
+        "tekken-num3",
+    );
+    let format = ChatFormat::detect(&tok);
+    let shown: Vec<u32> = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+        .iter()
+        .map(|t| tok.token_id(t).unwrap())
+        .collect();
+    assert_eq!(format.shown_for(true, true), shown);
+    assert!(!format.framed());
+    assert!(format.template_bos());
+    assert_eq!(
+        format.prompt_reasoning("[INST]hi[/INST][THINK]a[/THINK]b</s>[INST]more[/INST]"),
+        Some(false)
+    );
+    assert!(format.think_marks().is_some());
+    check_parsers(
+        &format,
+        "[THINK]plan[/THINK]answer",
+        "[TOOL_CALLS]lookup[ARGS]{\"n\": 3}",
+    );
+}
+
 #[test]
 fn qwen_trims_content_only_after_a_closed_think_block() {
     let tok = tokenizer(
