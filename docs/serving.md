@@ -135,7 +135,7 @@ The architecture table holds only what the vendor publishes: the model card's re
 | `glm-dsa` | GLM-5, GLM-5.1 | 1.0 | 0.95 | | | | | [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1) `generation_config.json` |
 | `deepseek41` | DeepSeek-V4.1-Flash | 1.0 | 0.95 | | | | | [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) card |
 | `inkling2_loop`, `inkling2` | Inkling-2-Mini | 1.0 | | | | | | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) `generation_config.json` |
-| `muse-glimmer` | Muse Glimmer 30B | 1.0 | 0.95 | 64 | 0 | | | [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) card |
+| `muse-glimmer` | Muse Glimmer 1.5 30B, Muse Glimmer 30B (1.0) | 1.0 | 0.95 | 64 | 0 | | | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) `generation_config.json` (the same as the [1.0](https://huggingface.co/meta-models/Muse-Glimmer-30B) card) |
 | `kimi-k3` | Kimi-K3 | | | | | | | none published ([card](https://huggingface.co/moonshotai/Kimi-K3) gives evaluation settings only) |
 
 Safetensors checkpoints map to the same architecture names. Sources read 2026-12-19.
