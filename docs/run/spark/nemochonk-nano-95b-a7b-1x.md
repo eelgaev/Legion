@@ -19,14 +19,15 @@ legion serve \
   --prefix-cache-states 0
 ```
 
-One round of the standard client (2026-12-21): 1 user 34.2 tok/s, 4 users 83.8, 16 users 124.2; prefill 1,044 /
-921 tok/s at 4,222 / 16,826 tokens (the benchmark's 8K and 32K prompts; this tokenizer makes about half as many
-tokens of them). The full-context prompt (260K tokens, `--ctx-size 262144`) did not finish in 18 minutes.
+One round of the standard client (2026-12-21): 1 user 33.9 tok/s, 4 users 85.1, 16 users 131.7; prefill 1,149 /
+1,164 / 981 tok/s at 4,222 / 16,826 / 260,064 tokens (the benchmark's 8K, 32K and full-context prompts, the last
+at `--ctx-size 262144`; this tokenizer makes about half as many tokens of them).
 
-Without `--ctx-size` the context is 262,144 tokens (the GGUF says 1M); a larger `--ctx-size` is not tested. Up to the indexer's 2,048 positions every step runs
-the paged attention kernels; a step with a longer sequence gathers its keys and runs dense attention with the
-indexer's top-k mask (the same result as the sparse attention, more work), in prompt steps small enough that
-its scores fit (1,024 tokens at `--ctx-size 65536`, 256 at 262144; `--max-batch-tokens` chooses).
+Without `--ctx-size` the context is 262,144 tokens (the GGUF says 1M); a larger `--ctx-size` is not tested. Up to
+the indexer's 2,048 positions every step runs dense paged attention; past them each token attends only to the
+2,048 positions its indexer picks, read in place from the KV pool. `--attention gather` instead runs dense
+attention with the indexer's top-k mask (the same result, more work), in prompt steps small enough that its
+scores fit.
 
 llama.cpp (master `6a72ead81`, 2026-12-20), same file:
 
@@ -62,6 +63,6 @@ Not yet: the MTP head (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`), images (
 ## What each flag does
 
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
-- `--ctx-size` (`65536`): Maximum tokens per sequence (prompt plus output). Longer contexts take smaller prompt steps (see above).
+- `--ctx-size` (`65536`): Maximum tokens per sequence (prompt plus output).
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `-fa on`, `-np 16`, `-c 262144`, `-kvu` (llama.cpp): flash attention, 16 sequences sharing one unified 262,144-token cache.
