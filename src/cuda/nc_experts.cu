@@ -58,9 +58,10 @@ constexpr int NC_UP_ROWS = 32;    // rows of an up CTA: one Q8_1 block of act
 constexpr int NC_DOWN_ROWS = 8;   // rows of a down CTA
 
 // `bytes` (a multiple of 16) from `src` into shared memory, every load issued before the first
-// store waits on one.
-__device__ __forceinline__ void nc_load_tile(int4 * dst, const int4 * src, int bytes) {
-    constexpr int U = 8;
+// store waits on one; `between` runs after the first batch's loads are issued (work that
+// overlaps them).
+template <int U, typename F>
+__device__ __forceinline__ void nc_load_tile(int4 * dst, const int4 * src, int bytes, F between) {
     const int n16 = bytes / 16;
     for (int base = 0; base < n16; base += NC_THREADS * U) {
         int4 r[U];
@@ -70,6 +71,9 @@ __device__ __forceinline__ void nc_load_tile(int4 * dst, const int4 * src, int b
             if (i < n16) {
                 r[u] = src[i];
             }
+        }
+        if (base == 0) {
+            between();
         }
 #pragma unroll
         for (int u = 0; u < U; ++u) {
@@ -139,11 +143,13 @@ __global__ void __launch_bounds__(NC_THREADS) nc_up_kernel(const legion_nc_up p)
     const int id = p.ids[pair];
     const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
     const uint8_t * src = p.w + (long long) id * p.nb2 + (long long) blockIdx.x * NC_UP_ROWS * p.nb1;
-    nc_load_tile(reinterpret_cast<int4 *>(tile), reinterpret_cast<const int4 *>(src), NC_UP_ROWS * (int) p.nb1);
     const float * x = p.x + (long long) t * p.x_ld;
-    for (int b = warp; b < nb; b += NC_THREADS / WARP_SIZE) {
-        nc_quantize(x[b * QK8_1 + lane], &xq[b], lane);
-    }
+    // x quantized while the tile's loads are in flight.
+    nc_load_tile<8>(reinterpret_cast<int4 *>(tile), reinterpret_cast<const int4 *>(src), NC_UP_ROWS * (int) p.nb1, [&] {
+        for (int b = warp; b < nb; b += NC_THREADS / WARP_SIZE) {
+            nc_quantize(x[b * QK8_1 + lane], &xq[b], lane);
+        }
+    });
     __syncthreads();
     constexpr int per_warp = NC_UP_ROWS / (NC_THREADS / WARP_SIZE);
 #pragma unroll
@@ -174,7 +180,7 @@ __global__ void __launch_bounds__(NC_THREADS) nc_down_kernel(const legion_nc_dow
     const int id = p.ids[pair];
     const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
     const uint8_t * src = p.w + (long long) id * p.nb2 + (long long) blockIdx.x * NC_DOWN_ROWS * p.nb1;
-    nc_load_tile(reinterpret_cast<int4 *>(tile), reinterpret_cast<const int4 *>(src), NC_DOWN_ROWS * (int) p.nb1);
+    nc_load_tile<9>(reinterpret_cast<int4 *>(tile), reinterpret_cast<const int4 *>(src), NC_DOWN_ROWS * (int) p.nb1, [] {});
     __syncthreads();
     const int nb = p.k / QK8_1;
     const block_q8_1 * y = p.actq + (long long) pair * nb;
