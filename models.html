@@ -65,7 +65,8 @@
       <a class="tag on" href="#glm-53-flash">GLM-5.3-Flash</a>
       <a class="tag on" href="#gemma-4-31b">Gemma 4 31B</a>
       <a class="tag on" href="#qwen38-27b">Qwen3.8-27B</a>
-      <a class="tag on" href="#muse-glimmer">Muse Glimmer 30B</a>
+      <a class="tag on" href="#muse-glimmer">Muse Glimmer 1.5 30B</a>
+      <a class="tag on" href="#nemochonk">NemoChonk-Nano-95B-A7B</a>
       <a class="tag" href="#more">More models</a>
     </nav>
 
@@ -201,12 +202,24 @@
     </section>
 
     <section class="model" id="muse-glimmer">
-      <h2>Muse Glimmer 30B</h2>
+      <h2>Muse Glimmer 1.5 30B</h2>
       <div class="meta"><span class="tag on">muse-glimmer</span><span class="tag">dense</span><span class="tag">GGUF</span><span class="tag">DFlash</span></div>
-      <p>Weights: <a href="https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF">unsloth UD-Q4_K_XL</a> and the repo's own DFlash drafter.</p>
+      <p>Weights: <a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF">unsloth UD-Q4_K_XL</a> and the repo's own DFlash 2 drafter.</p>
       <p class="small">Run commands: <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/muse-glimmer-1x.md">DGX Spark, UD-Q4_K_XL</a></p>
 <h4 class="machine">DGX Spark</h4>
-<div class="table-wrap"><table><thead><tr><th>Weights</th><th>Drafting</th><th class="n">Decode, 1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">Prefill 8K</th><th class="n">32K</th><th class="n">123K</th></tr></thead><tbody><tr><td><a href="https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF">UD-Q4_K_XL GGUF</a></td><td>none</td><td class="n">13.0</td><td class="n">50.8</td><td class="n">157.4</td><td class="n">927</td><td class="n">890</td><td class="n">776 <sup><a href="https://github.com/eelgaev/Legion#performance" title="README note">20</a></sup></td></tr><tr><td>UD-Q4_K_XL GGUF</td><td>DFlash <sup><a href="https://github.com/eelgaev/Legion#performance" title="README note">21</a></sup></td><td class="n">17-24</td><td class="n">51.9</td><td class="n">138.4</td><td class="n">927</td><td class="n">896</td><td class="n">780</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Weights</th><th>Drafting</th><th class="n">Decode, 1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">Prefill 8K</th><th class="n">32K</th><th class="n">260K</th></tr></thead><tbody><tr><td><a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF">UD-Q4_K_XL GGUF</a></td><td>none</td><td class="n">13.3</td><td class="n">49.0</td><td class="n">137.5</td><td class="n">938</td><td class="n">895</td><td class="n">661 <sup><a href="https://github.com/eelgaev/Legion#performance" title="README note">20</a></sup></td></tr><tr><td>UD-Q4_K_XL GGUF</td><td>DFlash 2 <sup><a href="https://github.com/eelgaev/Legion#performance" title="README note">21</a></sup></td><td class="n">30-61</td><td class="n">94.3</td><td class="n">136.2</td><td class="n">934</td><td class="n">900</td><td class="n">666</td></tr></tbody></table></div>
+    </section>
+
+    <section class="model" id="nemochonk">
+      <h2>NemoChonk-Nano-95B-A7B (Mistral 5 Nano)</h2>
+      <div class="meta"><span class="tag on">nemochonk</span><span class="tag">MoE</span><span class="tag">GGUF</span><span class="tag">MTP</span></div>
+      <p>Weights: <a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">unsloth UD-Q4_K_XL</a> and its separate MTP head. By Mistral, pretrained with NVIDIA.</p>
+      <p class="small">Run commands: <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/nemochonk-nano-95b-a7b-1x.md">DGX Spark, UD-Q4_K_XL</a></p>
+<h4 class="machine">DGX Spark</h4>
+<div class="table-wrap"><table><thead><tr><th>Weights</th><th>Drafting</th><th class="n">Decode, 1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">Prefill 8K</th><th class="n">32K</th><th class="n">Full</th></tr></thead><tbody><tr><td><a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">UD-Q4_K_XL GGUF</a></td><td>none</td><td class="n">33.9</td><td class="n">85.1</td><td class="n">131.7</td><td class="n">1,149</td><td class="n">1,164</td><td class="n">981 <sup><a href="https://github.com/eelgaev/Legion#performance" title="README note">30</a></sup></td></tr></tbody></table></div>
+<details class="compare"><summary>Compare: llama.cpp</summary>
+<div class="table-wrap"><table><thead><tr><th>Engine</th><th>Weights</th><th>Drafting</th><th class="n">Decode, 1 user</th><th class="n">4 users</th><th class="n">16 users</th><th class="n">Prefill 8K</th><th class="n">32K</th><th class="n">Full</th></tr></thead><tbody><tr class="legion"><td>Legion</td><td><a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">UD-Q4_K_XL GGUF</a></td><td>none</td><td class="n">33.9</td><td class="n">85.1</td><td class="n">131.7</td><td class="n best">1,149</td><td class="n best">1,164</td><td class="n best">981 <sup><a href="https://github.com/eelgaev/Legion#performance" title="README note">30</a></sup></td></tr><tr><td>llama.cpp</td><td>UD-Q4_K_XL GGUF</td><td>none</td><td class="n best">36.2</td><td class="n best">90.9</td><td class="n best">165.6</td><td class="n">1,076</td><td class="n">1,084</td><td class="n">693</td></tr></tbody></table></div>
+<p class="muted small">Bold: the best value in its column among the rows with the same kind of weights (GGUF or safetensors). Notes and dates: the <a href="https://github.com/eelgaev/Legion#performance">README</a>.</p></details>
     </section>
 
     <section class="model" id="more">

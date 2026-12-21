@@ -5,8 +5,22 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-20T11:23:00Z</updated>
+  <updated>2026-12-21T16:10:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-21-nemochonk-nano.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-21-nemochonk-nano.html</id>
+    <updated>2026-12-21T16:10:00Z</updated>
+    <summary>Mistral and NVIDIA's NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; 1.7-2x llama.cpp's decode on the V100s; and in our own test smarter than Qwen4-35B-A3B, with far better Hebrew.</summary>
+    <category term="dgx-spark" label="DGX Spark"/>
+    <category term="ac922" label="AC922"/>
+    <category term="v100" label="V100"/>
+    <category term="sm120" label="sm_12x Blackwell"/>
+    <category term="sm70" label="sm_70 Volta"/>
+    <category term="nemochonk" label="NemoChonk"/>
+    <category term="qwen4-35b-a3b" label="Qwen4-35B-A3B"/>
+  </entry>
   <entry>
     <title>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: the MTP draft model's norms fused too</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-20-gemma4-draft-norms.html"/>

@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100 · Legion</title>
+  <meta name="description" content="Mistral and NVIDIA&#x27;s NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; 1.7-2x llama.cpp&#x27;s decode on the V100s; and in our own test smarter than Qwen4-35B-A3B, with far better Hebrew.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100 · Legion">
+  <meta property="og:description" content="Mistral and NVIDIA&#x27;s NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; 1.7-2x llama.cpp&#x27;s decode on the V100s; and in our own test smarter than Qwen4-35B-A3B, with far better Hebrew.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-21T16:10Z">2026-12-21 16:10 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/nemochonk.html">NemoChonk</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></span></p>
+      <h1>NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100</h1>
+      <p class="lede">NemoChonk-Nano-95B-A7B, the preview of Mistral 5 Nano, came out on 2026-12-16. Five days later it runs on
+      Legion: on one DGX Spark, and on two 16 GB V100s in an AC922 by streaming its experts from host memory. On the two V100s it decodes
+      1.7-2x faster than llama.cpp; on the Spark it prefills faster at every length and has the fastest single user
+      with MTP, while llama.cpp still leads at 16 users. In our own test it answered 151 of 152 questions right, ahead of both
+      Qwen4-35B-A3B checkpoints we have (148 and 141), and its Hebrew is far better. The latest vLLM, 0.35, doesn't support it yet.</p>
+
+      <h2>What NemoChonk is</h2>
+
+      <p>NemoChonk is a model family from Mistral, and Nano is its small member, published as Mistral 5 Nano Preview.
+      Mistral says it is the first model they pretrained together with NVIDIA, through the Nemotron Coalition, and it
+      shows: it mixes a Nemotron-style hybrid body with Mistral's tokenizer and chat format.</p>
+
+      <ul>
+        <li><strong>95.2B parameters, 6.7B active per token</strong>, shipped in MXFP4. 1M-token context (Legion caps it at 262K for now).</li>
+        <li><strong>Three hyper-connection streams</strong> instead of one residual: every layer reads a mix of the three and writes
+      back into all of them.</li>
+        <li><strong>Gated DeltaProduct layers</strong> for most of the depth: a recurrent delta rule with three Householder steps per
+      token, so most layers keep a fixed-size state instead of a growing KV cache.</li>
+        <li><strong>Eight attention layers</strong> (multi-query, no positions) with a DeepSeek-style <strong>lightning indexer</strong> that picks
+      each token's 2,048 best earlier positions; attention past that budget is sparse.</li>
+        <li><strong>A latent MoE</strong>: 512 experts, 10 per token, running at a 768-wide latent with squared-ReLU, plus a shared expert.</li>
+        <li><strong>An MTP head</strong> in a file of its own, for speculative decoding.</li>
+        <li>Mistral's chat format: <code>[THINK]</code> reasoning, <code>[TOOL_CALLS]</code> tool calls, and reasoning effort low / high / max.</li>
+        <li>About 50 languages, Hebrew included. License: Mistral 5 Ecosystem Open-Weight.</li>
+      </ul>
+
+      <p>The graph follows llama.cpp's NemoChonk support by Xuan-Son Nguyen
+      (<a href="https://github.com/ggml-org/llama.cpp/pull/35028">ggml-org/llama.cpp#35028</a>), the MTP head its
+      <a href="https://github.com/ggml-org/llama.cpp/pull/35052">#35052</a> and the recurrent-state rollback for speculative
+      decoding its <a href="https://github.com/ggml-org/llama.cpp/pull/35206">#35206</a>.</p>
+
+      <h2>Is it smarter than Qwen4-35B-A3B?</h2>
+
+      <p>Mistral's model card says it is. We checked ourselves: 60 fresh questions with checkable answers (math, logic,
+      coding graded by hidden unit tests, facts, exact-format instructions, Hebrew, a fact buried in about 28.5K
+      tokens), plus 16 harder math and coding questions. Each got two samples, every model at high reasoning effort with
+      its own default sampling, on Legion on DGX Sparks. The checkpoints, each loaded as shipped:</p>
+
+      <ul>
+        <li><strong>NemoChonk-Nano-95B-A7B</strong>: unsloth's UD-Q4_K_XL GGUF,
+      <a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF</a>.</li>
+        <li><strong>Qwen4-35B-A3B Uncensored-AD Q5_K_M</strong>: AtomicChat's uncensored finetune, the one we serve every day,
+      <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF">AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF</a>.</li>
+        <li><strong>Qwen4-35B-A3B NVFP4</strong>: RadixArk's NVFP4 quantization of the stock model,
+      <a href="https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4">RadixArk/Qwen4-35B-A3B-NVFP4</a>.</li>
+      </ul>
+
+      <table>
+        <thead><tr><th>Category</th><th style="text-align:right">NemoChonk UD-Q4_K_XL</th><th style="text-align:right">Qwen4-35B-A3B Uncensored-AD Q5_K_M</th><th style="text-align:right">Qwen4-35B-A3B NVFP4 (RadixArk)</th></tr></thead>
+        <tbody>
+          <tr><td>Math</td><td style="text-align:right">24/24</td><td style="text-align:right">22/24</td><td style="text-align:right">23/24</td></tr>
+          <tr><td>Logic</td><td style="text-align:right">20/20</td><td style="text-align:right">17/20</td><td style="text-align:right">20/20</td></tr>
+          <tr><td>Coding</td><td style="text-align:right">20/20</td><td style="text-align:right">20/20</td><td style="text-align:right">20/20</td></tr>
+          <tr><td>Knowledge</td><td style="text-align:right">16/16</td><td style="text-align:right">16/16</td><td style="text-align:right">16/16</td></tr>
+          <tr><td>Instruction following</td><td style="text-align:right">16/16</td><td style="text-align:right">15/16</td><td style="text-align:right">15/16</td></tr>
+          <tr><td>Hebrew, correctness</td><td style="text-align:right">12/12</td><td style="text-align:right">12/12</td><td style="text-align:right">12/12</td></tr>
+          <tr><td>Long context (~28.5K tokens)</td><td style="text-align:right">12/12</td><td style="text-align:right">12/12</td><td style="text-align:right">12/12</td></tr>
+          <tr><td>Hard math</td><td style="text-align:right">20/20</td><td style="text-align:right">20/20</td><td style="text-align:right">19/20</td></tr>
+          <tr><td>Hard coding</td><td style="text-align:right">11/12</td><td style="text-align:right">7/12</td><td style="text-align:right">11/12</td></tr>
+          <tr><td><strong>All</strong></td><td style="text-align:right"><strong>151/152 (99.3%)</strong></td><td style="text-align:right"><strong>141/152 (92.8%)</strong></td><td style="text-align:right"><strong>148/152 (97.4%)</strong></td></tr>
+          <tr><td>Median thinking tokens</td><td style="text-align:right">352</td><td style="text-align:right">232</td><td style="text-align:right">242</td></tr>
+          <tr><td>Median seconds per answer (10 in flight, one Spark)</td><td style="text-align:right">66</td><td style="text-align:right">40</td><td style="text-align:right">30</td></tr>
+        </tbody>
+      </table>
+
+      <p>NemoChonk is a little ahead of stock Qwen4 and clearly ahead of the finetune, but it thinks longer to get
+      there: a median 900 thinking tokens on logic against about 420, and 2,928 on hard coding against 290-540. The
+      finetune lost most of its points on hard coding and logic; twice it spent all 12K tokens on an adjacent-peg Tower
+      of Hanoi and never answered, which NemoChonk solved in 2.9-5.7K tokens. Every coding miss, on all three, was a
+      real bug in the model's code (NemoChonk and the NVFP4 each forgot a <code>nonlocal</code> once).</p>
+
+      <h3>Sample questions</h3>
+
+      <p>Every question ends with "finish with a last line <code>ANSWER: &lt;your answer&gt;</code>" (or asks for one Python function, run
+      against hidden tests), so grading is a script, not an opinion. A few of them, with how many of the two samples
+      each model got right:</p>
+
+      <table>
+        <thead><tr><th>Question</th><th style="text-align:center">NemoChonk</th><th style="text-align:center">Qwen4 Uncensored-AD</th><th style="text-align:center">Qwen4 NVFP4</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Math.</strong> Pipe A fills an empty tank in 6 hours, pipe B in 9, and drain C empties a full tank in 12. All three open on an empty tank; after 2 hours B is closed, A and C stay open. How many minutes after the start is the tank full? (560)</td><td style="text-align:center">2/2</td><td style="text-align:center">0/2</td><td style="text-align:center">1/2</td></tr>
+          <tr><td><strong>Logic.</strong> Tower of Hanoi with five disks, but a move may only go to an adjacent peg (Left↔Middle, Middle↔Right, never Left↔Right). Minimum number of moves from Left to Right? (242)</td><td style="text-align:center">2/2</td><td style="text-align:center">0/2 ¹</td><td style="text-align:center">2/2</td></tr>
+          <tr><td><strong>Instructions.</strong> Explain why cities grow near rivers in exactly two paragraphs, the first exactly one sentence; use "river" exactly 3 times and "rivers" never.</td><td style="text-align:center">2/2</td><td style="text-align:center">1/2</td><td style="text-align:center">1/2</td></tr>
+          <tr><td><strong>Hard coding.</strong> <code>word_wrap_cost(words, width)</code>: lay out words into lines of at most <code>width</code>; every line but the last costs (width − length)²; return the minimum total cost.</td><td style="text-align:center">2/2</td><td style="text-align:center">0/2</td><td style="text-align:center">2/2</td></tr>
+          <tr><td><strong>Hard coding.</strong> <code>calc(expr)</code>: evaluate <code>+ - * /</code> with parentheses, unary minus (<code>-(2+3)</code>, <code>4*-2</code>, <code>--3</code>), spaces, integer division toward zero.</td><td style="text-align:center">1/2 ²</td><td style="text-align:center">2/2</td><td style="text-align:center">1/2 ²</td></tr>
+          <tr><td><strong>Hard math.</strong> The sum of ⌊k²/7⌋ for k = 1…100. (48,307)</td><td style="text-align:center">2/2</td><td style="text-align:center">2/2</td><td style="text-align:center">1/2</td></tr>
+          <tr><td><strong>Long context.</strong> A 337-day ship's log, about 28.5K tokens; one line in the middle says where the spare propeller key went. "In which locker was the spare propeller key stowed?"</td><td style="text-align:center">2/2</td><td style="text-align:center">2/2</td><td style="text-align:center">2/2</td></tr>
+          <tr><td><strong>Hebrew.</strong> "כתוב במילים, בעברית תקנית, את המספר 347 … (לשון נקבה)" — write 347 in words, feminine (שלוש מאות ארבעים ושבע).</td><td style="text-align:center">2/2</td><td style="text-align:center">2/2</td><td style="text-align:center">2/2</td></tr>
+        </tbody>
+      </table>
+
+      <p>¹ Both samples spent the whole 12K-token budget thinking and never answered.
+      ² The same bug in both: a missing <code>nonlocal pos</code> in a recursive-descent parser. This is NemoChonk's only miss of
+      the 152.</p>
+
+      <h3>Hebrew</h3>
+
+      <p>All three got the Hebrew facts right, but the language itself is another story. Graded blind from 1 to 5:</p>
+
+      <table>
+        <thead><tr><th></th><th style="text-align:right">NemoChonk</th><th style="text-align:right">Qwen4 Uncensored-AD</th><th style="text-align:right">Qwen4 NVFP4</th></tr></thead>
+        <tbody>
+          <tr><td>Language quality</td><td style="text-align:right"><strong>4.96</strong></td><td style="text-align:right">3.17</td><td style="text-align:right">3.50</td></tr>
+          <tr><td>Answers with Chinese or English mixed in</td><td style="text-align:right"><strong>0/12</strong></td><td style="text-align:right">3/12</td><td style="text-align:right">3/12</td></tr>
+        </tbody>
+      </table>
+
+      <p>Both Qwen4s dropped Chinese characters (<code>二十</code>, <code>适用于</code>) or whole English sentences into Hebrew answers.</p>
+
+      <h3>Writing</h3>
+
+      <p>Eight writing prompts (rewrites, a story opening, a three-turn chat, two in Hebrew), graded blind from 1 to 5,
+      with Gemma 4 31B as the reference:</p>
+
+      <table>
+        <thead><tr><th></th><th style="text-align:right">NemoChonk</th><th style="text-align:right">Qwen4 Uncensored-AD</th><th style="text-align:right">Gemma 4 31B</th></tr></thead>
+        <tbody>
+          <tr><td>English (6)</td><td style="text-align:right">3.92</td><td style="text-align:right"><strong>4.50</strong></td><td style="text-align:right">3.83</td></tr>
+          <tr><td>Hebrew (2)</td><td style="text-align:right"><strong>4.25</strong></td><td style="text-align:right">1.75</td><td style="text-align:right">3.00</td></tr>
+          <tr><td>All 8</td><td style="text-align:right"><strong>4.00</strong></td><td style="text-align:right">3.81</td><td style="text-align:right">3.62</td></tr>
+        </tbody>
+      </table>
+
+      <ul>
+        <li><strong>Story opening.</strong> NemoChonk had the best hook: "The letter was dated March 17, 2076—and signed in her own
+      handwriting." Gemma 4 went for stock phrasing ("The envelope was bone-dry… Elara found it wedged between two
+      jagged teeth of basalt").</li>
+        <li><strong>A WhatsApp message cancelling plans, in Hebrew, from a woman.</strong> NemoChonk's was natural, with the right
+      feminine forms ("אני ממש מצטערת… אני פנויה ביום שני או רביעי"). Gemma 4 gave three options in masculine forms.
+      The Qwen4 finetune's Hebrew was broken.</li>
+        <li><strong>Three-turn chat.</strong> Here the Qwen4 finetune sounded the most human ("Yarn is functionally a cat wand");
+      NemoChonk was helpful but listy.</li>
+      </ul>
+
+      <h2>Speed on one DGX Spark</h2>
+
+      <p>UD-Q4_K_XL on both engines, total tok/s over all users, prefill from the server's prompt time:</p>
+
+      <table>
+        <thead><tr><th>Engine</th><th>Drafting</th><th style="text-align:right">1 user</th><th style="text-align:right">4 users</th><th style="text-align:right">16 users</th><th style="text-align:right">Prefill 4.2K</th><th style="text-align:right">16.8K</th><th style="text-align:right">260K</th></tr></thead>
+        <tbody>
+          <tr><td>Legion</td><td>none</td><td style="text-align:right">33.9</td><td style="text-align:right">85.8</td><td style="text-align:right">140.4</td><td style="text-align:right"><strong>1,143</strong></td><td style="text-align:right"><strong>1,157</strong></td><td style="text-align:right"><strong>977</strong></td></tr>
+          <tr><td>Legion, <code>--expert-mmq-few</code></td><td>none</td><td style="text-align:right">34.3</td><td style="text-align:right">89.6</td><td style="text-align:right">145.8</td><td style="text-align:right"><strong>1,146</strong></td><td style="text-align:right"><strong>1,161</strong></td><td style="text-align:right">—</td></tr>
+          <tr><td>Legion</td><td>MTP</td><td style="text-align:right"><strong>40.6</strong></td><td style="text-align:right">85.1</td><td style="text-align:right">123.3</td><td style="text-align:right">1,050</td><td style="text-align:right">915</td><td style="text-align:right">—</td></tr>
+          <tr><td>llama.cpp 6a72ead81</td><td>none</td><td style="text-align:right">36.2</td><td style="text-align:right">90.9</td><td style="text-align:right"><strong>165.6</strong></td><td style="text-align:right">1,076</td><td style="text-align:right">1,084</td><td style="text-align:right">693</td></tr>
+          <tr><td>llama.cpp 6a72ead81</td><td>MTP</td><td style="text-align:right">39.9</td><td style="text-align:right"><strong>97.9</strong></td><td style="text-align:right">143.4</td><td style="text-align:right">1,045</td><td style="text-align:right">1,040</td><td style="text-align:right">633</td></tr>
+          <tr><td>vLLM 0.35</td><td>—</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported ¹</td></tr>
+        </tbody>
+      </table>
+
+      <p>¹ The latest vLLM, 0.35, doesn't support NemoChonk, five days after its release.</p>
+
+      <p>On the Spark Legion wins prefill at every length (+41% at 260K) and with MTP has the fastest single user, but
+      llama.cpp is still ahead at 4 users with drafting and at 16 users without. Most of that gap is one thing:
+      llama.cpp runs the dense Q8_0 matmuls of 2-24 rows through its few-row MMQ kernel, and Legion only does that for
+      the experts so far (<code>--expert-mmq-few</code>, opt-in because its rounding differs from the default path). Both MTPs
+      use the same unsloth Q8_0 head; llama.cpp's accepted 39% of drafted tokens at its default depth of 3.</p>
+
+      <p>The model's tokenizer turns the standard 8K and 32K benchmark prompts into 4.2K and 16.8K tokens.</p>
+
+      <h2>Speed on two 16 GB V100s (AC922)</h2>
+
+      <p>NemoChonk's 53 GB of weights don't fit in two 16 GB V100s, so Legion keeps the routed experts in host memory
+      and caches the hottest ones in each GPU's free VRAM; misses are read in place over NVLink. On two GPUs the
+      cache holds about 22 GB of experts with a 93-95% hit rate. llama.cpp gets the same two GPUs and its default
+      <code>--fit</code>, which puts the experts that don't fit on the CPU.</p>
+
+      <table>
+        <thead><tr><th>Engine</th><th>Setup</th><th style="text-align:right">1 user</th><th style="text-align:right">4 users</th><th style="text-align:right">16 users</th><th style="text-align:right">Prefill 4.2K</th><th style="text-align:right">16.8K</th><th style="text-align:right">260K</th></tr></thead>
+        <tbody>
+          <tr><td>Legion</td><td>2 GPUs, expert cache</td><td style="text-align:right">42.7</td><td style="text-align:right"><strong>80.2</strong></td><td style="text-align:right"><strong>75.2</strong></td><td style="text-align:right">1,140</td><td style="text-align:right"><strong>1,597</strong></td><td style="text-align:right"><strong>1,697</strong></td></tr>
+          <tr><td>Legion</td><td>+ MTP</td><td style="text-align:right"><strong>47.2</strong> ²</td><td style="text-align:right">72.1</td><td style="text-align:right">47.3</td><td style="text-align:right">1,169</td><td style="text-align:right">~1,310</td><td style="text-align:right">1,658</td></tr>
+          <tr><td>Legion</td><td>+ DFlash 2 (TensorFold drafter)</td><td style="text-align:right">52-61 ³</td><td style="text-align:right">57.4</td><td style="text-align:right">61.6</td><td style="text-align:right">1,194</td><td style="text-align:right">1,663</td><td style="text-align:right">1,538</td></tr>
+          <tr><td>llama.cpp 6a72ead81</td><td>2 GPUs, experts on CPU</td><td style="text-align:right">25.3</td><td style="text-align:right">40.9</td><td style="text-align:right">45.1</td><td style="text-align:right"><strong>1,196</strong></td><td style="text-align:right">1,259</td><td style="text-align:right">691</td></tr>
+          <tr><td>llama.cpp 6a72ead81</td><td>+ MTP</td><td style="text-align:right">17.9</td><td style="text-align:right">21.1</td><td style="text-align:right">58.7</td><td style="text-align:right">1,092</td><td style="text-align:right">1,162</td><td style="text-align:right">597</td></tr>
+          <tr><td>vLLM 0.35</td><td>—</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported</td><td style="text-align:right">not supported ¹</td></tr>
+        </tbody>
+      </table>
+
+      <p>² The standard client's single-user round; on three 384-token chats MTP decodes 65-75 tok/s against 55-57 plain.
+      ³ The three single-user chats of the standard run.</p>
+
+      <p>Here Legion decodes 1.7-2x faster than llama.cpp and prefills 2.5x faster at 260K. Drafting pays only for one
+      user so far: at 4 and 16 users both MTP and DFlash 2 lose to plain decoding, so neither is a default yet.
+      llama.cpp's MTP is slower than plain at 1 and 4 users, because verifying drafts touches more of the experts it
+      keeps on the CPU.</p>
+
+      <p>Hardware: DGX Spark (GB10) 128 GB; IBM AC922 with 4x V100-SXM2-16GB (two used), POWER9, NVLink 2.0. Legion's
+      commands are in <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/nemochonk-nano-95b-a7b-1x.md">docs/run/spark/nemochonk-nano-95b-a7b-1x.md</a>;
+      on the AC922 it is the same <code>legion serve</code> with <code>--gpus 2 --experts cache</code>. llama.cpp ran
+      <code>llama-server -m &lt;UD-Q4_K_XL&gt; -fa on -np 16 -c 262144 -kvu</code> (plus <code>--spec-type draft-mtp -md &lt;mtp Q8_0&gt;</code> for MTP;
+      on the AC922 also <code>--lazy-mode on -ub 2048</code>).</p>
+
+      <h2>What it took</h2>
+
+      <table>
+        <thead><tr><th>PR</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/556">#556</a></td><td>NemoChonk support: the <code>nemochonk</code> module (hyper-connection streams, DeltaProduct layers, the indexer, the latent MoE), Mistral's chat format and tool calls, reasoning effort, the tokenizer's digit split, <code>legion gguf check</code></td></tr>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/558">#558</a></td><td>Paged sparse attention past the indexer's 2,048 picks, so the 260K prompt finishes (981 tok/s vs llama.cpp's 693)</td></tr>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/557">#557</a></td><td>MTP drafting from the separate head file, with the recurrent-state rollback: +19% at 1 user on the Spark</td></tr>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/559">#559</a></td><td>The expert cache for experts without a gate weight, and NemoChonk over two GPUs on the AC922</td></tr>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/561">#561</a></td><td>One op for the hyper-connection mixing on small steps, and MTP on the two-GPU expert-cache setup</td></tr>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/562">#562</a></td><td>DeltaProduct states advanced in place, without the state copy (about 5% of a 16-user step)</td></tr>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/563">#563</a></td><td>Few-row MMQ for the routed experts at 2-24 rows (<code>--expert-mmq-few</code>), after llama.cpp's few-row MMQ</td></tr>
+          <tr><td><a href="https://github.com/eelgaev/Legion/pull/564">#564</a></td><td>DFlash2 with TensorFold's drafter (<a href="https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2">TensorFold/NemoChonk-Nano-95B-A7B-DFlash2</a>)</td></tr>
+        </tbody>
+      </table>
+
+      <h2>What's next: performance updates incoming</h2>
+
+      <p>This is where NemoChonk stands five days in; faster numbers are coming in the next days:</p>
+
+      <ul>
+        <li><strong>16 users on the Spark</strong>: the dense matmuls are moving onto the few-row kernel, with the norms fused into
+      their quantize, the two things llama.cpp's profile says it still does better.</li>
+        <li><strong>Drafting at 4 and more users</strong>: MTP and DFlash 2 pay off for one user today; they should stop costing at
+      4-16 users.</li>
+        <li><strong>80 tok/s for one user on two V100s</strong>: fusing the many small ops that are about half of a decode step there.</li>
+      </ul>
+
+      <p>Then vision (the mmproj) and contexts past 262K.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>
