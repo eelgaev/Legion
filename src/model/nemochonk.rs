@@ -48,6 +48,7 @@
 //!
 //! Not yet: pipeline stages, the vision tower, contexts past [`MAX_CTX`].
 
+pub mod act;
 pub mod check;
 mod mtp;
 mod sparse;
@@ -724,9 +725,17 @@ impl Model {
         Ok((out, hidden))
     }
 
-    /// `relu(c · tanh(x / c))²` (llama.cpp's `build_relu_clamp` then `sqr`).
+    /// `relu(c · tanh(x / c))²` (llama.cpp's `build_relu_clamp` then `sqr`): in the epilogue of
+    /// the few-row MMQ making `x`, else one node ([`act`]), else ggml's five; the same bits each
+    /// way. `x` is a matmul's output nothing else reads.
     fn nemochonk_act<'a>(&self, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
         let c = self.nemochonk().relu_clamp;
+        if act::takes(x) {
+            if crate::model::core::mmq_few::fuse_relu_clamp_sqr(x, 1.0 / c, c) {
+                return x;
+            }
+            return act::relu_clamp_sqr(ctx, x, 1.0 / c, c);
+        }
         let x = if c > 0.0 {
             ctx.scale(ctx.tanh(ctx.scale(x, 1.0 / c)), c)
         } else {

@@ -1179,6 +1179,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// MXFP4 activations at 4 bits), so off by default (`legion mmq-few-bench` checks it).
     #[arg(long, help_heading = HEADING)]
     expert_mmq_few: bool,
+    /// Q8_0 dense matmuls (attention, shared experts, projections; rows of 2,048+ values) of a few
+    /// tokens (2-24 on a GB10, 5-24 on other sm_80+ GPUs; no effect on a V100): run them on the
+    /// same few-row MMQ, each weight read once for up to 24 columns, instead of ggml's MMVQ / MMQ.
+    /// Other bits than ggml's, so off by default.
+    #[arg(long, help_heading = HEADING)]
+    dense_mmq_few: bool,
+    /// NemoChonk's soft-clamped squared ReLU, relu(16 tanh(x / 16))^2: run it as ggml's five
+    /// elementwise nodes (scale, tanh, scale, relu, sqr) instead of one Legion kernel (or the
+    /// few-row MMQ's epilogue). The same bits either way; for A/B checks.
+    #[arg(long, help_heading = HEADING)]
+    relu_clamp_ggml: bool,
     /// The default since #1369; accepted for older command lines (see --no-expert-grouped).
     #[arg(long, hide = true, conflicts_with = "no_expert_grouped")]
     expert_grouped: bool,
@@ -2128,6 +2139,8 @@ impl SwitchArgs {
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
             mmq_few: self.expert_mmq_few.then_some(true),
+            dense_mmq_few: self.dense_mmq_few.then_some(true),
+            relu_clamp_fused: self.relu_clamp_ggml.then_some(false),
             mmid_group: if self.no_expert_grouped {
                 Some(false)
             } else {

@@ -167,3 +167,105 @@ fn cpu_reference_matches_ggml_mul_mat_id() {
         }
     }
 }
+
+/// The plain-matmul op takes NemoChonk's Q8_0 projections of 1-24 columns with rows of 2,048+
+/// values, nothing else; switched off (the default) nothing is used.
+#[test]
+fn fits_dense_takes_nemochonk_projections() {
+    let ctx = Context::new(64, 0);
+    let q = ctx.new_tensor(types::Q8_0, &[3072, 3072]);
+    let down = ctx.new_tensor(types::Q8_0, &[4096, 3072]);
+    let short = ctx.new_tensor(types::Q8_0, &[1536, 3072]);
+    let q4k = ctx.new_tensor(types::Q4_K, &[3072, 3072]);
+    let x = |k, n| ctx.new_tensor(types::F32, &[k, n]);
+    for n in [1, 2, 8, 9, 16, 24] {
+        assert!(fits_dense(q, x(3072, n)), "q at {n}");
+        assert!(fits_dense(down, x(4096, n)), "down at {n}");
+    }
+    assert!(!fits_dense(q, x(3072, 25)), "past 24 columns");
+    assert!(!fits_dense(short, x(1536, 4)), "fewer than 8 units a row");
+    assert!(!fits_dense(q4k, x(3072, 4)), "Q8_0 only");
+    assert!(
+        !fits_dense(q, ctx.new_tensor(types::F32, &[3072, 4, 2])),
+        "2D x only"
+    );
+    assert!(!dense_usable(q, x(3072, 16)));
+    assert_eq!(dense_min_tokens(GPU_GB10), 2);
+    assert_eq!(dense_min_tokens(GPU_MMA), 5);
+    assert_eq!(dense_min_tokens(GPU_NONE), 0);
+    assert!(dense_scratch_bytes(12288, 24) <= SCRATCH_BYTES);
+}
+
+/// Runs `node` (made in `ctx`, its inputs set) on the CPU backend and returns its values.
+fn run_cpu(ctx: &Context, cpu: &mut Backend, node: Tensor<'_>) -> Vec<f32> {
+    let mut g = ctx.new_graph(16);
+    g.expand(node);
+    ctx.alloc_graph(&g, ComputeAllocator::new(cpu.buffer_type()))
+        .unwrap();
+    cpu.compute(&g).unwrap();
+    node.to_f32()
+}
+
+/// The plain-matmul op's CPU implementation matches ggml's `mul_mat` on the CPU, and with the
+/// clamped squared ReLU folded in, ggml's five nodes after it.
+#[test]
+fn cpu_dense_matches_ggml_mul_mat_and_act() {
+    let (k, rows, n) = (2048usize, 48usize, 11usize);
+    let w = noise(k * rows, 7);
+    let q = quantize(types::Q8_0, &w, k);
+    let x: Vec<f32> = noise(k * n, 9).iter().map(|v| v * 4.0).collect();
+    let mut cpu = Backend::cpu().expect("cpu backend");
+    let ctx = Context::new(32, 16);
+    let wt = ctx.new_tensor(types::Q8_0, &[k as i64, rows as i64]);
+    let xt = ctx.new_tensor(types::F32, &[k as i64, n as i64]);
+    ctx.alloc_tensors(cpu.buffer_type()).unwrap();
+    wt.set_bytes(&q);
+    xt.set_f32(&x);
+    let ours = mul_mat(&ctx, wt, xt);
+    assert_eq!(ours.ne(), [rows as i64, n as i64, 1, 1]);
+    let got = run_cpu(&ctx, &mut cpu, ours);
+    // The f32 reference over the dequantized weights (ggml's CPU matmul quantizes x, so it is
+    // only near: checked loosely).
+    let rb = crate::ggml::row_size(types::Q8_0, k);
+    for t in 0..n {
+        for r in 0..rows {
+            let row = crate::ggml::dequantize(types::Q8_0, &q[r * rb..][..rb], k);
+            let want: f32 = row.iter().zip(&x[t * k..][..k]).map(|(a, b)| a * b).sum();
+            let v = got[t * rows + r];
+            assert!(
+                (v - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "{t} {r}: {v} vs {want}"
+            );
+        }
+    }
+    let ctx2 = Context::new(32, 16);
+    let wt2 = ctx2.new_tensor(types::Q8_0, &[k as i64, rows as i64]);
+    let xt2 = ctx2.new_tensor(types::F32, &[k as i64, n as i64]);
+    ctx2.alloc_tensors(cpu.buffer_type()).unwrap();
+    wt2.set_bytes(&q);
+    xt2.set_f32(&x);
+    let ggml = run_cpu(&ctx2, &mut cpu, ctx2.mul_mat(wt2, xt2));
+    for (i, (a, b)) in got.iter().zip(&ggml).enumerate() {
+        assert!((a - b).abs() <= 1.0, "{i}: {a} vs ggml {b}");
+    }
+    // Folded activation: the f32 values through relu(c tanh(x / c))^2.
+    let ctx3 = Context::new(32, 16);
+    let wt3 = ctx3.new_tensor(types::Q8_0, &[k as i64, rows as i64]);
+    let xt3 = ctx3.new_tensor(types::F32, &[k as i64, n as i64]);
+    ctx3.alloc_tensors(cpu.buffer_type()).unwrap();
+    wt3.set_bytes(&q);
+    xt3.set_f32(&x);
+    let node = mul_mat(&ctx3, wt3, xt3);
+    assert!(fuse_relu_clamp_sqr(node, 1.0 / 16.0, 16.0));
+    assert!(!fuse_relu_clamp_sqr(node, 1.0 / 16.0, 16.0), "folded once");
+    let acted = run_cpu(&ctx3, &mut cpu, node);
+    for (i, (a, v)) in acted.iter().zip(&got).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            relu_clamp_sqr(*v, 1.0 / 16.0, 16.0).to_bits(),
+            "{i}"
+        );
+    }
+    // Not one of the op's nodes: nothing folded.
+    assert!(!fuse_relu_clamp_sqr(xt3, 1.0 / 16.0, 16.0));
+}

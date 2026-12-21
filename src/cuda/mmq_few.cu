@@ -42,6 +42,7 @@
 #include "ggml-cuda/vecdotq.cuh"
 
 #include "device_cache.cuh"
+#include "relu_clamp.cuh"
 
 #include <atomic>
 #include <cstdint>
@@ -65,11 +66,20 @@ struct legion_mmq_few {
     char * scratch;
     int64_t y_off;
     int32_t npairs_max;
+    // 1: each output goes through NemoChonk's clamped squared ReLU (relu_clamp.cuh, act_inv =
+    // 1 / act_c, act_c <= 0: no clamp) as the separate ggml ops would compute it; 0: as is.
+    int32_t act;
+    float act_inv, act_c;
 };
 
 // Returns a cudaError_t (cudaErrorInvalidValue: a type or shape the kernels do not take, or no
 // sm_80+ code for the device).
 int legion_mmq_few_launch(int type, const legion_mmq_few * p, void * stream);
+
+// A plain matmul (#1414, `--dense-mmq-few`): w one Q8_0 weight [rows][k] (rows w_nb1 bytes apart),
+// x [n_tok][k] (x_nb2 bytes per column), dst [n_tok][rows] (dst_nb2 bytes per column), 1-24 columns,
+// the quantized activations at scratch + y_off; ids, n_x, n_used, n_expert and the pairs unused.
+int legion_mmq_few_dense_launch(int type, const legion_mmq_few * p, void * stream);
 
 }  // extern "C"
 
@@ -343,23 +353,28 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const int (&lo)[2], const in
         : "r"(lo[0]), "r"(lo[1]), "r"(hi[0]), "r"(hi[1]), "r"(b.x), "r"(b.y));
 }
 
-// sum += d * (C * ls) of sub-block s, ls the weight rows' scales (upstream's mmq_few_mma_add).
-template <bool DS4, typename scale_t>
+// sum += d * (C * ls) of sub-block s for each of the NCG column groups, ls the weight rows' scales
+// (upstream's mmq_few_mma_add).
+template <bool DS4, int NCG, typename scale_t>
 __device__ __forceinline__ void mma_add(const int (&lo)[2], const int (&hi)[2], const scale_t (&ls)[2],
-                                        const y_frag & yf, const int s, float (&sum)[4]) {
-    int c[4];
-    mma_s8(c, lo, hi, get_b(yf, s));
-    const float2 d = get_d<DS4>(yf, s);
-    sum[0] += d.x * float(c[0] * ls[0]);
-    sum[1] += d.y * float(c[1] * ls[0]);
-    sum[2] += d.x * float(c[2] * ls[1]);
-    sum[3] += d.y * float(c[3] * ls[1]);
+                                        const y_frag (&yf)[NCG], const int s, float (&sum)[NCG][4]) {
+#pragma unroll
+    for (int g = 0; g < NCG; ++g) {
+        int c[4];
+        mma_s8(c, lo, hi, get_b(yf[g], s));
+        const float2 d = get_d<DS4>(yf[g], s);
+        sum[g][0] += d.x * float(c[0] * ls[0]);
+        sum[g][1] += d.y * float(c[1] * ls[0]);
+        sum[g][2] += d.x * float(c[2] * ls[1]);
+        sum[g][3] += d.y * float(c[3] * ls[1]);
+    }
 }
 
 // One unit of 256 values of the 16 rows of a warp; x[0], x[1] are the rows g and g + 8 of lane
-// (g, t). The lane decodes the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of each sub-block.
-template <int T>
-__device__ __forceinline__ void vec_dot(const char * const (&x)[2], const y_frag & yf, float (&sum)[4]) {
+// (g, t). The lane decodes the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of each sub-block,
+// once for the NCG column groups (MUL_MAT_ID: 1).
+template <int T, int NCG>
+__device__ __forceinline__ void vec_dot(const char * const (&x)[2], const y_frag (&yf)[NCG], float (&sum)[NCG][4]) {
     const int t = threadIdx.x % 4;
     if constexpr (T == GGML_TYPE_Q4_K) {
         int   qs[2][4][2];
@@ -385,8 +400,16 @@ __device__ __forceinline__ void vec_dot(const char * const (&x)[2], const y_frag
             d[r]    = dm.x;
             dmin[r] = dm.y;
         }
-        float sum_d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float sum_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sum_d[NCG][4];
+        float sum_m[NCG][4];
+#pragma unroll
+        for (int g = 0; g < NCG; ++g) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                sum_d[g][l] = 0.0f;
+                sum_m[g][l] = 0.0f;
+            }
+        }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int j     = s / 2;
@@ -401,16 +424,22 @@ __device__ __forceinline__ void vec_dot(const char * const (&x)[2], const y_frag
             const int   ls[2] = {(sc[0][s / 4] >> (8 * (s % 4))) & 0xFF, (sc[1][s / 4] >> (8 * (s % 4))) & 0xFF};
             const float m0    = (mn[0][s / 4] >> (8 * (s % 4))) & 0xFF;
             const float m1    = (mn[1][s / 4] >> (8 * (s % 4))) & 0xFF;
-            mma_add<true>(lo, hi, ls, yf, s, sum_d);
-            const float2 sm = get_sum(yf, s);
-            sum_m[0] += m0 * sm.x;
-            sum_m[1] += m0 * sm.y;
-            sum_m[2] += m1 * sm.x;
-            sum_m[3] += m1 * sm.y;
+            mma_add<true, NCG>(lo, hi, ls, yf, s, sum_d);
+#pragma unroll
+            for (int g = 0; g < NCG; ++g) {
+                const float2 sm = get_sum(yf[g], s);
+                sum_m[g][0] += m0 * sm.x;
+                sum_m[g][1] += m0 * sm.y;
+                sum_m[g][2] += m1 * sm.x;
+                sum_m[g][3] += m1 * sm.y;
+            }
         }
 #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            sum[l] += d[l / 2] * sum_d[l] - dmin[l / 2] * sum_m[l];
+        for (int g = 0; g < NCG; ++g) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                sum[g][l] += d[l / 2] * sum_d[g][l] - dmin[l / 2] * sum_m[g][l];
+            }
         }
     } else {
 #pragma unroll
@@ -438,15 +467,16 @@ __device__ __forceinline__ void vec_dot(const char * const (&x)[2], const y_frag
                     d[r]  = ggml_cuda_e8m0_to_fp32(((const block_mxfp4 *) x[r] + s)->e) * 0.5f;
                 }
             }
-            mma_add<false>(lo, hi, d, yf, s, sum);
+            mma_add<false, NCG>(lo, hi, d, yf, s, sum);
         }
     }
 }
 
 #endif  // LEGION_MMQ_FEW_BODY
 
-// grid (row blocks, npairs_max), block (32, NWARPS), smem_bytes(T, NUS) of dynamic shared memory.
-template <int T, int NUS>
+// grid (row blocks, npairs_max; DENSE: 1), block (32, NWARPS), smem_bytes(T, NUS) of dynamic shared
+// memory. MUL_MAT_ID: NCG 1.
+template <int T, int NUS, int NCG, bool DENSE>
 __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 1) mmq_few_mm(const legion_mmq_few p) {
 #ifdef LEGION_MMQ_FEW_BODY
     constexpr int  usz          = unit_size(T);
@@ -459,22 +489,24 @@ __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 1) mmq_few_mm(const legion
     extern __shared__ __align__(16) char data[];
     char * ring = data + threadIdx.y * NSTAGES * nbytes_stage;
 
-    const int * pair = (const int *) p.scratch + blockIdx.y * PAIR_INTS;
-    const int ncols = pair[1];
+    // MUL_MAT_ID: the CTA's pair (expert, up to 8 entries); DENSE: all n_tok columns of the one
+    // weight, in NCG groups of 8.
+    const int * pair = DENSE ? nullptr : (const int *) p.scratch + blockIdx.y * PAIR_INTS;
+    const int ncols = DENSE ? p.n_tok : pair[1];
     if (ncols == 0) {
         return;
     }
     const int nunits  = p.k / QK_K;
     const int nrows_x = p.rows;
-    const bool ksplit = nunits >= 2 * NWARPS;
+    const bool ksplit = DENSE || nunits >= 2 * NWARPS;
     const int row0_blk = blockIdx.x * (ksplit ? NROWS : NWARPS * NROWS);
     const int row0     = ksplit ? row0_blk : row0_blk + threadIdx.y * NROWS;
     const int iu_begin = ksplit ? NUS * threadIdx.y : 0;
     const int iu_step  = ksplit ? NUS * NWARPS : NUS;
 
-    const char * x = p.w + int64_t(pair[0]) * p.w_nb2;
+    const char * x = DENSE ? p.w : p.w + int64_t(pair[0]) * p.w_nb2;
     const int64_t stride_row_x = p.w_nb1;
-    const int4 * y = (const int4 *) (p.scratch + p.y_off) + int64_t(blockIdx.y) * nunits * Q8_1_INT4;
+    const int4 * y = (const int4 *) (p.scratch + p.y_off) + (DENSE ? 0 : int64_t(blockIdx.y) * nunits * Q8_1_INT4);
 
     auto load_stage = [&](const int stage, const int iu0) {
         const unsigned int dst_stage = (unsigned int) __cvta_generic_to_shared(ring + stage * nbytes_stage);
@@ -535,16 +567,29 @@ __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 1) mmq_few_mm(const legion
         cp_async_commit();
     }
 
+    // The activation fragments of unit iu, group g: MUL_MAT_ID one group a pair; DENSE the groups of
+    // a unit side by side (upstream's layout).
+    auto y_at = [&](const int iu, const int g) { return y + (int64_t(iu) * NCG + g) * Q8_1_INT4; };
     // The next activation fragments are loaded right after the MMAs that use the current ones.
-    y_frag yf[NUS];
+    y_frag yf[NUS][NCG];
     if (iu_begin < nunits) {
 #pragma unroll
         for (int k = 0; k < NUS; ++k) {
-            load_y(yf[k], y + int64_t(iu_begin + k) * Q8_1_INT4);
+#pragma unroll
+            for (int g = 0; g < NCG; ++g) {
+                load_y(yf[k][g], y_at(iu_begin + k, g));
+            }
         }
     }
 
-    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum[NCG][4];
+#pragma unroll
+    for (int g = 0; g < NCG; ++g) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            sum[g][l] = 0.0f;
+        }
+    }
 
     for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
         const int iu_load = iu0 + (NSTAGES - 1) * iu_step;
@@ -566,9 +611,12 @@ __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 1) mmq_few_mm(const legion
                 xs + (threadIdx.x / 4 + 0) * stride + (off_row[0] + off_stage) % 16 + k * usz,
                 xs + (threadIdx.x / 4 + 8) * stride + (off_row[1] + off_stage) % 16 + k * usz,
             };
-            vec_dot<T>(xr, yf[k], sum);
+            vec_dot<T, NCG>(xr, yf[k], sum);
             if (has_next) {
-                load_y(yf[k], y + int64_t(iu0 + iu_step + k) * Q8_1_INT4);
+#pragma unroll
+                for (int g = 0; g < NCG; ++g) {
+                    load_y(yf[k][g], y_at(iu0 + iu_step + k, g));
+                }
             }
         }
 
@@ -578,12 +626,16 @@ __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 1) mmq_few_mm(const legion
 
     // reduce the sums over the warps
     if (ksplit) {
+        constexpr int nsum = NCG * 4;
         float * buf = (float *) data;
         __syncthreads();
         if (threadIdx.y > 0) {
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                buf[((threadIdx.y - 1) * 4 + l) * WARP_SIZE + threadIdx.x] = sum[l];
+            for (int g = 0; g < NCG; ++g) {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    buf[((threadIdx.y - 1) * nsum + g * 4 + l) * WARP_SIZE + threadIdx.x] = sum[g][l];
+                }
             }
         }
         __syncthreads();
@@ -593,20 +645,31 @@ __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 1) mmq_few_mm(const legion
 #pragma unroll
         for (int w = 0; w < NWARPS - 1; ++w) {
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                sum[l] += buf[(w * 4 + l) * WARP_SIZE + threadIdx.x];
+            for (int g = 0; g < NCG; ++g) {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sum[g][l] += buf[(w * nsum + g * 4 + l) * WARP_SIZE + threadIdx.x];
+                }
             }
         }
     }
 
 #pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        const int i = row0 + (l / 2) * 8 + threadIdx.x / 4;
-        const int j = 2 * (threadIdx.x % 4) + l % 2;
-        if (i < nrows_x && j < ncols) {
-            const int e = pair[2 + j];  // token * n_used + slot
-            float * out = (float *) ((char *) p.dst + int64_t(e / p.n_used) * p.dst_nb2 + int64_t(e % p.n_used) * p.dst_nb1);
-            out[i] = sum[l];
+    for (int g = 0; g < NCG; ++g) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int i = row0 + (l / 2) * 8 + threadIdx.x / 4;
+            const int j = g * NCOLS + 2 * (threadIdx.x % 4) + l % 2;
+            if (i < nrows_x && j < ncols) {
+                float * out;
+                if constexpr (DENSE) {
+                    out = (float *) ((char *) p.dst + int64_t(j) * p.dst_nb2);
+                } else {
+                    const int e = pair[2 + j];  // token * n_used + slot
+                    out = (float *) ((char *) p.dst + int64_t(e / p.n_used) * p.dst_nb2 + int64_t(e % p.n_used) * p.dst_nb1);
+                }
+                out[i] = p.act ? relu_clamp_sqr(sum[g][l], p.act_inv, p.act_c) : sum[g][l];
+            }
         }
     }
 #else
@@ -616,7 +679,7 @@ __global__ void __launch_bounds__(NWARPS * WARP_SIZE, 1) mmq_few_mm(const legion
 }
 
 // Shared memory past the 48 KB default, once per kernel and device.
-template <int T, int NUS>
+template <int T, int NUS, int NCG, bool DENSE>
 bool smem_ready() {
     constexpr int bytes = smem_bytes(T, NUS);
     if (bytes <= 48 * 1024) {
@@ -630,8 +693,8 @@ bool smem_ready() {
     int st = state[dev].load(std::memory_order_relaxed);
     if (st == 0) {
         const cudaError_t before = cudaPeekAtLastError();
-        const bool ok = cudaFuncSetAttribute(mmq_few_mm<T, NUS>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
-                        cudaSuccess;
+        const bool ok = cudaFuncSetAttribute(mmq_few_mm<T, NUS, NCG, DENSE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             bytes) == cudaSuccess;
         if (!ok) {
             legion_device::clear_own_error(before);
         }
@@ -641,16 +704,16 @@ bool smem_ready() {
     return st == 1;
 }
 
-template <int T, int NUS>
+template <int T, int NUS, int NCG = 1, bool DENSE = false>
 int launch_mm(const legion_mmq_few & p, cudaStream_t s) {
-    if (!smem_ready<T, NUS>()) {
+    if (!smem_ready<T, NUS, NCG, DENSE>()) {
         return cudaErrorInvalidValue;
     }
     const int nunits = p.k / QK_K;
-    const int nrows_blk = (nunits >= 2 * NWARPS ? 1 : NWARPS) * NROWS;
-    const dim3 grid((p.rows + nrows_blk - 1) / nrows_blk, p.npairs_max);
+    const int nrows_blk = (DENSE || nunits >= 2 * NWARPS ? 1 : NWARPS) * NROWS;
+    const dim3 grid((p.rows + nrows_blk - 1) / nrows_blk, DENSE ? 1 : p.npairs_max);
     const dim3 block(WARP_SIZE, NWARPS);
-    mmq_few_mm<T, NUS><<<grid, block, smem_bytes(T, NUS), s>>>(p);
+    mmq_few_mm<T, NUS, NCG, DENSE><<<grid, block, smem_bytes(T, NUS), s>>>(p);
     return cudaSuccess;
 }
 
@@ -664,6 +727,40 @@ int launch_type(const legion_mmq_few & p, cudaStream_t s) {
     return launch_mm<T, 1>(p, s);
 }
 
+// A plain matmul's NCG column groups (upstream's MUL_MAT form, ncg = ceil(n / 8), one 16-row tile a
+// CTA, the warps splitting K): two units a stage up to two groups, one with three (registers).
+template <int T>
+int launch_dense(const legion_mmq_few & p, cudaStream_t s) {
+    const int nunits = p.k / QK_K;
+    const bool two = nunits % 2 == 0;
+    switch ((p.n_tok + NCOLS - 1) / NCOLS) {
+        case 1: return two ? launch_mm<T, 2, 1, true>(p, s) : launch_mm<T, 1, 1, true>(p, s);
+        case 2: return two ? launch_mm<T, 2, 2, true>(p, s) : launch_mm<T, 1, 2, true>(p, s);
+        case 3: return launch_mm<T, 1, 3, true>(p, s);
+        default: return cudaErrorInvalidValue;
+    }
+}
+
+// The dense quantizer: grid (n_tok rounded up to 8, ceil(k / 512)), QTHREADS threads. Column t goes to
+// group t / 8, column t % 8 of each unit's fragments; the padding columns are zeros (upstream's
+// quantize_mmq_few_q8_1).
+template <bool DS4>
+__global__ void __launch_bounds__(QTHREADS) mmq_few_quant_dense(const legion_mmq_few p) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= p.k) {
+        return;
+    }
+    const int t = blockIdx.x;
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (t < p.n_tok) {
+        xi = *(const float4 *) ((const char *) p.x + t * p.x_nb2 + i0 * 4);
+    }
+    const int ncg = gridDim.x / NCOLS;
+    int4 * y = (int4 *) (p.scratch + p.y_off);
+    int4 * yg = y + ((i0 / QK_K) * ncg + t / NCOLS) * Q8_1_INT4;
+    quant_store<DS4>(xi, yg, (int) (i0 % QK_K), t % NCOLS);
+}
+
 // The sm_80+ code for the current device (cached per device).
 bool has_code() {
     static std::atomic<int> state[GGML_CUDA_MAX_DEVICES];  // 0 unknown, 1 yes, 2 no
@@ -673,7 +770,7 @@ bool has_code() {
     }
     int st = state[dev].load(std::memory_order_relaxed);
     if (st == 0) {
-        st = legion_device::compute_capability() >= 80 && legion_device::sm80_code(mmq_few_mm<GGML_TYPE_MXFP4, 2>) ? 1 : 2;
+        st = legion_device::compute_capability() >= 80 && legion_device::sm80_code(mmq_few_mm<GGML_TYPE_MXFP4, 2, 1, false>) ? 1 : 2;
         state[dev].store(st, std::memory_order_relaxed);
     }
     return st == 1;
@@ -702,6 +799,22 @@ extern "C" int legion_mmq_few_launch(int type, const legion_mmq_few * pp, void *
         case GGML_TYPE_Q4_K:  err = launch_type<GGML_TYPE_Q4_K>(p, s);  break;
         default: return cudaErrorInvalidValue;
     }
+    if (err != cudaSuccess) {
+        return err;
+    }
+    return cudaGetLastError();
+}
+
+extern "C" int legion_mmq_few_dense_launch(int type, const legion_mmq_few * pp, void * stream) {
+    const legion_mmq_few p = *pp;
+    auto s = (cudaStream_t) stream;
+    if (type != GGML_TYPE_Q8_0 || p.k % QK_K != 0 || p.n_tok < 1 || p.n_tok > 3 * NCOLS || !has_code()) {
+        return cudaErrorInvalidValue;
+    }
+    const int ncg = (p.n_tok + NCOLS - 1) / NCOLS;
+    const dim3 qgrid(ncg * NCOLS, (p.k + 4 * QTHREADS - 1) / (4 * QTHREADS));
+    mmq_few_quant_dense<false><<<qgrid, QTHREADS, 0, s>>>(p);
+    const int err = launch_dense<GGML_TYPE_Q8_0>(p, s);
     if (err != cudaSuccess) {
         return err;
     }

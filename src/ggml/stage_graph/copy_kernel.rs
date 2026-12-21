@@ -21,6 +21,12 @@ pub(crate) static MODULE: crate::ptx::Module =
 pub(crate) const B16: &str = "legion_stage_copy_b16";
 pub(crate) const B4: &str = "legion_stage_copy_b4";
 pub(crate) const B1: &str = "legion_stage_copy_b1";
+/// 4-byte elements of narrow rows ([`FLAT_MAX_N`]), one thread an element over all rows.
+pub(crate) const B4_FLAT: &str = "legion_stage_copy_b4_flat";
+
+/// The most 4-byte elements a row [`B4_FLAT`] takes: rows this narrow leave most of a 256-thread
+/// CTA row idle (a conv state's 3 history columns: 3 of 256; 15 us a copy on a GB10, #1414).
+const FLAT_MAX_N: u64 = 32;
 
 /// Threads per CTA.
 pub(crate) const THREADS: u32 = 256;
@@ -76,6 +82,15 @@ pub(crate) fn plan(c: Copy2d) -> Option<Launch> {
         (B1, 1)
     };
     let n = c.width / size;
+    if entry == B4 && c.rows > 1 && n <= FLAT_MAX_N {
+        let gx = (n * c.rows).div_ceil(THREADS as u64).min(MAX_CTAS);
+        return Some(Launch {
+            entry: B4_FLAT,
+            n,
+            grid: [gx as u32, 1, 1],
+            block: [THREADS, 1, 1],
+        });
+    }
     let gx = n.div_ceil(THREADS as u64).min(MAX_X);
     let gy = c.rows.min((MAX_CTAS / gx).max(1)).min(MAX_Y);
     Some(Launch {

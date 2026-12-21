@@ -42,6 +42,15 @@ static MMQ_FEW: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+static MMQ_FEW_DENSE: ExternalOp = ExternalOp {
+    name: "mmq_few_dense",
+    cpu: cpu_mmq_few_dense,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_mmq_few_dense),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 /// Most tokens of a step the op takes (llama.cpp's three column groups of 8).
 pub const MAX_TOKENS: i64 = 24;
 
@@ -60,6 +69,7 @@ const NCOLS: usize = 8;
 const PAIR_INTS: usize = 2 + NCOLS;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static DENSE_ON: AtomicBool = AtomicBool::new(false);
 static GPU: AtomicU8 = AtomicU8::new(GPU_NONE);
 
 /// [`GPU`]: no GPU the op runs on (no int8 MMA, or not known) ...
@@ -73,6 +83,12 @@ const GPU_MMA: u8 = 2;
 /// ggml's matmuls (the default).
 pub fn set_mmq_few(on: bool) {
     ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether graphs built from now on take the op for plain Q8_0 matmuls of a few columns
+/// ([`dense_usable`], `legion serve --dense-mmq-few`) or ggml's MMVQ / MMQ (the default).
+pub fn set_dense_mmq_few(on: bool) {
+    DENSE_ON.store(on, Ordering::Relaxed);
 }
 
 /// The engine's GPU (`cc`: compute capability).
@@ -200,7 +216,112 @@ pub fn mul_mat_id<'a>(
     let rows = w.ne()[1];
     let n = x.ne()[2];
     let n_used = ids.ne()[0];
-    ctx.external(&MMQ_FEW, types::F32, [rows, n_used, n, 1], &[w, x, ids])
+    ctx.external_with(
+        &MMQ_FEW,
+        types::F32,
+        [rows, n_used, n, 1],
+        &[w, x, ids],
+        &[0; ACT_PARAMS],
+    )
+}
+
+/// The fewest columns the plain-matmul op takes on a GPU of class `class`: llama.cpp's
+/// `ggml_cuda_mmq_few_min_ncols` for a Q8_0 MUL_MAT (2 on a GB10, 5 elsewhere), 0: none.
+fn dense_min_tokens(class: u8) -> i64 {
+    match class {
+        GPU_GB10 => 2,
+        GPU_MMA => 5,
+        _ => 0,
+    }
+}
+
+/// Whether the op takes the plain matmul `w @ x`: switched on (`--dense-mmq-few`), the weight on
+/// an sm_80+ GPU, at least [`dense_min_tokens`] columns and [`fits_dense`].
+pub fn dense_usable(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    if !DENSE_ON.load(Ordering::Relaxed) || !cfg!(feature = "cuda") || !fits_dense(w, x) {
+        return false;
+    }
+    let min = dense_min_tokens(class_on(w.cuda_device()));
+    min > 0 && x.ne()[1] >= min
+}
+
+/// Whether the op can compute the plain matmul `w @ x`: one Q8_0 weight `[k, rows]` in one
+/// device's memory with contiguous rows of at least 8 units of 256 values (llama.cpp's bound: the
+/// four warps split K), F32 `x` `[k, n]` with 16-byte aligned columns, 1 <= n <= [`MAX_TOKENS`].
+pub fn fits_dense(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let [k, rows, w2, w3] = w.ne();
+    let [xk, n, x2, x3] = x.ne();
+    let xnb = x.nb();
+    w.ty() == types::Q8_0
+        && k >= 8 * 256
+        && k % 256 == 0
+        && xk == k
+        && rows > 0
+        && w2 == 1
+        && w3 == 1
+        && x2 == 1
+        && x3 == 1
+        && (1..=MAX_TOKENS).contains(&n)
+        && x.ty() == types::F32
+        && xnb[0] == 4
+        && xnb[1].is_multiple_of(16)
+        && w.nb()[1] == crate::ggml::row_size(w.ty(), k as usize)
+        && !w.is_host()
+        && !w.is_meta()
+        && dense_scratch_bytes(k as usize, n as usize) <= SCRATCH_BYTES
+}
+
+/// Bytes of the plain matmul's quantized activations: its column groups of 8, per unit.
+fn dense_scratch_bytes(k: usize, n: usize) -> usize {
+    n.div_ceil(NCOLS) * (k / 256) * Q8_1_INT4 * 16
+}
+
+/// `w @ x` (F32 `[rows, n]`) on the op; the caller checked [`dense_usable`] (or [`fits_dense`]).
+pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    ctx.external_with(
+        &MMQ_FEW_DENSE,
+        types::F32,
+        [w.ne()[1], x.ne()[1], 1, 1],
+        &[w, x],
+        &[0; ACT_PARAMS],
+    )
+}
+
+/// The node params of both ops: whether the outputs go through the clamped squared ReLU, its
+/// `1 / c` and `c` as F32 bits ([`fuse_relu_clamp_sqr`]).
+const ACT_PARAMS: usize = 3;
+
+/// Folds `relu(c · tanh(x / c))²` (`inv` = `1 / c`; `c <= 0`: `relu(x)²`) into the node `x` when
+/// it is one of the op's (made by [`mul_mat_id`] or [`mul_mat`], not yet folded): its epilogue
+/// computes what ggml's scale, tanh, scale, relu and sqr nodes would, the same bits
+/// (`src/cuda/relu_clamp.cuh`). The caller makes sure nothing else reads the matmul's output.
+/// Returns whether it did.
+pub fn fuse_relu_clamp_sqr(x: Tensor<'_>, inv: f32, c: f32) -> bool {
+    // SAFETY: a live node; only an external op node of this module is changed, within its params.
+    unsafe {
+        let ours = crate::ggml::op_of(x.raw())
+            .is_some_and(|op| std::ptr::eq(op, &MMQ_FEW) || std::ptr::eq(op, &MMQ_FEW_DENSE));
+        if !ours || crate::ggml::external_params(&*x.raw())[0] != 0 {
+            return false;
+        }
+        crate::ggml::set_external_param(x.raw(), 0, 1);
+        crate::ggml::set_external_param(x.raw(), 1, inv.to_bits() as i32);
+        crate::ggml::set_external_param(x.raw(), 2, c.to_bits() as i32);
+    }
+    true
+}
+
+/// The activation params of a node of the ops: `Some((inv, c))` when folded.
+fn act_of(dst: &ffi::ggml_tensor) -> Option<(f32, f32)> {
+    let p = crate::ggml::external_params(dst);
+    (p[0] != 0).then(|| (f32::from_bits(p[1] as u32), f32::from_bits(p[2] as u32)))
+}
+
+/// [`fuse_relu_clamp_sqr`]'s function on the CPU, the separate ops' order.
+fn relu_clamp_sqr(x: f32, inv: f32, c: f32) -> f32 {
+    let x = if c > 0.0 { c * (inv * x).tanh() } else { x };
+    let r = x.max(0.0);
+    r * r
 }
 
 struct Operands {
@@ -253,6 +374,7 @@ impl Operands {
 unsafe fn cpu_mmq_few(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `mul_mat_id`, all tensors in host memory.
     let o = unsafe { Operands::of(dst) };
+    let act = act_of(dst);
     let row_bytes = crate::ggml::row_size(o.ty, o.k);
     for pair in (ith..o.n_used * o.n_tok).step_by(nth) {
         let (t, j) = (pair / o.n_used, pair % o.n_used);
@@ -276,7 +398,32 @@ unsafe fn cpu_mmq_few(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let row =
                     std::slice::from_raw_parts(o.w.add(e * o.w_nb[2] + r * o.w_nb[1]), row_bytes);
                 let w = crate::ggml::dequantize(o.ty, row, o.k);
-                *out.add(r) = w.iter().zip(x).map(|(a, b)| a * b).sum();
+                let v: f32 = w.iter().zip(x).map(|(a, b)| a * b).sum();
+                *out.add(r) = act.map_or(v, |(inv, c)| relu_clamp_sqr(v, inv, c));
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `dst` is a node made by [`mul_mat`], all tensors in host memory.
+unsafe fn cpu_mmq_few_dense(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `mul_mat`, all tensors in host memory.
+    unsafe {
+        let (w, x) = (&*dst.src[0], &*dst.src[1]);
+        let act = act_of(dst);
+        let (k, rows, n) = (w.ne[0] as usize, w.ne[1] as usize, x.ne[1] as usize);
+        let row_bytes = crate::ggml::row_size(w.type_, k);
+        for t in (ith..n).step_by(nth) {
+            let xt =
+                std::slice::from_raw_parts((x.data as *const u8).add(t * x.nb[1]) as *const f32, k);
+            let out = (dst.data as *mut u8).add(t * dst.nb[1]) as *mut f32;
+            for r in 0..rows {
+                let row =
+                    std::slice::from_raw_parts((w.data as *const u8).add(r * w.nb[1]), row_bytes);
+                let wr = crate::ggml::dequantize(w.type_, row, k);
+                let v: f32 = wr.iter().zip(xt).map(|(a, b)| a * b).sum();
+                *out.add(r) = act.map_or(v, |(inv, c)| relu_clamp_sqr(v, inv, c));
             }
         }
     }
@@ -306,11 +453,15 @@ struct LaunchParams {
     scratch: *mut u8,
     y_off: i64,
     npairs_max: i32,
+    act: i32,
+    act_inv: f32,
+    act_c: f32,
 }
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
     fn legion_mmq_few_launch(ty: i32, p: *const LaunchParams, stream: *mut c_void) -> i32;
+    fn legion_mmq_few_dense_launch(ty: i32, p: *const LaunchParams, stream: *mut c_void) -> i32;
     fn cudaGetDevice(device: *mut std::os::raw::c_int) -> std::os::raw::c_int;
     fn cudaGetLastError() -> std::os::raw::c_int;
 }
@@ -350,6 +501,7 @@ fn scratch(stream: *mut c_void) -> Result<*mut u8, String> {
 unsafe fn cuda_mmq_few(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: a node made by `mul_mat_id`.
     let o = unsafe { Operands::of(dst) };
+    let act = act_of(dst);
     let (y_off, bytes, pairs) = scratch_layout(o.k, o.n_used, o.n_tok, o.n_expert);
     if bytes > SCRATCH_BYTES {
         return Err(format!(
@@ -386,6 +538,9 @@ unsafe fn cuda_mmq_few(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         scratch: s,
         y_off: y_off as i64,
         npairs_max: pairs as i32,
+        act: act.is_some() as i32,
+        act_inv: act.map_or(0.0, |a| a.0),
+        act_c: act.map_or(0.0, |a| a.1),
     };
     // SAFETY: operands checked by `fits_shape` when the node was built and above.
     match unsafe { legion_mmq_few_launch(o.ty as i32, &p, stream) } {
@@ -397,6 +552,65 @@ unsafe fn cuda_mmq_few(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             o.rows,
             o.n_used,
             o.n_tok
+        )),
+    }
+}
+
+/// # Safety
+/// `dst` is a node made by [`mul_mat`], its tensors in device memory; `stream` is the compute
+/// stream.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_mmq_few_dense(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `mul_mat`.
+    let (w, x) = unsafe { (&*dst.src[0], &*dst.src[1]) };
+    let act = act_of(dst);
+    let (k, rows, n) = (w.ne[0] as usize, w.ne[1] as usize, x.ne[1] as usize);
+    let bytes = dense_scratch_bytes(k, n);
+    if bytes > SCRATCH_BYTES {
+        return Err(format!(
+            "mmq_few_dense launch refused: {bytes} bytes of scratch (at most {SCRATCH_BYTES})"
+        ));
+    }
+    let s = scratch(stream)?;
+    let a16 = |p: *const u8| (p as usize).is_multiple_of(16);
+    if !a16(w.data as *const u8) || !a16(x.data as *const u8) || !a16(s) {
+        return Err(format!(
+            "mmq_few_dense launch refused: weights, activations or scratch not 16-byte aligned \
+             (w {:p}, x {:p}, scratch {:p})",
+            w.data, x.data, s
+        ));
+    }
+    let p = LaunchParams {
+        w: w.data as *const u8,
+        w_nb1: w.nb[1] as i64,
+        w_nb2: 0,
+        x: x.data as *const u8,
+        x_nb1: 0,
+        x_nb2: x.nb[1] as i64,
+        n_x: 1,
+        ids: std::ptr::null(),
+        ids_nb1: 0,
+        dst: dst.data as *mut u8,
+        dst_nb1: 0,
+        dst_nb2: dst.nb[1] as i64,
+        k: k as i32,
+        rows: rows as i32,
+        n_used: 1,
+        n_tok: n as i32,
+        n_expert: 1,
+        scratch: s,
+        y_off: 0,
+        npairs_max: 1,
+        act: act.is_some() as i32,
+        act_inv: act.map_or(0.0, |a| a.0),
+        act_c: act.map_or(0.0, |a| a.1),
+    };
+    // SAFETY: operands checked by `fits_dense` when the node was built and above.
+    match unsafe { legion_mmq_few_dense_launch(w.type_ as i32, &p, stream) } {
+        0 => Ok(()),
+        e => Err(format!(
+            "CUDA error {e} (mmq_few_dense {} k {k} rows {rows}, {n} columns)",
+            crate::ggml::type_name(w.type_)
         )),
     }
 }

@@ -433,6 +433,12 @@ pub struct Switches {
     /// MXFP4 / Q8_0 / Q4_K expert matmuls of a few tokens on llama.cpp's few-row MMQ
     /// ([`crate::model::core::set_mmq_few`]).
     pub mmq_few: Option<bool>,
+    /// Plain Q8_0 matmuls of a few columns on llama.cpp's few-row MMQ
+    /// ([`crate::model::core::set_dense_mmq_few`]).
+    pub dense_mmq_few: Option<bool>,
+    /// NemoChonk's clamped squared ReLU as one node, ggml's bits
+    /// ([`crate::model::nemochonk::act::set_fused`]).
+    pub relu_clamp_fused: Option<bool>,
     /// Q4_K / Q5_K / Q6_K expert matmuls of 64+ token steps on a V100 grouped into a few
     /// launches with ggml's per-expert bits ([`crate::model::core::set_mmid_group`]).
     pub mmid_group: Option<bool>,
@@ -1013,6 +1019,11 @@ impl Switches {
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
         set(self.mmq_few, core::set_mmq_few);
+        set(self.dense_mmq_few, core::set_dense_mmq_few);
+        set(
+            self.relu_clamp_fused,
+            crate::model::nemochonk::act::set_fused,
+        );
         set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
         set(self.nvfp4_once_down, core::set_nvfp4_once_down);
