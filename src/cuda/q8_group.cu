@@ -93,6 +93,19 @@ __device__ __forceinline__ void prefetch_l2(const void * p) {
 // to the slot (Q8OUT, GLU only), or its input's Q8_1 blocks read from the slot (SLOTIN).
 enum { IO_PLAIN = 0, IO_Q8OUT = 1, IO_SLOTIN = 2 };
 
+// The Q8_1 blocks of the matvec groups run on a meta device (#1359,
+// src/model/core/q8_group/meta.rs): one slot per stream of a device, up to 8 columns of
+// k <= 16,384 values each. Written by `quantize` (or `quantize_lane`) and read by `mv_q40` (or
+// `mv_q40_lane`) in the same stream. 16-byte aligned for `mv_q40_lane`'s loads.
+constexpr int META_SLOTS       = 4;
+constexpr int META_SLOT_BLOCKS = 8 * 512;
+
+__device__ __align__(16) block_q8_1 meta_xq[META_SLOTS][META_SLOT_BLOCKS];
+
+// A slot in the lane order (`quantize_lane`): the blocks' values first, 32 bytes a block (as
+// two 16-byte halves), then their `ds` words from this byte offset on.
+constexpr int LANE_DS_OFFSET = META_SLOT_BLOCKS * QK8_1;
+
 // ggml's quantize_q8_1 for one value per thread: grid (ceil(k / 256), n).
 __global__ void __launch_bounds__(QUANTIZE_THREADS) quantize(const legion_q8_group p) {
     pdl_launch_dependents();
@@ -123,6 +136,45 @@ __global__ void __launch_bounds__(QUANTIZE_THREADS) quantize(const legion_q8_gro
     }
 
     y[ib].ds = make_half2(d, sum);
+}
+
+// `quantize`'s values (the same warp max and sum, the same q and ds) into a meta slot in the
+// lane order `mv_q40_lane` reads (#1359): block b of column c (b + c * k / 32) has two 16-byte
+// halves at 32 * b; half h holds the ints {2h, 2h + 4, 2h + 1, 2h + 5} of ggml's qs, the u[] of
+// vec_dot_q4_0_q8_1 for the lane with iqs = 2h, so a lane reads them with one load. The blocks'
+// ds are LANE_DS_OFFSET bytes on.
+__global__ void __launch_bounds__(QUANTIZE_THREADS) quantize_lane(const legion_q8_group p) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i0 = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i0 >= p.k) {
+        return;
+    }
+    const int64_t col = blockIdx.y;
+    const int64_t ib  = col * (p.k / QK8_1) + i0 / QK8_1;
+    const int     iqs = i0 % QK8_1;
+
+    const float xi = p.x[col * p.x_ld + i0];
+    float amax = fabsf(xi);
+    float sum = xi;
+
+    amax = warp_reduce_max<QK8_1>(amax);
+    sum  = warp_reduce_sum<QK8_1>(sum);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    const int j    = iqs / 4;                           // ggml's int of the value
+    const int h    = (j & 3) >> 1;                      // the half (lane) that reads it
+    const int slot = ((j & 1) << 1) | (j >> 2);         // its place in that lane's u[]
+    int8_t * qs = (int8_t *) p.xq + ib * QK8_1;
+    qs[h * 16 + slot * 4 + iqs % 4] = q;
+
+    if (iqs > 0) {
+        return;
+    }
+
+    ((half2 *) ((char *) p.xq + LANE_DS_OFFSET))[ib] = make_half2(d, sum);
 }
 
 // ggml's mul_mat_vec_q<GGML_TYPE_Q8_0, N> on the weight CTA blockIdx.x falls in; with GLU, rows
@@ -386,13 +438,108 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 1) mv_q40(const legion_q8_grou
     }
 }
 
-// The Q8_1 blocks of the matvec groups run on a meta device (#1359,
-// src/model/core/q8_group/meta.rs): one slot per stream of a device, up to 8 columns of
-// k <= 16,384 values each. Written by `quantize` and read by `mv_q40` in the same stream.
-constexpr int META_SLOTS       = 4;
-constexpr int META_SLOT_BLOCKS = 8 * 512;
+// `mv_q40` over a slot in `quantize_lane`'s order (#1359): the same lanes, blocks, products and
+// sums (vec_dot_q4_0_q8_1_impl on the same v, u, d4 and ds), so the same bits, but a lane reads
+// a column's u[] with one 16-byte load and its ds with one 4-byte load, once for all RPB rows,
+// instead of four 4-byte loads and a ds load spread over 16 blocks of 36 bytes a warp. With 3-8
+// columns ggml's loads of the input, not the weights, bound a V100's L1: one V100,
+// 5376 x 21504 at 4 columns 614 -> 756 GB/s, 5376 x 4096 507 -> 586 (at one column the
+// plain kernel is faster, so this one runs from 2).
+template <int N, int NW, int RPB>
+__global__ void __launch_bounds__(NW * WARP_SIZE, 1) mv_q40_lane(const legion_q8_group p) {
+    constexpr int qk  = QK4_0;
+    constexpr int qi  = QI4_0;
+    constexpr int vdr = VDR_Q4_0_Q8_1_MMVQ;
+    constexpr int warp_size = WARP_SIZE;
+    static_assert(vdr == 2 && qi / vdr == 2, "two lanes a Q4_0 block, two ints each");
 
-__device__ block_q8_1 meta_xq[META_SLOTS][META_SLOT_BLOCKS];
+    int wi = 0;
+    while (wi + 1 < p.nw && (int) blockIdx.x >= p.start[wi + 1]) {
+        ++wi;
+    }
+
+    const     int tid = warp_size*threadIdx.y + threadIdx.x;
+    const     int row0 = RPB*((int) blockIdx.x - p.start[wi]);
+    const     int blocks_per_row_x = p.k / qk;
+    constexpr int blocks_per_iter = vdr * NW*warp_size / qi;
+
+    const block_q4_0 * vx = (const block_q4_0 *) p.w[wi];
+    const int          stride_row_x = (int) p.w_ld[wi];
+    const int          stride_col_y = p.k / QK8_1;
+    const int4       * yq = (const int4 *) p.xq;
+    const half2      * yd = (const half2 *) ((const char *) p.xq + LANE_DS_OFFSET);
+
+    float tmp[N][RPB] = {{0.0f}};
+
+    const int kbx_offset = row0*stride_row_x;
+    const int half = tid % (qi/vdr);
+    const int kqs = vdr * half;
+
+    pdl_wait();
+
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+
+        int4  u4[N];
+        half2 ds[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            u4[j] = yq[2*(j*stride_col_y + kby) + half];
+            ds[j] = yd[j*stride_col_y + kby];
+        }
+
+#pragma unroll
+        for (int i = 0; i < RPB; ++i) {
+            const block_q4_0 * bq4_0 = vx + kbx_offset + i*stride_row_x + kbx;
+            int v[vdr];
+#pragma unroll
+            for (int l = 0; l < vdr; ++l) {
+                v[l] = get_int_b2(bq4_0->qs, kqs + l);
+            }
+            const float d4 = bq4_0->d;
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                const int u[2*vdr] = {u4[j].x, u4[j].y, u4[j].z, u4[j].w};
+                tmp[j][i] += vec_dot_q4_0_q8_1_impl<vdr>(v, u, d4, ds[j]);
+            }
+        }
+    }
+
+    __shared__ float tmp_shared[NW-1 > 0 ? NW-1 : 1][N][RPB][warp_size];
+
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+#pragma unroll
+            for (int i = 0; i < RPB; ++i) {
+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+
+    float * dst = p.dst[wi] + row0;
+    const int stride_col_dst = p.rows[wi];
+
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+#pragma unroll
+        for (int i = 0; i < RPB; ++i) {
+#pragma unroll
+            for (int l = 0; l < NW-1; ++l) {
+                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+            }
+            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+
+            if (threadIdx.x == i) {
+                dst[j*stride_col_dst + i] = tmp[j][i];
+            }
+        }
+    }
+}
 
 }  // namespace
 
@@ -402,8 +549,9 @@ extern "C" const void * const legion_q8_group_meta_xq = reinterpret_cast<const v
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel, in
 // the order of src/model/core/q8_group.rs's `KERNELS`: the quantization, then the matvec of 1-8
 // columns (ggml's warps and rows per CTA for each), then the same with GLU, with GLU and Q8OUT,
-// with SLOTIN, and the Q4_0 matvec of 1-8 columns.
-extern "C" const void * const legion_q8_group_kernels[41] = {
+// with SLOTIN, the Q4_0 matvec of 1-8 columns, the same over a lane-ordered slot, and the
+// lane-ordered quantization.
+extern "C" const void * const legion_q8_group_kernels[50] = {
     reinterpret_cast<const void *>(&quantize),
     reinterpret_cast<const void *>(&mv<1, 4, 1, false>),
     reinterpret_cast<const void *>(&mv<2, 4, 2, false>),
@@ -445,4 +593,13 @@ extern "C" const void * const legion_q8_group_kernels[41] = {
     reinterpret_cast<const void *>(&mv_q40<6, 2, 2>),
     reinterpret_cast<const void *>(&mv_q40<7, 2, 2>),
     reinterpret_cast<const void *>(&mv_q40<8, 2, 2>),
+    reinterpret_cast<const void *>(&mv_q40_lane<1, 4, 1>),
+    reinterpret_cast<const void *>(&mv_q40_lane<2, 4, 2>),
+    reinterpret_cast<const void *>(&mv_q40_lane<3, 4, 2>),
+    reinterpret_cast<const void *>(&mv_q40_lane<4, 4, 2>),
+    reinterpret_cast<const void *>(&mv_q40_lane<5, 2, 2>),
+    reinterpret_cast<const void *>(&mv_q40_lane<6, 2, 2>),
+    reinterpret_cast<const void *>(&mv_q40_lane<7, 2, 2>),
+    reinterpret_cast<const void *>(&mv_q40_lane<8, 2, 2>),
+    reinterpret_cast<const void *>(&quantize_lane),
 };
