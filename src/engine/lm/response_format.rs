@@ -43,19 +43,28 @@ impl LmEngine {
     /// The call grammar of a request's tools when one of them is `strict` and this vocabulary's
     /// tool-call format is enforced; `None` otherwise. A strict schema the grammar cannot
     /// express leaves the calls unconstrained, as before strict tools were enforced.
-    pub(super) fn compile_strict_tools(&self, tools: &[Tool]) -> Option<Grammar> {
-        if !tools.iter().any(|t| t.strict) {
+    ///
+    /// `all` (`--tool-grammar`, and the request's `tool_choice` is not `none`): every call is
+    /// constrained, to a declared tool's name and, where the grammar can follow it, its
+    /// parameters' schema (the required ones present); other tools take any parameters.
+    pub(super) fn compile_strict_tools(&self, tools: &[Tool], all: bool) -> Option<Grammar> {
+        let all = all && !tools.is_empty();
+        if !all && !tools.iter().any(|t| t.strict) {
             return None;
         }
         let Some((_, end)) = self.chat_format.strict_tools() else {
-            tracing::debug!("strict tools are not enforced for this model's tool-call format");
+            if all {
+                tracing::info!("--tool-grammar: no call grammar for this model's tool-call format");
+            } else {
+                tracing::debug!("strict tools are not enforced for this model's tool-call format");
+            }
             return None;
         };
         let compiled = self
             .grammars
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .compile_tools(&self.tokenizer, tools, end, self.undeclared_tool_calls);
+            .compile_tools(&self.tokenizer, tools, end, self.undeclared_tool_calls, all);
         match compiled {
             Ok(g) => Some(g),
             Err(e) => {
@@ -93,19 +102,59 @@ impl GrammarCache {
         })
     }
 
-    /// The call grammar of `tools` (strict ones follow their schema), ending at `end`.
+    /// The call grammar of `tools` (strict ones follow their schema), ending at `end`. `all`
+    /// (`--tool-grammar`): the others follow theirs too where the grammar can express it.
     pub fn compile_tools(
         &mut self,
         tokenizer: &Tokenizer,
         tools: &[Tool],
         end: u32,
         undeclared_names: bool,
+        all: bool,
     ) -> Result<Grammar, GrammarError> {
-        let specs: Vec<ToolSpec<'_>> = tools
-            .iter()
-            .map(|t| ToolSpec {
+        let strict: Vec<bool> = tools.iter().map(|t| t.strict).collect();
+        if !all {
+            return self.compile_tool_specs(tokenizer, tools, &strict, end, undeclared_names);
+        }
+        let compiler = self
+            .compiler
+            .get_or_insert_with(|| GrammarCompiler::new(tokenizer));
+        let follows: Vec<bool> = (tools.iter())
+            .map(|t| t.strict || compiler.expresses_tool_params(&t.parameters))
+            .collect();
+        // A grammar that fails for the followed schemas (too many states, say) still
+        // constrains the calls: then with only strict tools' schemas, then by name only.
+        let mut tried: Vec<Vec<bool>> = Vec::new();
+        let mut last = None;
+        for pick in [follows, strict, vec![false; tools.len()]] {
+            if tried.contains(&pick) {
+                continue;
+            }
+            match self.compile_tool_specs(tokenizer, tools, &pick, end, undeclared_names) {
+                Ok(g) => return Ok(g),
+                Err(e) => {
+                    tracing::warn!(%e, "--tool-grammar: the call grammar leaves more schemas free");
+                    last = Some(e);
+                }
+            }
+            tried.push(pick);
+        }
+        Err(last.expect("one grammar was tried"))
+    }
+
+    /// [`Self::compile_tools`] with the tools `follow` marks following their schema.
+    fn compile_tool_specs(
+        &mut self,
+        tokenizer: &Tokenizer,
+        tools: &[Tool],
+        follow: &[bool],
+        end: u32,
+        undeclared_names: bool,
+    ) -> Result<Grammar, GrammarError> {
+        let specs: Vec<ToolSpec<'_>> = (tools.iter().zip(follow))
+            .map(|(t, &f)| ToolSpec {
                 name: &t.name,
-                strict: t.strict.then_some(&t.parameters),
+                strict: f.then_some(&t.parameters),
             })
             .collect();
         // A JSON array after the prefix: no collision with a response format's key.
@@ -167,6 +216,9 @@ enum Kind {
         grammar: Grammar,
         open: u32,
         call: Option<Matcher>,
+        /// A call opened inside the reasoning is constrained too (Fara1.5, whose calls often
+        /// come before its reasoning closes, [`crate::engine::tool_parser::ToolQuirks`]).
+        in_reasoning: bool,
     },
 }
 
@@ -182,13 +234,20 @@ impl Constraint {
         c
     }
 
-    /// Strict tool calls (`grammar` from [`GrammarCache::compile_tools`]) opened by `open`.
-    pub fn tools(grammar: &Grammar, open: u32, pool: &Arc<MaskPool>) -> Self {
+    /// Strict tool calls (`grammar` from [`GrammarCache::compile_tools`]) opened by `open`;
+    /// `in_reasoning`: also where the model is inside its reasoning.
+    pub fn tools(grammar: &Grammar, open: u32, in_reasoning: bool, pool: &Arc<MaskPool>) -> Self {
+        tracing::info!(
+            open,
+            in_reasoning,
+            "tool grammar armed: calls are constrained once opened"
+        );
         Self {
             kind: Kind::Tools {
                 grammar: grammar.clone(),
                 open,
                 call: None,
+                in_reasoning,
             },
             pending: None,
             pool: pool.clone(),
@@ -247,6 +306,7 @@ impl Constraint {
                 grammar,
                 open,
                 call,
+                in_reasoning,
             } => match call {
                 Some(m) => {
                     m.accept_token(token)?;
@@ -255,7 +315,14 @@ impl Constraint {
                         return Ok(false);
                     }
                 }
-                None if token == *open && !reasoning => *call = Some(grammar.matcher()),
+                None if token == *open && (!reasoning || *in_reasoning) => {
+                    tracing::info!(reasoning, "tool grammar triggered: a call opened");
+                    *call = Some(grammar.matcher());
+                }
+                None if token == *open => {
+                    tracing::info!("tool grammar: a call opened inside the reasoning, left free");
+                    return Ok(false);
+                }
                 None => return Ok(false),
             },
         }

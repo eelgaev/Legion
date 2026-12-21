@@ -580,3 +580,85 @@ fn call_ending_open_reasoning_is_a_tool_call() {
     assert_eq!(calls, [("get".to_string(), "{\"n\":2}".to_string())]);
     assert_eq!(reason, Some(FinishReason::ToolCalls));
 }
+
+/// A Muse Glimmer 1.5 reply with an update to `commentary`, one byte a token, through a text
+/// state with stop strings `stop`, their checks on from token `min_tokens` on: the token whose
+/// text ended the reply and the stop string, the text sent, and the part of it sent before the
+/// commentary's `<|eom|>`.
+fn muse_commentary(stop: &[&str], min_tokens: usize) -> (Option<(usize, String)>, String, String) {
+    let tok = tokenizer();
+    let (out, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let spec = TextSpec {
+        grammar: false,
+        reasoning: None,
+        trim_content: false,
+        tools: Some(Box::new(crate::engine::tool_parser::muse::MuseParser::new(
+            &[],
+        ))),
+        stop: StopMatcher::new(stop.iter().map(|s| s.to_string())),
+        logprobs: None,
+        shown: Vec::new(),
+        think_tags: None,
+        out,
+    };
+    let mut text = TextState::new(&tok, spec);
+    let reply = " to=commentary<|message|>Looking up Paris.<|eom|>\
+                 <|start|>assistant to=user<|message|>Sunny.";
+    let eom = reply.find("<|eom|>").unwrap();
+    let (mut stopped, mut early) = (None, String::new());
+    for (i, b) in reply.bytes().enumerate() {
+        if i == eom {
+            while let Ok(ev) = rx.try_recv() {
+                if let TokenEvent::Text(t) = ev {
+                    early.push_str(&t);
+                }
+            }
+        }
+        if let Some(s) = text.token(b as u32, None, i >= min_tokens) {
+            stopped = Some((i, s));
+            break;
+        }
+    }
+    if stopped.is_none() {
+        text.flush();
+    }
+    drop(text);
+    let mut sent = early.clone();
+    while let Ok(ev) = rx.try_recv() {
+        if let TokenEvent::Text(t) = ev {
+            sent.push_str(&t);
+        }
+    }
+    (stopped, sent, early)
+}
+
+/// With stop strings, a Muse Glimmer 1.5 update to `commentary` is held to its `<|eom|>` as
+/// every message to it was before 1.5's commentary became text: the stop string in it is
+/// matched at that token, with `min_tokens` checked there. Streamed, a stop string before
+/// `min_tokens` would pass through although the `<|eom|>` comes after it, and one after it
+/// would end the reply tokens earlier. Without stop strings the update streams.
+#[test]
+fn muse_commentary_meets_stop_strings_at_its_end() {
+    let reply_eom_end = " to=commentary<|message|>Looking up Paris.<|eom|>".len() - 1;
+    let paris = " to=commentary<|message|>Looking up Paris".len() - 1;
+    // `min_tokens` between the stop string and the `<|eom|>`, and before both.
+    for min_tokens in [paris + 3, 0] {
+        let (stopped, sent, early) = muse_commentary(&["Paris"], min_tokens);
+        assert_eq!(
+            stopped,
+            Some((reply_eom_end, "Paris".to_string())),
+            "{min_tokens}"
+        );
+        assert_eq!(sent, "Looking up ", "{min_tokens}");
+        assert_eq!(early, "", "{min_tokens}");
+    }
+    // Checks on only after the `<|eom|>`: the held body was matched without them, as before.
+    let (stopped, sent, _) = muse_commentary(&["Paris"], reply_eom_end + 1);
+    assert_eq!(stopped, None);
+    assert_eq!(sent, "Looking up Paris.Sunny.");
+    // No stop strings: the same text, the update sent before its end.
+    let (stopped, sent, early) = muse_commentary(&[], 0);
+    assert_eq!(stopped, None);
+    assert_eq!(sent, "Looking up Paris.Sunny.");
+    assert_eq!(early, "Looking up Paris.");
+}

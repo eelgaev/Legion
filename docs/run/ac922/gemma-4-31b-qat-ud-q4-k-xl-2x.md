@@ -47,6 +47,8 @@ The README row is the MTP command.
 - In steps of up to 8 rows each GPU runs a layer's Q, K and V projections (and the FFN's gate and up) as one
   launch over one quantization of their shared input, instead of a quantize and a matvec for each. Every
   output is computed as ggml's matvec computes it, so the same output; on by default for Gemma 4 under `--tp`.
+  From 2 rows (MTP verify steps) the launch reads its quantized input in a lane order, one 16-byte load per
+  column and block instead of four 4-byte ones: ggml's input loads, not the weights, bound a V100 there.
   `--no-meta-group-mv` keeps ggml's launches. A `--gpus 2` layer split does the same (the FFN's gate and up
   from 2 rows); `--no-q8-group` keeps ggml's launches there. The per-GPU executors (`--tp-per-gpu`) keep
   ggml's launches.

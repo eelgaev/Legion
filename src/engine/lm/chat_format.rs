@@ -1,12 +1,14 @@
 //! Chat output conventions detected once from a model's vocabulary. Architecture ids do not
 //! determine the template or tokenizer a checkpoint ships with.
 
+use std::sync::Arc;
+
 use super::think_budget::Marks;
 use crate::engine::Tool;
-use crate::engine::reasoning::ReasoningParser;
+use crate::engine::reasoning::{CallCheck, ReasoningParser};
 use crate::engine::tool_parser::{
     Gemma4Parser, GlmParser, InklingParser, KimiParser, MistralParser, MuseParser,
-    Qwen3CoderParser, ToolParser, inkling, kimi, mistral, muse,
+    Qwen3CoderParser, ToolParser, ToolQuirks, inkling, kimi, mistral, muse,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -67,6 +69,10 @@ pub(super) struct ChatFormat {
     /// that starts with it gets no second one from the tokenizer, as llama.cpp's chat
     /// rendering drops the template's when the vocabulary adds its own.
     template_bos: bool,
+    /// The tool calls are in the Qwen3-Coder format ([`Qwen3CoderParser`]).
+    coder: bool,
+    /// The model's tool-call quirks ([`Self::with_tool_quirks`]); none by default.
+    quirks: ToolQuirks,
 }
 
 /// The architectures (`general.architecture`) whose replies after a closed think block have
@@ -123,6 +129,8 @@ impl ChatFormat {
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 template_bos: false,
+                coder: false,
+                quirks: ToolQuirks::default(),
             };
         }
         // Kimi-K3: XTML, `<|open|>think<|sep|>...<|close|>think<|sep|>` then
@@ -151,6 +159,8 @@ impl ChatFormat {
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 template_bos: false,
+                coder: false,
+                quirks: ToolQuirks::default(),
             };
         }
         // Muse Glimmer: messages `<|start|>assistant to=RECIPIENT<|message|>...` ending in
@@ -179,6 +189,8 @@ impl ChatFormat {
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 template_bos: false,
+                coder: false,
+                quirks: ToolQuirks::default(),
             };
         }
         // Mistral (NemoChonk): `[THINK]...[/THINK]` then the answer or
@@ -211,6 +223,8 @@ impl ChatFormat {
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 template_bos: true,
+                coder: false,
+                quirks: ToolQuirks::default(),
             };
         }
         let gemma4 = ["<|channel>", "<channel|>", "<|tool_call>"]
@@ -300,7 +314,21 @@ impl ChatFormat {
             stop_on_close: false,
             calls_end_reasoning: !gemma4 && !glm && reasoning.0 == "<think>",
             template_bos: false,
+            coder: !gemma4 && !glm,
+            quirks: ToolQuirks::default(),
         }
+    }
+
+    /// The model's tool-call quirks ([`ToolQuirks::for_model`]): they change the Qwen3-Coder
+    /// parser only; other formats and models without quirks parse as before.
+    pub(super) fn with_tool_quirks(mut self, quirks: ToolQuirks) -> Self {
+        self.quirks = quirks;
+        self
+    }
+
+    /// The model's tool-call quirks ([`Self::with_tool_quirks`]).
+    pub(super) fn tool_quirks(&self) -> ToolQuirks {
+        self.quirks
     }
 
     /// `--stop-on-reasoning-close`: `on` ends a reply on a reasoning close with no reasoning
@@ -400,20 +428,44 @@ impl ChatFormat {
         }
     }
 
-    /// The reply's reasoning parser; `tools`: the request declares tools (and has no response
+    /// The reply's reasoning parser; `tools`: the request's tools (none with a response
     /// format), so tool calls that end a reply in its open reasoning end the reasoning
-    /// (Qwen3-Coder formats only).
-    pub(super) fn reasoning_parser(&self, inside: bool, tools: bool) -> ReasoningParser {
+    /// (Qwen3-Coder formats only); `call_undeclared` as for [`Self::tool_parser`].
+    pub(super) fn reasoning_parser(
+        &self,
+        inside: bool,
+        tools: &[Tool],
+        call_undeclared: bool,
+    ) -> ReasoningParser {
         let parser = ReasoningParser::new(self.reasoning.0, self.reasoning.1, inside);
-        if tools && self.calls_end_reasoning {
-            parser.with_calls("<tool_call>", "</tool_call>")
-        } else {
-            parser
+        if tools.is_empty() || !self.calls_end_reasoning {
+            return parser;
         }
+        let parser = parser.with_calls("<tool_call>", "</tool_call>");
+        if !self.quirks.lenient {
+            return parser;
+        }
+        // Fara1.5 ([`ToolQuirks`]): its bare and unclosed calls end the reasoning too, when
+        // its own tool parser gets something out of them: a call, or the answer of a call to
+        // a function it made up (the reply's text then). A trial run: its warnings are not
+        // logged (the real parser logs them).
+        let tools = tools.to_vec();
+        let reads = CallCheck(Arc::new(move |text: &str| {
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                let mut p = Qwen3CoderParser::lenient(&tools, call_undeclared);
+                let mut events = p.push(text);
+                events.extend(p.finish());
+                p.had_calls() || !events.is_empty()
+            })
+        }));
+        parser.with_lenient_calls("<function=", "</function>", reads)
     }
 
     /// The reply's parser for `tools`; `call_undeclared` is `--undeclared-tool-calls call`.
     pub(super) fn tool_parser(&self, tools: &[Tool], call_undeclared: bool) -> Box<dyn ToolParser> {
+        if self.coder && self.quirks.lenient {
+            return Box::new(Qwen3CoderParser::lenient(tools, call_undeclared));
+        }
         (self.tools)(tools, call_undeclared)
     }
 
