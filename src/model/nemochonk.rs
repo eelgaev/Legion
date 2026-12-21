@@ -571,6 +571,11 @@ impl Arch for NemoChonkParams {
         self.n_stream
     }
 
+    /// The MTP head reads and returns one row per token (the normed output), not the streams.
+    fn mtp_streams(&self) -> i64 {
+        1
+    }
+
     /// The routed experts are up and down only (squared ReLU at the latent width).
     fn routed_gate(&self) -> bool {
         false
