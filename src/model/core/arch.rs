@@ -155,6 +155,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Whether the routed experts have a gate (`ffn_gate_exps`). `false`: up and down only, and
+    /// the graphs read them through the expert cache's tiered tensors
+    /// ([`crate::residency::ResidencyConfig::gateless`]).
+    fn routed_gate(&self) -> bool {
+        true
+    }
+
     // Inputs and state.
 
     /// Parallel copies of the residual stream (hyper-connections); the residual is

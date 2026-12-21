@@ -496,6 +496,7 @@ fn a_slot_ending_at_the_tail_is_not_kept() {
         bytes: [GATE, GATE, DOWN],
         over: [0, 0, over],
         staged: true,
+        stub_gate: false,
     };
     let (_, without) = lend_parts(&[layer(0)], &[237], 512, gran, false);
     let (_, with) = lend_parts(&[layer(DOWN_OVER)], &[237], 512, gran, false);
@@ -515,6 +516,7 @@ fn whole_sized_staging_holds_every_expert() {
         bytes: [GATE, GATE, DOWN],
         over: [0; 3],
         staged: true,
+        stub_gate: false,
     };
     let (_, packed) = lend_parts(&[layer], &[50], 256, gran, false);
     let (_, whole) = lend_parts(&[layer], &[50], 256, gran, true);
@@ -557,6 +559,7 @@ fn auto_keep_carved_leaves_a_short_stage_its_need() {
         bytes: [GATE, GATE, down],
         over: [0; 3],
         staged: true,
+        stub_gate: false,
     };
     let mut layers = vec![staged(DOWN); 4];
     layers.extend([staged(DOWN8), staged(DOWN8)]);
@@ -565,6 +568,7 @@ fn auto_keep_carved_leaves_a_short_stage_its_need() {
         bytes: [DOWN8; 3],
         over: [0; 3],
         staged: false,
+        stub_gate: false,
     });
     let (keep, by_bytes) = auto_keep_carved(&layers, 512, 2, need, true, false);
     assert_eq!(by_bytes, vec![486; 6]);
@@ -599,6 +603,7 @@ fn auto_keep_carved_keeps_an_even_split() {
                 bytes: [GATE, GATE, if i % 5 == 2 { DOWN8 } else { DOWN }],
                 over: [0; 3],
                 staged: true,
+                stub_gate: false,
             })
             .collect();
         layers.extend(mtp.map(|slots| LendLayer {
@@ -606,6 +611,7 @@ fn auto_keep_carved_keeps_an_even_split() {
             bytes: [DOWN8; 3],
             over: [0; 3],
             staged: false,
+            stub_gate: false,
         }));
         for cover in [true, false] {
             let (keep, by_bytes) = auto_keep_carved(&layers, 512, 2, need, cover, false);
@@ -1026,4 +1032,23 @@ fn refill_placed_takes_the_same_experts_where_their_bytes_are() {
     let mut got: Vec<u32> = d.refill(&[6, 0, 7, 3]).iter().map(|p| p.1).collect();
     got.sort_unstable();
     assert_eq!(got, vec![0, 6, 7]);
+}
+
+/// #1414: the lend plan of a gateless layer (a stand-in gate of four bytes a slot) keeps the
+/// up and down slots, so its staging buffers hold only the experts past them.
+#[test]
+fn a_stand_in_gate_keeps_the_lend_plans_slots() {
+    let gran = GRANULE as usize;
+    let layer = |stub_gate| LendLayer {
+        slots: 200,
+        bytes: [DOWN, 4, DOWN],
+        over: [0; 3],
+        staged: true,
+        stub_gate,
+    };
+    let (_, cut) = lend_parts(&[layer(false)], &[120], 512, gran, false);
+    let (_, kept) = lend_parts(&[layer(true)], &[120], 512, gran, false);
+    // Kept slots stage no copy: 512 experts less the ~120 kept, not all 512.
+    assert!(kept[0] < cut[0], "{kept:?} {cut:?}");
+    assert!(cut[0] - kept[0] >= 110 * DOWN, "{kept:?} {cut:?}");
 }

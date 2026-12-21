@@ -1304,6 +1304,8 @@ impl ModelArgs {
             ep_predict: false,
             ep_prefetch: 0,
             deterministic: false,
+            // Set at load from the architecture (`Arch::routed_gate`).
+            gateless: false,
         }
     }
 }
@@ -2708,6 +2710,7 @@ pub async fn run(
                     dataflow: e.long_dataflow,
                     dataflow_peer: e.long_dataflow_peer,
                     dataflow_async: e.long_dataflow_async,
+                    lent_step_cap: usize::MAX,
                 },
                 switches,
             };

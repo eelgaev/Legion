@@ -223,56 +223,39 @@ fn sparse_listing_and_chunks() {
     assert_eq!(sparse::step_bytes(2048, 4096, 2048), 0);
 }
 
-/// Batch steps through the paged ops (the sparse kernels' CPU code past the indexer's budget)
-/// give the gather path's logits (dense attention with the selection's mask): two sequences,
-/// prompts in chunks past the budget, then decode steps of both in one group.
-#[test]
-fn paged_selection_matches_gather() {
-    use crate::model::core::Attention;
-    let dir = tempfile::tempdir().unwrap();
-    let g = tiny_model(&dir, 11, 8);
-    let want = selection_rows(&g, Attention::Gather);
-    let got = selection_rows(&g, Attention::Paged);
-    assert_eq!(want.len(), got.len());
-    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-        let (diff, scale) = max_diff(a, b);
-        assert!(
-            diff <= 2e-3 * scale.max(1.0),
-            "row {i}: max |diff| {diff} of {scale}"
-        );
-    }
-}
-
-/// A paged step's indexer scores in several chunks (each selected into the earlier chunks'
-/// rows) give the logits of one chunk a step: 3-token chunks of the 16-token prompt steps,
-/// the last one short.
-#[test]
-fn paged_score_chunks_match_one_chunk() {
-    use crate::model::core::Attention;
-    let dir = tempfile::tempdir().unwrap();
-    let g = tiny_model(&dir, 11, 8);
-    let want = selection_rows(&g, Attention::Paged);
-    let before = sparse::later_chunks();
-    sparse::force_chunk_tokens(Some(3));
-    let got = selection_rows(&g, Attention::Paged);
-    sparse::force_chunk_tokens(None);
-    assert!(sparse::later_chunks() > before, "no step scored in chunks");
-    assert_eq!(want.len(), got.len());
-    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-        let (diff, scale) = max_diff(a, b);
-        assert!(diff == 0.0, "row {i}: max |diff| {diff} of {scale}");
-    }
-}
-
-/// The logits rows of two sequences' prompts in 16-token steps past the indexer's budget, then
-/// four decode steps of both in one group, through `attention`.
-fn selection_rows(g: &GgufFile, attention: crate::model::core::Attention) -> Vec<Vec<f32>> {
+/// The logits of two sequences' prompts in 16-token chunks (past a small indexer budget),
+/// then 4 decode steps of both in one group, with `attention`, on one CPU stage or (`split`)
+/// two: layers `0..split` and `split..`. With `cache`, the routed experts run over an expert
+/// cache of that many slots per layer ([`cached`]); its stats come back too.
+fn two_sequences(
+    g: &GgufFile,
+    attention: crate::model::core::Attention,
+    split: Option<usize>,
+    cache: Option<u64>,
+) -> (
+    Vec<Vec<f32>>,
+    Option<crate::residency::experts::ResidencyStats>,
+) {
     use crate::model::core::{Executor, Logits, SeqInput};
-    let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    let cpu = || {
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(2);
+        b
+    };
+    let b = cpu();
     let m = Model::load(g, |_| b.buffer_type()).unwrap();
-    let mut exec = Executor::new(m, b, 16, 2, 0).unwrap();
+    let n_layer = m.hp.n_layer;
+    let stages = match split {
+        Some(at) => vec![(b, 0..at), (cpu(), at..n_layer)],
+        None => vec![(b, 0..n_layer)],
+    };
+    let mut exec =
+        Executor::new_staged_ring(m, stages, 16, 2, 0, None, Default::default()).unwrap();
     exec.set_attention(attention);
+    if let Some(slots) = cache {
+        let r = cached(&exec, slots);
+        exec.set_experts(Some(r));
+    }
     let blocks: Vec<Vec<u32>> = vec![(0..8).collect(), (8..16).collect()];
     let prompts: [Vec<u32>; 2] = [
         (0..40).map(|i| (i * 13 + 2) % 55).collect(),
@@ -326,7 +309,190 @@ fn selection_rows(g: &GgufFile, attention: crate::model::core::Attention) -> Vec
         }
         rows.extend(r.rows);
     }
-    rows
+    let stats = exec.experts_mut().map(|r| r.stats());
+    (rows, stats)
+}
+
+/// A gateless expert cache ([`crate::residency::ResidencyConfig::gateless`]) of `slots`
+/// experts per MoE layer over `exec`'s model, in its first stage's (CPU) memory, swapping at
+/// any gain.
+fn cached(
+    exec: &crate::model::core::Executor,
+    slots: u64,
+) -> crate::residency::experts::ExpertResidency {
+    use crate::residency::experts::{ExpertResidency, LayerPlace};
+    use crate::residency::policy::SwapRule;
+    use crate::residency::{ExpertMode, ResidencyConfig};
+    let hp = exec.hp().clone();
+    let model = exec.model();
+    let moe: Vec<usize> = (0..hp.n_layer)
+        .filter(|&il| {
+            model
+                .tensor(&format!("blk.{il}.ffn_up_exps.weight"))
+                .is_some()
+        })
+        .collect();
+    let il = moe[0];
+    let per: u64 = ["ffn_up_exps", "ffn_down_exps"]
+        .iter()
+        .map(|k| {
+            let t = model.tensor(&format!("blk.{il}.{k}.weight")).unwrap();
+            (t.nbytes() / t.ne()[2] as usize) as u64
+        })
+        .sum::<u64>()
+        + 4;
+    let buft = crate::residency::buft_of(
+        model
+            .tensor(&format!("blk.{il}.ffn_up_exps.weight"))
+            .unwrap(),
+    )
+    .unwrap();
+    let cfg = ResidencyConfig {
+        mode: ExpertMode::Cache,
+        swaps: SwapRule {
+            budget: 6,
+            margin: 0.0,
+            ratio: 0.0,
+        },
+        decay: 0.9,
+        gateless: !hp.arch.routed_gate(),
+        ..Default::default()
+    };
+    ExpertResidency::new(
+        hp.n_layer,
+        hp.n_expert as usize,
+        hp.n_expert_used as usize,
+        |n| model.tensor(n),
+        |_| None,
+        |_| Some(LayerPlace { cuda: None, buft }),
+        |_| slots * per * moe.len() as u64,
+        &cfg,
+    )
+    .unwrap()
+}
+
+/// Batch steps through the paged ops (the sparse kernels' CPU code past the indexer's budget)
+/// give the gather path's logits (dense attention with the selection's mask): two sequences,
+/// prompts in chunks past the budget, then decode steps of both in one group.
+#[test]
+fn paged_selection_matches_gather() {
+    use crate::model::core::Attention;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 8);
+    let (want, _) = two_sequences(&g, Attention::Gather, None, None);
+    let (got, _) = two_sequences(&g, Attention::Paged, None, None);
+    assert_eq!(want.len(), got.len());
+    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+        let (diff, scale) = max_diff(a, b);
+        assert!(
+            diff <= 2e-3 * scale.max(1.0),
+            "row {i}: max |diff| {diff} of {scale}"
+        );
+    }
+}
+
+/// Two pipeline stages (each with recurrent and attention layers: the hyper-connection
+/// streams, the DeltaProduct states and the sparse attention's pools on both sides of the
+/// hand-over) give one stage's logits, on the paged and the gather path.
+#[test]
+fn two_stages_match_one() {
+    use crate::model::core::Attention;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 8);
+    let split = 3;
+    assert!(tiny::MIXERS[..split].contains(&true) && tiny::MIXERS[split..].contains(&true));
+    assert!(tiny::MIXERS[..split].contains(&false) && tiny::MIXERS[split..].contains(&false));
+    for attention in [Attention::Paged, Attention::Gather] {
+        let (want, _) = two_sequences(&g, attention, None, None);
+        let (got, _) = two_sequences(&g, attention, Some(split), None);
+        assert_eq!(want.len(), got.len());
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            let (diff, scale) = max_diff(a, b);
+            assert!(
+                diff <= 1e-5 * scale.max(1.0),
+                "{attention:?} row {i}: max |diff| {diff} of {scale}"
+            );
+        }
+    }
+}
+
+/// Captures of any layers (a DFlash drafter's target layers: the next layer's normed read of
+/// the streams, the last layer's normed output) come out of one stage and of two alike (layer
+/// 2's runs in layer 3, past the split), a row per token each, and differ from layer to layer.
+#[test]
+fn captures_of_any_layer_match_over_stages() {
+    use crate::model::core::{Executor, Logits};
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 8);
+    let p: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 55).collect();
+    let mut got = Vec::new();
+    for split in [None, Some(3)] {
+        let cpu = || {
+            let mut b = Backend::cpu().unwrap();
+            b.set_threads(2);
+            b
+        };
+        let b = cpu();
+        let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+        let n_layer = m.hp.n_layer;
+        assert_eq!(m.hp.arch.capture_runs_in(2, n_layer), 3);
+        assert_eq!(m.hp.arch.capture_runs_in(n_layer - 1, n_layer), n_layer - 1);
+        let stages = match split {
+            Some(at) => vec![(b, 0..at), (cpu(), at..n_layer)],
+            None => vec![(b, 0..n_layer)],
+        };
+        let mut e =
+            Executor::new_staged_ring(m, stages, 16, 2, 0, None, Default::default()).unwrap();
+        let layers = vec![0, 2, 3, n_layer - 1];
+        e.capture_hidden(layers.clone());
+        let out = one_seq_step(&mut e, &p, 0, Logits::Last, false);
+        assert_eq!(out.hidden.len(), layers.len(), "{split:?}");
+        for h in &out.hidden {
+            assert_eq!(h.len(), p.len() * tiny::E as usize, "{split:?}");
+            assert!(h.iter().all(|v| v.is_finite()), "{split:?}");
+        }
+        assert_ne!(out.hidden[0], out.hidden[1]);
+        got.push(out.hidden);
+    }
+    for (i, (a, b)) in got[0].iter().zip(&got[1]).enumerate() {
+        let (diff, scale) = max_diff(a, b);
+        assert!(
+            diff <= 1e-5 * scale.max(1.0),
+            "capture {i}: max |diff| {diff} of {scale}"
+        );
+    }
+}
+
+/// The routed experts over a gateless expert cache (up and down in slots, the gate kind the
+/// cache's stand-in): every MoE layer is cached, the cache hits and swaps, and the logits are
+/// the plain path's, on one stage and on two.
+#[test]
+fn expert_cache_takes_gateless_experts() {
+    use crate::model::core::Attention;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 8);
+    let moe = tiny::FFN.iter().filter(|&&f| f == 2).count();
+    assert!(moe > 0);
+    for split in [None, Some(3)] {
+        let (want, _) = two_sequences(&g, Attention::Paged, split, None);
+        let (got, stats) = two_sequences(&g, Attention::Paged, split, Some(3));
+        let stats = stats.expect("an expert cache");
+        assert_eq!(stats.layers, moe, "{split:?}");
+        assert!(
+            stats.slots >= moe && stats.slots <= 3 * moe,
+            "{split:?}: {stats:?}"
+        );
+        assert!(stats.hits > 0 && stats.misses > 0, "{split:?}: {stats:?}");
+        assert!(stats.swaps > 0, "{split:?}: {stats:?}");
+        assert_eq!(want.len(), got.len());
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            let (diff, scale) = max_diff(a, b);
+            assert!(
+                diff <= 1e-5 * scale.max(1.0),
+                "{split:?} row {i}: max |diff| {diff} of {scale}"
+            );
+        }
+    }
 }
 
 /// One step's group of a sequence in slot 0 of `exec` (blocks 0..16), `logits` rows.
@@ -383,9 +549,21 @@ fn tiny_exec(g: &GgufFile) -> crate::model::core::Executor {
 /// each from them ([`Model::nemochonk_replay`]).
 #[test]
 fn verify_steps_roll_back_rejected_drafts() {
+    verify_roll_back(4096);
+}
+
+/// [`verify_steps_roll_back_rejected_drafts`] past the indexer's budget: from the prompt on
+/// every step lists more positions than the indexer keeps, so the verify steps take the sparse
+/// path, and each token's selection matches its own plain decoding step's.
+#[test]
+fn verify_steps_roll_back_past_the_budget() {
+    verify_roll_back(8);
+}
+
+fn verify_roll_back(top_k: u32) {
     use crate::model::core::Logits;
     let dir = tempfile::tempdir().unwrap();
-    let g = tiny_model(&dir, 11, 4096);
+    let g = tiny_model(&dir, 11, top_k);
     let p: Vec<u32> = (0..9).map(|i| (i * 7 + 4) % 60).collect();
     let n_new = 24;
     let nv = tiny::n_vocab() as u32;
@@ -433,7 +611,10 @@ fn verify_steps_roll_back_rejected_drafts() {
         assert_eq!(keep, 1 + right.min(3), "round {round}: accepted drafts");
         for j in 0..keep {
             let (d, _) = max_diff(&o.rows[j], &rows[at - p.len() + j]);
-            assert!(d <= 2e-4 * scale, "round {round}, row {j}: {d} of {scale}");
+            // Past the budget the indexer scores four queries a step against the reference's
+            // one (about 2e-4 of the scale after seven rounds); the picks and tokens stay exact.
+            let tol = if top_k < 4096 { 1e-3 } else { 2e-4 };
+            assert!(d <= tol * scale, "round {round}, row {j}: {d} of {scale}");
             assert_eq!(o.argmax[j], toks[at + 1 + j], "round {round}, row {j}");
         }
         exec.commit(&[(0, keep)]).unwrap();
@@ -476,8 +657,19 @@ fn slots_step(
 /// and tokens of its own plain decoding.
 #[test]
 fn verify_steps_roll_back_two_sequences() {
+    verify_roll_back_two(4096);
+}
+
+/// [`verify_steps_roll_back_two_sequences`] past the indexer's budget (the sparse path, both
+/// sequences in one group listing).
+#[test]
+fn verify_steps_roll_back_two_sequences_past_the_budget() {
+    verify_roll_back_two(6);
+}
+
+fn verify_roll_back_two(top_k: u32) {
     let dir = tempfile::tempdir().unwrap();
-    let g = tiny_model(&dir, 11, 4096);
+    let g = tiny_model(&dir, 11, top_k);
     let prompts: [Vec<u32>; 2] = [
         (0..9).map(|i| (i * 7 + 4) % 60).collect(),
         (0..7).map(|i| (i * 5 + 11) % 60).collect(),

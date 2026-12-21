@@ -917,6 +917,9 @@ impl Model {
             ctx.rms_norm(k, c.rms_eps),
             self.lw(il, "attn_k_norm.weight"),
         );
+        if c.nope[il] {
+            return k;
+        }
         rope(ctx, k, pos, c.n_rot, c.rope_base)
     }
 
@@ -1255,7 +1258,11 @@ impl Model {
                 ctx.rms_norm(q, c.rms_eps),
                 self.lw(il, "attn_q_norm.weight"),
             );
-            let q_all = rope(&ctx, q, pos, c.n_rot, c.rope_base);
+            let q_all = if c.nope[il] {
+                q
+            } else {
+                rope(&ctx, q, pos, c.n_rot, c.rope_base)
+            };
             let mut out = None;
             // Several sequences: each one's attention output is copied into its columns of one
             // tensor (a chain of concats copied everything before it again, ~0.9 ms a step at 16

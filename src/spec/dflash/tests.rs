@@ -1005,6 +1005,14 @@ fn hugging_face_names_and_configs() {
     let c = cfg(base.clone()).unwrap();
     assert_eq!((c.head_dim, c.block_size, c.n_rot), (16, 16, 16));
     assert_eq!(c.target_layers, vec![1, 3]);
+    assert_eq!(c.nope, vec![false, false]);
+    // `no_rope_layers` lists the layers without RoPE (TensorFold's NemoChonk drafter).
+    let mut v = base.clone();
+    v["no_rope_layers"] = serde_json::json!([1]);
+    assert_eq!(cfg(v).unwrap().nope, vec![false, true]);
+    let mut v = base.clone();
+    v["no_rope_layers"] = serde_json::json!([2]);
+    assert!(matches!(cfg(v), Err(ConfigError::Invalid(_))));
     let mut v = base.clone();
     v["rope_parameters"] = serde_json::json!({"partial_rotary_factor": 0.5, "rope_theta": 1e6});
     let c = cfg(v).unwrap();
