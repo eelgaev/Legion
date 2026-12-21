@@ -115,7 +115,9 @@ A revive gives the same bits as a cold prefill of the same prompt, under these c
   changes the bits: `-pk<k>` for packed pool keys (qwen4exp's sparse-attention indexer, whose last
   pool key runs into the next block), `-lc<n>` for the 512 cut, and `-det<hash>` under
   `--deterministic`. Entries with another signature are foreign: never revived, still counted
-  toward the cap, and removed by it.
+  toward the cap, and removed by it. Addresses are token chains, so a foreign entry can sit where
+  this boot writes the same prompt; the writer then replaces that file with its own bytes and
+  takes the chain over, it never signs the old bytes as its own.
 - **Alone in its steps.** Exactness holds for a prompt that runs alone in its steps, as the cold
   reference does. Decode rows or other prompts in the same step change its sums, cold or revived.
   The same goes for what the tier wrote: blocks computed next to other requests are not a lone cold
@@ -170,7 +172,8 @@ prompt.
 ## Eviction and retention
 
 - `--conv-disk-gib` is one least-recently-used wall over the whole directory, all models together.
-  A revive touches the entries it reads.
+  A revive touches the entries it reads, and that recency is saved with the manifest, so it
+  survives a restart.
 - `--conv-disk-ttl-min` also drops entries not used for that long (0: never by age).
 - Foreign entries (another model, another pack, another step plan) are counted at boot, kept
   through manifest rewrites, and removed by the same wall, so they cannot leak.
@@ -284,6 +287,7 @@ On top of Steven's tier:
 
 `cargo test --lib conv_tier` covers the chain hashing and its salt, the v3 migration and the pack
 gate, missing and foreign accounting, a foreign entry riding a shard rewrite to the cap, a late
-writer keeping the index, the revive unit and point, the step-end snapshots, the 512 cut, the plan
+writer keeping the index, a foreign file replaced rather than adopted, a revive's touch reaching
+the manifest, the revive unit and point, the step-end snapshots, the 512 cut, the plan
 tags, and a `--deterministic` revive running the cold run's steps. `cargo test --lib spill` covers
 the host-side block store the tier reads through.

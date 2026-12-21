@@ -691,8 +691,8 @@ struct Inner {
     _lock: fs::File,
     /// [`ConvTier::close`]: the engine's pools are going away, so queue nothing else.
     closed: AtomicBool,
-    /// Shards a repair retired an entry from: the writer merges these into its own dirty set,
-    /// so a hydrate-side retirement reaches the manifest without a second thread renaming a
+    /// Shards a repair retired an entry from, or a [`ConvTier::touch`] refreshed: the writer
+    /// merges these into its own dirty set, so a hydrate-side change reaches the manifest without a second thread renaming a
     /// shard file the writer may be writing at the same moment.
     extra_dirty: Mutex<HashSet<String>>,
     /// The writer's handle, taken and joined by [`ConvTier::close`].
@@ -937,20 +937,31 @@ impl ConvTier {
         e.filter(|_| state_path(&self.inner.cfg.dir, chain).exists())
     }
 
-    /// A match or a hydrate touched these chains: move them to the LRU head.
+    /// A match or a hydrate touched these chains: move them to the LRU head. The shards they
+    /// live in go dirty, so the refreshed clock reaches the manifest at the writer's next flush
+    /// (or at shutdown) instead of dying with the boot: a revive-only run writes no blocks of
+    /// its own, and without this its restart would evict by the old write times.
     pub fn touch(&self, chains: &[String]) {
         let now = now_ms();
+        let mut shards: HashSet<String> = HashSet::new();
         let mut b = self.inner.blocks.lock().unwrap();
         for c in chains {
             if let Some(e) = b.get_mut(c) {
                 e.last_used_ms = now;
+                shards.insert(shard_of(c));
             }
         }
+        drop(b);
         let mut s = self.inner.states.lock().unwrap();
         for c in chains {
             if let Some(e) = s.get_mut(c) {
                 e.last_used_ms = now;
+                shards.insert(shard_of(c));
             }
+        }
+        drop(s);
+        if !shards.is_empty() {
+            self.inner.extra_dirty.lock().unwrap().extend(shards);
         }
     }
 
@@ -1183,7 +1194,10 @@ enum Linked {
     Already,
 }
 
-fn link_once(tmp: &Path, to: &Path) -> std::io::Result<Linked> {
+/// `replace`: the file at `to` is attested by a foreign entry (another model, pack, plan or
+/// `--deterministic` step settings; chains are token addresses, so those collide), and its
+/// bytes are not ours to sign. Ours go over it (an atomic rename) and become the chain's.
+fn link_once(tmp: &Path, to: &Path, replace: bool) -> std::io::Result<Linked> {
     let Some(p) = to.parent() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1191,7 +1205,7 @@ fn link_once(tmp: &Path, to: &Path) -> std::io::Result<Linked> {
         ));
     };
     fs::create_dir_all(p)?;
-    if to.exists() {
+    if !replace && to.exists() {
         let _ = fs::remove_file(tmp);
         return Ok(Linked::Already);
     }
@@ -1310,6 +1324,9 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             last_flush = Instant::now();
         }
     }
+    // Shards a touch or a repair marked since the loop's last pass: the final flush is the
+    // only one left to carry them.
+    dirty.extend(std::mem::take(&mut *inner.extra_dirty.lock().unwrap()));
     flush(&inner, &mut dirty);
     #[cfg(feature = "cuda")]
     for (_, s) in streams {
@@ -1334,7 +1351,10 @@ fn dump_block(
     let dir = &inner.cfg.dir;
     let tmp = dir.join("pending").join(format!("{}.bin", j.chain));
     let to = blob_path(dir, &j.chain);
-    let linked = match fs::write(&tmp, &bytes).and_then(|_| link_once(&tmp, &to)) {
+    // A foreign entry names this file: adopting it would sign another plan's (or model's)
+    // bytes with our signature, so a later revive would return them. Replace it instead.
+    let replace = inner.foreign_blocks.lock().unwrap().contains_key(&j.chain);
+    let linked = match fs::write(&tmp, &bytes).and_then(|_| link_once(&tmp, &to, replace)) {
         Ok(l) => l,
         Err(_) => {
             tracing::warn!("conv tier: block write failed");
@@ -1398,7 +1418,9 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
     let dir = &inner.cfg.dir;
     let tmp = dir.join("pending").join(format!("s-{}.bin", j.chain));
     let to = state_path(dir, &j.chain);
-    let linked = match fs::write(&tmp, &j.bytes).and_then(|_| link_once(&tmp, &to)) {
+    // As in `dump_block`: a foreign state's file is replaced, never adopted.
+    let replace = inner.foreign_states.lock().unwrap().contains_key(&j.chain);
+    let linked = match fs::write(&tmp, &j.bytes).and_then(|_| link_once(&tmp, &to, replace)) {
         Ok(l) => l,
         Err(_) => {
             tracing::warn!("conv tier: state write failed");

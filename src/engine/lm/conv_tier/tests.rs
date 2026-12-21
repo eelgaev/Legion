@@ -1060,3 +1060,200 @@ fn det_revive_runs_the_cold_steps() {
     let tier_b = written(&b, true);
     assert_eq!(resumes_at(&b, true, &tier_b), 37_888);
 }
+
+/// A tier directory with `blocks`/`states`/`pending` and one `ab` shard holding `m`.
+fn tier_dir(m: &Manifest) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
+    fs::create_dir_all(dir.join("states").join("ab")).unwrap();
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(m).unwrap()).unwrap();
+    dir
+}
+
+fn tier_cfg(dir: &Path) -> ConvDiskCfg {
+    ConvDiskCfg {
+        dir: dir.to_path_buf(),
+        gib: 1.0,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    }
+}
+
+/// A restart under other `--deterministic` step settings (another `det_tag`) over the same
+/// directory: the old run's block and state sit at the addresses the new cold run writes, and
+/// the scan marks them foreign. The writer must put its own bytes there, not sign the old ones
+/// with the new signature (a later revive would then return the old step plan's bytes). The
+/// same holds without `--deterministic` for any foreign signature (another model, pack or
+/// lent-cut plan): chains are token addresses and collide across all of them. A file nobody
+/// attests (a draining boot's not yet flushed write) is still adopted, as before.
+#[test]
+fn a_foreign_file_is_replaced_not_adopted() {
+    let live = Signature {
+        model: "test".into(),
+        pack: "p".into(),
+        digest: format!("8-8{}", det_tag(true, "512 512 micro 256")),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let old = Signature {
+        digest: format!("8-8{}", det_tag(true, "512 512 micro 128")),
+        ..live.clone()
+    };
+    let m = Manifest {
+        format: FORMAT,
+        blocks: vec![BlockEntry {
+            chain: "ab0001".into(),
+            key: sha256_hex(&[9u8; 8]),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes: 8,
+            sig: old.clone(),
+            last_used_ms: 10,
+        }],
+        states: vec![StateEntry {
+            chain: "ab0002".into(),
+            key: sha256_hex(&[9u8; 16]),
+            tokens: 64,
+            bytes: 16,
+            sig: old,
+            last_used_ms: 10,
+        }],
+    };
+    let dir = tier_dir(&m);
+    fs::write(blob_path(&dir, "ab0001"), [9u8; 8]).unwrap();
+    fs::write(state_path(&dir, "ab0002"), [9u8; 16]).unwrap();
+    // Unattested: no manifest row names it.
+    fs::write(blob_path(&dir, "ab0003"), [7u8; 8]).unwrap();
+    let cfg = tier_cfg(&dir);
+    let (blocks, foreign, st) = scan(&cfg, Some(&live));
+    assert_eq!((blocks.len(), st.foreign, st.bytes), (0, 2, 24));
+    let tier = ConvTier::start(cfg, blocks, foreign, live.clone()).unwrap();
+
+    let ours = [5u8; 8];
+    let host = |b: &[u8; 8]| Slice {
+        ptr: b.as_ptr() as usize,
+        len: b.len(),
+        mem: Mem::Host,
+    };
+    let mut dirty = HashSet::new();
+    let mut streams = HashMap::new();
+    for chain in ["ab0001", "ab0003"] {
+        dump_block(
+            &tier.inner,
+            &mut streams,
+            BlockJob {
+                id: 0,
+                slices: vec![host(&ours)],
+                tokens: vec![1; 64],
+                chain: chain.into(),
+                prev: None,
+            },
+            &mut dirty,
+        );
+    }
+    let state = vec![6u8; 16];
+    dump_state(
+        &tier.inner,
+        StateJob {
+            bytes: state.clone(),
+            tokens: 64,
+            chain: "ab0002".into(),
+        },
+        &mut dirty,
+    );
+
+    // The foreign block and state: our bytes on disk, our key, our signature.
+    let b = tier.block("ab0001").expect("ours now");
+    assert_eq!(fs::read(blob_path(&dir, "ab0001")).unwrap(), ours);
+    assert_eq!(
+        (b.key.as_str(), &b.sig),
+        (sha256_hex(&ours).as_str(), &live)
+    );
+    let s = tier.state("ab0002").expect("ours now");
+    assert_eq!(fs::read(state_path(&dir, "ab0002")).unwrap(), state);
+    assert_eq!(
+        (s.key.as_str(), &s.sig),
+        (sha256_hex(&state).as_str(), &live)
+    );
+    assert!(tier.inner.foreign_blocks.lock().unwrap().is_empty());
+    assert!(tier.inner.foreign_states.lock().unwrap().is_empty());
+    // The unattested file: adopted under its own bytes' key, as before (one index conflict).
+    let a = tier.block("ab0003").unwrap();
+    assert_eq!(a.key, sha256_hex(&[7u8; 8]));
+    assert_eq!(fs::read(blob_path(&dir, "ab0003")).unwrap(), [7u8; 8]);
+    assert_eq!(tier.inner.stats.index_conflicts.load(Ordering::Relaxed), 1);
+    // The ledger counts each file once: the replaced ones moved from their side to ours.
+    assert_eq!(*tier.inner.bytes.lock().unwrap(), 8 + 16 + 8);
+
+    // And it lasts: the flushed shard names only ours, which a rescan takes as live.
+    flush(&tier.inner, &mut dirty);
+    tier.close();
+    drop(tier);
+    let (blocks, foreign, st) = scan(&tier_cfg(&dir), Some(&live));
+    assert_eq!((blocks.len(), st.states, foreign.count()), (2, 1, 0));
+    assert_eq!(blocks["ab0001"].key, sha256_hex(&ours));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A revive-only boot writes nothing, so the only manifest change it makes is the recency its
+/// revives refresh. `touch` marks those shards dirty and the writer's flush (here the one at
+/// close) carries the new clock to disk; a restart then evicts by it, not by the write times.
+#[test]
+fn a_touch_survives_a_restart() {
+    let live = Signature {
+        model: "test".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let m = Manifest {
+        format: FORMAT,
+        blocks: vec![BlockEntry {
+            chain: "ab0001".into(),
+            key: sha256_hex(&[1u8; 8]),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes: 8,
+            sig: live.clone(),
+            last_used_ms: 40,
+        }],
+        states: vec![StateEntry {
+            chain: "ab0001".into(),
+            key: sha256_hex(&[2u8; 16]),
+            tokens: 64,
+            bytes: 16,
+            sig: live.clone(),
+            last_used_ms: 40,
+        }],
+    };
+    let dir = tier_dir(&m);
+    fs::write(blob_path(&dir, "ab0001"), [1u8; 8]).unwrap();
+    fs::write(state_path(&dir, "ab0001"), [2u8; 16]).unwrap();
+    let (blocks, foreign, _) = scan(&tier_cfg(&dir), Some(&live));
+    let tier = ConvTier::start(tier_cfg(&dir), blocks, foreign, live.clone()).unwrap();
+    // Nothing is written this boot: the touch alone has to reach the manifest. (Not checked
+    // on `extra_dirty` itself: the writer drains it on its own clock.)
+    tier.touch(&["ab0001".to_string()]);
+    tier.close();
+    drop(tier);
+    let kept: Manifest =
+        serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+    assert!(
+        kept.blocks[0].last_used_ms > 40,
+        "the block's touch reached disk"
+    );
+    assert!(kept.states[0].last_used_ms > 40, "and the state's");
+    let (blocks, _, _) = scan(&tier_cfg(&dir), Some(&live));
+    assert!(blocks["ab0001"].last_used_ms > 40);
+    let _ = fs::remove_dir_all(&dir);
+}
