@@ -263,7 +263,24 @@ fn undeclared_answer(body: &str, tools: &[Tool]) -> Option<String> {
             break;
         };
         let value = &after[gt + 1..];
-        let stop = value.find("</parameter>").unwrap_or(value.len());
+        // A value left unclosed (no `</parameter>` before the next `<parameter=`) ends at the
+        // next structural tag, not at the body's end, so its call's closing tags never reach
+        // the reply.
+        let close = value.find("</parameter>");
+        let stop = match close {
+            Some(c) if value[..c].find("<parameter=").is_none() => c,
+            _ => [
+                "<parameter=",
+                "</function>",
+                "<function=",
+                "</tool_call>",
+                "<tool_call>",
+            ]
+            .iter()
+            .filter_map(|t| value.find(t))
+            .min()
+            .unwrap_or(value.len()),
+        };
         values.push(value[..stop].trim());
         from = &value[stop..];
     }

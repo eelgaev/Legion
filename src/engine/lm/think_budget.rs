@@ -133,6 +133,8 @@ pub(super) struct ThinkBudget<'t> {
     state: State,
     /// Bytes still to come of the last character (one split over tokens).
     pending: u8,
+    /// A tool call's grammar decides the tokens ([`Self::pause`]).
+    paused: bool,
 }
 
 impl<'t> ThinkBudget<'t> {
@@ -153,11 +155,22 @@ impl<'t> ThinkBudget<'t> {
             used: 0,
             state,
             pending: 0,
+            paused: false,
         }
+    }
+
+    /// `paused`: a tool call opened inside the reasoning is under its grammar (Fara1.5 with
+    /// `--tool-grammar`). Its tokens do not count and the close is not forced in the middle of
+    /// it (the grammar would reject it and end the reply); the budget runs on after the call.
+    pub(super) fn pause(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
     /// The token the sequence must take next instead of its own: the close is due or under way.
     pub(super) fn forced(&self) -> Option<u32> {
+        if self.paused {
+            return None;
+        }
         match self.state {
             State::Inside if self.used >= self.budget && self.pending == 0 => {
                 Some(self.marks.inject[0])
@@ -181,6 +194,9 @@ impl<'t> ThinkBudget<'t> {
 
     /// The sequence kept `token` (the [`Self::forced`] one when there was one).
     pub(super) fn accept(&mut self, token: u32) {
+        if self.paused {
+            return;
+        }
         if self.forced().is_some() {
             let i = match self.state {
                 State::Closing(i) => i + 1,

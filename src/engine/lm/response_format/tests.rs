@@ -421,6 +421,17 @@ fn tool_grammar_follows_only_schemas_it_keeps_whole() {
             "{bypassed}"
         );
     }
+    // Parameters named like keywords are parameters, not keywords: their schemas are walked.
+    let named = |extra: serde_json::Value| serde_json::json!({"type": "object", "properties": {"enum": extra, "text": {"type": "string"}}, "required": ["enum", "text"]});
+    assert!(c.expresses_tool_params(&named(serde_json::json!({"type": "string"}))));
+    assert!(c.expresses_tool_params(&named(
+        serde_json::json!({"type": "string", "enum": ["a", "b"]})
+    )));
+    assert!(!c.expresses_tool_params(&named(
+        serde_json::json!({"type": "string", "enum": ["a"], "minLength": 3})
+    )));
+    let consts = serde_json::json!({"type": "object", "properties": {"const": {"type": "integer"}, "default": {"type": "string"}}, "required": ["const"]});
+    assert!(c.expresses_tool_params(&consts));
 }
 
 /// `--tool-grammar` with a schema too big for the state limit: the calls stay constrained
@@ -481,4 +492,74 @@ fn tool_grammar_keeps_the_calls_constrained_past_the_state_limit() {
     ));
     assert!(!fits(&g, "\n<function=remember>\n</function>\n"));
     assert!(!fits(&g, "\n<function=assistant>\n</function>\n"));
+}
+
+/// A call opened inside the reasoning under its grammar (Fara1.5 with `--tool-grammar`) with a
+/// thinking budget: the budget pauses for the call (its tokens do not count, no close is forced
+/// in the middle of it, which the grammar would reject), then runs on and closes the reasoning
+/// after it. As `Active::advance` does it.
+#[test]
+fn a_thinking_budget_waits_for_a_call_opened_in_the_reasoning() {
+    use super::super::think_budget::{Marks, ThinkBudget};
+    // This vocabulary has three control tokens: stand-ins for the call's tags and the
+    // reasoning's close (the reply starts inside the reasoning, so its open never comes).
+    let open = vocab().token_id("<|endoftext|>").unwrap();
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let marks = &Marks::tags(vocab(), "<|im_start|>", "<|im_end|>", "<|im_end|>").unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"]
+    });
+    let g = compiler()
+        .compile_tool_calls(
+            &[crate::grammar::ToolSpec {
+                name: "remember",
+                strict: Some(&schema),
+            }],
+            end,
+            false,
+        )
+        .unwrap();
+    let a = vocab().encode("a", false)[0];
+    let body = vocab().encode(
+        "\n<function=remember>\n<parameter=text>\nLikes tea and long walks\n</parameter>\n</function>\n",
+        false,
+    );
+    // The model: one reasoning token, the call, then reasoning on.
+    let model: Vec<u32> = [a, open]
+        .into_iter()
+        .chain(body.iter().copied())
+        .chain([end])
+        .chain([a; 8])
+        .collect();
+    let call_end = 2 + body.len() + 1;
+    let pool = MaskPool::new(0);
+    // Budget 2 runs out at the opener, inside the call; 3 one token after it.
+    for budget in [2, 3] {
+        let mut c = Constraint::tools(&g, open, true, &pool);
+        let mut b = ThinkBudget::new(marks, vocab(), budget, true);
+        let mut at = None;
+        for (i, &t) in model.iter().enumerate() {
+            b.pause(c.active());
+            if c.active() && budget == 2 {
+                // Unpaused, the budget would close the reasoning here, in the call.
+                let mut unpaused = b.clone();
+                unpaused.pause(false);
+                assert!(unpaused.forced().is_some());
+            }
+            if b.forced().is_some() {
+                at = Some(i);
+                break;
+            }
+            assert_eq!(c.accept(t, true), Ok(false), "budget {budget} at {i}");
+            b.accept(t);
+        }
+        // The whole call went through its grammar; the close is due right after it (and
+        // after the reasoning token that spends budget 3). Only the reasoning counted.
+        assert!(!c.active());
+        assert_eq!(at, Some(call_end + budget as usize - 2), "budget {budget}");
+        assert_eq!(b.used(), budget);
+        assert_eq!(b.forced(), Some(marks.inject()[0]));
+    }
 }

@@ -13000,7 +13000,13 @@ impl<'t> Active<'t> {
             return None;
         }
         let picked = matches!(out, StepRow::Picked(..));
-        // The thinking budget's close, in place of the model's token.
+        // The thinking budget's close, in place of the model's token; none while a tool call's
+        // grammar decides the token (a call opened inside the reasoning), whose tokens do not
+        // count either.
+        let constrained = self.constrained();
+        if let Some(b) = &mut self.budget {
+            b.pause(constrained);
+        }
         let forced = self.budget.as_ref().and_then(|b| b.forced());
         let (token, raw) = match (out, forced) {
             (StepRow::Logits(logits), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),

@@ -85,9 +85,17 @@ fn literals_alone(schema: &Value) -> bool {
                     return false;
                 }
             }
-            m.iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "enum" | "const"))
-                .all(|(_, v)| literals_alone(v))
+            // Keywords hold schemas (or arrays of them), except the maps from names to schemas
+            // (a property named `enum` is not the keyword) and the data keywords.
+            m.iter().all(|(k, v)| match (k.as_str(), v) {
+                ("enum" | "const" | "default" | "examples", _) => true,
+                (
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas",
+                    Value::Object(by_name),
+                ) => by_name.values().all(literals_alone),
+                _ => literals_alone(v),
+            })
         }
         _ => true,
     }

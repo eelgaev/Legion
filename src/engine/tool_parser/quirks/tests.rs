@@ -457,3 +457,23 @@ fn answers_through_undeclared_functions_become_the_text() {
         false,
     );
 }
+
+/// An answer whose `</parameter>` is missing ends at the call's structural tags: none of
+/// `</function>` / `</tool_call>` / the next parameter reaches the reply. Main keeps the blocks
+/// as text.
+#[test]
+fn unclosed_answer_values_stop_at_structural_tags() {
+    let shapes = [
+        "<tool_call><function=answer><parameter=answer>Hello</function></tool_call>",
+        "<tool_call>\n<function=answer>\n<parameter=answer>\nHello\n</function>\n</tool_call>",
+        "<tool_call>\n<function=assistant>\n<parameter=answer>\nHello\n</tool_call>",
+        "<function=answer>\n<parameter=answer>\nHello\n</function>",
+        "<tool_call>\n<function=answer>\n<parameter=answer>\nHello",
+        // Unclosed, then a second parameter: the longer value is the answer, alone.
+        "<tool_call>\n<function=assistant>\n<parameter=answer>\nHello\n<parameter=x>\nhi\n</parameter>\n</function>\n</tool_call>",
+    ];
+    for input in shapes {
+        check(lenient, input, &[text("Hello")], false);
+        check(plain, input, &[text(input)], false);
+    }
+}
