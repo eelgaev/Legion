@@ -2639,6 +2639,11 @@ impl Drop for QueueSlot {
 /// need a little more than measured.
 pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
 
+/// The most tokens a step of a long prompt's lend takes on one GPU for a model whose routed
+/// experts have no gate (NemoChonk): a 4,096-token step's buffer and ggml's scratch fit a
+/// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
+const GATELESS_LENT_STEP: usize = 4096;
+
 /// How long the engine idles before the expert cache takes back the VRAM a long prompt's lend
 /// left without slots (#1194, [`Worker::recv_idle`]): back-to-back long prompts (a client's
 /// next one within this) still find it lent.
@@ -5556,6 +5561,21 @@ impl LmEngine {
         }
 
         let layout = layout::Layout::plan(&cfg, &gguf)?;
+        // Gateless routed experts (NemoChonk) run on ggml's `mul_mat_id`, whose scratch comes
+        // from ggml-cuda's pool as the graph runs, outside the step buffer. On one GPU a long
+        // prompt's lend has no pipeline micro-chunk to bound its steps: a 16.8K-token step's
+        // 5.4 GiB buffer spilled into host memory beside the expert cache and left the pool no
+        // VRAM (an abort on a V100). Steps of at most `GATELESS_LENT_STEP` tokens there.
+        if layout.stages.len() == 1
+            && layout.stages[0].0.is_some()
+            && !crate::model::core::Hparams::from_gguf(&gguf)?
+                .arch
+                .routed_gate()
+        {
+            let lp = &mut cfg.long_prompts;
+            lp.batch_tokens = lp.batch_tokens.min(GATELESS_LENT_STEP);
+            lp.alone_tokens = lp.alone_tokens.min(GATELESS_LENT_STEP);
+        }
         // A GPU this binary has no code of its architecture for fails here, before any weight
         // is read, not mid-serve (#1201).
         #[cfg(feature = "cuda")]
