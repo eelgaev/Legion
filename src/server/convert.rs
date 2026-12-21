@@ -11,7 +11,7 @@ use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
     BUDGET_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
     MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, Prompt, PromptLogprobs, Role,
-    SamplingParams, Tool, ToolCall,
+    SamplingParams, TOOL_CHOICE_KWARG, Tool, ToolCall,
 };
 
 /// The penalty parameters of a request; `None` keeps the engine default.
@@ -314,6 +314,9 @@ pub fn chat_request(
     if let Some(budget) = req.thinking_budget_tokens {
         template_kwargs.insert(BUDGET_KWARG.into(), budget.into());
     }
+    if req.tool_choice.as_ref().and_then(|c| c.as_str()) == Some("none") {
+        template_kwargs.insert(TOOL_CHOICE_KWARG.into(), "none".into());
+    }
     // `chat_template_kwargs.enable_thinking` wins over `reasoning_effort`.
     let thinking = match template_kwargs.get("enable_thinking") {
         Some(serde_json::Value::Bool(b)) => Some(*b),
@@ -615,6 +618,16 @@ pub fn messages_request(
         && kind == "enabled"
     {
         template_kwargs.insert(BUDGET_KWARG.into(), (*budget).into());
+    }
+    // `tool_choice: {"type": "none"}`.
+    if req
+        .tool_choice
+        .as_ref()
+        .and_then(|c| c.get("type"))
+        .and_then(|t| t.as_str())
+        == Some("none")
+    {
+        template_kwargs.insert(TOOL_CHOICE_KWARG.into(), "none".into());
     }
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,

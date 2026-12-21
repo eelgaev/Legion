@@ -861,6 +861,8 @@ mod launch {
         SlotIn,
         /// Each Q4_0 weight's matvec from `xq` (`meta`, #1359).
         Q40,
+        /// [`Io::Q40`] from a meta slot that [`quantize_lane`] wrote.
+        Q40Lane,
     }
 
     /// `dim3`.
@@ -898,7 +900,7 @@ mod launch {
         /// then the matvec of 1-8 columns, then the same with the SwiGLU, with the SwiGLU
         /// writing its Q8_1 blocks to a slot, reading the input's blocks from a slot, and the
         /// Q4_0 matvec of 1-8 columns.
-        static legion_q8_group_kernels: [*const c_void; 41];
+        static legion_q8_group_kernels: [*const c_void; 50];
         /// The meta groups' Q8_1 slots (`meta_xq`, a device symbol: its host shadow).
         static legion_q8_group_meta_xq: *const c_void;
         fn cudaGetSymbolAddress(dev_ptr: *mut *mut c_void, symbol: *const c_void) -> c_int;
@@ -1027,6 +1029,21 @@ mod launch {
 
     /// Enqueues the quantization of `p.x` (`n` columns) into `p.xq` on `stream`.
     pub(super) fn quantize(p: &mut Params, n: i64, stream: *mut c_void) -> Result<(), String> {
+        quantize_into(p, n, false, stream)
+    }
+
+    /// [`quantize`] into a meta slot in the lane order [`Io::Q40Lane`] reads (`quantize_lane`
+    /// in `src/cuda/q8_group.cu`: the blocks' values, then their `ds` words).
+    pub(super) fn quantize_lane(p: &mut Params, n: i64, stream: *mut c_void) -> Result<(), String> {
+        quantize_into(p, n, true, stream)
+    }
+
+    fn quantize_into(
+        p: &mut Params,
+        n: i64,
+        lane: bool,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
         let k = p.k as i64;
         let grid = Dim3 {
             x: ((k + QUANTIZE_THREADS - 1) / QUANTIZE_THREADS) as u32,
@@ -1038,7 +1055,8 @@ mod launch {
             y: 1,
             z: 1,
         };
-        launch(0, grid, block, p, stream)
+        // The table's quantization (0) and its lane-ordered variant (last).
+        launch(if lane { 49 } else { 0 }, grid, block, p, stream)
     }
 
     /// Enqueues the matvecs of `n` columns from `p.xq` on `stream` as `io` says (with a SwiGLU:
@@ -1073,6 +1091,7 @@ mod launch {
             Io::GluQ8Out => 2,
             Io::SlotIn => 3,
             Io::Q40 => 4,
+            Io::Q40Lane => 5,
         };
         let kernel = n as usize + range * super::MAX_TOKENS as usize;
         launch(kernel, grid, block, p, stream)

@@ -99,6 +99,7 @@ Supported devices: `cpu` or `cuda`.
 | `--spec-fast-climb` | - | `off` | Model engine, `--spec mtp` without `--spec-fixed`/`--deterministic`: one request's depth may climb after two steps whose drafts were all accepted, instead of four or five at each depth (still priced from measured step times). Basalt pack of Qwen4-35B-A3B with the list (GB10): count 212-214 in every server instead of 182 or 213, the rest unchanged. No effect with `--spec-pad-longest on` for one request (the depth is the cap there). |
 | `--spec-p-floor` | - | `0.5` | Model engine, drafters other than `mtp`: the adaptive depth is the largest one whose last draft is still accepted with at least this probability, in (0, 1). |
 | `--default-max-tokens` | - | `4096` | `max_tokens` for OpenAI chat requests that set none. |
+| `--tool-grammar` | - | off | Constrain every tool call of a request with tools (unless its `tool_choice` is `none`), not only `strict` tools' calls: declared names, the schema's parameters where the grammar can follow it. Changes what the model writes. See [Constrained output](#constrained-output-json-and-strict-tool-calls). |
 | `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
 | `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
@@ -135,7 +136,7 @@ The architecture table holds only what the vendor publishes: the model card's re
 | `glm-dsa` | GLM-5, GLM-5.1 | 1.0 | 0.95 | | | | | [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1) `generation_config.json` |
 | `deepseek41` | DeepSeek-V4.1-Flash | 1.0 | 0.95 | | | | | [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) card |
 | `inkling2_loop`, `inkling2` | Inkling-2-Mini | 1.0 | | | | | | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) `generation_config.json` |
-| `muse-glimmer` | Muse Glimmer 30B | 1.0 | 0.95 | 64 | 0 | | | [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) card |
+| `muse-glimmer` | Muse Glimmer 1.5 30B, Muse Glimmer 30B (1.0) | 1.0 | 0.95 | 64 | 0 | | | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) `generation_config.json` (the same as the [1.0](https://huggingface.co/meta-models/Muse-Glimmer-30B) card) |
 | `kimi-k3` | Kimi-K3 | | | | | | | none published ([card](https://huggingface.co/moonshotai/Kimi-K3) gives evaluation settings only) |
 
 Safetensors checkpoints map to the same architecture names. Sources read 2026-12-19.
@@ -611,6 +612,36 @@ never runs a tool parser). Where strict calls are constrained, `call` also widen
 accept a free name, which is why the behaviour is opt in. The free name is never a declared one (a
 declared strict tool keeps its schema) and is one the parser reads back as written: not empty, no
 `<`, `>` or newline, no whitespace at either end. Its parameters are unconstrained.
+
+**Every call (`--tool-grammar`).** With this opt-in flag, a request with tools (and a `tool_choice`
+other than `none`) has all its calls constrained as above, not only those of strict tools, as
+llama.cpp's lazy tool grammars do: after the `<tool_call>` token only a declared name (any name with
+`--undeclared-tool-calls call`), that tool's parameters with the required ones present and
+well-formed closing tags. A tool that is not strict follows its schema where the grammar can express
+it and takes any parameters where it cannot (no warning: the request did not ask for strict): an
+`enum` or `const` next to other constraints, or one holding a closing tag, counts as one it cannot. A
+schema too big for the grammar's state limit leaves that tool's parameters free and keeps the rest. Text
+outside calls stays free. It is off by default because it changes what a model writes: a model that
+would have answered in a call to a made-up function is held to a declared one.
+
+**Models with broken call markup (Fara1.5).** Fara1.5 (a Qwen3.5-4B fine-tune with the same template)
+often writes calls with a JSON object as the arguments (sometimes with one `}` too many), without
+`</function>`, to functions the request never declared (`assistant`, `answer`), or opens a block again
+before closing it. For a model whose name (the GGUF's `general.name` or `general.basename`; the
+checkpoint file's name only when neither is set) starts with `Fara`, the Qwen3-Coder parser reads such
+JSON arguments, a bare `<function=NAME>` block and a block left open at the reply's end when they parse
+(tags inside a parameter's value or a JSON string stay the argument's text), and drops everything
+it cannot read, with a warning carrying the raw text: blocks that do not parse, calls to undeclared
+functions (unless `--undeclared-tool-calls call`) and stray `</parameter>`, `</function>` and
+`</tool_call>` tags. No call markup reaches the content, streamed or not; the finish reason is
+`tool_calls` when a call parsed and `stop` otherwise. A bare call, or one left open, that ends a reply
+inside its open reasoning ends the reasoning and is called when it parses (it stays reasoning when it
+does not), as complete `<tool_call>` blocks already do. When Fara answers only through a call to a
+function it made up (`answer`, `assistant`, ...), so the reply would be blank, that call's answer (its
+longest parameter value, cut at the call's next tag when the value is never closed, else its text)
+becomes the reply's content, never the markup. With `--tool-grammar`, Fara's calls are constrained
+also when it opens them before its reasoning closes; a thinking budget then waits until the call
+ends (its tokens do not count). Every other model parses exactly as described above.
 
 GPU throughput of constrained requests (for example 32 concurrent JSON schema requests against the
 same batch unconstrained) has not been measured yet.

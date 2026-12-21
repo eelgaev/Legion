@@ -87,6 +87,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer),
         effort_switch: super::super::think_budget::Switch::None,
         undeclared_tool_calls: false,
+        tool_grammar: false,
         tokenizer,
         template: None,
         grammars: Mutex::new(GrammarCache::default()),
