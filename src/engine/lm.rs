@@ -5409,6 +5409,7 @@ impl LmEngine {
             cfg.expert_mv && matches!(cfg.device, DeviceChoice::Cuda),
         );
         crate::model::cluster_select::set_cuda(matches!(cfg.device, DeviceChoice::Cuda));
+        crate::model::nemochonk::experts::set_cuda(matches!(cfg.device, DeviceChoice::Cuda));
         // Bit-identical either way; faster on the GB10 (`--glm-linear-plain`: off).
         crate::model::glm5next::ops::set_gb10_linear(
             matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu(),

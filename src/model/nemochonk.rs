@@ -50,6 +50,7 @@
 //! Not yet: the vision tower, contexts past [`MAX_CTX`].
 
 pub mod check;
+pub mod experts;
 mod mtp;
 mod sparse;
 #[cfg(test)]
@@ -817,6 +818,17 @@ impl Model {
         let xl = ctx.reshape_3d(latent, width, 1, n);
         let down = match self.expert_tier(il) {
             Some(t) => self.nemochonk_tiered(pass, il, &t, xl, selected, n),
+            None if experts::takes(
+                self.w(&format!("blk.{il}.ffn_up_exps.weight"))?,
+                self.w(&format!("blk.{il}.ffn_down_exps.weight"))?,
+                xl,
+                selected,
+            ) =>
+            {
+                let up = self.w(&format!("blk.{il}.ffn_up_exps.weight"))?;
+                let down = self.w(&format!("blk.{il}.ffn_down_exps.weight"))?;
+                experts::routed(ctx, up, down, xl, selected, p.relu_clamp)
+            }
             None => {
                 let up = self.lmm_id(ctx, il, "ffn_up_exps.weight", xl, selected)?;
                 let act = self.nemochonk_act(ctx, up);
@@ -867,6 +879,11 @@ impl Model {
         use crate::residency::experts::KINDS;
         let ctx = pass.ctx;
         let ids = t.remap(ctx, &pass.graph, selected, n);
+        // Small steps: Legion's two ops ([`experts`], ggml's bits) over the tiered stacks.
+        let (up, down) = (t.weight(0), t.weight(2));
+        if !t.gathers(n) && experts::takes(up, down, x, ids) {
+            return experts::routed(ctx, up, down, x, ids, self.nemochonk().relu_clamp);
+        }
         let name = |k: usize| format!("blk.{il}.{}.weight", KINDS[k]);
         let hinted = |k: usize, w: Tensor<'a>, res: Tensor<'a>| {
             self.linear.hint(ctx, &name(k), w, res);
