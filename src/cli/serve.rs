@@ -2710,6 +2710,7 @@ pub async fn run(
                     dataflow: e.long_dataflow,
                     dataflow_peer: e.long_dataflow_peer,
                     dataflow_async: e.long_dataflow_async,
+                    lent_step_cap: usize::MAX,
                 },
                 switches,
             };

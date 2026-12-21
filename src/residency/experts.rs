@@ -245,6 +245,9 @@ struct Layer {
     /// (the slots' VRAM is two allocations, the rest of it is lent: [`super::cuda::unback_tail`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
     keep: Option<usize>,
+    /// Its gate kind is a gateless layer's stand-in ([`super::policy::holds_kind`]): no copy
+    /// reads or writes its slots, which a lend that keeps the others' leaves unmapped.
+    stub_gate: bool,
     /// Its host part is the bounded host tier's ([`super::host_tier`]): RAM slots and staging
     /// places, not every expert's bytes.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
@@ -611,7 +614,7 @@ impl Layer {
     fn repack_copies(&self, moves: &[(u32, u32)]) -> Vec<(usize, usize, usize)> {
         let runs = move_runs(moves, self.slots.n_slots() as u32);
         let mut out = Vec::with_capacity(3 * runs.len());
-        for k in 0..3 {
+        for k in (0..3).filter(|&k| self.holds(k)) {
             for &(s, from, len) in &runs {
                 let n = len as usize * self.expert_bytes[k];
                 out.push((self.addr(k, s as usize), self.addr(k, from as usize), n));
@@ -1016,6 +1019,12 @@ impl Layer {
     }
 
     /// Address of slot `s` (`s >= n_slots`: expert `s - n_slots`) of kind `k`.
+    /// Whether kind `k`'s slots hold bytes anything reads: not a stand-in gate's
+    /// ([`Self::stub_gate`]), which no copy touches.
+    fn holds(&self, k: usize) -> bool {
+        super::policy::holds_kind(self.stub_gate, k)
+    }
+
     fn addr(&self, k: usize, s: usize) -> usize {
         // SAFETY: reading the data pointer of a live tensor.
         let base = unsafe { (*self.tensor(k).raw()).data as usize };
@@ -1832,6 +1841,14 @@ impl ExpertResidency {
             };
             found.push(entry);
         }
+        // Per layer: its gate kind is the stand-in ([`super::policy::holds_kind`]).
+        let stub_gate: Vec<bool> = found
+            .iter()
+            .map(|e| {
+                e.as_ref()
+                    .is_some_and(|(_, ts)| stub.is_some_and(|s| s.raw() == ts[1].raw()))
+            })
+            .collect();
         // The NVFP4 per-expert scales: with `--nvfp4-cache`
         // ([`ResidencyConfig::nvfp4_cache`]), a cached
         // stack also gets its scale pool: one F32 `[n_slots | n_expert]` row set per kind, the
@@ -2136,6 +2153,7 @@ impl ExpertResidency {
                                     crate::ggml::mapped_tail_padding(ts[k].ty(), ts[k].ne()[0])
                                 }),
                                 staged: stages(il),
+                                stub_gate: stub_gate[il],
                             }
                         })
                         .collect();
@@ -2355,18 +2373,17 @@ impl ExpertResidency {
                 il = (0..n_layers).find(|&j| dev_of[j] == d).unwrap_or(il);
                 continue;
             }
-            // The slots wholly before every kind's tail, the matmuls' reads past them included.
+            // The slots wholly before every kind's tail, the matmuls' reads past them included
+            // (not a stand-in gate's: nothing reads or writes its slots).
             #[cfg(feature = "cuda")]
             let keep = keep_of[il].map(|_| {
-                (0..3)
-                    .map(|k| {
-                        let t = tensors[k].tensor(KINDS[k]).expect("tiered tensor");
-                        let (at, split) = super::cuda::tiered_split(t).unwrap_or((0, 0));
-                        let over = crate::ggml::mapped_tail_padding(t.ty(), t.ne()[0]);
-                        super::policy::kept_slots(at, split, ts[k].nb()[2], over, n_slots)
-                    })
-                    .min()
-                    .unwrap_or(0)
+                let per_kind = std::array::from_fn(|k| {
+                    let t = tensors[k].tensor(KINDS[k]).expect("tiered tensor");
+                    let (at, split) = super::cuda::tiered_split(t).unwrap_or((0, 0));
+                    let over = crate::ggml::mapped_tail_padding(t.ty(), t.ne()[0]);
+                    super::policy::kept_slots(at, split, ts[k].nb()[2], over, n_slots)
+                });
+                super::policy::layer_kept(per_kind, stub_gate[il])
             });
             #[cfg(not(feature = "cuda"))]
             let keep = None;
@@ -2440,6 +2457,7 @@ impl ExpertResidency {
                 backed: true,
                 dirty: true,
                 keep,
+                stub_gate: stub_gate[il],
                 tier: in_tier,
                 tail_lent: false,
                 lean_prev: Vec::new(),
@@ -3087,7 +3105,7 @@ impl ExpertResidency {
     fn copy_expert(&mut self, il: usize, dst: u32, src: usize) -> Result<(), String> {
         let l = self.layers[il].as_ref().expect("tiered layer");
         let dev = &mut self.devices[l.dev];
-        for k in 0..3 {
+        for k in (0..3).filter(|&k| l.holds(k)) {
             let (to, from, n) = (l.addr(k, dst as usize), l.addr(k, src), l.expert_bytes[k]);
             match dev.place.cuda {
                 #[cfg(feature = "cuda")]
@@ -3214,7 +3232,8 @@ impl ExpertResidency {
             let Some(l) = l else { continue };
             let table = l.slots.table();
             let n_slots = l.slots.n_slots();
-            for k in 0..3 {
+            // A stand-in gate's slots are never read: its unmapped ones are no hit.
+            for k in (0..3).filter(|&k| l.holds(k)) {
                 let stride = l.expert_bytes[k];
                 // Every range a pass of this kind can read, with the slot bytes it leaves
                 // unmapped: `range` is the tiered one, `view` the staged tensor a staged pass
@@ -4200,6 +4219,8 @@ impl ExpertResidency {
         for s in swaps {
             let l = self.layers[s.layer].as_ref().expect("tiered layer");
             let src = l.slots.n_slots() + s.new as usize;
+            // Three pieces a swap (the queue groups them so): the CPU share is off for gateless
+            // layers, so no stand-in gate's slots are paced.
             for k in 0..3 {
                 pieces.push((
                     l.addr(k, s.slot as usize),
@@ -5308,7 +5329,7 @@ impl ExpertResidency {
                 let n_slots = l.slots.n_slots();
                 let mut copies = Vec::with_capacity(3 * fills.len());
                 for &(slot, e) in &fills {
-                    for k in 0..3 {
+                    for k in (0..3).filter(|&k| l.holds(k)) {
                         if lean_kept[k] && prev.get(slot as usize) == Some(&Some(e)) {
                             in_place += 1;
                             continue;
@@ -5611,7 +5632,7 @@ impl ExpertResidency {
                         now.push((s, e));
                         continue;
                     };
-                    for k in 0..3 {
+                    for k in (0..3).filter(|&k| l.holds(k)) {
                         let (to, from) = (l.addr(k, s as usize), l.addr(k, n_slots + r));
                         job.0.push((to, from, l.expert_bytes[k]));
                     }

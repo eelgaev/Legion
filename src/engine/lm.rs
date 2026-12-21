@@ -2204,6 +2204,9 @@ pub struct LongPrompts {
     /// The dataflow hand-off without host waits, and launch-ahead (`--long-dataflow-async`,
     /// see [`Executor::set_dataflow_async`]).
     pub dataflow_async: bool,
+    /// The most tokens a lent step takes, whatever `--max-batch-tokens` says
+    /// ([`Self::cap_lent_steps`]; `usize::MAX`: no cap).
+    pub lent_step_cap: usize,
 }
 
 impl Default for LongPrompts {
@@ -2221,6 +2224,7 @@ impl Default for LongPrompts {
             dataflow: false,
             dataflow_peer: false,
             dataflow_async: false,
+            lent_step_cap: usize::MAX,
         }
     }
 }
@@ -2345,6 +2349,20 @@ fn lean_short_lend() -> bool {
 }
 
 impl LongPrompts {
+    /// Lent steps of at most `cap` tokens: the long steps' sizes and the final lent step
+    /// budget ([`Self::lent_budget`]), which `--max-batch-tokens` would otherwise raise.
+    pub fn cap_lent_steps(&mut self, cap: usize) {
+        self.batch_tokens = self.batch_tokens.min(cap);
+        self.alone_tokens = self.alone_tokens.min(cap);
+        self.lent_step_cap = self.lent_step_cap.min(cap);
+    }
+
+    /// A lent step's token budget: `planned` (the long steps' size or the default steps',
+    /// whichever is bigger, or a host tier pass), at most [`Self::lent_step_cap`].
+    pub fn lent_budget(&self, planned: usize) -> usize {
+        planned.min(self.lent_step_cap)
+    }
+
     /// [`Self::short_min_tokens`] when it is set and below [`Self::min_tokens`].
     pub fn short_from(&self) -> Option<usize> {
         self.short_min_tokens
@@ -5584,9 +5602,7 @@ impl LmEngine {
                 .arch
                 .routed_gate()
         {
-            let lp = &mut cfg.long_prompts;
-            lp.batch_tokens = lp.batch_tokens.min(GATELESS_LENT_STEP);
-            lp.alone_tokens = lp.alone_tokens.min(GATELESS_LENT_STEP);
+            cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
         }
         // A GPU this binary has no code of its architecture for fails here, before any weight
         // is read, not mid-serve (#1201).
@@ -11514,9 +11530,9 @@ impl Worker {
                 );
             }
             self.tier_fresh = false;
-            take
+            self.long.lent_budget(take)
         } else if big {
-            long_batch.max(self.max_batch_tokens)
+            self.long.lent_budget(long_batch.max(self.max_batch_tokens))
         } else {
             self.max_batch_tokens
         };
