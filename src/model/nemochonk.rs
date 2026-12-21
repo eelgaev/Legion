@@ -568,6 +568,11 @@ impl Arch for NemoChonkParams {
         self.n_stream
     }
 
+    /// The MTP head reads the head's read of the streams (after the final norm): one stream.
+    fn mtp_streams(&self) -> i64 {
+        1
+    }
+
     /// The routed experts are up and down only (squared ReLU at the latent width).
     fn routed_gate(&self) -> bool {
         false
