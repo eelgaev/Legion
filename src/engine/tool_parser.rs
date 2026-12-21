@@ -4,7 +4,9 @@
 //! Like [`super::reasoning::ReasoningParser`], text that could still be the start of the open tag
 //! is held back until it either completes the tag or can no longer match. Inside a call nothing
 //! is emitted until the close tag arrives, since a call is only useful whole. A block that does
-//! not parse (bad JSON, unknown tool, ...) is emitted verbatim as `Text` rather than dropped.
+//! not parse (bad JSON, unknown tool, ...) is emitted verbatim as `Text` rather than dropped,
+//! except for a model with [`ToolQuirks`] (Fara1.5, [`quirks`]), whose broken blocks are read
+//! leniently or dropped.
 //!
 //! One case is a policy rather than a bug: a block that is well formed but names a tool
 //! the request did not declare. By default it stays text; `--undeclared-tool-calls call`
