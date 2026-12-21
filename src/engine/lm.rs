@@ -6458,7 +6458,7 @@ impl LmEngine {
                     list: dflash_list.take(),
                     conv: cfg.draft_vocab_conv,
                 };
-                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4)
+                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4, !integrated)
                     .map_err(LoadError::Device)?
             }
         };

@@ -43,6 +43,9 @@ pub struct Config {
     /// Sliding-window attention: the window, and per layer whether it applies. A layer sees
     /// the context positions `p` with `query_position - p < window`.
     pub sliding_window: Option<(usize, Vec<bool>)>,
+    /// Per layer, whether it leaves queries and keys unrotated (NoPE): `no_rope_layers` of the
+    /// config, e.g. the full-attention layer of TensorFold's NemoChonk DFlash 2 drafter.
+    pub nope: Vec<bool>,
     /// Whether the noise block attends causally inside itself (default: not).
     pub causal: bool,
     /// Multiplier and soft cap for the draft logits when they are turned into probabilities
@@ -113,6 +116,9 @@ impl Config {
             && (*w == 0 || pattern.len() != c.n_layer)
         {
             return invalid("sliding window size or per-layer pattern does not fit the layers");
+        }
+        if c.nope.len() != c.n_layer {
+            return invalid("the per-layer NoPE pattern does not fit the layers");
         }
         if let Some(v2) = &c.v2 {
             if v2.conv_kernel == 0 || v2.conv_group == 0 || !c.n_embd.is_multiple_of(v2.conv_group)
@@ -229,6 +235,7 @@ impl Config {
             value_scale: f("attention.value_scale").map_or(1.0, |v| v as f32),
             attn_scale: f("attention.scale").map(|v| v as f32),
             sliding_window,
+            nope: vec![false; n_layer],
             causal: g
                 .get("dflash.attention.causal")
                 .and_then(|v| v.as_bool())
@@ -389,6 +396,20 @@ impl Config {
             }
             _ => None,
         };
+        // `no_rope_layers`: the indices of the layers without RoPE.
+        let mut nope = vec![false; n_layer];
+        if let Some(list) = c.get("no_rope_layers").and_then(Json::as_array) {
+            for l in list {
+                match l.as_u64().map(|l| l as usize) {
+                    Some(l) if l < n_layer => nope[l] = true,
+                    _ => {
+                        return invalid(format!(
+                            "`no_rope_layers` names {l}, not one of the {n_layer} layers"
+                        ));
+                    }
+                }
+            }
+        }
         let causal = c
             .get("is_causal")
             .and_then(Json::as_bool)
@@ -423,6 +444,7 @@ impl Config {
             value_scale: float(dflash.get("attention_value_scale")).unwrap_or(1.0) as f32,
             attn_scale: None,
             sliding_window,
+            nope,
             causal,
             logit_scale: output_scale as f32,
             logit_softcap: softcap.max(0.0) as f32,

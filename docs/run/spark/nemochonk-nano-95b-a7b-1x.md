@@ -86,10 +86,42 @@ The head attends to every position (no indexer). Like every speculative mode, gr
 token for token only as far as a verify step's sums match a one-token step's; the texts part after some tens of
 tokens.
 
+## DFlash 2
+
+TensorFold's DFlash 2 drafter for this model,
+[`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+(BF16 safetensors, five layers, Mistral 5 Ecosystem Open-Weight licence), loads as shipped: `--spec-draft` is its
+directory. It reads the target's hidden state after layers 0, 10, 19, 29 and 39 and drafts a block of 16 from the
+target's own embeddings and output head.
+
+```sh
+legion serve \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 65536 \
+  --prefix-cache-states 0 \
+  --spec dflash \
+  --spec-draft NemoChonk-Nano-95B-A7B-DFlash2 \
+  --spec-k 4
+```
+
+Six greedy chats at `reasoning_effort` low and `--deterministic` (2026-12-21): 37.1 tok/s at 1 user (29.8-47.3; 33.3
+without drafting), 2.11 tokens per verify step (chat 1.84 / 2.21, code 2.21 / 2.09, Hebrew 1.65 / 2.65). Without
+`--spec-k` the GB10's default depth drafts the whole block and is slower than no drafting (22 tok/s): most of a
+16-token block is rejected.
+
+The drafter's taps are its `block_readout` mode: the hidden state of a layer is what the next layer's attention
+reads, its normed read of the three streams. Reading the streams' plain mean, or the output head's read of them,
+accepts fewer drafts (2.00 and 1.87).
+
 ## What each flag does
 
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
 - `--ctx-size` (`65536`): Maximum tokens per sequence (prompt plus output).
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `--spec mtp`, `--spec-draft`: Speculative decoding with the MTP head file.
+- `--spec dflash`, `--spec-draft`: Speculative decoding with the DFlash 2 drafter's directory.
+- `--spec-k` (`4`): The most tokens drafted per verify step.
 - `-fa on`, `-np 16`, `-c 262144`, `-kvu` (llama.cpp): flash attention, 16 sequences sharing one unified 262,144-token cache.

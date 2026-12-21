@@ -416,6 +416,53 @@ fn two_stages_match_one() {
     }
 }
 
+/// Captures of any layers (a DFlash drafter's target layers: the next layer's normed read of
+/// the streams, the last layer's normed output) come out of one stage and of two alike (layer
+/// 2's runs in layer 3, past the split), a row per token each, and differ from layer to layer.
+#[test]
+fn captures_of_any_layer_match_over_stages() {
+    use crate::model::core::{Executor, Logits};
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 8);
+    let p: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 55).collect();
+    let mut got = Vec::new();
+    for split in [None, Some(3)] {
+        let cpu = || {
+            let mut b = Backend::cpu().unwrap();
+            b.set_threads(2);
+            b
+        };
+        let b = cpu();
+        let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+        let n_layer = m.hp.n_layer;
+        assert_eq!(m.hp.arch.capture_runs_in(2, n_layer), 3);
+        assert_eq!(m.hp.arch.capture_runs_in(n_layer - 1, n_layer), n_layer - 1);
+        let stages = match split {
+            Some(at) => vec![(b, 0..at), (cpu(), at..n_layer)],
+            None => vec![(b, 0..n_layer)],
+        };
+        let mut e =
+            Executor::new_staged_ring(m, stages, 16, 2, 0, None, Default::default()).unwrap();
+        let layers = vec![0, 2, 3, n_layer - 1];
+        e.capture_hidden(layers.clone());
+        let out = one_seq_step(&mut e, &p, 0, Logits::Last, false);
+        assert_eq!(out.hidden.len(), layers.len(), "{split:?}");
+        for h in &out.hidden {
+            assert_eq!(h.len(), p.len() * tiny::E as usize, "{split:?}");
+            assert!(h.iter().all(|v| v.is_finite()), "{split:?}");
+        }
+        assert_ne!(out.hidden[0], out.hidden[1]);
+        got.push(out.hidden);
+    }
+    for (i, (a, b)) in got[0].iter().zip(&got[1]).enumerate() {
+        let (diff, scale) = max_diff(a, b);
+        assert!(
+            diff <= 1e-5 * scale.max(1.0),
+            "capture {i}: max |diff| {diff} of {scale}"
+        );
+    }
+}
+
 /// The routed experts over a gateless expert cache (up and down in slots, the gate kind the
 /// cache's stand-in): every MoE layer is cached, the cache hits and swaps, and the logits are
 /// the plain path's, on one stage and on two.

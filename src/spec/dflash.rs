@@ -174,6 +174,10 @@ pub struct DflashOptions {
     /// Tensor parallelism over machines: this rank's share of the drafter's FFN
     /// (`--tp-draft-split`); `None`: all of it.
     pub tp: Option<TpShare>,
+    /// Allocate a cache for each of the engine's sequences at load, before the engine sizes
+    /// its KV pools and expert cache from the free VRAM, so they never find it taken: set by
+    /// the engine on a discrete GPU. Otherwise they are allocated on first use.
+    pub reserve_caches: bool,
 }
 
 /// A DFlash drafter's FFN split over the ranks of tensor parallelism over machines
@@ -228,6 +232,7 @@ impl Default for DflashOptions {
             hold_take_ins: false,
             one_pass: false,
             tp: None,
+            reserve_caches: false,
         }
     }
 }
@@ -621,7 +626,7 @@ impl DflashDrafter {
             .gpu
             .then(|| backend.device().name())
             .and_then(|n| n.strip_prefix("CUDA")?.parse().ok());
-        Ok(Self {
+        let mut d = Self {
             n_embd: target.n_embd,
             n_target_vocab: target.n_vocab,
             rng: Rng::new(opts.seed),
@@ -642,7 +647,41 @@ impl DflashDrafter {
             piece_done: Vec::new(),
             held: HashMap::new(),
             conv,
-        })
+        };
+        if d.opts.reserve_caches {
+            d.reserve_caches()?;
+        }
+        Ok(d)
+    }
+
+    /// [`DflashOptions::reserve_caches`]: the pool (`--spec-draft-batched-attn`) or a spare
+    /// cache for each of the engine's sequences, now.
+    fn reserve_caches(&mut self) -> Result<(), String> {
+        if self.opts.batched_attn && self.model.selector().is_some() {
+            if let Some(c) = self.pooled_cache()? {
+                // The pool is made; this slot goes back.
+                let slot = c.slot().expect("a pooled cache");
+                drop(c);
+                self.pool.as_mut().expect("made").give(slot);
+            }
+            return Ok(());
+        }
+        let cfg = &self.model.cfg;
+        for _ in 0..self.max_seqs {
+            let c = cache::SeqCache::new(
+                cfg,
+                self.backend.buffer_type(),
+                cfg.block_size,
+                self.model.window,
+            )
+            .map_err(|e| format!("cannot allocate the drafter's caches: {e}"))?;
+            self.spare.push(c);
+        }
+        tracing::info!(
+            caches = self.max_seqs,
+            "drafter caches allocated for every sequence before the KV pools are sized"
+        );
+        Ok(())
     }
 
     /// `--spec-draft-vocab-conv`: request `r`'s conversation rows for its next pass, after
@@ -1764,7 +1803,9 @@ impl ModelDrafter for DflashDrafter {
                 .as_mut()
                 .expect("a slot is of the pool")
                 .give(slot);
-        } else if self.spare.len() < SPARE_CACHES {
+        } else if self.spare.len() < SPARE_CACHES
+            || (self.opts.reserve_caches && self.spare.len() < self.max_seqs)
+        {
             self.spare.push(c);
         }
     }
