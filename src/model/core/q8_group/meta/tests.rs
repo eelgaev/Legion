@@ -291,6 +291,7 @@ fn cuda_meta_group_is_ggml_bit_for_bit() {
         (16_384, &[1024, 1024]),
     ];
     let mut checked = 0;
+    let mut failed = 0;
     for (k, rows) in cases {
         for n in 1..=MAX_COLUMNS {
             let row_bytes = (k / QK) as usize * Q4_0_BYTES;
@@ -304,15 +305,25 @@ fn cuda_meta_group_is_ggml_bit_for_bit() {
                 continue;
             }
             for (i, (ggml, ours)) in ggml_and_run(&mut gpu, k, rows, n).iter().enumerate() {
-                let diff = ggml
+                let f = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let diffs: Vec<(usize, f32, f32)> = ggml
                     .chunks(4)
                     .zip(ours.chunks(4))
-                    .filter(|(a, b)| a != b)
-                    .count();
-                assert_eq!(diff, 0, "k {k}, weight {i} of {rows:?}, {n} columns");
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(j, (a, b))| (j, f(a), f(b)))
+                    .collect();
+                if let Some(&(j, a, b)) = diffs.first() {
+                    println!(
+                        "k {k}, weight {i} of {rows:?}, {n} columns: {} outputs differ (first {j}: ggml {a:e}, run {b:e})",
+                        diffs.len()
+                    );
+                    failed += 1;
+                }
             }
             checked += 1;
         }
     }
-    println!("{checked} cases, every output ggml's bits");
+    println!("{checked} cases, {failed} weights with outputs that differ");
+    assert_eq!(failed, 0, "outputs differ from ggml's");
 }
