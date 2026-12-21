@@ -1609,6 +1609,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     ds41_expert_mv: bool,
+    /// NemoChonk, CUDA on a V100: the hyper-connection stream updates and reads of steps of up
+    /// to 16 tokens in one Legion op per update instead of ggml's matmuls and norms (~1-2% at one
+    /// user). Changes greedy output vs the default after a few hundred tokens. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    nc_hc: bool,
     /// GLM-5.3-Flash, CUDA, --experts cache: the most tokens of a speculative verify step (e.g.
     /// --spec mtp --spec-fixed at k = 2 over 4 sequences: 12 rows) whose routed experts run
     /// through Legion's expert matvec (default 64, all it computes exactly; never below
@@ -2210,6 +2215,7 @@ impl SwitchArgs {
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
             ds41_expert_mv: self.ds41_expert_mv.then_some(true),
+            nc_hc: self.nc_hc.then_some(true),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {
