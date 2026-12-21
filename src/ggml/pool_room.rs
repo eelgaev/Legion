@@ -33,3 +33,30 @@ pub(crate) const GRANULE: usize = 2 << 20;
 pub(crate) fn fits(need: usize, held: usize, free: usize) -> bool {
     need <= held.next_multiple_of(GRANULE).saturating_add(free)
 }
+
+/// The least VRAM a step graph's new compute buffer leaves free for ggml-cuda's pool to grow
+/// in (#1194): [`GROWTH_ROOM_PER_TOKEN`] per token of the step, at least [`GROWTH_ROOM_MIN`],
+/// at most [`GROWTH_ROOM_MAX`]. The pool grows as a new graph runs and aborts the process when
+/// the device has nothing left, so a buffer that leaves less is handled as one that did not
+/// fit (other kept graphs dropped, then the buffer spills into host memory) before the graph
+/// runs. On two V100s with Qwen3.8-Flash-Next a 1,024-token step's 406 MiB buffer left 7 MiB
+/// and the pool's growth aborted; the pool grew 8-58 MiB in 3-12K-token steps, and steady
+/// serving keeps ~150 MiB free at its peaks, so the room does not fire there.
+pub(crate) fn growth_room(tokens: usize) -> usize {
+    tokens
+        .saturating_mul(GROWTH_ROOM_PER_TOKEN)
+        .clamp(GROWTH_ROOM_MIN, GROWTH_ROOM_MAX)
+}
+
+/// [`growth_room`] per token of a step.
+pub(crate) const GROWTH_ROOM_PER_TOKEN: usize = 64 << 10;
+/// [`growth_room`] of any step: a decode step's too.
+pub(crate) const GROWTH_ROOM_MIN: usize = 64 << 20;
+/// [`growth_room`] at most: what a step leaves free while the expert cache is lent.
+pub(crate) const GROWTH_ROOM_MAX: usize = 512 << 20;
+
+/// Whether a graph whose compute buffer left `free` bytes free on its device leaves ggml-cuda's
+/// pool [`growth_room`] for a step of `tokens` tokens.
+pub(crate) fn leaves_room(free: usize, tokens: usize) -> bool {
+    free >= growth_room(tokens)
+}
