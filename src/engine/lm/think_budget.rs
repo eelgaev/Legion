@@ -299,6 +299,9 @@ pub(super) enum Switch {
     LowHigh,
     /// Muse Glimmer's `reasoning_strength`, `low` or `high` ([`strength`]).
     Strength,
+    /// Muse Glimmer 1.5's `reasoning_effort` through its `reasoning_effort_map`: `low`,
+    /// `medium`, `high` or `xhigh`, and any other value fails the template ([`four_levels`]).
+    FourLevels,
     /// None: the effort becomes a budget ([`effort_budget`]).
     None,
 }
@@ -306,7 +309,9 @@ pub(super) enum Switch {
 impl Switch {
     /// The switch of the template `src`.
     pub(super) fn of(src: &str) -> Self {
-        if src.contains("reasoning_strength") {
+        if src.contains("reasoning_effort_map") {
+            Self::FourLevels
+        } else if src.contains("reasoning_strength") {
             Self::Strength
         } else if src.contains("enable_thinking") {
             Self::Native
@@ -325,7 +330,8 @@ impl Switch {
 /// Puts a chat request's `reasoning_effort` as sent (`effort`) into the template variables
 /// `kwargs`, where the client's own `chat_template_kwargs` win: as `reasoning_effort` for a
 /// framed format (Inkling-2) and a template that reads it without `enable_thinking`, GLM-5.3's
-/// in its levels ([`low_high`]), and Muse Glimmer's as `reasoning_strength`. Templates with
+/// in its levels ([`low_high`]), Muse Glimmer 1.5's in its four ([`four_levels`], framed or
+/// not), and Muse Glimmer's as `reasoning_strength`. Templates with
 /// `enable_thinking` (Qwen, DeepSeek-V4.1) get nothing here: the request's `thinking` is theirs.
 pub(super) fn effort_kwargs(
     kwargs: &mut serde_json::Map<String, serde_json::Value>,
@@ -342,6 +348,7 @@ pub(super) fn effort_kwargs(
         kwargs.entry("reasoning_strength").or_insert(level.into());
     }
     let value = match switch {
+        Switch::FourLevels => effort.as_str().and_then(four_levels).map(Into::into),
         _ if framed => Some(effort),
         Switch::Effort => Some(effort),
         Switch::LowHigh => effort.as_str().and_then(low_high).map(Into::into),
@@ -367,6 +374,19 @@ pub(super) fn strength(effort: &str) -> Option<&'static str> {
     match effort {
         "none" | "minimal" | "low" => Some("low"),
         "medium" | "high" | "xhigh" | "max" => Some("high"),
+        _ => None,
+    }
+}
+
+/// Muse Glimmer 1.5's `reasoning_effort` for an OpenAI effort: its template takes `low`,
+/// `medium`, `high` and `xhigh` (its default) and raises on anything else, so `none` and
+/// `minimal` go to `low`, `max` to `xhigh`, and an unknown effort sets nothing.
+pub(super) fn four_levels(effort: &str) -> Option<&'static str> {
+    match effort {
+        "none" | "minimal" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
         _ => None,
     }
 }

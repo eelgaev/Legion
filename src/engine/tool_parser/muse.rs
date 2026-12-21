@@ -15,8 +15,9 @@
 //! the first message's `<|start|>assistant` is not in the reply. `<|start|>`, `<|message|>`,
 //! `<|eom|>` and `<|eot|>` are control tokens, which the detokenizer prints for this parser
 //! ([`MARKUP`]). Messages to `self` are reasoning, messages to `user` (or with no recipient)
-//! the answer, and messages to anything else tool calls in the ATEM format: a string
-//! parameter is written as is, any other one as JSON. Follows llama.cpp's
+//! the answer (so are Muse Glimmer 1.5's updates to `commentary` before a call), and
+//! messages to anything else tool calls in the ATEM format: a string parameter is written as
+//! is, any other one as JSON. Follows llama.cpp's
 //! `common/chat-parsers/muse-glimmer.cpp` (MIT).
 
 use serde_json::{Map, Value};
@@ -137,7 +138,9 @@ impl MuseParser {
             .unwrap_or("");
         match recipient {
             "self" => State::Reasoning,
-            "" | "user" => State::Text,
+            // `commentary` (Muse Glimmer 1.5): a user-visible update before or between tool
+            // calls, streamed with the answer's text.
+            "" | "user" | "commentary" => State::Text,
             _ => State::Call,
         }
     }

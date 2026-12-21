@@ -235,3 +235,21 @@ fn a_next_turn_the_model_writes_is_dropped() {
     let reply = " to=user<|message|>Hi.<|eot|><|start|>user<|message|>more<|eot|>";
     assert_eq!(run(&[reply], &[]).1, "Hi.");
 }
+
+#[test]
+fn commentary_is_text_before_a_call() {
+    // Muse Glimmer 1.5 may tell the user what it is about to do before a tool call.
+    let reply = " to=self<|message|>Need the weather.<|eom|>\
+                 <|start|>assistant to=commentary<|message|>Checking Paris.<|eom|>\
+                 <|start|>assistant to=get_weather<|message|><atem:function_calls>\n\
+                 <atem:invoke name=\"get_weather\">\n\
+                 <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eot|>";
+    let (thought, text, calls) = run(&[reply], &tools());
+    assert_eq!(thought, "Need the weather.");
+    assert_eq!(text, "Checking Paris.");
+    assert_eq!(
+        calls,
+        vec![("get_weather".into(), json!({"city": "Paris"}))]
+    );
+}
