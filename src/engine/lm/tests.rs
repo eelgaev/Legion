@@ -236,6 +236,29 @@ fn long_prompts_pick_their_micro_chunk() {
     };
     assert_eq!(small.micro_for(10291, 2), 1024);
 }
+
+/// Gateless experts on one GPU (NemoChonk): lent steps stay at the cap even when
+/// `--max-batch-tokens` is bigger than the long steps (the plan takes the bigger of the two).
+#[test]
+fn lent_steps_keep_their_cap_past_max_batch_tokens() {
+    let max_batch_tokens = 16384;
+    let open = LongPrompts::default();
+    assert_eq!(open.lent_step_cap, usize::MAX);
+    let planned = |lp: &LongPrompts| lp.alone_tokens.max(lp.batch_tokens).max(max_batch_tokens);
+    assert_eq!(open.lent_budget(planned(&open)), 262144);
+    let mut capped = open;
+    capped.cap_lent_steps(4096);
+    assert_eq!((capped.batch_tokens, capped.alone_tokens), (4096, 4096));
+    // The long steps alone would plan 4096, but --max-batch-tokens 16384 raises it: capped.
+    assert_eq!(planned(&capped), 16384);
+    assert_eq!(capped.lent_budget(planned(&capped)), 4096);
+    // A host tier pass is capped too; smaller budgets pass through.
+    assert_eq!(capped.lent_budget(9000), 4096);
+    assert_eq!(capped.lent_budget(1024), 1024);
+    // A second cap only lowers it.
+    capped.cap_lent_steps(8192);
+    assert_eq!(capped.lent_step_cap, 4096);
+}
 /// `--short-prompt-tokens` (#579): short prompts borrow the cache for staging, by default for
 /// GLM-5.3-Flash over several stages and one GPU with routing-gated prompt steps (#37), and only
 /// below `--long-prompt-tokens`.

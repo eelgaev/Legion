@@ -44,8 +44,10 @@
 //! `--spec mtp` drafts with the MTP head (block `n_layer`) of a GGUF of its own ([`mtp`]). Its
 //! verify steps leave the DeltaProduct layers' conv history and states as they were and store
 //! each token's conv inputs, decay and betas; the commit replays the kept tokens from them
-//! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so greedy text is that of plain
-//! decoding.
+//! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so the recurrent state after a
+//! commit is the one plain decoding of the kept tokens leaves. Greedy text is not byte-identical
+//! to plain decoding: a verify step sums its rows in another order than a one-token step, so
+//! near-tied tokens can differ (#49, as Legion's other spec modes).
 //!
 //! `--spec dflash` reads TensorFold's DFlash 2 drafter (safetensors as shipped): its target
 //! layers' taps are the next layer's normed read of the streams ([`Arch::capture_runs_in`]).
@@ -97,6 +99,41 @@ pub fn prompt_step_cap(hp: &Hparams, ctx: usize, paged: bool) -> Option<usize> {
     let fit = (STEP_SCORE_BYTES / per_token.max(1)).max(1);
     let pow2 = 1usize << (usize::BITS - 1 - fit.leading_zeros());
     Some(pow2.max(256))
+}
+
+/// Whether a load's steps past the indexer's budget page (the sparse kernels, whose scores go
+/// in chunks) or gather, decided from its settings as `Model::paged_default` and
+/// `NemoChonkParams::sparse_pages` decide per step: `--attention paged`, or in `auto` a CUDA
+/// build whose KV pool sits on a GPU (`gpu_pool`, not `--device cpu`), of `types` both kernels
+/// read, and attention heads they take. The `paged` argument of [`prompt_step_cap`].
+pub fn steps_page(
+    hp: &Hparams,
+    attention: crate::model::core::Attention,
+    gpu_pool: bool,
+    types: crate::model::core::KvTypes,
+    quant_prefill: bool,
+) -> bool {
+    use crate::model::core::{Attention, paged};
+    let Some(p) = params(hp) else {
+        return false;
+    };
+    match attention {
+        Attention::Gather => false,
+        Attention::Paged => true,
+        Attention::Auto => {
+            cfg!(feature = "cuda")
+                && gpu_pool
+                // F16 without asking the device (no CUDA call before the backend is made).
+                && (types.is_f16() || paged::reads_types(types, quant_prefill))
+                && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
+                    let (d, n_kv) = hp.kv_dims(il);
+                    paged::supported(d, hp.n_head, n_kv)
+                })
+                && qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+                && qsa_attn::reads_types(types)
+                && p.indexer.top_k <= qsa_attn::CUDA_MAX_TOP
+        }
+    }
 }
 
 /// What one main-pass layer's mixer is.
@@ -786,7 +823,7 @@ impl Model {
         let width = latent.ne()[0];
         let xl = ctx.reshape_3d(latent, width, 1, n);
         let down = match self.expert_tier(il) {
-            Some(t) => self.nemochonk_tiered(pass, il, &t, xl, selected),
+            Some(t) => self.nemochonk_tiered(pass, il, &t, xl, selected, n),
             None => {
                 let up = self.lmm_id(ctx, il, "ffn_up_exps.weight", xl, selected)?;
                 let act = self.nemochonk_act(ctx, up);
@@ -832,9 +869,10 @@ impl Model {
         t: &crate::residency::experts::TieredLayer<'a>,
         x: Tensor<'a>,
         selected: Tensor<'a>,
+        n: i64,
     ) -> Tensor<'a> {
         use crate::residency::experts::KINDS;
-        let (ctx, n) = (pass.ctx, pass.n);
+        let ctx = pass.ctx;
         let ids = t.remap(ctx, &pass.graph, selected, n);
         let name = |k: usize| format!("blk.{il}.{}.weight", KINDS[k]);
         let hinted = |k: usize, w: Tensor<'a>, res: Tensor<'a>| {
