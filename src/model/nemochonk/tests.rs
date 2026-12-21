@@ -173,3 +173,220 @@ fn prompt_steps_fit_the_context() {
     assert_eq!(prompt_step_cap(&hp, 1 << 16), Some(8192));
     assert_eq!(prompt_step_cap(&hp, 1 << 24), Some(256));
 }
+
+/// One step's group of a sequence in slot 0 of `exec` (blocks 0..16), `logits` rows.
+fn one_seq_step(
+    exec: &mut crate::model::core::Executor,
+    tokens: &[u32],
+    n_past: usize,
+    logits: crate::model::core::Logits,
+    verify: bool,
+) -> crate::model::core::StepOutput {
+    use crate::model::core::{Group, SeqInput};
+    let blocks: Vec<u32> = (0..16).collect();
+    exec.step(&[Group {
+        slot: 0,
+        verify,
+        seqs: vec![SeqInput {
+            tokens,
+            n_past,
+            blocks: &blocks,
+            ring: 0,
+            logits,
+            media: None,
+        }],
+    }])
+    .unwrap()
+}
+
+/// The model `m` in an executor of 16 blocks and 2 slots on the CPU.
+fn exec_of(m: Model) -> crate::model::core::Executor {
+    let mut b = Backend::cpu().unwrap();
+    b.set_threads(2);
+    let n_layer = m.hp.n_layer;
+    crate::model::core::Executor::new_staged_ring(
+        m,
+        vec![(b, 0..n_layer)],
+        16,
+        2,
+        0,
+        None,
+        Default::default(),
+    )
+    .unwrap()
+}
+
+fn tiny_exec(g: &GgufFile) -> crate::model::core::Executor {
+    let b = Backend::cpu().unwrap();
+    exec_of(Model::load(g, |_| b.buffer_type()).unwrap())
+}
+
+/// Verify steps roll back the DeltaProduct layers (llama.cpp#35206's replay): a sequence decoded
+/// through verify steps whose drafts are partly rejected gives the logits and tokens of plain
+/// one-token decoding. A verify step stores each token's conv inputs, decay and betas and
+/// leaves the conv history and the states; the commit replays the kept tokens' `rank` steps
+/// each from them ([`Model::nemochonk_replay`]).
+#[test]
+fn verify_steps_roll_back_rejected_drafts() {
+    use crate::model::core::Logits;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 4096);
+    let p: Vec<u32> = (0..9).map(|i| (i * 7 + 4) % 60).collect();
+    let n_new = 24;
+    let nv = tiny::n_vocab() as u32;
+
+    // Plain decoding: the reference tokens and each one's logits row.
+    let mut plain = tiny_exec(&g);
+    let out = one_seq_step(&mut plain, &p, 0, Logits::Last, false);
+    let mut toks = p.clone();
+    let mut rows: Vec<Vec<f32>> = Vec::new();
+    let mut next = out.argmax[0];
+    for _ in 0..n_new {
+        toks.push(next);
+        let o = one_seq_step(&mut plain, &[next], toks.len() - 1, Logits::All, false);
+        rows.push(o.rows[0].clone());
+        next = o.argmax[0];
+    }
+    toks.push(next);
+    let scale = rows.iter().flatten().fold(0f32, |a, v| a.max(v.abs()));
+
+    // Verify steps of [last, 3 drafts]: drafts right up to a point, then wrong tokens, so
+    // every step rejects some (and one accepts all).
+    let mut exec = tiny_exec(&g);
+    exec.enable_spec(4).unwrap();
+    let out = one_seq_step(&mut exec, &p, 0, Logits::Last, false);
+    assert_eq!(out.argmax[0], toks[p.len()]);
+    let mut at = p.len();
+    let mut round = 0usize;
+    while at < p.len() + n_new - 4 {
+        let right = round % 4;
+        let mut feed = vec![toks[at]];
+        for j in 0..3 {
+            let t = toks[at + 1 + j];
+            feed.push(if j < right {
+                t
+            } else {
+                (t + 1 + j as u32) % nv
+            });
+        }
+        let o = one_seq_step(&mut exec, &feed, at, Logits::All, true);
+        // Row j of the step is the logits after feed[..=j]; accepted while the drafts match.
+        let mut keep = 1;
+        while keep < feed.len() && feed[keep] == o.argmax[keep - 1] {
+            keep += 1;
+        }
+        assert_eq!(keep, 1 + right.min(3), "round {round}: accepted drafts");
+        for j in 0..keep {
+            let (d, _) = max_diff(&o.rows[j], &rows[at - p.len() + j]);
+            assert!(d <= 2e-4 * scale, "round {round}, row {j}: {d} of {scale}");
+            assert_eq!(o.argmax[j], toks[at + 1 + j], "round {round}, row {j}");
+        }
+        exec.commit(&[(0, keep)]).unwrap();
+        exec.wait_commit();
+        at += keep;
+        round += 1;
+    }
+    assert!(round >= 6, "{round} rounds");
+}
+
+/// The tiny model with its MTP head from a GGUF of its own, in an executor drafting with it.
+fn mtp_exec(dir: &tempfile::TempDir) -> crate::model::core::Executor {
+    let (main, head) = (dir.path().join("tiny.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_with_mtp(&main, &head, 13, 4096).unwrap();
+    let b = Backend::cpu().unwrap();
+    let mut m = Model::load(&GgufFile::open(&main).unwrap(), |_| b.buffer_type()).unwrap();
+    assert!(!m.has_mtp(), "the head is in its own file");
+    m.load_mtp(&GgufFile::open(&head).unwrap(), |_| b.buffer_type())
+        .unwrap();
+    assert!(m.has_mtp());
+    // The head file's embeddings and output head are the target's: not loaded again.
+    let mw = m.mtp_weights().unwrap();
+    assert!(mw.get("token_embd.weight").is_none() && mw.get("output.weight").is_none());
+    assert!(mw.get("blk.6.nextn.eh_proj.weight").is_some());
+    let n_layer = m.hp.n_layer;
+    let mut e = exec_of(m);
+    e.enable_mtp().unwrap();
+    e.capture_hidden(vec![n_layer - 1]);
+    e
+}
+
+/// An MTP group of the tokens `tokens` at `n_past` in slot 0.
+fn mtp_group<'a>(
+    tokens: &'a [u32],
+    n_past: usize,
+    blocks: &'a [u32],
+    logits: crate::model::core::Logits,
+) -> crate::model::core::Group<'a> {
+    crate::model::core::Group {
+        slot: 0,
+        verify: false,
+        seqs: vec![crate::model::core::SeqInput {
+            tokens,
+            n_past,
+            blocks,
+            ring: 0,
+            logits,
+            media: None,
+        }],
+    }
+}
+
+/// The head drafts: a prompt's take-in (in one pass, or a piece that only writes its K/V and
+/// then the rest) gives the same first draft, a probability and the next draft's hidden row,
+/// and a draft chained on that hidden row is a token of the vocabulary.
+#[test]
+fn mtp_head_drafts_from_the_target_rows() {
+    use crate::model::core::Logits;
+    let dir = tempfile::tempdir().unwrap();
+    let p: Vec<u32> = (0..11).map(|i| (i * 5 + 3) % 60).collect();
+    let blocks: Vec<u32> = (0..16).collect();
+    let e_width = tiny::E as usize;
+    let mut drafts = Vec::new();
+    for split in [None, Some(6)] {
+        let mut e = mtp_exec(&dir);
+        assert_eq!(e.mtp_width(), e_width);
+        let out = one_seq_step(&mut e, &p, 0, Logits::Last, false);
+        let h = &out.hidden[0];
+        assert_eq!(h.len(), p.len() * e_width);
+        // At position i the head takes token i + 1 and the target's row i.
+        let mut toks = p[1..].to_vec();
+        toks.push(out.argmax[0]);
+        let m = match split {
+            None => e
+                .mtp_step(&[mtp_group(&toks, 0, &blocks, Logits::Last)], h)
+                .unwrap(),
+            Some(k) => {
+                let first = e
+                    .mtp_step(
+                        &[mtp_group(&toks[..k], 0, &blocks, Logits::None)],
+                        &h[..k * e_width],
+                    )
+                    .unwrap();
+                assert!(first.argmax.is_empty());
+                e.mtp_step(
+                    &[mtp_group(&toks[k..], k, &blocks, Logits::Last)],
+                    &h[k * e_width..],
+                )
+                .unwrap()
+            }
+        };
+        assert_eq!(m.argmax.len(), 1);
+        assert!((m.argmax[0] as i64) < tiny::n_vocab());
+        assert!(m.pmax[0] > 0.0 && m.pmax[0] <= 1.0, "{}", m.pmax[0]);
+        assert_eq!(m.hidden.len(), e_width);
+        assert!(m.hidden.iter().all(|v| v.is_finite()));
+        // The next draft from the head's own row.
+        let next = [m.argmax[0]];
+        let m2 = e
+            .mtp_step(
+                &[mtp_group(&next, p.len(), &blocks, Logits::Last)],
+                &m.hidden,
+            )
+            .unwrap();
+        assert!((m2.argmax[0] as i64) < tiny::n_vocab());
+        drafts.push((m.argmax[0], m.pmax[0], m2.argmax[0]));
+    }
+    let (a, b) = (drafts[0], drafts[1]);
+    assert_eq!((a.0, a.2), (b.0, b.2), "take-in pieces change the drafts");
+    assert!((a.1 - b.1).abs() <= 1e-5, "{} vs {}", a.1, b.1);
+}

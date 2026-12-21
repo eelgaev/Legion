@@ -57,11 +57,34 @@ OpenAI's other levels map to the nearest (`none` and `minimal` to `low`, `medium
 {"messages": [...], "reasoning_effort": "low"}
 ```
 
-Not yet: the MTP head (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`), images (`mmproj-F16.gguf`).
+Not yet: images (`mmproj-F16.gguf`).
+
+## MTP
+
+The model's MTP head ships as a file of its own in the same repository, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`
+(block 40: one attention layer and one MoE layer). `--spec-draft` loads it next to the model; it drafts from the
+target's own embeddings and output head, so the file's copies of them are not loaded.
+
+```sh
+legion serve \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 65536 \
+  --prefix-cache-states 0 \
+  --spec mtp \
+  --spec-draft mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+```
+
+The head attends to every position (no indexer). Like every speculative mode, greedy text matches plain decoding
+token for token only as far as a verify step's sums match a one-token step's; the texts part after some tens of
+tokens.
 
 ## What each flag does
 
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
 - `--ctx-size` (`65536`): Maximum tokens per sequence (prompt plus output). Longer contexts take smaller prompt steps (see above).
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
+- `--spec mtp`, `--spec-draft`: Speculative decoding with the MTP head file.
 - `-fa on`, `-np 16`, `-c 262144`, `-kvu` (llama.cpp): flash attention, 16 sequences sharing one unified 262,144-token cache.
