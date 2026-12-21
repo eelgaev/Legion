@@ -49,6 +49,8 @@ The README row is the MTP command.
   output is computed as ggml's matvec computes it, so the same output; on by default for Gemma 4 under `--tp`.
   From 2 rows (MTP verify steps) the launch reads its quantized input in a lane order, one 16-byte load per
   column and block instead of four 4-byte ones: ggml's input loads, not the weights, bound a V100 there.
+  Steps of 9-16 rows (MTP verify steps of 3-4 users) take one launch too, with the arithmetic and bits
+  of ggml's MMQ there.
   `--no-meta-group-mv` keeps ggml's launches. A `--gpus 2` layer split does the same (the FFN's gate and up
   from 2 rows); `--no-q8-group` keeps ggml's launches there. The per-GPU executors (`--tp-per-gpu`) keep
   ggml's launches.

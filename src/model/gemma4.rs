@@ -1091,7 +1091,7 @@ impl Model {
 
     /// Layer `il`'s projections `names` of `h` made now and put in the graph one after the
     /// other, where a meta device runs them as one launch (`--meta-group-mv`,
-    /// [`crate::model::core::q8_group::meta`], #1359): decode and verify steps of up to 8 tokens,
+    /// [`crate::model::core::q8_group::meta`], #1359): decode and verify steps of up to 16 tokens,
     /// weights on a meta device. Elsewhere, where they take one q8_group op
     /// ([`Self::lmm_q40`]), its results. Otherwise all `None` (made where the attention reads
     /// them, as before). The same products either way.
@@ -1104,7 +1104,7 @@ impl Model {
     ) -> Result<Vec<Option<Tensor<'a>>>, ModelError> {
         let side_by_side = crate::model::core::q8_group::meta::enabled()
             && names.len() >= crate::model::core::q8_group::MIN_WEIGHTS
-            && (1..=crate::model::core::q8_group::MAX_TOKENS).contains(&pass.n)
+            && (1..=crate::model::core::q8_group::meta::MAX_COLUMNS).contains(&pass.n)
             && self.lw(il, names[0])?.is_meta();
         if !side_by_side {
             // Off a meta device, in stage graphs (`--gpus`): Q4_0 weights of 1-8 tokens on a

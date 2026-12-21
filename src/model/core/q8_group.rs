@@ -846,6 +846,7 @@ mod launch {
         pub k: i32,
         pub nw: i32,
         pub slot: i32,
+        pub sms: i32,
     }
 
     /// What a matvec launch reads and writes ([`mv`]): the kernel table's ranges.
@@ -899,8 +900,9 @@ mod launch {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization,
         /// then the matvec of 1-8 columns, then the same with the SwiGLU, with the SwiGLU
         /// writing its Q8_1 blocks to a slot, reading the input's blocks from a slot, and the
-        /// Q4_0 matvec of 1-8 columns.
-        static legion_q8_group_kernels: [*const c_void; 50];
+        /// Q4_0 matvec of 1-8 columns, the same over a lane-ordered slot, its quantization, the
+        /// Q4_0 MMQ chains of 9-16 columns and their quantization.
+        static legion_q8_group_kernels: [*const c_void; 59];
         /// The meta groups' Q8_1 slots (`meta_xq`, a device symbol: its host shadow).
         static legion_q8_group_meta_xq: *const c_void;
         fn cudaGetSymbolAddress(dev_ptr: *mut *mut c_void, symbol: *const c_void) -> c_int;
@@ -1096,6 +1098,74 @@ mod launch {
         let kernel = n as usize + range * super::MAX_TOKENS as usize;
         launch(kernel, grid, block, p, stream)
     }
+
+    /// The table's first MMQ chain kernel (`mv_q40_mmq<9>`; 9-16 columns follow, then
+    /// `quantize_mmq_lane`).
+    const MMQ_KERNEL0: usize = 50;
+
+    /// Rows a CTA of `mv_q40_mmq` (`MMQ_ROWS`).
+    const MMQ_CTA_ROWS: i64 = 64;
+
+    /// `cudaDevAttrMultiProcessorCount`.
+    const DEV_ATTR_SMS: c_int = 16;
+
+    /// Each device's SM count; 0 not yet read, -1 unknown.
+    static SMS: [AtomicI32; DEVICES] = [const { AtomicI32::new(0) }; DEVICES];
+
+    /// The current device's SM count (ggml-cuda's `nsm`), read once per device.
+    fn sms() -> Option<i32> {
+        let dev = device()?;
+        let slot = SMS.get(dev as usize)?;
+        let mut n = slot.load(Ordering::Relaxed);
+        if n == 0 {
+            let mut v: c_int = 0;
+            // SAFETY: a plain query of the current device.
+            n = if unsafe { cudaDeviceGetAttribute(&mut v, DEV_ATTR_SMS, dev) } == 0 && v > 0 {
+                v
+            } else {
+                // SAFETY: clears the failed query's error.
+                unsafe { cudaGetLastError() };
+                -1
+            };
+            slot.store(n, Ordering::Relaxed);
+        }
+        (n > 0).then_some(n)
+    }
+
+    /// Enqueues ggml's MMQ quantization of `p.x` (9-16 columns) into a meta slot as
+    /// `mv_q40_mmq` reads it (`quantize_mmq_lane`) and the Q4_0 MMQ chains of every weight
+    /// (#1359; `meta::run`).
+    pub(super) fn mmq(p: &mut Params, n: i64, stream: *mut c_void) -> Result<(), String> {
+        if !(super::MAX_TOKENS + 1..=super::meta::MAX_COLUMNS).contains(&n) {
+            return Err(format!("q8_group: {n} columns for the MMQ chains"));
+        }
+        p.sms = sms().ok_or("q8_group: no SM count")?;
+        let k = p.k as i64;
+        let grid = Dim3 {
+            x: n as u32,
+            y: ((k + 511) / 512) as u32,
+            z: 1,
+        };
+        let block = Dim3 { x: 128, y: 1, z: 1 };
+        let quantize = MMQ_KERNEL0 + (super::meta::MAX_COLUMNS - super::MAX_TOKENS) as usize;
+        launch(quantize, grid, block, p, stream)?;
+        p.start[0] = 0;
+        let nw = p.nw as usize;
+        for i in 0..nw {
+            let end = p.start[i] as i64 + p.rows[i] as i64 / MMQ_CTA_ROWS;
+            if end > i32::MAX as i64 {
+                return Err("q8_group: too many rows".into());
+            }
+            p.start[i + 1] = end as i32;
+        }
+        let grid = Dim3 {
+            x: p.start[nw] as u32,
+            y: 1,
+            z: 1,
+        };
+        let kernel = MMQ_KERNEL0 + (n - super::MAX_TOKENS - 1) as usize;
+        launch(kernel, grid, block, p, stream)
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1112,6 +1182,7 @@ fn params(x: &ffi::ggml_tensor, xq: *mut c_void) -> launch::Params {
         k: x.ne[0] as i32,
         nw: 0,
         slot: 0,
+        sms: 0,
     }
 }
 

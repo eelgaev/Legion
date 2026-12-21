@@ -2,6 +2,11 @@
 //! --meta-group-mv`): a decode or verify step's attention Q, K and V (and the FFN's gate and up)
 //! under `--tp` on one machine.
 //!
+//! At 9-16 columns (MTP verify steps of 3-4 users) ggml-cuda runs those matmuls as MMQ instead
+//! (`quantize_mmq_q8_1` + `mul_mat_q`, stream-k): [`run`] then quantizes the input once as
+//! MMQ does and runs MMQ's per-output chains for every weight in one launch (`mv_q40_mmq`),
+//! again with each output's bits.
+//!
 //! On a meta device every matmul runs on each GPU as ggml-cuda's own `mul_mat`, which for a
 //! Q4_0 weight and 1-8 columns on a V100 is a `quantize_q8_1` + `mul_mat_vec_q` pair per
 //! weight: Gemma 4 31B over two V100s quantizes each layer's normed input three times (Q, K, V
@@ -45,6 +50,29 @@ pub(super) const Q4_0_BLOCKS_PER_WARP_STEP: i64 = 16;
 /// Most values a run's input may hold over its columns: a Q8_1 slot's blocks (8 columns of
 /// 16,384 values, `META_SLOT_BLOCKS` in the kernels).
 pub const MAX_VALUES: i64 = 8 * 16_384;
+
+/// Most columns a run takes: ggml's matvec of 1 to [`super::MAX_TOKENS`], its MMQ above that
+/// (one 16-column tile, `mv_q40_mmq` in `src/cuda/q8_group.cu`).
+pub const MAX_COLUMNS: i64 = 16;
+
+/// ggml's MMQ tile height for Q4_0 on a V100 (`I` of mmq-config-ampere.cuh, which compute
+/// capability 7.0 takes).
+pub const MMQ_TILE_ROWS: i64 = 128;
+
+/// Values of an MMQ K iteration (`MMQ_ITER_K`: 8 Q4_0 blocks).
+pub const MMQ_ITER_K: i64 = 256;
+
+/// Whether `mv_q40_mmq` computes a weight of `k` values a row, `rows` rows, `row_bytes` bytes
+/// between rows, over an input of `x_col_bytes` between columns, as ggml's MMQ does: whole
+/// tiles (ggml's launch without its out-of-bounds variant), whole K iterations, rows of whole
+/// 16-byte words (8 blocks of 18 bytes, `w_ld` a multiple of 8) and 16-byte input columns
+/// (ggml's quantization reads 4 floats at once).
+pub fn mmq_fits(k: i64, rows: i64, row_bytes: usize, x_col_bytes: usize) -> bool {
+    k % MMQ_ITER_K == 0
+        && rows % MMQ_TILE_ROWS == 0
+        && row_bytes.is_multiple_of(8 * Q4_0_BYTES)
+        && x_col_bytes.is_multiple_of(16)
+}
 
 /// Sets whether meta backends run such runs as one launch (graphs built from now on put the
 /// projections side by side; meta backends made from now on run external work).
@@ -100,7 +128,8 @@ pub fn plain_params(p: &[i32]) -> bool {
 /// does: a Q4_0 weight matrix (`[k, rows]`, whole blocks between rows, `rows` a multiple of
 /// ggml's rows per CTA), an F32 input of 1-8 columns (values contiguous, `[k, n]`), a
 /// contiguous F32 output `[rows, n]`, `k` a multiple of 32, one column only where ggml would
-/// not take its small-K variant, and the input's blocks within a slot ([`MAX_VALUES`]).
+/// not take its small-K variant, and the input's blocks within a slot ([`MAX_VALUES`]). Or, at
+/// 9 to [`MAX_COLUMNS`] columns, as its MMQ does, where [`mmq_fits`].
 pub fn fits(m: &MvNode) -> bool {
     let (wt, [k, rows, w2, w3], wnb) = m.w;
     let (xt, [xk, n, x2, x3], xnb, _) = m.x;
@@ -120,7 +149,8 @@ pub fn fits(m: &MvNode) -> bool {
         && wnb[1] >= k as usize / QK as usize * Q4_0_BYTES
         && xt == types::F32
         && xk == k
-        && (1..=super::MAX_TOKENS).contains(&n)
+        && (1..=MAX_COLUMNS).contains(&n)
+        && (n <= super::MAX_TOKENS || mmq_fits(k, rows, wnb[1], xnb[1]))
         && x2 == 1
         && x3 == 1
         && xnb[0] == 4
@@ -317,7 +347,16 @@ pub(crate) unsafe fn run(
             p.dst[m] = t.data as *mut f32;
             p.rows[m] = w.ne[1] as i32;
         }
-        if x.ne[1] >= LANE_COLUMNS {
+        if x.ne[1] > super::MAX_TOKENS {
+            // 16-byte loads of the weights' rows and the input's columns.
+            let aligned = |a: usize| a.is_multiple_of(16);
+            if !aligned(x.data as usize)
+                || p.w[..len as usize].iter().any(|&w| !aligned(w as usize))
+            {
+                return Ok(false);
+            }
+            super::launch::mmq(&mut p, x.ne[1], stream)?;
+        } else if x.ne[1] >= LANE_COLUMNS {
             super::launch::quantize_lane(&mut p, x.ne[1], stream)?;
             super::launch::mv(&mut p, x.ne[1], super::launch::Io::Q40Lane, stream)?;
         } else {
@@ -332,6 +371,16 @@ pub(crate) unsafe fn run(
                 "Q4_0 matvecs of one input run as one launch on the meta device"
             );
         });
+        if x.ne[1] > super::MAX_TOKENS {
+            static MMQ: std::sync::Once = std::sync::Once::new();
+            MMQ.call_once(|| {
+                tracing::info!(
+                    matmuls = len,
+                    columns = x.ne[1],
+                    "Q4_0 MMQ matmuls of one input run as one launch on the meta device"
+                );
+            });
+        }
     }
     Ok(true)
 }

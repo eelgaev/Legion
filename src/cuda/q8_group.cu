@@ -50,6 +50,7 @@ struct legion_q8_group {
     int32_t       k;      // a multiple of 32
     int32_t       nw;     // weights, 1-4
     int32_t       slot;   // Q8OUT / SLOTIN: the slot of the SwiGLU's Q8_1 blocks
+    int32_t       sms;    // mv_q40_mmq: the GPU's SMs (ggml's stream-k grid)
 };
 }
 
@@ -541,6 +542,240 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 1) mv_q40_lane(const legion_q8
     }
 }
 
+// ggml's quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4> (quantize.cu, MIT) of 9-16 columns into a
+// meta slot (#1359): its values (4 a thread, amax and sum over 8 threads, d = 1 / (127 / amax),
+// q = roundf(x * 127 / amax)) in column order, 32 bytes a block from the slot's start, the
+// blocks' (d, sum) LANE_DS_OFFSET bytes on, for `mv_q40_mmq`. Grid (n, ceil(k / 512)), 128 threads.
+__global__ void __launch_bounds__(128) quantize_mmq_lane(const legion_q8_group p) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= p.k) {
+        return;
+    }
+    const int64_t col = blockIdx.x;
+    const float4 xi = ((const float4 *) (p.x + col * p.x_ld))[i0 / 4];
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+#pragma unroll
+    for (int offset = 32/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    float sum = xi.x + xi.y + xi.z + xi.w;
+#pragma unroll
+    for (int offset = 32/8; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+    }
+    const float d_inv = 127.0f / amax;
+    char4 q;
+    q.x = roundf(xi.x*d_inv);
+    q.y = roundf(xi.y*d_inv);
+    q.z = roundf(xi.z*d_inv);
+    q.w = roundf(xi.w*d_inv);
+    const float d = 1.0f / d_inv;
+
+    const int64_t i = col * p.k + i0;
+    ((char4 *) p.xq)[i / 4] = q;
+    if (i0 % QK8_1 == 0) {
+        ((half2 *) ((char *) p.xq + LANE_DS_OFFSET))[i / QK8_1] = make_half2(d, sum);
+    }
+}
+
+// Whether a CTA of ggml's stream-k MMQ launch (`grid` CTAs over `total` K blocks, 8 Q4_0 blocks
+// an iteration, blocks per row a multiple of 8) starts at continuous K block `kbc`, a multiple
+// of 8: kbc_b = b total / grid rounded down to its iteration (mmq.cuh) for some b.
+__device__ __forceinline__ bool mmq_cta_starts(const int kbc, const int total, const int grid) {
+    const int64_t b = ((int64_t) kbc * grid + total - 1) / total;  // the first b with kbc_b >= kbc
+    return b < grid && (int64_t) b * total / grid < kbc + 8;
+}
+
+constexpr int MMQ_TILE_ROWS = 128;  // ggml's MMQ tile height (I) for Q4_0 on a V100
+constexpr int MMQ_RT        = 2;    // `mv_q40_mmq`: rows a thread
+constexpr int MMQ_NW        = 4;    // warps a CTA
+constexpr int MMQ_ROWS      = 8 * MMQ_RT * MMQ_NW;  // rows a CTA
+
+// The Q4_0 matmuls of 9-16 columns (MTP verify steps of 3-4 users) that ggml-cuda runs on a V100
+// as quantize_mmq_q8_1 + mul_mat_q (MMQ's dp4a path, 128 x 16 tiles, stream-k over the SMs with
+// a fixup; mmq.cuh, MIT), with each output's bits (#1359). An output of ggml's is a chain: in
+// each stream-k piece (a CTA's share of the tile's K blocks) sum += vec_dot_q4_0_q8_1_impl<4> per
+// Q4_0 block in K order from 0; the piece reaching the tile's end is stored, the fixup adds the
+// earlier pieces from the last but one back to the first into a sum from 0 and adds that to it.
+// Here a thread follows those chains for MMQ_RT rows (r, r + 8) and up to 4 columns (g, g + 4,
+// ...), the pieces from the last back (no piece is kept), each piece's K iterations of 256
+// values with the CTA's 64 rows of weights (144 bytes each) and the columns' Q8_1 blocks staged
+// in shared memory, the next iteration's weights loaded ahead into registers. The same
+// impl call on the same values, so the same bits; one launch for every weight of the run, its
+// input quantized once (ggml quantizes it for each). One V100: Q, K and V of 4096 + 2048 + 2048
+// rows at 16 columns 135 -> 98 us; gate + up of 2 x 10752, 237 -> 217 us.
+template <int N>
+__global__ void __launch_bounds__(MMQ_NW * WARP_SIZE) mv_q40_mmq(const legion_q8_group p) {
+    constexpr int CPT = (N + 3) / 4;
+    constexpr int NT  = MMQ_NW * WARP_SIZE;
+    constexpr int WPT = (MMQ_ROWS * 9 + NT - 1) / NT;  // 16-byte weight words a thread stages
+    __shared__ int4  ws[MMQ_ROWS * 9];
+    __shared__ int4  yqs[8 * N * 2];   // [block][column], 32 bytes each
+    __shared__ half2 yds[8 * N];
+
+    int wi = 0;
+    while (wi + 1 < p.nw && (int) blockIdx.x >= p.start[wi + 1]) {
+        ++wi;
+    }
+
+    pdl_wait();
+
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int g    = lane % 4;
+    const int rl0  = warp * 8 * MMQ_RT + lane / 4;  // the CTA's row of i = 0; rows rl0 + 8 i
+    const int row_base = MMQ_ROWS * ((int) blockIdx.x - p.start[wi]);
+    const int bpr  = p.k / QK4_0;
+    const int it   = row_base / MMQ_TILE_ROWS;
+    const int tiles = p.rows[wi] / MMQ_TILE_ROWS;
+    const int total = tiles * bpr;
+    // ggml's stream-k grid (launch_mul_mat_q): one CTA a tile where that fills 90% of the waves.
+    const int nwaves = (tiles + p.sms - 1) / p.sms;
+    const int sk_grid = 100 * tiles / (p.sms * nwaves) >= 90 ? tiles : p.sms;
+    const int row_words = (int) (p.w_ld[wi] / 8) * 9;
+    const int4 * wbase = (const int4 *) p.w[wi] + (int64_t) row_base * row_words;
+    const int4  * yq = (const int4 *) p.xq;
+    const half2 * yd = (const half2 *) ((const char *) p.xq + LANE_DS_OFFSET);
+
+    float out[MMQ_RT][CPT];
+    float fix[MMQ_RT][CPT];
+#pragma unroll
+    for (int i = 0; i < MMQ_RT; ++i) {
+#pragma unroll
+        for (int jj = 0; jj < CPT; ++jj) {
+            out[i][jj] = 0.0f;
+            fix[i][jj] = 0.0f;
+        }
+    }
+    bool last = true;
+    for (int hi = bpr; hi > 0;) {
+        int lo = hi - 8;
+        while (lo > 0 && !mmq_cta_starts(it * bpr + lo, total, sk_grid)) {
+            lo -= 8;
+        }
+        float sum[MMQ_RT][CPT];
+#pragma unroll
+        for (int i = 0; i < MMQ_RT; ++i) {
+#pragma unroll
+            for (int jj = 0; jj < CPT; ++jj) {
+                sum[i][jj] = 0.0f;
+            }
+        }
+        int4 pre[WPT];
+#pragma unroll
+        for (int t = 0; t < WPT; ++t) {
+            const int l = threadIdx.x + t * NT;
+            if (l < MMQ_ROWS * 9) {
+                pre[t] = wbase[(int64_t) (l / 9) * row_words + lo / 8 * 9 + l % 9];
+            }
+        }
+        for (int kb = lo; kb < hi; kb += 8) {
+            __syncthreads();
+#pragma unroll
+            for (int t = 0; t < WPT; ++t) {
+                const int l = threadIdx.x + t * NT;
+                if (l < MMQ_ROWS * 9) {
+                    ws[l] = pre[t];
+                }
+            }
+            for (int l = threadIdx.x; l < N * 16; l += NT) {
+                const int c = l / 16, q = l % 16;
+                yqs[((q / 2) * N + c) * 2 + q % 2] = yq[((int64_t) c * bpr + kb) * 2 + q];
+            }
+            for (int l = threadIdx.x; l < N * 8; l += NT) {
+                const int c = l / 8, q = l % 8;
+                yds[q * N + c] = yd[(int64_t) c * bpr + kb + q];
+            }
+            if (kb + 8 < hi) {
+#pragma unroll
+                for (int t = 0; t < WPT; ++t) {
+                    const int l = threadIdx.x + t * NT;
+                    if (l < MMQ_ROWS * 9) {
+                        pre[t] = wbase[(int64_t) (l / 9) * row_words + (kb + 8) / 8 * 9 + l % 9];
+                    }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                // Block b of a row: 18 bytes at 18 b of the staged 144; an even block's ints
+                // straddle two words, an odd one's are aligned.
+                int v[MMQ_RT][VDR_Q4_0_Q8_1_MMQ];
+                float d4[MMQ_RT];
+#pragma unroll
+                for (int i = 0; i < MMQ_RT; ++i) {
+                    const int * W = (const int *) &ws[(rl0 + 8 * i) * 9] + 9 * (b / 2);
+                    unsigned short dh;
+                    if (b % 2 == 0) {
+                        dh = (unsigned short) (W[0] & 0xFFFF);
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            v[i][l] = __byte_perm(W[l], W[l + 1], 0x5432);
+                        }
+                    } else {
+                        dh = (unsigned short) ((unsigned) W[4] >> 16);
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            v[i][l] = W[5 + l];
+                        }
+                    }
+                    d4[i] = __half2float(__ushort_as_half(dh));
+                }
+#pragma unroll
+                for (int jj = 0; jj < CPT; ++jj) {
+                    const int c = g + 4 * jj;
+                    if (c < N) {
+                        const int4  a  = yqs[(b * N + c) * 2 + 0];
+                        const int4  a2 = yqs[(b * N + c) * 2 + 1];
+                        const half2 ds = yds[b * N + c];
+                        // MMQ's u[]: ints l and l + 4 of the block's values for x int l.
+                        const int u[2*VDR_Q4_0_Q8_1_MMQ] = {a.x, a2.x, a.y, a2.y, a.z, a2.z, a.w, a2.w};
+#pragma unroll
+                        for (int i = 0; i < MMQ_RT; ++i) {
+                            sum[i][jj] += vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMQ>(v[i], u, d4[i], ds);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < MMQ_RT; ++i) {
+#pragma unroll
+            for (int jj = 0; jj < CPT; ++jj) {
+                if (last) {
+                    out[i][jj] = sum[i][jj];
+                } else {
+                    // mul_mat_q_stream_k_fixup: sum = 0, the earlier pieces from the last back.
+                    fix[i][jj] += sum[i][jj];
+                }
+            }
+        }
+        if (lo > 0) {
+            last = false;
+        }
+        hi = lo;
+    }
+    float * dst = p.dst[wi];
+    const int stride_col_dst = p.rows[wi];
+#pragma unroll
+    for (int i = 0; i < MMQ_RT; ++i) {
+#pragma unroll
+        for (int jj = 0; jj < CPT; ++jj) {
+            const int c = g + 4 * jj;
+            if (c < N) {
+                // More than one piece: the fixup adds its sum to the stored last piece.
+                dst[(int64_t) c * stride_col_dst + row_base + rl0 + 8 * i] =
+                    last ? out[i][jj] : out[i][jj] + fix[i][jj];
+            }
+        }
+    }
+}
+
 }  // namespace
 
 // The meta groups' Q8_1 slots as the CUDA runtime knows them (for cudaGetSymbolAddress).
@@ -549,9 +784,9 @@ extern "C" const void * const legion_q8_group_meta_xq = reinterpret_cast<const v
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel, in
 // the order of src/model/core/q8_group.rs's `KERNELS`: the quantization, then the matvec of 1-8
 // columns (ggml's warps and rows per CTA for each), then the same with GLU, with GLU and Q8OUT,
-// with SLOTIN, the Q4_0 matvec of 1-8 columns, the same over a lane-ordered slot, and the
-// lane-ordered quantization.
-extern "C" const void * const legion_q8_group_kernels[50] = {
+// with SLOTIN, the Q4_0 matvec of 1-8 columns, the same over a lane-ordered slot, the
+// lane-ordered quantization, the Q4_0 MMQ chains of 9-16 columns and their quantization.
+extern "C" const void * const legion_q8_group_kernels[59] = {
     reinterpret_cast<const void *>(&quantize),
     reinterpret_cast<const void *>(&mv<1, 4, 1, false>),
     reinterpret_cast<const void *>(&mv<2, 4, 2, false>),
@@ -602,4 +837,13 @@ extern "C" const void * const legion_q8_group_kernels[50] = {
     reinterpret_cast<const void *>(&mv_q40_lane<7, 2, 2>),
     reinterpret_cast<const void *>(&mv_q40_lane<8, 2, 2>),
     reinterpret_cast<const void *>(&quantize_lane),
+    reinterpret_cast<const void *>(&mv_q40_mmq<9>),
+    reinterpret_cast<const void *>(&mv_q40_mmq<10>),
+    reinterpret_cast<const void *>(&mv_q40_mmq<11>),
+    reinterpret_cast<const void *>(&mv_q40_mmq<12>),
+    reinterpret_cast<const void *>(&mv_q40_mmq<13>),
+    reinterpret_cast<const void *>(&mv_q40_mmq<14>),
+    reinterpret_cast<const void *>(&mv_q40_mmq<15>),
+    reinterpret_cast<const void *>(&mv_q40_mmq<16>),
+    reinterpret_cast<const void *>(&quantize_mmq_lane),
 };

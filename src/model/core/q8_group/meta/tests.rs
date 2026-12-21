@@ -67,7 +67,10 @@ fn shapes_ggml_runs_otherwise_do_not_fit() {
     let mut m = ok;
     m.plain = false;
     assert!(!fits(&m), "a precision or hint mark");
-    assert!(!fits(&node(4096, 9, 0x1000)), "9 columns run on MMQ");
+    assert!(
+        !fits(&node(4096, 17, 0x1000)),
+        "past one MMQ tile of columns"
+    );
     assert!(!fits(&node(4095, 4, 0x1000)), "odd rows at 2+ columns");
     assert!(fits(&node(4095, 1, 0x1000)), "odd rows at one column");
     let mut m = ok;
@@ -144,4 +147,37 @@ fn plain_params_take_the_q8_input_mark() {
     p[0] = 0;
     p[1] = 1;
     assert!(!plain_params(&p), "hint");
+}
+
+#[test]
+fn mmq_columns_fit_whole_tiles() {
+    // MTP verify steps of 3-4 users: 9-16 columns, which ggml runs on MMQ.
+    for n in 9..=MAX_COLUMNS {
+        for rows in [4096, 2048, 8192, 1024, 10752] {
+            assert!(fits(&node(rows, n, 0x1000)), "{rows} rows, {n} columns");
+        }
+    }
+    assert!(!fits(&node(4160, 12, 0x1000)), "a partial MMQ tile");
+    assert!(
+        fits(&node(4160, 8, 0x1000)),
+        "the matvec takes any even rows"
+    );
+    let mut m = node(4096, 12, 0x1000);
+    m.w.1[0] = 5376 - 32 * 4;
+    m.x.1[0] = 5376 - 32 * 4;
+    m.w.2[1] = (5376 - 32 * 4) / 32 * Q4_0_BYTES;
+    assert!(!fits(&m), "a partial K iteration");
+    let mut m = node(4096, 12, 0x1000);
+    m.w.2[1] += Q4_0_BYTES;
+    assert!(!fits(&m), "rows not of whole 16-byte words");
+    let mut m = node(4096, 12, 0x1000);
+    m.x.2[1] += 4;
+    assert!(!fits(&m), "input columns not 16-byte aligned");
+}
+
+#[test]
+fn mmq_fits_shapes() {
+    assert!(mmq_fits(5376, 10752, 168 * Q4_0_BYTES, 4 * 5376));
+    assert!(!mmq_fits(5376 + 32, 10752, 169 * Q4_0_BYTES, 4 * 5408));
+    assert!(!mmq_fits(5376, 10752 + 64, 168 * Q4_0_BYTES, 4 * 5376));
 }
