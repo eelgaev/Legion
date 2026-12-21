@@ -4348,6 +4348,12 @@ fn build_expert_cache(
     }
     // GLM's parallel decode: every GPU caches its own experts of every layer, in an entry per
     // (layer, GPU) beside the owner's ([`crate::model::glm5next::par::ep_layers`]).
+    // Gateless routed experts (NemoChonk): slots with a stand-in gate. The host's share runs
+    // SwiGLU experts, so not those.
+    if !hp.arch.routed_gate() {
+        cfg.gateless = true;
+        cfg.cpu_share.share = 0.0;
+    }
     let ep_cuda = exec.model().glm_par.as_ref().map(|par| {
         let (ep, cuda) = crate::model::glm5next::par::ep_layers(&par.plan, hp.n_layer + 1);
         cfg.ep = Some(ep);

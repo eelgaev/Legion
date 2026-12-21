@@ -452,6 +452,12 @@ pub struct ResidencyConfig {
     /// `--deterministic`: with [`Self::ep_cached`], the cache's contents follow the steps alone
     /// ([`Self::settles`]).
     pub deterministic: bool,
+    /// The routed experts have no gate kind (up and down only: NemoChonk's squared-ReLU latent
+    /// experts). A layer with `ffn_up_exps` and `ffn_down_exps` but no `ffn_gate_exps` then
+    /// still gets cache slots: a stand-in of four bytes per expert takes the gate's place
+    /// ([`experts::ExpertResidency::new`]), which no graph reads. Off, such a layer stays
+    /// uncached (a model whose graphs read its plain host tensors).
+    pub gateless: bool,
 }
 
 /// The layer entries of an expert-parallel cache ([`ResidencyConfig::ep`]), by entry index
@@ -514,6 +520,7 @@ impl Default for ResidencyConfig {
             ep_predict: false,
             ep_prefetch: 0,
             deterministic: false,
+            gateless: false,
         }
     }
 }

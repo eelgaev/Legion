@@ -42,6 +42,9 @@ const REPORT_EVERY: u64 = 512;
 /// The expert tensors of a MoE layer, in the order [`TieredLayer::weight`] takes.
 pub const KINDS: [&str; 3] = ["ffn_up_exps", "ffn_gate_exps", "ffn_down_exps"];
 
+/// The name of a gateless cache's stand-in gate ([`ResidencyConfig::gateless`]).
+const GATE_STUB: &str = "ffn_gate_stub";
+
 /// `--nvfp4-fused` ([`set_nvfp4_fused`]).
 static NVFP4_FUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1253,6 +1256,9 @@ pub struct ExpertResidency {
     /// buffer in place of every expert's host bytes. Last: dropped after the tiered ranges
     /// that map its memory.
     host: Option<std::sync::Arc<super::host_tier::HostTier>>,
+    /// A gateless cache's stand-in gate ([`ResidencyConfig::gateless`]), in a host arena the
+    /// gate kinds' tiered ranges map. Last, as [`Self::host`].
+    gate_stub: Option<Context>,
 }
 
 /// The host time of one after-step by part (`expert cache after-step us`, logged at debug
@@ -1780,15 +1786,44 @@ impl ExpertResidency {
         budget: impl Fn(Option<usize>) -> u64,
         cfg: &ResidencyConfig,
     ) -> Result<Self, String> {
+        // Gateless stacks ([`ResidencyConfig::gateless`]): one F32 `[1, 1, n_expert]` stand-in
+        // in the host arena of the first such layer's up tensor takes every such layer's gate
+        // kind, so each layer keeps the three kinds the slots, copies, staging and lends are
+        // built on (four bytes per slot; no graph reads it). Kept by the residency: the tiered
+        // ranges map its arena piece ([`Self::gate_stub`]).
+        let gate_stub: Option<Context> = cfg
+            .gateless
+            .then(|| {
+                (0..n_layers).find_map(|il| {
+                    let up = find(&format!("blk.{il}.{}.weight", KINDS[0]))?;
+                    find(&format!("blk.{il}.{}.weight", KINDS[2]))?;
+                    let buft = super::buft_of(up)?;
+                    let ctx = Context::new(1, 0);
+                    ctx.new_tensor(types::F32, &[1, 1, n_expert as i64])
+                        .named(GATE_STUB);
+                    ctx.alloc_tensors(buft).ok()?;
+                    ctx.tensor(GATE_STUB)?.set_f32(&vec![0.0; n_expert]);
+                    Some(ctx)
+                })
+            })
+            .flatten();
+        let stub = gate_stub.as_ref().and_then(|c| c.tensor(GATE_STUB));
         // Which layers, on which device, with how many bytes per expert.
-        let mut found: Vec<Option<(LayerPlace, [Tensor<'w>; 3])>> = Vec::new();
+        let mut found: Vec<Option<(LayerPlace, [Tensor<'_>; 3])>> = Vec::new();
         for il in 0..n_layers {
-            let ts: Option<Vec<Tensor<'w>>> = KINDS
+            let ts: Option<Vec<Tensor<'_>>> = KINDS
                 .iter()
-                .map(|k| find(&format!("blk.{il}.{k}.weight")))
+                .enumerate()
+                .map(
+                    |(k, kind)| match (k, find(&format!("blk.{il}.{kind}.weight"))) {
+                        (1, None) => stub,
+                        (_, Some(t)) => Some(t),
+                        (_, None) => None,
+                    },
+                )
                 .collect();
             // With the bounded host tier (#37) a layer's host tensor is its RAM slots.
-            let whole = |t: &Tensor<'w>| {
+            let whole = |t: &Tensor<'_>| {
                 t.ne()[2] == n_expert as i64 || super::host_tier::HostTier::of(*t).is_some()
             };
             let entry = match (place(il), ts) {
@@ -2627,11 +2662,14 @@ impl ExpertResidency {
             ep_stage_all: cfg.ep_stage_all,
             shrunk,
             host,
+            gate_stub: None,
         };
         #[cfg(feature = "cuda")]
         if super::cpu_share::threshold(cfg.cpu_share.share) > 0 {
             me.share = share_setup(cfg, &me, &found)?;
         }
+        drop(found);
+        me.gate_stub = gate_stub;
         // The first fill: every ready slot gets its expert's bytes.
         for il in 0..n_layers {
             let Some(l) = &me.layers[il] else { continue };

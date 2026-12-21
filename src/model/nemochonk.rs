@@ -38,8 +38,11 @@
 //! grow with tokens times context, so its long contexts take smaller prompt steps
 //! ([`prompt_step_cap`]).
 //!
-//! Not yet: the MTP head (block `n_layer`), speculative verify steps, pipeline stages, the
-//! vision tower, contexts past [`MAX_CTX`].
+//! Pipeline stages hand each other the streams ([`Arch::residual_streams`]). The routed
+//! experts take the expert cache with a stand-in gate ([`Arch::routed_gate`]).
+//!
+//! Not yet: the MTP head (block `n_layer`), speculative verify steps, the vision tower,
+//! contexts past [`MAX_CTX`].
 
 pub mod check;
 mod sparse;
@@ -490,14 +493,20 @@ impl Arch for NemoChonkParams {
         capture: &[usize],
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
-        if layers != (0..m.hp.n_layer) {
-            return Err(ModelError::Unsupported(
-                "NemoChonk over pipeline stages".into(),
-            ));
-        }
         // No RoPE reads the positions; keep them in the graph so the input gets memory.
         pass.graph.borrow_mut().expand(pass.pos);
-        m.nemochonk_layers(pass, x, capture)
+        m.nemochonk_layers(pass, x, capture, layers)
+    }
+
+    /// A pipeline stage hands the next one the hyper-connection streams, `n_stream` copies
+    /// of the hidden state per token.
+    fn residual_streams(&self) -> i64 {
+        self.n_stream
+    }
+
+    /// The routed experts are up and down only (squared ReLU at the latent width).
+    fn routed_gate(&self) -> bool {
+        false
     }
 
     fn capture_normed(&self) -> bool {
@@ -535,23 +544,31 @@ impl Model {
         params(&self.hp).expect("a NemoChonk model")
     }
 
-    /// The main pass's layers over the embeddings `x`: the hyper-connection streams through
+    /// The main pass's `layers` over the embeddings `x`: the hyper-connection streams through
     /// every layer, then the head's read of them (before the final norm, which the core
     /// applies). A capture of the last layer is that read (normed by the core,
-    /// [`Arch::capture_normed`]).
+    /// [`Arch::capture_normed`]). A pipeline stage after the first starts from the streams
+    /// the one before handed over (`x`, `[n_stream · n_embd, n]`), and one before the last
+    /// hands its streams on in that layout.
     #[allow(clippy::type_complexity)]
     fn nemochonk_layers<'a>(
         &'a self,
         pass: &Pass<'a>,
         x: Tensor<'a>,
         capture: &[usize],
+        layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let ctx = pass.ctx;
         let hp = &self.hp;
         let p = self.nemochonk();
         let (e, n, hc) = (hp.n_embd, pass.n, p.n_stream);
-        // [hc, e · n]: the streams of an element side by side.
-        let mut streams = ctx.repeat_4d(ctx.reshape_2d(x, 1, e * n), [hc, e * n, 1, 1]);
+        // [hc, e · n]: the streams of an element side by side (each token's `hc · e` values
+        // in one column of the stage hand-over).
+        let mut streams = if layers.start == 0 {
+            ctx.repeat_4d(ctx.reshape_2d(x, 1, e * n), [hc, e * n, 1, 1])
+        } else {
+            ctx.reshape_2d(x, hc, e * n)
+        };
         let read = |streams: Tensor<'a>, w: Tensor<'a>| -> Tensor<'a> {
             ctx.reshape_2d(ctx.mul_mat(w, streams), e, n)
         };
@@ -562,7 +579,7 @@ impl Model {
             let out = ctx.reshape_2d(out, 1, e * n);
             ctx.add(ctx.mul_mat(mix, streams), ctx.mul_mat(w, out))
         };
-        for il in 0..hp.n_layer {
+        for il in layers.clone() {
             let w = |name: &str| self.lw(il, name);
             let cur = normed(
                 read(streams, w("hc_attn_read.weight")?),
@@ -607,6 +624,19 @@ impl Model {
                 );
             }
             pass.tap.tap("l_out", il, streams);
+        }
+        if layers.end < hp.n_layer {
+            if let Some(&il) = capture.iter().find(|&&il| layers.contains(&il)) {
+                return Err(ModelError::Unsupported(format!(
+                    "a capture of NemoChonk layer {il} (only the last)"
+                )));
+            }
+            let streams = if streams.is_contiguous() {
+                streams
+            } else {
+                ctx.cont(streams)
+            };
+            return Ok((ctx.reshape_2d(streams, hc * e, n), Vec::new()));
         }
         let out = read(streams, self.w("hc_head_read.weight")?);
         let hidden = if capture.contains(&(hp.n_layer - 1)) {
@@ -680,9 +710,14 @@ impl Model {
         tap.tap("ffn_moe_weights", il, w);
         let width = latent.ne()[0];
         let xl = ctx.reshape_3d(latent, width, 1, n);
-        let up = self.lmm_id(ctx, il, "ffn_up_exps.weight", xl, selected)?;
-        let act = self.nemochonk_act(ctx, up);
-        let down = self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?;
+        let down = match self.expert_tier(il) {
+            Some(t) => self.nemochonk_tiered(pass, il, &t, xl, selected),
+            None => {
+                let up = self.lmm_id(ctx, il, "ffn_up_exps.weight", xl, selected)?;
+                let act = self.nemochonk_act(ctx, up);
+                self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?
+            }
+        };
         let weighted = ctx.mul(down, w); // [width, used, n]
         pass.graph.borrow_mut().expand(weighted);
         let nb = weighted.nb();
@@ -708,6 +743,39 @@ impl Model {
         let shared = self.nemochonk_relu_sqr(ctx, il, "ffn_up_shexp", "ffn_down_shexp", x)?;
         let up = self.lmm(ctx, il, "ffn_latent_up.weight", sum)?;
         Ok(ctx.add(shared, up))
+    }
+
+    /// The routed experts `down(act(up · x))` (`[width, used, n]`) of `selected` over layer
+    /// `il`'s expert cache ([`crate::residency::experts`]; the gate kind is the cache's
+    /// stand-in, [`crate::residency::ResidencyConfig::gateless`]): cached experts from their
+    /// VRAM slots and the others from host memory in place, or in a step big enough to stage,
+    /// from the staged copies. The same products as the plain path's, over remapped ids.
+    fn nemochonk_tiered<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        t: &crate::residency::experts::TieredLayer<'a>,
+        x: Tensor<'a>,
+        selected: Tensor<'a>,
+    ) -> Tensor<'a> {
+        use crate::residency::experts::KINDS;
+        let (ctx, n) = (pass.ctx, pass.n);
+        let ids = t.remap(ctx, &pass.graph, selected, n);
+        let name = |k: usize| format!("blk.{il}.{}.weight", KINDS[k]);
+        let hinted = |k: usize, w: Tensor<'a>, res: Tensor<'a>| {
+            self.linear.hint(ctx, &name(k), w, res);
+            res
+        };
+        let staged = t.staged_routed(ctx, &pass.graph, x, Some(selected), n, |x, ws| {
+            let up = hinted(0, ws[0], ctx.mul_mat_id(ws[0], x, ids));
+            let act = self.nemochonk_act(ctx, up);
+            hinted(2, ws[2], ctx.mul_mat_id(ws[2], act, ids))
+        });
+        staged.unwrap_or_else(|| {
+            let up = hinted(0, t.weight(0), t.mul_mat_id(ctx, 0, x, ids));
+            let act = self.nemochonk_act(ctx, up);
+            hinted(2, t.weight(2), t.mul_mat_id(ctx, 2, act, ids))
+        })
     }
 
     /// Multi-query attention without positions (`build_mqa`): this step's K, V and indexer

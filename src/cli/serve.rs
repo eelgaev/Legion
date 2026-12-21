@@ -1304,6 +1304,8 @@ impl ModelArgs {
             ep_predict: false,
             ep_prefetch: 0,
             deterministic: false,
+            // Set at load from the architecture (`Arch::routed_gate`).
+            gateless: false,
         }
     }
 }
