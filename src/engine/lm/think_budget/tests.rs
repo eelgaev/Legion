@@ -402,49 +402,34 @@ fn muse_counts_messages_to_self_only() {
     }
 }
 
+/// A template's switch, from its probe.
+fn switch_of(tpl: &crate::chat_template::ChatTemplate) -> Switch {
+    Switch::of(Some(&crate::chat_template::caps::probe(tpl)))
+}
+
 #[test]
 fn the_effort_goes_to_the_templates_switch_or_becomes_a_budget() {
+    let tpl = |src: &str| crate::chat_template::ChatTemplate::new(src, "", "").unwrap();
     assert_eq!(
-        Switch::of("{% if enable_thinking %}<think>{% endif %}"),
+        switch_of(&tpl("{% if enable_thinking %}<think>{% endif %}")),
         Switch::Native
     );
-    assert_eq!(Switch::of("{{ reasoning_effort }}"), Switch::Effort);
-    assert_eq!(
-        Switch::of("{{ enable_thinking }}{{ reasoning_effort }}"),
-        Switch::Native
-    );
-    assert_eq!(
-        Switch::of("{{ reasoning_effort if reasoning_effort in ['low', 'high'] }}"),
-        Switch::LowHigh
-    );
-    assert_eq!(
-        Switch::of(
-            "{% if reasoning_effort not in ['low', 'high', 'max'] %}{{ raise_exception('x') }}"
-        ),
-        Switch::LowHighMax
-    );
-    assert_eq!(
-        Switch::of("{% set rs = reasoning_strength %}"),
-        Switch::Strength
-    );
-    assert_eq!(Switch::of("{{ '<think>\\n' }}"), Switch::None);
-    assert_eq!(strength("low"), Some("low"));
-    assert_eq!(strength("none"), Some("low"));
-    assert_eq!(strength("medium"), Some("high"));
-    assert_eq!(strength("high"), Some("high"));
-    assert_eq!(strength("bogus"), None);
+    assert!(matches!(
+        switch_of(&tpl("{{ enable_thinking }}{{ reasoning_effort }}")),
+        Switch::Template(_)
+    ));
+    assert!(matches!(
+        switch_of(&tpl("{% set rs = reasoning_strength %}{{ rs }}")),
+        Switch::Template(_)
+    ));
+    assert_eq!(switch_of(&tpl("{{ '<think>\\n' }}")), Switch::None);
+    assert_eq!(Switch::of(None), Switch::None);
     assert_eq!(effort_budget("none"), Some(0));
+    assert_eq!(effort_budget("off"), Some(0));
     assert_eq!(effort_budget("low"), Some(1024));
     assert_eq!(effort_budget("medium"), Some(4096));
     assert_eq!(effort_budget("high"), Some(16384));
     assert_eq!(effort_budget("max"), None);
-    assert_eq!(low_high("none"), Some("low"));
-    assert_eq!(low_high("minimal"), Some("low"));
-    assert_eq!(low_high("low"), Some("low"));
-    assert_eq!(low_high("medium"), Some("high"));
-    assert_eq!(low_high("high"), Some("high"));
-    assert_eq!(low_high("xhigh"), None);
-    assert_eq!(low_high("max"), None);
 }
 
 /// A shipped chat template fixture and its source.
@@ -470,14 +455,14 @@ fn render_kwargs(tpl: &crate::chat_template::ChatTemplate, kwargs: &Kwargs) -> S
 
 /// The prompt a chat renders to with top-level `reasoning_effort` `effort` and the client's
 /// `chat_template_kwargs` `client`, the way the server and `render` build the variables:
-/// `enable_thinking` from the effort unless the client set it, then [`effort_kwargs`].
+/// `enable_thinking` from the effort unless the client set it, then [`effort_kwargs`]. `Err`:
+/// the request's 400.
 fn render_effort(
     tpl: &crate::chat_template::ChatTemplate,
-    src: &str,
-    framed: bool,
+    switch: &Switch,
     effort: Option<&str>,
     client: &[(&str, serde_json::Value)],
-) -> String {
+) -> Result<String, String> {
     let mut kwargs: Kwargs = client
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
@@ -485,11 +470,11 @@ fn render_effort(
     if let Some(e) = effort
         && !kwargs.contains_key("enable_thinking")
     {
-        let on = !matches!(e, "none" | "minimal");
+        let on = !matches!(e, "none" | "minimal" | "off");
         kwargs.insert("enable_thinking".into(), on.into());
     }
-    effort_kwargs(&mut kwargs, effort.map(Into::into), Switch::of(src), framed);
-    render_kwargs(tpl, &kwargs)
+    effort_kwargs(&mut kwargs, effort.map(Into::into), switch)?;
+    Ok(render_kwargs(tpl, &kwargs))
 }
 
 /// The pieces of a rendered prompt (split at each `<|`) that hold `needle`, trimmed.
@@ -500,53 +485,103 @@ fn lines_with<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// #1420: Qwen4-35B-A3B's own levels reach its template; the others are refused.
 #[test]
-fn glm_takes_the_effort_as_low_or_high() {
-    let (tpl, src) = fixture("glm53", "", "<|endoftext|>");
-    assert_eq!(Switch::of(&src), Switch::LowHigh);
-    // No effort: the prompt is what the template renders without variables.
-    let max = render_kwargs(&tpl, &Kwargs::new());
-    assert_eq!(render_effort(&tpl, &src, false, None, &[]), max);
+fn qwen4_takes_its_own_levels() {
+    let (tpl, _) = fixture("qwen4", "", "<|im_end|>");
+    let switch = switch_of(&tpl);
+    assert!(matches!(switch, Switch::Template(_)));
+    let effort_line = |effort: Option<&str>| {
+        let got = render_effort(&tpl, &switch, effort, &[]).unwrap();
+        lines_with(&got, "Reasoning effort")[0].to_string()
+    };
     assert_eq!(
-        lines_with(&max, "Reasoning Effort"),
-        ["system|>Reasoning Effort: Max"]
+        effort_line(None),
+        "im_start|>system\nReasoning effort is set to high."
     );
-    for (effort, line) in [
-        ("none", "Low"),
-        ("minimal", "Low"),
-        ("low", "Low"),
-        ("medium", "High"),
-        ("high", "High"),
-    ] {
-        let got = render_effort(&tpl, &src, false, Some(effort), &[]);
+    for level in ["low", "high", "xhigh"] {
         assert_eq!(
-            lines_with(&got, "Reasoning Effort"),
-            [format!("system|>Reasoning Effort: {line}")],
-            "{effort}"
-        );
-        // Only that line differs from Max.
-        assert_eq!(
-            got.replace(&format!("Effort: {line}"), "Effort: Max"),
-            max,
-            "{effort}"
+            effort_line(Some(level)),
+            format!("im_start|>system\nReasoning effort is set to {level}."),
         );
     }
-    // xhigh and max are the template's Max; an unknown effort leaves it too.
-    for effort in ["xhigh", "max", "bogus"] {
+    // No reasoning is the template's own `off`.
+    for none in ["none", "off"] {
         assert_eq!(
-            render_effort(&tpl, &src, false, Some(effort), &[]),
-            max,
-            "{effort}"
+            effort_line(Some(none)),
+            "im_start|>system\nReasoning effort is set to off."
         );
+    }
+    // What the template raises on is the request's 400.
+    for rejected in ["minimal", "medium", "max"] {
+        let err = render_effort(&tpl, &switch, Some(rejected), &[]).unwrap_err();
+        assert!(err.contains("levels: low, high, xhigh"), "{err}");
     }
     // The client's own kwarg wins over the top-level effort.
     let got = render_effort(
         &tpl,
-        &src,
-        false,
+        &switch,
+        Some("low"),
+        &[("reasoning_effort", "xhigh".into())],
+    )
+    .unwrap();
+    assert!(got.contains("Reasoning effort is set to xhigh."));
+}
+
+/// A kwarg the template does not read leaves the top-level effort alone; one it reads wins.
+#[test]
+fn only_the_kwargs_the_template_reads_override_the_effort() {
+    let tpl = crate::chat_template::ChatTemplate::new(
+        "{% if reasoning_effort == 'medium' %}medium{% else %}other{% endif %}",
+        "",
+        "",
+    )
+    .unwrap();
+    let switch = switch_of(&tpl);
+    assert!(
+        matches!(switch, Switch::Template(_)),
+        "medium alone still counts"
+    );
+    let strength = [("reasoning_strength", "low".into())];
+    assert_eq!(
+        render_effort(&tpl, &switch, Some("medium"), &strength).unwrap(),
+        "medium"
+    );
+    let effort = [("reasoning_effort", "low".into())];
+    assert_eq!(
+        render_effort(&tpl, &switch, Some("medium"), &effort).unwrap(),
+        "other"
+    );
+}
+
+#[test]
+fn glm_takes_low_and_high_and_runs_the_rest_at_max() {
+    let (tpl, _) = fixture("glm53", "", "<|endoftext|>");
+    let switch = switch_of(&tpl);
+    let line = |effort: Option<&str>| {
+        let got = render_effort(&tpl, &switch, effort, &[]).unwrap();
+        lines_with(&got, "Reasoning Effort")[0].to_string()
+    };
+    assert_eq!(line(None), "system|>Reasoning Effort: Max");
+    assert_eq!(line(Some("low")), "system|>Reasoning Effort: Low");
+    assert_eq!(line(Some("high")), "system|>Reasoning Effort: High");
+    // Not its levels: the template's own Max, as before for xhigh and max.
+    for effort in ["medium", "xhigh", "max", "bogus"] {
+        assert_eq!(
+            line(Some(effort)),
+            "system|>Reasoning Effort: Max",
+            "{effort}"
+        );
+    }
+    // No reasoning: its lowest level.
+    assert_eq!(line(Some("none")), "system|>Reasoning Effort: Low");
+    let got = render_effort(
+        &tpl,
+        &switch,
         Some("low"),
         &[("reasoning_effort", "high".into())],
-    );
+    )
+    .unwrap();
     assert_eq!(
         lines_with(&got, "Reasoning Effort"),
         ["system|>Reasoning Effort: High"]
@@ -555,10 +590,10 @@ fn glm_takes_the_effort_as_low_or_high() {
 
 #[test]
 fn inkling_takes_the_effort_as_sent() {
-    let (tpl, src) = fixture("inkling2", "", "<|content_model_end_sampling|>");
-    assert_eq!(Switch::of(&src), Switch::Effort);
+    let (tpl, _) = fixture("inkling2", "", "<|content_model_end_sampling|>");
+    let switch = switch_of(&tpl);
     let default = render_kwargs(&tpl, &Kwargs::new());
-    assert_eq!(render_effort(&tpl, &src, true, None, &[]), default);
+    assert_eq!(render_effort(&tpl, &switch, None, &[]).unwrap(), default);
     assert!(default.contains("Thinking effort level: 0.9<|end_message|>"));
     for (effort, level) in [
         ("none", "0"),
@@ -569,11 +604,7 @@ fn inkling_takes_the_effort_as_sent() {
         ("xhigh", "0.99"),
         ("max", "0.99"),
     ] {
-        // As before: the effort as sent is the template's `reasoning_effort`.
-        let mut sent = Kwargs::new();
-        sent.insert("reasoning_effort".into(), effort.into());
-        let got = render_effort(&tpl, &src, true, Some(effort), &[]);
-        assert_eq!(got, render_kwargs(&tpl, &sent), "{effort}");
+        let got = render_effort(&tpl, &switch, Some(effort), &[]).unwrap();
         assert!(
             got.contains(&format!("Thinking effort level: {level}<|end_message|>")),
             "{effort}: {got}"
@@ -582,24 +613,12 @@ fn inkling_takes_the_effort_as_sent() {
 }
 
 #[test]
-fn templates_with_enable_thinking_get_no_effort() {
-    for (name, bos, eos) in [
-        ("qwen3", "", "<|im_end|>"),
-        (
-            "deepseek41",
-            "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
-            "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
-        ),
-    ] {
-        let (tpl, src) = fixture(name, bos, eos);
-        assert_eq!(Switch::of(&src), Switch::Native, "{name}");
-        assert_eq!(
-            render_effort(&tpl, &src, false, None, &[]),
-            render_kwargs(&tpl, &Kwargs::new()),
-            "{name}"
-        );
-        // Every effort is only `enable_thinking`, as before (DeepSeek-V4.1's own
-        // `reasoning_effort` would reject `medium`).
+fn templates_with_enable_thinking_only_get_no_effort() {
+    for (name, bos, eos) in [("qwen3", "", "<|im_end|>"), ("gemma4", "<bos>", "<eos>")] {
+        let (tpl, _) = fixture(name, bos, eos);
+        let switch = switch_of(&tpl);
+        assert_eq!(switch, Switch::Native, "{name}");
+        // Every effort is only `enable_thinking`, as before.
         for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
             let mut thinking = Kwargs::new();
             thinking.insert(
@@ -607,7 +626,7 @@ fn templates_with_enable_thinking_get_no_effort() {
                 (!matches!(effort, "none" | "minimal")).into(),
             );
             assert_eq!(
-                render_effort(&tpl, &src, false, Some(effort), &[]),
+                render_effort(&tpl, &switch, Some(effort), &[]).unwrap(),
                 render_kwargs(&tpl, &thinking),
                 "{name} {effort}"
             );
@@ -615,94 +634,185 @@ fn templates_with_enable_thinking_get_no_effort() {
     }
 }
 
+/// DeepSeek-V4.1's `reasoning_effort` (low, high, max) now reaches it, next to
+/// `enable_thinking`.
 #[test]
-fn muse_takes_the_effort_as_strength() {
-    let src = "{{ reasoning_strength }}|{{ reasoning_effort }}";
-    assert_eq!(Switch::of(src), Switch::Strength);
+fn deepseek_takes_its_own_levels() {
+    let (tpl, _) = fixture(
+        "deepseek41",
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+    );
+    let switch = switch_of(&tpl);
+    let Switch::Template(caps) = &switch else {
+        panic!("{switch:?}")
+    };
+    assert_eq!(caps.reasoning_effort_levels, ["low", "high", "max"]);
+    assert_eq!(
+        caps.reasoning_effort_rejected,
+        ["minimal", "medium", "xhigh"]
+    );
+    for level in ["low", "high", "max"] {
+        let mut sent = Kwargs::new();
+        sent.insert("enable_thinking".into(), true.into());
+        sent.insert("reasoning_effort".into(), level.into());
+        assert_eq!(
+            render_effort(&tpl, &switch, Some(level), &[]).unwrap(),
+            render_kwargs(&tpl, &sent),
+            "{level}"
+        );
+    }
+    assert!(render_effort(&tpl, &switch, Some("medium"), &[]).is_err());
+    assert!(render_effort(&tpl, &switch, Some("none"), &[]).is_ok());
+}
+
+#[test]
+fn muse_takes_the_effort_as_its_strength() {
+    let tpl = crate::chat_template::ChatTemplate::new(
+        "{{ reasoning_strength }}|{{ reasoning_effort }}",
+        "",
+        "",
+    )
+    .unwrap();
+    let switch = switch_of(&tpl);
     let mut kwargs = Kwargs::new();
-    effort_kwargs(&mut kwargs, Some("medium".into()), Switch::of(src), true);
-    assert_eq!(kwargs["reasoning_strength"], "high");
+    effort_kwargs(&mut kwargs, Some("medium".into()), &switch).unwrap();
+    assert_eq!(kwargs["reasoning_strength"], "medium");
     assert_eq!(kwargs["reasoning_effort"], "medium");
     let mut kwargs = Kwargs::new();
     kwargs.insert("reasoning_strength".into(), "low".into());
-    effort_kwargs(&mut kwargs, Some("high".into()), Switch::of(src), true);
+    effort_kwargs(&mut kwargs, Some("high".into()), &switch).unwrap();
     assert_eq!(kwargs["reasoning_strength"], "low");
     let mut kwargs = Kwargs::new();
-    effort_kwargs(&mut kwargs, None, Switch::of(src), true);
+    effort_kwargs(&mut kwargs, None, &switch).unwrap();
     assert!(kwargs.is_empty());
 }
 
-/// NemoChonk's levels: every OpenAI effort lands on one its template takes.
 #[test]
-fn low_high_max_levels() {
-    assert_eq!(low_high_max("none"), Some("low"));
-    assert_eq!(low_high_max("low"), Some("low"));
-    assert_eq!(low_high_max("medium"), Some("high"));
-    assert_eq!(low_high_max("high"), Some("high"));
-    assert_eq!(low_high_max("xhigh"), Some("max"));
-    assert_eq!(low_high_max("max"), Some("max"));
-    assert_eq!(low_high_max("ultra"), None);
-}
-
-#[test]
-fn muse15_takes_the_effort_in_four_levels() {
-    let (tpl, src) = fixture("muse15", "<|begin_of_text|>", "<|eot|>");
-    assert_eq!(Switch::of(&src), Switch::FourLevels);
+fn muse15_takes_its_four_levels() {
+    let (tpl, _) = fixture("muse15", "<|begin_of_text|>", "<|eot|>");
+    let switch = switch_of(&tpl);
     // A fixed date: the template prints `strftime_now` otherwise, which can change between
     // renders at midnight.
     let date = ("current_date", serde_json::Value::from("2026-01-01"));
-    // No effort: the template's default, xhigh (512).
-    let mut dated = Kwargs::new();
-    dated.insert(date.0.into(), date.1.clone());
-    let xhigh = render_kwargs(&tpl, &dated);
-    assert!(xhigh.contains("Current date: 2026-01-01."));
-    assert_eq!(
-        render_effort(&tpl, &src, true, None, &[date.clone()]),
-        xhigh
-    );
+    let xhigh = render_effort(&tpl, &switch, None, std::slice::from_ref(&date)).unwrap();
     assert!(xhigh.contains("Reasoning strength: 512."));
     for (effort, n) in [
         ("none", 8),
-        ("minimal", 8),
         ("low", 8),
         ("medium", 32),
         ("high", 256),
         ("xhigh", 512),
-        ("max", 512),
     ] {
-        // Framed (the Muse chat format) or not, never a level the template raises on.
-        for framed in [true, false] {
-            let got = render_effort(&tpl, &src, framed, Some(effort), &[date.clone()]);
-            assert!(
-                got.contains(&format!("Reasoning strength: {n}.")),
-                "{effort} {framed}"
-            );
-            assert_eq!(
-                got.replace(
-                    &format!("Reasoning strength: {n}."),
-                    "Reasoning strength: 512."
-                ),
-                xhigh,
-                "{effort} {framed}"
-            );
-        }
+        let got = render_effort(&tpl, &switch, Some(effort), std::slice::from_ref(&date)).unwrap();
+        assert!(
+            got.contains(&format!("Reasoning strength: {n}.")),
+            "{effort}"
+        );
+        assert_eq!(
+            got.replace(
+                &format!("Reasoning strength: {n}."),
+                "Reasoning strength: 512."
+            ),
+            xhigh,
+            "{effort}"
+        );
     }
-    // An unknown effort leaves the default instead of failing the render.
-    assert_eq!(
-        render_effort(&tpl, &src, true, Some("bogus"), &[date.clone()]),
-        xhigh
-    );
-    // The client's own kwarg wins over the top-level effort.
+    for rejected in ["minimal", "max"] {
+        assert!(render_effort(&tpl, &switch, Some(rejected), std::slice::from_ref(&date)).is_err());
+    }
     let got = render_effort(
         &tpl,
-        &src,
-        true,
+        &switch,
         Some("low"),
         &[date, ("reasoning_effort", "high".into())],
-    );
+    )
+    .unwrap();
     assert!(got.contains("Reasoning strength: 256."));
-    assert_eq!(four_levels("medium"), Some("medium"));
-    assert_eq!(four_levels("bogus"), None);
+}
+
+/// `/v1/models`' `capabilities` for each switch: a template's own levels, `enable_thinking`
+/// only, the budget table, and no reasoning.
+#[test]
+fn capabilities_follow_the_switch() {
+    let caps = |switch: &Switch, probe: Option<&Caps>, marks: bool| {
+        crate::api::openai::capabilities(false, &reasoning(switch, probe, marks))
+    };
+    let (qwen4, _) = fixture("qwen4", "", "<|im_end|>");
+    let probe = crate::chat_template::caps::probe(&qwen4);
+    let switch = Switch::of(Some(&probe));
+    assert_eq!(
+        caps(&switch, Some(&probe), true)["effort"],
+        serde_json::json!({
+            "supported": true,
+            "low": {"supported": true},
+            "medium": {"supported": false},
+            "high": {"supported": true},
+            "xhigh": {"supported": true},
+            "max": {"supported": false},
+            "off": {"supported": true},
+            "default": "high"
+        })
+    );
+    let (inkling, _) = fixture("inkling2", "", "<|content_model_end_sampling|>");
+    let probe = crate::chat_template::caps::probe(&inkling);
+    let switch = Switch::of(Some(&probe));
+    let effort = &caps(&switch, Some(&probe), true)["effort"];
+    assert_eq!(
+        effort["xhigh"],
+        serde_json::json!({"supported": true, "maps_to": "max"})
+    );
+    assert_eq!(effort["none"], serde_json::json!({"supported": true}));
+    assert_eq!(effort["off"], serde_json::json!({"supported": true}));
+    assert_eq!(effort["default"], "high");
+
+    let (gemma, _) = fixture("gemma4", "<bos>", "<eos>");
+    let probe = crate::chat_template::caps::probe(&gemma);
+    let switch = Switch::of(Some(&probe));
+    let v = caps(&switch, Some(&probe), true);
+    assert_eq!(v["thinking"]["supported"], true);
+    assert_eq!(
+        v["effort"],
+        serde_json::json!({
+            "supported": false,
+            "low": {"supported": false},
+            "medium": {"supported": false},
+            "high": {"supported": false},
+            "xhigh": {"supported": false},
+            "max": {"supported": false},
+            "off": {"supported": true},
+            "default": "off"
+        })
+    );
+
+    let v = caps(&Switch::None, None, true);
+    assert_eq!(v["thinking"]["types"]["enabled"]["supported"], true);
+    assert_eq!(
+        v["effort"]["xhigh"],
+        serde_json::json!({"supported": true, "maps_to": "max"})
+    );
+    assert_eq!(v["effort"]["default"], "max");
+
+    let v = caps(&Switch::None, None, false);
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "image_input": {"supported": false},
+            "thinking": {
+                "supported": false,
+                "types": {"enabled": {"supported": false}, "adaptive": {"supported": false}}
+            },
+            "effort": {
+                "supported": false,
+                "low": {"supported": false},
+                "medium": {"supported": false},
+                "high": {"supported": false},
+                "xhigh": {"supported": false},
+                "max": {"supported": false},
+                "off": {"supported": false}
+            }
+        })
+    );
 }
 
 #[test]

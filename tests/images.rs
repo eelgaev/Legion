@@ -355,7 +355,10 @@ async fn models_advertise_vision_capability() {
     let (status, v) = get("/v1/models").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["data"][0]["id"], "mock");
-    assert_eq!(v["data"][0]["capabilities"], json!(["vision"]));
+    assert_eq!(
+        v["data"][0]["capabilities"]["image_input"],
+        json!({"supported": true})
+    );
 
     let (status, v) = json_of_send(
         &app_no_vision(),
@@ -363,5 +366,8 @@ async fn models_advertise_vision_capability() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["data"][0]["capabilities"], json!([]));
+    assert_eq!(
+        v["data"][0]["capabilities"]["image_input"],
+        json!({"supported": false})
+    );
 }

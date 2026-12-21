@@ -926,6 +926,82 @@ pub(crate) fn named_head_problem<'a>(
 /// target's tokens. Under tensor parallelism over machines too: each rank then holds its rows of
 /// the NVFP4 experts (~3.4 GiB less per rank on two Sparks than its rows in BF16).
 /// `LEGION_DEBUG_NODE_MTP_BF16=1` keeps them BF16, for A/B.
+/// The chat template a model renders with: `--chat-template-file` (`file`) before the
+/// checkpoint's own `tokenizer.chat_template`.
+fn template_source(
+    gguf: &GgufFile,
+    file: Option<&std::path::Path>,
+) -> Result<Option<String>, LoadError> {
+    match file {
+        Some(path) => std::fs::read_to_string(path).map(Some).map_err(|e| {
+            LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
+        }),
+        None => Ok(gguf.get_str("tokenizer.chat_template")),
+    }
+}
+
+/// `src` compiled with the model's BOS and EOS texts.
+fn compile_template(src: &str, tokenizer: &Tokenizer) -> Result<ChatTemplate, LoadError> {
+    let text = |id: Option<u32>| {
+        id.and_then(|i| tokenizer.token_text(i))
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(ChatTemplate::new(
+        src,
+        &text(tokenizer.bos_id()),
+        &text(tokenizer.eos_id()),
+    )?)
+}
+
+/// The template's probe ([`crate::chat_template::caps`]), the effort switch it gives and what
+/// `/v1/models` says about the model's reasoning.
+fn probe_template(
+    template: Option<&ChatTemplate>,
+    chat_format: &ChatFormat,
+) -> (
+    Option<crate::chat_template::caps::Caps>,
+    think_budget::Switch,
+    crate::engine::model_meta::Reasoning,
+) {
+    let caps = template.map(crate::chat_template::caps::probe);
+    let switch = think_budget::Switch::of(caps.as_ref());
+    let reasoning =
+        think_budget::reasoning(&switch, caps.as_ref(), chat_format.think_marks().is_some());
+    (caps, switch, reasoning)
+}
+
+/// What `legion template-caps` prints for a checkpoint.
+pub struct TemplateReport {
+    /// The template the server renders with.
+    pub source: Option<String>,
+    pub caps: Option<crate::chat_template::caps::Caps>,
+    pub reasoning: crate::engine::model_meta::Reasoning,
+}
+
+/// A checkpoint's chat template capabilities and reasoning, as the server would publish them
+/// (`legion template-caps`): the checkpoint's headers only (no tensor data), no GPU. `file` is a
+/// `--chat-template-file`.
+pub fn template_report(
+    model: &std::path::Path,
+    file: Option<&std::path::Path>,
+) -> Result<TemplateReport, LoadError> {
+    let gguf = GgufFile::open(model)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+    let source = template_source(&gguf, file)?;
+    let template = source
+        .as_deref()
+        .map(|src| compile_template(src, &tokenizer))
+        .transpose()?;
+    let (caps, _, reasoning) = probe_template(template.as_ref(), &chat_format);
+    Ok(TemplateReport {
+        source,
+        caps,
+        reasoning,
+    })
+}
+
 fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
     let bf16 = std::env::var_os("LEGION_DEBUG_NODE_MTP_BF16").is_some_and(|v| v == "1");
     let split = cfg.node.is_some() || cfg.tp_net.is_some();
@@ -5503,33 +5579,18 @@ impl LmEngine {
                 &gguf,
                 &cfg.model_path,
             ));
-        // `--chat-template-file` before the model's own.
-        let template_src = match &cfg.chat_template_file {
-            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
-                LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
-            })?),
-            None => gguf.get_str("tokenizer.chat_template"),
-        };
+        let template_src = template_source(&gguf, cfg.chat_template_file.as_deref())?;
         model_meta.n_vocab = Some(tokenizer.vocab_size() as u64).filter(|&n| n > 0);
         model_meta.chat_template = template_src.clone();
-        let effort_switch = template_src
-            .as_deref()
-            .map_or(think_budget::Switch::None, think_budget::Switch::of);
-        let template = match template_src {
-            Some(src) => {
-                let text = |id: Option<u32>| {
-                    id.and_then(|i| tokenizer.token_text(i))
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                Some(ChatTemplate::new(
-                    &src,
-                    &text(tokenizer.bos_id()),
-                    &text(tokenizer.eos_id()),
-                )?)
-            }
-            None => None,
-        };
+        let template = template_src
+            .map(|src| compile_template(&src, &tokenizer))
+            .transpose()?;
+        // What the template can do, probed once (#1421): `/props`, `/v1/models` and the
+        // request's `reasoning_effort` read it.
+        let (template_caps, effort_switch, reasoning) =
+            probe_template(template.as_ref(), &chat_format);
+        model_meta.template_caps = template_caps;
+        model_meta.reasoning = reasoning;
         let id = model_id(&cfg, &gguf);
         // Bigger prompt steps on the default steps' grid where they keep those steps' bits
         // (#1375): `--max-batch-tokens`, `--prefill-chunk` or `--prompt-step-grid` keep theirs.
@@ -8686,17 +8747,13 @@ impl LmEngine {
                 if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
                     kwargs.insert("enable_thinking".into(), Value::Bool(on));
                 }
-                // The effort as the template's own switch takes it, if not `enable_thinking`
-                // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
+                // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
+                // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(
-                    &mut kwargs,
-                    effort,
-                    self.effort_switch,
-                    self.chat_format.framed(),
-                );
+                think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
+                    .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
                 // which keeps the conversation's earlier prefix (and its cache) unchanged.

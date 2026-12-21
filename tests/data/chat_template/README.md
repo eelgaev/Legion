@@ -20,6 +20,7 @@ Templates (`templates/`):
 | `inkling2.jinja` | `chat_template.jinja` of `thinkingmachines/Inkling-2-Mini` (Apache-2.0) |
 | `glm53.jinja` | `tokenizer.chat_template` read from the metadata of a GLM-5.3-Flash GGUF (Maya-S v2 IQ2_XXS); used by the `reasoning_effort` unit tests, not in `cases.json` |
 | `muse15.jinja` | `tokenizer.chat_template` read from the metadata of unsloth's Muse-Glimmer-1.5-30B UD-Q4_K_XL GGUF (Apache-2.0; the same text as its DFlash drafter's); used by the `reasoning_effort` unit tests, not in `cases.json` |
+| `qwen4.jinja` | `tokenizer-compat/chat_template.jinja` of `RadixArk/Qwen4-35B-A3B-NVFP4` (Apache-2.0; the same text as its root `chat_template.jinja`); used by the template capability tests, not in `cases.json` |
 
 Only template text is committed, never model files. `bos_token` / `eos_token` per template are listed in
 `generate.py` and mirrored in the test.
@@ -27,3 +28,7 @@ Only template text is committed, never model files. `bos_token` / `eos_token` pe
 Tool schemas and tool-call arguments are parsed into `serde_json` maps with `preserve_order`, so the
 cases keep the client's key order inside `parameters` and `arguments`, exactly as HF sees them
 (`tools_unsorted_keys` and `tool_call_unsorted_keys` use non-alphabetical keys on purpose).
+
+`llama_cpp_caps.json` holds llama.cpp's own `chat_template_caps` for every template here (its
+`common/jinja` `caps_get`, ggml-org/llama.cpp commit 30b3543, run on each file); the template
+capability probe (`src/chat_template/caps.rs`) is tested against it.

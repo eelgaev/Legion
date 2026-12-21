@@ -45,6 +45,8 @@ fn reads_every_field_from_a_gguf() {
             ftype: Some(15),
             file_name: Some("Tiny-Q4_K_M.gguf".into()),
             chat_template: None,
+            template_caps: None,
+            reasoning: Default::default(),
         }
     );
 }
