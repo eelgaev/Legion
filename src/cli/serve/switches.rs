@@ -1172,6 +1172,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// as MMQ on that GPU (`legion mmq-ids-bench` checks them). Off by default.
     #[arg(long, help_heading = HEADING)]
     expert_mmq: bool,
+    /// MXFP4, Q8_0 and Q4_K expert matmuls of a few tokens (multi-sequence decode: 4-24 on a GB10
+    /// for MXFP4, 2-24 for the others; 9-24 on other sm_80+ GPUs; no effect on a V100): run them
+    /// on Legion's port of llama.cpp's few-row MMQ (int8 tensor cores, activations at 8 bits)
+    /// instead of ggml's MMVQ / MMQ. Other bits than ggml's (on Blackwell ggml's MMQ takes the
+    /// MXFP4 activations at 4 bits), so off by default (`legion mmq-few-bench` checks it).
+    #[arg(long, help_heading = HEADING)]
+    expert_mmq_few: bool,
     /// The default since #1369; accepted for older command lines (see --no-expert-grouped).
     #[arg(long, hide = true, conflicts_with = "no_expert_grouped")]
     expert_grouped: bool,
@@ -2120,6 +2127,7 @@ impl SwitchArgs {
             hc_xn16: self.hc_xn_f32.then_some(false),
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
+            mmq_few: self.expert_mmq_few.then_some(true),
             mmid_group: if self.no_expert_grouped {
                 Some(false)
             } else {

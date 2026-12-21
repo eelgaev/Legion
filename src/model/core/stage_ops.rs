@@ -106,6 +106,9 @@ pub(crate) const PURE: &[&str] = &[
     // buffer kept per stream (allocated at the first launch), two kernels on the compute
     // stream, picked by the shapes.
     "mmq_ids",
+    // MXFP4 / Q8_0 / Q4_K expert matmuls of a few tokens on llama.cpp's few-row MMQ (#1414): the
+    // same shape of scratch and launches as mmq_ids.
+    "mmq_few",
     // The BF16 decode matmuls and the NVFP4 matmuls (dense, expert, SwiGLU): kernels picked by
     // the shapes and by settings fixed at startup, an expert op's plan kept in its own node
     // (#836). Left out, each one cut a decode step's capture in two (~2 us a cut on a GB10).
