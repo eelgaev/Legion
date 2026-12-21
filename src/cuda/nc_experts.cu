@@ -134,8 +134,6 @@ __global__ void __launch_bounds__(NC_THREADS) nc_up_kernel(const legion_nc_up p)
     extern __shared__ int4 nc_smem[];
     const int nb = p.k / QK8_1;
     block_q8_1 * xq = reinterpret_cast<block_q8_1 *>(nc_smem);
-    const int xq_bytes = (nb * (int) sizeof(block_q8_1) + 15) / 16 * 16;
-    uint8_t * tile = reinterpret_cast<uint8_t *>(nc_smem) + xq_bytes;
     __shared__ float act[NC_UP_ROWS];
 
     const int pair = blockIdx.y;
@@ -144,18 +142,15 @@ __global__ void __launch_bounds__(NC_THREADS) nc_up_kernel(const legion_nc_up p)
     const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
     const uint8_t * src = p.w + (long long) id * p.nb2 + (long long) blockIdx.x * NC_UP_ROWS * p.nb1;
     const float * x = p.x + (long long) t * p.x_ld;
-    // x quantized while the tile's loads are in flight.
-    nc_load_tile<8>(reinterpret_cast<int4 *>(tile), reinterpret_cast<const int4 *>(src), NC_UP_ROWS * (int) p.nb1, [&] {
-        for (int b = warp; b < nb; b += NC_THREADS / WARP_SIZE) {
-            nc_quantize(x[b * QK8_1 + lane], &xq[b], lane);
-        }
-    });
+    for (int b = warp; b < nb; b += NC_THREADS / WARP_SIZE) {
+        nc_quantize(x[b * QK8_1 + lane], &xq[b], lane);
+    }
     __syncthreads();
     constexpr int per_warp = NC_UP_ROWS / (NC_THREADS / WARP_SIZE);
 #pragma unroll
     for (int i = 0; i < per_warp; ++i) {
         const int r = warp * per_warp + i;
-        float v = nc_row_dot<MODE>(tile + r * p.nb1, xq, nb, lane);
+        float v = nc_row_dot<MODE>(src + r * p.nb1, xq, nb, lane);
         if (p.cap > 0.0f) {
             v = tanhf(p.scale * v) * p.cap;
         }
@@ -174,21 +169,17 @@ __global__ void __launch_bounds__(NC_THREADS) nc_up_kernel(const legion_nc_up p)
 // grid (rows / NC_DOWN_ROWS, used * n), NC_THREADS threads; shared: the tile.
 template <int MODE>
 __global__ void __launch_bounds__(NC_THREADS) nc_down_kernel(const legion_nc_down p) {
-    extern __shared__ int4 nc_smem[];
-    uint8_t * tile = reinterpret_cast<uint8_t *>(nc_smem);
     const int pair = blockIdx.y;
     const int id = p.ids[pair];
     const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
     const uint8_t * src = p.w + (long long) id * p.nb2 + (long long) blockIdx.x * NC_DOWN_ROWS * p.nb1;
-    nc_load_tile<9>(reinterpret_cast<int4 *>(tile), reinterpret_cast<const int4 *>(src), NC_DOWN_ROWS * (int) p.nb1, [] {});
-    __syncthreads();
     const int nb = p.k / QK8_1;
     const block_q8_1 * y = p.actq + (long long) pair * nb;
     constexpr int per_warp = NC_DOWN_ROWS / (NC_THREADS / WARP_SIZE);
 #pragma unroll
     for (int i = 0; i < per_warp; ++i) {
         const int r = warp * per_warp + i;
-        const float v = nc_row_dot<MODE>(tile + r * p.nb1, y, nb, lane);
+        const float v = nc_row_dot<MODE>(src + r * p.nb1, y, nb, lane);
         const int row = blockIdx.x * NC_DOWN_ROWS + r;
         if (lane == 0) {
             p.dst[(long long) pair * p.rows + row] = v;

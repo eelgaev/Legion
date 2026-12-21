@@ -390,7 +390,7 @@ unsafe fn cuda_up(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Str
             scale: f32::from_bits(params[1] as u32),
             cap: f32::from_bits(params[0] as u32),
         };
-        let shared = up_shared(k, w.nb[1] as i64);
+        let shared = up_shared(k, 0);
         let func = if n == 1 {
             legion_nc_up_one
         } else {
@@ -435,7 +435,7 @@ unsafe fn cuda_down(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
             DOWN.name,
             func,
             (rows / DOWN_ROWS, used * n),
-            DOWN_ROWS * w.nb[1] as i64,
+            0,
             (&raw mut p).cast(),
             stream,
         )
