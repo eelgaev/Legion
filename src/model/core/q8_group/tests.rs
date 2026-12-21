@@ -341,6 +341,11 @@ fn default_mode_runs_every_part_on_qwen4exp_only() {
     // elsewhere.
     assert_eq!(on(Mode::Default, NO_MASK, "qwen4exp"), [true; 7]);
     assert_eq!(on(Mode::Default, NO_MASK, "gemma4"), [false; 7]);
+    // NemoChonk: the multi-weight groups only (a DeltaProduct layer's projections).
+    assert_eq!(
+        on(Mode::Default, NO_MASK, "nemochonk"),
+        [false, false, true, false, false, false, false]
+    );
     // --q8-group: all parts everywhere; --no-q8-group: none.
     assert_eq!(on(Mode::All, NO_MASK, "gemma4"), [true; 7]);
     assert_eq!(on(Mode::Off, NO_MASK, "qwen4exp"), [false; 7]);

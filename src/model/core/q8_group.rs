@@ -169,6 +169,11 @@ pub const PART_Q40: u8 = 128;
 /// probabilities were checked with them).
 pub const GEMMA4_PARTS: u8 = PART_Q40;
 
+/// The parts [`Mode::Default`] runs on NemoChonk (`nemochonk`, #1414; its greedy text was
+/// checked with them): a DeltaProduct layer's q, k, v and gate, and its alpha and beta, as two
+/// ops over one quantization of the layer's input.
+pub const NEMOCHONK_PARTS: u8 = PART_ATTN;
+
 /// Slots of [`swiglu_down`]'s Q8_1 blocks on each GPU (`src/cuda/q8_group.cu`'s device
 /// globals): one per layer (its index modulo this), so that two layers' pairs never share one.
 pub const SLOTS: usize = 64;
@@ -224,6 +229,7 @@ pub fn part_in(mode: Mode, mask: u8, arch: &str, bit: u8) -> bool {
         Mode::All => u8::MAX,
         Mode::Default if arch == "qwen4exp" => DEFAULT_PARTS,
         Mode::Default if arch == "gemma4" => GEMMA4_PARTS,
+        Mode::Default if arch == "nemochonk" => NEMOCHONK_PARTS,
         Mode::Default => 0,
     };
     let parts = if mask == NO_MASK { parts } else { parts & mask };

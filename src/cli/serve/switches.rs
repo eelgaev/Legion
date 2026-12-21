@@ -1609,11 +1609,21 @@ pub(in crate::cli) struct SwitchArgs {
     /// tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     ds41_expert_mv: bool,
-    /// NemoChonk, CUDA on a V100: the hyper-connection stream updates and reads of steps of up
-    /// to 16 tokens in one Legion op per update instead of ggml's matmuls and norms (~1-2% at one
-    /// user). Changes greedy output vs the default after a few hundred tokens. Off by default.
+    /// NemoChonk, CUDA on a V100: keep ggml's matmuls and norms for the hyper-connection stream
+    /// updates and reads of steps of up to 16 tokens instead of one Legion op per update (the
+    /// same bits; for comparisons).
     #[arg(long, help_heading = HEADING)]
-    nc_hc: bool,
+    no_nc_hc: bool,
+    /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's nodes for the squared ReLUs, the
+    /// DeltaProduct decay, conv, delta-rule inputs and output norm instead of one Legion op each
+    /// (the same bits; for comparisons).
+    #[arg(long, help_heading = HEADING)]
+    no_nc_ops: bool,
+    /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's eight nodes for the MoE router
+    /// after its logits (sigmoid, bias, top-k, weights) instead of one Legion op (~2% at one
+    /// user; the same bits; for comparisons).
+    #[arg(long, help_heading = HEADING)]
+    no_nc_router: bool,
     /// GLM-5.3-Flash, CUDA, --experts cache: the most tokens of a speculative verify step (e.g.
     /// --spec mtp --spec-fixed at k = 2 over 4 sequences: 12 rows) whose routed experts run
     /// through Legion's expert matvec (default 64, all it computes exactly; never below
@@ -2215,7 +2225,9 @@ impl SwitchArgs {
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
             ds41_expert_mv: self.ds41_expert_mv.then_some(true),
-            nc_hc: self.nc_hc.then_some(true),
+            nc_hc: self.no_nc_hc.then_some(false),
+            nc_ops: self.no_nc_ops.then_some(false),
+            nc_router: self.no_nc_router.then_some(false),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {

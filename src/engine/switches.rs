@@ -595,8 +595,14 @@ pub struct Switches {
     /// ([`crate::model::deepseek41::set_expert_mv`]).
     pub ds41_expert_mv: Option<bool>,
     /// NemoChonk: the hyper-connection op for small steps ([`crate::model::nemochonk::set_hc`];
-    /// off by default).
+    /// on by default).
     pub nc_hc: Option<bool>,
+    /// NemoChonk: the small-step squared ReLU, decay, conv, delta-rule input and output norm
+    /// ops ([`crate::model::nemochonk::set_ops`]; on by default).
+    pub nc_ops: Option<bool>,
+    /// NemoChonk: the small-step router op ([`crate::model::nemochonk::set_router`]; on by
+    /// default).
+    pub nc_router: Option<bool>,
     /// GLM-5.3-Flash: the most tokens of a verify step over tiered experts the expert matvec
     /// takes ([`crate::model::glm5next::set_verify_mv_tokens`]).
     pub glm_verify_mv_tokens: Option<usize>,
@@ -1057,6 +1063,8 @@ impl Switches {
         set(self.glm_expert_mv, glm5next::set_expert_mv_device);
         set(self.ds41_expert_mv, crate::model::deepseek41::set_expert_mv);
         set(self.nc_hc, crate::model::nemochonk::set_hc);
+        set(self.nc_ops, crate::model::nemochonk::set_ops);
+        set(self.nc_router, crate::model::nemochonk::set_router);
         if let Some(n) = self.glm_verify_mv_tokens {
             glm5next::set_verify_mv_tokens(n);
         }
