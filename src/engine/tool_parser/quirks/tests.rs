@@ -90,21 +90,107 @@ const B_TAIL: &str =
 #[test]
 fn fara_identity_enables_the_quirks_and_qwen_does_not() {
     // Fara1.5-4B-Q4_K_M.gguf: general.name "Fara1.5 4B", general.basename "Fara1.5".
-    let fara = ToolQuirks::for_model([
+    let fara = ToolQuirks::for_model(
         Some("Fara1.5 4B"),
         Some("Fara1.5"),
         Some("Fara1.5-4B-Q4_K_M.gguf"),
-    ]);
+    );
     assert!(fara.lenient);
-    assert!(ToolQuirks::for_model([None, None, Some("fara1.5-4b")]).lenient);
-    let qwen = ToolQuirks::for_model([
+    assert!(ToolQuirks::for_model(None, None, Some("fara1.5-4b")).lenient);
+    assert!(ToolQuirks::for_model(Some(" "), None, Some("Fara1.5-4B.gguf")).lenient);
+    assert!(ToolQuirks::for_model(None, Some("Fara1.5"), Some("model.gguf")).lenient);
+    let qwen = ToolQuirks::for_model(
         Some("Qwen3.5 4B"),
         Some("Qwen3.5"),
         Some("Qwen3.5-4B-Q8_0.gguf"),
-    ]);
+    );
     assert_eq!(qwen, ToolQuirks::default());
-    assert!(!ToolQuirks::for_model([None, None, None]).lenient);
-    assert!(!ToolQuirks::for_model([Some("Far"), Some("ultrafara")]).lenient);
+    assert!(!ToolQuirks::for_model(None, None, None).lenient);
+    assert!(!ToolQuirks::for_model(Some("Far"), Some("ultrafara"), None).lenient);
+}
+
+/// The file name counts only when the metadata names no model: a Qwen3.5 GGUF renamed
+/// `Fara-test.gguf` keeps main's parser.
+#[test]
+fn file_name_only_without_a_metadata_name() {
+    let renamed = ToolQuirks::for_model(Some("Qwen3.5 4B"), None, Some("Fara-test.gguf"));
+    assert_eq!(renamed, ToolQuirks::default());
+    let renamed = ToolQuirks::for_model(None, Some("Qwen3.5"), Some("Fara-test.gguf"));
+    assert_eq!(renamed, ToolQuirks::default());
+}
+
+/// Tags inside an argument's text (a `<parameter=...>` value or a JSON string) are the
+/// argument's, not markup: the call keeps them, whole or broken (no `</tool_call>`, bare).
+#[test]
+fn tags_inside_values_stay_in_the_arguments() {
+    let xml = "<tool_call>\n<function=remember>\n<parameter=text>\nUse <tool_call> here\n</parameter>\n</function>\n</tool_call>";
+    let expected = [call("remember", r#"{"text":"Use <tool_call> here"}"#)];
+    check(lenient, xml, &expected, true);
+    check(plain, xml, &expected, true);
+
+    let json =
+        "<tool_call>\n<function=remember>\n{\"text\": \"Use <tool_call> here\"}\n</tool_call>";
+    check(lenient, json, &expected, true);
+    check(plain, json, &[text(json)], false);
+
+    // No `</tool_call>`: the reply ends inside the block.
+    let open_xml = "<tool_call>\n<function=remember>\n<parameter=text>\nUse <tool_call> here\n</parameter>\n</function>";
+    check(lenient, open_xml, &expected, true);
+    check(plain, open_xml, &[text(open_xml)], false);
+    let open_json = "<tool_call>\n<function=remember>\n{\"text\": \"Use <tool_call> here\"}}";
+    check(lenient, open_json, &expected, true);
+    check(plain, open_json, &[text(open_json)], false);
+
+    // Bare calls: a `</function>` in a value does not end the call.
+    let bare_xml = "<function=remember>\n<parameter=text>\nclose with </function> then <tool_call>\n</parameter>\n</function>\nDone.";
+    let bare_expected = [
+        call(
+            "remember",
+            r#"{"text":"close with </function> then <tool_call>"}"#,
+        ),
+        text("Done."),
+    ];
+    check(lenient, bare_xml, &bare_expected, true);
+    check(plain, bare_xml, &[text(bare_xml)], false);
+    let bare_json = "<function=remember>\n{\"text\": \"a </function> b \\\" <tool_call> c\"}\n</function>\nDone.";
+    check(
+        lenient,
+        bare_json,
+        &[
+            call("remember", r#"{"text":"a </function> b \" <tool_call> c"}"#),
+            text("Done."),
+        ],
+        true,
+    );
+    check(plain, bare_json, &[text(bare_json)], false);
+    // Bare and left open at the reply's end.
+    let bare_open = "<function=remember>\n<parameter=text>\nx </function> y\n</parameter>";
+    check(
+        lenient,
+        bare_open,
+        &[call("remember", r#"{"text":"x </function> y"}"#)],
+        true,
+    );
+    check(plain, bare_open, &[text(bare_open)], false);
+}
+
+/// A bare call whose value never closes: its first `</function>` ends it after all (it does
+/// not read as a call, so it is dropped) and the text after it is the reply's.
+#[test]
+fn unclosed_value_in_a_bare_call_ends_at_its_function_close() {
+    let input = "<function=remember>\n<parameter=text>\nfoo\n</function>\nHere is my answer.";
+    check(lenient, input, &[text("Here is my answer.")], false);
+    let closed =
+        "<function=remember>\n<parameter=text>\nfoo\n</function>\nMore.\n</tool_call>\nEnd.";
+    check(lenient, closed, &[text("More.\nEnd.")], false);
+}
+
+/// A block opened again inside a value (a `<tool_call>` then `<function=`) is still read from
+/// its last open tag: the cut-off first call is dropped, the reopened one called.
+#[test]
+fn reopened_inside_a_cut_off_value() {
+    let input = "<tool_call>\n<function=remember>\n<parameter=text>\n1\n</parameter>\n<parameter=y>\n<tool_call>\n<function=remember>\n<parameter=text>\n2\n</parameter>\n</function>\n</tool_call>";
+    check(lenient, input, &[call("remember", r#"{"text":"2"}"#)], true);
 }
 
 #[test]

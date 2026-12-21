@@ -618,20 +618,25 @@ other than `none`) has all its calls constrained as above, not only those of str
 llama.cpp's lazy tool grammars do: after the `<tool_call>` token only a declared name (any name with
 `--undeclared-tool-calls call`), that tool's parameters with the required ones present and
 well-formed closing tags. A tool that is not strict follows its schema where the grammar can express
-it and takes any parameters where it cannot (no warning: the request did not ask for strict). Text
+it and takes any parameters where it cannot (no warning: the request did not ask for strict): an
+`enum` or `const` next to other constraints, or one holding a closing tag, counts as one it cannot. A
+schema too big for the grammar's state limit leaves that tool's parameters free and keeps the rest. Text
 outside calls stays free. It is off by default because it changes what a model writes: a model that
 would have answered in a call to a made-up function is held to a declared one.
 
 **Models with broken call markup (Fara1.5).** Fara1.5 (a Qwen3.5-4B fine-tune with the same template)
 often writes calls with a JSON object as the arguments (sometimes with one `}` too many), without
 `</function>`, to functions the request never declared (`assistant`, `answer`), or opens a block again
-before closing it. For a model whose name (the GGUF's `general.name` or `general.basename`, else the
-checkpoint file's name) starts with `Fara`, the Qwen3-Coder parser reads such JSON arguments, a bare
-`<function=NAME>` block and a block left open at the reply's end when they parse, and drops everything
+before closing it. For a model whose name (the GGUF's `general.name` or `general.basename`; the
+checkpoint file's name only when neither is set) starts with `Fara`, the Qwen3-Coder parser reads such
+JSON arguments, a bare `<function=NAME>` block and a block left open at the reply's end when they parse
+(tags inside a parameter's value or a JSON string stay the argument's text), and drops everything
 it cannot read, with a warning carrying the raw text: blocks that do not parse, calls to undeclared
 functions (unless `--undeclared-tool-calls call`) and stray `</parameter>`, `</function>` and
 `</tool_call>` tags. No call markup reaches the content, streamed or not; the finish reason is
-`tool_calls` when a call parsed and `stop` otherwise. Every other model parses exactly as described above.
+`tool_calls` when a call parsed and `stop` otherwise. A bare call, or one left open, that ends a reply
+inside its open reasoning ends the reasoning and is called when it parses (it stays reasoning when it
+does not), as complete `<tool_call>` blocks already do. Every other model parses exactly as described above.
 
 GPU throughput of constrained requests (for example 32 concurrent JSON schema requests against the
 same batch unconstrained) has not been measured yet.

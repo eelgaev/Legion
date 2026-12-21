@@ -59,9 +59,38 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, GrammarError> {
 
 /// Whether a tool's `parameters` schema can be followed by the call grammar (and is
 /// satisfiable): `--tool-grammar` follows the schema of such a non-strict tool, and takes any
-/// parameters for any other.
+/// parameters for any other. Stricter than a strict tool's lowering, which stays as it was: no
+/// `enum` / `const` next to other constraints (the grammar would take the literals alone) or
+/// holding a call's closing tag (the parser would cut the value there).
 pub(crate) fn expresses_params(schema: &Value, opts: &Options) -> bool {
-    strict_params(schema, opts).is_ok_and(|n| !matches!(n, Node::Never))
+    literals_alone(schema) && strict_params(schema, opts).is_ok_and(|n| !matches!(n, Node::Never))
+}
+
+/// Every `enum` / `const` in `schema` stands alone (only `type`, `format` and annotations
+/// beside it) and none of its literals holds `</parameter>`, `</function>` or `</tool_call>`.
+fn literals_alone(schema: &Value) -> bool {
+    const CLOSES: [&str; 3] = ["</parameter>", "</function>", "</tool_call>"];
+    match schema {
+        Value::Array(items) => items.iter().all(literals_alone),
+        Value::Object(m) => {
+            let literals: Vec<&Value> =
+                ["enum", "const"].iter().filter_map(|k| m.get(*k)).collect();
+            if !literals.is_empty() {
+                let alone = m.keys().all(|k| {
+                    matches!(k.as_str(), "type" | "format" | "enum" | "const")
+                        || schema::ANNOTATIONS_OK.contains(&k.as_str())
+                });
+                let text = serde_json::to_string(&literals).expect("a JSON value serializes");
+                if !alone || literals.len() > 1 || CLOSES.iter().any(|c| text.contains(c)) {
+                    return false;
+                }
+            }
+            m.iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "enum" | "const"))
+                .all(|(_, v)| literals_alone(v))
+        }
+        _ => true,
+    }
 }
 
 /// The body grammar of a call to one of `tools`.

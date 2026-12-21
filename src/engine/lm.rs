@@ -12815,7 +12815,12 @@ impl<'t> Active<'t> {
         let spec = stream::TextSpec {
             grammar: constraint.is_some(),
             reasoning: job.start.reasoning.map(|inside| {
-                chat_format.reasoning_parser(inside, job.grammar.is_none() && !job.tools.is_empty())
+                let tools: &[super::Tool] = if job.grammar.is_none() {
+                    &job.tools
+                } else {
+                    &[]
+                };
+                chat_format.reasoning_parser(inside, tools, call_undeclared)
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))

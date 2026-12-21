@@ -108,20 +108,49 @@ impl GrammarCache {
         undeclared_names: bool,
         all: bool,
     ) -> Result<Grammar, GrammarError> {
-        if all && self.compiler.is_none() {
-            self.compiler = Some(GrammarCompiler::new(tokenizer));
+        let strict: Vec<bool> = tools.iter().map(|t| t.strict).collect();
+        if !all {
+            return self.compile_tool_specs(tokenizer, tools, &strict, end, undeclared_names);
         }
-        let specs: Vec<ToolSpec<'_>> = tools
-            .iter()
-            .map(|t| {
-                let follow = t.strict
-                    || (all
-                        && (self.compiler.as_ref())
-                            .is_some_and(|c| c.expresses_tool_params(&t.parameters)));
-                ToolSpec {
-                    name: &t.name,
-                    strict: follow.then_some(&t.parameters),
+        let compiler = self
+            .compiler
+            .get_or_insert_with(|| GrammarCompiler::new(tokenizer));
+        let follows: Vec<bool> = (tools.iter())
+            .map(|t| t.strict || compiler.expresses_tool_params(&t.parameters))
+            .collect();
+        // A grammar that fails for the followed schemas (too many states, say) still
+        // constrains the calls: then with only strict tools' schemas, then by name only.
+        let mut tried: Vec<Vec<bool>> = Vec::new();
+        let mut last = None;
+        for pick in [follows, strict, vec![false; tools.len()]] {
+            if tried.contains(&pick) {
+                continue;
+            }
+            match self.compile_tool_specs(tokenizer, tools, &pick, end, undeclared_names) {
+                Ok(g) => return Ok(g),
+                Err(e) => {
+                    tracing::warn!(%e, "--tool-grammar: the call grammar leaves more schemas free");
+                    last = Some(e);
                 }
+            }
+            tried.push(pick);
+        }
+        Err(last.expect("one grammar was tried"))
+    }
+
+    /// [`Self::compile_tools`] with the tools `follow` marks following their schema.
+    fn compile_tool_specs(
+        &mut self,
+        tokenizer: &Tokenizer,
+        tools: &[Tool],
+        follow: &[bool],
+        end: u32,
+        undeclared_names: bool,
+    ) -> Result<Grammar, GrammarError> {
+        let specs: Vec<ToolSpec<'_>> = (tools.iter().zip(follow))
+            .map(|(t, &f)| ToolSpec {
+                name: &t.name,
+                strict: f.then_some(&t.parameters),
             })
             .collect();
         // A JSON array after the prefix: no collision with a response format's key.

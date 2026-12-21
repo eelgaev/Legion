@@ -1,9 +1,11 @@
 //! Chat output conventions detected once from a model's vocabulary. Architecture ids do not
 //! determine the template or tokenizer a checkpoint ships with.
 
+use std::sync::Arc;
+
 use super::think_budget::Marks;
 use crate::engine::Tool;
-use crate::engine::reasoning::ReasoningParser;
+use crate::engine::reasoning::{CallCheck, ReasoningParser};
 use crate::engine::tool_parser::{
     Gemma4Parser, GlmParser, InklingParser, KimiParser, MuseParser, Qwen3CoderParser, ToolParser,
     ToolQuirks, inkling, kimi, muse,
@@ -354,16 +356,33 @@ impl ChatFormat {
         }
     }
 
-    /// The reply's reasoning parser; `tools`: the request declares tools (and has no response
+    /// The reply's reasoning parser; `tools`: the request's tools (none with a response
     /// format), so tool calls that end a reply in its open reasoning end the reasoning
-    /// (Qwen3-Coder formats only).
-    pub(super) fn reasoning_parser(&self, inside: bool, tools: bool) -> ReasoningParser {
+    /// (Qwen3-Coder formats only); `call_undeclared` as for [`Self::tool_parser`].
+    pub(super) fn reasoning_parser(
+        &self,
+        inside: bool,
+        tools: &[Tool],
+        call_undeclared: bool,
+    ) -> ReasoningParser {
         let parser = ReasoningParser::new(self.reasoning.0, self.reasoning.1, inside);
-        if tools && self.calls_end_reasoning {
-            parser.with_calls("<tool_call>", "</tool_call>")
-        } else {
-            parser
+        if tools.is_empty() || !self.calls_end_reasoning {
+            return parser;
         }
+        let parser = parser.with_calls("<tool_call>", "</tool_call>");
+        if !self.quirks.lenient {
+            return parser;
+        }
+        // Fara1.5 ([`ToolQuirks`]): its bare and unclosed calls end the reasoning too, when
+        // its own tool parser reads a call in them.
+        let tools = tools.to_vec();
+        let reads = CallCheck(Arc::new(move |text: &str| {
+            let mut p = Qwen3CoderParser::lenient(&tools, call_undeclared);
+            p.push(text);
+            p.finish();
+            p.had_calls()
+        }));
+        parser.with_lenient_calls("<function=", "</function>", reads)
     }
 
     /// The reply's parser for `tools`; `call_undeclared` is `--undeclared-tool-calls call`.

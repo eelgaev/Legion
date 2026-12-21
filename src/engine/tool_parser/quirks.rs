@@ -9,8 +9,14 @@
 //! - reads a JSON object after `<function=NAME>` (up to `</function>` or the block's end) as the
 //!   call's arguments, tolerating one trailing extra `}`, and a Hermes body
 //!   (`{"name": ..., "arguments": ...}`);
-//! - takes a block opened again before it closed from its last `<tool_call>`;
-//! - reads a bare `<function=NAME>...</function>` (no `<tool_call>`) as a call;
+//! - takes a block opened again before it closed (a `<tool_call>` followed by `<function=`)
+//!   from its last `<tool_call>`; a block that reads as a call whole keeps a `<tool_call>` in
+//!   an argument's text;
+//! - reads a bare `<function=NAME>...</function>` (no `<tool_call>`) as a call, a
+//!   `</function>` inside a parameter's value or a JSON string not ending it;
+//! - with the reasoning parser ([`crate::engine::reasoning::ReasoningParser::with_lenient_calls`]),
+//!   ends a reply's open reasoning at a bare call or a last call left open, as it does at
+//!   complete `<tool_call>` blocks;
 //! - drops, with a warning that carries the raw text, every block it cannot read (calls to
 //!   undeclared functions included, unless `--undeclared-tool-calls call`), an unterminated
 //!   one at the reply's end, and stray `</parameter>`, `</function>` and `</tool_call>` tags.
@@ -32,11 +38,18 @@ pub struct ToolQuirks {
 }
 
 impl ToolQuirks {
-    /// The quirks of the model named `names` (a GGUF's `general.name` and `general.basename`,
-    /// the checkpoint file's or directory's name): Fara1.5's lenient calls for a name that
-    /// starts with `Fara` (any case); none for any other model. Fara1.5 has Qwen3.5-4B's
-    /// architecture and chat template, so only its name tells them apart.
-    pub fn for_model<'a>(names: impl IntoIterator<Item = Option<&'a str>>) -> Self {
+    /// The quirks of the model named `name` and `basename` (a GGUF's `general.name` and
+    /// `general.basename`), or, only when neither is set, `file` (the checkpoint file's or
+    /// directory's name): Fara1.5's lenient calls for a name that starts with `Fara` (any
+    /// case); none for any other model. Fara1.5 has Qwen3.5-4B's architecture and chat
+    /// template, so only its name tells them apart.
+    pub fn for_model(name: Option<&str>, basename: Option<&str>, file: Option<&str>) -> Self {
+        let set = |n: &Option<&str>| n.is_some_and(|n| !n.trim().is_empty());
+        let names = if set(&name) || set(&basename) {
+            [name, basename]
+        } else {
+            [file, None]
+        };
         let fara = names.into_iter().flatten().any(|n| {
             n.trim()
                 .get(..4)
@@ -48,11 +61,11 @@ impl ToolQuirks {
     /// [`Self::for_model`] from a GGUF's metadata and the checkpoint's path.
     pub fn from_gguf(gguf: &crate::gguf::GgufFile, path: &std::path::Path) -> Self {
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        Self::for_model([
+        Self::for_model(
             gguf.get_str("general.name").as_deref(),
             gguf.get_str("general.basename").as_deref(),
             file.as_deref(),
-        ])
+        )
     }
 }
 
@@ -67,28 +80,23 @@ impl Core {
         let mut events = Vec::new();
         loop {
             if self.inside {
-                // A bare `<function=` block ends at `</function>` or the block's close.
-                let end = if self.bare {
-                    [FUNC_CLOSE, self.close]
-                        .iter()
-                        .filter_map(|t| self.held.find(t).map(|at| (at, t.len())))
-                        .min()
-                } else {
-                    self.held.find(self.close).map(|at| (at, self.close.len()))
-                };
-                let Some((at, len)) = end else {
+                // A bare `<function=` block ends at a `</function>` that is not an
+                // argument's text ([`markup_find`]) or at the block's close.
+                if self.bare {
+                    let func = markup_find(&self.held, FUNC_CLOSE).map(|at| (at, FUNC_CLOSE.len()));
+                    let close = self.held.find(self.close).map(|at| (at, self.close.len()));
+                    let Some((at, len)) = func.into_iter().chain(close).min() else {
+                        return events;
+                    };
+                    self.end_bare(&mut events, at, len);
+                    continue;
+                }
+                let Some(at) = self.held.find(self.close) else {
                     return events;
                 };
-                let mut body: String = self.held[..at].to_string();
-                let closed_by_func = self.bare && &self.held[at..at + len] == FUNC_CLOSE;
-                self.held.drain(..at + len);
+                let body: String = self.held[..at].to_string();
+                self.held.drain(..at + self.close.len());
                 self.inside = false;
-                if std::mem::take(&mut self.bare) {
-                    body.insert_str(0, FUNC_OPEN);
-                    if closed_by_func {
-                        body.push_str(FUNC_CLOSE);
-                    }
-                }
                 self.block(&mut events, &body);
                 continue;
             }
@@ -133,36 +141,74 @@ impl Core {
 
     pub(super) fn finish_lenient(&mut self) -> Vec<TokenEvent> {
         let mut events = Vec::new();
+        if self.inside && self.bare {
+            // Unterminated: a call if it reads as one (the model ended before its close);
+            // what a `</function>` in it cut off ([`Self::end_bare`]) is read on as usual.
+            self.end_bare(&mut events, self.held.len(), 0);
+            events.extend(self.push_lenient());
+            events.extend(self.finish_lenient());
+            return events;
+        }
         let rest = std::mem::take(&mut self.held);
         if std::mem::take(&mut self.inside) {
             // Unterminated: a call if it reads as one (the model ended before its close).
-            let body = if std::mem::take(&mut self.bare) {
-                format!("{FUNC_OPEN}{rest}")
-            } else {
-                rest
-            };
-            self.block(&mut events, &body);
+            self.block(&mut events, &rest);
         } else {
             self.emit_text(&mut events, rest);
         }
         events
     }
 
-    /// One block's `body` (between the tags): a call, or dropped with a warning. A block
-    /// opened again inside is read from its last open tag; what came before it is dropped.
-    fn block(&mut self, events: &mut Vec<TokenEvent>, body: &str) {
-        let body = match body.rfind(self.open) {
-            Some(i) => {
-                tracing::warn!(
-                    raw = %format!("{}{}", self.open, &body[..i]),
-                    "tool call: dropped a block opened again before it closed"
-                );
-                &body[i + self.open.len()..]
-            }
-            None => body,
+    /// Ends the bare call whose text after `<function=` is `held[..at]`, closed by the
+    /// `len`-byte tag at `at` (`len` 0: the reply ended there). A `</function>` inside an
+    /// argument's text did not end it; if the call then does not read as one, that first
+    /// `</function>` ends it after all, and the text after it is read on.
+    fn end_bare(&mut self, events: &mut Vec<TokenEvent>, at: usize, len: usize) {
+        let closed_by_func = &self.held[at..at + len] == FUNC_CLOSE;
+        let func_close = if closed_by_func { FUNC_CLOSE } else { "" };
+        let mut body = format!("{FUNC_OPEN}{}{func_close}", &self.held[..at]);
+        let mut used = at + len;
+        if self.read(&body).is_none()
+            && let Some(k) = self.held[..at].find(FUNC_CLOSE)
+        {
+            body = format!("{FUNC_OPEN}{}{FUNC_CLOSE}", &self.held[..k]);
+            used = k + FUNC_CLOSE.len();
+        }
+        self.held.drain(..used);
+        self.inside = false;
+        self.bare = false;
+        self.block(events, &body);
+    }
+
+    /// What a block's `body` (between its tags) reads as, and the byte the call starts at.
+    /// A block opened again inside (a `<tool_call>` followed by `<function=`) is read from
+    /// that last open tag first; then the whole body (so an argument's text may hold the
+    /// tag); then from its last open tag of any kind.
+    fn read(&self, body: &str) -> Option<(usize, (String, String))> {
+        let parse = |from: usize| {
+            (self.parse)(&body[from..], &self.tools, self.call_undeclared).map(|c| (from, c))
         };
-        match (self.parse)(body, &self.tools, self.call_undeclared) {
-            Some((name, arguments)) => {
+        let reopened = (body.rmatch_indices(self.open))
+            .map(|(i, _)| i + self.open.len())
+            .find(|&i| body[i..].trim_start().starts_with(FUNC_OPEN));
+        let last = body.rfind(self.open).map(|i| i + self.open.len());
+        reopened
+            .and_then(parse)
+            .or_else(|| parse(0))
+            .or_else(|| last.filter(|&l| Some(l) != reopened).and_then(parse))
+    }
+
+    /// One block's `body` (between the tags): a call ([`Self::read`]), or dropped with a
+    /// warning. What came before a reopened block's open tag is dropped.
+    fn block(&mut self, events: &mut Vec<TokenEvent>, body: &str) {
+        match self.read(body) {
+            Some((from, (name, arguments))) => {
+                if from > 0 {
+                    tracing::warn!(
+                        raw = %format!("{}{}", self.open, &body[..from - self.open.len()]),
+                        "tool call: dropped a block opened again before it closed"
+                    );
+                }
                 self.had_calls = true;
                 events.push(TokenEvent::ToolCall(ToolCall {
                     id: call_id(),
@@ -177,6 +223,42 @@ impl Core {
         }
         self.trim_leading = true;
     }
+}
+
+/// Where `tag` first starts in `text` (a call's text after its open tag) as markup: not
+/// inside a parameter's value (from `<parameter=KEY>` to its `</parameter>`, or to the end
+/// while either is missing) and not inside a JSON string (a `"` within braces).
+fn markup_find(text: &str, tag: &str) -> Option<usize> {
+    const PARAM: &[u8] = b"<parameter=";
+    const PARAM_END: &[u8] = b"</parameter>";
+    let find = |h: &[u8], n: &[u8]| h.windows(n.len()).position(|w| w == n);
+    let b = text.as_bytes();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < b.len() {
+        let rest = &b[i..];
+        if rest.starts_with(tag.as_bytes()) {
+            return Some(i);
+        }
+        if rest.starts_with(PARAM) {
+            let key = i + PARAM.len();
+            let value = key + b[key..].iter().position(|&c| c == b'>')? + 1;
+            i = value + find(&b[value..], PARAM_END)? + PARAM_END.len();
+            continue;
+        }
+        match b[i] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'"' if depth > 0 => {
+                i += 1;
+                while b.get(i) != Some(&b'"') {
+                    i += if b.get(i)? == &b'\\' { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// [`parse_qwen3_coder`], else a JSON object as the arguments after `<function=NAME>` (up to

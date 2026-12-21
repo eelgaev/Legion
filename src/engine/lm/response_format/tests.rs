@@ -392,3 +392,93 @@ fn tool_grammar_constrains_tools_that_are_not_strict() {
     assert!(fits(&names_only, other_param));
     assert!(!fits(&names_only, undeclared));
 }
+
+/// `--tool-grammar` follows a non-strict schema only when the grammar keeps every one of its
+/// constraints and the parser reads its literals back: an `enum` / `const` beside other
+/// constraints, or with a call's closing tag inside, takes any parameters instead.
+#[test]
+fn tool_grammar_follows_only_schemas_it_keeps_whole() {
+    let c = GrammarCompiler::new(vocab());
+    let params = |text: serde_json::Value| serde_json::json!({"type": "object", "properties": {"text": text}, "required": ["text"]});
+    for ok in [
+        serde_json::json!({"type": "string"}),
+        serde_json::json!({"type": "string", "enum": ["a", "abcd"]}),
+        serde_json::json!({"const": "fixed", "description": "only this"}),
+    ] {
+        assert!(c.expresses_tool_params(&params(ok.clone())), "{ok}");
+    }
+    for bypassed in [
+        serde_json::json!({"type": "string", "enum": ["a", "abcd"], "minLength": 3}),
+        serde_json::json!({"type": "string", "const": "a", "maxLength": 0}),
+        serde_json::json!({"type": "string", "enum": ["a", "b"], "const": "c"}),
+        serde_json::json!({"type": "string", "enum": ["a</parameter>b"]}),
+        serde_json::json!({"type": "string", "enum": ["a</parameter>\n<parameter=x>\nb"]}),
+        serde_json::json!({"const": "x</function>"}),
+        serde_json::json!({"type": "array", "items": {"enum": ["</tool_call>"]}}),
+    ] {
+        assert!(
+            !c.expresses_tool_params(&params(bypassed.clone())),
+            "{bypassed}"
+        );
+    }
+}
+
+/// `--tool-grammar` with a schema too big for the state limit: the calls stay constrained
+/// (declared names, strict tools' schemas), that tool's parameters are left free.
+#[test]
+fn tool_grammar_keeps_the_calls_constrained_past_the_state_limit() {
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let tool = |name: &str, strict: bool, parameters: serde_json::Value| crate::engine::Tool {
+        name: name.into(),
+        description: None,
+        parameters,
+        strict,
+    };
+    let big = serde_json::json!({"type": "object", "properties": {"flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 2000}}, "required": ["flags"]});
+    let small = serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]});
+    let fits = |g: &crate::grammar::Grammar, text: &str| {
+        let mut m = g.matcher();
+        vocab()
+            .encode(text, false)
+            .into_iter()
+            .all(|id| m.accept_token(id).is_ok())
+            && allowed(&m).contains(&end)
+    };
+    let mut cache = GrammarCache {
+        compiler: Some(GrammarCompiler::with_options(
+            vocab(),
+            crate::grammar::Options {
+                max_nfa_states: 20_000,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    // The limit bites: as a strict tool the big schema does not compile.
+    assert!(
+        cache
+            .compile_tools(
+                vocab(),
+                &[tool("flags", true, big.clone())],
+                end,
+                false,
+                false
+            )
+            .is_err()
+    );
+    let tools = [tool("flags", false, big), tool("remember", true, small)];
+    let g = cache
+        .compile_tools(vocab(), &tools, end, false, true)
+        .unwrap();
+    // `flags` takes any parameters, `remember` keeps its schema, names stay declared.
+    assert!(fits(
+        &g,
+        "\n<function=flags>\n<parameter=anything>\nx\n</parameter>\n</function>\n"
+    ));
+    assert!(fits(
+        &g,
+        "\n<function=remember>\n<parameter=text>\nLikes tea\n</parameter>\n</function>\n"
+    ));
+    assert!(!fits(&g, "\n<function=remember>\n</function>\n"));
+    assert!(!fits(&g, "\n<function=assistant>\n</function>\n"));
+}
