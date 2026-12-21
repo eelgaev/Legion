@@ -66,6 +66,7 @@ use std::ops::Range;
 use crate::ggml::{Context, Graph, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
+use crate::model::core::gdn;
 use crate::model::core::mtp::MtpGraph;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
@@ -1273,30 +1274,38 @@ impl Model {
         let gg = ctx.reshape_3d(decay, heads, 1, ng);
         let gg = ctx.pad(gg, [0, (r - 1) as i32, 0, 0]);
         let steps = nt * r;
-        let out = ctx.gated_delta_net(
+        let [q, k, value, gg, beta] = [
             ctx.reshape_4d(q, [d, heads, steps, ns]),
             ctx.reshape_4d(k, [d, heads, steps, ns]),
             ctx.reshape_4d(value, [d, heads, steps, ns]),
             ctx.reshape_4d(gg, [1, heads, steps, ns]),
             ctx.reshape_4d(beta, [1, heads, steps, ns]),
-            state,
-            1,
-        );
+        ];
         let row = (d * heads) as usize * 4;
-        if advance {
-            let sn = state.ne();
-            let final_state = ctx.view_4d(
-                out,
-                sn,
-                [
-                    sn[0] as usize * 4,
-                    (sn[0] * sn[1]) as usize * 4,
-                    (sn[0] * sn[1] * sn[2]) as usize * 4,
-                ],
-                row * (steps * ns) as usize,
-            );
-            expand(ctx.cpy(final_state, state));
-        }
+        let out = if advance && gdn::rows_in_place_fits(q, k, value, gg, beta, state) {
+            // Steps of up to 63 delta-rule steps on a GPU: ggml's rows and bits, the final
+            // states written over the slots by the op itself (no copy from its tail, #1414).
+            let out = gdn::rows_in_place(ctx, q, k, value, gg, beta, state);
+            expand(out);
+            out
+        } else {
+            let out = ctx.gated_delta_net(q, k, value, gg, beta, state, 1);
+            if advance {
+                let sn = state.ne();
+                let final_state = ctx.view_4d(
+                    out,
+                    sn,
+                    [
+                        sn[0] as usize * 4,
+                        (sn[0] * sn[1]) as usize * 4,
+                        (sn[0] * sn[1] * sn[2]) as usize * 4,
+                    ],
+                    row * (steps * ns) as usize,
+                );
+                expand(ctx.cpy(final_state, state));
+            }
+            out
+        };
         // Each token's last step, its first `v` dims per head.
         let o = ctx.view_3d(
             out,

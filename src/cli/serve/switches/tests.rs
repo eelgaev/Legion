@@ -192,6 +192,7 @@ fn flags_set_their_switches() {
         "--hc-xn-f32",
         "--hc-quant-ggml",
         "--expert-mmq",
+        "--expert-mmq-few",
         "--expert-grouped",
         "--nvfp4-once",
         "--nvfp4-once-down",
@@ -435,6 +436,7 @@ fn flags_set_their_switches() {
             hc_xn16: Some(false),
             hc_quant: Some(false),
             mmq_ids: Some(true),
+            mmq_few: Some(true),
             mmid_group: Some(true),
             nvfp4_once: Some(true),
             nvfp4_once_down: Some(true),
@@ -1009,6 +1011,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-xn-f32",
         "--hc-quant-ggml",
         "--expert-mmq",
+        "--expert-mmq-few",
         // --expert-grouped is hidden since it became the default (#1369).
         "--no-expert-grouped",
         "--nvfp4-once",

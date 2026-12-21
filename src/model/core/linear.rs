@@ -1207,6 +1207,9 @@ impl Linear {
         }
         let res = if super::expert_mv::usable(w, x, ids) {
             super::expert_mv::mul_mat_id(ctx, w, x, ids)
+        } else if super::mmq_few::usable(w, x, ids) {
+            // llama.cpp's few-row MMQ on Legion's kernel (`--expert-mmq-few`, #1414).
+            super::mmq_few::mul_mat_id(ctx, w, x, ids)
         } else if super::mmq_ids::usable(w, x, ids) {
             // ggml's MMQ bits on Legion's expert-grid kernel (`--expert-mmq`, #836).
             super::mmq_ids::mul_mat_id(ctx, w, x, ids)
