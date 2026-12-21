@@ -1,14 +1,15 @@
 ---
 title: NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100
 time: 2026-12-21T20:00Z
-description: Mistral and NVIDIA's NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; faster prefill than llama.cpp; and in our own test smarter than Qwen4-35B-A3B, with far better Hebrew.
-prs: 556, 558, 557, 559, 561, 562, 563
+description: Mistral and NVIDIA's NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; 1.7-2x llama.cpp's decode on the V100s; and in our own test smarter than Qwen4-35B-A3B, with far better Hebrew.
+prs: 556, 558, 557, 559, 561, 562, 563, 564
 tags: dgx-spark, ac922, v100, sm120, sm70, nemochonk, qwen4-35b-a3b
 draft: true
 ---
 NemoChonk-Nano-95B-A7B, the preview of Mistral 5 Nano, came out on 2026-12-16. Five days later it runs on
-Legion: on one DGX Spark, and on two 16 GB V100s in an AC922 by streaming its experts from host memory. Prefill
-is faster than llama.cpp at every length. In our own test it answered 151 of 152 questions right, ahead of both
+Legion: on one DGX Spark, and on two 16 GB V100s in an AC922 by streaming its experts from host memory. On the two V100s it decodes
+1.7-2x faster than llama.cpp; on the Spark it prefills faster at every length and has the fastest single user
+with MTP, while llama.cpp still leads at 16 users. In our own test it answered 151 of 152 questions right, ahead of both
 Qwen4-35B-A3B checkpoints we have (148 and 141), and its Hebrew is far better. The latest vLLM, 0.35, doesn't support it yet.
 
 ## What NemoChonk is
@@ -123,35 +124,52 @@ with Gemma 4 31B as the reference:
 
 ## Speed on one DGX Spark
 
-TBD chart from the final numbers (decode 1/4/16 users, prefill 4.2K/16.8K/260K), every engine with and without
-drafting. Today's numbers, UD-Q4_K_XL on both engines:
+UD-Q4_K_XL on both engines, total tok/s over all users, prefill from the server's prompt time:
 
 | Engine | Drafting | 1 user | 4 users | 16 users | Prefill 4.2K | 16.8K | 260K |
 |--|--|--:|--:|--:|--:|--:|--:|
-| Legion | none | 33.9 | 85.1 | 131.7 | **1,149** | **1,164** | **981** |
-| Legion | MTP | 40.6 | 85.1 | 123.3 | TBD | TBD | TBD |
-| llama.cpp 6a72ead81 | none | 36.2 | 90.9 | 165.6 | 1,076 | 1,084 | 693 |
-| llama.cpp | MTP | TBD | TBD | TBD | TBD | TBD | TBD |
+| Legion | none | 33.9 | 85.8 | 140.4 | **1,143** | **1,157** | **977** |
+| Legion, `--expert-mmq-few` | none | 34.3 | 89.6 | 145.8 | **1,146** | **1,161** | — |
+| Legion | MTP | **40.6** | 85.1 | 123.3 | 1,050 | 915 | — |
+| llama.cpp 6a72ead81 | none | 36.2 | 90.9 | **165.6** | 1,076 | 1,084 | 693 |
+| llama.cpp 6a72ead81 | MTP | 39.9 | **97.9** | 143.4 | 1,045 | 1,040 | 633 |
 | vLLM 0.35 | — | not supported | not supported | not supported | not supported | not supported | not supported ¹ |
 
 ¹ The latest vLLM, 0.35, doesn't support NemoChonk, five days after its release.
 
-The model's tokenizer turns the standard 8K and 32K benchmark prompts into 4.2K and 16.8K tokens. Prefill is
-measured from the server's prefill time of a one-token request.
+On the Spark Legion wins prefill at every length (+41% at 260K) and with MTP has the fastest single user, but
+llama.cpp is still ahead at 4 users with drafting and at 16 users without. Most of that gap is one thing:
+llama.cpp runs the dense Q8_0 matmuls of 2-24 rows through its few-row MMQ kernel, and Legion only does that for
+the experts so far (`--expert-mmq-few`, opt-in because its rounding differs from the default path). Both MTPs
+use the same unsloth Q8_0 head; llama.cpp's accepted 39% of drafted tokens at its default depth of 3.
+
+The model's tokenizer turns the standard 8K and 32K benchmark prompts into 4.2K and 16.8K tokens.
 
 ## Speed on two 16 GB V100s (AC922)
 
 NemoChonk's 53 GB of weights don't fit in two 16 GB V100s, so Legion keeps the routed experts in host memory
 and caches the hottest ones in each GPU's free VRAM; misses are read in place over NVLink. On two GPUs the
-cache holds about 22 GB of experts with a 93-95% hit rate.
+cache holds about 22 GB of experts with a 93-95% hit rate. llama.cpp gets the same two GPUs and its default
+`--fit`, which puts the experts that don't fit on the CPU.
 
 | Engine | Setup | 1 user | 4 users | 16 users | Prefill 4.2K | 16.8K | 260K |
 |--|--|--:|--:|--:|--:|--:|--:|
-| Legion | 1 GPU, experts from host, no cache | 28.0 | 40.1 | 39.6 | 672 | 690 | 633 |
-| Legion | 2 GPUs, expert cache | 42.7 | 80.2 | 75.2 | 1,140 | 1,597 | 1,697 |
-| Legion | 2 GPUs, + kernels + MTP / DFlash2 | TBD | TBD | TBD | TBD | TBD | TBD |
-| llama.cpp | 2 GPUs, experts on CPU | TBD | TBD | TBD | TBD | TBD | TBD |
+| Legion | 2 GPUs, expert cache | 42.7 | **80.2** | **75.2** | 1,140 | **1,597** | **1,697** |
+| Legion | + MTP | **47.2** ² | 72.1 | 47.3 | 1,169 | ~1,310 | 1,658 |
+| Legion | + DFlash 2 (TensorFold drafter) | 52-61 ³ | 57.4 | 61.6 | 1,194 | 1,663 | 1,538 |
+| llama.cpp 6a72ead81 | 2 GPUs, experts on CPU | 25.3 | 40.9 | 45.1 | **1,196** | 1,259 | 691 |
+| llama.cpp 6a72ead81 | + MTP | 17.9 | 21.1 | 58.7 | 1,092 | 1,162 | 597 |
 | vLLM 0.35 | — | not supported | not supported | not supported | not supported | not supported | not supported ¹ |
+
+² The standard client's single-user round; on three 384-token chats MTP decodes 65-75 tok/s against 55-57 plain.
+³ The three single-user chats of the standard run.
+
+Here Legion decodes 1.7-2x faster than llama.cpp and prefills 2.5x faster at 260K. Drafting pays only for one
+user so far: at 4 and 16 users both MTP and DFlash 2 lose to plain decoding, so neither is a default yet.
+llama.cpp's MTP is slower than plain at 1 and 4 users, because verifying drafts touches more of the experts it
+keeps on the CPU.
+
+TBD: Hardware/CLI chart blocks for both machines.
 
 ## What it took
 
@@ -164,7 +182,7 @@ cache holds about 22 GB of experts with a 93-95% hit rate.
 | [#561](https://github.com/eelgaev/Legion/pull/561) | One op for the hyper-connection mixing on small steps, and MTP on the two-GPU expert-cache setup |
 | [#562](https://github.com/eelgaev/Legion/pull/562) | DeltaProduct states advanced in place, without the state copy (about 5% of a 16-user step) |
 | [#563](https://github.com/eelgaev/Legion/pull/563) | Few-row MMQ for the routed experts at 2-24 rows (`--expert-mmq-few`), after llama.cpp's few-row MMQ |
-| TBD | DFlash2 with TensorFold's drafter ([TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)) |
+| [#564](https://github.com/eelgaev/Legion/pull/564) | DFlash2 with TensorFold's drafter ([TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)) |
 | TBD | MXFP4 expert kernels for V100 |
 
 ## What's next
