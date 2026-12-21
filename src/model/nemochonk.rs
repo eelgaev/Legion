@@ -47,6 +47,9 @@
 //! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so greedy text is that of plain
 //! decoding.
 //!
+//! `--spec dflash` reads TensorFold's DFlash 2 drafter (safetensors as shipped): its target
+//! layers' taps are the next layer's normed read of the streams ([`Arch::capture_runs_in`]).
+//!
 //! Not yet: the vision tower, contexts past [`MAX_CTX`].
 
 pub mod check;
@@ -577,6 +580,13 @@ impl Arch for NemoChonkParams {
         true
     }
 
+    /// A capture of a layer before the last is what the next layer's attention reads: its
+    /// normed read of the streams (a DFlash 2 drafter's `block_readout` taps), so it runs
+    /// in the next layer.
+    fn capture_runs_in(&self, il: usize, n_layer: usize) -> usize {
+        if il + 1 < n_layer { il + 1 } else { il }
+    }
+
     fn sparse_mask<'a>(
         &self,
         m: &'a Model,
@@ -611,7 +621,8 @@ impl Model {
     /// The main pass's `layers` over the embeddings `x`: the hyper-connection streams through
     /// every layer, then the head's read of them (before the final norm, which the core
     /// applies). A capture of the last layer is that read (normed by the core,
-    /// [`Arch::capture_normed`]). A pipeline stage after the first starts from the streams
+    /// [`Arch::capture_normed`]); a capture of another layer is the next layer's normed read
+    /// of the streams (`attn_norm`, [`Arch::capture_runs_in`]). A pipeline stage after the first starts from the streams
     /// the one before handed over (`x`, `[n_stream · n_embd, n]`), and one before the last
     /// hands its streams on in that layout.
     #[allow(clippy::type_complexity)]
@@ -643,6 +654,7 @@ impl Model {
             let out = ctx.reshape_2d(out, 1, e * n);
             ctx.add(ctx.mul_mat(mix, streams), ctx.mul_mat(w, out))
         };
+        let mut hidden = Vec::new();
         for il in layers.clone() {
             let w = |name: &str| self.lw(il, name);
             let cur = normed(
@@ -650,6 +662,11 @@ impl Model {
                 w("attn_norm.weight")?,
             );
             pass.tap.tap("attn_norm", il, cur);
+            // A capture of the layer before is this layer's normed read of the streams
+            // ([`Arch::capture_runs_in`]).
+            if il > 0 && capture.contains(&(il - 1)) {
+                hidden.push((il - 1, cur));
+            }
             let moe = matches!(p.ffn[il], Ffn::Moe(_));
             // The router's input, from the streams before this layer's attention.
             let routed = if moe {
@@ -690,28 +707,16 @@ impl Model {
             pass.tap.tap("l_out", il, streams);
         }
         if layers.end < hp.n_layer {
-            if let Some(&il) = capture.iter().find(|&&il| layers.contains(&il)) {
-                return Err(ModelError::Unsupported(format!(
-                    "a capture of NemoChonk layer {il} (only the last)"
-                )));
-            }
             let streams = if streams.is_contiguous() {
                 streams
             } else {
                 ctx.cont(streams)
             };
-            return Ok((ctx.reshape_2d(streams, hc * e, n), Vec::new()));
+            return Ok((ctx.reshape_2d(streams, hc * e, n), hidden));
         }
         let out = read(streams, self.w("hc_head_read.weight")?);
-        let hidden = if capture.contains(&(hp.n_layer - 1)) {
-            vec![(hp.n_layer - 1, out)]
-        } else {
-            Vec::new()
-        };
-        if let Some(&il) = capture.iter().find(|&&il| il + 1 != hp.n_layer) {
-            return Err(ModelError::Unsupported(format!(
-                "a capture of NemoChonk layer {il} (only the last)"
-            )));
+        if capture.contains(&(hp.n_layer - 1)) {
+            hidden.push((hp.n_layer - 1, out));
         }
         Ok((out, hidden))
     }
