@@ -75,5 +75,18 @@ pub fn run(args: MmqFewBenchArgs) -> anyhow::Result<()> {
             );
         }
     }
+    let bad: Vec<String> = rows
+        .iter()
+        .zip(&acts)
+        .filter_map(|(r, a)| match a {
+            Some((node, fold)) if !(*node && *fold) => {
+                Some(format!("{} at {} tokens", r.case, r.n_tok))
+            }
+            _ => None,
+        })
+        .collect();
+    if !bad.is_empty() {
+        anyhow::bail!("clamped squared ReLU bit check failed: {}", bad.join(", "));
+    }
     Ok(())
 }

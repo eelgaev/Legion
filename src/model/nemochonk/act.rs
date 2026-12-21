@@ -68,12 +68,14 @@ unsafe fn cpu_relu_clamp_sqr(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // same shape.
     unsafe {
         let n = (0..4).map(|i| dst.ne[i] as usize).product::<usize>();
-        let x = std::slice::from_raw_parts((*dst.src[0]).data as *const f32, n);
-        let y = std::slice::from_raw_parts_mut(dst.data as *mut f32, n);
         let per = n.div_ceil(nth.max(1));
         let (a, b) = ((ith * per).min(n), ((ith + 1) * per).min(n));
-        for i in a..b {
-            y[i] = reference(x[i], inv, c);
+        // Each worker borrows only its own range: the workers run at once, so a slice over the
+        // whole output on each would be overlapping `&mut`s.
+        let x = std::slice::from_raw_parts(((*dst.src[0]).data as *const f32).add(a), b - a);
+        let y = std::slice::from_raw_parts_mut((dst.data as *mut f32).add(a), b - a);
+        for (y, &x) in y.iter_mut().zip(x) {
+            *y = reference(x, inv, c);
         }
     }
 }
