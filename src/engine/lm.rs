@@ -721,6 +721,35 @@ pub(crate) fn default_dspark_max_batch(arch: &str, dspark: bool) -> Option<usize
 /// [`default_dspark_max_batch`]'s gate.
 pub(crate) const DS41_DSPARK_MAX_BATCH: usize = 2;
 
+/// `--spec-max-batch` where it is not given for NemoChonk's MTP head (`mtp`, #1414):
+/// [`NEMOCHONK_MTP_MAX_BATCH`], drafts only while one sequence decodes, at every batch size
+/// (no `gate_until`, [`nemochonk_mtp_gated_everywhere`]). On 2 V100s (layer split, expert
+/// cache) MTP's verify steps leave the matvec range of the 512-expert MoE: 4 users decoded
+/// 72.1 tok/s drafting and 81.6 without, 16 users 47.3 and 75.9, 1 user 65-75 drafting and
+/// 55-57 without. `--spec-fixed` (and `--deterministic`) still draft at every batch size.
+pub(crate) fn default_nemochonk_mtp_max_batch(arch: &str, mtp: bool) -> Option<usize> {
+    (arch == crate::model::nemochonk::ARCH && mtp).then_some(NEMOCHONK_MTP_MAX_BATCH)
+}
+
+/// [`default_nemochonk_mtp_max_batch`]'s gate.
+pub(crate) const NEMOCHONK_MTP_MAX_BATCH: usize = 2;
+
+/// Whether the `--spec-max-batch` gate stops an `arch` target's MTP drafts at every batch size
+/// from it on by default, not only up to the matvec steps' 8 sequences
+/// (`vram::mtp_gate_until_default`): NemoChonk's (#1414; 16 users lost 38% drafting past 8).
+pub(crate) fn nemochonk_mtp_gated_everywhere(arch: &str) -> bool {
+    arch == crate::model::nemochonk::ARCH
+}
+
+/// Whether a NemoChonk target's MTP head drafts its whole ceiling (`--spec-k`, the model's 2 by
+/// default) every step below its gate ([`default_nemochonk_mtp_max_batch`]) rather than the
+/// depth the cost model picks: not with `--spec-fixed`, which drafts it at every batch size.
+/// 2 V100s, 1 user, the three bench chats at 384 tokens (#1414): 85 tok/s under the cost model
+/// with `--spec-k 2`, 90 at a fixed 2, 72 at a fixed 3, 78.6 under the cost model up to 4.
+pub(crate) fn nemochonk_mtp_fixed_below_gate(arch: &str, mtp: bool, fixed: bool) -> bool {
+    arch == crate::model::nemochonk::ARCH && mtp && !fixed
+}
+
 /// The depth a DeepSeek-V4.1-Flash target's DSpark drafter (`dspark`, #1408) drafts at every
 /// step below its gate ([`default_dspark_max_batch`]) where `--spec-k` is not given, if the
 /// model has one: [`DS41_DSPARK_K`]. Not with a fixed depth (`--spec-fixed`,
@@ -5939,6 +5968,18 @@ impl LmEngine {
                  decoding sequences (--spec-k N sets it)"
             );
         }
+        if nemochonk_mtp_fixed_below_gate(
+            model.hp.arch.name(),
+            cfg.spec.kind == crate::spec::SpecKind::Mtp,
+            cfg.spec.fixed,
+        ) {
+            cfg.spec.fixed_below_gate = true;
+            tracing::info!(
+                k = cfg.spec.k,
+                "NemoChonk MTP: drafts this many every step below --spec-max-batch decoding \
+                 sequences (--spec-k N sets it)"
+            );
+        }
         if let Some((plan, _)) = &glm_plan {
             let k = drafting_mtp.then(|| cfg.spec.verify_k());
             let max_out = glm_par_out_rows(cfg.max_seqs, cfg.prefill_slots, k);
@@ -6371,6 +6412,12 @@ impl LmEngine {
                 default_dspark_max_batch(
                     hp.arch.name(),
                     cfg.spec.kind == crate::spec::SpecKind::Dspark,
+                )
+            })
+            .or_else(|| {
+                default_nemochonk_mtp_max_batch(
+                    hp.arch.name(),
+                    cfg.spec.kind == crate::spec::SpecKind::Mtp,
                 )
             })
         {
@@ -7322,6 +7369,7 @@ impl LmEngine {
         // steps, the gate ends there (#814), before the MTP head's full-batch buffers and the
         // LM head's pool are sized below.
         if !cfg.spec.gate_cost_model_given
+            && !nemochonk_mtp_gated_everywhere(hp.arch.name())
             && let Some(until) = vram::mtp_gate_until_default(
                 matches!(drafting, Drafting::Mtp(_)),
                 cfg.spec.fixed,
@@ -7619,9 +7667,11 @@ impl LmEngine {
             };
             // The MTP head's passes at a full batch, on the last stage, when nothing gates its
             // drafts there (`vram::mtp_full_batch`): its draft and take-in buffers, measured.
+            // A fixed depth (`--spec-fixed`, `--deterministic`) drafts at every batch size too.
             let mtp_head = match vram::mtp_full_batch(
                 gpu && matches!(drafting, Drafting::Mtp(_)) && !head_on_peer && spec_k > 0,
-                !crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec),
+                !cfg.spec.fixed
+                    && !crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec),
                 max_seqs,
             ) {
                 Some(n) => {
@@ -7662,8 +7712,12 @@ impl LmEngine {
             // last stage (`vram::head_pool_bytes`): kept free of the cache, and not counted as
             // room a long prompt's lend finds free.
             let head_pool = if gpu {
-                let ungated = crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_));
+                // A fixed depth drafts at every batch size: with `--spec-fixed --spec-k 3` at 16
+                // sequences a verify step asks for 64 rows (NemoChonk's head, 1.5 GiB in F16,
+                // ran the last GPU out of memory after warmup, #1414).
+                let ungated = cfg.spec.fixed
+                    || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
+                        && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
                 let rows = vram::max_head_rows(
                     max_seqs,
                     spec_k,
@@ -12135,6 +12189,12 @@ impl Worker {
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
+                // every drafting step drafts the ceiling, as `--spec-fixed` would, and the
+                // gate above still holds.
+                if self.spec_config.fixed_below_gate {
+                    return (k_max, p_min, p_min, None);
+                }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows

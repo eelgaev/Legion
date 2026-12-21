@@ -50,7 +50,7 @@ fn cpu_reference_matches_ggml_nodes() {
             norm: None,
         },
     ];
-    let (ours, our_reads) = update(&ctx, streams, mix, w, out, &reads, eps);
+    let (ours, our_reads) = update(&ctx, streams, mix, w, out, &reads, eps, false);
     let wr = ctx.reshape_2d(w, 1, 3);
     let theirs = ctx.add(
         ctx.mul_mat(mix, streams),

@@ -100,6 +100,29 @@ fn ds41_dspark_drafts_a_fixed_depth_below_the_gate() {
     }
 }
 
+/// #1414: a NemoChonk target's MTP head drafts its ceiling below the gate, from 2 sequences on
+/// nothing; not at a fixed depth already, nor for other drafters or targets.
+#[test]
+fn nemochonk_mtp_drafts_a_fixed_depth_below_the_gate() {
+    let nc = crate::model::nemochonk::ARCH;
+    assert!(nemochonk_mtp_fixed_below_gate(nc, true, false));
+    assert!(!nemochonk_mtp_fixed_below_gate(nc, true, true));
+    assert!(!nemochonk_mtp_fixed_below_gate(nc, false, false));
+    assert_eq!(default_nemochonk_mtp_max_batch(nc, true), Some(2));
+    assert_eq!(default_nemochonk_mtp_max_batch(nc, false), None);
+    assert!(nemochonk_mtp_gated_everywhere(nc));
+    for arch in [
+        "qwen4exp",
+        "qwen35moe",
+        "gemma4",
+        crate::model::deepseek41::ARCH,
+    ] {
+        assert!(!nemochonk_mtp_fixed_below_gate(arch, true, false));
+        assert_eq!(default_nemochonk_mtp_max_batch(arch, true), None);
+        assert!(!nemochonk_mtp_gated_everywhere(arch));
+    }
+}
+
 #[test]
 fn muse_dflash_has_its_own_max_batch_default() {
     let muse = crate::model::muse::ARCH;

@@ -34,6 +34,7 @@ struct legion_nc_hc {
     const float * out;      // the sub-layer's output, token t at out + t * out_ld
     const float * rw[2];    // the reads' weights [3]
     const float * norm[2];  // their norm weights [e] (null: no norm)
+    void *        q8[2];    // null, or the read's Q8_1 blocks as ggml's quantize_q8_1 writes them
     float *       dst;
     long long     out_ld;
     int           e, n, reads, fused_read;  // fused_read: the read's FMA chain (3+ tokens)
@@ -119,7 +120,20 @@ __global__ void __launch_bounds__(NC_HC_THREADS) nc_hc_kernel(const legion_nc_hc
         for (int j = 0; j < NC_HC_MAX_COLS; ++j) {
             const int col = tid + j * NC_HC_THREADS;
             if (col < p.e) {
-                dr[col] = scale * v[j] * p.norm[r][col];
+                const float y = scale * v[j] * p.norm[r][col];
+                dr[col] = y;
+                if (p.q8[r] != nullptr) {
+                    // quantize_q8_1 (quantize.cu): a warp is one block of 32 values (e % 32 == 0).
+                    float amax = warp_reduce_max<QK8_1>(fabsf(y));
+                    const float sum = warp_reduce_sum<QK8_1>(y);
+                    const float d = amax / 127.0f;
+                    const int8_t q = amax == 0.0f ? 0 : roundf(y / d);
+                    block_q8_1 * b = (block_q8_1 *) p.q8[r] + (long long) t * (e / QK8_1) + col / QK8_1;
+                    b->qs[col % QK8_1] = q;
+                    if (col % QK8_1 == 0) {
+                        b->ds = make_half2(d, sum);
+                    }
+                }
             }
         }
         __syncthreads();
