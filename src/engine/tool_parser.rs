@@ -44,6 +44,10 @@ pub trait ToolParser: Send {
     fn finish(&mut self) -> Vec<TokenEvent>;
     /// Whether any call has been emitted so far.
     fn had_calls(&self) -> bool;
+    /// The request has stop strings. A parser that streams text it used to hold to the end of
+    /// a message holds it again, so stop strings and `min_tokens` (which turns their checks on
+    /// at a given token) see that text at the same token as before and end the reply there.
+    fn hold_for_stops(&mut self) {}
 }
 
 /// The finish reason of a reply: `Stop` becomes `ToolCalls` when a call was emitted. Other

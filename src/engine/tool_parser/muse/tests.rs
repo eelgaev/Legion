@@ -301,3 +301,40 @@ fn a_tool_named_commentary_is_still_called() {
     assert_eq!(text, "");
     assert_eq!(calls, vec![("commentary".into(), json!({"note": "hi"}))]);
 }
+
+#[test]
+fn commentary_is_held_to_its_end_with_stop_strings() {
+    // A request with stop strings: commentary waits for its `<|eom|>`, as before 1.5.
+    let mut parser = MuseParser::new(&tools());
+    super::super::ToolParser::hold_for_stops(&mut parser);
+    let events = parser.push(" to=commentary<|message|>Checking Paris");
+    assert!(events.is_empty(), "{events:?}");
+    let events = parser.push(".<|eom|>");
+    assert!(matches!(&events[..], [TokenEvent::Text(t)] if t == "Checking Paris."));
+}
+
+#[test]
+fn a_call_block_written_to_commentary_is_still_a_call() {
+    // As when every message to `commentary` was held: a call block in it is the call.
+    let reply = " to=commentary<|message|> <atem:function_calls>\n\
+                 <atem:invoke name=\"get_weather\">\n\
+                 <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eot|>";
+    for pieces in [vec![reply], reply.split_inclusive(['<', '>']).collect()] {
+        let (_, text, calls) = run(&pieces, &tools());
+        assert_eq!(text, "");
+        assert_eq!(
+            calls,
+            vec![("get_weather".into(), json!({"city": "Paris"}))]
+        );
+    }
+    // Whitespace alone, or the start of the tag cut by the reply's end, stays text.
+    assert_eq!(
+        run(&[" to=commentary<|message|> <atem:fun"], &tools()).1,
+        " <atem:fun"
+    );
+    assert_eq!(
+        run(&[" to=commentary<|message|> \n<|eom|>"], &tools()).1,
+        " \n"
+    );
+}
