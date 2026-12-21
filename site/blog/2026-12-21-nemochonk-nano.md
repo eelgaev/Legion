@@ -1,15 +1,15 @@
 ---
 title: NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100
 time: 2026-12-21T20:00Z
-description: Mistral and NVIDIA's NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; faster prefill than llama.cpp; TBD: smarts verdict vs Qwen4-35B-A3B.
+description: Mistral and NVIDIA's NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; faster prefill than llama.cpp; and in our own test smarter than Qwen4-35B-A3B, with far better Hebrew.
 prs: 556, 558, 557, 559, 561, 562, 563
 tags: dgx-spark, ac922, v100, sm120, sm70, nemochonk, qwen4-35b-a3b
 draft: true
 ---
 NemoChonk-Nano-95B-A7B, the preview of Mistral 5 Nano, came out on 2026-12-16. Five days later it runs on
 Legion: on one DGX Spark, and on two 16 GB V100s in an AC922 by streaming its experts from host memory. Prefill
-is faster than llama.cpp at every length. TBD: one sentence with the smarts verdict against the Qwen4-35B-A3B we
-run every day. The latest vLLM, 0.35, doesn't support it yet.
+is faster than llama.cpp at every length. In our own test it answered 151 of 152 questions right, ahead of both
+Qwen4-35B-A3B checkpoints we have (148 and 141), and its Hebrew is far better. The latest vLLM, 0.35, doesn't support it yet.
 
 ## What NemoChonk is
 
@@ -36,31 +36,63 @@ decoding its [#35206](https://github.com/ggml-org/llama.cpp/pull/35206).
 
 ## Is it smarter than Qwen4-35B-A3B?
 
-Mistral's model card says it is. We checked ourselves with 60 fresh questions with checkable answers (math,
-logic, coding graded by hidden unit tests, facts, exact-format instructions, Hebrew, a fact buried in about 28K
-tokens), plus 16 harder math and coding questions, two samples each, both models at high reasoning effort on
-Legion. The Qwen4 we serve every day is AtomicChat's Uncensored-AD finetune; RadixArk's NVFP4 build is the stock
-model.
+Mistral's model card says it is. We checked ourselves: 60 fresh questions with checkable answers (math, logic,
+coding graded by hidden unit tests, facts, exact-format instructions, Hebrew, a fact buried in about 28.5K
+tokens), plus 16 harder math and coding questions. Each got two samples, every model at high reasoning effort with
+its own default sampling, on Legion on DGX Sparks. We have two Qwen4-35B-A3B checkpoints: AtomicChat's
+Uncensored-AD finetune, which we serve every day, and RadixArk's NVFP4 build of the stock model.
 
 | Category | NemoChonk UD-Q4_K_XL | Qwen4-35B-A3B Uncensored-AD Q5_K_M | Qwen4-35B-A3B NVFP4 (RadixArk) |
 |--|--:|--:|--:|
-| Math | 24/24 | 22/24 | TBD |
-| Logic | 19/19 TBD(20) | 17/20 | TBD |
-| Coding | 15/15 TBD(20) | 20/20 | TBD |
-| Knowledge | 8/8 TBD(16) | 16/16 | TBD |
-| Instruction following | 8/8 TBD(16) | 15/16 | TBD |
-| Hebrew | 5/5 TBD(12) | 12/12 | TBD |
-| Long context (~28K tokens) | 12/12 | 12/12 | TBD |
-| Hard math | TBD | 20/20 | TBD |
-| Hard coding | TBD | 7/12 | TBD |
-| **All** | **TBD** | **141/152 (92.8%)** | **TBD** |
+| Math | 24/24 | 22/24 | 23/24 |
+| Logic | 20/20 | 17/20 | 20/20 |
+| Coding | 20/20 | 20/20 | 20/20 |
+| Knowledge | 16/16 | 16/16 | 16/16 |
+| Instruction following | 16/16 | 15/16 | 15/16 |
+| Hebrew, correctness | 12/12 | 12/12 | 12/12 |
+| Long context (~28.5K tokens) | 12/12 | 12/12 | 12/12 |
+| Hard math | 20/20 | 20/20 | 19/20 |
+| Hard coding | 11/12 | 7/12 | 11/12 |
+| **All** | **151/152 (99.3%)** | **141/152 (92.8%)** | **148/152 (97.4%)** |
+| Median thinking tokens | 352 | 232 | 242 |
+| Median seconds per answer (10 in flight, one Spark) | 66 | 40 | 30 |
 
-Qwen4 lost most of its points to answers that never came: three spent all 12K tokens thinking (an
-adjacent-peg Tower of Hanoi twice), and three came back empty. NemoChonk had none of those, and its answers were
-shorter (a median 100 tokens to Qwen4's 257).
+NemoChonk is a little ahead of stock Qwen4 and clearly ahead of the finetune, but it thinks longer to get
+there: a median 900 thinking tokens on logic against about 420, and 2,928 on hard coding against 290-540. The
+finetune lost most of its points on hard coding and logic; twice it spent all 12K tokens on an adjacent-peg Tower
+of Hanoi and never answered, which NemoChonk solved in 2.9-5.7K tokens. Every coding miss, on all three, was a
+real bug in the model's code (NemoChonk and the NVFP4 each forgot a `nonlocal` once).
 
-TBD: the writing section (blind-graded English and Hebrew writing, with Gemma 4 31B as the reference) and 2-3
-side-by-side excerpts.
+### Hebrew
+
+All three got the Hebrew facts right, but the language itself is another story. Graded blind from 1 to 5:
+
+| | NemoChonk | Qwen4 Uncensored-AD | Qwen4 NVFP4 |
+|--|--:|--:|--:|
+| Language quality | **4.96** | 3.17 | 3.50 |
+| Answers with Chinese or English mixed in | **0/12** | 3/12 | 3/12 |
+
+Both Qwen4s dropped Chinese characters (`二十`, `适用于`) or whole English sentences into Hebrew answers.
+
+### Writing
+
+Eight writing prompts (rewrites, a story opening, a three-turn chat, two in Hebrew), graded blind from 1 to 5,
+with Gemma 4 31B as the reference:
+
+| | NemoChonk | Qwen4 Uncensored-AD | Gemma 4 31B |
+|--|--:|--:|--:|
+| English (6) | 3.92 | **4.50** | 3.83 |
+| Hebrew (2) | **4.25** | 1.75 | 3.00 |
+| All 8 | **4.00** | 3.81 | 3.62 |
+
+- **Story opening.** NemoChonk had the best hook: "The letter was dated March 17, 2076—and signed in her own
+  handwriting." Gemma 4 went for stock phrasing ("The envelope was bone-dry… Elara found it wedged between two
+  jagged teeth of basalt").
+- **A WhatsApp message cancelling plans, in Hebrew, from a woman.** NemoChonk's was natural, with the right
+  feminine forms ("אני ממש מצטערת… אני פנויה ביום שני או רביעי"). Gemma 4 gave three options in masculine forms.
+  The Qwen4 finetune's Hebrew was broken.
+- **Three-turn chat.** Here the Qwen4 finetune sounded the most human ("Yarn is functionally a cat wand");
+  NemoChonk was helpful but listy.
 
 ## Speed on one DGX Spark
 
