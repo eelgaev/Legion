@@ -19,6 +19,7 @@ Templates (`templates/`):
 | `deepseek41.jinja` | `tokenizer.chat_template` of the DeepSeek-V4.1-Flash-1017 GSQ-RCO GGUF (the same text as the `chat_template.jinja` beside it; Unsloth's DeepSeek-V4.1 template, adapted) |
 | `inkling2.jinja` | `chat_template.jinja` of `thinkingmachines/Inkling-2-Mini` (Apache-2.0) |
 | `glm53.jinja` | `tokenizer.chat_template` read from the metadata of a GLM-5.3-Flash GGUF (Maya-S v2 IQ2_XXS); used by the `reasoning_effort` unit tests, not in `cases.json` |
+| `muse15.jinja` | `tokenizer.chat_template` read from the metadata of unsloth's Muse-Glimmer-1.5-30B UD-Q4_K_XL GGUF (Apache-2.0; the same text as its DFlash drafter's); used by the `reasoning_effort` unit tests, not in `cases.json` |
 
 Only template text is committed, never model files. `bos_token` / `eos_token` per template are listed in
 `generate.py` and mirrored in the test.

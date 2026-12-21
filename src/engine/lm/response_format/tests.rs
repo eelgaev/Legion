@@ -138,6 +138,7 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer).for_arch(arch),
         effort_switch: super::super::think_budget::Switch::None,
         undeclared_tool_calls: false,
+        tool_grammar: false,
         tokenizer,
         template: Some(
             ChatTemplate::new(
@@ -301,7 +302,7 @@ fn strict_tools_constrain_only_inside_a_call() {
     let n = vocab().vocab_size();
     for threads in [0, 2] {
         let pool = MaskPool::new(threads);
-        let mut c = Constraint::tools(&g, open, &pool);
+        let mut c = Constraint::tools(&g, open, false, &pool);
         let free = vocab().encode("Let me check.", false);
         for _ in 0..2 {
             // Free text, and the open token inside reasoning, leave it unconstrained.
@@ -334,5 +335,292 @@ fn strict_tools_constrain_only_inside_a_call() {
         // Inside a call, a token off the grammar is an error.
         c.accept(open, false).unwrap();
         assert!(c.accept(vocab().encode("x", false)[0], false).is_err());
+    }
+}
+
+/// `--tool-grammar` (`all`): tools that are not strict follow their schema where the grammar can
+/// express it (required parameters present), any parameters where it cannot; names are the
+/// declared ones either way. Without it, such tools' calls are only checked by name, as before.
+#[test]
+fn tool_grammar_constrains_tools_that_are_not_strict() {
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let tool = |name: &str, parameters: serde_json::Value| crate::engine::Tool {
+        name: name.into(),
+        description: None,
+        parameters,
+        strict: false,
+    };
+    let tools = [
+        tool(
+            "remember",
+            serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
+        ),
+        // A keyword the call grammar does not follow: any parameters.
+        tool(
+            "note",
+            serde_json::json!({"type": "object", "properties": {"text": {"type": "string", "minLength": 3}}}),
+        ),
+    ];
+    let fits = |g: &crate::grammar::Grammar, text: &str| {
+        let mut m = g.matcher();
+        vocab()
+            .encode(text, false)
+            .into_iter()
+            .all(|id| m.accept_token(id).is_ok())
+            && allowed(&m).contains(&end)
+    };
+    let full = "\n<function=remember>\n<parameter=text>\nLikes tea\n</parameter>\n</function>\n";
+    let missing = "\n<function=remember>\n</function>\n";
+    let other_param =
+        "\n<function=remember>\n<parameter=action>\nanswer\n</parameter>\n</function>\n";
+    let free = "\n<function=note>\n<parameter=anything>\nx\n</parameter>\n</function>\n";
+    let undeclared = "\n<function=assistant>\n<parameter=text>\nHi\n</parameter>\n</function>\n";
+    let mut cache = GrammarCache::default();
+    let all = cache
+        .compile_tools(vocab(), &tools, end, false, true)
+        .unwrap();
+    assert!(fits(&all, full));
+    assert!(!fits(&all, missing));
+    assert!(!fits(&all, other_param));
+    assert!(fits(&all, free));
+    assert!(!fits(&all, undeclared));
+    let names_only = cache
+        .compile_tools(vocab(), &tools, end, false, false)
+        .unwrap();
+    assert!(fits(&names_only, full));
+    assert!(fits(&names_only, missing));
+    assert!(fits(&names_only, other_param));
+    assert!(!fits(&names_only, undeclared));
+}
+
+/// `--tool-grammar` follows a non-strict schema only when the grammar keeps every one of its
+/// constraints and the parser reads its literals back: an `enum` / `const` beside other
+/// constraints, or with a call's closing tag inside, takes any parameters instead.
+#[test]
+fn tool_grammar_follows_only_schemas_it_keeps_whole() {
+    let c = GrammarCompiler::new(vocab());
+    let params = |text: serde_json::Value| serde_json::json!({"type": "object", "properties": {"text": text}, "required": ["text"]});
+    for ok in [
+        serde_json::json!({"type": "string"}),
+        serde_json::json!({"type": "string", "enum": ["a", "abcd"]}),
+        serde_json::json!({"const": "fixed", "description": "only this"}),
+    ] {
+        assert!(c.expresses_tool_params(&params(ok.clone())), "{ok}");
+    }
+    for bypassed in [
+        serde_json::json!({"type": "string", "enum": ["a", "abcd"], "minLength": 3}),
+        serde_json::json!({"type": "string", "const": "a", "maxLength": 0}),
+        serde_json::json!({"type": "string", "enum": ["a", "b"], "const": "c"}),
+        serde_json::json!({"type": "string", "enum": ["a</parameter>b"]}),
+        serde_json::json!({"type": "string", "enum": ["a</parameter>\n<parameter=x>\nb"]}),
+        serde_json::json!({"const": "x</function>"}),
+        serde_json::json!({"type": "array", "items": {"enum": ["</tool_call>"]}}),
+    ] {
+        assert!(
+            !c.expresses_tool_params(&params(bypassed.clone())),
+            "{bypassed}"
+        );
+    }
+    // Parameters named like keywords are parameters, not keywords: their schemas are walked.
+    let named = |extra: serde_json::Value| serde_json::json!({"type": "object", "properties": {"enum": extra, "text": {"type": "string"}}, "required": ["enum", "text"]});
+    assert!(c.expresses_tool_params(&named(serde_json::json!({"type": "string"}))));
+    assert!(c.expresses_tool_params(&named(
+        serde_json::json!({"type": "string", "enum": ["a", "b"]})
+    )));
+    assert!(!c.expresses_tool_params(&named(
+        serde_json::json!({"type": "string", "enum": ["a"], "minLength": 3})
+    )));
+    let consts = serde_json::json!({"type": "object", "properties": {"const": {"type": "integer"}, "default": {"type": "string"}}, "required": ["const"]});
+    assert!(c.expresses_tool_params(&consts));
+}
+
+/// `--tool-grammar` with a schema too big for the state limit: the calls stay constrained
+/// (declared names, strict tools' schemas), that tool's parameters are left free.
+#[test]
+fn tool_grammar_keeps_the_calls_constrained_past_the_state_limit() {
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let tool = |name: &str, strict: bool, parameters: serde_json::Value| crate::engine::Tool {
+        name: name.into(),
+        description: None,
+        parameters,
+        strict,
+    };
+    let big = serde_json::json!({"type": "object", "properties": {"flags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 2000}}, "required": ["flags"]});
+    let small = serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]});
+    let fits = |g: &crate::grammar::Grammar, text: &str| {
+        let mut m = g.matcher();
+        vocab()
+            .encode(text, false)
+            .into_iter()
+            .all(|id| m.accept_token(id).is_ok())
+            && allowed(&m).contains(&end)
+    };
+    let mut cache = GrammarCache {
+        compiler: Some(GrammarCompiler::with_options(
+            vocab(),
+            crate::grammar::Options {
+                max_nfa_states: 20_000,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    // The limit bites: as a strict tool the big schema does not compile.
+    assert!(
+        cache
+            .compile_tools(
+                vocab(),
+                &[tool("flags", true, big.clone())],
+                end,
+                false,
+                false
+            )
+            .is_err()
+    );
+    let tools = [tool("flags", false, big), tool("remember", true, small)];
+    let g = cache
+        .compile_tools(vocab(), &tools, end, false, true)
+        .unwrap();
+    // `flags` takes any parameters, `remember` keeps its schema, names stay declared.
+    assert!(fits(
+        &g,
+        "\n<function=flags>\n<parameter=anything>\nx\n</parameter>\n</function>\n"
+    ));
+    assert!(fits(
+        &g,
+        "\n<function=remember>\n<parameter=text>\nLikes tea\n</parameter>\n</function>\n"
+    ));
+    assert!(!fits(&g, "\n<function=remember>\n</function>\n"));
+    assert!(!fits(&g, "\n<function=assistant>\n</function>\n"));
+}
+
+/// A call opened inside the reasoning under its grammar (Fara1.5 with `--tool-grammar`) with a
+/// thinking budget: the budget pauses for the call (its tokens do not count, no close is forced
+/// in the middle of it, which the grammar would reject), then runs on and closes the reasoning
+/// after it. As `Active::advance` does it.
+#[test]
+fn a_thinking_budget_waits_for_a_call_opened_in_the_reasoning() {
+    use super::super::think_budget::{Marks, ThinkBudget};
+    // This vocabulary has three control tokens: stand-ins for the call's tags and the
+    // reasoning's close (the reply starts inside the reasoning, so its open never comes).
+    let open = vocab().token_id("<|endoftext|>").unwrap();
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let marks = &Marks::tags(vocab(), "<|im_start|>", "<|im_end|>", "<|im_end|>").unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"]
+    });
+    let g = compiler()
+        .compile_tool_calls(
+            &[crate::grammar::ToolSpec {
+                name: "remember",
+                strict: Some(&schema),
+            }],
+            end,
+            false,
+        )
+        .unwrap();
+    let a = vocab().encode("a", false)[0];
+    let body = vocab().encode(
+        "\n<function=remember>\n<parameter=text>\nLikes tea and long walks\n</parameter>\n</function>\n",
+        false,
+    );
+    // The model: one reasoning token, the call, then reasoning on.
+    let model: Vec<u32> = [a, open]
+        .into_iter()
+        .chain(body.iter().copied())
+        .chain([end])
+        .chain([a; 8])
+        .collect();
+    let call_end = 2 + body.len() + 1;
+    let pool = MaskPool::new(0);
+    // Budget 2 runs out at the opener, inside the call; 3 one token after it.
+    for budget in [2, 3] {
+        let mut c = Constraint::tools(&g, open, true, &pool);
+        let mut b = ThinkBudget::new(marks, vocab(), budget, true);
+        let mut at = None;
+        for (i, &t) in model.iter().enumerate() {
+            b.pause(c.active());
+            if c.active() && budget == 2 {
+                // Unpaused, the budget would close the reasoning here, in the call.
+                let mut unpaused = b.clone();
+                unpaused.pause(false);
+                assert!(unpaused.forced().is_some());
+            }
+            if b.forced().is_some() {
+                at = Some(i);
+                break;
+            }
+            assert_eq!(c.accept(t, true), Ok(false), "budget {budget} at {i}");
+            b.accept(t);
+            b.pause(c.active());
+        }
+        // The whole call went through its grammar; the close is due right after it (and
+        // after the reasoning token that spends budget 3). Only the reasoning counted.
+        assert!(!c.active());
+        assert_eq!(at, Some(call_end + budget as usize - 2), "budget {budget}");
+        assert_eq!(b.used(), budget);
+        assert_eq!(b.forced(), Some(marks.inject()[0]));
+    }
+}
+
+/// Speculative decoding after a call opened inside the reasoning (Fara1.5 with
+/// `--tool-grammar`) under a thinking budget: the pause ends with the token that closes the
+/// call, as `Active::advance` does it, so the next step's drafts are cut where the budget closes
+/// the reasoning (`cut_at_budget`). A pause left on until the next `advance` let drafts run past
+/// the limit; the verify step recorded them in the sampler's penalties and the forced close then
+/// dropped them from the reply.
+#[test]
+fn drafts_after_a_call_in_the_reasoning_stop_at_the_thinking_budget() {
+    use super::super::think_budget::{Marks, ThinkBudget};
+    let open = vocab().token_id("<|endoftext|>").unwrap();
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let marks = &Marks::tags(vocab(), "<|im_start|>", "<|im_end|>", "<|im_end|>").unwrap();
+    let g = compiler()
+        .compile_tool_calls(
+            &[crate::grammar::ToolSpec {
+                name: "remember",
+                strict: None,
+            }],
+            end,
+            false,
+        )
+        .unwrap();
+    let a = vocab().encode("a", false)[0];
+    let body = vocab().encode(
+        "\n<function=remember>\n<parameter=text>\nLikes tea\n</parameter>\n</function>\n",
+        false,
+    );
+    let call: Vec<u32> = [a, open]
+        .into_iter()
+        .chain(body.iter().copied())
+        .chain([end])
+        .collect();
+    let pool = MaskPool::new(0);
+    // Budget 2 runs out at the opener (the close is due right after the call), 3 one token
+    // after it.
+    for (budget, kept) in [(2, 0), (3, 1)] {
+        let mut c = Constraint::tools(&g, open, true, &pool);
+        let mut b = ThinkBudget::new(marks, vocab(), budget, true);
+        let mut stale = b.clone();
+        for &t in &call {
+            b.pause(c.active());
+            stale.pause(c.active());
+            assert_eq!(b.forced(), None, "budget {budget}");
+            assert_eq!(c.accept(t, true), Ok(false));
+            b.accept(t);
+            stale.accept(t);
+            b.pause(c.active());
+        }
+        assert!(!c.active());
+        // Drafts proposed before the next `advance`: cut at the budget's close.
+        let mut drafts = vec![a; 4];
+        b.cut(&mut drafts);
+        assert_eq!(drafts.len(), kept, "budget {budget}");
+        // Still paused from the call's last token, none would be cut.
+        let mut drafts = vec![a; 4];
+        stale.cut(&mut drafts);
+        assert_eq!(drafts.len(), 4, "budget {budget}");
     }
 }

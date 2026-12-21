@@ -162,6 +162,14 @@ pub fn run_len(nodes: &[Option<MvNode>], next_fuses: impl Fn(usize) -> bool) -> 
     len
 }
 
+/// Columns from which [`run`] reads its input in the lane order (`quantize_lane` and
+/// `mv_q40_lane` in `src/cuda/q8_group.cu`): the same products and sums, so the same bits, but
+/// the input's loads no longer bound a V100's L1 (one V100 alone, 5376 x 21504 at 4 columns
+/// 614 -> 756 GB/s; at 2 about the same, at one column the plain kernel is faster). One weight
+/// alone (the attention output, the FFN's down) stays on ggml: its own launch would split the
+/// graph segment it sits in, and that costs more than it gains.
+pub const LANE_COLUMNS: i64 = 2;
+
 /// Whether ggml-cuda may fuse `next` with the `mul_mat` nodes `run` before it at one column:
 /// a GLU, a bias add or a scale (`MUL`) that reads one of them.
 ///
@@ -309,8 +317,13 @@ pub(crate) unsafe fn run(
             p.dst[m] = t.data as *mut f32;
             p.rows[m] = w.ne[1] as i32;
         }
-        super::launch::quantize(&mut p, x.ne[1], stream)?;
-        super::launch::mv(&mut p, x.ne[1], super::launch::Io::Q40, stream)?;
+        if x.ne[1] >= LANE_COLUMNS {
+            super::launch::quantize_lane(&mut p, x.ne[1], stream)?;
+            super::launch::mv(&mut p, x.ne[1], super::launch::Io::Q40Lane, stream)?;
+        } else {
+            super::launch::quantize(&mut p, x.ne[1], stream)?;
+            super::launch::mv(&mut p, x.ne[1], super::launch::Io::Q40, stream)?;
+        }
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
             tracing::info!(

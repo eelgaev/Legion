@@ -582,18 +582,14 @@ fn same_memory(_: BufferType, _: BufferType) -> bool {
     true
 }
 
-/// VRAM a spilled step buffer leaves free beside itself when it moves back into VRAM
-/// ([`back_to_vram`]).
-#[cfg(feature = "cuda")]
-const BACK_TO_VRAM_ROOM: usize = 256 << 20;
-
 /// #1194: whether a step compute buffer of `bytes` in `had`, a spill type (built when VRAM ran
-/// short, so in host memory as far as it was), goes back to VRAM: `stage`'s device has it free
-/// now with [`BACK_TO_VRAM_ROOM`] beside. Asked at most every 250 ms per stage (a free-memory
-/// query); otherwise, or for a buffer in VRAM, `false` (reused as before). The bytes a step
-/// reads are the same wherever its buffer is.
+/// short, so in host memory as far as it was), for a step of `tokens` tokens goes back to VRAM:
+/// `stage`'s device has it free now with the room beside it that [`pool_backstop`] asks of the
+/// buffer built there ([`crate::ggml::pool_room::goes_back`]). Asked at most every 250 ms per
+/// stage (a free-memory query); otherwise, or for a buffer in VRAM, `false` (reused as before).
+/// The bytes a step reads are the same wherever its buffer is.
 #[cfg(feature = "cuda")]
-fn back_to_vram(s: usize, backend: &Backend, had: BufferType, bytes: usize) -> bool {
+fn back_to_vram(s: usize, backend: &Backend, had: BufferType, bytes: usize, tokens: usize) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: [AtomicU64; MAX_STAGES] = [const { AtomicU64::new(0) }; MAX_STAGES];
@@ -614,7 +610,7 @@ fn back_to_vram(s: usize, backend: &Backend, had: BufferType, bytes: usize) -> b
     }
     last.store(now, Ordering::Relaxed);
     let free = backend.device().memory().0;
-    let room = free >= bytes + BACK_TO_VRAM_ROOM;
+    let room = crate::ggml::pool_room::goes_back(free, bytes, tokens);
     if room {
         tracing::info!(
             stage = s,
@@ -627,7 +623,7 @@ fn back_to_vram(s: usize, backend: &Backend, had: BufferType, bytes: usize) -> b
 }
 
 #[cfg(not(feature = "cuda"))]
-fn back_to_vram(_: usize, _: &Backend, _: BufferType, _: usize) -> bool {
+fn back_to_vram(_: usize, _: &Backend, _: BufferType, _: usize, _: usize) -> bool {
     false
 }
 
@@ -688,6 +684,58 @@ fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlE
             buffer,
         })
     }
+}
+
+/// #1194: after a step graph's compute buffer was allocated in `stage`'s VRAM (not while the
+/// expert cache is lent: [`lent_scratch`]): the out-of-memory error the allocation would have
+/// been, should it leave ggml-cuda's pool less than [`pool_room::growth_room`] for a step of
+/// `tokens` tokens to grow in. Only where the buffer can spill into host memory instead
+/// ([`spill_type`]), and not for a buffer of a spill type already (it keeps its own room).
+fn pool_backstop(
+    stage: &Stage,
+    ctx: &Context,
+    tokens: usize,
+    buffer: String,
+) -> Result<(), GgmlError> {
+    use crate::ggml::pool_room;
+    let device = stage.backend.device();
+    if device.kind() != crate::ggml::DeviceKind::Gpu || ctx.allocator_type().is_some_and(is_spill) {
+        return Ok(());
+    }
+    let free = device.memory().0;
+    // The spill type last: made on first use, as the out-of-memory path below makes it.
+    if pool_room::leaves_room(free, tokens) || spill_type(stage).is_none() {
+        return Ok(());
+    }
+    let held = ctx.allocator_size();
+    tracing::debug!(
+        device = %stage.backend.name(),
+        tokens,
+        buffer_mib = held >> 20,
+        free_mib = free >> 20,
+        room_mib = pool_room::growth_room(tokens) >> 20,
+        "a step's compute buffer leaves ggml-cuda's pool no room to grow: handled as out of memory"
+    );
+    Err(GgmlError::Alloc {
+        bytes: held + pool_room::growth_room(tokens),
+        buffer,
+    })
+}
+
+/// The tokens of a step of `shape`: what [`pool_backstop`] and [`back_to_vram`] size the pool's
+/// growth room by.
+fn step_tokens(shape: &[GroupShape]) -> usize {
+    shape.iter().map(GroupShape::tokens).sum()
+}
+
+#[cfg(feature = "cuda")]
+fn is_spill(buft: BufferType) -> bool {
+    crate::residency::cuda::is_spill_type(buft)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn is_spill(_: BufferType) -> bool {
+    false
 }
 
 /// Decode graphs a stage keeps: a batch's micro-batches ([`Executor::step`]).
@@ -2736,10 +2784,15 @@ impl Executor {
             slot.evict_for_one();
             // #1194: a buffer that spilled into host memory goes back to VRAM once there is
             // room (its graphs are built again).
-            if slot
-                .buffer_type()
-                .is_some_and(|t| back_to_vram(last_stage, backend, t, slot.buffer_size()))
-            {
+            if slot.buffer_type().is_some_and(|t| {
+                back_to_vram(
+                    last_stage,
+                    backend,
+                    t,
+                    slot.buffer_size(),
+                    step_tokens(&shape),
+                )
+            }) {
                 slot.clear();
             }
             let before = slot.buffer_size();
@@ -4501,7 +4554,9 @@ impl Executor {
             let spilled = st
                 .kept(shape)
                 .and_then(|g| Some((g.allocator_type()?, g.allocator_size())))
-                .is_some_and(|(t, bytes)| back_to_vram(s, &st.backend, t, bytes));
+                .is_some_and(|(t, bytes)| {
+                    back_to_vram(s, &st.backend, t, bytes, step_tokens(shape))
+                });
             if spilled {
                 for list in [&mut st.mixed, &mut st.decode] {
                     list.retain(|(x, _)| x != shape);
@@ -4641,7 +4696,13 @@ impl Executor {
                     // #1194: a spilled buffer is not reused once its VRAM is free again.
                     .filter(|a| {
                         lent || a.base_type() == buft
-                            || !back_to_vram(s, &stage.backend, a.base_type(), a.buffer_size())
+                            || !back_to_vram(
+                                s,
+                                &stage.backend,
+                                a.base_type(),
+                                a.buffer_size(),
+                                step_tokens(shape),
+                            )
                     })
                     // The first graph after an expert-cache restore: the buffer kept for it.
                     .or_else(|| {
@@ -4711,6 +4772,9 @@ impl Executor {
                         // the buffer it was given allocates nothing.
                         if lent && !spilled && ctx.allocator_size() > before {
                             lent_scratch(stage.backend.device(), ctx.allocator_size(), buft.name())
+                        } else if !lent && !spilled {
+                            // #1194: room for ggml-cuda's pool to grow as the new graph runs.
+                            pool_backstop(stage, &ctx, step_tokens(shape), buft.name())
                         } else {
                             Ok(())
                         }
