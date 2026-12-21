@@ -15,8 +15,9 @@ use super::ARCH;
 pub const E: i64 = 64;
 pub const N_HEAD: i64 = 2;
 pub const HEAD: i64 = 64;
-/// DeltaProduct heads; keys of 128 and values of 64 dims, as the model's.
-pub const GDP_HEADS: i64 = 2;
+/// DeltaProduct heads; keys of 128 and values of 64 dims, as the model's. A multiple of 4: the
+/// recurrent slots spell the conv channels (`heads × 704`) as `heads × 128 + 2 · groups × 128`.
+pub const GDP_HEADS: i64 = 4;
 pub const D_KEY: i64 = 128;
 pub const D_VALUE: i64 = 64;
 pub const RANK: i64 = 3;

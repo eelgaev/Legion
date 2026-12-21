@@ -4,6 +4,16 @@ use crate::gguf::{GgufFile, GgufWriter, Value};
 use serde_json::json;
 
 fn tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
+    vocab(tokens, pre, false)
+}
+
+/// [`tokenizer`] with every token a control token (`tokenizer.ggml.token_type` 3), as the
+/// markup of a real vocabulary is: text then encodes them as the tokens.
+fn control_tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
+    vocab(tokens, pre, true)
+}
+
+fn vocab(tokens: &[&str], pre: &str, control: bool) -> Tokenizer {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vocab.gguf");
     let mut writer = GgufWriter::new();
@@ -17,6 +27,12 @@ fn tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
         ("tokenizer.ggml.merges", Value::Array(vec![])),
     ] {
         writer.set(key, &value).unwrap();
+    }
+    if control {
+        let types = tokens.iter().map(|_| Value::I32(3)).collect();
+        writer
+            .set("tokenizer.ggml.token_type", &Value::Array(types))
+            .unwrap();
     }
     writer.write(&path).unwrap();
     Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap()
@@ -97,7 +113,7 @@ fn qwen_and_nemotron_keep_think_and_coder_parsers() {
 /// four control tokens printed for the parsers.
 #[test]
 fn mistral_markup_takes_its_parsers() {
-    let tok = tokenizer(
+    let tok = control_tokenizer(
         &[
             "</s>",
             "[THINK]",
