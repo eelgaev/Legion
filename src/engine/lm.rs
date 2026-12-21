@@ -13071,8 +13071,13 @@ impl<'t> Active<'t> {
         }
         self.generated += 1;
         self.first_token.get_or_insert_with(Instant::now);
+        let constrained = self.constrained();
         if let Some(b) = &mut self.budget {
             b.accept(token);
+            // The pause follows the call from the token that opens or closes it, so the next
+            // step's drafts are cut at the right limit (`cut_at_budget`, before the next
+            // `advance`): drafts past it would reach the sampler's penalties and be dropped.
+            b.pause(constrained);
         }
         if let Some(r) = &mut self.reasoning_stop {
             r.accept(token);

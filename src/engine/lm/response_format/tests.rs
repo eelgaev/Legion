@@ -554,6 +554,7 @@ fn a_thinking_budget_waits_for_a_call_opened_in_the_reasoning() {
             }
             assert_eq!(c.accept(t, true), Ok(false), "budget {budget} at {i}");
             b.accept(t);
+            b.pause(c.active());
         }
         // The whole call went through its grammar; the close is due right after it (and
         // after the reasoning token that spends budget 3). Only the reasoning counted.
@@ -561,5 +562,65 @@ fn a_thinking_budget_waits_for_a_call_opened_in_the_reasoning() {
         assert_eq!(at, Some(call_end + budget as usize - 2), "budget {budget}");
         assert_eq!(b.used(), budget);
         assert_eq!(b.forced(), Some(marks.inject()[0]));
+    }
+}
+
+/// Speculative decoding after a call opened inside the reasoning (Fara1.5 with
+/// `--tool-grammar`) under a thinking budget: the pause ends with the token that closes the
+/// call, as `Active::advance` does it, so the next step's drafts are cut where the budget closes
+/// the reasoning (`cut_at_budget`). A pause left on until the next `advance` let drafts run past
+/// the limit; the verify step recorded them in the sampler's penalties and the forced close then
+/// dropped them from the reply.
+#[test]
+fn drafts_after_a_call_in_the_reasoning_stop_at_the_thinking_budget() {
+    use super::super::think_budget::{Marks, ThinkBudget};
+    let open = vocab().token_id("<|endoftext|>").unwrap();
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let marks = &Marks::tags(vocab(), "<|im_start|>", "<|im_end|>", "<|im_end|>").unwrap();
+    let g = compiler()
+        .compile_tool_calls(
+            &[crate::grammar::ToolSpec {
+                name: "remember",
+                strict: None,
+            }],
+            end,
+            false,
+        )
+        .unwrap();
+    let a = vocab().encode("a", false)[0];
+    let body = vocab().encode(
+        "\n<function=remember>\n<parameter=text>\nLikes tea\n</parameter>\n</function>\n",
+        false,
+    );
+    let call: Vec<u32> = [a, open]
+        .into_iter()
+        .chain(body.iter().copied())
+        .chain([end])
+        .collect();
+    let pool = MaskPool::new(0);
+    // Budget 2 runs out at the opener (the close is due right after the call), 3 one token
+    // after it.
+    for (budget, kept) in [(2, 0), (3, 1)] {
+        let mut c = Constraint::tools(&g, open, true, &pool);
+        let mut b = ThinkBudget::new(marks, vocab(), budget, true);
+        let mut stale = b.clone();
+        for &t in &call {
+            b.pause(c.active());
+            stale.pause(c.active());
+            assert_eq!(b.forced(), None, "budget {budget}");
+            assert_eq!(c.accept(t, true), Ok(false));
+            b.accept(t);
+            stale.accept(t);
+            b.pause(c.active());
+        }
+        assert!(!c.active());
+        // Drafts proposed before the next `advance`: cut at the budget's close.
+        let mut drafts = vec![a; 4];
+        b.cut(&mut drafts);
+        assert_eq!(drafts.len(), kept, "budget {budget}");
+        // Still paused from the call's last token, none would be cut.
+        let mut drafts = vec![a; 4];
+        stale.cut(&mut drafts);
+        assert_eq!(drafts.len(), 4, "budget {budget}");
     }
 }
