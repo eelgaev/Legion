@@ -141,6 +141,15 @@ pub trait Arch: Debug + Send + Sync + Any {
         Recurrent::DeltaNet
     }
 
+    /// Per token, the widths of the five rows a verify step of a [`Recurrent::Kda`] layer
+    /// stores for its commit ([`super::SpecPool::kda_views`], what [`Self::spec_replay`] reads
+    /// as [`super::Replay`]'s `x`, `g` and `beta`): by default the q, k and v conv inputs and a
+    /// decay per channel (`ssm_d_inner` each) and a beta per head (`ssm_dt_rank`), GLM's KDA.
+    fn kda_replay_widths(&self, hp: &Hparams) -> [i64; 5] {
+        let c = hp.ssm_d_inner;
+        [c, c, c, c, hp.ssm_dt_rank]
+    }
+
     /// Whether the DeltaNet output is gated with `sigmoid(z)` rather than `silu(z)`.
     fn sigmoid_gate(&self) -> bool {
         false
@@ -488,6 +497,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         )))
     }
 
+    /// Tensors an MTP head's own GGUF may carry that the head reads from the target instead
+    /// (the target's copy wins the lookup, [`Model::w`]): [`Model::load_mtp`] leaves them out
+    /// where the target has them.
+    fn mtp_head_skips(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether `m`'s weights include an MTP head this architecture runs (in the model's GGUF,
     /// or added by [`Model::load_mtp`]). By default: block `n_layer` has `nextn.eh_proj`.
     fn has_mtp(&self, m: &Model) -> bool {
@@ -575,6 +591,12 @@ pub trait Arch: Debug + Send + Sync + Any {
             "speculative commits of {}'s recurrent layers",
             self.name()
         )))
+    }
+
+    /// The most tensors [`Self::spec_replay`] makes for one layer and one run (its commit
+    /// graph's context is sized by it).
+    fn spec_replay_tensors(&self) -> usize {
+        24
     }
 
     /// Builds one MTP pass over `shape` (see [`Model::build_mtp`]).
