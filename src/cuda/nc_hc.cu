@@ -11,8 +11,9 @@
 // Meant as ggml-cuda's bits (both built with --use_fast_math; greedy text still leaves ggml's
 // after a few hundred tokens in some chats, so the op is opt-in): the matmuls are cuBLAS
 // Sgemm calls of K = 3 (ggml's op_mul_mat_cublas) whose sums a V100 with CUDA 12.4's cuBLAS was
-// measured to form as an FMA chain from 0 (the 3 x 3 mix; a read of 3 or more tokens) or as
-// two products added unfused, then the third (a read of 1 or 2 tokens: the GEMV kernel); a
+// measured to form as an FMA chain from 0 (the 3 x 3 mix; a read of more than 8192 values) or
+// as two products added unfused, then the third (a read of up to 8192 values, e * n: the GEMV
+// kernel); a
 // write is one product. The norm is ggml's rms_norm_f32 at 1024 threads (norm.cu, MIT): each
 // thread's squares over columns tid, tid + 1024, ..., ggml's block_reduce, then
 // `scale * x * w`.
@@ -37,7 +38,7 @@ struct legion_nc_hc {
     void *        q8[2];    // null, or the read's Q8_1 blocks as ggml's quantize_q8_1 writes them
     float *       dst;
     long long     out_ld;
-    int           e, n, reads, fused_read;  // fused_read: the read's FMA chain (3+ tokens)
+    int           e, n, reads, fused_read;  // fused_read: the read's FMA chain (e * n > 8192)
     float         eps;
 };
 }
