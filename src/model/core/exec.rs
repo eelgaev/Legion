@@ -22,7 +22,7 @@ use crate::ggml::{
 use super::kv_type::KvTypes;
 use super::mtp::MtpOutput;
 use super::spec::SpecPool;
-use super::state::{KvPool, KvRing, KvTier, StatePool};
+use super::state::{ConvBlockBase, KvPool, KvRing, KvTier, StatePool};
 use super::{
     GRAPH_SIZE, Group, GroupShape, Hparams, InputParts, Inputs, KV_BLOCK, Logits, Model,
     ModelError, SeqInput, StepOpts, StepOutput, batch_shape, graph_size, shape_diff, with_kv,
@@ -147,6 +147,9 @@ struct Stage {
     /// A second one: with `--long-dataflow-async` the micro-chunks take turns, so a stage's
     /// next inputs are queued while the copies of the ones before may still be pending.
     flow_io_b: PinnedIo,
+    /// Pinned host memory the cold tier's hydrate copies its KV blocks through
+    /// ([`Executor::conv_hydrate_blocks`]): one transfer per cache tensor per run of blocks.
+    conv_io: PinnedIo,
     /// The compute buffer kept through an expert-cache lend for the first graph built after
     /// the restore ([`spare`]).
     spare: Option<ComputeAllocator>,
@@ -196,6 +199,7 @@ impl Stage {
             mtp_io: PinnedIo::default(),
             flow_io: PinnedIo::default(),
             flow_io_b: PinnedIo::default(),
+            conv_io: PinnedIo::default(),
             spare: None,
             ready: Vec::new(),
             lanes: Vec::new(),
@@ -271,6 +275,78 @@ impl Stage {
 
 /// Captured rows from this size on read back through pinned memory ([`read_rows`]).
 const BOUNCE_MIN_BYTES: usize = 4 << 20;
+
+/// Bytes of pinned host memory one stage's cold-tier hydrate batches through: the KV part of
+/// this many blocks' worth of blobs goes out in one pass of queued copies (the dataflow's input
+/// fill uses 64 MiB for the same reason, and a full-window block's stage part is ~230 KiB).
+/// Fixed (it was an environment variable for one measurement): every pass starts at
+/// [`PinnedIo::begin`], which waits for the copies the last pass queued, so a bigger buffer
+/// means fewer of those waits, never other bytes in the pool.
+const HYDRATE_PINNED_MAX: usize = 32 << 20;
+
+/// Split `runs` into the passes one stage can stage without overflowing its pinned buffer: a pass
+/// that overflows falls back to a synchronous copy per piece, which is the cost being removed.
+/// An eighth under the buffer's exact capacity, because `claim` aligns every piece up.
+fn pass_groups(runs: &[(usize, Vec<&[u8]>)], per: usize, pin_max: usize) -> Vec<Vec<usize>> {
+    let room = ((pin_max - (pin_max / 8)) / per.max(1)).max(1);
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut held = 0usize;
+    for (ri, (_, blobs)) in runs.iter().enumerate() {
+        if held + blobs.len() > room && !cur.is_empty() {
+            held = 0;
+            groups.push(std::mem::take(&mut cur));
+        }
+        cur.push(ri);
+        held += blobs.len();
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
+}
+
+/// One stage's part of a revive: the KV pool's blocks, plus the MTP head's when this is the stage
+/// that carries it, staged through this stage's own pinned ring and queued on its own backend.
+#[allow(clippy::too_many_arguments)]
+fn stage_pass(
+    stage: &mut Stage,
+    runs: &[(usize, Vec<&[u8]>)],
+    groups: &[Vec<usize>],
+    at: usize,
+    per: usize,
+    pin_max: usize,
+    mtp: Option<&mut KvPool>,
+    mtp_base: usize,
+    mtp_per: usize,
+) {
+    let mut mtp = mtp;
+    let mut pieces: Vec<&[u8]> = Vec::new();
+    stage.conv_io.reserve(&mut stage.backend, pin_max);
+    for g in groups {
+        stage.conv_io.begin(&mut stage.backend, pin_max);
+        for &ri in g {
+            let (start, blobs) = &runs[ri];
+            pieces.clear();
+            pieces.extend(blobs.iter().map(|bytes| &bytes[at..at + per]));
+            stage
+                .kv
+                .set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
+            if mtp_per > 0
+                && let Some(m) = mtp.as_mut()
+            {
+                pieces.clear();
+                pieces.extend(
+                    blobs
+                        .iter()
+                        .map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]),
+                );
+                m.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
+            }
+        }
+        stage.conv_io.finish(&mut stage.backend);
+    }
+}
 
 /// Pinned host memory of at least `n` bytes in `bounce` (grown as needed), if the device has a
 /// host buffer type and it allocates.
@@ -1501,6 +1577,11 @@ impl Executor {
             .collect()
     }
 
+    /// The packed pool-key caches' rows per pool ([`KvPool::pkey_rows`]), 0 without them.
+    pub fn kv_pkey_rows(&self) -> usize {
+        self.stages.first().map_or(0, |s| s.kv.pkey_rows())
+    }
+
     /// Bytes another KV block takes over every pool (the stages' and the MTP head's own),
     /// the rings aside.
     pub fn kv_block_bytes(&self) -> usize {
@@ -1509,6 +1590,231 @@ impl Executor {
             .map(|s| s.kv.bytes_per_block())
             .chain(self.mtp_kv.as_ref().map(KvPool::bytes_per_block))
             .sum()
+    }
+
+    /// The conversation cold tier's dump geometry over every pool (the stages' and the
+    /// MTP head's own), in [`Self::kv_block_bytes`]'s order and tensors' (`cell` order
+    /// of [`Self::kv_cell_tensor_bytes`]). A block's bytes are these bases advanced by
+    /// `block × stride`; the tier writes and hydrates them in this exact order.
+    pub fn conv_block_template(&self) -> Vec<ConvBlockBase> {
+        let n = self.stages.len();
+        self.stages
+            .iter()
+            .enumerate()
+            .flat_map(|(si, s)| s.kv.block_template(self.conv_device(si)))
+            .chain(
+                self.mtp_kv
+                    .as_ref()
+                    .map(|m| m.block_template(self.conv_device(n.saturating_sub(1))))
+                    .unwrap_or_default(),
+            )
+            .collect()
+    }
+
+    /// A saved slot's recurrent state bytes, every stage's saved pool in order: the
+    /// conversation cold tier's state snapshot shape. Reads back from the device on the
+    /// calling (engine) thread, after the step's [`Self::copy_states`] wrote the slot.
+    pub fn conv_state_snapshot(&self, slot: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in &self.stages {
+            s.saved.append_slot_bytes(slot, &mut out);
+        }
+        out
+    }
+
+    /// A running sequence's recurrent state bytes in slot `slot`, in
+    /// [`Self::conv_state_snapshot`]'s shape: the cold tier's snapshot at the end of a prompt
+    /// step, taken without a saved-state slot (so without prefix caching). Waits for the
+    /// state's commit, then reads back from the device on the calling (engine) thread.
+    pub fn conv_seq_state_snapshot(&mut self, slot: usize) -> Vec<u8> {
+        self.wait_commit();
+        let mut out = Vec::new();
+        for s in &self.stages {
+            s.rec.append_slot_bytes(slot, &mut out);
+        }
+        out
+    }
+
+    /// The cold tier's hydrate of one block: verified blob bytes into pool block `b`
+    /// of every stage's pool and the MTP head's own, [`Self::kv_block_bytes`]'s order.
+    /// A size mismatch is a foreign layout: refuse, do not write.
+    pub fn conv_hydrate_block(&self, b: usize, bytes: &[u8]) -> Result<(), String> {
+        let want = self.kv_block_bytes();
+        if bytes.len() != want {
+            return Err(format!("block of {} bytes, pool wants {want}", bytes.len()));
+        }
+        let mut at = 0usize;
+        for s in &self.stages {
+            let per = s.kv.bytes_per_block();
+            s.kv.set_block(b, &bytes[at..at + per]);
+            at += per;
+        }
+        if let Some(m) = self.mtp_kv.as_ref() {
+            let per = m.bytes_per_block();
+            m.set_block(b, &bytes[at..at + per]);
+            at += per;
+        }
+        debug_assert_eq!(at, want, "the pools must cover the block exactly");
+        Ok(())
+    }
+
+    /// The cold tier's hydrate of many blocks at once: [`Self::conv_hydrate_block`] batched, so
+    /// each cache tensor takes one queued transfer per run of consecutive blocks instead of one
+    /// synchronize per block.
+    ///
+    /// Timed, not assumed: a full-window row is ~4,000 blocks of 1 MiB, `set_block` walks ~98
+    /// tensors apiece, and each `set_bytes_at` is a `cudaStreamSynchronize` of 15-25 µs even for
+    /// a few bytes. That is 0.82 ms and 1.27 GB/s per block, 12-13 s of a four-row storm's revive,
+    /// flat in the tier's size, its hydrate budget and its cadence - because the work is one
+    /// engine thread's serial copies, and that thread is the one that decodes (measured on an AC922).
+    ///
+    /// `items` is (pool block, blob) pairs in any order: consecutive ids merge into one run.
+    ///
+    /// `fan` (`--conv-disk-hydrate-fan`) gives every stage but the last its own thread for the
+    /// staging pass instead of walking the stages one after another on the engine thread. The
+    /// stages' copies read the same blobs at disjoint byte ranges into disjoint pinned buffers on
+    /// disjoint backends, so they are independent; on an AC922 one POWER9 core's memcpy holds a
+    /// four-stage revive at ~4.65 GB/s, which this spreads over one core per stage, pinned to the
+    /// stage's own CPUs. The pool ends with the same bytes either way. One stage: no effect.
+    pub fn conv_hydrate_blocks(
+        &mut self,
+        items: &[(usize, &[u8])],
+        fan: bool,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let want = self.kv_block_bytes();
+        if let Some((b, bytes)) = items.iter().find(|(_, bytes)| bytes.len() != want) {
+            return Err(format!(
+                "block {b} of {} bytes, pool wants {want}",
+                bytes.len()
+            ));
+        }
+        // Runs of consecutive ids. The pool hands blocks out in order as a chain fills, so this is
+        // usually one run; sorting only merges what a free list interleaved.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_unstable_by_key(|&i| items[i].0);
+        let mut runs: Vec<(usize, Vec<&[u8]>)> = Vec::new();
+        for &i in &order {
+            let (b, bytes) = (items[i].0, items[i].1);
+            match runs.last_mut() {
+                Some((start, parts)) if *start + parts.len() == b => parts.push(bytes),
+                _ => runs.push((b, vec![bytes])),
+            }
+        }
+        let per_stage: Vec<usize> = self.stages.iter().map(|s| s.kv.bytes_per_block()).collect();
+        let mtp_per = self.mtp_kv.as_ref().map_or(0, |m| m.bytes_per_block());
+        let mut base = vec![0usize; per_stage.len()];
+        for i in 1..base.len() {
+            base[i] = base[i - 1] + per_stage[i - 1];
+        }
+        let mtp_base = per_stage.last().zip(base.last()).map_or(0, |(p, b)| b + p);
+        debug_assert_eq!(
+            mtp_base + mtp_per,
+            want,
+            "the pools must cover the block exactly"
+        );
+        let n = self.stages.len();
+        let pin_max = HYDRATE_PINNED_MAX;
+        // Disjoint fields, so a stage's pool, backend and pinned buffer are borrowed together
+        // while the MTP head's pool rides on the last stage's transfer (its layout place) - which
+        // is also why that stage stays on the calling thread under `fan`.
+        let stage_cpus: Vec<Vec<u32>> = self
+            .stage_cpus
+            .iter()
+            .map(|c| crate::hw::host_core::off_host_core(c))
+            .collect();
+        let Self { stages, mtp_kv, .. } = self;
+        if fan && n >= 2 {
+            let (last, rest) = stages.split_last_mut().expect("at least two stages");
+            // A `move` closure takes `runs` by value, and the loop spawns one per stage; hold the
+            // shared read-only view in a binding that is itself `Copy`.
+            let runs: &[(usize, Vec<&[u8]>)] = &runs;
+            std::thread::scope(|sc| {
+                for (si, s) in rest.iter_mut().enumerate() {
+                    let (at, per) = (base[si], per_stage[si]);
+                    let cpus = stage_cpus.get(si).cloned().unwrap_or_default();
+                    sc.spawn(move || {
+                        if !cpus.is_empty() {
+                            // Best effort: a failed pin leaves the inherited affinity.
+                            let _ = crate::hw::numa::pin_current_thread(&cpus);
+                        }
+                        let groups = pass_groups(runs, per, pin_max);
+                        stage_pass(s, runs, &groups, at, per, pin_max, None, 0, 0);
+                    });
+                }
+                let li = n - 1;
+                // The last stage's pass carries the MTP head's bytes through the same pinned
+                // ring as the target's, so the planner sizes it by both.
+                let groups = pass_groups(runs, per_stage[li] + mtp_per, pin_max);
+                stage_pass(
+                    last,
+                    runs,
+                    &groups,
+                    base[li],
+                    per_stage[li],
+                    pin_max,
+                    mtp_kv.as_mut(),
+                    mtp_base,
+                    mtp_per,
+                );
+            });
+            return Ok(());
+        }
+        for (si, s) in stages.iter_mut().enumerate() {
+            let (per, at) = (per_stage[si], base[si]);
+            let mtp = if si + 1 == n { mtp_kv.as_mut() } else { None };
+            let plan_per = per + if mtp.is_some() { mtp_per } else { 0 };
+            let groups = pass_groups(&runs, plan_per, pin_max);
+            stage_pass(s, &runs, &groups, at, per, pin_max, mtp, mtp_base, mtp_per);
+        }
+        Ok(())
+    }
+
+    /// Bytes one state snapshot takes ([`Self::conv_state_snapshot`]).
+    pub fn conv_state_size(&self) -> usize {
+        self.stages
+            .iter()
+            .map(|s| s.saved.slot_region_bytes())
+            .sum()
+    }
+
+    /// The cold tier's hydrate of a saved state into a sequence's live slot, every
+    /// stage's recurrent pool in the snapshot's order.
+    pub fn conv_state_restore(&self, slot: usize, bytes: &[u8]) -> Result<(), String> {
+        let want = self.conv_state_size();
+        if bytes.len() != want {
+            return Err(format!("state of {} bytes, pools want {want}", bytes.len()));
+        }
+        let mut at = 0usize;
+        for s in &self.stages {
+            let per = s.saved.slot_region_bytes();
+            s.rec.restore_slot_bytes(slot, &bytes[at..at + per]);
+            at += per;
+        }
+        Ok(())
+    }
+
+    /// Whether the cold tier can address every pool's host tier: a tensor-parallel
+    /// tier's host part lives in per-GPU meta slices the dump cannot name, so the
+    /// tier stays off there.
+    pub fn conv_tiers_addressable(&self) -> bool {
+        self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
+    }
+
+    /// The CUDA index a stage's blocks live on, for the cold tier's device copies.
+    fn conv_device(&self, si: usize) -> u32 {
+        if let Some(Some(t)) = self.kv_tiers.get(si) {
+            return t.device as u32;
+        }
+        self.stages[si]
+            .backend
+            .device()
+            .name()
+            .strip_prefix("CUDA")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
     }
 
     /// The KV host tier's staging slots, in blocks (0 without a tier or staging).

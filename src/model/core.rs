@@ -72,7 +72,7 @@ pub mod mma_peak;
 pub mod mmid_group;
 pub use mmid_group::set_mmid_group;
 pub mod mmq_few;
-pub use mmq_few::set_mmq_few;
+pub use mmq_few::{set_dense_mmq_few, set_mmq_few};
 pub mod mmq_ids;
 pub use mmq_ids::set_mmq_ids;
 pub(crate) mod mmq_preq;
@@ -151,8 +151,8 @@ pub use spec::{
     tp_commit_in_verify_min_seqs,
 };
 pub use state::{
-    KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a, set_gdn_state_bf16,
-    ssm_state_type,
+    ConvBlockBase, KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a,
+    set_gdn_state_bf16, ssm_state_type,
 };
 
 use crate::ggml::{

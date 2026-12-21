@@ -28,6 +28,34 @@ pub struct ModelMeta {
     pub file_name: Option<String>,
     /// The chat template the server renders with (`--chat-template-file` or the model's).
     pub chat_template: Option<String>,
+    /// What that template can do, probed at load (`/props`' `chat_template_caps`, #1421).
+    pub template_caps: Option<crate::chat_template::caps::Caps>,
+    /// The model's reasoning and its efforts (`/v1/models`' `capabilities`, #1421).
+    pub reasoning: Reasoning,
+}
+
+/// What a model's reasoning takes (#1421), from its chat format and its template's probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reasoning {
+    /// The model writes reasoning the server separates, and a thinking budget can end.
+    pub thinking: bool,
+    /// Efforts give the model different reasoning.
+    pub effort: bool,
+    /// `low` ... `max`, then the template's own `none` / `minimal` when it has them, then
+    /// `off`. Empty: none is supported.
+    pub levels: Vec<EffortLevel>,
+    /// The level a request without an effort runs at, when it is one of them.
+    pub default: Option<String>,
+}
+
+/// One effort a request may send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortLevel {
+    pub name: String,
+    /// A request with it is taken and does what the level says.
+    pub supported: bool,
+    /// It renders like this other level.
+    pub maps_to: Option<String>,
 }
 
 impl ModelMeta {
@@ -57,6 +85,8 @@ impl ModelMeta {
             ftype: is_gguf.then(|| g.get_u64("general.file_type")).flatten(),
             file_name: file_name(path),
             chat_template: None,
+            template_caps: None,
+            reasoning: Reasoning::default(),
         }
     }
 }

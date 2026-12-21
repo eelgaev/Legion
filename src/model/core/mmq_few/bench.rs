@@ -310,3 +310,178 @@ fn case(
         bytes,
     })
 }
+
+/// NemoChonk's Q8_0 dense projections (`k`, `rows`): attention q, a DeltaProduct layer's k, the
+/// shared expert's up and down.
+pub const DENSE_CASES: [(&str, usize, usize); 4] = [
+    ("q 3072", 3072, 3072),
+    ("k 9216", 3072, 9216),
+    ("shexp up", 3072, 4096),
+    ("shexp dn", 4096, 3072),
+];
+
+/// One dense case at one step size, and its activation checks.
+#[derive(Clone, Debug)]
+pub struct DenseRow {
+    pub row: Row,
+    /// The clamped squared ReLU's one node over ggml's matmul has the bits of ggml's five nodes.
+    pub act_node_bits: bool,
+    /// The op with the activation folded in has the bits of the op then the one node.
+    pub act_fold_bits: bool,
+}
+
+/// Every dense case at every step size of `cfg` on `gpu`: ggml's `mul_mat` against
+/// [`super::mul_mat`], timed as [`run`] times the expert cases.
+pub fn run_dense(gpu: &mut Backend, cfg: &Config) -> Result<Vec<DenseRow>, String> {
+    let mut out = Vec::new();
+    for (name, k, rows) in DENSE_CASES {
+        if !cfg.cases.is_empty() && !cfg.cases.iter().any(|n| name.contains(n.as_str())) {
+            continue;
+        }
+        let mut rng = Rng(5);
+        let w: Vec<f32> = (0..k * rows).map(|_| rng.f32() * 0.05).collect();
+        let q = quantize(types::Q8_0, &w, k);
+        let row_bytes = crate::ggml::row_size(types::Q8_0, k);
+        let deq: Vec<f32> = (0..rows)
+            .flat_map(|r| crate::ggml::dequantize(types::Q8_0, &q[r * row_bytes..][..row_bytes], k))
+            .collect();
+        for &n_tok in &cfg.toks {
+            out.push(dense_case(gpu, cfg, name, (k, rows), &q, &deq, n_tok)?);
+        }
+    }
+    Ok(out)
+}
+
+fn dense_case(
+    gpu: &mut Backend,
+    cfg: &Config,
+    name: &'static str,
+    (k, rows): (usize, usize),
+    q: &[u8],
+    deq: &[f32],
+    n_tok: usize,
+) -> Result<DenseRow, String> {
+    use crate::model::nemochonk::act;
+    let layers = cfg.layers;
+    let weights = Context::new(layers, 0);
+    let ws: Vec<_> = (0..layers)
+        .map(|_| weights.new_tensor(types::Q8_0, &[k as i64, rows as i64]))
+        .collect();
+    weights
+        .alloc_tensors(gpu.buffer_type())
+        .map_err(|e| e.to_string())?;
+    for w in &ws {
+        w.set_bytes(q);
+    }
+    let mut rng = Rng(13 + n_tok as u64);
+    // Activations of a few units, so the clamp's tanh sees values past c.
+    let x: Vec<f32> = (0..k * n_tok).map(|_| rng.f32() * 8.0).collect();
+    let (c, inv) = (16.0f32, 1.0f32 / 16.0);
+    let ctxs = [
+        Context::new(1 + 8 * layers, 16 * layers + 8),
+        Context::new(1 + 8 * layers, 16 * layers + 8),
+    ];
+    let mut graphs = Vec::new();
+    let mut xs = Vec::new();
+    let mut firsts = Vec::new();
+    for (m, ctx) in ctxs.iter().enumerate() {
+        let xt = ctx.new_tensor(types::F32, &[k as i64, n_tok as i64]);
+        ctx.alloc_tensors(gpu.buffer_type())
+            .map_err(|e| e.to_string())?;
+        xt.set_f32(&x);
+        let outs: Vec<_> = ws
+            .iter()
+            .map(|&w| {
+                if m == 0 {
+                    ctx.mul_mat(w, xt)
+                } else {
+                    super::mul_mat(ctx, w, xt)
+                }
+            })
+            .collect();
+        let mut graph = ctx.new_graph(16 * layers + 8);
+        for o in &outs {
+            graph.expand(*o);
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .map_err(|e| e.to_string())?;
+        graphs.push(graph);
+        xs.push(xt);
+        firsts.push(outs[0]);
+    }
+    // The activation checks on the first weight, graphs of their own: ggml's five nodes against
+    // the one node over ggml's matmul; the one node over the op against the op with it folded in.
+    let mut check = |m: usize| -> Result<bool, String> {
+        let ctx = Context::new(16, 32);
+        let xt = ctx.new_tensor(types::F32, &[k as i64, n_tok as i64]);
+        ctx.alloc_tensors(gpu.buffer_type())
+            .map_err(|e| e.to_string())?;
+        xt.set_f32(&x);
+        let (a, b) = if m == 0 {
+            let base = ctx.mul_mat(ws[0], xt);
+            let five = ctx.sqr(ctx.relu(ctx.scale(ctx.tanh(ctx.scale(base, inv)), c)));
+            (five, act::relu_clamp_sqr(&ctx, base, inv, c))
+        } else {
+            let base = super::mul_mat(&ctx, ws[0], xt);
+            let folded = super::mul_mat(&ctx, ws[0], xt);
+            assert!(super::fuse_relu_clamp_sqr(folded, inv, c));
+            (act::relu_clamp_sqr(&ctx, base, inv, c), folded)
+        };
+        let mut graph = ctx.new_graph(32);
+        graph.expand(a);
+        graph.expand(b);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .map_err(|e| e.to_string())?;
+        gpu.compute(&graph).map_err(|e| e.to_string())?;
+        let (a, b) = (a.to_f32(), b.to_f32());
+        Ok(a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()))
+    };
+    let node_bits = check(0)?;
+    let fold_bits = check(1)?;
+    let reference: Vec<f32> = (0..n_tok)
+        .flat_map(|t| {
+            let xr = &x[t * k..][..k];
+            (0..rows).map(move |r| {
+                deq[r * k..][..k]
+                    .iter()
+                    .zip(xr)
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+            })
+        })
+        .collect();
+    let rel = |got: &[f32]| {
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (g, r) in got.iter().zip(&reference) {
+            num += ((g - r) as f64).powi(2);
+            den += (*r as f64).powi(2);
+        }
+        (num / den.max(1e-30)).sqrt()
+    };
+    let mut best = [f64::MAX; 2];
+    let mut err = [0.0; 2];
+    for round in 0..=cfg.rounds {
+        for m in 0..2 {
+            xs[m].set_f32(&x);
+            let t = std::time::Instant::now();
+            gpu.compute(&graphs[m]).map_err(|e| e.to_string())?;
+            let dt = t.elapsed().as_secs_f64() / layers as f64;
+            if round == 0 {
+                err[m] = rel(&firsts[m].to_f32());
+            } else {
+                best[m] = best[m].min(dt);
+            }
+        }
+    }
+    Ok(DenseRow {
+        row: Row {
+            case: name,
+            n_tok,
+            secs: best,
+            err,
+            bytes: q.len() as f64,
+        },
+        act_node_bits: node_bits,
+        act_fold_bits: fold_bits,
+    })
+}

@@ -54,6 +54,7 @@
 //!
 //! Not yet: the vision tower, contexts past [`MAX_CTX`].
 
+pub mod act;
 pub mod check;
 mod hc;
 pub use hc::set_on as set_hc;
@@ -833,9 +834,17 @@ impl Model {
     }
 
     /// `relu(c · tanh(x / c))²` (llama.cpp's `build_relu_clamp` then `sqr`) of a step of `n`
-    /// tokens: one op in decode-sized steps on CUDA ([`ops::act`]).
+    /// tokens: in the epilogue of the few-row MMQ making `x`, else one node ([`act`]), else in
+    /// decode-sized steps on CUDA [`ops::act`], else ggml's five; the same bits each way. `x` is
+    /// a matmul's output nothing else reads.
     fn nemochonk_act<'a>(&self, ctx: &'a Context, x: Tensor<'a>, n: i64) -> Tensor<'a> {
         let c = self.nemochonk().relu_clamp;
+        if act::takes(x) {
+            if crate::model::core::mmq_few::fuse_relu_clamp_sqr(x, 1.0 / c, c) {
+                return x;
+            }
+            return act::relu_clamp_sqr(ctx, x, 1.0 / c, c);
+        }
         if ops::takes(n) && ops::act_fits(x) {
             return ops::act(ctx, x, c.max(0.0));
         }

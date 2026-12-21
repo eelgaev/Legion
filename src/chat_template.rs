@@ -14,6 +14,8 @@ use serde_json::Map;
 
 use crate::engine::{Message, Role, Tool};
 
+pub mod caps;
+
 const TEMPLATE_NAME: &str = "chat_template";
 const RESERVED: [&str; 6] = [
     "messages",
@@ -103,14 +105,45 @@ impl ChatTemplate {
         } else {
             tools.iter().map(hf_tool).collect()
         };
+        self.render_values(
+            Value::from(hf_messages),
+            hf_tools,
+            add_generation_prompt,
+            kwargs,
+        )
+    }
 
+    /// Renders HF-shaped `messages` and `tools` given as JSON as they are (no mapping from our
+    /// [`Message`]), with the generation prompt: the capability probes ([`caps`]) send the
+    /// same conversations llama.cpp's do.
+    pub fn render_json(
+        &self,
+        messages: &serde_json::Value,
+        tools: &serde_json::Value,
+        kwargs: &Map<String, serde_json::Value>,
+    ) -> Result<String, ChatTemplateError> {
+        self.render_values(
+            Value::from(Serde(messages)),
+            Value::from(Serde(tools)),
+            true,
+            kwargs,
+        )
+    }
+
+    fn render_values(
+        &self,
+        hf_messages: Value,
+        hf_tools: Value,
+        add_generation_prompt: bool,
+        kwargs: &Map<String, serde_json::Value>,
+    ) -> Result<String, ChatTemplateError> {
         let mut ctx: Vec<(String, Value)> = kwargs
             .iter()
             .map(|(k, v)| (k.clone(), Value::from(Serde(v))))
             .collect();
         ctx.retain(|(k, _)| !RESERVED.contains(&k.as_str()));
         ctx.extend([
-            ("messages".to_owned(), Value::from(hf_messages)),
+            ("messages".to_owned(), hf_messages),
             ("tools".to_owned(), hf_tools),
             ("documents".to_owned(), Value::from(())),
             (

@@ -1,8 +1,12 @@
 //! `/v1/models` entries (#1395): OpenAI's four fields, vLLM / SGLang's ModelCard (`root`,
 //! `parent`, `max_model_len`, vLLM's `permission`), llama.cpp's `context_length`,
-//! `architecture` and `meta`. Unknown values are left out, never guessed.
+//! `architecture` and `meta`. Unknown values are left out, never guessed. `capabilities` is
+//! Anthropic's Models API tree (#1421).
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::engine::model_meta::{EffortLevel, Reasoning};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
@@ -10,10 +14,10 @@ pub struct Model {
     pub object: String,
     pub created: u64,
     pub owned_by: String,
-    /// Non-standard extension: e.g. `["vision"]` for image-capable models, `[]` otherwise.
-    /// OpenAI clients ignore unknown fields.
+    /// Anthropic's Models API `capabilities` ([`capabilities`]): `image_input`, `thinking` and
+    /// `effort`, `{"supported": bool}` at every leaf. OpenAI clients ignore unknown fields.
     #[serde(default)]
-    pub capabilities: Vec<String>,
+    pub capabilities: serde_json::Value,
     /// The per-sequence context (vLLM, SGLang, Atlas).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_len: Option<u32>,
@@ -154,13 +158,53 @@ impl From<crate::engine::ModelInfo> for Model {
             object: "model".into(),
             created: m.created,
             owned_by: m.owned_by,
-            capabilities: if m.vision {
-                vec!["vision".into()]
-            } else {
-                Vec::new()
-            },
+            capabilities: capabilities(m.vision, &m.meta.reasoning),
         }
     }
+}
+
+/// Anthropic's `capabilities` tree for a model that takes images (`vision`) and reasons as
+/// `r` says: `thinking.types.enabled` is a thinking budget, `adaptive` the model's own length;
+/// `effort` has a leaf per level, `maps_to` on one that renders like another, the template's
+/// own `none` / `minimal` and `off` after them, and the level a request without one runs at
+/// as `default`.
+pub fn capabilities(vision: bool, r: &Reasoning) -> serde_json::Value {
+    let supported = |b: bool| json!({ "supported": b });
+    let mut effort = serde_json::Map::new();
+    effort.insert("supported".into(), r.effort.into());
+    let levels = if r.levels.is_empty() {
+        ["low", "medium", "high", "xhigh", "max", "off"]
+            .map(|name| EffortLevel {
+                name: name.into(),
+                supported: false,
+                maps_to: None,
+            })
+            .to_vec()
+    } else {
+        r.levels.clone()
+    };
+    for l in levels {
+        let mut leaf = serde_json::Map::new();
+        leaf.insert("supported".into(), l.supported.into());
+        if let Some(to) = l.maps_to {
+            leaf.insert("maps_to".into(), to.into());
+        }
+        effort.insert(l.name, leaf.into());
+    }
+    if let Some(d) = &r.default {
+        effort.insert("default".into(), d.clone().into());
+    }
+    json!({
+        "image_input": supported(vision),
+        "thinking": {
+            "supported": r.thinking,
+            "types": {
+                "enabled": supported(r.thinking),
+                "adaptive": supported(r.thinking),
+            },
+        },
+        "effort": effort,
+    })
 }
 
 #[cfg(test)]

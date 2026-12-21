@@ -14,7 +14,7 @@ fn copy(dst: u64, dpitch: u64, src: u64, spitch: u64, width: u64, rows: u64) -> 
 /// The PTX declares the three kernels, for a target every supported GPU runs.
 #[test]
 fn module_has_the_kernels() {
-    assert_eq!(MODULE.entries(), vec![B16, B4, B1]);
+    assert_eq!(MODULE.entries(), vec![B16, B4, B1, B4_FLAT]);
     assert_eq!(MODULE.target(), Some(70));
 }
 
@@ -65,4 +65,24 @@ fn grid_sizes() {
     assert_eq!(p.grid, [1, 4096, 1]);
     let p = plan(copy(0, 1 << 30, 0, 1 << 30, 1 << 30, 7)).unwrap();
     assert_eq!(p.grid, [1024, 4, 1]);
+}
+
+/// Rows of a few 4-byte elements (a conv state's history) take the flat kernel: one thread an
+/// element over all rows, the grid over the elements; wider rows and one row keep B4.
+#[test]
+fn narrow_rows_take_the_flat_kernel() {
+    let p = plan(copy(0x1000, 12, 0x2000, 16, 12, 10752)).unwrap();
+    assert_eq!((p.entry, p.n), (B4_FLAT, 3));
+    assert_eq!(
+        p.grid,
+        [(3 * 10752u64).div_ceil(THREADS as u64) as u32, 1, 1]
+    );
+    let p = plan(copy(0x1000, 1 << 30, 0x2000, 1 << 30, 1 << 30, 4)).unwrap();
+    assert_eq!(p.entry, B16);
+    let p = plan(copy(0x1004, 4096, 0x2000, 8192, 132, 4)).unwrap();
+    assert_eq!((p.entry, p.n), (B4, 33), "wider than FLAT_MAX_N");
+    let p = plan(copy(0x1004, 0, 0x2000, 0, 12, 1)).unwrap();
+    assert_eq!(p.entry, B4, "one row");
+    let huge = plan(copy(0x1000, 12, 0x2000, 16, 12, 1 << 30)).unwrap();
+    assert_eq!(huge.grid[0] as u64, MAX_CTAS);
 }

@@ -255,6 +255,7 @@ curl -s localhost:8090/v1/completions -H 'content-type: application/json' \
 | `tools` | array | Default `[]`. |
 | `tool_choice` | any | Optional. |
 | `thinking` | object | Optional. `{"type": "enabled", "budget_tokens": N}` caps the reasoning at N tokens; see [Thinking budget](#thinking-budget). |
+| `output_config` | object | Optional. `effort` is the reasoning effort, as `reasoning_effort` on chat completions (the levels are in `/v1/models`); see [Thinking budget](#thinking-budget). |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first (not an Anthropic field). |
 
 ### Example
@@ -504,11 +505,12 @@ None. This is a `GET` endpoint.
 
 ### What an entry carries
 
-Each entry has OpenAI's `id`, `object`, `created`, `owned_by`, Legion's `capabilities`, and what
-other servers' clients read (#1395). A value Legion does not know is left out, never guessed.
+Each entry has OpenAI's `id`, `object`, `created`, `owned_by`, and what other servers' clients
+read (#1395). A value Legion does not know is left out, never guessed.
 
 | Field | Read by | Value |
 | :--- | :--- | :--- |
+| `capabilities` | Anthropic Models API clients | `image_input`, `thinking` (`types.enabled`, `types.adaptive`) and `effort`, each `{"supported": <bool>}`. `effort` has one leaf per level `low`, `medium`, `high`, `xhigh`, `max`, plus `minimal`, `none` or `off` where the model takes them, `"maps_to"` where a level runs as another, and the `default` level. Probed from the chat template at load (see [Thinking budget](#thinking-budget)). Until #1421 this was a list (`["vision"]`). |
 | `max_model_len` | vLLM, SGLang, Atlas | The per-sequence context: `--ctx-size`, or the model's native context when `--ctx-size 0`. |
 | `context_length` | llama.cpp router mode, OpenRouter | The same value. |
 | `root` | vLLM, SGLang | The checkpoint's file or directory NAME (never a path), else the model id. |
@@ -544,7 +546,11 @@ curl -s localhost:8090/v1/models
       "object": "model",
       "created": 1792166596,
       "owned_by": "legion",
-      "capabilities": ["vision"],
+      "capabilities": {
+        "image_input": { "supported": true },
+        "thinking": { "supported": false, "types": { "enabled": { "supported": false }, "adaptive": { "supported": false } } },
+        "effort": { "supported": false, "low": { "supported": false }, "medium": { "supported": false }, "high": { "supported": false }, "xhigh": { "supported": false }, "max": { "supported": false }, "off": { "supported": false } }
+      },
       "max_model_len": 32768,
       "context_length": 32768,
       "root": "mock",
@@ -575,6 +581,21 @@ curl -s localhost:8090/v1/models
 }
 ```
 
+Qwen4-35B-A3B's template takes `low`, `high` and `xhigh` (and `off`), with `high` as its default:
+
+```json
+"capabilities": {
+  "image_input": { "supported": false },
+  "thinking": { "supported": true, "types": { "enabled": { "supported": true }, "adaptive": { "supported": true } } },
+  "effort": {
+    "supported": true,
+    "low": { "supported": true }, "medium": { "supported": false }, "high": { "supported": true },
+    "xhigh": { "supported": true }, "max": { "supported": false }, "off": { "supported": true },
+    "default": "high"
+  }
+}
+```
+
 A GGUF model's `meta` has every field, e.g.
 `{"n_ctx": 65536, "n_ctx_train": 262144, "n_vocab": 248320, "vocab_type": 2, "n_embd": 2048, "n_params": ..., "size": ..., "ftype": 15}`.
 
@@ -594,6 +615,7 @@ llama.cpp's server info, for front ends written against llama.cpp. Same API-key 
 | `model_path` | The checkpoint's file NAME only, no directory; left out when unknown. |
 | `modalities` | `{"vision": <bool>, "audio": false}`. |
 | `chat_template` | The template the server renders with; left out without one. |
+| `chat_template_caps` | llama.cpp's template capabilities, probed the way llama.cpp does: `supports_string_content`, `supports_typed_content`, `supports_system_role`, `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_object_arguments`, `supports_preserve_reasoning`, `supports_reasoning_effort`, `reasoning_effort_levels` and `reasoning_effort_rejected`. `{}` without a template. |
 | `build_info` | `<version>-<git commit>`. |
 
 **Response** (mock engine)
@@ -609,9 +631,26 @@ llama.cpp's server info, for front ends written against llama.cpp. Same API-key 
   "total_slots": 64,
   "model_alias": "mock",
   "modalities": { "vision": true, "audio": false },
+  "chat_template_caps": {},
   "build_info": "0.1.0-783614b"
 }
 ```
+
+Qwen4-35B-A3B's `chat_template_caps` (llama.cpp gives the same):
+
+```json
+{
+  "reasoning_effort_levels": ["low", "high", "xhigh"],
+  "reasoning_effort_rejected": ["minimal", "medium", "max"],
+  "supports_object_arguments": true, "supports_parallel_tool_calls": true,
+  "supports_preserve_reasoning": true, "supports_reasoning_effort": true,
+  "supports_string_content": true, "supports_system_role": true, "supports_tool_calls": true,
+  "supports_tools": true, "supports_typed_content": true
+}
+```
+
+`legion template-caps --model <checkpoint>` prints both this and the `/v1/models` capabilities
+from the checkpoint's headers alone (no tensor data, no GPU).
 
 ---
 
@@ -745,15 +784,18 @@ goes in. JSON output (`response_format`) has no reasoning, so no budget. There i
 default: without a budget in the request nothing changes. A model whose chat format has no
 reasoning markers ignores it.
 
-`reasoning_effort` goes to the template's own switch where it has one: `enable_thinking`
-(Qwen, Gemma 4, DeepSeek-V4.1; `none` and `minimal` turn thinking off), Inkling-2's
-`reasoning_effort` (as sent), GLM-5.3-Flash's `reasoning_effort` (`none`, `minimal`, `low` →
-`low`; `medium`, `high` → `high`; `xhigh`, `max` leave the template's default, Max), Muse
-Glimmer 1.5's `reasoning_effort` (`none`, `minimal`, `low` → `low`; `medium`; `high`; `xhigh`,
-`max` → `xhigh`, its default; its template refuses any other level) and Muse Glimmer 1.0's
-`reasoning_strength` (`none`, `minimal`, `low` → `low`; `medium` and up → `high`).
-The same variable in `chat_template_kwargs` wins. A template with none of these gets a budget
-instead, unless the request sent one:
+`reasoning_effort` goes to the template when the template reads it (or `reasoning_strength`).
+At load Legion renders the template once per level, as llama.cpp does: a level that renders
+differently is one the model takes, a level the template refuses gets a 400 naming the levels
+it takes, and a level that renders like an unknown value is left to the template (GLM-5.3-Flash
+runs those at its default, Max). This covers Qwen4 (`low`, `high`, `xhigh`), Qwen3.8 (`low`,
+`medium`, `xhigh`), NemoChonk (`low`, `high`, `max`), DeepSeek-V4.1, GLM-5.3-Flash, Inkling-2
+and Muse Glimmer with no per-model code; `/props` and `/v1/models` show what each takes. `none` and
+`off` send the template's own off value, or its lowest level when it has none. A template with
+only `enable_thinking` (Qwen3.5, Gemma 4, Nemotron 3.5) gets thinking on or off (`none`,
+`minimal` and `off` turn it off) and no levels. The same variable in `chat_template_kwargs`
+wins. A model whose template has neither, but whose chat format has reasoning markers, gets a
+budget instead, unless the request sent one:
 
 | `reasoning_effort` | Budget |
 |---|---|
