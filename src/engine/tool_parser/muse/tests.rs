@@ -253,3 +253,33 @@ fn commentary_is_text_before_a_call() {
         vec![("get_weather".into(), json!({"city": "Paris"}))]
     );
 }
+
+#[test]
+fn commentary_streams_before_its_message_ends() {
+    // Text to `commentary` is sent as it comes, not held to the message's end like a call.
+    let mut parser = MuseParser::new(&tools());
+    let events = parser.push(
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>Checking Paris",
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            TokenEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Checking Paris");
+    let mut events = parser.push(
+        ".<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n\
+         <atem:invoke name=\"get_weather\">\n\
+         <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+         </atem:invoke>\n</atem:function_calls>",
+    );
+    events.extend(parser.finish());
+    assert!(matches!(&events[0], TokenEvent::Text(t) if t == "."));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TokenEvent::ToolCall(c) if c.name == "get_weather"))
+    );
+}

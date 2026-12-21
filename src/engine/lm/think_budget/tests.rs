@@ -630,9 +630,18 @@ fn muse_takes_the_effort_as_strength() {
 fn muse15_takes_the_effort_in_four_levels() {
     let (tpl, src) = fixture("muse15", "<|begin_of_text|>", "<|eot|>");
     assert_eq!(Switch::of(&src), Switch::FourLevels);
+    // A fixed date: the template prints `strftime_now` otherwise, which can change between
+    // renders at midnight.
+    let date = ("current_date", serde_json::Value::from("2026-01-01"));
     // No effort: the template's default, xhigh (512).
-    let xhigh = render_kwargs(&tpl, &Kwargs::new());
-    assert_eq!(render_effort(&tpl, &src, true, None, &[]), xhigh);
+    let mut dated = Kwargs::new();
+    dated.insert(date.0.into(), date.1.clone());
+    let xhigh = render_kwargs(&tpl, &dated);
+    assert!(xhigh.contains("Current date: 2026-01-01."));
+    assert_eq!(
+        render_effort(&tpl, &src, true, None, &[date.clone()]),
+        xhigh
+    );
     assert!(xhigh.contains("Reasoning strength: 512."));
     for (effort, n) in [
         ("none", 8),
@@ -645,7 +654,7 @@ fn muse15_takes_the_effort_in_four_levels() {
     ] {
         // Framed (the Muse chat format) or not, never a level the template raises on.
         for framed in [true, false] {
-            let got = render_effort(&tpl, &src, framed, Some(effort), &[]);
+            let got = render_effort(&tpl, &src, framed, Some(effort), &[date.clone()]);
             assert_eq!(
                 got.replace(
                     &format!("Reasoning strength: {n}."),
@@ -657,14 +666,17 @@ fn muse15_takes_the_effort_in_four_levels() {
         }
     }
     // An unknown effort leaves the default instead of failing the render.
-    assert_eq!(render_effort(&tpl, &src, true, Some("bogus"), &[]), xhigh);
+    assert_eq!(
+        render_effort(&tpl, &src, true, Some("bogus"), &[date.clone()]),
+        xhigh
+    );
     // The client's own kwarg wins over the top-level effort.
     let got = render_effort(
         &tpl,
         &src,
         true,
         Some("low"),
-        &[("reasoning_effort", "high".into())],
+        &[date, ("reasoning_effort", "high".into())],
     );
     assert!(got.contains("Reasoning strength: 256."));
     assert_eq!(four_levels("medium"), Some("medium"));
