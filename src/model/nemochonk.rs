@@ -35,8 +35,10 @@
 //! `--spec mtp` drafts with the MTP head (block `n_layer`) of a GGUF of its own ([`mtp`]). Its
 //! verify steps leave the DeltaProduct layers' conv history and states as they were and store
 //! each token's conv inputs, decay and betas; the commit replays the kept tokens from them
-//! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so greedy text is that of plain
-//! decoding.
+//! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so the recurrent state after a
+//! commit is the one plain decoding of the kept tokens leaves. Greedy text is not byte-identical
+//! to plain decoding: a verify step sums its rows in another order than a one-token step, so
+//! near-tied tokens can differ (#49, as Legion's other spec modes).
 //!
 //! Past the indexer's budget the paged path runs the sparse attention itself ([`sparse`]:
 //! each query over the positions its indexer picks, read in place); the gather path (the CPU
