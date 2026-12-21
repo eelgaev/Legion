@@ -51,7 +51,7 @@
 
 pub mod check;
 mod hc;
-pub use hc::set_ggml as set_hc_ggml;
+pub use hc::set_on as set_hc;
 mod mtp;
 mod sparse;
 #[cfg(test)]

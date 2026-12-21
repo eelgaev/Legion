@@ -8,7 +8,8 @@
 //   read_r[i]      = sum_c rw_r[c] * streams'[c][i]
 //   normed_r[i]    = rsqrt(mean(read_r²) + eps) * read_r[i] * norm_r[i]  (or read_r alone)
 //
-// The same bits as ggml-cuda's nodes (both built with --use_fast_math): the matmuls are cuBLAS
+// Meant as ggml-cuda's bits (both built with --use_fast_math; greedy text still leaves ggml's
+// after a few hundred tokens in some chats, so the op is opt-in): the matmuls are cuBLAS
 // Sgemm calls of K = 3 (ggml's op_mul_mat_cublas) whose sums a V100 with CUDA 12.4's cuBLAS was
 // measured to form as an FMA chain from 0 (the 3 x 3 mix; a read of 3 or more tokens) or as
 // two products added unfused, then the third (a read of 1 or 2 tokens: the GEMV kernel); a

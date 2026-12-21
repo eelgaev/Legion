@@ -5,10 +5,11 @@
 //! three nodes per update (two cuBLAS matmuls and an add) and two per read (a cuBLAS matmul and
 //! its fused RMS norm), each a launch of a few microseconds at decode.
 //!
-//! The same bits as ggml's nodes: the kernel adds the products of the K = 3 matmuls in the order
-//! cuBLAS was measured to on a V100 (CUDA 12.4: an FMA chain, but a read of 1 or 2 tokens as two
-//! products added, then the third) and norms as ggml's `rms_norm_f32` does. `legion serve
-//! --nc-hc-ggml` keeps ggml's nodes. The CPU implementation is a plain reference.
+//! Opt-in (`legion serve --nc-hc`): the kernel adds the products of the K = 3 matmuls in the
+//! order cuBLAS was measured to on a V100 (CUDA 12.4: an FMA chain, but a read of 1 or 2 tokens
+//! as two products added, then the third) and norms as ggml's `rms_norm_f32` does, yet greedy
+//! text still leaves ggml's after a few hundred tokens in some chats (a last-bit difference not
+//! found yet), so the default keeps ggml's nodes. The CPU implementation is a plain reference.
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -34,11 +35,11 @@ pub const MAX_TOKENS: i64 = 16;
 /// Widest hidden state the kernel takes (4 columns per thread of 1024).
 const MAX_WIDTH: i64 = 4096;
 
-static OFF: AtomicBool = AtomicBool::new(false);
+static ON: AtomicBool = AtomicBool::new(false);
 
-/// `legion serve --nc-hc-ggml`: graphs built from now on keep ggml's nodes (`true`).
-pub fn set_ggml(on: bool) {
-    OFF.store(on, Ordering::Relaxed);
+/// `legion serve --nc-hc`: graphs built from now on take the op (`true`).
+pub fn set_on(on: bool) {
+    ON.store(on, Ordering::Relaxed);
 }
 
 /// Whether a step of `n` tokens with hidden states of `e` takes the op: graphs that run on
@@ -47,7 +48,7 @@ pub fn set_ggml(on: bool) {
 pub fn takes(e: i64, n: i64) -> bool {
     crate::model::cluster_select::on_cuda()
         && crate::model::dense_mv::compute_capability() == Some(70)
-        && !OFF.load(Ordering::Relaxed)
+        && ON.load(Ordering::Relaxed)
         && (1..=MAX_TOKENS).contains(&n)
         && e <= MAX_WIDTH
 }
