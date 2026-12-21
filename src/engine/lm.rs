@@ -5523,20 +5523,21 @@ impl LmEngine {
         }
 
         // NemoChonk past its indexer's budget on the gather path (`--attention gather`, tensor
-        // parallelism, no CUDA): prompt steps whose dense scores fit. Paged steps score in
-        // chunks.
-        let nc_paged = cfg.tp <= 1
-            && match cfg.attention {
-                crate::model::core::Attention::Gather => false,
-                crate::model::core::Attention::Paged => true,
-                crate::model::core::Attention::Auto => cfg!(feature = "cuda"),
-            };
+        // parallelism, `--device cpu`, a cache or heads the kernels do not take): prompt steps
+        // whose dense scores fit. Paged steps score in chunks.
+        let nc_cap = |hp: &crate::model::core::Hparams| {
+            let paged = cfg.tp <= 1
+                && crate::model::nemochonk::steps_page(
+                    hp,
+                    cfg.attention,
+                    matches!(cfg.device, DeviceChoice::Cuda),
+                    cfg.cache_types,
+                    cfg.paged_quant_prefill,
+                );
+            crate::model::nemochonk::prompt_step_cap(hp, cfg.ctx_size, paged)
+        };
         if cfg.prompt_steps_auto
-            && let Some(cap) = crate::model::nemochonk::prompt_step_cap(
-                &crate::model::core::Hparams::from_gguf(&gguf)?,
-                cfg.ctx_size,
-                nc_paged,
-            )
+            && let Some(cap) = nc_cap(&crate::model::core::Hparams::from_gguf(&gguf)?)
             && cap < cfg.max_batch_tokens
         {
             cfg.max_batch_tokens = cap;

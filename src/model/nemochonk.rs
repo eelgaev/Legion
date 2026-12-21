@@ -86,6 +86,41 @@ pub fn prompt_step_cap(hp: &Hparams, ctx: usize, paged: bool) -> Option<usize> {
     Some(pow2.max(256))
 }
 
+/// Whether a load's steps past the indexer's budget page (the sparse kernels, whose scores go
+/// in chunks) or gather, decided from its settings as `Model::paged_default` and
+/// `NemoChonkParams::sparse_pages` decide per step: `--attention paged`, or in `auto` a CUDA
+/// build whose KV pool sits on a GPU (`gpu_pool`, not `--device cpu`), of `types` both kernels
+/// read, and attention heads they take. The `paged` argument of [`prompt_step_cap`].
+pub fn steps_page(
+    hp: &Hparams,
+    attention: crate::model::core::Attention,
+    gpu_pool: bool,
+    types: crate::model::core::KvTypes,
+    quant_prefill: bool,
+) -> bool {
+    use crate::model::core::{Attention, paged};
+    let Some(p) = params(hp) else {
+        return false;
+    };
+    match attention {
+        Attention::Gather => false,
+        Attention::Paged => true,
+        Attention::Auto => {
+            cfg!(feature = "cuda")
+                && gpu_pool
+                // F16 without asking the device (no CUDA call before the backend is made).
+                && (types.is_f16() || paged::reads_types(types, quant_prefill))
+                && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
+                    let (d, n_kv) = hp.kv_dims(il);
+                    paged::supported(d, hp.n_head, n_kv)
+                })
+                && qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+                && qsa_attn::reads_types(types)
+                && p.indexer.top_k <= qsa_attn::CUDA_MAX_TOP
+        }
+    }
+}
+
 /// What one main-pass layer's mixer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mixer {

@@ -174,6 +174,12 @@ fn prompt_steps_fit_the_context() {
     assert_eq!(prompt_step_cap(&hp, 1 << 24, false), Some(256));
     // Paged steps score in chunks.
     assert_eq!(prompt_step_cap(&hp, 1 << 24, true), None);
+    // Which steps page: `--attention` decides, and in auto a host pool (`--device cpu`) gathers.
+    use crate::model::core::{Attention, KvTypes};
+    let f16 = KvTypes::default();
+    assert!(!steps_page(&hp, Attention::Gather, true, f16, false));
+    assert!(steps_page(&hp, Attention::Paged, false, f16, false));
+    assert!(!steps_page(&hp, Attention::Auto, false, f16, false));
 }
 
 /// The listing: none within the budget, every position of every sequence plus a spare entry
@@ -222,72 +228,11 @@ fn sparse_listing_and_chunks() {
 /// prompts in chunks past the budget, then decode steps of both in one group.
 #[test]
 fn paged_selection_matches_gather() {
-    use crate::model::core::{Attention, Executor, Logits, SeqInput};
+    use crate::model::core::Attention;
     let dir = tempfile::tempdir().unwrap();
     let g = tiny_model(&dir, 11, 8);
-    let run = |attention: Attention| -> Vec<Vec<f32>> {
-        let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
-        let m = Model::load(&g, |_| b.buffer_type()).unwrap();
-        let mut exec = Executor::new(m, b, 16, 2, 0).unwrap();
-        exec.set_attention(attention);
-        let blocks: Vec<Vec<u32>> = vec![(0..8).collect(), (8..16).collect()];
-        let prompts: [Vec<u32>; 2] = [
-            (0..40).map(|i| (i * 13 + 2) % 55).collect(),
-            (0..25).map(|i| (i * 7 + 5) % 50).collect(),
-        ];
-        let mut n_past = [0usize; 2];
-        let mut rows = Vec::new();
-        let mut last = [0u32; 2];
-        for (s, p) in prompts.iter().enumerate() {
-            for c in p.chunks(16) {
-                let groups = [Group {
-                    slot: s,
-                    verify: false,
-                    seqs: vec![SeqInput {
-                        tokens: c,
-                        n_past: n_past[s],
-                        blocks: &blocks[s],
-                        ring: 0,
-                        logits: Logits::All,
-                        media: None,
-                    }],
-                }];
-                let r = exec.step(&groups).unwrap();
-                n_past[s] += c.len();
-                last[s] = *r.argmax.last().unwrap();
-                rows.extend(r.rows);
-            }
-        }
-        for _ in 0..4 {
-            let toks = [[last[0]], [last[1]]];
-            let seqs = (0..2)
-                .map(|s| SeqInput {
-                    tokens: &toks[s],
-                    n_past: n_past[s],
-                    blocks: &blocks[s],
-                    ring: 0,
-                    logits: Logits::Last,
-                    media: None,
-                })
-                .collect();
-            let r = exec
-                .step(&[Group {
-                    slot: 0,
-                    verify: false,
-                    seqs,
-                }])
-                .unwrap();
-            for s in 0..2 {
-                n_past[s] += 1;
-                last[s] = r.argmax[s];
-            }
-            rows.extend(r.rows);
-        }
-        rows
-    };
-    let want = run(Attention::Gather);
-    let got = run(Attention::Paged);
+    let want = selection_rows(&g, Attention::Gather);
+    let got = selection_rows(&g, Attention::Paged);
     assert_eq!(want.len(), got.len());
     for (i, (a, b)) in want.iter().zip(&got).enumerate() {
         let (diff, scale) = max_diff(a, b);
@@ -296,4 +241,90 @@ fn paged_selection_matches_gather() {
             "row {i}: max |diff| {diff} of {scale}"
         );
     }
+}
+
+/// A paged step's indexer scores in several chunks (each selected into the earlier chunks'
+/// rows) give the logits of one chunk a step: 3-token chunks of the 16-token prompt steps,
+/// the last one short.
+#[test]
+fn paged_score_chunks_match_one_chunk() {
+    use crate::model::core::Attention;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 8);
+    let want = selection_rows(&g, Attention::Paged);
+    let before = sparse::later_chunks();
+    sparse::force_chunk_tokens(Some(3));
+    let got = selection_rows(&g, Attention::Paged);
+    sparse::force_chunk_tokens(None);
+    assert!(sparse::later_chunks() > before, "no step scored in chunks");
+    assert_eq!(want.len(), got.len());
+    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+        let (diff, scale) = max_diff(a, b);
+        assert!(diff == 0.0, "row {i}: max |diff| {diff} of {scale}");
+    }
+}
+
+/// The logits rows of two sequences' prompts in 16-token steps past the indexer's budget, then
+/// four decode steps of both in one group, through `attention`.
+fn selection_rows(g: &GgufFile, attention: crate::model::core::Attention) -> Vec<Vec<f32>> {
+    use crate::model::core::{Executor, Logits, SeqInput};
+    let mut b = Backend::cpu().unwrap();
+    b.set_threads(2);
+    let m = Model::load(g, |_| b.buffer_type()).unwrap();
+    let mut exec = Executor::new(m, b, 16, 2, 0).unwrap();
+    exec.set_attention(attention);
+    let blocks: Vec<Vec<u32>> = vec![(0..8).collect(), (8..16).collect()];
+    let prompts: [Vec<u32>; 2] = [
+        (0..40).map(|i| (i * 13 + 2) % 55).collect(),
+        (0..25).map(|i| (i * 7 + 5) % 50).collect(),
+    ];
+    let mut n_past = [0usize; 2];
+    let mut rows = Vec::new();
+    let mut last = [0u32; 2];
+    for (s, p) in prompts.iter().enumerate() {
+        for c in p.chunks(16) {
+            let groups = [Group {
+                slot: s,
+                verify: false,
+                seqs: vec![SeqInput {
+                    tokens: c,
+                    n_past: n_past[s],
+                    blocks: &blocks[s],
+                    ring: 0,
+                    logits: Logits::All,
+                    media: None,
+                }],
+            }];
+            let r = exec.step(&groups).unwrap();
+            n_past[s] += c.len();
+            last[s] = *r.argmax.last().unwrap();
+            rows.extend(r.rows);
+        }
+    }
+    for _ in 0..4 {
+        let toks = [[last[0]], [last[1]]];
+        let seqs = (0..2)
+            .map(|s| SeqInput {
+                tokens: &toks[s],
+                n_past: n_past[s],
+                blocks: &blocks[s],
+                ring: 0,
+                logits: Logits::Last,
+                media: None,
+            })
+            .collect();
+        let r = exec
+            .step(&[Group {
+                slot: 0,
+                verify: false,
+                seqs,
+            }])
+            .unwrap();
+        for s in 0..2 {
+            n_past[s] += 1;
+            last[s] = r.argmax[s];
+        }
+        rows.extend(r.rows);
+    }
+    rows
 }
