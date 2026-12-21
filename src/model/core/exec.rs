@@ -690,6 +690,52 @@ fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlE
     }
 }
 
+/// #1194: after a step graph's compute buffer was allocated in `stage`'s VRAM (not while the
+/// expert cache is lent: [`lent_scratch`]): the out-of-memory error the allocation would have
+/// been, should it leave ggml-cuda's pool less than [`pool_room::growth_room`] for a step of
+/// `tokens` tokens to grow in. Only where the buffer can spill into host memory instead
+/// ([`spill_type`]), and not for a buffer of a spill type already (it keeps its own room).
+fn pool_backstop(
+    stage: &Stage,
+    ctx: &Context,
+    tokens: usize,
+    buffer: String,
+) -> Result<(), GgmlError> {
+    use crate::ggml::pool_room;
+    let device = stage.backend.device();
+    if device.kind() != crate::ggml::DeviceKind::Gpu || ctx.allocator_type().is_some_and(is_spill) {
+        return Ok(());
+    }
+    let free = device.memory().0;
+    // The spill type last: made on first use, as the out-of-memory path below makes it.
+    if pool_room::leaves_room(free, tokens) || spill_type(stage).is_none() {
+        return Ok(());
+    }
+    let held = ctx.allocator_size();
+    tracing::debug!(
+        device = %stage.backend.name(),
+        tokens,
+        buffer_mib = held >> 20,
+        free_mib = free >> 20,
+        room_mib = pool_room::growth_room(tokens) >> 20,
+        "a step's compute buffer leaves ggml-cuda's pool no room to grow: handled as out of memory"
+    );
+    Err(GgmlError::Alloc {
+        bytes: held + pool_room::growth_room(tokens),
+        buffer,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn is_spill(buft: BufferType) -> bool {
+    crate::residency::cuda::is_spill_type(buft)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn is_spill(_: BufferType) -> bool {
+    false
+}
+
 /// Decode graphs a stage keeps: a batch's micro-batches ([`Executor::step`]).
 const DECODE_KEPT: usize = 2;
 
@@ -4711,6 +4757,10 @@ impl Executor {
                         // the buffer it was given allocates nothing.
                         if lent && !spilled && ctx.allocator_size() > before {
                             lent_scratch(stage.backend.device(), ctx.allocator_size(), buft.name())
+                        } else if !lent && !spilled {
+                            // #1194: room for ggml-cuda's pool to grow as the new graph runs.
+                            let tokens = shape.iter().map(GroupShape::tokens).sum();
+                            pool_backstop(stage, &ctx, tokens, buft.name())
                         } else {
                             Ok(())
                         }

@@ -32,3 +32,22 @@ fn a_graph_past_the_pool_and_the_free_memory_is_refused() {
     assert!(fits(480 * MIB, 464 * MIB, 73 * MIB));
     assert!(!fits(496 * MIB, 480 * MIB, 13 * MIB));
 }
+
+#[test]
+fn the_growth_room_scales_with_the_step_between_its_bounds() {
+    assert_eq!(growth_room(1), GROWTH_ROOM_MIN);
+    assert_eq!(growth_room(16), GROWTH_ROOM_MIN);
+    assert_eq!(growth_room(1024), 64 * MIB);
+    assert_eq!(growth_room(4096), 256 * MIB);
+    assert_eq!(growth_room(1 << 20), GROWTH_ROOM_MAX);
+    assert_eq!(growth_room(usize::MAX), GROWTH_ROOM_MAX);
+}
+
+#[test]
+fn a_buffer_leaving_the_pool_no_room_is_refused() {
+    // #1194: a 1,024-token step's 406 MiB buffer left 7 MiB on two V100s and the pool aborted.
+    assert!(!leaves_room(7 * MIB, 1024));
+    // Steady serving's peaks (~150 MiB free) keep their buffers.
+    assert!(leaves_room(137 * MIB, 1024));
+    assert!(leaves_room(150 * MIB, 16));
+}
