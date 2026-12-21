@@ -32,3 +32,44 @@ fn a_graph_past_the_pool_and_the_free_memory_is_refused() {
     assert!(fits(480 * MIB, 464 * MIB, 73 * MIB));
     assert!(!fits(496 * MIB, 480 * MIB, 13 * MIB));
 }
+
+#[test]
+fn the_growth_room_scales_with_the_step_between_its_bounds() {
+    assert_eq!(growth_room(1), GROWTH_ROOM_MIN);
+    assert_eq!(growth_room(16), GROWTH_ROOM_MIN);
+    assert_eq!(growth_room(1024), 64 * MIB);
+    assert_eq!(growth_room(4096), 256 * MIB);
+    assert_eq!(growth_room(1 << 20), GROWTH_ROOM_MAX);
+    assert_eq!(growth_room(usize::MAX), GROWTH_ROOM_MAX);
+}
+
+#[test]
+fn a_buffer_leaving_the_pool_no_room_is_refused() {
+    // #1194: a 1,024-token step's 406 MiB buffer left 7 MiB on two V100s and the pool aborted.
+    assert!(!leaves_room(7 * MIB, 1024));
+    // Steady serving's peaks (~150 MiB free) keep their buffers.
+    assert!(leaves_room(137 * MIB, 1024));
+    assert!(leaves_room(150 * MIB, 16));
+}
+
+#[test]
+fn a_spilled_buffer_goes_back_only_where_the_backstop_keeps_it() {
+    let buf = 400 * MIB;
+    // Up to 4,096 tokens the move back keeps its 256 MiB beside the buffer, as before.
+    assert!(goes_back(buf + 256 * MIB, buf, 16));
+    assert!(goes_back(buf + 256 * MIB, buf, 4096));
+    assert!(!goes_back(buf + 255 * MIB, buf, 1024));
+    // An 8K-token step asks the pool's 512 MiB: 300 MiB beside it would be refused and spilled
+    // again, so it stays in host memory.
+    assert!(!goes_back(buf + 300 * MIB, buf, 8192));
+    assert!(goes_back(buf + 512 * MIB, buf, 8192));
+    assert!(!goes_back(100 * MIB, buf, 16));
+    // Whatever goes back leaves what the backstop asks of its step.
+    for tokens in [1, 1024, 4096, 6000, 8192, 1 << 20] {
+        for free in (0..2048).map(|m| m * MIB) {
+            if goes_back(free, buf, tokens) {
+                assert!(leaves_room(free - buf, tokens), "{tokens} {free}");
+            }
+        }
+    }
+}

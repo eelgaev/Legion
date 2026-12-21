@@ -15,9 +15,10 @@
 //! the first message's `<|start|>assistant` is not in the reply. `<|start|>`, `<|message|>`,
 //! `<|eom|>` and `<|eot|>` are control tokens, which the detokenizer prints for this parser
 //! ([`MARKUP`]). Messages to `self` are reasoning, messages to `user` (or with no recipient)
-//! the answer, and messages to anything else tool calls in the ATEM format: a string
-//! parameter is written as is, any other one as JSON. Follows llama.cpp's
-//! `common/chat-parsers/muse-glimmer.cpp` (MIT).
+//! the answer (so are Muse Glimmer 1.5's updates to `commentary` before a call, streamed
+//! unless the request has stop strings: [`super::ToolParser::hold_for_stops`]), and messages
+//! to anything else tool calls in the ATEM format: a string parameter is written as is, any
+//! other one as JSON. Follows llama.cpp's `common/chat-parsers/muse-glimmer.cpp` (MIT).
 
 use serde_json::{Map, Value};
 
@@ -69,6 +70,10 @@ enum State {
     Reasoning,
     /// In a message to `user`: streamed as text.
     Text,
+    /// At the start of a message to `commentary`: held while it may still open a call block
+    /// (`<atem:function_calls>`), which makes it a [`State::Call`]; anything else makes it
+    /// [`State::Text`].
+    Commentary,
     /// In a message to a tool: held until its end.
     Call,
     /// In a message of another role (the model writing the next turn): dropped.
@@ -80,6 +85,12 @@ pub struct MuseParser {
     state: State,
     held: String,
     had_calls: bool,
+    /// Messages to `commentary` are held to their end like a call's, as before Muse Glimmer
+    /// 1.5's commentary was text: set when the request has stop strings
+    /// ([`super::ToolParser::hold_for_stops`]). A body sent to them only at its end is matched
+    /// as one piece at that token, with `min_tokens` checked there; streamed, a stop string in
+    /// it would end the reply earlier, or (before `min_tokens`) not at all.
+    hold_commentary: bool,
 }
 
 impl MuseParser {
@@ -89,6 +100,7 @@ impl MuseParser {
             state: State::Start,
             held: String::new(),
             had_calls: false,
+            hold_commentary: false,
         }
     }
 
@@ -117,13 +129,13 @@ impl MuseParser {
         match self.state {
             State::Reasoning => events.push(TokenEvent::Reasoning(text)),
             State::Start | State::Between | State::Text => events.push(TokenEvent::Text(text)),
-            State::FirstHeader | State::Header | State::Call | State::Skip => {}
+            State::FirstHeader | State::Header | State::Commentary | State::Call | State::Skip => {}
         }
     }
 
     /// The state a message with this header (`assistant to=RECIPIENT`, or ` to=RECIPIENT` for
     /// the first one) opens.
-    fn body_state(header: &str) -> State {
+    fn body_state(&self, header: &str) -> State {
         let header = header.trim();
         let rest = match header.strip_prefix("assistant") {
             Some(rest) => rest.trim_start(),
@@ -137,6 +149,14 @@ impl MuseParser {
             .unwrap_or("");
         match recipient {
             "self" => State::Reasoning,
+            // `commentary` (Muse Glimmer 1.5): a user-visible update before or between tool
+            // calls, streamed with the answer's text, unless the request has a tool of that name
+            // or stop strings (held to its end then, and text as before).
+            "commentary"
+                if !self.hold_commentary && !self.tools.iter().any(|t| t.name == "commentary") =>
+            {
+                State::Commentary
+            }
             "" | "user" => State::Text,
             _ => State::Call,
         }
@@ -234,7 +254,7 @@ impl super::ToolParser for MuseParser {
                     match found {
                         Some((at, MESSAGE)) if newline.is_none_or(|n| n > at) => {
                             let header: String = self.held.drain(..at + MESSAGE.len()).collect();
-                            self.state = Self::body_state(&header[..at]);
+                            self.state = self.body_state(&header[..at]);
                         }
                         // Not a header: the held text is an unframed reply's.
                         _ if found.is_some() || newline.is_some() => self.state = State::Between,
@@ -264,10 +284,22 @@ impl super::ToolParser for MuseParser {
                     };
                     let header: String = self.held.drain(..at + tag.len()).collect();
                     self.state = match tag {
-                        MESSAGE => Self::body_state(&header[..at]),
+                        MESSAGE => self.body_state(&header[..at]),
                         START => State::Header,
                         _ => State::Between,
                     };
+                }
+                State::Commentary => {
+                    // A call block written to `commentary` stays a call, as when every message
+                    // to it was held; the text before that is known is only whitespace.
+                    let body = self.held.trim_start();
+                    if body.starts_with(CALLS_OPEN) {
+                        self.state = State::Call;
+                    } else if CALLS_OPEN.starts_with(body) {
+                        return events;
+                    } else {
+                        self.state = State::Text;
+                    }
                 }
                 State::Reasoning | State::Text | State::Call | State::Skip => {
                     // A message ends at `<|eom|>` or `<|eot|>`; a new message also ends it.
@@ -303,7 +335,7 @@ impl super::ToolParser for MuseParser {
         match self.state {
             // The stop token `<|eot|>` ends generation before it reaches the parser, so a
             // whole call can still be held; an unfinished one is text, as in the other formats.
-            State::Call => events = self.calls(&rest),
+            State::Call | State::Commentary => events = self.calls(&rest),
             // `to=...` that never became a header: unframed text.
             State::FirstHeader => {
                 if !rest.is_empty() {
@@ -321,6 +353,10 @@ impl super::ToolParser for MuseParser {
 
     fn had_calls(&self) -> bool {
         self.had_calls
+    }
+
+    fn hold_for_stops(&mut self) {
+        self.hold_commentary = true;
     }
 }
 

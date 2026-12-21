@@ -57,6 +57,50 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, GrammarError> {
     Err(GrammarError::Invalid(msg.into()))
 }
 
+/// Whether a tool's `parameters` schema can be followed by the call grammar (and is
+/// satisfiable): `--tool-grammar` follows the schema of such a non-strict tool, and takes any
+/// parameters for any other. Stricter than a strict tool's lowering, which stays as it was: no
+/// `enum` / `const` next to other constraints (the grammar would take the literals alone) or
+/// holding a call's closing tag (the parser would cut the value there).
+pub(crate) fn expresses_params(schema: &Value, opts: &Options) -> bool {
+    literals_alone(schema) && strict_params(schema, opts).is_ok_and(|n| !matches!(n, Node::Never))
+}
+
+/// Every `enum` / `const` in `schema` stands alone (only `type`, `format` and annotations
+/// beside it) and none of its literals holds `</parameter>`, `</function>` or `</tool_call>`.
+fn literals_alone(schema: &Value) -> bool {
+    const CLOSES: [&str; 3] = ["</parameter>", "</function>", "</tool_call>"];
+    match schema {
+        Value::Array(items) => items.iter().all(literals_alone),
+        Value::Object(m) => {
+            let literals: Vec<&Value> =
+                ["enum", "const"].iter().filter_map(|k| m.get(*k)).collect();
+            if !literals.is_empty() {
+                let alone = m.keys().all(|k| {
+                    matches!(k.as_str(), "type" | "format" | "enum" | "const")
+                        || schema::ANNOTATIONS_OK.contains(&k.as_str())
+                });
+                let text = serde_json::to_string(&literals).expect("a JSON value serializes");
+                if !alone || literals.len() > 1 || CLOSES.iter().any(|c| text.contains(c)) {
+                    return false;
+                }
+            }
+            // Keywords hold schemas (or arrays of them), except the maps from names to schemas
+            // (a property named `enum` is not the keyword) and the data keywords.
+            m.iter().all(|(k, v)| match (k.as_str(), v) {
+                ("enum" | "const" | "default" | "examples", _) => true,
+                (
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas",
+                    Value::Object(by_name),
+                ) => by_name.values().all(literals_alone),
+                _ => literals_alone(v),
+            })
+        }
+        _ => true,
+    }
+}
+
 /// The body grammar of a call to one of `tools`.
 pub(crate) fn qwen3_coder(tools: &[ToolSpec<'_>], opts: &Options) -> Result<Node, GrammarError> {
     if tools.is_empty() {
