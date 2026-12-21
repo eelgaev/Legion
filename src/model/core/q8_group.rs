@@ -1146,9 +1146,9 @@ mod launch {
             y: ((k + 511) / 512) as u32,
             z: 1,
         };
-        let block = Dim3 { x: 128, y: 1, z: 1 };
+        let block = || Dim3 { x: 128, y: 1, z: 1 };
         let quantize = MMQ_KERNEL0 + (super::meta::MAX_COLUMNS - super::MAX_TOKENS) as usize;
-        launch(quantize, grid, block, p, stream)?;
+        launch(quantize, grid, block(), p, stream)?;
         p.start[0] = 0;
         let nw = p.nw as usize;
         for i in 0..nw {
@@ -1164,7 +1164,7 @@ mod launch {
             z: 1,
         };
         let kernel = MMQ_KERNEL0 + (n - super::MAX_TOKENS - 1) as usize;
-        launch(kernel, grid, block, p, stream)
+        launch(kernel, grid, block(), p, stream)
     }
 }
 
