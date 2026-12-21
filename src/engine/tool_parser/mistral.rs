@@ -28,7 +28,8 @@ enum State {
     Text,
     /// After `[TOOL_CALLS]`: the name until `[ARGS]`.
     Name,
-    /// After `[ARGS]`: the arguments of the call `name` until their JSON ends.
+    /// After `[ARGS]`: the arguments of the call `name` (as written, untrimmed, so a fallback
+    /// gives the text back unchanged) until their JSON ends.
     Args(String),
 }
 
@@ -70,6 +71,7 @@ impl MistralParser {
     /// The call `name` with the JSON object at the start of `args`, and the bytes it took:
     /// `Ok(None)` while the JSON may still complete, `Err` when it cannot be a call.
     fn call(&self, name: &str, args: &str, end: bool) -> Result<Option<(ToolCall, usize)>, ()> {
+        let name = name.trim();
         let lead = args.len() - args.trim_start().len();
         let body = &args[lead..];
         if body.is_empty() {
@@ -130,7 +132,7 @@ impl MistralParser {
                         }
                         return events;
                     };
-                    let name = self.held[..at].trim().to_string();
+                    let name = self.held[..at].to_string();
                     self.held.drain(..at + ARGS.len());
                     self.state = State::Args(name);
                 }

@@ -154,4 +154,9 @@ fn unfinished_call_stays_text() {
     let (_, text, calls) = split(reply, &tools());
     assert!(calls.is_empty());
     assert_eq!(text, reply);
+    // The name's spacing comes back as written.
+    let reply = "[TOOL_CALLS] nope [ARGS]{}";
+    let (_, text, calls) = split(reply, &tools());
+    assert!(calls.is_empty());
+    assert_eq!(text, reply);
 }

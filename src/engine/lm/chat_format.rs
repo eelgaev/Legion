@@ -24,8 +24,14 @@ pub(super) struct ChatFormat {
     /// Qwen3-Coder format, which strict tools constrain; `None`: strict is not enforced.
     strict_tools: Option<(u32, u32)>,
     /// Control tokens the detokenizer prints so the parsers can read them (Inkling-2's and
-    /// Muse Glimmer's message markup); empty for the other formats ([`Self::shown_for`]).
+    /// Muse Glimmer's message markup) whatever parsers run; empty for the other formats ([`Self::shown_for`]).
     shown: Vec<u32>,
+    /// Control tokens printed only for a reply with a reasoning parser (Mistral's `[THINK]`
+    /// and `[/THINK]`, [`Self::shown_for`]).
+    reasoning_shown: Vec<u32>,
+    /// Control tokens printed only for a reply with a tool parser (Mistral's `[TOOL_CALLS]`
+    /// and `[ARGS]`, [`Self::shown_for`]).
+    tools_shown: Vec<u32>,
     /// The `<think>` and `</think>` tokens, printed only for a reply with a reasoning parser
     /// and only where they open or close its reasoning ([`Self::think_tags`]); some files mark
     /// them control tokens (Qwen4-35B-A3B's GGUF, where Flash-Next's has them user-defined).
@@ -105,6 +111,8 @@ impl ChatFormat {
                 not_stop: Vec::new(),
                 strict_tools: None,
                 shown,
+                reasoning_shown: Vec::new(),
+                tools_shown: Vec::new(),
                 think_tags: None,
                 tool_tags: Vec::new(),
                 show_tags: false,
@@ -131,6 +139,8 @@ impl ChatFormat {
                 not_stop: Vec::new(),
                 strict_tools: None,
                 shown,
+                reasoning_shown: Vec::new(),
+                tools_shown: Vec::new(),
                 think_tags: None,
                 tool_tags: Vec::new(),
                 show_tags: false,
@@ -157,6 +167,8 @@ impl ChatFormat {
                 not_stop: tok.token_id(muse::EOM).into_iter().collect(),
                 strict_tools: None,
                 shown,
+                reasoning_shown: Vec::new(),
+                tools_shown: Vec::new(),
                 think_tags: None,
                 tool_tags: Vec::new(),
                 show_tags: false,
@@ -172,7 +184,7 @@ impl ChatFormat {
         // Mistral (NemoChonk): `[THINK]...[/THINK]` then the answer or
         // `[TOOL_CALLS]NAME[ARGS]{...}` calls, the markup control tokens.
         let markup: Option<Vec<u32>> = mistral::MARKUP.iter().map(|t| tok.token_id(t)).collect();
-        if let Some(shown) = markup {
+        if let Some(markup) = markup {
             return Self {
                 reasoning: (mistral::THINK, mistral::END_THINK),
                 // Earlier turns' reasoning is closed in the prompt; the model opens its own.
@@ -183,7 +195,10 @@ impl ChatFormat {
                 extra_stop_tokens: Vec::new(),
                 not_stop: Vec::new(),
                 strict_tools: None,
-                shown,
+                shown: Vec::new(),
+                // MARKUP is the reasoning pair, then the tool-call pair.
+                reasoning_shown: markup[..2].to_vec(),
+                tools_shown: markup[2..].to_vec(),
                 think_tags: None,
                 tool_tags: Vec::new(),
                 show_tags: false,
@@ -268,6 +283,8 @@ impl ChatFormat {
             not_stop: Vec::new(),
             strict_tools,
             shown: Vec::new(),
+            reasoning_shown: Vec::new(),
+            tools_shown: Vec::new(),
             think_tags: (reasoning.0 == "<think>")
                 .then(|| tok.token_id("<think>").zip(tok.token_id("</think>")))
                 .flatten(),
@@ -335,11 +352,17 @@ impl ChatFormat {
     /// `<tool_call>` tags for the tool parser. Tags of a parser that does not run stay hidden.
     pub(super) fn shown_for(&self, reasoning: bool, tools: bool) -> Vec<u32> {
         let mut shown = self.shown.clone();
-        if reasoning && let Some((open, close)) = self.think_tags() {
-            shown.extend([open, close]);
+        if reasoning {
+            shown.extend_from_slice(&self.reasoning_shown);
+            if let Some((open, close)) = self.think_tags() {
+                shown.extend([open, close]);
+            }
         }
-        if tools && self.show_tags {
-            shown.extend_from_slice(&self.tool_tags);
+        if tools {
+            shown.extend_from_slice(&self.tools_shown);
+            if self.show_tags {
+                shown.extend_from_slice(&self.tool_tags);
+            }
         }
         shown
     }

@@ -418,7 +418,9 @@ fn the_effort_goes_to_the_templates_switch_or_becomes_a_budget() {
         Switch::LowHigh
     );
     assert_eq!(
-        Switch::of("{% if effort not in ['low', 'high', 'max'] %}{{ raise_exception('x') }}"),
+        Switch::of(
+            "{% if reasoning_effort not in ['low', 'high', 'max'] %}{{ raise_exception('x') }}"
+        ),
         Switch::LowHighMax
     );
     assert_eq!(

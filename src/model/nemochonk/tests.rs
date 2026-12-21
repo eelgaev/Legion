@@ -55,6 +55,11 @@ fn checks_the_tiny_model() {
 
 fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
+    // f32::max skips a NaN, so a non-finite logit would pass unseen.
+    assert!(
+        a.iter().chain(b).all(|v| v.is_finite()),
+        "non-finite logits"
+    );
     let diff = a
         .iter()
         .zip(b)
@@ -108,6 +113,51 @@ fn selection_within_budget_is_dense() {
     let (diff, scale) = max_diff(&want, &got);
     assert!(
         diff <= 1e-4 * scale.max(1.0),
+        "max |diff| {diff} of {scale}"
+    );
+}
+
+/// With an indexer budget below the visible keys the selection drops some: the logits leave
+/// the dense model's, and a prompt in one pass and the same tokens one per step (the cached
+/// index keys scored again each step) select alike.
+#[test]
+fn selection_over_budget_drops_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let dense = tiny_model(&dir, 9, 4096);
+    let sparse = tiny_model(&dir, 9, 8);
+    let mut b = Backend::cpu().unwrap();
+    b.set_threads(2);
+    let toks: Vec<u32> = (0..20).map(|i| (i * 13 + 2) % 55).collect();
+    let md = Model::load(&dense, |_| b.buffer_type()).unwrap();
+    let want = md.prompt_logits_all(&mut b, &toks).unwrap();
+    let ms = Model::load(&sparse, |_| b.buffer_type()).unwrap();
+    let whole = ms.prompt_logits_all(&mut b, &toks).unwrap();
+    let n_vocab = whole.len() / toks.len();
+    // The first 8 positions see at most 8 keys: no selection yet.
+    let (diff, scale) = max_diff(&want[..8 * n_vocab], &whole[..8 * n_vocab]);
+    assert!(
+        diff <= 1e-4 * scale.max(1.0),
+        "max |diff| {diff} of {scale}"
+    );
+    let (diff, scale) = max_diff(&want[8 * n_vocab..], &whole[8 * n_vocab..]);
+    assert!(
+        diff > 1e-3 * scale.max(1.0),
+        "no key dropped: {diff} of {scale}"
+    );
+    let mut st = ms.new_state(b.buffer_type(), 64).unwrap();
+    let mut alloc = None;
+    let mut got = ms
+        .forward(&mut b, &mut alloc, &mut st, &toks[..5], true)
+        .unwrap();
+    for &t in &toks[5..] {
+        got.extend(
+            ms.forward(&mut b, &mut alloc, &mut st, &[t], false)
+                .unwrap(),
+        );
+    }
+    let (diff, scale) = max_diff(&whole, &got);
+    assert!(
+        diff <= 2e-3 * scale.max(1.0),
         "max |diff| {diff} of {scale}"
     );
 }

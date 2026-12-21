@@ -25,6 +25,9 @@ const DENSE: [ffi::ggml_type; 10] = [
     types::Q3_K,
 ];
 
+/// Integer types, which no expert stack can be.
+const NOT_WEIGHTS: [ffi::ggml_type; 3] = [types::I8, types::I32, types::I64];
+
 /// The tensors the main pass reads, `name -> (shape, a matrix of a matmul)`.
 fn expected(hp: &Hparams) -> BTreeMap<String, (Vec<u64>, bool)> {
     let p = params(hp).expect("nemochonk hyperparameters");
@@ -117,8 +120,8 @@ fn expected(hp: &Hparams) -> BTreeMap<String, (Vec<u64>, bool)> {
 }
 
 /// Checks the NemoChonk GGUF `g` (opened with its other shards): what the main pass reads, by
-/// name and shape; the dense matrices' types; the experts' types (any type ggml's expert
-/// matmul takes; MXFP4 as released); the tensors nothing reads (the MTP head, when the file
+/// name and shape; the dense matrices' types; the experts' types (any weight type, MXFP4 as
+/// released; an integer stack is refused); the tensors nothing reads (the MTP head, when the file
 /// has it).
 pub fn check(g: &GgufFile) -> Result<Report, ModelError> {
     if g.architecture().as_deref() != Some(ARCH) {
@@ -137,7 +140,11 @@ pub fn check(g: &GgufFile) -> Result<Report, ModelError> {
     for t in all.values() {
         *r.types.entry(t.type_name()).or_default() += 1;
     }
-    let want = expected(&hp);
+    let mut want = expected(&hp);
+    // Without an output head the graph reads the embedding in its place.
+    if !all.contains_key("output.weight") {
+        want.remove("output.weight");
+    }
     let mut read = BTreeSet::new();
     for (name, (shape, matrix)) in &want {
         let Some(t) = all.get(name) else {
@@ -156,6 +163,9 @@ pub fn check(g: &GgufFile) -> Result<Report, ModelError> {
         }
         if *matrix && !DENSE.contains(&t.ggml_type) {
             r.cuda_types.push(format!("{name}: {}", t.type_name()));
+        }
+        if name.ends_with("_exps.weight") && NOT_WEIGHTS.contains(&t.ggml_type) {
+            r.experts.push(format!("{name}: {}", t.type_name()));
         }
     }
     let n_layer = hp.n_layer;

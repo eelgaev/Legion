@@ -282,8 +282,11 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     }
     let n_vocab = g
         .tensor("token_embd.weight")
-        .map(|t| t.shape[1] as i64)
-        .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
+        .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?
+        .shape
+        .get(1)
+        .map(|&n| n as i64)
+        .ok_or_else(|| bad("token_embd.weight shape"))?;
     let rms_eps = f("attention.layer_norm_rms_epsilon")
         .ok_or_else(|| ModelError::Metadata(key("attention.layer_norm_rms_epsilon")))?;
     let norm_eps = f("attention.layer_norm_epsilon")

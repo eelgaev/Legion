@@ -23,7 +23,7 @@ One round of the standard client (2026-12-21): 1 user 34.2 tok/s, 4 users 83.8, 
 921 tok/s at 4,222 / 16,826 tokens (the benchmark's 8K and 32K prompts; this tokenizer makes about half as many
 tokens of them). The full-context prompt (260K tokens, `--ctx-size 262144`) did not finish in 18 minutes.
 
-The context is capped at 262,144 tokens (the GGUF says 1M). Up to the indexer's 2,048 positions every step runs
+Without `--ctx-size` the context is 262,144 tokens (the GGUF says 1M); a larger `--ctx-size` is not tested. Up to the indexer's 2,048 positions every step runs
 the paged attention kernels; a step with a longer sequence gathers its keys and runs dense attention with the
 indexer's top-k mask (the same result as the sparse attention, more work), in prompt steps small enough that
 its scores fit (1,024 tokens at `--ctx-size 65536`, 256 at 262144; `--max-batch-tokens` chooses).

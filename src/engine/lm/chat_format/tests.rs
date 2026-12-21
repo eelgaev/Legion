@@ -114,6 +114,10 @@ fn mistral_markup_takes_its_parsers() {
         .map(|t| tok.token_id(t).unwrap())
         .collect();
     assert_eq!(format.shown_for(true, true), shown);
+    // Markup of a parser that does not run stays hidden.
+    assert_eq!(format.shown_for(true, false), shown[..2]);
+    assert_eq!(format.shown_for(false, true), shown[2..]);
+    assert!(format.shown_for(false, false).is_empty());
     assert!(!format.framed());
     assert!(format.template_bos());
     assert_eq!(

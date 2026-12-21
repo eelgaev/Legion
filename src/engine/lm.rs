@@ -8585,7 +8585,11 @@ impl LmEngine {
                 .bos_id()
                 .and_then(|b| self.tokenizer.token_text(b))
                 .is_some_and(|b| !b.is_empty() && text.starts_with(b));
-        let tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
+        let mut tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
+        // Only the BOS is dropped: a tokenizer that appends EOS still gets it.
+        if bos_in_text && self.tokenizer.add_eos() {
+            tokens.extend(self.tokenizer.eos_id());
+        }
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
