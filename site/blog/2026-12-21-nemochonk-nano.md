@@ -63,6 +63,27 @@ finetune lost most of its points on hard coding and logic; twice it spent all 12
 of Hanoi and never answered, which NemoChonk solved in 2.9-5.7K tokens. Every coding miss, on all three, was a
 real bug in the model's code (NemoChonk and the NVFP4 each forgot a `nonlocal` once).
 
+### Sample questions
+
+Every question ends with "finish with a last line `ANSWER: <your answer>`" (or asks for one Python function, run
+against hidden tests), so grading is a script, not an opinion. A few of them, with how many of the two samples
+each model got right:
+
+| Question | NemoChonk | Qwen4 Uncensored-AD | Qwen4 NVFP4 |
+|--|:-:|:-:|:-:|
+| **Math.** Pipe A fills an empty tank in 6 hours, pipe B in 9, and drain C empties a full tank in 12. All three open on an empty tank; after 2 hours B is closed, A and C stay open. How many minutes after the start is the tank full? (560) | 2/2 | 0/2 | 1/2 |
+| **Logic.** Tower of Hanoi with five disks, but a move may only go to an adjacent peg (Left↔Middle, Middle↔Right, never Left↔Right). Minimum number of moves from Left to Right? (242) | 2/2 | 0/2 ¹ | 2/2 |
+| **Instructions.** Explain why cities grow near rivers in exactly two paragraphs, the first exactly one sentence; use "river" exactly 3 times and "rivers" never. | 2/2 | 1/2 | 1/2 |
+| **Hard coding.** `word_wrap_cost(words, width)`: lay out words into lines of at most `width`; every line but the last costs (width − length)²; return the minimum total cost. | 2/2 | 0/2 | 2/2 |
+| **Hard coding.** `calc(expr)`: evaluate + − * / with parentheses, unary minus (`-(2+3)`, `4*-2`, `--3`), spaces, integer division toward zero. | 1/2 ² | 2/2 | 1/2 ² |
+| **Hard math.** The sum of ⌊k²/7⌋ for k = 1…100. (48,307) | 2/2 | 2/2 | 1/2 |
+| **Long context.** A 337-day ship's log, about 28.5K tokens; one line in the middle says where the spare propeller key went. "In which locker was the spare propeller key stowed?" | 2/2 | 2/2 | 2/2 |
+| **Hebrew.** "כתוב במילים, בעברית תקנית, את המספר 347 … (לשון נקבה)" — write 347 in words, feminine (שלוש מאות ארבעים ושבע). | 2/2 | 2/2 | 2/2 |
+
+¹ Both samples spent the whole 12K-token budget thinking and never answered.
+² The same bug in both: a missing `nonlocal pos` in a recursive-descent parser. This is NemoChonk's only miss of
+the 152.
+
 ### Hebrew
 
 All three got the Hebrew facts right, but the language itself is another story. Graded blind from 1 to 5:
