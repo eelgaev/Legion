@@ -75,7 +75,7 @@ each model got right:
 | **Logic.** Tower of Hanoi with five disks, but a move may only go to an adjacent peg (Left↔Middle, Middle↔Right, never Left↔Right). Minimum number of moves from Left to Right? (242) | 2/2 | 0/2 ¹ | 2/2 |
 | **Instructions.** Explain why cities grow near rivers in exactly two paragraphs, the first exactly one sentence; use "river" exactly 3 times and "rivers" never. | 2/2 | 1/2 | 1/2 |
 | **Hard coding.** `word_wrap_cost(words, width)`: lay out words into lines of at most `width`; every line but the last costs (width − length)²; return the minimum total cost. | 2/2 | 0/2 | 2/2 |
-| **Hard coding.** `calc(expr)`: evaluate + − * / with parentheses, unary minus (`-(2+3)`, `4*-2`, `--3`), spaces, integer division toward zero. | 1/2 ² | 2/2 | 1/2 ² |
+| **Hard coding.** `calc(expr)`: evaluate `+ - * /` with parentheses, unary minus (`-(2+3)`, `4*-2`, `--3`), spaces, integer division toward zero. | 1/2 ² | 2/2 | 1/2 ² |
 | **Hard math.** The sum of ⌊k²/7⌋ for k = 1…100. (48,307) | 2/2 | 2/2 | 1/2 |
 | **Long context.** A 337-day ship's log, about 28.5K tokens; one line in the middle says where the spare propeller key went. "In which locker was the spare propeller key stowed?" | 2/2 | 2/2 | 2/2 |
 | **Hebrew.** "כתוב במילים, בעברית תקנית, את המספר 347 … (לשון נקבה)" — write 347 in words, feminine (שלוש מאות ארבעים ושבע). | 2/2 | 2/2 | 2/2 |
