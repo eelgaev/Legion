@@ -1758,6 +1758,14 @@ struct EngineArgs {
     /// the tool channel (the client reports an unknown tool) rather than the conversation.
     #[arg(long, value_enum, default_value_t = UndeclaredToolCallsArg::Text)]
     undeclared_tool_calls: UndeclaredToolCallsArg,
+    /// Tool calls: constrain every call of a request with tools (unless its `tool_choice` is
+    /// `none`), not only those of `strict` tools, once the model opens one with `<tool_call>`
+    /// (Qwen3-Coder call formats): only declared tool names (any with
+    /// --undeclared-tool-calls call), their parameters (required ones present) where the
+    /// grammar can follow the schema, well-formed closing tags. Text outside calls is free, as
+    /// llama.cpp's lazy tool grammars. Off by default: it changes what the model writes.
+    #[arg(long)]
+    tool_grammar: bool,
     /// Chat replies end (finish reason `stop`) when the model writes its end of reasoning
     /// (`</think>`, Gemma 4's `<channel|>`) with no reasoning open: after its reasoning closed,
     /// or in the answer with thinking off. For models that end replies with `</think>` before
@@ -2558,6 +2566,7 @@ pub async fn run(
                 ring_checkpoint_span: e.ring_checkpoint_span,
                 ring_checkpoint_log: e.ring_checkpoint_log,
                 undeclared_tool_calls: e.undeclared_tool_calls == UndeclaredToolCallsArg::Call,
+                tool_grammar: e.tool_grammar,
                 stop_on_reasoning_close: e.stop_on_reasoning_close,
                 deterministic_gather,
                 admit_gather,

@@ -43,8 +43,13 @@ impl LmEngine {
     /// The call grammar of a request's tools when one of them is `strict` and this vocabulary's
     /// tool-call format is enforced; `None` otherwise. A strict schema the grammar cannot
     /// express leaves the calls unconstrained, as before strict tools were enforced.
-    pub(super) fn compile_strict_tools(&self, tools: &[Tool]) -> Option<Grammar> {
-        if !tools.iter().any(|t| t.strict) {
+    ///
+    /// `all` (`--tool-grammar`, and the request's `tool_choice` is not `none`): every call is
+    /// constrained, to a declared tool's name and, where the grammar can follow it, its
+    /// parameters' schema (the required ones present); other tools take any parameters.
+    pub(super) fn compile_strict_tools(&self, tools: &[Tool], all: bool) -> Option<Grammar> {
+        let all = all && !tools.is_empty();
+        if !all && !tools.iter().any(|t| t.strict) {
             return None;
         }
         let Some((_, end)) = self.chat_format.strict_tools() else {
@@ -55,7 +60,7 @@ impl LmEngine {
             .grammars
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .compile_tools(&self.tokenizer, tools, end, self.undeclared_tool_calls);
+            .compile_tools(&self.tokenizer, tools, end, self.undeclared_tool_calls, all);
         match compiled {
             Ok(g) => Some(g),
             Err(e) => {
@@ -93,19 +98,30 @@ impl GrammarCache {
         })
     }
 
-    /// The call grammar of `tools` (strict ones follow their schema), ending at `end`.
+    /// The call grammar of `tools` (strict ones follow their schema), ending at `end`. `all`
+    /// (`--tool-grammar`): the others follow theirs too where the grammar can express it.
     pub fn compile_tools(
         &mut self,
         tokenizer: &Tokenizer,
         tools: &[Tool],
         end: u32,
         undeclared_names: bool,
+        all: bool,
     ) -> Result<Grammar, GrammarError> {
+        if all && self.compiler.is_none() {
+            self.compiler = Some(GrammarCompiler::new(tokenizer));
+        }
         let specs: Vec<ToolSpec<'_>> = tools
             .iter()
-            .map(|t| ToolSpec {
-                name: &t.name,
-                strict: t.strict.then_some(&t.parameters),
+            .map(|t| {
+                let follow = t.strict
+                    || (all
+                        && (self.compiler.as_ref())
+                            .is_some_and(|c| c.expresses_tool_params(&t.parameters)));
+                ToolSpec {
+                    name: &t.name,
+                    strict: follow.then_some(&t.parameters),
+                }
             })
             .collect();
         // A JSON array after the prefix: no collision with a response format's key.

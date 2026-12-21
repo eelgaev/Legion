@@ -138,6 +138,7 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer).for_arch(arch),
         effort_switch: super::super::think_budget::Switch::None,
         undeclared_tool_calls: false,
+        tool_grammar: false,
         tokenizer,
         template: Some(
             ChatTemplate::new(
@@ -335,4 +336,59 @@ fn strict_tools_constrain_only_inside_a_call() {
         c.accept(open, false).unwrap();
         assert!(c.accept(vocab().encode("x", false)[0], false).is_err());
     }
+}
+
+/// `--tool-grammar` (`all`): tools that are not strict follow their schema where the grammar can
+/// express it (required parameters present), any parameters where it cannot; names are the
+/// declared ones either way. Without it, such tools' calls are only checked by name, as before.
+#[test]
+fn tool_grammar_constrains_tools_that_are_not_strict() {
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let tool = |name: &str, parameters: serde_json::Value| crate::engine::Tool {
+        name: name.into(),
+        description: None,
+        parameters,
+        strict: false,
+    };
+    let tools = [
+        tool(
+            "remember",
+            serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
+        ),
+        // A keyword the call grammar does not follow: any parameters.
+        tool(
+            "note",
+            serde_json::json!({"type": "object", "properties": {"text": {"type": "string", "minLength": 3}}}),
+        ),
+    ];
+    let fits = |g: &crate::grammar::Grammar, text: &str| {
+        let mut m = g.matcher();
+        vocab()
+            .encode(text, false)
+            .into_iter()
+            .all(|id| m.accept_token(id).is_ok())
+            && allowed(&m).contains(&end)
+    };
+    let full = "\n<function=remember>\n<parameter=text>\nLikes tea\n</parameter>\n</function>\n";
+    let missing = "\n<function=remember>\n</function>\n";
+    let other_param =
+        "\n<function=remember>\n<parameter=action>\nanswer\n</parameter>\n</function>\n";
+    let free = "\n<function=note>\n<parameter=anything>\nx\n</parameter>\n</function>\n";
+    let undeclared = "\n<function=assistant>\n<parameter=text>\nHi\n</parameter>\n</function>\n";
+    let mut cache = GrammarCache::default();
+    let all = cache
+        .compile_tools(vocab(), &tools, end, false, true)
+        .unwrap();
+    assert!(fits(&all, full));
+    assert!(!fits(&all, missing));
+    assert!(!fits(&all, other_param));
+    assert!(fits(&all, free));
+    assert!(!fits(&all, undeclared));
+    let names_only = cache
+        .compile_tools(vocab(), &tools, end, false, false)
+        .unwrap();
+    assert!(fits(&names_only, full));
+    assert!(fits(&names_only, missing));
+    assert!(fits(&names_only, other_param));
+    assert!(!fits(&names_only, undeclared));
 }

@@ -57,6 +57,13 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, GrammarError> {
     Err(GrammarError::Invalid(msg.into()))
 }
 
+/// Whether a tool's `parameters` schema can be followed by the call grammar (and is
+/// satisfiable): `--tool-grammar` follows the schema of such a non-strict tool, and takes any
+/// parameters for any other.
+pub(crate) fn expresses_params(schema: &Value, opts: &Options) -> bool {
+    strict_params(schema, opts).is_ok_and(|n| !matches!(n, Node::Never))
+}
+
 /// The body grammar of a call to one of `tools`.
 pub(crate) fn qwen3_coder(tools: &[ToolSpec<'_>], opts: &Options) -> Result<Node, GrammarError> {
     if tools.is_empty() {

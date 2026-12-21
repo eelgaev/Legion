@@ -6,7 +6,7 @@ use crate::engine::Tool;
 use crate::engine::reasoning::ReasoningParser;
 use crate::engine::tool_parser::{
     Gemma4Parser, GlmParser, InklingParser, KimiParser, MuseParser, Qwen3CoderParser, ToolParser,
-    inkling, kimi, muse,
+    ToolQuirks, inkling, kimi, muse,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -57,6 +57,10 @@ pub(super) struct ChatFormat {
     /// Qwen3-Coder `<tool_call>` blocks that end a reply inside its `<think>` block end the
     /// reasoning when the request has tools (#1267, [`ReasoningParser::with_calls`]).
     calls_end_reasoning: bool,
+    /// The tool calls are in the Qwen3-Coder format ([`Qwen3CoderParser`]).
+    coder: bool,
+    /// The model's tool-call quirks ([`Self::with_tool_quirks`]); none by default.
+    quirks: ToolQuirks,
 }
 
 /// The architectures (`general.architecture`) whose replies after a closed think block have
@@ -110,6 +114,8 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
+                coder: false,
+                quirks: ToolQuirks::default(),
             };
         }
         // Kimi-K3: XTML, `<|open|>think<|sep|>...<|close|>think<|sep|>` then
@@ -135,6 +141,8 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
+                coder: false,
+                quirks: ToolQuirks::default(),
             };
         }
         // Muse Glimmer: messages `<|start|>assistant to=RECIPIENT<|message|>...` ending in
@@ -160,6 +168,8 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
+                coder: false,
+                quirks: ToolQuirks::default(),
             };
         }
         let gemma4 = ["<|channel>", "<channel|>", "<|tool_call>"]
@@ -246,7 +256,16 @@ impl ChatFormat {
             show_tags: false,
             stop_on_close: false,
             calls_end_reasoning: !gemma4 && !glm && reasoning.0 == "<think>",
+            coder: !gemma4 && !glm,
+            quirks: ToolQuirks::default(),
         }
+    }
+
+    /// The model's tool-call quirks ([`ToolQuirks::for_model`]): they change the Qwen3-Coder
+    /// parser only; other formats and models without quirks parse as before.
+    pub(super) fn with_tool_quirks(mut self, quirks: ToolQuirks) -> Self {
+        self.quirks = quirks;
+        self
     }
 
     /// `--stop-on-reasoning-close`: `on` ends a reply on a reasoning close with no reasoning
@@ -349,6 +368,9 @@ impl ChatFormat {
 
     /// The reply's parser for `tools`; `call_undeclared` is `--undeclared-tool-calls call`.
     pub(super) fn tool_parser(&self, tools: &[Tool], call_undeclared: bool) -> Box<dyn ToolParser> {
+        if self.coder && self.quirks.lenient {
+            return Box::new(Qwen3CoderParser::lenient(tools, call_undeclared));
+        }
         (self.tools)(tools, call_undeclared)
     }
 

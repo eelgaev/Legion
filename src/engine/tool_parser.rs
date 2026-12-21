@@ -22,11 +22,13 @@ mod glm;
 pub mod inkling;
 pub mod kimi;
 pub mod muse;
+mod quirks;
 pub use gemma4::Gemma4Parser;
 pub use glm::GlmParser;
 pub use inkling::InklingParser;
 pub use kimi::KimiParser;
 pub use muse::MuseParser;
+pub use quirks::ToolQuirks;
 
 use serde_json::{Map, Value};
 
@@ -72,6 +74,11 @@ struct Core {
     had_calls: bool,
     /// A call was just emitted: drop whitespace-only text until real text follows.
     trim_leading: bool,
+    /// [`ToolQuirks::lenient`]: the model's broken markup is read leniently or dropped, never
+    /// shown ([`quirks`]). Off: the parser is exactly as before.
+    lenient: bool,
+    /// Lenient only: inside a call a bare `<function=` opened (no `<tool_call>` before it).
+    bare: bool,
 }
 
 impl Core {
@@ -97,11 +104,16 @@ impl Core {
             held: String::new(),
             had_calls: false,
             trim_leading: false,
+            lenient: false,
+            bare: false,
         }
     }
 
     fn push(&mut self, piece: &str) -> Vec<TokenEvent> {
         self.held.push_str(piece);
+        if self.lenient {
+            return self.push_lenient();
+        }
         let mut events = Vec::new();
         loop {
             if self.inside {
@@ -141,6 +153,9 @@ impl Core {
     }
 
     fn finish(&mut self) -> Vec<TokenEvent> {
+        if self.lenient {
+            return self.finish_lenient();
+        }
         let mut events = Vec::new();
         let mut rest = std::mem::take(&mut self.held);
         if self.inside {
@@ -209,6 +224,15 @@ pub struct Qwen3CoderParser(Core);
 impl Qwen3CoderParser {
     pub fn new(tools: &[Tool], call_undeclared: bool) -> Self {
         Self(Core::new(parse_qwen3_coder, tools, call_undeclared))
+    }
+
+    /// The parser for a model with [`ToolQuirks::lenient`] (Fara1.5): broken calls are read
+    /// leniently where they can be, and dropped (with a warning) where they cannot, so no
+    /// call markup reaches the reply text ([`quirks`]).
+    pub fn lenient(tools: &[Tool], call_undeclared: bool) -> Self {
+        let mut core = Core::new(quirks::parse_qwen3_coder_lenient, tools, call_undeclared);
+        core.lenient = true;
+        Self(core)
     }
 }
 

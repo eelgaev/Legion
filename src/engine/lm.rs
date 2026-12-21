@@ -1849,6 +1849,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
+    /// `--tool-grammar`: every tool call of a request with tools (and a `tool_choice` other
+    /// than `none`) is constrained by the call grammar, not only strict tools' calls.
+    pub tool_grammar: bool,
     /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
     /// reasoning is open ([`reasoning_stop`]).
     pub stop_on_reasoning_close: bool,
@@ -2422,6 +2425,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
+            tool_grammar: false,
             stop_on_reasoning_close: false,
             deterministic_gather: None,
             admit_gather: None,
@@ -2553,6 +2557,8 @@ pub struct LmEngine {
     grammars: Mutex<GrammarCache>,
     /// `--undeclared-tool-calls call` (the strict-call grammar and the reply's parser).
     undeclared_tool_calls: bool,
+    /// `--tool-grammar` ([`LmConfig::tool_grammar`]).
+    tool_grammar: bool,
     ctx_size: usize,
     /// The KV pool's blocks and the drafts per verify step, as the worker's admission counts
     /// them ([`kv_fit`]): a request that can never fit is refused before it queues.
@@ -5462,7 +5468,12 @@ impl LmEngine {
         }
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
-        let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+        let chat_format = ChatFormat::detect(&tokenizer)
+            .for_arch(gguf.architecture().as_deref())
+            .with_tool_quirks(crate::engine::tool_parser::ToolQuirks::from_gguf(
+                &gguf,
+                &cfg.model_path,
+            ));
         // `--chat-template-file` before the model's own.
         let template_src = match &cfg.chat_template_file {
             Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
@@ -8509,6 +8520,7 @@ impl LmEngine {
             effort_switch,
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
+            tool_grammar: cfg.tool_grammar,
             ctx_size: cfg.ctx_size,
             kv_blocks,
             spec_k,
@@ -8594,6 +8606,7 @@ impl LmEngine {
                 // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                kwargs.remove(super::TOOL_CHOICE_KWARG);
                 think_budget::effort_kwargs(
                     &mut kwargs,
                     effort,
@@ -8698,6 +8711,9 @@ impl LmEngine {
         let wave_key = self
             .deterministic_waves
             .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
+        // `tool_choice: "none"`: no `--tool-grammar` (strict tools stay as they were).
+        let all_tools = self.tool_grammar
+            && req.template_kwargs.get(super::TOOL_CHOICE_KWARG) != Some(&Value::from("none"));
         let tools = match req.prompt {
             Prompt::Chat { tools, .. } => tools,
             Prompt::Text(_) => Vec::new(),
@@ -8705,7 +8721,7 @@ impl LmEngine {
         // A response format already decides every token.
         let tool_grammar = grammar
             .is_none()
-            .then(|| self.compile_strict_tools(&tools))
+            .then(|| self.compile_strict_tools(&tools, all_tools))
             .flatten();
         Ok(Prepared {
             wave_key,
