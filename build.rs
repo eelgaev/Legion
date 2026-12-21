@@ -291,6 +291,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/expert_mv/iq3.cu")
         .file("src/cuda/expert_mv/iq_low.cu")
         .file("src/cuda/expert_mv/mxfp4.cu")
+        .file("src/cuda/nc_hc.cu")
         .file("src/cuda/expert_mv/q4_k.cu")
         .file("src/cuda/expert_mv/q5_k.cu")
         .file("src/cuda/expert_mv/q5_1.cu")

@@ -502,9 +502,21 @@ fn tiny_exec(g: &GgufFile) -> crate::model::core::Executor {
 /// each from them ([`Model::nemochonk_replay`]).
 #[test]
 fn verify_steps_roll_back_rejected_drafts() {
+    verify_roll_back(4096);
+}
+
+/// [`verify_steps_roll_back_rejected_drafts`] past the indexer's budget: from the prompt on
+/// every step lists more positions than the indexer keeps, so the verify steps take the sparse
+/// path, and each token's selection matches its own plain decoding step's.
+#[test]
+fn verify_steps_roll_back_past_the_budget() {
+    verify_roll_back(8);
+}
+
+fn verify_roll_back(top_k: u32) {
     use crate::model::core::Logits;
     let dir = tempfile::tempdir().unwrap();
-    let g = tiny_model(&dir, 11, 4096);
+    let g = tiny_model(&dir, 11, top_k);
     let p: Vec<u32> = (0..9).map(|i| (i * 7 + 4) % 60).collect();
     let n_new = 24;
     let nv = tiny::n_vocab() as u32;
@@ -552,7 +564,10 @@ fn verify_steps_roll_back_rejected_drafts() {
         assert_eq!(keep, 1 + right.min(3), "round {round}: accepted drafts");
         for j in 0..keep {
             let (d, _) = max_diff(&o.rows[j], &rows[at - p.len() + j]);
-            assert!(d <= 2e-4 * scale, "round {round}, row {j}: {d} of {scale}");
+            // Past the budget the indexer scores four queries a step against the reference's
+            // one (about 2e-4 of the scale after seven rounds); the picks and tokens stay exact.
+            let tol = if top_k < 4096 { 1e-3 } else { 2e-4 };
+            assert!(d <= tol * scale, "round {round}, row {j}: {d} of {scale}");
             assert_eq!(o.argmax[j], toks[at + 1 + j], "round {round}, row {j}");
         }
         exec.commit(&[(0, keep)]).unwrap();
@@ -595,8 +610,19 @@ fn slots_step(
 /// and tokens of its own plain decoding.
 #[test]
 fn verify_steps_roll_back_two_sequences() {
+    verify_roll_back_two(4096);
+}
+
+/// [`verify_steps_roll_back_two_sequences`] past the indexer's budget (the sparse path, both
+/// sequences in one group listing).
+#[test]
+fn verify_steps_roll_back_two_sequences_past_the_budget() {
+    verify_roll_back_two(6);
+}
+
+fn verify_roll_back_two(top_k: u32) {
     let dir = tempfile::tempdir().unwrap();
-    let g = tiny_model(&dir, 11, 4096);
+    let g = tiny_model(&dir, 11, top_k);
     let prompts: [Vec<u32>; 2] = [
         (0..9).map(|i| (i * 7 + 4) % 60).collect(),
         (0..7).map(|i| (i * 5 + 11) % 60).collect(),
