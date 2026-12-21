@@ -229,7 +229,7 @@ pub fn mul_mat_id<'a>(
 /// `ggml_cuda_mmq_few_min_ncols` for a Q8_0 MUL_MAT (2 on a GB10, 5 elsewhere), 0: none.
 fn dense_min_tokens(class: u8) -> i64 {
     match class {
-        GPU_GB10 => 2,
+        GPU_GB10 => 9,
         GPU_MMA => 5,
         _ => 0,
     }
