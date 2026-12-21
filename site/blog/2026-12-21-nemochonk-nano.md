@@ -183,7 +183,6 @@ TBD: Hardware/CLI chart blocks for both machines.
 | [#562](https://github.com/eelgaev/Legion/pull/562) | DeltaProduct states advanced in place, without the state copy (about 5% of a 16-user step) |
 | [#563](https://github.com/eelgaev/Legion/pull/563) | Few-row MMQ for the routed experts at 2-24 rows (`--expert-mmq-few`), after llama.cpp's few-row MMQ |
 | [#564](https://github.com/eelgaev/Legion/pull/564) | DFlash2 with TensorFold's drafter ([TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)) |
-| TBD | MXFP4 expert kernels for V100 |
 
 ## What's next
 
