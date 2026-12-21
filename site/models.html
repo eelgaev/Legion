@@ -65,7 +65,8 @@
       <a class="tag on" href="#glm-53-flash">GLM-5.3-Flash</a>
       <a class="tag on" href="#gemma-4-31b">Gemma 4 31B</a>
       <a class="tag on" href="#qwen38-27b">Qwen3.8-27B</a>
-      <a class="tag on" href="#muse-glimmer">Muse Glimmer 30B</a>
+      <a class="tag on" href="#muse-glimmer">Muse Glimmer 1.5 30B</a>
+      <a class="tag on" href="#nemochonk">NemoChonk-Nano-95B-A7B</a>
       <a class="tag" href="#more">More models</a>
     </nav>
 
@@ -126,11 +127,19 @@
     </section>
 
     <section class="model" id="muse-glimmer">
-      <h2>Muse Glimmer 30B</h2>
+      <h2>Muse Glimmer 1.5 30B</h2>
       <div class="meta"><span class="tag on">muse-glimmer</span><span class="tag">dense</span><span class="tag">GGUF</span><span class="tag">DFlash</span></div>
-      <p>Weights: <a href="https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF">unsloth UD-Q4_K_XL</a> and the repo's own DFlash drafter.</p>
+      <p>Weights: <a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF">unsloth UD-Q4_K_XL</a> and the repo's own DFlash 2 drafter.</p>
       <p class="small">Run commands: <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/muse-glimmer-1x.md">DGX Spark, UD-Q4_K_XL</a></p>
-      <!-- readme-tables: Muse Glimmer 30B -->
+      <!-- readme-tables: Muse Glimmer 1.5 30B -->
+    </section>
+
+    <section class="model" id="nemochonk">
+      <h2>NemoChonk-Nano-95B-A7B (Mistral 5 Nano)</h2>
+      <div class="meta"><span class="tag on">nemochonk</span><span class="tag">MoE</span><span class="tag">GGUF</span><span class="tag">MTP</span></div>
+      <p>Weights: <a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">unsloth UD-Q4_K_XL</a> and its separate MTP head. By Mistral, pretrained with NVIDIA.</p>
+      <p class="small">Run commands: <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/nemochonk-nano-95b-a7b-1x.md">DGX Spark, UD-Q4_K_XL</a></p>
+      <!-- readme-tables: NemoChonk-Nano-95B-A7B (Mistral 5 Nano) -->
     </section>
 
     <section class="model" id="more">

@@ -32,7 +32,7 @@ PR_URL = REPO + "/pull/"
 # A post's title names the model it is about, unless its header says general: true.
 MODELS = [
     "Qwen4-35B-A3B", "Qwen4", "Qwen3.8-Flash-Next", "Flash-Next", "Qwen3.8-27B", "Gemma 4", "GLM-5.3-Flash",
-    "GLM", "Fara", "Muse", "DeepSeek", "Kimi",
+    "GLM", "Fara", "Muse", "DeepSeek", "Kimi", "NemoChonk",
 ]
 
 # Nothing private on a public page: host names, addresses, local paths, the issue tracker's host.
