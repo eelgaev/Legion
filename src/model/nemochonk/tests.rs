@@ -174,6 +174,12 @@ fn prompt_steps_fit_the_context() {
     assert_eq!(prompt_step_cap(&hp, 1 << 24, false), Some(256));
     // Paged steps score in chunks.
     assert_eq!(prompt_step_cap(&hp, 1 << 24, true), None);
+    // Which steps page: `--attention` decides, and in auto a host pool (`--device cpu`) gathers.
+    use crate::model::core::{Attention, KvTypes};
+    let f16 = KvTypes::default();
+    assert!(!steps_page(&hp, Attention::Gather, true, f16, false));
+    assert!(steps_page(&hp, Attention::Paged, false, f16, false));
+    assert!(!steps_page(&hp, Attention::Auto, false, f16, false));
 }
 
 /// The listing: none within the budget, every position of every sequence plus a spare entry

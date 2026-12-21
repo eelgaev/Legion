@@ -167,10 +167,34 @@ pub(crate) fn listed(g: &Group<'_>, top_k: usize) -> usize {
     (real + 1).div_ceil(pad) * pad
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests' score chunk size in tokens, whatever the scores take ([`force_chunk_tokens`]).
+    static CHUNK_TOKENS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Score chunks selected into an earlier chunk's rows ([`qsa_attn::select_into`]).
+    static LATER_CHUNKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Score chunks of `tokens` tokens on this thread (`None`: as their scores fit).
+#[cfg(test)]
+pub(crate) fn force_chunk_tokens(tokens: Option<usize>) {
+    CHUNK_TOKENS.with(|c| c.set(tokens));
+}
+
+/// Score chunks this thread selected into an earlier chunk's rows.
+#[cfg(test)]
+pub(crate) fn later_chunks() -> u64 {
+    LATER_CHUNKS.with(|n| n.get())
+}
+
 /// Tokens per score chunk of a group of `ng` tokens listing `n_pool` positions: the most
 /// multiple of [`CHUNK_ALIGN`] whose scores fit [`SCORE_CHUNK_BYTES`] (at least one
 /// [`CHUNK_ALIGN`]), at most the group.
 pub(crate) fn chunk_tokens(ng: usize, n_pool: usize) -> usize {
+    #[cfg(test)]
+    if let Some(c) = CHUNK_TOKENS.with(|c| c.get()) {
+        return c.min(ng.max(1));
+    }
     let fit = SCORE_CHUNK_BYTES / (4 * n_pool.max(1));
     (fit / CHUNK_ALIGN * CHUNK_ALIGN)
         .max(CHUNK_ALIGN)
@@ -296,7 +320,11 @@ impl Model {
             // `kpool - 1` columns), so any `[_, m]` tensor stands in for it.
             rows = Some(match rows {
                 None => qsa_attn::select_rows(ctx, top, score, t.idxs, vis, None, ng as i64),
-                Some(r) => qsa_attn::select_into(ctx, r, a as i64, top, score, t.idxs, vis, None),
+                Some(r) => {
+                    #[cfg(test)]
+                    LATER_CHUNKS.with(|n| n.set(n.get() + 1));
+                    qsa_attn::select_into(ctx, r, a as i64, top, score, t.idxs, vis, None)
+                }
             });
             a += m as usize;
         }

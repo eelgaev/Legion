@@ -85,7 +85,12 @@ pub(super) struct End {
 }
 
 impl<'t> TextState<'t> {
-    pub(super) fn new(tokenizer: &'t Tokenizer, spec: TextSpec) -> Self {
+    pub(super) fn new(tokenizer: &'t Tokenizer, mut spec: TextSpec) -> Self {
+        if !spec.stop.is_empty()
+            && let Some(tools) = &mut spec.tools
+        {
+            tools.hold_for_stops();
+        }
         Self {
             tokenizer,
             detok: tokenizer.decode_stream().show(&spec.shown),

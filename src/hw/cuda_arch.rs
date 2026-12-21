@@ -103,7 +103,7 @@ mod cuda {
 
     unsafe extern "C" {
         /// q8_group.cu's kernels (their host stubs), built for every architecture.
-        static legion_q8_group_kernels: [*const c_void; 41];
+        static legion_q8_group_kernels: [*const c_void; 50];
         fn cudaGetDevice(device: *mut c_int) -> c_int;
         fn cudaSetDevice(device: c_int) -> c_int;
         fn cudaGetLastError() -> c_int;
