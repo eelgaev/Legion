@@ -53,6 +53,7 @@ use std::ops::Range;
 use crate::ggml::{Context, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
+use crate::model::core::gdn;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, KV_BLOCK, Model,
@@ -996,28 +997,35 @@ impl Model {
             let bg = cols(ctx, beta, off, ng);
             let steps = nt * r;
             let state = pass.rec.ssm_slots(ctx, il, sh.slot, sh.n_seqs);
-            let out = ctx.gated_delta_net(
+            let ins = [
                 ctx.reshape_4d(q, [d, heads, steps, ns]),
                 ctx.reshape_4d(k, [d, heads, steps, ns]),
                 ctx.reshape_4d(value, [d, heads, steps, ns]),
                 ctx.reshape_4d(gg, [1, heads, steps, ns]),
                 ctx.reshape_4d(bg, [1, heads, steps, ns]),
-                state,
-                1,
-            );
+            ];
+            let [q, k, value, gg, bg] = ins;
             let row = (d * heads) as usize * 4;
-            let sn = state.ne();
-            let final_state = ctx.view_4d(
-                out,
-                sn,
-                [
-                    sn[0] as usize * 4,
-                    (sn[0] * sn[1]) as usize * 4,
-                    (sn[0] * sn[1] * sn[2]) as usize * 4,
-                ],
-                row * (steps * ns) as usize,
-            );
-            pass.graph.borrow_mut().expand(ctx.cpy(final_state, state));
+            let out = if gdn::rows_in_place_fits(q, k, value, gg, bg, state) {
+                // Steps of up to 63 delta-rule steps on a GPU: ggml's rows and bits, the final
+                // states written over the slots by the op itself (no copy from its tail, #1414).
+                gdn::rows_in_place(ctx, q, k, value, gg, bg, state)
+            } else {
+                let out = ctx.gated_delta_net(q, k, value, gg, bg, state, 1);
+                let sn = state.ne();
+                let final_state = ctx.view_4d(
+                    out,
+                    sn,
+                    [
+                        sn[0] as usize * 4,
+                        (sn[0] * sn[1]) as usize * 4,
+                        (sn[0] * sn[1] * sn[2]) as usize * 4,
+                    ],
+                    row * (steps * ns) as usize,
+                );
+                pass.graph.borrow_mut().expand(ctx.cpy(final_state, state));
+                out
+            };
             // Each token's last step, its first `v` dims per head.
             let o = ctx.view_3d(
                 out,
