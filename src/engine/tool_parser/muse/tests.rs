@@ -283,3 +283,21 @@ fn commentary_streams_before_its_message_ends() {
             .any(|e| matches!(e, TokenEvent::ToolCall(c) if c.name == "get_weather"))
     );
 }
+
+#[test]
+fn a_tool_named_commentary_is_still_called() {
+    let mut tools = tools();
+    tools.push(Tool {
+        name: "commentary".into(),
+        description: None,
+        parameters: json!({"type": "object", "properties": {"note": {"type": "string"}}}),
+        strict: false,
+    });
+    let reply = " to=commentary<|message|><atem:function_calls>\n\
+                 <atem:invoke name=\"commentary\">\n\
+                 <atem:parameter name=\"note\">hi</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eot|>";
+    let (_, text, calls) = run(&[reply], &tools);
+    assert_eq!(text, "");
+    assert_eq!(calls, vec![("commentary".into(), json!({"note": "hi"}))]);
+}

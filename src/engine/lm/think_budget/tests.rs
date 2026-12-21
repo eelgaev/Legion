@@ -655,6 +655,10 @@ fn muse15_takes_the_effort_in_four_levels() {
         // Framed (the Muse chat format) or not, never a level the template raises on.
         for framed in [true, false] {
             let got = render_effort(&tpl, &src, framed, Some(effort), &[date.clone()]);
+            assert!(
+                got.contains(&format!("Reasoning strength: {n}.")),
+                "{effort} {framed}"
+            );
             assert_eq!(
                 got.replace(
                     &format!("Reasoning strength: {n}."),

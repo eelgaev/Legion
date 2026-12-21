@@ -124,7 +124,7 @@ impl MuseParser {
 
     /// The state a message with this header (`assistant to=RECIPIENT`, or ` to=RECIPIENT` for
     /// the first one) opens.
-    fn body_state(header: &str) -> State {
+    fn body_state(&self, header: &str) -> State {
         let header = header.trim();
         let rest = match header.strip_prefix("assistant") {
             Some(rest) => rest.trim_start(),
@@ -139,8 +139,9 @@ impl MuseParser {
         match recipient {
             "self" => State::Reasoning,
             // `commentary` (Muse Glimmer 1.5): a user-visible update before or between tool
-            // calls, streamed with the answer's text.
-            "" | "user" | "commentary" => State::Text,
+            // calls, streamed with the answer's text, unless the request has a tool of that name.
+            "commentary" if !self.tools.iter().any(|t| t.name == "commentary") => State::Text,
+            "" | "user" => State::Text,
             _ => State::Call,
         }
     }
@@ -237,7 +238,7 @@ impl super::ToolParser for MuseParser {
                     match found {
                         Some((at, MESSAGE)) if newline.is_none_or(|n| n > at) => {
                             let header: String = self.held.drain(..at + MESSAGE.len()).collect();
-                            self.state = Self::body_state(&header[..at]);
+                            self.state = self.body_state(&header[..at]);
                         }
                         // Not a header: the held text is an unframed reply's.
                         _ if found.is_some() || newline.is_some() => self.state = State::Between,
@@ -267,7 +268,7 @@ impl super::ToolParser for MuseParser {
                     };
                     let header: String = self.held.drain(..at + tag.len()).collect();
                     self.state = match tag {
-                        MESSAGE => Self::body_state(&header[..at]),
+                        MESSAGE => self.body_state(&header[..at]),
                         START => State::Header,
                         _ => State::Between,
                     };
