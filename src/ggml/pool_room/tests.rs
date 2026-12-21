@@ -51,3 +51,25 @@ fn a_buffer_leaving_the_pool_no_room_is_refused() {
     assert!(leaves_room(137 * MIB, 1024));
     assert!(leaves_room(150 * MIB, 16));
 }
+
+#[test]
+fn a_spilled_buffer_goes_back_only_where_the_backstop_keeps_it() {
+    let buf = 400 * MIB;
+    // Up to 4,096 tokens the move back keeps its 256 MiB beside the buffer, as before.
+    assert!(goes_back(buf + 256 * MIB, buf, 16));
+    assert!(goes_back(buf + 256 * MIB, buf, 4096));
+    assert!(!goes_back(buf + 255 * MIB, buf, 1024));
+    // An 8K-token step asks the pool's 512 MiB: 300 MiB beside it would be refused and spilled
+    // again, so it stays in host memory.
+    assert!(!goes_back(buf + 300 * MIB, buf, 8192));
+    assert!(goes_back(buf + 512 * MIB, buf, 8192));
+    assert!(!goes_back(100 * MIB, buf, 16));
+    // Whatever goes back leaves what the backstop asks of its step.
+    for tokens in [1, 1024, 4096, 6000, 8192, 1 << 20] {
+        for free in (0..2048).map(|m| m * MIB) {
+            if goes_back(free, buf, tokens) {
+                assert!(leaves_room(free - buf, tokens), "{tokens} {free}");
+            }
+        }
+    }
+}
