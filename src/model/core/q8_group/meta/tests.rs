@@ -233,10 +233,12 @@ fn ggml_and_run(
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
     use crate::ggml::{ComputeAllocator, Context};
     let ctx = Context::new(16, 16);
-    let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+    // Inputs and outputs both: the allocator must not reuse the weights' or the input's memory
+    // after their last ggml reader, since `run` reads them again afterwards.
+    let x = ctx.new_tensor(types::F32, &[k, n]).as_input().as_output();
     let ws: Vec<_> = rows
         .iter()
-        .map(|&r| ctx.new_tensor(types::Q4_0, &[k, r]).as_input())
+        .map(|&r| ctx.new_tensor(types::Q4_0, &[k, r]).as_input().as_output())
         .collect();
     let ys: Vec<_> = ws.iter().map(|&w| ctx.mul_mat(w, x).as_output()).collect();
     let mut graph = ctx.new_graph(16);
