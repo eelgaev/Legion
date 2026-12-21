@@ -54,6 +54,7 @@ on current kernels), the recommended setup; see [ac922.md](../ac922.md) for the 
 - [GLM-5.3-Flash UD-Q4_K_XL, IBM AC922 4x V100 SXM2 16 GB](ac922/glm-53-flash-ud-q4-k-xl-4x.md)
 - [Gemma 4 31B QAT UD-Q4_K_XL, IBM AC922 2x V100 SXM2 16 GB](ac922/gemma-4-31b-qat-ud-q4-k-xl-2x.md)
 - [Qwen3.8-27B UD-Q4_K_XL, IBM AC922 2x V100 SXM2 16 GB](ac922/qwen38-27b-ud-q4-k-xl-2x.md)
+- [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, IBM AC922 2x V100 SXM2 16 GB](ac922/nemochonk-nano-95b-a7b-2x.md)
 
 ## Gaming PCs
 
