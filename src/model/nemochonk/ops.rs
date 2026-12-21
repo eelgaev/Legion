@@ -121,9 +121,9 @@ pub fn takes(n: i64) -> bool {
 
 /// The routing of `logits` (F32 `[n_expert, n]`, rows contiguous) with the selection bias
 /// `bias` (`[n_expert]`): the `k` experts of the highest `sigmoid(logit) + bias` per token
-/// (I32 `[k, n]`, descending; ties to the lower id) and their weights (F32 `[1, k, n]`):
-/// the sigmoids, with `norm` divided by their sum clamped below at `clamp_min`, then times
-/// `scale` where it is `Some`. Whether the shapes fit: [`router_fits`].
+/// (I32 `[k, n]`, descending; ties in ggml-cuda's bitonic order, [`bitonic_desc`]) and their
+/// weights (F32 `[1, k, n]`): the sigmoids, with `norm` divided by their sum clamped below at
+/// `clamp_min`, then times `scale` where it is `Some`. Whether the shapes fit: [`router_fits`].
 pub fn router<'a>(
     ctx: &'a Context,
     logits: Tensor<'a>,
@@ -350,7 +350,8 @@ unsafe fn row(l: &ffi::ggml_tensor, t: usize) -> &[f32] {
     }
 }
 
-/// The `k` experts of token `t` as the kernel picks them, with their sigmoids.
+/// The `k` experts of token `t` as the kernel (and ggml-cuda's argsort) picks them, with
+/// their sigmoids.
 ///
 /// # Safety
 /// `l` and `b` are the router node's host sources.
@@ -361,11 +362,45 @@ unsafe fn pick(l: &ffi::ggml_tensor, b: &ffi::ggml_tensor, t: usize, k: usize) -
         let bias = std::slice::from_raw_parts(b.data as *const f32, r.len());
         let probs: Vec<f32> = r.iter().map(|&x| sigmoid(x)).collect();
         let sel: Vec<f32> = probs.iter().zip(bias).map(|(p, b)| p + b).collect();
-        let mut order: Vec<usize> = (0..r.len()).collect();
-        // descending, ties to the lower id (a stable sort keeps id order)
-        order.sort_by(|&a, &b| sel[b].total_cmp(&sel[a]));
-        order[..k].iter().map(|&e| (e as i32, probs[e])).collect()
+        bitonic_desc(&sel)[..k]
+            .iter()
+            .map(|&e| (e as i32, probs[e]))
+            .collect()
     }
+}
+
+/// ggml-cuda's descending argsort of `x` (argsort.cu's bitonic network over the row padded to
+/// a power of 2, `bitonic_step`'s compare-exchanges stage by stage). It is not stable: tied
+/// values come out in the network's order, which the router kernel reproduces.
+pub(crate) fn bitonic_desc(x: &[f32]) -> Vec<usize> {
+    let n = x.len();
+    let pad = n.next_power_of_two();
+    let mut d: Vec<usize> = (0..pad).collect();
+    let mut k = 2;
+    while k <= pad {
+        let mut j = k / 2;
+        while j > 0 {
+            for col in 0..pad {
+                let ixj = col ^ j;
+                if ixj <= col {
+                    continue;
+                }
+                let (a, b) = (d[col], d[ixj]);
+                let swap = if col & k == 0 {
+                    a >= n || (b < n && x[a] < x[b])
+                } else {
+                    b >= n || (a < n && x[a] > x[b])
+                };
+                if swap {
+                    d.swap(col, ixj);
+                }
+            }
+            j /= 2;
+        }
+        k *= 2;
+    }
+    d.truncate(n);
+    d
 }
 
 unsafe fn cpu_router_ids(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -451,7 +486,7 @@ unsafe fn cpu_prep(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (eps, scale) = (f32::from_bits(p[4] as u32), f32::from_bits(p[5] as u32));
         let n = x.ne[1] as usize;
         let part = h * d * r * n;
-        let out = std::slice::from_raw_parts_mut(dst.data as *mut f32, 3 * part + h * r * n);
+        let (base, tok) = (dst.data as *mut f32, r * h * d);
         let mut y = vec![0.0f32; d];
         for t in (ith..n).step_by(nth) {
             let xr = std::slice::from_raw_parts(
@@ -459,28 +494,34 @@ unsafe fn cpu_prep(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 x.ne[0] as usize,
             );
             let dr = row(decay, t);
+            // Only this token's parts of the four outputs: the workers write disjoint tokens.
+            let at_t = t * tok;
+            let qo = std::slice::from_raw_parts_mut(base.add(at_t), tok);
+            let ko = std::slice::from_raw_parts_mut(base.add(part + at_t), tok);
+            let vo = std::slice::from_raw_parts_mut(base.add(2 * part + at_t), tok);
+            let go = std::slice::from_raw_parts_mut(base.add(3 * part + t * r * h), r * h);
             for s in 0..r {
                 for j in 0..h {
-                    let at = ((t * r + s) * h + j) * d;
+                    let at = (s * h + j) * d;
                     // The query on the last step.
                     if s == r - 1 {
                         rms_norm(&xr[j * d..(j + 1) * d], eps, &mut y);
-                        for (o, v) in out[at..at + d].iter_mut().zip(&y) {
+                        for (o, v) in qo[at..at + d].iter_mut().zip(&y) {
                             *o = v * scale;
                         }
                     } else {
-                        out[at..at + d].fill(0.0);
+                        qo[at..at + d].fill(0.0);
                     }
                     let k0 = h * d + (s * h + j) * d;
                     rms_norm(&xr[k0..k0 + d], eps, &mut y);
-                    for (o, v) in out[part + at..part + at + d].iter_mut().zip(&y) {
+                    for (o, v) in ko[at..at + d].iter_mut().zip(&y) {
                         *o = v * scale;
                     }
                     let v0 = h * d * (1 + r) + (s * h + j) * dv;
-                    let vo = &mut out[2 * part + at..2 * part + at + d];
-                    vo[..dv].copy_from_slice(&xr[v0..v0 + dv]);
-                    vo[dv..].fill(0.0);
-                    out[3 * part + (t * r + s) * h + j] = if s == 0 { dr[j] } else { 0.0 };
+                    let vt = &mut vo[at..at + d];
+                    vt[..dv].copy_from_slice(&xr[v0..v0 + dv]);
+                    vt[dv..].fill(0.0);
+                    go[s * h + j] = if s == 0 { dr[j] } else { 0.0 };
                 }
             }
         }

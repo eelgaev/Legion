@@ -1614,6 +1614,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// same bits; for comparisons).
     #[arg(long, help_heading = HEADING)]
     no_nc_hc: bool,
+    /// The default since #565; accepted for older command lines (see --no-nc-hc).
+    #[arg(long, hide = true, conflicts_with = "no_nc_hc")]
+    nc_hc: bool,
     /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's nodes for the squared ReLUs, the
     /// DeltaProduct decay, conv, delta-rule inputs and output norm instead of one Legion op each
     /// (the same bits; for comparisons).
@@ -2225,7 +2228,11 @@ impl SwitchArgs {
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
             ds41_expert_mv: self.ds41_expert_mv.then_some(true),
-            nc_hc: self.no_nc_hc.then_some(false),
+            nc_hc: if self.no_nc_hc {
+                Some(false)
+            } else {
+                self.nc_hc.then_some(true)
+            },
             nc_ops: self.no_nc_ops.then_some(false),
             nc_router: self.no_nc_router.then_some(false),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),

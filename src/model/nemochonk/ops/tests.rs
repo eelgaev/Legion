@@ -126,6 +126,34 @@ fn router_fits_checks_the_shapes() {
     assert!(!router_fits(l, ob, 10));
 }
 
+/// ggml-cuda's bitonic order: descending, and unstable on ties the way argsort.cu is (512
+/// equal scores but 0, 2 and 3 a little higher come out 0, 3, 2); without ties it is the
+/// plain descending order, padded rows included.
+#[test]
+fn bitonic_desc_is_ggml_cudas_order() {
+    let mut x = vec![0.5f32; 512];
+    for e in [0, 2, 3] {
+        x[e] = 1.0;
+    }
+    assert_eq!(&bitonic_desc(&x)[..3], &[0, 3, 2]);
+    for n in [1usize, 7, 64, 96, 320, 512, 1000] {
+        let v: Vec<f32> = (0..n).map(|i| ((i * 389) % 1009) as f32 - 500.0).collect();
+        let got = bitonic_desc(&v);
+        let mut want: Vec<usize> = (0..n).collect();
+        want.sort_by(|&a, &b| v[b].total_cmp(&v[a]));
+        assert_eq!(got, want, "{n} distinct values");
+        let ties: Vec<f32> = (0..n).map(|i| ((i * 7) % 5) as f32).collect();
+        let got = bitonic_desc(&ties);
+        let mut seen = got.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..n).collect::<Vec<_>>(), "{n}: a permutation");
+        assert!(
+            got.windows(2).all(|w| ties[w[0]] >= ties[w[1]]),
+            "{n}: descending"
+        );
+    }
+}
+
 /// The delta-rule inputs against the norms and pads they replace (CPU reference vs ggml-cpu).
 #[test]
 fn prep_matches_ggml_nodes() {
@@ -375,7 +403,8 @@ fn cuda_router_is_the_ggml_nodes() {
 }
 
 /// Tied selection scores on the GPU: (case, op ids, op weights, ggml ids, ggml weights, the
-/// lower-id order of each token's scores, as the CPU reference sorts them).
+/// bitonic network's order of each token's scores, [`bitonic_desc`]), over expert counts that
+/// fill the padded row (512, 1024) and that leave padding (96, 320).
 #[cfg(feature = "cuda")]
 #[allow(clippy::type_complexity)]
 fn router_tie_cases(
@@ -390,28 +419,30 @@ fn router_tie_cases(
         &'a dyn Fn(usize, usize) -> f32,
         &'a dyn Fn(usize) -> f32,
         i64,
+        i64,
     );
-    let cases: [Case<'_>; 4] = [
-        ("all equal but 0, 2, 3, top 2", &zero, &three, 2),
-        ("all equal but 0, 2, 3, top 3", &zero, &three, 3),
-        ("four values, top 10", &few, &none, 10),
-        ("four values plus 0, 2, 3, top 10", &few, &three, 10),
+    let cases: [Case<'_>; 7] = [
+        ("all equal but 0, 2, 3, top 2", &zero, &three, 512, 2),
+        ("all equal but 0, 2, 3, top 3", &zero, &three, 512, 3),
+        ("four values, top 10", &few, &none, 512, 10),
+        ("four values plus 0, 2, 3, top 10", &few, &three, 512, 10),
+        ("four values plus 0, 2, 3, top 22", &few, &three, 1024, 22),
+        ("four values plus 0, 2, 3, top 8", &few, &three, 96, 8),
+        ("all equal but 0, 2, 3, top 32", &zero, &three, 320, 32),
     ];
     let mut out = Vec::new();
-    for (name, l, b, k) in cases {
+    for (name, l, b, ne, k) in cases {
         for n in [1i64, 4, 16] {
-            let (ids, w, their_ids, their_w) = router_case(gpu, l, b, 512, 512, k, n, true, None);
+            let (ids, w, their_ids, their_w) = router_case(gpu, l, b, ne, ne, k, n, true, None);
             let mut want = Vec::new();
             for t in 0..n as usize {
-                let sel: Vec<f32> = (0..512)
+                let sel: Vec<f32> = (0..ne as usize)
                     .map(|e| 1.0 / (1.0 + (-l(t, e)).exp()) + b(e))
                     .collect();
-                let mut order: Vec<usize> = (0..512).collect();
-                order.sort_by(|&x, &y| sel[y].total_cmp(&sel[x]));
-                want.extend(order[..k as usize].iter().map(|&e| e as i32));
+                want.extend(bitonic_desc(&sel)[..k as usize].iter().map(|&e| e as i32));
             }
             out.push((
-                format!("{name}, {n} tokens"),
+                format!("{name}, {ne} experts, {n} tokens"),
                 ids,
                 w,
                 their_ids,
@@ -423,50 +454,30 @@ fn router_tie_cases(
     out
 }
 
-/// Tied selection scores: the kernel breaks ties to the lower expert id, its CPU reference's
-/// order, for every token of the step.
+/// Tied selection scores: the kernel's ids are the bitonic network's order, as its CPU
+/// reference sorts them, for every token of the step.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
-fn cuda_router_ties_go_to_the_lower_id() {
+fn cuda_router_ties_follow_the_bitonic_network() {
     let mut gpu = gpu();
     for (what, ids, _, _, _, want) in router_tie_cases(&mut gpu) {
         assert_eq!(ids, want, "{what}");
     }
 }
 
-/// Tied selection scores against ggml-cuda's nodes. ggml-cuda's bitonic argsort is not stable,
-/// so tied experts can come out in another order (and, at the k-th place, other experts) than
-/// the kernel's lower-id order: the default router then differs from `--no-nc-router`. This
-/// fails until the kernel follows the bitonic network's tie order.
+/// Tied selection scores against ggml-cuda's nodes: its bitonic argsort is not stable, and the
+/// kernel runs the same network, so tied experts come out in the same order (and the same
+/// experts at the k-th place), weights bit for bit.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; fails until the router kernel follows ggml-cuda's bitonic tie order"]
+#[ignore = "needs a GPU"]
 fn cuda_router_ties_are_the_ggml_nodes() {
     let mut gpu = gpu();
-    let mut differ = Vec::new();
     for (what, ids, w, their_ids, their_w, _) in router_tie_cases(&mut gpu) {
-        if ids != their_ids
-            || w.iter()
-                .zip(&their_w)
-                .any(|(x, y)| x.to_bits() != y.to_bits())
-        {
-            let k = ids.len().min(10);
-            differ.push(format!(
-                "{what}: op {:?} ggml {:?}",
-                &ids[..k],
-                &their_ids[..k]
-            ));
-        }
+        assert_eq!(ids, their_ids, "{what}: ids");
+        same_bits(&w, &their_w, &format!("{what}: weights"));
     }
-    for d in &differ {
-        eprintln!("ggml-cuda tie order differs: {d}");
-    }
-    assert!(
-        differ.is_empty(),
-        "{} tied cases differ from ggml-cuda",
-        differ.len()
-    );
 }
 
 /// The squared ReLU (clamped and plain) and the decay on the GPU against ggml-cuda's nodes,
@@ -670,10 +681,20 @@ fn cuda_out_is_the_ggml_nodes() {
     }
 }
 
-/// The MoE weighted sum the small steps take (`fused::moe_combine`, on whatever the layout)
-/// on NemoChonk's shapes on the GPU: the first product, then one FMA per expert (ggml-cuda's
-/// fused `moe_weighted_reduction` rounding, the op's definition) bit for bit, for every count
-/// and step size. The graph's ggml nodes are run too and any difference is printed.
+/// `moe_combine` (`--moe-combine`'s op, which NemoChonk's small CUDA steps always take for the
+/// MoE sum) on NemoChonk's shapes on the GPU: the first product, then one FMA per expert
+/// (ggml-cuda's fused `moe_weighted_reduction` rounding, the op's definition) bit for bit, for
+/// every count and step size.
+///
+/// ggml's own chain (mul, a view per expert, adds) runs on the same graph twice. With the
+/// experts and weights kept allocated (graph outputs here, `stable_fusions` in a model graph)
+/// ggml-cuda fuses it and it is the same bits. With them as plain inputs ggml's allocator frees
+/// the weights after the `mul` and may give their bytes to the sum; ggml-cuda's overlap check
+/// skips sources that are leaves (op NONE), so it still fuses and its 256-thread blocks read
+/// weights other blocks have already overwritten: whole 256-value chunks come out wrong. That
+/// is a test-graph artefact (a model's weights are never a leaf: the router computes them, so
+/// the check sees the overlap and ggml runs the chain unfused, two roundings per expert); it
+/// is counted and printed, not asserted.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -688,59 +709,92 @@ fn cuda_moe_combine_on_nemochonk_shapes() {
         (2048, 22, 8),
         (512, 2, 3),
     ] {
-        let ctx = Context::new(256, 256);
-        let x = ctx.new_tensor(types::F32, &[e, used, n]).as_input();
-        let w = ctx.new_tensor(types::F32, &[1, used, n]).as_input();
-        let op = ctx.cont(moe_combine(&ctx, x, w)).as_output();
-        let xw = ctx.mul(x, w);
-        let nb = xw.nb();
-        let mut chain = ctx.view_2d(xw, [e, n], nb[2], 0);
-        for k in 1..used as usize {
-            chain = ctx.add(chain, ctx.view_2d(xw, [e, n], nb[2], k * nb[1]));
-        }
-        let chain = ctx.cont(chain).as_output();
-        let mut g = ctx.new_graph(128);
-        g.expand(op);
-        g.expand(chain);
-        ctx.alloc_graph(&g, ComputeAllocator::new(gpu.buffer_type()))
-            .unwrap();
         let xs = noise((e * used * n) as usize, 41);
         let ws: Vec<f32> = noise((used * n) as usize, 42)
             .iter()
             .map(|v| v.abs())
             .collect();
-        x.set_f32(&xs);
-        w.set_f32(&ws);
-        gpu.compute(&g).unwrap();
-        let (e, used) = (e as usize, used as usize);
-        let fma: Vec<f32> = (0..n as usize)
-            .flat_map(|t| {
-                let (xs, ws) = (&xs, &ws);
-                (0..e).map(move |c| {
-                    let mut s = xs[t * used * e + c] * ws[t * used];
-                    for k in 1..used {
-                        s = xs[(t * used + k) * e + c].mul_add(ws[t * used + k], s);
-                    }
-                    s
-                })
+        let (eu, uu, nu) = (e as usize, used as usize, n as usize);
+        let at = |t: usize, k: usize, c: usize| ((t * uu + k) * eu + c, t * uu + k);
+        let fma: Vec<f32> = (0..nu * eu)
+            .map(|i| {
+                let (t, c) = (i / eu, i % eu);
+                let (x0, w0) = at(t, 0, c);
+                let mut s = xs[x0] * ws[w0];
+                for k in 1..uu {
+                    let (xk, wk) = at(t, k, c);
+                    s = xs[xk].mul_add(ws[wk], s);
+                }
+                s
+            })
+            .collect();
+        // ggml's unfused rounding: the products, then one add per expert.
+        let two: Vec<f32> = (0..nu * eu)
+            .map(|i| {
+                let (t, c) = (i / eu, i % eu);
+                let (x0, w0) = at(t, 0, c);
+                let mut s = xs[x0] * ws[w0];
+                for k in 1..uu {
+                    let (xk, wk) = at(t, k, c);
+                    s += xs[xk] * ws[wk];
+                }
+                s
             })
             .collect();
         let what = format!("{e} x {used} experts, {n} tokens");
-        let op = op.to_f32();
-        same_bits(&op, &fma, &format!("{what}: FMA chain"));
-        // ggml's chain on the same graph, for the record: where ggml-cuda fuses it (2 to 15
-        // experts and no overlap) it is the same chain of roundings.
-        let chain = chain.to_f32();
-        let bad = op
-            .iter()
-            .zip(&chain)
-            .filter(|(x, y)| x.to_bits() != y.to_bits())
-            .count();
-        if bad > 0 {
-            eprintln!(
-                "moe_combine vs ggml-cuda's nodes: {what}: {bad} of {} differ",
-                op.len()
-            );
+        for kept in [true, false] {
+            let ctx = Context::new(256, 256);
+            let mut x = ctx.new_tensor(types::F32, &[e, used, n]).as_input();
+            let mut w = ctx.new_tensor(types::F32, &[1, used, n]).as_input();
+            if kept {
+                (x, w) = (x.as_output(), w.as_output());
+            }
+            let op = ctx.cont(moe_combine(&ctx, x, w)).as_output();
+            let xw = ctx.mul(x, w);
+            let nb = xw.nb();
+            let mut chain = ctx.view_2d(xw, [e, n], nb[2], 0);
+            for k in 1..uu {
+                chain = ctx.add(chain, ctx.view_2d(xw, [e, n], nb[2], k * nb[1]));
+            }
+            let chain = ctx.cont(chain).as_output();
+            let mut g = ctx.new_graph(128);
+            g.expand(op);
+            g.expand(chain);
+            ctx.alloc_graph(&g, ComputeAllocator::new(gpu.buffer_type()))
+                .unwrap();
+            x.set_f32(&xs);
+            w.set_f32(&ws);
+            gpu.compute(&g).unwrap();
+            let op = op.to_f32();
+            same_bits(&op, &fma, &format!("{what}: FMA chain"));
+            let chain = chain.to_f32();
+            if kept {
+                // 2 to 15 experts: ggml-cuda's fused kernel, the same chain of roundings.
+                if used <= 15 {
+                    same_bits(&chain, &fma, &format!("{what}: ggml's fused chain"));
+                } else {
+                    same_bits(&chain, &two, &format!("{what}: ggml's unfused chain"));
+                }
+                continue;
+            }
+            let bits = |a: &[f32], i: usize| a[i].to_bits() == chain[i].to_bits();
+            let wrong: Vec<usize> = (0..chain.len())
+                .filter(|&i| !bits(&fma, i) && !bits(&two, i))
+                .collect();
+            if let Some(&i) = wrong.first() {
+                eprintln!(
+                    "{what}, inputs freed: ggml's chain {} of {} neither rounding (first at \
+                     token {}, col {}: {} vs {}), {} fused, {} unfused",
+                    wrong.len(),
+                    chain.len(),
+                    i / eu,
+                    i % eu,
+                    chain[i],
+                    fma[i],
+                    (0..chain.len()).filter(|&i| bits(&fma, i)).count(),
+                    (0..chain.len()).filter(|&i| bits(&two, i)).count(),
+                );
+            }
         }
     }
 }

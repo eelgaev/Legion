@@ -725,6 +725,16 @@ fn nvfp4_mv1_either_way() {
 }
 
 #[test]
+fn nc_hc_either_way() {
+    // No flag: the default (on); the old opt-in flag is still accepted.
+    assert_eq!(switches(&[]).nc_hc, None);
+    assert_eq!(switches(&["--nc-hc"]).nc_hc, Some(true));
+    assert_eq!(switches(&["--no-nc-hc"]).nc_hc, Some(false));
+    let argv = ["legion", "serve", "--nc-hc", "--no-nc-hc"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn stable_fusions_either_way() {
     // No flag: the built-in default (on); the old opt-in flag is still accepted.
     assert_eq!(switches(&[]).stable_fusions, None);

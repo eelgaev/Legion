@@ -12190,9 +12190,11 @@ impl Worker {
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
                 // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
-                // every drafting step drafts the ceiling, as `--spec-fixed` would, and the
-                // gate above still holds.
-                if self.spec_config.fixed_below_gate {
+                // every drafting step below `--spec-max-batch` sequences drafts the ceiling, as
+                // `--spec-fixed` would (`AdaptiveState::select`'s rule). At or past it (only
+                // where the gate lets drafts through, e.g. `--spec-gate-cost-model off`) the
+                // cost model picks as before.
+                if self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch {
                     return (k_max, p_min, p_min, None);
                 }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's

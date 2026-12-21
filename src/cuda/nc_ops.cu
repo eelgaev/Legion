@@ -5,7 +5,8 @@
 // (--use_fast_math), so the same bits:
 //
 //   router: probs = 1 / (1 + expf(-logit)) (op_sigmoid), sel = probs + bias (op_add), the k
-//           best sel per token in descending order (argsort_top_k; ties to the lower id), their
+//           best sel per token in descending order (argsort_top_k: argsort.cu's bitonic
+//           network, so ties come out in its order), their
 //           probs (get_rows), optionally w / clamp(sum(w)) with sum_rows's warp sum of the k
 //           values in rank order (lanes 0 .. k-1, the others 0) and op_clamp / op_div, then
 //           optionally scale * w + 0 (ggml_scale).
@@ -87,70 +88,92 @@ __device__ __forceinline__ float nc_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-// A selection score and expert id as one key whose unsigned order is the selection order: the
-// larger score first, then the lower id (what the argsort the router replaces gives).
-__device__ __forceinline__ unsigned long long nc_router_key(float sel, int e) {
-    unsigned int u = __float_as_uint(sel);
-    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    return ((unsigned long long) u << 32) | (unsigned int) (0x7fffffff - e);
+__host__ __device__ constexpr int nc_log2(int x) {
+    return x <= 1 ? 0 : 1 + nc_log2(x / 2);
 }
 
-// One warp per token. Each lane keeps the best of its own experts; a round takes the warp's
-// best key, and only the lane that owned it looks for its next best.
+// Whether ggml-cuda's bitonic_step (argsort.cu, descending) swaps the pair (lo, hi), lo the
+// lower column, `up` when (lo & k) == 0. Ids at or past n are the padding columns.
+__device__ __forceinline__ bool nc_bitonic_swap(float xl, int il, float xh, int ih, int n, bool up) {
+    return up ? (il >= n || (ih < n && xl < xh)) : (ih >= n || (il < n && xl > xh));
+}
+
+// One warp per token. The selection scores go through ggml-cuda's descending bitonic argsort
+// network (k_argsort_f32_i32: the row padded to a power of 2, the same compare-exchanges in
+// the same stages), so tied scores come out in its order, not a stable one. Column
+// c = lane * P + i lives in register i of lane `lane`: stages with j < P swap inside a lane,
+// the others across lanes lane ^ (j / P), both lanes taking the same decision. Every
+// compare-exchange of the network is a function of the pair only and a stage's pairs are
+// disjoint, so the order the threads run them in does not matter: these are its bits.
+template <int P>
 __global__ void __launch_bounds__(WARP_SIZE) nc_router_kernel(const legion_nc_router p) {
+    constexpr int W = WARP_SIZE * P;  // the padded row
+    __shared__ int s_ids[WARP_SIZE];
     const int t = blockIdx.x, lane = threadIdx.x;
     const float * l = p.logits + p.ld * t;
-    const int per_lane = p.n_expert / WARP_SIZE;
-    float prob[NC_ROUTER_MAX_PER_LANE], sel[NC_ROUTER_MAX_PER_LANE];
+    float x[P];
+    int id[P];
 #pragma unroll
-    for (int i = 0; i < NC_ROUTER_MAX_PER_LANE; ++i) {
-        if (i < per_lane) {
-            const int e = lane + i * WARP_SIZE;
-            prob[i] = nc_sigmoid(l[e]);
-            sel[i] = prob[i] + p.bias[e];
+    for (int i = 0; i < P; ++i) {
+        const int e = lane * P + i;
+        id[i] = e;
+        x[i] = e < p.n_expert ? nc_sigmoid(l[e]) + p.bias[e] : 0.0f;
+    }
+    constexpr int LW = nc_log2(W);
+    // Shift-counted loops so that every stage unrolls (x and id stay in registers).
+#pragma unroll
+    for (int lk = 1; lk <= LW; ++lk) {
+#pragma unroll
+        for (int lj = lk - 1; lj >= 0; --lj) {
+            const int k = 1 << lk, j = 1 << lj;
+            if (j < P) {
+#pragma unroll
+                for (int i = 0; i < P; ++i) {
+                    if ((i & j) == 0) {
+                        const int h = i | j;
+                        const bool up = ((lane * P + i) & k) == 0;
+                        if (nc_bitonic_swap(x[i], id[i], x[h], id[h], p.n_expert, up)) {
+                            const float tx = x[i];
+                            x[i] = x[h];
+                            x[h] = tx;
+                            const int ti = id[i];
+                            id[i] = id[h];
+                            id[h] = ti;
+                        }
+                    }
+                }
+            } else {
+                const int m = j / P;
+                const bool is_lo = (lane & m) == 0;
+                const bool up = (((is_lo ? lane : lane ^ m) * P) & k) == 0;
+#pragma unroll
+                for (int i = 0; i < P; ++i) {
+                    const float ox = __shfl_xor_sync(0xffffffff, x[i], m);
+                    const int oi = __shfl_xor_sync(0xffffffff, id[i], m);
+                    const bool sw = is_lo ? nc_bitonic_swap(x[i], id[i], ox, oi, p.n_expert, up) :
+                                            nc_bitonic_swap(ox, oi, x[i], id[i], p.n_expert, up);
+                    if (sw) {
+                        x[i] = ox;
+                        id[i] = oi;
+                    }
+                }
+            }
         }
     }
-    // The lane's best key and its expert's prob.
-    unsigned long long key = 0;
-    float kp = 0.0f;
-    auto local = [&]() {
-        key = 0;
+    // Ranks 0 .. k-1 are columns 0 .. k-1: lane r takes rank r and its prob (get_rows).
 #pragma unroll
-        for (int i = 0; i < NC_ROUTER_MAX_PER_LANE; ++i) {
-            if (i < per_lane) {
-                const unsigned long long c = sel[i] == -INFINITY ? 0 : nc_router_key(sel[i], lane + i * WARP_SIZE);
-                if (c > key) {
-                    key = c;
-                    kp = prob[i];
-                }
-            }
+    for (int i = 0; i < P; ++i) {
+        const int c = lane * P + i;
+        if (c < p.k) {
+            s_ids[c] = id[i];
         }
-    };
-    local();
+    }
+    __syncwarp();
     float mine = 0.0f;  // lane r: the weight of rank r
-    for (int r = 0; r < p.k; ++r) {
-        unsigned long long best = key;
-#pragma unroll
-        for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-            const unsigned long long o = __shfl_xor_sync(0xffffffff, best, mask);
-            best = o > best ? o : best;
-        }
-        const int be = 0x7fffffff - (int) (unsigned int) (best & 0xffffffffu);
-        const int owner = be & (WARP_SIZE - 1);
-        const float bp = __shfl_sync(0xffffffff, kp, owner);
-        if (lane == owner) {
-#pragma unroll
-            for (int i = 0; i < NC_ROUTER_MAX_PER_LANE; ++i) {
-                if (i == be / WARP_SIZE) {
-                    sel[i] = -INFINITY;
-                }
-            }
-            local();
-        }
-        if (lane == r) {
-            mine = bp;
-            p.ids[(long long) t * p.k + r] = be;
-        }
+    if (lane < p.k) {
+        const int e = s_ids[lane];
+        mine = nc_sigmoid(l[e]);
+        p.ids[(long long) t * p.k + lane] = e;
     }
     float wv = lane < p.k ? mine : 0.0f;
     if (p.norm) {
@@ -287,7 +310,19 @@ extern "C" int legion_nc_router_launch(const legion_nc_router * p, cudaStream_t 
         p->k > p->n_expert) {
         return -1;
     }
-    nc_router_kernel<<<p->n, WARP_SIZE, 0, stream>>>(*p);
+    int w = WARP_SIZE;  // ggml-cuda's padded row: the next power of 2
+    while (w < p->n_expert) {
+        w *= 2;
+    }
+    switch (w / WARP_SIZE) {
+        case 1: nc_router_kernel<1><<<p->n, WARP_SIZE, 0, stream>>>(*p); break;
+        case 2: nc_router_kernel<2><<<p->n, WARP_SIZE, 0, stream>>>(*p); break;
+        case 4: nc_router_kernel<4><<<p->n, WARP_SIZE, 0, stream>>>(*p); break;
+        case 8: nc_router_kernel<8><<<p->n, WARP_SIZE, 0, stream>>>(*p); break;
+        case 16: nc_router_kernel<16><<<p->n, WARP_SIZE, 0, stream>>>(*p); break;
+        case 32: nc_router_kernel<32><<<p->n, WARP_SIZE, 0, stream>>>(*p); break;
+        default: return -1;
+    }
     return (int) cudaGetLastError();
 }
 
