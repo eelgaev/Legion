@@ -258,7 +258,7 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 
 | Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | Full |
 |---|---|---|--:|--:|--:|--:|--:|--:|
-| Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | none | 34.2 | 83.8 | 124.2 | 1,044 | 921 | — ³⁰ |
+| Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | none | 33.9 | 85.1 | 131.7 | 1,149 | 1,164 | 981 ³⁰ |
 | llama.cpp | UD-Q4_K_XL GGUF | none | 36.2 | 90.9 | 165.6 | 1,076 | 1,084 | 693 |
 
 ¹ No drafting: llama.cpp b12062 aborts with the MTP drafter on this model. 123K did not finish in 20 minutes.
@@ -370,9 +370,8 @@ Qwen's first MTP head: it cannot load a head from another file, so it does not g
 Legion row above uses.
 
 ³⁰ The 8K and 32K prompts are 4,222 and 16,826 NemoChonk tokens, the full context 260,064. llama.cpp master
-`6a72ead81` (2026-12-20; b12062 has no NemoChonk). Legion's sparse attention past the indexer's 2,048 positions
-runs dense with the top-k mask for now (see the run command): the full-context prompt did not finish in 18
-minutes.
+`6a72ead81` (2026-12-20; b12062 has no NemoChonk). Past the indexer's 2,048 positions each token attends only to
+the positions it picks (DSA sparse attention, after llama.cpp's).
 
 Measured 2026-10-20 to 2026-12-19. Each new speed record is added here.
 

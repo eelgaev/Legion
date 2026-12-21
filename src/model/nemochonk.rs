@@ -38,13 +38,17 @@
 //! ([`Model::nemochonk_replay`], llama.cpp#35206's rollback), so greedy text is that of plain
 //! decoding.
 //!
-//! Not yet: sparse attention on the paged kernels (a step with a sequence past the indexer's
-//! budget gathers its keys instead, [`NemoChonkParams::paged_for`], so the context is capped at
-//! [`MAX_CTX`] and long contexts take smaller prompt steps, [`prompt_step_cap`]), pipeline
-//! stages, the vision tower.
+//! Past the indexer's budget the paged path runs the sparse attention itself ([`sparse`]:
+//! each query over the positions its indexer picks, read in place); the gather path (the CPU
+//! oracle, `--attention gather`) masks a dense attention with the same selection, whose scores
+//! grow with tokens times context, so its long contexts take smaller prompt steps
+//! ([`prompt_step_cap`]).
+//!
+//! Not yet: pipeline stages, the vision tower, contexts past [`MAX_CTX`].
 
 pub mod check;
 mod mtp;
+mod sparse;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -58,35 +62,70 @@ use crate::model::core::arch::same_as;
 use crate::model::core::mtp::MtpGraph;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
-    Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, KV_BLOCK, Model, ModelError, Pass,
-    Recurrent, Replay, StatePool, cols, concat_cols,
+    Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, KV_BLOCK, Model,
+    ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols, concat_cols,
 };
+use crate::model::qwen4::qsa_attn;
 
 /// The GGUF architecture (llama.cpp's).
 pub const ARCH: &str = "nemochonk";
 
-/// The longest context served (the GGUF says 1M): a step whose sequences see more than the
-/// indexer's budget gathers its keys and masks a dense attention ([`Arch::sparse_mask`]),
-/// whose scores grow with tokens times context.
+/// The longest context served (the GGUF says 1M).
 pub const MAX_CTX: u64 = 262_144;
 
 /// Bytes a prompt step's dense attention scores (`[context, tokens, heads]`, F32) may take,
 /// for [`prompt_step_cap`].
 const STEP_SCORE_BYTES: usize = 4 << 30;
 
-/// The most tokens a prompt step of a `ctx`-token context takes by default, where it is less
-/// than the serve default: the gather path's scores of a step (`ctx × tokens × heads` F32)
+/// The most tokens a prompt step of a `ctx`-token context takes by default on the gather path,
+/// where it is less than the serve default: a step's dense scores (`ctx × tokens × heads` F32)
 /// within [`STEP_SCORE_BYTES`], a power of two of at least 256 tokens. `None` for another
-/// architecture or a context within the indexer's budget (every step pages).
-pub fn prompt_step_cap(hp: &Hparams, ctx: usize) -> Option<usize> {
+/// architecture, a context within the indexer's budget, or a load whose steps page (`paged`:
+/// the sparse attention's scores go in chunks, [`sparse::chunk_tokens`]).
+pub fn prompt_step_cap(hp: &Hparams, ctx: usize, paged: bool) -> Option<usize> {
     let p = params(hp)?;
-    if ctx <= p.indexer.top_k {
+    if paged || ctx <= p.indexer.top_k {
         return None;
     }
     let per_token = ctx * hp.n_head as usize * 4;
     let fit = (STEP_SCORE_BYTES / per_token.max(1)).max(1);
     let pow2 = 1usize << (usize::BITS - 1 - fit.leading_zeros());
     Some(pow2.max(256))
+}
+
+/// Whether a load's steps past the indexer's budget page (the sparse kernels, whose scores go
+/// in chunks) or gather, decided from its settings as `Model::paged_default` and
+/// `NemoChonkParams::sparse_pages` decide per step: `--attention paged`, or in `auto` a CUDA
+/// build whose KV pool sits on a GPU (`gpu_pool`, not `--device cpu`), of `types` both kernels
+/// read, and attention heads they take. The `paged` argument of [`prompt_step_cap`].
+pub fn steps_page(
+    hp: &Hparams,
+    attention: crate::model::core::Attention,
+    gpu_pool: bool,
+    types: crate::model::core::KvTypes,
+    quant_prefill: bool,
+) -> bool {
+    use crate::model::core::{Attention, paged};
+    let Some(p) = params(hp) else {
+        return false;
+    };
+    match attention {
+        Attention::Gather => false,
+        Attention::Paged => true,
+        Attention::Auto => {
+            cfg!(feature = "cuda")
+                && gpu_pool
+                // F16 without asking the device (no CUDA call before the backend is made).
+                && (types.is_f16() || paged::reads_types(types, quant_prefill))
+                && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
+                    let (d, n_kv) = hp.kv_dims(il);
+                    paged::supported(d, hp.n_head, n_kv)
+                })
+                && qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+                && qsa_attn::reads_types(types)
+                && p.indexer.top_k <= qsa_attn::CUDA_MAX_TOP
+        }
+    }
 }
 
 /// What one main-pass layer's mixer is.
@@ -330,14 +369,7 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     let native = u("context_length")?;
     static CAPPED: std::sync::Once = std::sync::Once::new();
     if native > MAX_CTX {
-        CAPPED.call_once(|| {
-            tracing::info!(
-                native,
-                cap = MAX_CTX,
-                "NemoChonk: context capped (attention past the indexer's budget runs dense on the \
-             gather path for now)"
-            )
-        });
+        CAPPED.call_once(|| tracing::info!(native, cap = MAX_CTX, "NemoChonk: context capped"));
     }
     Ok(Hparams {
         n_layer,
@@ -388,13 +420,25 @@ pub fn params(hp: &Hparams) -> Option<&NemoChonkParams> {
 }
 
 impl NemoChonkParams {
-    /// Whether some group of `pass` gathers its keys over a span longer than the indexer picks
-    /// from (the selection then masks the attention).
+    /// Whether some group of `pass` selects: one that gathers its keys over a span longer than
+    /// the indexer picks from (the selection then masks the attention), or a paged one that
+    /// lists positions for the indexer ([`sparse::listed`]).
     fn sparse_step(&self, pass: &Pass<'_>) -> bool {
-        pass.attn
-            .iter()
-            .zip(pass.shape)
-            .any(|(a, sh)| matches!(a, AttnInputs::Gather { .. }) && sh.n_kv > self.indexer.top_k)
+        pass.attn.iter().zip(pass.shape).any(|(a, sh)| match a {
+            AttnInputs::Gather { .. } => sh.n_kv > self.indexer.top_k,
+            AttnInputs::Paged { .. } => sh.n_pool > 0,
+        })
+    }
+
+    /// Whether steps past the indexer's budget page ([`sparse`]): the sparse-attention kernels
+    /// take the shape (one KV head of up to 16 query heads), the cache's types and the
+    /// selection's size; a host pool (the CPU) runs the ops' CPU code, which takes any.
+    fn sparse_pages(&self, m: &Model, kv: &KvPool) -> bool {
+        let hp = &m.hp;
+        kv.is_host()
+            || (qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+                && qsa_attn::reads_types(kv.types())
+                && self.indexer.top_k <= qsa_attn::CUDA_MAX_TOP)
     }
 }
 
@@ -476,16 +520,65 @@ impl Arch for NemoChonkParams {
         self.mixers.get(il) == Some(&Mixer::Attention)
     }
 
-    /// Paged (dense) attention while every sequence of the step sees at most the indexer's
-    /// budget of positions, which is exactly the selection's attention; past it the step
-    /// gathers its keys and masks them with the indexer's selection ([`Self::sparse_mask`]).
+    /// Paged attention wherever the model's steps page: dense while a group's sequences see
+    /// at most the indexer's budget of positions (exactly the selection's attention), the
+    /// sparse kernels past it ([`Self::sparse_paged`]). Where those do not take the load, a
+    /// step past the budget gathers its keys and masks them with the indexer's selection
+    /// ([`Self::sparse_mask`]).
     fn paged_for(&self, m: &Model, kv: &KvPool, groups: &[Group<'_>]) -> bool {
         m.paged_default(kv)
-            && groups.iter().all(|g| {
-                g.seqs
-                    .iter()
-                    .all(|s| s.n_past + s.tokens.len() <= self.indexer.top_k)
-            })
+            && (self.sparse_pages(m, kv)
+                || groups.iter().all(|g| {
+                    g.seqs
+                        .iter()
+                        .all(|s| s.n_past + s.tokens.len() <= self.indexer.top_k)
+                }))
+    }
+
+    fn group_inputs_len(&self) -> usize {
+        sparse::INPUTS
+    }
+
+    fn group_inputs<'a>(&self, ctx: &'a Context, g: &GroupShape, i: usize) -> Vec<Tensor<'a>> {
+        sparse::Tables::new(ctx, g, i).list().to_vec()
+    }
+
+    /// The positions a group past the indexer's budget lists (one a pool), none within it.
+    fn group_pools(&self, g: &Group<'_>) -> (usize, usize) {
+        (sparse::listed(g, self.indexer.top_k), 0)
+    }
+
+    /// The position passes of the sparse prompt kernel ([`qsa_attn::attention_within`]'s
+    /// span, as qwen4exp's).
+    fn group_depth(&self, g: &Group<'_>) -> usize {
+        if sparse::listed(g, self.indexer.top_k) == 0 {
+            return 0;
+        }
+        crate::model::qwen4::pass_depth(g, qsa_attn::pass_positions())
+    }
+
+    fn fill_inputs(
+        &self,
+        _m: &Model,
+        inputs: &Inputs<'_>,
+        groups: &[Group<'_>],
+        shape: &[GroupShape],
+        _rec: &StatePool,
+        kv: &KvPool,
+        _spec: Option<&SpecPool>,
+        sink: &mut dyn InputSink,
+    ) {
+        for ((g, sh), t) in groups.iter().zip(shape).zip(&inputs.group) {
+            sparse::Tables::from_slice(t).fill(g, sh, kv, sink);
+        }
+    }
+
+    fn sparse_keys(&self) -> Option<(usize, usize)> {
+        Some((self.indexer.top_k, 1))
+    }
+
+    fn step_context_bytes(&self, _hp: &Hparams, ctx: usize, tokens: usize) -> usize {
+        sparse::step_bytes(ctx, tokens, self.indexer.top_k)
     }
 
     fn layers<'a>(
@@ -520,6 +613,19 @@ impl Arch for NemoChonkParams {
         mask: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         m.nemochonk_mask(pass, il, gi, iq, mask)
+    }
+
+    fn sparse_paged<'a>(
+        &self,
+        m: &'a Model,
+        pass: &Pass<'a>,
+        il: usize,
+        gi: usize,
+        iq: Tensor<'a>,
+        qkv: [Tensor<'a>; 3],
+        table: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        m.nemochonk_sparse(pass, il, gi, iq, qkv, table)
     }
 }
 
@@ -831,7 +937,11 @@ impl Model {
         } else {
             ctx.cast(mask, types::F16)
         };
-        let scores = ctx.lightning_indexer(q, keys, w, mask16);
+        // The paged path's tie-break ([`sparse::Tables::bias`]): position × 1e-30, so that keys
+        // scored exactly alike (every head's product rectified to 0) are picked latest first on
+        // both paths; below any nonzero score's rounding step.
+        let bias = ctx.scale(ctx.arange(0.0, n_kv as f32, 1.0), 1e-30);
+        let scores = ctx.add(ctx.lightning_indexer(q, keys, w, mask16), bias);
         pass.tap.tap("indexer_score", il, scores);
         let top = ctx.top_k(scores, ix.top_k as i32);
         pass.tap.tap("indexer_top_k", il, top);

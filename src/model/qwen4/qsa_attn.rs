@@ -135,8 +135,10 @@ static ATTN_CODES: ExternalOp = ExternalOp {
 const KEEP: u16 = 0x0000;
 const DROP: u16 = 0xfc00;
 
-/// Most pools a token may select on CUDA (the select kernel sorts them in shared memory).
-pub const CUDA_MAX_TOP: usize = 1024;
+/// Most pools a token may select on CUDA (the select kernel sorts them in shared memory; up
+/// to 1024 in the kernel qwen4exp's selections always took, up to 2048 in one with twice the
+/// keys, for NemoChonk's DSA picks).
+pub const CUDA_MAX_TOP: usize = 2048;
 
 /// The pool mask for the lightning indexer: F16 `[n_pool, tokens]`, 0 where `first <= j <
 /// end` and -inf elsewhere, from `vis` (I32 `[2, tokens]`: each token's `first, end`).
