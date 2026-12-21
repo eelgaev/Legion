@@ -39,8 +39,14 @@ decoding its [#35206](https://github.com/ggml-org/llama.cpp/pull/35206).
 Mistral's model card says it is. We checked ourselves: 60 fresh questions with checkable answers (math, logic,
 coding graded by hidden unit tests, facts, exact-format instructions, Hebrew, a fact buried in about 28.5K
 tokens), plus 16 harder math and coding questions. Each got two samples, every model at high reasoning effort with
-its own default sampling, on Legion on DGX Sparks. We have two Qwen4-35B-A3B checkpoints: AtomicChat's
-Uncensored-AD finetune, which we serve every day, and RadixArk's NVFP4 build of the stock model.
+its own default sampling, on Legion on DGX Sparks. The checkpoints, each loaded as shipped:
+
+- **NemoChonk-Nano-95B-A7B**: unsloth's UD-Q4_K_XL GGUF,
+  [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF).
+- **Qwen4-35B-A3B Uncensored-AD Q5_K_M**: AtomicChat's uncensored finetune, the one we serve every day,
+  [AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF).
+- **Qwen4-35B-A3B NVFP4**: RadixArk's NVFP4 quantization of the stock model,
+  [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4).
 
 | Category | NemoChonk UD-Q4_K_XL | Qwen4-35B-A3B Uncensored-AD Q5_K_M | Qwen4-35B-A3B NVFP4 (RadixArk) |
 |--|--:|--:|--:|
