@@ -1,10 +1,9 @@
 ---
 title: NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100
-time: 2026-12-21T20:00Z
+time: 2026-12-21T16:10Z
 description: Mistral and NVIDIA's NemoChonk Nano runs on Legion five days after release, on one DGX Spark and on two 16 GB V100s with MoE streaming; 1.7-2x llama.cpp's decode on the V100s; and in our own test smarter than Qwen4-35B-A3B, with far better Hebrew.
 prs: 556, 558, 557, 559, 561, 562, 563, 564
 tags: dgx-spark, ac922, v100, sm120, sm70, nemochonk, qwen4-35b-a3b
-draft: true
 ---
 NemoChonk-Nano-95B-A7B, the preview of Mistral 5 Nano, came out on 2026-12-16. Five days later it runs on
 Legion: on one DGX Spark, and on two 16 GB V100s in an AC922 by streaming its experts from host memory. On the two V100s it decodes
@@ -169,7 +168,11 @@ user so far: at 4 and 16 users both MTP and DFlash 2 lose to plain decoding, so 
 llama.cpp's MTP is slower than plain at 1 and 4 users, because verifying drafts touches more of the experts it
 keeps on the CPU.
 
-TBD: Hardware/CLI chart blocks for both machines.
+Hardware: DGX Spark (GB10) 128 GB; IBM AC922 with 4x V100-SXM2-16GB (two used), POWER9, NVLink 2.0. Legion's
+commands are in [docs/run/spark/nemochonk-nano-95b-a7b-1x.md](https://github.com/eelgaev/Legion/blob/main/docs/run/spark/nemochonk-nano-95b-a7b-1x.md);
+on the AC922 it is the same `legion serve` with `--gpus 2 --experts cache`. llama.cpp ran
+`llama-server -m <UD-Q4_K_XL> -fa on -np 16 -c 262144 -kvu` (plus `--spec-type draft-mtp -md <mtp Q8_0>` for MTP;
+on the AC922 also `--lazy-mode on -ub 2048`).
 
 ## What it took
 
@@ -184,6 +187,14 @@ TBD: Hardware/CLI chart blocks for both machines.
 | [#563](https://github.com/eelgaev/Legion/pull/563) | Few-row MMQ for the routed experts at 2-24 rows (`--expert-mmq-few`), after llama.cpp's few-row MMQ |
 | [#564](https://github.com/eelgaev/Legion/pull/564) | DFlash2 with TensorFold's drafter ([TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)) |
 
-## What's next
+## What's next: performance updates incoming
 
-TBD: the remaining 16-user decode gap on the Spark, vision (the mmproj), and contexts past 262K.
+This is where NemoChonk stands five days in; faster numbers are coming in the next days:
+
+- **16 users on the Spark**: the dense matmuls are moving onto the few-row kernel, with the norms fused into
+  their quantize, the two things llama.cpp's profile says it still does better.
+- **Drafting at 4 and more users**: MTP and DFlash 2 pay off for one user today; they should stop costing at
+  4-16 users.
+- **80 tok/s for one user on two V100s**: fusing the many small ops that are about half of a decode step there.
+
+Then vision (the mmproj) and contexts past 262K.
