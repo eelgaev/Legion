@@ -5522,12 +5522,20 @@ impl LmEngine {
             );
         }
 
-        // NemoChonk past its indexer's budget: prompt steps whose dense scores fit (its sparse
-        // attention runs on the gather path).
+        // NemoChonk past its indexer's budget on the gather path (`--attention gather`, tensor
+        // parallelism, no CUDA): prompt steps whose dense scores fit. Paged steps score in
+        // chunks.
+        let nc_paged = cfg.tp <= 1
+            && match cfg.attention {
+                crate::model::core::Attention::Gather => false,
+                crate::model::core::Attention::Paged => true,
+                crate::model::core::Attention::Auto => cfg!(feature = "cuda"),
+            };
         if cfg.prompt_steps_auto
             && let Some(cap) = crate::model::nemochonk::prompt_step_cap(
                 &crate::model::core::Hparams::from_gguf(&gguf)?,
                 cfg.ctx_size,
+                nc_paged,
             )
             && cap < cfg.max_batch_tokens
         {
