@@ -391,11 +391,12 @@ impl SpecPool {
                     .named(&format!("spec_{name}-{il}"));
             };
             if kda {
-                // The conv inputs, one decay per channel.
-                for name in ["q", "k", "v", "g"] {
-                    new(name, &[hp.ssm_d_inner, t, s]);
+                // By default the conv inputs, one decay per channel, one beta per head
+                // ([`super::Arch::kda_replay_widths`]).
+                let widths = hp.arch.kda_replay_widths(hp);
+                for (name, w) in ["q", "k", "v", "g", "beta"].into_iter().zip(widths) {
+                    new(name, &[w, t, s]);
                 }
-                new("beta", &[n_v, t, s]);
                 continue;
             }
             new("conv", &[hp.ssm_d_conv - 1 + t, conv_dim, s]);
@@ -599,8 +600,9 @@ impl SpecPool {
             _ => 0,
         };
         if hp.arch.recurrent() == Recurrent::Kda {
-            // q, k, v and the decay per channel, beta per head; no conv window.
-            return (4 * (n_rec * t * (4 * hp.ssm_d_inner + hp.ssm_dt_rank) + ple)) as usize;
+            // The rows of [`super::Arch::kda_replay_widths`]; no conv window.
+            let row: i64 = hp.arch.kda_replay_widths(hp).iter().sum();
+            return (4 * (n_rec * t * row + ple)) as usize;
         }
         // Deferred commits ([`DEFER`]): the inputs packed per token instead (the same floats, #836
         // part 38) and one count.
@@ -1387,8 +1389,14 @@ impl SpecPool {
     ) -> Result<(), GgmlError> {
         // Up to 18 nodes per layer and run (a run of several slots copies g and beta to
         // contiguous memory; a BF16 state is widened for ggml's op), and the per-layer
-        // embedding's few.
-        let n_nodes = (self.layers.len() + 1) * runs.len() * 24 + 16;
+        // embedding's few. A KDA layer's replay is the architecture's
+        // ([`super::Arch::spec_replay_tensors`]).
+        let per_run = if self.kda {
+            model.hp.arch.spec_replay_tensors().max(24)
+        } else {
+            24
+        };
+        let n_nodes = (self.layers.len() + 1) * runs.len() * per_run + 16;
         let ctx = Context::new(n_nodes, n_nodes);
         let mut graph = ctx.new_graph(n_nodes);
         let (hk, nk, hv, nv) = (self.head_k, self.n_k, self.head_v, self.n_v);

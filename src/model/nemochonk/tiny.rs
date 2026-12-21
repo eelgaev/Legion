@@ -120,55 +120,130 @@ pub fn tensors(seed: u64) -> Vec<(String, Vec<i64>, Vec<f32>)> {
             continue;
         }
         add(t("hc_moe_read.weight"), &[hc], 0.2, 0.4);
-        add(t("ffn_pre_exp_norm.weight"), &[E], 0.1, 1.0);
-        add(t("ffn_gate_inp.weight"), &[E, N_EXPERT], w(E), 0.0);
-        add(t("exp_probs_b.bias"), &[N_EXPERT], 0.1, 0.0);
-        add(t("ffn_latent_down.weight"), &[E, LATENT], w(E), 0.0);
-        add(t("ffn_latent_up.weight"), &[LATENT, E], w(LATENT), 0.0);
-        add(t("ffn_routed_norm.weight"), &[LATENT], 0.1, 1.0);
-        add(
-            t("ffn_up_exps.weight"),
-            &[LATENT, N_FF_EXP, N_EXPERT],
-            w(LATENT),
-            0.0,
-        );
-        add(
-            t("ffn_down_exps.weight"),
-            &[N_FF_EXP, LATENT, N_EXPERT],
-            w(N_FF_EXP),
-            0.0,
-        );
-        add(t("ffn_up_shexp.weight"), &[E, N_FF_EXP], w(E), 0.0);
-        add(t("ffn_down_shexp.weight"), &[N_FF_EXP, E], w(N_FF_EXP), 0.0);
+        moe_tensors(&t, &mut add);
     }
+    out
+}
+
+/// Adds a tensor: name, shape, scale and bias of its random values.
+type Add<'a> = dyn FnMut(String, &[i64], f32, f32) + 'a;
+
+/// The MoE tensors of layer `il` (`t` names them) through `add`.
+fn moe_tensors(t: &dyn Fn(&str) -> String, add: &mut Add<'_>) {
+    let w = |n_in: i64| (3.0 / n_in as f32).sqrt();
+    add(t("ffn_pre_exp_norm.weight"), &[E], 0.1, 1.0);
+    add(t("ffn_gate_inp.weight"), &[E, N_EXPERT], w(E), 0.0);
+    add(t("exp_probs_b.bias"), &[N_EXPERT], 0.1, 0.0);
+    add(t("ffn_latent_down.weight"), &[E, LATENT], w(E), 0.0);
+    add(t("ffn_latent_up.weight"), &[LATENT, E], w(LATENT), 0.0);
+    add(t("ffn_routed_norm.weight"), &[LATENT], 0.1, 1.0);
+    add(
+        t("ffn_up_exps.weight"),
+        &[LATENT, N_FF_EXP, N_EXPERT],
+        w(LATENT),
+        0.0,
+    );
+    add(
+        t("ffn_down_exps.weight"),
+        &[N_FF_EXP, LATENT, N_EXPERT],
+        w(N_FF_EXP),
+        0.0,
+    );
+    add(t("ffn_up_shexp.weight"), &[E, N_FF_EXP], w(E), 0.0);
+    add(t("ffn_down_shexp.weight"), &[N_FF_EXP, E], w(N_FF_EXP), 0.0);
+}
+
+/// The MTP head's tensors (block [`MIXERS`]`.len()`: attention, MoE, `nextn.*`) for `seed`,
+/// with copies of the embeddings and the output head as unsloth's head file carries them.
+pub fn mtp_tensors(seed: u64) -> Vec<(String, Vec<i64>, Vec<f32>)> {
+    let mut rng = Rng::new(seed ^ 0x6d74_7000);
+    let mut out = Vec::new();
+    let mut add = |name: String, shape: &[i64], scale: f32, bias: f32| {
+        let n: i64 = shape.iter().product();
+        let v: Vec<f32> = (0..n)
+            .map(|_| bias + scale * (rng.next_f64() as f32 * 2.0 - 1.0))
+            .collect();
+        out.push((name, shape.to_vec(), v));
+    };
+    let w = |n_in: i64| (3.0 / n_in as f32).sqrt();
+    let il = MIXERS.len();
+    let t = |s: &str| format!("blk.{il}.{s}");
+    add(t("nextn.enorm.weight"), &[E], 0.1, 1.0);
+    add(t("nextn.hnorm.weight"), &[E], 0.1, 1.0);
+    add(t("nextn.eh_proj.weight"), &[2 * E, E], w(2 * E), 0.0);
+    add(t("nextn.shared_head_norm.weight"), &[E], 0.1, 1.0);
+    add(t("attn_norm.weight"), &[E], 0.1, 1.0);
+    add(t("attn_q.weight"), &[E, N_HEAD * HEAD], w(E), 0.0);
+    add(t("attn_k.weight"), &[E, HEAD], w(E), 0.0);
+    add(t("attn_v.weight"), &[E, HEAD], w(E), 0.0);
+    add(
+        t("attn_output.weight"),
+        &[N_HEAD * HEAD, E],
+        w(N_HEAD * HEAD),
+        0.0,
+    );
+    add(t("ffn_norm.weight"), &[E], 0.1, 1.0);
+    moe_tensors(&t, &mut add);
+    // The head file's copies, which the load leaves out (the target's are read).
+    let n_vocab = n_vocab();
+    add("token_embd.weight".into(), &[E, n_vocab], 0.5, 0.0);
+    add("output.weight".into(), &[E, n_vocab], w(E), 0.0);
     out
 }
 
 /// Writes the tiny model to `path`, its indexer picking `top_k` positions.
 pub fn write(path: impl AsRef<Path>, seed: u64, top_k: u32) -> Result<(), GgufError> {
+    write_file(path.as_ref(), tensors(seed), top_k, false)
+}
+
+/// Writes the tiny model to `path` as a model with an MTP layer (`nextn_predict_layers` 1) and
+/// that layer's head to `mtp` as a GGUF of its own, as unsloth ships NemoChonk's.
+pub fn write_with_mtp(
+    path: impl AsRef<Path>,
+    mtp: impl AsRef<Path>,
+    seed: u64,
+    top_k: u32,
+) -> Result<(), GgufError> {
+    write_file(path.as_ref(), tensors(seed), top_k, true)?;
+    write_file(mtp.as_ref(), mtp_tensors(seed), top_k, true)
+}
+
+fn write_file(
+    path: &Path,
+    tensors: Vec<(String, Vec<i64>, Vec<f32>)>,
+    top_k: u32,
+    mtp: bool,
+) -> Result<(), GgufError> {
     let mut g = GgufWriter::new();
     g.set("general.architecture", &Value::String(ARCH.into()))?;
     g.set("general.name", &Value::String("tiny-nemochonk".into()))?;
     byte_tokenizer(&mut g)?;
     let u = Value::U32;
+    let n_main = MIXERS.len();
+    let blocks = n_main + usize::from(mtp);
+    // The MTP layer: attention and MoE.
     let per_layer =
-        |f: &dyn Fn(usize) -> u32| Value::Array((0..MIXERS.len()).map(|il| u(f(il))).collect());
+        |f: &dyn Fn(usize) -> u32| Value::Array((0..blocks).map(|il| u(f(il))).collect());
+    let ffn = |il: usize| FFN.get(il).copied().unwrap_or(2);
     let mut key = |k: &str, v: Value| g.set(&format!("{ARCH}.{k}"), &v).map(|_| ());
-    key("block_count", u(MIXERS.len() as u32))?;
+    key("block_count", u(blocks as u32))?;
+    if mtp {
+        key("nextn_predict_layers", u(1))?;
+    }
     key("context_length", u(4096))?;
     key("embedding_length", u(E as u32))?;
     key(
         "feed_forward_length",
-        per_layer(&|il| if FFN[il] == 1 { N_FF as u32 } else { 0 }),
+        per_layer(&|il| if ffn(il) == 1 { N_FF as u32 } else { 0 }),
     )?;
     key(
         "expert_feed_forward_length",
-        per_layer(&|il| if FFN[il] == 2 { N_FF_EXP as u32 } else { 0 }),
+        per_layer(&|il| if ffn(il) == 2 { N_FF_EXP as u32 } else { 0 }),
     )?;
     key("attention.head_count", u(N_HEAD as u32))?;
     key(
         "attention.head_count_kv",
-        per_layer(&|il| MIXERS[il] as u32),
+        per_layer(&|il| MIXERS.get(il).copied().unwrap_or(true) as u32),
     )?;
     key("attention.key_length", u(HEAD as u32))?;
     key("attention.value_length", u(HEAD as u32))?;
@@ -192,7 +267,7 @@ pub fn write(path: impl AsRef<Path>, seed: u64, top_k: u32) -> Result<(), GgufEr
     key("ssm.inner_size", u((GDP_HEADS * D_VALUE) as u32))?;
     key("router_bias_space", Value::String("score".into()))?;
     key("hyper_connection.count", u(3))?;
-    for (name, shape, v) in tensors(seed) {
+    for (name, shape, v) in tensors {
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_ne_bytes()).collect();
         g.add_tensor(&name, types::F32, &shape, &bytes)?;
     }
