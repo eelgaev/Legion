@@ -4540,16 +4540,18 @@ pub(super) struct Refit {
 }
 
 impl Refit {
-    /// Per stage: what stays free beside the cache for the step compute buffers, as at load
-    /// (the measured buffers and their margin, or the fixed headroom), one prompt step's room
-    /// ([`Self::prompt`]), the MTP head's pass buffers on the last stage as the warmup grew
-    /// them (`mtp`; the rebuild frees them) past what the load's room already held of them
-    /// ([`Self::mtp_head`]), `--keep-vram-free` and [`vram::REFIT_KEEP`], without the reserve.
+    /// Per stage: what stays free beside the cache for the step compute buffers: the measured
+    /// buffers (or the fixed headroom), one prompt step's room ([`Self::prompt`]), the MTP
+    /// head's pass buffers on the last stage as the warmup grew them (`mtp`; the rebuild frees
+    /// them) past what the load's room already held of them ([`Self::mtp_head`]),
+    /// `--keep-vram-free` and [`vram::REFIT_KEEP`], without the reserve. No
+    /// [`COMPUTE_MARGIN`] (round 10): at load it covers steps that need a little more than
+    /// measured, and the warmup has run them, so what they took is not free any more;
+    /// [`vram::REFIT_KEEP`] is the one margin left for what the warmup did not run. With both,
+    /// ~500 MiB per GPU sat free under 16 users on two V100s.
     fn keep(&self, i: usize, d: crate::ggml::Device, mtp: usize) -> usize {
         let last = i + 1 == self.layout.stages.len();
-        self.compute
-            .get(i)
-            .map_or(self.headroom, |&b| b + COMPUTE_MARGIN)
+        self.compute.get(i).copied().unwrap_or(self.headroom)
             + self.prompt.get(i).copied().unwrap_or(0)
             + if last {
                 vram::refit_mtp_extra(self.mtp_head, mtp)
