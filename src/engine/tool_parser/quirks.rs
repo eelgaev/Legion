@@ -140,13 +140,25 @@ impl Core {
     }
 
     pub(super) fn finish_lenient(&mut self) -> Vec<TokenEvent> {
+        let mut events = self.finish_blocks();
+        // Fara answered only through calls to functions it made up: their text is the reply.
+        if !self.shown && !self.answers.is_empty() {
+            let answer = std::mem::take(&mut self.answers).join("\n\n");
+            tracing::warn!("tool call: a dropped call's answer is the reply's text");
+            self.trim_leading = false;
+            self.emit_text(&mut events, answer);
+        }
+        events
+    }
+
+    fn finish_blocks(&mut self) -> Vec<TokenEvent> {
         let mut events = Vec::new();
         if self.inside && self.bare {
             // Unterminated: a call if it reads as one (the model ended before its close);
             // what a `</function>` in it cut off ([`Self::end_bare`]) is read on as usual.
             self.end_bare(&mut events, self.held.len(), 0);
             events.extend(self.push_lenient());
-            events.extend(self.finish_lenient());
+            events.extend(self.finish_blocks());
             return events;
         }
         let rest = std::mem::take(&mut self.held);
@@ -216,13 +228,61 @@ impl Core {
                     arguments,
                 }));
             }
-            None => tracing::warn!(
-                raw = %format!("{}{body}{}", self.open, self.close),
-                "tool call: dropped a block that does not parse as a call to a declared tool"
-            ),
+            None => {
+                tracing::warn!(
+                    raw = %format!("{}{body}{}", self.open, self.close),
+                    "tool call: dropped a block that does not parse as a call to a declared tool"
+                );
+                if !self.call_undeclared
+                    && let Some(answer) = undeclared_answer(body, &self.tools)
+                {
+                    self.answers.push(answer);
+                }
+            }
         }
         self.trim_leading = true;
     }
+}
+
+/// The answer in a block `body` that calls a function the request did not declare (Fara1.5
+/// answering through a made-up `answer`, `assistant` or `ai_response` tool): its longest
+/// parameter value, else its text up to the next tag. `None` for a declared function, a
+/// body that is not a `<function=` call, or no text.
+fn undeclared_answer(body: &str, tools: &[Tool]) -> Option<String> {
+    let rest = body.trim_start().strip_prefix(FUNC_OPEN)?;
+    let end = rest.find('>')?;
+    if known(tools, rest[..end].trim()) {
+        return None;
+    }
+    let rest = &rest[end + 1..];
+    let mut values: Vec<&str> = Vec::new();
+    let mut from = rest;
+    while let Some(at) = from.find("<parameter=") {
+        let after = &from[at..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let value = &after[gt + 1..];
+        let stop = value.find("</parameter>").unwrap_or(value.len());
+        values.push(value[..stop].trim());
+        from = &value[stop..];
+    }
+    let answer = match values.into_iter().max_by_key(|v| v.len()) {
+        Some(v) => v,
+        // Text up to the next tag (`</answer>`, `</parameter>`, `<tool_call>`, ...).
+        None => {
+            let b = rest.as_bytes();
+            let stop = (0..b.len())
+                .find(|&i| {
+                    b[i] == b'<'
+                        && b.get(i + 1)
+                            .is_some_and(|c| *c == b'/' || c.is_ascii_alphabetic())
+                })
+                .unwrap_or(b.len());
+            rest[..stop].trim()
+        }
+    };
+    (!answer.is_empty()).then(|| answer.to_string())
 }
 
 /// Where `tag` first starts in `text` (a call's text after its open tag) as markup: not

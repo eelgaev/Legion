@@ -81,6 +81,11 @@ struct Core {
     lenient: bool,
     /// Lenient only: inside a call a bare `<function=` opened (no `<tool_call>` before it).
     bare: bool,
+    /// Lenient only: some text other than whitespace went out.
+    shown: bool,
+    /// Lenient only: the answers of dropped calls to undeclared functions, the reply's text
+    /// when it has none of its own ([`quirks`]).
+    answers: Vec<String>,
 }
 
 impl Core {
@@ -108,6 +113,8 @@ impl Core {
             trim_leading: false,
             lenient: false,
             bare: false,
+            shown: false,
+            answers: Vec::new(),
         }
     }
 
@@ -180,6 +187,7 @@ impl Core {
             return;
         }
         self.trim_leading = false;
+        self.shown |= !text.trim().is_empty();
         events.push(TokenEvent::Text(text));
     }
 }

@@ -53,7 +53,11 @@ impl LmEngine {
             return None;
         }
         let Some((_, end)) = self.chat_format.strict_tools() else {
-            tracing::debug!("strict tools are not enforced for this model's tool-call format");
+            if all {
+                tracing::info!("--tool-grammar: no call grammar for this model's tool-call format");
+            } else {
+                tracing::debug!("strict tools are not enforced for this model's tool-call format");
+            }
             return None;
         };
         let compiled = self
@@ -212,6 +216,9 @@ enum Kind {
         grammar: Grammar,
         open: u32,
         call: Option<Matcher>,
+        /// A call opened inside the reasoning is constrained too (Fara1.5, whose calls often
+        /// come before its reasoning closes, [`crate::engine::tool_parser::ToolQuirks`]).
+        in_reasoning: bool,
     },
 }
 
@@ -227,13 +234,20 @@ impl Constraint {
         c
     }
 
-    /// Strict tool calls (`grammar` from [`GrammarCache::compile_tools`]) opened by `open`.
-    pub fn tools(grammar: &Grammar, open: u32, pool: &Arc<MaskPool>) -> Self {
+    /// Strict tool calls (`grammar` from [`GrammarCache::compile_tools`]) opened by `open`;
+    /// `in_reasoning`: also where the model is inside its reasoning.
+    pub fn tools(grammar: &Grammar, open: u32, in_reasoning: bool, pool: &Arc<MaskPool>) -> Self {
+        tracing::info!(
+            open,
+            in_reasoning,
+            "tool grammar armed: calls are constrained once opened"
+        );
         Self {
             kind: Kind::Tools {
                 grammar: grammar.clone(),
                 open,
                 call: None,
+                in_reasoning,
             },
             pending: None,
             pool: pool.clone(),
@@ -292,6 +306,7 @@ impl Constraint {
                 grammar,
                 open,
                 call,
+                in_reasoning,
             } => match call {
                 Some(m) => {
                     m.accept_token(token)?;
@@ -300,7 +315,14 @@ impl Constraint {
                         return Ok(false);
                     }
                 }
-                None if token == *open && !reasoning => *call = Some(grammar.matcher()),
+                None if token == *open && (!reasoning || *in_reasoning) => {
+                    tracing::info!(reasoning, "tool grammar triggered: a call opened");
+                    *call = Some(grammar.matcher());
+                }
+                None if token == *open => {
+                    tracing::info!("tool grammar: a call opened inside the reasoning, left free");
+                    return Ok(false);
+                }
                 None => return Ok(false),
             },
         }

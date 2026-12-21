@@ -270,6 +270,11 @@ impl ChatFormat {
         self
     }
 
+    /// The model's tool-call quirks ([`Self::with_tool_quirks`]).
+    pub(super) fn tool_quirks(&self) -> ToolQuirks {
+        self.quirks
+    }
+
     /// `--stop-on-reasoning-close`: `on` ends a reply on a reasoning close with no reasoning
     /// open ([`Self::reasoning_stop`]).
     pub(super) fn with_reasoning_stop(mut self, on: bool) -> Self {

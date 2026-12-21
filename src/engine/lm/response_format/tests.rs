@@ -302,7 +302,7 @@ fn strict_tools_constrain_only_inside_a_call() {
     let n = vocab().vocab_size();
     for threads in [0, 2] {
         let pool = MaskPool::new(threads);
-        let mut c = Constraint::tools(&g, open, &pool);
+        let mut c = Constraint::tools(&g, open, false, &pool);
         let free = vocab().encode("Let me check.", false);
         for _ in 0..2 {
             // Free text, and the open token inside reasoning, leave it unconstrained.

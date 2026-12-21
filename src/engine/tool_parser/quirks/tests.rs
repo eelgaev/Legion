@@ -17,7 +17,7 @@ fn tools() -> Vec<Tool> {
     }]
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Ev {
     Text(String),
     Call(String, String),
@@ -205,7 +205,11 @@ fn fixture_1_valid_call() {
 
 #[test]
 fn fixture_2_undeclared_function_is_dropped() {
-    check(lenient, F2, &[], false);
+    // Its answer is the reply's text, as nothing else is.
+    check(lenient, F2, &[text("Hi there! How can I help?")], false);
+    // With text of its own the reply keeps only that.
+    let with_text = format!("Hello!\n{F2}");
+    check(lenient, &with_text, &[text("Hello!\n")], false);
     // Main: the block stays text.
     check(plain, F2, &[text(F2)], false);
     // `--undeclared-tool-calls call` still hands it to the client.
@@ -229,7 +233,15 @@ fn fixture_3_json_body_extra_brace_no_function_close() {
 #[test]
 fn fixture_5_empty_value_then_nested_unclosed_blocks() {
     let input = format!("{F5_CALL}\n{F5_TAIL}");
-    check(lenient, &input, &[call("remember", r#"{"text":""}"#)], true);
+    check(
+        lenient,
+        &input,
+        &[
+            call("remember", r#"{"text":""}"#),
+            text("Hi there! How can I help?"),
+        ],
+        true,
+    );
     check(
         plain,
         &input,
@@ -242,7 +254,12 @@ fn fixture_5_empty_value_then_nested_unclosed_blocks() {
 fn fixture_b_valid_call_then_broken_block() {
     let input = format!("{B_CALL}\n{B_TAIL}");
     let c = call("remember", r#"{"text":"17 × 23 = 391"}"#);
-    check(lenient, &input, std::slice::from_ref(&c), true);
+    check(
+        lenient,
+        &input,
+        &[c.clone(), text("17 times 23 is 391.")],
+        true,
+    );
     check(plain, &input, &[c, text(B_TAIL)], true);
 }
 
@@ -375,4 +392,65 @@ fn lookalikes_are_released() {
     let mut p = lenient();
     assert_eq!(p.push("x </para"), [TokenEvent::Text("x ".into())]);
     assert_eq!(p.push("ble"), [TokenEvent::Text("</parable".into())]);
+}
+
+/// Fara1.5 answering only through a function it made up (the shapes from a real run): the
+/// answer becomes the reply's text instead of a blank reply, never the markup. Main keeps the
+/// blocks as text.
+#[test]
+fn answers_through_undeclared_functions_become_the_text() {
+    let shapes = [
+        (
+            "<tool_call>\n<function=assistant>\n<parameter=answer>\nHi! What can I help you with today?\n</parameter>\n</function>\n</tool_call>",
+            "Hi! What can I help you with today?",
+        ),
+        (
+            "<tool_call>\n<function=answer>\nHi! How can I help you today?\n</answer>\n</tool_call>",
+            "Hi! How can I help you today?",
+        ),
+        (
+            "<tool_call>\n<function=ai_response>\nHi! How can I help you today?\n</parameter>\n</function>\n</tool_call>",
+            "Hi! How can I help you today?",
+        ),
+        // Bare, and left open at the end.
+        (
+            "<function=answer>\nHello there.\n</function>",
+            "Hello there.",
+        ),
+        (
+            "<tool_call>\n<function=answer>\nHello there.",
+            "Hello there.",
+        ),
+    ];
+    for (input, answer) in shapes {
+        check(lenient, input, &[text(answer)], false);
+        // After a real call too: the reply had no text of its own.
+        let after = format!("{F1}\n{input}");
+        let c = call(
+            "remember",
+            r#"{"text":"No new fact to remember from this greeting."}"#,
+        );
+        check(lenient, &after, &[c, text(answer)], true);
+        // With text of its own: only that.
+        let own = format!("Hi!\n{input}");
+        check(lenient, &own, &[text("Hi!\n")], false);
+        // `--undeclared-tool-calls call` hands complete ones to the client instead; never text.
+        let (got, _) = run(
+            Box::new(Qwen3CoderParser::lenient(&tools(), true)),
+            &[input],
+        );
+        assert!(
+            got.iter().all(|e| matches!(e, Ev::Call(..))),
+            "{input:?}: {got:?}"
+        );
+    }
+    let main = shapes[0].0;
+    check(plain, main, &[text(main)], false);
+    // A declared function's broken call is not an answer.
+    check(
+        lenient,
+        "<tool_call>\n<function=remember>\nnot json\n</tool_call>",
+        &[],
+        false,
+    );
 }

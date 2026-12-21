@@ -12809,7 +12809,12 @@ impl<'t> Active<'t> {
     ) -> Self {
         let constraint = match (&job.grammar, &job.tool_grammar, chat_format.strict_tools()) {
             (Some(g), _, _) => Some(Constraint::format(g, masks)),
-            (None, Some(g), Some((open, _))) => Some(Constraint::tools(g, open, masks)),
+            (None, Some(g), Some((open, _))) => Some(Constraint::tools(
+                g,
+                open,
+                chat_format.tool_quirks().lenient,
+                masks,
+            )),
             _ => None,
         };
         let spec = stream::TextSpec {
