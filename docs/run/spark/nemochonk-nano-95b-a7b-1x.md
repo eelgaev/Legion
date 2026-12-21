@@ -77,6 +77,10 @@ legion serve \
   --spec-draft mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 
+One round of the standard client (2026-12-21): 1 user 40.6 tok/s (34.2 without MTP), 4 users 85.1, 16 users
+123.3 (the adaptive draft depth drafts little there, as fast as without MTP); prefill 1,050 / 915 tok/s at 4,222 /
+16,826 tokens, the same. Drafts accepted: 2.2 tokens per verify step at a fixed `--spec-k 3`.
+
 The head attends to every position (no indexer). Like every speculative mode, greedy text matches plain decoding
 token for token only as far as a verify step's sums match a one-token step's; the texts part after some tens of
 tokens.
