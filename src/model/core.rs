@@ -71,6 +71,8 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub use mmid_group::set_mmid_group;
+pub mod mmq_few;
+pub use mmq_few::set_mmq_few;
 pub mod mmq_ids;
 pub use mmq_ids::set_mmq_ids;
 pub(crate) mod mmq_preq;

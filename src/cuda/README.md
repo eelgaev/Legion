@@ -67,6 +67,11 @@ kernels only, launched from the `legion_q40_mm_kernels` table, without any ggml-
 quantization is plain SIMT code, its matmul body (cp.async and int8 `mma.sync`) is compiled for
 sm_80+ and traps elsewhere.
 
+`mmq_few.cu` (`--expert-mmq-few`, `src/model/core/mmq_few.rs`, #1414) is a port of llama.cpp's
+few-row MMQ for MUL_MAT_ID (ggml-org/llama.cpp#31533, #32065, #34768; MIT): MXFP4, Q8_0 and Q4_K
+experts at 2-24 tokens on `cp.async` and int8 `mma.sync.m16n8k32`, compiled for sm_80+ (older
+targets get a trap, and the Rust side keeps V100s on ggml).
+
 `mmq_preq.cu` has no kernel: it is the one piece of C++ host code the owner allowed for #363,
 the glue that runs ggml-cuda's MMQ (`mul_mat_q_case`, which has no C API) on activations that
 `fused.cu`'s `hc_post_norm` already quantized in MMQ's layout. Keep it that small; the Rust

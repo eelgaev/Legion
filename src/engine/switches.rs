@@ -430,6 +430,9 @@ pub struct Switches {
     /// Q4_K / Q5_1 expert matmuls of 9-63 tokens on Legion's kernel with MMQ's bits
     /// ([`crate::model::core::set_mmq_ids`]).
     pub mmq_ids: Option<bool>,
+    /// MXFP4 / Q8_0 / Q4_K expert matmuls of a few tokens on llama.cpp's few-row MMQ
+    /// ([`crate::model::core::set_mmq_few`]).
+    pub mmq_few: Option<bool>,
     /// Q4_K / Q5_K / Q6_K expert matmuls of 64+ token steps on a V100 grouped into a few
     /// launches with ggml's per-expert bits ([`crate::model::core::set_mmid_group`]).
     pub mmid_group: Option<bool>,
@@ -1009,6 +1012,7 @@ impl Switches {
         set(self.hc_xn16, qwen4::set_xn16);
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
+        set(self.mmq_few, core::set_mmq_few);
         set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
         set(self.nvfp4_once_down, core::set_nvfp4_once_down);
