@@ -598,3 +598,27 @@ fn cpu_mul_mat_of_q4_0_is_the_dequantized_product() {
         assert!(worst < 1e-5, "rel {worst:e}");
     }
 }
+
+#[test]
+fn gb10_one_column_where_ggml_takes_its_generic_launch() {
+    // ggml's should_halve_iters for Q8_0 at one column (4 warps of 8 blocks a trip): NemoChonk's
+    // 3,072-value rows take 3 trips, 2 wide ones with one idle half: generic, the op's launch.
+    assert!(gb10_generic_one_col(3072));
+    // 4,096 values: 4 trips, 2 wide ones, none idle: ggml widens the CTA, the op stays out.
+    assert!(!gb10_generic_one_col(4096));
+    assert!(!gb10_generic_one_col(8192));
+    // 1,024 values: one trip, one wide one half idle.
+    assert!(gb10_generic_one_col(1024));
+    // 5,120: 5 trips, 3 wide ones (one half idle, 8 > 6).
+    assert!(gb10_generic_one_col(5120));
+    // 9,216: 9 trips, 5 wide ones (one idle, 8 <= 10): wide.
+    assert!(!gb10_generic_one_col(9216));
+}
+
+#[test]
+fn default_parts_on_sm12x_are_nemochonk_on_a_gb10_only() {
+    assert!(default_on_sm12x("nemochonk", true));
+    assert!(!default_on_sm12x("nemochonk", false));
+    assert!(!default_on_sm12x("qwen4exp", true));
+    assert!(!default_on_sm12x("gemma4", true));
+}
