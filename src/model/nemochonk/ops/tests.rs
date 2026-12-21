@@ -16,8 +16,7 @@ fn close(a: &[f32], b: &[f32], what: &str) {
 }
 
 /// The CPU references against the ggml nodes they replace, on ggml's CPU backend: the router
-/// (sigmoid, bias, top-k, weights normed and scaled), the soft-clamped squared ReLU and the
-/// decay.
+/// (sigmoid, bias, top-k, weights normed and scaled) and the decay.
 #[test]
 fn cpu_references_match_ggml_nodes() {
     let (ne, k, n, heads) = (64i64, 6i64, 3i64, 8i64);
@@ -26,7 +25,6 @@ fn cpu_references_match_ggml_nodes() {
     let ctx = Context::new(64, 256);
     let logits = ctx.new_tensor(types::F32, &[ne, n]);
     let bias = ctx.new_tensor(types::F32, &[ne]);
-    let x = ctx.new_tensor(types::F32, &[40, 2, n]);
     let alpha = ctx.new_tensor(types::F32, &[heads, n]);
     let dt = ctx.new_tensor(types::F32, &[heads]);
     let a = ctx.new_tensor(types::F32, &[heads]);
@@ -39,11 +37,6 @@ fn cpu_references_match_ggml_nodes() {
     bias.set_f32(
         &(0..ne)
             .map(|i| val(i as usize, 7, 300.0))
-            .collect::<Vec<_>>(),
-    );
-    x.set_f32(
-        &(0..80 * n)
-            .map(|i| val(i as usize, 11, 1.5))
             .collect::<Vec<_>>(),
     );
     alpha.set_f32(
@@ -73,29 +66,12 @@ fn cpu_references_match_ggml_nodes() {
     let sum = ctx.clamp(ctx.sum_rows(tw2), clamp_min, f32::INFINITY);
     let their_w = ctx.scale(ctx.reshape_3d(ctx.div(tw2, sum), 1, k, n), scale);
 
-    let c = 16.0f32;
-    assert!(act_fits(x));
-    let ours_act = act(&ctx, x, c);
-    let their_act = ctx.sqr(ctx.relu(ctx.scale(ctx.tanh(ctx.scale(x, 1.0 / c)), c)));
-    let ours_plain = act(&ctx, x, 0.0);
-    let their_plain = ctx.sqr(ctx.relu(x));
-
     assert!(decay_fits(alpha, dt, a));
     let ours_decay = decay(&ctx, alpha, dt, a);
     let their_decay = ctx.mul(ctx.softplus(ctx.add(alpha, dt)), a);
 
     let mut g = ctx.new_graph(128);
-    for t in [
-        w,
-        their_ids,
-        their_w,
-        ours_act,
-        their_act,
-        ours_plain,
-        their_plain,
-        ours_decay,
-        their_decay,
-    ] {
+    for t in [w, their_ids, their_w, ours_decay, their_decay] {
         g.expand(t);
     }
     ctx.alloc_graph(&g, ComputeAllocator::new(b.buffer_type()))
@@ -103,8 +79,6 @@ fn cpu_references_match_ggml_nodes() {
     b.compute(&g).unwrap();
     assert_eq!(ids.to_i32(), their_ids.to_i32(), "ids");
     close(&w.to_f32(), &their_w.to_f32(), "weights");
-    close(&ours_act.to_f32(), &their_act.to_f32(), "act");
-    close(&ours_plain.to_f32(), &their_plain.to_f32(), "relu²");
     close(&ours_decay.to_f32(), &their_decay.to_f32(), "decay");
     // A CPU build's graphs never take them.
     if !crate::model::cluster_select::on_cuda() {
@@ -480,27 +454,20 @@ fn cuda_router_ties_are_the_ggml_nodes() {
     }
 }
 
-/// The squared ReLU (clamped and plain) and the decay on the GPU against ggml-cuda's nodes,
-/// the decay's `alpha` strided.
+/// The decay on the GPU against ggml-cuda's nodes, its `alpha` strided.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
-fn cuda_act_and_decay_are_the_ggml_nodes() {
+fn cuda_decay_is_the_ggml_nodes() {
     let mut gpu = gpu();
-    for (width, heads, n) in [(768i64, 32i64, 1i64), (768, 32, 16), (2048, 64, 64)] {
+    for (heads, n) in [(32i64, 1i64), (32, 16), (64, 64)] {
         let ld = heads + 8;
         let ctx = Context::new(256, 256);
-        let x = ctx.new_tensor(types::F32, &[width, n]).as_input();
         let wide = ctx.new_tensor(types::F32, &[ld, n]).as_input();
         let dt = ctx.new_tensor(types::F32, &[heads]).as_input();
         let a = ctx.new_tensor(types::F32, &[heads]).as_input();
         let alpha = ctx.view_2d(wide, [heads, n], wide.nb()[1], 16);
-        let c = 16.0f32;
         let outs = [
-            act(&ctx, x, c),
-            ctx.sqr(ctx.relu(ctx.scale(ctx.tanh(ctx.scale(x, 1.0 / c)), c))),
-            act(&ctx, x, 0.0),
-            ctx.sqr(ctx.relu(x)),
             {
                 assert!(decay_fits(alpha, dt, a));
                 decay(&ctx, alpha, dt, a)
@@ -514,12 +481,6 @@ fn cuda_act_and_decay_are_the_ggml_nodes() {
         }
         ctx.alloc_graph(&g, ComputeAllocator::new(gpu.buffer_type()))
             .unwrap();
-        x.set_f32(
-            &noise((width * n) as usize, 3)
-                .iter()
-                .map(|v| v * 40.0)
-                .collect::<Vec<_>>(),
-        );
         wide.set_f32(
             &noise((ld * n) as usize, 4)
                 .iter()
@@ -533,16 +494,9 @@ fn cuda_act_and_decay_are_the_ggml_nodes() {
                 .collect::<Vec<_>>(),
         );
         gpu.compute(&g).unwrap();
-        let what = format!("{width} x {n}");
-        same_bits(&outs[0].to_f32(), &outs[1].to_f32(), &format!("act {what}"));
         same_bits(
-            &outs[2].to_f32(),
-            &outs[3].to_f32(),
-            &format!("relu² {what}"),
-        );
-        same_bits(
-            &outs[4].to_f32(),
-            &outs[5].to_f32(),
+            &outs[0].to_f32(),
+            &outs[1].to_f32(),
             &format!("decay {heads} x {n}"),
         );
     }

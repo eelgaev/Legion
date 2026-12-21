@@ -833,20 +833,16 @@ impl Model {
         Ok((out, hidden))
     }
 
-    /// `relu(c · tanh(x / c))²` (llama.cpp's `build_relu_clamp` then `sqr`) of a step of `n`
-    /// tokens: in the epilogue of the few-row MMQ making `x`, else one node ([`act`]), else in
-    /// decode-sized steps on CUDA [`ops::act`], else ggml's five; the same bits each way. `x` is
-    /// a matmul's output nothing else reads.
-    fn nemochonk_act<'a>(&self, ctx: &'a Context, x: Tensor<'a>, n: i64) -> Tensor<'a> {
+    /// `relu(c · tanh(x / c))²` (llama.cpp's `build_relu_clamp` then `sqr`): in the epilogue of
+    /// the few-row MMQ making `x`, else one node ([`act`]), else ggml's five; the same bits each
+    /// way. `x` is a matmul's output nothing else reads.
+    fn nemochonk_act<'a>(&self, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
         let c = self.nemochonk().relu_clamp;
         if act::takes(x) {
             if crate::model::core::mmq_few::fuse_relu_clamp_sqr(x, 1.0 / c, c) {
                 return x;
             }
             return act::relu_clamp_sqr(ctx, x, 1.0 / c, c);
-        }
-        if ops::takes(n) && ops::act_fits(x) {
-            return ops::act(ctx, x, c.max(0.0));
         }
         let x = if c > 0.0 {
             ctx.scale(ctx.tanh(ctx.scale(x, 1.0 / c)), c)
@@ -865,8 +861,7 @@ impl Model {
         down: &str,
         h: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
-        let n = h.ne()[1];
-        let act = self.nemochonk_act(ctx, self.lmm(ctx, il, &format!("{up}.weight"), h)?, n);
+        let act = self.nemochonk_act(ctx, self.lmm(ctx, il, &format!("{up}.weight"), h)?);
         self.lmm(ctx, il, &format!("{down}.weight"), act)
     }
 
@@ -923,7 +918,7 @@ impl Model {
             Some(t) => self.nemochonk_tiered(pass, il, &t, xl, selected, n),
             None => {
                 let up = self.lmm_id(ctx, il, "ffn_up_exps.weight", xl, selected)?;
-                let act = self.nemochonk_act(ctx, up, n);
+                let act = self.nemochonk_act(ctx, up);
                 self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?
             }
         };
@@ -987,12 +982,12 @@ impl Model {
         };
         let staged = t.staged_routed(ctx, &pass.graph, x, Some(selected), n, |x, ws| {
             let up = hinted(0, ws[0], ctx.mul_mat_id(ws[0], x, ids));
-            let act = self.nemochonk_act(ctx, up, n);
+            let act = self.nemochonk_act(ctx, up);
             hinted(2, ws[2], ctx.mul_mat_id(ws[2], act, ids))
         });
         staged.unwrap_or_else(|| {
             let up = hinted(0, t.weight(0), t.mul_mat_id(ctx, 0, x, ids));
-            let act = self.nemochonk_act(ctx, up, n);
+            let act = self.nemochonk_act(ctx, up);
             hinted(2, t.weight(2), t.mul_mat_id(ctx, 2, act, ids))
         })
     }

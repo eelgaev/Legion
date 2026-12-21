@@ -7,8 +7,6 @@
 //!   eight launches per MoE layer, ggml's bitonic sort of all 512 experts among them, as one
 //!   warp per token. Two nodes as [`crate::model::core::fused`]'s router: the ids (which launch
 //!   nothing) and the weights, whose kernel writes both.
-//! - [`act`]: the soft-clamped squared ReLU `relu(c · tanh(x / c))²` (`scale`, `tanh`, `scale`,
-//!   `relu`, `sqr`: five launches) of the dense FFNs, the shared experts and the routed experts.
 //! - [`decay`]: a DeltaProduct layer's `softplus(alpha + dt_bias) · A` (three launches).
 //! - [`prep`]: a DeltaProduct layer's delta-rule inputs from its conv output: the query and
 //!   the keys l2-normed (`rms_norm`, `scale`), the query and the decay padded to the layer's
@@ -42,15 +40,6 @@ static ROUTER_W: ExternalOp = ExternalOp {
     cpu: cpu_router_w,
     #[cfg(feature = "cuda")]
     cuda: Some(cuda_router_w),
-    #[cfg(not(feature = "cuda"))]
-    cuda: None,
-};
-
-static ACT: ExternalOp = ExternalOp {
-    name: "nc_act",
-    cpu: cpu_act,
-    #[cfg(feature = "cuda")]
-    cuda: Some(cuda_act),
     #[cfg(not(feature = "cuda"))]
     cuda: None,
 };
@@ -164,16 +153,6 @@ pub fn router_fits(logits: Tensor<'_>, bias: Tensor<'_>, k: i64) -> bool {
         && bias.ne()[0] == ne
         && bias.is_contiguous()
         && (1..=32.min(ne)).contains(&k)
-}
-
-/// `relu(c · tanh(x / c))²` of `x` (F32, contiguous), or `relu(x)²` when `c` is 0.
-pub fn act<'a>(ctx: &'a Context, x: Tensor<'a>, c: f32) -> Tensor<'a> {
-    ctx.external_with(&ACT, types::F32, x.ne(), &[x], &[c.to_bits() as i32])
-}
-
-/// Whether [`act`] takes `x`.
-pub fn act_fits(x: Tensor<'_>) -> bool {
-    x.ty() == types::F32 && x.is_contiguous()
 }
 
 /// `softplus(alpha + dt) · a` of `alpha` (F32 `[heads, n]`, rows contiguous), `dt` and `a`
@@ -442,24 +421,6 @@ unsafe fn cpu_router_w(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
-unsafe fn cpu_act(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
-    // SAFETY: a node made by `act`, host tensors, contiguous.
-    unsafe {
-        let x = &*dst.src[0];
-        let c = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
-        let len = (0..4).map(|i| dst.ne[i] as usize).product::<usize>();
-        let (src, out) = (x.data as *const f32, dst.data as *mut f32);
-        for i in (ith..len).step_by(nth) {
-            let mut v = *src.add(i);
-            if c > 0.0 {
-                v = c * (v * (1.0 / c)).tanh();
-            }
-            let r = v.max(0.0);
-            *out.add(i) = r * r;
-        }
-    }
-}
-
 unsafe fn cpu_decay(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `decay`, host tensors.
     unsafe {
@@ -573,18 +534,6 @@ struct Router {
     scale: f32,
 }
 
-/// `legion_nc_act`.
-#[cfg(feature = "cuda")]
-#[repr(C)]
-struct Act {
-    x: *const f32,
-    y: *mut f32,
-    len: i64,
-    clamped: i32,
-    inv_c: f32,
-    c: f32,
-}
-
 /// `legion_nc_decay`.
 #[cfg(feature = "cuda")]
 #[repr(C)]
@@ -639,7 +588,6 @@ unsafe extern "C" {
     fn legion_nc_prep_launch(p: *const Prep, stream: *mut c_void) -> i32;
     fn legion_nc_out_launch(p: *const Out, stream: *mut c_void) -> i32;
     fn legion_nc_router_launch(p: *const Router, stream: *mut c_void) -> i32;
-    fn legion_nc_act_launch(p: *const Act, stream: *mut c_void) -> i32;
     fn legion_nc_decay_launch(p: *const Decay, stream: *mut c_void) -> i32;
 }
 
@@ -679,24 +627,6 @@ unsafe fn cuda_router_w(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             scale: f32::from_bits(p[3] as u32),
         };
         status("nc_router", legion_nc_router_launch(&r, stream))
-    }
-}
-
-#[cfg(feature = "cuda")]
-unsafe fn cuda_act(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
-    // SAFETY: a node made by `act`, device tensors of the stream's device, contiguous.
-    unsafe {
-        let x = &*dst.src[0];
-        let c = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
-        let a = Act {
-            x: x.data as *const f32,
-            y: dst.data as *mut f32,
-            len: (0..4).map(|i| dst.ne[i]).product(),
-            clamped: i32::from(c > 0.0),
-            inv_c: if c > 0.0 { 1.0 / c } else { 1.0 },
-            c,
-        };
-        status("nc_act", legion_nc_act_launch(&a, stream))
     }
 }
 

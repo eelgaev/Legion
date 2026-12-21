@@ -159,13 +159,12 @@ pub(crate) const PURE: &[&str] = &[
     // heads' greedy argmax, a kernel picked by the row length (#827).
     "cluster_topk",
     "cluster_argmax",
-    // NemoChonk's hyper-connection update and its small-step router, squared ReLU, decay,
+    // NemoChonk's hyper-connection update and its small-step router, decay,
     // delta-rule inputs and output norm (#1414): one kernel each on the compute stream, picked
     // by the node's shapes; the router's ids node launches nothing.
     "nc_hc",
     "nc_router_ids",
     "nc_router_w",
-    "nc_act",
     "nc_decay",
     "nc_prep",
     "nc_out",

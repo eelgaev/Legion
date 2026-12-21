@@ -39,15 +39,6 @@ struct legion_nc_router {
     float         clamp_min, scale;
 };
 
-// Must match src/model/nemochonk/ops.rs (`Act`).
-struct legion_nc_act {
-    const float * x;
-    float *       y;
-    long long     len;
-    int           clamped;
-    float         inv_c, c;
-};
-
 // Must match src/model/nemochonk/ops.rs (`Decay`).
 struct legion_nc_decay {
     const float * alpha;  // token t's row at alpha + t * ld
@@ -190,22 +181,6 @@ __global__ void __launch_bounds__(WARP_SIZE) nc_router_kernel(const legion_nc_ro
     }
 }
 
-__global__ void nc_act_kernel(const legion_nc_act p) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= p.len) {
-        return;
-    }
-    float x = p.x[i];
-    if (p.clamped) {
-        const float zero = 0.0f;
-        x = p.inv_c * x + zero;
-        x = tanhf(x);
-        x = p.c * x + zero;
-    }
-    x = fmaxf(x, 0);
-    p.y[i] = x * x;
-}
-
 __global__ void nc_decay_kernel(const legion_nc_decay p) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.heads * p.n) {
@@ -323,13 +298,6 @@ extern "C" int legion_nc_router_launch(const legion_nc_router * p, cudaStream_t 
         case 32: nc_router_kernel<32><<<p->n, WARP_SIZE, 0, stream>>>(*p); break;
         default: return -1;
     }
-    return (int) cudaGetLastError();
-}
-
-extern "C" int legion_nc_act_launch(const legion_nc_act * p, cudaStream_t stream) {
-    const int threads = 256;
-    const long long blocks = (p->len + threads - 1) / threads;
-    nc_act_kernel<<<(unsigned) blocks, threads, 0, stream>>>(*p);
     return (int) cudaGetLastError();
 }
 

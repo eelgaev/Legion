@@ -1628,9 +1628,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// The default since #565; accepted for older command lines (see --no-nc-hc).
     #[arg(long, hide = true, conflicts_with = "no_nc_hc")]
     nc_hc: bool,
-    /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's nodes for the squared ReLUs, the
-    /// DeltaProduct decay, conv, delta-rule inputs and output norm instead of one Legion op each
-    /// (the same bits; for comparisons).
+    /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's nodes for the DeltaProduct decay,
+    /// conv, delta-rule inputs and output norm instead of one Legion op each (the same bits; for
+    /// comparisons; the squared ReLUs follow --relu-clamp-ggml). Also takes the routed experts'
+    /// sum off moe_combine, so its rounding can move with the graph's layout.
     #[arg(long, help_heading = HEADING)]
     no_nc_ops: bool,
     /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's eight nodes for the MoE router
