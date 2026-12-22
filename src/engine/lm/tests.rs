@@ -562,7 +562,7 @@ fn tensor_parallelism_rejects_what_it_does_not_support() {
     let mut tp = LmConfig::new("unused", DeviceChoice::Cuda);
     tp.tp = 2;
     let e = plan(&qwen, tp.clone());
-    assert!(e.contains("qwen35 models split over 2 GPUs only"), "{e}");
+    assert!(e.contains("qwen35 models split over 2 or 4 GPUs only"), "{e}");
     // The tiny Gemma 4 has routed experts (as the 26B-A4B).
     let e = plan(&gemma, tp.clone());
     assert!(e.contains("not gemma4 with experts"), "{e}");

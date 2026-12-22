@@ -3683,7 +3683,7 @@ fn auto_host_tokens(
             return Ok((0, 0));
         };
         let bytes = stage_bytes.get(si).copied().unwrap_or(0) as u64;
-        // `--tp-per-gpu`: the other rank pins as much for each block, on the same node when
+        // `--tp-per-gpu`: each other rank pins as much for each block, on the same node when
         // its GPU is there.
         let bytes = bytes * pair_ranks_on(cfg.tp_pair.as_ref(), node);
         match nodes.iter_mut().find(|n| n.node == node) {
@@ -3756,12 +3756,13 @@ fn tier_owner(cfg: &LmConfig) -> host_tier::Owner {
 }
 
 /// The `--tp-per-gpu` ranks whose KV host tiers would sit on NUMA node `node`, this one's
-/// included (1 without the pair): the pair's budget there split evenly between them, from the
+/// included (1 without ranks): their budget there split evenly between them, from the
 /// node's memory as the first of them read it ([`host_tier::serve_node`]).
 fn pair_ranks_on(pair: Option<&tp_pair::TpPairRank>, node: u32) -> u64 {
     let Some(p) = pair else { return 1 };
-    let other = (p.cuda - p.rank) + (1 - p.rank);
-    1 + u64::from(tier_node(other) == Some(node))
+    let first = p.cuda - p.rank;
+    let others = (0..p.ranks).filter(|&r| r != p.rank && tier_node(first + r) == Some(node));
+    1 + others.count() as u64
 }
 
 /// The NUMA node a KV host tier of CUDA device `device` would use, if the driver can map one.
@@ -5590,10 +5591,10 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        // A dense qwen35 (#1163) or a Muse Glimmer (#1437) has no meta-device split: `--tp 2`
-        // runs it as two ranks.
+        // A dense qwen35 (#1163) or a Muse Glimmer (#1437) has no meta-device split: `--tp`
+        // runs it as one rank per GPU.
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
-            tracing::info!("--tp 2 on this model: one rank per GPU (as --tp-per-gpu)");
+            tracing::info!("--tp on this model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
         // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
@@ -5615,7 +5616,8 @@ impl LmEngine {
                 "--gdn-state bf16 is not supported with tensor parallelism".into(),
             ));
         }
-        // `--tp-per-gpu`: rank 1 loads on a thread of its own, this call goes on as rank 0.
+        // `--tp-per-gpu`: the other ranks load on threads of their own, this call goes on as
+        // rank 0.
         if cfg.tp_per_gpu {
             return tp_pair::load(cfg);
         }

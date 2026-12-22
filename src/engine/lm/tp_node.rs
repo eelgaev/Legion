@@ -2,9 +2,9 @@
 //! connections made before the model loads, this rank's share of the model, and the ranks
 //! above 0, which run rank 0's steps instead of serving HTTP.
 //!
-//! The same ranks run tensor parallelism over the two GPUs of a pair in one process
-//! (`--tp-per-gpu`, [`super::tp_pair`]): rank 1 loads on a thread of its own, both ranks reach
-//! each other over in-process channels, and their graphs sum over NVLink.
+//! The same ranks run tensor parallelism over the GPUs of one process (`--tp-per-gpu`,
+//! [`super::tp_pair`]): the ranks above 0 load on threads of their own, rank 0 reaches them over
+//! in-process channels, and their graphs sum over NVLink.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -132,7 +132,7 @@ enum Via {
         /// Ranks above 0: where rank 0's control connection arrives.
         control: Option<ControlListener>,
     },
-    /// The two GPUs of a pair in this process.
+    /// The GPUs of this process.
     Pair { sum: Arc<PairSum>, end: End },
 }
 
@@ -188,7 +188,7 @@ fn device(e: impl std::fmt::Display) -> LoadError {
 fn ranks(cfg: &LmConfig) -> Option<(usize, usize)> {
     match (&cfg.tp_net, &cfg.tp_pair) {
         (Some(t), _) => Some((t.n_ranks(), t.rank)),
-        (None, Some(p)) => Some((2, p.rank)),
+        (None, Some(p)) => Some((p.ranks, p.rank)),
         (None, None) => None,
     }
 }
@@ -258,7 +258,7 @@ pub(super) fn start(
     gguf: GgufFile,
 ) -> Result<(GgufFile, Option<Start>), LoadError> {
     if let Some(p) = &cfg.tp_pair {
-        let share = tp_net::shard::view(&gguf, p.rank, 2).map_err(device)?;
+        let share = tp_net::shard::view(&gguf, p.rank, p.ranks).map_err(device)?;
         let end = p
             .take_end()
             .ok_or_else(|| device("--tp-per-gpu: this rank's link was taken already"))?;
@@ -548,21 +548,24 @@ pub(super) fn lead(
             n
         }
         Via::Pair { sum, end } => {
-            let End::Lead(mut link, rank1) = end else {
-                return Err(device("--tp-per-gpu: rank 0 has no link"));
+            let End::Lead(mut links, threads) = end else {
+                return Err(device("--tp-per-gpu: rank 0 has no links"));
             };
-            // Rank 1 answers once it has loaded (its load error is logged on its thread).
-            hello(
-                link.call(crate::node::tp_hello(
-                    2, 1, n_layer, n_blocks, image_step, dense,
-                )),
-                1,
-                &mut blocks,
-            )?;
-            let mut lead = TpLead::pair(link, sum, rank1);
+            let n = sum.ranks();
+            for (link, to) in links.iter_mut().zip(1..) {
+                link.send(crate::node::tp_hello(
+                    n, to, n_layer, n_blocks, image_step, dense,
+                ))
+                .map_err(|e| device(format!("rank {to}: {e}")))?;
+            }
+            // A rank answers once it has loaded (its load error is logged on its thread).
+            for (link, to) in links.iter_mut().zip(1..) {
+                hello(link.wait(), to, &mut blocks)?;
+            }
+            let mut lead = TpLead::pair(links, sum, threads);
             lead.set_draft_split(draft_split);
             exec.set_tp_lead(lead);
-            2
+            n
         }
     };
     if blocks < n_blocks {
@@ -628,9 +631,9 @@ pub(super) fn follow(
         Via::Net { cfg, comm, control } => (cfg, comm, control),
         Via::Pair { sum, end } => {
             let End::Serve(serve) = end else {
-                return device("--tp-per-gpu: rank 1 has no link");
+                return device("--tp-per-gpu: this rank has no link");
             };
-            let mine = (2, rank, exec.model().hp.n_layer);
+            let mine = (sum.ranks(), rank, exec.model().hp.n_layer);
             let mut profile = StepProfile::new(0);
             let mut rows = Default::default();
             let mut media = MediaTable::default();

@@ -156,10 +156,10 @@ fn other_layouts_are_refused() {
     for (c, want) in [
         (
             LmConfig {
-                tp: 4,
+                tp: 3,
                 ..config(&path, true, &spec)
             },
-            "needs --tp 2",
+            "needs --tp 2 or --tp 4",
         ),
         (
             LmConfig {

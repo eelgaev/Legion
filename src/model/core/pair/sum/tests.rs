@@ -1,4 +1,4 @@
-//! The pair all-reduce on two CPU "GPUs" (a thread with a graph each): sums layer after layer,
+//! The all-reduce on two and four CPU "GPUs" (a thread with a graph each): sums layer after layer,
 //! in one piece and in several, over repeated runs of the same graphs.
 
 use super::*;
@@ -48,15 +48,34 @@ fn rank(sum: &PairSum, me: usize, n: i64, x0: &[f32], runs: usize) -> Vec<Vec<f3
         .collect()
 }
 
-fn expected(x0: &[f32]) -> Vec<f32> {
-    let b: Vec<Vec<f32>> = (0..2).map(|r| noise(x0.len(), 7 + r)).collect();
+/// `n` ranks on the CPU.
+fn cpu_ranks(n: usize) -> Vec<RankMemory> {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    (0..n)
+        .map(|_| RankMemory {
+            own: cpu,
+            inbox: vec![cpu; n.ilog2() as usize],
+        })
+        .collect()
+}
+
+fn sum_of(ranks: usize, slot_bytes: usize) -> PairSum {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    PairSum::new(&cpu_ranks(ranks), cpu, slot_bytes).unwrap()
+}
+
+/// The layers' sums over `ranks`, pairs first.
+fn expected(x0: &[f32], ranks: u64) -> Vec<f32> {
+    let b: Vec<Vec<f32>> = (0..ranks).map(|r| noise(x0.len(), 7 + r)).collect();
     let mut x = x0.to_vec();
     for _ in 0..LAYERS {
         x = (0..x.len())
             .map(|i| {
-                let p0 = x[i] * 2.0 + b[0][i];
-                let p1 = x[i] * 3.0 + b[1][i];
-                p0 + p1
+                let p: Vec<f32> = (0..b.len())
+                    .map(|r| x[i] * (r as f32 + 2.0) + b[r][i])
+                    .collect();
+                let pairs: Vec<f32> = p.chunks(2).map(|p| p[0] + p[1]).collect();
+                pairs.into_iter().reduce(|a, b| a + b).unwrap()
             })
             .collect();
     }
@@ -67,46 +86,51 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn check(slot_bytes: usize, n: i64) {
-    let cpu = Backend::cpu().unwrap().buffer_type();
-    let sum = PairSum::new([cpu, cpu], cpu, slot_bytes).unwrap();
+fn check(ranks: usize, slot_bytes: usize, n: i64) {
+    let sum = sum_of(ranks, slot_bytes);
     let x0 = noise((E * n) as usize, 1);
-    let want = expected(&x0);
-    let (a, b) = std::thread::scope(|s| {
-        let h = s.spawn(|| rank(&sum, 1, n, &x0, 3));
-        let a = rank(&sum, 0, n, &x0, 3);
-        (a, h.join().unwrap())
+    let want = expected(&x0, ranks as u64);
+    let got: Vec<_> = std::thread::scope(|s| {
+        let (sum, x0) = (&sum, &x0);
+        let hs: Vec<_> = (0..ranks)
+            .map(|me| s.spawn(move || rank(sum, me, n, x0, 3)))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     assert!(!sum.failed(), "a wait timed out");
-    for (run, (a, b)) in a.iter().zip(&b).enumerate() {
-        assert_eq!(bits(a), bits(&want), "slot {slot_bytes}, run {run}: rank 0");
-        assert_eq!(bits(b), bits(&want), "slot {slot_bytes}, run {run}: rank 1");
+    for (me, runs) in got.iter().enumerate() {
+        for (run, x) in runs.iter().enumerate() {
+            assert_eq!(bits(x), bits(&want), "slot {slot_bytes}, run {run}: {me}");
+        }
+        assert_eq!(sum.all_reduces(me), LAYERS as u32 * 3);
     }
-    // One message per piece per sum on each rank.
+    // One message per piece per sum on each rank and round.
     let per_sum = ((E * n * 4) as usize).div_ceil(slot_bytes) as u64;
-    for r in 0..2 {
-        assert_eq!(
-            sum.sent[r].load(Ordering::Relaxed),
-            per_sum * LAYERS as u64 * 3
-        );
+    for sent in &sum.sent {
+        assert_eq!(sent.load(Ordering::Relaxed), per_sum * LAYERS as u64 * 3);
     }
 }
 
 #[test]
 fn both_ranks_get_the_same_sums() {
-    check(SLOT_BYTES, 5);
+    check(2, SLOT_BYTES, 5);
+}
+
+#[test]
+fn four_ranks_sum_pairs_first() {
+    check(4, SLOT_BYTES, 5);
+    check(4, 64, 7);
 }
 
 #[test]
 fn a_sum_bigger_than_a_slot_goes_in_pieces() {
     // 12 x 7 values = 336 bytes in slots of 64: six pieces, the last short.
-    check(64, 7);
+    check(2, 64, 7);
 }
 
 #[test]
 fn pieces_cover_the_sum() {
-    let cpu = Backend::cpu().unwrap().buffer_type();
-    let sum = PairSum::new([cpu, cpu], cpu, 32).unwrap();
+    let sum = sum_of(2, 32);
     let p: Vec<_> = sum.pieces(100).collect();
     assert_eq!(p, vec![(0, 32), (32, 32), (64, 32), (96, 4)]);
     assert_eq!(sum.pieces(32).count(), 1);
@@ -115,8 +139,7 @@ fn pieces_cover_the_sum() {
 
 #[test]
 fn threads_meet_at_the_same_sum() {
-    let cpu = Backend::cpu().unwrap().buffer_type();
-    let sum = PairSum::new([cpu, cpu], cpu, 32).unwrap();
+    let sum = sum_of(2, 32);
     std::thread::scope(|s| {
         let h = s.spawn(|| {
             for k in 1..=50 {

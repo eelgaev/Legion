@@ -158,8 +158,8 @@ pub struct TpLead {
     links: Vec<RankLink>,
     comm: LeadComm,
     profile: StepProfile,
-    /// A pair's rank 1 thread: joined once its link is closed.
-    follower: Option<std::thread::JoinHandle<()>>,
+    /// The threads of this process's other ranks: joined once their links are closed.
+    followers: Vec<std::thread::JoinHandle<()>>,
     /// Draft rounds go to the other ranks as one request each (`--tp-mtp-chain`,
     /// [`Executor::mtp_chain`]).
     chains: bool,
@@ -220,10 +220,10 @@ pub(super) fn draft_device_rows() -> bool {
 
 impl Drop for TpLead {
     fn drop(&mut self) {
-        // Rank 1 stops when its link closes; wait for it to free its GPU's memory, which it
+        // A rank stops when its link closes; wait for it to free its GPU's memory, which it
         // cannot do once the process has begun to exit.
         self.links.clear();
-        if let Some(h) = self.follower.take() {
+        for h in self.followers.drain(..) {
             let _ = h.join();
         }
     }
@@ -276,7 +276,7 @@ impl TpLead {
             links: links.into_iter().map(RankLink::Net).collect(),
             comm: LeadComm::Net(comm),
             profile: StepProfile::new(profile),
-            follower: None,
+            followers: Vec::new(),
             chains: false,
             local_rows: false,
             step_rows: Vec::new(),
@@ -290,18 +290,18 @@ impl TpLead {
         }
     }
 
-    /// The lead of a pair of GPUs in this process: `link` to rank 1 (on the other GPU, past
-    /// its hello), `sum` the all-reduce both ranks' graphs use, `follower` rank 1's thread.
+    /// The lead of the GPUs of this process: `links` to ranks 1.. in order (past their hello),
+    /// `sum` the all-reduce the ranks' graphs use, `followers` those ranks' threads.
     pub fn pair(
-        link: LocalLink,
+        links: Vec<LocalLink>,
         sum: Arc<PairSum>,
-        follower: Option<std::thread::JoinHandle<()>>,
+        followers: Vec<std::thread::JoinHandle<()>>,
     ) -> Self {
         Self {
-            links: vec![RankLink::Local(link)],
+            links: links.into_iter().map(RankLink::Local).collect(),
             comm: LeadComm::Pair(sum),
             profile: StepProfile::new(0),
-            follower,
+            followers,
             chains: false,
             local_rows: false,
             step_rows: Vec::new(),

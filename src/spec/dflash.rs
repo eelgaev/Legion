@@ -198,18 +198,22 @@ pub struct TpShare {
 }
 
 impl TpShare {
-    /// This rank's intermediate rows of `n_ff`, or why they do not split: every share whole
-    /// Q8_0 blocks (32 values) of the down projection's rows.
+    /// This rank's intermediate rows of `n_ff`, or why they do not split: an even share of whole
+    /// Q8_0 blocks (32 values) of the down projection's rows; whole K-quant super-blocks (256)
+    /// where `n_ff` is made of them, as even as they go (four ranks of a Q4_K drafter's 19,968).
     pub fn rows(&self, n_ff: usize) -> Result<std::ops::Range<usize>, String> {
-        if self.rank >= self.n_ranks || !n_ff.is_multiple_of(32 * self.n_ranks) {
+        let n = self.n_ranks;
+        let k_quant = n_ff.is_multiple_of(256) && n_ff / 256 >= n;
+        if self.rank >= n || !(k_quant || n_ff.is_multiple_of(32 * n)) {
             return Err(format!(
-                "--tp-draft-split: the drafter's {n_ff} intermediate rows do not split into {} \
-                 shares of whole 32-value blocks",
-                self.n_ranks
+                "the drafter's {n_ff} intermediate rows do not split into {n} shares of whole \
+                 32-value blocks"
             ));
         }
-        let share = n_ff / self.n_ranks;
-        Ok(self.rank * share..(self.rank + 1) * share)
+        let g = if k_quant { 256 } else { 32 };
+        let shares = crate::ggml::meta::shares(n_ff as i64, n, g);
+        let start: i64 = shares[..self.rank].iter().sum();
+        Ok(start as usize..(start + shares[self.rank]) as usize)
     }
 
     /// Whether this rank computes the head and picks the drafts (rank 0).

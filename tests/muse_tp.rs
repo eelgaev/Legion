@@ -1,4 +1,4 @@
-//! `--tp 2` on Muse Glimmer (#1437) through the engine on the CPU: two ranks of one process,
+//! `--tp 2` and `--tp 4` on Muse Glimmer (#1437) through the engine on the CPU: the ranks of one process,
 //! each with its share of the heads and FFN rows, give the greedy output of one rank for the
 //! tiny `muse-glimmer`: batched, with a warm sequence, on a second run, and with a DFlash 2
 //! drafter split over the ranks.
@@ -90,16 +90,16 @@ async fn load(c: LmConfig) -> LmEngine {
         .unwrap()
 }
 
-/// The output of one rank, then of two (twice) must be the same, with `spec`.
-async fn ranks_match_one(path: &std::path::Path, spec: SpecConfig) {
+/// The output of one rank, then of `n` (twice) must be the same, with `spec`.
+async fn ranks_match_one(path: &std::path::Path, n: usize, spec: SpecConfig) {
     let one = run_all(&load(config(path, 1, &spec)).await).await;
     assert!(one.iter().all(|r| r.1 == MAX_TOKENS), "too short");
-    let two = load(config(path, 2, &spec)).await;
+    let many = load(config(path, n, &spec)).await;
     for round in 0..2 {
-        assert_eq!(one, run_all(&two).await, "round {round}");
+        assert_eq!(one, run_all(&many).await, "round {round}");
     }
     if spec.enabled() {
-        assert!(two.stats().spec.drafted > 0, "nothing drafted");
+        assert!(many.stats().spec.drafted > 0, "nothing drafted");
     }
 }
 
@@ -108,11 +108,19 @@ async fn two_ranks_give_the_output_of_one() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("muse.gguf");
     tiny::write(&path, 11).unwrap();
-    ranks_match_one(&path, SpecConfig::default()).await;
+    ranks_match_one(&path, 2, SpecConfig::default()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn two_ranks_draft_with_a_split_dflash2_drafter() {
+async fn four_ranks_give_the_output_of_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("muse.gguf");
+    tiny::write(&path, 11).unwrap();
+    ranks_match_one(&path, 4, SpecConfig::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ranks_draft_with_a_split_dflash2_drafter() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("muse.gguf");
     tiny::write(&path, 11).unwrap();
@@ -131,7 +139,8 @@ async fn two_ranks_draft_with_a_split_dflash2_drafter() {
         draft: Some(draft),
         ..Default::default()
     };
-    ranks_match_one(&path, spec).await;
+    ranks_match_one(&path, 2, spec.clone()).await;
+    ranks_match_one(&path, 4, spec).await;
 }
 
 /// What the ranks cannot do yet fails at load, by name.
@@ -152,7 +161,7 @@ fn unsupported_combinations_are_refused() {
         ..config(&path, 2, &off)
     };
     for (c, want) in [
-        (config(&path, 4, &off), "--tp 2"),
+        (config(&path, 3, &off), "--tp 2 or 4"),
         (gpus, "one GPU per rank"),
         (config(&path, 2, &dspark), "--spec mtp|dflash"),
     ] {
