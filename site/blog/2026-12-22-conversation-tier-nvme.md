@@ -96,7 +96,7 @@ series: cold | revived from NVMe/SSD
 28.8K-token document | seconds | 4.67 | 1.19
 9K-token prompt | seconds | 2.15 | 0.99
 6K-token prompt | seconds | 1.71 | 1.02
-hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9, local NVMe SSD
+hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9, local SATA SSD
 cli Legion: legion serve --model <model> \
   --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 262144 \
   --qsa-attn-chain --qsa-scores-tc --ple-ops --long-dataflow --long-dataflow-peer \
