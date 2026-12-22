@@ -248,8 +248,8 @@ pub fn part(arch: &str, bit: u8) -> bool {
 
 /// Whether [`Mode::Default`] runs its parts of architecture `arch` on a compute capability 12.x
 /// GPU that is a GB10 (`gb10`) or not: NemoChonk's on a GB10 only (#1414: its DeltaProduct
-/// layers' six projections of one input, at one column where ggml's GB10 launch is its generic
-/// one, [`gb10_generic_one_col`], reading the Q8_1 blocks its hyper-connection op writes; ggml's
+/// layers' six projections of one input and its attention's four, each input quantized once, at
+/// one column where ggml's GB10 launch is its generic one, [`gb10_generic_one_col`]; ggml's
 /// bits). The rest stay on ggml there (#311, #994: flat).
 pub fn default_on_sm12x(arch: &str, gb10: bool) -> bool {
     gb10 && arch == "nemochonk"
@@ -269,10 +269,16 @@ pub fn gb10_generic_one_col(k: i64) -> bool {
 }
 
 /// Whether the op runs `n` columns of every weight of `ws` as ggml's mmvq does on the current
-/// GPU: [`device_takes_cols`], and on a GB10 one column too where every weight's launch there
-/// is ggml's generic one ([`gb10_generic_one_col`]).
+/// GPU ([`ws_on`]).
 fn device_takes_ws(ws: &[Tensor<'_>], n: i64) -> bool {
-    device_takes_cols(n) || (n == 1 && gb10() && ws.iter().all(|w| gb10_generic_one_col(w.ne()[0])))
+    ws_on(gb10(), ws, n)
+}
+
+/// Whether the op runs `n` columns of every weight of `ws` as ggml's mmvq does on a GPU that is
+/// a GB10 (`gb10`) or not: [`cols_on`], and on a GB10 one column too where every weight's launch
+/// there is ggml's generic one ([`gb10_generic_one_col`]).
+fn ws_on(gb10: bool, ws: &[Tensor<'_>], n: i64) -> bool {
+    cols_on(gb10, n) || (n == 1 && gb10 && ws.iter().all(|w| gb10_generic_one_col(w.ne()[0])))
 }
 
 /// The parts compute capability 12.x (the GB10, #311; RTX 50, #1200) never runs: its
@@ -622,7 +628,7 @@ pub fn swiglu<'a>(ctx: &'a Context, gate: Tensor<'a>, up: Tensor<'a>, x: Tensor<
 }
 
 /// Whether [`swiglu_down`] takes `gate`, `up` and `down` with `x`: [`takes_swiglu`], and `down`
-/// [`fits`] the SwiGLU's `[rows, n]` output in one GPU's memory, its Q8_1 blocks within a slot.
+/// takes the SwiGLU's `[rows, n]` output ([`down_on`]) in one GPU's memory.
 pub fn takes_swiglu_down(
     gate: Tensor<'_>,
     up: Tensor<'_>,
@@ -630,10 +636,16 @@ pub fn takes_swiglu_down(
     x: Tensor<'_>,
 ) -> bool {
     let (m, n) = (gate.ne()[1], x.ne()[1]);
-    takes_swiglu(gate, up, x)
-        && weight_fits(down, m, n)
-        && !down.is_host()
-        && !down.is_meta()
+    takes_swiglu(gate, up, x) && down_on(gb10(), down, m, n) && !down.is_host() && !down.is_meta()
+}
+
+/// Whether the op runs the down projection `down` of a SwiGLU output of `n` columns of `m`
+/// values as ggml's mmvq does on a GPU that is a GB10 (`gb10`) or not: it [`fits`], its own
+/// launch is one the op has ([`ws_on`]: its rows are as long as gate's and up's are many, so
+/// theirs says nothing about it), and the Q8_1 blocks fit a slot.
+fn down_on(gb10: bool, down: Tensor<'_>, m: i64, n: i64) -> bool {
+    weight_fits(down, m, n)
+        && ws_on(gb10, &[down], n)
         && m / GROUP <= SLOT_ROW_BLOCKS
         && m / GROUP * n <= SLOT_BLOCKS
 }

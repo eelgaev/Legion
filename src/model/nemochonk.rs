@@ -1224,8 +1224,8 @@ impl Model {
         let g = self.nemochonk().gdp;
         let (heads, v, r) = (g.heads, g.d_value, g.rank);
         let channels = g.conv_channels();
-        // Decode-sized steps on a V100: the six projections of `h` in two q8_group ops over one
-        // quantization of it (ggml's mmvq bits, [`crate::model::core::q8_group`]).
+        // Decode-sized steps on a V100 or a GB10: the six projections of `h` in two q8_group ops
+        // over one quantization of it (ggml's mmvq bits, [`crate::model::core::q8_group`]).
         let each = |names: &[&str]| -> Result<Vec<Tensor<'a>>, ModelError> {
             match self.lmm_dense(ctx, il, names, h) {
                 Some(out) => Ok(out),

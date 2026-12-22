@@ -616,6 +616,26 @@ fn gb10_one_column_where_ggml_takes_its_generic_launch() {
 }
 
 #[test]
+fn gb10_one_column_checks_the_down_projection_too() {
+    let ctx = Context::new(16, 0);
+    let w = |k, rows| ctx.new_tensor(types::Q8_0, &[k, rows]);
+    // A shared expert of n_ff 2,048 on 2,560 values: gate and up take ggml's generic launch at
+    // one column, the down projection (2 trips, one wide one, none idle) its wider one.
+    let (gate, down) = (w(2560, 2048), w(2048, 2560));
+    assert!(ws_on(true, &[gate, gate], 1));
+    assert!(weight_fits(down, 2048, 1));
+    assert!(!down_on(true, down, 2048, 1));
+    // The same weight at 2-4 columns (a slot's blocks), and at one off a GB10.
+    for n in 2..=4 {
+        assert!(down_on(true, down, 2048, n), "{n} columns");
+    }
+    assert!(!down_on(true, down, 2048, 5));
+    assert!(down_on(false, down, 2048, 1));
+    // n_ff 1,024: one trip, the generic launch.
+    assert!(down_on(true, w(1024, 2560), 1024, 1));
+}
+
+#[test]
 fn default_parts_on_sm12x_are_nemochonk_on_a_gb10_only() {
     assert!(default_on_sm12x("nemochonk", true));
     assert!(!default_on_sm12x("nemochonk", false));
