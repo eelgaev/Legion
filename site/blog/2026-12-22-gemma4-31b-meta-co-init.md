@@ -1,20 +1,17 @@
 ---
 title: "Gemma 4 31B QAT UD-Q4_K_XL on 2x V100: tensor parallelism now 19% faster for one user, by default"
-time: 2026-12-22T13:00Z
+time: 2026-12-22T11:36Z
 description: With --tp, Legion now keeps its step graphs ready instead of rebuilding them every token. On two 16 GB V100s Gemma 4 31B with MTP drafting runs chats 19% faster, by default. Same output with --deterministic; prefill unchanged. Legion now leads llama.cpp at 1, 4 and 16 users.
-prs: 572, 573
+prs: 572, 573, 578
 tags: ac922, v100, sm70, gemma4
-draft: true
 ---
-DRAFT. Publish after the default-on PR merges (add its number to `prs:`).
-
 Gemma 4 31B QAT on two V100s was our one model where a single user was still slower than llama.cpp on some chats.
 That turned out to be host bookkeeping, not the GPUs. With tensor parallelism (`--tp`), every step graph is spread
 over both GPUs through ggml's meta device, and each graph needs thousands of small per-GPU tensor records built on
 the CPU before it runs. Gemma's verify step and its MTP draft passes share the cache and the weights, so Legion used
 to rebuild those records before every run, with both GPUs idle. `--meta-co-init`, until now opt-in, tracks when
 ggml really drops them and rebuilds the step's graphs together, so they then alternate with no rebuild at all.
-**It is now the default for every `--tp` run**; `--no-meta-co-init` turns it off.
+**It is now the default for every `--tp` run** ([#578](https://github.com/eelgaev/Legion/pull/578)); `--no-meta-co-init` turns it off.
 
 Before, every switch to a 4-token verify step cost about 44 ms, so the MTP drafter never went past depth 2. Now a
 4-token step takes 22.1 ms against 20.6 ms for 3 tokens, and drafting runs one deeper.
