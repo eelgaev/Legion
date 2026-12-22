@@ -139,7 +139,7 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
       <li>
         <a class="card tagged" href="blog/2026-12-22-gemma4-31b-meta-co-init.html">
           <p class="post-meta"><time datetime="2026-12-22T11:36Z">2026-12-22 11:36 UTC</time></p>
-          <h3>"Gemma 4 31B QAT UD-Q4_K_XL on 2x V100: tensor parallelism now 19% faster for one user, by default"</h3>
+          <h3>Gemma 4 31B QAT UD-Q4_K_XL on 2x V100: tensor parallelism now 19% faster for one user, by default</h3>
           <p>With --tp, Legion now keeps its step graphs ready instead of rebuilding them every token. On two 16 GB V100s Gemma 4 31B with MTP drafting runs chats 19% faster, by default. Same output with --deterministic; prefill unchanged. Legion now leads llama.cpp at 1, 4 and 16 users.</p>
         </a>
         <p class="card-tags"><a class="tag" href="blog/tag/ac922.html">AC922</a> <a class="tag" href="blog/tag/v100.html">V100</a> <a class="tag" href="blog/tag/sm70.html">sm_70 Volta</a> <a class="tag" href="blog/tag/gemma4.html">Gemma 4</a></p>
@@ -147,7 +147,7 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
       <li>
         <a class="card tagged" href="blog/2026-12-22-reasoning-levels-api.html">
           <p class="post-meta"><time datetime="2026-12-22T09:33Z">2026-12-22 09:33 UTC</time></p>
-          <h3>"Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts"</h3>
+          <h3>Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts</h3>
           <p>Legion reads each model's reasoning levels from its own chat template, with the same probe as llama.cpp, and lists them Anthropic-style in /v1/models and llama.cpp-style in /props. Checked on 74 checkpoints across our machines: all match llama.cpp.</p>
         </a>
         <p class="card-tags"><a class="tag" href="blog/tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a> <a class="tag" href="blog/tag/nemochonk.html">NemoChonk</a> <a class="tag" href="blog/tag/gemma4.html">Gemma 4</a> <a class="tag" href="blog/tag/glm-5.3-flash.html">GLM-5.3-Flash</a></p>
