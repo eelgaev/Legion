@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: every web/js module parses
+      - name: build (node --check every web/js module; no bundler by design)
         run: for f in web/js/*.js; do node --check "$f" || exit 1; done
-      - name: node --test tests/web_*.test.mjs
+      - name: test (node --test tests/web_*.test.mjs)
         run: node --test tests/web_*.test.mjs
