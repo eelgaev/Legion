@@ -413,19 +413,21 @@ impl Layout {
         }
         // Several GPUs read the embeddings: pinned host memory. So does the host tier's one
         // discrete GPU (#37, [`embd_on_host`]): a step reads only its tokens' rows, and the VRAM
-        // holds expert slots instead.
+        // holds expert slots instead. And each rank of `--tp 2` over an expert cache (#1439).
+        let pair_cache = cfg.tp_pair.is_some() && mode == ExpertMode::Cache;
         let embd_host = embd_on_host(
             n_stages,
-            node.is_none()
-                && super::ssd_tier::host_tier_wanted(
-                    std::env::consts::ARCH,
-                    mode,
-                    hp.arch.name(),
-                    n_stages,
-                    cfg.tp,
-                    devs[0].map(|d| d.kind()),
-                    arenas.is_some(),
-                ),
+            pair_cache
+                || node.is_none()
+                    && super::ssd_tier::host_tier_wanted(
+                        std::env::consts::ARCH,
+                        mode,
+                        hp.arch.name(),
+                        n_stages,
+                        cfg.tp,
+                        devs[0].map(|d| d.kind()),
+                        arenas.is_some(),
+                    ),
             gguf.tensor("output.weight").is_some(),
             std::env::var_os("LEGION_DEBUG_EMBD_DEVICE").is_some(),
         );

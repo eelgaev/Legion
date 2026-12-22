@@ -5551,6 +5551,12 @@ impl Executor {
         if self.model.experts().is_some_and(|r| r.is_lent()) {
             return Ok(true);
         }
+        let lean = self.model.experts().is_some_and(|r| r.lean_lend());
+        self.tp_mirror_experts(crate::node::ExpertsOp::Lend {
+            tokens: tokens as u64,
+            longest: longest as u64,
+            lean,
+        });
         self.keep_spares();
         self.drop_mixed();
         // The shared prompt buffers too (#836): the lend wants their memory. Graphs kept after
@@ -5614,6 +5620,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.lean_left()) {
             return Ok(0);
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::LendRest);
         self.wait_commit();
         self.flush_deferred()?;
         self.model
@@ -5634,6 +5641,7 @@ impl Executor {
         if self.model.experts().is_none_or(|r| r.short_lend() == on) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::ShortLend(on));
         self.wait_commit();
         self.flush_deferred()?;
         self.drop_mixed();
@@ -5752,6 +5760,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.is_lent()) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::Restore);
         let t = std::time::Instant::now();
         // Decode graphs big enough to have staged in this lend read its staging, which the
         // restore releases ([`lend_decode`]): built again on their next step.
@@ -5808,6 +5817,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.refill_at_admit()) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::StepUnlent);
         self.wait_commit();
         self.flush_deferred()?;
         match self.model.experts_mut() {
@@ -5846,6 +5856,7 @@ impl Executor {
     /// Refills the expert slots [`Self::restore_experts_leaving`] left without VRAM, while the
     /// cache is not lent (the steps' graphs stay: they look experts up in the tables).
     pub fn refill_experts(&mut self) -> Result<(), ModelError> {
+        self.tp_mirror_experts(crate::node::ExpertsOp::Refill);
         self.wait_commit();
         self.flush_deferred()?;
         match self.model.experts_mut() {

@@ -5590,9 +5590,12 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
+        if let Some(why) = tp_pair::nemochonk_refused(&cfg) {
+            return Err(LoadError::Device(why));
+        }
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
-            tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
+            tracing::info!("--tp 2 on this architecture: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
         // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
@@ -7532,9 +7535,9 @@ impl LmEngine {
         let kv_auto = spill_default
             && cfg.switches.kv_vmm.is_none()
             && mode == ExpertMode::Cache
-            && layout.stages.len() == 2
+            // Or over the two ranks of `--tp 2` (#1439), each with the whole KV cache.
+            && (layout.stages.len() == 2 && tp_start.is_none() || cfg.tp_pair.is_some())
             && !tp_fit
-            && tp_start.is_none()
             && layout.node.is_none()
             && host_tokens == 0;
         // `--spec-gate-cost-model` not given: where MTP drafts pay again past the matvec
@@ -7979,7 +7982,7 @@ impl LmEngine {
                 let plain = hbm_blocks == n_blocks
                     && exec.kv_slot_blocks() == 0
                     && layout.node.is_none()
-                    && tp_start.is_none()
+                    && (tp_start.is_none() || cfg.tp_pair.is_some())
                     && cfg.long_prompts.min_tokens > 0
                     // No measured long step with every expert in host memory on one GPU: a
                     // lend there frees every slot, the tail's bytes among them.
@@ -8355,6 +8358,7 @@ impl LmEngine {
                     n_blocks,
                     ring_save_bufts(&layout),
                     drafter,
+                    kv_lend,
                     cfg.gpus,
                 ));
             }
@@ -11441,7 +11445,10 @@ impl Worker {
         let lend = self.kv_lend.as_mut().expect("a lent KV tail");
         let host_held = lend.host_held;
         let reserve = self.long_reserve;
-        let grown = lend.grow(&self.exec, reserve, blocks);
+        let grown = self
+            .exec
+            .tp_kv_grow(reserve)
+            .and_then(|()| lend.grow(&self.exec, reserve, blocks));
         let (mapped, unmapped) = (lend.mapped, lend.unmapped_vram());
         self.pool.set_slow_limit(mapped as u32);
         let (bytes, restored, host) = match grown {
@@ -11646,7 +11653,11 @@ impl Worker {
         let host = host.filter(|h| h.bytes > 0);
         let t = Instant::now();
         let lend = self.kv_lend.as_mut().expect("checked above");
-        let mut shrunk = lend.shrink(&mut self.exec, host.as_ref());
+        let held = host.as_ref().map(|_| self.pool.slow_used());
+        let mut shrunk = self
+            .exec
+            .tp_kv_shrink(held.unwrap_or_default())
+            .and_then(|()| lend.shrink(&mut self.exec, host.as_ref()));
         if host.is_some()
             && let Err(e) = &shrunk
         {
@@ -11657,9 +11668,14 @@ impl Worker {
             self.kv_evict_tail(keep);
             let lend = self.kv_lend.as_mut().expect("checked above");
             shrunk = if self.pool.slow_in_use() == 0 {
-                lend.shrink(&mut self.exec, None)
+                self.exec
+                    .tp_kv_shrink(Vec::new())
+                    .and_then(|()| lend.shrink(&mut self.exec, None))
             } else {
-                lend.grow(&self.exec, 0, usize::MAX).and(Err(e))
+                self.exec
+                    .tp_kv_grow(0)
+                    .and_then(|()| lend.grow(&self.exec, 0, usize::MAX))
+                    .and(Err(e))
             };
         }
         // The pool hands out only blocks with memory behind them (#37).
