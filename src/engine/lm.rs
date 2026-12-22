@@ -12612,6 +12612,14 @@ impl Worker {
                             o.accepted
                         )
                     });
+                } else {
+                    draft_log(|| {
+                        format!(
+                            "W {} {} {n_tok} {step_ms:.3}",
+                            drafts.tokens.len(),
+                            o.accepted
+                        )
+                    });
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
