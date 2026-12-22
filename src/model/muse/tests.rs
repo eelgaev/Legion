@@ -275,7 +275,6 @@ fn windowed_ring_gather_matches_whole_span() {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
-                        steer: 0.0,
                     }],
                 }])
                 .unwrap();
@@ -344,7 +343,6 @@ fn captures_span_pipeline_stages() {
                     ring: 0,
                     logits: Logits::Greedy,
                     media: None,
-                    steer: 0.0,
                 }],
             }])
             .unwrap();

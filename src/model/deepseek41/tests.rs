@@ -548,7 +548,6 @@ fn tiny_rings_give_the_whole_cache_tokens() {
                         logits: Logits::Greedy,
                         ring: *s,
                         media: None,
-                        steer: 0.0,
                     }],
                 })
                 .collect();
@@ -739,7 +738,6 @@ fn one_seq_step(
             ring: 0,
             logits,
             media: None,
-            steer: 0.0,
         }],
     }])
     .unwrap()

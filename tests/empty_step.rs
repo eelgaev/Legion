@@ -31,7 +31,6 @@ fn a_step_without_tokens_is_a_no_op() {
             ring: 0,
             logits: Logits::Last,
             media: None,
-            steer: 0.0,
         }],
         verify: false,
     };
@@ -48,7 +47,6 @@ fn a_step_without_tokens_is_a_no_op() {
             ring: 0,
             logits: Logits::Last,
             media: None,
-            steer: 0.0,
         }],
         verify: false,
     };

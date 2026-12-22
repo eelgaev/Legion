@@ -599,7 +599,6 @@ fn quantized_cache_paged_sparse_attention_matches_gather() {
                         ring: 0,
                         logits: Logits::All,
                         media: None,
-                        steer: 0.0,
                     }],
                 }])
                 .unwrap();
@@ -781,7 +780,6 @@ fn batched_steps_and_state_copies_match_single_runs() {
         ring: 0,
         logits: Logits::Last,
         media: None,
-        steer: 0.0,
     };
     let out = exec
         .step(&[
@@ -816,7 +814,6 @@ fn batched_steps_and_state_copies_match_single_runs() {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
-                steer: 0.0,
             }],
         }])
         .unwrap();
@@ -1282,7 +1279,6 @@ fn check_mixed_steps(
             ring: 0,
             logits,
             media: None,
-            steer: 0.0,
         }
     }
     let mut last = step(&[
@@ -1382,7 +1378,6 @@ fn split_over_two_nodes_matches_one() {
         ring: 0,
         logits,
         media: None,
-        steer: 0.0,
     };
     let group = |slot, s| Group {
         slot,

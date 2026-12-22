@@ -101,10 +101,22 @@ pub(super) fn resolve(
     }
 }
 
+impl super::Worker {
+    /// Tells the executor the settings of `seqs`, in state slots `slot..`, for the step about to
+    /// run them.
+    pub(super) fn steer_slots(&mut self, slot: usize, seqs: &[super::Seq<'_>]) {
+        if self.exec.model().has_control_vector() {
+            for (i, s) in seqs.iter().enumerate() {
+                self.exec.set_steer(slot + i, s.steering.coef);
+            }
+        }
+    }
+}
+
 /// One sequence's setting.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct Steering {
-    /// What its tokens are steered with ([`crate::model::core::SeqInput::steer`]); 0: nothing.
+    /// What its tokens are steered with ([`crate::model::core::Executor::set_steer`]); 0: nothing.
     pub(super) coef: f32,
     salt: [u32; 4],
 }

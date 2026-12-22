@@ -83,7 +83,6 @@ fn a_budget_bounds_the_kept_graphs_not_the_tokens() {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
-                        steer: 0.0,
                     }],
                 }])
                 .unwrap();

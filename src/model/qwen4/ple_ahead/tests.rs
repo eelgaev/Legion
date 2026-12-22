@@ -88,7 +88,6 @@ fn rows_gathered_ahead_change_no_bit() {
                         ring: 0,
                         logits: Logits::Last,
                         media: None,
-                        steer: 0.0,
                     }],
                 }])
                 .unwrap();

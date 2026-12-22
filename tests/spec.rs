@@ -177,7 +177,6 @@ fn speculate(exec: &mut Executor, seqs: &mut [Seq], max_k: &mut dyn FnMut() -> u
                         ring: 0,
                         logits: Logits::First(1 + drafts[i].len()),
                         media: None,
-                        steer: 0.0,
                     })
                     .collect(),
                 verify: n_tok > 1,
@@ -193,7 +192,6 @@ fn speculate(exec: &mut Executor, seqs: &mut [Seq], max_k: &mut dyn FnMut() -> u
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
-                    steer: 0.0,
                 }],
                 verify: false,
             });
@@ -518,7 +516,6 @@ fn captured_hidden_states_match_the_trace() {
                 ring: 0,
                 logits: Logits::None,
                 media: None,
-                steer: 0.0,
             }],
             verify: false,
         }])
@@ -541,7 +538,6 @@ fn captured_hidden_states_match_the_trace() {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
-                    steer: 0.0,
                 }],
                 verify: false,
             }])
@@ -742,7 +738,6 @@ fn a_commit_of_many_layers_and_slots_fits_its_graph() {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
-                steer: 0.0,
             }],
             verify: false,
         })
@@ -759,7 +754,6 @@ fn a_commit_of_many_layers_and_slots_fits_its_graph() {
                 ring: 0,
                 logits: Logits::All,
                 media: None,
-                steer: 0.0,
             })
             .collect(),
         verify: true,
@@ -794,7 +788,6 @@ fn state_copies_wait_for_the_commit() {
                 ring: 0,
                 logits: Logits::All,
                 media: None,
-                steer: 0.0,
             }],
             verify,
         };

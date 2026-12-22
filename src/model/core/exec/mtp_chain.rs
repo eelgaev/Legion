@@ -309,7 +309,6 @@ impl Executor {
                         ring: rows[k].ring,
                         logits: Logits::Last,
                         media: rows[k].media,
-                        steer: 0.0,
                     })
                     .collect(),
                 verify: false,

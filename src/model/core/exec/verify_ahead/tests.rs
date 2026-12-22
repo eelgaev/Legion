@@ -11,7 +11,6 @@ fn seqs<'b>(tokens: &'b [u32], n_past: &[usize]) -> Vec<SeqInput<'b>> {
             ring: 0,
             logits: Logits::All,
             media: None,
-            steer: 0.0,
         })
         .collect()
 }

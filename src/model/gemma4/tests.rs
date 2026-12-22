@@ -200,7 +200,6 @@ fn meta_executor_alternates_kept_graphs() {
                         logits: Logits::Greedy,
                         ring: *s,
                         media: None,
-                        steer: 0.0,
                     }],
                 })
                 .collect();
@@ -282,7 +281,6 @@ fn meta_executor_runs_the_assistant() {
                     logits: Logits::Last,
                     ring: 0,
                     media: None,
-                    steer: 0.0,
                 }],
             }
         }
@@ -394,7 +392,6 @@ fn meta_steps_stay_within_measured_buffers() {
         ring: 0,
         logits: Logits::Last,
         media: None,
-        steer: 0.0,
     };
     let dec = |from: usize| Group {
         slot: from,
@@ -478,7 +475,6 @@ fn gather_budget_splits_steps_without_changing_them() {
             ring: 0,
             logits: Logits::Last,
             media: None,
-            steer: 0.0,
         };
         let prompts: Vec<Vec<u32>> = lens
             .iter()
@@ -591,7 +587,6 @@ fn windowed_ring_gather_matches_whole_span() {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
-                        steer: 0.0,
                     }],
                 }])
                 .unwrap();
@@ -670,7 +665,6 @@ fn meta_executor_readies_alternating_graphs() {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
-                    steer: 0.0,
                 }],
             }
         }
@@ -771,7 +765,6 @@ fn windowed_gather_spans_long_chunks_and_two_rings() {
                         ring: 0,
                         logits: Logits::FirstGreedy(chunk.len()),
                         media: None,
-                        steer: 0.0,
                     }],
                 }])
                 .unwrap();
@@ -795,7 +788,6 @@ fn windowed_gather_spans_long_chunks_and_two_rings() {
                             ring: 1 + i,
                             logits: Logits::Greedy,
                             media: None,
-                            steer: 0.0,
                         }],
                     }])
                     .unwrap();
@@ -825,7 +817,6 @@ fn windowed_gather_spans_long_chunks_and_two_rings() {
                             ring: 1 + i,
                             logits: Logits::FirstGreedy(n),
                             media: None,
-                            steer: 0.0,
                         })
                         .collect(),
                 }])
@@ -887,7 +878,6 @@ fn meta_backend_reinitializes_only_what_was_dropped() {
                 logits: Logits::Last,
                 ring: 0,
                 media: None,
-                steer: 0.0,
             }],
         }
     }
@@ -1082,7 +1072,6 @@ fn image_prompt_rows(
                     ring: 0,
                     logits: Logits::Greedy,
                     media: image_rows.then_some(&media),
-                    steer: 0.0,
                 }],
             }])
             .unwrap();

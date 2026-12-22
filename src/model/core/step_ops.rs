@@ -26,7 +26,6 @@ impl Model {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
-                steer: 0.0,
             }],
             verify: false,
         }];

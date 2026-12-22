@@ -84,7 +84,6 @@ fn seq(tokens: &[u32]) -> SeqInput<'_> {
         ring: 0,
         logits: Logits::None,
         media: None,
-        steer: 0.0,
     }
 }
 

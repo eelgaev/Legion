@@ -16,7 +16,7 @@
 //!   where a block writes, as XeStrata's `block-project` does. The directions of a layer must be orthogonal, so the sum is a
 //!   projection.
 //!
-//! `c` is the file's scale (`FILE:SCALE`) times the sequence's own ([`SeqInput::steer`]), a value
+//! `c` is the file's scale (`FILE:SCALE`) times the sequence's own ([`Executor::set_steer`]), a value
 //! per token in an input of the step ([`Inputs::steer`]): sequences with different settings
 //! share a batch, and a token with `c = 0` passes through bit for bit. A step in which no
 //! sequence is steered has neither the input nor the op: its graph is the one of a model
@@ -25,7 +25,7 @@
 //! An architecture opts in ([`Arch::control_vectors`]) and calls [`Pass::sublayer_out`] on each
 //! sub-layer's output before writing it.
 //!
-//! [`SeqInput::steer`]: super::SeqInput::steer
+//! [`Executor::set_steer`]: super::Executor::set_steer
 //! [`Inputs::steer`]: super::Inputs::steer
 //! [`Arch::control_vectors`]: super::Arch::control_vectors
 //! [`Pass::sublayer_out`]: super::Pass::sublayer_out

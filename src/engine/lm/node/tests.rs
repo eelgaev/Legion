@@ -174,7 +174,6 @@ fn rank_1_drafts_as_one_machine_does() {
                 ring: 0,
                 logits,
                 media: None,
-                steer: 0.0,
             }],
             verify,
         }

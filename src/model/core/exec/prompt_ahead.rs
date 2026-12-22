@@ -23,7 +23,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::{Executor, Group, GroupShape, KV_BLOCK, Logits, SeqInput, batch_shape, with_kv};
+use super::{
+    Executor, Group, GroupShape, KV_BLOCK, Logits, SeqInput, batch_shape, with_kv, with_steer,
+};
 
 #[cfg(test)]
 mod tests;
@@ -158,7 +160,10 @@ impl Executor {
         }
         let ahead = next_groups(groups, next, table)?;
         let arch = &*self.model.hp.arch;
-        let mut next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
+        let mut next = with_steer(
+            with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv),
+            &st.rec,
+        );
         // The shape the next step marks with its fold (`step_here`).
         if let [g] = &mut next[..]
             && g.n_seqs == 1

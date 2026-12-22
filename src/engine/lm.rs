@@ -12071,6 +12071,10 @@ impl Worker {
             &fed,
             decoding.iter().map(|s| 1 + s.draft.tokens.len()),
         );
+        self.steer_slots(0, decoding);
+        for &(i, _) in &plan.chunks {
+            self.steer_slots(prefilling[i].slot, &prefilling[i..=i]);
+        }
         let mut groups = Vec::new();
         if !decoding.is_empty() {
             groups.push(decode_group(decoding, &fed, &plan, 0));
@@ -12087,7 +12091,6 @@ impl Worker {
                     ring: s.ring,
                     logits: s.chunk_logits(len, end),
                     media: s.media(),
-                    steer: s.steering.coef,
                 }],
                 verify: false,
             });
@@ -13840,7 +13843,6 @@ fn decode_group<'a>(
                     s.active.logits_kind()
                 },
                 media: s.media(),
-                steer: s.steering.coef,
             })
             .collect(),
         verify,

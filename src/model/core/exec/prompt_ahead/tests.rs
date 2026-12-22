@@ -8,7 +8,6 @@ fn seq<'b>(tokens: &'b [u32], n_past: usize) -> SeqInput<'b> {
         ring: 0,
         logits: Logits::None,
         media: None,
-        steer: 0.0,
     }
 }
 

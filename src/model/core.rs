@@ -668,8 +668,6 @@ pub struct SeqInput<'b> {
     /// The sequence's images ([`Media`]): their tokens' input rows and the positions of every
     /// token. `None`: text only, positions `[p, p, p, 0]`.
     pub media: Option<&'b Media>,
-    /// How strongly the model's control vector steers it ([`cvec`]); 0: not at all.
-    pub steer: f32,
 }
 
 /// Sequences of a batch step that run their DeltaNet layers together: the same number of
@@ -745,7 +743,7 @@ pub struct GroupShape {
     /// ([`fold_floor::ab_pair_cut`]). 0: no fold, also for a step of the same size cut
     /// otherwise. Kept apart from the unfolded steps' graphs.
     pub(crate) fold_at: usize,
-    /// Some sequence is steered by the control vector ([`SeqInput::steer`]): the step's graph
+    /// Some sequence is steered by the control vector ([`with_steer`]): the step's graph
     /// applies it, each token by its own factor. Kept apart from the plain steps' graphs.
     pub(crate) steer: bool,
 }
@@ -799,7 +797,7 @@ impl GroupShape {
             spans: img > 0 && n_tok > 1 && arch.is_some_and(|a| a.image_tokens_bidirectional()),
             captures: Vec::new(),
             fold_at: 0,
-            steer: g.seqs.iter().any(|s| s.steer != 0.0),
+            steer: false,
         }
     }
 
@@ -879,6 +877,15 @@ pub(crate) fn with_kv(
         for (sh, g) in shape.iter_mut().zip(groups) {
             sh.kv_slots = g.seqs.iter().map(|s| s.blocks[0] / per).collect();
         }
+    }
+    shape
+}
+
+/// `shape`, of `groups` whose recurrent slots are `rec`'s: its groups with a steered sequence
+/// marked ([`StatePool::set_steer`]). Not for an MTP head's passes, which are not steered.
+pub(crate) fn with_steer(mut shape: Vec<GroupShape>, rec: &StatePool) -> Vec<GroupShape> {
+    for g in shape.iter_mut() {
+        g.steer = (g.slot..g.slot + g.n_seqs).any(|s| rec.steer(s) != 0.0);
     }
     shape
 }
@@ -1348,16 +1355,12 @@ impl<'a> Inputs<'a> {
         let mut cells = Vec::with_capacity(n);
         let mut ring_cells = Vec::new();
         let mut out = Vec::new();
-        let mut steer = Vec::new();
         for (g, sh) in groups.iter().zip(shape) {
             let ring = KvRing {
                 blocks: sh.ring,
                 sets: 1,
             };
             for s in &g.seqs {
-                if self.steer.is_some() {
-                    steer.resize(steer.len() + s.tokens.len(), s.steer);
-                }
                 for (i, &t) in s.tokens.iter().enumerate() {
                     let p = s.n_past + i;
                     if let Some(row) = s.media.and_then(|m| m.row(p)) {
@@ -1395,9 +1398,6 @@ impl<'a> Inputs<'a> {
         if let Some((rows, idx)) = self.img {
             sink.f32(rows, &img_rows);
             sink.i32(idx, &img_idx);
-        }
-        if let Some(t) = self.steer {
-            sink.f32(t, &steer);
         }
         sink.i32(self.cells, &cells);
         if let Some(t) = self.ring_cells {
@@ -3890,14 +3890,16 @@ impl Model {
                     Logits::Last
                 },
                 media: None,
-                steer: state.steer(),
             }],
             verify: false,
         }];
         let table = self
             .paged_for(&state.kv, &groups)
             .then_some(state.blocks.len());
-        let shape = batch_shape(&groups, table, Some(&*self.hp.arch));
+        let shape = with_steer(
+            batch_shape(&groups, table, Some(&*self.hp.arch)),
+            &state.rec,
+        );
         let ctx = Context::new(GRAPH_SIZE, GRAPH_SIZE);
         let opts = StepOpts::default();
         let (graph, inputs, taps) = self.build(&ctx, &state.kv, &state.rec, opts, &shape, trace)?;
@@ -4115,7 +4117,8 @@ impl Model {
     }
 
     /// Fills the architecture's inputs of a step (after [`Inputs::fill`]; see
-    /// [`Arch::fill_inputs`]) through `sink`.
+    /// [`Arch::fill_inputs`]) through `sink`, and the control vector's factor of every token, its
+    /// slot's in `rec`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fill_extra(
         &self,
@@ -4127,6 +4130,13 @@ impl Model {
         spec: Option<&SpecPool>,
         sink: &mut dyn InputSink,
     ) {
+        if let Some(t) = inputs.steer {
+            let coef: Vec<f32> = (shape.iter())
+                .flat_map(|g| (g.slot..g.slot + g.n_seqs).map(move |s| (s, g.n_tok)))
+                .flat_map(|(s, n)| std::iter::repeat_n(rec.steer(s), n))
+                .collect();
+            sink.f32(t, &coef);
+        }
         self.hp
             .arch
             .fill_inputs(self, inputs, groups, shape, rec, kv, spec, sink);

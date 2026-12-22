@@ -30,7 +30,7 @@ use crate::ggml::model_bytes::{Kind, Phase};
 use crate::ggml::{ComputeAllocator, Context, GgmlError, KeptGraph, KeptParts};
 use crate::model::core::{
     Group, GroupShape, Inputs, Logits, Media, ModelError, SeqInput, StepOpts, StepOutput, Traced,
-    batch_shape, graph_size, with_kv,
+    batch_shape, graph_size, with_kv, with_steer,
 };
 
 /// Default graphs a stage keeps for pieces ([`Executor::set_pipe_graphs`]).
@@ -45,7 +45,6 @@ struct OwnedSeq {
     logits: Logits,
     /// Its images, for the positions after them (a clone shares the rows).
     media: Option<Media>,
-    steer: f32,
 }
 
 /// A [`Group`] owned.
@@ -70,7 +69,6 @@ fn own(groups: &[Group<'_>]) -> Vec<OwnedGroup> {
                     ring: s.ring,
                     logits: s.logits,
                     media: s.media.cloned(),
-                    steer: s.steer,
                 })
                 .collect(),
             verify: g.verify,
@@ -93,7 +91,6 @@ fn view(groups: &[OwnedGroup]) -> Vec<Group<'_>> {
                     ring: s.ring,
                     logits: s.logits,
                     media: s.media.as_ref(),
-                    steer: s.steer,
                 })
                 .collect(),
             verify: g.verify,
@@ -352,6 +349,7 @@ impl Executor {
                 groups,
                 &self.stages[0].kv,
             );
+            let shape = with_steer(shape, &self.stages[0].rec);
             assert!(
                 self.budget_chunks(groups).len() == 1,
                 "a group's step over the gather budget"

@@ -292,6 +292,9 @@ fn pair(m: Model, b: Backend, steer: [f32; 2]) -> [Vec<Vec<f32>>; 2] {
     let mut exec =
         Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 16, 2, 0, None, Default::default())
             .unwrap();
+    for (s, c) in steer.into_iter().enumerate() {
+        exec.set_steer(s, c);
+    }
     let blocks: [Vec<u32>; 2] = [(0..8).collect(), (8..16).collect()];
     let mut out = [Vec::new(), Vec::new()];
     let mut n_past = 0;
@@ -309,7 +312,6 @@ fn pair(m: Model, b: Backend, steer: [f32; 2]) -> [Vec<Vec<f32>>; 2] {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
-                steer: steer[s],
             })
             .collect();
         let r = exec

@@ -26,7 +26,7 @@ use super::state::{ConvBlockBase, KvPool, KvRing, KvTier, StatePool};
 use super::{
     GRAPH_SIZE, Group, GroupShape, Hparams, InputParts, Inputs, KV_BLOCK, Logits, Model,
     ModelError, SeqInput, StepOpts, StepOutput, Traced, batch_shape, graph_size, shape_diff,
-    with_kv,
+    with_kv, with_steer,
 };
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
@@ -850,13 +850,11 @@ pub struct ComputeRelease {
 }
 
 /// The groups of a measured step: one per part, in consecutive slots, each sequence reading
-/// its block list of `blocks` and the first `n_tok` of `toks`, steered by `steer`
-/// ([`Executor::measured_steer`]).
+/// its block list of `blocks` and the first `n_tok` of `toks`.
 fn fake_groups<'b>(
     parts: &[StepPart],
     blocks: &'b [Vec<Vec<u32>>],
     toks: &'b [u32],
-    steer: f32,
 ) -> Vec<Group<'b>> {
     let mut slot = 0;
     parts
@@ -879,7 +877,6 @@ fn fake_groups<'b>(
                         ring: 0,
                         logits,
                         media: None,
-                        steer,
                     })
                     .collect(),
                 verify: p.verify,
@@ -2137,13 +2134,12 @@ impl Executor {
         out
     }
 
-    /// The steering of measured steps: on with a control vector loaded, whose steps are the
-    /// bigger ones.
-    fn measured_steer(&self) -> f32 {
-        if self.model.has_control_vector() {
-            1.0
-        } else {
-            0.0
+    /// Steers the sequence in state slot `slot` by the model's control vector times `c` in the
+    /// steps from now on (0: not at all). The slot's until set again, whatever sequence's state
+    /// is copied there: the engine sets it for every sequence of a step.
+    pub fn set_steer(&mut self, slot: usize, c: f32) {
+        for s in &self.stages {
+            s.rec.set_steer(slot, c);
         }
     }
 
@@ -2151,7 +2147,7 @@ impl Executor {
         self.wait_commit();
         let blocks = self.fake_blocks(parts);
         let toks = vec![0u32; parts.iter().map(|p| p.n_tok).max().unwrap_or(0)];
-        let groups = fake_groups(parts, &blocks, &toks, self.measured_steer());
+        let groups = fake_groups(parts, &blocks, &toks);
         let table = self
             .model
             .paged_for(&self.stages[0].kv, &groups)
@@ -2161,9 +2157,11 @@ impl Executor {
             &groups,
             &self.stages[0].kv,
         );
-        // GLM's parallel steps: every GPU's graph is its share of a parallel step's.
+        // GLM's parallel steps: every GPU's graph is its share of a parallel step's. With a
+        // control vector loaded, the steered step's: the bigger one.
         for g in &mut shape {
             g.par = self.par.every_step;
+            g.steer = self.model.has_control_vector();
         }
         let mut out = Vec::new();
         for s in 0..self.stages.len() {
@@ -2197,7 +2195,7 @@ impl Executor {
         }];
         let blocks = self.fake_blocks(&parts);
         let toks = vec![0u32; n_tok];
-        let groups = fake_groups(&parts, &blocks, &toks, self.measured_steer());
+        let groups = fake_groups(&parts, &blocks, &toks);
         let shape = self.mtp_shape(&groups);
         let stage = self.stages.last().expect("at least one stage");
         let kv = match &self.mtp_kv {
@@ -4095,7 +4093,11 @@ impl Executor {
         let micros = self.micro_chunks(groups);
         let mut shapes: Vec<Vec<GroupShape>> = micros
             .iter()
-            .map(|g| with_kv(batch_shape(g, table, Some(arch)), g, &self.stages[0].kv))
+            .map(|g| {
+                let st = &self.stages[0];
+                let shape = with_kv(batch_shape(g, table, Some(arch)), g, &st.kv);
+                with_steer(shape, &st.rec)
+            })
             .collect();
         // Saves at the prompt chunk's cuts: copies between rounds (`cut_copies`). The engine
         // gives cuts only without dataflow (`takes_prompt_cuts`); should the experts be lent
@@ -4796,7 +4798,6 @@ impl Executor {
                         ring: seq.ring,
                         logits: taper::micro_logits(seq.logits, n, at, end),
                         media: seq.media,
-                        steer: seq.steer,
                     }],
                     verify: false,
                 }]

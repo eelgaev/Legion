@@ -1110,7 +1110,6 @@ fn mtp_head_fp8_experts_match_their_dequantized_twin() {
                 ring: 0,
                 logits,
                 media: None,
-                steer: 0.0,
             }],
             verify: false,
         }
