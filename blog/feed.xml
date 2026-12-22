@@ -5,8 +5,19 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-21T16:10:00Z</updated>
+  <updated>2026-12-22T09:33:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>"Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts"</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-22-reasoning-levels-api.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-22-reasoning-levels-api.html</id>
+    <updated>2026-12-22T09:33:00Z</updated>
+    <summary>Legion reads each model's reasoning levels from its own chat template, with the same probe as llama.cpp, and lists them Anthropic-style in /v1/models and llama.cpp-style in /props. Checked on 74 checkpoints across our machines: all match llama.cpp.</summary>
+    <category term="qwen4-35b-a3b" label="Qwen4-35B-A3B"/>
+    <category term="nemochonk" label="NemoChonk"/>
+    <category term="gemma4" label="Gemma 4"/>
+    <category term="glm-5.3-flash" label="GLM-5.3-Flash"/>
+  </entry>
   <entry>
     <title>NemoChonk-Nano-95B-A7B UD-Q4_K_XL (Mistral 5 Nano) on Legion: DGX Spark and 2x V100</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-21-nemochonk-nano.html"/>

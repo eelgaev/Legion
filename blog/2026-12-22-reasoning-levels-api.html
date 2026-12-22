@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>"Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts" · Legion</title>
+  <meta name="description" content="Legion reads each model&#x27;s reasoning levels from its own chat template, with the same probe as llama.cpp, and lists them Anthropic-style in /v1/models and llama.cpp-style in /props. Checked on 74 checkpoints across our machines: all match llama.cpp.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content=""Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts" · Legion">
+  <meta property="og:description" content="Legion reads each model&#x27;s reasoning levels from its own chat template, with the same probe as llama.cpp, and lists them Anthropic-style in /v1/models and llama.cpp-style in /props. Checked on 74 checkpoints across our machines: all match llama.cpp.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-22T09:33Z">2026-12-22 09:33 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a> <a class="tag" href="tag/nemochonk.html">NemoChonk</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a> <a class="tag" href="tag/glm-5.3-flash.html">GLM-5.3-Flash</a></span></p>
+      <h1>"Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts"</h1>
+      <p class="lede">Which reasoning levels does a model take? Not from its <code>config.json</code>: no checkpoint we have says it there. The levels
+      live in the chat template, the Jinja file inside every GGUF (<code>tokenizer.chat_template</code>) and next to every safetensors
+      checkpoint. Qwen4-35B-A3B's template takes <code>xhigh</code>, <code>high</code>, <code>low</code> and <code>off</code>, and raises an error on anything else.
+      NemoChonk-Nano takes <code>low</code>, <code>high</code> and <code>max</code>. Gemma 4 only has <code>enable_thinking</code>. Until now a client had to know this
+      in advance, and Legion passed whatever it got.</p>
+
+      <p>With <a href="https://github.com/eelgaev/Legion/pull/571">#571</a>, Legion finds out at load. It renders the template once per
+      candidate level (<code>none</code>, <code>minimal</code>, <code>low</code>, <code>medium</code>, <code>high</code>, <code>xhigh</code>, <code>max</code>) and once with an unknown value, and
+      compares the results. A level that raises is rejected; one that renders like the unknown value is not a level; two
+      levels that render the same are one level under the higher name. That is llama.cpp's probe (its
+      <code>common/jinja/caps.cpp</code>), ported to Legion's template engine: where llama.cpp tracks which variables a template
+      reads, Legion compares the rendered text instead.</p>
+
+      <h2>Where it shows up</h2>
+
+      <ul>
+        <li><strong><code>/v1/models</code></strong> lists each model's <code>capabilities</code> the way Anthropic's Models API does: <code>image_input</code>,
+      <code>thinking</code> (<code>enabled</code> / <code>adaptive</code>) and <code>effort</code> with one <code>supported</code> leaf per level, plus the default. This
+      replaces the old <code>["vision"]</code> list, so a client that read that list needs a small change.</li>
+        <li><strong><code>/props</code></strong> gives llama.cpp's <code>chat_template_caps</code>: the nine <code>supports_*</code> flags plus
+      <code>reasoning_effort_levels</code> and <code>reasoning_effort_rejected</code>, so llama.cpp tooling reads Legion unchanged.</li>
+        <li><strong><code>legion template-caps --model &lt;file or dir&gt;</code></strong> prints the same without a GPU; it reads only the file headers.</li>
+        <li><strong>Requests:</strong> <code>reasoning_effort</code> on <code>/v1/chat/completions</code> and <code>output_config.effort</code> on <code>/v1/messages</code> now reach
+      the template, so Qwen4-35B-A3B's <code>xhigh</code> really runs as <code>xhigh</code> (before, it silently got the template's default).
+      A level the template rejects is a 400 with the list of levels it takes, instead of an error deep in rendering.</li>
+      </ul>
+
+      <h2>Checked on every checkpoint we have</h2>
+
+      <p>We ran <code>legion template-caps</code> over every chat checkpoint on our machines, GGUF and safetensors, and fed each template
+      through llama.cpp's own probe built from source. 74 of 74 match on every field.</p>
+
+      <table>
+        <thead><tr><th>Model</th><th>Levels</th><th>Rejected</th><th>Default</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen4-35B-A3B (unsloth GGUF, RadixArk NVFP4)</td><td>xhigh, high, low, off</td><td>minimal, medium, max</td><td>high</td></tr>
+          <tr><td>Qwen3.8-27B / Flash-Next, Qwen's own template</td><td>low, medium, xhigh</td><td>minimal, high, max</td><td>xhigh</td></tr>
+          <tr><td>Qwen3.8-27B / Flash-Next, unsloth GGUF</td><td>low, medium, xhigh</td><td>minimal, max</td><td>xhigh</td></tr>
+          <tr><td>NemoChonk-Nano-95B-A7B</td><td>low, high, max</td><td></td><td>high</td></tr>
+          <tr><td>DeepSeek-V4.1-Flash 1214</td><td>xhigh, low, max</td><td></td><td>xhigh</td></tr>
+          <tr><td>Inkling-2-Mini</td><td>none, minimal, low, medium, high, max</td><td></td><td>high</td></tr>
+          <tr><td>GLM-5.3-Flash</td><td>low, high</td><td></td><td></td></tr>
+          <tr><td>Gemma 4</td><td>(enable_thinking only)</td><td></td><td>off</td></tr>
+        </tbody>
+      </table>
+
+      <p>Some of this surprised us:
+      - <strong>Qwen's own Qwen3.8 template refuses <code>high</code>.</strong> unsloth's copy of the same model leaves <code>high</code> to the default
+      instead, so the same request is a 400 on one checkpoint and <code>xhigh</code> on the other (in llama.cpp too).
+      - <strong>DeepSeek-V4.1-Flash changed its levels between releases</strong>: 1017 takes low / high / max, 1214 takes xhigh /
+      low / max.
+      - <strong>NemoChonk</strong> has real levels, not just a thinking switch.</p>
+
+      <p>The probe is also what let our December smartness test run every model at its true highest level: <code>max</code> for
+      NemoChonk, <code>xhigh</code> for Qwen4 and Muse, each checked by sending an invalid level first and watching the template
+      refuse it.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>
