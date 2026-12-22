@@ -365,6 +365,11 @@ pub(super) fn mtp_share(
         return tp_net::shard::glm5::view(&gguf, rank, n)
             .map_err(|e| device(format!("--spec-draft: {e}")));
     }
+    if gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH) {
+        // So is NemoChonk's, an attention and MoE layer whose file has the target's shapes.
+        return tp_net::shard::nemochonk::view(&gguf, rank, n)
+            .map_err(|e| device(format!("--spec-draft: {e}")));
+    }
     if hp.n_layer < 2 {
         return Err(device(
             "an MTP assistant for a model of fewer than two layers",

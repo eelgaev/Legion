@@ -56,8 +56,12 @@ fn two_ranks_match_one() {
         assert_eq!(want.len(), a.len());
         for (i, (w, r)) in want.iter().zip(&a).enumerate() {
             let (diff, scale) = max_diff(w, r);
+            // The first chunk differs by the order of the sums alone. Later steps read the
+            // earlier ones' keys and values from the F16 cache, where such a difference can
+            // round the other way: the bound of the paged and gather paths' comparison.
+            let tol = if i < 16 { 2e-5 } else { 2e-3 };
             assert!(
-                diff <= 2e-5 * scale.max(1.0),
+                diff <= tol * scale.max(1.0),
                 "{attention:?} cache {cache:?} row {i}: max |diff| {diff} of {scale}"
             );
         }
