@@ -7,8 +7,6 @@
 //!   eight launches per MoE layer, ggml's bitonic sort of all 512 experts among them, as one
 //!   warp per token. Two nodes as [`crate::model::core::fused`]'s router: the ids (which launch
 //!   nothing) and the weights, whose kernel writes both.
-//! - [`act`]: the soft-clamped squared ReLU `relu(c · tanh(x / c))²` (`scale`, `tanh`, `scale`,
-//!   `relu`, `sqr`: five launches) of the dense FFNs, the shared experts and the routed experts.
 //! - [`decay`]: a DeltaProduct layer's `softplus(alpha + dt_bias) · A` (three launches).
 //! - [`prep`]: a DeltaProduct layer's delta-rule inputs from its conv output: the query and
 //!   the keys l2-normed (`rms_norm`, `scale`), the query and the decay padded to the layer's
@@ -42,15 +40,6 @@ static ROUTER_W: ExternalOp = ExternalOp {
     cpu: cpu_router_w,
     #[cfg(feature = "cuda")]
     cuda: Some(cuda_router_w),
-    #[cfg(not(feature = "cuda"))]
-    cuda: None,
-};
-
-static ACT: ExternalOp = ExternalOp {
-    name: "nc_act",
-    cpu: cpu_act,
-    #[cfg(feature = "cuda")]
-    cuda: Some(cuda_act),
     #[cfg(not(feature = "cuda"))]
     cuda: None,
 };
@@ -121,9 +110,9 @@ pub fn takes(n: i64) -> bool {
 
 /// The routing of `logits` (F32 `[n_expert, n]`, rows contiguous) with the selection bias
 /// `bias` (`[n_expert]`): the `k` experts of the highest `sigmoid(logit) + bias` per token
-/// (I32 `[k, n]`, descending; ties to the lower id) and their weights (F32 `[1, k, n]`):
-/// the sigmoids, with `norm` divided by their sum clamped below at `clamp_min`, then times
-/// `scale` where it is `Some`. Whether the shapes fit: [`router_fits`].
+/// (I32 `[k, n]`, descending; ties in ggml-cuda's bitonic order, [`bitonic_desc`]) and their
+/// weights (F32 `[1, k, n]`): the sigmoids, with `norm` divided by their sum clamped below at
+/// `clamp_min`, then times `scale` where it is `Some`. Whether the shapes fit: [`router_fits`].
 pub fn router<'a>(
     ctx: &'a Context,
     logits: Tensor<'a>,
@@ -164,16 +153,6 @@ pub fn router_fits(logits: Tensor<'_>, bias: Tensor<'_>, k: i64) -> bool {
         && bias.ne()[0] == ne
         && bias.is_contiguous()
         && (1..=32.min(ne)).contains(&k)
-}
-
-/// `relu(c · tanh(x / c))²` of `x` (F32, contiguous), or `relu(x)²` when `c` is 0.
-pub fn act<'a>(ctx: &'a Context, x: Tensor<'a>, c: f32) -> Tensor<'a> {
-    ctx.external_with(&ACT, types::F32, x.ne(), &[x], &[c.to_bits() as i32])
-}
-
-/// Whether [`act`] takes `x`.
-pub fn act_fits(x: Tensor<'_>) -> bool {
-    x.ty() == types::F32 && x.is_contiguous()
 }
 
 /// `softplus(alpha + dt) · a` of `alpha` (F32 `[heads, n]`, rows contiguous), `dt` and `a`
@@ -350,7 +329,8 @@ unsafe fn row(l: &ffi::ggml_tensor, t: usize) -> &[f32] {
     }
 }
 
-/// The `k` experts of token `t` as the kernel picks them, with their sigmoids.
+/// The `k` experts of token `t` as the kernel (and ggml-cuda's argsort) picks them, with
+/// their sigmoids.
 ///
 /// # Safety
 /// `l` and `b` are the router node's host sources.
@@ -361,11 +341,45 @@ unsafe fn pick(l: &ffi::ggml_tensor, b: &ffi::ggml_tensor, t: usize, k: usize) -
         let bias = std::slice::from_raw_parts(b.data as *const f32, r.len());
         let probs: Vec<f32> = r.iter().map(|&x| sigmoid(x)).collect();
         let sel: Vec<f32> = probs.iter().zip(bias).map(|(p, b)| p + b).collect();
-        let mut order: Vec<usize> = (0..r.len()).collect();
-        // descending, ties to the lower id (a stable sort keeps id order)
-        order.sort_by(|&a, &b| sel[b].total_cmp(&sel[a]));
-        order[..k].iter().map(|&e| (e as i32, probs[e])).collect()
+        bitonic_desc(&sel)[..k]
+            .iter()
+            .map(|&e| (e as i32, probs[e]))
+            .collect()
     }
+}
+
+/// ggml-cuda's descending argsort of `x` (argsort.cu's bitonic network over the row padded to
+/// a power of 2, `bitonic_step`'s compare-exchanges stage by stage). It is not stable: tied
+/// values come out in the network's order, which the router kernel reproduces.
+pub(crate) fn bitonic_desc(x: &[f32]) -> Vec<usize> {
+    let n = x.len();
+    let pad = n.next_power_of_two();
+    let mut d: Vec<usize> = (0..pad).collect();
+    let mut k = 2;
+    while k <= pad {
+        let mut j = k / 2;
+        while j > 0 {
+            for col in 0..pad {
+                let ixj = col ^ j;
+                if ixj <= col {
+                    continue;
+                }
+                let (a, b) = (d[col], d[ixj]);
+                let swap = if col & k == 0 {
+                    a >= n || (b < n && x[a] < x[b])
+                } else {
+                    b >= n || (a < n && x[a] > x[b])
+                };
+                if swap {
+                    d.swap(col, ixj);
+                }
+            }
+            j /= 2;
+        }
+        k *= 2;
+    }
+    d.truncate(n);
+    d
 }
 
 unsafe fn cpu_router_ids(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -407,24 +421,6 @@ unsafe fn cpu_router_w(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
-unsafe fn cpu_act(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
-    // SAFETY: a node made by `act`, host tensors, contiguous.
-    unsafe {
-        let x = &*dst.src[0];
-        let c = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
-        let len = (0..4).map(|i| dst.ne[i] as usize).product::<usize>();
-        let (src, out) = (x.data as *const f32, dst.data as *mut f32);
-        for i in (ith..len).step_by(nth) {
-            let mut v = *src.add(i);
-            if c > 0.0 {
-                v = c * (v * (1.0 / c)).tanh();
-            }
-            let r = v.max(0.0);
-            *out.add(i) = r * r;
-        }
-    }
-}
-
 unsafe fn cpu_decay(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `decay`, host tensors.
     unsafe {
@@ -451,7 +447,7 @@ unsafe fn cpu_prep(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (eps, scale) = (f32::from_bits(p[4] as u32), f32::from_bits(p[5] as u32));
         let n = x.ne[1] as usize;
         let part = h * d * r * n;
-        let out = std::slice::from_raw_parts_mut(dst.data as *mut f32, 3 * part + h * r * n);
+        let (base, tok) = (dst.data as *mut f32, r * h * d);
         let mut y = vec![0.0f32; d];
         for t in (ith..n).step_by(nth) {
             let xr = std::slice::from_raw_parts(
@@ -459,28 +455,34 @@ unsafe fn cpu_prep(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 x.ne[0] as usize,
             );
             let dr = row(decay, t);
+            // Only this token's parts of the four outputs: the workers write disjoint tokens.
+            let at_t = t * tok;
+            let qo = std::slice::from_raw_parts_mut(base.add(at_t), tok);
+            let ko = std::slice::from_raw_parts_mut(base.add(part + at_t), tok);
+            let vo = std::slice::from_raw_parts_mut(base.add(2 * part + at_t), tok);
+            let go = std::slice::from_raw_parts_mut(base.add(3 * part + t * r * h), r * h);
             for s in 0..r {
                 for j in 0..h {
-                    let at = ((t * r + s) * h + j) * d;
+                    let at = (s * h + j) * d;
                     // The query on the last step.
                     if s == r - 1 {
                         rms_norm(&xr[j * d..(j + 1) * d], eps, &mut y);
-                        for (o, v) in out[at..at + d].iter_mut().zip(&y) {
+                        for (o, v) in qo[at..at + d].iter_mut().zip(&y) {
                             *o = v * scale;
                         }
                     } else {
-                        out[at..at + d].fill(0.0);
+                        qo[at..at + d].fill(0.0);
                     }
                     let k0 = h * d + (s * h + j) * d;
                     rms_norm(&xr[k0..k0 + d], eps, &mut y);
-                    for (o, v) in out[part + at..part + at + d].iter_mut().zip(&y) {
+                    for (o, v) in ko[at..at + d].iter_mut().zip(&y) {
                         *o = v * scale;
                     }
                     let v0 = h * d * (1 + r) + (s * h + j) * dv;
-                    let vo = &mut out[2 * part + at..2 * part + at + d];
-                    vo[..dv].copy_from_slice(&xr[v0..v0 + dv]);
-                    vo[dv..].fill(0.0);
-                    out[3 * part + (t * r + s) * h + j] = if s == 0 { dr[j] } else { 0.0 };
+                    let vt = &mut vo[at..at + d];
+                    vt[..dv].copy_from_slice(&xr[v0..v0 + dv]);
+                    vt[dv..].fill(0.0);
+                    go[s * h + j] = if s == 0 { dr[j] } else { 0.0 };
                 }
             }
         }
@@ -530,18 +532,6 @@ struct Router {
     scaled: i32,
     clamp_min: f32,
     scale: f32,
-}
-
-/// `legion_nc_act`.
-#[cfg(feature = "cuda")]
-#[repr(C)]
-struct Act {
-    x: *const f32,
-    y: *mut f32,
-    len: i64,
-    clamped: i32,
-    inv_c: f32,
-    c: f32,
 }
 
 /// `legion_nc_decay`.
@@ -598,7 +588,6 @@ unsafe extern "C" {
     fn legion_nc_prep_launch(p: *const Prep, stream: *mut c_void) -> i32;
     fn legion_nc_out_launch(p: *const Out, stream: *mut c_void) -> i32;
     fn legion_nc_router_launch(p: *const Router, stream: *mut c_void) -> i32;
-    fn legion_nc_act_launch(p: *const Act, stream: *mut c_void) -> i32;
     fn legion_nc_decay_launch(p: *const Decay, stream: *mut c_void) -> i32;
 }
 
@@ -638,24 +627,6 @@ unsafe fn cuda_router_w(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             scale: f32::from_bits(p[3] as u32),
         };
         status("nc_router", legion_nc_router_launch(&r, stream))
-    }
-}
-
-#[cfg(feature = "cuda")]
-unsafe fn cuda_act(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
-    // SAFETY: a node made by `act`, device tensors of the stream's device, contiguous.
-    unsafe {
-        let x = &*dst.src[0];
-        let c = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
-        let a = Act {
-            x: x.data as *const f32,
-            y: dst.data as *mut f32,
-            len: (0..4).map(|i| dst.ne[i]).product(),
-            clamped: i32::from(c > 0.0),
-            inv_c: if c > 0.0 { 1.0 / c } else { 1.0 },
-            c,
-        };
-        status("nc_act", legion_nc_act_launch(&a, stream))
     }
 }
 

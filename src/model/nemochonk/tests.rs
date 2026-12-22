@@ -870,3 +870,72 @@ fn mtp_head_drafts_from_the_target_rows() {
     assert_eq!((a.0, a.2), (b.0, b.2), "take-in pieces change the drafts");
     assert!((a.1 - b.1).abs() <= 1e-5, "{} vs {}", a.1, b.1);
 }
+
+/// The one-node clamped squared ReLU matches ggml's five nodes on the CPU (the CPU's tanh is not
+/// ggml's, so within rounding; the CUDA kernel uses ggml-cuda's functions and flags), and gives
+/// relu(x)^2 without a clamp.
+#[test]
+fn relu_clamp_node_matches_ggml_chain() {
+    use crate::ggml::ComputeAllocator;
+    let n = 1000usize;
+    let x: Vec<f32> = (0..n).map(|i| (i as f32 - 500.0) * 0.11).collect();
+    let mut cpu = Backend::cpu().expect("cpu backend");
+    let ctx = Context::new(32, 16);
+    let xt = ctx.new_tensor(types::F32, &[n as i64]);
+    ctx.alloc_tensors(cpu.buffer_type()).unwrap();
+    xt.set_f32(&x);
+    let c = 16.0f32;
+    assert!(act::takes(xt));
+    let ours = act::relu_clamp_sqr(&ctx, xt, 1.0 / c, c);
+    let plain = act::relu_clamp_sqr(&ctx, xt, 0.0, 0.0);
+    let ggml = ctx.sqr(ctx.relu(ctx.scale(ctx.tanh(ctx.scale(xt, 1.0 / c)), c)));
+    let mut g = ctx.new_graph(32);
+    g.expand(ours);
+    g.expand(plain);
+    g.expand(ggml);
+    ctx.alloc_graph(&g, ComputeAllocator::new(cpu.buffer_type()))
+        .unwrap();
+    cpu.compute(&g).unwrap();
+    let (a, p, b) = (ours.to_f32(), plain.to_f32(), ggml.to_f32());
+    for i in 0..n {
+        assert!(
+            (a[i] - b[i]).abs() <= 1e-5 * b[i].abs().max(1.0),
+            "{i}: {} vs {}",
+            a[i],
+            b[i]
+        );
+        assert_eq!(a[i].to_bits(), act::reference(x[i], 1.0 / c, c).to_bits());
+        let r = x[i].max(0.0);
+        assert_eq!(p[i], r * r);
+    }
+    assert!(a.iter().all(|&v| v <= c * c));
+}
+
+/// The CPU node splits its values over the workers, each borrowing only its own range: more
+/// workers than values (some with none) and uneven splits give every value once.
+#[test]
+fn relu_clamp_node_splits_over_cpu_workers() {
+    use crate::ggml::ComputeAllocator;
+    let c = 4.0f32;
+    for (n, threads) in [(5usize, 8usize), (37, 3), (1000, 7)] {
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 - n as f32 / 2.0) * 0.3).collect();
+        let mut cpu = Backend::cpu().expect("cpu backend");
+        cpu.set_threads(threads);
+        let ctx = Context::new(8, 8);
+        let xt = ctx.new_tensor(types::F32, &[n as i64]);
+        ctx.alloc_tensors(cpu.buffer_type()).unwrap();
+        xt.set_f32(&x);
+        let ours = act::relu_clamp_sqr(&ctx, xt, 1.0 / c, c);
+        let mut g = ctx.new_graph(8);
+        g.expand(ours);
+        ctx.alloc_graph(&g, ComputeAllocator::new(cpu.buffer_type()))
+            .unwrap();
+        cpu.compute(&g).unwrap();
+        let want: Vec<u32> = x
+            .iter()
+            .map(|&v| act::reference(v, 1.0 / c, c).to_bits())
+            .collect();
+        let got: Vec<u32> = ours.to_f32().iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, want, "{n} values on {threads} threads");
+    }
+}

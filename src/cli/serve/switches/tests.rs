@@ -193,6 +193,8 @@ fn flags_set_their_switches() {
         "--hc-quant-ggml",
         "--expert-mmq",
         "--expert-mmq-few",
+        "--dense-mmq-few",
+        "--relu-clamp-ggml",
         "--expert-grouped",
         "--nvfp4-once",
         "--nvfp4-once-down",
@@ -439,6 +441,8 @@ fn flags_set_their_switches() {
             hc_quant: Some(false),
             mmq_ids: Some(true),
             mmq_few: Some(true),
+            dense_mmq_few: Some(true),
+            relu_clamp_fused: Some(false),
             mmid_group: Some(true),
             nvfp4_once: Some(true),
             nvfp4_once_down: Some(true),
@@ -721,6 +725,16 @@ fn nvfp4_mv1_either_way() {
     assert_eq!(switches(&["--nvfp4-mv1"]).nvfp4_mv1, Some(true));
     assert_eq!(switches(&["--no-nvfp4-mv1"]).nvfp4_mv1, Some(false));
     let argv = ["legion", "serve", "--nvfp4-mv1", "--no-nvfp4-mv1"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn nc_hc_either_way() {
+    // No flag: the default (on); the old opt-in flag is still accepted.
+    assert_eq!(switches(&[]).nc_hc, None);
+    assert_eq!(switches(&["--nc-hc"]).nc_hc, Some(true));
+    assert_eq!(switches(&["--no-nc-hc"]).nc_hc, Some(false));
+    let argv = ["legion", "serve", "--nc-hc", "--no-nc-hc"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
@@ -1016,6 +1030,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-quant-ggml",
         "--expert-mmq",
         "--expert-mmq-few",
+        "--dense-mmq-few",
+        "--relu-clamp-ggml",
         // --expert-grouped is hidden since it became the default (#1369).
         "--no-expert-grouped",
         "--nvfp4-once",

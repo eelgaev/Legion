@@ -180,3 +180,55 @@ $NEXT:
 $DONE:
 	ret;
 }
+
+// Narrow rows (a few 4-byte elements a row, e.g. a conv state's history columns, #1414): one
+// thread per element over all rows (flat index i: row i / n, element i % n), strided by the grid.
+// The _b4 kernel gives such a copy one CTA row per row with a few threads of 256 busy.
+.visible .entry legion_stage_copy_b4_flat(
+	.param .u64 p_dst,
+	.param .u64 p_dpitch,
+	.param .u64 p_src,
+	.param .u64 p_spitch,
+	.param .u64 p_n,
+	.param .u64 p_rows
+)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<20>;
+
+	ld.param.u64 %rd1, [p_dst];
+	ld.param.u64 %rd2, [p_dpitch];
+	ld.param.u64 %rd3, [p_src];
+	ld.param.u64 %rd4, [p_spitch];
+	ld.param.u64 %rd5, [p_n];
+	ld.param.u64 %rd6, [p_rows];
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd3, %rd3;
+	mul.lo.u64 %rd7, %rd5, %rd6;
+	mov.u32 %r1, %ctaid.x;
+	mov.u32 %r2, %ntid.x;
+	mov.u32 %r3, %tid.x;
+	mov.u32 %r4, %nctaid.x;
+	mul.wide.u32 %rd8, %r1, %r2;
+	cvt.u64.u32 %rd9, %r3;
+	add.u64 %rd8, %rd8, %rd9;
+	mul.wide.u32 %rd10, %r4, %r2;
+$FLAT:
+	setp.ge.u64 %p1, %rd8, %rd7;
+	@%p1 bra $FDONE;
+	div.u64 %rd11, %rd8, %rd5;
+	mul.lo.u64 %rd12, %rd11, %rd5;
+	sub.u64 %rd13, %rd8, %rd12;
+	shl.b64 %rd14, %rd13, 2;
+	mad.lo.u64 %rd15, %rd11, %rd4, %rd3;
+	add.u64 %rd15, %rd15, %rd14;
+	ld.global.u32 %r5, [%rd15];
+	mad.lo.u64 %rd16, %rd11, %rd2, %rd1;
+	add.u64 %rd16, %rd16, %rd14;
+	st.global.u32 [%rd16], %r5;
+	add.u64 %rd8, %rd8, %rd10;
+	bra $FLAT;
+$FDONE:
+	ret;
+}

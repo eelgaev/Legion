@@ -7,9 +7,11 @@
 //!
 //! On by default (`legion serve --no-nc-hc` keeps ggml's nodes): the kernel adds the products
 //! of the K = 3 matmuls in the order cuBLAS was measured to on a V100 (CUDA 12.4: an FMA chain,
-//! but a read of 1 or 2 tokens as two products added, then the third) and norms as ggml's
-//! `rms_norm_f32` does. A bitwise check of every update against ggml's nodes over the bench
-//! chats found no differing element (#1414); the earlier text differences came from elsewhere
+//! but a read of at most `GEMV_READ` values as two products added, then the third) and norms
+//! as ggml's `rms_norm_f32` does. A bitwise check of every update against ggml's nodes over the
+//! bench chats found no differing element (#1414; the GEMV bound was the token count then, and
+//! 3-4 token reads at NemoChonk's width differed, see the CUDA tests); the earlier text
+//! differences came from elsewhere
 //! (ggml-cuda fuses the MoE experts' weighted sum into an FMA chain only where the buffers
 //! allow, so a graph change can move greedy text; see `ops::set_router`). The normed reads
 //! also write their Q8_1 blocks for the matvecs after them ([`update`]'s `quant`). The CPU
@@ -35,6 +37,12 @@ static HC: ExternalOp = ExternalOp {
 
 /// Most tokens of a step the op takes (the token counts whose cuBLAS order was measured).
 pub const MAX_TOKENS: i64 = 16;
+
+/// Most values (`e · n`) of a read that cuBLAS forms with its GEMV kernel on a V100 (two
+/// products added unfused, then the third); longer reads are an FMA chain. Measured with
+/// CUDA 12.4 (the CUDA tests): 2048 x 4 and 1024 x 8 are GEMV, 1024 x 9 and 3072 x 3 are not.
+/// The step's token count alone does not decide it: 2048 x 3 is GEMV, 3072 x 3 is not.
+const GEMV_READ: i64 = 8192;
 
 /// Widest hidden state the kernel takes (4 columns per thread of 1024).
 const MAX_WIDTH: i64 = 4096;
@@ -266,8 +274,9 @@ unsafe fn cuda_hc(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Str
             e: e as i32,
             n: n as i32,
             reads: reads.len() as i32,
-            // cuBLAS's GEMV (1-2 tokens) adds unfused, its other kernels in an FMA chain.
-            fused_read: i32::from(n > 2),
+            // cuBLAS's GEMV (reads of up to GEMV_READ values) adds unfused, its other kernels
+            // in an FMA chain.
+            fused_read: i32::from(e * n > GEMV_READ),
             eps,
         };
         let quant = crate::ggml::external_params(dst)[4] != 0;

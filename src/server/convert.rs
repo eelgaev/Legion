@@ -329,7 +329,7 @@ pub fn chat_request(
         None => req
             .reasoning_effort
             .as_deref()
-            .map(|e| !matches!(e, "none" | "minimal")),
+            .map(|e| !matches!(e, "none" | "minimal" | "off")),
     };
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
@@ -618,6 +618,10 @@ pub fn messages_request(
         && kind == "enabled"
     {
         template_kwargs.insert(BUDGET_KWARG.into(), (*budget).into());
+    }
+    // `output_config: {"effort": ...}`, as `reasoning_effort` on chat completions.
+    if let Some(effort) = req.output_config.as_ref().and_then(|c| c.effort.as_ref()) {
+        template_kwargs.insert(EFFORT_KWARG.into(), effort.as_str().into());
     }
     // `tool_choice: {"type": "none"}`.
     if req
@@ -981,7 +985,7 @@ fn responses_finish_with_system(
         .reasoning
         .as_ref()
         .and_then(|r| r.effort.as_deref())
-        .map(|e| !matches!(e, "none" | "minimal"));
+        .map(|e| !matches!(e, "none" | "minimal" | "off"));
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -1378,6 +1382,17 @@ mod tests {
     fn messages_with(v: serde_json::Value) -> Result<GenerateRequest, ApiError> {
         let req: anthropic::MessagesRequest = serde_json::from_value(v).unwrap();
         messages_request(&state(), &req)
+    }
+
+    #[tokio::test]
+    async fn output_config_effort_is_the_effort() {
+        let base = json!({"model": "mock", "max_tokens": 10, "messages": [{"role": "user", "content": "a"}]});
+        let mut v = base.clone();
+        v["output_config"] = json!({"effort": "xhigh"});
+        let r = messages_with(v).unwrap();
+        assert_eq!(r.template_kwargs[crate::engine::EFFORT_KWARG], "xhigh");
+        assert!(r.thinking.is_none());
+        assert!(messages_with(base).unwrap().template_kwargs.is_empty());
     }
 
     #[tokio::test]

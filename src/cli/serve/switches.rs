@@ -1179,6 +1179,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// MXFP4 activations at 4 bits), so off by default (`legion mmq-few-bench` checks it).
     #[arg(long, help_heading = HEADING)]
     expert_mmq_few: bool,
+    /// Q8_0 dense matmuls (attention, shared experts, projections; rows of 2,048+ values) of a few
+    /// tokens (2-24 on a GB10, 5-24 on other sm_80+ GPUs; no effect on a V100): run them on the
+    /// same few-row MMQ, each weight read once for up to 24 columns, instead of ggml's MMVQ / MMQ.
+    /// Other bits than ggml's, so off by default.
+    #[arg(long, help_heading = HEADING)]
+    dense_mmq_few: bool,
+    /// NemoChonk's soft-clamped squared ReLU, relu(16 tanh(x / 16))^2: run it as ggml's five
+    /// elementwise nodes (scale, tanh, scale, relu, sqr) instead of one Legion kernel (or the
+    /// few-row MMQ's epilogue). The same bits either way; for A/B checks.
+    #[arg(long, help_heading = HEADING)]
+    relu_clamp_ggml: bool,
     /// The default since #1369; accepted for older command lines (see --no-expert-grouped).
     #[arg(long, hide = true, conflicts_with = "no_expert_grouped")]
     expert_grouped: bool,
@@ -1614,9 +1625,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// same bits; for comparisons).
     #[arg(long, help_heading = HEADING)]
     no_nc_hc: bool,
-    /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's nodes for the squared ReLUs, the
-    /// DeltaProduct decay, conv, delta-rule inputs and output norm instead of one Legion op each
-    /// (the same bits; for comparisons).
+    /// The default since #565; accepted for older command lines (see --no-nc-hc).
+    #[arg(long, hide = true, conflicts_with = "no_nc_hc")]
+    nc_hc: bool,
+    /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's nodes for the DeltaProduct decay,
+    /// conv, delta-rule inputs and output norm instead of one Legion op each (the same bits; for
+    /// comparisons; the squared ReLUs follow --relu-clamp-ggml). Also takes the routed experts'
+    /// sum off moe_combine, so its rounding can move with the graph's layout.
     #[arg(long, help_heading = HEADING)]
     no_nc_ops: bool,
     /// NemoChonk, CUDA, steps of up to 64 tokens: keep ggml's eight nodes for the MoE router
@@ -2143,6 +2158,8 @@ impl SwitchArgs {
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
             mmq_few: self.expert_mmq_few.then_some(true),
+            dense_mmq_few: self.dense_mmq_few.then_some(true),
+            relu_clamp_fused: self.relu_clamp_ggml.then_some(false),
             mmid_group: if self.no_expert_grouped {
                 Some(false)
             } else {
@@ -2225,7 +2242,11 @@ impl SwitchArgs {
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
             ds41_expert_mv: self.ds41_expert_mv.then_some(true),
-            nc_hc: self.no_nc_hc.then_some(false),
+            nc_hc: if self.no_nc_hc {
+                Some(false)
+            } else {
+                self.nc_hc.then_some(true)
+            },
             nc_ops: self.no_nc_ops.then_some(false),
             nc_router: self.no_nc_router.then_some(false),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),

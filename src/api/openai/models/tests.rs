@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::engine::ModelInfo;
-use crate::engine::model_meta::ModelMeta as EngineMeta;
+use crate::engine::model_meta::{EffortLevel, ModelMeta as EngineMeta, Reasoning};
 
 fn info(meta: EngineMeta, vision: bool) -> ModelInfo {
     ModelInfo {
@@ -30,6 +30,30 @@ fn full_meta() -> EngineMeta {
         ftype: Some(15),
         file_name: Some("Qwen4-35B-A3B-Q4_K_M.gguf".into()),
         chat_template: Some("{{ messages }}".into()),
+        template_caps: None,
+        reasoning: qwen4_reasoning(),
+    }
+}
+
+/// Qwen4-35B-A3B's: its own low, high and xhigh, `off`, high by default.
+fn qwen4_reasoning() -> Reasoning {
+    let level = |name: &str, supported: bool| EffortLevel {
+        name: name.into(),
+        supported,
+        maps_to: None,
+    };
+    Reasoning {
+        thinking: true,
+        effort: true,
+        levels: vec![
+            level("low", true),
+            level("medium", false),
+            level("high", true),
+            level("xhigh", true),
+            level("max", false),
+            level("off", true),
+        ],
+        default: Some("high".into()),
     }
 }
 
@@ -43,7 +67,23 @@ fn every_field_serialises() {
             "object": "model",
             "created": 1_700_000_000u64,
             "owned_by": "legion",
-            "capabilities": ["vision"],
+            "capabilities": {
+                "image_input": {"supported": true},
+                "thinking": {
+                    "supported": true,
+                    "types": {"enabled": {"supported": true}, "adaptive": {"supported": true}}
+                },
+                "effort": {
+                    "supported": true,
+                    "low": {"supported": true},
+                    "medium": {"supported": false},
+                    "high": {"supported": true},
+                    "xhigh": {"supported": true},
+                    "max": {"supported": false},
+                    "off": {"supported": true},
+                    "default": "high"
+                }
+            },
             "max_model_len": 65536,
             "context_length": 65536,
             "root": "Qwen4-35B-A3B-Q4_K_M.gguf",
@@ -92,7 +132,16 @@ fn unknown_meta_is_left_out() {
     assert_eq!(v["root"], "Qwen4-35B-A3B");
     assert_eq!(v["parent"], serde_json::Value::Null);
     assert_eq!(v["architecture"]["input_modalities"], json!(["text"]));
-    assert_eq!(v["capabilities"], json!([]));
+    assert_eq!(
+        v["capabilities"]["image_input"],
+        json!({"supported": false})
+    );
+    assert_eq!(v["capabilities"]["thinking"]["supported"], false);
+    assert_eq!(v["capabilities"]["effort"]["supported"], false);
+    assert_eq!(
+        v["capabilities"]["effort"]["max"],
+        json!({"supported": false})
+    );
 }
 
 #[test]
