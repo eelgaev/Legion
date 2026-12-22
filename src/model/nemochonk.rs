@@ -59,6 +59,9 @@ pub mod check;
 mod hc;
 pub use hc::set_on as set_hc;
 mod mtp;
+mod ops;
+pub use ops::set_on as set_ops;
+pub use ops::set_router;
 mod sparse;
 #[cfg(test)]
 mod tests;
@@ -70,13 +73,13 @@ use std::ops::Range;
 use crate::ggml::{Context, Graph, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
-use crate::model::core::gdn;
 use crate::model::core::mtp::MtpGraph;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, KV_BLOCK, Model,
     ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols, concat_cols,
 };
+use crate::model::core::{fused, gdn};
 use crate::model::qwen4::qsa_attn;
 
 /// The GGUF architecture (llama.cpp's).
@@ -499,6 +502,11 @@ impl Arch for NemoChonkParams {
         64
     }
 
+    fn default_spec_k(&self) -> Option<usize> {
+        // 2 V100s, 1 user (#1414): a fixed 2 decoded 90 tok/s, a fixed 3 72.
+        Some(2)
+    }
+
     fn mtp(&self) -> bool {
         true
     }
@@ -700,9 +708,9 @@ impl Model {
             let out = ctx.reshape_2d(out, 1, e * n);
             ctx.add(ctx.mul_mat(mix, streams), ctx.mul_mat(w, out))
         };
-        // `--nc-hc`, small CUDA steps: each stream update and the reads after it in one op
-        // ([`hc`]); the reads of a layer's first sub-layer come from the previous layer's last
-        // update (`pre`), except in a stage's first layer.
+        // Small CUDA steps (`--no-nc-hc`: ggml's nodes): each stream update and the reads after
+        // it in one op ([`hc`]); the reads of a layer's first sub-layer come from the previous
+        // layer's last update (`pre`), except in a stage's first layer.
         let fuse = hc::takes(e, n);
         let first_reads = |il: usize| -> Result<Vec<hc::Read<'a>>, ModelError> {
             let w = |name: &str| self.lw(il, name);
@@ -773,6 +781,7 @@ impl Model {
                             norm: Some(w("ffn_norm.weight")?),
                         }],
                         hp.rms_eps,
+                        true,
                     );
                     streams = s;
                     reads[0]
@@ -798,6 +807,7 @@ impl Model {
                     last.2,
                     &next_reads,
                     hp.rms_eps,
+                    true,
                 );
                 streams = s;
                 if !reads.is_empty() {
@@ -873,20 +883,34 @@ impl Model {
         let logits = self.lmm(ctx, il, "ffn_gate_inp.weight", routed)?;
         let latent = self.lmm(ctx, il, "ffn_latent_down.weight", routed)?;
         tap.tap("ffn_moe_logits", il, logits);
-        let probs = ctx.sigmoid(logits);
-        let biased = if p.bias_on_logits { logits } else { probs };
-        let selection = ctx.add(biased, self.lw(il, "exp_probs_b.bias")?);
-        let selected = ctx.argsort_top_k(selection, used as i32);
+        let bias = self.lw(il, "exp_probs_b.bias")?;
+        let scale = (p.weights_scale != 0.0 && p.weights_scale != 1.0).then_some(p.weights_scale);
+        // Weights below this sum are not scaled up further (llama.cpp's clamp).
+        const NORM_MIN: f32 = 6.103_515_6e-5;
+        let (selected, w) =
+            if !p.bias_on_logits && ops::takes_router(n) && ops::router_fits(logits, bias, used) {
+                let (ids, w) =
+                    ops::router(ctx, logits, bias, used, p.weights_norm, NORM_MIN, scale);
+                // The weights node writes the ids: before any other reader of them.
+                pass.graph.borrow_mut().expand(w);
+                (ids, w)
+            } else {
+                let probs = ctx.sigmoid(logits);
+                let biased = if p.bias_on_logits { logits } else { probs };
+                let selection = ctx.add(biased, bias);
+                let selected = ctx.argsort_top_k(selection, used as i32);
+                let mut w = ctx.get_rows(ctx.reshape_3d(probs, 1, n_expert, n), selected);
+                if p.weights_norm {
+                    let w2 = ctx.reshape_2d(w, used, n);
+                    let sum = ctx.clamp(ctx.sum_rows(w2), NORM_MIN, f32::INFINITY);
+                    w = ctx.reshape_3d(ctx.div(w2, sum), 1, used, n);
+                }
+                if let Some(s) = scale {
+                    w = ctx.scale(w, s);
+                }
+                (selected, w)
+            };
         tap.tap("ffn_moe_topk", il, selected);
-        let mut w = ctx.get_rows(ctx.reshape_3d(probs, 1, n_expert, n), selected);
-        if p.weights_norm {
-            let w2 = ctx.reshape_2d(w, used, n);
-            let sum = ctx.clamp(ctx.sum_rows(w2), 6.103_515_6e-5, f32::INFINITY);
-            w = ctx.reshape_3d(ctx.div(w2, sum), 1, used, n);
-        }
-        if p.weights_scale != 0.0 && p.weights_scale != 1.0 {
-            w = ctx.scale(w, p.weights_scale);
-        }
         tap.tap("ffn_moe_weights", il, w);
         let width = latent.ne()[0];
         let xl = ctx.reshape_3d(latent, width, 1, n);
@@ -898,23 +922,32 @@ impl Model {
                 self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?
             }
         };
-        let weighted = ctx.mul(down, w); // [width, used, n]
-        pass.graph.borrow_mut().expand(weighted);
-        let nb = weighted.nb();
-        let views: Vec<Tensor<'a>> = (0..used as usize)
-            .map(|e| ctx.view_2d(weighted, [width, n], nb[2], e * nb[1]))
-            .collect();
-        for v in &views {
-            pass.graph.borrow_mut().expand(*v);
-        }
-        let mut sum = views[0];
-        for v in &views[1..] {
-            sum = ctx.add(sum, *v);
-            pass.graph.borrow_mut().expand(sum);
-        }
-        if used == 1 {
-            sum = ctx.cont(sum);
-        }
+        // Decode-sized steps on CUDA: the weighted sum always rounded as ggml-cuda's fused
+        // moe_weighted_reduction rounds it (the first product, then an FMA per expert). ggml
+        // fuses the nodes below only where their buffers do not overlap, so which layers round
+        // which way moved with any change to the graph, and greedy text with it (#1414).
+        let sum = if used > 1 && ops::takes(n) && fused::moe_combine_takes(down, w) {
+            fused::moe_combine(ctx, down, w)
+        } else {
+            let weighted = ctx.mul(down, w); // [width, used, n]
+            pass.graph.borrow_mut().expand(weighted);
+            let nb = weighted.nb();
+            let views: Vec<Tensor<'a>> = (0..used as usize)
+                .map(|e| ctx.view_2d(weighted, [width, n], nb[2], e * nb[1]))
+                .collect();
+            for v in &views {
+                pass.graph.borrow_mut().expand(*v);
+            }
+            let mut sum = views[0];
+            for v in &views[1..] {
+                sum = ctx.add(sum, *v);
+                pass.graph.borrow_mut().expand(sum);
+            }
+            if used == 1 {
+                sum = ctx.cont(sum);
+            }
+            sum
+        };
         let sum = ctx.mul(
             ctx.rms_norm(sum, hp.rms_eps),
             self.lw(il, "ffn_routed_norm.weight")?,
@@ -1161,26 +1194,37 @@ impl Model {
         let g = self.nemochonk().gdp;
         let (heads, v, r) = (g.heads, g.d_value, g.rank);
         let channels = g.conv_channels();
-        let qkv = ctx.concat(
-            ctx.concat(
-                self.lmm(ctx, il, "attn_q.weight", h)?,
-                self.lmm(ctx, il, "attn_k.weight", h)?,
-                0,
-            ),
-            self.lmm(ctx, il, "attn_v.weight", h)?,
-            0,
-        );
-        let beta = ctx.sigmoid(self.lmm(ctx, il, "ssm_beta.weight", h)?);
+        // Decode-sized steps on a V100: the six projections of `h` in two q8_group ops over one
+        // quantization of it (ggml's mmvq bits, [`crate::model::core::q8_group`]).
+        let each = |names: &[&str]| -> Result<Vec<Tensor<'a>>, ModelError> {
+            match self.lmm_dense(ctx, il, names, h) {
+                Some(out) => Ok(out),
+                None => names.iter().map(|w| self.lmm(ctx, il, w, h)).collect(),
+            }
+        };
+        let proj = each(&[
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_gate.weight",
+        ])?;
+        let (q, k, vv, gate) = (proj[0], proj[1], proj[2], proj[3]);
+        let ab = each(&["ssm_alpha.weight", "ssm_beta.weight"])?;
+        let (alpha, beta) = (ab[0], ab[1]);
+        let qkv = match adjacent_cols(ctx, &[q, k, vv]) {
+            Some(qkv) => qkv,
+            None => ctx.concat(ctx.concat(q, k, 0), vv, 0),
+        };
+        let beta = ctx.sigmoid(beta);
         let a = self
             .lw(il, "ssm_a.weight")
             .or_else(|_| self.lw(il, "ssm_a"))?;
-        let mut decay = ctx.mul(
-            ctx.softplus(ctx.add(
-                self.lmm(ctx, il, "ssm_alpha.weight", h)?,
-                self.lw(il, "ssm_dt.bias")?,
-            )),
-            a,
-        );
+        let dt = self.lw(il, "ssm_dt.bias")?;
+        let mut decay = if ops::takes(n) && ops::decay_fits(alpha, dt, a) {
+            ops::decay(ctx, alpha, dt, a)
+        } else {
+            ctx.mul(ctx.softplus(ctx.add(alpha, dt)), a)
+        };
         if g.decay_min < 0.0 {
             decay = ctx.clamp(decay, g.decay_min, 0.0);
         }
@@ -1221,13 +1265,24 @@ impl Model {
             tap.tap("conv_output_silu", il, mixed);
             outs.push(o);
         }
-        let o = concat_cols(ctx, outs);
-        let o = ctx.mul(o, ctx.silu(self.lmm(ctx, il, "attn_gate.weight", h)?));
-        let o = ctx.rms_norm(ctx.reshape_3d(o, v, heads, n), hp.rms_eps);
-        let o = ctx.mul(
-            ctx.reshape_2d(o, v * heads, n),
-            self.lw(il, "ssm_norm.weight")?,
-        );
+        let norm_w = self.lw(il, "ssm_norm.weight")?;
+        // One group of a decode-sized step on CUDA: the gate and the norm from the delta
+        // rule's output where it is, one op ([`ops::out`]), the same bits.
+        let o = match outs[..] {
+            [o] if ops::takes(n) && ops::out_fits(o, gate, norm_w) => {
+                ops::out(ctx, o, gate, norm_w, hp.rms_eps)
+            }
+            _ => {
+                let outs = outs
+                    .into_iter()
+                    .map(|o| ctx.cont_2d(o, v * heads, o.ne()[2]))
+                    .collect();
+                let o = concat_cols(ctx, outs);
+                let o = ctx.mul(o, ctx.silu(gate));
+                let o = ctx.rms_norm(ctx.reshape_3d(o, v, heads, n), hp.rms_eps);
+                ctx.mul(ctx.reshape_2d(o, v * heads, n), norm_w)
+            }
+        };
         let out = self.lmm(ctx, il, "attn_output.weight", o)?;
         tap.tap("gdp_out", il, out);
         Ok(out)
@@ -1235,8 +1290,8 @@ impl Model {
 
     /// The conv and the delta rule of DeltaProduct layer `il` over `x` (the conv inputs,
     /// `[channels, nt, ns]`), `decay` (`[heads, nt · ns]`) and `beta` (`[heads · rank, nt · ns]`)
-    /// from the slots' conv history and states: each token's output (`[d_value · heads, nt ·
-    /// ns]`) and the conv's SiLU'd output. With `advance` the conv history and the states move
+    /// from the slots' conv history and states: each token's output (`[d_value, heads, nt ·
+    /// ns]`, a strided view of the delta rule's result) and the conv's SiLU'd output. With `advance` the conv history and the states move
     /// past the tokens (nodes handed to `expand`, the history's first). A decode or prompt step
     /// and a commit's replay of the kept tokens run these same nodes, so the replay leaves the
     /// states of decoding those tokens one by one.
@@ -1259,18 +1314,29 @@ impl Model {
             |x: Tensor<'a>| ctx.scale(ctx.rms_norm(x, 1e-6 / d as f32), 1.0 / (d as f32).sqrt());
         // {d_conv - 1 + nt, channels, ns}; the last d_conv - 1 columns are the next step's
         // history.
-        let conv_x = ctx.concat(conv_state, ctx.cont(ctx.transpose(x)), 0);
-        let cnb = conv_x.nb();
-        let history = ctx.view_3d(
-            conv_x,
-            conv_state.ne()[..3].try_into().unwrap(),
-            [cnb[1], cnb[2]],
-            nt as usize * cnb[0],
-        );
-        if advance {
-            expand(ctx.cpy(history, conv_state));
-        }
-        let mixed = ctx.silu(ctx.ssm_conv(conv_x, conv_w));
+        // Decode-sized steps on CUDA: the conv and its SiLU over the rows where they are, and
+        // the next history, as one op (the core's `conv_silu`: ggml's bits, without the
+        // transpose and the concatenation).
+        let mixed = if ops::takes(ng) {
+            let (out, history) = fused::conv_silu(ctx, x, conv_state, conv_w);
+            if advance {
+                expand(ctx.cpy(history, conv_state));
+            }
+            out
+        } else {
+            let conv_x = ctx.concat(conv_state, ctx.cont(ctx.transpose(x)), 0);
+            let cnb = conv_x.nb();
+            let history = ctx.view_3d(
+                conv_x,
+                conv_state.ne()[..3].try_into().unwrap(),
+                [cnb[1], cnb[2]],
+                nt as usize * cnb[0],
+            );
+            if advance {
+                expand(ctx.cpy(history, conv_state));
+            }
+            ctx.silu(ctx.ssm_conv(conv_x, conv_w))
+        };
         let es = mixed.element_size();
         let tok = mixed.nb()[1];
         let part = |offset: i64, width: i64, steps: i64| {
@@ -1281,12 +1347,27 @@ impl Model {
                 offset as usize * es,
             )
         };
-        // The query on each token's last step, the decay on its first.
-        let q = ctx.pad_ext(l2(part(0, d, 1)), [0, 0, (r - 1) as i32, 0], [0; 4]);
-        let k = l2(part(heads * d, d, r));
-        let value = ctx.pad(part(heads * d * (1 + r), v, r), [(d - v) as i32, 0, 0, 0]);
-        let gg = ctx.reshape_3d(decay, heads, 1, ng);
-        let gg = ctx.pad(gg, [0, (r - 1) as i32, 0, 0]);
+        // The query on each token's last step, the decay on its first: in decode-sized steps on
+        // CUDA one op ([`ops::prep`]), the same bits.
+        let shape = ops::PrepShape { heads, d, dv: v, r };
+        let flat = ctx.reshape_2d(mixed, mixed.ne()[0], ng);
+        let (q, k, value, gg) = if ops::takes(ng) && ops::prep_fits(flat, decay, shape) {
+            let [q, k, value, gg] = ops::prep(
+                ctx,
+                flat,
+                decay,
+                shape,
+                1e-6 / d as f32,
+                1.0 / (d as f32).sqrt(),
+            );
+            (q, k, value, gg)
+        } else {
+            let q = ctx.pad_ext(l2(part(0, d, 1)), [0, 0, (r - 1) as i32, 0], [0; 4]);
+            let k = l2(part(heads * d, d, r));
+            let value = ctx.pad(part(heads * d * (1 + r), v, r), [(d - v) as i32, 0, 0, 0]);
+            let gg = ctx.reshape_3d(decay, heads, 1, ng);
+            (q, k, value, ctx.pad(gg, [0, (r - 1) as i32, 0, 0]))
+        };
         let steps = nt * r;
         let [q, k, value, gg, beta] = [
             ctx.reshape_4d(q, [d, heads, steps, ns]),
@@ -1327,7 +1408,7 @@ impl Model {
             [d as usize * 4, r as usize * row],
             (r - 1) as usize * row,
         );
-        Ok((ctx.cont_2d(o, v * heads, ng), mixed))
+        Ok((o, mixed))
     }
 
     /// The commit of a verify step's kept tokens into DeltaProduct layer `il`
@@ -1353,4 +1434,31 @@ impl Model {
         })?;
         Ok(nodes)
     }
+}
+
+/// One-column F32 tensors `ts` laid out one after the other in one node (the grouped
+/// projections of a one-token step) as one column: what concatenating them gives, without the
+/// copy. `None` where they are not so laid out.
+fn adjacent_cols<'a>(ctx: &'a Context, ts: &[Tensor<'a>]) -> Option<Tensor<'a>> {
+    let first = *ts.first()?;
+    // SAFETY: the raw tensors of live nodes of `ctx`; only their fields are read.
+    let (src, start) = unsafe { ((*first.raw()).view_src, (*first.raw()).view_offs) };
+    let mut at = start;
+    for t in ts {
+        let ne = t.ne();
+        // SAFETY: as above.
+        let (vs, offs) = unsafe { ((*t.raw()).view_src, (*t.raw()).view_offs) };
+        if src.is_null()
+            || vs != src
+            || offs != at
+            || t.ty() != types::F32
+            || !t.is_contiguous()
+            || ne[1..] != [1, 1, 1]
+        {
+            return None;
+        }
+        at += ne[0] as usize * 4;
+    }
+    let len = (at - start) / 4;
+    Some(ctx.view_2d(first, [len as i64, 1], len * 4, 0))
 }

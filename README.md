@@ -9,6 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-orange?logo=rust" alt="Rust 1.99.1"></a>
   <a href="https://eelgaev.github.io/Legion/"><img src="https://img.shields.io/badge/website-eelgaev.github.io%2FLegion-6ff086" alt="Website"></a>
+  <a href="https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source"><img src="https://www.greptile.com/badge.svg" alt="Greptile: The War on Bugs"></a>
 </p>
 
 Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems.
@@ -67,12 +68,12 @@ figures out the rest.
 | Qwen3.5 / 3.6, Nemotron-H | yes | BF16, FP8, NVFP4 |
 | DeepSeek4.1-Flash | yes | FP8 / MXFP4 (being tuned) |
 | Inkling-2-Mini (text) | unsloth UD-Q4_K_XL, both layouts | Thinking Machines NVFP4 |
-| Muse Glimmer 1.5 30B (and 1.0) | unsloth UD-Q4_K_XL | — |
+| Muse Glimmer 1.5 30B (and 1.0) | unsloth UD-Q4_K_XL | Meta NVFP4 (text) |
 | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | unsloth UD-Q4_K_XL | — |
 
 **Status:** Qwen3.5 / 3.6 (dense and MoE), Qwen3.8-Flash-Next, Qwen3.8-27B, Gemma 4, GLM5.3-Flash
-and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer and NemoChonk serve on CUDA from
-GGUF. DeepSeek4.1-Flash is
+and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer serves on CUDA from GGUF or
+Meta's NVFP4 safetensors, NemoChonk from GGUF. DeepSeek4.1-Flash is
 being tuned.
 
 ## Performance
@@ -186,7 +187,7 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 
 | Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
 |---|---|---|--:|--:|--:|--:|--:|--:|
-| Legion | QAT UD-Q4_K_XL GGUF | MTP ¹² | 64-106 | **141.1** | **247.2** | **1,000** | **799** | **441** |
+| Legion | QAT UD-Q4_K_XL GGUF | MTP ¹² | 64-106 | **141.1** | **247.2** | **1,042** | **826** | **441** |
 | llama.cpp b12062 | QAT UD-Q4_K_XL GGUF | MTP n=3 | 75-102 | 129.1 | 196.4 | 774 | 489 | 288 |
 
 ### GLM-5.3-Flash Maya-S v2 IQ2_XXS
@@ -251,6 +252,8 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 |---|---|---|--:|--:|--:|--:|--:|--:|
 | Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | none | 13.3 | 49.0 | 137.5 | 938 | 895 | 661 ²⁰ |
 | Legion | UD-Q4_K_XL GGUF | DFlash 2 ²¹ | 30-61 | 94.3 | 136.2 | 934 | 900 | 666 |
+| Legion | [NVFP4 (Meta)](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | none | 14.8 | 52.2 | 167.0 | 1,229 | 1,167 | 810 |
+| Legion | NVFP4 (Meta) | DFlash 2 ²¹ | 39-75 | 99.6 | 164.4 | 1,228 | 1,171 | 808 |
 
 ### NemoChonk-Nano-95B-A7B (Mistral 5 Nano)
 
@@ -320,7 +323,7 @@ for either engine: the prompt takes both Sparks above 80 C within a minute.
 llama.cpp row yet.
 
 ²¹ The repo's own DFlash 2 drafter, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (see the run command); 1 user is the
-range over the prompts (median 38.1, mean accepted length 4.0). Greedy text can differ from the row without
+range over the prompts (median 38.1, mean accepted length 4.0; on the NVFP4 target 51.1 and 4.4). Greedy text can differ from the row without
 drafting at near ties (the verify steps run the batched matmuls).
 
 ²² One RTX 4090 (24 GB, no desktop session on it for this run; with one, ~7,800 slots) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~8,300 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table in RAM (all automatic). The file's own MTP layer (`--spec mtp`, drafting with a 4-bit copy of the first 65,536 output-head rows), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-12, the docs command); prefill one request each, tok/s to the first token. No other engine measured yet.
@@ -424,6 +427,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Gemma 4 31B NVFP4 (RedHatAI), 2x Spark (tensor parallel)](docs/run/spark/gemma-4-31b-nvfp4-2x-tp.md)
 - [Inkling-2-Mini UD-Q4_K_XL and NVFP4, 1x Spark](docs/run/spark/inkling-2-mini-1x.md)
 - [Muse Glimmer 1.5 30B UD-Q4_K_XL, 1x Spark](docs/run/spark/muse-glimmer-1x.md)
+- [Muse Glimmer 1.5 30B NVFP4 (Meta), 1x Spark](docs/run/spark/muse-glimmer-nvfp4-1x.md)
 - [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, 1x Spark](docs/run/spark/nemochonk-nano-95b-a7b-1x.md)
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x Spark](docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x Spark](docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md)
@@ -480,7 +484,7 @@ Features:
 - collapsible thinking block and per-reply stats (tokens, time to first token, tokens/s)
 - settings dialog (system prompt, sampling parameters, custom JSON, model, theme, API key)
 - stop, edit, regenerate, copy and delete for messages
-- a live Dashboard (the `legion top` panels: requests, throughput, links, memory, GPUs, speculative, KV, MoE, step breakdown, latency, logs), behind the admin key
+- a live Dashboard (the `legion top` panels: requests, throughput, links, memory, GPUs, speculative, KV, MoE, cold tier, step breakdown, latency, logs), behind the admin key
 Use `--no-webui` to turn it off.
 Conversations are stored only in the browser (IndexedDB).
 
@@ -499,6 +503,7 @@ The equivalent environment variables are `LEGION_TLS_CERT` and `LEGION_TLS_KEY`.
 
 - [docs/run](docs/run/README.md): the command lines behind the performance tables, one page per model and machine (DGX Spark, IBM AC922, gaming PCs)
 - [docs/ac922.md](docs/ac922.md): running on the IBM AC922: RHEL 8, NVLink 2.0, the kernel and driver it needs (550.54.15, the power9-nvidia-nvlink2 patches), gcc-toolset-12, build and run
+- [docs/conv-tier.md](docs/conv-tier.md): the conversation cold tier (`--conv-disk`, by Steven): a conversation's KV blocks and states on NVMe, revived instead of recomputed and bit-identical to a cold prefill (also with `--deterministic`), with DGX Spark and AC922 numbers
 - [docs/serving.md](docs/serving.md): guide to running the server and connecting clients
 - [docs/clients.md](docs/clients.md): curl, open-webui, openai-python, anthropic-python and Claude Code against `legion serve`
 - [docs/tuning-integrated-gpus.md](docs/tuning-integrated-gpus.md): speculative-decoding settings for the DGX Spark (GB10), with measurements and recommended command lines

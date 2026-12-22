@@ -18,6 +18,8 @@ pub struct MessagesRequest {
     pub tools: Vec<ToolDef>,
     pub tool_choice: Option<serde_json::Value>,
     pub thinking: Option<ThinkingConfig>,
+    /// `output_config.effort`: the reasoning effort, as `/v1/models` lists it.
+    pub output_config: Option<OutputConfig>,
     /// Not in the Anthropic API (vLLM's extension): lower is served first under
     /// `--scheduling-policy priority`; default 0.
     pub priority: Option<i32>,
@@ -99,6 +101,12 @@ pub struct ToolDef {
     pub description: Option<String>,
     #[serde(default)]
     pub input_schema: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OutputConfig {
+    /// `low | medium | high | xhigh | max`, or a level the model's template takes.
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -30,6 +30,7 @@ mod auto_recover;
 mod bandwidth;
 mod captures;
 mod chat_format;
+pub mod conv_tier;
 mod draft_defer;
 mod early_commit;
 mod even;
@@ -89,7 +90,7 @@ use super::{
 };
 use crate::chat_template::ChatTemplate;
 use crate::gguf::GgufFile;
-use crate::kv::{BlockPool, BlockTable, radix::RadixCache};
+use crate::kv::{BlockId, BlockPool, BlockTable, radix::RadixCache};
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
     PromptNext, SeqInput, SpecPool, StatePool,
@@ -721,6 +722,35 @@ pub(crate) fn default_dspark_max_batch(arch: &str, dspark: bool) -> Option<usize
 /// [`default_dspark_max_batch`]'s gate.
 pub(crate) const DS41_DSPARK_MAX_BATCH: usize = 2;
 
+/// `--spec-max-batch` where it is not given for NemoChonk's MTP head (`mtp`, #1414):
+/// [`NEMOCHONK_MTP_MAX_BATCH`], drafts only while one sequence decodes, at every batch size
+/// (no `gate_until`, [`nemochonk_mtp_gated_everywhere`]). On 2 V100s (layer split, expert
+/// cache) MTP's verify steps leave the matvec range of the 512-expert MoE: 4 users decoded
+/// 72.1 tok/s drafting and 81.6 without, 16 users 47.3 and 75.9, 1 user 65-75 drafting and
+/// 55-57 without. `--spec-fixed` (and `--deterministic`) still draft at every batch size.
+pub(crate) fn default_nemochonk_mtp_max_batch(arch: &str, mtp: bool) -> Option<usize> {
+    (arch == crate::model::nemochonk::ARCH && mtp).then_some(NEMOCHONK_MTP_MAX_BATCH)
+}
+
+/// [`default_nemochonk_mtp_max_batch`]'s gate.
+pub(crate) const NEMOCHONK_MTP_MAX_BATCH: usize = 2;
+
+/// Whether the `--spec-max-batch` gate stops an `arch` target's MTP drafts at every batch size
+/// from it on by default, not only up to the matvec steps' 8 sequences
+/// (`vram::mtp_gate_until_default`): NemoChonk's (#1414; 16 users lost 38% drafting past 8).
+pub(crate) fn nemochonk_mtp_gated_everywhere(arch: &str) -> bool {
+    arch == crate::model::nemochonk::ARCH
+}
+
+/// Whether a NemoChonk target's MTP head drafts its whole ceiling (`--spec-k`, the model's 2 by
+/// default) every step below its gate ([`default_nemochonk_mtp_max_batch`]) rather than the
+/// depth the cost model picks: not with `--spec-fixed`, which drafts it at every batch size.
+/// 2 V100s, 1 user, the three bench chats at 384 tokens (#1414): 85 tok/s under the cost model
+/// with `--spec-k 2`, 90 at a fixed 2, 72 at a fixed 3, 78.6 under the cost model up to 4.
+pub(crate) fn nemochonk_mtp_fixed_below_gate(arch: &str, mtp: bool, fixed: bool) -> bool {
+    arch == crate::model::nemochonk::ARCH && mtp && !fixed
+}
+
 /// The depth a DeepSeek-V4.1-Flash target's DSpark drafter (`dspark`, #1408) drafts at every
 /// step below its gate ([`default_dspark_max_batch`]) where `--spec-k` is not given, if the
 /// model has one: [`DS41_DSPARK_K`]. Not with a fixed depth (`--spec-fixed`,
@@ -926,6 +956,82 @@ pub(crate) fn named_head_problem<'a>(
 /// target's tokens. Under tensor parallelism over machines too: each rank then holds its rows of
 /// the NVFP4 experts (~3.4 GiB less per rank on two Sparks than its rows in BF16).
 /// `LEGION_DEBUG_NODE_MTP_BF16=1` keeps them BF16, for A/B.
+/// The chat template a model renders with: `--chat-template-file` (`file`) before the
+/// checkpoint's own `tokenizer.chat_template`.
+fn template_source(
+    gguf: &GgufFile,
+    file: Option<&std::path::Path>,
+) -> Result<Option<String>, LoadError> {
+    match file {
+        Some(path) => std::fs::read_to_string(path).map(Some).map_err(|e| {
+            LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
+        }),
+        None => Ok(gguf.get_str("tokenizer.chat_template")),
+    }
+}
+
+/// `src` compiled with the model's BOS and EOS texts.
+fn compile_template(src: &str, tokenizer: &Tokenizer) -> Result<ChatTemplate, LoadError> {
+    let text = |id: Option<u32>| {
+        id.and_then(|i| tokenizer.token_text(i))
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(ChatTemplate::new(
+        src,
+        &text(tokenizer.bos_id()),
+        &text(tokenizer.eos_id()),
+    )?)
+}
+
+/// The template's probe ([`crate::chat_template::caps`]), the effort switch it gives and what
+/// `/v1/models` says about the model's reasoning.
+fn probe_template(
+    template: Option<&ChatTemplate>,
+    chat_format: &ChatFormat,
+) -> (
+    Option<crate::chat_template::caps::Caps>,
+    think_budget::Switch,
+    crate::engine::model_meta::Reasoning,
+) {
+    let caps = template.map(crate::chat_template::caps::probe);
+    let switch = think_budget::Switch::of(caps.as_ref());
+    let reasoning =
+        think_budget::reasoning(&switch, caps.as_ref(), chat_format.think_marks().is_some());
+    (caps, switch, reasoning)
+}
+
+/// What `legion template-caps` prints for a checkpoint.
+pub struct TemplateReport {
+    /// The template the server renders with.
+    pub source: Option<String>,
+    pub caps: Option<crate::chat_template::caps::Caps>,
+    pub reasoning: crate::engine::model_meta::Reasoning,
+}
+
+/// A checkpoint's chat template capabilities and reasoning, as the server would publish them
+/// (`legion template-caps`): the checkpoint's headers only (no tensor data), no GPU. `file` is a
+/// `--chat-template-file`.
+pub fn template_report(
+    model: &std::path::Path,
+    file: Option<&std::path::Path>,
+) -> Result<TemplateReport, LoadError> {
+    let gguf = GgufFile::open(model)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+    let source = template_source(&gguf, file)?;
+    let template = source
+        .as_deref()
+        .map(|src| compile_template(src, &tokenizer))
+        .transpose()?;
+    let (caps, _, reasoning) = probe_template(template.as_ref(), &chat_format);
+    Ok(TemplateReport {
+        source,
+        caps,
+        reasoning,
+    })
+}
+
 fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
     let bf16 = std::env::var_os("LEGION_DEBUG_NODE_MTP_BF16").is_some_and(|v| v == "1");
     let split = cfg.node.is_some() || cfg.tp_net.is_some();
@@ -1830,6 +1936,20 @@ pub struct LmConfig {
     /// attention, so the host part crosses the link once per layer rather than once per tile
     /// of query rows (#1153; the same bits). 0: attention reads the slot in place.
     pub kv_slot_stage_rows: usize,
+    /// Conversation cold tier: `--conv-disk`, content-addressed KV blocks and state
+    /// checkpoints on NVMe ([`conv_tier`]); `None`: the tier is off.
+    pub conv_disk: Option<conv_tier::ConvDiskCfg>,
+    /// Cold-tier hydrate: pool blocks one `place()` uploads before handing the step
+    /// back (`--conv-disk-hydrate-budget`). The disk reads and sha checks run ahead of the
+    /// engine on the task's producer, so this bounds only the engine-thread stall.
+    pub conv_hydrate_budget: usize,
+    /// Cold-tier hydrate: at most this many conversations hydrating at once
+    /// (`--conv-disk-hydrate-tasks`); the rest place on memory alone, as before.
+    pub conv_hydrate_tasks: usize,
+    /// Cold-tier hydrate: one staging thread per pipeline stage for a revive's uploads
+    /// (`--conv-disk-hydrate-fan`, [`Executor::conv_hydrate_blocks`]); off: one thread walks
+    /// the stages in turn. The same bytes land either way.
+    pub conv_hydrate_fan: bool,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -2436,6 +2556,10 @@ impl LmConfig {
             kv_stage_tokens: 16384,
             kv_slots: KvSlots::Auto,
             kv_slot_stage_rows: KV_SLOT_STAGE_ROWS,
+            conv_disk: None,
+            conv_hydrate_budget: 256,
+            conv_hydrate_tasks: 4,
+            conv_hydrate_fan: false,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -2597,6 +2721,8 @@ pub struct LmEngine {
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
+    /// The conversation cold tier's handle, shared with the worker: `/health`'s counters.
+    conv_tier: Option<conv_tier::ConvTier>,
     /// An automatic KV host tier's place in the process's plan (#1163): dropped after the
     /// worker (and the tier with it).
     _tier_plan: Option<host_tier::Reservation>,
@@ -2648,6 +2774,11 @@ struct Job {
     request: u64,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
+    /// The live cold-tier hydration ([`conv_tier::HydrateTask`]): spawned by the first
+    /// `place()` that finds a plan, carried across its `Wait` retries, cleared when the
+    /// extension lands or aborts. A job that dies parked keeps its uploaded blocks until
+    /// the step-head sweep returns them.
+    hydrate: Option<Arc<conv_tier::HydrateTask>>,
 }
 
 /// One place in the waiting queue; frees itself when dropped.
@@ -2667,6 +2798,70 @@ pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
 /// experts have no gate (NemoChonk): a 4,096-token step's buffer and ggml's scratch fit a
 /// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
 const GATELESS_LENT_STEP: usize = 4096;
+
+/// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
+/// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
+/// step's tokens do not fit what one block may opt into (#1430).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const MMID_BYTES_PER_TOKEN: usize = 4;
+
+/// [`mmid_token_cap`] rounds down to whole multiples of this many tokens.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const MMID_CAP_STEP: usize = 1024;
+
+/// The most tokens one ggml-cuda `mul_mat_id` takes on a GPU with `smem` bytes of opt-in
+/// shared memory a block, in whole [`MMID_CAP_STEP`]s: 24,576 on an RTX 4090 or a GB10
+/// (99 KiB) and on a V100 (96 KiB).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn mmid_token_cap(smem: usize) -> usize {
+    smem / MMID_BYTES_PER_TOKEN / MMID_CAP_STEP * MMID_CAP_STEP
+}
+
+/// Steps whose graphs hand ggml's `mul_mat_id` at most `cap` tokens (#1430), for a model
+/// with routed experts on it ([`crate::model::moe_ffn::ggml_layers`]). On one stage (a whole
+/// step per graph): a long prompt's lent steps and the plain steps. Over several stages: the
+/// pipeline micro-chunks and `--max-batch-tokens` (micro-chunks split a lone prompt only, so a
+/// step of several prompts is one graph), and with `--pipeline-micro 0` (a plain step is one
+/// graph) everything one stage caps. Only sizes over `cap` change. Whether anything changed.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn cap_mmid_steps(cfg: &mut LmConfig, stages: usize, cap: usize) -> bool {
+    let sizes = |cfg: &LmConfig| {
+        (
+            cfg.long_prompts,
+            cfg.max_batch_tokens,
+            cfg.prefill_chunk,
+            cfg.pipeline_micro,
+        )
+    };
+    let before = sizes(cfg);
+    cfg.max_batch_tokens = cfg.max_batch_tokens.min(cap);
+    if stages > 1 {
+        cfg.long_prompts.micro = cfg.long_prompts.micro.min(cap);
+        cfg.pipeline_micro = cfg.pipeline_micro.min(cap);
+    }
+    if stages <= 1 || cfg.pipeline_micro == 0 {
+        cfg.long_prompts.cap_lent_steps(cap);
+        cfg.prefill_chunk = cfg.prefill_chunk.min(cap);
+    }
+    before != sizes(cfg)
+}
+
+/// [`cap_mmid_steps`]' `cap` for `layout`'s GPUs and the layers of `gguf` whose routed experts
+/// run on ggml's `mul_mat_id` (how many): `None` without such layers or GPUs.
+#[cfg(feature = "cuda")]
+fn mmid_cap(cfg: &LmConfig, gguf: &GgufFile, layout: &layout::Layout) -> Option<(usize, usize)> {
+    let smem = layout_gpus(layout)
+        .filter_map(cuda_index)
+        .map(crate::hw::per_device::smem_optin)
+        .filter(|&s| s > 0)
+        .min()?;
+    let arch = gguf.architecture().unwrap_or_default();
+    let own = crate::model::moe_ffn::own_expert_dispatch(&arch);
+    let graph = cfg.moe_kernel == crate::model::core::MoeKernel::Graph;
+    let layers = crate::model::moe_ffn::ggml_layers(gguf, own, graph).len();
+    let cap = mmid_token_cap(smem as usize);
+    (layers > 0 && cap > 0).then_some((cap, layers))
+}
 
 /// How long the engine idles before the expert cache takes back the VRAM a long prompt's lend
 /// left without slots (#1194, [`Worker::recv_idle`]): back-to-back long prompts (a client's
@@ -5503,33 +5698,18 @@ impl LmEngine {
                 &gguf,
                 &cfg.model_path,
             ));
-        // `--chat-template-file` before the model's own.
-        let template_src = match &cfg.chat_template_file {
-            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
-                LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
-            })?),
-            None => gguf.get_str("tokenizer.chat_template"),
-        };
+        let template_src = template_source(&gguf, cfg.chat_template_file.as_deref())?;
         model_meta.n_vocab = Some(tokenizer.vocab_size() as u64).filter(|&n| n > 0);
         model_meta.chat_template = template_src.clone();
-        let effort_switch = template_src
-            .as_deref()
-            .map_or(think_budget::Switch::None, think_budget::Switch::of);
-        let template = match template_src {
-            Some(src) => {
-                let text = |id: Option<u32>| {
-                    id.and_then(|i| tokenizer.token_text(i))
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                Some(ChatTemplate::new(
-                    &src,
-                    &text(tokenizer.bos_id()),
-                    &text(tokenizer.eos_id()),
-                )?)
-            }
-            None => None,
-        };
+        let template = template_src
+            .map(|src| compile_template(&src, &tokenizer))
+            .transpose()?;
+        // What the template can do, probed once (#1421): `/props`, `/v1/models` and the
+        // request's `reasoning_effort` read it.
+        let (template_caps, effort_switch, reasoning) =
+            probe_template(template.as_ref(), &chat_format);
+        model_meta.template_caps = template_caps;
+        model_meta.reasoning = reasoning;
         let id = model_id(&cfg, &gguf);
         // Bigger prompt steps on the default steps' grid where they keep those steps' bits
         // (#1375): `--max-batch-tokens`, `--prefill-chunk` or `--prompt-step-grid` keep theirs.
@@ -5604,11 +5784,32 @@ impl LmEngine {
         {
             cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
         }
+        // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
+        // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
+        // shared memory, and a lone long prompt's one big step aborted (#1430).
+        #[cfg(feature = "cuda")]
+        if let Some((cap, layers)) = mmid_cap(&cfg, &gguf, &layout)
+            && cap_mmid_steps(&mut cfg, layout.stages.len(), cap)
+        {
+            tracing::info!(
+                max_tokens = cap,
+                layers,
+                "prompt steps: at most what ggml's expert matmul (mul_mat_id) takes, for the \
+                 layers whose routed experts run on it"
+            );
+        }
         // A GPU this binary has no code of its architecture for fails here, before any weight
         // is read, not mid-serve (#1201).
         #[cfg(feature = "cuda")]
         check_gpu_code(&layout)?;
         let mode = layout.mode;
+        // `--meta-co-init` on a meta device unless told otherwise (#1361), before any kept
+        // graph is made (a graph registers itself only while it is on). A load without a meta
+        // device leaves it as it is: only `--no-meta-co-init` turns it off.
+        crate::ggml::co_init::apply_default(
+            cfg.switches.meta_co_init,
+            !layout.tp_devices.is_empty(),
+        );
         // Gemma 4's split argmax and norm ops on a meta device unless told otherwise (#1361):
         // set before the meta backend is made, which takes the external ops then.
         crate::model::gemma4::meta_ops::apply_defaults(
@@ -5937,6 +6138,18 @@ impl LmEngine {
                 k = cfg.spec.k,
                 "the model's DSpark depth: drafts this many every step below --spec-max-batch \
                  decoding sequences (--spec-k N sets it)"
+            );
+        }
+        if nemochonk_mtp_fixed_below_gate(
+            model.hp.arch.name(),
+            cfg.spec.kind == crate::spec::SpecKind::Mtp,
+            cfg.spec.fixed,
+        ) {
+            cfg.spec.fixed_below_gate = true;
+            tracing::info!(
+                k = cfg.spec.k,
+                "NemoChonk MTP: drafts this many every step below --spec-max-batch decoding \
+                 sequences (--spec-k N sets it)"
             );
         }
         if let Some((plan, _)) = &glm_plan {
@@ -6371,6 +6584,12 @@ impl LmEngine {
                 default_dspark_max_batch(
                     hp.arch.name(),
                     cfg.spec.kind == crate::spec::SpecKind::Dspark,
+                )
+            })
+            .or_else(|| {
+                default_nemochonk_mtp_max_batch(
+                    hp.arch.name(),
+                    cfg.spec.kind == crate::spec::SpecKind::Mtp,
                 )
             })
         {
@@ -7322,6 +7541,7 @@ impl LmEngine {
         // steps, the gate ends there (#814), before the MTP head's full-batch buffers and the
         // LM head's pool are sized below.
         if !cfg.spec.gate_cost_model_given
+            && !nemochonk_mtp_gated_everywhere(hp.arch.name())
             && let Some(until) = vram::mtp_gate_until_default(
                 matches!(drafting, Drafting::Mtp(_)),
                 cfg.spec.fixed,
@@ -7619,9 +7839,11 @@ impl LmEngine {
             };
             // The MTP head's passes at a full batch, on the last stage, when nothing gates its
             // drafts there (`vram::mtp_full_batch`): its draft and take-in buffers, measured.
+            // A fixed depth (`--spec-fixed`, `--deterministic`) drafts at every batch size too.
             let mtp_head = match vram::mtp_full_batch(
                 gpu && matches!(drafting, Drafting::Mtp(_)) && !head_on_peer && spec_k > 0,
-                !crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec),
+                !cfg.spec.fixed
+                    && !crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec),
                 max_seqs,
             ) {
                 Some(n) => {
@@ -7662,8 +7884,12 @@ impl LmEngine {
             // last stage (`vram::head_pool_bytes`): kept free of the cache, and not counted as
             // room a long prompt's lend finds free.
             let head_pool = if gpu {
-                let ungated = crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_));
+                // A fixed depth drafts at every batch size: with `--spec-fixed --spec-k 3` at 16
+                // sequences a verify step asks for 64 rows (NemoChonk's head, 1.5 GiB in F16,
+                // ran the last GPU out of memory after warmup, #1414).
+                let ungated = cfg.spec.fixed
+                    || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
+                        && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
                 let rows = vram::max_head_rows(
                     max_seqs,
                     spec_k,
@@ -8382,6 +8608,112 @@ impl LmEngine {
                 "prompt steps: a prompt's last part past the grid's cells runs alone: {why}"
             );
         }
+        // The conversation cold tier (`--conv-disk`): whole prompt blocks and
+        // block-aligned saved states land on NVMe behind the engine, and revive a
+        // conversation after a restart without recomputing it. It needs the radix
+        // tree's block identity and host tiers the writer can address; slots, rings,
+        // or a tensor-parallel tier keep it off.
+        let conv = match cfg.conv_disk.clone() {
+            None => None,
+            Some(_) if slot_blocks > 0 || ring.is_some() => {
+                tracing::warn!("conv tier: needs the radix block cache, no slots or rings: off");
+                None
+            }
+            Some(_) if !exec.conv_tiers_addressable() => {
+                tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
+                None
+            }
+            // A rank above 0 keeps its own stage pools on its own machine: the dumps this
+            // engine writes cover only the leader's stages, and `conv_hydrate_blocks` places
+            // them there. A revived prefix would then be whole on the leader and stale on the
+            // remote stage, whose layers read blocks no one wrote - wrong output with nothing
+            // logged. Until the tier carries a rank's own blocks, the split runs without it.
+            Some(_) if exec.has_remote() => {
+                tracing::warn!(
+                    "conv tier: a model split across nodes restores only the leader's stages: off"
+                );
+                None
+            }
+            Some(disk) => {
+                let sig = conv_tier::Signature {
+                    model: cfg
+                        .model_name
+                        .clone()
+                        .unwrap_or_else(|| cfg.model_path.display().to_string()),
+                    pack: conv_tier::pack_fingerprint(&cfg.model_path),
+                    // Packed pool keys are dumped from `pkey - 1` rows into the block
+                    // (`KvPool::pkey_shift`); blobs of the older layout, from the block's
+                    // first row, carry another digest and stay foreign. So do blocks of the
+                    // one-step plan a lone lent prompt ran before its cut (`conv_tier::plan_tag`).
+                    digest: {
+                        let cells = exec
+                            .kv_cell_tensor_bytes()
+                            .iter()
+                            .map(|b| b.to_string())
+                            .collect::<Vec<_>>()
+                            .join("-");
+                        let cells = match exec.kv_pkey_rows() {
+                            0 => cells,
+                            k => format!("{cells}-pk{k}"),
+                        };
+                        let plan =
+                            conv_tier::plan_tag(cfg.long_prompts.min_tokens, cfg.prefill_even);
+                        // `--deterministic`: its own blocks, under its own step settings.
+                        let det = conv_tier::det_tag(
+                            cfg.residency.deterministic,
+                            &format!(
+                                "{} {} {} {} {} {} {} {} {:?}",
+                                cfg.max_batch_tokens.max(1),
+                                cfg.prefill_chunk.max(1),
+                                cfg.prompt_grid,
+                                prompt_grid_fold,
+                                cfg.prompt_first_cell,
+                                cfg.prompt_shared_cell,
+                                micro,
+                                pipeline_prompt,
+                                long_prompts,
+                            ),
+                        );
+                        format!("{cells}{plan}{det}")
+                    },
+                    quant: format!("{:?}", exec.kv_types()),
+                    block_bytes: exec.kv_block_bytes() as u64,
+                    block_tokens: KV_BLOCK as u32,
+                };
+                let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
+                let restore = disk.restore;
+                let foreign_count = foreign.count();
+                let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig);
+                // Said only once the directory is ours: `take_writer` warns and runs the boot
+                // without the cold tier when a second engine is still writing it.
+                if tier.is_some() {
+                    let disk_desc = tier
+                        .as_ref()
+                        .and_then(|t| t.disk_desc())
+                        .unwrap_or_else(|| "no block device".into());
+                    tracing::info!(
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}, disk {}",
+                        st.blocks,
+                        st.states,
+                        st.bytes as f64 / (1u64 << 30) as f64,
+                        st.missing,
+                        foreign_count,
+                        st.foreign_bytes as f64 / (1u64 << 30) as f64,
+                        st.stranded,
+                        st.migrated,
+                        if restore { "on" } else { "off" },
+                        disk_desc,
+                    );
+                }
+                tier
+            }
+        };
+        let conv_handle = conv.clone();
+        let conv_tmpl = if conv.is_some() {
+            exec.conv_block_template()
+        } else {
+            Vec::new()
+        };
         // `--auto-recover-memory` (#1397): on one stage without pipelined groups a prompt step
         // whose buffer does not fit fails before it runs, and runs again in smaller steps; so
         // such steps no longer spill into host memory past the smallest one.
@@ -8477,7 +8809,17 @@ impl LmEngine {
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
             saved: SavedStates::new(saved_slots),
+            conv,
+            conv_tmpl,
+            conv_saves: Vec::new(),
             prefix_interval: cfg.prefix_cache_interval,
+            hydrate_budget: cfg.conv_hydrate_budget,
+            hydrate_tasks: cfg.conv_hydrate_tasks,
+            hydrate_fan: cfg.conv_hydrate_fan,
+            conv_det: cfg.residency.deterministic,
+            conv_alone: false,
+            parked: std::collections::HashMap::new(),
+            dropped: Vec::new(),
             gather: cfg.deterministic_gather,
             admit_gather: cfg.admit_gather,
             capture_cut: cfg.prefix_capture_cut,
@@ -8604,6 +8946,7 @@ impl LmEngine {
             worker: Some(worker),
             load_report,
             split_probe,
+            conv_tier: conv_handle,
             _tier_plan: tier_plan,
             warming,
             refits_cache,
@@ -8686,17 +9029,13 @@ impl LmEngine {
                 if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
                     kwargs.insert("enable_thinking".into(), Value::Bool(on));
                 }
-                // The effort as the template's own switch takes it, if not `enable_thinking`
-                // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
+                // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
+                // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(
-                    &mut kwargs,
-                    effort,
-                    self.effort_switch,
-                    self.chat_format.framed(),
-                );
+                think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
+                    .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
                 // which keeps the conversation's earlier prefix (and its cache) unchanged.
@@ -8869,6 +9208,7 @@ impl LmEngine {
                 queued_at: Instant::now(),
                 request: crate::dashboard::hub::current_request(),
                 _queued: queued,
+                hydrate: None,
             })
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
@@ -8926,6 +9266,14 @@ impl Engine for LmEngine {
         vec![self.info.clone()]
     }
 
+    fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
+        self.conv_tier.as_ref().map(|t| t.stats_snapshot())
+    }
+
+    fn conv_disk_desc(&self) -> Option<String> {
+        self.conv_tier.as_ref().and_then(|t| t.disk_desc())
+    }
+
     fn check_response_format(
         &self,
         format: &super::ResponseFormat,
@@ -8946,7 +9294,11 @@ impl Engine for LmEngine {
     }
 
     fn stats(&self) -> EngineStats {
-        self.stats.lock().map(|s| *s).unwrap_or_default()
+        let mut s = self.stats.lock().map(|s| *s).unwrap_or_default();
+        // The cold tier's row rides along: the dashboard reads it from here, `/health` through
+        // [`Engine::conv_stats`] - the same numbers, taken at the same moment.
+        s.conv_tier = self.conv_stats();
+        s
     }
 
     fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {
@@ -8978,8 +9330,36 @@ struct Worker {
     /// Prompt prefixes whose KV blocks are kept for reuse (`None`: prefix caching off).
     radix: Option<RadixCache>,
     saved: SavedStates,
+    /// The conversation cold tier (`--conv-disk`): whole blocks and block-aligned saved
+    /// states written behind the engine ([`conv_tier`]); `None`: off.
+    conv: Option<conv_tier::ConvTier>,
+    /// [`Executor::conv_block_template`], taken once at load: where a block id's bytes
+    /// live in every pool, block by block.
+    conv_tmpl: Vec<crate::model::core::ConvBlockBase>,
+    /// Saved-state stores whose copies the step has still to make: (saved slot, chain of
+    /// its block-aligned prefix, prefix tokens); flushed after [`Executor::copy_states`].
+    conv_saves: Vec<(usize, String, u64)>,
     /// [`LmConfig::prefix_cache_interval`].
     prefix_interval: usize,
+    /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`].
+    hydrate_budget: usize,
+    hydrate_tasks: usize,
+    /// [`LmConfig::conv_hydrate_fan`].
+    hydrate_fan: bool,
+    /// The cold tier under `--deterministic`: chains salted with the prompt's length
+    /// ([`conv_tier::det_salt`]), dumps only from lone prompt steps
+    /// ([`conv_tier::det_step_fit`]), revives only for a request admitted alone.
+    conv_det: bool,
+    /// Under [`Self::conv_det`]: the request being admitted is the only one (nothing decoding,
+    /// prefilling or waiting beside it), so it runs its prompt alone, as its cold run would.
+    conv_alone: bool,
+    /// Live hydrations: task address -> (handle for the step-head sweep, pool blocks
+    /// uploaded and parked between steps). Entries die with their task: finalized,
+    /// aborted, or swept after the job holding it vanished.
+    parked: std::collections::HashMap<usize, (std::sync::Weak<conv_tier::HydrateTask>, Vec<u32>)>,
+    /// Parked-task addresses whose job was dropped by this step's `retain`: the sweep at
+    /// the next step's head returns their blocks and stops their producers.
+    dropped: Vec<usize>,
     /// [`LmConfig::deterministic_gather`].
     gather: Option<std::time::Duration>,
     /// [`LmConfig::admit_gather`].
@@ -9211,6 +9591,12 @@ struct Seq<'t> {
     next: u32,
     /// Prompt positions at which to save the recurrent state for prefix caching, ascending.
     saves: Vec<(usize, SaveKind)>,
+    /// A resumed preemption's live cold-tier hydration ([`Job::hydrate`]): a preempted
+    /// sequence re-places through [`Worker::resume`], which may still owe uploads.
+    hydrate: Option<Arc<conv_tier::HydrateTask>>,
+    /// Under `--deterministic`: a prompt step of this sequence was shared with other rows
+    /// ([`conv_tier::det_step_fit`]), so its blocks and states stay off the cold tier.
+    conv_shared: bool,
     started: Instant,
     /// The engine's model bytes when the sequence was admitted (#391): the request-done line
     /// reports the steps since.
@@ -9337,6 +9723,18 @@ enum Admission<'t> {
     Failed(Job, String),
 }
 
+impl Drop for Worker {
+    /// The engine thread is leaving. Stop the cold tier's writer and wait for it *here*,
+    /// ahead of the field drops: `conv` would otherwise outlive `exec`, and a dump still in
+    /// its queue gathers KV bytes out of the freed arena (the SIGSEGV `dmesg` shows seconds
+    /// after every stop, and a blob written from memory the next tenant already owns).
+    fn drop(&mut self) {
+        if let Some(conv) = &self.conv {
+            conv.close();
+        }
+    }
+}
+
 impl Worker {
     fn run(mut self, rx: std::sync::mpsc::Receiver<Job>) {
         let tokenizer = self.tokenizer.clone();
@@ -9455,7 +9853,28 @@ impl Worker {
                     }
                 }
             }
-            waiting.retain(|w| w.keep(&mut self.outbox));
+            waiting.retain(|w| {
+                let keep = w.keep(&mut self.outbox);
+                if !keep
+                    && let Waiting::New(job) = w
+                    && let Some(t) = &job.hydrate
+                {
+                    // A client that hangs up mid-hydrate: its parked blocks go back at the
+                    // sweep below and its producer stops at its next wake-up.
+                    self.dropped.push(Arc::as_ptr(t) as usize);
+                }
+                keep
+            });
+            for key in self.dropped.drain(..) {
+                if let Some((wk, ids)) = self.parked.remove(&key) {
+                    if let Some(t) = wk.upgrade() {
+                        t.abort();
+                    }
+                    for id in ids {
+                        self.pool.decref(BlockId(id));
+                    }
+                }
+            }
             self.warming_changed();
             // `on-demand`: room for the decoding sequences' next step, victims preempted.
             if self.on_demand()
@@ -9471,6 +9890,14 @@ impl Worker {
             // `--deterministic` holds them for the next wave instead ([`waves`]).
             loop {
                 let mut short = false;
+                // The rows this wave carries past. A hydration `Wait` is not a
+                // capacity `Wait`: the row's producer is still reading, and trying the others
+                // loses nothing. Carrying the row aside (rather than putting it back) keeps it
+                // from being popped again *this* wave, where `place` would only repeat its
+                // upload; its turn comes at once in the next one. Putting it back instead let
+                // a first-in queue hand the same row out again as the next candidate, so one
+                // hydrating row held the whole wave.
+                let mut carried: Vec<(Waiting, Ticket)> = Vec::new();
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots
@@ -9484,6 +9911,13 @@ impl Worker {
                         .chain(prefilling.iter())
                         .map(|s| s.ticket.scheduling().share_key);
                     let (item, ticket) = waiting.pop(self.max_seqs, running).unwrap();
+                    // `--deterministic`: the cold tier revives only a request alone in its
+                    // wave ([`Worker::place`]).
+                    self.conv_alone = decoding.is_empty()
+                        && !pipe.is_active()
+                        && prefilling.is_empty()
+                        && waiting.is_empty()
+                        && carried.is_empty();
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
@@ -9502,11 +9936,32 @@ impl Worker {
                     match admitted {
                         Ok(seq) => prefilling.push(*seq),
                         Err(item) => {
-                            waiting.put_back(item, ticket);
-                            short = true;
-                            break;
+                            // Two different Waits come back from `admit`. A capacity Wait
+                            // ends the pass: nothing else fits either, and trying would only
+                            // thrash the pool. A hydration Wait does not: the row's producer
+                            // is still reading and verifying the cold tier, `place` parked
+                            // what it uploaded, and nothing is lost by letting the other
+                            // reviving rows start *their* reads in this same pass (on an
+                            // AC922, four full-window revivals otherwise hydrated one at a
+                            // time, 4.3 s apart,
+                            // and 17 s of a 35 s wall went before the fourth row entered,
+                            // while `--conv-disk-hydrate-tasks 4` asked for four and never
+                            // got one more than one).
+                            match item {
+                                Waiting::New(job) if job.hydrate.is_some() => {
+                                    carried.push((Waiting::New(job), ticket));
+                                }
+                                other => {
+                                    waiting.put_back(other, ticket);
+                                    short = true;
+                                    break;
+                                }
+                            }
                         }
                     }
+                }
+                for (item, ticket) in carried {
+                    waiting.put_back(item, ticket);
                 }
                 let room = decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots;
@@ -9531,14 +9986,49 @@ impl Worker {
                 prefilling.sort_by_key(|s| s.ticket.order());
             }
             if decoding.is_empty() && prefilling.is_empty() && !pipe.is_active() {
-                // Nothing admissible: only possible while the KV pool is short, which an idle
-                // engine never is. Wait for the next request rather than spin.
+                // Nothing admissible: the KV pool is short (which an idle engine never is)
+                // or a cold-tier hydration waits on its producer. Spin-free sleep in both cases:
+                // the second wakes on a short timeout, the first on the next request.
+                // The rows wait here too (a cold-tier window, or a short pool): refresh
+                // the queue gauges, which the step path's block further down never reaches
+                // while this branch loops. Outside the non-empty test: when the last row
+                // leaves (a cancel during a hydration wait) the loop still passes here once
+                // before blocking idle, so an empty queue clears its count and age instead
+                // of leaving the last nonzero view up indefinitely.
+                if let Ok(mut s) = self.stats.lock() {
+                    let at = Instant::now();
+                    s.waiting = (waiting.len() + held.len()) as u32;
+                    s.waiting_oldest_ms = waiting
+                        .oldest_age(at, |w| match w {
+                            preempt::Waiting::New(job) => job.queued_at,
+                            preempt::Waiting::Preempted(_) => at,
+                        })
+                        .into_iter()
+                        .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                        .max()
+                        .map(|d| d.as_secs_f64() * 1e3);
+                    s.waiting_classes = waiting.classes();
+                    s.waiting_keys = waiting.waiting_keys();
+                }
                 if !waiting.is_empty() {
                     self.outbox.flush();
-                    match rx.recv() {
-                        Ok(job) if self.gather.is_some() => held.push(job),
-                        Ok(job) => queue(&mut waiting, job),
-                        Err(_) => open = false,
+                    if waiting.any(|w| w.awaits_hydrate()) {
+                        // A hydration in flight advances between steps (the producer has
+                        // or has not delivered a window), not when a new request arrives.
+                        // Retry admission shortly instead of sleeping on `rx` forever - the
+                        // boot warmup's first revive has no next request to wake this up.
+                        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                            Ok(job) if self.gather.is_some() => held.push(job),
+                            Ok(job) => queue(&mut waiting, job),
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(job) if self.gather.is_some() => held.push(job),
+                            Ok(job) => queue(&mut waiting, job),
+                            Err(_) => open = false,
+                        }
                     }
                 }
                 continue;
@@ -9591,6 +10081,20 @@ impl Worker {
                 s.prefilling = prefilling.len() as u32;
                 s.decoding = (decoding.len() + pipe.len()) as u32;
                 s.waiting = (waiting.len() + held.len()) as u32;
+                // The age of the row that has waited longest, across the queue and the rows
+                // `--deterministic-gather-ms` holds back: those count as waiting here too.
+                let at = Instant::now();
+                s.waiting_oldest_ms = waiting
+                    // A preempted row re-enters the queue with its own history; the age gauge
+                    // is about fresh submissions waiting for a window, so it reads 0 for those.
+                    .oldest_age(at, |w| match w {
+                        preempt::Waiting::New(job) => job.queued_at,
+                        preempt::Waiting::Preempted(_) => at,
+                    })
+                    .into_iter()
+                    .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                    .max()
+                    .map(|d| d.as_secs_f64() * 1e3);
                 s.waiting_classes = waiting.classes();
                 s.waiting_keys = waiting.waiting_keys();
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
@@ -9754,7 +10258,7 @@ impl Worker {
     fn admit<'t>(
         &mut self,
         tokenizer: &'t Tokenizer,
-        job: Job,
+        mut job: Job,
         ticket: Ticket,
         slot: usize,
     ) -> Admission<'t> {
@@ -9771,6 +10275,8 @@ impl Worker {
             return Admission::Failed(job, e.to_string());
         }
         let take = self.admit_blocks(len, need);
+        // The hydration (if any) is `place()`'s to drive; a `Wait` hands it back with the job.
+        let mut hydrate = job.hydrate.take();
         let Placed {
             table,
             fresh,
@@ -9782,11 +10288,24 @@ impl Worker {
             job.media.as_ref().map_or(&job.prompt, |(_, key)| key),
             take,
             slot,
+            &mut hydrate,
         ) {
             Placement::Placed(p) => p,
-            Placement::Wait => return Admission::Wait(job),
-            Placement::Failed(e) => return Admission::Failed(job, e),
+            Placement::Wait => {
+                job.hydrate = hydrate;
+                return Admission::Wait(job);
+            }
+            Placement::Failed(e) => {
+                if hydrate.is_some() {
+                    self.hydrate_abort(&mut hydrate, false);
+                }
+                return Admission::Failed(job, e);
+            }
         };
+        debug_assert!(
+            hydrate.is_none(),
+            "a placed sequence leaves no live hydration"
+        );
         let stateless = self.stateless();
         let mut seq = Seq {
             active: Active::new(
@@ -9828,6 +10347,8 @@ impl Worker {
             ngram: (self.spec_config.mtp_ngram > 0 && matches!(self.drafting, Drafting::Mtp(_)))
                 .then(|| crate::spec::mtp_ngram::MtpNgram::new(self.spec_config.mtp_ngram)),
             draft_ngram: None,
+            hydrate: None,
+            conv_shared: false,
             ticket,
             need,
             resuming: false,
@@ -9856,10 +10377,38 @@ impl Worker {
         Admission::Admitted(Box::new(seq))
     }
 
+    /// Retire a live hydration: stop its producer, return every parked pool block,
+    /// forget the entry. `count` marks it as a failed revive (a tier-side fault); room
+    /// shortages give the plan up silently, exactly as the inline path never ran at all.
+    fn hydrate_abort(&mut self, hydrate: &mut Option<Arc<conv_tier::HydrateTask>>, count: bool) {
+        if let Some(t) = hydrate.take() {
+            let ids = self
+                .parked
+                .remove(&(Arc::as_ptr(&t) as usize))
+                .map(|(_, ids)| ids)
+                .unwrap_or_default();
+            for id in ids {
+                self.pool.decref(BlockId(id));
+            }
+            t.abort();
+            if count {
+                if let Some(tier) = &self.conv {
+                    tier.stats().revive_aborts.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// Places `prompt` in prefill slot `slot`: matches it against the prefix cache and the
     /// warm sequences, reserves its `take` blocks (less those it resumes from), and sets up
     /// its ring, KV slot and recurrent state.
-    fn place(&mut self, prompt: &[u32], take: usize, slot: usize) -> Placement {
+    fn place(
+        &mut self,
+        prompt: &[u32],
+        take: usize,
+        slot: usize,
+        hydrate: &mut Option<Arc<conv_tier::HydrateTask>>,
+    ) -> Placement {
         let len = prompt.len();
         // Longest cached prefix with a saved state, block-aligned, leaving at least one prompt
         // token to compute (its logits start the reply). A model without recurrent state
@@ -9912,9 +10461,65 @@ impl Worker {
         } else if self.warm_on && !self.warm.is_empty() && self.ring_ckpts_log {
             self.log_warm_miss(prompt);
         }
-        let fresh = take.saturating_sub(resumed / KV_BLOCK);
+        // The cold tier's hydrate: a standing task reads and verifies the chain run
+        // ahead of the engine - past what memory holds, cut back to the furthest boundary
+        // whose saved state the tier has (stateless models need none), the same walk the
+        // inline path ran. Each attempt uploads what is ready, up to `hydrate_budget`
+        // blocks, and waits for the rest: cross-conversation hydrations, and the disk and
+        // hashing work itself, overlap the decode windows instead of serializing on the
+        // engine thread (where a burst of revives used to stall every other stream for the
+        // whole verify and upload).
+        let state_size = if stateless {
+            None
+        } else {
+            Some(self.exec.conv_state_size() as u64)
+        };
+        if hydrate.is_none()
+            && let Some(tier) = &self.conv
+            // `--conv-disk-restore off` means what its name says: the tier is a writer only.
+            // The handle still exists (dumps need it), so the reads have to be gated here -
+            // otherwise a chain that survived the restart was revived anyway, on the theory
+            // that a disabled flag merely makes hydrate unlucky rather than refused.
+            && tier.cfg().restore
+            // The startup warmup's prompts never touch the tier ([`Self::conv_live`]).
+            && !self.warming.load(Ordering::Acquire)
+            && resumed % KV_BLOCK == 0
+            && (len - 1) / KV_BLOCK > resumed / KV_BLOCK
+            && self.parked.len() < self.hydrate_tasks
+            // `--deterministic`: only a request that runs alone, as its cold run does.
+            && (!self.conv_det || self.conv_alone)
+            && let Some(plan) =
+                conv_tier::HydrateTask::plan(
+                    tier,
+                    prompt,
+                    resumed,
+                    KV_BLOCK,
+                    self.conv_unit(),
+                    state_size,
+                    &conv_tier::det_salt(self.conv_det, len),
+                )
+        {
+            let t = conv_tier::HydrateTask::start(tier, plan);
+            let key = Arc::as_ptr(&t) as usize;
+            self.parked.insert(key, (Arc::downgrade(&t), Vec::new()));
+            *hydrate = Some(t);
+        }
+        // A plan's run is absolute (`[start, start + chains)`) while `resumed` is re-derived
+        // every attempt: the RAM match can advance while the producer reads, so the run's
+        // first blocks may already stand in the table. `ext` is the run's part memory does
+        // not resume yet - counting the whole run again double-counted the prefix (and a resume past the prompt's end, see below).
+        let (p_start, p_end) = match hydrate.as_ref() {
+            Some(t) => {
+                let p = t.plan_ref();
+                (p.start, p.start + p.chains.len())
+            }
+            None => (0, 0),
+        };
+        let have = resumed / KV_BLOCK;
+        let ext = p_end.saturating_sub(have.max(p_start));
+        let mut fresh = take.saturating_sub(have + ext);
         // `on-demand` leaves the decoding sequences room to grow (0 under `reserve`).
-        let want = fresh + self.kv_keep;
+        let mut want = fresh + self.kv_keep + ext;
         let available = |w: &Self| (w.pool.free_blocks() as usize).saturating_sub(w.reserved);
         if want > available(self) {
             let short = want - available(self);
@@ -9928,6 +10533,119 @@ impl Worker {
                 }
             }
             if want > available(self) {
+                if hydrate.is_some() {
+                    // Nothing fits even with the disk part given back: retire this hydrate
+                    // (its producer parked at most the window cap) and place on memory alone.
+                    self.hydrate_abort(hydrate, false);
+                    fresh = take.saturating_sub(resumed / KV_BLOCK);
+                    want = fresh + self.kv_keep;
+                }
+                if want > available(self) {
+                    match warm {
+                        Some((mut w, _)) => {
+                            w.table = table;
+                            w.tokens.truncate(resumed);
+                            self.warm.push(w);
+                        }
+                        None => table.release(&mut self.pool),
+                    }
+                    return Placement::Wait;
+                }
+            }
+        }
+        // Fill the run: upload what the producer verified, in chain order, up to this
+        // step's budget, and park the pool references for the next attempt - nothing waits
+        // on the engine except the uploads themselves. A dead plan (a trim race, an
+        // integrity failure) aborts the extension exactly like the inline path did: the
+        // blocks go back and memory's resume stands alone.
+        let mut conv_state_bytes: Option<Vec<u8>> = None;
+        if let Some(t) = hydrate.clone() {
+            let key = Arc::as_ptr(&t) as usize;
+            let tier = self.conv.clone().expect("a task is only born with a tier");
+            let st = tier.stats();
+            let mut ids: Vec<BlockId> = match self.parked.get_mut(&key) {
+                Some((_, v)) => v.drain(..).map(BlockId).collect(),
+                None => Vec::new(),
+            };
+            // `0` is documented as "the whole plan in one attempt" (before the producer thread
+            // existed, every revive did that).
+            let budget = if self.hydrate_budget == 0 {
+                usize::MAX
+            } else {
+                self.hydrate_budget
+            };
+            let t0 = std::time::Instant::now();
+            let d = t.take(budget);
+            let take_ms = t0.elapsed().as_millis() as u64;
+            let mut ok = true;
+            // Where does a revival's wall go: waiting on the producer's read+verify, or in the
+            // engine thread's own copies? Timed once per attempt, because the arms so far say
+            // the barrier is ~13 s for four full-window rows and neither the tier's bytes on
+            // disk (page-cache hits: `diskstats` reads 0 MiB/s during a storm) nor the upload
+            // cadence (`--conv-disk-hydrate-budget` 256/1024 measured the same) moves it
+            // (measured on an AC922).
+            let uploaded_at = std::time::Instant::now();
+            let mut uploaded = 0usize;
+            let mut uploaded_mb = 0usize;
+            if let Some(f) = d.failed {
+                ok = false;
+                match f {
+                    conv_tier::HydrateFault::State => {
+                        st.states_bad.fetch_add(1, Ordering::Relaxed);
+                    }
+                    conv_tier::HydrateFault::Blob => {
+                        st.blobs_mismatch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    conv_tier::HydrateFault::Gone => {}
+                }
+            }
+            if ok {
+                // Reserve the blocks first, then upload them as runs: the copies are one pass of
+                // queued transfers per stage instead of ~98 synchronizes per block, which was 0.82
+                // ms and 1.27 GB/s of the engine thread per block, measured on an AC922.
+                let mut refs: Vec<(usize, &[u8])> = Vec::with_capacity(d.blobs.len());
+                for bytes in &d.blobs {
+                    st.blobs_ok.fetch_add(1, Ordering::Relaxed);
+                    st.bytes_hydrated
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    uploaded += 1;
+                    uploaded_mb += bytes.len() >> 20;
+                    let Some(b) = self.pool.allocate() else {
+                        st.alloc_fails.fetch_add(1, Ordering::Relaxed);
+                        ok = false;
+                        break;
+                    };
+                    ids.push(b);
+                    refs.push((b.0 as usize, bytes.as_slice()));
+                }
+                if ok && let Err(err) = self.exec.conv_hydrate_blocks(&refs, self.hydrate_fan) {
+                    tracing::warn!("conv tier: hydrate blocks: {err}");
+                    st.upload_fails.fetch_add(1, Ordering::Relaxed);
+                    ok = false;
+                }
+            }
+            if uploaded > 0 {
+                tracing::info!(
+                    blocks = uploaded,
+                    mb = uploaded_mb,
+                    upload_ms = uploaded_at.elapsed().as_millis() as u64,
+                    take_ms,
+                    pending = !d.done,
+                    "conv tier: hydrate upload"
+                );
+            }
+            if !ok {
+                self.parked.remove(&key);
+                t.abort();
+                st.revive_aborts.fetch_add(1, Ordering::Relaxed);
+                for b in ids {
+                    self.pool.decref(b);
+                }
+                *hydrate = None;
+            } else if !d.done {
+                if let Some((_, v)) = self.parked.get_mut(&key) {
+                    v.extend(ids.into_iter().map(|b| b.0));
+                }
                 match warm {
                     Some((mut w, _)) => {
                         w.table = table;
@@ -9937,6 +10655,47 @@ impl Worker {
                     None => table.release(&mut self.pool),
                 }
                 return Placement::Wait;
+            } else if have < p_start {
+                // Memory resumed *less* than the plan assumed (a warm sequence went away):
+                // the run would leave a hole in the table, so it is stale. Hand the blocks
+                // back and place on memory's resume alone; the next attempt re-plans from
+                // the current resume point.
+                for b in ids {
+                    self.pool.decref(b);
+                }
+                self.parked.remove(&key);
+                *hydrate = None;
+                // Nothing of the run stands in the table now, so the prompt's whole tail is
+                // still to compute: the room booked against `ext` goes back to the reservation.
+                fresh = take.saturating_sub(have);
+                st.states_stale.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if d.state.is_some() {
+                    st.states_ok.fetch_add(1, Ordering::Relaxed);
+                }
+                // The run covers blocks `[p_start, p_end)`; the table already holds the
+                // prefix up to `have`, so the run's first `have - p_start` uploaded blocks are
+                // duplicates. Appending them again pushed `resumed` past the prompt - the
+                // panic this once caused sliced `prompt[417536..]` of a 261947-token prompt.
+                let skip = have.saturating_sub(p_start).min(ids.len());
+                for b in ids.drain(..skip) {
+                    self.pool.decref(b);
+                }
+                table.extend_owned(&ids, KV_BLOCK as u32);
+                resumed = p_end.max(have) * KV_BLOCK;
+                // The disk state is the resume point's state only while the run is the
+                // deepest thing we hold; a RAM state past `p_end` must not be rewound.
+                conv_state_bytes = if p_end > have { d.state } else { None };
+                st.tokens_hydrated
+                    .fetch_add(ids.len() as u64 * KV_BLOCK as u64, Ordering::Relaxed);
+                // A revive is a use: its blocks and state go to the head of
+                // `--conv-disk-gib`'s least-recently-used order (only writes did before).
+                if let (Some(tier), Some(t)) = (&self.conv, hydrate.as_ref()) {
+                    tier.touch(&t.plan_ref().chains);
+                }
+                self.parked.remove(&key);
+                *hydrate = None;
+                tracing::info!(blocks = ids.len(), tokens = resumed, "conv tier: hydrated");
             }
         }
         self.reserved += fresh;
@@ -9967,14 +10726,35 @@ impl Worker {
                 Ok(())
             }
         };
+        // The cold tier's state, if the run carried one, lands after the saved-slot
+        // copy (it overwrites the whole region either way).
+        let copied: Result<(), String> =
+            copied
+                .map_err(|e| e.to_string())
+                .and_then(|()| match &conv_state_bytes {
+                    Some(bytes) => self.exec.conv_state_restore(slot, bytes),
+                    None => Ok(()),
+                });
         if let Err(e) = copied {
             table.release(&mut self.pool);
             self.free_ring_and_slot(ring, kv_slot);
             self.reserved -= fresh;
             return Placement::Failed(e.to_string());
         }
-        if self.state_digests && from.is_some() {
+        if self.state_digests && conv_state_bytes.is_some() {
+            self.log_state_digest(Pool::Seq, slot, resumed, "resumed from the cold tier");
+        } else if self.state_digests && from.is_some() {
             self.log_state_digest(Pool::Seq, slot, resumed, "resumed from");
+        }
+        // Defense in depth: a resume standing at or past the prompt's last whole block would
+        // leave nothing to compute the reply's first logits from, and `step` slices
+        // `prompt[n_past..]` (lm.rs:8725's panic). Truncate the table to the cap instead of
+        // crashing the worker, and say so loudly.
+        let cap = (len - 1) / KV_BLOCK * KV_BLOCK;
+        if resumed > cap {
+            tracing::warn!(resumed, cap, "conv tier: resume past the prompt clamped");
+            table.truncate(&mut self.pool, cap as u32);
+            resumed = cap;
         }
         Placement::Placed(Placed {
             table,
@@ -10401,6 +11181,96 @@ impl Worker {
         }
     }
 
+    /// Queue cold-tier dumps of the whole blocks of `tokens`, held by the block ids of
+    /// `blocks` (a sequence's table order). Chains the tier already stores or has
+    /// queued skip the slice build; the dumped blocks are referenced until the writer
+    /// has flushed them, and [`Self::step`] gives the references back on its acks.
+    /// Content-addressed (the chain is the token prefix's hash), so it is safe to call
+    /// for the same prompt again: the tier dedups.
+    ///
+    /// `reserve` drops that many chains from the end of the run: bytes the engine has
+    /// ordered but a device may not have finished writing. A chain the tier does not have
+    /// is not an error - `chain_run` stops the walk there - so the reserved chains are
+    /// simply dumped by whichever completion comes after their writes settle.
+    fn conv_dump_blocks(
+        &mut self,
+        tokens: &[u32],
+        blocks: &[BlockId],
+        reserve: usize,
+        salt: &[u8],
+    ) {
+        if !self.conv_live() {
+            return;
+        }
+        let Some(tier) = self.conv.clone() else {
+            return;
+        };
+        let n = (tokens.len() / KV_BLOCK)
+            .min(blocks.len())
+            .saturating_sub(reserve);
+        if n == 0 {
+            return;
+        }
+        let chains = conv_tier::block_chains_salted(salt, &tokens[..n * KV_BLOCK], KV_BLOCK);
+        let mut jobs = Vec::new();
+        for bi in 0..n {
+            if tier.have(&chains[bi]) {
+                continue;
+            }
+            let b = blocks[bi].0 as usize;
+            let slices = self
+                .conv_tmpl
+                .iter()
+                .map(|e| match e.host {
+                    Some(h) if b >= e.hbm => conv_tier::Slice {
+                        ptr: h + (b - e.hbm) * e.stride,
+                        len: e.stride,
+                        mem: conv_tier::Mem::Host,
+                    },
+                    _ => conv_tier::Slice {
+                        ptr: e.dev + b * e.stride,
+                        len: e.stride,
+                        mem: conv_tier::Mem::Dev(e.device),
+                    },
+                })
+                .collect();
+            jobs.push(conv_tier::BlockJob {
+                id: b as u32,
+                slices,
+                tokens: tokens[bi * KV_BLOCK..(bi + 1) * KV_BLOCK].to_vec(),
+                chain: chains[bi].clone(),
+                prev: bi.checked_sub(1).map(|p| chains[p].clone()),
+            });
+            self.pool.incref(blocks[bi]);
+        }
+        if !jobs.is_empty() {
+            tier.queue_blocks(jobs);
+        }
+    }
+
+    /// Whether the cold tier takes part in this request: on, and not the startup warmup
+    /// ([`Engine::set_warming`]). The warmup's prompts neither revive from the tier nor dump to
+    /// it: they are nobody's conversation, and a revived warmup prompt runs other steps than on
+    /// a fresh boot (its 1,024-token step became 832 tokens after a revive at 192), so the
+    /// buffers the warmup leaves would follow what the directory held.
+    fn conv_live(&self) -> bool {
+        self.conv.is_some() && !self.warming.load(Ordering::Acquire)
+    }
+
+    /// [`conv_tier::revive_unit`] of this engine's prompt steps.
+    fn conv_unit(&self) -> usize {
+        let grid = if self.prefill_even {
+            0
+        } else {
+            self.prompt_grid
+        };
+        conv_tier::revive_unit(
+            grid,
+            self.max_batch_tokens.min(self.prefill_chunk),
+            KV_BLOCK,
+        )
+    }
+
     /// Saves finished `seq`'s state, which holds its first `state_at` tokens (prompt and reply),
     /// for the next turn of its chat, which resends them ([`super::saved_states`]): their full
     /// blocks go into the radix tree, and the saved entry keeps the partly filled block after
@@ -10428,6 +11298,17 @@ impl Worker {
             return;
         }
         radix.insert(&mut self.pool, tokens, seq.table.blocks());
+        // A deferred take-in (#477) can still be writing the MTP head's rows for the run at
+        // the end of this sequence's history, and the head's pool is part of the block
+        // template: gathered a step early, the writer stores a whole block whose head range is
+        // stale, under a hash of its own bytes (so every later check passes). Only a save
+        // point at or past the run's first position can overlap it.
+        let reserve = usize::from(seq.take_in.as_ref().is_some_and(|t| state_at > t.start)) * 2;
+        let conv_fit = !(self.conv_det && seq.conv_shared);
+        let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+        if conv_fit {
+            self.conv_dump_blocks(tokens, seq.table.blocks(), reserve, &salt);
+        }
         // Past the prompt's partial block (which the radix tree never holds), so only this
         // sequence holds it.
         let tail = (!state_at.is_multiple_of(KV_BLOCK)).then(|| {
@@ -10441,6 +11322,14 @@ impl Worker {
                     self.pool.decref(b);
                 }
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
+                // The cold tier snapshots block-aligned saves once the step's copy lands.
+                if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
+                    self.conv_saves.push((
+                        s.slot,
+                        conv_tier::chain_of_salted(&salt, tokens),
+                        state_at as u64,
+                    ));
+                }
             }
             None => {
                 if let Some(b) = tail {
@@ -11053,6 +11942,15 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) -> Result<(), String> {
         let batch = decoding.len();
+        // Blocks the cold tier's writer has flushed may go back to the pool.
+        let acks = self
+            .conv
+            .as_ref()
+            .map(|t| t.drain_acks())
+            .unwrap_or_default();
+        for id in acks {
+            self.pool.decref(BlockId(id));
+        }
         let mut at = Instant::now();
         // Set below once the target's forward pass ran (an error before it never retries).
         self.last_prompt_step = 0;
@@ -11541,7 +12439,36 @@ impl Worker {
         // decoding rows or other prompts keeps the default step's size (one grid cell), so it
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
+        // `--deterministic` with the cold tier: prompts of a step not run alone keep their
+        // blocks and states off the tier (a lone cold run of them takes other steps).
+        if !conv_tier::det_step_fit(self.conv_det, decoding.len(), prefilling.len()) {
+            for s in prefilling.iter_mut() {
+                s.conv_shared = true;
+            }
+        }
         let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
+        // The cold tier's revive point inside a lone long prompt ([`conv_tier::lent_cut`]):
+        // its big step would hold the whole prompt, so no step end (and no state) inside it.
+        let max_batch = match prefilling.first() {
+            Some(s)
+                if big
+                    && !tier_pass
+                    && !shared_step
+                    && self.conv_live()
+                    && !self.stateless()
+                    && s.media().is_none() =>
+            {
+                conv_tier::lent_cap(
+                    max_batch,
+                    s.n_past,
+                    s.prompt.len(),
+                    self.conv_unit(),
+                    self.long.min_tokens,
+                    self.prefill_even,
+                )
+            }
+            _ => max_batch,
+        };
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -11954,6 +12881,65 @@ impl Worker {
                         self.pool.decref(b);
                     }
                     copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
+                    // The cold tier snapshots block-aligned prompt saves too.
+                    // Spaced checkpoints are thinned on the way to the disk: the tier
+                    // keeps every anchor, the last four spaced points of the prompt, and one
+                    // per `state_stride` older points. A revive already walks back to the
+                    // deepest boundary with a state, so thinning costs re-prefill, never a
+                    // miss: the saved RAM and disk go to more conversations.
+                    // Only at the revive unit's multiples ([`conv_tier::revive_point`]): a
+                    // state anywhere else is never resumed from.
+                    if self.conv_live()
+                        && !(self.conv_det && seq.conv_shared)
+                        && seq.n_past.is_multiple_of(self.conv_unit())
+                    {
+                        let stride = self.conv.as_ref().expect("checked").cfg().state_stride;
+                        let step = self.prefix_interval.div_ceil(KV_BLOCK) * KV_BLOCK;
+                        let keep = kind != SaveKind::Spaced
+                            || stride == 0
+                            || step == 0
+                            || seq.prompt.len().saturating_sub(seq.n_past) <= 4 * step
+                            || seq.n_past % (stride * step) == 0;
+                        if keep {
+                            let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                            let chain =
+                                conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
+                            self.conv_saves.push((s.slot, chain, seq.n_past as u64));
+                        }
+                    }
+                }
+            }
+            // The cold tier's own revive points: the state at the end of this prompt step,
+            // when the step ends at a multiple of the revive unit and the prompt's rest fits
+            // in one more step as big as this one ([`conv_tier::snapshot_due`]; the last step
+            // or two of a prompt). They need no saved-state slot, so the tier revives with
+            // prefix caching off too, and they never cut a step: a cold run's steps stay its
+            // own. A state the tier already stores or has queued is not read off the GPUs
+            // again (a repeated prompt with restore off, or past the hydrate limit).
+            if self.conv_live()
+                && !self.stateless()
+                && seq.media().is_none()
+                && !(self.conv_det && seq.conv_shared)
+                && conv_tier::snapshot_due(
+                    seq.n_past,
+                    seq.prompt.len(),
+                    len,
+                    self.max_batch_tokens.min(self.prefill_chunk),
+                    self.conv_unit(),
+                )
+            {
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
+                let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
+                if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
+                    let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
+                    if let Some(tier) = &self.conv {
+                        tier.queue_state(conv_tier::StateJob {
+                            bytes,
+                            tokens: seq.n_past as u64,
+                            chain,
+                        });
+                    }
                 }
             }
             // A checkpoint of the ring inside the prompt's last part, where the next prompt of
@@ -11976,6 +12962,14 @@ impl Worker {
             }
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
+            }
+            // The prompt's last chains are the ones a deferred take-in can still be writing
+            // (`conv_dump_blocks`' `reserve`), and the walk simply stops a chain short, the
+            // way it stops at any chain the tier never kept.
+            let reserve = usize::from(seq.take_in.is_some()) * 2;
+            if !(self.conv_det && seq.conv_shared) {
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                self.conv_dump_blocks(seq.cache_key(), seq.table.blocks(), reserve, &salt);
             }
             // The ring at the end of the prompt, for the next turn of a chat (which resumes
             // there: the reply's reasoning is not in its prompt) once the reply has gone
@@ -12135,6 +13129,14 @@ impl Worker {
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
+                // every drafting step below `--spec-max-batch` sequences drafts the ceiling, as
+                // `--spec-fixed` would (`AdaptiveState::select`'s rule). At or past it (only
+                // where the gate lets drafts through, e.g. `--spec-gate-cost-model off`) the
+                // cost model picks as before.
+                if self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch {
+                    return (k_max, p_min, p_min, None);
+                }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
@@ -12543,6 +13545,25 @@ impl Worker {
         }
         self.clock.lap(host_time::Phase::Finish, &mut at);
         let copied = self.exec.copy_states(&copies).map_err(|e| e.to_string());
+        // Block-aligned saved states the step just copied: snapshot and queue them.
+        if copied.is_ok() {
+            for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
+                // Known to the tier already: no copy for `queue_state` to drop.
+                if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
+                    continue;
+                }
+                let bytes = self.exec.conv_state_snapshot(slot);
+                if let Some(tier) = &self.conv {
+                    tier.queue_state(conv_tier::StateJob {
+                        bytes,
+                        tokens,
+                        chain,
+                    });
+                }
+            }
+        } else {
+            self.conv_saves.clear();
+        }
         if self.state_digests && copied.is_ok() {
             for &(_, _, to, s) in &copies {
                 if to == Pool::Saved
@@ -12574,6 +13595,7 @@ impl Worker {
         // A short hash, never the API key or user itself.
         let share_key = sched.share_key.map(|k| k.to_string());
         tracing::info!(
+            id = seq.request,
             prompt_tokens = seq.active.prompt_tokens,
             cached_tokens = seq.active.cached,
             completion_tokens = seq.active.generated,

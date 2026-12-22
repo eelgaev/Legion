@@ -23,6 +23,16 @@ pub struct Snapshot {
     /// The hardware sampler: whether it runs, and why not.
     pub hw: HwStatus,
     pub gpus: Vec<GpuSnap>,
+    /// GPUs NVML sees on rank 0's host that the engine does not run on: the same tiles with
+    /// their own counters and no Legion attribution. The web dims them under the engine's;
+    /// the TUI leaves them out. Empty from a server that does not report them.
+    #[serde(default)]
+    pub host_gpus: Vec<GpuSnap>,
+    /// Host RAM, one row per NUMA node where the host reports several, else one row for the
+    /// whole machine: its size, what is free on it, and what Legion's load ledger pins there.
+    /// Empty from a server that cannot read host memory.
+    #[serde(default)]
+    pub ram: Vec<RamNode>,
     /// The tensor-parallel exchange over the network (two machines), when there is one.
     pub network: Option<LinkSnap>,
     /// Tensor parallelism over machines (#1222): every rank's host and sampler, in rank order
@@ -104,15 +114,102 @@ pub struct Header {
     pub expert_mode: Option<String>,
     /// `0.1.0 (abc1234, ggml 1a2b3c4, cuda on)`.
     pub version: String,
+    /// The disk behind `--conv-disk` named on one line (`nvme0n1 Dell PM1725b ssd`), `None`
+    /// where the tier is off or its directory has no block device under sysfs.
+    #[serde(default)]
+    pub conv_disk_desc: Option<String>,
+    /// What Legion itself holds on each device, by part, in the `devices` order. The web
+    /// splits each card's used VRAM with it; empty where the layout is unknown.
+    #[serde(default)]
+    pub vram_parts: Vec<VramParts>,
+    /// Host memory the load pinned, per NUMA node (a `None` node: placed by first touch or
+    /// the page cache, not bound). The web draws it against each node's totals.
+    #[serde(default)]
+    pub host_ledger: Vec<HostLedger>,
+}
+
+/// What Legion's VRAM on one device holds, in bytes. Every part the engine's own load
+/// accounting knows; the web draws them as the segments of a card's used bar. A part the
+/// stage does not have reads 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramParts {
+    /// Loaded weights: converted tensors at their loaded size, the MTP head with the last stage.
+    #[serde(default)]
+    pub weights: u64,
+    /// KV blocks plus the host tier's staging slots.
+    #[serde(default)]
+    pub kv: u64,
+    /// Recurrent and speculative states, sliding-window rings.
+    #[serde(default)]
+    pub states: u64,
+    /// Resident expert slots plus the staging long prompts borrow from them.
+    #[serde(default)]
+    pub experts: u64,
+    /// The step compute buffers.
+    #[serde(default)]
+    pub compute: u64,
+}
+
+impl VramParts {
+    /// All of it together: the bytes Legion holds on the device.
+    pub fn total(&self) -> u64 {
+        self.weights + self.kv + self.states + self.experts + self.compute
+    }
 }
 
 /// The engine's counters ([`crate::engine::EngineStats`] plus the dashboard's own).
+/// What Legion holds in host RAM, by use, in bytes: the load's own ledger (`report.host`),
+/// mapped onto the five groups the panel draws. A group the load did not take reads 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamParts {
+    /// The pinned expert arena, plus experts mapped from the model file.
+    pub experts: u64,
+    /// The KV host tier's pinned blocks.
+    pub kv: u64,
+    /// Prefix caching's saved recurrent states.
+    pub states: u64,
+    /// Pinned weights every GPU reads, and other host weights.
+    pub weights: u64,
+    /// The pinned buffers a machine-to-machine tensor-parallel exchange sends from.
+    pub tp: u64,
+}
+
+impl RamParts {
+    pub fn total(&self) -> u64 {
+        self.experts + self.kv + self.states + self.weights + self.tp
+    }
+}
+
+/// The load ledger for one NUMA node (`None`: unbound).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLedger {
+    pub node: Option<u32>,
+    pub parts: RamParts,
+}
+
+/// One host memory node as the panel draws it: the machine's own totals (sysfs per node,
+/// `/proc/meminfo` for a single-node host) and Legion's share of them. `free` is `MemFree`
+/// per node, `MemAvailable` for the whole host; `cache` (the page cache) reads 0 there,
+/// because `MemAvailable` already counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamNode {
+    pub node: Option<u32>,
+    pub total: u64,
+    pub free: u64,
+    pub cache: u64,
+    pub legion: RamParts,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineSnap {
     pub running: u32,
     pub prefilling: u32,
     pub decoding: u32,
     pub waiting: u32,
+    /// Age of the longest-waiting queued row (ms), `None` with an empty queue: the live half
+    /// of what `recent requests` only shows after a row is done.
+    #[serde(default)]
+    pub waiting_oldest_ms: Option<f64>,
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
     pub kv_blocks_used: u32,
@@ -134,6 +231,10 @@ pub struct EngineSnap {
     /// `null` from an engine without a slots view.
     #[serde(default)]
     pub warm: Option<u32>,
+    /// The conversation cold tier (`--conv-disk`): what a revive gave back, and the tier's index
+    /// against its cap. `None` when the tier is off; `/health` carries the same object.
+    #[serde(default)]
+    pub conv_tier: Option<ConvTierSnap>,
     pub spec: SpecSnap,
     /// Model bytes by kind of step (required traffic, not measured).
     pub prefill: PhaseBytes,
@@ -237,17 +338,28 @@ pub struct GpuSnap {
     #[serde(default)]
     pub rank: u32,
     pub name: String,
+    /// The card's NUMA node (sysfs `numa_node`), where it answers: an AC922 numbers its two
+    /// sockets 0 and 8, and a lane wants to know which cards share a socket with its memory.
+    #[serde(default)]
+    pub numa_node: Option<u32>,
     pub sm_busy_pct: Option<f64>,
     /// NVML memory utilization: the share of time device memory was read or written, not a
     /// share of its bandwidth.
     pub mem_busy_pct: Option<f64>,
     pub vram_used: Option<u64>,
     pub vram_total: Option<u64>,
+    /// Legion's own allocation on this card, by part, `None` where the engine does not run on
+    /// it or the layout says nothing.
+    #[serde(default)]
+    pub vram_parts: Option<VramParts>,
     pub power_w: Option<f64>,
     pub sm_clock_mhz: Option<u32>,
     pub mem_clock_mhz: Option<u32>,
     /// One shared memory for the CPU and the GPU (GB10).
     pub unified: bool,
+    /// The engine does not run on this card: it rides in `host_gpus` only, dimmed on the web.
+    #[serde(default)]
+    pub idle: bool,
     pub links: Vec<LinkSnap>,
     pub memory: MemorySnap,
 }
@@ -338,6 +450,12 @@ pub struct LinkSnap {
     pub legion_tx_bytes: f64,
 }
 
+/// The cold tier's row, one for `/health` and the dashboard: the producer is
+/// [`crate::engine::lm::conv_tier::ConvTier::stats_snapshot`]. The counters are cumulative, so a
+/// client turns two snapshots into rates like everywhere else; `held_bytes`, `cap_bytes` and
+/// `state_cache_bytes` are gauges.
+pub use crate::engine::lm::conv_tier::ConvTierSnap;
+
 /// Rates between two snapshots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rates {
@@ -357,6 +475,32 @@ pub struct Rates {
     pub memory: Vec<MemoryRate>,
     /// Per step phase, microseconds per step over the interval.
     pub step_us: Vec<(String, f64)>,
+    /// The cold tier: disk reads per second a revive took back, and the host RAM its verified
+    /// state cache holds now. `None` when the tier is off (or before its first snapshot pair).
+    pub conv: Option<ConvRates>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ConvRates {
+    /// Bytes per hydrate walk over the interval: what a revive actually got back, averaged over
+    /// the walks that asked (the hit side of `chains_present` / `walks`).
+    pub hydrate_bytes_per_walk: Option<f64>,
+    /// Hydrated bytes per second.
+    pub hydrate_gb_s: f64,
+    /// State-cache hits per second over the disk reads they replaced.
+    pub state_cache_hit_rate: Option<f64>,
+    /// The gauge: host RAM the verified-state cache holds now, GiB.
+    pub state_cache_gib: f64,
+    /// The gauge: the index against its cap, 0-1+ (over 1 = trim is due).
+    pub cap_frac: Option<f64>,
+    /// Bytes the tier's disk read and wrote per second over the interval: the whole device's
+    /// kernel counters (`/proc/diskstats`), so a neighbour writing the same disk shows up -
+    /// which is the point, since the panel asks whether the tier's flush contends with the
+    /// decode window.
+    /// `None` while the disk has no good sample yet (no block device, no sysfs, or every
+    /// counter read so far failed): the panel shows n/a rather than a rate over a false zero.
+    pub disk_read_gb_s: Option<f64>,
+    pub disk_write_gb_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -515,6 +659,36 @@ impl Rates {
             network,
             memory,
             step_us,
+            conv: e.conv_tier.map(|c| {
+                // The first snapshot of the tier reports its gauges and zero rates, as a link
+                // does: with no earlier tier to compare against, the current counters stand as
+                // their own baseline, so a lifetime total never reads as one interval of traffic.
+                let b = p.conv_tier.unwrap_or(c);
+                let d_walks = c.walks.saturating_sub(b.walks);
+                let d_hit = c.state_cache_hit.saturating_sub(b.state_cache_hit);
+                let d_miss = c.state_cache_miss.saturating_sub(b.state_cache_miss);
+                let d_bytes = c.bytes_hydrated.saturating_sub(b.bytes_hydrated);
+                let d_dr = match (c.disk_read_bytes, b.disk_read_bytes) {
+                    (Some(cur), Some(before)) => Some(cur.saturating_sub(before)),
+                    (Some(cur), None) => Some(0), // the first good sample: its own baseline
+                    _ => None,
+                };
+                let d_dw = match (c.disk_write_bytes, b.disk_write_bytes) {
+                    (Some(cur), Some(before)) => Some(cur.saturating_sub(before)),
+                    (Some(cur), None) => Some(0),
+                    _ => None,
+                };
+                ConvRates {
+                    disk_read_gb_s: d_dr.map(|d| rate(d as f64, 0.0, seconds) / 1e9),
+                    disk_write_gb_s: d_dw.map(|d| rate(d as f64, 0.0, seconds) / 1e9),
+                    hydrate_bytes_per_walk: (d_walks > 0).then(|| d_bytes as f64 / d_walks as f64),
+                    hydrate_gb_s: rate(d_bytes as f64, 0.0, seconds) / 1e9,
+                    state_cache_hit_rate: (d_hit + d_miss > 0)
+                        .then(|| d_hit as f64 / (d_hit + d_miss) as f64),
+                    state_cache_gib: c.state_cache_bytes as f64 / (1u64 << 30) as f64,
+                    cap_frac: (c.cap_bytes > 0).then(|| c.held_bytes as f64 / c.cap_bytes as f64),
+                }
+            }),
         }
     }
 }

@@ -1279,6 +1279,79 @@ fn maya_types_are_glm_only() {
     assert_eq!(check(types::IQ4_NL, types::IQ2_S), (false, false));
 }
 
+/// #1430: the layers whose prompt steps run on ggml's `mul_mat_id` are the stacks the fused op
+/// refuses (Qwen4-35B-A3B's shapes: the IQ4_XS layers of a UD-Q4_K_M GGUF, the IQ2_XS / IQ3_S
+/// ones of a GSQ-RCO GGUF), every stack with `--moe-kernel graph`, and never an NVFP4 stack
+/// (Legion's NVFP4 kernels).
+#[test]
+fn ggml_layers_are_the_refused_stacks() {
+    let stacks = |gu, down| {
+        [
+            (gu, vec![2048, 512, 256]),
+            (gu, vec![2048, 512, 256]),
+            (down, vec![512, 2048, 256]),
+        ]
+    };
+    let on = |gu, down, glm, graph| on_ggml(stacks(gu, down), glm, graph);
+    for (gu, down) in [
+        (types::Q4_K, types::Q5_K),
+        (types::Q5_K, types::Q6_K),
+        (types::IQ2_S, types::Q4_K),
+    ] {
+        assert!(!on(gu, down, false, false), "{gu}/{down}");
+        assert!(on(gu, down, false, true), "{gu}/{down} --moe-kernel graph");
+    }
+    for (gu, down) in [
+        (types::IQ4_XS, types::IQ4_XS),
+        (types::IQ4_XS, types::Q5_K),
+        (types::Q4_K, types::IQ4_XS),
+        (types::IQ2_XS, types::IQ3_S),
+        (types::IQ4_NL, types::Q8_0),
+        (types::Q4_0, types::Q4_0),
+        (types::BF16, types::BF16),
+    ] {
+        assert!(on(gu, down, false, false), "{gu}/{down}");
+    }
+    // NVFP4 never counts.
+    assert!(!on(types::NVFP4, types::NVFP4, false, false));
+    assert!(!on(types::NVFP4, types::NVFP4, false, true));
+}
+
+/// #1430: GLM-5.3-Flash, GLM-5, DeepSeek-V4.1 and Kimi K3 dispatch their experts themselves,
+/// with no ggml `mul_mat_id` path: `--moe-kernel graph` keeps them on the fused op, and the
+/// BF16 MTP experts of GLM-5.3-Flash's NVFP4 release take Legion's BF16 expert matmul.
+#[test]
+fn own_expert_dispatch_never_counts() {
+    for arch in ["glm5-next", "glm-dsa", "deepseek41", "kimi-k3"] {
+        assert!(own_expert_dispatch(arch), "{arch}");
+    }
+    for arch in [
+        "qwen35moe",
+        "qwen4exp",
+        "gemma4",
+        "nemotron_h_moe",
+        "nemochonk",
+    ] {
+        assert!(!own_expert_dispatch(arch), "{arch}");
+    }
+    let stacks = |gu, down| {
+        [
+            (gu, vec![6144, 2048, 256]),
+            (gu, vec![6144, 2048, 256]),
+            (down, vec![2048, 6144, 256]),
+        ]
+    };
+    // GLM's and DeepSeek's Maya quants under --moe-kernel graph: still the fused op.
+    assert!(!on_ggml(stacks(types::IQ4_XS, types::IQ3_S), true, true));
+    assert!(!on_ggml(stacks(types::IQ2_XXS, types::Q4_K), true, true));
+    assert!(on_ggml(stacks(types::IQ4_XS, types::IQ3_S), false, true));
+    // GLM-5.3-Flash NVFP4's BF16 MTP experts: Legion's BF16 expert matmul, not ggml's.
+    assert!(!on_ggml(stacks(types::BF16, types::BF16), true, false));
+    assert!(on_ggml(stacks(types::BF16, types::BF16), false, false));
+    // A stack none of GLM's kernels takes fails the graph build, it never reaches ggml.
+    assert!(!on_ggml(stacks(types::IQ4_NL, types::IQ3_S), true, false));
+}
+
 /// NVFP4 experts reach the op only as a whole stack with its fused scalar pool, and only in CUDA
 /// builds: without the pool (`--nvfp4-fused` off) or without CUDA they stay on the scaled
 /// `mul_mat_id` products, since the CPU op never applies the per-expert `.scale` tensors. A

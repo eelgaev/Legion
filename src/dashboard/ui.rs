@@ -52,12 +52,13 @@ pub enum Panel {
     Spec,
     Kv,
     Moe,
+    Conv,
     Steps,
     Latency,
     Logs,
 }
 
-pub const PANELS: [Panel; 11] = [
+pub const PANELS: [Panel; 12] = [
     Panel::Requests,
     Panel::Throughput,
     Panel::Links,
@@ -66,6 +67,7 @@ pub const PANELS: [Panel; 11] = [
     Panel::Spec,
     Panel::Kv,
     Panel::Moe,
+    Panel::Conv,
     Panel::Steps,
     Panel::Latency,
     Panel::Logs,
@@ -82,6 +84,7 @@ impl Panel {
             Panel::Spec => "Speculative decoding",
             Panel::Kv => "KV cache",
             Panel::Moe => "MoE experts",
+            Panel::Conv => "Conv tier",
             Panel::Steps => "Step breakdown",
             Panel::Latency => "Latency (5 min)",
             Panel::Logs => "Logs",
@@ -292,7 +295,12 @@ impl App {
                 for (i, r) in links.iter().enumerate() {
                     self.hold(PeakOf::Rx(g.key(), i), r.rx_gb_s, now);
                     self.hold(PeakOf::Tx(g.key(), i), r.tx_gb_s, now);
-                    self.hold(PeakOf::Legion(g.key(), i), Some(r.legion_gb_s), now);
+                    // Legion's bytes stand only on rank 0 and never on peer copies, so a
+                    // remote rank's link holds no history rather than a false zero floor -
+                    // the same bound the gauge column draws with.
+                    let legion = (g.rank == 0 && g.links[i].kind != LinkKind::NvlinkPeer)
+                        .then_some(r.legion_gb_s);
+                    self.hold(PeakOf::Legion(g.key(), i), legion, now);
                 }
             }
             for (g, m) in snap.gpus.iter().zip(&rates.memory) {
@@ -747,17 +755,33 @@ fn draw_full(f: &mut Frame, area: Rect, app: &App, mode: Mode) {
     draw_throughput(f, tp, app, mode.sparklines);
     draw_latency(f, lat, app);
     draw_bandwidth(f, bandwidth, app);
-    let [gpu, spec, kv, moe] = Layout::horizontal([
-        Constraint::Percentage(34),
-        Constraint::Percentage(24),
-        Constraint::Percentage(21),
-        Constraint::Percentage(21),
-    ])
-    .areas(row3);
-    draw_gpus(f, gpu, app);
-    draw_spec(f, spec, app, mode.sparklines);
-    draw_kv(f, kv, app);
-    draw_moe(f, moe, app);
+    // With Conv focused, the MoE cell becomes the conv-tier panel: the full layout otherwise
+    // never draws it, so Tab had no effect on this row. Three cells share the row instead.
+    if app.focus == Panel::Conv {
+        let [gpu, spec, kv, conv] = Layout::horizontal([
+            Constraint::Percentage(34),
+            Constraint::Percentage(24),
+            Constraint::Percentage(21),
+            Constraint::Percentage(21),
+        ])
+        .areas(row3);
+        draw_gpus(f, gpu, app);
+        draw_spec(f, spec, app, mode.sparklines);
+        draw_kv(f, kv, app);
+        draw_conv(f, conv, app);
+    } else {
+        let [gpu, spec, kv, moe] = Layout::horizontal([
+            Constraint::Percentage(34),
+            Constraint::Percentage(24),
+            Constraint::Percentage(21),
+            Constraint::Percentage(21),
+        ])
+        .areas(row3);
+        draw_gpus(f, gpu, app);
+        draw_spec(f, spec, app, mode.sparklines);
+        draw_kv(f, kv, app);
+        draw_moe(f, moe, app);
+    }
     if mode.step_bar {
         draw_steps(f, steps, app);
     }
@@ -810,6 +834,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App, panel: Panel, mode: Mode
         Panel::Spec => draw_spec(f, area, app, mode.sparklines),
         Panel::Kv => draw_kv(f, area, app),
         Panel::Moe => draw_moe(f, area, app),
+        Panel::Conv => draw_conv(f, area, app),
         Panel::Steps => draw_steps(f, area, app),
         Panel::Latency => draw_latency(f, area, app),
         Panel::Logs => draw_logs(f, area, app),
@@ -905,9 +930,10 @@ fn draw_summary(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::Cyan),
         ),
         Span::raw(format!(
-            "active {} queued {}  TTFT p50 {}",
+            "active {} queued {}{}  TTFT p50 {}",
             e.running,
             e.waiting,
+            queue_age(e.waiting_oldest_ms),
             ms(s.latency.ttft_p50_ms)
         )),
     ]);
@@ -1198,8 +1224,8 @@ pub fn draw_throughput(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
             na(per_prefill, |v| format!("{v:.0}")),
         ),
         Line::raw(format!(
-            "active {} (prefill {}, decode {})  queued {}",
-            e.running, e.prefilling, e.decoding, e.waiting
+            "active {} (prefill {}, decode {})  queued {}{}",
+            e.running, e.prefilling, e.decoding, e.waiting, queue_age(e.waiting_oldest_ms)
         )),
     ];
     let text_h = (lines.len() as u16).min(inner.height);
@@ -1438,7 +1464,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
     // `pk`: the SM utilization's and the power's 10 s peaks; `max`: their highest since the
     // dashboard started (or `r`). The third field is the drop rank: when the panel is narrow
     // the highest rank goes first (the clocks, then the maxes); rank 0 always stays.
-    const COLUMNS: [(&str, u16, u8); 11] = [
+    const COLUMNS: [(&str, u16, u8); 12] = [
         ("GPU", 3, 0),
         ("SM", 4, 0),
         ("pk", 3, 0),
@@ -1448,8 +1474,9 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
         ("W", 4, 0),
         ("pk", 4, 0),
         ("max", 4, 2),
-        ("SM MHz", 6, 3),
-        ("mem MHz", 7, 4),
+        ("NUMA", 5, 3),
+        ("SM MHz", 6, 4),
+        ("mem MHz", 7, 5),
     ];
     let inner_w = usize::from(block.inner(area).width);
     let mut keep = [true; COLUMNS.len()];
@@ -1462,7 +1489,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
             .sum::<usize>()
             .saturating_sub(1)
     };
-    for rank in (1..=4).rev() {
+    for rank in (1..=5).rev() {
         if width(&keep) <= inner_w {
             break;
         }
@@ -1504,6 +1531,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
                     .style(dim()),
                 Cell::from(na(app.max(PeakOf::Power(g.key())), |w| format!("{w:.0}")))
                     .style(max_style),
+                Cell::from(g.numa_node.map_or("-".into(), |n| n.to_string())),
                 Cell::from(na(g.sm_clock_mhz, |m| m.to_string())),
                 Cell::from(na(g.mem_clock_mhz, |m| m.to_string())),
             ];
@@ -1669,6 +1697,89 @@ pub fn draw_moe(f: &mut Frame, area: Rect, app: &App) {
         Line::raw(format!(
             "streamed {} GB/s",
             gb(r.map_or(0.0, |r| r.expert_stream_gb_s))
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The cold-tier panel: what a revive gave back from disk, and the tier's index against its cap.
+/// The held/cap bar turns red at the cap, where the trim is due.
+pub fn draw_conv(f: &mut Frame, area: Rect, app: &App) {
+    let block = panel_block(app, Panel::Conv, "Conv tier".into());
+    let Some(s) = &app.snap else {
+        f.render_widget(block, area);
+        return;
+    };
+    let Some(c) = &s.engine.conv_tier else {
+        f.render_widget(
+            Paragraph::new(Line::styled("tier off (--conv-disk unset)", dim())).block(block),
+            area,
+        );
+        return;
+    };
+    let r = app.rates.as_ref().and_then(|r| r.conv);
+    let cap_frac = (c.cap_bytes > 0).then(|| c.held_bytes as f64 / c.cap_bytes as f64);
+    let over = cap_frac.is_some_and(|x| x >= 1.0);
+    let all = c.state_cache_hit + c.state_cache_miss;
+    let hit_rate = (all > 0).then(|| c.state_cache_hit as f64 * 100.0 / all as f64);
+    let hydrated_gb = format!("{:.1}", c.bytes_hydrated as f64 / 1e9);
+    let cache_held_gib = format!("{:.1}", c.state_cache_bytes as f64 / (1u64 << 30) as f64);
+    let lines = vec![
+        Line::from(vec![
+            Span::raw("index  "),
+            Span::styled(
+                format!(
+                    "{} / {} GiB ({})",
+                    gib(c.held_bytes),
+                    gib(c.cap_bytes),
+                    pct(cap_frac.map(|x| x * 100.0))
+                ),
+                if over {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ]),
+        Line::raw(format!(
+            "revives {}  gave back {} tok ({} GB)",
+            c.walks,
+            tokens(c.tokens_hydrated),
+            hydrated_gb
+        )),
+        Line::raw(format!(
+            "hydrate {}  ({} / walk)",
+            na(r.map(|r| r.hydrate_gb_s), |v| format!("{v:.2} GB/s")),
+            na(r.and_then(|r| r.hydrate_bytes_per_walk), |v| format!(
+                "{} MiB",
+                (v / (1u64 << 20) as f64).round() as u64
+            ))
+        )),
+        Line::raw(format!(
+            "state cache {} (all {}), {} GiB held",
+            // draw_moe's order: the interval rate first, the lifetime one in the `all` slot.
+            pct(r.and_then(|r| r.state_cache_hit_rate).map(|v| v * 100.0)),
+            pct(hit_rate),
+            cache_held_gib
+        )),
+        Line::raw(format!(
+            "disk {} {} {}",
+            s.header.conv_disk_desc.as_deref().unwrap_or("unseen"),
+            na(r.and_then(|r| r.disk_read_gb_s), |v| format!(
+                "{} GB/s read",
+                (v * 10.0).round() / 10.0
+            )),
+            na(r.and_then(|r| r.disk_write_gb_s), |v| format!(
+                "{} GB/s write (whole device)",
+                (v * 10.0).round() / 10.0
+            ))
+        )),
+        Line::raw(format!(
+            "chain-present {}  pending {}  fails {}/{}",
+            pct((c.walks > 0).then(|| c.chains_present as f64 * 100.0 / c.walks as f64)),
+            gib(c.pending_bytes) + " GiB",
+            c.alloc_fails + c.upload_fails,
+            c.revive_aborts
         )),
     ];
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -1859,4 +1970,14 @@ fn draw_help(f: &mut Frame, area: Rect) {
             .alignment(Alignment::Left),
         r,
     );
+}
+
+/// The waiting queue's oldest age for the header lines: empty queue or a fresh boot says
+/// nothing, a waited-on queue says how long (`s` to one decimal under a minute).
+fn queue_age(ms: Option<f64>) -> String {
+    match ms {
+        Some(v) if v >= 100.0 && v < 60_000.0 => format!(" (wait {:.1}s)", v / 1e3),
+        Some(v) if v >= 60_000.0 => format!(" (wait {:.0}m)", v / 60e3),
+        _ => String::new(),
+    }
 }

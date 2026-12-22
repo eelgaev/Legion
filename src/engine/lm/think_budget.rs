@@ -15,6 +15,8 @@
 //! Strata (MIT) has the same per-request budget (its `reasoning_budget_tokens`, which works here
 //! too); it closes Qwen's `<think>` the same way, at a whole character.
 
+use crate::chat_template::caps::{Caps, Outcome};
+use crate::engine::model_meta::{EffortLevel, Reasoning};
 use crate::tokenizer::Tokenizer;
 
 /// A chat format's reasoning markers, as token ids.
@@ -302,126 +304,146 @@ fn pending_after(mut pending: u8, piece: &[u8]) -> u8 {
     pending
 }
 
-/// How a chat template takes a request's `reasoning_effort` itself, if it does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a chat template takes a request's `reasoning_effort`, from its probe
+/// ([`crate::chat_template::caps`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Switch {
-    /// It reads `enable_thinking` (Qwen, Gemma 4, DeepSeek-V4.1): the effort goes there as the
-    /// request's `thinking`, as before.
+    /// It reads `reasoning_effort` (or `reasoning_strength`): the effort goes there as sent,
+    /// and one the template raises on is refused (llama.cpp's 400). Qwen4-35B-A3B, GLM-5.3,
+    /// NemoChonk, Muse Glimmer, Inkling-2, DeepSeek-V4.1.
+    Template(Box<Caps>),
+    /// It reads only `enable_thinking` (Qwen3.x, Gemma 4): the effort is the request's
+    /// `thinking`, on or off.
     Native,
-    /// It reads `reasoning_effort` and no `enable_thinking` (Inkling-2): the effort goes there
-    /// as sent.
-    Effort,
-    /// GLM-5.3's `reasoning_effort`: `low` or `high`, anything else is its Max ([`low_high`]).
-    LowHigh,
-    /// NemoChonk's `reasoning_effort`: `low`, `high` or `max`, anything else an error of the
-    /// template ([`low_high_max`]).
-    LowHighMax,
-    /// Muse Glimmer's `reasoning_strength`, `low` or `high` ([`strength`]).
-    Strength,
-    /// Muse Glimmer 1.5's `reasoning_effort` through its `reasoning_effort_map`: `low`,
-    /// `medium`, `high` or `xhigh`, and any other value fails the template ([`four_levels`]).
-    FourLevels,
     /// None: the effort becomes a budget ([`effort_budget`]).
     None,
 }
 
 impl Switch {
-    /// The switch of the template `src`.
-    pub(super) fn of(src: &str) -> Self {
-        if src.contains("reasoning_effort_map") {
-            Self::FourLevels
-        } else if src.contains("reasoning_strength") {
-            Self::Strength
-        } else if src.contains("enable_thinking") {
-            Self::Native
-        } else if src.contains("reasoning_effort") {
-            if src.contains("['low', 'high', 'max']") {
-                Self::LowHighMax
-            } else if src.contains("['low', 'high']") {
-                Self::LowHigh
-            } else {
-                Self::Effort
-            }
-        } else {
-            Self::None
+    /// The switch of a template with the capabilities `caps` (`None`: no template).
+    pub(super) fn of(caps: Option<&Caps>) -> Self {
+        match caps {
+            Some(c) if c.supports_reasoning_effort => Self::Template(Box::new(c.clone())),
+            Some(c) if c.effort.reads_enable_thinking => Self::Native,
+            _ => Self::None,
         }
     }
 }
 
 /// Puts a chat request's `reasoning_effort` as sent (`effort`) into the template variables
-/// `kwargs`, where the client's own `chat_template_kwargs` win: as `reasoning_effort` for a
-/// framed format (Inkling-2) and a template that reads it without `enable_thinking`, GLM-5.3's
-/// in its levels ([`low_high`]), Muse Glimmer 1.5's in its four ([`four_levels`], framed or
-/// not), and Muse Glimmer's as `reasoning_strength`. Templates with
-/// `enable_thinking` (Qwen, DeepSeek-V4.1) get nothing here: the request's `thinking` is theirs.
+/// `kwargs` for a template that reads it ([`Switch::Template`]); a variable the client's own
+/// `chat_template_kwargs` set keeps its value. `none` (and `off`) send the template's own value for no
+/// reasoning
+/// ([`crate::chat_template::caps::Effort::none_value`]); an effort the template raises on is an error, the
+/// request's 400. Other switches get nothing here: `enable_thinking` is the request's
+/// `thinking`, and a template without a switch gets a budget ([`effort_budget`]).
 pub(super) fn effort_kwargs(
     kwargs: &mut serde_json::Map<String, serde_json::Value>,
     effort: Option<serde_json::Value>,
-    switch: Switch,
-    framed: bool,
-) {
-    let Some(effort) = effort else {
-        return;
+    switch: &Switch,
+) -> Result<(), String> {
+    let (Switch::Template(caps), Some(effort)) = (switch, effort) else {
+        return Ok(());
     };
-    if switch == Switch::Strength
-        && let Some(level) = effort.as_str().and_then(strength)
-    {
-        kwargs.entry("reasoning_strength").or_insert(level.into());
+    let e = &caps.effort;
+    // The variables the template reads that the client's kwargs did not set.
+    let keys: Vec<&str> = [
+        (e.reads_effort, "reasoning_effort"),
+        (e.reads_strength, "reasoning_strength"),
+    ]
+    .into_iter()
+    .filter(|&(reads, k)| reads && !kwargs.contains_key(k))
+    .map(|(_, k)| k)
+    .collect();
+    if keys.is_empty() {
+        return Ok(());
     }
-    let value = match switch {
-        Switch::FourLevels => effort.as_str().and_then(four_levels).map(Into::into),
-        _ if framed => Some(effort),
-        Switch::Effort => Some(effort),
-        Switch::LowHigh => effort.as_str().and_then(low_high).map(Into::into),
-        Switch::LowHighMax => effort.as_str().and_then(low_high_max).map(Into::into),
-        _ => None,
+    let value = match effort.as_str() {
+        Some("none" | "off") => match &e.none_value {
+            Some(v) => serde_json::Value::from(v.as_str()),
+            None => return Ok(()),
+        },
+        Some(v) if e.outcome(v) == Some(&Outcome::Rejected) => {
+            return Err(format!(
+                "reasoning_effort `{v}` is not supported by this model's chat template (levels: {})",
+                caps.reasoning_effort_levels.join(", ")
+            ));
+        }
+        _ => effort,
     };
-    if let Some(value) = value {
-        kwargs.entry("reasoning_effort").or_insert(value);
+    for k in keys {
+        kwargs.insert(k.into(), value.clone());
     }
+    Ok(())
 }
 
-/// GLM-5.3's `reasoning_effort` for an OpenAI effort: its template takes `low` and `high`, and
-/// renders anything else (or none) as `Reasoning Effort: Max`, so `xhigh` and `max` set nothing.
-pub(super) fn low_high(effort: &str) -> Option<&'static str> {
-    match effort {
-        "none" | "minimal" | "low" => Some("low"),
-        "medium" | "high" => Some("high"),
-        _ => None,
-    }
-}
+/// Anthropic's effort levels, lowest first.
+const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// NemoChonk's `reasoning_effort` for an OpenAI effort: its template takes `low`, `high` and
-/// `max` and refuses anything else, so the others map to the nearest; an unknown one sets
-/// nothing (the template's own default).
-pub(super) fn low_high_max(effort: &str) -> Option<&'static str> {
-    match effort {
-        "none" | "minimal" | "low" => Some("low"),
-        "medium" | "high" => Some("high"),
-        "xhigh" | "max" => Some("max"),
-        _ => None,
-    }
-}
-
-/// Muse Glimmer's `reasoning_strength` for an OpenAI effort.
-pub(super) fn strength(effort: &str) -> Option<&'static str> {
-    match effort {
-        "none" | "minimal" | "low" => Some("low"),
-        "medium" | "high" | "xhigh" | "max" => Some("high"),
-        _ => None,
-    }
-}
-
-/// Muse Glimmer 1.5's `reasoning_effort` for an OpenAI effort: its template takes `low`,
-/// `medium`, `high` and `xhigh` (its default) and raises on anything else, so `none` and
-/// `minimal` go to `low`, `max` to `xhigh`, and an unknown effort sets nothing.
-pub(super) fn four_levels(effort: &str) -> Option<&'static str> {
-    match effort {
-        "none" | "minimal" | "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" | "max" => Some("xhigh"),
-        _ => None,
+/// What `/v1/models` says about the model's reasoning: `marks`, the format separates reasoning
+/// (and a budget can end it); `switch` and `caps`, the template's.
+pub(super) fn reasoning(switch: &Switch, caps: Option<&Caps>, marks: bool) -> Reasoning {
+    let leaf = |name: &str, supported: bool, maps_to: Option<&str>| EffortLevel {
+        name: name.into(),
+        supported,
+        maps_to: maps_to.map(Into::into),
+    };
+    let off = |supported: bool| leaf("off", supported, None);
+    match switch {
+        Switch::Template(caps) => {
+            let e = &caps.effort;
+            let of = |name: &str| match e.outcome(name) {
+                Some(Outcome::Level) => leaf(name, true, None),
+                Some(Outcome::Alias(to)) => leaf(name, true, Some(to)),
+                _ => leaf(name, false, None),
+            };
+            let mut levels: Vec<_> = LEVELS.into_iter().map(of).collect();
+            for extra in ["none", "minimal"] {
+                if matches!(e.outcome(extra), Some(Outcome::Level | Outcome::Alias(_))) {
+                    levels.push(of(extra));
+                }
+            }
+            levels.push(off(e.turns_off));
+            Reasoning {
+                thinking: marks,
+                effort: !caps.reasoning_effort_levels.is_empty(),
+                levels,
+                default: e.default.clone(),
+            }
+        }
+        // Every level is only thinking on.
+        Switch::Native => {
+            let e = caps.map(|c| &c.effort);
+            let mut levels: Vec<_> = LEVELS.into_iter().map(|l| leaf(l, false, None)).collect();
+            levels.push(off(e.is_some_and(|e| e.turns_off)));
+            Reasoning {
+                thinking: marks,
+                effort: false,
+                levels,
+                default: e
+                    .filter(|e| e.thinking_by_default == Some(false))
+                    .map(|_| "off".into()),
+            }
+        }
+        // The budgets of `effort_budget`: xhigh and max set none.
+        Switch::None if marks => {
+            let mut levels: Vec<_> = LEVELS
+                .into_iter()
+                .map(|l| match l {
+                    "xhigh" => leaf(l, true, Some("max")),
+                    _ => leaf(l, true, None),
+                })
+                .collect();
+            levels.push(leaf("minimal", true, None));
+            levels.push(off(true));
+            Reasoning {
+                thinking: true,
+                effort: true,
+                levels,
+                default: Some("max".into()),
+            }
+        }
+        Switch::None => Reasoning::default(),
     }
 }
 
@@ -429,7 +451,7 @@ pub(super) fn four_levels(effort: &str) -> Option<&'static str> {
 /// (`None`: no budget).
 pub(super) fn effort_budget(effort: &str) -> Option<u32> {
     match effort {
-        "none" => Some(0),
+        "none" | "off" => Some(0),
         "minimal" => Some(256),
         "low" => Some(1024),
         "medium" => Some(4096),

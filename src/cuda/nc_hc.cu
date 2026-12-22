@@ -11,8 +11,9 @@
 // Meant as ggml-cuda's bits (both built with --use_fast_math; greedy text still leaves ggml's
 // after a few hundred tokens in some chats, so the op is opt-in): the matmuls are cuBLAS
 // Sgemm calls of K = 3 (ggml's op_mul_mat_cublas) whose sums a V100 with CUDA 12.4's cuBLAS was
-// measured to form as an FMA chain from 0 (the 3 x 3 mix; a read of 3 or more tokens) or as
-// two products added unfused, then the third (a read of 1 or 2 tokens: the GEMV kernel); a
+// measured to form as an FMA chain from 0 (the 3 x 3 mix; a read of more than 8192 values) or
+// as two products added unfused, then the third (a read of up to 8192 values, e * n: the GEMV
+// kernel); a
 // write is one product. The norm is ggml's rms_norm_f32 at 1024 threads (norm.cu, MIT): each
 // thread's squares over columns tid, tid + 1024, ..., ggml's block_reduce, then
 // `scale * x * w`.
@@ -34,9 +35,10 @@ struct legion_nc_hc {
     const float * out;      // the sub-layer's output, token t at out + t * out_ld
     const float * rw[2];    // the reads' weights [3]
     const float * norm[2];  // their norm weights [e] (null: no norm)
+    void *        q8[2];    // null, or the read's Q8_1 blocks as ggml's quantize_q8_1 writes them
     float *       dst;
     long long     out_ld;
-    int           e, n, reads, fused_read;  // fused_read: the read's FMA chain (3+ tokens)
+    int           e, n, reads, fused_read;  // fused_read: the read's FMA chain (e * n > 8192)
     float         eps;
 };
 }
@@ -119,7 +121,20 @@ __global__ void __launch_bounds__(NC_HC_THREADS) nc_hc_kernel(const legion_nc_hc
         for (int j = 0; j < NC_HC_MAX_COLS; ++j) {
             const int col = tid + j * NC_HC_THREADS;
             if (col < p.e) {
-                dr[col] = scale * v[j] * p.norm[r][col];
+                const float y = scale * v[j] * p.norm[r][col];
+                dr[col] = y;
+                if (p.q8[r] != nullptr) {
+                    // quantize_q8_1 (quantize.cu): a warp is one block of 32 values (e % 32 == 0).
+                    float amax = warp_reduce_max<QK8_1>(fabsf(y));
+                    const float sum = warp_reduce_sum<QK8_1>(y);
+                    const float d = amax / 127.0f;
+                    const int8_t q = amax == 0.0f ? 0 : roundf(y / d);
+                    block_q8_1 * b = (block_q8_1 *) p.q8[r] + (long long) t * (e / QK8_1) + col / QK8_1;
+                    b->qs[col % QK8_1] = q;
+                    if (col % QK8_1 == 0) {
+                        b->ds = make_half2(d, sum);
+                    }
+                }
             }
         }
         __syncthreads();

@@ -15,6 +15,7 @@
 //! - [`SeqState`] is one sequence with blocks `0..` and slot 0, for single-sequence use
 //!   ([`super::Model::forward`]).
 
+use crate::ggml::pinned_io::PinnedIo;
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,
 };
@@ -161,6 +162,18 @@ pub struct KvPool {
     views: Context,
 }
 
+/// One KV pool tensor's cold-tier dump geometry ([`KvPool::block_template`]): the
+/// address of block 0's bytes on the device side (`dev`) and, for a tiered tensor, of
+/// block `hbm`'s bytes in the pinned arena (`host`), and the bytes one block takes.
+#[derive(Clone, Copy, Debug)]
+pub struct ConvBlockBase {
+    pub dev: usize,
+    pub host: Option<usize>,
+    pub stride: usize,
+    pub hbm: usize,
+    pub device: u32,
+}
+
 /// A KV pool's host tier (#352): blocks from `hbm_blocks` on live in pinned host memory on NUMA
 /// node `node` (the one closest to CUDA device `device`), read over the link at its full rate
 /// (68.5 GB/s per V100 on an AC922).
@@ -197,6 +210,24 @@ impl std::fmt::Debug for SplitTier {
 /// `KvPool::split_tier`), or of a tensor-parallel pool's own buffer (its sliding-window rings,
 /// `KvPool::new_tiered`): a multiple of [`META_VIEWS_PER_TENSOR`].
 const SPLIT_TIER_VIEWS: usize = 256;
+
+/// [`SPLIT_TIER_VIEWS`] times this with `--meta-co-init`, which initializes up to
+/// `ggml::co_init::RECENT` kept graphs together, each viewing every cache once per sequence
+/// (and permuting those views): Gemma 4 31B with --tp 2, MTP and 16 sequences overflowed the
+/// host tier's 256 views per cache (its 20 full-attention caches, an abort in
+/// `ggml_new_object` as 16 new prompts joined, #1159). Only metadata: the pool's memory is
+/// host memory, touched as views are made.
+const CO_INIT_VIEW_FACTOR: usize = 8;
+
+/// Views per cache of a tensor-parallel host tier's or pool's meta buffer ([`SPLIT_TIER_VIEWS`],
+/// [`CO_INIT_VIEW_FACTOR`]).
+fn split_tier_views() -> usize {
+    if crate::ggml::co_init::on() {
+        SPLIT_TIER_VIEWS * CO_INIT_VIEW_FACTOR
+    } else {
+        SPLIT_TIER_VIEWS
+    }
+}
 
 /// The views of its tensors a meta buffer keeps room for between two graph rebuilds, per
 /// statically allocated tensor (`compute_headroom` in ggml-backend-meta.cpp's
@@ -356,7 +387,7 @@ impl KvPool {
         let made = 4 * layers.len().max(1);
         let ctx = Context::new(
             if meta {
-                made + view_room_pad(made, SPLIT_TIER_VIEWS)
+                made + view_room_pad(made, split_tier_views())
             } else {
                 made
             },
@@ -470,10 +501,10 @@ impl KvPool {
         // `ggml::co_init::RECENT` of them and the verify graphs of each draft depth): 16 per
         // tensor overflowed (Gemma 4 31B with --tp 2 and MTP, 100 ring tensors: an abort in
         // `ggml_new_object` once enough step shapes were kept). Empty tensors after the caches
-        // raise it to [`SPLIT_TIER_VIEWS`] per tensor, as for the host tier's.
+        // raise it to [`split_tier_views`] per tensor, as for the host tier's.
         if meta {
             let tensors = Self::count_tensors(&ctx);
-            for i in 0..view_room_pad(tensors, SPLIT_TIER_VIEWS) {
+            for i in 0..view_room_pad(tensors, split_tier_views()) {
                 ctx.new_tensor(types::I8, &[0])
                     .named(&format!("view_room_pool-{i}"));
             }
@@ -879,6 +910,213 @@ impl KvPool {
         out
     }
 
+    /// The conversation cold tier's dump geometry: one entry per tensor
+    /// [`Self::bytes_per_block`] counts, in that order. A block's bytes are the
+    /// entries' `stride`-sized ranges at `block` indices, `dev` for VRAM blocks and
+    /// `host` (the pinned arena, CPU-addressable) for the blocks from `hbm` on.
+    /// The tier's chain-addressed blobs and hydrates both read blocks in exactly
+    /// this order: do not reorder without a format bump.
+    pub fn block_template(&self, device: u32) -> Vec<ConvBlockBase> {
+        let mut out: Vec<ConvBlockBase> = Vec::new();
+        for (il, one_granule) in self.block_walk() {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
+                let name = format!("cache_{kind}-{il}");
+                if let Some(t) = self.ctx.tensor(&name) {
+                    // An untiered pool's tensor: VRAM, or all host in a spilled pool.
+                    out.push(self.plain_base(&t, device));
+                } else if let Some(t) = self.tiers.iter().find_map(|c| c.tensor(&name)) {
+                    // A tiered range: its VRAM blocks in this VA, its arena blocks in
+                    // the arena tensor (CPU addresses). No arena: a tensor-parallel
+                    // tier, which [`Executor::conv_tiers_addressable`] keeps out.
+                    let Some(ht) = self
+                        .arena
+                        .as_ref()
+                        .and_then(|a| a.tensor(&format!("host_{name}")))
+                    else {
+                        continue;
+                    };
+                    out.push(ConvBlockBase {
+                        dev: unsafe { t.data_addr() } as usize,
+                        host: Some(unsafe { ht.data_addr() } as usize),
+                        stride: KV_BLOCK * t.nb()[1],
+                        hbm: self.hbm_blocks,
+                        device,
+                    });
+                }
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                out.push(self.plain_base(&t, device));
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                // A block's pool keys start `pkey - 1` rows into it ([`Self::pkey_shift`]).
+                let mut e = self.plain_base(&t, device);
+                e.dev += self.pkey_shift(&t);
+                e.host = e.host.map(|h| h + self.pkey_shift(&t));
+                out.push(e);
+            }
+        }
+        if self.tiers.is_empty() || self.arena.is_some() {
+            debug_assert_eq!(
+                out.iter().map(|e| e.stride).sum::<usize>(),
+                self.bytes_per_block(),
+                "the cold tier's block template must cover exactly [`Self::bytes_per_block`]"
+            );
+        }
+        out
+    }
+
+    /// The dump order of the cold tier's block layout: the pool's own non-ring source
+    /// layers, ascending, each with whether its cache is one granule tensor (compact
+    /// or K-only, whose `cache_v` alias is the same bytes). [`Self::block_template`]
+    /// and [`Self::set_block`] both walk exactly this: the blob layout.
+    fn block_walk(&self) -> Vec<(usize, bool)> {
+        (0..self.dims.len())
+            .filter(|&il| {
+                self.dims[il].is_some() && !self.ring_layers[il] && self.source.get(il) == Some(&il)
+            })
+            .map(|il| (il, self.compact[il] > 0 || self.k_only[il]))
+            .collect()
+    }
+
+    /// Writes block `b` back into the pool's tensors in [`Self::block_walk`]'s order:
+    /// the cold tier's hydrate mirror of the dump. Each buffer routes its own VRAM or
+    /// pinned-host part, so tiered tensors need no address math here.
+    pub fn set_block(&self, b: usize, bytes: &[u8]) {
+        assert_eq!(
+            bytes.len(),
+            self.bytes_per_block(),
+            "a hydrated block must carry all its bytes"
+        );
+        let mut at = 0usize;
+        for (il, one_granule) in self.block_walk() {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
+                let name = format!("cache_{kind}-{il}");
+                let Some(t) = self
+                    .ctx
+                    .tensor(&name)
+                    .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+                else {
+                    continue;
+                };
+                let cellb = KV_BLOCK * t.nb()[1];
+                t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
+                at += cellb;
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
+                at += cellb;
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                t.set_bytes_at(b * cellb + self.pkey_shift(&t), &bytes[at..at + cellb]);
+                at += cellb;
+            }
+        }
+        debug_assert_eq!(at, bytes.len(), "the dump and hydrate walks must agree");
+    }
+
+    /// Writes a run of `blocks.len()` consecutive blocks starting at `b`: [`Self::set_block`]
+    /// batched, so each tensor of the pool takes ONE queued transfer for the whole run instead of
+    /// one synchronous copy per block. A synchronous copy is a `cudaStreamSynchronize` of
+    /// 15-25 µs even for a few bytes, and a full-window revival is ~4,000 blocks over ~98 tensors
+    /// each: measured 0.82 ms and 1 MiB per block, i.e. 1.27 GB/s and the whole 12-16 s of a
+    /// four-row storm's revive wall, unamplified by concurrency because one engine thread does
+    /// all of it (measured on an AC922).
+    ///
+    /// `blocks[i]` is block `b + i`'s bytes in [`Self::block_walk`]'s order, exactly
+    /// [`Self::bytes_per_block`] of them, and the run's ids must be free in the pool.
+    pub fn set_blocks(&self, io: &mut PinnedIo, backend: &mut Backend, b: usize, blocks: &[&[u8]]) {
+        if blocks.is_empty() {
+            return;
+        }
+        let per = self.bytes_per_block();
+        assert!(
+            blocks.iter().all(|bytes| bytes.len() == per),
+            "a hydrated block must carry all its bytes"
+        );
+        let mut at = 0usize;
+        let mut pieces: Vec<&[u8]> = Vec::with_capacity(blocks.len());
+        for (il, one_granule) in self.block_walk() {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
+                let name = format!("cache_{kind}-{il}");
+                let Some(t) = self
+                    .ctx
+                    .tensor(&name)
+                    .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+                else {
+                    continue;
+                };
+                let cellb = KV_BLOCK * t.nb()[1];
+                pieces.clear();
+                pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
+                io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
+                at += cellb;
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                pieces.clear();
+                pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
+                io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
+                at += cellb;
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                pieces.clear();
+                pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
+                io.write_bytes_parts_at(backend, t, b * cellb + self.pkey_shift(&t), &pieces);
+                at += cellb;
+            }
+        }
+        debug_assert_eq!(at, per, "the dump and hydrate walks must agree");
+    }
+
+    /// Where block `b`'s own pool keys start in a packed pool-key cache (`cache_pkey-{il}`,
+    /// see [`KvPool`]): the key of the pool whose last cell is `c` fills the `pkey` rows from
+    /// `c`, so a block's keys are its rows `pkey - 1 ..` and the first `pkey - 1` rows of the
+    /// block after it, and its own first `pkey - 1` rows hold the last key of the block before.
+    /// The cold tier dumps and hydrates a block's pool-key bytes from here, so a block carries
+    /// all of its keys. From the block's own first row, a blob held the previous block's last
+    /// key instead of the end of its own, and a revive left that end unwritten: on a DGX Spark a
+    /// revived 28,811-token prompt gave other bits than the cold run with every block's own
+    /// bytes and the state equal. The rows past the last block are the cache's padding
+    /// (`cells + scratch + pkey`).
+    pub(crate) fn pkey_shift(&self, t: &Tensor<'_>) -> usize {
+        self.pkey.saturating_sub(1) * t.nb()[1]
+    }
+
+    /// Bytes [`Self::pkey_shift`] moves a block's pool keys by, 0 without pool-key caches:
+    /// the cold tier signs its blobs with it, so blobs dumped from a block's own first row
+    /// (before the shift) are another layout and never hydrate.
+    pub fn pkey_rows(&self) -> usize {
+        self.pkey
+    }
+
+    /// One [`Self::block_template`] entry for a pool-context tensor: never host unless
+    /// the whole pool is.
+    fn plain_base(&self, t: &Tensor<'_>, device: u32) -> ConvBlockBase {
+        let ptr = unsafe { t.data_addr() } as usize;
+        ConvBlockBase {
+            dev: ptr,
+            host: self.host.then_some(ptr),
+            stride: KV_BLOCK * t.nb()[1],
+            hbm: if self.host { 0 } else { usize::MAX },
+            device,
+        }
+    }
+
     /// Bytes per cell of layer `il`'s own K and V (`row` values each, K only for a K-only
     /// layer, or a compact layer's granules).
     fn cell_bytes(&self, il: usize, row: usize) -> usize {
@@ -1156,13 +1394,13 @@ impl KvPool {
     /// The meta buffer keeps the per-device copies of a graph's views of its tensors in a pool
     /// sized by its tensor count (16 views per tensor). Sequence slots view each cache once per
     /// sequence (and permute those views), so four sequences overflow it: empty tensors after
-    /// the caches raise it to [`SPLIT_TIER_VIEWS`] views per cache.
+    /// the caches raise it to [`split_tier_views`] views per cache.
     fn split_tier(
         split: SplitTier,
         caches: &[CacheTensor],
         cells: i64,
     ) -> Result<Context, GgmlError> {
-        let pad = view_room_pad(caches.len(), SPLIT_TIER_VIEWS);
+        let pad = view_room_pad(caches.len(), split_tier_views());
         let ctx = Context::new(caches.len().max(1) + pad, 0);
         for (name, ty, row, extra) in caches {
             ctx.new_tensor(*ty, &[*row, cells + extra]).named(name);

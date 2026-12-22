@@ -128,7 +128,12 @@ pub fn serve(mut s: TcpStream, rank: usize, gpus: usize) -> io::Result<()> {
                     sampling: true,
                     reason: None,
                 },
-                gpus: crate::server::stats::gpu_snaps(&c.live(), &stats, &header),
+                // The host's idle cards ride in rank 0's `host_gpus` alone; a remote's are
+                // not sampled for them, so the serving thread drops them here.
+                gpus: crate::server::stats::gpu_snaps(&c.live(), &stats, &header)
+                    .into_iter()
+                    .filter(|g| !g.idle)
+                    .collect(),
             },
             Err(e) => RankHw {
                 rank: rank as u32,

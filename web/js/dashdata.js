@@ -4,13 +4,41 @@
 // of one-second history, the log lines. No DOM here: tested by
 // `node --test tests/web_dashboard.test.mjs`; dashboard.js draws it.
 
+/** One finished request's wall time in seconds: engine seconds from admission, plus the
+ *  queue the request waited before it (the engine's `seconds` starts at admission). */
+export const wallSeconds = (r) =>
+  r.seconds == null ? null : r.seconds + (r.queue_ms ?? 0) / 1e3;
+
 /** A peak holds this long (seconds of server time). */
 export const PEAK_HOLD_S = 10;
 /** One-second history points kept: ten minutes. */
 export const HISTORY = 600;
 /** Log lines kept (the server's ring size). */
 export const LOG_LINES = 2000;
+/** Finished requests kept for the Recent requests card. */
+export const RECENT_KEEP = 24;
 export const LEVELS = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+
+/** The engine's `request done` line into a row, or null. Fields arrive as `key=value` after
+ *  the message (src/dashboard/logs.rs); values may be quoted. */
+export function parseRequestDone(message) {
+  if (!message.startsWith("request done")) return null;
+  const f = {};
+  for (const m of message.matchAll(/(\w+)=("[^"]*"|[^\s]+)/g)) f[m[1]] = m[2].replace(/^"|"$/g, "");
+  const num = (k) => (f[k] === undefined || f[k] === "null" ? null : Number(f[k]));
+  const prompt = num("prompt_tokens");
+  if (prompt == null || !Number.isFinite(prompt)) return null;
+  return {
+    id: num("id"),
+    prompt,
+    cached: num("cached_tokens") ?? 0,
+    generated: num("completion_tokens"),
+    queue_ms: num("queue_ms"),
+    seconds: num("seconds"),
+    prefill_s: num("prefill_seconds"),
+    tg: num("decode_tok_s"),
+  };
+}
 
 /** A level's rank: 1 = ERROR ... 5 = TRACE. */
 export function levelRank(level) {
@@ -61,6 +89,12 @@ export function ratesBetween(prev, cur) {
   const dSteps = Math.max(e.spec.steps - p.spec.steps, 0);
   const hits = Math.max(e.expert_cache_hits - p.expert_cache_hits, 0);
   const misses = Math.max(e.expert_cache_misses - p.expert_cache_misses, 0);
+  // The drafts put before the verifier and the accepts it gave, over this interval: the
+  // acceptance rate is the number that says whether the draft head is paying for itself.
+  // A position the previous snapshot did not have starts at its current count (no delta).
+  const posDelta = (pick) => e.spec.by_position.reduce((s, x, i) => s + Math.max(x[pick] - (p.spec.by_position[i]?.[pick] ?? x[pick]), 0), 0);
+  const dDrafted = posDelta(0);
+  const dAccepts = posDelta(1);
   const streamed = (s) => s.prefill.experts_streamed + s.decode.experts_streamed + s.draft.experts_streamed;
   const links = cur.gpus.map((g) => {
     const pg = prev.gpus.find((x) => gpuKey(x) === gpuKey(g));
@@ -80,6 +114,34 @@ export function ratesBetween(prev, cur) {
     }
     return { measured, legion };
   });
+  const conv = cur.engine.conv_tier
+    ? (() => {
+        // Rates::between's conv closure: the tier's first snapshot reports gauges, zero rates.
+        const c = cur.engine.conv_tier;
+        // With no earlier tier the current counters stand as their own baseline, so a lifetime
+        // total never reads as one interval of traffic.
+        const b = prev.engine.conv_tier ?? c;
+        const dWalks = Math.max((c.walks ?? 0) - (b.walks ?? 0), 0);
+        const dHit = Math.max((c.state_cache_hit ?? 0) - (b.state_cache_hit ?? 0), 0);
+        const dMiss = Math.max((c.state_cache_miss ?? 0) - (b.state_cache_miss ?? 0), 0);
+        const dBytes = Math.max((c.bytes_hydrated ?? 0) - (b.bytes_hydrated ?? 0), 0);
+        return {
+          hydrateBytesPerWalk: dWalks > 0 ? dBytes / dWalks : null,
+          hydrateGbS: rate(c.bytes_hydrated, b.bytes_hydrated ?? 0, seconds) / 1e9,
+          // The whole disk's kernel counters: what every writer put on the media, which is
+          // what asks whether the tier's flush contends with the decode window. A null
+          // counter means the tier has no good sample yet (Rates::between's None): the card
+          // shows n/a rather than a rate, and the first good sample stands as its baseline.
+          diskReadGbS: c.disk_read_bytes == null ? null : rate(c.disk_read_bytes, b.disk_read_bytes ?? c.disk_read_bytes, seconds) / 1e9,
+          diskWriteGbS: c.disk_write_bytes == null ? null : rate(c.disk_write_bytes, b.disk_write_bytes ?? c.disk_write_bytes, seconds) / 1e9,
+          stateCacheHitRate: dHit + dMiss > 0 ? dHit / (dHit + dMiss) : null,
+          stateCacheGiB: (c.state_cache_bytes ?? 0) / 2 ** 30,
+          capFrac: c.cap_bytes > 0 ? (c.held_bytes ?? 0) / c.cap_bytes : null,
+          heldGiB: (c.held_bytes ?? 0) / 2 ** 30,
+          capGiB: (c.cap_bytes ?? 0) / 2 ** 30,
+        };
+      })()
+    : null;
   const dPhase = Math.max(e.steps - p.steps, 0);
   const stepUs = e.step_phases.map((ph) => {
     const before = p.step_phases.find((x) => x.name === ph.name)?.us ?? 0;
@@ -90,12 +152,14 @@ export function ratesBetween(prev, cur) {
     prefillTokS: rate(e.prompt_tokens, p.prompt_tokens, seconds),
     decodeTokS: rate(e.generated_tokens, p.generated_tokens, seconds),
     acceptedPerStep: dSteps > 0 ? Math.max(e.spec.accepted - p.spec.accepted, 0) / dSteps : null,
+    acceptRate: dDrafted > 0 ? Math.min(dAccepts / dDrafted, 1) : null,
     expertHitRate: hits + misses > 0 ? hits / (hits + misses) : null,
     expertStreamGbS: rate(streamed(e), streamed(p), seconds) / 1e9,
     links,
     network: cur.network ? linkRate(cur.network, prev.network, seconds) : null,
     memory,
     stepUs,
+    conv,
   };
 }
 
@@ -141,6 +205,13 @@ export class Dash {
   peaks = new Map();
   maxes = new Map();
   logs = [];
+  /** Finished requests (`request done` lines), oldest first. */
+  recent = [];
+  /** The latest per-GPU bandwidth sample, keyed for the history rows: `mem` by gpuKey,
+   *  `lk` by `gpuKey:linkIndex` (plus `network` for the TP net). A remote rank's link with
+   *  no hardware counter samples `null` rather than Legion's zeros: the rank attributes no
+   *  model bytes to it, so a line there would be the same false floor the gauges avoid. */
+  sample = { mem: {}, lk: {} };
 
   /** A new snapshot. A server restart (uptime going back) clears rates, history and peaks,
    *  not the maxes. */
@@ -151,6 +222,8 @@ export class Dash {
       this.anchor = null;
       this.snap = null;
       this.rates = null;
+      this.sample = { mem: {}, lk: {} };
+      this.recent = [];
     }
     const now = snap.uptime_s;
     if (this.snap) {
@@ -159,14 +232,22 @@ export class Dash {
         r.links[gi].forEach((l, i) => {
           this.hold(`rx:${gpuKey(g)}:${i}`, l.rx, now);
           this.hold(`tx:${gpuKey(g)}:${i}`, l.tx, now);
-          this.hold(`legion:${gpuKey(g)}:${i}`, l.legion, now);
+          // Legion's own bytes stand only on rank 0 and never on peer copies - the same
+          // bound the link gauges draw with, so a remote GPU without hardware counters
+          // reads as a gap in the history instead of a real zero line.
+          const legion = g.rank > 0 || g.links[i].kind === "nvlink_peer" ? null : l.legion;
+          this.hold(`legion:${gpuKey(g)}:${i}`, legion, now);
+          this.sample.lk[`${gpuKey(g)}:${i}`] =
+            l.rx == null && l.tx == null ? legion : (l.rx ?? 0) + (l.tx ?? 0);
         });
         this.hold(`memMeasured:${gpuKey(g)}`, r.memory[gi].measured, now);
         this.hold(`memLegion:${gpuKey(g)}`, r.memory[gi].legion, now);
+        this.sample.mem[gpuKey(g)] = r.memory[gi].measured ?? r.memory[gi].legion;
       });
       if (r.network) {
         this.hold("netRx", r.network.legionRx, now);
         this.hold("netTx", r.network.legionTx, now);
+        this.sample.lk.network = (r.network.legionRx ?? 0) + (r.network.legionTx ?? 0);
       }
       this.hold("decode", r.decodeTokS, now);
       this.rates = r;
@@ -193,6 +274,8 @@ export class Dash {
         prefill: Math.max(cur.prompt - a.prompt, 0) / dt,
         decode: Math.max(cur.generated - a.generated, 0) / dt,
         accepted: dSteps > 0 ? Math.max(cur.accepted - a.accepted, 0) / dSteps : null,
+        mem: { ...this.sample.mem },
+        lk: { ...this.sample.lk },
       });
       if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
       this.anchor = cur;
@@ -221,11 +304,24 @@ export class Dash {
     this.maxes.clear();
   }
 
+  /** "Reset": every accumulated figure starts over — the maxes and 10 s peaks, the history
+   *  behind the series, the log lines, the finished requests. The live snapshot stays, so the
+   *  panels refill from the next one rather than going blank. */
+  reset() {
+    this.resetMax();
+    this.peaks.clear();
+    this.history = [];
+    this.anchor = null;
+    this.logs = [];
+    this.recent = [];
+  }
+
   /** Paused and resumed: rates after a pause span it, so they start over. */
   restart() {
     this.snap = null;
     this.rates = null;
     this.anchor = null;
+    this.sample = { mem: {}, lk: {} };
   }
 
   /** The last 60 s and the last 10 min (10-second means) of `f` over the history. */
@@ -234,8 +330,8 @@ export class Dash {
     const minute = all.slice(-60);
     const ten = [];
     for (let i = 0; i < all.length; i += 10) {
-      const c = all.slice(i, i + 10);
-      ten.push(c.reduce((s, v) => s + v, 0) / c.length);
+      const c = all.slice(i, i + 10).filter((v) => v != null);
+      ten.push(c.length ? c.reduce((s, v) => s + v, 0) / c.length : null);
     }
     return { minute, ten };
   }
@@ -265,6 +361,7 @@ export class Dash {
         const k = gpuKey(g);
         out.push({
           kind: l.kind,
+          key: `${k}:${i}`,
           name: `${gpuLabel(g)} ${kindLabel(l.kind)}`,
           fullScale: l.full_scale_gb_s,
           rx: measured ? (r?.rx ?? 0) : null,
@@ -291,6 +388,7 @@ export class Dash {
     const ranks = s.ranks.length > 1 ? ` r0-r${s.ranks.length - 1}` : "";
     return {
       kind: "network",
+      key: "network",
       name: `TP net${ranks}`,
       fullScale: n.full_scale_gb_s,
       // No NIC counter: Legion's own frames each way.
@@ -321,6 +419,7 @@ export class Dash {
       const mr = this.rates?.memory[gi];
       const of = `${gpm ? "memMeasured" : "memLegion"}:${gpuKey(g)}`;
       out.push({
+        key: gpuKey(g),
         title: gpuLabel(g),
         gpm,
         unified: !!g.unified,
@@ -340,9 +439,19 @@ export class Dash {
 
   /** New log lines (`reset`: the stream sent its whole ring again). */
   pushLogs(lines, reset) {
-    if (reset) this.logs = [];
+    if (reset) {
+      this.logs = [];
+      this.recent = [];
+    }
     this.logs.push(...lines);
     if (this.logs.length > LOG_LINES) this.logs.splice(0, this.logs.length - LOG_LINES);
+    for (const l of lines) {
+      const r = parseRequestDone(l.message);
+      if (r) {
+        this.recent.push({ time_ms: l.time_ms, ...r });
+        if (this.recent.length > RECENT_KEEP) this.recent.splice(0, this.recent.length - RECENT_KEEP);
+      }
+    }
   }
 
   /** The lines at `level` (1-5) and above whose message or target holds `search`. */
@@ -385,6 +494,15 @@ export function ms(v) {
   if (v >= 1000) return `${(v / 1e3).toFixed(2)} s`;
   if (v >= 10) return `${v.toFixed(0)} ms`;
   return `${v.toFixed(1)} ms`;
+}
+
+/** The same split into number and unit: { n: "4.82", u: "s" }, so a headline can
+ *  set the number in its own face and keep the unit in the muted one. */
+export function msParts(v) {
+  if (v == null) return { n: "n/a", u: "" };
+  if (v >= 1000) return { n: (v / 1e3).toFixed(2), u: "s" };
+  if (v >= 10) return { n: v.toFixed(0), u: "ms" };
+  return { n: v.toFixed(1), u: "ms" };
 }
 
 /** `12k`, `1.5M`. */

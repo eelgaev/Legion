@@ -78,8 +78,20 @@ The README row is the MTP command.
 
 With `--max-seqs 4 --ctx-size 40960` prefill was 8K 1,064 / 32K 734.
 
-MTP row: deterministic client, C=1/4/16, 2 rounds. The 1-user cell is the range of per-request speeds over
-both rounds. Prefill: one request per size. `--tp-per-gpu`: llama-benchy C=1/4/16 (C=16 queues on the 4
+- Under `--tp` the step's kept graphs on the meta device are initialized again only when their per-device
+  tensors are really gone, and then together, so the verify step and the MTP draft passes alternate without
+  host work with both GPUs idle (`--meta-co-init`, on by default under `--tp`; `--no-meta-co-init` turns it
+  off). `--deterministic` output is the same; without it the cheaper steps change the adaptive draft depth,
+  so greedy text moves. 2026-12-22, this command with and without it, two server pairs: chats (3 x 384 tokens)
+  101.1 / 101.4 -> 120.4 / 120.6 (+19%); llama-benchy C=1 86.9 / 81.9 -> 89.9 / 97.1, C=4 145.5 / 136.5 ->
+  143.6 / 140.5, C=16 150.3 / 151.8 -> 153.5 / 156.7; prefill 8K 1,034-1,063 -> 1,035-1,053, 32K 817-841 ->
+  817-847; with `--deterministic`, deterministic client C=4 170.1 -> 176.8, C=16 167.6 -> 168.6, the same
+  text and logprobs on all 48 requests. A full-context prompt (260,096 tokens) gave no first token within
+  1,080 s on either (~212K tokens done by then).
+
+MTP row: decode from the deterministic client, C=1/4/16, 2 rounds (2026-11-05, before `--meta-co-init` was
+the default). The 1-user cell is the range of per-request speeds over both rounds. Prefill: one request per
+size; 8K and 32K are the median of four requests over two server runs (2026-12-22), 123K is from 2026-11-05. `--tp-per-gpu`: llama-benchy C=1/4/16 (C=16 queues on the 4
 sequences), 3 runs.
 
 ## What each flag does

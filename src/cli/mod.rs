@@ -53,6 +53,7 @@ mod serve;
 mod ssd_replay;
 mod st;
 mod statusline;
+mod template_caps;
 mod tokenize;
 mod top;
 mod version;
@@ -107,6 +108,9 @@ enum Command {
     Info(info::InfoArgs),
     /// Show a model's token ids and pieces for some text (tokenizer only, no weights).
     Tokenize(tokenize::TokenizeArgs),
+    /// Show what a model's chat template can do, as the server publishes it (headers only, no
+    /// tensor data, no GPU).
+    TemplateCaps(template_caps::TemplateCapsArgs),
     /// Print a shell completion script to stdout.
     Completions(completions::CompletionsArgs),
     /// Build a --tp-moe-ep-place expert placement from router choices that `serve
@@ -299,7 +303,10 @@ pub fn main() -> anyhow::Result<()> {
 
 async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow::Result<()> {
     let term = report::TermEnv::from_env();
-    if matches!(cli.command, Command::Run(_) | Command::Completions(_)) {
+    if matches!(
+        cli.command,
+        Command::Run(_) | Command::Completions(_) | Command::TemplateCaps(_)
+    ) {
         logging::init_stderr(
             cli.log_format,
             cli.color.use_color(std::io::stderr().is_terminal(), term),
@@ -321,6 +328,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::St(cmd) => st::run(cmd),
         Command::Info(args) => info::run(args),
         Command::Tokenize(args) => tokenize::run(args),
+        Command::TemplateCaps(args) => template_caps::run(args),
         Command::Completions(args) => completions::run(args),
         Command::EpPlace(args) => ep_place::run(args),
         Command::SsdReplay(args) => ssd_replay::run(args),

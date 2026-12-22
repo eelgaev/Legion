@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use legion::dashboard::logs;
-use legion::dashboard::snapshot::{Header, display_model, quant_from_name};
+use legion::dashboard::snapshot::{Header, HostLedger, RamParts, VramParts, display_model, quant_from_name};
 use legion::dashboard::term::{self, Exit};
 use legion::dashboard::ui::{App, Conn};
 use legion::engine::lm::report::LoadReport;
@@ -46,7 +46,67 @@ pub(super) fn layout(report: &LoadReport) -> Header {
             })
             .collect()
     };
+    // What Legion holds on each device, by part, in the `devices` order: a stage's own bytes
+    // on it, or its share of the bytes spread over the stage's TP group.
+    let parts_of = |s: &legion::engine::lm::report::StageMemory| -> VramParts {
+        VramParts {
+            weights: s.weights,
+            kv: s.kv_bytes + s.kv_staging_bytes,
+            states: s.states_bytes,
+            // The long-prompt staging VRAM is lent by the expert slots, the same held bytes
+            // seen from the other side (as the boot report's "lent by the slots" says), so the
+            // partition reports the slots and never adds the two.
+            experts: s.expert_slot_bytes,
+            compute: s.compute_bytes.unwrap_or(0),
+        }
+    };
+    let vram_parts: Vec<VramParts> = if report.tp > 0 {
+        report
+            .stages
+            .iter()
+            .flat_map(|s| {
+                let n = s.tp_devices.len().max(1) as u64;
+                let p = parts_of(s);
+                let each = VramParts {
+                    weights: p.weights / n,
+                    kv: p.kv / n,
+                    states: p.states / n,
+                    experts: p.experts / n,
+                    compute: p.compute / n,
+                };
+                s.tp_devices.iter().map(move |_| each)
+            })
+            .collect()
+    } else {
+        gpu_stages.iter().map(|s| parts_of(s)).collect()
+    };
+    // Host memory the load took, by node: the report's per-use rows folded into the five
+    // groups the panel draws. Unbound rows keep `None` (first touch or the page cache decide).
+    let mut host_ledger: Vec<HostLedger> = Vec::new();
+    for h in &report.host {
+        if !host_ledger.iter().any(|r| r.node == h.node) {
+            host_ledger.push(HostLedger {
+                node: h.node,
+                parts: RamParts::default(),
+            });
+        }
+        let row = host_ledger
+            .iter_mut()
+            .find(|r| r.node == h.node)
+            .unwrap();
+        let row = &mut row.parts;
+        use legion::engine::lm::report::HostUse as H;
+        match h.kind {
+            H::ExpertArena | H::MappedExperts => row.experts += h.bytes,
+            H::KvHostTier => row.kv += h.bytes,
+            H::SavedStates => row.states += h.bytes,
+            H::SharedWeights | H::HostWeights => row.weights += h.bytes,
+            H::TpBuffers => row.tp += h.bytes,
+        }
+    }
+    host_ledger.sort_by_key(|r| (r.node.is_none(), r.node.unwrap_or(u32::MAX)));
     Header {
+        host_ledger,
         gpus: if report.tp > 0 {
             report.tp as u32
         } else {
@@ -55,6 +115,7 @@ pub(super) fn layout(report: &LoadReport) -> Header {
         tp: report.tp as u32,
         stages: report.stages.len() as u32,
         devices,
+        vram_parts,
         ctx_size: report.kv.ctx_size as u32,
         kv_types: (!report.kv.types.is_empty()).then(|| report.kv.types.clone()),
         kv_device_tokens: report.kv.device_tokens as u64,

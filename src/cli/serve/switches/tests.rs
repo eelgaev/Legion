@@ -254,7 +254,9 @@ fn flags_set_their_switches() {
         "keep",
         "--glm-expert-mv",
         "--ds41-expert-mv",
-        "--nc-hc",
+        "--no-nc-hc",
+        "--no-nc-ops",
+        "--no-nc-router",
         "--glm-verify-mv-max-tokens",
         "8",
         "--glm-decode-mv",
@@ -346,6 +348,7 @@ fn flags_set_their_switches() {
             dense_mv_wide_chain: Some(true),
             router_mv: Some(false),
             router_side: None,
+            read_ahead: None,
             mvf_ab: Some(false),
             router_join: Some(false),
             router_bf16: Some(false),
@@ -495,7 +498,9 @@ fn flags_set_their_switches() {
             load_page_cache: Some(legion::load_io::PageCache::Keep),
             glm_expert_mv: Some(true),
             ds41_expert_mv: Some(true),
-            nc_hc: Some(true),
+            nc_hc: Some(false),
+            nc_ops: Some(false),
+            nc_router: Some(false),
             glm_verify_mv_tokens: Some(8),
             glm_decode_mv: Some(true),
             glm_gb10_linear: Some(false),
@@ -613,6 +618,13 @@ fn glm_gb10_kernels_forced_either_way() {
 }
 
 #[test]
+fn read_ahead_forced_either_way() {
+    assert_eq!(switches(&[]).read_ahead, None);
+    assert_eq!(switches(&["--read-ahead"]).read_ahead, Some(true));
+    assert_eq!(switches(&["--no-read-ahead"]).read_ahead, Some(false));
+}
+
+#[test]
 fn router_side_forced_either_way() {
     assert_eq!(switches(&[]).router_side, None);
     assert_eq!(switches(&["--router-side"]).router_side, Some(true));
@@ -725,6 +737,16 @@ fn nvfp4_mv1_either_way() {
 }
 
 #[test]
+fn nc_hc_either_way() {
+    // No flag: the default (on); the old opt-in flag is still accepted.
+    assert_eq!(switches(&[]).nc_hc, None);
+    assert_eq!(switches(&["--nc-hc"]).nc_hc, Some(true));
+    assert_eq!(switches(&["--no-nc-hc"]).nc_hc, Some(false));
+    let argv = ["legion", "serve", "--nc-hc", "--no-nc-hc"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn stable_fusions_either_way() {
     // No flag: the built-in default (on); the old opt-in flag is still accepted.
     assert_eq!(switches(&[]).stable_fusions, None);
@@ -745,6 +767,17 @@ fn q8_group_either_way() {
     assert_eq!(switches(&["--no-q8-group"]).q8_group, Some(false));
     assert_eq!(switches(&["--q8-group-parts", "4"]).q8_group_parts, Some(4));
     let argv = ["legion", "serve", "--q8-group", "--no-q8-group"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn meta_co_init_either_way() {
+    // No flag: on for a meta device (co_init::apply_default at load).
+    assert_eq!(switches(&[]).meta_co_init, None);
+    assert_eq!(switches(&["--no-meta-co-init"]).meta_co_init, Some(false));
+    // Older launch scripts keep working.
+    assert_eq!(switches(&["--meta-co-init"]).meta_co_init, Some(true));
+    let argv = ["legion", "serve", "--meta-co-init", "--no-meta-co-init"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
@@ -1063,6 +1096,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--commit-last-late",
         "--commit-capture",
         "--meta-co-init",
+        "--no-meta-co-init",
         "--meta-argmax",
         "--no-meta-argmax",
         "--meta-norm-add",

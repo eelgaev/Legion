@@ -16,6 +16,7 @@ fn gpu(index: u32, name: &str) -> GpuSnap {
         sm_busy_pct: Some(50.0),
         power_w: Some(60.0),
         unified: true,
+        idle: false,
         ..Default::default()
     }
 }

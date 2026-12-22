@@ -5,11 +5,17 @@
 //! three nodes per update (two cuBLAS matmuls and an add) and two per read (a cuBLAS matmul and
 //! its fused RMS norm), each a launch of a few microseconds at decode.
 //!
-//! Opt-in (`legion serve --nc-hc`): the kernel adds the products of the K = 3 matmuls in the
-//! order cuBLAS was measured to on a V100 (CUDA 12.4: an FMA chain, but a read of 1 or 2 tokens
-//! as two products added, then the third) and norms as ggml's `rms_norm_f32` does, yet greedy
-//! text still leaves ggml's after a few hundred tokens in some chats (a last-bit difference not
-//! found yet), so the default keeps ggml's nodes. The CPU implementation is a plain reference.
+//! On by default (`legion serve --no-nc-hc` keeps ggml's nodes): the kernel adds the products
+//! of the K = 3 matmuls in the order cuBLAS was measured to on a V100 (CUDA 12.4: an FMA chain,
+//! but a read of at most `GEMV_READ` values as two products added, then the third) and norms
+//! as ggml's `rms_norm_f32` does. A bitwise check of every update against ggml's nodes over the
+//! bench chats found no differing element (#1414; the GEMV bound was the token count then, and
+//! 3-4 token reads at NemoChonk's width differed, see the CUDA tests); the earlier text
+//! differences came from elsewhere
+//! (ggml-cuda fuses the MoE experts' weighted sum into an FMA chain only where the buffers
+//! allow, so a graph change can move greedy text; see `ops::set_router`). The normed reads
+//! also write their Q8_1 blocks for the matvecs after them ([`update`]'s `quant`). The CPU
+//! implementation is a plain reference.
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -32,12 +38,18 @@ static HC: ExternalOp = ExternalOp {
 /// Most tokens of a step the op takes (the token counts whose cuBLAS order was measured).
 pub const MAX_TOKENS: i64 = 16;
 
+/// Most values (`e · n`) of a read that cuBLAS forms with its GEMV kernel on a V100 (two
+/// products added unfused, then the third); longer reads are an FMA chain. Measured with
+/// CUDA 12.4 (the CUDA tests): 2048 x 4 and 1024 x 8 are GEMV, 1024 x 9 and 3072 x 3 are not.
+/// The step's token count alone does not decide it: 2048 x 3 is GEMV, 3072 x 3 is not.
+const GEMV_READ: i64 = 8192;
+
 /// Widest hidden state the kernel takes (4 columns per thread of 1024).
 const MAX_WIDTH: i64 = 4096;
 
-static ON: AtomicBool = AtomicBool::new(false);
+static ON: AtomicBool = AtomicBool::new(true);
 
-/// `legion serve --nc-hc`: graphs built from now on take the op (`true`).
+/// Whether graphs built from now on take the op (`legion serve --no-nc-hc`: `false`).
 pub fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
@@ -63,7 +75,11 @@ pub struct Read<'a> {
 
 /// The update of `streams` (F32 `[3, e · n]`, contiguous) by `mix` (`[3, 3]`), `w` (`[3]`) and
 /// `out` (`[e, n]`, contiguous columns), and `reads` (at most two) of the result: the new
-/// streams (`[3, e · n]`) and each read `[e, n]`, views of one result.
+/// streams (`[3, e · n]`) and each read `[e, n]`, views of one result. With `quant` each normed
+/// read's Q8_1 blocks (ggml's `quantize_q8_1` bytes) are written too and registered as its
+/// quantization ([`crate::model::core::q8_group::set_quantized`]), so the matvecs reading it
+/// through `q8_group` skip their quantize launch (CUDA only; the CPU reference leaves them 0).
+#[allow(clippy::too_many_arguments)]
 pub fn update<'a>(
     ctx: &'a Context,
     streams: Tensor<'a>,
@@ -72,25 +88,46 @@ pub fn update<'a>(
     out: Tensor<'a>,
     reads: &[Read<'a>],
     eps: f32,
+    quant: bool,
 ) -> (Tensor<'a>, Vec<Tensor<'a>>) {
+    use crate::model::core::q8_group;
     assert!(reads.len() <= 2, "nc_hc: at most two reads");
     let [e, n, ..] = out.ne();
+    let quant = quant && e % 32 == 0;
     let mut srcs = vec![streams, mix, w, out];
-    let mut params = vec![reads.len() as i32, eps.to_bits() as i32];
-    for r in reads {
+    let mut params = vec![
+        reads.len() as i32,
+        eps.to_bits() as i32,
+        0,
+        0,
+        i32::from(quant),
+    ];
+    for (i, r) in reads.iter().enumerate() {
         srcs.push(r.w);
-        params.push(i32::from(r.norm.is_some()));
+        params[2 + i] = i32::from(r.norm.is_some());
         if let Some(norm) = r.norm {
             srcs.push(norm);
         }
     }
-    let total = (3 + reads.len() as i64) * e * n;
+    let plain = (3 + reads.len() as i64) * e * n;
+    let qe = q8_group::quantized_elements(e, n);
+    let normed = reads.iter().filter(|r| r.norm.is_some()).count() as i64;
+    let total = plain + if quant { normed * qe } else { 0 };
     let res = ctx.external_with(&HC, types::F32, [total, 1, 1, 1], &srcs, &params);
     let streams = ctx.view_2d(res, [3, e * n], 12, 0);
-    let reads = (0..reads.len())
+    let views: Vec<Tensor<'a>> = (0..reads.len())
         .map(|r| ctx.view_2d(res, [e, n], e as usize * 4, (3 + r) * (e * n) as usize * 4))
         .collect();
-    (streams, reads)
+    if quant {
+        let mut at = plain;
+        for (r, v) in reads.iter().zip(&views) {
+            if r.norm.is_some() {
+                q8_group::set_quantized(ctx, *v, ctx.view_1d(res, qe, at as usize * 4));
+                at += qe;
+            }
+        }
+    }
+    (streams, views)
 }
 
 /// The sources of node `dst` as `update` laid them out: streams, mix, w, out, then per read its
@@ -186,6 +223,7 @@ struct Hc {
     out: *const f32,
     rw: [*const f32; 2],
     norm: [*const f32; 2],
+    q8: [*mut c_void; 2],
     dst: *mut f32,
     out_ld: i64,
     e: i32,
@@ -230,18 +268,27 @@ unsafe fn cuda_hc(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Str
             out: out.data as *const f32,
             rw: [std::ptr::null(); 2],
             norm: [std::ptr::null(); 2],
+            q8: [std::ptr::null_mut(); 2],
             dst: dst.data as *mut f32,
             out_ld: out.nb[1] as i64 / 4,
             e: e as i32,
             n: n as i32,
             reads: reads.len() as i32,
-            // cuBLAS's GEMV (1-2 tokens) adds unfused, its other kernels in an FMA chain.
-            fused_read: i32::from(n > 2),
+            // cuBLAS's GEMV (reads of up to GEMV_READ values) adds unfused, its other kernels
+            // in an FMA chain.
+            fused_read: i32::from(e * n > GEMV_READ),
             eps,
         };
+        let quant = crate::ggml::external_params(dst)[4] != 0;
+        let mut at = (3 + reads.len() as i64) * e * n;
+        let qe = crate::model::core::q8_group::quantized_elements(e, n);
         for (r, (rw, norm)) in reads.iter().enumerate() {
             p.rw[r] = rw.data as *const f32;
             p.norm[r] = norm.map_or(std::ptr::null(), |t| t.data as *const f32);
+            if quant && norm.is_some() {
+                p.q8[r] = (dst.data as *mut f32).add(at as usize).cast();
+                at += qe;
+            }
         }
         let mut args = [(&raw mut p).cast::<c_void>()];
         let grid = Dim3 {

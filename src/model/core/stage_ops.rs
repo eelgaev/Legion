@@ -92,6 +92,11 @@ pub(crate) const PURE: &[&str] = &[
     "l2_prefetch",
     "l2_join",
     "side_join",
+    // The decode weight read-ahead (#1427, `read_ahead`): a fork onto one of two lanes of its
+    // own and a later join; where a capture ends between them, the capture's end joins the
+    // open lanes (`stage_graph::set_capture_edge`), so a capture never ends unjoined.
+    "read_ahead",
+    "read_join",
     "moe_tail",
     "moe_sum_gate",
     "ids_remap",
@@ -159,6 +164,15 @@ pub(crate) const PURE: &[&str] = &[
     // heads' greedy argmax, a kernel picked by the row length (#827).
     "cluster_topk",
     "cluster_argmax",
+    // NemoChonk's hyper-connection update and its small-step router, decay,
+    // delta-rule inputs and output norm (#1414): one kernel each on the compute stream, picked
+    // by the node's shapes; the router's ids node launches nothing.
+    "nc_hc",
+    "nc_router_ids",
+    "nc_router_w",
+    "nc_decay",
+    "nc_prep",
+    "nc_out",
     // A split head's candidates (#1176): the split argmax's first kernel alone, its grid from
     // the node's shape, written to the node's tensor.
     "argmax_best",

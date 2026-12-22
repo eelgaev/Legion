@@ -5,8 +5,9 @@ pub(super) struct AdaptiveSettings {
     /// Use fixed speculative depth, disabling acceptance adaptation and the batch gate.
     #[arg(long)]
     pub spec_fixed: bool,
-    /// Disable speculative drafts at this many decoding sequences or more. Not given: 8, and 11
-    /// for a Muse Glimmer target's DFlash drafter with --spec-draft-one-pass on (its default)
+    /// Disable speculative drafts at this many decoding sequences or more. Not given: 8, 2 for
+    /// NemoChonk's MTP head (at every batch size from 2: on 2 V100s its drafts lost at 4 and 16
+    /// users), and 11 for a Muse Glimmer target's DFlash drafter with --spec-draft-one-pass on (its default)
     /// on one integrated GPU: one GB10 decoded 8 users 94.7 -> 108.6 tok/s, 9 users 91.7 ->
     /// 106.7 and 10 users 100.2 -> 111.3 against no drafting (gated at 8, 8 and 9 users had
     /// 92.6 and 89.9). At this many or more, drafters following acceptance still draft up to

@@ -518,7 +518,11 @@ impl DflashDrafter {
             if !own("token_embd.weight") {
                 store.extend(load_from_gguf(
                     &target.model,
-                    &[("token_embd.weight", "target.token_embd.weight")],
+                    &[
+                        ("token_embd.weight", "target.token_embd.weight"),
+                        // An NVFP4 table's per-tensor scale.
+                        ("token_embd.scale", "target.token_embd.scale"),
+                    ],
                     buft,
                 )?);
             }
@@ -542,6 +546,7 @@ impl DflashDrafter {
                 &target.model,
                 &[
                     ("token_embd.weight", "target.token_embd.weight"),
+                    ("token_embd.scale", "target.token_embd.scale"),
                     ("output.weight", "target.output.weight"),
                     // An NVFP4 head's per-tensor scale.
                     ("output.scale", "target.output.scale"),
