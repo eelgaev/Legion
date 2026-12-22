@@ -1,9 +1,10 @@
 name: ppc64le
 # AC922 build check: POWER9 code + sm_70 with CUDA 12.4, the last CUDA with ppc64le, on IBM's GitHub
 # Actions runner for POWER (ephemeral, a POWER10, no GPU). Every push to main runs it. A pull request
-# runs it when it touches the build, the kernels, the dependencies, CI, or the code the AC922 runs
-# differently (POWER CPU, NUMA/host memory, residency, pinned I/O, Volta wmma: the list in `changes`
-# below), or when it carries the `ppc64le` label. Not a required check.
+# runs it when it touches the build, ggml, the dependencies or CI, POWER CPU code, NUMA/host memory
+# and residency, or the ATS/NVLink paths (host tier, GPU pairs, peer experts: the list in `changes`
+# below), or when it carries the `ppc64le` label. CUDA kernels alone do not: the x86 job already
+# builds them for sm_70. Not a required check.
 on:
   push:
     branches: [main]
@@ -36,11 +37,14 @@ jobs:
           else
             while read -r f; do
               case "$f" in
-                build.rs|build/*|src/cuda/*|*.cu|*.cuh|*.ptx|third_party/*|third_party|\
+                build.rs|build/*|third_party/*|third_party|\
                 Cargo.toml|Cargo.lock|rust-toolchain.toml|.github/*|\
-                src/cpu.rs|src/cpu/*|src/hw.rs|src/hw/*|src/node.rs|src/node/*|src/residency.rs|src/residency/*|\
-                src/ggml/pinned_io.rs|src/ggml/pinned_io/*|src/model/core/paged/wmma*|\
-                src/engine/lm/ssd_tier/tests.rs|src/cli/report/tests.rs)
+                src/cpu.rs|src/cpu/*|src/hw.rs|src/hw/*|src/node.rs|src/node/*|\
+                src/residency.rs|src/residency/*|src/ggml/pinned_io.rs|src/ggml/pinned_io/*|\
+                src/engine/lm/host_tier.rs|src/engine/lm/host_tier/*|src/engine/lm/pair_tp.rs|\
+                src/engine/lm/tp_pair.rs|src/model/core/pair.rs|src/model/core/pair/*|\
+                src/model/core/expert_mv/peer.rs|src/model/core/expert_mv/overlap.rs|\
+                src/bench/bandwidth.rs|src/engine/lm/ssd_tier/tests.rs|src/cli/report/tests.rs)
                   echo "ppc64le-relevant: $f"; run=true; break ;;
               esac
             done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
