@@ -16,7 +16,7 @@ next message paid for the whole prompt again, and on older GPUs that's minutes f
 conversations on local disk and brings them back with a read. A 28.8K-token conversation that took 7.5 seconds to
 start answering now takes half a second, and the reply has exactly the same bits.
 
-## Thank you, Steven
+## Who built it
 
 The conversation tier was started by **Steven ([@ccckblaze](https://github.com/ccckblaze))**. In
 [#548](https://github.com/eelgaev/Legion/pull/548) he built the whole foundation:
@@ -28,7 +28,7 @@ The conversation tier was started by **Steven ([@ccckblaze](https://github.com/c
 - the counters.
 
 Today his segmented-LRU eviction landed too ([#575](https://github.com/eelgaev/Legion/pull/575)), with his commits
-and his name on them. Thanks, Steven, this one's yours.
+and his name on them.
 
 We added the exactness work on top. [#550](https://github.com/eelgaev/Legion/pull/550) and
 [#552](https://github.com/eelgaev/Legion/pull/552) make a revive give exactly the cold run's bits, on one GPU and on
