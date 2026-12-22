@@ -144,12 +144,26 @@ jobs:
       CMAKE_CUDA_ARCHITECTURES: "70"
       LIBRARY_PATH: /usr/local/cuda/lib64/stubs
       DEBIAN_FRONTEND: noninteractive
+      # ccache keeps ggml's and our kernels' objects between runs in GitHub's cache (content
+      # hashed, so a fresh checkout's mtimes do not matter); same setup as the ppc64le job.
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: ccache
     steps:
       - name: build tools
         run: |
           apt-get update
           apt-get install -y --no-install-recommends git ca-certificates curl cmake \
-            build-essential pkg-config clang libclang-dev
+            build-essential pkg-config clang libclang-dev ccache
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          # build.rs calls $NVCC for our kernels: put ccache in front of it too.
+          w="$RUNNER_TEMP/nvcc-ccache"
+          mkdir -p "$w"
+          printf '#!/bin/sh\nexec ccache /usr/local/cuda/bin/nvcc "$@"\n' > "$w/nvcc"
+          chmod +x "$w/nvcc"
+          echo "NVCC=$w/nvcc" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - name: ggml submodule
         run: |
@@ -159,7 +173,21 @@ jobs:
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: ccache restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: x86-sm70-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: x86-sm70-ccache-
       - name: release build with --features cuda (sm_70)
         run: |
           export PATH=/usr/local/cuda/bin:$PATH
+          ccache --zero-stats
           cargo build --release --features cuda
+          ccache --show-stats
+      - name: ccache save
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: x86-sm70-ccache-${{ github.run_id }}-${{ github.run_attempt }}
