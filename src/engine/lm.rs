@@ -2770,6 +2770,70 @@ pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
 /// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
 const GATELESS_LENT_STEP: usize = 4096;
 
+/// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
+/// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
+/// step's tokens do not fit what one block may opt into (#1430).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const MMID_BYTES_PER_TOKEN: usize = 4;
+
+/// [`mmid_token_cap`] rounds down to whole multiples of this many tokens.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const MMID_CAP_STEP: usize = 1024;
+
+/// The most tokens one ggml-cuda `mul_mat_id` takes on a GPU with `smem` bytes of opt-in
+/// shared memory a block, in whole [`MMID_CAP_STEP`]s: 24,576 on an RTX 4090 or a GB10
+/// (99 KiB) and on a V100 (96 KiB).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn mmid_token_cap(smem: usize) -> usize {
+    smem / MMID_BYTES_PER_TOKEN / MMID_CAP_STEP * MMID_CAP_STEP
+}
+
+/// Steps whose graphs hand ggml's `mul_mat_id` at most `cap` tokens (#1430), for a model
+/// with routed experts on it ([`crate::model::moe_ffn::ggml_layers`]). On one stage (a whole
+/// step per graph): a long prompt's lent steps and the plain steps. Over several stages: the
+/// pipeline micro-chunks and `--max-batch-tokens` (micro-chunks split a lone prompt only, so a
+/// step of several prompts is one graph), and with `--pipeline-micro 0` (a plain step is one
+/// graph) everything one stage caps. Only sizes over `cap` change. Whether anything changed.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn cap_mmid_steps(cfg: &mut LmConfig, stages: usize, cap: usize) -> bool {
+    let sizes = |cfg: &LmConfig| {
+        (
+            cfg.long_prompts,
+            cfg.max_batch_tokens,
+            cfg.prefill_chunk,
+            cfg.pipeline_micro,
+        )
+    };
+    let before = sizes(cfg);
+    cfg.max_batch_tokens = cfg.max_batch_tokens.min(cap);
+    if stages > 1 {
+        cfg.long_prompts.micro = cfg.long_prompts.micro.min(cap);
+        cfg.pipeline_micro = cfg.pipeline_micro.min(cap);
+    }
+    if stages <= 1 || cfg.pipeline_micro == 0 {
+        cfg.long_prompts.cap_lent_steps(cap);
+        cfg.prefill_chunk = cfg.prefill_chunk.min(cap);
+    }
+    before != sizes(cfg)
+}
+
+/// [`cap_mmid_steps`]' `cap` for `layout`'s GPUs and the layers of `gguf` whose routed experts
+/// run on ggml's `mul_mat_id` (how many): `None` without such layers or GPUs.
+#[cfg(feature = "cuda")]
+fn mmid_cap(cfg: &LmConfig, gguf: &GgufFile, layout: &layout::Layout) -> Option<(usize, usize)> {
+    let smem = layout_gpus(layout)
+        .filter_map(cuda_index)
+        .map(crate::hw::per_device::smem_optin)
+        .filter(|&s| s > 0)
+        .min()?;
+    let arch = gguf.architecture().unwrap_or_default();
+    let own = crate::model::moe_ffn::own_expert_dispatch(&arch);
+    let graph = cfg.moe_kernel == crate::model::core::MoeKernel::Graph;
+    let layers = crate::model::moe_ffn::ggml_layers(gguf, own, graph).len();
+    let cap = mmid_token_cap(smem as usize);
+    (layers > 0 && cap > 0).then_some((cap, layers))
+}
+
 /// How long the engine idles before the expert cache takes back the VRAM a long prompt's lend
 /// left without slots (#1194, [`Worker::recv_idle`]): back-to-back long prompts (a client's
 /// next one within this) still find it lent.
@@ -5690,6 +5754,20 @@ impl LmEngine {
                 .routed_gate()
         {
             cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
+        }
+        // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
+        // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
+        // shared memory, and a lone long prompt's one big step aborted (#1430).
+        #[cfg(feature = "cuda")]
+        if let Some((cap, layers)) = mmid_cap(&cfg, &gguf, &layout)
+            && cap_mmid_steps(&mut cfg, layout.stages.len(), cap)
+        {
+            tracing::info!(
+                max_tokens = cap,
+                layers,
+                "prompt steps: at most what ggml's expert matmul (mul_mat_id) takes, for the \
+                 layers whose routed experts run on it"
+            );
         }
         // A GPU this binary has no code of its architecture for fails here, before any weight
         // is read, not mid-serve (#1201).

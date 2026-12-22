@@ -259,6 +259,82 @@ fn lent_steps_keep_their_cap_past_max_batch_tokens() {
     capped.cap_lent_steps(8192);
     assert_eq!(capped.lent_step_cap, 4096);
 }
+
+/// #1430: ggml's `mul_mat_id` keeps 4 bytes a token in shared memory: 24,576 tokens on the
+/// 99 KiB of an RTX 4090 or a GB10 and the 96 KiB of a V100, in whole 1,024-token steps.
+#[test]
+fn mmid_token_cap_fits_shared_memory() {
+    assert_eq!(mmid_token_cap(101_376), 24576);
+    assert_eq!(mmid_token_cap(98_304), 24576);
+    assert_eq!(mmid_token_cap(49_152), 12288);
+    assert_eq!(mmid_token_cap(3_000), 0);
+    for smem in [49_152, 98_304, 101_376, 232_448] {
+        assert!(mmid_token_cap(smem) * MMID_BYTES_PER_TOKEN <= smem);
+    }
+}
+
+/// #1430: on one stage a lone long prompt's step (262,144 tokens by default) and the batches
+/// beside decoding are capped, plain steps under the cap keep their sizes; over several
+/// stages only micro-chunks over the cap change.
+#[test]
+fn mmid_cap_bounds_one_stage_steps_and_micro_chunks() {
+    let base = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    let mut one = base.clone();
+    assert!(cap_mmid_steps(&mut one, 1, 24576));
+    assert_eq!(one.long_prompts.alone_tokens, 24576);
+    assert_eq!(one.long_prompts.batch_tokens, 24576);
+    assert_eq!(one.long_prompts.lent_step_cap, 24576);
+    assert_eq!(one.max_batch_tokens, base.max_batch_tokens.min(24576));
+    assert_eq!(one.prefill_chunk, base.prefill_chunk.min(24576));
+    assert_eq!(one.long_prompts.micro, base.long_prompts.micro);
+    // Capped already: nothing changes.
+    assert!(!cap_mmid_steps(&mut one, 1, 24576));
+
+    let mut big = base.clone();
+    big.max_batch_tokens = 32768;
+    big.prefill_chunk = 32768;
+    cap_mmid_steps(&mut big, 1, 24576);
+    assert_eq!((big.max_batch_tokens, big.prefill_chunk), (24576, 24576));
+
+    // Several stages: the steps keep their sizes (their graphs hold micro-chunks).
+    let mut two = base.clone();
+    assert!(!cap_mmid_steps(&mut two, 2, 24576));
+    assert_eq!(two.long_prompts, base.long_prompts);
+    two.long_prompts.micro = 32768;
+    two.pipeline_micro = 32768;
+    assert!(cap_mmid_steps(&mut two, 2, 24576));
+    assert_eq!((two.long_prompts.micro, two.pipeline_micro), (24576, 24576));
+    assert_eq!(
+        two.long_prompts.alone_tokens,
+        base.long_prompts.alone_tokens
+    );
+    // A step of several prompts is one graph (micro-chunks split a lone prompt only): the
+    // batch is capped, a lone prompt's chunks and lent steps keep their sizes.
+    let mut multi = base.clone();
+    multi.max_batch_tokens = 65536;
+    multi.prefill_chunk = 32768;
+    assert!(cap_mmid_steps(&mut multi, 2, 24576));
+    assert_eq!(multi.max_batch_tokens, 24576);
+    assert_eq!(multi.prefill_chunk, 32768);
+    assert_eq!(multi.long_prompts, base.long_prompts);
+
+    // Several stages with --pipeline-micro 0: plain steps are whole graphs, capped as on one
+    // stage, lent steps too.
+    let mut nomicro = base.clone();
+    nomicro.pipeline_micro = 0;
+    nomicro.max_batch_tokens = 32768;
+    nomicro.prefill_chunk = 32768;
+    assert!(cap_mmid_steps(&mut nomicro, 2, 24576));
+    assert_eq!(nomicro.pipeline_micro, 0);
+    assert_eq!(
+        (nomicro.max_batch_tokens, nomicro.prefill_chunk),
+        (24576, 24576)
+    );
+    assert_eq!(nomicro.long_prompts.alone_tokens, 24576);
+    assert_eq!(nomicro.long_prompts.batch_tokens, 24576);
+    assert_eq!(nomicro.long_prompts.lent_step_cap, 24576);
+    assert!(!cap_mmid_steps(&mut nomicro, 2, 24576));
+}
 /// `--short-prompt-tokens` (#579): short prompts borrow the cache for staging, by default for
 /// GLM-5.3-Flash over several stages and one GPU with routing-gated prompt steps (#37), and only
 /// below `--long-prompt-tokens`.
