@@ -172,9 +172,11 @@ jobs:
       # #1433: the first 6 fail on ppc64le (64 KiB pages?) and pass on x86_64/aarch64; the last
       # two assert wall-clock times that a busy 4-CPU runner misses. Skipped until #1433 is
       # fixed.
+      # --release: the unoptimized test profile spent 5 min compiling every crate again and 16 min
+      # running the tests; release reuses the build step's dependencies and runs them optimized.
       - name: CPU unit tests
         run: |
-          cargo test --lib -- \
+          cargo test --release --lib -- \
             --skip engine::lm::take_in_later::tests::a_prompt_keeps_its_rows_to_its_end_within_the_budget \
             --skip ggml::pool_room::tests::the_pool_already_held_counts \
             --skip model::gemma4::tests::meta_executor_readies_alternating_graphs \
