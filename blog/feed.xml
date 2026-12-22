@@ -5,8 +5,19 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-22T09:33:00Z</updated>
+  <updated>2026-12-22T11:36:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>"Gemma 4 31B QAT UD-Q4_K_XL on 2x V100: tensor parallelism now 19% faster for one user, by default"</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-22-gemma4-31b-meta-co-init.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-22-gemma4-31b-meta-co-init.html</id>
+    <updated>2026-12-22T11:36:00Z</updated>
+    <summary>With --tp, Legion now keeps its step graphs ready instead of rebuilding them every token. On two 16 GB V100s Gemma 4 31B with MTP drafting runs chats 19% faster, by default. Same output with --deterministic; prefill unchanged. Legion now leads llama.cpp at 1, 4 and 16 users.</summary>
+    <category term="ac922" label="AC922"/>
+    <category term="v100" label="V100"/>
+    <category term="sm70" label="sm_70 Volta"/>
+    <category term="gemma4" label="Gemma 4"/>
+  </entry>
   <entry>
     <title>"Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts"</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-22-reasoning-levels-api.html"/>
