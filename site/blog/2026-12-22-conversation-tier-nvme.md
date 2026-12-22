@@ -1,14 +1,11 @@
 ---
 title: The conversation tier: long conversations come back from NVMe/SSD in about a second
-time: 2026-12-22T15:00Z
+time: 2026-12-22T12:34Z
 description: Legion now keeps conversations on local NVMe/SSD (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.
 prs: 548, 550, 552, 560, 575
 tags: dgx-spark, ac922, v100, sm70, sm120, kv
 general: true
-draft: true
 ---
-DRAFT.
-
 Legion has a new memory tier, and it's a big one: **your NVMe/SSD drive**.
 
 Long conversations used to be fragile. Once a conversation's KV cache left the GPU, or the server restarted, the
