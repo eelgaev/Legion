@@ -172,3 +172,31 @@ fn block_window_defaults_off_and_turns_on() {
     assert_eq!(parse(&["--spec-block-window=off"]), Some(false));
     assert_eq!(parse(&["--spec-block-window=maybe"]), None);
 }
+
+#[test]
+fn wide_climb_defaults_off_and_turns_on() {
+    let parse = |extra: &[&str]| {
+        let Command::Serve(args) = crate::cli::try_parse(
+            [
+                "legion",
+                "serve",
+                "--spec",
+                "dflash",
+                "--spec-draft",
+                "d.gguf",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .ok()?
+        .command
+        else {
+            unreachable!()
+        };
+        Some(args.engine.spec().unwrap().wide_climb)
+    };
+    assert_eq!(parse(&[]), Some(false));
+    assert_eq!(parse(&["--spec-wide-climb", "on"]), Some(true));
+    assert_eq!(parse(&["--spec-wide-climb=off"]), Some(false));
+    assert_eq!(parse(&["--spec-wide-climb=maybe"]), None);
+}

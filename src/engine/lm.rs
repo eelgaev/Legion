@@ -8405,9 +8405,9 @@ impl LmEngine {
             ((matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed).then(|| {
                 let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
                 if block && holds {
-                    crate::spec::depth::DepthModel::block_holding()
+                    crate::spec::depth::DepthModel::block_holding().wide_climb(cfg.spec.wide_climb)
                 } else if block {
-                    crate::spec::depth::DepthModel::block()
+                    crate::spec::depth::DepthModel::block().wide_climb(cfg.spec.wide_climb)
                 } else {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
                         .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)

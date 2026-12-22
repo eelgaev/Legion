@@ -1668,3 +1668,69 @@ fn block_chances_skip_drafts_after_an_accepted_stop() {
     }
     assert!(m.block_window(&stated) >= before);
 }
+
+/// One sequence under a block drafter whose verify step costs the same at every width and
+/// whose drafts are all accepted: the depth of each of `n` choices.
+fn full_chain_picks(m: &mut DepthModel, n: usize) -> Vec<usize> {
+    let mut seq = AdaptiveState::default();
+    (0..n)
+        .map(|_| {
+            let gains = vec![(0..=15).map(|k| seq.gain(k)).collect::<Vec<f32>>()];
+            let k = m.choose(&gains, 15);
+            seq.record_chain(k, k, k);
+            m.record_drafts(k, k, &[], k);
+            m.record_step(1 + k, 75.0);
+            k
+        })
+        .collect()
+}
+
+#[test]
+fn a_wide_climb_doubles_to_the_cap_on_full_chains() {
+    let first15 = |m: &mut DepthModel| full_chain_picks(m, 40).iter().position(|&k| k == 15);
+    // 2, 2 (its shape timed again), 5, 5, 11, 11, 15.
+    let wide = first15(&mut DepthModel::block().wide_climb(true));
+    assert_eq!(wide, Some(6));
+    // One depth per climb, each timed twice.
+    let step = first15(&mut DepthModel::block());
+    assert!(step.is_none_or(|i| i > 20), "{step:?}");
+}
+
+#[test]
+fn a_wide_climb_goes_straight_to_the_best_timed_depth() {
+    let at = |wide: bool| {
+        let mut m = DepthModel::block().wide_climb(wide);
+        for rows in 1..=16 {
+            steady(&mut m, rows, 75.0);
+        }
+        m.current = Some(3);
+        m.choices = 1;
+        m.choose(&geo(0.9, 15), 15)
+    };
+    assert_eq!(at(true), 15);
+    assert_eq!(at(false), 4);
+}
+
+#[test]
+fn a_wide_climb_widens_on_full_chains_and_drops_a_dear_width() {
+    // Only depth 3's shape timed, and gain estimates that see nothing past it (they lag the
+    // chains): the scores keep depth 3, the chains say every draft was accepted.
+    let flat: Vec<Vec<f32>> = vec![(0..=15).map(|k| (1 + k.min(3)) as f32).collect()];
+    let setup = |wide: bool| {
+        let mut m = DepthModel::block().wide_climb(wide);
+        steady(&mut m, 4, 75.0);
+        for _ in 0..5 {
+            m.record_drafts(3, 3, &[], 3);
+        }
+        m.current = Some(3);
+        m.choices = 1;
+        m
+    };
+    assert_eq!(setup(false).choose(&flat, 15), 3);
+    let mut m = setup(true);
+    assert_eq!(m.choose(&flat, 15), 7);
+    // Depth 7's verify step costs twice as much: back to 3 at once, and not widened again.
+    steady(&mut m, 8, 150.0);
+    assert_eq!(m.choose(&flat, 15), 3);
+    assert_eq!(m.choose(&flat, 15), 3);
+}

@@ -100,6 +100,18 @@ pub(super) struct AdaptiveSettings {
     #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_fast_climb: bool,
+    /// Block drafters (`--spec dflash` with a DFlash 2 drafter) without --spec-fixed: the
+    /// draft width follows the drafts' recent acceptance up to --spec-k (the whole block, 15 for
+    /// a block of 16) faster. A climb goes straight to the width the measured verify steps price
+    /// best instead of one step per choice, doubling past the widest shape timed so far, and
+    /// while half the drafts' chains fill the current width the next wider shape is tried at
+    /// once instead of at the next probe; a width whose verify step does not pay is dropped at
+    /// once, as before. After Betelgeuse's DFlash-2 adaptive widths
+    /// (github.com/Betelgeuse-AI/Betelgeuse, MIT). Default `off`. Greedy text moves as with any
+    /// depth change; --deterministic and --spec-fixed ignore it.
+    #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_wide_climb: bool,
     /// Block drafters that state a chance for each draft (DFlash 2: its selector's share of
     /// each pick) without --spec-fixed: while one sequence decodes, it drafts the whole block
     /// and its verify step takes the window (padded only to it) with the most expected tokens

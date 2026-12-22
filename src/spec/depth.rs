@@ -352,6 +352,10 @@ const FAST_CLIMB_FULL: f32 = 0.99;
 /// its chains under a cap that allows the further draft are not measured yet
 /// ([`DepthModel::choose`]).
 const EARLY_PROBE: usize = 4;
+/// With `--spec-wide-climb` ([`DepthModel::wide_climb`]): the share of a block drafter's chains
+/// accepted through all the current depth's drafts from which it widens while no wider shape
+/// has a timing yet.
+const WIDEN_FULL: f32 = 0.5;
 
 /// How often the head's chain was accepted through draft `j` (index `j`, 1 up), over the chains
 /// judged under a cap of at least `j`: the share of steps that a cap of `j` would have filled,
@@ -622,6 +626,9 @@ pub struct DepthModel {
     /// One sequence climbs after [`FAST_CLIMB_CHAINS`] chains under its cap when every one was
     /// accepted through all its drafts ([`Self::fast_climb`]).
     fast_climb: bool,
+    /// A block drafter's width climbs straight to the depth it prices best and doubles into
+    /// shapes not timed yet ([`Self::wide_climb`]).
+    wide_climb: bool,
     /// What one sequence's whole cycle, from one choice to the next, took more than its
     /// modelled step cost ([`Self::record_cycle`]).
     host: Mean,
@@ -665,6 +672,7 @@ impl DepthModel {
             host: Mean::default(),
             ticked: None,
             fast_climb: false,
+            wide_climb: false,
             chances: Chances::default(),
         }
     }
@@ -776,6 +784,22 @@ impl DepthModel {
     /// took some 30 of its ~35 steps to reach 8 (a GB10 with Qwen4-35B-A3B on a Basalt pack).
     pub fn fast_climb(mut self, on: bool) -> Self {
         self.fast_climb = on;
+        self
+    }
+
+    /// `--spec-wide-climb`, block drafters (DFlash 2): the width follows the drafts' recent
+    /// acceptance up to the cap faster, after Betelgeuse's DFlash-2 adaptive widths (up to 15
+    /// drafts a round, github.com/Betelgeuse-AI/Betelgeuse, MIT). A climb goes straight to the
+    /// depth the measured steps price best, as deep as shapes are timed (between timed shapes a
+    /// price is interpolated); past the deepest timed shape it doubles (`2 d + 1`). And while
+    /// at least [`WIDEN_FULL`] of the chains were accepted through all `d` drafts and no wider
+    /// shape has a timing, the width doubles at the next choice instead of waiting for a probe
+    /// ([`PROBE_EVERY`] choices) to time it. A widened shape is timed and priced like any other,
+    /// so one that does not pay is dropped at once. From depth 2, one sequence on a GB10 with
+    /// Muse Glimmer 1.5 NVFP4 (a verify step of 16 rows costs what 4 do) took 37 steps to reach
+    /// 15, about 2.8 s of a reply at a quarter of its depth.
+    pub fn wide_climb(mut self, on: bool) -> Self {
+        self.wide_climb = on;
         self
     }
 
@@ -1376,10 +1400,13 @@ impl DepthModel {
         } else {
             HYSTERESIS
         };
+        let wide = self.wide_climb && self.block;
         let best = if scores[top] <= scores[cur] * margin {
-            cur
+            if wide { self.widen(b, cur, k_max) } else { cur }
         } else if top > cur {
-            if self.climb_pays(gains, cur, false) {
+            if wide {
+                self.wide_target(b, cur, top)
+            } else if self.climb_pays(gains, cur, false) {
                 cur + 1
             } else {
                 cur
@@ -1449,6 +1476,38 @@ impl DepthModel {
             self.since_up + 1
         };
         k
+    }
+
+    /// [`Self::wide_climb`]'s climb from `cur` towards `top`, the depth the scores put first:
+    /// the deepest depth up to `top` whose shape is no wider than the widest timed one (its
+    /// price measured or interpolated), else a doubling past them (`2 cur + 1`, at most `top`).
+    fn wide_target(&self, b: usize, cur: usize, top: usize) -> usize {
+        let timed = self.widest_timed();
+        ((cur + 1)..=top)
+            .rev()
+            .find(|&k| b * (1 + k) <= timed)
+            .unwrap_or_else(|| top.min(2 * cur + 1))
+    }
+
+    /// [`Self::wide_climb`] at a choice that keeps depth `cur`: the doubled depth (at most
+    /// `k_max`) while no shape wider than `cur`'s has a timing and at least [`WIDEN_FULL`] of
+    /// the chains were accepted through all `cur` drafts, else `cur`. Once a wider shape is
+    /// timed, its price (and the prices interpolated below it) decide, so a widened shape that
+    /// did not pay is not tried again from here.
+    fn widen(&self, b: usize, cur: usize, k_max: usize) -> usize {
+        let full = if b > 1 { &self.full_batch } else { &self.full };
+        let filled = cur > 0 && full.share(cur).is_some_and(|s| s >= WIDEN_FULL);
+        if cur < k_max && filled && self.widest_timed() <= b * (1 + cur) {
+            k_max.min(2 * cur + 1)
+        } else {
+            cur
+        }
+    }
+
+    /// The widest verify shape (rows) with a steady timing in the active bucket (0: none).
+    fn widest_timed(&self) -> usize {
+        let steady = &self.buckets[self.active].steady;
+        (steady.iter().rposition(|m| m.n > 0)).unwrap_or(0)
     }
 
     /// A probe slot's depth where it would probe `probe`, below `best` ([`PROBE_BACKOFF`]):
