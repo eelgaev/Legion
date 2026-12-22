@@ -910,3 +910,32 @@ fn relu_clamp_node_matches_ggml_chain() {
     }
     assert!(a.iter().all(|&v| v <= c * c));
 }
+
+/// The CPU node splits its values over the workers, each borrowing only its own range: more
+/// workers than values (some with none) and uneven splits give every value once.
+#[test]
+fn relu_clamp_node_splits_over_cpu_workers() {
+    use crate::ggml::ComputeAllocator;
+    let c = 4.0f32;
+    for (n, threads) in [(5usize, 8usize), (37, 3), (1000, 7)] {
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 - n as f32 / 2.0) * 0.3).collect();
+        let mut cpu = Backend::cpu().expect("cpu backend");
+        cpu.set_threads(threads);
+        let ctx = Context::new(8, 8);
+        let xt = ctx.new_tensor(types::F32, &[n as i64]);
+        ctx.alloc_tensors(cpu.buffer_type()).unwrap();
+        xt.set_f32(&x);
+        let ours = act::relu_clamp_sqr(&ctx, xt, 1.0 / c, c);
+        let mut g = ctx.new_graph(8);
+        g.expand(ours);
+        ctx.alloc_graph(&g, ComputeAllocator::new(cpu.buffer_type()))
+            .unwrap();
+        cpu.compute(&g).unwrap();
+        let want: Vec<u32> = x
+            .iter()
+            .map(|&v| act::reference(v, 1.0 / c, c).to_bits())
+            .collect();
+        let got: Vec<u32> = ours.to_f32().iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, want, "{n} values on {threads} threads");
+    }
+}
