@@ -1,7 +1,7 @@
 ---
 title: The conversation tier: long conversations come back from NVMe in about a second
 time: 2026-12-22T15:00Z
-description: Legion can now keep a conversation's prompt KV and recurrent state on local NVMe (--conv-disk), so a conversation that left memory, or a restarted server, comes back with a read instead of a prefill. A 28.8K-token prompt: 7.5 s to 0.5 s on a DGX Spark, 4.7 s to 1.2 s on two V100s, with the same output bits. The tier was started by Steven.
+description: Legion now keeps conversations on local NVMe (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.
 prs: 548, 550, 552, 560, 575
 tags: dgx-spark, ac922, v100, sm70, sm120, kv
 general: true
@@ -9,38 +9,77 @@ draft: true
 ---
 DRAFT.
 
-The conversation tier was started by **Steven ([@ccckblaze](https://github.com/ccckblaze))**. He wrote
-the on-disk format, the background writer, the verified hydration, retention, key hygiene and the counters, in
-[#548](https://github.com/eelgaev/Legion/pull/548). Today his segmented-LRU eviction landed too
-([#575](https://github.com/eelgaev/Legion/pull/575)). Thanks, Steven! A few ideas come from oMLX's SSD cache: key
-hygiene, a bounded pending buffer, and a state checkpoint kept next to the KV blocks.
+Legion has a new memory tier, and it's a big one: **your NVMe drive**.
 
-## What it does
+Long conversations used to be fragile. Once a conversation's KV cache left the GPU, or the server restarted, the
+next message paid for the whole prompt again, and on older GPUs that's minutes for a long context. Now Legion keeps
+conversations on local disk and brings them back with a read. A 28.8K-token conversation that took 7.5 seconds to
+start answering now takes half a second, and the reply has exactly the same bits.
 
-A long conversation is expensive to bring back. Once its KV blocks leave the GPU and the RAM prefix cache, or
-the server restarts, the next turn has to run the whole prompt again. On two V100s a 262,144-token window
-takes minutes.
+## Thank you, Steven
 
-With `--conv-disk <DIR>`, Legion writes each conversation's prompt KV blocks to local NVMe in the background. For
-hybrid models with recurrent layers it also writes the recurrent state at the revive point. When the conversation
-comes back, Legion reads the blocks, checks their sha256, uploads them and continues from there. The response's
-`cached_tokens` counts what came back from disk. The tier survives restarts, has a size cap (`--conv-disk-gib`,
-100 GiB by default) and is off by default. Without the flag nothing changes and no directory is made.
+The conversation tier was started by **Steven ([@ccckblaze](https://github.com/ccckblaze))**. In
+[#548](https://github.com/eelgaev/Legion/pull/548) he built the whole foundation:
+- the on-disk format;
+- the background writer;
+- the verified, backgrounded revive;
+- retention and the size cap;
+- key hygiene;
+- the counters.
 
-Our part was making a revive give **exactly the cold run's bits**:
-- [#550](https://github.com/eelgaev/Legion/pull/550) fixed packed indexer keys that ran past a block, and
-  aligned the revive point to the prompt-step grid.
-- [#552](https://github.com/eelgaev/Legion/pull/552) made the long-prompt step on a two-GPU pipeline leave a
-  state to revive from.
-- [#560](https://github.com/eelgaev/Legion/pull/560) made it work with `--deterministic`.
+Today his segmented-LRU eviction landed too ([#575](https://github.com/eelgaev/Legion/pull/575)), with his commits
+and his name on them. Thanks, Steven, this one's yours.
 
-In every test below, the revived reply has the same text and the same top-5 log probabilities as the cold one.
+We added the exactness work on top. [#550](https://github.com/eelgaev/Legion/pull/550) and
+[#552](https://github.com/eelgaev/Legion/pull/552) make a revive give exactly the cold run's bits, on one GPU and on
+a two-GPU pipeline, and [#560](https://github.com/eelgaev/Legion/pull/560) makes it work under `--deterministic`. A
+few ideas come from oMLX's SSD cache: key hygiene, a bounded write buffer, and a state checkpoint kept next to the
+KV blocks.
 
-## Time to first token, cold vs revived
+## How it works
+
+- **Writing.** When a prompt finishes, Legion queues its KV blocks (64 tokens each, all layers) for a writer
+  thread, which saves them in the background while the conversation goes on. For hybrid models with recurrent
+  layers it also saves the recurrent state at the revive point.
+- **Addresses.** Every block is filed under the sha256 of the tokens from the start of the prompt through that
+  block. Conversations that share a prefix (the same system prompt, the same document) share those blocks on disk,
+  with no session ids needed.
+- **Reviving.** When a conversation comes back, Legion walks its chain on disk past whatever memory still holds,
+  reads the blocks, checks each one against its sha256, and uploads them to the GPU in runs. Other conversations
+  keep running meanwhile.
+- **Restarts.** The tier lives in a directory, so it survives a restart: a restarted server picks up the
+  conversations it had.
+- **Safety.** A missing or corrupt file never gives a wrong answer. The revive stops, the prompt is computed the
+  normal way, and the bad entry is rewritten. Entries from another model, quant or step plan are never revived.
+
+## How to use it
+
+Add one flag, pointing at a local NVMe directory:
+
+```
+legion serve --model <model> ... --conv-disk /nvme/legion-conv
+```
+
+That's it. Send a long prompt, restart the server (or let the conversation fall out of memory), and send the
+conversation again. The log shows `conv tier: hydrated blocks=<N> tokens=<M>`, and the response's `cached_tokens`
+counts what came back from disk. The knobs you're most likely to touch:
+
+| Flag | Default | What it does |
+|--|--|--|
+| `--conv-disk <DIR>` | off | turns the tier on, in this directory |
+| `--conv-disk-gib <G>` | 100 | size cap for the directory; least recently used conversations go first |
+| `--conv-disk-ttl-min <MIN>` | 0 (off) | also drop conversations not used for this many minutes |
+| `--conv-disk-hydrate-tasks <N>` | 4 | conversations reviving at once |
+| `--conv-state-cache-mib <M>` | 0 | keep recently verified states in RAM, so a repeat revive skips the disk |
+
+`/health` has a `conv_tier` object with its counters: what was revived, bytes read, and anything that went wrong.
+The full guide, with every flag, is [docs/conv-tier.md](https://github.com/eelgaev/Legion/blob/main/docs/conv-tier.md).
+
+## What you get
 
 ```chart
-title: DGX Spark: first token, cold prefill vs --conv-disk revive
-note: Seconds to the first token, lower is better. Greedy, thinking off. Revive = same prompt after a server restart. Same text and top-5 logprobs both ways.
+title: DGX Spark: time to first token, cold prefill vs --conv-disk revive
+note: Seconds to the first token. Greedy, thinking off. Revive = the same prompt after a server restart. Same text and top-5 logprobs both ways.
 series: cold | revived from NVMe
 28,811-token document | seconds | 7.54 | 0.52
 9,003-token prompt | seconds | 2.56 | 0.48
@@ -51,8 +90,8 @@ cli Legion: legion serve --model <model> \
 ```
 
 ```chart
-title: 2x V100 16GB: first token, cold prefill vs --conv-disk revive
-note: Seconds to the first token, lower is better. Two-stage pipeline. Revive = same prompt after a server restart. Same text and top-5 logprobs both ways.
+title: 2x V100 16GB: time to first token, cold prefill vs --conv-disk revive
+note: Seconds to the first token. Two-stage pipeline. Revive = the same prompt after a server restart. Same text and top-5 logprobs both ways.
 series: cold | revived from NVMe
 28.8K-token document | seconds | 4.67 | 1.19
 9K-token prompt | seconds | 2.15 | 0.99
@@ -65,17 +104,39 @@ cli Legion: legion serve --model <model> \
   --prefix-cache-states 0 --conv-disk <DIR>
 ```
 
-The Spark revives the 28.8K document 14.5x faster. On the V100s the gain is smaller, because what is left of a
-revive there (the read, the hash check and the copy into both GPUs) is a larger share of a cold prefill that's
-already quick at this size. The longer the prompt, the bigger the gain: a full 262K window costs minutes cold and
-seconds revived.
+That's 14.5x on the Spark at 28.8K, and the gain grows with the prompt: a full 262K-token window costs minutes to
+prefill on V100s and seconds to revive. On the V100s the read, the hash check and the copy into both GPUs are a
+bigger share of a prefill that is already short at these sizes, so the ratio is smaller there.
 
-## When it helps
+It shines for:
+- long contexts on GPUs that hold only a few of them at once;
+- restarts and upgrades, where conversations simply carry on;
+- retries, regenerations and evaluation reruns of long prompts after the RAM prefix cache has dropped them.
 
-- Long contexts on GPUs that hold only a few of them at once.
-- Server restarts: conversations pick up where they were.
-- Retries, regenerations and evaluation reruns of long prompts after the RAM prefix cache has dropped them.
+## What it costs
 
-It doesn't help short prompts. Models with sliding-window KV rings don't use it yet; the tier
-turns itself off for them with a log line. The user guide, with every flag, is
-[docs/conv-tier.md](https://github.com/eelgaev/Legion/blob/main/docs/conv-tier.md).
+- **Disk.** A conversation takes its prompt's KV blocks plus its recurrent states. On a four-V100 AC922 with a
+  q8_0 KV cache, a full 262,144-token window came to about 6.5 GiB with the default settings, so a 200 GiB cap
+  holds about 30 of them. The default cap is 100 GiB, and the least recently used conversations go first.
+- **Writes.** Saving runs in a background thread after the prompt finishes, so replies aren't held up. If the disk
+  falls behind, at most `--conv-disk-pending-gib` (64 GiB) waits in line. Past that, writes are skipped and
+  retried later instead of blocking anything.
+- **Host memory.** Each reviving conversation holds up to about 1.2 GiB of RAM while it waits for its upload, and
+  four can revive at once by default.
+- **CPU.** Eight threads read and hash-check blobs during a revive (`--conv-disk-verify-threads`).
+- **One extra step on a two-GPU pipeline.** There, a long prompt normally runs as one big step with nowhere to
+  resume from. With the tier on, that step is cut at a 512-token boundary so there's a state to revive from. That
+  costs +0.3 s on a cold 28.8K prompt, and +0.6 s at 9K and 6K. Without `--conv-disk` nothing changes.
+- **Under `--deterministic`** only exact repeats revive: a retry, a regenerate, a rerun, a resend after a restart.
+  A chat's next, longer turn is computed cold, so its bytes never depend on what the server saw before.
+
+Off by default, it costs nothing: without `--conv-disk` Legion runs exactly as before and creates no directory.
+
+## Not yet
+
+These turn the tier off with a log line:
+- models with sliding-window KV rings or per-sequence KV slots;
+- a tensor-parallel host KV tier;
+- models split across machines.
+
+Prompts with images aren't revived on hybrid models, and short prompts gain nothing, since they were already fast.
