@@ -1,5 +1,5 @@
 ---
-title: "Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts"
+title: Reasoning levels from the chat template: Legion's /v1/models and /props now list what each model accepts
 time: 2026-12-22T09:33Z
 description: Legion reads each model's reasoning levels from its own chat template, with the same probe as llama.cpp, and lists them Anthropic-style in /v1/models and llama.cpp-style in /props. Checked on 74 checkpoints across our machines: all match llama.cpp.
 prs: 571

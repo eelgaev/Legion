@@ -1,5 +1,5 @@
 ---
-title: "Gemma 4 31B QAT UD-Q4_K_XL on 2x V100: tensor parallelism now 19% faster for one user, by default"
+title: Gemma 4 31B QAT UD-Q4_K_XL on 2x V100: tensor parallelism now 19% faster for one user, by default
 time: 2026-12-22T11:36Z
 description: With --tp, Legion now keeps its step graphs ready instead of rebuilding them every token. On two 16 GB V100s Gemma 4 31B with MTP drafting runs chats 19% faster, by default. Same output with --deterministic; prefill unchanged. Legion now leads llama.cpp at 1, 4 and 16 users.
 prs: 572, 573, 578

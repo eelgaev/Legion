@@ -1,5 +1,5 @@
 ---
-title: "Smartness, December 2026: NemoChonk-Nano UD-Q4_K_XL, Qwen4-35B-A3B (UD-Q4_K_XL, NVFP4, Q5_K_M) and Muse Glimmer 1.5 UD-Q4_K_XL at their highest reasoning"
+title: Smartness, December 2026: NemoChonk-Nano UD-Q4_K_XL, Qwen4-35B-A3B (UD-Q4_K_XL, NVFP4, Q5_K_M) and Muse Glimmer 1.5 UD-Q4_K_XL at their highest reasoning
 time: 2026-12-22T12:00Z
 description: December 2026 smartness test on Legion. Six configurations of four local models, 70 questions in 8 categories plus 10 harder ones, two samples each. NemoChonk-Nano at reasoning high is the only one with every answer right; at max it thinks so long it runs out of tokens on the hardest questions.
 prs: 571
