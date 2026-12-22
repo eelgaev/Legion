@@ -51,7 +51,7 @@ jobs:
           fi
           echo "run=$run" | tee -a "$GITHUB_OUTPUT"
   ppc64le-cuda12-sm70:
-    name: power9 ppc64le CUDA12.4 ci
+    name: ppc64le (AC922-like) CUDA12.4 ci
     needs: changes
     # IBM's runner takes jobs from this repo only: forks and pull requests from forks are not on
     # IBM's approved list, so they skip it instead of waiting for a runner. Every compiler is pinned

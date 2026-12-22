@@ -33,7 +33,7 @@ jobs:
       - name: arch-guarded kernel bodies trap elsewhere
         run: python3 scripts/check_kernel_traps.py
   build:
-    name: aarch64 CUDA13.0 ci
+    name: aarch64 (GB10-like) CUDA13.0 ci
     # Self-hosted aarch64 box with the CUDA 13.0 toolkit and no GPU. Pull requests from forks
     # do not run here: a public repo must not run untrusted code on a self-hosted runner.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -134,7 +134,7 @@ jobs:
           cargo build --release --features cuda
           [ -z "${RUSTC_WRAPPER:-}" ] || "$RUSTC_WRAPPER" --show-stats
   x86-cuda12-sm70:
-    name: x86_64 CUDA12.4 ci
+    name: x86_64 (V100 PCIe-like) CUDA12.4 ci
     # An x86 box with V100s (sm_70) on PCIe: CUDA 13 dropped sm_70, so such a build needs CUDA
     # 12.x. GitHub's hosted x86_64 runner in the CUDA 12.4.1 devel image (no GPU): compiles and
     # links the CUDA build for sm_70 only, never runs it.
