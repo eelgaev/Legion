@@ -357,8 +357,8 @@ An RTX 50 (sm_120) is not a benchmarked target, but it builds (`CMAKE_CUDA_ARCHI
 [building.md](building.md)) and takes the GB10's compute-shaped kernel picks: compute capability 12.x is one
 SM, so those gates are `cc / 10 == 12`, and only memory-tuned choices key on the GB10 itself (#1200).
 
-V100 (sm_70) builds need CUDA 12.x (12.2 or newer): CUDA 13 dropped sm_70. CI builds an x86_64 CUDA 12.4
-sm_70 binary next to the aarch64 CUDA 13.0 one. On an x86 box with V100s on PCIe (no ATS, often no NUMA
+V100 (sm_70) builds need CUDA 12.x (12.2 or newer): CUDA 13 dropped sm_70. CI builds x86_64 and ppc64le CUDA 12.4
+sm_70 binaries next to the aarch64 CUDA 13.0 one. On an x86 box with V100s on PCIe (no ATS, often no NUMA
 node for the GPUs) the residency layer picks its fallbacks from what the driver reports and logs each once:
 experts in plain host memory are registered with the driver (`cuMemHostRegister`) when the GPUs cannot read
 pageable memory, pinned host memory uses `CU_MEM_LOCATION_TYPE_HOST` when a GPU has no NUMA node, and,

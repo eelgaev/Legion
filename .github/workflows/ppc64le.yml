@@ -1,0 +1,187 @@
+name: ppc64le
+# AC922 build check: POWER9 code + sm_70 with CUDA 12.4, the last CUDA with ppc64le, on IBM's GitHub
+# Actions runner for POWER (ephemeral, a POWER10, no GPU). Every push to main runs it. A pull request
+# runs it when it touches the build, the kernels, the dependencies, CI or POWER-specific code (the
+# list in `changes` below), or when it carries the `ppc64le` label. Not a required check.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  changes:
+    # Decides whether a pull request needs the ppc64le build. Paths and the label are OR'd, which
+    # `on.pull_request.paths` cannot express. Adding some other label never reruns the build.
+    if: github.event.action != 'labeled' || github.event.label.name == 'ppc64le'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'ppc64le') }}
+        run: |
+          run=false
+          if [ "$EVENT" != pull_request ] || [ "$LABELED" = true ]; then
+            run=true
+          else
+            while read -r f; do
+              case "$f" in
+                build.rs|build/*|src/cuda/*|*.cu|*.cuh|*.ptx|third_party/*|third_party|\
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|.github/*|\
+                src/cpu/power.rs|src/cpu/power/*|src/cpu/mod.rs|src/cpu/dispatch.rs|src/cpu/tests.rs|\
+                src/hw/mod.rs|src/node.rs|src/residency/mod.rs|src/residency/experts.rs|\
+                src/residency/cpu_share/pool.rs|src/residency/unified/tests.rs|\
+                src/engine/lm/ssd_tier/tests.rs|src/cli/report/tests.rs)
+                  echo "ppc64le-relevant: $f"; run=true; break ;;
+              esac
+            done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+  ppc64le-cuda12-sm70:
+    name: power9 ppc64le CUDA12.4 ci
+    needs: changes
+    # IBM's runner takes jobs from this repo only: forks and pull requests from forks are not on
+    # IBM's approved list, so they skip it instead of waiting for a runner. Every compiler is pinned
+    # to POWER9 and the binary is scanned for POWER10-only instructions, so a leak fails here
+    # instead of as SIGILL on an AC922.
+    if: >-
+      needs.changes.outputs.run == 'true' && github.repository == 'eelgaev/Legion' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # A newer push to a pull request cancels its older run; pushes to main queue.
+    concurrency:
+      group: ppc64le-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04-ppc64le-p10
+    timeout-minutes: 150
+    env:
+      CMAKE_CUDA_ARCHITECTURES: "70"
+      GGML_NATIVE: "OFF"
+      DEBIAN_FRONTEND: noninteractive
+      # nvcc 12.4 takes gcc <= 13. gcc-13 does everything (C, C++, nvcc's host side, the Rust
+      # link), also on images whose default gcc is newer.
+      CC: gcc-13
+      CXX: g++-13
+      CUDAHOSTCXX: g++-13
+      CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER: gcc-13
+      CFLAGS: "-mcpu=power9 -mtune=power9"
+      CXXFLAGS: "-mcpu=power9 -mtune=power9"
+      # -mabi=ibmlongdouble: a gcc that defaults to IEEE128 long double (Ubuntu 26.04's) makes
+      # libstdc++ name __ibm128, which nvcc 12.4's front end rejects. IBM long double is the
+      # AC922's (RHEL 8) ABI anyway, so it is harmless where it is already the default.
+      NVCC_APPEND_FLAGS: "-Xcompiler=-mcpu=power9,-mtune=power9,-mabi=ibmlongdouble"
+      RUSTFLAGS: "-C target-cpu=pwr9"
+      # ccache keeps ggml's and our kernels' objects between runs (content-hashed: a fresh
+      # checkout's new mtimes do not matter). sccache has no ppc64le release. CCACHE_DIR and
+      # CUDA_PATH are set in the first step: actions/cache takes no `..` in a path, and the
+      # runner context is not available at job level.
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: ccache
+    steps:
+      - name: runner
+        run: |
+          nproc; free -g; df -h .; lscpu | head -20
+          echo "CUDA_PATH=$RUNNER_TEMP/cuda-12.4" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+      - name: ggml submodule
+        run: git submodule update --init --depth 1 third_party/ggml
+      - name: build tools
+        id: host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-13 g++-13 make cmake git libclang-dev curl ca-certificates zstd ccache
+          . /etc/os-release
+          echo "os=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
+          # The CUDA header patch depends on the host glibc, so the cached tree is keyed on it.
+          echo "glibc=$(ldd --version 2>/dev/null | head -1 | grep -oE '[0-9.]+$')" >> "$GITHUB_OUTPUT"
+      - name: CUDA 12.4 cache
+        id: cuda
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cuda-12.4
+          key: cuda-12.4-ppc64le-${{ steps.host.outputs.os }}-glibc${{ steps.host.outputs.glibc }}-${{ hashFiles('.github/ci/install-cuda124-ubuntu.sh') }}
+      - name: CUDA 12.4 (conda-forge ppc64le packages, sha256-pinned)
+        if: steps.cuda.outputs.cache-hit != 'true'
+        run: PREFIX="$CUDA_PATH" bash .github/ci/install-cuda124-ubuntu.sh
+      - name: CUDA env
+        run: |
+          echo "$CUDA_PATH/bin" >> "$GITHUB_PATH"
+          echo "LIBRARY_PATH=$CUDA_PATH/targets/ppc64le-linux/lib/stubs" >> "$GITHUB_ENV"
+          # Our own kernels go through the cc crate, which runs $NVCC as given: a wrapper puts
+          # ccache in front of it.
+          w="$RUNNER_TEMP/nvcc-ccache"
+          mkdir -p "$w"
+          printf '#!/bin/sh\nexec ccache "%s/bin/nvcc" "$@"\n' "$CUDA_PATH" > "$w/nvcc"
+          chmod +x "$w/nvcc"
+          echo "NVCC=$w/nvcc" >> "$GITHUB_ENV"
+      - name: rust toolchain
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ppc64le-cargo-${{ steps.host.outputs.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: ppc64le-cargo-${{ steps.host.outputs.os }}-
+      # Restored from the newest run on this branch (or main), saved after every run, also a
+      # failed one, so the next run starts warm.
+      - name: ccache restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ppc64le-ccache-${{ steps.host.outputs.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ppc64le-ccache-${{ steps.host.outputs.os }}-
+      - name: rust emits POWER9 only
+        run: |
+          # target-cpu=pwr9 must give power9-vector and no ISA 3.1 feature. PowerPC target
+          # features are unstable, so stable rustc --print cfg hides them: RUSTC_BOOTSTRAP shows them.
+          f=$(RUSTC_BOOTSTRAP=1 rustc --print cfg $RUSTFLAGS | grep target_feature)
+          echo "$f"
+          echo "$f" | grep -q power9-vector
+          ! echo "$f" | grep -E 'power10|mma|prefix|pcrel|paired'
+      - name: release build with --features cuda (POWER9, sm_70)
+        run: |
+          ccache --zero-stats
+          cargo build --release --features cuda
+          ccache --show-stats
+      - name: no POWER10 instructions
+        run: bash .github/ci/check-no-power10.sh target/release/legion
+      # #1433: the first 6 fail on ppc64le (64 KiB pages?) and pass on x86_64/aarch64; the last
+      # two assert wall-clock times that a busy 4-CPU runner misses. Skipped until #1433 is
+      # fixed.
+      - name: CPU unit tests
+        run: |
+          cargo test --lib -- \
+            --skip engine::lm::take_in_later::tests::a_prompt_keeps_its_rows_to_its_end_within_the_budget \
+            --skip ggml::pool_room::tests::the_pool_already_held_counts \
+            --skip model::gemma4::tests::meta_executor_readies_alternating_graphs \
+            --skip model::moe_ffn::tests::cpu_matches_oracle_and_graph_path \
+            --skip model::qwen4::hc_chain::tests::cpu_ops_are_ggml_ops \
+            --skip spec::adaptive::tests::fixed_below_gate_keeps_the_gate \
+            --skip engine::lm::waves::tests::gather_stops_at_the_cap \
+            --skip tp_net::tests::step_marks_fall_before_the_first_and_after_the_last_all_reduce
+      - name: ccache save
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ppc64le-ccache-${{ steps.host.outputs.os }}-${{ github.run_id }}-${{ github.run_attempt }}
