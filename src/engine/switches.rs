@@ -9,6 +9,9 @@
 
 use crate::model::moe_ffn::PairOut;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Switches {
     /// Gated DeltaNet layers' output norm and gate as one op ([`crate::model::core::set_gated_norm`]).
@@ -567,7 +570,10 @@ pub struct Switches {
     pub commit_capture: Option<bool>,
     /// On a meta device, kept graphs initialized again only when their per-device tensors
     /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
-    /// off by default, `--meta-co-init`).
+    /// on for a meta device (`--tp` on one machine) when not given,
+    /// [`crate::ggml::co_init::apply_default`] at load, `--meta-co-init` / `--no-meta-co-init`).
+    /// [`Self::apply`] sets it when `Some`, like the other switches; `None` leaves the
+    /// process-wide state alone, so the default is the load's to pick.
     pub meta_co_init: Option<bool>,
     /// Gemma 4's greedy picks on a meta device as Legion's split argmax
     /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; on for Gemma 4 when not given,
@@ -718,7 +724,19 @@ fn apply_stage_graphs(on: bool) {
 }
 
 impl Switches {
+    /// `--meta-co-init` / `--no-meta-co-init` when given (#1361); `None` changes nothing, and
+    /// [`LmEngine::load`](super::lm::LmEngine::load) then turns it on on a meta device and
+    /// leaves it alone otherwise ([`crate::ggml::co_init::apply_default`], where an explicit
+    /// value still wins).
+    fn apply_meta_co_init(&self) {
+        if let Some(on) = self.meta_co_init {
+            crate::ggml::co_init::set_meta_co_init(on);
+        }
+    }
+
     /// Sets the process-wide state for what is `Some` (`qsa_scores_f16`: off for `None` too).
+    /// `meta_co_init` too: an explicit value turns it on or off here; with `None` the default
+    /// (on for a meta device) is set by [`LmEngine::load`](super::lm::LmEngine::load).
     pub fn apply(&self) {
         use crate::model::core::{self, expert_mv};
         use crate::model::qwen4::{self, qsa_attn};
@@ -794,7 +812,7 @@ impl Switches {
             self.cluster_select,
             crate::model::cluster_select::set_cluster_select,
         );
-        set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
+        self.apply_meta_co_init();
         set(
             self.meta_argmax,
             crate::model::gemma4::meta_ops::set_meta_argmax,

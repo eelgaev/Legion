@@ -749,6 +749,17 @@ fn q8_group_either_way() {
 }
 
 #[test]
+fn meta_co_init_either_way() {
+    // No flag: on for a meta device (co_init::apply_default at load).
+    assert_eq!(switches(&[]).meta_co_init, None);
+    assert_eq!(switches(&["--no-meta-co-init"]).meta_co_init, Some(false));
+    // Older launch scripts keep working.
+    assert_eq!(switches(&["--meta-co-init"]).meta_co_init, Some(true));
+    let argv = ["legion", "serve", "--meta-co-init", "--no-meta-co-init"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn meta_ops_either_way() {
     // No flag: Gemma 4's default (meta_ops::default_on).
     assert_eq!(switches(&[]).meta_argmax, None);
@@ -1063,6 +1074,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--commit-last-late",
         "--commit-capture",
         "--meta-co-init",
+        "--no-meta-co-init",
         "--meta-argmax",
         "--no-meta-argmax",
         "--meta-norm-add",

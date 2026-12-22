@@ -5774,6 +5774,13 @@ impl LmEngine {
         #[cfg(feature = "cuda")]
         check_gpu_code(&layout)?;
         let mode = layout.mode;
+        // `--meta-co-init` on a meta device unless told otherwise (#1361), before any kept
+        // graph is made (a graph registers itself only while it is on). A load without a meta
+        // device leaves it as it is: only `--no-meta-co-init` turns it off.
+        crate::ggml::co_init::apply_default(
+            cfg.switches.meta_co_init,
+            !layout.tp_devices.is_empty(),
+        );
         // Gemma 4's split argmax and norm ops on a meta device unless told otherwise (#1361):
         // set before the meta backend is made, which takes the external ops then.
         crate::model::gemma4::meta_ops::apply_defaults(

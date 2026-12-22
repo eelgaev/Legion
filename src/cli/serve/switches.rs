@@ -1533,9 +1533,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// weights, so by default each is initialized again every step, with the GPUs idle; with
     /// this they alternate without it once all are initialized together. Gemma 4's MTP passes
     /// then also run on a second meta backend, so neither graph is rebuilt per token (#1131).
-    /// The same graphs and memory, so the same output. Off by default.
-    #[arg(long, help_heading = HEADING)]
+    /// The same graphs and memory, so --deterministic output is the same; without --deterministic
+    /// the cheaper steps can change the adaptive draft depth, and so greedy text. On by default under
+    /// --tp on one machine (#1361; Gemma 4 31B on two V100s: chats +19%, prefill the same); this
+    /// flag is accepted for older launch scripts.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_co_init")]
     meta_co_init: bool,
+    /// Re-initializes a kept graph on a meta device whenever another graph ran over one of its
+    /// buffers (see --meta-co-init): the same output with --deterministic, slower MTP decode.
+    /// For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_co_init: bool,
     /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the greedy picks of
     /// the verify step and of the MTP draft passes as Legion's split argmax (each row over 32 to
     /// 64 blocks, then joined in order) instead of ggml's one block a row (#1131). The same
@@ -2202,7 +2210,11 @@ impl SwitchArgs {
             commit_beside_draft: self.no_commit_beside_draft.then_some(false),
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
-            meta_co_init: self.meta_co_init.then_some(true),
+            meta_co_init: if self.no_meta_co_init {
+                Some(false)
+            } else {
+                self.meta_co_init.then_some(true)
+            },
             meta_argmax: if self.no_meta_argmax {
                 Some(false)
             } else {
