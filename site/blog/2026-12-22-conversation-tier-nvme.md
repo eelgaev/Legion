@@ -1,7 +1,7 @@
 ---
-title: The conversation tier: long conversations come back from NVMe in about a second
+title: The conversation tier: long conversations come back from NVMe/SSD in about a second
 time: 2026-12-22T15:00Z
-description: Legion now keeps conversations on local NVMe (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.
+description: Legion now keeps conversations on local NVMe/SSD (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.
 prs: 548, 550, 552, 560, 575
 tags: dgx-spark, ac922, v100, sm70, sm120, kv
 general: true
@@ -9,7 +9,7 @@ draft: true
 ---
 DRAFT.
 
-Legion has a new memory tier, and it's a big one: **your NVMe drive**.
+Legion has a new memory tier, and it's a big one: **your NVMe/SSD drive**.
 
 Long conversations used to be fragile. Once a conversation's KV cache left the GPU, or the server restarted, the
 next message paid for the whole prompt again, and on older GPUs that's minutes for a long context. Now Legion keeps
@@ -54,10 +54,10 @@ KV blocks.
 
 ## How to use it
 
-Add one flag, pointing at a local NVMe directory:
+Add one flag, pointing at a local NVMe/SSD directory:
 
 ```
-legion serve --model <model> ... --conv-disk /nvme/legion-conv
+legion serve --model <model> ... --conv-disk /ssd/legion-conv
 ```
 
 That's it. Send a long prompt, restart the server (or let the conversation fall out of memory), and send the
@@ -80,10 +80,10 @@ The full guide, with every flag, is [docs/conv-tier.md](https://github.com/eelga
 ```chart
 title: DGX Spark: time to first token, cold prefill vs --conv-disk revive
 note: Seconds to the first token. Greedy, thinking off. Revive = the same prompt after a server restart. Same text and top-5 logprobs both ways.
-series: cold | revived from NVMe
+series: cold | revived from NVMe/SSD
 28,811-token document | seconds | 7.54 | 0.52
 9,003-token prompt | seconds | 2.56 | 0.48
-hardware: DGX Spark (GB10) 128GB, local NVMe
+hardware: DGX Spark (GB10) 128GB, local NVMe SSD
 cli Legion: legion serve --model <model> \
   --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
   --conv-disk <DIR>
@@ -92,11 +92,11 @@ cli Legion: legion serve --model <model> \
 ```chart
 title: 2x V100 16GB: time to first token, cold prefill vs --conv-disk revive
 note: Seconds to the first token. Two-stage pipeline. Revive = the same prompt after a server restart. Same text and top-5 logprobs both ways.
-series: cold | revived from NVMe
+series: cold | revived from NVMe/SSD
 28.8K-token document | seconds | 4.67 | 1.19
 9K-token prompt | seconds | 2.15 | 0.99
 6K-token prompt | seconds | 1.71 | 1.02
-hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9, local NVMe
+hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9, local NVMe SSD
 cli Legion: legion serve --model <model> \
   --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 262144 \
   --qsa-attn-chain --qsa-scores-tc --ple-ops --long-dataflow --long-dataflow-peer \
