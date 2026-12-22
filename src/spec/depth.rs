@@ -19,7 +19,15 @@
 //! Rows never measured are interpolated between measured neighbours, or held at the nearest
 //! measured value (optimistic above the largest: the policy goes there and measures it). Every
 //! [`PROBE_EVERY`]th choice tries a depth next to the best one, so neighbours get measured and
-//! drifting costs (a growing context) are followed. A new choice must beat the current one by
+//! drifting costs (a growing context) are followed. A probe changes the verify graph's shape
+//! twice (there and back), which on two V100s costs a 3-row step 35 ms against 27 for the 4-row
+//! steps around it (#1159): while the shallower neighbour is measured well below the best depth
+//! ([`PROBE_BACKOFF`]), the gap to the next probe down doubles, up to [`MAX_PROBE_GAP`] (the
+//! probe slots between go to the best depth), and a neighbour that comes close (or is not
+//! measured, as in a new context bucket) brings it back to [`PROBE_EVERY`]. Only one
+//! sequence backs off: a batch's probes and probes up never do (with a batch's probes down
+//! backed off too, 16 users' second round ran at 1.9 tokens a step against 2.3 on an AC922).
+//! A new choice must beat the current one by
 //! [`HYSTERESIS`] (a block drafter's climb by [`BLOCK_CLIMB`]), so noise does not flip depths (and the verify graph's shape) every step, and
 //! the depth climbs one step per choice (it drops at once): a brief run of accepted drafts does
 //! not buy a deep, expensive step.
@@ -75,6 +83,11 @@ use std::time::Instant;
 const EWMA: f64 = 0.2;
 /// Every this many choices, a neighbouring depth instead of the best one.
 pub const PROBE_EVERY: usize = 16;
+/// A shallower neighbour probed and predicted below this share of the best depth's throughput
+/// doubles the gap to one sequence's next probe down.
+pub const PROBE_BACKOFF: f64 = 0.9;
+/// Most choices between two probes down.
+pub const MAX_PROBE_GAP: usize = 256;
 /// Factor by which a depth's predicted throughput must beat the current depth's to replace it.
 pub const HYSTERESIS: f64 = 1.02;
 /// [`HYSTERESIS`] for a block drafter's climb: its switch cost is charged on its own
@@ -559,6 +572,10 @@ pub struct DepthModel {
     last_rows: Option<usize>,
     switched: bool,
     choices: usize,
+    /// Choices between probes down, and the choice the next one may run at (see
+    /// [`PROBE_BACKOFF`]).
+    down_gap: usize,
+    next_down: usize,
     calibration: Calibration,
     /// [`Calibration`] of the head's first drafts alone ([`Self::first_floor`]).
     first: Calibration,
@@ -626,6 +643,8 @@ impl DepthModel {
             last_rows: None,
             switched: false,
             choices: 0,
+            down_gap: PROBE_EVERY,
+            next_down: 0,
             calibration: Calibration::default(),
             first: Calibration::default(),
             length: DraftLength::default(),
@@ -778,6 +797,10 @@ impl DepthModel {
             self.own = [0.0; MAX_GAIN_DEPTH + 1];
             self.own_hits = [0.0; MAX_GAIN_DEPTH + 1];
             self.own_reach = [0.0; MAX_GAIN_DEPTH + 1];
+            // The last sequence's back-off from its probes down ([`PROBE_BACKOFF`]) is not
+            // this one's.
+            self.down_gap = PROBE_EVERY;
+            self.next_down = 0;
         }
     }
 
@@ -1342,8 +1365,9 @@ impl DepthModel {
             };
             cost.map_or(0.0, |ms| tokens / (ms + charge))
         };
+        let scores: Vec<f64> = (0..=k_max).map(score).collect();
         let top = (0..=k_max)
-            .max_by(|&x, &y| score(x).total_cmp(&score(y)))
+            .max_by(|&x, &y| scores[x].total_cmp(&scores[y]))
             .unwrap_or(cur);
         // Down at once, up one step at a time: a short run of accepted drafts lifts the
         // acceptance estimate for a step or two, and a deep step it does not hold up costs.
@@ -1352,7 +1376,7 @@ impl DepthModel {
         } else {
             HYSTERESIS
         };
-        let best = if score(top) <= score(cur) * margin {
+        let best = if scores[top] <= scores[cur] * margin {
             cur
         } else if top > cur {
             if self.climb_pays(gains, cur, false) {
@@ -1382,7 +1406,7 @@ impl DepthModel {
             // one user stayed at depth 2, its 4-row shape priced at 51.6 ms where it runs 23.7
             // against 21.8 at 3 rows, #1371).
             let up = (self.choices / PROBE_EVERY) % 2 == 1;
-            match (up, best) {
+            let probe = match (up, best) {
                 (true, d)
                     if d < k_max
                         && (b > 1 || self.settled(2 + d))
@@ -1393,6 +1417,11 @@ impl DepthModel {
                 (true, d) if d < k_max => d + 1,
                 (_, d) if d > 0 => d - 1,
                 (_, d) => d + 1,
+            };
+            if probe < best && b == 1 {
+                self.probe_down(b, best, probe, &scores)
+            } else {
+                probe
             }
         } else {
             best
@@ -1420,6 +1449,26 @@ impl DepthModel {
             self.since_up + 1
         };
         k
+    }
+
+    /// A probe slot's depth where it would probe `probe`, below `best` ([`PROBE_BACKOFF`]):
+    /// `best` until the next probe down is due, then `probe`, with the gap to the one after it
+    /// doubled while `probe`'s shape is measured and `scores` puts it far below `best`. The
+    /// condition is checked at every probe slot: a neighbour that comes close or is not measured
+    /// (another context bucket, another best depth) is probed at once, back on [`PROBE_EVERY`].
+    fn probe_down(&mut self, b: usize, best: usize, probe: usize, scores: &[f64]) -> usize {
+        let n = self.choices;
+        let far = self.settled(b * (1 + probe)) && scores[probe] < scores[best] * PROBE_BACKOFF;
+        if far && n < self.next_down {
+            return best;
+        }
+        self.down_gap = if far {
+            (self.down_gap * 2).min(MAX_PROBE_GAP)
+        } else {
+            PROBE_EVERY
+        };
+        self.next_down = n + self.down_gap;
+        probe
     }
 
     /// Whether a MTP head's batch of several sequences at depth `best` probes `best + 1` now,

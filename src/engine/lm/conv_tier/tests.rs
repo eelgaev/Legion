@@ -275,6 +275,7 @@ fn scan_drops_missing_and_counts_foreign() {
                 bytes: 8,
                 sig: sig.clone(),
                 last_used_ms: 0,
+                hits: 0,
             },
             BlockEntry {
                 chain: "ff0001".into(),
@@ -284,6 +285,7 @@ fn scan_drops_missing_and_counts_foreign() {
                 bytes: 8,
                 sig: sig.clone(),
                 last_used_ms: 0,
+                hits: 0,
             },
             BlockEntry {
                 chain: "cd0002".into(),
@@ -296,6 +298,7 @@ fn scan_drops_missing_and_counts_foreign() {
                     ..sig.clone()
                 },
                 last_used_ms: 0,
+                hits: 0,
             },
         ],
         states: Vec::new(),
@@ -355,6 +358,7 @@ fn a_foreign_entry_rides_through_flush_and_counts_to_the_cap() {
         bytes: 8,
         sig: live.clone(),
         last_used_ms: 40,
+        hits: 0,
     };
     let theirs = BlockEntry {
         chain: "ab0002".into(),
@@ -364,6 +368,7 @@ fn a_foreign_entry_rides_through_flush_and_counts_to_the_cap() {
         bytes: 8,
         sig: other.clone(),
         last_used_ms: 10,
+        hits: 0,
     };
     fs::write(blob_path(&dir, "ab0001"), [1u8; 8]).unwrap();
     fs::write(blob_path(&dir, "ab0002"), [2u8; 8]).unwrap();
@@ -488,6 +493,7 @@ fn scan_drops_a_blob_the_pool_cannot_place() {
         bytes,
         sig: sig.clone(),
         last_used_ms: 0,
+        hits: 0,
     };
     let m = Manifest {
         format: FORMAT,
@@ -502,6 +508,7 @@ fn scan_drops_a_blob_the_pool_cannot_place() {
                 ..sig.clone()
             },
             last_used_ms: 0,
+            hits: 0,
         }],
     };
     fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
@@ -566,6 +573,7 @@ fn the_cap_ledger_seeds_with_both_sides() {
         bytes: 8,
         sig: sig.clone(),
         last_used_ms: 0,
+        hits: 0,
     };
     let state = StateEntry {
         chain: "ab0001".into(),
@@ -574,6 +582,7 @@ fn the_cap_ledger_seeds_with_both_sides() {
         bytes: 4096,
         sig: sig.clone(),
         last_used_ms: 0,
+        hits: 0,
     };
     // `start` re-reads the state sidecars from the manifest shards, not from the fly, so the
     // row has to be attested for the seed to see it: a state file no shard names is litter,
@@ -662,6 +671,7 @@ fn scan_migrates_v3_and_gates_by_pack() {
                 bytes: 8,
                 sig: legacy.clone(),
                 last_used_ms: 1,
+                hits: 0,
             },
             BlockEntry {
                 chain: "ab5678".into(),
@@ -671,6 +681,7 @@ fn scan_migrates_v3_and_gates_by_pack() {
                 bytes: 8,
                 sig: other.clone(),
                 last_used_ms: 1,
+                hits: 0,
             },
         ],
         states: Vec::new(),
@@ -945,6 +956,7 @@ fn plan_tag_retires_the_one_step_blocks() {
             bytes: 8,
             sig: old.clone(),
             last_used_ms: 0,
+            hits: 0,
         }],
         states: Vec::new(),
     };
@@ -1117,6 +1129,7 @@ fn a_foreign_file_is_replaced_not_adopted() {
             bytes: 8,
             sig: old.clone(),
             last_used_ms: 10,
+            hits: 0,
         }],
         states: vec![StateEntry {
             chain: "ab0002".into(),
@@ -1125,6 +1138,7 @@ fn a_foreign_file_is_replaced_not_adopted() {
             bytes: 16,
             sig: old,
             last_used_ms: 10,
+            hits: 0,
         }],
     };
     let dir = tier_dir(&m);
@@ -1226,6 +1240,7 @@ fn a_touch_survives_a_restart() {
             bytes: 8,
             sig: live.clone(),
             last_used_ms: 40,
+            hits: 0,
         }],
         states: vec![StateEntry {
             chain: "ab0001".into(),
@@ -1234,6 +1249,7 @@ fn a_touch_survives_a_restart() {
             bytes: 16,
             sig: live.clone(),
             last_used_ms: 40,
+            hits: 0,
         }],
     };
     let dir = tier_dir(&m);
@@ -1255,5 +1271,502 @@ fn a_touch_survives_a_restart() {
     assert!(kept.states[0].last_used_ms > 40, "and the state's");
     let (blocks, _, _) = scan(&tier_cfg(&dir), Some(&live));
     assert!(blocks["ab0001"].last_used_ms > 40);
+    // The sighting rides the manifest too: protection survives the restart it was earned for.
+    assert_eq!(kept.blocks[0].hits, 1);
+    assert_eq!(kept.states[0].hits, 1);
+    let (b2, f2, _) = scan(&tier_cfg(&dir), Some(&live));
+    assert_eq!(
+        b2["ab0001"].hits, 1,
+        "the sighting came back on the next boot's scan"
+    );
+    let tier2 = ConvTier::start(tier_cfg(&dir), b2, f2, live.clone()).unwrap();
+    tier2.touch(&["ab0001".to_string()]);
+    tier2.close();
+    drop(tier2);
+    let kept2: Manifest =
+        serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+    assert_eq!(kept2.blocks[0].hits, 2, "sightings accumulate across boots");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The production shape (§63.1): a second revive sighting protects an entry. A cold storm
+/// lands megabytes of blocks a scan reads once - under a clock-only wall their fresh write
+/// times bury the resident set, which by then holds the oldest clocks, and the working set is
+/// what dies first. Under the segment ranking the one-pass entries are what churns out.
+#[test]
+fn a_second_sighting_shields_the_working_set_from_a_cold_scan() {
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let mib = 1u64 << 20;
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let block = |chain: &str, hits: u32, bytes: u64, clock: u64| BlockEntry {
+        chain: chain.into(),
+        key: "k".into(),
+        prev: None,
+        tokens: vec![1; 64],
+        bytes,
+        sig: sig.clone(),
+        last_used_ms: clock,
+        hits,
+    };
+    fs::write(blob_path(&dir, "abold"), vec![7u8; 900 * 1024]).unwrap();
+    fs::write(blob_path(&dir, "abnew"), vec![7u8; 300 * 1024]).unwrap();
+    let mut scanned = HashMap::new();
+    for e in [
+        block("abold", 2, 900 * 1024, 10), // two sightings: protected, older clock
+        block("abnew", 0, 300 * 1024, 20), // a single write: probationary, fresher clock
+    ] {
+        scanned.insert(e.chain.clone(), e);
+    }
+    let m = Manifest {
+        format: FORMAT,
+        blocks: scanned.values().cloned().collect(),
+        states: vec![],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 1.0 * mib as f64 / (1u64 << 30) as f64,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free directory");
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    let b = tier.inner.blocks.lock().unwrap();
+    assert!(
+        b.contains_key("abold"),
+        "the working set outlives the scan's bytes under a clock-only wall"
+    );
+    assert!(
+        !b.contains_key("abnew"),
+        "the one-pass entry churns out first"
+    );
+    drop(b);
+    tier.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The other production shape (§63.1): a cap full of state sidecars, and a chain that dies
+/// whole. Sidecars go first once they hold >= STATE_PARTITION of the cap - a revive walks
+/// blocks, never sidecars, and the 07-30 tier was 512.0 GiB of sidecars with 41 blocks under
+/// it - and a retired block cascades its descendants: the walk stops at its first miss, so a
+/// block behind a dead ancestor is quota named by nobody.
+#[test]
+fn trim_partitions_states_and_cascades_orphans() {
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let mib = 1u64 << 20;
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let block = |chain: &str, prev: Option<String>, clock: u64, bytes: u64| BlockEntry {
+        chain: chain.into(),
+        key: "k".into(),
+        prev,
+        tokens: vec![1; 64],
+        bytes,
+        sig: sig.clone(),
+        last_used_ms: clock,
+        hits: 0,
+    };
+    let state = |chain: &str, bytes: u64, clock: u64| StateEntry {
+        chain: chain.into(),
+        key: "s".into(),
+        tokens: 64,
+        bytes,
+        sig: sig.clone(),
+        last_used_ms: clock,
+        hits: 0,
+    };
+    // Pass one: a 1.5 MiB cap held 2.0 MiB - a fresh 1.2 MiB sidecar (80% of the cap) plus a
+    // two-block chain (400 KiB each) with the oldest clocks. Clock order alone would bury the
+    // chain; the partition gauge kills the sidecar pile and the blocks the walk needs live.
+    for (c, n) in [("ab0001", 400 * 1024), ("ab0002", 400 * 1024)] {
+        fs::write(blob_path(&dir, c), vec![7u8; n]).unwrap();
+    }
+    fs::write(state_path(&dir, "ab0003"), vec![9u8; 1200 * 1024]).unwrap();
+    let mut scanned = HashMap::new();
+    for e in [
+        block("ab0001", None, 10, 400 * 1024),
+        block("ab0002", Some("ab0001".into()), 20, 400 * 1024),
+    ] {
+        scanned.insert(e.chain.clone(), e);
+    }
+    let m = Manifest {
+        format: FORMAT,
+        blocks: scanned.values().cloned().collect(),
+        states: vec![state("ab0003", 1200 * 1024, 30)],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 1.5 * mib as f64 / (1u64 << 30) as f64,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    let tier = ConvTier::start(
+        cfg.clone(),
+        scanned.clone(),
+        Foreign::default(),
+        sig.clone(),
+    )
+    .expect("free dir");
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    assert!(
+        !tier.inner.states.lock().unwrap().contains_key("ab0003"),
+        "the sidecar pile is what the cap was full of"
+    );
+    let b = tier.inner.blocks.lock().unwrap();
+    assert!(
+        b.contains_key("ab0001") && b.contains_key("ab0002"),
+        "the blocks the next walk needs outlive the sidecars behind the partition gauge"
+    );
+    drop(b);
+    tier.close();
+    drop(tier);
+    // Pass two: the same files with the sidecar under the gauge (300 KiB of a 1 MiB cap) and
+    // the cap below the chain: the clock-oldest probationary block dies, its tail cascades
+    // with it, and the sidecar - which no chain walk needs - is what is left.
+    fs::write(blob_path(&dir, "ab0001"), vec![7u8; 512 * 1024]).unwrap();
+    fs::write(blob_path(&dir, "ab0002"), vec![7u8; 512 * 1024]).unwrap();
+    fs::write(state_path(&dir, "ab0003"), vec![9u8; 300 * 1024]).unwrap();
+    let mut scanned2 = HashMap::new();
+    for e in [
+        block("ab0001", None, 10, 512 * 1024),
+        block("ab0002", Some("ab0001".into()), 20, 512 * 1024),
+    ] {
+        scanned2.insert(e.chain.clone(), e);
+    }
+    let m = Manifest {
+        format: FORMAT,
+        blocks: scanned2.values().cloned().collect(),
+        states: vec![state("ab0003", 300 * 1024, 5)],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg2 = ConvDiskCfg {
+        gib: 1.0 * mib as f64 / (1u64 << 30) as f64,
+        ..cfg.clone()
+    };
+    let tier = ConvTier::start(cfg2, scanned2, Foreign::default(), sig).expect("free dir");
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    let b = tier.inner.blocks.lock().unwrap();
+    assert!(
+        !b.contains_key("ab0001"),
+        "the oldest probationary block dies under the cap"
+    );
+    assert!(
+        !b.contains_key("ab0002"),
+        "a chain cut retires its orphans with it"
+    );
+    drop(b);
+    assert_eq!(*tier.inner.bytes.lock().unwrap(), 300 * 1024);
+    assert!(
+        tier.inner.states.lock().unwrap().contains_key("ab0003"),
+        "300 KiB of sidecars does not trip the partition gauge, and fits once the chain dies"
+    );
+    tier.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+/// Review follow-up (capacity victim): a dead block's cascade must settle its bytes
+/// before the loop picks the next victim, or unrelated sessions die for the debt the
+/// cascade would pay.
+#[test]
+fn trim_drains_the_cascade_before_the_next_victim() {
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let block = |chain: &str, prev: Option<String>, clock: u64, hits: u32, bytes: u64| BlockEntry {
+        chain: chain.into(),
+        key: "k".into(),
+        prev,
+        tokens: vec![1; 64],
+        bytes,
+        sig: sig.clone(),
+        last_used_ms: clock,
+        hits,
+    };
+    // A (oldest probationary) owns the child B; C and D are unrelated roots. The cap
+    // leaves room for two of the three chains, and only the cascade's bytes make the
+    // debt payable by A+B alone: deferring it past the cap check evicts C for nothing.
+    let mut scanned = HashMap::new();
+    for e in [
+        block("ab000a", None, 10, 0, 400 * 1024),
+        block("ab000b", Some("ab000a".into()), 20, 3, 400 * 1024),
+        block("ab000c", None, 30, 0, 400 * 1024),
+        block("ab000d", None, 40, 0, 400 * 1024),
+    ] {
+        fs::write(blob_path(&dir, &e.chain), vec![7u8; e.bytes as usize]).unwrap();
+        scanned.insert(e.chain.clone(), e);
+    }
+    let m = Manifest {
+        format: FORMAT,
+        blocks: scanned.values().cloned().collect(),
+        states: vec![],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 1000.0 * 1024.0 / (1u64 << 30) as f64,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free dir");
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    let b = tier.inner.blocks.lock().unwrap();
+    assert!(!b.contains_key("ab000a") && !b.contains_key("ab000b"), "A and its chain die");
+    assert!(
+        b.contains_key("ab000c") && b.contains_key("ab000d"),
+        "the cascade pays the debt: unrelated roots survive"
+    );
+    drop(b);
+    assert_eq!(*tier.inner.bytes.lock().unwrap(), 800 * 1024);
+    tier.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Review follow-up (stranded chains): a repair that retired an intermediate block
+/// leaves its descendants named under a parent no index row holds. No victim's cascade
+/// reaches them, so the sweep must: a block whose prev names nothing live, nothing
+/// foreign, and nothing pending is quota nobody can ever read again.
+#[test]
+fn trim_sweeps_chains_stranded_by_a_midchain_repair() {
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let block = |chain: &str, prev: Option<String>, clock: u64, bytes: u64| BlockEntry {
+        chain: chain.into(),
+        key: "k".into(),
+        prev,
+        tokens: vec![1; 64],
+        bytes,
+        sig: sig.clone(),
+        last_used_ms: clock,
+        hits: 0,
+    };
+    // A exists at scan time; the read repair retires it before this trim pass. B names
+    // A as its parent, C names B: B is stranded, C is unreachable behind B. The cap
+    // sweep alone could cover, so E is only at risk if the stranded reclaim is forgotten.
+    let mut scanned = HashMap::new();
+    for e in [
+        block("ab000e", None, 10, 400 * 1024),
+        block("ab000b", Some("ab000a".into()), 20, 400 * 1024),
+        block("ab000c", Some("ab000b".into()), 30, 400 * 1024),
+    ] {
+        fs::write(blob_path(&dir, &e.chain), vec![7u8; e.bytes as usize]).unwrap();
+        scanned.insert(e.chain.clone(), e);
+    }
+    fs::write(blob_path(&dir, "ab000a"), vec![7u8; 400 * 1024]).unwrap();
+    scanned.insert("ab000a".into(), block("ab000a", None, 5, 400 * 1024));
+    let m = Manifest {
+        format: FORMAT,
+        blocks: scanned.values().cloned().collect(),
+        states: vec![],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 1000.0 * 1024.0 / (1u64 << 30) as f64,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free dir");
+    tier.repair_block("ab000a");
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    let b = tier.inner.blocks.lock().unwrap();
+    assert!(
+        !b.contains_key("ab000b") && !b.contains_key("ab000c"),
+        "a chain stranded by a mid-chain repair is reclaimed whole, child cascades with it"
+    );
+    assert!(
+        b.contains_key("ab000e"),
+        "the stranded sweep runs before capacity selection: B+C settle the cap debt, so no
+         live session has to die for bytes nobody can read again"
+    );
+    drop(b);
+    assert_eq!(*tier.inner.bytes.lock().unwrap(), 400 * 1024);
+    tier.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cascade_terminates_on_a_cyclic_prev_manifest() {
+    // A hand-edited or corrupt shard can name prev pointers in a cycle. The sweep must visit
+    // each chain at most once instead of requeueing forever: the test passing at all is the
+    // assertion (an unbounded walk would hang the suite until timeout).
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let block = |chain: &str, prev: &str, clock: u64, bytes: u64| BlockEntry {
+        chain: chain.into(),
+        key: "k".into(),
+        prev: Some(prev.into()),
+        tokens: vec![1; 64],
+        bytes,
+        sig: sig.clone(),
+        last_used_ms: clock,
+        hits: 0,
+    };
+    // X -> Y -> Z -> X: a root-less cycle plus one real victim to trigger the cascade.
+    let mut scanned = HashMap::new();
+    for e in [
+        block("ab000x", "ab000z", 10, 400 * 1024),
+        block("ab000y", "ab000x", 20, 400 * 1024),
+        block("ab000z", "ab000y", 30, 400 * 1024),
+    ] {
+        fs::write(blob_path(&dir, &e.chain), vec![7u8; e.bytes as usize]).unwrap();
+        scanned.insert(e.chain.clone(), e);
+    }
+    let m = Manifest {
+        format: FORMAT,
+        blocks: scanned.values().cloned().collect(),
+        states: vec![],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 1000.0 * 1024.0 / (1u64 << 30) as f64,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    // 1.2 MiB held against a 1000 KiB cap: the sweep must take at least one victim, walk the
+    // cycle, and return. If `cascade` had no visited set this call would spin forever.
+    let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free dir");
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    tier.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stranded_sweep_spares_children_of_an_in_flight_dump() {
+    // A parent claimed for a dump has no index entry yet - `queue_blocks` claims the chain
+    // before the writer makes it real - so the sweep must read that as in flight, not as a
+    // stranded chain. The shard under test names only B: A is exactly the claimed-but-not-yet-
+    // indexed case. With TTL age fresh and the cap untripped, the sweep is the only thing
+    // trim() can do, so a lost `pending` check shows up as B disappearing.
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let now = now_ms();
+    let b = BlockEntry {
+        chain: "ab000b".into(),
+        key: "k".into(),
+        prev: Some("ab000a".into()),
+        tokens: vec![1; 64],
+        bytes: 400 * 1024,
+        sig: sig.clone(),
+        last_used_ms: now,
+        hits: 0,
+    };
+    fs::write(blob_path(&dir, &b.chain), vec![7u8; b.bytes as usize]).unwrap();
+    let mut scanned = HashMap::new();
+    scanned.insert(b.chain.clone(), b);
+    let m = Manifest {
+        format: FORMAT,
+        blocks: vec![scanned["ab000b"].clone()],
+        states: vec![],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 64.0,
+        ttl_min: 1,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free dir");
+    // Start clears pending/ (interrupted writes from a previous boot), so stage the in-flight
+    // dump after the tier owns the directory: A's file exists, A is not indexed.
+    fs::write(dir.join("pending").join("ab000a.bin"), vec![7u8; 8]).unwrap();
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    let bs = tier.inner.blocks.lock().unwrap();
+    assert!(
+        bs.contains_key("ab000b"),
+        "B's parent is an in-flight dump, not a loss: the writer's own pass indexes A and B \
+         revives normally afterwards"
+    );
+    drop(bs);
+    tier.close();
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1947,6 +1947,20 @@ impl Model {
                 None => crate::tp_net::seq_par::all_gather(ctx, c, h, n_all),
             }
         };
+        // The decode weight read-ahead (#1427, after NInfer-all's): each layer forks a read of
+        // its remaining dense weights and the next layer's first ones into L2 right after its
+        // attention mixer, and the next layer joins it after its attention, by when the next
+        // layer's own read has made it stop. Writes nothing, so no output changes.
+        // The stage's GPU decides: the device holding its first layer's weights.
+        let ra_dev = self
+            .w(&format!("blk.{first}.hc_attn_up.weight"))?
+            .cuda_device();
+        let ra_on = !tap.on
+            && sp.is_none()
+            && !pass.prompt_only()
+            && crate::model::core::read_ahead::on(n, ra_dev);
+        let layers_end = layers.end;
+        let mut ra_prev: Option<Tensor<'a>> = None;
         for il in layers {
             let want = sp.is_some() && il + 1 < hp.n_layer && ple_layer.is_none_or(|p| p < il);
             if split && !want {
@@ -1987,6 +2001,16 @@ impl Model {
             let pre = format!("blk.{il}.hc_attn");
             let (r, h, mut inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
             res = r;
+            let mut ra = None;
+            if ra_on {
+                let next = (il + 1 < layers_end).then_some(il + 1);
+                let ws = self.read_ahead_weights(il, next);
+                ra = ra_dev
+                    .and_then(|dev| crate::model::core::read_ahead::fork(ctx, h, &ws, dev, il));
+                if let Some(node) = ra {
+                    pass.graph.borrow_mut().expand(node);
+                }
+            }
             let h = if !split {
                 h
             } else if hp.is_recurrent(il) {
@@ -2004,6 +2028,10 @@ impl Model {
             } else {
                 self.attention(pass, il, h)?
             };
+            if let Some(prev) = ra_prev.take() {
+                let j = crate::model::core::read_ahead::join(ctx, attn, prev);
+                pass.graph.borrow_mut().expand(j);
+            }
             if il + 1 == hp.n_layer
                 && !capture
                 && !final_tap
@@ -2037,6 +2065,14 @@ impl Model {
                 }
             };
             let ffn = self.tp_sum_split(ctx, ffn, sp.filter(|_| split));
+            match ra {
+                // The stage's last layer joins its own read.
+                Some(node) if il + 1 == layers_end => {
+                    let j = crate::model::core::read_ahead::join(ctx, ffn, node);
+                    pass.graph.borrow_mut().expand(j);
+                }
+                _ => ra_prev = ra,
+            }
             tap.tap("ffn_out", il, ffn);
             pending = Some((ffn, inject));
             if tap.on {
@@ -2082,6 +2118,82 @@ impl Model {
             all,
             tapped,
         ))
+    }
+
+    /// The weights a decode step's read-ahead at layer `il` reads, in the order its kernels come
+    /// to them (#1427, after NInfer-all's `read_ahead_spans`): the layer's remaining ones
+    /// ([`Self::read_ahead_rest`]), then layer `next`'s first ones ([`Self::read_ahead_first`]).
+    fn read_ahead_weights(&self, il: usize, next: Option<usize>) -> Vec<Tensor<'_>> {
+        let mut out = self.read_ahead_rest(il);
+        if let Some(j) = next {
+            out.extend(self.read_ahead_first(j));
+        }
+        out
+    }
+
+    /// Layer `il`'s weights of `names` that the checkpoint has.
+    fn read_ahead_named(&self, il: usize, names: &[&str]) -> Vec<Tensor<'_>> {
+        names.iter().filter_map(|n| self.lw(il, n).ok()).collect()
+    }
+
+    /// Layer `il`'s attention mixer and input projections (the read-ahead's next-layer part).
+    fn read_ahead_first(&self, il: usize) -> Vec<Tensor<'_>> {
+        let mut out = self.read_ahead_named(
+            il,
+            &[
+                "hc_attn_down_inject.weight",
+                "hc_attn_down.weight",
+                "hc_attn_up.weight",
+            ],
+        );
+        out.extend(if self.hp.is_recurrent(il) {
+            self.read_ahead_named(
+                il,
+                &[
+                    "attn_qkv_gate.weight",
+                    "attn_qkv.weight",
+                    "attn_gate.weight",
+                    "ssm_beta_alpha.weight",
+                    "ssm_alpha.weight",
+                    "ssm_beta.weight",
+                ],
+            )
+        } else {
+            self.read_ahead_named(
+                il,
+                &[
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "indexer.q_proj.weight",
+                    "indexer.k_proj.weight",
+                ],
+            )
+        });
+        out
+    }
+
+    /// Layer `il`'s output projection, FFN mixer, router and shared expert (the read-ahead's
+    /// part after the layer's input projections).
+    fn read_ahead_rest(&self, il: usize) -> Vec<Tensor<'_>> {
+        let out = if self.hp.is_recurrent(il) {
+            "ssm_out.weight"
+        } else {
+            "attn_output.weight"
+        };
+        self.read_ahead_named(
+            il,
+            &[
+                out,
+                "hc_ffn_down_inject.weight",
+                "hc_ffn_down.weight",
+                "hc_ffn_up.weight",
+                "ffn_gate_inp.weight",
+                "ffn_gate_shexp.weight",
+                "ffn_up_shexp.weight",
+                "ffn_down_shexp.weight",
+            ],
+        )
     }
 
     /// Adds the per-layer n-gram embedding to the residual streams `res` in layer `il`.

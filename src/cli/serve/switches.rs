@@ -432,6 +432,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
+    /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
+    /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
+    /// compute stream reads the layer's output projection, mixers, router and shared expert and
+    /// the next layer's mixer and input projections, as far as L2 holds them, while the small
+    /// kernels leave DRAM idle. The reads are discarded, so the same bits. Steps of up to 8
+    /// tokens with stage graphs on, GPUs with 16 MiB of L2 or more, each stage by its own GPU.
+    /// The default with one GPU visible, an RTX 40 (compute capability 8.9); this turns it on
+    /// elsewhere.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_read_ahead")]
+    read_ahead: bool,
+    /// Keep decode steps without the weight read-ahead (see --read-ahead). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_read_ahead: bool,
     /// Keep a DeltaNet layer's BF16 alpha and beta gate projections in steps of 8 tokens (a
     /// one-user verify step) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
     /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does: the
@@ -1533,9 +1546,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// weights, so by default each is initialized again every step, with the GPUs idle; with
     /// this they alternate without it once all are initialized together. Gemma 4's MTP passes
     /// then also run on a second meta backend, so neither graph is rebuilt per token (#1131).
-    /// The same graphs and memory, so the same output. Off by default.
-    #[arg(long, help_heading = HEADING)]
+    /// The same graphs and memory, so --deterministic output is the same; without --deterministic
+    /// the cheaper steps can change the adaptive draft depth, and so greedy text. On by default under
+    /// --tp on one machine (#1361; Gemma 4 31B on two V100s: chats +19%, prefill the same); this
+    /// flag is accepted for older launch scripts.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_co_init")]
     meta_co_init: bool,
+    /// Re-initializes a kept graph on a meta device whenever another graph ran over one of its
+    /// buffers (see --meta-co-init): the same output with --deterministic, slower MTP decode.
+    /// For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_meta_co_init: bool,
     /// Tensor parallelism on one machine (--tp over a meta device), Gemma 4: the greedy picks of
     /// the verify step and of the MTP draft passes as Legion's split argmax (each row over 32 to
     /// 64 blocks, then joined in order) instead of ggml's one block a row (#1131). The same
@@ -2053,6 +2074,11 @@ impl SwitchArgs {
             } else {
                 self.no_router_side.then_some(false)
             },
+            read_ahead: if self.read_ahead {
+                Some(true)
+            } else {
+                self.no_read_ahead.then_some(false)
+            },
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
@@ -2216,7 +2242,11 @@ impl SwitchArgs {
             commit_beside_draft: self.no_commit_beside_draft.then_some(false),
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
-            meta_co_init: self.meta_co_init.then_some(true),
+            meta_co_init: if self.no_meta_co_init {
+                Some(false)
+            } else {
+                self.meta_co_init.then_some(true)
+            },
             meta_argmax: if self.no_meta_argmax {
                 Some(false)
             } else {

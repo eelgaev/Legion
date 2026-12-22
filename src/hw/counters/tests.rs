@@ -6,6 +6,20 @@ fn uuids() -> Vec<String> {
         .to_vec()
 }
 
+use super::live::normalize_domain;
+
+#[test]
+fn a_power_phb_domain_normalizes_to_the_sysfs_form() {
+    // NVML writes an AC922's bus ids with the 8-digit PHB domain; sysfs carries 4.
+    assert_eq!(normalize_domain("00000004:04:00.0"), "0004:04:00.0");
+    assert_eq!(normalize_domain("00000030:0D:00.0"), "0030:0d:00.0");
+    // An x86 id needs no change.
+    assert_eq!(normalize_domain("0000:3b:00.0"), "0000:3b:00.0");
+    // Not a bus id: as-is.
+    assert_eq!(normalize_domain("nope"), "nope");
+    assert_eq!(normalize_domain("00000004:04"), "00000004:04");
+}
+
 #[test]
 fn visible_gpus_follow_cuda_visible_devices() {
     assert_eq!(visible_gpus(None, &uuids()), vec![0, 1, 2, 3]);

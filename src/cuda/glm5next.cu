@@ -85,6 +85,7 @@ enum Op {
 constexpr int T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_BF16 = 30;
 constexpr int T_Q4_K = 12, T_Q6_K = 14;  // Project Maya's dense weights (glm5next_kquant.cuh)
 constexpr int T_Q5_K = 13;                // DeepSeek-V4.1-Flash's dense weights (the same header)
+constexpr int T_NVFP4 = 40;               // Muse Glimmer's NVFP4 embeddings (EMBED only)
 
 using A = legion_glm_args;
 
@@ -3207,6 +3208,38 @@ template <bool K5 = false> __global__ void embed_kernel(const A a) {
     }
 }
 
+// EMBED of an NVFP4 table (ggml's block_nvfp4: per 64 values four UE4M3 sub-block scales, then
+// 32 bytes of codes, 8 per sub-block, value j of a sub-block in the low nibble and j + 8 in the
+// high one): the values ggml's dequantize_row_nvfp4 gives, the per-tensor scale left to the
+// caller (Muse Glimmer's NVFP4 embeddings, #1428). A kernel of its own: wval keeps its code.
+__device__ __forceinline__ float nvfp4_ue4m3(uint8_t x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.0f;
+    }
+    const int e = (x >> 3) & 0xF, m = x & 0x7;
+    const float raw = e == 0 ? ldexpf((float) m, -9) : ldexpf(1.0f + (float) m / 8.0f, e - 7);
+    return raw * 0.5f;
+}
+
+__global__ void embed_nvfp4_kernel(const A a) {
+    pdl_wait();
+    // ggml's kvalues_mxfp4: the E2M1 values doubled.
+    constexpr int8_t KV[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    const int64_t t = blockIdx.x, e = a.ne[0], hc = a.ne[1];
+    const int32_t tok = ((const int32_t *) a.src[1])[t];
+    const uint8_t * row = (const uint8_t *) (S(a, 0) + tok * a.src_nb[0][1]);
+    float * out = (float *) a.dst + t * hc * e;
+    for (int64_t i = threadIdx.x; i < e; i += blockDim.x) {
+        const uint8_t * b = row + (i / 64) * 36;
+        const int sub = (int) (i % 64) / 16, j = (int) (i % 16);
+        const uint8_t q = b[4 + sub * 8 + j % 8];
+        const float v = (float) KV[j < 8 ? (q & 0xF) : (q >> 4)] * nvfp4_ue4m3(b[sub]);
+        for (int64_t s = 0; s < hc; s++) {
+            out[s * e + i] = v;
+        }
+    }
+}
+
 __global__ void bf16_kernel(const float * x, uint16_t * out, int64_t n) {
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -5605,6 +5638,13 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
     }
     switch (op) {
         case EMBED:
+            if (a.src_type[0] == T_NVFP4) {
+                if (a.ne[0] % 64 != 0) {
+                    return 1;
+                }
+                launch_pdl(embed_nvfp4_kernel, (unsigned) a.ne[2], 256, 0, st, a);
+                break;
+            }
             if (a.src_type[0] != T_F32 && a.src_type[0] != T_F16 && a.src_type[0] != T_BF16 &&
                 a.src_type[0] != T_Q8_0 && a.src_type[0] != T_Q6_K && a.src_type[0] != T_Q4_K &&
                 a.src_type[0] != T_Q5_K) {

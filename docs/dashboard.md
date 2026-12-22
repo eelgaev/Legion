@@ -1,7 +1,7 @@
 # Live dashboard
 
 A terminal dashboard of a running server: sequence slots and requests, throughput, link and memory bandwidth,
-GPUs, speculative decoding, the KV and expert caches, the step breakdown, latency and the logs
+GPUs, speculative decoding, the KV and expert caches, the cold tier, the step breakdown, latency and the logs
 (#1198). It runs in three ways:
 
 ```bash
@@ -114,13 +114,15 @@ lines can hold request headers and bodies).
 
 The web UI's **Dashboard** button (header, next to Settings) shows the panels above in the page:
 header and summary, requests (the slots view's data is in the snapshot, below), throughput with its 60 s / 10 min history, latency, the link
-bars, the memory dials, GPUs, speculative decoding, KV, MoE, the step breakdown, and the logs
+bars, the memory dials, GPUs, speculative decoding, KV, MoE, the cold tier, the step breakdown, and the logs
 with a level filter and a search. The figures and their rules are the terminal's: the same
 rates, `pk` is the 10 s peak and `max` the highest value since the page opened (it never decays
 and a server restart keeps it; **Reset max** clears it), and the same n/a reasons (a server
 without NVML shows `hardware counters n/a: <why>` in the hardware panels). **Pause** freezes the
 screen; rates start over after it. Light and dark follow the UI's theme; on a phone the panels
-stack in one column and the GPU table drops its clocks.
+stack in one column and the GPU table drops its clocks. The GPU, slot, memory and link grids
+lay their tiles out in even rows (six slots make 3+3, eight GPUs make 4+4), and the memory dials
+and the links sit side by side under the GPUs to keep the page short.
 
 The page reads `/v1/stats/stream` and `/v1/logs/stream` with `fetch()` and a stream reader, the
 key in the `Authorization` header (never in a URL). It asks for the admin key itself and keeps
@@ -144,7 +146,9 @@ and expert cache hits, speculative counts, model bytes by kind of step and by st
 phases, the warm sequences), `requests` (one row per request in flight), `slots` (one per
 sequence slot, below), `latency` (TTFT and ITL p50/p95 over five
 minutes), `hw` (whether the hardware sampler runs, and why not), `gpus` (NVML per GPU with its
-link and memory gauges; another rank's GPU has its `rank`), `network` (the tensor-parallel
+link and memory gauges; another rank's GPU has its `rank`), `host_gpus` (the GPUs NVML sees on a
+host the engine does not run on, dimmed in the web card so an operator sees the whole box),
+`network` (the tensor-parallel
 exchange between machines) and `ranks` (with tensor parallelism over machines: each rank's host
 and whether its sampler runs). Values a
 backend cannot report are `null`, never a made-up number. New fields can appear without a

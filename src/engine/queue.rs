@@ -264,6 +264,23 @@ impl<J> WaitQueue<J> {
         self.entries.iter().any(|e| f(&e.job))
     }
 
+    /// The oldest wait among the queued jobs: `age_of` names each job's queue-instant (the
+    /// queue stays generic, so it cannot reach into the job itself), and the returned
+    /// duration is measured against `now`. The panel needs this because the waiting count
+    /// is instantaneous while its cause is not: a queued row's age says whether a budget
+    /// gate is briefly busy or a lane is genuinely starved.
+    pub fn oldest_age(
+        &self,
+        now: std::time::Instant,
+        age_of: impl Fn(&J) -> std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        self.entries
+            .iter()
+            .map(|e| age_of(&e.job))
+            .min()
+            .map(|t| now.saturating_duration_since(t))
+    }
+
     /// Keeps only the jobs `keep` accepts (drops cancelled ones).
     pub fn retain(&mut self, mut keep: impl FnMut(&mut J) -> bool) {
         let mut dropped = Vec::new();

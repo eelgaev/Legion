@@ -70,6 +70,7 @@ mod linear;
 pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
+pub mod read_ahead;
 pub use mmid_group::set_mmid_group;
 pub mod mmq_few;
 pub use mmq_few::{set_dense_mmq_few, set_mmq_few};

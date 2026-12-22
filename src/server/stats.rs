@@ -10,8 +10,8 @@ use crate::dashboard::hub;
 use crate::dashboard::latency::LatencyWindow;
 use crate::dashboard::scale;
 use crate::dashboard::snapshot::{
-    EngineSnap, GpuSnap, Header, HwStatus, Latency, LinkKind, LinkSnap, MemorySnap, PhaseBytes,
-    PhaseTime, RequestRow, SlotSnap, Snapshot, SpecSnap, VERSION,
+    EngineSnap, GpuSnap, Header, HostLedger, HwStatus, Latency, LinkKind, LinkSnap, MemorySnap,
+    PhaseBytes, PhaseTime, RamNode, RamParts, RequestRow, SlotSnap, Snapshot, SpecSnap, VERSION,
 };
 use crate::engine::EngineStats;
 use crate::engine::slot_board::{SlotState, SlotView};
@@ -333,6 +333,7 @@ impl StatsHub {
         now: Instant,
     ) -> Snapshot {
         let header = self.header.lock().map(|h| h.clone()).unwrap_or_default();
+        let ram = ram_snap(&header.host_ledger, &crate::hw::host_mem::sample());
         let mut requests: Vec<RequestRow> = self
             .live
             .lock()
@@ -346,15 +347,21 @@ impl StatsHub {
         if !groups.is_empty() {
             engine.warm = Some(slots.iter().filter(|s| s.state == "warm").count() as u32);
         }
-        let (mut gpus, hw_status) = match hw {
-            Ok(c) => (
-                gpu_snaps(&c.live(), stats, &header),
-                HwStatus {
-                    sampling: true,
-                    reason: None,
-                },
-            ),
+        let (mut gpus, host_gpus, hw_status) = match hw {
+            Ok(c) => {
+                let all = gpu_snaps(&c.live(), stats, &header);
+                let (idle, held): (Vec<_>, Vec<_>) = all.into_iter().partition(|g| g.idle);
+                (
+                    held,
+                    idle,
+                    HwStatus {
+                        sampling: true,
+                        reason: None,
+                    },
+                )
+            }
             Err(reason) => (
+                Vec::new(),
                 Vec::new(),
                 HwStatus {
                     sampling: false,
@@ -406,11 +413,78 @@ impl StatsHub {
             },
             hw: hw_status,
             gpus,
+            host_gpus,
             network,
             ranks,
             slots,
+            ram,
         }
     }
+}
+
+/// Host RAM for the panel: the machine's memory nodes (sysfs per node, `/proc/meminfo` for a
+/// single-node host, nothing on a host without either) joined with Legion's load ledger. The
+/// ledger's unbound rows fold into the host row where there is one; on a multi-node host they
+/// get their own row, since no node's totals cover them.
+pub(crate) fn ram_snap(ledger: &[HostLedger], nodes: &[crate::hw::host_mem::NodeMem]) -> Vec<RamNode> {
+    let parts_of = |node: Option<u32>| -> RamParts {
+        let mut p = RamParts::default();
+        for r in ledger.iter().filter(|r| r.node == node) {
+            p.experts += r.parts.experts;
+            p.kv += r.parts.kv;
+            p.states += r.parts.states;
+            p.weights += r.parts.weights;
+            p.tp += r.parts.tp;
+        }
+        p
+    };
+    if nodes.is_empty() {
+        // Without sysfs there is one row per ledger node, in first-appearance order, with
+        // multiple uses of a node added up: the panel's parts need one row each, and the
+        // totals can only be Legion's own share of what the reader would have said.
+        let mut nodes_out: Vec<RamNode> = Vec::new();
+        for r in ledger {
+            match nodes_out.iter_mut().find(|n| n.node == r.node) {
+                Some(n) => {
+                    n.total += r.parts.total();
+                    n.legion.experts += r.parts.experts;
+                    n.legion.kv += r.parts.kv;
+                    n.legion.states += r.parts.states;
+                    n.legion.weights += r.parts.weights;
+                    n.legion.tp += r.parts.tp;
+                }
+                None => nodes_out.push(RamNode {
+                    node: r.node,
+                    total: r.parts.total(),
+                    free: 0,
+                    cache: 0,
+                    legion: r.parts,
+                }),
+            }
+        }
+        return nodes_out;
+    }
+    let mut out: Vec<RamNode> = nodes
+        .iter()
+        .map(|n| RamNode {
+            node: n.node,
+            total: n.total,
+            free: n.free,
+            cache: n.cache,
+            legion: parts_of(n.node),
+        })
+        .collect();
+    let unbound = parts_of(None);
+    if unbound.total() > 0 && out.iter().all(|r| r.node.is_some()) {
+        out.push(RamNode {
+            node: None,
+            total: unbound.total(),
+            free: 0,
+            cache: 0,
+            legion: unbound,
+        });
+    }
+    out
 }
 
 /// The snapshot's slots: the engine's views, a running slot's rate, TTFT and age from its
@@ -479,6 +553,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         prefilling: s.prefilling,
         decoding: s.decoding,
         waiting: s.waiting,
+        waiting_oldest_ms: s.waiting_oldest_ms,
         prompt_tokens: s.prompt_tokens,
         generated_tokens: s.generated_tokens,
         kv_blocks_used: s.kv_blocks_used,
@@ -492,6 +567,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         ngram_cache_hits: s.ngram_cache_hits,
         ngram_hot_rows: s.ngram_hot_rows,
         warm: None,
+        conv_tier: s.conv_tier,
         spec: SpecSnap {
             drafted: s.spec.drafted,
             accepted: s.spec.accepted,
@@ -540,33 +616,47 @@ fn legion_share(e: &EngineSnap, i: usize, n: usize) -> PhaseBytes {
 }
 
 /// The GPU panel's and link gauges' data, from the sampler (`live`) and the engine's bytes.
+/// Every card NVML sees is returned; the ones the engine does not run on come back with
+/// `idle` set and no Legion attribution, so the web can dim them and the TUI can drop them.
 pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<GpuSnap> {
     let e = engine_snap(stats);
-    // The GPUs the engine runs on: the first `gpus` the process sees (all without a count).
+    // The GPUs the engine runs on: the `held` ones the sampler reports, capped at the
+    // process's own count (a machine shared with another engine's cards sees both).
+    let held_n = live.iter().filter(|g| g.held).count();
     let used = if header.gpus > 0 {
-        (header.gpus as usize).min(live.len())
+        (header.gpus as usize).min(held_n)
     } else {
-        live.len()
+        held_n
     };
-    live[..used]
-        .iter()
-        .enumerate()
-        .map(|(i, g)| {
-            let share = legion_share(&e, i, used);
+    let mut pos = 0usize;
+    live.iter()
+        .map(|g| {
+            let held = g.held && pos < used;
+            let (share, held_parts) = if held {
+                let share = legion_share(&e, pos, used);
+                let parts = header.vram_parts.get(pos).copied();
+                pos += 1;
+                (share, parts)
+            } else {
+                (PhaseBytes::default(), None)
+            };
             GpuSnap {
                 index: g.index,
                 rank: 0,
                 name: g.info.name.clone(),
+                numa_node: g.info.numa_node,
                 sm_busy_pct: g.sm_util_pct,
                 // A GB10's NVML memory utilization reads 0 under a decode that moves its whole
                 // bandwidth (measured on a DGX Spark), so a unified part reports none.
                 mem_busy_pct: (!g.info.unified).then_some(g.mem_util_pct).flatten(),
                 vram_used: g.vram_used,
                 vram_total: g.vram_total,
+                vram_parts: held_parts,
                 power_w: g.power_w,
                 sm_clock_mhz: g.sm_clock_mhz,
                 mem_clock_mhz: g.mem_clock_mhz,
                 unified: g.info.unified,
+                idle: !held,
                 links: links_of(g, &share),
                 memory: {
                     let (peak, source) = scale::memory_peak_gb_s(

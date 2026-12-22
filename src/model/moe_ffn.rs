@@ -244,6 +244,80 @@ pub fn supported_glm(e: &ExpertRefs<'_>) -> bool {
     supported_as(e, true)
 }
 
+/// Whether GGUF architecture `arch` runs its routed experts through its own dispatch, which has
+/// no ggml `mul_mat_id` path (#1430): GLM-5.3-Flash (`glm5next`), GLM-5 (`glm_dsa`),
+/// DeepSeek-V4.1 (`deepseek41`) and Kimi K3 (`kimik3`) put NVFP4 stacks on Legion's NVFP4
+/// kernels, GLM-5.3-Flash's BF16 ones (the NVFP4 release's MTP layer) on
+/// [`crate::model::bf16_experts`], the rest on the fused op or Legion's own expert matmuls
+/// whatever `--moe-kernel` says, and fail the graph build on a stack none of them takes.
+pub fn own_expert_dispatch(arch: &str) -> bool {
+    matches!(
+        arch,
+        "glm5-next"
+            | crate::model::glm_dsa::ARCH
+            | crate::model::deepseek41::ARCH
+            | crate::model::kimik3::ARCH
+    )
+}
+
+/// The layers of `g` whose routed experts (`blk.N.ffn_{up,gate,down}_exps.weight`) prompt steps
+/// run on ggml-cuda's `mul_mat_id` (#1430): stacks the fused op refuses by type or shape
+/// ([`supported`]), or every stack with `graph` (`--moe-kernel graph`), and none for an
+/// architecture with its own expert dispatch (`own`, [`own_expert_dispatch`]). ggml's MMQ and
+/// MMF paths group a step's tokens by expert in shared memory, 4 bytes a token, and abort past
+/// what a block may opt into. Stacks with per-expert scales or of NVFP4 are left out: they take
+/// Legion's FP8 and NVFP4 kernels.
+pub fn ggml_layers(g: &crate::gguf::GgufFile, own: bool, graph: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    for t in g.tensors() {
+        let Some(il) = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|r| r.strip_suffix(".ffn_up_exps.weight"))
+            .and_then(|il| il.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let get = |k: &str| g.tensor(&format!("blk.{il}.ffn_{k}_exps.weight"));
+        let (Some(gate), Some(down)) = (get("gate"), get("down")) else {
+            continue;
+        };
+        let scaled = ["up", "gate", "down"]
+            .iter()
+            .any(|k| g.tensor(&format!("blk.{il}.ffn_{k}_exps.scale")).is_some());
+        let stack = |t: &crate::gguf::TensorInfo| {
+            (t.ggml_type, t.shape.iter().map(|&d| d as i64).collect())
+        };
+        if !scaled && on_ggml([stack(&t), stack(&gate), stack(&down)], own, graph) {
+            out.push(il);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Whether a layer's routed experts (up, gate and down: type and shape each) run on ggml's
+/// `mul_mat_id` in prompt steps ([`ggml_layers`]).
+pub(crate) fn on_ggml(stacks: [(ffi::ggml_type, Vec<i64>); 3], own: bool, graph: bool) -> bool {
+    if own || stacks.iter().any(|(ty, _)| *ty == types::NVFP4) {
+        return false;
+    }
+    if graph {
+        return true;
+    }
+    // Descriptors only: nothing is allocated.
+    let ctx = Context::new(3, 0);
+    let [up, gate, down] = stacks.map(|(ty, shape)| ctx.new_tensor(ty, &shape));
+    let refs = ExpertRefs {
+        up,
+        gate,
+        down,
+        table: None,
+        scale: None,
+    };
+    !supported(&refs)
+}
+
 fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
     let [n_embd, n_ff, _, _] = e.up.ne();
     let maya = |t| {

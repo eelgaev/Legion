@@ -2926,7 +2926,7 @@ pub async fn run(
     if let Some(peers) = dash_tp_peers {
         state.stats.set_tp_peers(peers);
     }
-    state.stats.set_header(tui::finish(
+    let mut dash_header = tui::finish(
         dash_layout,
         state
             .engine
@@ -2937,7 +2937,9 @@ pub async fn run(
         max_seqs_arg,
         dash_spec,
         version::full().to_string(),
-    ));
+    );
+    dash_header.conv_disk_desc = state.engine.conv_disk_desc();
+    state.stats.set_header(dash_header);
     for m in state.engine.models() {
         if let Ok(d) = state.sampling_defaults(&m.id) {
             tracing::info!(model = %m.id, "sampling defaults: {}", d.describe());

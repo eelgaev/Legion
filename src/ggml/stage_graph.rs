@@ -126,6 +126,25 @@ fn safe_op(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
     SAFE.get().is_some_and(|f| f(op, node))
 }
 
+/// Called with the stream as each capture begins and before it ends ([`set_capture_edge`]).
+pub type CaptureEdge = fn(stream: *mut std::os::raw::c_void);
+
+static EDGE: OnceLock<CaptureEdge> = OnceLock::new();
+
+/// Sets what runs on the stream as a capture begins and before it ends (the first call wins):
+/// the model layer joins the side lanes its ops forked and have not joined yet (the decode
+/// read-ahead, #1427), so no capture ends with a forked stream left unjoined.
+pub fn set_capture_edge(f: CaptureEdge) {
+    let _ = EDGE.set(f);
+}
+
+/// Runs [`set_capture_edge`]'s function on `stream`, if one is set.
+pub(crate) fn capture_edge(stream: *mut std::os::raw::c_void) {
+    if let Some(f) = EDGE.get() {
+        f(stream);
+    }
+}
+
 /// One step of a graph's compute on CUDA, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unit {

@@ -71,6 +71,7 @@ pub struct Metrics {
     waiting: Gauge,
     waiting_by_priority: Family<PriorityLabels, Gauge>,
     waiting_keys: Gauge,
+    waiting_oldest: Gauge,
     kv_blocks_used: Gauge,
     kv_blocks_total: Gauge,
     prefix_cache_hit_tokens: Gauge,
@@ -169,6 +170,13 @@ impl Metrics {
             &mut registry,
             "legion_engine_waiting_keys",
             "Distinct --fair-share keys with queued requests (requests without a key count as one)",
+        );
+        // Milliseconds in the name rather than a unit registration: the text encoder's
+        // suffix behaviour differs per metric kind, and readers take the name literally.
+        let waiting_oldest = gauge(
+            &mut registry,
+            "legion_engine_waiting_oldest_ms",
+            "Milliseconds the queued request that has waited longest has been waiting (0 when none)",
         );
         let kv_blocks_used = gauge(
             &mut registry,
@@ -324,6 +332,7 @@ impl Metrics {
             waiting,
             waiting_by_priority,
             waiting_keys,
+            waiting_oldest,
             kv_blocks_used,
             kv_blocks_total,
             prefix_cache_hit_tokens,
@@ -393,6 +402,9 @@ impl Metrics {
         self.in_flight.set(in_flight.saturating_sub(1) as i64);
         self.running.set(stats.running.into());
         self.waiting.set(stats.waiting.into());
+        // `0` here means "drained" only because an idle queue also measures 0; the panel
+        // gates its display on the waiting count, which the engine reports beside this.
+        self.waiting_oldest.set(stats.waiting_oldest_ms.unwrap_or(0.0) as i64);
         // Only the classes waiting now: a drained class drops out instead of reading 0 forever.
         self.waiting_by_priority.clear();
         for (priority, n) in stats.waiting_classes.iter() {
@@ -478,8 +490,12 @@ impl Engine for MeteredEngine {
         self.inner.models()
     }
 
-    fn conv_stats(&self) -> Option<crate::engine::lm::conv_tier::StatsSnapshot> {
+    fn conv_stats(&self) -> Option<crate::engine::lm::conv_tier::ConvTierSnap> {
         self.inner.conv_stats()
+    }
+
+    fn conv_disk_desc(&self) -> Option<String> {
+        self.inner.conv_disk_desc()
     }
 
     fn stats(&self) -> EngineStats {

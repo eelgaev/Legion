@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::dashboard::scale::LinkClass;
+use crate::dashboard::snapshot::VramParts;
 use crate::hw::counters::GpuInfo;
 
 fn close(a: f64, b: f64) -> bool {
@@ -15,6 +16,7 @@ fn close(a: f64, b: f64) -> bool {
 fn pcie_card(counted: bool) -> GpuLive {
     let mut g = GpuLive {
         index: 0,
+        held: true,
         info: GpuInfo {
             name: "NVIDIA GeForce RTX 4090".into(),
             pcie_max_gen: Some(4),
@@ -35,6 +37,7 @@ fn pcie_card(counted: bool) -> GpuLive {
 fn ac922_v100(index: u32) -> GpuLive {
     GpuLive {
         index,
+        held: true,
         info: GpuInfo {
             name: "Tesla V100-SXM2-16GB".into(),
             pcie_max_gen: Some(3),
@@ -62,6 +65,7 @@ fn ac922_v100(index: u32) -> GpuLive {
 fn gb10(c2c: Option<(f64, f64)>) -> GpuLive {
     GpuLive {
         index: 0,
+        held: true,
         info: GpuInfo {
             name: "NVIDIA GB10".into(),
             unified: true,
@@ -159,19 +163,49 @@ fn gpu_snaps_take_the_engines_gpus_and_share_its_bytes() {
     let live = [ac922_v100(0), ac922_v100(1), ac922_v100(2)];
     let header = Header {
         gpus: 2,
+        vram_parts: vec![
+            VramParts {
+                weights: 4 << 30,
+                kv: 3 << 30,
+                states: 1 << 30,
+                experts: 2 << 30,
+                compute: 1 << 30,
+            },
+            VramParts {
+                weights: 5 << 30,
+                kv: 3 << 30,
+                states: 1 << 30,
+                experts: 2 << 30,
+                compute: 1 << 30,
+            },
+        ],
         ..Header::default()
     };
-    let snaps = gpu_snaps(&live, &EngineStats::default(), &header);
-    assert_eq!(snaps.len(), 2);
+    let mut stats = EngineStats::default();
+    stats.model_bytes.prefill.kv_host = 8_000_000_000;
+    stats.model_bytes.prefill.seconds = 2.0;
+    let snaps = gpu_snaps(&live, &stats, &header);
+    // Every card rides along; the one past the engine's count dims as idle.
+    assert_eq!(snaps.len(), 3);
     assert_eq!(snaps[1].index, 1);
+    // The held cards carry the layout's own parts; an idle one holds nothing of ours.
+    assert_eq!(snaps[0].vram_parts.map(|p| p.total()), Some(11 << 30));
+    assert_eq!(snaps[1].vram_parts.map(|p| p.weights), Some(5 << 30));
+    assert_eq!(snaps[2].vram_parts, None);
+    // The held cards share the engine's host bytes; each of the two takes half.
+    assert!(snaps[0].links.iter().any(|l| l.legion_rx_bytes == 4e9));
+    assert!(snaps[2].idle);
+    assert!(snaps[2].links.iter().all(|l| l.legion_rx_bytes == 0.0));
+    assert_eq!(snaps[2].memory.legion_bytes, 0);
     assert!(close(
         snaps[0].memory.peak_gb_s.unwrap(),
         4096.0 / 8.0 * 877.0 * 2.0 / 1e3
     ));
     assert_eq!(snaps[0].links.len(), 2);
     // No GPU count: every GPU NVML sees.
-    let all = gpu_snaps(&live, &EngineStats::default(), &Header::default());
+    let all = gpu_snaps(&live, &stats, &Header::default());
     assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|g| !g.idle));
 }
 
 #[test]
@@ -437,4 +471,60 @@ fn the_request_number_reaches_the_engine_thread_local() {
     assert_eq!(current_request(), 0);
     assert_eq!(with_request(42, current_request), 42);
     assert_eq!(current_request(), 0);
+}
+
+#[test]
+fn ram_joins_the_ledger_onto_each_numa_node() {
+    let gib = 1u64 << 30;
+    let ledger = vec![
+        HostLedger { node: Some(8), parts: RamParts { experts: 30 * gib, ..Default::default() } },
+        HostLedger { node: Some(0), parts: RamParts { experts: 36 * gib, kv: 21 * gib, ..Default::default() } },
+        HostLedger { node: None, parts: RamParts { weights: 4 * gib, ..Default::default() } },
+    ];
+    let nodes = vec![
+        crate::hw::host_mem::NodeMem { node: Some(0), total: 266 * gib, free: 61 * gib, cache: 27 * gib },
+        crate::hw::host_mem::NodeMem { node: Some(8), total: 266 * gib, free: 58 * gib, cache: 29 * gib },
+    ];
+    let rows = ram_snap(&ledger, &nodes);
+    assert_eq!(rows.iter().map(|r| r.node).collect::<Vec<_>>(), vec![Some(0), Some(8), None]);
+    assert_eq!(rows[0].legion.experts, 36 * gib);
+    assert_eq!(rows[0].legion.kv, 21 * gib);
+    assert_eq!(rows[1].legion.experts, 30 * gib);
+    // The unbound row carries only what no node's totals cover.
+    assert_eq!(rows[2].node, None);
+    assert_eq!(rows[2].legion.weights, 4 * gib);
+    assert_eq!(rows[2].total, 4 * gib);
+    assert_eq!(rows[2].free, 0);
+}
+
+#[test]
+fn ram_folds_the_ledger_into_a_single_node_host() {
+    let gib = 1u64 << 30;
+    let ledger = vec![HostLedger { node: None, parts: RamParts { experts: 66 * gib, ..Default::default() } }];
+    let nodes = vec![crate::hw::host_mem::NodeMem { node: None, total: 533 * gib, free: 120 * gib, cache: 0 }];
+    let rows = ram_snap(&ledger, &nodes);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].node, None);
+    assert_eq!(rows[0].total, 533 * gib);
+    assert_eq!(rows[0].legion.experts, 66 * gib);
+}
+
+#[test]
+fn ram_without_a_host_reader_falls_back_to_the_ledger() {
+    let gib = 1u64 << 30;
+    let ledger = vec![
+        HostLedger { node: Some(0), parts: RamParts { kv: 21 * gib, ..Default::default() } },
+        // A second use of the same node joins its row rather than splitting it in two.
+        HostLedger { node: Some(0), parts: RamParts { weights: 4 * gib, ..Default::default() } },
+        HostLedger { node: Some(8), parts: RamParts { experts: 30 * gib, ..Default::default() } },
+    ];
+    let rows = ram_snap(&ledger, &[]);
+    assert_eq!(rows.iter().map(|r| r.node).collect::<Vec<_>>(), vec![Some(0), Some(8)]);
+    assert_eq!(rows[0].node, Some(0));
+    // Without sysfs the row's totals are Legion's own share: the bar reads as all one part.
+    assert_eq!(rows[0].total, 25 * gib);
+    assert_eq!(rows[0].legion.kv, 21 * gib);
+    assert_eq!(rows[0].legion.weights, 4 * gib);
+    assert_eq!(rows[0].free, 0);
+    assert_eq!(rows[1].legion.experts, 30 * gib);
 }

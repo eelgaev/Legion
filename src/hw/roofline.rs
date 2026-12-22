@@ -51,6 +51,36 @@ pub fn lookup(description: &str) -> Option<&'static Roofline> {
         .find(|r| r.matches.iter().any(|m| description.contains(m)))
 }
 
+/// A disk's measured read ceiling, for the cold tier's panel to put its GB/s in proportion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiskRoofline {
+    /// The disk, as named in reports.
+    pub device: &'static str,
+    /// Substrings of the model string sysfs carries for the disk (see
+    /// [`crate::hw::disk::Disk::model`]) that select this entry.
+    pub matches: &'static [&'static str],
+    /// Sustained read bandwidth, GB/s (10^9 bytes per second).
+    pub read_gb_s: f64,
+    /// How the figure was measured.
+    pub measured: &'static str,
+}
+
+/// The measured disks, the same standing as the GPU table above: numbers from the project's
+/// machines, not datasheets (`docs/bandwidth.md`).
+pub const DISK_TABLE: &[DiskRoofline] = &[DiskRoofline {
+    device: "Dell Express Flash PM1725b 6.4TB AIC (POWER9 AC922, PCIe 3 x8)",
+    matches: &["PM1725b"],
+    read_gb_s: 5.5,
+    measured: "fio-grade dd loop (2026-12-09, the AC922's tier disk, on top of a running                engine): a single 1.2 MiB-block sequential reader sustained 2.8 GB/s, six                concurrent readers together 5.4-5.5 GB/s, which is where the card's PCIe 3 x8                AIC link sits; reads came off the raw device through the page cache bypass",
+}];
+
+/// The entry for a disk whose sysfs model string is `model`, if measured.
+pub fn disk_lookup(model: &str) -> Option<&'static DiskRoofline> {
+    DISK_TABLE
+        .iter()
+        .find(|r| r.matches.iter().any(|m| model.contains(m)))
+}
+
 /// One pipeline stage's rooflines (its GPUs' together under tensor parallelism), GB/s; 0 when
 /// the device was not measured.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

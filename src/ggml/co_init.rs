@@ -1,4 +1,5 @@
-//! `legion serve --meta-co-init` (#1361): kept graphs on a meta backend (tensor parallelism)
+//! `legion serve --meta-co-init` (#1361, on by default under `--tp` on one machine,
+//! `--no-meta-co-init` turns it off): kept graphs on a meta backend (tensor parallelism)
 //! re-initialized only when their per-device tensors are really gone, and then together with
 //! the graphs the backend ran last.
 //!
@@ -36,7 +37,11 @@
 //! first verify step of every request.
 //!
 //! Only the host's bookkeeping changes: the same graphs run with the same tensors and memory,
-//! so outputs are the same. Off by default.
+//! so `--deterministic` outputs are the same. Without `--deterministic` greedy text can move:
+//! the cheaper steps change the timings the adaptive draft depth goes by. On by default when
+//! the model runs on a meta device (`--tp` on one machine, [`apply_default`]); off otherwise,
+//! where no graph runs on a meta backend. The default only turns it on, never off: only
+//! `--no-meta-co-init` does.
 
 use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
@@ -58,6 +63,26 @@ pub fn set_meta_co_init(on: bool) {
 /// Whether `--meta-co-init` is on.
 pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// What a load sets `--meta-co-init` to, if anything: as given (`--meta-co-init` /
+/// `--no-meta-co-init`), else on when the model runs on a meta device (`meta_tp`: `--tp` on
+/// one machine), and nothing otherwise. The default only ever turns it on: a load without a
+/// meta device leaves it as it is, so a later such load in the process (a library caller's
+/// second engine) never turns it off under a live meta engine; off is the process's start
+/// value, and a backend that is not meta never takes the co-init path. Gemma 4 31B QAT + MTP
+/// on two V100s (`--tp 2`): chats +19%, decode at 1/4/16 users flat to +3%, prefill the same,
+/// `--deterministic` hashes the same (#1159).
+pub fn default_set(given: Option<bool>, meta_tp: bool) -> Option<bool> {
+    given.or(meta_tp.then_some(true))
+}
+
+/// Applies [`default_set`] before the load makes any kept graph (a graph registers itself
+/// only while the switch is on). Only an explicit `--no-meta-co-init` turns it off.
+pub fn apply_default(given: Option<bool>, meta_tp: bool) {
+    if let Some(on) = default_set(given, meta_tp) {
+        set_meta_co_init(on);
+    }
 }
 
 /// The most kept graphs (besides the one made ready) initialized together: the decode and

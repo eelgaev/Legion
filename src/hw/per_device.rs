@@ -98,6 +98,13 @@ pub fn sm_count(dev: usize) -> i32 {
     SMS.get(dev, cuda::sm_count)
 }
 
+/// CUDA device `dev`'s opt-in shared memory a block in bytes (`smpbo` in ggml-cuda: 99 KiB on
+/// an RTX 4090 or a GB10, 96 KiB on a V100), asked once; 0 when unknown.
+pub fn smem_optin(dev: usize) -> i32 {
+    static SMEM: PerDevice = PerDevice::new();
+    SMEM.get(dev, cuda::smem_optin)
+}
+
 /// Device `dev`'s SM count when its compute capability is 12.x (GB10, RTX 50), else 0: the GPUs
 /// the ops tuned on a GB10 are chosen for.
 pub fn sms_if_cc12(dev: usize) -> i32 {
@@ -216,6 +223,13 @@ mod cuda {
     pub(super) fn sm_count(dev: usize) -> i32 {
         attribute(dev, DEV_ATTR_SM_COUNT).unwrap_or(0).max(0)
     }
+
+    /// `cudaDevAttrMaxSharedMemoryPerBlockOptin`.
+    const DEV_ATTR_SMEM_OPTIN: c_int = 97;
+
+    pub(super) fn smem_optin(dev: usize) -> i32 {
+        attribute(dev, DEV_ATTR_SMEM_OPTIN).unwrap_or(0).max(0)
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -233,6 +247,10 @@ mod cuda {
     }
 
     pub(super) fn sm_count(_: usize) -> i32 {
+        0
+    }
+
+    pub(super) fn smem_optin(_: usize) -> i32 {
         0
     }
 }

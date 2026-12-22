@@ -353,6 +353,9 @@ pub struct EngineStats {
     pub decoding: u32,
     /// Sequences admitted but still queued.
     pub waiting: u32,
+    /// How long the queued entry that has waited longest has been waiting. `None` when
+    /// nothing is queued: the gauge must not read 0 for "drained" and for "fresh arrival".
+    pub waiting_oldest_ms: Option<f64>,
     /// Of `waiting`, by request priority (#625).
     pub waiting_classes: queue::WaitingClasses,
     /// Fair-share keys with waiting requests (requests without a key count as one key).
@@ -380,6 +383,10 @@ pub struct EngineStats {
     pub spec: crate::spec::SpecCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.
     pub spec_mean_k: f64,
+    /// The conversation cold tier's row (`--conv-disk`): its counters and quota gauges, read
+    /// when the stats sample refreshes; `None` where there is no tier. The dashboard draws it
+    /// the same way `/health` does.
+    pub conv_tier: Option<crate::engine::lm::conv_tier::ConvTierSnap>,
     /// The weight bytes the steps had to read since start, and their time, by kind of step
     /// ("model bytes": required traffic, not measured; #391).
     pub model_bytes: crate::ggml::model_bytes::Totals,
@@ -401,7 +408,12 @@ pub trait Engine: Send + Sync + 'static {
     fn models(&self) -> Vec<ModelInfo>;
 
     /// The conversation cold tier's counters; `None` where there is no tier.
-    fn conv_stats(&self) -> Option<crate::engine::lm::conv_tier::StatsSnapshot> {
+    fn conv_stats(&self) -> Option<crate::engine::lm::conv_tier::ConvTierSnap> {
+        None
+    }
+
+    /// The disk behind `--conv-disk`, for the panel to name (`nvme0n1 Dell PM1725b ssd`).
+    fn conv_disk_desc(&self) -> Option<String> {
         None
     }
 

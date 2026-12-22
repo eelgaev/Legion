@@ -178,6 +178,111 @@ fn probes_alternate_around_the_best_depth() {
 }
 
 #[test]
+fn probes_back_off_from_a_neighbour_measured_far_below() {
+    // One sequence at --spec-k 3: 4-row steps 30 ms, the 3-row probe 45 ms (its graph switch).
+    let mut m = DepthModel::new(false);
+    let gains = geo(0.8, 3);
+    steady(&mut m, 4, 30.0);
+    steady(&mut m, 3, 45.0);
+    m.record_passes(1, 1, 1.0);
+    m.set_current(1, 3);
+    let picks: Vec<usize> = (0..1100).map(|_| m.choose(&gains, 3)).collect();
+    let probes: Vec<usize> = (picks.iter().enumerate())
+        .filter(|&(_, &k)| k != 3)
+        .map(|(i, _)| i + 1)
+        .collect();
+    // The gap doubles from PROBE_EVERY up to MAX_PROBE_GAP.
+    assert_eq!(probes, [16, 48, 112, 240, 496, 752, 1008], "{picks:?}");
+    assert!(probes.iter().all(|&c| picks[c - 1] == 2));
+}
+
+#[test]
+fn probes_up_do_not_back_off() {
+    // Best depth 1 (2-row steps 20 ms); depths 0 and 2 measured far below it.
+    let mut m = DepthModel::new(false);
+    let gains = geo(0.8, 3);
+    steady(&mut m, 1, 60.0);
+    steady(&mut m, 2, 20.0);
+    steady(&mut m, 3, 60.0);
+    m.record_passes(1, 1, 1.0);
+    m.set_current(1, 1);
+    let picks: Vec<usize> = (0..8 * PROBE_EVERY).map(|_| m.choose(&gains, 3)).collect();
+    for (i, &k) in picks.iter().enumerate() {
+        let n = i + 1;
+        let want = match n {
+            // Up every second slot; down at 32, 64 (gap 32), then 128 (gap 64).
+            _ if n % (2 * PROBE_EVERY) == PROBE_EVERY => 2,
+            32 | 64 | 128 => 0,
+            _ => 1,
+        };
+        assert_eq!(k, want, "choice {n}: {picks:?}");
+    }
+}
+
+/// The 1-indexed choices that probed away from depth `best`.
+fn probes_off(picks: &[usize], best: usize, from: usize) -> Vec<usize> {
+    (picks.iter().enumerate())
+        .filter(|&(_, &k)| k != best)
+        .map(|(i, _)| from + i + 1)
+        .collect()
+}
+
+/// One sequence at --spec-k 3 backed off from its 3-row probe (45 ms against 30 for 4 rows)
+/// after 50 choices: probes down at 16 and 48, the next one due at 112.
+fn backed_off() -> DepthModel {
+    let mut m = DepthModel::new(false);
+    m.one_sequence(1);
+    steady(&mut m, 4, 30.0);
+    steady(&mut m, 3, 45.0);
+    m.record_passes(1, 1, 1.0);
+    m.set_current(1, 3);
+    let picks: Vec<usize> = (0..50).map(|_| m.choose(&geo(0.8, 3), 3)).collect();
+    assert_eq!(probes_off(&picks, 3, 0), [16, 48], "{picks:?}");
+    m
+}
+
+#[test]
+fn backed_off_probes_resume_in_a_new_context_bucket() {
+    // A new bucket has not measured the 3-row shape: probes down every PROBE_EVERY again.
+    let mut m = backed_off();
+    m.set_context(13000);
+    let picks: Vec<usize> = (0..50).map(|_| m.choose(&geo(0.8, 3), 3)).collect();
+    assert_eq!(probes_off(&picks, 3, 50), [64, 80, 96], "{picks:?}");
+    assert!(picks.iter().all(|&k| k == 3 || k == 2), "{picks:?}");
+}
+
+#[test]
+fn backed_off_probes_resume_at_a_new_best_depth() {
+    // Acceptance drops so depth 1 (2 rows, 25 ms) is best, its neighbour depth 0 (1 row) not
+    // measured: probed at the next probe slot down (64), not at the old deadline (112).
+    let mut m = DepthModel::new(false);
+    m.one_sequence(1);
+    steady(&mut m, 2, 25.0);
+    steady(&mut m, 3, 45.0);
+    steady(&mut m, 4, 30.0);
+    m.record_passes(1, 1, 1.0);
+    m.set_current(1, 3);
+    let picks: Vec<usize> = (0..50).map(|_| m.choose(&geo(0.8, 3), 3)).collect();
+    assert_eq!(probes_off(&picks, 3, 0), [16, 48], "{picks:?}");
+    let picks: Vec<usize> = (0..50).map(|_| m.choose(&geo(0.3, 3), 3)).collect();
+    assert_eq!(picks[0], 1, "{picks:?}");
+    let downs: Vec<usize> = probes_off(&picks, 1, 50)
+        .into_iter()
+        .filter(|&n| picks[n - 51] == 0)
+        .collect();
+    assert_eq!(downs, [64, 96], "{picks:?}");
+}
+
+#[test]
+fn a_new_sequence_does_not_inherit_the_back_off() {
+    // The next sequence starts at PROBE_EVERY: probes down at 64 (gap 32), 96 (gap 64), 160.
+    let mut m = backed_off();
+    m.one_sequence(2);
+    let picks: Vec<usize> = (0..150).map(|_| m.choose(&geo(0.8, 3), 3)).collect();
+    assert_eq!(probes_off(&picks, 3, 50), [64, 96, 160], "{picks:?}");
+}
+
+#[test]
 fn small_differences_keep_the_current_depth() {
     let gains = geo(0.75, 6);
     let mut m = DepthModel::new(false);

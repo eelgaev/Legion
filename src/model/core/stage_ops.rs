@@ -92,6 +92,11 @@ pub(crate) const PURE: &[&str] = &[
     "l2_prefetch",
     "l2_join",
     "side_join",
+    // The decode weight read-ahead (#1427, `read_ahead`): a fork onto one of two lanes of its
+    // own and a later join; where a capture ends between them, the capture's end joins the
+    // open lanes (`stage_graph::set_capture_edge`), so a capture never ends unjoined.
+    "read_ahead",
+    "read_join",
     "moe_tail",
     "moe_sum_gate",
     "ids_remap",

@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, duration, gb, loadBand, ms, ratesBetween, stepParts, tokens } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, msParts, parseRequestDone, ratesBetween, stepParts, tokens, wallSeconds } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -88,6 +88,7 @@ function snap(uptime, o = {}) {
       stages: [],
       step_phases: [],
       steps: 0,
+      conv_tier: null,
       ...o.engine,
     },
     requests: [],
@@ -132,6 +133,43 @@ test("rates between snapshots: decode, links in GB/s, a missing counter stays nu
 test("counters that go backwards read 0", () => {
   const r = ratesBetween(snap(10, { engine: { generated_tokens: 500 } }), snap(11, { engine: { generated_tokens: 10 } }));
   assert.equal(r.decodeTokS, 0);
+});
+
+const conv = (o = {}) => ({
+  walks: 0, chains_present: 0, blobs_ok: 0, blobs_mismatch: 0, states_ok: 0, states_bad: 0,
+  states_stale: 0, alloc_fails: 0, upload_fails: 0, revive_aborts: 0, tokens_hydrated: 0,
+  bytes_hydrated: 0, dumps_backpressured: 0, index_conflicts: 0, blobs_repaired: 0,
+  states_repaired: 0, blobs_stranded: 0, state_cache_hit: 0, state_cache_miss: 0,
+  state_cache_bytes: 0, pending_bytes: 0, held_bytes: 0, cap_bytes: 0, ...o,
+});
+
+test("conv rates: off without a tier", () => {
+  const r = ratesBetween(snap(10, { engine: {} }), snap(11, { engine: {} }));
+  assert.equal(r.conv, null);
+});
+
+test("conv rates: a first tier snapshot reports gauges and zero rates", () => {
+  // The closure's mirror of Rates::between: with no earlier tier the current counters stand
+  // as their own baseline, so a lifetime total never reads as one interval of traffic (a
+  // revive's whole hydrate at once is not a per-second rate the window earned).
+  const a = snap(10, { engine: {} });
+  const b = snap(12, { engine: { conv_tier: conv({ walks: 16, bytes_hydrated: 7.5e9, state_cache_hit: 40, state_cache_miss: 10, state_cache_bytes: 100 * 2 ** 30, held_bytes: 100 * 2 ** 30, cap_bytes: 128 * 2 ** 30 }) } });
+  const r = ratesBetween(a, b).conv;
+  assert.equal(r.hydrateGbS, 0);
+  assert.equal(r.hydrateBytesPerWalk, null);
+  assert.equal(r.stateCacheHitRate, null);
+  assert.equal(r.stateCacheGiB, 100); // the gauges still stand
+  assert.equal(r.capFrac, 100 / 128);
+});
+
+test("conv rates: deltas between two tier snapshots", () => {
+  const a = snap(10, { engine: { conv_tier: conv({ walks: 8, bytes_hydrated: 5e9, state_cache_hit: 320, state_cache_miss: 160, held_bytes: 90 * 2 ** 30, cap_bytes: 128 * 2 ** 30 }) } });
+  const b = snap(12, { engine: { conv_tier: conv({ walks: 16, bytes_hydrated: 7.5e9, state_cache_hit: 640, state_cache_miss: 480, held_bytes: 100 * 2 ** 30, cap_bytes: 128 * 2 ** 30 }) } });
+  const r = ratesBetween(a, b).conv;
+  assert.equal(r.hydrateGbS, 2.5e9 / 2 / 1e9);
+  assert.equal(r.hydrateBytesPerWalk, 2.5e9 / 8);
+  assert.equal(r.stateCacheHitRate, 320 / 640); // (640-320)/((640-320)+(480-160))
+  assert.equal(r.capFrac, 100 / 128);
 });
 
 test("prefill is prompt tokens over the engine's prefill time, held while a prompt runs", () => {
@@ -189,6 +227,49 @@ test("links without a counter show Legion's bytes and the reason; peer links no 
   assert.equal(peer.rx, 0);
 });
 
+test("history sampling: a remote rank's unclosed link is a gap, not a zero line", () => {
+  // The false-zero CodeRabbit caught: linkRate's legion field is a number (a rank other
+  // than 0 attributes no model bytes to it), so the sample once read 0 GB/s for every
+  // remote GPU without NVML counters. The gauges already bound the column the same way.
+  const d = new Dash();
+  const g0 = gpu({ rank: 0, index: 0, links: [link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 })] });
+  const g4 = gpu({ rank: 1, index: 4, links: [link({ kind: "pcie", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 })] });
+  d.push(snap(10, { gpus: [g0, g4] }));
+  d.push(snap(11.2, { gpus: [gpu({ rank: 0, index: 0, links: [link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 1e9, legion_tx_bytes: 0 })] }), g4] }));
+  assert.ok(Math.abs(d.sample.lk['0:0'] - 1 / 1.2) < 1e-9); // rank 0's unclosed C2C: Legion's bytes
+  assert.equal(d.sample.lk['65540:0'], null); // the remote rank: no line, not a zero
+});
+
+test("history sampling: rank 0's nvlink_peer link is a gap too, not a fake Legion zero", () => {
+  // Round 2 catch: push() must read the link kind from the snapshot, not from
+  // ratesBetween's LinkRate (which has no kind field) - a peer copy on rank 0 without
+  // hardware counters would otherwise sample as a real 0 GB/s line. Same bound links().
+  const d = new Dash();
+  const peer = link({ kind: "nvlink_peer", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 });
+  d.push(snap(10, { gpus: [gpu({ rank: 0, index: 0, links: [peer] })] }));
+  d.push(snap(11, { gpus: [gpu({ rank: 0, index: 0, links: [peer] })] }));
+  assert.equal(d.sample.lk["0:0"], null);
+});
+
+test("history sampling: a rank-0 peer-copy link is a gap too, on the link's own kind", () => {
+  // The second half of the same bug: a LinkRate has no kind field, so the bound must read
+  // the snapshot link's kind. Rank 0's nvlink_peer copy carries no model bytes even when
+  // a counter closes on it, and the gauges already say so.
+  const d = new Dash();
+  const peer = (rx, lr) => gpu({ rank: 0, index: 0, links: [link({ kind: "nvlink_peer", rx_bytes: rx, tx_bytes: 0, legion_rx_bytes: lr, legion_tx_bytes: 0 })] });
+  d.push(snap(10, { gpus: [peer(0, 0)] }));
+  d.push(snap(11, { gpus: [peer(1e9, 1e9)] }));
+  assert.equal(d.sample.lk["0:0"], 1.0); // hardware rx still samples (it is a real counter)
+  const h = d.history;
+  const legion = h.map((s) => s.lk["0:0"]); // ... and the legion series has no entry here
+  void legion;
+  const d2 = new Dash();
+  const peerNC = (lr) => gpu({ rank: 0, index: 0, links: [link({ kind: "nvlink_peer", rx_bytes: null, tx_bytes: null, legion_rx_bytes: lr, legion_tx_bytes: 0 })] });
+  d2.push(snap(10, { gpus: [peerNC(0)] }));
+  d2.push(snap(11, { gpus: [peerNC(1e9)] }));
+  assert.equal(d2.sample.lk["0:0"], null); // no counters, no Legion attribution: gap
+});
+
 test("TP net sits between rank 0's GPUs and the other ranks', named by the ranks", () => {
   const d = new Dash();
   d.push(
@@ -232,6 +313,40 @@ test("the step bar groups the engine phases as the terminal does", () => {
   assert.deepEqual(parts.map((p) => [p[0], p[1]]), [["step", 900], ["draft+verify", 50], ["sampling", 20], ["host gaps", 10]]);
 });
 
+test("spec rate: the acceptance is accepted over drafted between snapshots", () => {
+  const a = snap(10, { engine: { spec: { drafted: 10, accepted: 0, steps: 5, mean_k: 2, by_position: [[10, 0]] } } });
+  const b = snap(11, { engine: { spec: { drafted: 20, accepted: 8, steps: 10, mean_k: 2, by_position: [[20, 8]] } } });
+  const r = ratesBetween(a, b);
+  assert.equal(r.acceptRate, 0.8);
+});
+
+test("spec rate: no drafts in the window reads null", () => {
+  const a = snap(10, { engine: { spec: { drafted: 10, accepted: 5, steps: 5, mean_k: 2, by_position: [[10, 5]] } } });
+  const b = snap(11, { engine: { spec: { drafted: 10, accepted: 5, steps: 5, mean_k: 2, by_position: [[10, 5]] } } });
+  assert.equal(ratesBetween(a, b).acceptRate, null);
+});
+
+test("history rows carry the per-GPU bandwidth samples; a restart clears them", () => {
+  const d = new Dash();
+  const g = (rx, tx) => gpu({ links: [link({ rx_bytes: rx, tx_bytes: tx })] });
+  d.push(snap(1, { gpus: [g(0, 0)] }));
+  d.push(snap(2, { gpus: [g(4e9, 2e9)] }));
+  const row = d.history.at(-1);
+  // 4 + 2 GB/s over the one second between the snapshots, keyed `gpuKey:linkIndex`.
+  assert.equal(row.lk["0:0"], 6);
+  assert.equal(row.mem[0], d.rates.memory[0].measured ?? d.rates.memory[0].legion);
+  d.push(snap(0.5)); // a restart: the samples start over with the history
+  assert.deepEqual(d.sample, { mem: {}, lk: {} });
+});
+
+test("series: buckets with no samples are null, never NaN", () => {
+  const d = new Dash();
+  d.push(snap(1, { gpus: [gpu()] }));
+  d.push(snap(2, { gpus: [gpu()] }));
+  const { ten } = d.series((p) => p.lk?.["9:9"]);
+  assert.deepEqual(ten, [null]);
+});
+
 test("logs: level filter, search over message and target, a reset starts over", () => {
   const d = new Dash();
   const line = (seq, level, target, message) => ({ seq, time_ms: 0, level, target, message });
@@ -243,12 +358,46 @@ test("logs: level filter, search over message and target, a reset starts over", 
   assert.equal(d.logs.length, 1);
 });
 
+test("parseRequestDone: the engine's line into a row, null for anything else", () => {
+  const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
+  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2 });
+  const noId = parseRequestDone("request done prompt_tokens=10 cached_tokens=0 completion_tokens=1");
+  assert.equal(noId.id, null);
+  assert.equal(parseRequestDone("hydrate walk done chains=6"), null);
+  assert.equal(parseRequestDone("request done"), null); // no prompt count: not a usable row
+  const short = parseRequestDone("request done prompt_tokens=10 cached_tokens=null completion_tokens=2 queue_ms=0");
+  assert.equal(short.cached, 0);
+  assert.equal(short.seconds, null);
+});
+
+test("wallSeconds: the queue waited out before admission counts in the wall", () => {
+  assert.equal(wallSeconds({ seconds: 305.5, queue_ms: 812 }), 306.312);
+  assert.equal(wallSeconds({ seconds: 10 }), 10);
+  assert.equal(wallSeconds({ seconds: null, queue_ms: 812 }), null);
+});
+
+test("pushLogs collects the finished requests, newest kept to RECENT_KEEP", () => {
+  const d = new Dash();
+  const line = (seq, message) => ({ seq, time_ms: seq * 1000, level: "INFO", target: "legion::engine::lm", message });
+  d.pushLogs([line(1, "request done prompt_tokens=10 cached_tokens=0 completion_tokens=1 queue_ms=0 seconds=2 prefill_seconds=1 decode_tok_s=0.5"), line(2, "something else"), line(3, "request done prompt_tokens=20 cached_tokens=5 completion_tokens=2")], true);
+  assert.deepEqual(d.recent.map((r) => r.prompt), [10, 20]);
+  assert.equal(d.recent[0].time_ms, 1000);
+  const many = Array.from({ length: RECENT_KEEP + 5 }, (_, i) => line(10 + i, `request done prompt_tokens=${i} cached_tokens=0`));
+  d.pushLogs(many, true);
+  assert.equal(d.recent.length, RECENT_KEEP);
+  assert.equal(d.recent.at(-1).prompt, RECENT_KEEP + 4);
+});
+
 test("formatting matches the terminal's", () => {
   assert.equal(duration(3725), "1h02m");
   assert.equal(duration(185), "3m05s");
   assert.equal(ms(null), "n/a");
   assert.equal(ms(1240), "1.24 s");
   assert.equal(ms(5), "5.0 ms");
+  assert.deepEqual(msParts(1240), { n: "1.24", u: "s" });
+  assert.deepEqual(msParts(42), { n: "42", u: "ms" });
+  assert.deepEqual(msParts(4.82), { n: "4.8", u: "ms" });
+  assert.deepEqual(msParts(null), { n: "n/a", u: "" });
   assert.equal(tokens(131072), "131k");
   assert.equal(gb(0.42), "0.42");
   assert.equal(gb(450.2), "450");
@@ -343,4 +492,20 @@ test("only api.js and adminstream.js call fetch, and the dashboard puts no key i
   assert.ok(!dash.includes("localStorage"), "the admin key is kept in sessionStorage only");
   const html = readFileSync(path.join(WEB, "index.html"), "utf8");
   assert.ok(html.includes('id="dashboard"') && html.includes('id="dashboard-button"'));
+});
+
+test("the slots card toggles in place between the tiles and the requests view", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  assert.ok(src.includes('"Requests View"') && src.includes('"Slots View"'), "the button names the view it switches to");
+  for (const gone of ["List View", "dv-scrim", "dv-page", "showRecent", "hideRecent", "renderRecent"]) {
+    assert.ok(!src.includes(gone), `the drawer is gone (${gone})`);
+  }
+  assert.ok(src.includes('state === "queued"'), "the requests view shows the queued rows of the snapshot");
+});
+
+test("the finished list pages ten rows at a time, the pager on the Finished title row", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  assert.ok(/const RECENT_PAGE = 10;/.test(src), "ten rows a page");
+  assert.ok(src.includes("dv-rfin-nav"), "the pager sits on the Finished title row");
+  assert.ok(src.includes("finishedPage = 0; // each visit starts at the newest page"), "toggling back starts at the newest page");
 });

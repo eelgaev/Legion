@@ -211,6 +211,24 @@ impl std::fmt::Debug for SplitTier {
 /// `KvPool::new_tiered`): a multiple of [`META_VIEWS_PER_TENSOR`].
 const SPLIT_TIER_VIEWS: usize = 256;
 
+/// [`SPLIT_TIER_VIEWS`] times this with `--meta-co-init`, which initializes up to
+/// `ggml::co_init::RECENT` kept graphs together, each viewing every cache once per sequence
+/// (and permuting those views): Gemma 4 31B with --tp 2, MTP and 16 sequences overflowed the
+/// host tier's 256 views per cache (its 20 full-attention caches, an abort in
+/// `ggml_new_object` as 16 new prompts joined, #1159). Only metadata: the pool's memory is
+/// host memory, touched as views are made.
+const CO_INIT_VIEW_FACTOR: usize = 8;
+
+/// Views per cache of a tensor-parallel host tier's or pool's meta buffer ([`SPLIT_TIER_VIEWS`],
+/// [`CO_INIT_VIEW_FACTOR`]).
+fn split_tier_views() -> usize {
+    if crate::ggml::co_init::on() {
+        SPLIT_TIER_VIEWS * CO_INIT_VIEW_FACTOR
+    } else {
+        SPLIT_TIER_VIEWS
+    }
+}
+
 /// The views of its tensors a meta buffer keeps room for between two graph rebuilds, per
 /// statically allocated tensor (`compute_headroom` in ggml-backend-meta.cpp's
 /// `ggml_backend_meta_buffer_type_alloc_buffer_n`): past them `ggml_new_object` aborts.
@@ -369,7 +387,7 @@ impl KvPool {
         let made = 4 * layers.len().max(1);
         let ctx = Context::new(
             if meta {
-                made + view_room_pad(made, SPLIT_TIER_VIEWS)
+                made + view_room_pad(made, split_tier_views())
             } else {
                 made
             },
@@ -483,10 +501,10 @@ impl KvPool {
         // `ggml::co_init::RECENT` of them and the verify graphs of each draft depth): 16 per
         // tensor overflowed (Gemma 4 31B with --tp 2 and MTP, 100 ring tensors: an abort in
         // `ggml_new_object` once enough step shapes were kept). Empty tensors after the caches
-        // raise it to [`SPLIT_TIER_VIEWS`] per tensor, as for the host tier's.
+        // raise it to [`split_tier_views`] per tensor, as for the host tier's.
         if meta {
             let tensors = Self::count_tensors(&ctx);
-            for i in 0..view_room_pad(tensors, SPLIT_TIER_VIEWS) {
+            for i in 0..view_room_pad(tensors, split_tier_views()) {
                 ctx.new_tensor(types::I8, &[0])
                     .named(&format!("view_room_pool-{i}"));
             }
@@ -1376,13 +1394,13 @@ impl KvPool {
     /// The meta buffer keeps the per-device copies of a graph's views of its tensors in a pool
     /// sized by its tensor count (16 views per tensor). Sequence slots view each cache once per
     /// sequence (and permute those views), so four sequences overflow it: empty tensors after
-    /// the caches raise it to [`SPLIT_TIER_VIEWS`] views per cache.
+    /// the caches raise it to [`split_tier_views`] views per cache.
     fn split_tier(
         split: SplitTier,
         caches: &[CacheTensor],
         cells: i64,
     ) -> Result<Context, GgmlError> {
-        let pad = view_room_pad(caches.len(), SPLIT_TIER_VIEWS);
+        let pad = view_room_pad(caches.len(), split_tier_views());
         let ctx = Context::new(caches.len().max(1) + pad, 0);
         for (name, ty, row, extra) in caches {
             ctx.new_tensor(*ty, &[*row, cells + extra]).named(name);

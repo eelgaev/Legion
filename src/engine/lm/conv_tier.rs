@@ -92,6 +92,12 @@ impl ConvDiskCfg {
     }
 }
 
+/// [`trim`] ranks state sidecars before blocks once the sidecar pile holds this percent of
+/// the cap. A production tier filled with 4657 sidecars (113 MiB each) under a 512 GiB wall
+/// left 41 blocks named - and every revive walks blocks, never sidecars: the wall was spent
+/// on the kind of entry the next read cannot use.
+const STATE_PARTITION: u8 = 75;
+
 /// What a block must agree with before it may serve a request: anything that changes the
 /// bytes of a block (a re-quantized pack, a different pool layout, this format).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -120,6 +126,11 @@ pub struct BlockEntry {
     pub bytes: u64,
     pub sig: Signature,
     pub last_used_ms: u64,
+    /// Revive sightings by the read path ([`ConvTier::touch`]): 0 probationary, 2+ protected
+    /// (see [`trim`]). `serde(default)`: a manifest written before this field still loads, and
+    /// an older binary ignores it, so no FORMAT bump.
+    #[serde(default)]
+    pub hits: u32,
 }
 
 /// A recurrent-state snapshot at a chain boundary (like oMLX's `GDNCheckpointEntry`): keyed by
@@ -133,6 +144,9 @@ pub struct StateEntry {
     pub bytes: u64,
     pub sig: Signature,
     pub last_used_ms: u64,
+    /// See [`BlockEntry::hits`].
+    #[serde(default)]
+    pub hits: u32,
 }
 
 /// One manifest shard, rewritten atomically when the tier adds or trims its entries.
@@ -238,9 +252,9 @@ impl ConvStats {
         self.walks.fetch_add(1, Ordering::Relaxed);
         self.chains_present.fetch_add(present, Ordering::Relaxed);
     }
-    fn snapshot(&self) -> StatsSnapshot {
+    fn snapshot(&self) -> ConvTierSnap {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        StatsSnapshot {
+        ConvTierSnap {
             walks: g(&self.walks),
             chains_present: g(&self.chains_present),
             blobs_ok: g(&self.blobs_ok),
@@ -262,13 +276,20 @@ impl ConvStats {
             state_cache_miss: g(&self.state_cache_miss),
             state_cache_bytes: 0,
             pending_bytes: 0,
+            // Gauges filled by `ConvTier::stats_snapshot`, which owns the allocator view.
+            held_bytes: 0,
+            cap_bytes: 0,
+            disk_read_bytes: None,
+            disk_write_bytes: None,
         }
     }
 }
 
-/// `/health`'s view of [`ConvStats`].
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct StatsSnapshot {
+/// `/health`'s and the dashboard's view of [`ConvStats`]: what a revive gave back, what the
+/// index holds against its cap, and the failure side a slow revive shows up in. The snapshot
+/// assembly copies it verbatim into [`legion::dashboard::snapshot::Snapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvTierSnap {
     pub walks: u64,
     pub chains_present: u64,
     pub blobs_ok: u64,
@@ -297,6 +318,20 @@ pub struct StatsSnapshot {
     pub state_cache_bytes: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
+    /// Bytes the index holds now - this boot's entries plus the foreign ones [`trim`] still
+    /// bounds. Over [`Self::cap_bytes`] the tier is about to drop least-recently-used entries;
+    /// the production tier once reached 264 GiB against a 128 GiB cap while nothing read this.
+    pub held_bytes: u64,
+    /// The cap the held bytes are measured against (`--conv-disk-gib`).
+    pub cap_bytes: u64,
+    /// Cumulative bytes the whole disk behind `--conv-disk` has read and written since boot
+    /// (`/proc/diskstats`, the kernel's own accounting: it counts every writer of the device,
+    /// not only this tier). `None` until the first good sample: no block device, no sysfs, or
+    /// every read so far failed - a rate over it only makes sense once a baseline exists.
+    #[serde(default)]
+    pub disk_read_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_write_bytes: Option<u64>,
 }
 
 /// Hash-keyed blobs shard by the chain's first byte: one flat directory of tens of
@@ -698,6 +733,16 @@ struct Inner {
     /// The writer's handle, taken and joined by [`ConvTier::close`].
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: ConvStats,
+    /// The whole disk `cfg.dir` sits on, resolved once at start (sysfs walk; the directory
+    /// does not move under a running server). `None` on a filesystem with no backing block
+    /// device, where the diskshare gauges read 0.
+    disk: Option<crate::hw::disk::Disk>,
+    /// The last successful whole-disk sample (read, write), `None` until one exists: where a
+    /// transient counter read fails, the snapshot repeats the last good sample instead of a 0,
+    /// which the dashboard's window would otherwise charge as a lifetime of traffic arriving
+    /// in one interval. With no good sample yet the snapshot says so (None) rather than
+    /// publishing a false zero baseline.
+    disk_last: Mutex<Option<(u64, u64)>>,
     /// Sidecar bytes verified on this boot (see [`StateCache`]).
     state_cache: Mutex<StateCache>,
 }
@@ -764,6 +809,7 @@ impl ConvTier {
         let fs: u64 = fstates.values().map(|e| e.bytes).sum();
         let chains: HashSet<String> = scanned.keys().cloned().collect();
         let state_cache = StateCache::new(cfg.state_cache_mib);
+        let disk_dev = crate::hw::disk::device_of(&cfg.dir, std::path::Path::new("/sys"));
         let inner = Arc::new(Inner {
             cfg,
             sig,
@@ -783,6 +829,8 @@ impl ConvTier {
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
             stats: ConvStats::default(),
+            disk: disk_dev,
+            disk_last: Mutex::new(None),
             state_cache: Mutex::new(state_cache),
         });
         let me = inner.clone();
@@ -806,11 +854,50 @@ impl ConvTier {
         &self.inner.stats
     }
 
-    pub fn stats_snapshot(&self) -> StatsSnapshot {
+    pub fn stats_snapshot(&self) -> ConvTierSnap {
         let mut s = self.inner.stats.snapshot();
         s.pending_bytes = self.inner.pending.load(Ordering::Relaxed);
         s.state_cache_bytes = self.inner.state_cache.lock().unwrap().bytes;
+        s.held_bytes = *self.inner.bytes.lock().unwrap();
+        s.cap_bytes = self.inner.cfg.cap_bytes();
+        if let Some(d) = &self.inner.disk {
+            // One guard across the whole sample: two overlapping snapshots must not store
+            // their baselines out of order, which would make the next good read charge the
+            // crossed gap as fresh interval traffic.
+            let mut last = self.inner.disk_last.lock().unwrap();
+            match crate::hw::disk::counters_of(d, std::path::Path::new("/proc")) {
+                Some(c) => {
+                    s.disk_read_bytes = Some(c.read_bytes());
+                    s.disk_write_bytes = Some(c.write_bytes());
+                    *last = Some((c.read_bytes(), c.write_bytes()));
+                }
+                // A failed read repeats the last good sample; nothing moved in the gap. With
+                // no good sample yet the snapshot stays None, so the first read establishes a
+                // baseline instead of charging its lifetime total as one interval.
+                None => {
+                    s.disk_read_bytes = last.map(|(r, _)| r);
+                    s.disk_write_bytes = last.map(|(_, w)| w);
+                }
+            }
+        }
         s
+    }
+
+    /// How to say the tier's disk on one line (`nvme0n1 Dell PM1725b ssd`), `None` where the
+    /// tier's directory has no block device under sysfs. The header carries it so the panel
+    /// names the media the tier's bytes go to.
+    pub fn disk_desc(&self) -> Option<String> {
+        let d = self.inner.disk.as_ref()?;
+        let media = match d.rotational {
+            Some(true) => "hdd",
+            Some(false) => "ssd",
+            None => "disk",
+        };
+        let name = &d.name;
+        Some(match &d.model {
+            Some(m) => format!("{name} {m} {media}"),
+            None => format!("{name} {media}"),
+        })
     }
 
     /// Queue a prompt's finished blocks. Chains already stored or queued are skipped (the
@@ -937,7 +1024,8 @@ impl ConvTier {
         e.filter(|_| state_path(&self.inner.cfg.dir, chain).exists())
     }
 
-    /// A match or a hydrate touched these chains: move them to the LRU head. The shards they
+    /// A match or a hydrate touched these chains: move them to the LRU head and count the
+    /// sighting toward protection (see [`BlockEntry::hits`], [`trim`]). The shards they
     /// live in go dirty, so the refreshed clock reaches the manifest at the writer's next flush
     /// (or at shutdown) instead of dying with the boot: a revive-only run writes no blocks of
     /// its own, and without this its restart would evict by the old write times.
@@ -948,6 +1036,7 @@ impl ConvTier {
         for c in chains {
             if let Some(e) = b.get_mut(c) {
                 e.last_used_ms = now;
+                e.hits = e.hits.saturating_add(1).min(3);
                 shards.insert(shard_of(c));
             }
         }
@@ -956,6 +1045,7 @@ impl ConvTier {
         for c in chains {
             if let Some(e) = s.get_mut(c) {
                 e.last_used_ms = now;
+                e.hits = e.hits.saturating_add(1).min(3);
                 shards.insert(shard_of(c));
             }
         }
@@ -1373,6 +1463,7 @@ fn dump_block(
                 bytes: n,
                 sig: inner.sig.clone(),
                 last_used_ms: now_ms(),
+                hits: 0,
             };
             inner.blocks.lock().unwrap().insert(j.chain.clone(), entry);
             *inner.bytes.lock().unwrap() += n;
@@ -1438,6 +1529,7 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
                 bytes: n,
                 sig: inner.sig.clone(),
                 last_used_ms: now_ms(),
+                hits: 0,
             };
             inner.states.lock().unwrap().insert(j.chain.clone(), entry);
             *inner.bytes.lock().unwrap() += n;
@@ -1490,6 +1582,7 @@ fn adopt_block(inner: &Inner, j: &BlockJob, path: &Path) -> Option<BlockEntry> {
         bytes: raw.len() as u64,
         sig: inner.sig.clone(),
         last_used_ms: now_ms(),
+        hits: 0,
     })
 }
 
@@ -1502,6 +1595,7 @@ fn adopt_state(inner: &Inner, j: &StateJob, path: &Path) -> Option<StateEntry> {
         bytes: raw.len() as u64,
         sig: inner.sig.clone(),
         last_used_ms: now_ms(),
+        hits: 0,
     })
 }
 
@@ -1517,49 +1611,20 @@ fn forget_foreign(inner: &Inner, chain: &str, state: bool) {
     }
 }
 
-/// The cap is the hard wall: drop least-recently-used entries, blocks first,
-/// until the tier fits again. `--conv-disk-ttl-min` drops aged entries the same way.
+/// The cap is the hard wall, and the wall is served with a segmented-LRU ranking:
+/// foreign entries first, then entries a revive has never read (probationary) oldest-clock
+/// first, then entries it has read twice or more (protected) - and protected entries join the
+/// cull only once they crowd the tier past 75% of its own bytes, or the wall still stands
+/// above the cap after the probationary segment is gone. Once state sidecars hold >=
+/// [`STATE_PARTITION`]% of the cap they queue ahead of blocks at the segment head, and a dead
+/// block cascades its chain descendants. `--conv-disk-ttl-min` ages entries out on the same pass.
 ///
 /// A neighbour's entries are candidates too - the wall bounds the directory, not this pack's
 /// share of it - and their blobs are unlinked like ours, which is what stops a geometry change
 /// from leaving hundreds of gigabytes named by nobody.
 fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
-    let cap = inner.cfg.cap_bytes();
-    let ttl = inner.cfg.ttl_min;
-    let age_ms = if ttl > 0 {
-        Some(ttl.saturating_mul(60_000))
-    } else {
-        None
-    };
-    let held_now = *inner.bytes.lock().unwrap();
-    let over = held_now > cap;
-    if !over && age_ms.is_none() {
-        return;
-    }
-    let now = now_ms();
-    let mut victims: Vec<(String, bool)> = Vec::new();
-    {
-        let mut held = held_now;
-        let (b, fb) = (
-            inner.blocks.lock().unwrap(),
-            inner.foreign_blocks.lock().unwrap(),
-        );
-        let mut v: Vec<(u64, &String, u64, bool)> = b
-            .iter()
-            .map(|(k, e)| (e.last_used_ms, k, e.bytes, false))
-            .chain(fb.iter().map(|(k, e)| (e.last_used_ms, k, e.bytes, true)))
-            .collect();
-        v.sort_by_key(|(t, _, _, _)| *t);
-        for (t, k, eb, f) in v {
-            if (!over || held <= cap) && age_ms.is_none_or(|a| now.saturating_sub(t) <= a) {
-                break;
-            }
-            held = held.saturating_sub(eb);
-            victims.push((k.clone(), f));
-        }
-    }
-    for (k, f) in &victims {
-        let e = if *f {
+    fn unlink_block(inner: &Inner, k: &str, foreign: bool, dirty: &mut HashSet<String>) {
+        let e = if foreign {
             inner.foreign_blocks.lock().unwrap().remove(k)
         } else {
             let e = inner.blocks.lock().unwrap().remove(k);
@@ -1572,29 +1637,8 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             dirty.insert(k[..2].to_string());
         }
     }
-    let mut svictims: Vec<(String, bool)> = Vec::new();
-    {
-        let mut sheld = *inner.bytes.lock().unwrap();
-        let (s, fst) = (
-            inner.states.lock().unwrap(),
-            inner.foreign_states.lock().unwrap(),
-        );
-        let mut v: Vec<(u64, &String, u64, bool)> = s
-            .iter()
-            .map(|(k, e)| (e.last_used_ms, k, e.bytes, false))
-            .chain(fst.iter().map(|(k, e)| (e.last_used_ms, k, e.bytes, true)))
-            .collect();
-        v.sort_by_key(|(t, _, _, _)| *t);
-        for (t, k, eb, f) in v {
-            if (!over || sheld <= cap) && age_ms.is_none_or(|a| now.saturating_sub(t) <= a) {
-                break;
-            }
-            sheld = sheld.saturating_sub(eb);
-            svictims.push((k.clone(), f));
-        }
-    }
-    for (k, f) in &svictims {
-        let e = if *f {
+    fn unlink_state(inner: &Inner, k: &str, foreign: bool, dirty: &mut HashSet<String>) {
+        let e = if foreign {
             inner.foreign_states.lock().unwrap().remove(k)
         } else {
             let e = inner.states.lock().unwrap().remove(k);
@@ -1611,6 +1655,214 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             inner.state_cache.lock().unwrap().drop_chain(k);
             dirty.insert(k[..2].to_string());
         }
+    }
+
+    // Breadth-first reclaim of retired blocks' descendants: the revive walk stops at its
+    // first miss, so a live block behind a retired ancestor can never be read again - it is
+    // quota named by nobody, and it dies with its parent. A child already gone from the index
+    // (a read repair retired it between the map build and this pass) still descends the walk:
+    // its own children hang off it and would otherwise strand. `dead` counts freed unlinks.
+    fn cascade(
+        inner: &Inner,
+        children: &HashMap<String, Vec<String>>,
+        roots: impl Iterator<Item = String>,
+        mut held: u64,
+        dirty: &mut HashSet<String>,
+        dead: &mut usize,
+    ) -> u64 {
+        // A cyclic `prev` manifest (corrupt, or hand-edited) would otherwise requeue every
+        // kid forever: an unlink of an already-gone chain frees nothing, so no held-based
+        // exit is reached. Each chain is visited at most once; a kid enqueued once still
+        // descends the walk even when its own unlink reclaims no bytes.
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for r in roots {
+            if visited.insert(r.clone()) {
+                queue.push_back(r);
+            }
+        }
+        while let Some(p) = queue.pop_front() {
+            for kid in children.get(&p).cloned().unwrap_or_default() {
+                if !visited.insert(kid.clone()) {
+                    continue;
+                }
+                let before = held;
+                unlink_block(inner, &kid, false, dirty);
+                held = *inner.bytes.lock().unwrap();
+                if held < before {
+                    *dead += 1;
+                }
+                queue.push_back(kid);
+            }
+        }
+        held
+    }
+
+    // (rank, clock, chain, state, foreign, bytes): rank 0 foreign, 1 probationary, 2 protected.
+    type Cand = (u8, u64, String, bool, bool, u64);
+    let cap = inner.cfg.cap_bytes();
+    let ttl = inner.cfg.ttl_min;
+    let age_ms = if ttl > 0 {
+        Some(ttl.saturating_mul(60_000))
+    } else {
+        None
+    };
+    let held_now = *inner.bytes.lock().unwrap();
+    let over = held_now > cap;
+    if !over && age_ms.is_none() {
+        return;
+    }
+    let now = now_ms();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut own: Vec<Cand> = Vec::new();
+    let mut foreign: Vec<Cand> = Vec::new();
+    let mut own_bytes = 0u64;
+    let mut prot_bytes = 0u64;
+    let mut state_bytes = 0u64;
+    {
+        let b = inner.blocks.lock().unwrap();
+        for (k, e) in b.iter() {
+            let rank = if e.hits >= 2 { 2u8 } else { 1u8 };
+            own_bytes += e.bytes;
+            prot_bytes += if rank == 2 { e.bytes } else { 0 };
+            own.push((rank, e.last_used_ms, k.clone(), false, false, e.bytes));
+            if let Some(p) = &e.prev {
+                children.entry(p.clone()).or_default().push(k.clone());
+            }
+        }
+    }
+    {
+        let s = inner.states.lock().unwrap();
+        for (k, e) in s.iter() {
+            let rank = if e.hits >= 2 { 2u8 } else { 1u8 };
+            own_bytes += e.bytes;
+            prot_bytes += if rank == 2 { e.bytes } else { 0 };
+            state_bytes += e.bytes;
+            own.push((rank, e.last_used_ms, k.clone(), true, false, e.bytes));
+        }
+    }
+    {
+        let fb = inner.foreign_blocks.lock().unwrap();
+        for (k, e) in fb.iter() {
+            foreign.push((0, e.last_used_ms, k.clone(), false, true, e.bytes));
+        }
+    }
+    {
+        let fst = inner.foreign_states.lock().unwrap();
+        for (k, e) in fst.iter() {
+            state_bytes += e.bytes;
+            foreign.push((0, e.last_used_ms, k.clone(), true, true, e.bytes));
+        }
+    }
+    let states_first =
+        cap > 0 && (state_bytes as u128 * 100) >= (cap as u128 * STATE_PARTITION as u128);
+    let protect_over =
+        own_bytes > 0 && prot_bytes.saturating_mul(100) >= own_bytes.saturating_mul(75);
+    // One queue: foreign (never ours, the wall covers them), then every probationary entry by
+    // clock, then the protected tail. The state gauge breaks clock ties at the head only.
+    let mut order: Vec<Cand> = Vec::with_capacity(own.len() + foreign.len());
+    order.extend(foreign);
+    order.extend(own);
+    order.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(if a.3 == b.3 {
+                std::cmp::Ordering::Equal
+            } else if a.3 == states_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            })
+            .then(a.1.cmp(&b.1))
+    });
+    let mut held = held_now;
+    let mut dead = 0usize;
+    // A block whose parent the index no longer names - retired by a read repair before or
+    // during this pass, so no victim's cascade reaches it - can never be revived: the walk
+    // stops at its first miss. Sweep those chains before the capacity work: their bytes are
+    // dead weight either way, and reclaiming them first can settle the cap debt without
+    // evicting a live session (their descendants cascade along). A parent claimed for a
+    // dump - in the queued-chain set or in pending/ - is in flight, not a loss: leave the
+    // child for the pass that owns it.
+    let stranded: Vec<String> = {
+        let b = inner.blocks.lock().unwrap();
+        let fb = inner.foreign_blocks.lock().unwrap();
+        let qc = inner.chains.lock().unwrap();
+        b.iter()
+            .filter(|(_, e)| {
+                e.prev.as_ref().is_some_and(|p| {
+                    !b.contains_key(p)
+                        && !fb.contains_key(p)
+                        && !qc.contains(p)
+                        && !inner.cfg.dir.join("pending").join(format!("{p}.bin")).exists()
+                })
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+    for chain in stranded {
+        let before = held;
+        unlink_block(inner, &chain, false, dirty);
+        held = *inner.bytes.lock().unwrap();
+        if held < before {
+            dead += 1;
+        }
+        held = cascade(inner, &children, std::iter::once(chain), held, dirty, &mut dead);
+    }
+    for (rank, clock, chain, state, is_foreign, _bytes) in order.iter() {
+        let age_out = age_ms.is_some_and(|a| now.saturating_sub(*clock) >= a);
+        let cap_need = over && held > cap && (*rank < 2 || protect_over);
+        if !age_out && !cap_need {
+            continue;
+        }
+        let before = held;
+        if *state {
+            unlink_state(inner, chain, *is_foreign, dirty);
+        } else {
+            unlink_block(inner, chain, *is_foreign, dirty);
+        }
+        held = *inner.bytes.lock().unwrap();
+        if held < before {
+            dead += 1;
+            // Reclaim the dead chain's descendants before the next capacity decision: the
+            // cascade frees more than the block alone, and deferring it past the cap check
+            // makes the loop evict unrelated sessions to settle a debt the cascade would pay.
+            if !*state && !*is_foreign {
+                held = cascade(inner, &children, std::iter::once(chain.clone()), held, dirty, &mut dead);
+            }
+        }
+    }
+    // The hard wall stays hard: if shielding the resident set left the directory over cap,
+    // finish the job oldest-first among what is left (the probationary segment is gone by
+    // now, so this walks the protected tail).
+    if over && held > cap {
+        for (rank, _clock, chain, state, is_foreign, _bytes) in order.iter() {
+            if held <= cap {
+                break;
+            }
+            if *rank < 2 {
+                continue;
+            }
+            let before = held;
+            if *state {
+                unlink_state(inner, chain, *is_foreign, dirty);
+            } else {
+                unlink_block(inner, chain, *is_foreign, dirty);
+            }
+            held = *inner.bytes.lock().unwrap();
+            if held < before {
+                dead += 1;
+                if !*state && !*is_foreign {
+                    held = cascade(inner, &children, std::iter::once(chain.clone()), held, dirty, &mut dead);
+                }
+            }
+        }
+    }
+    if dead > 0 {
+        tracing::info!(
+            "conv tier: trim evicted {dead} entries held_gib={:.1} free_mib={:.0} states_first={states_first} protect_over={protect_over}",
+            held as f64 / (1u64 << 30) as f64,
+            cap.saturating_sub(held) as f64 / (1u64 << 20) as f64,
+        );
     }
 }
 

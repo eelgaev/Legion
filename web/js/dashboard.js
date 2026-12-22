@@ -1,12 +1,15 @@
 // The Dashboard view (#1406): the terminal dashboard's panels (`legion top`, `serve --tui`) in
 // the page, from the admin routes. The header's Dashboard button opens it in place of the chat;
-// the streams run only while it is open. The admin key is asked here and kept in sessionStorage
-// (`legion.adminKey`), apart from the chat key; without one the chat key is sent (a server
-// without --admin-key answers local callers with it). Data and rules: dashdata.js; streams:
-// adminstream.js; drawing: here, with DOM nodes and SVG (no HTML strings).
-import { follow } from "./adminstream.js";
+// the streams run only while it is open. The admin key lives in the settings dialog next to the
+// chat's API key; without one the chat key is sent (a server without --admin-key answers local
+// callers with it), and a refused key or a missing one covers the panels with a scrim pointing
+// at the settings. Data and rules: dashdata.js; streams: adminstream.js; drawing: here, with
+// DOM nodes and SVG (no HTML strings).
+import {
+  follow } from "./adminstream.js";
 import {
   Dash,
+  RECENT_KEEP,
   LEVELS,
   duration,
   fixed,
@@ -15,18 +18,21 @@ import {
   gpuKey,
   gpuLabel,
   gpusTitle,
+  kindLabel,
   layoutOf,
   levelRank,
   loadBand,
   ms,
+  msParts,
   pct,
   specDepth,
   stepParts,
   tokens,
+  wallSeconds,
 } from "./dashdata.js";
 import { getSettings } from "./settings.js";
+import { on } from "./bus.js";
 
-const KEY_STORE = "legion.adminKey";
 const VIEW_STORE = "legion.view";
 const INTERVAL_MS = 500;
 /** Log lines drawn at most (the newest); the filter and search see all kept lines. */
@@ -40,8 +46,10 @@ const button = document.querySelector("#dashboard-button");
 const dash = new Dash();
 let running = null; // AbortController of the open streams
 let paused = false;
+let heldLogs = []; // done lines that landed while paused: they enter the list on Resume
 let conn = { state: "idle", text: "" };
 let refused = null; // the AdminError that stopped the streams
+let lastKey = ""; // the key the open streams were started with (settings changes it)
 let level = 3;
 let search = "";
 let logsDirty = true;
@@ -75,7 +83,9 @@ function setPanel(id, node) {
 
 const slot = (name) => view.querySelector(`[data-slot="${name}"]`);
 
-export const adminKey = () => sessionStorage.getItem(KEY_STORE) ?? "";
+/** The key the streams send: the admin key from the settings, else the chat's API key (a server
+ *  without --admin-key answers local callers with it). */
+const dashboardKey = () => (getSettings().adminKey || "").trim() || (getSettings().apiKey || "").trim();
 
 // ---------- Streams ----------
 
@@ -84,12 +94,14 @@ function start() {
   refused = null;
   const ctrl = new AbortController();
   running = ctrl;
-  const key = adminKey() || getSettings().apiKey.trim();
+  heldLogs = []; // a reconnect replays the ring: nothing to catch up from the freeze
+  const key = dashboardKey();
+  lastKey = key;
   setConn("connecting", "connecting");
   const down = (err, retry) => {
     if (retry == null) {
       refused = err;
-      setConn("refused", "needs admin key");
+      setConn("refused", err.status === 403 ? "key not accepted" : "needs admin key");
       ctrl.abort();
     } else {
       setConn("down", `disconnected: ${err.message} (retry in ${(retry / 1000).toFixed(1)} s)`);
@@ -113,6 +125,13 @@ function start() {
     signal: ctrl.signal,
     onOpen: () => (reset = true),
     onEvent: (line) => {
+      if (paused) {
+        // Frozen views must stay consistent: a line pushed now would move the finished list
+        // under a snapshot that still shows the row running. Buffer it for Resume instead.
+        heldLogs.push({ line, reset });
+        reset = false;
+        return;
+      }
       dash.pushLogs([line], reset);
       reset = false;
       logsDirty = true;
@@ -165,17 +184,47 @@ export function initDashboard() {
   document.querySelector("#new-chat").addEventListener("click", back);
   document.querySelector("#conversations").addEventListener("click", back);
   addEventListener("hashchange", back);
+  // The streams' key lives in the settings dialog; saving it there reconnects an open panel.
+  on("settings", () => {
+    // A changed key always reconnects; while refused, saving reconnects even the same key
+    // (typing the admin key back unchanged after a rejection is the common retry).
+    if (!view.hidden && (dashboardKey() !== lastKey || refused != null)) start();
+  });
   if (sessionStorage.getItem(VIEW_STORE) === "dashboard") open();
 }
 
 // ---------- Skeleton ----------
-// A web page, not the terminal: a card grid. Headline cards on top, then slots and the
-// throughput chart, the engine (KV, speculative, MoE, step), the hardware (GPUs, memory,
-// links), the logs. Every card is redrawn per snapshot; chart hover is kept across redraws.
+// A web page, not the terminal: a card grid. Headline cards on top (the two throughput series
+// live in the Decode and Prefill cards), then slots, the engine (KV, speculative, MoE, step),
+// the hardware (GPUs, memory, links), the logs. Every card is redrawn per snapshot; chart hover
+// is kept across redraws. The Slots card toggles between the slot tiles and the request list.
 
 let chartWindow = "minute"; // "minute" (60 s) or "ten" (10 min)
 const hover = new Map(); // chart id -> fraction along x, while the pointer is over it
+const chartEls = new Map(); // chart id -> the wrap of the last draw, for the pointer tests below
+let pointer = { x: -1, y: -1 }; // last pointer position, for deciding whether a hover is stale
+// A redraw replaces every card, so a chart the pointer sits over is a new element each
+// second and never sees a pointerleave. The tip is therefore re-checked against the live
+// element (in chart) and against the pointer position here, and dropped when either says
+// the pointer is gone: without this, leaving a card mid-hover left the tip on screen.
+document.addEventListener(
+  "pointermove",
+  (e) => {
+    pointer = { x: e.clientX, y: e.clientY };
+    let changed = false;
+    for (const [id, el] of chartEls) {
+      if (!hover.has(id)) continue;
+      const r = el.isConnected ? el.getBoundingClientRect() : null;
+      const inside = r && pointer.x >= r.left && pointer.x <= r.right && pointer.y >= r.top && pointer.y <= r.bottom;
+      if (!inside) (hover.delete(id), (changed = true));
+    }
+    if (changed) schedule();
+  },
+  { passive: true },
+);
 let follow_ = true; // logs follow the tail
+let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
+let finishedPage = 0; // the page of the finished list the requests view shows
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -184,12 +233,53 @@ const card = (id, title, opts = {}, ...body) =>
     title || opts.right ? h("header", {}, title ? h("h3", {}, title) : null, opts.right ?? null) : null,
     ...body,
   );
+// The column count for n tiles that keeps the rows as even as possible at up to four
+// across: 6 slots make 3+3, 8 GPUs make 4+4, rather than 4+2.
+const evenCols = (n) => (n <= 1 ? 1 : Math.ceil(n / Math.ceil(n / 4)));
 const setCard = (id, node) => view.querySelector(`[data-card="${id}"]`)?.replaceWith(node);
 const chip = (text, cls = "", title) => h("span", { class: `dv-chip ${cls}`, title }, text);
 const empty = (text) => h("p", { class: "dv-empty" }, text);
-const info = (tip) => h("span", { class: "dv-info", title: tip, tabindex: "0", "aria-label": tip }, "i");
+// ⓘ badge with a translucent floating tip. The tip is centred under the
+// badge; when that would push it past the edge of its clipping card or the
+// viewport, it is slid back in. Clamping to the card matters because the
+// tiles clip overflow: a tip measured only against the viewport can still
+// sit half outside its own card and get cut off there.
+const info = (tip) => {
+  const pop = h("span", { class: "dv-pop", "aria-hidden": "true" }, tip);
+  const badge = h("span", { class: "dv-info", tabindex: "0", "aria-label": tip }, pop);
+  const clamp = () => {
+    pop.style.translate = "-50% 0";
+    // Measure while visible: the CSS shows the tip on :hover / :focus-visible,
+    // which may not have applied yet when this handler runs.
+    const wasHidden = getComputedStyle(pop).display === "none";
+    if (wasHidden) pop.style.display = "block";
+    const r = pop.getBoundingClientRect();
+    if (wasHidden) pop.style.display = "";
+    // The box the tip must stay inside: the nearest overflow-clipping ancestor
+    // intersected with the viewport (whichever is tighter on each side).
+    let left = 8;
+    let right = window.innerWidth - 8;
+    for (let n = badge.parentElement; n; n = n.parentElement) {
+      const ov = getComputedStyle(n);
+      if (ov.overflowX === "visible" && ov.overflowY === "visible") continue;
+      const b = n.getBoundingClientRect();
+      left = Math.max(left, b.left + 8);
+      right = Math.min(right, b.right - 8);
+      if (left >= right) break; // a degenerate band: keep the viewport bounds
+    }
+    const over_l = left - r.left;
+    const over_r = r.right - right;
+    if (over_l > 0) pop.style.translate = `calc(-50% + ${over_l}px) 0`;
+    else if (over_r > 0) pop.style.translate = `calc(-50% - ${over_r}px) 0`;
+  };
+  badge.addEventListener("pointerenter", clamp);
+  badge.addEventListener("focus", clamp);
+  return badge;
+};
 
 function build() {
+  slotsView = "slots"; // a rebuild (reopening the dashboard) starts at the cards
+  finishedPage = 0;
   view.replaceChildren(
     h(
       "div",
@@ -198,28 +288,29 @@ function build() {
       h(
         "div",
         { class: "dv-actions" },
-        h("button", { type: "button", onclick: togglePause, title: "Freeze the numbers (rates start over after it)" }, paused ? "Resume" : "Pause"),
-        h("button", { type: "button", onclick: () => (dash.resetMax(), schedule()), title: "Clear every max (the highest value since the page opened)" }, "Reset max"),
-        h("button", { type: "button", onclick: showKeyForm }, "Admin key"),
-        h("button", { type: "button", class: "dv-close", onclick: close, title: "Back to the chat" }, "Close"),
+        h("button", { type: "button", "data-slot": "pause", onclick: togglePause, title: "Freeze the numbers (rates start over after it)" }, paused ? "Resume" : "Pause"),
+        h("button", { type: "button", onclick: () => (dash.reset(), logsDirty = logsRedraw = true, schedule()), title: "Start every accumulated figure over: maxes, peaks, the history behind the charts, the logs, the finished requests" }, "Reset"),
       ),
     ),
-    h("div", { class: "dash-key", "data-slot": "key", hidden: true }),
-    h("div", { class: "dv-kpis", "data-slot": "kpis" }),
     h(
       "div",
-      { class: "dv-grid" },
-      card("slots", "Slots", { cls: "wide" }),
-      card("throughput", "Throughput", { cls: "wide" }),
-      card("kv", "KV cache"),
-      card("spec", "Speculative decoding"),
-      card("steps", "Engine step"),
-      card("moe", "MoE experts"),
-      card("gpus", "GPUs"),
-      card("memory", "Memory bandwidth"),
-      card("links", "Links"),
-      logsCard(),
-      helpCard(),
+      { class: "dv-main", "data-slot": "main" },
+      h("div", { class: "dv-kpis", "data-slot": "kpis" }),
+      h(
+        "div",
+        { class: "dv-grid" },
+        card("slots", "Slots", { cls: "wide" }),
+        card("kv", "KV cache"),
+        card("spec", "Speculative decoding"),
+        card("moe", "MoE experts"),
+        card("conv", "Cold tier"),
+        card("gpus", "GPUs"),
+        card("ram", "Host memory", { cls: "wide" }),
+        card("memory", "Memory bandwidth"),
+        card("links", "Links"),
+        logsCard(),
+        helpCard(),
+      ),
     ),
   );
   logsDirty = logsRedraw = true;
@@ -228,56 +319,58 @@ function build() {
 
 function togglePause(e) {
   paused = !paused;
-  e.currentTarget.textContent = paused ? "Resume" : "Pause";
-  if (!paused) dash.restart(); // rates after a pause would span it
+  if (e && e.currentTarget) e.currentTarget.textContent = paused ? "Resume" : "Pause";
+  if (!paused) {
+    for (const { line, reset } of heldLogs) dash.pushLogs([line], reset);
+    heldLogs = [];
+    dash.restart(); // rates after a pause would span it
+    build(); // the frozen SVG scales fit the pause-time range: rebuild with live ones
+    return;
+  }
   schedule();
 }
 
-function showKeyForm() {
-  const box = slot("key");
-  const input = h("input", {
-    type: "password",
-    autocomplete: "off",
-    spellcheck: "false",
-    placeholder: "Admin key (legion serve --admin-key)",
-    "aria-label": "Admin key",
-  });
-  input.value = adminKey();
-  const save = (value) => {
-    const v = value.trim();
-    if (v) sessionStorage.setItem(KEY_STORE, v);
-    else sessionStorage.removeItem(KEY_STORE);
-    box.hidden = true;
-    start();
-  };
-  box.replaceChildren(
+// A blocked panel: the scrim over the cards, pointing at the settings dialog for the key.
+function keyScrim(title, note) {
+  return h(
+    "div",
+    { class: "dv-veil" },
     h(
-      "form",
-      { onsubmit: (e) => (e.preventDefault(), save(input.value)) },
-      refused
-        ? h("p", { class: "dash-refused", role: "alert" }, needsKeyText())
-        : h("p", {}, "The stats and logs need the server's admin key when it has one. Kept for this tab only, apart from the chat's API key."),
-      h(
-        "div",
-        { class: "dash-key-row" },
-        input,
-        h("button", { type: "submit" }, "Connect"),
-        h("button", { type: "button", onclick: () => save("") }, "Forget"),
-      ),
+      "div",
+      { class: "dv-veil-box" },
+      h("b", {}, title),
+      h("p", {}, note),
+      h("button", { type: "button", onclick: () => document.querySelector("#settings-button").click() }, "Open settings"),
     ),
   );
-  box.hidden = false;
-  input.focus();
 }
 
-function needsKeyText() {
-  const what =
-    refused.status === 401
-      ? adminKey()
-        ? "That admin key was not accepted"
-        : "This server needs an admin key"
-      : "Not allowed";
-  return `${what} (HTTP ${refused.status}: ${refused.message}).`;
+/** Whether the panels are blocked on the key: the streams were refused, or no admin key is set
+ *  and the streams are not live yet (a keyless server lets the chat key through, and once the
+ *  first snapshot arrives there is nothing to point at). */
+const keyBlocked = () =>
+  refused != null || (!dashboardKey() && (conn.state === "idle" || conn.state === "connecting"));
+
+/** The scrim over the cards while the key is missing or wrong; gone the moment a stream lives. */
+function drawScrim() {
+  const main = slot("main");
+  if (!main) return;
+  let now = null;
+  if (refused != null) {
+    now = keyScrim(
+      refused.status === 403 ? "The key was refused" : "Admin key refused",
+      `The server rejected the key for the stats and logs streams: ${refused.message}. Set the server's --admin-key in Settings, next to the chat's API key.`,
+    );
+  } else if (keyBlocked()) {
+    now = keyScrim("Admin key needed", "The stats and logs streams need the server's --admin-key. Set it in Settings, next to the chat's API key.");
+  }
+  const here = main.querySelector(".dv-veil");
+  if (!now) {
+    here?.remove();
+    return;
+  }
+  if (here) here.replaceWith(now);
+  else main.append(now);
 }
 
 // ---------- Drawing ----------
@@ -285,17 +378,17 @@ function needsKeyText() {
 function render() {
   frame = 0;
   if (view.hidden) return;
-  if (refused && slot("key").hidden) showKeyForm();
+  drawScrim();
   const s = dash.snap;
   drawHead(s);
   drawKpis(s);
   drawSlots(s);
-  drawThroughput(s);
   drawKv(s);
   drawSpec(s);
-  drawSteps();
   drawMoe(s);
+  drawConv(s);
   drawGpus(s);
+  drawRam(s);
   drawMemory();
   drawLinks();
   if (logsDirty && (!paused || logsRedraw)) drawLogs(); // paused: new lines wait for Resume
@@ -307,7 +400,7 @@ function drawHead(s) {
   if (!s) {
     slot("head").replaceChildren(
       h("div", { class: "dv-model" }, h("b", {}, "Legion"), pill),
-      h("div", { class: "dv-sub" }, refused ? "the stats need the server's admin key" : "waiting for the first snapshot"),
+      h("div", { class: "dv-sub" }, refused ? `the streams refused the key: ${refused.message}` : "waiting for the first snapshot"),
     );
     return;
   }
@@ -341,9 +434,11 @@ function spark(data, cls, top) {
   return svg;
 }
 
-/** A line chart with a y grid and hover: `series` = [{ name, cls, data, unit, digits }]. */
-function chart(id, series, secondsPerPoint) {
-  const W = 600, H = 170, L = 44, R = 8, T = 8, B = 22;
+/** A line chart with a y grid and hover: `series` = [{ name, cls, data, unit, digits }].
+ *  `w` is the viewBox width: pass the card's pixel width so the drawn height stays ~170 px
+ *  whether the chart fills a wide card or shares one (the tiles are 600 by default). */
+function chart(id, series, secondsPerPoint, w) {
+  const W = w ?? 600, H = 170, L = 44, R = 8, T = 8, B = 22;
   const n = Math.max(...series.map((x) => x.data.length), 0);
   const svg = h("svg:svg", { viewBox: `0 0 ${W} ${H}`, class: "dv-chart", role: "img", "aria-label": series.map((x) => x.name).join(" and ") });
   const top = niceTop(Math.max(1, ...series.flatMap((x) => x.data.map((v) => v ?? 0))));
@@ -358,11 +453,15 @@ function chart(id, series, secondsPerPoint) {
   for (const x of series) {
     if (x.data.length < 2) continue;
     const off = n - x.data.length;
-    const pts = x.data.map((v, i) => `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`);
-    svg.append(
-      h("svg:path", { d: `M${px(off)},${py(0)} L${pts.join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }),
-      h("svg:polyline", { points: pts.join(" "), class: `line ${x.cls}` }),
-    );
+    const pts = x.data.map((v, i) => (v == null ? null : `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`));
+    if (x.area !== false) svg.append(h("svg:path", { d: `M${px(off)},${py(0)} L${pts.filter((p) => p != null).join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }));
+    // A null samples nothing (a link with no counter of any kind): it breaks the line into
+    // runs instead of drawing it along the baseline, where a real zero and a gap would
+    // be indistinguishable.
+    let run = [];
+    const flush = () => { if (run.length > 1) svg.append(h("svg:polyline", { points: run.join(" "), class: `line ${x.cls}` })); run = []; };
+    for (const p of pts) { if (p == null) flush(); else run.push(p); }
+    flush();
   }
   const wrap = h("div", { class: "dv-chart-wrap" }, svg);
   if (n === 0) {
@@ -398,6 +497,26 @@ function chart(id, series, secondsPerPoint) {
   };
   wrap.addEventListener("pointermove", track);
   wrap.addEventListener("pointerleave", () => (hover.delete(id), schedule()));
+  chartEls.set(id, wrap);
+  // Once laid out: slide the tip back inside its card (the tiles clip overflow, so a tip
+  // centred on a late point is cut off at the right edge), and drop the hover if the
+  // pointer has in fact left — a redraw cannot see a leave that happened between draws.
+  requestAnimationFrame(() => {
+    const tip = wrap.querySelector(".dv-tip");
+    if (!tip) return;
+    const b = wrap.getBoundingClientRect();
+    if (!b.width) return;
+    if (!(pointer.x >= b.left && pointer.x <= b.right && pointer.y >= b.top && pointer.y <= b.bottom)) {
+      hover.delete(id);
+      schedule();
+      return;
+    }
+    const r = tip.getBoundingClientRect();
+    const over_l = b.left + 6 - r.left;
+    const over_r = r.right - (b.right - 6);
+    if (over_l > 0) tip.style.translate = `calc(-50% + ${over_l.toFixed(0)}px) 0`;
+    else if (over_r > 0) tip.style.translate = `calc(-50% - ${over_r.toFixed(0)}px) 0`;
+  });
   return wrap;
 }
 
@@ -458,21 +577,238 @@ function kpi(label, value, unit, sub, sparkData, cls, tip) {
 
 function drawKpis(s) {
   if (!s) return slot("kpis").replaceChildren();
-  const e = s.engine, l = s.latency;
-  const dec = dash.series((p) => p.decode).minute;
-  const pre = dash.series((p) => p.prefill).minute;
+  const l = s.latency;
   const pm = (of, d) => `peak ${fixed(dash.peak(of), d)} · max ${fixed(dash.max(of), d)}`;
+  const step = chartWindow === "minute" ? 1 : 10;
+  const dec = dash.series((p) => p.decode)[chartWindow];
+  const pre = dash.series((p) => p.prefill)[chartWindow];
   slot("kpis").replaceChildren(
-    kpi("Decode", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), dec, "decode", "Generated tokens per second, all requests together. Peak: highest in the last 10 s; max: since this page opened."),
-    kpi("Prefill", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), pre, "prefill", "Prompt tokens per second while prompts are being read."),
-    kpi("Requests", String(e.running), "active", `${e.waiting} queued · ${e.prefilling} prefill · ${e.decoding} decode`, null, "reqs"),
-    kpi("Time to first token", ms(l.ttft_p50_ms), "p50", `p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`, null, "lat", `Over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`),
+    bigKpi("Decode (TG)", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together (TG). Peak: highest in the last 10 s; max: since this page opened."),
+    bigKpi("Prefill (PP)", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read (PP). The 60 s / 10 min switch is shared by every chart on the page."),
+    ttftKpi(l),
+    stepKpi(),
+  );
+}
+
+/** The latency tile: the p50 as number and unit split, so the unit sits in the muted face
+ *  like every other card instead of inside the mono headline. */
+function ttftKpi(l) {
+  const t = msParts(l.ttft_p50_ms);
+  return h(
+    "div",
+    { class: "dv-kpi lat" },
+    h("div", { class: "label" }, "Time to first token (TTFT)", info(`Over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`)),
+    h("div", { class: "value" }, h("b", {}, t.n), h("span", {}, `${t.u} p50`)),
+    h("div", { class: "sub" }, `p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`),
+  );
+}
+
+/** The Engine step tile in the headline row: the host phases of one step as a share of its
+ *  wall time (the queue side kept from the old Requests tile), replacing the grid card. */
+function stepKpi() {
+  const r = dash.rates;
+  const parts = r ? stepParts(r.stepUs) : [];
+  const total = parts.reduce((a, p) => a + p[1], 0);
+  // The bar is always there, empty or not: the tile's height must not change when the
+  // timings arrive, or every card in the headline row jumps once.
+  const stack = h(
+    "div",
+    { class: "dv-stack kpi" },
+    total > 0
+      ? parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${((us / total) * 100).toFixed(0)}%` }))
+      : h("div", { class: "part idle", style: { flexGrow: 1 } }),
+  );
+  const sub = total > 0 ? `${(1e6 / total).toFixed(0)} steps/s` : "no steps timed yet";
+  const tip = "Wall time of one engine step split into host phases: the step body (kernels, attention and the TP exchange run inside it), the draft+verify pass, sampling and the host gaps between steps. The sub line is the step rate implied by the mean wall time.";
+  return h(
+    "div",
+    { class: "dv-kpi step" },
+    h("div", { class: "label" }, "Engine step", info(tip)),
+    h("div", { class: "value" }, h("b", {}, total > 0 ? `${(total / 1000).toFixed(1)}` : "–"), h("span", {}, "ms")),
+    h("div", { class: "sub" }, sub),
+    stack,
+  );
+}
+
+/** A headline card that carries its own line chart and the 60 s / 10 min switch: the two
+ *  throughput series live here, no separate card. */
+function bigKpi(label, value, unit, sub, cls, id, data, step, tip) {
+  return h(
+    "div",
+    { class: `dv-kpi big ${cls}` },
+    h("div", { class: "label" }, label, info(tip)),
+    windowToggle(),
+    h("div", { class: "value" }, h("b", {}, value), h("span", {}, unit)),
+    h("div", { class: "sub" }, sub),
+    h("div", { class: "dv-bigchart" }, chart(id, [{ name: label.split(" ")[0].toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step, 480)),
+  );
+}
+
+/** The wall-time bar: the queue, prefill and decode phases of one finished request, the
+ *  segments at their true proportions (the queue in amber, prefill in cyan, decode in green). */
+function wallBar(r) {
+  const dec = r.seconds != null && r.prefill_s != null ? Math.max(r.seconds - r.prefill_s, 0) : null;
+  const parts = [
+    ["queue", r.queue_ms == null ? null : r.queue_ms / 1e3, "q"],
+    ["prefill", r.prefill_s, "p"],
+    ["decode", dec, "d"],
+  ].filter(([, v]) => v != null && v > 0);
+  const total = parts.reduce((s, [, v]) => s + v, 0);
+  if (total <= 0) return h("div", { class: "dv-wall", title: "no phases reported" });
+  return h(
+    "div",
+    { class: "dv-wall", title: `${duration(wallSeconds(r) ?? total)} wall` },
+    parts.map(([name, v, cls]) => {
+      const share = (v * 100) / total;
+      const label = share >= 8 ? `${name} ${Math.round(share)}%` : "";
+      return h("span", { class: cls, style: { flexGrow: String(v) }, title: `${name} ${duration(v)} (${share.toFixed(0)}%)` }, label);
+    }),
+  );
+}
+
+/** The finished requests, newest first, as the engine's own `request done` lines report them.
+ *  The request view pages them RECENT_PAGE at a time (the pager sits on the Finished title row). */
+const RECENT_PAGE = 10;
+const RECENT_COLS = [
+  ["#", ""],
+  ["Prompt (cached)", ""],
+  ["Gen", ""],
+  ["PP/TG", "hide-narrow"],
+  ["Wall s", "hide-narrow"],
+  ["Split", ""],
+];
+const rcell = (text, cls = "") => h("span", { class: cls }, text);
+const rnum = (v, fmt, cls = "") => rcell(v == null ? "n/a" : fmt(v), cls);
+
+/** Wall seconds kept to a tenth: `7.9s`, `94.2s`, `2m05s` past a minute. */
+const wallSec = (v) => (v == null ? "n/a" : v < 100 ? `${v.toFixed(1)}s` : duration(v));
+
+function recentRows(rows) {
+  const grid = (cls, cells) => h("div", { class: `dv-rrow ${cls}` }, cells.map(([t, c]) => rcell(t, c)));
+  return h(
+    "div",
+    { class: "dv-recent dv-done" },
+    grid("head", RECENT_COLS),
+    ...rows.map((r) => {
+      const cold = r.prompt - r.cached; // the tokens the prefix cache did not answer for
+      const pp = r.prefill_s > 0 ? cold / r.prefill_s : null;
+      return h(
+        "div",
+        { class: "dv-rrow" },
+        rcell(`#${r.id}`),
+        rcell(`${tokens(r.prompt)} (${pct(r.prompt > 0 ? (r.cached * 100) / r.prompt : null)})`),
+        rnum(r.generated, (v) => String(Math.round(v))),
+        rcell(`${pp == null ? "n/a" : compact(pp)}/${r.tg == null ? "n/a" : r.tg.toFixed(1)}`, "hide-narrow"),
+        rnum(wallSeconds(r), wallSec, "hide-narrow"),
+        wallBar(r),
+      );
+    }),
+  );
+}
+
+function toggleSlotsView() {
+  slotsView = slotsView === "slots" ? "requests" : "slots";
+  finishedPage = 0; // each visit starts at the newest page
+  schedule();
+}
+
+/** The live half of the request view: every in-flight and queued row of the snapshot. A queued
+ *  row is not on a slot yet, so its row carries the wait; a running one carries its slot. */
+const LIVE_COLS = [
+  ["#", ""],
+  ["State", ""],
+  ["Endpoint", "hide-narrow"],
+  ["Prompt", ""],
+  ["Generated", ""],
+  ["TTFT", "hide-narrow"],
+  ["tok/s", "hide-narrow"],
+  ["On screen", ""],
+];
+
+function liveRows(s) {
+  const slotOf = new Map((s.slots ?? []).filter((x) => x.request != null).map((x) => [x.request, x]));
+  const groups = new Set((s.slots ?? []).map((x) => x.group)).size;
+  const rows = s.requests
+    .slice()
+    .sort((a, b) => (a.state === "queued") - (b.state === "queued") || a.id - b.id); // running first, then the queue in arrival order
+  const grid = (cls, cells) => h("div", { class: `dv-rrow ${cls}` }, cells.map(([t, c]) => rcell(t, c)));
+  return h(
+    "div",
+    { class: "dv-recent" },
+    grid("head", LIVE_COLS),
+    ...rows.map((r) => {
+      const x = slotOf.get(r.id);
+      const queued = r.state === "queued";
+      return h(
+        "div",
+        { class: "dv-rrow" },
+        rcell(r.id == null ? "n/a" : `#${r.id}`),
+        h("span", {}, chip(queued ? "queued" : x ? `slot ${groups > 1 ? `${x.group}.${x.slot}` : x.slot}` : r.state, `st-${r.state}`, queued ? "waiting for a slot" : undefined)),
+        rcell(r.endpoint ?? "n/a", "hide-narrow"),
+        rnum(r.prompt_tokens, tokens),
+        rnum(r.generated, (v) => String(Math.round(v))),
+        rnum(r.ttft_ms, (v) => ms(v), "hide-narrow"),
+        rnum(r.tok_s, (v) => v.toFixed(1), "hide-narrow"),
+        rcell(queued ? `waiting ${duration(r.age_ms / 1e3)}` : duration(r.age_ms / 1e3)),
+      );
+    }),
   );
 }
 
 /** One row per context slot. Uses the server's slots when it reports them (#1406 r2), else
  *  places the running requests in order and shows the rest free. */
 const hasSlots = (s) => Array.isArray(s.slots) && s.slots.length > 0;
+
+/** The body of the Slots card's requests view: the live rows (in flight and queued), then the
+ *  finished ones the engine logged, newest first. Both empty only on a server with no traffic. */
+function requestsRows(s) {
+  const live = s.requests.length ? liveRows(s) : empty("Nothing in flight or queued right now.");
+  const all = dash.recent.slice(-RECENT_KEEP).reverse();
+  const pages = Math.max(1, Math.ceil(all.length / RECENT_PAGE));
+  finishedPage = Math.min(Math.max(finishedPage, 0), pages - 1);
+  const shown = all.slice(finishedPage * RECENT_PAGE, finishedPage * RECENT_PAGE + RECENT_PAGE);
+  const done = all.length ? recentRows(shown) : empty("No request has finished since the logs were opened.");
+  // The TG/PP line: what the engine has really computed (generated tokens, and prompt
+  // tokens read — the server's counters exclude prefix-cache hits and revived chats) and
+  // the live rates of both. This is the Decode/Prefill pair folded into the request view.
+  const e = s.engine ?? {};
+  const rt = dash.rates;
+  const sum = (k, v, tip) => h("span", { class: "s", title: tip }, h("b", {}, k), " ", v);
+  const head = h(
+    "div",
+    { class: "dv-rhead" },
+    h("h4", {}, `In flight · ${s.requests.filter((r) => r.state !== "queued").length} running, ${s.requests.filter((r) => r.state === "queued").length} queued`),
+    h(
+      "div",
+      { class: "dv-rsum" },
+      sum("TG", tokens(e.generated_tokens ?? 0), "Tokens generated since the server booted, all requests together."),
+      sum("PP", tokens(e.prompt_tokens ?? 0), "Prompt tokens actually read since boot: prefix-cache hits and revived chats are not counted."),
+      sum("TG/s", rt ? fixed(rt.decodeTokS, 1) : "n/a", "Live aggregate decode rate."),
+      sum("PP/s", rt ? fixed(rt.prefillTokS, 0) : "n/a", "Live aggregate prefill rate."),
+    ),
+  );
+  return h(
+    "div",
+    { class: "dv-rview" },
+    head,
+    live,
+    h(
+      "div",
+      { class: "dv-rhead" },
+      h("h4", {}, `Finished · ${all.length}`),
+      pages > 1
+        ? h(
+            "div",
+            { class: "dv-rfin-nav" },
+            h("button", { type: "button", class: "dv-recent-btn", disabled: finishedPage === 0, title: "Newer finished requests", onclick: () => { finishedPage--; schedule(); } }, "‹"),
+            h("span", {}, `${finishedPage + 1} / ${pages}`),
+            h("button", { type: "button", class: "dv-recent-btn", disabled: finishedPage >= pages - 1, title: "Older finished requests", onclick: () => { finishedPage++; schedule(); } }, "›"),
+          )
+        : null,
+    ),
+    done,
+  );
+}
 
 function slotRows(s) {
   if (hasSlots(s)) {
@@ -497,6 +833,14 @@ function slotRows(s) {
 
 function drawSlots(s) {
   if (!s) return setCard("slots", card("slots", "Slots", { cls: "wide" }));
+  if (slotsView === "requests") {
+    const right = h(
+      "div",
+      { class: "dv-slot-right" },
+      h("button", { type: "button", class: "dv-recent-btn", onclick: toggleSlotsView, title: "Back to the context slots" }, "Slots View"),
+    );
+    return setCard("slots", card("slots", "Requests", { cls: "wide", right }, requestsRows(s)));
+  }
   const rows = slotRows(s);
   const ctx = s.header.ctx_size;
   const count = (st) => rows.filter((r) => (st === "busy" ? r.state === "prefill" || r.state === "decode" : r.state === st)).length;
@@ -536,41 +880,32 @@ function drawSlots(s) {
       ...body,
     );
   });
-  const right = h("div", { class: "dv-legend" }, chip(`${count("busy")} busy`, "st-decode"), chip(`${count("warm")} warm`, "st-warm"), chip(`${count("free")} free`, "st-free"));
+  const right = h(
+    "div",
+    { class: "dv-slot-right" },
+    h("div", { class: "dv-legend" }, chip(`${count("busy")} busy`, "st-decode"), chip(`${count("warm")} warm`, "st-warm"), chip(`${count("free")} free`, "st-free")),
+    h("button", { type: "button", class: "dv-recent-btn", onclick: toggleSlotsView, title: "All requests: in flight and queued, then the finished ones with their wall-time split" }, "Requests View"),
+  );
   setCard(
     "slots",
     card(
       "slots",
       "Slots",
       { cls: "wide", right },
-      (() => { const g = h("div", { class: "dv-slots" }, tiles); g.style.setProperty("--n", String(Math.min(tiles.length, 4))); return g; })(),
+      (() => { const g = h("div", { class: "dv-slots" }, tiles); g.style.setProperty("--n", String(evenCols(tiles.length))); return g; })(),
       queued.length ? h("div", { class: "dv-queue" }, `${queued.length} queued: `, queued.map((q) => chip(`#${q.id} ${duration(q.age_ms / 1e3)}`))) : null,
       hasSlots(s) ? null : h("p", { class: "dv-note" }, "This server does not report its slots yet, so requests are listed in order: the real slot numbers and warm chats appear with the server update."),
     ),
   );
 }
 
-function drawThroughput(s) {
-  const toggle = h(
+/** The 60 s / 10 min switch shared by every card with a chart; all of them follow one window. */
+function windowToggle() {
+  return h(
     "div",
     { class: "dv-seg", role: "group", "aria-label": "Chart window" },
     [["minute", "60 s"], ["ten", "10 min"]].map(([k, t]) =>
       h("button", { type: "button", "aria-pressed": String(chartWindow === k), onclick: () => ((chartWindow = k), schedule()) }, t),
-    ),
-  );
-  if (!s) return setCard("throughput", card("throughput", "Throughput", { cls: "wide", right: toggle }));
-  const dec = dash.series((p) => p.decode)[chartWindow];
-  const pre = dash.series((p) => p.prefill)[chartWindow];
-  const step = chartWindow === "minute" ? 1 : 10;
-  setCard(
-    "throughput",
-    card(
-      "throughput",
-      "Throughput",
-      { cls: "wide", right: toggle },
-      h("div", { class: "dv-chart-legend" }, h("span", {}, h("i", { class: "decode" }), "decode tok/s"), h("span", {}, h("i", { class: "prefill" }), "prefill tok/s")),
-      chart("tp-dec", [{ name: "decode", cls: "decode", data: dec, unit: "tok/s", digits: 1 }], step),
-      chart("tp-pre", [{ name: "prefill", cls: "prefill", data: pre, unit: "tok/s", digits: 0 }], step),
     ),
   );
 }
@@ -610,8 +945,11 @@ function drawSpec(s) {
   if (!s) return setCard("spec", card("spec", "Speculative decoding"));
   const hd = s.header, sp = s.engine.spec;
   if (!hd.spec || hd.spec === "none") return setCard("spec", card("spec", "Speculative decoding", {}, empty("off (no --spec)")));
-  const live = dash.rates?.acceptedPerStep ?? null;
-  const total = sp.steps > 0 ? sp.accepted / sp.steps : null;
+  // The headline is the acceptance rate: what share of the drafts the target kept. The per-step
+  // token count follows from it and the depth, so it is not worth its own number.
+  const live = dash.rates?.acceptRate ?? null;
+  const drafted = sp.by_position.reduce((a, [d]) => a + d, 0);
+  const all = drafted > 0 ? Math.min(sp.by_position.reduce((a, [, ac]) => a + ac, 0) / drafted, 1) : null;
   const pos = sp.by_position.map(([d, a]) => (d > 0 ? a / d : null));
   const bars = h(
     "div",
@@ -631,7 +969,7 @@ function drawSpec(s) {
       "spec",
       "Speculative decoding",
       { right: chip(`${hd.spec} ${specDepth(hd.spec_k)}`) },
-      h("div", { class: "dv-row big" }, h("b", { class: "decode" }, fixed(live, 2)), h("span", {}, "tokens accepted per step"), h("span", { class: "dim" }, `all ${fixed(total, 2)} · depth ${sp.mean_k.toFixed(1)}`)),
+      h("div", { class: "dv-row big" }, h("b", { class: "decode" }, pct(live == null ? null : live * 100)), h("span", {}, "accepted"), h("span", { class: "dim" }, `all ${pct(all == null ? null : all * 100)} · depth ${sp.mean_k.toFixed(1)}`)),
       pos.length ? [h("div", { class: "dv-caption" }, "accepted by draft position"), bars] : empty("no drafts yet"),
     ),
   );
@@ -662,40 +1000,67 @@ function drawMoe(s) {
   );
 }
 
-function drawSteps() {
+function drawConv(s) {
+  if (!s) return setCard("conv", card("conv", "Cold tier"));
+  const c = s.engine.conv_tier;
+  if (!c) return setCard("conv", card("conv", "Cold tier", {}, empty("no --conv-disk tier")));
   const r = dash.rates;
-  if (!r) return setCard("steps", card("steps", "Engine step"));
-  const parts = stepParts(r.stepUs);
-  const total = parts.reduce((a, p) => a + p[1], 0);
-  if (!r.stepUs.length || total <= 0) return setCard("steps", card("steps", "Engine step", {}, empty("no steps timed yet")));
+  const cr = r?.conv;
+  const gib = (b) => `${(b / 2 ** 30).toFixed(1)} GiB`;
+  const over = c.cap_bytes > 0 && c.held_bytes > c.cap_bytes;
+  const frac = c.cap_bytes > 0 ? c.held_bytes / c.cap_bytes : null;
+  const cacheAll = (c.state_cache_hit ?? 0) + (c.state_cache_miss ?? 0);
+  const disk = s.header?.conv_disk_desc;
   setCard(
-    "steps",
+    "conv",
     card(
-      "steps",
-      "Engine step",
-      { right: h("span", { class: "dim" }, `${(total / 1000).toFixed(2)} ms per step`) },
-      h("div", { class: "dv-stack" }, parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${us.toFixed(0)} µs (${((us / total) * 100).toFixed(0)}%)` }))),
-      h("div", { class: "dv-stack-legend" }, parts.map(([name, us, cls]) => h("span", {}, h("i", { class: cls }), name, h("b", {}, `${((us / total) * 100).toFixed(0)}%`)))),
-      h("p", { class: "dv-note" }, "Host time on the engine thread; GPU kernels, attention and the TP exchange sit inside “step”."),
+      "conv",
+      disk ? `Cold tier on ${disk}` : "Cold tier",
+      { right: over ? chip("over cap", "bad") : null },
+      h(
+        "div",
+        { class: "dv-row" },
+        h("span", {}, "index held"),
+        h("b", {}, gib(c.held_bytes)),
+        h("span", { class: "dim" }, `of ${gib(c.cap_bytes)}`),
+      ),
+      meter(frac ?? 0, { cls: over ? "bad" : null, title: over ? "over cap: the next trim evicts least-recently-used entries" : undefined }),
+      h(
+        "div",
+        { class: "dv-stats" },
+        stat("revives", String(c.walks), `${c.chains_present} found on disk`),
+        stat("hydrate", cr?.hydrateGbS != null ? `${gb(cr.hydrateGbS)} GB/s` : "-", cr?.hydrateBytesPerWalk ? `${gib(cr.hydrateBytesPerWalk)} per walk` : null),
+        stat("disk read", cr?.diskReadGbS != null ? `${gb(cr.diskReadGbS)} GB/s` : "-", "whole device"),
+        stat("disk write", cr?.diskWriteGbS != null ? `${gb(cr.diskWriteGbS)} GB/s` : "-", "whole device"),
+        stat("state cache", gib(c.state_cache_bytes), cacheAll ? `${pct(((c.state_cache_hit ?? 0) / cacheAll) * 100)} all` : null),
+        stat("writer queue", gib(c.pending_bytes), c.dumps_backpressured ? `${c.dumps_backpressured} backpressured` : null),
+      ),
     ),
   );
 }
 
 function drawGpus(s) {
-  const wide = (s?.gpus.length ?? 1) > 1 ? "wide" : "";
+  const host = s?.host_gpus ?? [];
+  const wide = (s?.gpus.length ?? 1) + host.length > 1 ? "wide" : "";
   if (!s) return setCard("gpus", card("gpus", "GPUs", { cls: wide }));
   const why = dash.hwMissing();
   if (why) return setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, empty(why)));
   const gib = (b) => (b / 2 ** 30).toFixed(1);
-  const tiles = s.gpus.map((g) => {
+  const tile = (g, idle) => {
     const k = gpuKey(g);
     const sm = g.sm_busy_pct;
     const vram = g.vram_used != null && g.vram_total != null ? g.vram_used / g.vram_total : null;
     const pk = dash.peak(`sm:${k}`);
     return h(
       "div",
-      { class: "dv-gpu" },
-      h("div", { class: "head" }, h("b", {}, gpuLabel(g)), h("span", { class: "name", title: g.name }, g.name ?? "")),
+      { class: `dv-gpu${idle ? " idle" : ""}`, title: idle ? "The engine does not run on this GPU" : null },
+      h(
+        "div",
+        { class: "head" },
+        h("b", {}, gpuLabel(g)),
+        g.numa_node == null ? null : h("span", { class: "dim", title: "NUMA node (sysfs)" }, `n${g.numa_node}`),
+        h("span", { class: "name", title: g.name }, g.name ?? ""),
+      ),
       h("div", { class: "dv-row" }, h("span", {}, "compute"), h("b", {}, pct(sm)), h("span", { class: "dim" }, `peak ${fixed(pk, 0)}%`)),
       meter(sm == null ? 0 : sm / 100, { peak: pk == null ? null : pk / 100 }),
       h(
@@ -704,7 +1069,11 @@ function drawGpus(s) {
         h("span", {}, "VRAM"),
         h("b", {}, vram != null ? `${gib(g.vram_used)} / ${gib(g.vram_total)} GiB` : g.unified ? "unified" : "n/a"),
       ),
-      vram != null ? meter(vram, { cls: "vram" }) : null,
+      vram == null
+        ? null
+        : g.vram_parts == null
+          ? meter(vram, { cls: "vram" })
+          : vramBar(g, gib),
       h(
         "div",
         { class: "dv-stats small" },
@@ -713,72 +1082,195 @@ function drawGpus(s) {
         stat("clocks", g.sm_clock_mhz == null ? "n/a" : `${g.sm_clock_mhz} MHz`, g.mem_clock_mhz == null ? null : `mem ${g.mem_clock_mhz} MHz`),
       ),
     );
-  });
-  setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, h("div", { class: "dv-gpus" }, tiles)));
+  };
+  const tiles = [...s.gpus.map((g) => tile(g, false)), ...host.map((g) => tile(g, true))];
+  const grid = h("div", { class: "dv-gpus" }, tiles);
+  grid.style.setProperty("--n", String(evenCols(tiles.length)));
+  const split = s.gpus.some((g) => g.vram_parts != null);
+  setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, grid, split ? vramLegend() : null));
+}
+
+/** VRAM split by purpose: what Legion holds, what else holds, then the free track. */
+const VRAM_PARTS = [
+  ["weights", "w", "model weights"],
+  ["kv", "kv", "KV cache"],
+  ["states", "st", "recurrent states"],
+  ["experts", "ex", "expert cache"],
+  ["compute", "cp", "compute buffers"],
+];
+function vramBar(g, gib) {
+  const used = g.vram_used;
+  const p = g.vram_parts || {};
+  const held = VRAM_PARTS.reduce((a, [k]) => a + (p[k] || 0), 0);
+  const other = Math.max(used - held, 0);
+  const total = g.vram_total;
+  const seg = (cls, b, name) =>
+    b > 0 ? h("div", { class: `seg ${cls}`, style: { flexGrow: b }, title: `${name}: ${gib(b)} GiB` }) : null;
+  return h(
+    "div",
+    {
+      class: "dv-vram",
+      title: `Legion ${gib(held)} · other ${gib(other)} · free ${gib(Math.max(total - used, 0))} GiB of ${gib(total)}`,
+    },
+    [
+      ...VRAM_PARTS.map(([k, cls, name]) => seg(cls, p[k] || 0, name)),
+      seg("other", other, "other process"),
+      seg("free", Math.max(total - used, 0), "free"),
+    ]
+  );
+}
+function vramLegend() {
+  return h(
+    "div",
+    { class: "dv-chart-legend" },
+    [
+      ...VRAM_PARTS.map(([, cls, name]) => h("span", {}, h("i", { class: `v-${cls}` }), name)),
+      h("span", {}, h("i", { class: "v-other" }), "other process"),
+      h("span", {}, h("i", { class: "v-free" }), "free"),
+    ]
+  );
+}
+
+/** Host RAM split by holder: what Legion holds by use, what else holds, page cache, free.
+ *  One row per NUMA node when sysfs reports them, one row for the host when it does not. */
+const RAM_PARTS = [
+  ["experts", "ex", "expert arena"],
+  ["kv", "kv", "KV host tier"],
+  ["states", "st", "saved states"],
+  ["weights", "w", "host weights"],
+  ["tp", "tp", "TP buffers"],
+];
+function drawRam(s) {
+  const rows = s?.ram ?? [];
+  if (!s) return setCard("ram", card("ram", "Host memory", { cls: "wide" }));
+  if (!rows.length) return setCard("ram", card("ram", "Host memory", { cls: "wide" }, empty("host RAM not reported")));
+  const gib = (b) => (b / 2 ** 30).toFixed(1);
+  const partTotal = (p) => RAM_PARTS.reduce((a, [k]) => a + (p?.[k] || 0), 0);
+  const bar = (r) => {
+    const legion = partTotal(r.legion);
+    const other = Math.max(r.total - r.free - r.cache - legion, 0);
+    const seg = (cls, b, name, label) =>
+      b > 0
+      ? h("div", { class: `seg ${cls}`, style: { flexGrow: String(b) }, title: `${name}: ${gib(b)} GiB` }, label)
+      : null;
+    const share = (b) => (b * 100) / Math.max(r.total, 1);
+    const label = (cls, b, name) => (share(b) >= 8 ? `${cls} ${Math.round(share(b))}%` : "");
+    return h(
+      "div",
+      { class: "dv-ram", title: `Legion ${gib(legion)} · free ${gib(r.free)} of ${gib(r.total)} GiB` },
+      [
+        ...RAM_PARTS.map(([k, cls, name]) => seg(cls, r.legion?.[k] || 0, name, label(cls, r.legion?.[k] || 0, name))),
+        seg("other", other, "other process", label("other", other)),
+        seg("cache", r.cache, "page cache", label("cache", r.cache)),
+        seg("free", r.free, "free", label("free", r.free)),
+      ]
+    );
+  };
+  const lone = rows.length === 1 && rows[0].node == null; // a single-node host: the whole machine
+  const nodeName = (n) => (n == null ? (lone ? "RAM" : "unbound") : `node ${n}`);
+  const grid = h(
+    "div",
+    { class: "dv-ramgrid" },
+    rows.map((r) =>
+      h(
+        "div",
+        { class: "dv-ramrow" },
+        h("span", { class: "dv-ramname", title: r.node == null ? "the whole host (no NUMA split reported)" : "memory node (sysfs)" }, nodeName(r.node)),
+        bar(r),
+        h("span", { class: "dv-ramnum" }, `Legion ${gib(partTotal(r.legion))} / ${gib(r.total)} GiB`),
+      )
+    ),
+  );
+  setCard("ram", card("ram", "Host memory", { cls: "wide" }, grid, ramLegend()));
+}
+function ramLegend() {
+  return h(
+    "div",
+    { class: "dv-chart-legend" },
+    [
+      ...RAM_PARTS.map(([, cls, name]) => h("span", {}, h("i", { class: `v-${cls}` }), name)),
+      h("span", {}, h("i", { class: "v-other" }), "other process"),
+      h("span", {}, h("i", { class: "r-cache" }), "page cache"),
+      h("span", {}, h("i", { class: "r-free" }), "free"),
+    ]
+  );
 }
 
 function drawMemory() {
   const s = dash.snap;
-  if (!s) return setCard("memory", card("memory", "Memory bandwidth"));
+  if (!s) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }));
   const why = dash.hwMissing();
-  if (why) return setCard("memory", card("memory", "Memory bandwidth", {}, empty(why)));
+  if (why) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }, empty(why)));
   const dials = dash.memoryDials();
-  if (!dials.length) return setCard("memory", card("memory", "Memory bandwidth", {}, empty("no local GPU")));
-  const tiles = dials.map((d) => {
-    const v = d.gpm ? d.measured : d.legion;
-    const full = d.fullScale;
-    const frac = full ? (v ?? 0) / full : null;
-    const kind = d.gpm ? "measured (GPM)" : "estimated";
-    const tip = d.gpm
-      ? "Measured DRAM bandwidth from the GPU's performance counters."
-      : `Estimated from the bytes Legion's steps must read (weights, KV) per second. This GPU has no bandwidth counter (NVIDIA exposes it on Hopper and newer).${d.busyPct != null ? ` "Memory busy" is the share of time the memory was doing anything, not how much of its bandwidth was used.` : ""}`;
-    return h(
-      "div",
-      { class: "dv-dial" },
-      gauge(frac, gb(v), full ? `of ${gb(full)} GB/s` : "GB/s", d.gpm ? "measured" : "estimate", full && d.peak != null ? d.peak / full : null),
-      h("div", { class: "cap" }, h("b", {}, d.title), " ", chip(kind, d.gpm ? "st-decode" : "st-warm"), info(tip)),
-      h(
-        "div",
-        { class: "dim" },
-        `peak ${gb(d.peak)} · max ${gb(d.max)} GB/s`,
-        !d.gpm && d.busyPct != null ? ` · busy ${d.busyPct.toFixed(0)}% of the time` : "",
-        d.gpm ? ` · Legion ${gb(d.legion)}` : "",
-      ),
-    );
-  });
-  setCard("memory", card("memory", "Memory bandwidth", {}, h("div", { class: "dv-dials" }, tiles)));
+  if (!dials.length) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }, empty("no local GPU")));
+  const step = chartWindow === "minute" ? 1 : 10;
+  const series = dials.map((d, i) => ({
+    name: d.title,
+    cls: `c${i % 8}`,
+    area: false,
+    unit: "GB/s",
+    digits: 1,
+    data: dash.series((p) => p.mem?.[d.key])[chartWindow],
+  }));
+  const legend = h(
+    "div",
+    { class: "dv-chart-legend" },
+    series.map((x) => h("span", { title: dials.find((d) => d.title === x.name)?.gpm ? "measured (GPM)" : "estimated from Legion's bytes (no bandwidth counter on this GPU)" }, h("i", { class: x.cls }), x.name)),
+  );
+  setCard(
+    "memory",
+    card(
+      "memory",
+      "Memory bandwidth",
+      { cls: "wide", right: windowToggle() },
+      legend,
+      chart("mem-bw", series, step, 1200),
+      h("p", { class: "dv-note" }, "One line per GPU. Measured where the counters exist (GPM); estimated from the bytes Legion's steps must read where the GPU exposes no bandwidth counter (NVIDIA added it on Hopper)."),
+    ),
+  );
 }
 
 function drawLinks() {
   const s = dash.snap;
-  if (!s) return setCard("links", card("links", "Links"));
+  if (!s) return setCard("links", card("links", "Links", { cls: "wide" }));
   const why = dash.hwMissing();
-  if (why) return setCard("links", card("links", "Links", {}, empty(why)));
+  if (why) return setCard("links", card("links", "Links", { cls: "wide" }, empty(why)));
   const links = dash.links();
-  if (!links.length) return setCard("links", card("links", "Links", {}, empty("no links reported")));
-  const dir = (name, cls, v, peak, max, full) =>
-    h(
+  if (!links.length) return setCard("links", card("links", "Links", { cls: "wide" }, empty("no links reported")));
+  const step = chartWindow === "minute" ? 1 : 10;
+  // One chart per link kind (NVLink CPU, PCIe, ...), one line per GPU endpoint.
+  const groups = new Map();
+  for (const l of links) {
+    if (!groups.has(l.kind)) groups.set(l.kind, []);
+    groups.get(l.kind).push(l);
+  }
+  const charts = [...groups.entries()].map(([kind, ls]) => {
+    const series = ls.map((l, i) => ({
+      name: l.name.replace(` ${kindLabel(kind)}`, ""),
+      cls: `c${i % 8}`,
+      area: false,
+      unit: "GB/s",
+      digits: 1,
+      data: dash.series((p) => p.lk?.[l.key])[chartWindow],
+    }));
+    const scale = ls.find((l) => l.fullScale != null)?.fullScale;
+    return h(
       "div",
-      { class: `dv-dir ${cls}` },
-      h("span", { class: "d" }, name),
-      meter(full ? (v ?? 0) / full : v > 0 ? 1 : 0, { cls: full ? null : "noscale", peak: full && peak != null ? peak / full : null }),
-      h("span", { class: "v" }, `${gb(v)} GB/s`),
-      h("span", { class: "m", title: "max since the page opened" }, `max ${gb(max)}`),
+      {},
+      h("div", { class: "dv-link-head" }, h("b", {}, kindLabel(kind)), h("span", { class: "dim" }, scale == null ? "no full scale" : `${gb(scale)} GB/s each way`)),
+      chart(`lk-${kind}`, series, step, groups.size === 1 ? 1200 : 600),
     );
-  const rows = links.map((l) =>
-    h(
-      "div",
-      { class: "dv-link", "data-kind": l.kind },
-      h("div", { class: "head" }, h("b", {}, l.name), h("span", { class: "dim" }, l.fullScale == null ? "no full scale" : `${gb(l.fullScale)} GB/s each way`), l.detail ? h("span", { class: "dim" }, l.detail) : null),
-      l.rx == null && l.tx == null
-        ? [
-            l.legion != null ? dir("Legion", "legion", l.legion, l.legionPeak, l.legionMax, l.fullScale) : null,
-            h("div", { class: "dv-note" }, `RX/TX n/a: ${l.why}`),
-          ]
-        : [dir("RX", "rx", l.rx, l.rxPeak, l.rxMax, l.fullScale), dir("TX", "tx", l.tx, l.txPeak, l.txMax, l.fullScale)],
+  });
+  setCard(
+    "links",
+    card(
+      "links",
+      "Links",
+      { cls: "wide", right: windowToggle() },
+      h("div", { class: "dv-chart-pair" }, charts),
+      h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is Legion's own bytes over the link per second; a remote rank's link has neither and draws no line."),
     ),
   );
-  setCard("links", card("links", "Links", {}, h("div", { class: "dv-links" }, rows)));
 }
 
 // ---------- Logs ----------
@@ -862,11 +1354,13 @@ function drawLogs() {
 function helpCard() {
   const items = [
     "Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
+    "Reset: every accumulated figure starts over — the maxes and peaks, the ten minutes of history behind the charts, the log lines, the finished list.",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
+    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, prefill and decode splitting the wall-time bar.",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",
-    "Access: this page reads /v1/stats/stream and /v1/logs/stream with the server's --admin-key; a server without one answers only its own machine.",
+    "Access: this page reads /v1/stats/stream and /v1/logs/stream with the server's --admin-key, set in the settings dialog next to the chat's API key; a server without one answers only its own machine.",
   ];
   return h("details", { class: "dv-card wide help" }, h("summary", {}, "How to read this page"), h("ul", {}, items.map((t) => h("li", {}, t))));
 }
