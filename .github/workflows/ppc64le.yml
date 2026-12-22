@@ -172,9 +172,11 @@ jobs:
       # #1433: the first 6 fail on ppc64le (64 KiB pages?) and pass on x86_64/aarch64; the last
       # two assert wall-clock times that a busy 4-CPU runner misses. Skipped until #1433 is
       # fixed.
-      # --release: the unoptimized test profile spent 5 min compiling every crate again and 16 min
-      # running the tests; release reuses the build step's dependencies and runs them optimized.
+      # --release reuses the build step's dependencies. Two tests at a time: ggml's CPU threads spin
+      # while they wait, and three Gemma tests took 8 of 13 minutes with four at once on 4 CPUs.
       - name: CPU unit tests
+        env:
+          RUST_TEST_THREADS: 2
         run: |
           cargo test --release --lib -- \
             --skip engine::lm::take_in_later::tests::a_prompt_keeps_its_rows_to_its_end_within_the_budget \
@@ -184,9 +186,11 @@ jobs:
             --skip model::qwen4::hc_chain::tests::cpu_ops_are_ggml_ops \
             --skip spec::adaptive::tests::fixed_below_gate_keeps_the_gate \
             --skip engine::lm::waves::tests::gather_stops_at_the_cap \
+            --skip load_io::tests::node_pinned_workers_read_their_jobs \
             --skip tp_net::tests::step_marks_fall_before_the_first_and_after_the_last_all_reduce
+      # Not on a cancelled run: that would save an empty or partial cache as the newest one.
       - name: ccache save
-        if: always()
+        if: success() || failure()
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ccache

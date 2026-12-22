@@ -193,8 +193,9 @@ jobs:
           ccache --zero-stats
           cargo build --release --features cuda
           ccache --show-stats
+      # Not on a cancelled run: that would save an empty or partial cache as the newest one.
       - name: ccache save
-        if: always()
+        if: success() || failure()
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ccache
