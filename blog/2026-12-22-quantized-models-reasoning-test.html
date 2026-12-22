@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How smart are quantized versions of NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B and Muse Glimmer 1.5? · Legion</title>
+  <meta name="description" content="Six quantized checkpoints served by Legion, each at its chat template&#x27;s highest reasoning level, on 70 questions in 8 categories, 10 harder ones, 10 hardest ones and 6 writing prompts. NemoChonk-Nano at reasoning high gets every main and X answer right; Muse Glimmer 1.5 leads the hardest set; at max NemoChonk thinks so long it runs out of tokens.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="How smart are quantized versions of NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B and Muse Glimmer 1.5? · Legion">
+  <meta property="og:description" content="Six quantized checkpoints served by Legion, each at its chat template&#x27;s highest reasoning level, on 70 questions in 8 categories, 10 harder ones, 10 hardest ones and 6 writing prompts. NemoChonk-Nano at reasoning high gets every main and X answer right; Muse Glimmer 1.5 leads the hardest set; at max NemoChonk thinks so long it runs out of tokens.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-22T15:29Z">2026-12-22 15:29 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/rtx-4090.html">RTX 4090</a> <a class="tag" href="tag/nemochonk.html">NemoChonk</a> <a class="tag" href="tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a> <a class="tag" href="tag/muse.html">Muse</a></span></p>
+      <h1>How smart are quantized versions of NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B and Muse Glimmer 1.5?</h1>
+      <p class="lede">We took the quantized checkpoints we actually run on Legion and asked how much they get right at their highest
+      reasoning level: unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (at <code>max</code> and again at <code>high</code>), three Qwen4-35B-A3B
+      checkpoints (unsloth UD-Q4_K_XL, RadixArk NVFP4 and the AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M finetune) and
+      unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL. Each one answers 70 questions in eight categories, 10 harder ones (the X set)
+      and 10 hardest ones (the Y set), two samples per question, plus 6 writing prompts.</p>
+
+      <figure class="chart kind-lines">
+        <h3>Qwen4 checkpoints drop off on the harder sets; NemoChonk high and Muse hold</h3>
+        <p class="note">Share of correct answers per set: main set out of 140, X and Y out of 20 (two samples per question). Hover a point for the counts.</p>
+        <p class="note">Short names: NemoChonk = unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL at <code>high</code> or <code>max</code>; Qwen4 = Qwen4-35B-A3B at <code>xhigh</code> (unsloth UD-Q4_K_XL, RadixArk NVFP4, AtomicChat Uncensored-AD Q5_K_M); Muse = unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL at <code>xhigh</code>.</p>
+        <div class="mark-key"><span><svg viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4.5" class="k-dot"/></svg>final</span><span><svg viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4" class="k-ghost"/></svg>as-run, before the session-cap reruns</span><span><svg viewBox="0 0 22 12" aria-hidden="true"><line x1="1" y1="6" x2="21" y2="6" class="k-dash"/></svg>partial: NemoChonk max answered 18 of the 20 Y samples</span></div>
+        <div class="plot">
+        <svg class="lines-svg wide" viewBox="0 0 720 380" role="img" aria-label="Qwen4 checkpoints drop off on the harder sets; NemoChonk high and Muse hold">
+        <g class="ax" font-size="11.5">
+        <text x="2" y="13.8" class="axl">correct answers</text>
+        <line class="grid" x1="38.5" x2="564.2" y1="347.5" y2="347.5"/>
+        <text x="30.5" y="351.5" text-anchor="end">40%</text>
+        <line class="grid" x1="38.5" x2="564.2" y1="294.6" y2="294.6"/>
+        <text x="30.5" y="298.6" text-anchor="end">50%</text>
+        <line class="grid" x1="38.5" x2="564.2" y1="241.7" y2="241.7"/>
+        <text x="30.5" y="245.7" text-anchor="end">60%</text>
+        <line class="grid" x1="38.5" x2="564.2" y1="188.8" y2="188.8"/>
+        <text x="30.5" y="192.8" text-anchor="end">70%</text>
+        <line class="grid" x1="38.5" x2="564.2" y1="135.8" y2="135.8"/>
+        <text x="30.5" y="139.8" text-anchor="end">80%</text>
+        <line class="grid" x1="38.5" x2="564.2" y1="82.9" y2="82.9"/>
+        <text x="30.5" y="86.9" text-anchor="end">90%</text>
+        <line class="grid" x1="38.5" x2="564.2" y1="30.0" y2="30.0"/>
+        <text x="30.5" y="34.0" text-anchor="end">100%</text>
+        <text class="xl" x="60.5" y="367.5" text-anchor="middle">Main set</text>
+        <text class="xl" x="297.3" y="367.5" text-anchor="middle">X set</text>
+        <text class="xl" x="534.2" y="367.5" text-anchor="middle">Y set</text>
+        </g>
+        <g class="s" style="--s:var(--c1)">
+        <line class="ln" x1="60.5" y1="30.0" x2="297.3" y2="30.0"/>
+        <line class="ln" x1="297.3" y1="30.0" x2="534.2" y2="82.9"/>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Main set · 100% (140/140)</title><circle class="hit" cx="60.5" cy="30.0" r="11"/><circle class="dot" cx="60.5" cy="30.0" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · X set · 100% (20/20)</title><circle class="hit" cx="297.3" cy="30.0" r="11"/><circle class="dot" cx="297.3" cy="30.0" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 90% (18/20)</title><circle class="hit" cx="534.2" cy="82.9" r="11"/><circle class="dot" cx="534.2" cy="82.9" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c2)">
+        <line class="ln" x1="60.5" y1="33.7" x2="297.3" y2="162.3"/>
+        <line class="ln dash" x1="297.3" y1="162.3" x2="534.2" y2="61.8"/>
+        <text class="pl" font-size="10.625" text-anchor="middle" transform="translate(415.8 112.0) rotate(-23.0)" y="-6">partial</text>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Main set · 99.3% (139/140)</title><circle class="hit" cx="60.5" cy="33.7" r="11"/><circle class="dot" cx="60.5" cy="33.7" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · X set · 75% (15/20)</title><circle class="hit" cx="297.3" cy="162.3" r="11"/><circle class="dot" cx="297.3" cy="162.3" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 94% (17/18) · partial</title><circle class="hit" cx="534.2" cy="61.8" r="11"/><circle class="dot open" cx="534.2" cy="61.8" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c3)">
+        <circle class="ghost" cx="525.2" cy="321.0" r="4"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · as-run 45% (9/20)</title></circle>
+        <line class="ln" x1="60.5" y1="33.7" x2="297.3" y2="135.8"/>
+        <line class="ln" x1="297.3" y1="135.8" x2="534.2" y2="188.8"/>
+        <g class="pt"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Main set · 99.3% (139/140)</title><circle class="hit" cx="60.5" cy="33.7" r="11"/><circle class="dot" cx="60.5" cy="33.7" r="4.5"/></g>
+        <g class="pt"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · X set · 80% (16/20)</title><circle class="hit" cx="297.3" cy="135.8" r="11"/><circle class="dot" cx="297.3" cy="135.8" r="4.5"/></g>
+        <g class="pt"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title><circle class="hit" cx="534.2" cy="188.8" r="11"/><circle class="dot" cx="534.2" cy="188.8" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c4)">
+        <circle class="ghost" cx="60.5" cy="52.8" r="4"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Main set · as-run 95.7% (134/140)</title></circle>
+        <circle class="ghost" cx="534.2" cy="321.0" r="4"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · as-run 45% (9/20)</title></circle>
+        <line class="ln" x1="60.5" y1="49.0" x2="297.3" y2="56.5"/>
+        <line class="ln" x1="297.3" y1="56.5" x2="534.2" y2="241.7"/>
+        <g class="pt"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Main set · 96.4% (135/140) · as-run 95.7% (134/140)</title><circle class="hit" cx="60.5" cy="49.0" r="11"/><circle class="dot" cx="60.5" cy="49.0" r="4.5"/></g>
+        <g class="pt"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · X set · 95% (19/20)</title><circle class="hit" cx="297.3" cy="56.5" r="11"/><circle class="dot" cx="297.3" cy="56.5" r="4.5"/></g>
+        <g class="pt"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 60% (12/20) · as-run 45% (9/20)</title><circle class="hit" cx="534.2" cy="241.7" r="11"/><circle class="dot" cx="534.2" cy="241.7" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c5)">
+        <circle class="ghost" cx="297.3" cy="215.2" r="4"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · as-run 65% (13/20)</title></circle>
+        <circle class="ghost" cx="543.2" cy="321.0" r="4"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · as-run 45% (9/20)</title></circle>
+        <line class="ln" x1="60.5" y1="41.1" x2="297.3" y2="188.8"/>
+        <line class="ln" x1="297.3" y1="188.8" x2="534.2" y2="188.8"/>
+        <g class="pt"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Main set · 97.9% (137/140)</title><circle class="hit" cx="60.5" cy="41.1" r="11"/><circle class="dot" cx="60.5" cy="41.1" r="4.5"/></g>
+        <g class="pt"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · 70% (14/20) · as-run 65% (13/20)</title><circle class="hit" cx="297.3" cy="188.8" r="11"/><circle class="dot" cx="297.3" cy="188.8" r="4.5"/></g>
+        <g class="pt"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title><circle class="hit" cx="534.2" cy="188.8" r="11"/><circle class="dot" cx="534.2" cy="188.8" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c7)">
+        <circle class="ghost" cx="60.5" cy="56.5" r="4"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Main set · as-run 95.0% (133/140)</title></circle>
+        <circle class="ghost" cx="297.3" cy="56.5" r="4"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · as-run 95% (19/20)</title></circle>
+        <circle class="ghost" cx="534.2" cy="82.9" r="4"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · as-run 90% (18/20)</title></circle>
+        <line class="ln" x1="60.5" y1="33.7" x2="297.3" y2="30.0"/>
+        <line class="ln" x1="297.3" y1="30.0" x2="534.2" y2="56.5"/>
+        <g class="pt"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Main set · 99.3% (139/140) · as-run 95.0% (133/140)</title><circle class="hit" cx="60.5" cy="33.7" r="11"/><circle class="dot" cx="60.5" cy="33.7" r="4.5"/></g>
+        <g class="pt"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · 100% (20/20) · as-run 95% (19/20)</title><circle class="hit" cx="297.3" cy="30.0" r="11"/><circle class="dot" cx="297.3" cy="30.0" r="4.5"/></g>
+        <g class="pt"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 95% (19/20) · as-run 90% (18/20)</title><circle class="hit" cx="534.2" cy="56.5" r="11"/><circle class="dot" cx="534.2" cy="56.5" r="4.5"/></g>
+        </g>
+        <g class="end" style="--s:var(--c1)"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 90% (18/20)</title>
+        <text x="548.2" y="87.9" font-size="12.5"><tspan class="v">90%</tspan> NemoChonk high</text></g>
+        <g class="end" style="--s:var(--c2)"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 94% (17/18) · partial</title>
+        <polyline class="lead" points="540.2,61.8 540.2,67.0 545.2,67.0"/>
+        <text x="548.2" y="71.4" font-size="12.5"><tspan class="v">94%</tspan> NemoChonk max</text></g>
+        <g class="end" style="--s:var(--c3)"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title>
+        <polyline class="lead" points="540.2,188.8 540.2,180.5 545.2,180.5"/>
+        <text x="548.2" y="184.9" font-size="12.5"><tspan class="v">70%</tspan> Qwen4 UD-Q4_K_XL</text></g>
+        <g class="end" style="--s:var(--c4)"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 60% (12/20) · as-run 45% (9/20)</title>
+        <text x="548.2" y="246.0" font-size="12.5"><tspan class="v">60%</tspan> Qwen4 NVFP4</text></g>
+        <g class="end" style="--s:var(--c5)"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title>
+        <polyline class="lead" points="540.2,188.8 540.2,197.0 545.2,197.0"/>
+        <text x="548.2" y="201.4" font-size="12.5"><tspan class="v">70%</tspan> Qwen4 AtomicChat</text></g>
+        <g class="end" style="--s:var(--c7)"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 95% (19/20) · as-run 90% (18/20)</title>
+        <polyline class="lead" points="540.2,56.5 540.2,50.5 545.2,50.5"/>
+        <text x="548.2" y="54.9" font-size="12.5"><tspan class="v">95%</tspan> Muse UD-Q4_K_XL</text></g>
+        </svg>
+        <svg class="lines-svg narrow" viewBox="0 0 340 400" role="img" aria-label="Qwen4 checkpoints drop off on the harder sets; NemoChonk high and Muse hold">
+        <g class="ax" font-size="11.04">
+        <text x="2" y="13.2" class="axl">correct answers</text>
+        <line class="grid" x1="37.4" x2="224.7" y1="368.8" y2="368.8"/>
+        <text x="29.4" y="372.6" text-anchor="end">40%</text>
+        <line class="grid" x1="37.4" x2="224.7" y1="312.1" y2="312.1"/>
+        <text x="29.4" y="316.0" text-anchor="end">50%</text>
+        <line class="grid" x1="37.4" x2="224.7" y1="255.5" y2="255.5"/>
+        <text x="29.4" y="259.3" text-anchor="end">60%</text>
+        <line class="grid" x1="37.4" x2="224.7" y1="198.8" y2="198.8"/>
+        <text x="29.4" y="202.6" text-anchor="end">70%</text>
+        <line class="grid" x1="37.4" x2="224.7" y1="142.1" y2="142.1"/>
+        <text x="29.4" y="146.0" text-anchor="end">80%</text>
+        <line class="grid" x1="37.4" x2="224.7" y1="85.5" y2="85.5"/>
+        <text x="29.4" y="89.3" text-anchor="end">90%</text>
+        <line class="grid" x1="37.4" x2="224.7" y1="28.8" y2="28.8"/>
+        <text x="29.4" y="32.6" text-anchor="end">100%</text>
+        <text class="xl" x="49.4" y="388.0" text-anchor="middle">Main set</text>
+        <text class="xl" x="127.0" y="388.0" text-anchor="middle">X set</text>
+        <text class="xl" x="204.7" y="388.0" text-anchor="middle">Y set</text>
+        </g>
+        <g class="s" style="--s:var(--c1)">
+        <line class="ln" x1="49.4" y1="28.8" x2="127.0" y2="28.8"/>
+        <line class="ln" x1="127.0" y1="28.8" x2="204.7" y2="85.5"/>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Main set · 100% (140/140)</title><circle class="hit" cx="49.4" cy="28.8" r="11"/><circle class="dot" cx="49.4" cy="28.8" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · X set · 100% (20/20)</title><circle class="hit" cx="127.0" cy="28.8" r="11"/><circle class="dot" cx="127.0" cy="28.8" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 90% (18/20)</title><circle class="hit" cx="204.7" cy="85.5" r="11"/><circle class="dot" cx="204.7" cy="85.5" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c2)">
+        <line class="ln" x1="49.4" y1="32.8" x2="127.0" y2="170.5"/>
+        <line class="ln dash" x1="127.0" y1="170.5" x2="204.7" y2="62.8"/>
+        <text class="pl" font-size="10.2" text-anchor="middle" transform="translate(165.8 116.6) rotate(-54.2)" y="-6">partial</text>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Main set · 99.3% (139/140)</title><circle class="hit" cx="49.4" cy="32.8" r="11"/><circle class="dot" cx="49.4" cy="32.8" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · X set · 75% (15/20)</title><circle class="hit" cx="127.0" cy="170.5" r="11"/><circle class="dot" cx="127.0" cy="170.5" r="4.5"/></g>
+        <g class="pt"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 94% (17/18) · partial</title><circle class="hit" cx="204.7" cy="62.8" r="11"/><circle class="dot open" cx="204.7" cy="62.8" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c3)">
+        <circle class="ghost" cx="195.7" cy="340.5" r="4"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · as-run 45% (9/20)</title></circle>
+        <line class="ln" x1="49.4" y1="32.8" x2="127.0" y2="142.1"/>
+        <line class="ln" x1="127.0" y1="142.1" x2="204.7" y2="198.8"/>
+        <g class="pt"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Main set · 99.3% (139/140)</title><circle class="hit" cx="49.4" cy="32.8" r="11"/><circle class="dot" cx="49.4" cy="32.8" r="4.5"/></g>
+        <g class="pt"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · X set · 80% (16/20)</title><circle class="hit" cx="127.0" cy="142.1" r="11"/><circle class="dot" cx="127.0" cy="142.1" r="4.5"/></g>
+        <g class="pt"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title><circle class="hit" cx="204.7" cy="198.8" r="11"/><circle class="dot" cx="204.7" cy="198.8" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c4)">
+        <circle class="ghost" cx="49.4" cy="53.2" r="4"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Main set · as-run 95.7% (134/140)</title></circle>
+        <circle class="ghost" cx="204.7" cy="340.5" r="4"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · as-run 45% (9/20)</title></circle>
+        <line class="ln" x1="49.4" y1="49.2" x2="127.0" y2="57.1"/>
+        <line class="ln" x1="127.0" y1="57.1" x2="204.7" y2="255.5"/>
+        <g class="pt"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Main set · 96.4% (135/140) · as-run 95.7% (134/140)</title><circle class="hit" cx="49.4" cy="49.2" r="11"/><circle class="dot" cx="49.4" cy="49.2" r="4.5"/></g>
+        <g class="pt"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · X set · 95% (19/20)</title><circle class="hit" cx="127.0" cy="57.1" r="11"/><circle class="dot" cx="127.0" cy="57.1" r="4.5"/></g>
+        <g class="pt"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 60% (12/20) · as-run 45% (9/20)</title><circle class="hit" cx="204.7" cy="255.5" r="11"/><circle class="dot" cx="204.7" cy="255.5" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c5)">
+        <circle class="ghost" cx="127.0" cy="227.1" r="4"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · as-run 65% (13/20)</title></circle>
+        <circle class="ghost" cx="213.7" cy="340.5" r="4"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · as-run 45% (9/20)</title></circle>
+        <line class="ln" x1="49.4" y1="40.7" x2="127.0" y2="198.8"/>
+        <line class="ln" x1="127.0" y1="198.8" x2="204.7" y2="198.8"/>
+        <g class="pt"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Main set · 97.9% (137/140)</title><circle class="hit" cx="49.4" cy="40.7" r="11"/><circle class="dot" cx="49.4" cy="40.7" r="4.5"/></g>
+        <g class="pt"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · 70% (14/20) · as-run 65% (13/20)</title><circle class="hit" cx="127.0" cy="198.8" r="11"/><circle class="dot" cx="127.0" cy="198.8" r="4.5"/></g>
+        <g class="pt"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title><circle class="hit" cx="204.7" cy="198.8" r="11"/><circle class="dot" cx="204.7" cy="198.8" r="4.5"/></g>
+        </g>
+        <g class="s" style="--s:var(--c7)">
+        <circle class="ghost" cx="49.4" cy="57.1" r="4"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Main set · as-run 95.0% (133/140)</title></circle>
+        <circle class="ghost" cx="127.0" cy="57.1" r="4"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · as-run 95% (19/20)</title></circle>
+        <circle class="ghost" cx="204.7" cy="85.5" r="4"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · as-run 90% (18/20)</title></circle>
+        <line class="ln" x1="49.4" y1="32.8" x2="127.0" y2="28.8"/>
+        <line class="ln" x1="127.0" y1="28.8" x2="204.7" y2="57.1"/>
+        <g class="pt"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Main set · 99.3% (139/140) · as-run 95.0% (133/140)</title><circle class="hit" cx="49.4" cy="32.8" r="11"/><circle class="dot" cx="49.4" cy="32.8" r="4.5"/></g>
+        <g class="pt"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · 100% (20/20) · as-run 95% (19/20)</title><circle class="hit" cx="127.0" cy="28.8" r="11"/><circle class="dot" cx="127.0" cy="28.8" r="4.5"/></g>
+        <g class="pt"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 95% (19/20) · as-run 90% (18/20)</title><circle class="hit" cx="204.7" cy="57.1" r="11"/><circle class="dot" cx="204.7" cy="57.1" r="4.5"/></g>
+        </g>
+        <g class="end" style="--s:var(--c1)"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 90% (18/20)</title>
+        <polyline class="lead" points="210.7,85.5 210.7,96.1 215.7,96.1"/>
+        <text x="218.7" y="93.7" font-size="12"><tspan class="v">90%</tspan><tspan x="218.7" dy="12.6" font-size="11.04">NemoChonk high</tspan></text></g>
+        <g class="end" style="--s:var(--c2)"><title>unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 94% (17/18) · partial</title>
+        <polyline class="lead" points="210.7,62.8 210.7,68.5 215.7,68.5"/>
+        <text x="218.7" y="66.1" font-size="12"><tspan class="v">94%</tspan><tspan x="218.7" dy="12.6" font-size="11.04">NemoChonk max</tspan></text></g>
+        <g class="end" style="--s:var(--c3)"><title>unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title>
+        <polyline class="lead" points="210.7,198.8 210.7,185.0 215.7,185.0"/>
+        <text x="218.7" y="182.6" font-size="12"><tspan class="v">70%</tspan><tspan x="218.7" dy="12.6" font-size="11.04">Qwen4 UD-Q4_K_XL</tspan></text></g>
+        <g class="end" style="--s:var(--c4)"><title>RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 60% (12/20) · as-run 45% (9/20)</title>
+        <text x="218.7" y="253.1" font-size="12"><tspan class="v">60%</tspan><tspan x="218.7" dy="12.6" font-size="11.04">Qwen4 NVFP4</tspan></text></g>
+        <g class="end" style="--s:var(--c5)"><title>AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)</title>
+        <polyline class="lead" points="210.7,198.8 210.7,212.6 215.7,212.6"/>
+        <text x="218.7" y="210.2" font-size="12"><tspan class="v">70%</tspan><tspan x="218.7" dy="12.6" font-size="11.04">Qwen4 AtomicChat</tspan></text></g>
+        <g class="end" style="--s:var(--c7)"><title>unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 95% (19/20) · as-run 90% (18/20)</title>
+        <polyline class="lead" points="210.7,57.1 210.7,40.9 215.7,40.9"/>
+        <text x="218.7" y="38.5" font-size="12"><tspan class="v">95%</tspan><tspan x="218.7" dy="12.6" font-size="11.04">Muse UD-Q4_K_XL</tspan></text></g>
+        </svg>
+        </div>
+        <p class="note">Hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.</p>
+        <details class="cli" id="serve">
+        <summary>Serve commands, one per row</summary>
+        <p class="note">CLI (Legion), NemoChonk high (AC922, 2x V100-SXM2-16GB, all answers):</p>
+        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 65536</code></pre>
+        <p class="note">CLI (Legion), NemoChonk max (the same AC922 server as high for most answers; DGX Spark for the first 50 main-set answers and part of Y):</p>
+        <pre><code>legion serve --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0</code></pre>
+        <p class="note">CLI (Legion), Qwen4 UD-Q4_K_XL (DGX Spark):</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <p class="note">CLI (Legion), Qwen4 UD-Q4_K_XL (AC922, 2x V100-SXM2-16GB, the Y-set session-cap reruns):</p>
+        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
+  --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <p class="note">CLI (Legion), Qwen4 NVFP4 (DGX Spark, all answers):</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-NVFP4 \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <p class="note">CLI (Legion), Qwen4 AtomicChat (DGX Spark):</p>
+        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <p class="note">CLI (Legion), Qwen4 AtomicChat (AC922, 2x V100-SXM2-16GB, the Y-set session-cap reruns):</p>
+        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
+  --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <p class="note">CLI (Legion), Muse UD-Q4_K_XL (main set on DGX Spark; X, Y and every session-cap rerun on RTX 4090 24GB, same command):</p>
+        <pre><code>legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        </details>
+      </figure>
+
+      <p><strong>The short version:</strong> the main set barely separates them (96-100%). The harder sets do. NemoChonk-Nano at <code>high</code> gets
+      all 140 main answers and all 20 X answers right; Muse Glimmer 1.5 leads the Y set with 19/20. The Qwen4-35B-A3B
+      checkpoints drop to 12-14/20 on Y. NemoChonk at <code>max</code> is worse than at <code>high</code> on X (15 vs 20), because on three
+      questions it was still thinking when it hit the 32,768-token limit. More reasoning is not always better.</p>
+
+      <h2>Scores per set</h2>
+
+      <figure class="chart kind-ranked">
+        <h3>Per set, the main set is a near tie; X and Y spread the field, and writing stays within half a point</h3>
+        <p class="note">Each panel sorted by score. X and Y are out of 20; writing is the mean blind grade (1-5) over 6 prompts.</p>
+        <div class="mark-key"><span><i class="k-gbar"></i>as-run, before the session-cap reruns (writing: the first blind grading, before Muse's empty reply was rerun)</span><span><i class="k-pbar"></i>partial: NemoChonk max answered 18 of the 20 Y samples</span></div>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>Main set <small>0 to 100%</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c1)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Main set · 100% (140/140)"><span class="lab">NemoChonk high</span><span class="trk"><b class="v" style="width:100%"></b></span><span class="val">100%<small>140/140</small></span></li>
+        <li style="--s:var(--c2)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Main set · 99.3% (139/140)"><span class="lab">NemoChonk max</span><span class="trk"><b class="v" style="width:99.3%"></b></span><span class="val">99.3%<small>139/140</small></span></li>
+        <li style="--s:var(--c3)" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Main set · 99.3% (139/140)"><span class="lab">Qwen4 UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:99.3%"></b></span><span class="val">99.3%<small>139/140</small></span></li>
+        <li style="--s:var(--c7)" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Main set · 99.3% (139/140) · as-run 95.0% (133/140)"><span class="lab">Muse UD-Q4_K_XL</span><span class="trk"><b class="g" style="width:95%"></b><b class="v" style="width:99.3%"></b></span><span class="val">99.3%<small>139/140</small></span></li>
+        <li style="--s:var(--c5)" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Main set · 97.9% (137/140)"><span class="lab">Qwen4 AtomicChat</span><span class="trk"><b class="v" style="width:97.9%"></b></span><span class="val">97.9%<small>137/140</small></span></li>
+        <li style="--s:var(--c4)" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Main set · 96.4% (135/140) · as-run 95.7% (134/140)"><span class="lab">Qwen4 NVFP4</span><span class="trk"><b class="g" style="width:95.7%"></b><b class="v" style="width:96.4%"></b></span><span class="val">96.4%<small>135/140</small></span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>X set <small>0 to 100%</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c1)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · X set · 100% (20/20)"><span class="lab">NemoChonk high</span><span class="trk"><b class="v" style="width:100%"></b></span><span class="val">100%<small>20/20</small></span></li>
+        <li style="--s:var(--c7)" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · 100% (20/20) · as-run 95% (19/20)"><span class="lab">Muse UD-Q4_K_XL</span><span class="trk"><b class="g" style="width:95%"></b><b class="v" style="width:100%"></b></span><span class="val">100%<small>20/20</small></span></li>
+        <li style="--s:var(--c4)" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · X set · 95% (19/20)"><span class="lab">Qwen4 NVFP4</span><span class="trk"><b class="v" style="width:95%"></b></span><span class="val">95%<small>19/20</small></span></li>
+        <li style="--s:var(--c3)" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · X set · 80% (16/20)"><span class="lab">Qwen4 UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:80%"></b></span><span class="val">80%<small>16/20</small></span></li>
+        <li style="--s:var(--c2)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · X set · 75% (15/20)"><span class="lab">NemoChonk max</span><span class="trk"><b class="v" style="width:75%"></b></span><span class="val">75%<small>15/20</small></span></li>
+        <li style="--s:var(--c5)" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · 70% (14/20) · as-run 65% (13/20)"><span class="lab">Qwen4 AtomicChat</span><span class="trk"><b class="g" style="width:65%"></b><b class="v" style="width:70%"></b></span><span class="val">70%<small>14/20</small></span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Y set <small>0 to 100%</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c7)" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 95% (19/20) · as-run 90% (18/20)"><span class="lab">Muse UD-Q4_K_XL</span><span class="trk"><b class="g" style="width:90%"></b><b class="v" style="width:95%"></b></span><span class="val">95%<small>19/20</small></span></li>
+        <li style="--s:var(--c2)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 94% (17/18) · partial"><span class="lab">NemoChonk max</span><span class="trk"><b class="v partial" style="width:94%"></b></span><span class="val">94%<small>17/18 · partial</small></span></li>
+        <li style="--s:var(--c1)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 90% (18/20)"><span class="lab">NemoChonk high</span><span class="trk"><b class="v" style="width:90%"></b></span><span class="val">90%<small>18/20</small></span></li>
+        <li style="--s:var(--c3)" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)"><span class="lab">Qwen4 UD-Q4_K_XL</span><span class="trk"><b class="g" style="width:45%"></b><b class="v" style="width:70%"></b></span><span class="val">70%<small>14/20</small></span></li>
+        <li style="--s:var(--c5)" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 70% (14/20) · as-run 45% (9/20)"><span class="lab">Qwen4 AtomicChat</span><span class="trk"><b class="g" style="width:45%"></b><b class="v" style="width:70%"></b></span><span class="val">70%<small>14/20</small></span></li>
+        <li style="--s:var(--c4)" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 60% (12/20) · as-run 45% (9/20)"><span class="lab">Qwen4 NVFP4</span><span class="trk"><b class="g" style="width:45%"></b><b class="v" style="width:60%"></b></span><span class="val">60%<small>12/20</small></span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Writing <small>1 to 5</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c2)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Writing · 4.08 · as-run 4.00"><span class="lab">NemoChonk max</span><span class="trk"><b class="g" style="width:75%"></b><b class="v" style="width:77%"></b></span><span class="val">4.08</span></li>
+        <li style="--s:var(--c3)" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Writing · 4.00 · as-run 4.08"><span class="lab">Qwen4 UD-Q4_K_XL</span><span class="trk"><b class="g" style="width:77%"></b><b class="v" style="width:75%"></b></span><span class="val">4.00</span></li>
+        <li style="--s:var(--c5)" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Writing · 4.00 · as-run 4.00"><span class="lab">Qwen4 AtomicChat</span><span class="trk"><b class="v" style="width:75%"></b></span><span class="val">4.00</span></li>
+        <li style="--s:var(--c1)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Writing · 3.92 · as-run 4.00"><span class="lab">NemoChonk high</span><span class="trk"><b class="g" style="width:75%"></b><b class="v" style="width:73%"></b></span><span class="val">3.92</span></li>
+        <li style="--s:var(--c7)" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Writing · 3.75 · as-run 3.42"><span class="lab">Muse UD-Q4_K_XL</span><span class="trk"><b class="g" style="width:60.5%"></b><b class="v" style="width:68.8%"></b></span><span class="val">3.75</span></li>
+        <li style="--s:var(--c4)" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Writing · 3.67 · as-run 3.67"><span class="lab">Qwen4 NVFP4</span><span class="trk"><b class="v" style="width:66.8%"></b></span><span class="val">3.67</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.</p>
+        <p class="note">CLI: <a class="cli-ref" href="#serve">Serve commands, one per row (under the first chart)</a></p>
+      </figure>
+
+      <p>Hollow points and ghost bars are the as-run scores, before the session-cap reruns (see the notes below). The NemoChonk <code>max</code> Y row is
+      partial: Y10 did not run before the machine went back to other work, so it is 17 of 18 answered. A Muse Glimmer 1.5
+      NVFP4 row (<a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4">meta-models safetensors</a>) comes in an
+      update: Legion's loader for it is not on main yet.</p>
+
+      <h2>Main set by category</h2>
+
+      <figure class="chart kind-heatmap">
+        <h3>By category: hard coding is the one main-set category that splits them, before X and Y do</h3>
+        <p class="note">Percent correct per category of the main set (two samples per question), then the X and Y sets; writing is the mean blind grade, 1-5. Darker is better; hover a cell for the counts.</p>
+        <div class="mark-key"><span><i class="k-pcell"></i>partial: NemoChonk max answered 18 of the 20 Y samples</span></div>
+        <table class="heat wide">
+        <thead><tr><th></th><th scope="col">Math</th><th scope="col">Logic</th><th scope="col">Coding</th><th scope="col">Knowl&shy;edge</th><th scope="col">Instruc&shy;tions</th><th scope="col">Long context</th><th scope="col">Hard math</th><th scope="col">Hard coding</th><th scope="col" class="gap">X set</th><th scope="col">Y set</th><th scope="col" class="gap">Writing</th></tr></thead>
+        <tbody>
+        <tr><th scope="row" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high)"><i style="--s:var(--c1)"></i>NemoChonk high</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Math · 100 (24/24)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Logic · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Instructions · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Hard math · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Hard coding · 100 (12/12)">100</td><td class="h9 gap" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · X set · 100 (20/20)">100</td><td class="h7" style="--t:74.8%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 90 (18/20)">90</td><td class="h6 gap" style="--t:68.8%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Writing · 3.92">3.92</td></tr>
+        <tr><th scope="row" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)"><i style="--s:var(--c2)"></i>NemoChonk max</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Math · 100 (24/24)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Logic · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Knowledge · 100 (16/16)">100</td><td class="h8" style="--t:81.7%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Instructions · 94 (15/16)">94</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Hard math · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Hard coding · 100 (12/12)">100</td><td class="h4 gap" style="--t:49%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · X set · 75 (15/20)">75</td><td class="h8 partial" style="--t:81.7%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 94 (17/18) · partial">94</td><td class="h7 gap" style="--t:72.2%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Writing · 4.08">4.08</td></tr>
+        <tr><th scope="row" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)"><i style="--s:var(--c3)"></i>Qwen4 UD-Q4_K_XL</th><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Math · 100 (24/24)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Logic · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Instructions · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Hard math · 100 (20/20)">100</td><td class="h7" style="--t:78.2%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Hard coding · 92 (11/12)">92</td><td class="h5 gap" style="--t:57.6%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · X set · 80 (16/20)">80</td><td class="h4" style="--t:40.4%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 70 (14/20) · was 45 (9/20)">70</td><td class="h7 gap" style="--t:70.5%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Writing · 4.00">4.00</td></tr>
+        <tr><th scope="row" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh)"><i style="--s:var(--c4)"></i>Qwen4 NVFP4</th><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Math · 100 (24/24)">100</td><td class="h8" style="--t:83.4%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Logic · 95 (19/20) · was 90 (18/20)">95</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Knowledge · 100 (16/16)">100</td><td class="h8" style="--t:81.7%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Instructions · 94 (15/16)">94</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Hard math · 100 (20/20)">100</td><td class="h4" style="--t:49%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Hard coding · 75 (9/12)">75</td><td class="h8 gap" style="--t:83.4%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · X set · 95 (19/20)">95</td><td class="h2" style="--t:23.2%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 60 (12/20) · was 45 (9/20)">60</td><td class="h6 gap" style="--t:63.4%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Writing · 3.67">3.67</td></tr>
+        <tr><th scope="row" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)"><i style="--s:var(--c5)"></i>Qwen4 AtomicChat</th><td class="h8" style="--t:85.1%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Math · 96 (23/24)">96</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Logic · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Instructions · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Hard math · 100 (20/20)">100</td><td class="h6" style="--t:62.8%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Hard coding · 83 (10/12)">83</td><td class="h4 gap" style="--t:40.4%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · 70 (14/20) · was 65 (13/20)">70</td><td class="h4" style="--t:40.4%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 70 (14/20) · was 45 (9/20)">70</td><td class="h7 gap" style="--t:70.5%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Writing · 4.00">4.00</td></tr>
+        <tr><th scope="row" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh)"><i style="--s:var(--c7)"></i>Muse UD-Q4_K_XL</th><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Math · 100 (24/24)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Logic · 100 (20/20) · was 95 (19/20)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Instructions · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Hard math · 100 (20/20) · was 90 (18/20)">100</td><td class="h7" style="--t:78.2%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Hard coding · 92 (11/12) · was 67 (8/12)">92</td><td class="h9 gap" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · 100 (20/20) · was 95 (19/20)">100</td><td class="h8" style="--t:83.4%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 95 (19/20) · was 90 (18/20)">95</td><td class="h6 gap" style="--t:65.1%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Writing · 3.75 · was 3.42">3.75</td></tr>
+        </tbody></table>
+        <table class="heat narrow">
+        <thead><tr><th></th><th scope="col" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high)"><span><i style="--s:var(--c1)"></i>NemoChonk high</span></th><th scope="col" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)"><span><i style="--s:var(--c2)"></i>NemoChonk max</span></th><th scope="col" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)"><span><i style="--s:var(--c3)"></i>Qwen4 UD-Q4_K_XL</span></th><th scope="col" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh)"><span><i style="--s:var(--c4)"></i>Qwen4 NVFP4</span></th><th scope="col" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)"><span><i style="--s:var(--c5)"></i>Qwen4 AtomicChat</span></th><th scope="col" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh)"><span><i style="--s:var(--c7)"></i>Muse UD-Q4_K_XL</span></th></tr></thead>
+        <tbody>
+        <tr><th scope="row">Math</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Math · 100 (24/24)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Math · 100 (24/24)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Math · 100 (24/24)">100</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Math · 100 (24/24)">100</td><td class="h8" style="--t:85.1%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Math · 96 (23/24)">96</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Math · 100 (24/24)">100</td></tr>
+        <tr><th scope="row">Logic</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Logic · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Logic · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Logic · 100 (20/20)">100</td><td class="h8" style="--t:83.4%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Logic · 95 (19/20) · was 90 (18/20)">95</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Logic · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Logic · 100 (20/20) · was 95 (19/20)">100</td></tr>
+        <tr><th scope="row">Coding</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Coding · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Coding · 100 (20/20)">100</td></tr>
+        <tr><th scope="row">Knowl&shy;edge</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Knowledge · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Knowledge · 100 (16/16)">100</td></tr>
+        <tr><th scope="row">Instruc&shy;tions</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Instructions · 100 (16/16)">100</td><td class="h8" style="--t:81.7%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Instructions · 94 (15/16)">94</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Instructions · 100 (16/16)">100</td><td class="h8" style="--t:81.7%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Instructions · 94 (15/16)">94</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Instructions · 100 (16/16)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Instructions · 100 (16/16)">100</td></tr>
+        <tr><th scope="row">Long context</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Long context · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Long context · 100 (12/12)">100</td></tr>
+        <tr><th scope="row">Hard math</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Hard math · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Hard math · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Hard math · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Hard math · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Hard math · 100 (20/20)">100</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Hard math · 100 (20/20) · was 90 (18/20)">100</td></tr>
+        <tr><th scope="row">Hard coding</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Hard coding · 100 (12/12)">100</td><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Hard coding · 100 (12/12)">100</td><td class="h7" style="--t:78.2%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Hard coding · 92 (11/12)">92</td><td class="h4" style="--t:49%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Hard coding · 75 (9/12)">75</td><td class="h6" style="--t:62.8%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Hard coding · 83 (10/12)">83</td><td class="h7" style="--t:78.2%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Hard coding · 92 (11/12) · was 67 (8/12)">92</td></tr>
+        <tr class="gap"><th scope="row">X set</th><td class="h9" style="--t:92%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · X set · 100 (20/20)">100</td><td class="h4" style="--t:49%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · X set · 75 (15/20)">75</td><td class="h5" style="--t:57.6%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · X set · 80 (16/20)">80</td><td class="h8" style="--t:83.4%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · X set · 95 (19/20)">95</td><td class="h4" style="--t:40.4%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · 70 (14/20) · was 65 (13/20)">70</td><td class="h9" style="--t:92%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · 100 (20/20) · was 95 (19/20)">100</td></tr>
+        <tr><th scope="row">Y set</th><td class="h7" style="--t:74.8%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 90 (18/20)">90</td><td class="h8 partial" style="--t:81.7%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 94 (17/18) · partial">94</td><td class="h4" style="--t:40.4%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 70 (14/20) · was 45 (9/20)">70</td><td class="h2" style="--t:23.2%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 60 (12/20) · was 45 (9/20)">60</td><td class="h4" style="--t:40.4%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 70 (14/20) · was 45 (9/20)">70</td><td class="h8" style="--t:83.4%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 95 (19/20) · was 90 (18/20)">95</td></tr>
+        <tr class="gap"><th scope="row">Writing</th><td class="h6" style="--t:68.8%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Writing · 3.92">3.92</td><td class="h7" style="--t:72.2%" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Writing · 4.08">4.08</td><td class="h7" style="--t:70.5%" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Writing · 4.00">4.00</td><td class="h6" style="--t:63.4%" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Writing · 3.67">3.67</td><td class="h7" style="--t:70.5%" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Writing · 4.00">4.00</td><td class="h6" style="--t:65.1%" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Writing · 3.75 · was 3.42">3.75</td></tr>
+        </tbody></table>
+        <p class="note">Hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.</p>
+        <p class="note">CLI: <a class="cli-ref" href="#serve">Serve commands, one per row (under the first chart)</a></p>
+      </figure>
+
+      <p>Long context means prompts of about 28K tokens. Hard coding separates the main set most. Every miss was checked by
+      hand, and all are real errors:
+      - NemoChonk <code>max</code> reversed "Legion" as "noigel", losing the capital.
+      - RadixArk NVFP4 failed hidden tests on three hard-coding tasks, answered 15 where 13 is right on one logic puzzle,
+      and used an "e" in a lipogram.
+      - The AtomicChat finetune wrote 6,720.25 for 6,620.25 in one math answer, crashed on one hard-coding task and failed
+      4 of 6 tests on another.
+      - The AtomicChat finetune and unsloth UD-Q4_K_XL both crashed on the same hard-coding task with the same bug, a
+      missing <code>nonlocal</code>.
+      - Muse's one miss is an answer our session cap cut twice (see the notes).</p>
+
+      <h2>The harder sets</h2>
+
+      <p><strong>X set</strong> (4 math, 3 code with hidden tests, 2 logic puzzles, 1 long-context task) came out easier than planned.
+      NemoChonk <code>high</code> and Muse get all 20, RadixArk NVFP4 19. NemoChonk <code>max</code> loses five answers to the token limit (one
+      math question and two code tasks), which <code>high</code> solves. A Markov-chain expectation question stays unsolved within
+      32K tokens for unsloth UD-Q4_K_XL and the AtomicChat finetune.</p>
+
+      <p><strong>Y set</strong> was built to be harder: lattice paths, a die-roll expectation, counting points on a quadratic form, distinct
+      palindromic subsequences, edges on every shortest path, a regex engine without <code>re</code>, a 16-clue zebra puzzle, a 5 x 5
+      Futoshiki and a 25K-token ledger. Muse gets 19/20, NemoChonk <code>high</code> 18/20 and <code>max</code> 17 of the 18 it answered. The
+      Qwen4-35B-A3B checkpoints drop to 12-14: wrong zebra answers (RadixArk NVFP4 and unsloth UD-Q4_K_XL, both samples),
+      the ledger total (NVFP4 and the AtomicChat finetune), failed hidden tests on the code tasks, and a few runs out of
+      tokens.</p>
+
+      <figure class="chart kind-ranked">
+        <h3>Thinking length: NemoChonk max thinks almost three times longer than high on X, and runs out</h3>
+        <p class="note">Median thinking tokens per answer. The limit is 32,768 tokens; answers that hit it count as wrong.</p>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>Main set <small>0 to 826</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c7)" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Main set · 826"><span class="lab">Muse UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:100%"></b></span><span class="val">826</span></li>
+        <li style="--s:var(--c2)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Main set · 756"><span class="lab">NemoChonk max</span><span class="trk"><b class="v" style="width:91.5%"></b></span><span class="val">756</span></li>
+        <li style="--s:var(--c1)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Main set · 348"><span class="lab">NemoChonk high</span><span class="trk"><b class="v" style="width:42.1%"></b></span><span class="val">348</span></li>
+        <li style="--s:var(--c4)" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Main set · 258"><span class="lab">Qwen4 NVFP4</span><span class="trk"><b class="v" style="width:31.2%"></b></span><span class="val">258</span></li>
+        <li style="--s:var(--c5)" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Main set · 249"><span class="lab">Qwen4 AtomicChat</span><span class="trk"><b class="v" style="width:30.1%"></b></span><span class="val">249</span></li>
+        <li style="--s:var(--c3)" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Main set · 246"><span class="lab">Qwen4 UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:29.8%"></b></span><span class="val">246</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>X set <small>0 to 10,071</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c2)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · X set · 10,071 (5 at the limit)"><span class="lab">NemoChonk max</span><span class="trk"><b class="v" style="width:100%"></b></span><span class="val">10,071<small>5 at the limit</small></span></li>
+        <li style="--s:var(--c7)" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · X set · 5,080"><span class="lab">Muse UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:50.4%"></b></span><span class="val">5,080</span></li>
+        <li style="--s:var(--c1)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · X set · 3,743"><span class="lab">NemoChonk high</span><span class="trk"><b class="v" style="width:37.2%"></b></span><span class="val">3,743</span></li>
+        <li style="--s:var(--c4)" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · X set · 3,559 (1 at the limit)"><span class="lab">Qwen4 NVFP4</span><span class="trk"><b class="v" style="width:35.3%"></b></span><span class="val">3,559<small>1 at the limit</small></span></li>
+        <li style="--s:var(--c5)" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · X set · 2,603 (2 at the limit)"><span class="lab">Qwen4 AtomicChat</span><span class="trk"><b class="v" style="width:25.8%"></b></span><span class="val">2,603<small>2 at the limit</small></span></li>
+        <li style="--s:var(--c3)" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · X set · 1,807 (2 at the limit)"><span class="lab">Qwen4 UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:17.9%"></b></span><span class="val">1,807<small>2 at the limit</small></span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Y set <small>0 to 17,283</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c2)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max) · Y set · 17,283"><span class="lab">NemoChonk max</span><span class="trk"><b class="v" style="width:100%"></b></span><span class="val">17,283</span></li>
+        <li style="--s:var(--c3)" title="unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh) · Y set · 11,412 (2 at the limit)"><span class="lab">Qwen4 UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:66%"></b></span><span class="val">11,412<small>2 at the limit</small></span></li>
+        <li style="--s:var(--c5)" title="AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh) · Y set · 7,958 (3 at the limit)"><span class="lab">Qwen4 AtomicChat</span><span class="trk"><b class="v" style="width:46%"></b></span><span class="val">7,958<small>3 at the limit</small></span></li>
+        <li style="--s:var(--c7)" title="unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) · Y set · 7,946"><span class="lab">Muse UD-Q4_K_XL</span><span class="trk"><b class="v" style="width:46%"></b></span><span class="val">7,946</span></li>
+        <li style="--s:var(--c4)" title="RadixArk Qwen4-35B-A3B NVFP4 (xhigh) · Y set · 7,614 (1 at the limit)"><span class="lab">Qwen4 NVFP4</span><span class="trk"><b class="v" style="width:44.1%"></b></span><span class="val">7,614<small>1 at the limit</small></span></li>
+        <li style="--s:var(--c1)" title="unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high) · Y set · 6,474"><span class="lab">NemoChonk high</span><span class="trk"><b class="v" style="width:37.5%"></b></span><span class="val">6,474</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.</p>
+        <p class="note">CLI: <a class="cli-ref" href="#serve">Serve commands, one per row (under the first chart)</a></p>
+      </figure>
+
+      <p>At <code>max</code>, NemoChonk thinks almost three times longer than at <code>high</code> on X and runs out on X03, X06 and X07, which
+      <code>high</code> solves. Muse thinks longer than the Qwen4 checkpoints and never ran out.</p>
+
+      <h2>Writing</h2>
+
+      <p>Six English prompts (fiction, description, a 3-turn chat and others), sample 1 of each, graded 1-5 blind: model
+      names hidden and letters shuffled per prompt. NemoChonk <code>max</code> 4.08, unsloth Qwen4 UD-Q4_K_XL and the AtomicChat
+      finetune 4.00, NemoChonk <code>high</code> 3.92, Muse 3.75, RadixArk NVFP4 3.67. The spread is small enough that the grader's
+      taste matters about as much as the model.</p>
+
+      <h2>How each model was served</h2>
+
+      <p>Every request sends <code>max_tokens</code> 32,768, streams, and carries the model's highest reasoning level both as
+      <code>reasoning_effort</code> and in <code>chat_template_kwargs</code>, plus the vendor's thinking-mode sampling:</p>
+
+      <table>
+        <thead><tr><th>Model</th><th>Weights</th><th>Request body</th></tr></thead>
+        <tbody>
+          <tr><td>NemoChonk-Nano-95B-A7B Preview, <code>high</code></td><td><a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">unsloth UD-Q4_K_XL GGUF</a></td><td><code>{"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "high"}, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}</code></td></tr>
+          <tr><td>NemoChonk-Nano-95B-A7B Preview, <code>max</code></td><td>same</td><td>the same with <code>"max"</code></td></tr>
+          <tr><td>Qwen4-35B-A3B, <code>xhigh</code></td><td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">unsloth UD-Q4_K_XL GGUF</a></td><td><code>{"reasoning_effort": "xhigh", "chat_template_kwargs": {"reasoning_effort": "xhigh"}, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}</code></td></tr>
+          <tr><td>Qwen4-35B-A3B, <code>xhigh</code></td><td><a href="https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4">RadixArk NVFP4 safetensors</a></td><td>same</td></tr>
+          <tr><td>Qwen4-35B-A3B-Uncensored-AD, <code>xhigh</code></td><td><a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF">AtomicChat Q5_K_M GGUF</a></td><td>same</td></tr>
+          <tr><td>Muse Glimmer 1.5 30B, <code>xhigh</code></td><td><a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF">unsloth UD-Q4_K_XL GGUF</a></td><td><code>{"reasoning_effort": "xhigh", "chat_template_kwargs": {"reasoning_effort": "xhigh"}, "temperature": 1.0, "top_p": 0.95, "top_k": 64}</code></td></tr>
+        </tbody>
+      </table>
+
+      <p>The levels are read from each model's own chat template, with the probe Legion now reports in <code>/v1/models</code> and
+      <code>/props</code> (<a href="https://github.com/eelgaev/Legion/pull/571">#571</a>). Before the run, every model got a deliberately invalid
+      level and every template raised an error, so the level really reaches the template.</p>
+
+      <p>The serve commands, one per row with the machine each ran on, are in <a href="#serve">Serve commands, one per row</a> under
+      the first chart. All use the same Legion main build, no drafting. The two NemoChonk rows share their server; they
+      differ only in the reasoning level each request sends. Where a row moved between machines (to finish in time), both
+      commands are listed; sampling is per request, so the machine changes only the speed:
+      - unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, <code>high</code>: AC922, 2x V100-SXM2-16GB, all answers.
+      - unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, <code>max</code>: the same AC922 server as <code>high</code> for most answers; one DGX Spark
+      (GB10, 128 GB) for the first 50 main-set answers and part of the Y set.
+      - unsloth Qwen4-35B-A3B UD-Q4_K_XL, <code>xhigh</code>: one DGX Spark (GB10, 128 GB); the Y-set session-cap reruns on the AC922.
+      - RadixArk Qwen4-35B-A3B NVFP4, <code>xhigh</code>: DGX Spark (GB10, 128 GB), all answers.
+      - AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M, <code>xhigh</code>: DGX Spark (GB10, 128 GB); the Y-set session-cap reruns on
+      the AC922.
+      - unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL, <code>xhigh</code>: main set on DGX Spark (GB10, 128 GB); X and Y sets and every
+      session-cap rerun on an RTX 4090 24GB, with the same command.</p>
+
+      <p>Up to 16 requests were in flight per server (12 when two servers shared a Spark, fewer for the long reruns).</p>
+
+      <h2>Notes on the run</h2>
+
+      <ul>
+        <li><strong>Session-cap reruns.</strong> Our GPU sessions on a Spark last at most 20 minutes. An answer still thinking when its
+      session ended twice was cut by us, not by the model, so each one was rerun alone at low concurrency with the same
+      body, and the rerun counts. The hollow points and ghost bars in the charts are the as-run scores. One Muse hard-coding
+      answer was still cut after 24K thinking tokens in the rerun window and stays a miss. Muse's 3-turn writing reply
+      was empty as-run; after its rerun all six replies to that prompt were regraded blind together.</li>
+        <li><strong>NemoChonk <code>max</code> runs out of tokens.</strong> Its 5 X misses are all answers still thinking at 32,768 tokens; they are
+      counted as wrong, the same as for every other model.</li>
+        <li><strong>Partial Y row.</strong> NemoChonk <code>max</code> answered Y01-Y09 (18 of 20); one of those is a session cap too.</li>
+        <li><strong>A grader fix.</strong> Answers written as <code>\frac{198}{4165}</code> were first marked wrong. The grader now normalizes LaTeX
+      fractions, which gave RadixArk NVFP4 and the AtomicChat finetune one more hard-math answer each.</li>
+        <li><strong>Two samples per question.</strong> Gaps of 3-5 answers on the main set are within noise.</li>
+      </ul>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>
