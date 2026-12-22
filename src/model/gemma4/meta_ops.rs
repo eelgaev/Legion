@@ -136,6 +136,26 @@ pub(crate) fn norm_add_fits(x: Shape, w: Plain, a: Plain) -> bool {
         && a.2
 }
 
+/// Whether tensor-parallel ranks (one executor per GPU, no meta device) run
+/// `add(mul(rms_norm(x), w), a)` as [`norm_add`] (and with `w2` the next norm as
+/// [`norm_add_norm`]): the shapes those take, on V100s, where ggml's one block a row was
+/// measured. The op follows the ranks' sum, which cuts the CUDA graph there already.
+pub(crate) fn rank_takes(x: Tensor<'_>, w: Tensor<'_>, a: Tensor<'_>) -> bool {
+    crate::model::dense_mv::compute_capability() == Some(70)
+        && !w.is_meta()
+        && norm_add_fits(
+            (x.ty(), x.ne(), x.nb()),
+            (w.ty(), w.ne(), w.is_contiguous()),
+            (a.ty(), a.ne(), a.is_contiguous()),
+        )
+}
+
+/// Whether what [`rank_takes`] takes for `x` can also make the norm with weight `w2` that reads
+/// the sum ([`norm_add_norm`], without a scale).
+pub(crate) fn rank_takes_norm(x: Tensor<'_>, w2: Tensor<'_>) -> bool {
+    !w2.is_meta() && norm_add_norm_fits(x.ne(), None, (w2.ty(), w2.ne(), w2.is_contiguous()))
+}
+
 static NORM_ADD_OP: ExternalOp = ExternalOp {
     name: "gemma_norm_add",
     cpu: cpu_norm_add,
@@ -200,7 +220,7 @@ static NORM_ADD_NORM_OP: ExternalOp = ExternalOp {
 
 /// [`norm_add`] times the scalar `s` (if any) and the next norm of that, as one op (both
 /// [`takes_norm_add`] and [`takes_norm_add_norm`] must hold): `(r, h)` with
-/// `r = add(mul(rms_norm(x, eps), w), a) [* s]` and `h = mul(rms_norm(r, eps), w2)`, F32
+/// `r = add(mul(rms_norm(x, eps), w), a) [* s]` and `h = mul(rms_norm(r, eps2), w2)`, F32
 /// `[ncols, n]` views of one node; on a GPU each the bits of ggml-cuda's kernels for the same
 /// nodes. A Gemma layer's post-norm + residual add with the next norm that reads the residual
 /// (the FFN's pre-norm, or the next layer's attention pre-norm behind the layer scale).
@@ -211,7 +231,7 @@ pub(crate) fn norm_add_norm<'a>(
     a: Tensor<'a>,
     s: Option<Tensor<'a>>,
     w2: Tensor<'a>,
-    eps: f32,
+    (eps, eps2): (f32, f32),
 ) -> (Tensor<'a>, Tensor<'a>) {
     let [c, n, _, _] = x.ne();
     let mut args = vec![x, w, a, w2];
@@ -221,7 +241,7 @@ pub(crate) fn norm_add_norm<'a>(
         types::F32,
         [c, n, 2, 1],
         &args,
-        &[eps.to_bits() as i32],
+        &[eps.to_bits() as i32, eps2.to_bits() as i32],
     );
     let row = 4 * c as usize;
     let plane = row * n as usize;
@@ -270,27 +290,29 @@ unsafe fn cpu_norm_add_norm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `norm_add_norm`, host tensors. The reference for tests (sums in
     // f32 left to right, not ggml-cuda's order).
     unsafe {
-        let eps = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
+        let eps = [0, 1].map(|i| f32::from_bits(crate::ggml::external_params(dst)[i] as u32));
         let (x, w, a, w2) = (&*dst.src[0], &*dst.src[1], &*dst.src[2], &*dst.src[3]);
         let s = (!dst.src[4].is_null()).then(|| *((*dst.src[4]).data as *const f32));
         let (c, n) = (x.ne[0] as usize, x.ne[1] as usize);
         let w = std::slice::from_raw_parts(w.data as *const f32, c);
         let w2 = std::slice::from_raw_parts(w2.data as *const f32, c);
         let out = dst.data as *mut f32;
-        let rms = |v: &[f32]| 1.0 / (v.iter().map(|v| v * v).sum::<f32>() / c as f32 + eps).sqrt();
+        let rms = |v: &[f32], eps: f32| {
+            1.0 / (v.iter().map(|v| v * v).sum::<f32>() / c as f32 + eps).sqrt()
+        };
         for t in (ith..n).step_by(nth) {
             let row = (x.data as *const u8).add(t * x.nb[1]) as *const f32;
             let row = std::slice::from_raw_parts(row, c);
             let ar = (a.data as *const u8).add(t * a.nb[1]) as *const f32;
             let ar = std::slice::from_raw_parts(ar, c);
-            let scale = rms(row);
+            let scale = rms(row, eps[0]);
             let r: Vec<f32> = (0..c)
                 .map(|i| {
                     let v = scale * row[i] * w[i] + ar[i];
                     s.map_or(v, |s| v * s)
                 })
                 .collect();
-            let scale2 = rms(&r);
+            let scale2 = rms(&r, eps[1]);
             for i in 0..c {
                 *out.add(t * c + i) = r[i];
                 *out.add((n + t) * c + i) = scale2 * r[i] * w2[i];
@@ -314,6 +336,7 @@ struct NormAddNorm {
     n_rows: i32,
     parts: i32,
     eps: f32,
+    eps2: f32,
 }
 
 #[cfg(feature = "cuda")]
@@ -344,6 +367,7 @@ unsafe fn cuda_norm_add_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Res
             n_rows: x.ne[1] as i32,
             parts: norm_add_norm_parts(x.ne[1]),
             eps: f32::from_bits(crate::ggml::external_params(dst)[0] as u32),
+            eps2: f32::from_bits(crate::ggml::external_params(dst)[1] as u32),
         };
         match legion_norm_add_norm_launch(&p, stream) {
             0 => Ok(()),

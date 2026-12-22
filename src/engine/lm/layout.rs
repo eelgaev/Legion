@@ -508,7 +508,7 @@ impl Layout {
         // would split wrongly, and routed experts would be mirrored on every GPU.
         if super::tp_pair::by_rank(hp.arch.name()) {
             return Err(LoadError::Device(format!(
-                "--tp {}: {} models split over 2 GPUs only (--tp 2)",
+                "--tp {}: {} models split over 2 GPUs only (--tp 2), from a GGUF file",
                 cfg.tp,
                 hp.arch.name()
             )));
