@@ -53,18 +53,18 @@
     <p class="lede">Achievements, new features and the numbers behind them.</p>
     <nav class="tag-bar" aria-label="Tags">
       <div class="tag-row"><span class="tag-group">Hardware</span>
-        <a class="tag" href="tag/dgx-spark.html">DGX Spark <span>24</span></a>
-        <a class="tag" href="tag/ac922.html">AC922 <span>16</span></a>
-        <a class="tag" href="tag/v100.html">V100 <span>16</span></a>
+        <a class="tag" href="tag/dgx-spark.html">DGX Spark <span>25</span></a>
+        <a class="tag" href="tag/ac922.html">AC922 <span>17</span></a>
+        <a class="tag" href="tag/v100.html">V100 <span>17</span></a>
         <a class="tag" href="tag/rtx-4090.html">RTX 4090 <span>3</span></a>
         <a class="tag" href="tag/gtx-1660-ti.html">GTX 1660 Ti <span>2</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">GPU arch</span>
-        <a class="tag" href="tag/sm70.html">sm_70 Volta <span>17</span></a>
+        <a class="tag" href="tag/sm70.html">sm_70 Volta <span>18</span></a>
         <a class="tag" href="tag/sm75.html">sm_75 Turing <span>2</span></a>
         <a class="tag" href="tag/ampere.html">sm_80/86 Ampere <span>1</span></a>
         <a class="tag" href="tag/sm89.html">sm_89 Ada <span>3</span></a>
-        <a class="tag" href="tag/sm120.html">sm_12x Blackwell <span>24</span></a>
+        <a class="tag" href="tag/sm120.html">sm_12x Blackwell <span>25</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">Models</span>
         <a class="tag" href="tag/gemma4.html">Gemma 4 <span>13</span></a>
@@ -76,11 +76,19 @@
         <a class="tag" href="tag/nemochonk.html">NemoChonk <span>2</span></a>
       </div>
       <div class="tag-row"><span class="tag-group">Topics</span>
-        <a class="tag" href="tag/kv.html">KV cache <span>2</span></a>
+        <a class="tag" href="tag/kv.html">KV cache <span>3</span></a>
         <a class="tag" href="tag/weekly.html">Weekly <span>1</span></a>
       </div>
     </nav>
     <ul class="post-list">
+      <li>
+        <a class="card tagged" href="2026-12-22-conversation-tier-nvme.html">
+          <p class="post-meta"><time datetime="2026-12-22T12:34Z">2026-12-22 12:34 UTC</time></p>
+          <h3>The conversation tier: long conversations come back from NVMe/SSD in about a second</h3>
+          <p>Legion now keeps conversations on local NVMe/SSD (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/kv.html">KV cache</a></p>
+      </li>
       <li>
         <a class="card tagged" href="2026-12-22-gemma4-31b-meta-co-init.html">
           <p class="post-meta"><time datetime="2026-12-22T11:36Z">2026-12-22 11:36 UTC</time></p>

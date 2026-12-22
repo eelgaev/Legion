@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The conversation tier: long conversations come back from NVMe/SSD in about a second · Legion</title>
+  <meta name="description" content="Legion now keeps conversations on local NVMe/SSD (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="The conversation tier: long conversations come back from NVMe/SSD in about a second · Legion">
+  <meta property="og:description" content="Legion now keeps conversations on local NVMe/SSD (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-22T12:34Z">2026-12-22 12:34 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/kv.html">KV cache</a></span></p>
+      <h1>The conversation tier: long conversations come back from NVMe/SSD in about a second</h1>
+      <p class="lede">Legion has a new memory tier, and it's a big one: <strong>your NVMe/SSD drive</strong>.</p>
+
+      <p>Long conversations used to be fragile. Once a conversation's KV cache left the GPU, or the server restarted, the
+      next message paid for the whole prompt again, and on older GPUs that's minutes for a long context. Now Legion keeps
+      conversations on local disk and brings them back with a read. A 28.8K-token conversation that took 7.5 seconds to
+      start answering now takes half a second, and the reply has exactly the same bits.</p>
+
+      <h2>Who built it</h2>
+
+      <p>The conversation tier was started by <strong>Steven (<a href="https://github.com/ccckblaze">@ccckblaze</a>)</strong>. In
+      <a href="https://github.com/eelgaev/Legion/pull/548">#548</a> he built the whole foundation:
+      - the on-disk format;
+      - the background writer;
+      - the verified, backgrounded revive;
+      - retention and the size cap;
+      - key hygiene;
+      - the counters.</p>
+
+      <p>Today his segmented-LRU eviction landed too (<a href="https://github.com/eelgaev/Legion/pull/575">#575</a>), with his commits
+      and his name on them.</p>
+
+      <p>We added the exactness work on top. <a href="https://github.com/eelgaev/Legion/pull/550">#550</a> and
+      <a href="https://github.com/eelgaev/Legion/pull/552">#552</a> make a revive give exactly the cold run's bits, on one GPU and on
+      a two-GPU pipeline, and <a href="https://github.com/eelgaev/Legion/pull/560">#560</a> makes it work under <code>--deterministic</code>. A
+      few ideas come from oMLX's SSD cache: key hygiene, a bounded write buffer, and a state checkpoint kept next to the
+      KV blocks.</p>
+
+      <h2>How it works</h2>
+
+      <ul>
+        <li><strong>Writing.</strong> When a prompt finishes, Legion queues its KV blocks (64 tokens each, all layers) for a writer
+      thread, which saves them in the background while the conversation goes on. For hybrid models with recurrent
+      layers it also saves the recurrent state at the revive point.</li>
+        <li><strong>Addresses.</strong> Every block is filed under the sha256 of the tokens from the start of the prompt through that
+      block. Conversations that share a prefix (the same system prompt, the same document) share those blocks on disk,
+      with no session ids needed.</li>
+        <li><strong>Reviving.</strong> When a conversation comes back, Legion walks its chain on disk past whatever memory still holds,
+      reads the blocks, checks each one against its sha256, and uploads them to the GPU in runs. Other conversations
+      keep running meanwhile.</li>
+        <li><strong>Restarts.</strong> The tier lives in a directory, so it survives a restart: a restarted server picks up the
+      conversations it had.</li>
+        <li><strong>Safety.</strong> A missing or corrupt file never gives a wrong answer. The revive stops, the prompt is computed the
+      normal way, and the bad entry is rewritten. Entries from another model, quant or step plan are never revived.</li>
+      </ul>
+
+      <h2>How to use it</h2>
+
+      <p>Add one flag, pointing at a local NVMe/SSD directory:</p>
+
+      <pre><code>legion serve --model &lt;model&gt; ... --conv-disk /ssd/legion-conv</code></pre>
+
+      <p>That's it. Send a long prompt, restart the server (or let the conversation fall out of memory), and send the
+      conversation again. The log shows <code>conv tier: hydrated blocks=&lt;N&gt; tokens=&lt;M&gt;</code>, and the response's <code>cached_tokens</code>
+      counts what came back from disk. The knobs you're most likely to touch:</p>
+
+      <table>
+        <thead><tr><th>Flag</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>--conv-disk &lt;DIR&gt;</code></td><td>off</td><td>turns the tier on, in this directory</td></tr>
+          <tr><td><code>--conv-disk-gib &lt;G&gt;</code></td><td>100</td><td>size cap for the directory; least recently used conversations go first</td></tr>
+          <tr><td><code>--conv-disk-ttl-min &lt;MIN&gt;</code></td><td>0 (off)</td><td>also drop conversations not used for this many minutes</td></tr>
+          <tr><td><code>--conv-disk-hydrate-tasks &lt;N&gt;</code></td><td>4</td><td>conversations reviving at once</td></tr>
+          <tr><td><code>--conv-state-cache-mib &lt;M&gt;</code></td><td>0</td><td>keep recently verified states in RAM, so a repeat revive skips the disk</td></tr>
+        </tbody>
+      </table>
+
+      <p><code>/health</code> has a <code>conv_tier</code> object with its counters: what was revived, bytes read, and anything that went wrong.
+      The full guide, with every flag, is <a href="https://github.com/eelgaev/Legion/blob/main/docs/conv-tier.md">docs/conv-tier.md</a>.</p>
+
+      <h2>What you get</h2>
+
+      <figure class="chart">
+        <h3>DGX Spark: time to first token, cold prefill vs --conv-disk revive</h3>
+        <p class="note">Seconds to the first token. Greedy, thinking off. Revive = the same prompt after a server restart. Same text and top-5 logprobs both ways.</p>
+        <div class="legend"><span><i></i>cold</span><span><i class="after"></i>revived from NVMe/SSD</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">28,811-token document<small>seconds</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>7.54</span></div>
+              <div class="b after"><i style="width:6.9%"></i><span>0.52</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">9,003-token prompt<small>seconds</small></div>
+            <div class="track">
+              <div class="b"><i style="width:34.0%"></i><span>2.56</span></div>
+              <div class="b after"><i style="width:6.4%"></i><span>0.48</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: DGX Spark (GB10) 128GB, local NVMe SSD</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model &lt;model&gt; \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
+  --conv-disk &lt;DIR&gt;</code></pre>
+      </figure>
+
+      <figure class="chart">
+        <h3>2x V100 16GB: time to first token, cold prefill vs --conv-disk revive</h3>
+        <p class="note">Seconds to the first token. Two-stage pipeline. Revive = the same prompt after a server restart. Same text and top-5 logprobs both ways.</p>
+        <div class="legend"><span><i></i>cold</span><span><i class="after"></i>revived from NVMe/SSD</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">28.8K-token document<small>seconds</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>4.67</span></div>
+              <div class="b after"><i style="width:25.5%"></i><span>1.19</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">9K-token prompt<small>seconds</small></div>
+            <div class="track">
+              <div class="b"><i style="width:46.0%"></i><span>2.15</span></div>
+              <div class="b after"><i style="width:21.2%"></i><span>0.99</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">6K-token prompt<small>seconds</small></div>
+            <div class="track">
+              <div class="b"><i style="width:36.6%"></i><span>1.71</span></div>
+              <div class="b after"><i style="width:21.8%"></i><span>1.02</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9, local SATA SSD</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code>legion serve --model &lt;model&gt; \
+  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 262144 \
+  --qsa-attn-chain --qsa-scores-tc --ple-ops --long-dataflow --long-dataflow-peer \
+  --long-pipeline-micro 3072 --weights-fp16 load --weights-fp16-gates --hc-fuse \
+  --prefix-cache-states 0 --conv-disk &lt;DIR&gt;</code></pre>
+      </figure>
+
+      <p>That's 14.5x on the Spark at 28.8K, and the gain grows with the prompt: a full 262K-token window costs minutes to
+      prefill on V100s and seconds to revive. On the V100s the read, the hash check and the copy into both GPUs are a
+      bigger share of a prefill that is already short at these sizes, so the ratio is smaller there.</p>
+
+      <p>It shines for:
+      - long contexts on GPUs that hold only a few of them at once;
+      - restarts and upgrades, where conversations simply carry on;
+      - retries, regenerations and evaluation reruns of long prompts after the RAM prefix cache has dropped them.</p>
+
+      <h2>What it costs</h2>
+
+      <ul>
+        <li><strong>Disk.</strong> A conversation takes its prompt's KV blocks plus its recurrent states. On a four-V100 AC922 with a
+      q8_0 KV cache, a full 262,144-token window came to about 6.5 GiB with the default settings, so a 200 GiB cap
+      holds about 30 of them. The default cap is 100 GiB, and the least recently used conversations go first.</li>
+        <li><strong>Writes.</strong> Saving runs in a background thread after the prompt finishes, so replies aren't held up. If the disk
+      falls behind, at most <code>--conv-disk-pending-gib</code> (64 GiB) waits in line. Past that, writes are skipped and
+      retried later instead of blocking anything.</li>
+        <li><strong>Host memory.</strong> Each reviving conversation holds up to about 1.2 GiB of RAM while it waits for its upload, and
+      four can revive at once by default.</li>
+        <li><strong>CPU.</strong> Eight threads read and hash-check blobs during a revive (<code>--conv-disk-verify-threads</code>).</li>
+        <li><strong>One extra step on a two-GPU pipeline.</strong> There, a long prompt normally runs as one big step with nowhere to
+      resume from. With the tier on, that step is cut at a 512-token boundary so there's a state to revive from. That
+      costs +0.3 s on a cold 28.8K prompt, and +0.6 s at 9K and 6K. Without <code>--conv-disk</code> nothing changes.</li>
+        <li><strong>Under <code>--deterministic</code></strong> only exact repeats revive: a retry, a regenerate, a rerun, a resend after a restart.
+      A chat's next, longer turn is computed cold, so its bytes never depend on what the server saw before.</li>
+      </ul>
+
+      <p>Off by default, it costs nothing: without <code>--conv-disk</code> Legion runs exactly as before and creates no directory.</p>
+
+      <h2>Not yet</h2>
+
+      <p>These turn the tier off with a log line:
+      - models with sliding-window KV rings or per-sequence KV slots;
+      - a tensor-parallel host KV tier;
+      - models split across machines.</p>
+
+      <p>Prompts with images aren't revived on hybrid models, and short prompts gain nothing, since they were already fast.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

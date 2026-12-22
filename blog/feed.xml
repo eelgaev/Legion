@@ -5,8 +5,21 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-22T11:36:00Z</updated>
+  <updated>2026-12-22T12:34:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>The conversation tier: long conversations come back from NVMe/SSD in about a second</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-22-conversation-tier-nvme.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-22-conversation-tier-nvme.html</id>
+    <updated>2026-12-22T12:34:00Z</updated>
+    <summary>Legion now keeps conversations on local NVMe/SSD (--conv-disk). A conversation that left memory, or a server that restarted, comes back with a read instead of a prefill, with the same output bits. A 28.8K-token prompt goes from 7.5 s to 0.5 s on a DGX Spark. The tier was started by Steven.</summary>
+    <category term="dgx-spark" label="DGX Spark"/>
+    <category term="ac922" label="AC922"/>
+    <category term="v100" label="V100"/>
+    <category term="sm70" label="sm_70 Volta"/>
+    <category term="sm120" label="sm_12x Blackwell"/>
+    <category term="kv" label="KV cache"/>
+  </entry>
   <entry>
     <title>Gemma 4 31B QAT UD-Q4_K_XL on 2x V100: tensor parallelism now 19% faster for one user, by default</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-22-gemma4-31b-meta-co-init.html"/>
