@@ -68,12 +68,12 @@ figures out the rest.
 | Qwen3.5 / 3.6, Nemotron-H | yes | BF16, FP8, NVFP4 |
 | DeepSeek4.1-Flash | yes | FP8 / MXFP4 (being tuned) |
 | Inkling-2-Mini (text) | unsloth UD-Q4_K_XL, both layouts | Thinking Machines NVFP4 |
-| Muse Glimmer 1.5 30B (and 1.0) | unsloth UD-Q4_K_XL | — |
+| Muse Glimmer 1.5 30B (and 1.0) | unsloth UD-Q4_K_XL | Meta NVFP4 (text) |
 | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | unsloth UD-Q4_K_XL | — |
 
 **Status:** Qwen3.5 / 3.6 (dense and MoE), Qwen3.8-Flash-Next, Qwen3.8-27B, Gemma 4, GLM5.3-Flash
-and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer and NemoChonk serve on CUDA from
-GGUF. DeepSeek4.1-Flash is
+and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer serves on CUDA from GGUF or
+Meta's NVFP4 safetensors, NemoChonk from GGUF. DeepSeek4.1-Flash is
 being tuned.
 
 ## Performance
@@ -252,6 +252,8 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 |---|---|---|--:|--:|--:|--:|--:|--:|
 | Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | none | 13.3 | 49.0 | 137.5 | 938 | 895 | 661 ²⁰ |
 | Legion | UD-Q4_K_XL GGUF | DFlash 2 ²¹ | 30-61 | 94.3 | 136.2 | 934 | 900 | 666 |
+| Legion | [NVFP4 (Meta)](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | none | 14.8 | 52.2 | 167.0 | 1,229 | 1,167 | 810 |
+| Legion | NVFP4 (Meta) | DFlash 2 ²¹ | 39-75 | 99.6 | 164.4 | 1,228 | 1,171 | 808 |
 
 ### NemoChonk-Nano-95B-A7B (Mistral 5 Nano)
 
@@ -321,7 +323,7 @@ for either engine: the prompt takes both Sparks above 80 C within a minute.
 llama.cpp row yet.
 
 ²¹ The repo's own DFlash 2 drafter, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (see the run command); 1 user is the
-range over the prompts (median 38.1, mean accepted length 4.0). Greedy text can differ from the row without
+range over the prompts (median 38.1, mean accepted length 4.0; on the NVFP4 target 51.1 and 4.4). Greedy text can differ from the row without
 drafting at near ties (the verify steps run the batched matmuls).
 
 ²² One RTX 4090 (24 GB, no desktop session on it for this run; with one, ~7,800 slots) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~8,300 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table in RAM (all automatic). The file's own MTP layer (`--spec mtp`, drafting with a 4-bit copy of the first 65,536 output-head rows), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-12, the docs command); prefill one request each, tok/s to the first token. No other engine measured yet.
@@ -425,6 +427,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Gemma 4 31B NVFP4 (RedHatAI), 2x Spark (tensor parallel)](docs/run/spark/gemma-4-31b-nvfp4-2x-tp.md)
 - [Inkling-2-Mini UD-Q4_K_XL and NVFP4, 1x Spark](docs/run/spark/inkling-2-mini-1x.md)
 - [Muse Glimmer 1.5 30B UD-Q4_K_XL, 1x Spark](docs/run/spark/muse-glimmer-1x.md)
+- [Muse Glimmer 1.5 30B NVFP4 (Meta), 1x Spark](docs/run/spark/muse-glimmer-nvfp4-1x.md)
 - [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, 1x Spark](docs/run/spark/nemochonk-nano-95b-a7b-1x.md)
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x Spark](docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x Spark](docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md)

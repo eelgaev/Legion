@@ -769,6 +769,15 @@ impl Model {
             .expect("checked at load")
     }
 
+    /// The per-tensor scale of the token embeddings (an NVFP4 table's), if any.
+    fn embd_scale(&self) -> Option<Tensor<'_>> {
+        if self.store.get("token_embd.weight").is_some() {
+            self.store.get("token_embd.scale")
+        } else {
+            self.store.get("target.token_embd.scale")
+        }
+    }
+
     fn head(&self) -> Tensor<'_> {
         self.store
             .get("output.weight")
@@ -1245,7 +1254,13 @@ impl Model {
         let row = d * kvh;
         let nb = n as i64;
         let scale = c.attn_scale.unwrap_or(1.0 / (c.head_dim as f32).sqrt());
-        let mut h = ctx.get_rows(self.embeddings(), tokens);
+        let embd = self.embeddings();
+        let mut h = if embd.ty() == types::NVFP4 {
+            // An NVFP4 table (Muse Glimmer's NVFP4 package): no CUDA get_rows of it.
+            crate::model::muse::embed_rows(&ctx, embd, self.embd_scale(), tokens)
+        } else {
+            ctx.get_rows(embd, tokens)
+        };
         if c.embedding_scale != 1.0 {
             h = ctx.scale(h, c.embedding_scale);
         }

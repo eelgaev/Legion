@@ -24,6 +24,7 @@ mod glm_dsa;
 mod inkling2;
 mod kimik3;
 pub mod mtp_nvfp4;
+mod muse;
 mod nemotron_h;
 pub mod nvfp4;
 mod qwen35;
@@ -146,9 +147,10 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         "deepseek_v41" | "deepseek_v41_text" => deepseek41::build(&mut b, &config).map_err(err)?,
         "inkling2_loop" | "inkling2_loop_text" => inkling2::build(&mut b, &config).map_err(err)?,
         "kimi_k3" | "kimi_linear" => kimik3::build(&mut b, &config).map_err(err)?,
+        "muse_glimmer" | "muse_glimmer_text" => muse::build(&mut b, &config).map_err(err)?,
         other => {
             return Err(err(format!(
-                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, glm_moe_dsa, deepseek_v41, inkling2_loop, kimi_k3)"
+                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, glm_moe_dsa, deepseek_v41, inkling2_loop, kimi_k3, muse_glimmer)"
             )));
         }
     }

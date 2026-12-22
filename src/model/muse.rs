@@ -24,7 +24,7 @@ pub mod tiny;
 
 use std::ops::Range;
 
-use crate::ggml::{Context, Tensor};
+use crate::ggml::{Context, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
 use crate::model::core::{Arch, ArchRef, Hparams, Model, ModelError, Pass};
@@ -137,6 +137,24 @@ pub(super) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     })
 }
 
+/// The rows of `tokens` (I32 `[n]`) of an NVFP4 embedding table `w` (`[n_embd, n_vocab]`)
+/// times its per-tensor `scale` (F32 `[1]`, if any), F32 `[n_embd, n]`: the lookup ggml's
+/// `get_rows` has no CUDA kernel for, on GLM-5.3-Flash's embedding op
+/// ([`crate::model::glm5next::ops::embed`], whose CUDA side reads NVFP4 rows).
+pub fn embed_rows<'a>(
+    ctx: &'a Context,
+    w: Tensor<'a>,
+    scale: Option<Tensor<'a>>,
+    tokens: Tensor<'a>,
+) -> Tensor<'a> {
+    let x = crate::model::glm5next::ops::embed(ctx, w, tokens, 1);
+    let x = ctx.reshape_2d(x, w.ne()[0], tokens.ne()[0]);
+    match scale {
+        Some(s) => ctx.mul(x, s),
+        None => x,
+    }
+}
+
 /// The Muse Glimmer hyperparameters of `hp`, if it is a Muse Glimmer model.
 pub fn params(hp: &Hparams) -> Option<&MuseParams> {
     hp.arch.as_any().downcast_ref::<MuseParams>()
@@ -175,6 +193,22 @@ impl Arch for MuseParams {
     /// `rms_norm(embeddings)`, without a weight.
     fn embed<'a>(&self, m: &'a Model, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
         ctx.rms_norm(x, m.hp.rms_eps)
+    }
+
+    /// An NVFP4 table's rows (Meta's NVFP4 package, `hf::muse`) by [`embed_rows`], then
+    /// [`Self::embed`]; any other table takes the core's `get_rows`.
+    fn embed_tokens<'a>(
+        &self,
+        m: &'a Model,
+        ctx: &'a Context,
+        tokens: Tensor<'a>,
+    ) -> Result<Option<Tensor<'a>>, ModelError> {
+        let w = m.w("token_embd.weight")?;
+        if w.ty() != types::NVFP4 {
+            return Ok(None);
+        }
+        let scale = m.w("token_embd.scale").ok();
+        Ok(Some(self.embed(m, ctx, embed_rows(ctx, w, scale, tokens))))
     }
 
     fn layers<'a>(
