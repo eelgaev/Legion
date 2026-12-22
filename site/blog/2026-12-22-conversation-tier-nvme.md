@@ -1,9 +1,10 @@
 ---
-title: Qwen4-35B-A3B-Uncensored-AD Q5_K_M and Q4_K_M: long conversations come back from NVMe in about a second
+title: The conversation tier: long conversations come back from NVMe in about a second
 time: 2026-12-22T15:00Z
 description: Legion can now keep a conversation's prompt KV and recurrent state on local NVMe (--conv-disk), so a conversation that left memory, or a restarted server, comes back with a read instead of a prefill. A 28.8K-token prompt: 7.5 s to 0.5 s on a DGX Spark, 4.7 s to 1.2 s on two V100s, with the same output bits. The tier was started by Steven.
 prs: 548, 550, 552, 560, 575
-tags: dgx-spark, ac922, v100, sm70, sm120, qwen4-35b-a3b, kv
+tags: dgx-spark, ac922, v100, sm70, sm120, kv
+general: true
 draft: true
 ---
 DRAFT.
@@ -21,7 +22,7 @@ the server restarts, the next turn has to run the whole prompt again. On two V10
 takes minutes.
 
 With `--conv-disk <DIR>`, Legion writes each conversation's prompt KV blocks to local NVMe in the background. For
-hybrid models such as Qwen4-35B-A3B it also writes the recurrent state at the revive point. When the conversation
+hybrid models with recurrent layers it also writes the recurrent state at the revive point. When the conversation
 comes back, Legion reads the blocks, checks their sha256, uploads them and continues from there. The response's
 `cached_tokens` counts what came back from disk. The tier survives restarts, has a size cap (`--conv-disk-gib`,
 100 GiB by default) and is off by default. Without the flag nothing changes and no directory is made.
@@ -38,26 +39,26 @@ In every test below, the revived reply has the same text and the same top-5 log 
 ## Time to first token, cold vs revived
 
 ```chart
-title: Qwen4-35B-A3B-Uncensored-AD Q5_K_M, DGX Spark: first token, cold prefill vs --conv-disk revive
+title: DGX Spark: first token, cold prefill vs --conv-disk revive
 note: Seconds to the first token, lower is better. Greedy, thinking off. Revive = same prompt after a server restart. Same text and top-5 logprobs both ways.
 series: cold | revived from NVMe
 28,811-token document | seconds | 7.54 | 0.52
 9,003-token prompt | seconds | 2.56 | 0.48
 hardware: DGX Spark (GB10) 128GB, local NVMe
-cli Legion: legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+cli Legion: legion serve --model <model> \
   --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
   --conv-disk <DIR>
 ```
 
 ```chart
-title: Qwen4-35B-A3B-Uncensored-AD Q4_K_M, 2x V100 16GB: first token, cold prefill vs --conv-disk revive
-note: Seconds to the first token, lower is better. Two-stage pipeline, experts cached in GPU memory. Revive = same prompt after a server restart. Same text and top-5 logprobs both ways.
+title: 2x V100 16GB: first token, cold prefill vs --conv-disk revive
+note: Seconds to the first token, lower is better. Two-stage pipeline. Revive = same prompt after a server restart. Same text and top-5 logprobs both ways.
 series: cold | revived from NVMe
 28.8K-token document | seconds | 4.67 | 1.19
 9K-token prompt | seconds | 2.15 | 0.99
 6K-token prompt | seconds | 1.71 | 1.02
 hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9, local NVMe
-cli Legion: legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf \
+cli Legion: legion serve --model <model> \
   --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 262144 \
   --qsa-attn-chain --qsa-scores-tc --ple-ops --long-dataflow --long-dataflow-peer \
   --long-pipeline-micro 3072 --weights-fp16 load --weights-fp16-gates --hc-fuse \
@@ -75,6 +76,6 @@ seconds revived.
 - Server restarts: conversations pick up where they were.
 - Retries, regenerations and evaluation reruns of long prompts after the RAM prefix cache has dropped them.
 
-It doesn't help short prompts. Models with sliding-window KV rings, such as Gemma 4, don't use it yet; the tier
+It doesn't help short prompts. Models with sliding-window KV rings don't use it yet; the tier
 turns itself off for them with a log line. The user guide, with every flag, is
 [docs/conv-tier.md](https://github.com/eelgaev/Legion/blob/main/docs/conv-tier.md).
