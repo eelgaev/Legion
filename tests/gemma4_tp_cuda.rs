@@ -59,6 +59,7 @@ fn tp_decode_steps() {
                     logits: Logits::Greedy,
                     ring: 0,
                     media: None,
+                    steer: 0.0,
                 }],
             }])
             .unwrap();
@@ -130,6 +131,7 @@ fn tp_verify_cycle() {
                 logits,
                 ring: 0,
                 media: None,
+                steer: 0.0,
             }],
         }
     }
@@ -252,6 +254,7 @@ fn tp_against_layer_split() {
                         ring: 0,
                         logits: Logits::All,
                         media: None,
+                        steer: 0.0,
                     }],
                     verify: false,
                 }])

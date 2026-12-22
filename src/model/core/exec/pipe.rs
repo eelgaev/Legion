@@ -29,7 +29,7 @@ use super::{Executor, Kept, Stage, bounce_for, read_rows};
 use crate::ggml::model_bytes::{Kind, Phase};
 use crate::ggml::{ComputeAllocator, Context, GgmlError, KeptGraph, KeptParts};
 use crate::model::core::{
-    Group, GroupShape, Inputs, Logits, Media, ModelError, SeqInput, StepOpts, StepOutput,
+    Group, GroupShape, Inputs, Logits, Media, ModelError, SeqInput, StepOpts, StepOutput, Traced,
     batch_shape, graph_size, with_kv,
 };
 
@@ -45,6 +45,7 @@ struct OwnedSeq {
     logits: Logits,
     /// Its images, for the positions after them (a clone shares the rows).
     media: Option<Media>,
+    steer: f32,
 }
 
 /// A [`Group`] owned.
@@ -69,6 +70,7 @@ fn own(groups: &[Group<'_>]) -> Vec<OwnedGroup> {
                     ring: s.ring,
                     logits: s.logits,
                     media: s.media.cloned(),
+                    steer: s.steer,
                 })
                 .collect(),
             verify: g.verify,
@@ -91,6 +93,7 @@ fn view(groups: &[OwnedGroup]) -> Vec<Group<'_>> {
                     ring: s.ring,
                     logits: s.logits,
                     media: s.media.as_ref(),
+                    steer: s.steer,
                 })
                 .collect(),
             verify: g.verify,
@@ -706,7 +709,7 @@ impl Executor {
                 &stage.rec,
                 opts,
                 shape,
-                false,
+                Traced::Nothing,
                 stage.layers.clone(),
             )?;
             if ctx.alloc_graph_shared(&graph, &shared)? {

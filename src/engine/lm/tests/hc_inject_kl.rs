@@ -100,6 +100,7 @@ fn hc_inject_f32_against_stored() {
                                 ring: 0,
                                 logits: Logits::All,
                                 media: None,
+                                steer: 0.0,
                             }],
                             verify: false,
                         }])

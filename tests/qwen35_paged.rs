@@ -93,6 +93,7 @@ fn scenario(
             Logits::None
         },
         media: None,
+        steer: 0.0,
     };
     let out = exec
         .step(&[
@@ -144,6 +145,7 @@ fn scenario(
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    steer: 0.0,
                 })
                 .collect(),
             verify: false,
@@ -361,6 +363,7 @@ fn cuda_long_prompt_kl() {
                             ring: 0,
                             logits,
                             media: None,
+                            steer: 0.0,
                         }],
                         verify: false,
                     }])
@@ -463,6 +466,7 @@ fn cuda_step_times() {
                         ring: 0,
                         logits: Logits::None,
                         media: None,
+                        steer: 0.0,
                     }],
                     verify: false,
                 }])
@@ -481,6 +485,7 @@ fn cuda_step_times() {
                     ring: 0,
                     logits: Logits::Greedy,
                     media: None,
+                    steer: 0.0,
                 })
                 .collect(),
             verify: false,
@@ -494,6 +499,7 @@ fn cuda_step_times() {
                 ring: 0,
                 logits: Logits::None,
                 media: None,
+                steer: 0.0,
             }],
             verify: false,
         };

@@ -17,6 +17,7 @@
 
 pub(crate) mod arch;
 pub mod capture;
+pub mod cvec;
 pub(crate) mod decode_fuse;
 pub(crate) mod dense_twins;
 pub use decode_fuse::set_decode_fuse;
@@ -369,6 +370,8 @@ pub struct TracedTensor {
 pub(crate) struct Tap<'a> {
     pub(crate) ctx: &'a Context,
     pub(crate) on: bool,
+    /// Only the sub-layers' outputs ([`Self::sublayer`]), of this many last tokens (`on` off).
+    pub(crate) last: Option<usize>,
     pub(crate) taps: std::cell::RefCell<Vec<(String, Tensor<'a>)>>,
 }
 
@@ -385,6 +388,32 @@ impl<'a> Tap<'a> {
                 .push((format!("{name}-{il}"), t.as_output()));
         }
     }
+
+    /// What sub-layer `sub` of layer `il` writes to the residual stream (`[n_embd, n]`), as
+    /// `<sub>_write-<il>`: whole in a trace, its last rows alone with `last`.
+    pub(crate) fn sublayer(&self, sub: &str, il: usize, t: Tensor<'a>) {
+        let name = format!("{sub}_write");
+        let Some(last) = self.last else {
+            return self.tap(&name, il, t);
+        };
+        let [e, n, ..] = t.ne();
+        let k = n.min(last as i64);
+        let nb = t.nb()[1];
+        let rows = self.ctx.view_2d(t, [e, k], nb, (n - k) as usize * nb);
+        self.taps
+            .borrow_mut()
+            .push((format!("{name}-{il}"), self.ctx.cont(rows).as_output()));
+    }
+}
+
+/// What a single-sequence pass returns besides logits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Traced {
+    Nothing,
+    /// Every tapped intermediate ([`Model::prompt_trace`]).
+    All,
+    /// The last tokens' sub-layer outputs ([`Model::prompt_writes`]).
+    Writes(usize),
 }
 
 pub struct Model {
@@ -486,6 +515,8 @@ pub struct Model {
     pub(crate) glm_par: Option<crate::model::glm5next::par::GlmPar>,
     /// Pair parallelism of the routed experts (`--pair-tp`, [`pair`]).
     pair: Option<pair::PairTp>,
+    /// The control vector ([`Model::set_control_vector`]).
+    cvec: Option<cvec::Loaded>,
 }
 
 /// How the routed experts of a batch run (`--moe-kernel`).
@@ -637,6 +668,8 @@ pub struct SeqInput<'b> {
     /// The sequence's images ([`Media`]): their tokens' input rows and the positions of every
     /// token. `None`: text only, positions `[p, p, p, 0]`.
     pub media: Option<&'b Media>,
+    /// How strongly the model's control vector steers it ([`cvec`]); 0: not at all.
+    pub steer: f32,
 }
 
 /// Sequences of a batch step that run their DeltaNet layers together: the same number of
@@ -712,6 +745,9 @@ pub struct GroupShape {
     /// ([`fold_floor::ab_pair_cut`]). 0: no fold, also for a step of the same size cut
     /// otherwise. Kept apart from the unfolded steps' graphs.
     pub(crate) fold_at: usize,
+    /// Some sequence is steered by the control vector ([`SeqInput::steer`]): the step's graph
+    /// applies it, each token by its own factor. Kept apart from the plain steps' graphs.
+    pub(crate) steer: bool,
 }
 
 impl GroupShape {
@@ -763,6 +799,7 @@ impl GroupShape {
             spans: img > 0 && n_tok > 1 && arch.is_some_and(|a| a.image_tokens_bidirectional()),
             captures: Vec::new(),
             fold_at: 0,
+            steer: g.seqs.iter().any(|s| s.steer != 0.0),
         }
     }
 
@@ -932,6 +969,9 @@ pub struct Inputs<'a> {
     /// (F32 `[n_embd, n_img]`) and the step rows they replace (I32 `[n_img]`); an MTP head's
     /// pass takes them in place of its token embeddings too.
     pub(crate) img: Option<(Tensor<'a>, Tensor<'a>)>,
+    /// A step that steers ([`GroupShape::steer`]): the control vector's factor of every token
+    /// (F32 `[n]`).
+    pub(crate) steer: Option<Tensor<'a>>,
     /// The sliding window of the gather masks' second half, 0 for none (see [`AttnInputs`]).
     swa: usize,
     /// The gather masks hide each query's own position too: it sees the keys before it only
@@ -1002,6 +1042,7 @@ impl<'a> Inputs<'a> {
         if let Some((rows, idx)) = self.img {
             v.extend([rows, idx]);
         }
+        v.extend(self.steer);
         v
     }
 
@@ -1034,6 +1075,7 @@ impl<'a> Inputs<'a> {
         if let Some((rows, idx)) = self.img {
             all.extend([rows, idx]);
         }
+        all.extend(self.steer);
         all
     }
 
@@ -1133,10 +1175,12 @@ impl<'a> Inputs<'a> {
         let res_out = parts.res_out.then(&mut next);
         // As [`Model::stage_inputs`] makes them: the first stage's, when images are in the step.
         let img = (!parts.res_in && shape.iter().any(|g| g.img > 0)).then(|| (next(), next()));
+        let steer = shape.iter().any(|g| g.steer).then(&mut next);
         Self {
             res_in,
             res_out,
             img,
+            steer,
             swa: parts.swa,
             exclusive: false,
             tokens: t(0),
@@ -1304,12 +1348,16 @@ impl<'a> Inputs<'a> {
         let mut cells = Vec::with_capacity(n);
         let mut ring_cells = Vec::new();
         let mut out = Vec::new();
+        let mut steer = Vec::new();
         for (g, sh) in groups.iter().zip(shape) {
             let ring = KvRing {
                 blocks: sh.ring,
                 sets: 1,
             };
             for s in &g.seqs {
+                if self.steer.is_some() {
+                    steer.resize(steer.len() + s.tokens.len(), s.steer);
+                }
                 for (i, &t) in s.tokens.iter().enumerate() {
                     let p = s.n_past + i;
                     if let Some(row) = s.media.and_then(|m| m.row(p)) {
@@ -1347,6 +1395,9 @@ impl<'a> Inputs<'a> {
         if let Some((rows, idx)) = self.img {
             sink.f32(rows, &img_rows);
             sink.i32(idx, &img_idx);
+        }
+        if let Some(t) = self.steer {
+            sink.f32(t, &steer);
         }
         sink.i32(self.cells, &cells);
         if let Some(t) = self.ring_cells {
@@ -1590,6 +1641,8 @@ pub struct Pass<'a> {
     /// The final norm of the layers' output, when the architecture's last layer already made
     /// it (Gemma 4 with `--meta-norm-add`, the same bits as the norm here); taken by the step.
     pub(crate) final_norm: std::cell::Cell<Option<Tensor<'a>>>,
+    /// The control vector's factor per token ([`Inputs::steer`]; [`Pass::sublayer_out`]).
+    pub(crate) steer: Option<Tensor<'a>>,
 }
 
 impl<'a> Pass<'a> {
@@ -1800,6 +1853,7 @@ impl Model {
             tp_ep: None,
             glm_par: None,
             pair: None,
+            cvec: None,
         })
     }
 
@@ -1858,6 +1912,7 @@ impl Model {
             tp_ep: None,
             glm_par: None,
             pair: None,
+            cvec: None,
         })
     }
 
@@ -3747,7 +3802,7 @@ impl Model {
         all_logits: bool,
     ) -> Result<Vec<f32>, ModelError> {
         Ok(self
-            .run(backend, alloc, state, tokens, false, all_logits)?
+            .run(backend, alloc, state, tokens, Traced::Nothing, all_logits)?
             .0)
     }
 
@@ -3757,7 +3812,7 @@ impl Model {
         backend: &mut Backend,
         tokens: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
-        Ok(self.run_prompt(backend, tokens, false, false)?.0)
+        Ok(self.run_prompt(backend, tokens, Traced::Nothing, false)?.0)
     }
 
     /// Like [`Self::prompt_logits`], but the logits of every position, `[n_tokens][n_vocab]`.
@@ -3766,21 +3821,39 @@ impl Model {
         backend: &mut Backend,
         tokens: &[u32],
     ) -> Result<Vec<f32>, ModelError> {
-        Ok(self.run_prompt(backend, tokens, false, true)?.0)
+        Ok(self.run_prompt(backend, tokens, Traced::Nothing, true)?.0)
     }
 
     /// Like [`Self::prompt_logits`], plus the main per-layer intermediates in full, named as in
     /// llama.cpp's eval callback, for comparing against it element by element.
     /// Logits are for every position, as in [`Self::prompt_logits_all`].
     pub fn prompt_trace(&self, backend: &mut Backend, tokens: &[u32]) -> Result<Trace, ModelError> {
-        self.run_prompt(backend, tokens, true, true)
+        self.run_prompt(backend, tokens, Traced::All, true)
+    }
+
+    /// Runs `tokens` as one prompt in `state` (reset first) and returns what every sub-layer of
+    /// every layer wrote to the residual stream for the last `last` tokens, as
+    /// `<attn|ffn>_write-<layer>` `[n_embd, last]`, for architectures that name their
+    /// sub-layers' outputs ([`Arch::control_vectors`]). `alloc` as [`Self::forward`]'s; steered
+    /// as `state` says ([`SeqState::set_steer`]).
+    pub fn prompt_writes(
+        &self,
+        backend: &mut Backend,
+        alloc: &mut Option<ComputeAllocator>,
+        state: &mut SeqState,
+        tokens: &[u32],
+        last: usize,
+    ) -> Result<Vec<TracedTensor>, ModelError> {
+        state.reset();
+        let traced = Traced::Writes(last);
+        Ok(self.run(backend, alloc, state, tokens, traced, false)?.1)
     }
 
     fn run_prompt(
         &self,
         backend: &mut Backend,
         tokens: &[u32],
-        trace: bool,
+        trace: Traced,
         all_logits: bool,
     ) -> Result<Trace, ModelError> {
         let mut state = self.new_state(backend.buffer_type(), tokens.len())?;
@@ -3793,7 +3866,7 @@ impl Model {
         alloc: &mut Option<ComputeAllocator>,
         state: &mut SeqState,
         tokens: &[u32],
-        trace: bool,
+        trace: Traced,
         all_logits: bool,
     ) -> Result<Trace, ModelError> {
         assert!(!tokens.is_empty(), "empty batch");
@@ -3817,6 +3890,7 @@ impl Model {
                     Logits::Last
                 },
                 media: None,
+                steer: state.steer(),
             }],
             verify: false,
         }];
@@ -4028,6 +4102,10 @@ impl Model {
             }),
             swa: self.swa_window(),
             exclusive: false,
+            steer: shape
+                .iter()
+                .any(|g| g.steer)
+                .then(|| input(types::F32, &[n], "cvec_steer")),
         }
     }
 
@@ -4064,7 +4142,7 @@ impl Model {
         rec: &'a StatePool,
         opts: StepOpts<'a>,
         shape: &'a [GroupShape],
-        trace: bool,
+        trace: Traced,
     ) -> Result<(Graph<'a>, Inputs<'a>, Vec<(String, Tensor<'a>)>), ModelError> {
         self.build_stage(ctx, kv, rec, opts, shape, trace, 0..self.hp.n_layer)
     }
@@ -4081,7 +4159,7 @@ impl Model {
         rec: &'a StatePool,
         opts: StepOpts<'a>,
         shape: &'a [GroupShape],
-        trace: bool,
+        trace: Traced,
         layers: std::ops::Range<usize>,
     ) -> Result<(Graph<'a>, Inputs<'a>, Vec<(String, Tensor<'a>)>), ModelError> {
         if shape.first().is_some_and(|g| g.par) {
@@ -4117,7 +4195,11 @@ impl Model {
             graph: std::cell::RefCell::new(ctx.new_graph(graph_size(shape.len()))),
             tap: Tap {
                 ctx,
-                on: trace,
+                on: trace == Traced::All,
+                last: match trace {
+                    Traced::Writes(n) => Some(n),
+                    _ => None,
+                },
                 taps: Default::default(),
             },
             kv,
@@ -4138,6 +4220,7 @@ impl Model {
             split: None,
             mtp: opts.mtp,
             final_norm: Default::default(),
+            steer: inputs.steer,
         };
         let arch = &hp.arch;
         let x = match inputs.res_in {

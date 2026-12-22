@@ -470,6 +470,10 @@ impl Arch for NemoChonkParams {
         same_as(self, other)
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
         self.mixers.get(il) == Some(&Mixer::Gdp)
     }
@@ -761,6 +765,7 @@ impl Model {
                 Mixer::Gdp => self.nemochonk_gdp(pass, il, cur)?,
                 Mixer::Attention => self.nemochonk_attention(pass, il, cur, true)?,
             };
+            let out = pass.sublayer_out(self, il, "attn", out);
             // The last update of this layer reads the next layer's inputs.
             let next_reads = if fuse && il + 1 < layers.end {
                 first_reads(il + 1)?
@@ -796,6 +801,7 @@ impl Model {
                     Some(routed) => self.nemochonk_moe(pass, il, cur, routed, n)?,
                     None => self.nemochonk_relu_sqr(ctx, il, "ffn_up", "ffn_down", cur)?,
                 };
+                let out = pass.sublayer_out(self, il, "ffn", out);
                 last = (w("hc_ffn_mix.weight")?, w("hc_ffn_write.weight")?, out);
             }
             if fuse {
@@ -817,6 +823,11 @@ impl Model {
                 streams = write(streams, last.0, last.1, last.2);
             }
             pass.tap.tap("l_out", il, streams);
+            // Recorded passes: the mean of the streams too ([`Model::prompt_writes`]).
+            if pass.tap.last.is_some() {
+                let mean = ctx.scale(ctx.sum_rows(streams), 1.0 / hc as f32);
+                pass.tap.sublayer("resid", il, ctx.reshape_2d(mean, e, n));
+            }
         }
         if layers.end < hp.n_layer {
             let streams = if streams.is_contiguous() {

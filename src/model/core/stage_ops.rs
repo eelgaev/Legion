@@ -173,6 +173,9 @@ pub(crate) const PURE: &[&str] = &[
     "nc_decay",
     "nc_prep",
     "nc_out",
+    // A control vector on a sub-layer's output (#1435): one kernel, its grid from the node's
+    // shape, the factors a device input.
+    "cvec",
     // A split head's candidates (#1176): the split argmax's first kernel alone, its grid from
     // the node's shape, written to the node's tensor.
     "argmax_best",

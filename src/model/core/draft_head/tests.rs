@@ -42,6 +42,7 @@ fn pass(e: &mut Executor) -> (u32, f32, Vec<f32>) {
             ring: 0,
             logits: Logits::Last,
             media: None,
+            steer: 0.0,
         }],
         verify: false,
     };

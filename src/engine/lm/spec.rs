@@ -584,6 +584,7 @@ impl MtpDrafter {
                             ring: rings[i],
                             logits: Logits::None,
                             media: self.media.get(&r.seq).map(|m| &**m),
+                            steer: 0.0,
                         }],
                         verify: false,
                     };
@@ -636,6 +637,7 @@ impl MtpDrafter {
                         ring: rings[i],
                         logits: Logits::None,
                         media: self.media.get(&r.seq).map(|m| &**m),
+                        steer: 0.0,
                     }],
                     verify: false,
                 };
@@ -734,6 +736,7 @@ impl MtpDrafter {
                             Logits::None
                         },
                         media: media[i].as_deref(),
+                        steer: 0.0,
                     }],
                     verify: false,
                 }
@@ -811,6 +814,7 @@ impl MtpDrafter {
                             ring: rings[*i],
                             logits: Logits::Last,
                             media: self.media.get(&r.seq).map(|m| &**m),
+                            steer: 0.0,
                         }
                     })
                     .collect(),
@@ -1011,6 +1015,7 @@ impl MtpDrafter {
                             ring: rings[*i],
                             logits: Logits::Last,
                             media: self.media.get(&r.seq).map(|m| &**m),
+                            steer: 0.0,
                         }
                     })
                     .collect(),

@@ -36,6 +36,7 @@ fn step(e: &mut Executor, slot: usize, prompt: &[u32], from: usize, to: usize) -
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                steer: 0.0,
             }],
         }])
         .unwrap();

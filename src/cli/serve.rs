@@ -25,6 +25,7 @@ use legion::server::{self, AppState, ServerConfig, TlsConfig};
 use legion::spec::{SpecConfig, SpecKind};
 use legion::weights::WeightsFp16;
 
+use super::control_vector::ControlVectorServe;
 use super::logging::LogFormat;
 use super::report::{ColorChoice, StartupReport, StatusLineChoice, TermEnv};
 use super::{hfmodel, model_path, statusline, version};
@@ -43,6 +44,8 @@ pub struct ServeArgs {
     listen: ListenArgs,
     #[command(flatten)]
     engine: EngineArgs,
+    #[command(flatten)]
+    control_vector: ControlVectorServe,
     #[command(flatten)]
     server: ServerArgs,
 }
@@ -2504,6 +2507,7 @@ pub async fn run(
         }
     }
     let server_config = args.server.config()?;
+    let control_vector = args.control_vector.options();
     let e = args.engine;
     let tui = tui::usable(args.server.tui);
     let max_seqs_arg = e.max_seqs as u32;
@@ -2526,6 +2530,10 @@ pub async fn run(
     let interactive = !json && color_choice.show_report(terminal);
     let color = !json && color_choice.use_color(terminal, term);
     let mut reported = false;
+    anyhow::ensure!(
+        control_vector.is_none() || matches!(kind, EngineKind::Model),
+        "--control-vector needs a model"
+    );
     let engine: Arc<dyn Engine> = match kind {
         EngineKind::Mock => Arc::new(MockEngine::new(MockConfig {
             model: e.model_name.unwrap_or_else(|| "mock".into()),
@@ -2641,6 +2649,7 @@ pub async fn run(
                 compute_headroom_auto: e.compute_headroom == Some(HeadroomArg::Auto),
                 keep_vram_free: e.keep_vram_free.unwrap_or(0),
                 auto_recover_memory: e.auto_recover_memory,
+                control_vector,
                 kv_memory: e.kv_memory,
                 kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,

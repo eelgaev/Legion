@@ -8,6 +8,7 @@ fn seq(tokens: &[u32], n_past: usize, blocks: &[u32]) -> SeqInput<'static> {
         ring: 0,
         logits: Logits::Last,
         media: None,
+        steer: 0.0,
     }
 }
 

@@ -14,8 +14,24 @@ fn node(dir: &Path, id: u32, rows: &[(&str, u64)]) {
 fn two_nodes_come_back_per_node() {
     let dir = tempfile::tempdir().unwrap();
     let nodes = dir.path().join("sys/devices/system/node");
-    node(&nodes, 0, &[("MemTotal", 536870912), ("MemFree", 33554432), ("FilePages", 8388608)]);
-    node(&nodes, 8, &[("MemTotal", 536870912), ("MemFree", 1048576), ("FilePages", 2097152)]);
+    node(
+        &nodes,
+        0,
+        &[
+            ("MemTotal", 536870912),
+            ("MemFree", 33554432),
+            ("FilePages", 8388608),
+        ],
+    );
+    node(
+        &nodes,
+        8,
+        &[
+            ("MemTotal", 536870912),
+            ("MemFree", 1048576),
+            ("FilePages", 2097152),
+        ],
+    );
     let got = sample_in(dir.path());
     assert_eq!(
         got,
@@ -97,7 +113,11 @@ fn a_node_without_memtotal_drops_out() {
     node(&nodes, 0, &[("MemTotal", 1048576), ("MemFree", 512)]);
     node(&nodes, 1, &[("MemFree", 512)]);
     fs::create_dir_all(dir.path().join("proc")).unwrap();
-    fs::write(dir.path().join("proc/meminfo"), "MemTotal: 1048576 kB\nMemAvailable: 512 kB\n").unwrap();
+    fs::write(
+        dir.path().join("proc/meminfo"),
+        "MemTotal: 1048576 kB\nMemAvailable: 512 kB\n",
+    )
+    .unwrap();
     assert_eq!(sample_in(dir.path()).len(), 1);
     assert_eq!(sample_in(dir.path())[0].node, None);
 }

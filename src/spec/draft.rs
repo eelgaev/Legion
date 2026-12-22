@@ -374,6 +374,7 @@ impl ModelDrafter for DraftModel {
                             Logits::None
                         },
                         media: None,
+                        steer: 0.0,
                     })
                     .collect(),
                 verify: false,
@@ -413,6 +414,7 @@ impl ModelDrafter for DraftModel {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
+                        steer: 0.0,
                     })
                     .collect(),
                 verify: false,

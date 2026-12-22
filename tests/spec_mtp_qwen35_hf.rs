@@ -353,6 +353,7 @@ fn group<'a>(tokens: &'a [u32], n_past: usize, blocks: &'a [u32], logits: Logits
             ring: 0,
             logits,
             media: None,
+            steer: 0.0,
         }],
         verify: false,
     }

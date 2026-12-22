@@ -37,6 +37,7 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 | `chat_template_kwargs` | object | Optional. |
 | `response_format` | object | `text`, `json_object`, or `json_schema`; see [JSON output](#json-output). |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first; see [Priority and fair share](serving.md#priority-and-fair-share). |
+| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
 
 ### Example
@@ -149,6 +150,7 @@ leading whitespace is trimmed, as llama.cpp's chat parser does, streamed or not.
 | `prompt_logprobs` | integer | Optional, 0-256, non-streaming only (extension). Scores the prompt's own tokens: see [Prompt log probabilities](#prompt-log-probabilities). |
 | `prompt_logprobs_last` | integer | Optional, 1-1024, default 1024 (extension). How many of the prompt's last tokens are scored. |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first. |
+| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
 
 ### Prompt log probabilities
@@ -257,6 +259,7 @@ curl -s localhost:8090/v1/completions -H 'content-type: application/json' \
 | `thinking` | object | Optional. `{"type": "enabled", "budget_tokens": N}` caps the reasoning at N tokens; see [Thinking budget](#thinking-budget). |
 | `output_config` | object | Optional. `effort` is the reasoning effort, as `reasoning_effort` on chat completions (the levels are in `/v1/models`); see [Thinking budget](#thinking-budget). |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first (not an Anthropic field). |
+| `control_vector` | boolean or number | Optional (not an Anthropic field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
 
 ### Example
 
@@ -396,6 +399,7 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `previous_response_id` | string | Optional. |
 | `store` | boolean | Optional. |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first. |
+| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
 
 ### Example
@@ -510,7 +514,7 @@ read (#1395). A value Legion does not know is left out, never guessed.
 
 | Field | Read by | Value |
 | :--- | :--- | :--- |
-| `capabilities` | Anthropic Models API clients | `image_input`, `thinking` (`types.enabled`, `types.adaptive`) and `effort`, each `{"supported": <bool>}`. `effort` has one leaf per level `low`, `medium`, `high`, `xhigh`, `max`, plus `minimal`, `none` or `off` where the model takes them, `"maps_to"` where a level runs as another, and the `default` level. Probed from the chat template at load (see [Thinking budget](#thinking-budget)). Until #1421 this was a list (`["vision"]`). |
+| `capabilities` | Anthropic Models API clients | `image_input`, `thinking` (`types.enabled`, `types.adaptive`) and `effort`, each `{"supported": <bool>}`. `effort` has one leaf per level `low`, `medium`, `high`, `xhigh`, `max`, plus `minimal`, `none` or `off` where the model takes them, `"maps_to"` where a level runs as another, and the `default` level. Probed from the chat template at load (see [Thinking budget](#thinking-budget)). Legion's own `control_vector`: `{"supported": true, "default": "off"}` when the server has a [control vector](serving.md#control-vectors) loaded (`default`: what a request without the field gets), else `{"supported": false}`. Until #1421 this was a list (`["vision"]`). |
 | `max_model_len` | vLLM, SGLang, Atlas | The per-sequence context: `--ctx-size`, or the model's native context when `--ctx-size 0`. |
 | `context_length` | llama.cpp router mode, OpenRouter | The same value. |
 | `root` | vLLM, SGLang | The checkpoint's file or directory NAME (never a path), else the model id. |
@@ -549,7 +553,8 @@ curl -s localhost:8090/v1/models
       "capabilities": {
         "image_input": { "supported": true },
         "thinking": { "supported": false, "types": { "enabled": { "supported": false }, "adaptive": { "supported": false } } },
-        "effort": { "supported": false, "low": { "supported": false }, "medium": { "supported": false }, "high": { "supported": false }, "xhigh": { "supported": false }, "max": { "supported": false }, "off": { "supported": false } }
+        "effort": { "supported": false, "low": { "supported": false }, "medium": { "supported": false }, "high": { "supported": false }, "xhigh": { "supported": false }, "max": { "supported": false }, "off": { "supported": false } },
+        "control_vector": { "supported": false }
       },
       "max_model_len": 32768,
       "context_length": 32768,
@@ -616,6 +621,7 @@ llama.cpp's server info, for front ends written against llama.cpp. Same API-key 
 | `modalities` | `{"vision": <bool>, "audio": false}`. |
 | `chat_template` | The template the server renders with; left out without one. |
 | `chat_template_caps` | llama.cpp's template capabilities, probed the way llama.cpp does: `supports_string_content`, `supports_typed_content`, `supports_system_role`, `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_object_arguments`, `supports_preserve_reasoning`, `supports_reasoning_effort`, `reasoning_effort_levels` and `reasoning_effort_rejected`. `{}` without a template. |
+| `control_vector` | The loaded [control vector](serving.md#control-vectors): `file` (name), `mode`, `scale`, `default` (`off` / `on`) and `layers` (first, last); left out without one. |
 | `build_info` | `<version>-<git commit>`. |
 
 **Response** (mock engine)

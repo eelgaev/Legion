@@ -697,6 +697,7 @@ fn tiny_rings_and_batches_give_the_same_tokens() {
                         logits: Logits::Greedy,
                         ring: *s,
                         media: None,
+                        steer: 0.0,
                     }],
                 })
                 .collect();

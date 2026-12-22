@@ -216,6 +216,7 @@ fn leaving_the_lanes_keeps_no_more_buffers_than_charged() {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
+                        steer: 0.0,
                     }],
                 }])
                 .unwrap();

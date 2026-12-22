@@ -168,6 +168,7 @@ pub(super) fn predict<'b>(
             ring,
             logits: Logits::Last,
             media: None,
+            steer: 0.0,
         });
     }
     (!seqs.is_empty()).then_some(Group {

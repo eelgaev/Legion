@@ -64,6 +64,7 @@ fn quantized_caches_against_f16() {
                         ring: 0,
                         logits: Logits::All,
                         media: None,
+                        steer: 0.0,
                     }],
                     verify: false,
                 }])

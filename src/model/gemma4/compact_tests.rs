@@ -86,6 +86,7 @@ fn run(
                     logits: Logits::Last,
                     ring: *s,
                     media: None,
+                    steer: 0.0,
                 }],
             })
             .collect();
@@ -227,6 +228,7 @@ fn compact_cache_split_by_heads() {
                         logits: Logits::Last,
                         ring: 0,
                         media: None,
+                        steer: 0.0,
                     }],
                 }])
                 .unwrap();
@@ -288,6 +290,7 @@ fn assistant_reads_the_compact_cache() {
                     logits: Logits::Last,
                     ring: 0,
                     media: None,
+                    steer: 0.0,
                 }],
             }
         }
@@ -371,6 +374,7 @@ fn compact_cache_slots_split_by_heads() {
                         logits: Logits::Last,
                         ring: *s,
                         media: None,
+                        steer: 0.0,
                     }],
                 })
                 .collect();

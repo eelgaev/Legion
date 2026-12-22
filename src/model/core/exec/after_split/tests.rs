@@ -175,6 +175,7 @@ fn run(e: &mut Executor, mtp: bool) -> (Vec<Vec<f32>>, ResidencyStats, Vec<Vec<i
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                steer: 0.0,
             }],
             verify: false,
         };
@@ -194,6 +195,7 @@ fn run(e: &mut Executor, mtp: bool) -> (Vec<Vec<f32>>, ResidencyStats, Vec<Vec<i
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    steer: 0.0,
                 })
                 .collect(),
             verify: false,
@@ -215,6 +217,7 @@ fn run(e: &mut Executor, mtp: bool) -> (Vec<Vec<f32>>, ResidencyStats, Vec<Vec<i
                         ring: 0,
                         logits: Logits::Last,
                         media: None,
+                        steer: 0.0,
                     })
                     .collect(),
                 verify: false,
@@ -291,6 +294,7 @@ fn a_decode_step_without_mtp_defers_only_the_last_stages_share() {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    steer: 0.0,
                 }],
                 verify: false,
             };

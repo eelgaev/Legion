@@ -2190,6 +2190,7 @@ pub struct SeqState {
     pub(super) rec: StatePool,
     pub(super) blocks: Vec<u32>,
     n_past: usize,
+    steer: f32,
 }
 
 impl SeqState {
@@ -2203,12 +2204,23 @@ impl SeqState {
             rec: StatePool::new(hp, buft, 1)?,
             blocks: (0..n_blocks as u32).collect(),
             n_past: 0,
+            steer: 0.0,
         })
     }
 
     /// Tokens processed so far (the position of the next token).
     pub fn n_past(&self) -> usize {
         self.n_past
+    }
+
+    /// Steers the tokens run from now on by the model's control vector times `c`
+    /// ([`super::SeqInput::steer`]; 0, the default: not).
+    pub fn set_steer(&mut self, c: f32) {
+        self.steer = c;
+    }
+
+    pub(super) fn steer(&self) -> f32 {
+        self.steer
     }
 
     /// Capacity in tokens.

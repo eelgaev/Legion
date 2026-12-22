@@ -32,6 +32,22 @@ pub struct ModelMeta {
     pub template_caps: Option<crate::chat_template::caps::Caps>,
     /// The model's reasoning and its efforts (`/v1/models`' `capabilities`, #1421).
     pub reasoning: Reasoning,
+    /// The control vector the server steers replies with (`--control-vector`), if any.
+    pub control_vector: Option<ControlVector>,
+}
+
+/// A loaded control vector, as `/props` and `/v1/models` show it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ControlVector {
+    /// The file's name, never a path.
+    pub file: String,
+    /// `add` or `project`.
+    pub mode: String,
+    pub scale: f64,
+    /// Whether requests without a `control_vector` field are steered: `on` or `off`.
+    pub default: String,
+    /// The first and last layer it applies to.
+    pub layers: [usize; 2],
 }
 
 /// What a model's reasoning takes (#1421), from its chat format and its template's probe.
@@ -87,6 +103,7 @@ impl ModelMeta {
             chat_template: None,
             template_caps: None,
             reasoning: Reasoning::default(),
+            control_vector: None,
         }
     }
 }

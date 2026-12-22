@@ -135,6 +135,7 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         deterministic_waves: false,
         vision: None,
         info: ModelInfo::default(),
+        control_vector: None,
         conv_tier: None,
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer).for_arch(arch),
         effort_switch: super::super::think_budget::Switch::None,

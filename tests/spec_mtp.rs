@@ -349,6 +349,7 @@ fn mtp_passes_chain_through_the_head_cache() {
             ring: 0,
             logits,
             media: None,
+            steer: 0.0,
         }],
         verify: false,
     };
@@ -431,6 +432,7 @@ fn mtp_take_in_shapes_keep_their_graphs() {
             ring: 0,
             logits: Logits::Last,
             media: None,
+            steer: 0.0,
         }],
         verify: false,
     };
@@ -511,6 +513,7 @@ fn measures_decode_and_verify_step_buffers() {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                steer: 0.0,
             }],
             verify: false,
         }])

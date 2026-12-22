@@ -167,6 +167,7 @@ impl Model {
             tap: Tap {
                 ctx,
                 on: false,
+                last: None,
                 taps: Default::default(),
             },
             kv,
@@ -187,6 +188,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            steer: None,
         };
         // It writes no cache: keep the cell inputs in the graph so they get memory.
         pass.graph.borrow_mut().expand(inputs.cells);

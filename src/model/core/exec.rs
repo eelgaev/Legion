@@ -25,7 +25,8 @@ use super::spec::SpecPool;
 use super::state::{ConvBlockBase, KvPool, KvRing, KvTier, StatePool};
 use super::{
     GRAPH_SIZE, Group, GroupShape, Hparams, InputParts, Inputs, KV_BLOCK, Logits, Model,
-    ModelError, SeqInput, StepOpts, StepOutput, batch_shape, graph_size, shape_diff, with_kv,
+    ModelError, SeqInput, StepOpts, StepOutput, Traced, batch_shape, graph_size, shape_diff,
+    with_kv,
 };
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
@@ -849,11 +850,13 @@ pub struct ComputeRelease {
 }
 
 /// The groups of a measured step: one per part, in consecutive slots, each sequence reading
-/// its block list of `blocks` and the first `n_tok` of `toks`.
+/// its block list of `blocks` and the first `n_tok` of `toks`, steered by `steer`
+/// ([`Executor::measured_steer`]).
 fn fake_groups<'b>(
     parts: &[StepPart],
     blocks: &'b [Vec<Vec<u32>>],
     toks: &'b [u32],
+    steer: f32,
 ) -> Vec<Group<'b>> {
     let mut slot = 0;
     parts
@@ -876,6 +879,7 @@ fn fake_groups<'b>(
                         ring: 0,
                         logits,
                         media: None,
+                        steer,
                     })
                     .collect(),
                 verify: p.verify,
@@ -2133,11 +2137,21 @@ impl Executor {
         out
     }
 
+    /// The steering of measured steps: on with a control vector loaded, whose steps are the
+    /// bigger ones.
+    fn measured_steer(&self) -> f32 {
+        if self.model.has_control_vector() {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
     fn measure_groups_now(&mut self, parts: &[StepPart]) -> Result<Vec<usize>, ModelError> {
         self.wait_commit();
         let blocks = self.fake_blocks(parts);
         let toks = vec![0u32; parts.iter().map(|p| p.n_tok).max().unwrap_or(0)];
-        let groups = fake_groups(parts, &blocks, &toks);
+        let groups = fake_groups(parts, &blocks, &toks, self.measured_steer());
         let table = self
             .model
             .paged_for(&self.stages[0].kv, &groups)
@@ -2183,7 +2197,7 @@ impl Executor {
         }];
         let blocks = self.fake_blocks(&parts);
         let toks = vec![0u32; n_tok];
-        let groups = fake_groups(&parts, &blocks, &toks);
+        let groups = fake_groups(&parts, &blocks, &toks, self.measured_steer());
         let shape = self.mtp_shape(&groups);
         let stage = self.stages.last().expect("at least one stage");
         let kv = match &self.mtp_kv {
@@ -4782,6 +4796,7 @@ impl Executor {
                         ring: seq.ring,
                         logits: taper::micro_logits(seq.logits, n, at, end),
                         media: seq.media,
+                        steer: seq.steer,
                     }],
                     verify: false,
                 }]
@@ -5058,7 +5073,7 @@ impl Executor {
                     &stage.rec,
                     opts,
                     shape,
-                    false,
+                    Traced::Nothing,
                     stage.layers.clone(),
                 )?;
                 match (&shared, allocator.take()) {
