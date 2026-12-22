@@ -27,7 +27,7 @@ series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
 series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
 series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
 series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
-series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+series: muse | Muse Glimmer 1.5 | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
 nch | 100; 140/140 | 100; 20/20 | 90; 18/20
 ncm | 99.3; 139/140 | 75; 15/20 | 94; 17/18; partial
 qud | 99.3; 139/140 | 80; 16/20 | 70; 14/20; was 45 9/20
@@ -76,7 +76,7 @@ series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
 series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
 series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
 series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
-series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+series: muse | Muse Glimmer 1.5 | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
 panel: Main set | % | 0 | 100
 nch | 100; 140/140
 ncm | 99.3; 139/140
@@ -129,7 +129,7 @@ series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
 series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
 series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
 series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
-series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+series: muse | Muse Glimmer 1.5 | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
 nch | 100; 24/24 | 100; 20/20 | 100; 20/20 | 100; 16/16 | 100; 16/16 | 100; 12/12 | 100; 20/20 | 100; 12/12 | 100; 20/20 | 90; 18/20 | 3.92
 ncm | 100; 24/24 | 100; 20/20 | 100; 20/20 | 100; 16/16 | 94; 15/16 | 100; 12/12 | 100; 20/20 | 100; 12/12 | 75; 15/20 | 94; 17/18; partial | 4.08
 qud | 100; 24/24 | 100; 20/20 | 100; 20/20 | 100; 16/16 | 100; 16/16 | 100; 12/12 | 100; 20/20 | 92; 11/12 | 80; 16/20 | 70; 14/20; was 45 9/20 | 4.00
@@ -175,7 +175,7 @@ series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
 series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
 series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
 series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
-series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+series: muse | Muse Glimmer 1.5 | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
 panel: Main set
 nch | 348
 ncm | 756
