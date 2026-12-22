@@ -213,9 +213,9 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
         return no("--node-rank");
     }
     if cfg.tp_pair.is_some() {
-        // Rank 1 is a thread here: nothing drafts on rank 0 alone.
-        if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) {
-            return no("speculative decoding other than --spec mtp");
+        // A DFlash drafter is always split over the pair ([`draft_share`]).
+        if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) && !splits_drafter(cfg) {
+            return no("speculative decoding other than --spec mtp|dflash");
         }
     } else if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) && !drafts_on_rank0(cfg)
     {
@@ -405,6 +405,17 @@ fn drafts_on_rank0(cfg: &LmConfig) -> bool {
         && cfg.spec.token_drafter.is_none()
 }
 
+/// Whether every rank holds a share of `cfg`'s DFlash drafter and runs each draft round: over
+/// machines with `--tp-draft-split`, over the GPUs of a pair always.
+pub(super) fn splits_drafter(cfg: &LmConfig) -> bool {
+    cfg.spec.kind == crate::spec::SpecKind::Dflash
+        && drafts_on_rank0(cfg)
+        && match (&cfg.tp_net, &cfg.tp_pair) {
+            (Some(t), _) => t.draft_split,
+            (None, pair) => pair.is_some(),
+        }
+}
+
 /// A rank above 0's drafting when rank 0 alone drafts ([`drafts_on_rank0`]): the drafter's
 /// whole block read from its config (rank 0 sizes its verify rows by it), its weights left
 /// unread. `None`: this rank makes its drafter as usual (with `--tp-draft-split`, its share
@@ -428,22 +439,24 @@ pub(super) fn rank0_drafting(cfg: &LmConfig) -> Result<Option<super::spec::Draft
     Ok(Some(super::spec::Drafting::Rank0(block)))
 }
 
-/// This rank's share of the DFlash drafter's FFN under `--tp-draft-split` (#619): every rank
-/// loads one and runs rank 0's draft rounds ([`Request::TpDraft`]), the pass's FFN sums
-/// through the model's communicator. `None`: without it (or with `--tp-per-gpu`).
+/// This rank's share of the DFlash drafter's FFN where the ranks split it
+/// ([`splits_drafter`], #619): every rank loads one and runs rank 0's draft rounds
+/// ([`Request::TpDraft`]), the pass's FFN sums through the model's own all-reduce.
 pub(super) fn draft_share(
     cfg: &LmConfig,
     start: Option<&Start>,
 ) -> Option<crate::spec::dflash::TpShare> {
-    let t = cfg.tp_net.as_ref().filter(|t| t.draft_split)?;
-    match &start?.via {
-        Via::Net { comm, .. } => Some(crate::spec::dflash::TpShare {
-            comm: comm.id(),
-            rank: t.rank,
-            n_ranks: t.n_ranks(),
-        }),
-        Via::Pair { .. } => None,
-    }
+    use crate::spec::dflash::{DraftSums, TpShare};
+    let (n_ranks, rank) = ranks(cfg).filter(|_| splits_drafter(cfg))?;
+    let sums = match &start?.via {
+        Via::Net { comm, .. } => DraftSums::Net(comm.id()),
+        Via::Pair { sum, .. } => DraftSums::Pair(sum.clone()),
+    };
+    Some(TpShare {
+        sums,
+        rank,
+        n_ranks,
+    })
 }
 
 /// What every rank's executor must be (checked after the load).
@@ -463,11 +476,13 @@ pub(super) fn check_exec(exec: &Executor, host_tier: bool) -> Result<(), LoadErr
 /// Rank 0: connects to the other ranks once they have loaded and makes `exec` lead them.
 /// Returns the KV blocks every rank keeps (the fewest of any) and the pinned exchange buffers
 /// made at load ([`tp_net::presize_buffers`]), and each other rank's router miss as its hello
-/// said ([`Reply::Hello`], by rank; #1183).
+/// said ([`Reply::Hello`], by rank; #1183). `draft_split`: every rank runs rank 0's DFlash
+/// draft rounds ([`splits_drafter`]).
 pub(super) fn lead(
     exec: &mut Executor,
     start: Start,
     n_blocks: usize,
+    draft_split: bool,
 ) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
@@ -520,7 +535,7 @@ pub(super) fn lead(
             let mut lead = TpLead::new(links, comm, cfg.profile);
             lead.set_mtp_chains(cfg.mtp_chain);
             lead.set_mtp_local_rows(cfg.mtp_local_rows);
-            lead.set_draft_split(cfg.draft_split);
+            lead.set_draft_split(draft_split);
             exec.set_tp_lead(lead);
             if cfg.head_split {
                 let on = n == 2 && exec.set_tp_head_split(true);
@@ -544,7 +559,9 @@ pub(super) fn lead(
                 1,
                 &mut blocks,
             )?;
-            exec.set_tp_lead(TpLead::pair(link, sum, rank1));
+            let mut lead = TpLead::pair(link, sum, rank1);
+            lead.set_draft_split(draft_split);
+            exec.set_tp_lead(lead);
             2
         }
     };

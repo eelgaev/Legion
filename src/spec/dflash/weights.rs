@@ -120,8 +120,9 @@ impl Source {
         self.load_share(buft, weights, None)
     }
 
-    /// [`Self::load`] with only `ffn`'s share of every layer's FFN (`--tp-draft-split`; a
-    /// Hugging Face checkpoint of float matrices only).
+    /// [`Self::load`] with only `ffn`'s share of every layer's FFN (a drafter split over
+    /// tensor-parallel ranks, [`super::TpShare`]): a GGUF's in whole blocks of its types, a
+    /// Hugging Face checkpoint's float matrices only.
     pub fn load_share(
         &self,
         buft: BufferType,
@@ -129,10 +130,16 @@ impl Source {
         ffn: Option<&FfnCut>,
     ) -> Result<Store, String> {
         match self {
-            Source::Gguf(_) if ffn.is_some() => {
-                Err("--tp-draft-split: the drafter must be a Hugging Face checkpoint".into())
-            }
             Source::Gguf(g) => {
+                let share = ffn
+                    .map(|f| {
+                        let arch = g.architecture().unwrap_or_default();
+                        let rows = (f.rows.start as u64, f.rows.len() as u64);
+                        crate::tp_net::shard::drafter_view(g, &arch, f.n_ff as u64, rows)
+                            .map_err(|e| format!("the drafter's share: {e}"))
+                    })
+                    .transpose()?;
+                let g = share.as_ref().unwrap_or(g);
                 let host = crate::ggml::device_by_kind(crate::ggml::DeviceKind::Cpu)
                     .ok_or("no CPU device")?
                     .buffer_type();

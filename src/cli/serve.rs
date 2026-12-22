@@ -588,15 +588,16 @@ pub(super) struct ModelArgs {
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
     /// after the FFN (dense models; not with --gpus or --layer-split). A dense Qwen3.5+ model
-    /// (Qwen3.8-27B) runs --tp 2 as --tp-per-gpu does.
+    /// (Qwen3.8-27B) and Muse Glimmer run --tp 2 as --tp-per-gpu does.
     #[arg(long, env = "LEGION_TP", default_value_t = 1)]
     pub tp: usize,
-    /// With --tp 2 (dense Gemma 4; always on for dense Qwen3.5+): run CUDA0 and CUDA1 as two
+    /// With --tp 2 (dense Gemma 4; always on for dense Qwen3.5+ and Muse Glimmer): run CUDA0 and CUDA1 as two
     /// ranks of this process, each
     /// with its own share of the model, executor and launch thread, instead of one ggml meta
     /// device over both. Each GPU keeps its graphs per step shape (decode, MTP verify and
     /// draft) with fused ops and CUDA graphs, as one GPU alone does, and the layers' partial
-    /// sums are added over NVLink. Works with --spec mtp. Off by default (the meta device).
+    /// sums are added over NVLink. Works with --spec mtp, and with --spec dflash, whose drafter
+    /// is split over the two GPUs too. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its
@@ -923,7 +924,7 @@ pub(super) struct ModelArgs {
     /// min_tokens keep the whole head on rank 0. Off (default): rank 0 computes the head.
     #[arg(long)]
     pub tp_head_split: bool,
-    /// With --tp-rank and --spec dflash (a Hugging Face drafter checkpoint): split the
+    /// With --tp-rank and --spec dflash: split the
     /// drafter's FFN over the ranks like the target's. Without it rank 0 runs every draft
     /// pass alone while the other ranks wait. With it each rank holds its share of every
     /// drafter layer's FFN rows (the rest of the drafter whole), every rank runs each draft

@@ -255,7 +255,9 @@ impl Model {
         for il in layers {
             let h = self.norm_mul(pass, x, self.lw(il, "attn_norm.weight")?);
             tap.tap("attn_norm", il, h);
-            let o = self.muse_attention(pass, il, h)?;
+            // Each rank of tensor parallelism has its heads' and FFN rows' part
+            // (`tp_net::shard::muse`): summed before the post norm.
+            let o = self.tp_sum(ctx, self.muse_attention(pass, il, h)?);
             let o = post_norm(o, il, "post_attention_norm.weight")?;
             tap.tap("attn_post_norm", il, o);
             let ffn_inp = ctx.add(o, x);
@@ -263,7 +265,7 @@ impl Model {
 
             let h = self.norm_mul(pass, ffn_inp, self.lw(il, "ffn_norm.weight")?);
             tap.tap("ffn_norm", il, h);
-            let ffn = self.ffn(ctx, il, h)?;
+            let ffn = self.tp_sum(ctx, self.ffn(ctx, il, h)?);
             tap.tap("ffn_out", il, ffn);
             let ffn = post_norm(ffn, il, "post_ffw_norm.weight")?;
             tap.tap("ffn_post_norm", il, ffn);

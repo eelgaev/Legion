@@ -70,6 +70,7 @@ pub(crate) mod config;
 mod fused;
 mod head;
 mod model;
+mod sums;
 pub mod tiny;
 mod tp_head;
 mod v2;
@@ -98,6 +99,7 @@ use crate::spec::{
 
 pub use config::{Config, ConfigError, Dflash2, Flavor};
 use model::{BlockSeq, Feats, INGEST_CHUNK, Model, Rows};
+pub use sums::DraftSums;
 use weights::{Source, load_from_gguf};
 
 /// The take-in's features: `feats` on the host, or rows `idx` of the step's rows on the device.
@@ -120,7 +122,7 @@ enum Src<'s> {
 }
 
 /// Settings of a [`DflashDrafter`] beyond the checkpoint.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct DflashOptions {
     /// Positions of context a sequence keeps for drafting (a ring: the newest).
     pub window: usize,
@@ -180,16 +182,17 @@ pub struct DflashOptions {
     pub reserve_caches: bool,
 }
 
-/// A DFlash drafter's FFN split over the ranks of tensor parallelism over machines
-/// (`--tp-draft-split`, #619). Each rank holds its share of every layer's intermediate rows
+/// A DFlash drafter's FFN split over the ranks of tensor parallelism: over machines
+/// (`--tp-draft-split`, #619), or over the GPUs of a pair (`--tp 2` with one rank per GPU,
+/// #1437, where every drafter is split). Each rank holds its share of every layer's intermediate rows
 /// (gate and up rows, down columns) and the rest whole; a draft pass adds the ranks' FFN
 /// outputs with one all-reduce per layer, so every rank's residual stream, and with it the
 /// drafter's caches, stays the same. Every rank runs every take-in and draft pass; rank 0
 /// alone computes the head and picks the drafts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TpShare {
-    /// The communicator of the all-reduces ([`crate::tp_net::register`]).
-    pub comm: i32,
+    /// The ranks' all-reduce.
+    pub sums: DraftSums,
     pub rank: usize,
     pub n_ranks: usize,
 }
@@ -404,7 +407,7 @@ impl DflashDrafter {
             .config(flavor)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         // `--tp-draft-split`: this rank's intermediate rows of every layer's FFN.
-        let ffn = match opts.tp {
+        let ffn = match &opts.tp {
             Some(_) if flavor != Flavor::Dflash => {
                 return Err("--tp-draft-split: a DFlash drafter only".into());
             }
@@ -601,7 +604,7 @@ impl DflashDrafter {
             model.set_conv(conv);
             crate::spec::draft_vocab::ConvVocab::new(conv, list.unwrap_or(&[]), target.n_vocab)
         });
-        model.set_tp(opts.tp);
+        model.set_tp(opts.tp.clone());
         // The head split over the ranks too where it can (#666): greedy drafts only.
         if model.set_tp_head(opts.temperature == 0.0 && tp_head::enabled()) {
             tracing::info!("--tp-draft-split: the drafter's head split over the two ranks");
@@ -1446,7 +1449,7 @@ impl DflashDrafter {
             self.opts.min_confidence > 0.0,
         )?;
         // A rank above 0 of `--tp-draft-split` ran its share of the pass: rank 0 picks.
-        if self.opts.tp.is_some_and(|t| !t.leads()) {
+        if self.opts.tp.as_ref().is_some_and(|t| !t.leads()) {
             return Ok(());
         }
         if v2 {
@@ -1506,8 +1509,8 @@ impl DflashDrafter {
     /// `--tp-draft-split`: the all-reduces the communicator issued before a round. `None`
     /// without the split.
     fn round_start(&self) -> Option<u32> {
-        let t = self.opts.tp?;
-        Some(crate::tp_net::comm(t.comm)?.all_reduces())
+        let t = self.opts.tp.as_ref()?;
+        t.sums.all_reduces(t.rank)
     }
 
     /// `--tp-draft-split`: a round of `batch` that failed on this rank still runs the FFN sums
@@ -1525,12 +1528,11 @@ impl DflashDrafter {
         before: Option<u32>,
         r: Result<(), String>,
     ) -> Result<(), String> {
-        let Some(t) = self.opts.tp else {
+        let Some(t) = self.opts.tp.clone() else {
             return r;
         };
-        let comm = crate::tp_net::comm(t.comm);
         if r.is_ok()
-            && let Some(e) = comm.as_ref().and_then(|c| c.error())
+            && let Some(e) = t.sums.error()
         {
             return Err(format!(
                 "--tp-draft-split: the draft round's sums failed: {e}"
@@ -1539,7 +1541,11 @@ impl DflashDrafter {
         let (Err(e), Some(before)) = (&r, before) else {
             return r;
         };
-        let Some(comm) = comm.filter(|c| c.error().is_none()) else {
+        let Some(ran) = t
+            .sums
+            .all_reduces(t.rank)
+            .filter(|_| t.sums.error().is_none())
+        else {
             return r;
         };
         let c = &self.model.cfg;
@@ -1552,8 +1558,8 @@ impl DflashDrafter {
             head: self.model.tp_head_split(),
         };
         let sums = round_sums(shape, batch.iter().map(|r| (r.max, !r.tokens.is_empty())));
-        let left = sums_left(&sums, comm.all_reduces().wrapping_sub(before));
-        match send_zero_sums(&mut self.backend, t.comm, left) {
+        let left = sums_left(&sums, ran.wrapping_sub(before));
+        match send_zero_sums(&mut self.backend, &t, left) {
             Ok(()) => {
                 tracing::warn!(
                     error = %e,
@@ -1568,7 +1574,7 @@ impl DflashDrafter {
             Err(z) => {
                 let e = format!("{e}; its other --tp-draft-split sums failed too: {z}");
                 tracing::error!(error = %e, "--tp-draft-split: a draft round failed here");
-                comm.abort(e.clone());
+                t.sums.abort(e.clone());
                 Err(e)
             }
         }
@@ -1634,11 +1640,11 @@ pub(crate) fn sums_left(sums: &[usize], done: u32) -> &[usize] {
     sums.get(done as usize..).unwrap_or_default()
 }
 
-/// Runs an all-reduce of `n` zeros on communicator `comm` for each `n` of `sizes`, in order,
+/// Runs an all-reduce of `n` zeros over share `t`'s ranks for each `n` of `sizes`, in order,
 /// through the op a draft pass sums with (the same exchanges as the other ranks' pass).
 pub(crate) fn send_zero_sums(
     backend: &mut Backend,
-    comm: i32,
+    t: &TpShare,
     sizes: &[usize],
 ) -> Result<(), String> {
     let Some(&max) = sizes.iter().max() else {
@@ -1657,7 +1663,7 @@ pub(crate) fn send_zero_sums(
     let mut graph = ctx.new_graph(size);
     for &n in sizes {
         let x = ctx.view_1d(zeros, n as i64, 0);
-        graph.expand(crate::tp_net::all_reduce(&ctx, comm, x));
+        graph.expand(t.sums.all_reduce(&ctx, t.rank, x));
     }
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .map_err(|e| e.to_string())?;

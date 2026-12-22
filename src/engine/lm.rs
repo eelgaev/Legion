@@ -5590,9 +5590,10 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
+        // A dense qwen35 (#1163) or a Muse Glimmer (#1437) has no meta-device split: `--tp 2`
+        // runs it as two ranks.
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
-            tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
+            tracing::info!("--tp 2 on this model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
         // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
@@ -8358,7 +8359,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let split = tp_node::splits_drafter(&cfg);
+            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks, split)?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
