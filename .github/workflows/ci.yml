@@ -10,7 +10,13 @@ on:
       - 'LICENSE'
       - 'THIRD-PARTY-NOTICES'
       - '.coderabbit.yaml'
+      - 'web/**'
+      - 'tests/web_*.test.mjs'
+  # A pull request that only touches the web UI is frontend.yml's; it builds nothing here.
   pull_request:
+    paths-ignore:
+      - 'web/**'
+      - 'tests/web_*.test.mjs'
   workflow_dispatch:
 # A newer push to a pull request cancels its older run; pushes to main queue instead, so every
 # main commit gets its build.
