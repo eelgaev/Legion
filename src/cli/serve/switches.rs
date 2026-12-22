@@ -432,6 +432,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
+    /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
+    /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
+    /// compute stream reads the layer's output projection, mixers, router and shared expert and
+    /// the next layer's mixer and input projections, as far as L2 holds them, while the small
+    /// kernels leave DRAM idle. The reads are discarded, so the same bits. Steps of up to 8
+    /// tokens with stage graphs on, GPUs with 16 MiB of L2 or more, each stage by its own GPU.
+    /// The default with one GPU visible, an RTX 40 (compute capability 8.9); this turns it on
+    /// elsewhere.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_read_ahead")]
+    read_ahead: bool,
+    /// Keep decode steps without the weight read-ahead (see --read-ahead). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_read_ahead: bool,
     /// Keep a DeltaNet layer's BF16 alpha and beta gate projections in steps of 8 tokens (a
     /// one-user verify step) as two ggml matmuls. By default (CUDA, compute capability 9.0+,
     /// stage graphs on) one launch computes both, each row as ggml's mul_mat_vec_f does: the
@@ -2046,6 +2059,11 @@ impl SwitchArgs {
                 Some(true)
             } else {
                 self.no_router_side.then_some(false)
+            },
+            read_ahead: if self.read_ahead {
+                Some(true)
+            } else {
+                self.no_read_ahead.then_some(false)
             },
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),

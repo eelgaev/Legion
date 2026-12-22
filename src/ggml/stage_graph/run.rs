@@ -993,12 +993,14 @@ impl Run<'_> {
         // backend is this thread's until `compute` returns).
         unsafe {
             super::prio::begin();
+            super::capture_edge(self.stream);
             if cudaStreamBeginCapture(self.stream, CAPTURE_RELAXED) != 0 {
                 cudaGetLastError();
                 return None;
             }
             let mut none = None;
             let recorded = units.iter().try_for_each(|u| self.unit(*u, &mut none));
+            super::capture_edge(self.stream);
             let mut graph = std::ptr::null_mut();
             let end = cudaStreamEndCapture(self.stream, &mut graph);
             let refused = end != 0 || graph.is_null();

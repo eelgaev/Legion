@@ -161,6 +161,9 @@ pub struct Switches {
     /// The router op's kernel on a side stream beside the shared expert
     /// ([`crate::model::core::router_mv::set_router_side`]); `None` is automatic (an RTX 40).
     pub router_side: Option<bool>,
+    /// The decode weight read-ahead into L2 ([`crate::model::core::read_ahead::set_mode`],
+    /// #1427); `None` is automatic (an RTX 40).
+    pub read_ahead: Option<bool>,
     /// A DeltaNet layer's BF16 alpha and beta matmuls of 1-8 tokens as one op
     /// ([`crate::model::core::set_mvf_ab`]).
     pub mvf_ab: Option<bool>,
@@ -716,6 +719,8 @@ pub struct Switches {
 fn apply_stage_graphs(on: bool) {
     use crate::ggml::stage_graph;
     stage_graph::set_safe_ops(crate::model::core::stage_ops::capture_safe);
+    #[cfg(feature = "cuda")]
+    stage_graph::set_capture_edge(crate::model::core::read_ahead::settle);
     let ggml_off = std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some();
     if on && !ggml_off {
         tracing::warn!("--stage-graphs needs GGML_CUDA_DISABLE_GRAPHS set before CUDA starts; off");
@@ -834,6 +839,7 @@ impl Switches {
         );
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
+        core::read_ahead::set_mode(self.read_ahead);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);

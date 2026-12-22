@@ -346,6 +346,7 @@ fn flags_set_their_switches() {
             dense_mv_wide_chain: Some(true),
             router_mv: Some(false),
             router_side: None,
+            read_ahead: None,
             mvf_ab: Some(false),
             router_join: Some(false),
             router_bf16: Some(false),
@@ -610,6 +611,13 @@ fn glm_gb10_kernels_forced_either_way() {
     );
     let argv = ["legion", "serve", "--glm-gb10-linear", "--glm-linear-plain"];
     assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn read_ahead_forced_either_way() {
+    assert_eq!(switches(&[]).read_ahead, None);
+    assert_eq!(switches(&["--read-ahead"]).read_ahead, Some(true));
+    assert_eq!(switches(&["--no-read-ahead"]).read_ahead, Some(false));
 }
 
 #[test]

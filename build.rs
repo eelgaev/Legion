@@ -332,6 +332,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/router_tf32.cu")
         .file("src/cuda/mvf_bf16.cu")
         .file("src/cuda/l2_prefetch.cu")
+        .file("src/cuda/read_ahead.cu")
         .file("src/cuda/mmq_preq.cu")
         .file("src/cuda/mmq_ids.cu")
         .file("src/cuda/mmq_few.cu")
