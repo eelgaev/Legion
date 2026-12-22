@@ -9,7 +9,8 @@
 #   site/publish.sh --no-push       make the commit only, and print it
 #   site/publish.sh --out DIR       only write the site to DIR, to preview it (python3 -m http.server -d DIR)
 #   site/publish.sh --check         build the whole site into a temporary directory and run every check
-#                                   (posts, tags, charts, privacy of every page), then delete it; no publish
+#                                   (posts, tags, charts, privacy of every page), then delete it; no publish;
+#                                   first blog.py --self-test (the chart kinds, on blog/_template.md)
 #   options: --remote NAME (default origin), --branch NAME (default gh-pages),
 #            --main REF (where README.md and the images come from; default: the remote's main, fetched)
 #
@@ -64,6 +65,7 @@ stage() { # stage <dir>: the published tree
 }
 
 if [ "$check" = 1 ]; then
+    python3 "$site/tools/blog.py" --self-test "$site"
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp" "$from_main"' EXIT
     stage "$tmp/site"

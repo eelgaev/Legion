@@ -12,39 +12,134 @@ checkpoints (unsloth UD-Q4_K_XL, RadixArk NVFP4 and the AtomicChat Qwen4-35B-A3B
 unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL. Each one answers 70 questions in eight categories, 10 harder ones (the X set)
 and 10 hardest ones (the Y set), two samples per question, plus 6 writing prompts.
 
+```chart
+kind: lines
+title: Qwen4 checkpoints drop off on the harder sets; NemoChonk high and Muse hold
+note: Share of correct answers per set: main set out of 140, X and Y out of 20 (two samples per question). Hover a point for the counts.
+note: Short names: NemoChonk = unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL at `high` or `max`; Qwen4 = Qwen4-35B-A3B at `xhigh` (unsloth UD-Q4_K_XL, RadixArk NVFP4, AtomicChat Uncensored-AD Q5_K_M); Muse = unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL at `xhigh`.
+ghost: as-run, before the session-cap reruns
+partial: NemoChonk max answered 18 of the 20 Y samples
+unit: %
+x: Main set | X set | Y set
+y: 40 | 100
+y-label: correct answers
+series: nch | NemoChonk high | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high)
+series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
+series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
+series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
+series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
+series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+nch | 100; 140/140 | 100; 20/20 | 90; 18/20
+ncm | 99.3; 139/140 | 75; 15/20 | 94; 17/18; partial
+qud | 99.3; 139/140 | 80; 16/20 | 70; 14/20; was 45 9/20
+qnv | 96.4; 135/140; was 95.7 134/140 | 95; 19/20 | 60; 12/20; was 45 9/20
+qac | 97.9; 137/140 | 70; 14/20; was 65 13/20 | 70; 14/20; was 45 9/20
+muse | 99.3; 139/140; was 95.0 133/140 | 100; 20/20; was 95 19/20 | 95; 19/20; was 90 18/20
+hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.
+cli-fold: #serve Serve commands, one per row
+cli Legion, NemoChonk high (AC922, 2x V100-SXM2-16GB, all answers): CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 65536
+cli Legion, NemoChonk max (the same AC922 server as high for most answers; DGX Spark for the first 50 main-set answers and part of Y): legion serve --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0
+cli Legion, Qwen4 UD-Q4_K_XL (DGX Spark): legion serve --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
+cli Legion, Qwen4 UD-Q4_K_XL (AC922, 2x V100-SXM2-16GB, the Y-set session-cap reruns): CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
+  --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
+cli Legion, Qwen4 NVFP4 (DGX Spark, all answers): legion serve --model Qwen4-35B-A3B-NVFP4 \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
+cli Legion, Qwen4 AtomicChat (DGX Spark): legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
+cli Legion, Qwen4 AtomicChat (AC922, 2x V100-SXM2-16GB, the Y-set session-cap reruns): CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
+  --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
+  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
+cli Legion, Muse UD-Q4_K_XL (main set on DGX Spark; X, Y and every session-cap rerun on RTX 4090 24GB, same command): legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
+```
+
 **The short version:** the main set barely separates them (96-100%). The harder sets do. NemoChonk-Nano at `high` gets
 all 140 main answers and all 20 X answers right; Muse Glimmer 1.5 leads the Y set with 19/20. The Qwen4-35B-A3B
 checkpoints drop to 12-14/20 on Y. NemoChonk at `max` is worse than at `high` on X (15 vs 20), because on three
 questions it was still thinking when it hit the 32,768-token limit. More reasoning is not always better.
 
-## Scores
+## Scores per set
 
-| Model | Reasoning | Main set (140) | X set (20) | Y set (20) | Writing (1-5) |
-|--|--|--:|--:|--:|--:|
-| unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL | `high` | **100% (140)** | **20** | 18 | 3.92 |
-| unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL | `max` | 99.3% (139) | 15 | 17/18 (partial) | **4.08** |
-| unsloth Qwen4-35B-A3B UD-Q4_K_XL | `xhigh` | 99.3% (139) | 16 | 14 [9] | 4.00 |
-| RadixArk Qwen4-35B-A3B NVFP4 | `xhigh` | 96.4% (135) [134] | 19 | 12 [9] | 3.67 |
-| AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M | `xhigh` | 97.9% (137) | 14 [13] | 14 [9] | 4.00 |
-| unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL | `xhigh` | 99.3% (139) [133] | **20** [19] | **19** [18] | 3.75 |
+```chart
+kind: ranked
+title: Per set, the main set is a near tie; X and Y spread the field, and writing stays within half a point
+note: Each panel sorted by score. X and Y are out of 20; writing is the mean blind grade (1-5) over 6 prompts.
+ghost: as-run, before the session-cap reruns (writing: the first blind grading, before Muse's empty reply was rerun)
+partial: NemoChonk max answered 18 of the 20 Y samples
+unit: %
+series: nch | NemoChonk high | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high)
+series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
+series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
+series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
+series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
+series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+panel: Main set | % | 0 | 100
+nch | 100; 140/140
+ncm | 99.3; 139/140
+qud | 99.3; 139/140
+qnv | 96.4; 135/140; was 95.7 134/140
+qac | 97.9; 137/140
+muse | 99.3; 139/140; was 95.0 133/140
+panel: X set | % | 0 | 100
+nch | 100; 20/20
+ncm | 75; 15/20
+qud | 80; 16/20
+qnv | 95; 19/20
+qac | 70; 14/20; was 65 13/20
+muse | 100; 20/20; was 95 19/20
+panel: Y set | % | 0 | 100
+nch | 90; 18/20
+ncm | 94; 17/18; partial
+qud | 70; 14/20; was 45 9/20
+qnv | 60; 12/20; was 45 9/20
+qac | 70; 14/20; was 45 9/20
+muse | 95; 19/20; was 90 18/20
+panel: Writing | none | 1 | 5
+nch | 3.92; was 4.00
+ncm | 4.08; was 4.00
+qud | 4.00; was 4.08
+qnv | 3.67; was 3.67
+qac | 4.00; was 4.00
+muse | 3.75; was 3.42
+hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.
+cli-ref: #serve Serve commands, one per row (under the first chart)
+```
 
-Numbers in brackets are as-run, before the session-cap reruns (see the notes below). The NemoChonk `max` Y row is
+Hollow points and ghost bars are the as-run scores, before the session-cap reruns (see the notes below). The NemoChonk `max` Y row is
 partial: Y10 did not run before the machine went back to other work, so it is 17 of 18 answered. A Muse Glimmer 1.5
 NVFP4 row ([meta-models safetensors](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)) comes in an
 update: Legion's loader for it is not on main yet.
 
 ## Main set by category
 
-Correct answers out of 2 samples per question:
-
-| Model | Math (24) | Logic (20) | Coding (20) | Knowledge (16) | Instructions (16) | Long context (12) | Hard math (20) | Hard coding (12) |
-|--|--:|--:|--:|--:|--:|--:|--:|--:|
-| unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, `high` | 24 | 20 | 20 | 16 | 16 | 12 | 20 | 12 |
-| unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, `max` | 24 | 20 | 20 | 16 | 15 | 12 | 20 | 12 |
-| unsloth Qwen4-35B-A3B UD-Q4_K_XL, `xhigh` | 24 | 20 | 20 | 16 | 16 | 12 | 20 | 11 |
-| RadixArk Qwen4-35B-A3B NVFP4, `xhigh` | 24 | 19 | 20 | 16 | 15 | 12 | 20 | 9 |
-| AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M, `xhigh` | 23 | 20 | 20 | 16 | 16 | 12 | 20 | 10 |
-| unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL, `xhigh` | 24 | 20 | 20 | 16 | 16 | 12 | 20 | 11 |
+```chart
+kind: heatmap
+title: By category: hard coding is the one main-set category that splits them, before X and Y do
+note: Percent correct per category of the main set (two samples per question), then the X and Y sets; writing is the mean blind grade, 1-5. Darker is better; hover a cell for the counts.
+partial: NemoChonk max answered 18 of the 20 Y samples
+columns: Math | Logic | Coding | Knowl&shy;edge | Instruc&shy;tions | Long context | Hard math | Hard coding || X set | Y set || Writing
+scale: 50 | 100
+scale Writing: 1 | 5
+series: nch | NemoChonk high | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high)
+series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
+series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
+series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
+series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
+series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+nch | 100; 24/24 | 100; 20/20 | 100; 20/20 | 100; 16/16 | 100; 16/16 | 100; 12/12 | 100; 20/20 | 100; 12/12 | 100; 20/20 | 90; 18/20 | 3.92
+ncm | 100; 24/24 | 100; 20/20 | 100; 20/20 | 100; 16/16 | 94; 15/16 | 100; 12/12 | 100; 20/20 | 100; 12/12 | 75; 15/20 | 94; 17/18; partial | 4.08
+qud | 100; 24/24 | 100; 20/20 | 100; 20/20 | 100; 16/16 | 100; 16/16 | 100; 12/12 | 100; 20/20 | 92; 11/12 | 80; 16/20 | 70; 14/20; was 45 9/20 | 4.00
+qnv | 100; 24/24 | 95; 19/20; was 90 18/20 | 100; 20/20 | 100; 16/16 | 94; 15/16 | 100; 12/12 | 100; 20/20 | 75; 9/12 | 95; 19/20 | 60; 12/20; was 45 9/20 | 3.67
+qac | 96; 23/24 | 100; 20/20 | 100; 20/20 | 100; 16/16 | 100; 16/16 | 100; 12/12 | 100; 20/20 | 83; 10/12 | 70; 14/20; was 65 13/20 | 70; 14/20; was 45 9/20 | 4.00
+muse | 100; 24/24 | 100; 20/20; was 95 19/20 | 100; 20/20 | 100; 16/16 | 100; 16/16 | 100; 12/12 | 100; 20/20; was 90 18/20 | 92; 11/12; was 67 8/12 | 100; 20/20; was 95 19/20 | 95; 19/20; was 90 18/20 | 3.75; was 3.42
+hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.
+cli-ref: #serve Serve commands, one per row (under the first chart)
+```
 
 Long context means prompts of about 28K tokens. Hard coding separates the main set most. Every miss was checked by
 hand, and all are real errors:
@@ -71,12 +166,41 @@ Qwen4-35B-A3B checkpoints drop to 12-14: wrong zebra answers (RadixArk NVFP4 and
 the ledger total (NVFP4 and the AtomicChat finetune), failed hidden tests on the code tasks, and a few runs out of
 tokens.
 
-| Thinking tokens, median | NemoChonk `high` | NemoChonk `max` | Qwen4 UD-Q4_K_XL | Qwen4 NVFP4 | Qwen4 AtomicChat Q5_K_M | Muse UD-Q4_K_XL |
-|--|--:|--:|--:|--:|--:|--:|
-| main set | 348 | 756 | 246 | 258 | 249 | 826 |
-| X set | 3,743 | 10,071 | 1,807 | 3,559 | 2,603 | 5,080 |
-| Y set | 6,474 | 17,283 | 11,412 | 7,614 | 7,958 | 7,946 |
-| X + Y answers that hit 32,768 tokens | 0 | 5 | 4 | 2 | 5 | 0 |
+```chart
+kind: ranked
+title: Thinking length: NemoChonk max thinks almost three times longer than high on X, and runs out
+note: Median thinking tokens per answer. The limit is 32,768 tokens; answers that hit it count as wrong.
+unit: none
+series: nch | NemoChonk high | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high)
+series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
+series: qud | Qwen4 UD-Q4_K_XL | unsloth Qwen4-35B-A3B UD-Q4_K_XL (xhigh)
+series: qnv | Qwen4 NVFP4 | RadixArk Qwen4-35B-A3B NVFP4 (xhigh)
+series: qac | Qwen4 AtomicChat | AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M (xhigh)
+series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+panel: Main set
+nch | 348
+ncm | 756
+qud | 246
+qnv | 258
+qac | 249
+muse | 826
+panel: X set
+nch | 3,743
+ncm | 10,071; 5 at the limit
+qud | 1,807; 2 at the limit
+qnv | 3,559; 1 at the limit
+qac | 2,603; 2 at the limit
+muse | 5,080
+panel: Y set
+nch | 6,474
+ncm | 17,283
+qud | 11,412; 2 at the limit
+qnv | 7,614; 1 at the limit
+qac | 7,958; 3 at the limit
+muse | 7,946
+hardware: the scores do not depend on the machine (sampling is set per request). Rows ran on DGX Spark (GB10, 128 GB), IBM AC922 (2x V100-SXM2-16GB) and RTX 4090 24GB; the machine of each row is in the serve commands.
+cli-ref: #serve Serve commands, one per row (under the first chart)
+```
 
 At `max`, NemoChonk thinks almost three times longer than at `high` on X and runs out on X03, X06 and X07, which
 `high` solves. Muse thinks longer than the Qwen4 checkpoints and never ran out.
@@ -106,67 +230,19 @@ The levels are read from each model's own chat template, with the probe Legion n
 `/props` ([#571](https://github.com/eelgaev/Legion/pull/571)). Before the run, every model got a deliberately invalid
 level and every template raised an error, so the level really reaches the template.
 
-The serve commands, one per row, with the machine each ran on. All use the same Legion main build, no drafting. The
-two NemoChonk rows share their server; they differ only in the reasoning level each request sends. Where a row
-moved between machines (to finish in time), both commands are listed; sampling is per request, so the machine
-changes only the speed.
-
-**unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, `high`**: AC922, 2x V100-SXM2-16GB, all answers.
-
-```sh
-CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
-  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 65536
-```
-
-**unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, `max`**: the same AC922 server as `high` for most answers; one DGX Spark
-(GB10, 128 GB) for the first 50 main-set answers and part of the Y set:
-
-```sh
-legion serve --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0
-```
-
-**unsloth Qwen4-35B-A3B UD-Q4_K_XL, `xhigh`**: one DGX Spark (GB10, 128 GB); the Y-set session-cap reruns on the AC922,
-2x V100-SXM2-16GB:
-
-```sh
-# DGX Spark
-legion serve --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
-# AC922, 2x V100 (Y reruns)
-CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
-  --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
-```
-
-**RadixArk Qwen4-35B-A3B NVFP4, `xhigh`**: DGX Spark (GB10, 128 GB), all answers:
-
-```sh
-legion serve --model Qwen4-35B-A3B-NVFP4 \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
-```
-
-**AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M, `xhigh`**: DGX Spark (GB10, 128 GB); the Y-set session-cap reruns on
-the AC922, 2x V100-SXM2-16GB:
-
-```sh
-# DGX Spark
-legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
-# AC922, 2x V100 (Y reruns)
-CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
-  --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
-```
-
-**unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL, `xhigh`**: main set on DGX Spark (GB10, 128 GB); X and Y sets and every
-session-cap rerun on an RTX 4090 24GB, with the same command:
-
-```sh
-legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0
-```
+The serve commands, one per row with the machine each ran on, are in [Serve commands, one per row](#serve) under
+the first chart. All use the same Legion main build, no drafting. The two NemoChonk rows share their server; they
+differ only in the reasoning level each request sends. Where a row moved between machines (to finish in time), both
+commands are listed; sampling is per request, so the machine changes only the speed:
+- unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, `high`: AC922, 2x V100-SXM2-16GB, all answers.
+- unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL, `max`: the same AC922 server as `high` for most answers; one DGX Spark
+  (GB10, 128 GB) for the first 50 main-set answers and part of the Y set.
+- unsloth Qwen4-35B-A3B UD-Q4_K_XL, `xhigh`: one DGX Spark (GB10, 128 GB); the Y-set session-cap reruns on the AC922.
+- RadixArk Qwen4-35B-A3B NVFP4, `xhigh`: DGX Spark (GB10, 128 GB), all answers.
+- AtomicChat Qwen4-35B-A3B-Uncensored-AD Q5_K_M, `xhigh`: DGX Spark (GB10, 128 GB); the Y-set session-cap reruns on
+  the AC922.
+- unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL, `xhigh`: main set on DGX Spark (GB10, 128 GB); X and Y sets and every
+  session-cap rerun on an RTX 4090 24GB, with the same command.
 
 Up to 16 requests were in flight per server (12 when two servers shared a Spark, fewer for the long reruns).
 
@@ -174,7 +250,7 @@ Up to 16 requests were in flight per server (12 when two servers shared a Spark,
 
 - **Session-cap reruns.** Our GPU sessions on a Spark last at most 20 minutes. An answer still thinking when its
   session ended twice was cut by us, not by the model, so each one was rerun alone at low concurrency with the same
-  body, and the rerun counts. The bracketed numbers in the score table are the as-run scores. One Muse hard-coding
+  body, and the rerun counts. The hollow points and ghost bars in the charts are the as-run scores. One Muse hard-coding
   answer was still cut after 24K thinking tokens in the rerun window and stays a miss. Muse's 3-turn writing reply
   was empty as-run; after its rerun all six replies to that prompt were regraded blind together.
 - **NemoChonk `max` runs out of tokens.** Its 5 X misses are all answers still thinking at 32,768 tokens; they are

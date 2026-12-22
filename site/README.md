@@ -114,8 +114,115 @@ branch > `gh-pages`, `/ (root)`**. The site is then at `https://eelgaev.github.i
    `cli Legion, before and after:` adds words after the engine). For special cases: `max: N` (a fixed scale),
    `max: row` (each row on its own scale), `widths: whole` (whole-percent widths), and `value @W` (a bar's width
    given by hand).
-4. Numbers come from measured runs (the README's tables, the run docs or a pull request), never estimates.
-5. Check it: `site/publish.sh --check` builds the whole site into a temporary directory and runs every check
+4. Three more chart kinds take a `kind:` line; a block without one is the before/after bars above. They are
+   drawn at build time as static HTML and inline SVG (no script), in the site's fonts, light and dark, and with
+   their own phone layout. Nothing in them is specific to one post: everything comes from the block.
+
+   - `kind: lines`: one line per series over a few steps (sets, prompt lengths, versions), the value and name
+     at each line's end (nudged apart so they never collide; no legend box).
+   - `kind: ranked`: small multiples, one panel of sorted horizontal bars per `panel:`, the value at the bar end.
+   - `kind: heatmap`: series x columns, each cell shaded on one hue (darker is higher) with its number printed;
+     phones get it transposed.
+
+   Lines all three kinds share:
+
+   | Line | Meaning |
+   |---|---|
+   | `kind: lines` / `ranked` / `heatmap` | the kind (once) |
+   | `title:` | one sentence that states the finding (once, required) |
+   | `note:` | a line under the title (any number; Markdown) |
+   | `series: key \| short label \| full name \| colour` | one per series, in drawing order. The short label is drawn; the full name goes into tooltips (empty = the short label). Colour is a slot 1-8 of `--c1` to `--c8` in `style.css` (blue, orange, aqua, yellow, magenta, green, violet, red); left out, series take the slots in order. Give a series the same slot in every chart of a post. More than 8 series: split into small multiples |
+   | `key \| value \| value ...` | a data row for a declared series (one value per `x:` step or `columns:` column; one value under a `panel:`) |
+   | `unit:` | appended to values: `%`, `tok/s` (with a space, as it starts with a letter), `/5`; `none` for none |
+   | `ghost:` | what ghost values are (e.g. "as-run, before the reruns"); shown in the chart's key, its first words in tooltips |
+   | `partial:` | what a partial value means; shown in the key |
+   | `hardware:`, `cli <Engine>:` | as for the bars, under the chart (required, like every chart) |
+   | `cli-fold: #id Summary text` | put this chart's `cli` lines in a closed `<details id="id">` with that summary |
+   | `cli-ref: #id link text` | instead of `cli` lines: a link to the commands of another chart's `cli-fold: #id` in the same post (the build checks the id exists) |
+
+   A value is `number; detail; was number detail; partial`, every field after the number optional:
+   `95; 19/20; was 90 18/20` is 95, with "19/20" in its tooltip (and next to ranked bars), and a ghost at 90.
+   `-` leaves a value out (a gap in a line, an empty cell). The number is drawn as written (`99.3`, `3,743`).
+
+   Per kind:
+
+   | Kind | Line | Meaning |
+   |---|---|---|
+   | lines | `x: a \| b \| c` | the steps along the x axis (required) |
+   | lines | `y: min \| max` | the y axis; either may be `auto` (whole tick steps around the data) |
+   | lines | `y-label:` | a label over the y axis |
+   | ranked | `panel: name \| unit \| min \| max` | starts a panel; unit, min and max are optional (`none` for no unit; min 0 and max = the panel's largest value by default). The rows under it are its bars |
+   | ranked | `order: as written` | keep the written order instead of sorting by value |
+   | heatmap | `columns: a \| b \|\| c` | the columns (Markdown, so `Instruc&shy;tions` may hyphenate); an empty one (`\|\|`) starts a new group |
+   | heatmap | `scale: min \| max` | the shading range of every column (default: the data's) |
+   | heatmap | `scale <column>: min \| max` | one column on its own range (e.g. a 1-5 grade next to percentages) |
+
+   Marks: a ghost value is a faint hollow point (lines), a faint wider bar with an end tick behind the final bar
+   (ranked) or a tooltip line (heatmap). A partial value has a dashed segment into a hollow point with the word
+   "partial" (lines), a striped bar (ranked) or a dashed cell outline (heatmap). Values outside an axis or scale,
+   rows for unknown series and a wrong number of values stop the build.
+
+   ````
+   ```chart
+   kind: lines
+   title: Qwen4 checkpoints drop off on the harder sets; NemoChonk high and Muse hold
+   note: Share of correct answers per set; hover a point for the counts.
+   ghost: as-run, before the session-cap reruns
+   partial: NemoChonk max answered 18 of the 20 Y samples
+   unit: %
+   x: Main set | X set | Y set
+   y: 40 | 100
+   series: nch | NemoChonk high | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (high)
+   series: ncm | NemoChonk max | unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (max)
+   series: muse | Muse UD-Q4_K_XL | unsloth Muse Glimmer 1.5 30B UD-Q4_K_XL (xhigh) | 7
+   nch | 100; 140/140 | 100; 20/20 | 90; 18/20
+   ncm | 99.3; 139/140 | 75; 15/20 | 94; 17/18; partial
+   muse | 99.3; 139/140; was 95.0 133/140 | 100; 20/20 | 95; 19/20; was 90 18/20
+   hardware: DGX Spark (GB10) 128GB
+   cli-fold: #serve Serve commands, one per row
+   cli Legion, NemoChonk: legion serve --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+     --device cuda --max-seqs 16 --ctx-size 65536
+   cli Legion, Muse: legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --device cuda --max-seqs 16
+   ```
+
+   ```chart
+   kind: ranked
+   title: Median thinking tokens: NemoChonk max thinks longest
+   unit: none
+   series: nch | NemoChonk high
+   series: ncm | NemoChonk max
+   series: muse | Muse UD-Q4_K_XL | | 7
+   panel: X set
+   nch | 3,743
+   ncm | 10,071; 5 at the limit
+   muse | 5,080
+   panel: Writing | none | 1 | 5
+   nch | 3.92; was 4.00
+   ncm | 4.08
+   muse | 3.75; was 3.42
+   hardware: DGX Spark (GB10) 128GB
+   cli-ref: #serve the serve commands under the first chart
+   ```
+
+   ```chart
+   kind: heatmap
+   title: Hard coding is where they split
+   columns: Math | Hard coding || X set || Writing
+   scale: 50 | 100
+   scale Writing: 1 | 5
+   series: nch | NemoChonk high
+   series: muse | Muse UD-Q4_K_XL | | 7
+   nch | 100; 24/24 | 100; 12/12 | 100; 20/20 | 3.92
+   muse | 100; 24/24 | 92; 11/12; was 67 8/12 | 100; 20/20 | 3.75
+   hardware: DGX Spark (GB10) 128GB
+   cli-ref: #serve the serve commands under the first chart
+   ```
+   ````
+
+   `blog/_template.md` has a small example of each kind; `blog.py --self-test` (run by `publish.sh --check`)
+   renders them and checks the label spreading and the error checks.
+5. Numbers come from measured runs (the README's tables, the run docs or a pull request), never estimates.
+6. Check it: `site/publish.sh --check` builds the whole site into a temporary directory and runs every check
    (header fields, tags, PR links, title, charts, Markdown, and no host names, IP addresses or local paths on any
    page), then deletes it. `python3 site/tools/blog.py --render site/blog/<post>.md` prints one post's HTML. To
    look at it, preview with `publish.sh --out` (above).

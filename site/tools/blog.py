@@ -3,6 +3,7 @@
 
     python3 blog.py <site dir>            build: posts, both post lists, tag pages, feed; then check
     python3 blog.py --render <post.md>    print one post's HTML (for a quick look)
+    python3 blog.py --self-test <site>    check the chart kinds on blog/_template.md's examples (publish.sh --check)
 
 Sources (in <site>/blog):
   YYYY-MM-DD-slug.md   one post: a header between two "---" lines, then Markdown (see site/README.md)
@@ -20,6 +21,7 @@ Python standard library only.
 import datetime
 import hashlib
 import html
+import math
 import pathlib
 import re
 import sys
@@ -184,6 +186,8 @@ def fmt_width(w, whole):
 
 def chart(lines, where, strict):
     """A ```chart block -> <figure class="chart">. Fixed layout: title, notes, legend, bars, Hardware, CLI."""
+    if any(re.match(r"^kind:", l) for l in lines):
+        return chart_kind(lines, where, strict)
     parts, rows, scale, whole = [], [], None, False
     seen = {"hardware": False, "cli": False, "title": False}
     i = 0
@@ -289,6 +293,566 @@ def chart(lines, where, strict):
     parts.sort(key=lambda p: p[0])
     body = "\n".join(bars_html if p is None else p for _, p in parts)
     return '<figure class="chart">\n' + indent(body, 2) + "\n</figure>"
+
+
+# ---------------------------------------------------------------- chart kinds: lines, ranked, heatmap
+#
+# A ```chart block with a "kind:" line is one of these; without one it is the before/after bars above,
+# unchanged. Everything a chart shows comes from its block (site/README.md documents the syntax): series
+# with an optional colour slot (--c1 to --c8 in style.css, in that order by default), labels, units, axis
+# ranges (or auto), ghost values ("was") and partial markers. The output is static HTML and inline SVG.
+
+KINDS = ("lines", "ranked", "heatmap")
+KIND_KEYS = re.compile(r"^(kind|title|note|hardware|unit|series|ghost|partial|x|y|y-label|columns|scale|panel|"
+                       r"order|cli-fold|cli-ref)(?: ([^:|]+?))?:\s?(.*)$")
+NUM = r"[-−]?[\d,]*\.?\d+"
+COLOURS = 8
+
+
+def num(text):
+    return float(text.replace(",", "").replace("−", "-"))
+
+
+def cell(text, where):
+    """'value; detail; was V detail; partial' -> dict, or None for '-'."""
+    text = text.strip()
+    if text in ("", "-"):
+        return None
+    fields = [f.strip() for f in text.split(";")]
+    if not re.fullmatch(NUM, fields[0]):
+        fail(where, f"a chart value starts with a number: {text!r}")
+    out = {"v": num(fields[0]), "text": fields[0], "detail": "", "was": None, "was_text": "", "was_detail": "",
+           "partial": False}
+    for f in fields[1:]:
+        if f == "partial":
+            out["partial"] = True
+        elif f.startswith("was "):
+            m = re.fullmatch(rf"({NUM})\s*(.*)", f[4:].strip())
+            if not m:
+                fail(where, f"'was' takes a number: {f!r}")
+            out["was"], out["was_text"], out["was_detail"] = num(m.group(1)), m.group(1), m.group(2).strip()
+        elif f:
+            if out["detail"]:
+                fail(where, f"a chart value has one detail field: {text!r}")
+            out["detail"] = f
+    return out
+
+
+def with_unit(text, unit):
+    if not unit:
+        return text
+    return f"{text} {unit}" if unit[0].isalnum() else text + unit
+
+
+def bound(text, where):
+    text = text.strip()
+    if text in ("", "auto"):
+        return None
+    if not re.fullmatch(NUM, text):
+        fail(where, f"an axis bound is a number or auto, not {text!r}")
+    return num(text)
+
+
+def parse_kind(lines, where, strict):
+    c = {"kind": None, "title": None, "notes": [], "hardware": [], "cli": [], "fold": None, "ref": None,
+         "unit": "", "series": {}, "rows": [], "ghost": None, "partial": None, "x": None, "y": (None, None),
+         "ylabel": None, "columns": None, "scale": (None, None), "colscale": {}, "panels": [], "sort": True}
+    i = 0
+    while i < len(lines):
+        line = lines[i].rstrip()
+        i += 1
+        if not line.strip():
+            continue
+        cl, m = CLI.match(line), KIND_KEYS.match(line)
+        if cl:
+            cmd = [cl.group(3)]
+            while cmd[-1].endswith("\\") and i < len(lines):
+                cmd.append(lines[i].rstrip())
+                i += 1
+            if not cmd[0].strip():
+                fail(where, "cli line without a command")
+            label = f"CLI ({esc(cl.group(1).strip())}){esc(cl.group(2) or '')}:"
+            c["cli"].append(f'<p class="note">{label}</p>\n<pre><code>{esc(chr(10).join(cmd))}</code></pre>')
+            continue
+        if not m:
+            if "|" not in line:
+                fail(where, f"unknown chart line {line!r}")
+            cells = split_cells(line)
+            key = cells[0].strip()
+            if key not in c["series"]:
+                fail(where, f"chart row {key!r} names no series: line")
+            row = (key, [cell(x, where) for x in cells[1:]])
+            (c["panels"][-1]["rows"] if c["kind"] == "ranked" and c["panels"] else c["rows"]).append(row)
+            continue
+        key, arg, val = m.group(1), m.group(2), m.group(3).strip()
+        if arg is not None and key != "scale":
+            fail(where, f"unknown chart line {line!r}")
+        if key == "kind":
+            if val not in KINDS:
+                fail(where, f"kind: is one of {', '.join(KINDS)}, not {val!r}")
+            if c["kind"]:
+                fail(where, "a chart has one kind:")
+            c["kind"] = val
+        elif key == "title":
+            if c["title"]:
+                fail(where, "a chart has one title:")
+            c["title"] = inline(val, where)
+        elif key == "note":
+            c["notes"].append(inline(val, where))
+        elif key == "hardware":
+            if not val:
+                fail(where, "empty hardware:")
+            c["hardware"].append(inline(val, where))
+        elif key == "unit":
+            c["unit"] = "" if val == "none" else val
+        elif key in ("ghost", "partial"):
+            c[key] = inline(val, where)
+        elif key == "series":
+            f = [s.strip() for s in split_cells(val)]
+            if len(f) < 2 or len(f) > 4 or not f[0] or not f[1]:
+                fail(where, f"series: is 'key | short label | full name | colour', got {val!r}")
+            if f[0] in c["series"]:
+                fail(where, f"series {f[0]!r} twice")
+            colour = f[3] if len(f) > 3 and f[3] else str(len(c["series"]) + 1)
+            if not colour.isdigit() or not 1 <= int(colour) <= COLOURS:
+                fail(where, f"series {f[0]!r}: colour is 1 to {COLOURS} (style.css --c1 to --c{COLOURS}); "
+                     "more series than colours need small multiples, not new colours")
+            c["series"][f[0]] = {"key": f[0], "short": f[1], "full": (f[2] if len(f) > 2 and f[2] else f[1]),
+                                 "colour": int(colour)}
+        elif key == "x":
+            c["x"] = [s.strip() for s in split_cells(val)]
+        elif key == "y":
+            f = split_cells(val)
+            if len(f) != 2:
+                fail(where, f"y: is 'min | max' (numbers or auto), got {val!r}")
+            c["y"] = (bound(f[0], where), bound(f[1], where))
+        elif key == "y-label":
+            c["ylabel"] = val
+        elif key == "columns":
+            c["columns"] = [s.strip() for s in split_cells(val)]
+        elif key == "scale":
+            f = split_cells(val)
+            if len(f) != 2:
+                fail(where, f"scale: is 'min | max' (numbers or auto), got {val!r}")
+            if arg is None:
+                c["scale"] = (bound(f[0], where), bound(f[1], where))
+            else:
+                c["colscale"][arg.strip()] = (bound(f[0], where), bound(f[1], where))
+        elif key == "panel":
+            f = [s.strip() for s in split_cells(val)] + ["", "", ""]
+            if not f[0]:
+                fail(where, "panel: needs a name")
+            c["panels"].append({"name": inline(f[0], where), "unit": f[1] or None, "min": bound(f[2], where),
+                                "max": bound(f[3], where), "rows": []})
+        elif key == "order":
+            if val not in ("value", "as written"):
+                fail(where, f"order: is value or as written, not {val!r}")
+            c["sort"] = val == "value"
+        elif key == "cli-fold":
+            mm = re.fullmatch(r"(?:#([\w-]+)\s+)?(.+)", val)
+            if not mm:
+                fail(where, "cli-fold: needs a summary text")
+            c["fold"] = (mm.group(1), inline(mm.group(2), where))
+        elif key == "cli-ref":
+            mm = re.fullmatch(r"#([\w-]+)(?:\s+(.+))?", val)
+            if not mm:
+                fail(where, f"cli-ref: is '#anchor link text', got {val!r}")
+            c["ref"] = (mm.group(1), inline(mm.group(2) or "the commands", where))
+    if not c["title"]:
+        fail(where, "chart without title:")
+    if not c["series"]:
+        fail(where, "chart without series: lines")
+    if strict and not (c["hardware"] and (c["cli"] or c["ref"])):
+        fail(where, "a chart needs a hardware: line and at least one cli <Engine>: line (or a cli-ref: #anchor)")
+    if c["fold"] and not c["cli"]:
+        fail(where, "cli-fold: without cli lines")
+    if c["ref"] and c["cli"]:
+        fail(where, "a chart has cli lines or a cli-ref:, not both")
+    return c
+
+
+def check_rows(c, rows, n, what, where):
+    if not rows:
+        fail(where, "chart without data rows")
+    for key, cells in rows:
+        if len(cells) != n:
+            fail(where, f"row {key!r} has {len(cells)} values, the chart's {what} has {n}")
+    if all(x is None for _, cells in rows for x in cells):
+        fail(where, "chart without values")
+
+
+def tip(*parts):
+    return html.escape(" · ".join(p for p in parts if p), quote=True)
+
+
+def cell_tip(c, s, label, x, unit):
+    if x is None:
+        return tip(s["full"], label, "no value")
+    val = with_unit(x["text"], unit) + (f" ({x['detail']})" if x["detail"] else "")
+    was = ""
+    if x["was"] is not None:
+        was = f"{c['ghost_word']} {with_unit(x['was_text'], unit)}" + (f" ({x['was_detail']})" if x["was_detail"] else "")
+    return tip(s["full"], label, val, was, "partial" if x["partial"] else "")
+
+
+def nice_ticks(lo, hi, want=5):
+    span = hi - lo
+    raw = span / max(want, 1)
+    mag = 10 ** math.floor(math.log10(raw))
+    step = min((m * mag for m in (1, 2, 2.5, 5, 10)), key=lambda s: abs(span / s - want))
+    first = math.ceil(lo / step - 1e-9) * step
+    out, t = [], first
+    while t <= hi + 1e-9:
+        out.append(round(t, 10))
+        t += step
+    return out
+
+
+def auto_range(vals, lo, hi):
+    """An axis from the data where y: or scale: says auto: whole tick steps around the values."""
+    vmin, vmax = min(vals), max(vals)
+    a = vmin if lo is None else lo
+    b = vmax if hi is None else hi
+    if b <= a:
+        b = a + (abs(a) or 1)
+    ticks = nice_ticks(a, b)
+    step = ticks[1] - ticks[0] if len(ticks) > 1 else (b - a)
+    if lo is None:
+        lo = math.floor(vmin / step + 1e-9) * step
+    if hi is None:
+        hi = math.ceil(vmax / step - 1e-9) * step
+    if hi <= lo:
+        hi = lo + step
+    return lo, hi
+
+
+def fmt_tick(t):
+    return f"{t:,.0f}" if abs(t - round(t)) < 1e-9 else f"{t:,.10g}"
+
+
+def text_w(s, fs, bold=False):
+    """Rough width of system-UI text: wide enough not to collide, the layout keeps a margin."""
+    w = 0
+    for ch in s:
+        w += 0.3 if ch in "il.,:;|!'() " else 0.62 if ch.isupper() or ch in "mwMW%" else 0.56
+    return w * fs * (1.06 if bold else 1)
+
+
+def spread(ideal, gap, lo, hi):
+    """Label positions near their ideal y, at least gap apart, inside [lo, hi] (order kept)."""
+    order = sorted(range(len(ideal)), key=lambda k: ideal[k])
+    blocks = []  # [first index into order, count]; a block's labels sit gap apart around their mean ideal
+
+    def centre(b):
+        return sum(ideal[order[j]] for j in range(b[0], b[0] + b[1])) / b[1]
+
+    for n in range(len(order)):
+        blocks.append([n, 1])
+        while len(blocks) > 1:
+            a, b = blocks[-2], blocks[-1]
+            if (centre(b) - (b[1] - 1) * gap / 2) - (centre(a) + (a[1] - 1) * gap / 2) >= gap:
+                break
+            blocks[-2:] = [[a[0], a[1] + b[1]]]
+    seq = []
+    for b in blocks:
+        start = centre(b) - (b[1] - 1) * gap / 2
+        seq += [start + j * gap for j in range(b[1])]
+    for j in range(len(seq)):  # inside the bounds, pushing neighbours along
+        seq[j] = max(seq[j], lo if j == 0 else seq[j - 1] + gap)
+    for j in range(len(seq) - 1, -1, -1):
+        seq[j] = min(seq[j], hi if j == len(seq) - 1 else seq[j + 1] - gap)
+    pos = [0.0] * len(ideal)
+    for j, k in enumerate(order):
+        pos[k] = seq[j]
+    return pos
+
+
+def f1(v):
+    return f"{v:.1f}".rstrip("0").rstrip(".")
+
+
+def svg_lines(c, layout):
+    """One SVG for the lines chart; layout 'wide' or 'narrow' (a phone), each with its own text size."""
+    wide = layout == "wide"
+    W, H, fs = (720, 380, 12.5) if wide else (340, 400, 12)
+    xs_lab, rows, unit, ser = c["x"], c["rows"], c["unit"], c["series"]
+    vals = [x["v"] for _, cs in rows for x in cs if x] + [x["was"] for _, cs in rows for x in cs if x and x["was"] is not None]
+    lo, hi = auto_range(vals, *c["y"])
+    if min(vals) < lo - 1e-9 or max(vals) > hi + 1e-9:
+        fail(c["where"], f"a value is outside y: {fmt_tick(lo)} to {fmt_tick(hi)}")
+    ticks = [t for t in nice_ticks(lo, hi, 6 if wide else 5) if lo - 1e-9 <= t <= hi + 1e-9]
+    # End labels: "value name" after each series' last point.
+    labels = []
+    for key, cs in rows:
+        last = max((k for k, x in enumerate(cs) if x), default=None)
+        if last is None:
+            continue
+        x = cs[last]
+        labels.append((key, last, with_unit(x["text"], unit), ser[key]["short"]))
+    # Wide: "value name" on one line. Narrow: the value over the name, so the plot keeps its width.
+    if wide:
+        lab_w = max(text_w(v + " ", fs, True) + text_w(n, fs) for _, _, v, n in labels)
+    else:
+        lab_w = max(max(text_w(v, fs, True), text_w(n, fs * 0.92)) for _, _, v, n in labels)
+    tick_w = max(text_w(with_unit(fmt_tick(t), unit), fs * 0.92) for t in ticks)
+    L, R = tick_w + 12, lab_w + 22
+    T = fs * 2.4 if c["ylabel"] else fs
+    B = fs * 2.6
+    pw, ph = W - L - R, H - T - B
+    pad = 22 if wide else 12
+    n = len(xs_lab)
+    xpos = [L + pw / 2] if n == 1 else [L + pad + k * (pw - 2 * pad) / (n - 1) for k in range(n)]
+
+    def ypos(v):
+        return T + (hi - v) / (hi - lo) * ph
+
+    o = [f'<svg class="lines-svg {layout}" viewBox="0 0 {W} {H:g}" role="img" aria-label="{tip(re.sub("<[^>]+>", "", c["title"]))}">',
+         f'<g class="ax" font-size="{fs * 0.92:g}">']
+    if c["ylabel"]:
+        o.append(f'<text x="2" y="{fs * 1.1:.1f}" class="axl">{esc(c["ylabel"])}</text>')
+    for t in ticks:
+        y = ypos(t)
+        o.append(f'<line class="grid" x1="{L:.1f}" x2="{W - R + 8:.1f}" y1="{y:.1f}" y2="{y:.1f}"/>')
+        o.append(f'<text x="{L - 8:.1f}" y="{y + fs * 0.32:.1f}" text-anchor="end">{esc(with_unit(fmt_tick(t), unit))}</text>')
+    for k, lab in enumerate(xs_lab):
+        o.append(f'<text class="xl" x="{xpos[k]:.1f}" y="{H - B + fs * 1.6:.1f}" text-anchor="middle">{esc(lab)}</text>')
+    o.append("</g>")
+    word = c["ghost_word"]
+    # Ghosts with the same value at the same x sit side by side instead of on top of each other.
+    shift, same = {}, {}
+    for key, cs in rows:
+        for k, x in enumerate(cs):
+            if x and x["was"] is not None and abs(x["was"] - x["v"]) > 1e-9:
+                same.setdefault((k, round(x["was"], 6)), []).append(key)
+    for (k, _), keys in same.items():
+        for j, key in enumerate(keys):
+            shift[(key, k)] = (j - (len(keys) - 1) / 2) * 9
+    # Ghosts first (under everything), then each series' line and points.
+    for key, cs in rows:
+        s = ser[key]
+        g = [f'<g class="s" style="--s:var(--c{s["colour"]})">']
+        for k, x in enumerate(cs):
+            if x and x["was"] is not None and abs(x["was"] - x["v"]) > 1e-9:
+                g.append(f'<circle class="ghost" cx="{xpos[k] + shift[(key, k)]:.1f}" cy="{ypos(x["was"]):.1f}" r="4"><title>'
+                         + tip(s["full"], xs_lab[k], f'{word} {with_unit(x["was_text"], unit)}'
+                               + (f' ({x["was_detail"]})' if x["was_detail"] else "")) + "</title></circle>")
+        for k in range(1, n):
+            a, b = cs[k - 1], cs[k]
+            if a and b:
+                dash = a["partial"] or b["partial"]
+                x1, y1, x2, y2 = xpos[k - 1], ypos(a["v"]), xpos[k], ypos(b["v"])
+                g.append(f'<line class="ln{" dash" if dash else ""}" x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}"/>')
+                if b["partial"]:
+                    ang = math.degrees(math.atan2(y2 - y1, x2 - x1))
+                    mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+                    g.append(f'<text class="pl" font-size="{fs * 0.85:g}" text-anchor="middle" '
+                             f'transform="translate({mx:.1f} {my:.1f}) rotate({ang:.1f})" y="-6">partial</text>')
+        for k, x in enumerate(cs):
+            if x:
+                g.append(f'<g class="pt"><title>{cell_tip(c, s, xs_lab[k], x, unit)}</title>'
+                         f'<circle class="hit" cx="{xpos[k]:.1f}" cy="{ypos(x["v"]):.1f}" r="11"/>'
+                         f'<circle class="dot{" open" if x["partial"] else ""}" cx="{xpos[k]:.1f}" cy="{ypos(x["v"]):.1f}" r="4.5"/></g>')
+                if x["partial"] and (k == 0 or not cs[k - 1]):
+                    g.append(f'<text class="pl" font-size="{fs * 0.85:g}" text-anchor="middle" x="{xpos[k]:.1f}" '
+                             f'y="{ypos(x["v"]) - 9:.1f}">partial</text>')
+        g.append("</g>")
+        o.extend(g)
+    # End labels, nudged apart so that none collide.
+    lx = xpos[-1] + 14
+    ideal = [ypos(rows_get(rows, key)[last]["v"]) for key, last, _, _ in labels]
+    gap = fs * 1.32 if wide else fs * 2.3
+    pos = spread(ideal, gap, T - fs * 0.3 + (0 if wide else fs * 0.5), H - B + fs * 0.2)
+    for (key, last, vtxt, name), y0, y in zip(labels, ideal, pos):
+        s = ser[key]
+        px = xpos[last]
+        o.append(f'<g class="end" style="--s:var(--c{s["colour"]})"><title>{cell_tip(c, s, xs_lab[last], rows_get(rows, key)[last], unit)}</title>')
+        if abs(y - y0) > 1.5 or last != n - 1:
+            o.append(f'<polyline class="lead" points="{px + 6:.1f},{y0:.1f} {lx - 8:.1f},{y:.1f} {lx - 3:.1f},{y:.1f}"/>')
+        if wide:
+            o.append(f'<text x="{lx:.1f}" y="{y + fs * 0.35:.1f}" font-size="{fs:g}"><tspan class="v">{esc(vtxt)}</tspan> {esc(name)}</text></g>')
+        else:
+            o.append(f'<text x="{lx:.1f}" y="{y - fs * 0.2:.1f}" font-size="{fs:g}"><tspan class="v">{esc(vtxt)}</tspan>'
+                     f'<tspan x="{lx:.1f}" dy="{fs * 1.05:.1f}" font-size="{fs * 0.92:g}">{esc(name)}</tspan></text></g>')
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def rows_get(rows, key):
+    for k, cs in rows:
+        if k == key:
+            return cs
+
+
+def key_line(c, marks):
+    """The chart's mark key (not a series legend: series are labelled where they are drawn)."""
+    items = []
+    if "dot" in marks:
+        items.append('<span><svg viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4.5" class="k-dot"/></svg>final</span>')
+    if c["ghost"]:
+        shape = ('<svg viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4" class="k-ghost"/></svg>'
+                 if "dot" in marks else '<i class="k-gbar"></i>')
+        items.append(f"<span>{shape}{c['ghost']}</span>")
+    if c["partial"]:
+        shape = ('<svg viewBox="0 0 22 12" aria-hidden="true"><line x1="1" y1="6" x2="21" y2="6" class="k-dash"/></svg>'
+                 if "dot" in marks else '<i class="k-pbar"></i>' if "bar" in marks else '<i class="k-pcell"></i>')
+        items.append(f"<span>{shape}partial: {c['partial']}</span>")
+    return '<div class="mark-key">' + "".join(items) + "</div>" if items else ""
+
+
+def ranked_html(c, where):
+    out = []
+    for p in c["panels"]:
+        unit = c["unit"] if p["unit"] is None else ("" if p["unit"] == "none" else p["unit"])
+        rows = [(k, cs[0]) for k, cs in p["rows"]]
+        for k, cs in p["rows"]:
+            if len(cs) != 1:
+                fail(where, f"a ranked row is 'key | value', got {len(cs)} values for {k!r}")
+        rows = [(k, x) for k, x in rows if x]
+        if not rows:
+            fail(where, "a panel without values")
+        vals = [x["v"] for _, x in rows] + [x["was"] for _, x in rows if x["was"] is not None]
+        lo = 0.0 if p["min"] is None else p["min"]
+        hi = p["max"] if p["max"] is not None else max(vals)
+        if hi <= lo or min(vals) < lo - 1e-9 or max(vals) > hi + 1e-9:
+            fail(where, f"panel values must lie inside {fmt_tick(lo)} to {fmt_tick(hi)}")
+        if c["sort"]:
+            rows.sort(key=lambda r: -r[1]["v"])  # stable: ties keep the written order
+
+        def w(v):
+            return f1((v - lo) / (hi - lo) * 100)
+
+        lis = []
+        for key, x in rows:
+            s = c["series"][key]
+            ghost = ""
+            if x["was"] is not None and abs(x["was"] - x["v"]) > 1e-9:
+                ghost = f'<b class="g" style="width:{w(x["was"])}%"></b>'
+            small = x["detail"] + (" · partial" if x["partial"] else "")
+            lis.append(f'<li style="--s:var(--c{s["colour"]})" title="{cell_tip(c, s, re.sub("<[^>]+>", "", p["name"]), x, unit)}">'
+                       f'<span class="lab">{esc(s["short"])}</span>'
+                       f'<span class="trk">{ghost}<b class="v{" partial" if x["partial"] else ""}" style="width:{w(x["v"])}%"></b></span>'
+                       f'<span class="val">{esc(with_unit(x["text"], unit))}'
+                       + (f"<small>{esc(small)}</small>" if small else "") + "</span></li>")
+        scale = f"{fmt_tick(lo)} to {with_unit(fmt_tick(hi), unit)}"
+        out.append(f'<section class="rk-panel">\n<h4>{p["name"]} <small>{esc(scale)}</small></h4>\n<ol class="rk">\n'
+                   + "\n".join(lis) + "\n</ol>\n</section>")
+    return '<div class="ranked">\n' + "\n".join(out) + "\n</div>"
+
+
+def heat_class(t):
+    mix = 6 + 86 * t
+    return f"h{min(9, int(mix // 10))}", f1(mix)
+
+
+def heatmap_html(c, where):
+    cols_all = c["columns"]
+    if not cols_all:
+        fail(where, "a heatmap needs columns:")
+    cols = [k for k in cols_all if k]
+    gap_before = set()
+    j = 0
+    for k in cols_all:
+        if not k:
+            gap_before.add(j)
+        else:
+            j += 1
+    check_rows(c, c["rows"], len(cols), "columns:", where)
+    for name in c["colscale"]:
+        if name not in cols:
+            fail(where, f"scale {name}: names no column")
+    shared = [x["v"] for _, cs in c["rows"] for k, x in enumerate(cs) if x and cols[k] not in c["colscale"]]
+    lo, hi = c["scale"]
+    if shared:
+        lo = min(shared) if lo is None else lo
+        hi = max(shared) if hi is None else hi
+    ranges = {}
+    for k, name in enumerate(cols):
+        if name in c["colscale"]:
+            a, b = c["colscale"][name]
+            colv = [cs[k]["v"] for _, cs in c["rows"] if cs[k]]
+            ranges[k] = (min(colv) if a is None else a, max(colv) if b is None else b)
+        else:
+            ranges[k] = (lo, hi)
+    unit = c["unit"]
+
+    def td(key, k, x, mark_gap):
+        s = c["series"][key]
+        g = " gap" if mark_gap and k in gap_before else ""
+        if not x:
+            return f'<td class="none{g}" title="{cell_tip(c, s, cols[k], x, unit)}">-</td>'
+        a, b = ranges[k]
+        if x["v"] < a - 1e-9 or x["v"] > b + 1e-9:
+            fail(where, f"heatmap value {x['text']} in column {cols[k]!r} is outside its scale {fmt_tick(a)} to {fmt_tick(b)}")
+        t = 1.0 if b == a else (x["v"] - a) / (b - a)
+        cls, mix = heat_class(t)
+        if x["partial"]:
+            cls += " partial"
+        cls += g
+        return f'<td class="{cls}" style="--t:{mix}%" title="{cell_tip(c, s, cols[k], x, unit)}">{esc(x["text"])}</td>'
+
+    def gap(k):
+        return ' class="gap"' if k in gap_before else ""
+
+    # Column labels are inline Markdown (so "Instruc&shy;tions" can hyphenate); tooltips get plain text.
+    heads = [inline(n, where) for n in cols]
+    cols = [html.unescape(re.sub(r"<[^>]+>", "", h)).replace("\xad", "") for h in heads]
+
+    wide = ['<table class="heat wide">', "<thead><tr><th></th>" + "".join(
+        f'<th scope="col"{gap(k)}>{h}</th>' for k, h in enumerate(heads)) + "</tr></thead>", "<tbody>"]
+    for key, cs in c["rows"]:
+        s = c["series"][key]
+        tds = "".join(td(key, k, x, True) for k, x in enumerate(cs))
+        wide.append(f'<tr><th scope="row" title="{tip(s["full"])}"><i style="--s:var(--c{s["colour"]})"></i>{esc(s["short"])}</th>{tds}</tr>')
+    wide.append("</tbody></table>")
+    narrow = ['<table class="heat narrow">', "<thead><tr><th></th>" + "".join(
+        f'<th scope="col" title="{tip(c["series"][key]["full"])}"><span><i style="--s:var(--c{c["series"][key]["colour"]})"></i>'
+        f'{esc(c["series"][key]["short"])}</span></th>' for key, _ in c["rows"]) + "</tr></thead>", "<tbody>"]
+    for k, name in enumerate(cols):
+        narrow.append(f'<tr{gap(k)}><th scope="row">{heads[k]}</th>' + "".join(td(key, k, cs[k], False) for key, cs in c["rows"]) + "</tr>")
+    narrow.append("</tbody></table>")
+    return "\n".join(wide) + "\n" + "\n".join(narrow)
+
+
+def chart_kind(lines, where, strict):
+    c = parse_kind(lines, where, strict)
+    c["where"] = where
+    # A ghost value's word in tooltips: the ghost: line's first words ("as-run, before ..." -> "as-run").
+    c["ghost_word"] = re.split(r"[,(;]", re.sub(r"<[^>]+>", "", c["ghost"]))[0].strip() if c["ghost"] else "was"
+    kind = c["kind"]
+    if kind == "lines":
+        if not c["x"]:
+            fail(where, "a lines chart needs x: labels")
+        check_rows(c, c["rows"], len(c["x"]), "x:", where)
+        body = (f'<div class="plot">\n{svg_lines(c, "wide")}\n{svg_lines(c, "narrow")}\n</div>')
+        marks = {"dot"}
+    elif kind == "ranked":
+        if not c["panels"]:
+            fail(where, "a ranked chart needs at least one panel:")
+        if c["rows"]:
+            fail(where, "ranked rows go under a panel: line")
+        body = ranked_html(c, where)
+        marks = {"bar"}
+    else:
+        if c["panels"] or c["x"]:
+            fail(where, "a heatmap has columns:, not x: or panel:")
+        body = heatmap_html(c, where)
+        marks = {"cell"}
+    parts = [f"<h3>{c['title']}</h3>"] + [f'<p class="note">{n}</p>' for n in c["notes"]]
+    key = key_line(c, marks)
+    if key:
+        parts.append(key)
+    parts.append(body)
+    parts += [f'<p class="note">Hardware: {h}</p>' for h in c["hardware"]]
+    if c["cli"]:
+        if c["fold"]:
+            anchor, summary = c["fold"]
+            ident = f' id="{anchor}"' if anchor else ""
+            parts.append(f'<details class="cli"{ident}>\n<summary>{summary}</summary>\n' + "\n".join(c["cli"]) + "\n</details>")
+        else:
+            parts += c["cli"]
+    if c["ref"]:
+        parts.append(f'<p class="note">CLI: <a class="cli-ref" href="#{c["ref"][0]}">{c["ref"][1]}</a></p>')
+    return f'<figure class="chart kind-{kind}">\n' + indent("\n".join(parts), 2) + "\n</figure>"
 
 
 def split_cells(line):
@@ -497,6 +1061,9 @@ def read_post(path, tags):
         fail(where, f"the title names no model ({', '.join(MODELS)}); or set general: true")
     meta["blocks"] = markdown(body, where, strict=not meta["old-chart-notes"])
     meta["body"] = "\n\n".join(meta["blocks"])
+    for ref in re.findall(r'<a class="cli-ref" href="#([\w-]+)"', meta["body"]):
+        if f'id="{ref}"' not in meta["body"]:
+            fail(where, f"cli-ref: #{ref} points at no id in the post (cli-fold: #{ref} ... makes one)")
     for n in meta["prs"]:
         if f'href="{PR_URL}{n}"' not in meta["body"]:
             fail(where, f"prs: names #{n} but the post does not link {PR_URL}{n}")
@@ -654,6 +1221,45 @@ def check_tree(site):
             privacy(f.read_text(errors="replace"), str(f.relative_to(site)))
 
 
+# ---------------------------------------------------------------- self-test
+
+def self_test(site):
+    """The chart kinds work: the template's examples render, the label spreading keeps its gaps, and the
+    checks stop bad blocks. Run by publish.sh --check."""
+    tags = read_tags(site / "blog" / "tags.txt")
+    body = read_post(site / "blog" / "_template.md", tags)["body"]
+    for kind in KINDS:
+        if f'class="chart kind-{kind}"' not in body:
+            fail("self-test", f"blog/_template.md has no kind: {kind} example")
+    for want in ('class="lines-svg wide"', 'class="lines-svg narrow"', 'class="ghost"', 'class="ln dash"',
+                 'class="rk-panel"', 'class="g"', 'class="heat wide"', 'class="heat narrow"', ' partial"',
+                 '<details class="cli" id="cli">', 'class="cli-ref" href="#cli"'):
+        if want not in body:
+            fail("self-test", f"the template's charts render without {want}")
+    for ideal in ([10, 10, 10], [5, 6, 50, 51, 52], [0, 100], [99, 100, 100, 100]):
+        pos = spread(ideal, 8, 0, 100)
+        got = sorted(pos)
+        if any(b - a < 8 - 1e-6 for a, b in zip(got, got[1:])) or min(pos) < -1e-6 or max(pos) > 100 + 1e-6:
+            fail("self-test", f"spread({ideal}) -> {pos}: labels overlap or leave the plot")
+    base = ["kind: lines", "title: t", "x: a | b", "series: s | S", "hardware: h", "cli Legion: legion serve"]
+    bad = {
+        "a value outside y:": base + ["y: 0 | 10", "s | 5 | 20"],
+        "a row for no series": base + ["q | 5 | 6"],
+        "too few values": base + ["s | 5"],
+        "an unknown kind": ["kind: pie"] + base[1:] + ["s | 5 | 6"],
+        "a colour past the palette": base[:3] + ["series: s | S | | 9"] + base[4:] + ["s | 5 | 6"],
+        "no cli in a strict chart": base[:5] + ["s | 5 | 6"],
+    }
+    for what, lines in bad.items():
+        try:
+            chart(lines, "self-test", True)
+        except BuildError:
+            continue
+        fail("self-test", f"a chart with {what} was accepted")
+    if chart(base + ["s | 5 | 6"], "self-test", True) != chart(base + ["s | 5 | 6"], "self-test", True):
+        fail("self-test", "a chart renders differently twice")
+
+
 # ---------------------------------------------------------------- main
 
 def build(site):
@@ -714,6 +1320,9 @@ def main():
             out = render(read_post(path, tags), tags)
             privacy(out, path.name)
             print(out)
+        elif len(args) == 2 and args[0] == "--self-test":
+            self_test(pathlib.Path(args[1]))
+            print("blog.py: chart self-test passed")
         elif len(args) == 2 and args[0] == "--check-tree":
             check_tree(pathlib.Path(args[1]))
             print("blog.py: privacy check of the whole site passed")
