@@ -1,10 +1,9 @@
 ---
 title: How smart are quantized versions of NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B and Muse Glimmer 1.5?
-time: 2026-12-22T12:00Z
+time: 2026-12-22T15:29Z
 description: Six quantized checkpoints served by Legion, each at its chat template's highest reasoning level, on 70 questions in 8 categories, 10 harder ones, 10 hardest ones and 6 writing prompts. NemoChonk-Nano at reasoning high gets every main and X answer right; Muse Glimmer 1.5 leads the hardest set; at max NemoChonk thinks so long it runs out of tokens.
 prs: 571
 tags: dgx-spark, ac922, rtx-4090, nemochonk, qwen4-35b-a3b, muse
-draft: true
 ---
 We took the quantized checkpoints we actually run on Legion and asked how much they get right at their highest
 reasoning level: unsloth NemoChonk-Nano-95B-A7B UD-Q4_K_XL (at `max` and again at `high`), three Qwen4-35B-A3B
