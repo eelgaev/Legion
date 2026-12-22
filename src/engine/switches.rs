@@ -645,6 +645,9 @@ pub struct Switches {
     /// CUDA graphs as stage graphs, external ops included ([`crate::ggml::stage_graph`];
     /// `legion serve` turns ggml's own graphs off for them before CUDA starts).
     pub stage_graphs: Option<bool>,
+    /// The ranks of `--tp` in one process run stage graphs that hold their all-reduces
+    /// ([`crate::model::core::pair::sum::set_captured`]; off by default).
+    pub tp_stage_graphs: Option<bool>,
     /// Big stage-graph captures launched as a short head and the rest
     /// ([`crate::ggml::stage_graph::set_split`]; on by default).
     pub stage_graph_split: Option<bool>,
@@ -1107,6 +1110,9 @@ impl Switches {
         set(self.glm_gb10_linear, glm5next::ops::set_gb10_linear);
         set(self.glm_mla_tc, glm5next::ops::set_mla_tc);
         set(self.glm_expert_q8, glm5next::ops::set_expert_q8);
+        if let Some(on) = self.tp_stage_graphs {
+            crate::model::core::pair::sum::set_captured(on);
+        }
         if let Some(on) = self.stage_graphs {
             apply_stage_graphs(on);
         }

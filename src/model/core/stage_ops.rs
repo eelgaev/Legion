@@ -64,6 +64,9 @@ pub(crate) const PURE: &[&str] = &[
     "delta_prep",
     "gated_norm",
     "rms_norm_bf16",
+    // A post norm with its residual add (and the next norm): one kernel from the node (#1437).
+    "gemma_norm_add",
+    "gemma_norm_add_norm",
     "gate_bf16",
     "moe_combine",
     "shexp_gate",
@@ -305,6 +308,9 @@ pub fn capture_safe(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
         "expert_mv" | "expert_mv_glu" => unsafe { super::expert_mv::capture_safe(node) },
         // `LEGION_DEBUG_QSA_SEL` copies the selections to the host after the launch.
         "qsa_attn" if crate::model::qwen4::qsa_attn::sel_dump::enabled() => false,
+        // The ranks' all-reduce (#1437): two kernels a round on the compute stream, numbered on
+        // the device; the threads meet around the capture's launch.
+        "pair_sum" => super::pair::sum::captured(),
         name if COMMIT.contains(&name) => COMMIT_CAPTURE.load(Ordering::Relaxed),
         name => listed(name, crate::ggml::stage_graph::small_step()),
     }

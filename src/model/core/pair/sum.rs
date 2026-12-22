@@ -29,7 +29,15 @@
 //! it before the others have queued their kernels too (`queued`). A GPU therefore only ever
 //! waits in this kernel for work already queued on another GPU, never for a host thread that might
 //! itself wait for the GPU (a CUDA graph's instantiation, a module load or a copy waits behind
-//! a spinning kernel). CUDA graphs stay on: the op launches between captured segments.
+//! a spinning kernel). With ggml's CUDA graphs the op launches between captured segments.
+//!
+//! **In a stage graph** (`--tp-stage-graphs`, #1437): on the GPU a message's value comes from a
+//! count in the GPU's own memory, which the add moves on, so the sum's launches depend on the
+//! node alone and a capture may hold them ([`crate::ggml::stage_graph`]). The threads then meet
+//! once per launched capture instead of at each of its sums ([`gate`]): before the launch, with
+//! everything before it queued on every GPU (its own capture made and instantiated), and after
+//! it. A rank that runs the same graph directly meets at each sum as before, and finds the other
+//! already past them.
 //!
 //! A wait that times out (a GPU that never sent) sets the error word: the step fails, and every
 //! later sum fails at once (the counts no longer pair up).
@@ -57,6 +65,10 @@ static SUM: ExternalOp = ExternalOp {
 const HDR: usize = 512;
 /// Where each slot's flag (u64) is in the header.
 const FLAG_AT: [usize; 2] = [0, 128];
+/// Where round 0's message count (u64) is in a rank's own memory, after its block counter; the
+/// other rounds' follow.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const SEQ_AT: usize = 64;
 /// How long a GPU waits for the other's part: the other has queued it, so it only runs what
 /// it queued before (a sublayer at most).
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -239,11 +251,11 @@ impl PairSum {
             .map(move |off| (off, self.slot.min(bytes - off)))
     }
 
-    /// Rank `me`'s thread is at its `k`-th sum in `at` (`arrived` or `queued`): waits until every
-    /// other rank's thread is too.
+    /// Rank `me`'s thread is at its sum `to` in `at` (`arrived` or `queued`): waits until every
+    /// other rank's thread is at sum `k` or past it.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    fn meet(&self, at: &[AtomicU64], me: usize, k: u64) -> Result<(), String> {
-        at[me].store(k, Ordering::Release);
+    fn meet(&self, at: &[AtomicU64], me: usize, k: u64, to: u64) -> Result<(), String> {
+        at[me].store(to, Ordering::Release);
         let t0 = Instant::now();
         let mut spins = 0u32;
         while at.iter().any(|r| r.load(Ordering::Acquire) < k) {
@@ -355,9 +367,13 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
         if let Some(e) = s.error() {
             return Err(e);
         }
-        s.issued[me].fetch_add(1, Ordering::AcqRel);
+        // Recorded into a stage graph: nothing runs now, the launch meets ([`gate`]).
+        let recording = capturing(stream);
         let k = s.arrived[me].load(Ordering::Relaxed) + 1;
-        s.meet(&s.arrived, me, k)?;
+        if !recording {
+            s.issued[me].fetch_add(1, Ordering::AcqRel);
+            s.meet(&s.arrived, me, k, k)?;
+        }
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
         let err = s.err as *mut u32;
@@ -367,22 +383,25 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             let mut own = x.add(off);
             for round in 0..s.rounds {
                 let other = PairSum::partner(me, round);
-                let v = s.next(me, round);
-                let mut send = Kernel::empty(v, err, TIMEOUT);
-                send.seg_dst[0] = s.slot_of(other, round, v) as *mut u8;
+                // The value, and with it the slot, is the kernel's (`seq`).
+                let mut k = Kernel::empty(0, err, TIMEOUT);
+                k.done = s.done[me].1 as *mut u32;
+                k.seq = (s.done[me].1 + SEQ_AT + 8 * round) as *mut u64;
+                k.slot_bytes = s.slot as i64;
+                let mut send = k;
+                send.seg_dst[0] = s.slot_of(other, round, 0) as *mut u8;
                 send.seg_src[0] = own;
                 send.seg_bytes[0] = bytes as i64;
-                send.flag = s.flag(other, round, v).as_ptr();
-                send.done = s.done[me].1 as *mut u32;
+                send.flag = s.flag(other, round, 0).as_ptr();
                 // 16 bytes a thread, a few loads each.
                 queued = send.launch(blocks(bytes, 64), stream);
                 if queued.is_err() {
                     break 'sum;
                 }
-                let mut add = Kernel::empty(v, err, TIMEOUT);
+                let mut add = k;
                 add.mode = 2;
-                add.flag = s.flag(me, round, v).as_ptr();
-                add.from = s.slot_of(me, round, v) as *const u8;
+                add.flag = s.flag(me, round, 0).as_ptr();
+                add.from = s.slot_of(me, round, 0) as *const u8;
                 add.own = own as *const f32;
                 add.dst = out.add(off);
                 add.n = (bytes / 4) as i64;
@@ -394,9 +413,70 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             }
         }
         // Even after a failed launch: the other thread must not wait here for two minutes.
-        let met = s.meet(&s.queued, me, k);
+        let met = if recording {
+            Ok(())
+        } else {
+            s.meet(&s.queued, me, k, k)
+        };
         queued.map_err(|e| format!("pair_sum: {e}"))?;
         met
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe extern "C" {
+    fn cudaStreamIsCapturing(stream: *mut c_void, status: *mut i32) -> i32;
+}
+
+/// Whether `stream` records a CUDA graph now.
+#[cfg(feature = "cuda")]
+fn capturing(stream: *mut c_void) -> bool {
+    let mut status = 0;
+    // SAFETY: a live stream; the call writes its out-parameter.
+    let e = unsafe { cudaStreamIsCapturing(stream, &mut status) };
+    e == 0 && status != 0
+}
+
+/// Whether captures may hold the sum ([`crate::model::core::stage_ops`]).
+static CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--tp-stage-graphs`: lets stage graphs from now on hold the sums, met at once per capture.
+pub fn set_captured(on: bool) {
+    CAPTURED.store(on, Ordering::Relaxed);
+    if on {
+        crate::ggml::stage_graph::set_launch_gate(gate);
+    }
+}
+
+/// See [`set_captured`].
+pub(crate) fn captured() -> bool {
+    CAPTURED.load(Ordering::Relaxed)
+}
+
+/// Around the launch of a capture that holds the sums `nodes` (in order): with every thread at
+/// the first of them before it (`before`), and past the last of them after it, as [`all_reduce`]
+/// launched directly does around each one.
+fn gate(nodes: &[&ffi::ggml_tensor], before: bool) -> Result<(), String> {
+    let mut sums = nodes.iter().filter(|n| {
+        // SAFETY: live nodes of the graph about to launch.
+        unsafe { crate::ggml::op_of(**n) }.is_some_and(|op| op.name == SUM.name)
+    });
+    let Some(first) = sums.next() else {
+        return Ok(());
+    };
+    let n = 1 + sums.count() as u64;
+    // SAFETY: a node of `all_reduce`, its sum alive while its graph is.
+    let (s, me) = unsafe { node_of(first) };
+    if let Some(e) = s.error() {
+        return Err(e);
+    }
+    if before {
+        s.issued[me].fetch_add(n as u32, Ordering::AcqRel);
+        let k = s.arrived[me].load(Ordering::Relaxed);
+        s.meet(&s.arrived, me, k + 1, k + n)
+    } else {
+        let k = s.arrived[me].load(Ordering::Relaxed);
+        s.meet(&s.queued, me, k, k)
     }
 }
 

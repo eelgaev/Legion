@@ -1719,6 +1719,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// this flag only states the default. `--no-stage-graphs` turns them off (#817).
     #[arg(long, help_heading = HEADING, conflicts_with = "no_stage_graphs")]
     stage_graphs: bool,
+    /// With --tp and one rank per GPU (Muse Glimmer, dense Qwen3.5+, --tp-per-gpu): run each
+    /// GPU's steps as stage graphs too (see --stage-graphs), the all-reduces between the GPUs
+    /// inside them, so the GPUs go from layer to layer without the host. The same bits. Off by
+    /// default.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_stage_graphs")]
+    pub(in crate::cli) tp_stage_graphs: bool,
     /// Turn the stage graphs (see --stage-graphs, on by default) off: ggml's own CUDA graphs
     /// between the external ops, launched one by one, as before #849. The same bits, a few
     /// percent slower decode on Flash-Next; for comparisons and as a fallback.
@@ -2288,6 +2294,7 @@ impl SwitchArgs {
             },
             glm_mla_tc: self.glm_mla_tc.then_some(true),
             glm_expert_q8: self.glm_expert_q8.then_some(true),
+            tp_stage_graphs: self.tp_stage_graphs.then_some(true),
             stage_graphs: if self.no_stage_graphs {
                 Some(false)
             } else {

@@ -830,6 +830,20 @@ impl Run<'_> {
         }
     }
 
+    /// The external ops' nodes of `us`, in order.
+    ///
+    /// # Safety
+    /// As for [`Self::unit`].
+    unsafe fn external(&self, us: &[Unit]) -> Vec<&ffi::ggml_tensor> {
+        us.iter()
+            .filter_map(|u| match *u {
+                // SAFETY: the caller's; node indices in range.
+                Unit::External(i) => Some(unsafe { &*ffi::ggml_graph_node(self.g, i) }),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Units `us`' node range and its first and last nodes' names, for an error.
     ///
     /// # Safety
@@ -887,6 +901,12 @@ impl Run<'_> {
                     None => *refused = true,
                 }
             }
+            let gate = super::launch_gate().filter(|_| e.execs[k].is_some());
+            // SAFETY: the caller's; node indices in range.
+            let ops = gate.map(|f| (f, unsafe { self.external(&self.units[range.clone()]) }));
+            if let Some((f, ops)) = &ops {
+                f(ops, true).map_err(GgmlError::External)?;
+            }
             let launched = match &e.execs[k] {
                 // SAFETY: a capture of this device's kernels; its stream.
                 Some(x) => unsafe { x.launch(self.stream) }.map_err(|status| {
@@ -901,6 +921,14 @@ impl Run<'_> {
                 })?,
                 None => false,
             };
+            if let Some((f, ops)) = &ops {
+                f(ops, false).map_err(GgmlError::External)?;
+                if !launched {
+                    // The gate counted this capture's launches: they cannot run again directly.
+                    let e = "a capture was taken over between its gate and its launch";
+                    return Err(GgmlError::External(e.into()));
+                }
+            }
             if !launched {
                 // Not captured (refused), or taken over since the check above: the same units
                 // directly.

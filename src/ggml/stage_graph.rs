@@ -129,6 +129,23 @@ fn safe_op(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
 /// Called with the stream as each capture begins and before it ends ([`set_capture_edge`]).
 pub type CaptureEdge = fn(stream: *mut std::os::raw::c_void);
 
+/// Called around the launch of a capture with the external ops' nodes it holds: `true` before
+/// it, `false` after ([`set_launch_gate`]). An error fails the run.
+pub type LaunchGate = fn(nodes: &[&ffi::ggml_tensor], before: bool) -> Result<(), String>;
+
+static GATE: OnceLock<LaunchGate> = OnceLock::new();
+
+/// Sets what runs around each capture's launch (the first call wins): the ranks of tensor
+/// parallelism in one process meet there where a capture holds their sums (#1437).
+pub fn set_launch_gate(f: LaunchGate) {
+    let _ = GATE.set(f);
+}
+
+/// See [`set_launch_gate`].
+pub(crate) fn launch_gate() -> Option<LaunchGate> {
+    GATE.get().copied()
+}
+
 static EDGE: OnceLock<CaptureEdge> = OnceLock::new();
 
 /// Sets what runs on the stream as a capture begins and before it ends (the first call wins):

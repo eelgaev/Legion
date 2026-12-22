@@ -31,6 +31,13 @@ struct legion_pair_link {
     int64_t timeout_ns;
     int32_t mode;
     int32_t pad;
+    // Not null (the rank all-reduce, src/model/core/pair/sum.rs): the message's value is the
+    // count in this GPU's memory plus one, not `v`, so the same launch can be replayed from a
+    // CUDA graph. Message `v` uses the receiver's slot and flag `v % 2`: seg_dst[0], from and
+    // flag name those of an even `v`, slot_bytes and FLAG_STRIDE lead to an odd one's. The add
+    // moves the count on.
+    uint64_t * seq;
+    int64_t slot_bytes;
 };
 }
 
@@ -40,6 +47,7 @@ constexpr int MODE_SEND = 0;
 constexpr int MODE_RECV_COPY = 1;
 constexpr int MODE_RECV_ADD = 2;
 constexpr int THREADS = 256;
+constexpr int64_t FLAG_STRIDE = 128 / sizeof(uint64_t);
 
 __device__ __forceinline__ uint64_t now_ns() {
     uint64_t t;
@@ -81,7 +89,18 @@ __device__ void await_flag(const legion_pair_link & p) {
     __threadfence();
 }
 
-__global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_link p) {
+__global__ void __launch_bounds__(THREADS) pair_link_kernel(legion_pair_link p) {
+    if (p.seq != nullptr) {
+        // Moved on only by the last block of an add, after every block read it here.
+        p.v = *(volatile uint64_t *) p.seq + 1;
+        const int64_t odd = (int64_t) (p.v & 1);
+        p.flag += odd * FLAG_STRIDE;
+        if (p.mode == MODE_SEND) {
+            p.seg_dst[0] += odd * p.slot_bytes;
+        } else {
+            p.from += odd * p.slot_bytes;
+        }
+    }
     if (p.mode == MODE_SEND) {
         for (int s = 0; s < 3; s++) {
             if (p.seg_bytes[s] > 0) {
@@ -121,6 +140,15 @@ __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_li
     float * d          = (float *) p.dst;
     for (int64_t i = tid; i < p.n; i += stride) {
         d[i] = p.own[i] + __ldcv(part + i);
+    }
+    if (p.seq != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0 && atomicAdd(p.done, 1u) == gridDim.x - 1) {
+            *(volatile uint32_t *) p.done = 0;
+            *(volatile uint64_t *) p.seq  = p.v;
+            __threadfence();
+        }
     }
 }
 

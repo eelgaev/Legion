@@ -143,15 +143,15 @@ fn threads_meet_at_the_same_sum() {
     std::thread::scope(|s| {
         let h = s.spawn(|| {
             for k in 1..=50 {
-                sum.meet(&sum.arrived, 1, k).unwrap();
-                sum.meet(&sum.queued, 1, k).unwrap();
+                sum.meet(&sum.arrived, 1, k, k).unwrap();
+                sum.meet(&sum.queued, 1, k, k).unwrap();
             }
         });
         for k in 1..=50 {
-            sum.meet(&sum.arrived, 0, k).unwrap();
+            sum.meet(&sum.arrived, 0, k, k).unwrap();
             // Rank 1 reached sum k: never further than k + 1 while this one is at k.
             assert!(sum.queued[1].load(Ordering::Acquire) <= k);
-            sum.meet(&sum.queued, 0, k).unwrap();
+            sum.meet(&sum.queued, 0, k, k).unwrap();
         }
         h.join().unwrap();
     });

@@ -297,6 +297,7 @@ fn flags_set_their_switches() {
     assert_eq!(
         s,
         Switches {
+            tp_stage_graphs: None,
             gated_norm: Some(true),
             moe_combine: Some(true),
             stable_fusions: Some(true),

@@ -425,6 +425,9 @@ pub(super) struct Kernel {
     pub timeout_ns: i64,
     pub mode: i32,
     pub pad: i32,
+    /// [`super::sum`]: where this GPU counts its messages, in its memory (null: `v` is given).
+    pub seq: *mut u64,
+    pub slot_bytes: i64,
 }
 
 #[cfg(feature = "cuda")]
@@ -446,6 +449,8 @@ impl Kernel {
             timeout_ns: timeout.as_nanos() as i64,
             mode: 0,
             pad: 0,
+            seq: std::ptr::null_mut(),
+            slot_bytes: 0,
         }
     }
 

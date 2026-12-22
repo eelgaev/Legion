@@ -1176,7 +1176,10 @@ impl ModelArgs {
     /// meta backend runs ggml's graphs itself (they would run without CUDA graphs at all), and
     /// the spinning exchanges must not wait behind a capture.
     pub(super) fn stage_graphs(&self) -> bool {
-        self.switches.stage_graphs() && self.tp <= 1 && !self.glm_parallel_decode && !self.pair_tp
+        self.switches.stage_graphs()
+            && (self.tp <= 1 || self.switches.tp_stage_graphs)
+            && !self.glm_parallel_decode
+            && !self.pair_tp
     }
 
     /// The switches `legion serve` applies: the flags' ([`switches::SwitchArgs::switches`]),
@@ -2433,7 +2436,8 @@ pub fn bind_numa(args: &mut ServeArgs) -> anyhow::Result<Option<Placement>> {
     // until the exchange timed out. Loading every module at startup avoids that. Set before
     // anything initializes CUDA, while the process has one thread; an explicit setting wins.
     // `--pair-tp` spins the same way (a stage's GPU and its pair wait on each other).
-    let spins = e.model.glm_parallel_decode || e.model.pair_tp;
+    // So do the ranks of `--tp` whose stage graphs hold their all-reduces.
+    let spins = e.model.glm_parallel_decode || e.model.pair_tp || e.model.switches.tp_stage_graphs;
     if spins && std::env::var_os("CUDA_MODULE_LOADING").is_none() {
         // SAFETY: called from `main` before the runtime starts: no other thread reads the
         // environment.
