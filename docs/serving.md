@@ -681,8 +681,9 @@ The file is llama.cpp's control vector GGUF, with more than one direction a laye
   direction contiguous) for up to 16 directions. Layers without a tensor are left alone.
 - `controlvector.mode_hint`, optional: `add` (the default, llama.cpp's meaning) or `project`.
   `--control-vector-mode` overrides it.
-- `controlvector.model_hint` (the GGUF architecture, e.g. `nemochonk`) and
-  `controlvector.layer_count`, optional, checked when there.
+- `controlvector.model_hint`, optional: the GGUF architecture it is for, e.g. `nemochonk`.
+- `controlvector.layer_count`, optional: refused when it is more than the model's layers. A smaller
+  count is fine, since some tools count the exported directions there.
 
 | Mode | On each output `h` | |
 |---|---|---|
@@ -691,8 +692,8 @@ The file is llama.cpp's control vector GGUF, with more than one direction a laye
 
 `h` is what a sub-layer (the mixer, then the FFN) writes to the residual stream, before it is
 written; llama.cpp adds its vector once per block, to the stream itself, so the same `add` file may
-want another scale here. A file for another width, layer count or model is refused at load, as is one
-whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
+want another scale here. A file of another width, for another model, or with a direction past the
+model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
 - Only NemoChonk so far; other architectures, tensor parallelism and models split over machines refuse
   the flag.

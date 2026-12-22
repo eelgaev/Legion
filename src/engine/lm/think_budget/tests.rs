@@ -810,7 +810,8 @@ fn capabilities_follow_the_switch() {
                 "xhigh": {"supported": false},
                 "max": {"supported": false},
                 "off": {"supported": false}
-            }
+            },
+            "control_vector": {"supported": false}
         })
     );
 }

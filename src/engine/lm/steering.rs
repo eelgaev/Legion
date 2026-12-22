@@ -3,15 +3,14 @@
 //!
 //! Everything the engine keeps of a computed prefix (the radix tree's blocks, saved recurrent
 //! states, warm sequences, the conversation tier's files) is found by the prefix's tokens, so a
-//! steered sequence is known by a key whose first tokens are stand-ins hashed from the vector
-//! (its mode, layers and values) and the factor. A sequence that is not steered keeps its plain
+//! steered sequence is known by a key whose first tokens are mixed with a hash of the vector (its
+//! mode, layers and values) and the factor: one to one for a setting, so prompts stay as different
+//! as they were, and apart from every other setting's. A sequence that is not steered keeps its plain
 //! tokens and shares caches with a server that has no vector.
 
 use super::conv_tier::Sha256;
 use crate::model::core::cvec::ControlVector;
 
-#[cfg(test)]
-mod engine_tests;
 #[cfg(test)]
 mod tests;
 
@@ -45,10 +44,8 @@ impl Vector {
         h.update(&self.digest);
         h.update(&coef.to_bits().to_le_bytes());
         let d = h.finish();
-        let salt = std::array::from_fn(|i| {
-            // Above any vocabulary, as an image's stand-ins (`vision::image_key`).
-            0x8000_0000 | u32::from_le_bytes(std::array::from_fn(|j| d[4 * i + j]))
-        });
+        let salt =
+            std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|j| d[4 * i + j])));
         Steering { coef, salt }
     }
 }
@@ -118,16 +115,17 @@ impl super::Worker {
 pub(super) struct Steering {
     /// What its tokens are steered with ([`crate::model::core::Executor::set_steer`]); 0: nothing.
     pub(super) coef: f32,
-    salt: [u32; 4],
+    salt: [u32; 8],
 }
 
 impl Steering {
-    /// Puts the setting's stand-ins over the first tokens of `key` (tokens from position 0);
-    /// nothing when not steered.
-    pub(super) fn salt(&self, key: &mut [u32]) {
+    /// Mixes the setting into the first tokens of `key` (plain tokens from position 0); nothing
+    /// when not steered. Each token maps to one above any vocabulary (as an image's stand-ins,
+    /// `vision::image_key`), different tokens to different ones.
+    fn salt(&self, key: &mut [u32]) {
         if self.coef != 0.0 {
             for (k, s) in key.iter_mut().zip(self.salt) {
-                *k = s;
+                *k = 0x8000_0000 | (*k ^ s);
             }
         }
     }

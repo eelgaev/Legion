@@ -176,6 +176,9 @@ impl ControlVector {
         }
         let n_embd = hp.n_embd as usize;
         let mut layers = BTreeMap::new();
+        if g.tensors().iter().any(|t| t.file_index > 0) {
+            return Err("split over several GGUF files; a control vector is one file".into());
+        }
         let file = std::fs::File::open(g.path()).map_err(|e| e.to_string())?;
         for t in g.tensors() {
             let il = t

@@ -114,6 +114,30 @@ fn reads_files_and_refuses_what_does_not_fit() {
 }
 
 #[test]
+fn refuses_split_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let hp = Hparams::from_gguf(&tiny_gguf(&dir)).unwrap();
+    let path = |no: u16| dir.path().join(format!("v-{:05}-of-00002.gguf", no + 1));
+    for no in 0..2u16 {
+        let mut w = GgufWriter::new();
+        w.set("general.architecture", &Value::String(ARCH.into()))
+            .unwrap();
+        w.set("split.no", &Value::U16(no)).unwrap();
+        w.set("split.count", &Value::U16(2)).unwrap();
+        w.set("split.tensors.count", &Value::I32(2)).unwrap();
+        let bytes: Vec<u8> = unit(no.into())
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        w.add_tensor(&format!("direction.{no}"), types::F32, &[E as i64], &bytes)
+            .unwrap();
+        w.write(path(no)).unwrap();
+    }
+    let e = ControlVector::open(&options(path(0)), &hp, "nemochonk").unwrap_err();
+    assert!(e.contains("split over several"), "{e}");
+}
+
+#[test]
 fn other_architectures_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.gguf");

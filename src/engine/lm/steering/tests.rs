@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+mod engine;
+
 fn vector(seed: u8, scale: f32, default_on: bool) -> Vector {
     Vector {
         digest: [seed; 32],
@@ -47,11 +49,10 @@ fn keys_differ_by_vector_and_factor_and_off_is_plain() {
     .map(Option::unwrap)
     .to_vec();
     for (i, k) in keys.iter().enumerate() {
-        assert!(k[..4].iter().all(|&t| t >= 0x8000_0000), "{k:?}");
-        assert_eq!(k[4..], prompt[4..]);
-        assert_ne!(k[0], prompt[0]);
+        assert!(k[..8].iter().all(|&t| t >= 0x8000_0000), "{k:?}");
+        assert_eq!(k[8..], prompt[8..]);
         for other in &keys[..i] {
-            assert!((0..4).all(|j| k[j] != other[j]));
+            assert!((0..8).all(|j| k[j] != other[j]));
         }
     }
     // The conversation tier's addresses follow the key: none is shared, from the first block on.
@@ -67,8 +68,27 @@ fn keys_differ_by_vector_and_factor_and_off_is_plain() {
     // Images' stand-ins after the first tokens stay; the prompt with its reply is keyed alike.
     let s = resolve(Some(&vector(1, 1.0, true)), None).unwrap();
     let images = vec![7; 10];
-    assert_eq!(s.key(&prompt, Some(images)).unwrap()[4..], [7; 6]);
+    assert_eq!(s.key(&prompt, Some(images)).unwrap()[8..], [7; 2]);
     assert_eq!(s.keyed(&prompt), keys[0]);
     assert_eq!(s.keyed(&prompt[..2]), keys[0][..2]);
     assert_eq!(Steering::default().keyed(&prompt), prompt);
+}
+
+/// Prompts that differ in one of their first tokens only keep different keys, and different
+/// chains on disk, under one setting.
+#[test]
+fn keys_keep_the_prompts_apart() {
+    let s = resolve(Some(&vector(1, 1.0, true)), None).unwrap();
+    let prompt: Vec<u32> = (100..110).collect();
+    let key = s.keyed(&prompt);
+    for i in 0..prompt.len() {
+        for t in [0, 1, 99, 248_319] {
+            let mut other = prompt.clone();
+            other[i] = t;
+            let other = s.keyed(&other);
+            assert_ne!(other[i], key[i], "token {i}");
+            let chains = |k: &[u32]| crate::engine::lm::conv_tier::block_chains_salted(&[], k, 10);
+            assert_ne!(chains(&key), chains(&other));
+        }
+    }
 }

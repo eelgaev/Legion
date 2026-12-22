@@ -151,6 +151,22 @@ async fn settings_never_share_a_cached_prefix() {
     assert_eq!(text, plain);
 }
 
+/// Under one setting, a prompt that differs from a cached one in its first token only starts from
+/// nothing, and answers as a server that never saw the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steered_prompt_never_resumes_from_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let load = || LmEngine::load(config(&model, Some(vector(dir.path(), 1)))).unwrap();
+    let (a, b) = (format!("A{}", prompt()), format!("B{}", prompt()));
+    let (cold, _) = ask(&load(), &b, json!(true)).await;
+    let e = load();
+    ask(&e, &a, json!(true)).await;
+    assert_eq!(ask(&e, &b, json!(true)).await, (cold, 0));
+    assert!(ask(&e, &a, json!(true)).await.1 > 0);
+}
+
 /// Restarted servers over one conversation tier directory: a chain written under one vector is
 /// revived under it, never under another vector or with none. (The tier copies blocks from GPU
 /// memory only.)
@@ -162,7 +178,7 @@ async fn the_disk_tier_keeps_settings_apart() {
     let model = dir.path().join("m.gguf");
     tiny::write(&model, 5, 4096).unwrap();
     let tier = dir.path().join("tier");
-    let run = async |v: Option<usize>, on: Json| {
+    let run_on = async |v: Option<usize>, on: Json, p: String| {
         let mut cfg = config(&model, v.map(|s| vector(dir.path(), s)));
         // Steps of a block, so that the prompt has states to revive from.
         cfg.max_batch_tokens = 64;
@@ -181,16 +197,21 @@ async fn the_disk_tier_keeps_settings_apart() {
             state_cache_mib: 0,
         });
         let e = LmEngine::load(cfg).unwrap();
-        let out = ask(&e, &prompt(), on).await;
+        let out = ask(&e, &p, on).await;
         drop(e); // the writer finishes
         out
     };
+    let run = async |v, on| run_on(v, on, prompt()).await;
     let (on, cached) = run(Some(1), json!(true)).await;
     assert_eq!(cached, 0);
     let (plain, cached) = run(None, Json::Null).await;
     assert_eq!(cached, 0);
     assert_ne!(on, plain);
     let (_, cached) = run(Some(2), json!(true)).await;
+    assert_eq!(cached, 0);
+    // Another first letter under the same vector.
+    let other = prompt().replacen('T', "S", 1);
+    let (_, cached) = run_on(Some(1), json!(true), other).await;
     assert_eq!(cached, 0);
     let (text, cached) = run(Some(1), json!(true)).await;
     assert_eq!(text, on);

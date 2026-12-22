@@ -5,7 +5,9 @@ use serde_json::json;
 
 fn kwarg(ask: serde_json::Value) -> Option<serde_json::Value> {
     let ask: Option<crate::api::ControlVector> = serde_json::from_value(ask).unwrap();
-    steering_kwargs(ask, Default::default()).remove(CONTROL_VECTOR_KWARG)
+    steering_kwargs(ask, Default::default())
+        .unwrap()
+        .remove(CONTROL_VECTOR_KWARG)
 }
 
 #[test]
@@ -41,4 +43,23 @@ fn every_front_end_has_the_field() {
     assert_eq!(c.control_vector, want);
     let c: openai::ResponsesRequest = serde_json::from_value(body(json!({"input": "x"}))).unwrap();
     assert_eq!(c.control_vector, want);
+}
+
+#[test]
+fn refuses_factors_a_float_cannot_hold() {
+    for x in ["1e39", "-1e39"] {
+        let ask: crate::api::ControlVector = serde_json::from_str(x).unwrap();
+        assert!(
+            steering_kwargs(Some(ask), Default::default()).is_err(),
+            "{x}"
+        );
+    }
+}
+
+#[test]
+fn a_template_variable_does_not_steer() {
+    let vars = json!({CONTROL_VECTOR_KWARG: true, "x": 1});
+    let vars = vars.as_object().unwrap().clone();
+    let got = steering_kwargs(None, vars).unwrap();
+    assert_eq!(serde_json::Value::Object(got), json!({"x": 1}));
 }

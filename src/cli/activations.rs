@@ -84,7 +84,11 @@ pub fn run(args: ActivationsArgs) -> anyhow::Result<()> {
     let (n_layer, n_embd) = (model.hp.n_layer, model.hp.n_embd as usize);
     let kept = |p: &[u32]| p.len().min(args.last);
     let rows: usize = prompts.iter().map(|p| kept(p)).sum();
-    let out = Output::create(&args.out, rows, n_layer, n_embd)?;
+    // Written beside, in place once it is whole.
+    let mut partial = args.out.clone().into_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let out = Output::create(&partial, rows, n_layer, n_embd)?;
     let longest = prompts.iter().map(Vec::len).max().unwrap_or(1);
     let mut state = model.new_state(gpu.buffer_type(), longest)?;
     state.set_steer(steer);
@@ -114,6 +118,8 @@ pub fn run(args: ActivationsArgs) -> anyhow::Result<()> {
             );
         }
     }
+    drop(out);
+    std::fs::rename(&partial, &args.out).with_context(|| args.out.display().to_string())?;
     println!(
         "{}: {rows} rows x {n_layer} layers x {n_embd}",
         args.out.display()
@@ -161,8 +167,12 @@ fn read_prompts(args: &ActivationsArgs, gguf: &GgufFile) -> anyhow::Result<Vec<V
             if let Some(Value::String(s)) = v.get("suffix") {
                 text.push_str(s);
             }
-            // A template that writes the BOS token itself gets no second one.
-            let has_bos = tok.add_bos() && !bos.is_empty() && text.starts_with(&bos);
+            // As the server: a template that writes the BOS token itself gets no second one, plain
+            // text always gets it.
+            let has_bos = v.get("messages").is_some()
+                && tok.add_bos()
+                && !bos.is_empty()
+                && text.starts_with(&bos);
             tok.encode_with(&text, !has_bos, true)
         };
         let ids: Vec<u32> = ids;
