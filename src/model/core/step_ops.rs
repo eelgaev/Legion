@@ -4,7 +4,9 @@
 use crate::ggml::{Context, ExternalOp, ffi, op_of};
 
 use super::state::SeqState;
-use super::{GRAPH_SIZE, Group, Logits, Model, ModelError, SeqInput, StepOpts, batch_shape};
+use super::{
+    GRAPH_SIZE, Group, Logits, Model, ModelError, SeqInput, StepOpts, Traced, batch_shape,
+};
 
 impl Model {
     /// Builds the graph of `tokens` at `state`'s next positions (as [`Model::forward`] would
@@ -38,7 +40,7 @@ impl Model {
             &state.rec,
             StepOpts::default(),
             &shape,
-            false,
+            Traced::Nothing,
         )?;
         for i in 0..graph.nodes() {
             // SAFETY: a node of the graph just built; `op_of` reads its params.

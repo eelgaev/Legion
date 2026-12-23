@@ -477,16 +477,48 @@ fn the_request_number_reaches_the_engine_thread_local() {
 fn ram_joins_the_ledger_onto_each_numa_node() {
     let gib = 1u64 << 30;
     let ledger = vec![
-        HostLedger { node: Some(8), parts: RamParts { experts: 30 * gib, ..Default::default() } },
-        HostLedger { node: Some(0), parts: RamParts { experts: 36 * gib, kv: 21 * gib, ..Default::default() } },
-        HostLedger { node: None, parts: RamParts { weights: 4 * gib, ..Default::default() } },
+        HostLedger {
+            node: Some(8),
+            parts: RamParts {
+                experts: 30 * gib,
+                ..Default::default()
+            },
+        },
+        HostLedger {
+            node: Some(0),
+            parts: RamParts {
+                experts: 36 * gib,
+                kv: 21 * gib,
+                ..Default::default()
+            },
+        },
+        HostLedger {
+            node: None,
+            parts: RamParts {
+                weights: 4 * gib,
+                ..Default::default()
+            },
+        },
     ];
     let nodes = vec![
-        crate::hw::host_mem::NodeMem { node: Some(0), total: 266 * gib, free: 61 * gib, cache: 27 * gib },
-        crate::hw::host_mem::NodeMem { node: Some(8), total: 266 * gib, free: 58 * gib, cache: 29 * gib },
+        crate::hw::host_mem::NodeMem {
+            node: Some(0),
+            total: 266 * gib,
+            free: 61 * gib,
+            cache: 27 * gib,
+        },
+        crate::hw::host_mem::NodeMem {
+            node: Some(8),
+            total: 266 * gib,
+            free: 58 * gib,
+            cache: 29 * gib,
+        },
     ];
     let rows = ram_snap(&ledger, &nodes);
-    assert_eq!(rows.iter().map(|r| r.node).collect::<Vec<_>>(), vec![Some(0), Some(8), None]);
+    assert_eq!(
+        rows.iter().map(|r| r.node).collect::<Vec<_>>(),
+        vec![Some(0), Some(8), None]
+    );
     assert_eq!(rows[0].legion.experts, 36 * gib);
     assert_eq!(rows[0].legion.kv, 21 * gib);
     assert_eq!(rows[1].legion.experts, 30 * gib);
@@ -500,8 +532,19 @@ fn ram_joins_the_ledger_onto_each_numa_node() {
 #[test]
 fn ram_folds_the_ledger_into_a_single_node_host() {
     let gib = 1u64 << 30;
-    let ledger = vec![HostLedger { node: None, parts: RamParts { experts: 66 * gib, ..Default::default() } }];
-    let nodes = vec![crate::hw::host_mem::NodeMem { node: None, total: 533 * gib, free: 120 * gib, cache: 0 }];
+    let ledger = vec![HostLedger {
+        node: None,
+        parts: RamParts {
+            experts: 66 * gib,
+            ..Default::default()
+        },
+    }];
+    let nodes = vec![crate::hw::host_mem::NodeMem {
+        node: None,
+        total: 533 * gib,
+        free: 120 * gib,
+        cache: 0,
+    }];
     let rows = ram_snap(&ledger, &nodes);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].node, None);
@@ -513,13 +556,34 @@ fn ram_folds_the_ledger_into_a_single_node_host() {
 fn ram_without_a_host_reader_falls_back_to_the_ledger() {
     let gib = 1u64 << 30;
     let ledger = vec![
-        HostLedger { node: Some(0), parts: RamParts { kv: 21 * gib, ..Default::default() } },
+        HostLedger {
+            node: Some(0),
+            parts: RamParts {
+                kv: 21 * gib,
+                ..Default::default()
+            },
+        },
         // A second use of the same node joins its row rather than splitting it in two.
-        HostLedger { node: Some(0), parts: RamParts { weights: 4 * gib, ..Default::default() } },
-        HostLedger { node: Some(8), parts: RamParts { experts: 30 * gib, ..Default::default() } },
+        HostLedger {
+            node: Some(0),
+            parts: RamParts {
+                weights: 4 * gib,
+                ..Default::default()
+            },
+        },
+        HostLedger {
+            node: Some(8),
+            parts: RamParts {
+                experts: 30 * gib,
+                ..Default::default()
+            },
+        },
     ];
     let rows = ram_snap(&ledger, &[]);
-    assert_eq!(rows.iter().map(|r| r.node).collect::<Vec<_>>(), vec![Some(0), Some(8)]);
+    assert_eq!(
+        rows.iter().map(|r| r.node).collect::<Vec<_>>(),
+        vec![Some(0), Some(8)]
+    );
     assert_eq!(rows[0].node, Some(0));
     // Without sysfs the row's totals are Legion's own share: the bar reads as all one part.
     assert_eq!(rows[0].total, 25 * gib);

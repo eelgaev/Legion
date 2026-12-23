@@ -1,0 +1,36 @@
+name: frontend
+# The web UI (web/: plain JavaScript, no npm, no build step) and its node:test suites
+# (tests/web_*.test.mjs). Runs only when those files change; the Rust builds in ci.yml skip
+# pull requests that touch nothing else. Not a required check.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'tests/web_*.test.mjs'
+      - '.github/workflows/frontend.yml'
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'tests/web_*.test.mjs'
+      - '.github/workflows/frontend.yml'
+  workflow_dispatch:
+concurrency:
+  group: frontend-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  frontend:
+    name: frontend (JavaScript) ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: build (node --check every web/js module; no bundler by design)
+        run: for f in web/js/*.js; do node --check "$f" || exit 1; done
+      - name: test (node --test tests/web_*.test.mjs)
+        run: node --test tests/web_*.test.mjs

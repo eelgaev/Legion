@@ -404,7 +404,8 @@ impl Metrics {
         self.waiting.set(stats.waiting.into());
         // `0` here means "drained" only because an idle queue also measures 0; the panel
         // gates its display on the waiting count, which the engine reports beside this.
-        self.waiting_oldest.set(stats.waiting_oldest_ms.unwrap_or(0.0) as i64);
+        self.waiting_oldest
+            .set(stats.waiting_oldest_ms.unwrap_or(0.0) as i64);
         // Only the classes waiting now: a drained class drops out instead of reading 0 forever.
         self.waiting_by_priority.clear();
         for (priority, n) in stats.waiting_classes.iter() {

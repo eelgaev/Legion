@@ -679,12 +679,19 @@ __device__ __forceinline__ void decode_blocks(int len, int window, int * b_first
     *b_end   = (len + BLK - 1) / BLK;
 }
 
-template <int D, int G, bool C = false>
+// HS > 1: the G query heads of a kv head split over HS CTAs of G / HS heads each (blockIdx.x =
+// kv head * HS + part), for launches with few kv heads and sequences (NemoChonk's one kv head of
+// 16 query heads at 1 user: one CTA per key block left most SMs idle). Each head's sums are the
+// same either way, so are the bits.
+template <int D, int G, bool C = false, int HS = 1>
 __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
+    static_assert(G % HS == 0, "the heads split evenly");
+    constexpr int GH = G / HS;          // query heads per CTA
     constexpr int NW = 4;               // warps
     constexpr int E  = D / 32;          // K elements per lane
     constexpr int VE = D / (32 * NW);   // V elements (output dims) per thread
-    const int kvh = blockIdx.x, seq = blockIdx.y, split = blockIdx.z;
+    const int kvh = blockIdx.x / HS, seq = blockIdx.y, split = blockIdx.z;
+    const int h0 = kvh * G + (blockIdx.x % HS) * GH;  // this CTA's first query head
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
 
     const int len   = p.n_past[seq] + 1;
@@ -698,25 +705,25 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
     }
     const int b0 = bf + split * nblk / ns, b1 = bf + (split + 1) * nblk / ns;
 
-    __shared__ float s[G][BLK];
-    __shared__ float alpha[G], stat_m[G], stat_l[G];
+    __shared__ float s[GH][BLK];
+    __shared__ float alpha[GH], stat_m[GH], stat_l[GH];
 
-    float qr[G][E];
+    float qr[GH][E];
 #pragma unroll
-    for (int g = 0; g < G; g++) {
-        const float * qh = (const float *) ((const char *) p.q + seq * p.q_nb3 + (kvh * G + g) * p.q_nb1);
+    for (int g = 0; g < GH; g++) {
+        const float * qh = (const float *) ((const char *) p.q + seq * p.q_nb3 + (h0 + g) * p.q_nb1);
 #pragma unroll
         for (int e = 0; e < E; e++) {
             qr[g][e] = qh[lane * E + e] * p.scale;
         }
     }
-    if (threadIdx.x < G) {
+    if (threadIdx.x < GH) {
         stat_m[threadIdx.x] = -INFINITY;
         stat_l[threadIdx.x] = 0.0f;
     }
-    float acc[G][VE];
+    float acc[GH][VE];
 #pragma unroll
-    for (int g = 0; g < G; g++) {
+    for (int g = 0; g < GH; g++) {
 #pragma unroll
         for (int e = 0; e < VE; e++) {
             acc[g][e] = 0.0f;
@@ -733,9 +740,9 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
 
         // Scores: warp w takes positions w, w + NW, ...
         for (int j = warp; j < BLK; j += NW) {
-            float dot[G];
+            float dot[GH];
 #pragma unroll
-            for (int g = 0; g < G; g++) {
+            for (int g = 0; g < GH; g++) {
                 dot[g] = 0.0f;
             }
             if (j < npos && j >= skip) {
@@ -744,18 +751,18 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
 #pragma unroll
                 for (int e = 0; e < E; e++) {
 #pragma unroll
-                    for (int g = 0; g < G; g++) {
+                    for (int g = 0; g < GH; g++) {
                         dot[g] += qr[g][e] * kf[e];
                     }
                 }
             }
 #pragma unroll
-            for (int g = 0; g < G; g++) {
+            for (int g = 0; g < GH; g++) {
                 dot[g] = warp_sum(dot[g]);
             }
             if (lane == 0) {
 #pragma unroll
-                for (int g = 0; g < G; g++) {
+                for (int g = 0; g < GH; g++) {
                     s[g][j] = j < npos && j >= skip ? dot[g] : -INFINITY;
                 }
             }
@@ -763,7 +770,7 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
         __syncthreads();
 
         // Online softmax: new max, rescale factor, running sum; scores become weights.
-        for (int g = warp; g < G; g += NW) {
+        for (int g = warp; g < GH; g += NW) {
             const float a = s[g][lane], c = s[g][lane + 32];
             const float m_old = stat_m[g];
             const float m_new = fmaxf(m_old, warp_max(fmaxf(a, c)));
@@ -780,9 +787,9 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
         }
         __syncthreads();
 
-        float al[G];
+        float al[GH];
 #pragma unroll
-        for (int g = 0; g < G; g++) {
+        for (int g = 0; g < GH; g++) {
             al[g] = alpha[g];
 #pragma unroll
             for (int e = 0; e < VE; e++) {
@@ -791,11 +798,13 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
         }
         const char * vb = (const char *) p.v + cell0 * p.v_cell;
         const int ve0 = head_at<D, C>(p, kvh) + threadIdx.x * VE;
+        // Unrolled so that several rows' loads are in flight at once; the sums keep their order.
+#pragma unroll 8
         for (int j = skip; j < npos; j++) {
             float vf[VE];
             load_row<VE>(vb + j * p.v_cell, p.v_type, ve0, vf);
 #pragma unroll
-            for (int g = 0; g < G; g++) {
+            for (int g = 0; g < GH; g++) {
                 const float w = s[g][j];
 #pragma unroll
                 for (int e = 0; e < VE; e++) {
@@ -807,8 +816,8 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
     }
 
 #pragma unroll
-    for (int g = 0; g < G; g++) {
-        const int h = kvh * G + g;
+    for (int g = 0; g < GH; g++) {
+        const int h = h0 + g;
         if (ns == 1) {
             const float inv = 1.0f / stat_l[g];
             float * o = p.dst + ((int64_t) seq * p.n_head + h) * D + threadIdx.x * VE;
@@ -829,6 +838,10 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
         }
     }
 }
+
+// The most kv heads times sequences a one-token launch splits the query heads of
+// (paged_decode's HS): up to 4 users of NemoChonk's one kv head.
+constexpr int DECODE_HEAD_SPLIT_MAX = 4;
 
 // Merges the decode splits of (head, sequence); one thread per output dim.
 template <int D>
@@ -1343,7 +1356,16 @@ int launch_staged(const legion_paged_attn & p, cudaStream_t st) {
 template <int D, int G, bool C = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
     if (p.n_tok == 1) {
-        paged_decode<D, G, C><<<dim3(p.n_head_kv, p.n_seqs, p.max_split), 128, 0, st>>>(p);
+        // Few CTAs (one kv head of 16+ query heads, a few sequences): 4 CTAs per kv head.
+        if constexpr (G >= 16 && G % 4 == 0) {
+            if (p.n_head_kv * p.n_seqs <= DECODE_HEAD_SPLIT_MAX) {
+                paged_decode<D, G, C, 4><<<dim3(p.n_head_kv * 4, p.n_seqs, p.max_split), 128, 0, st>>>(p);
+            } else {
+                paged_decode<D, G, C><<<dim3(p.n_head_kv, p.n_seqs, p.max_split), 128, 0, st>>>(p);
+            }
+        } else {
+            paged_decode<D, G, C><<<dim3(p.n_head_kv, p.n_seqs, p.max_split), 128, 0, st>>>(p);
+        }
         if (p.max_split > 1) {
             paged_combine<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);
         }

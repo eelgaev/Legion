@@ -57,6 +57,7 @@ mod slo;
 mod slot_backing;
 mod spec;
 mod ssd_tier;
+mod steering;
 mod stream;
 mod take_in_later;
 mod think_budget;
@@ -1925,6 +1926,8 @@ pub struct LmConfig {
     /// `--auto-recover-memory` (#1397): after this long idle, the steps' compute buffers go
     /// back to the GPU ([`auto_recover`]). `None` (the default): kept, as before.
     pub auto_recover_memory: Option<std::time::Duration>,
+    /// `--control-vector` ([`crate::model::core::cvec`]); `None`: no vector.
+    pub control_vector: Option<crate::model::core::cvec::Options>,
     /// Where the KV cache lives ([`KvMemory`]).
     pub kv_memory: KvMemory,
     /// KV cache tokens past what fits in device memory, in a host tier (#352): pinned memory on
@@ -2560,6 +2563,7 @@ impl LmConfig {
             compute_headroom_auto: false,
             keep_vram_free: 0,
             auto_recover_memory: None,
+            control_vector: None,
             kv_memory: KvMemory::Device,
             kv_host_tokens: None,
             kv_stage_tokens: 16384,
@@ -2730,6 +2734,8 @@ pub struct LmEngine {
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
+    /// The loaded control vector, as requests see it ([`steering`]).
+    control_vector: Option<steering::Vector>,
     /// The conversation cold tier's handle, shared with the worker: `/health`'s counters.
     conv_tier: Option<conv_tier::ConvTier>,
     /// An automatic KV host tier's place in the process's plan (#1163): dropped after the
@@ -2760,8 +2766,12 @@ struct Job {
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
-    /// The prompt's images ([`vision`]), and its prefix-cache key with them.
-    media: Option<(Arc<Media>, Vec<u32>)>,
+    /// The prompt's images ([`vision`]).
+    media: Option<Arc<Media>>,
+    /// What the prefix cache knows the prompt by, when not its tokens ([`Seq::cache_key`]).
+    key: Option<Vec<u32>>,
+    /// Its control-vector setting.
+    steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
     stop: Vec<String>,
@@ -2810,9 +2820,11 @@ const GATELESS_LENT_STEP: usize = 4096;
 
 /// [`GATELESS_LENT_STEP`] for each rank of a GPU pair (`--tp 2`, #1439), whose experts, and so
 /// their buffers, are half as wide. On a V100 ggml's `mul_mat_id` launches a few kernels per
-/// routed expert in such a step, a cost of the step and not of its tokens (34 of 42 ms a call at
-/// 4,096 tokens), which every rank pays for every layer: bigger steps pay it less often.
-const PAIR_LENT_STEP: usize = 16384;
+/// routed expert in such a step, a cost every rank pays for every layer whatever its rows:
+/// bigger steps pay it less often. On two V100s a 34K prompt read at 1,213 tok/s in steps of
+/// 4,096 tokens, 1,336 at 8,192 and 1,360 at 16,384, whose buffers (4.7 GiB) left part of the
+/// KV pool's tail no VRAM.
+const PAIR_LENT_STEP: usize = 8192;
 
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
 /// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
@@ -5641,6 +5653,16 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
+        // A sequence's steering is not sent to other ranks or nodes.
+        if cfg.control_vector.is_some()
+            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
+        {
+            return Err(LoadError::Device(
+                "--control-vector does not run with tensor parallelism or a model split over \
+                 machines yet"
+                    .into(),
+            ));
+        }
         // BF16 delta-rule states (#1375) are measured on one GPU's pool; tensor parallel ranks
         // (one machine's GPUs or several machines') keep F32.
         if cfg.switches.gdn_state_bf16 == Some(true)
@@ -6519,6 +6541,36 @@ impl LmEngine {
         if device.is_some() {
             register_host_experts(&mut model, &layout)?;
         }
+        // `--control-vector`: next to the layers it applies to, before the caches are sized.
+        let control_vector = match &cfg.control_vector {
+            Some(o) => {
+                let v = crate::model::core::cvec::ControlVector::open(
+                    o,
+                    &model.hp,
+                    model.hp.arch.name(),
+                )
+                .map_err(LoadError::Device)?;
+                model.set_control_vector(Some(&v))?;
+                let info = steering::describe(&o.path, &v);
+                tracing::info!(
+                    file = %info.file,
+                    mode = %info.mode,
+                    scale = info.scale,
+                    default = %info.default,
+                    layers = ?v.layers().collect::<Vec<_>>(),
+                    rank = v.rank(),
+                    "control vector loaded: {}",
+                    if v.default_on {
+                        "every reply is steered unless its request says \"control_vector\": false"
+                    } else {
+                        "only requests with \"control_vector\": true (or a factor) are steered"
+                    }
+                );
+                model_meta.control_vector = Some(info);
+                Some(steering::Vector::new(&v))
+            }
+            None => None,
+        };
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
         model.prepare_router_bf16(&mut backends);
         // What the load read out of the way of the KV cache and the step buffers.
@@ -8996,6 +9048,7 @@ impl LmEngine {
             worker: Some(worker),
             load_report,
             split_probe,
+            control_vector,
             conv_tier: conv_handle,
             _tier_plan: tier_plan,
             warming,
@@ -9083,6 +9136,7 @@ impl LmEngine {
                 // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                kwargs.remove(super::CONTROL_VECTOR_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
                 think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
                     .map_err(EngineError::InvalidRequest)?;
@@ -9156,6 +9210,11 @@ impl LmEngine {
             req.thinking = Some(false);
         }
         let budget = self.thinking_budget(&req)?;
+        let steering = steering::resolve(
+            self.control_vector.as_ref(),
+            req.template_kwargs.get(super::CONTROL_VECTOR_KWARG),
+        )
+        .map_err(EngineError::InvalidRequest)?;
         let (prompt, start, images) = self.prompt(&req)?;
         if prompt.is_empty() {
             return Err(EngineError::InvalidRequest("the prompt is empty".into()));
@@ -9177,10 +9236,14 @@ impl LmEngine {
             self.kv_blocks,
         )?;
         // The images through the vision tower, once the request is known to fit.
-        let media = match &self.vision {
-            Some(v) if !images.is_empty() => Some(v.encode(&prompt, images, || self.idle())?),
-            _ => None,
+        let (media, key) = match &self.vision {
+            Some(v) if !images.is_empty() => {
+                let (media, key) = v.encode(&prompt, images, || self.idle())?;
+                (Some(media), Some(key))
+            }
+            _ => (None, None),
         };
+        let key = steering.key(&prompt, key);
         let wave_key = self
             .deterministic_waves
             .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
@@ -9202,6 +9265,8 @@ impl LmEngine {
             tool_grammar,
             prompt,
             media,
+            key,
+            steering,
             sampling: req.sampling,
             max_tokens: req.max_tokens,
             stop: req.stop,
@@ -9244,6 +9309,8 @@ impl LmEngine {
                 tool_grammar: p.tool_grammar,
                 prompt: p.prompt,
                 media: p.media,
+                key: p.key,
+                steering: p.steering,
                 sampling: p.sampling,
                 max_tokens: p.max_tokens,
                 stop: p.stop,
@@ -9273,7 +9340,9 @@ pub struct Prepared {
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
-    media: Option<(Arc<Media>, Vec<u32>)>,
+    media: Option<Arc<Media>>,
+    key: Option<Vec<u32>>,
+    steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
     stop: Vec<String>,
@@ -9625,8 +9694,12 @@ type WarmMatch = (usize, usize, Option<(usize, usize)>);
 struct Seq<'t> {
     active: Active<'t>,
     prompt: Vec<u32>,
-    /// Its images ([`Media`]) and its prefix-cache key ([`Seq::cache_key`]), if it has any.
-    media: Option<(Arc<Media>, Vec<u32>)>,
+    /// Its images ([`Media`]), if it has any.
+    media: Option<Arc<Media>>,
+    /// Its prefix-cache key ([`Seq::cache_key`]), when not its prompt's tokens.
+    key: Option<Vec<u32>>,
+    /// Its control-vector setting ([`steering`]).
+    steering: steering::Steering,
     /// Tokens whose K/V and recurrent state are in the cache.
     n_past: usize,
     table: BlockTable,
@@ -9692,7 +9765,7 @@ struct Seq<'t> {
 impl Seq<'_> {
     /// Its images, for the model's steps.
     fn media(&self) -> Option<&Media> {
-        self.media.as_ref().map(|(m, _)| &**m)
+        self.media.as_deref()
     }
 
     /// What its prompt chunk of `len` tokens ending at `end` returns ([`prompt_lp::chunk_logits`]).
@@ -9708,9 +9781,9 @@ impl Seq<'_> {
     }
 
     /// What the prefix cache knows its prompt by: the prompt, each image's tokens told apart by
-    /// the image ([`vision`]).
+    /// the image ([`vision`]) and a steered sequence's by its setting ([`steering`]).
     fn cache_key(&self) -> &[u32] {
-        self.media.as_ref().map_or(&self.prompt, |(_, key)| key)
+        self.key.as_ref().unwrap_or(&self.prompt)
     }
 }
 
@@ -9853,7 +9926,7 @@ impl Worker {
                     waves::order(
                         &mut held,
                         |j| waves::WaveKey {
-                            prompt: j.media.as_ref().map_or(&j.prompt, |(_, key)| key),
+                            prompt: j.key.as_ref().unwrap_or(&j.prompt),
                             max_tokens: j.max_tokens,
                             min_tokens: j.min_tokens,
                             ignore_eos: j.ignore_eos,
@@ -10054,7 +10127,10 @@ impl Worker {
                             preempt::Waiting::Preempted(_) => at,
                         })
                         .into_iter()
-                        .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                        .chain(
+                            held.iter()
+                                .map(|j| at.saturating_duration_since(j.queued_at)),
+                        )
                         .max()
                         .map(|d| d.as_secs_f64() * 1e3);
                     s.waiting_classes = waiting.classes();
@@ -10142,7 +10218,10 @@ impl Worker {
                         preempt::Waiting::Preempted(_) => at,
                     })
                     .into_iter()
-                    .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                    .chain(
+                        held.iter()
+                            .map(|j| at.saturating_duration_since(j.queued_at)),
+                    )
                     .max()
                     .map(|d| d.as_secs_f64() * 1e3);
                 s.waiting_classes = waiting.classes();
@@ -10335,7 +10414,7 @@ impl Worker {
             ring,
             kv_slot,
         } = match self.place(
-            job.media.as_ref().map_or(&job.prompt, |(_, key)| key),
+            job.key.as_ref().unwrap_or(&job.prompt),
             take,
             slot,
             &mut hydrate,
@@ -10408,13 +10487,15 @@ impl Worker {
             request: job.request,
             prompt: job.prompt,
             media: job.media,
+            key: job.key,
+            steering: job.steering,
         };
         self.next_id += 1;
         if self.drafting.is_on() {
             seq.active.spec = Some(SpecCounters::default());
         }
         // The MTP head takes in an image's rows at its positions, as the target does (#1195).
-        if let (Drafting::Mtp(d), Some((media, _))) = (&mut self.drafting, &seq.media) {
+        if let (Drafting::Mtp(d), Some(media)) = (&mut self.drafting, &seq.media) {
             d.set_media(seq.id, media.clone());
         }
         seq.active.cached = resumed as u32;
@@ -11192,7 +11273,7 @@ impl Worker {
                 table,
                 ring: seq.ring,
                 kv_slot: seq.kv_slot,
-                tokens: seq.history[..n].to_vec(),
+                tokens: seq.steering.keyed(&seq.history[..n]),
                 written: seq.n_past + self.spec_k + 1,
                 prompt: seq.prompt.len().min(n),
                 stamp: self.warm_stamp,
@@ -11340,7 +11421,7 @@ impl Worker {
         {
             return;
         }
-        let tokens = &seq.history[..state_at];
+        let tokens = &seq.steering.keyed(&seq.history[..state_at])[..];
         let Some(radix) = &mut self.radix else {
             return;
         };
@@ -12054,6 +12135,10 @@ impl Worker {
             &fed,
             decoding.iter().map(|s| 1 + s.draft.tokens.len()),
         );
+        self.steer_slots(0, decoding);
+        for &(i, _) in &plan.chunks {
+            self.steer_slots(prefilling[i].slot, &prefilling[i..=i]);
+        }
         let mut groups = Vec::new();
         if !decoding.is_empty() {
             groups.push(decode_group(decoding, &fed, &plan, 0));

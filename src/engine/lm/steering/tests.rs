@@ -1,0 +1,94 @@
+use super::*;
+use serde_json::json;
+
+mod engine;
+
+fn vector(seed: u8, scale: f32, default_on: bool) -> Vector {
+    Vector {
+        digest: [seed; 32],
+        scale,
+        default_on,
+    }
+}
+
+#[test]
+fn requests_pick_their_factor() {
+    let v = vector(1, 0.5, false);
+    let coef =
+        |v: &Vector, ask: Option<serde_json::Value>| resolve(Some(v), ask.as_ref()).unwrap().coef;
+    assert_eq!(coef(&v, None), 0.0);
+    assert_eq!(coef(&v, Some(json!(null))), 0.0);
+    assert_eq!(coef(&v, Some(json!(true))), 0.5);
+    assert_eq!(coef(&v, Some(json!(-2))), -1.0);
+    let on = vector(1, 0.5, true);
+    assert_eq!(coef(&on, None), 0.5);
+    assert_eq!(coef(&on, Some(json!(false))), 0.0);
+    assert_eq!(coef(&on, Some(json!(0))), 0.0);
+    assert!(resolve(Some(&v), Some(&json!("on"))).is_err());
+    assert!(resolve(Some(&vector(1, 1e30, true)), Some(&json!(1e30))).is_err());
+    // Without a vector only "off" is served.
+    assert_eq!(resolve(None, None), Ok(Steering::default()));
+    assert_eq!(resolve(None, Some(&json!(false))), Ok(Steering::default()));
+    assert!(resolve(None, Some(&json!(true))).is_err());
+}
+
+#[test]
+fn keys_differ_by_vector_and_factor_and_off_is_plain() {
+    let prompt: Vec<u32> = (0..10).collect();
+    let key = |v: Vector, ask| {
+        let s = resolve(Some(&v), Some(&ask)).unwrap();
+        s.key(&prompt, None)
+    };
+    assert_eq!(key(vector(1, 1.0, true), json!(false)), None);
+    let keys: Vec<Vec<u32>> = [
+        key(vector(1, 1.0, false), json!(true)),
+        key(vector(2, 1.0, false), json!(true)),
+        key(vector(1, 1.0, false), json!(0.5)),
+        key(vector(1, 1.0, false), json!(-1.0)),
+    ]
+    .map(Option::unwrap)
+    .to_vec();
+    for (i, k) in keys.iter().enumerate() {
+        assert!(k[..8].iter().all(|&t| t >= 0x8000_0000), "{k:?}");
+        assert_eq!(k[8..], prompt[8..]);
+        for other in &keys[..i] {
+            assert!((0..8).all(|j| k[j] != other[j]));
+        }
+    }
+    // The conversation tier's addresses follow the key: none is shared, from the first block on.
+    let chains = |k: &[u32]| crate::engine::lm::conv_tier::block_chains_salted(&[], k, 5);
+    for k in &keys {
+        assert!(chains(k).iter().all(|c| !chains(&prompt).contains(c)));
+    }
+    // The same factor however it is asked for: one cache.
+    assert_eq!(
+        key(vector(1, 0.5, false), json!(true)),
+        Some(keys[2].clone())
+    );
+    // Images' stand-ins after the first tokens stay; the prompt with its reply is keyed alike.
+    let s = resolve(Some(&vector(1, 1.0, true)), None).unwrap();
+    let images = vec![7; 10];
+    assert_eq!(s.key(&prompt, Some(images)).unwrap()[8..], [7; 2]);
+    assert_eq!(s.keyed(&prompt), keys[0]);
+    assert_eq!(s.keyed(&prompt[..2]), keys[0][..2]);
+    assert_eq!(Steering::default().keyed(&prompt), prompt);
+}
+
+/// Prompts that differ in one of their first tokens only keep different keys, and different
+/// chains on disk, under one setting.
+#[test]
+fn keys_keep_the_prompts_apart() {
+    let s = resolve(Some(&vector(1, 1.0, true)), None).unwrap();
+    let prompt: Vec<u32> = (100..110).collect();
+    let key = s.keyed(&prompt);
+    for i in 0..prompt.len() {
+        for t in [0, 1, 99, 248_319] {
+            let mut other = prompt.clone();
+            other[i] = t;
+            let other = s.keyed(&other);
+            assert_ne!(other[i], key[i], "token {i}");
+            let chains = |k: &[u32]| crate::engine::lm::conv_tier::block_chains_salted(&[], k, 10);
+            assert_ne!(chains(&key), chains(&other));
+        }
+    }
+}

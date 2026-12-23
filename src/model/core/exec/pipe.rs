@@ -29,8 +29,8 @@ use super::{Executor, Kept, Stage, bounce_for, read_rows};
 use crate::ggml::model_bytes::{Kind, Phase};
 use crate::ggml::{ComputeAllocator, Context, GgmlError, KeptGraph, KeptParts};
 use crate::model::core::{
-    Group, GroupShape, Inputs, Logits, Media, ModelError, SeqInput, StepOpts, StepOutput,
-    batch_shape, graph_size, with_kv,
+    Group, GroupShape, Inputs, Logits, Media, ModelError, SeqInput, StepOpts, StepOutput, Traced,
+    batch_shape, graph_size, with_kv, with_steer,
 };
 
 /// Default graphs a stage keeps for pieces ([`Executor::set_pipe_graphs`]).
@@ -349,6 +349,7 @@ impl Executor {
                 groups,
                 &self.stages[0].kv,
             );
+            let shape = with_steer(shape, &self.stages[0].rec);
             assert!(
                 self.budget_chunks(groups).len() == 1,
                 "a group's step over the gather budget"
@@ -706,7 +707,7 @@ impl Executor {
                 &stage.rec,
                 opts,
                 shape,
-                false,
+                Traced::Nothing,
                 stage.layers.clone(),
             )?;
             if ctx.alloc_graph_shared(&graph, &shared)? {

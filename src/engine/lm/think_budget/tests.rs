@@ -736,7 +736,7 @@ fn muse15_takes_its_four_levels() {
 #[test]
 fn capabilities_follow_the_switch() {
     let caps = |switch: &Switch, probe: Option<&Caps>, marks: bool| {
-        crate::api::openai::capabilities(false, &reasoning(switch, probe, marks))
+        crate::api::openai::capabilities(false, &reasoning(switch, probe, marks), None)
     };
     let (qwen4, _) = fixture("qwen4", "", "<|im_end|>");
     let probe = crate::chat_template::caps::probe(&qwen4);
@@ -810,7 +810,8 @@ fn capabilities_follow_the_switch() {
                 "xhigh": {"supported": false},
                 "max": {"supported": false},
                 "off": {"supported": false}
-            }
+            },
+            "control_vector": {"supported": false}
         })
     );
 }

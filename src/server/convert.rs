@@ -9,7 +9,7 @@ use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
-    BUDGET_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
+    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
     MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, Prompt, PromptLogprobs, Role,
     SamplingParams, TOOL_CHOICE_KWARG, Tool, ToolCall,
 };
@@ -362,10 +362,30 @@ pub fn chat_request(
             req.response_format.as_ref(),
             "response_format",
         )?,
-        template_kwargs,
+        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
+}
+
+/// `kwargs` with the request's `control_vector` for the engine ([`CONTROL_VECTOR_KWARG`]): only
+/// the field sets it, never a template variable of that name.
+fn steering_kwargs(
+    ask: Option<crate::api::ControlVector>,
+    mut kwargs: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, ApiError> {
+    use crate::api::ControlVector;
+    kwargs.remove(CONTROL_VECTOR_KWARG);
+    if matches!(ask, Some(ControlVector::Scale(x)) if !x.is_finite()) {
+        return Err(ApiError::invalid_param(
+            "control_vector",
+            "control_vector must be true, false or a number a 32-bit float holds",
+        ));
+    }
+    if let Some(ask) = ask {
+        kwargs.insert(CONTROL_VECTOR_KWARG.into(), serde_json::json!(ask));
+    }
+    Ok(kwargs)
 }
 
 /// A request's place in the engine's queue: its `priority` (lower first, default 0). The
@@ -556,7 +576,7 @@ pub fn completion_request(
             req.response_format.as_ref(),
             "response_format",
         )?,
-        template_kwargs: Default::default(),
+        template_kwargs: steering_kwargs(req.control_vector, Default::default())?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -656,7 +676,7 @@ pub fn messages_request(
         min_tokens: 0,
         thinking,
         response_format: None,
-        template_kwargs,
+        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -1013,7 +1033,7 @@ fn responses_finish_with_system(
         min_tokens: 0,
         thinking,
         response_format: super::response_format::responses(state, req.text.as_ref())?,
-        template_kwargs: Default::default(),
+        template_kwargs: steering_kwargs(req.control_vector, Default::default())?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -1021,6 +1041,8 @@ fn responses_finish_with_system(
 
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod steering_tests;
 
 #[cfg(test)]
 mod sampling_tests;

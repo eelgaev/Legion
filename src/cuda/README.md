@@ -67,6 +67,9 @@ kernels only, launched from the `legion_q40_mm_kernels` table, without any ggml-
 quantization is plain SIMT code, its matmul body (cp.async and int8 `mma.sync`) is compiled for
 sm_80+ and traps elsewhere.
 
+`cvec.cu` (control vectors, `src/model/core/cvec.rs`, #1435) is plain SIMT code for every target,
+kernels only, launched from Rust.
+
 `mmq_few.cu` (`--expert-mmq-few`, `src/model/core/mmq_few.rs`, #1414) is a port of llama.cpp's
 few-row MMQ for MUL_MAT_ID (ggml-org/llama.cpp#31533, #32065, #34768; MIT): MXFP4, Q8_0 and Q4_K
 experts at 2-24 tokens on `cp.async` and int8 `mma.sync.m16n8k32`, compiled for sm_80+ (older

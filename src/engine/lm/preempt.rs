@@ -254,7 +254,7 @@ impl Worker {
             debug_assert_eq!(seq.history.get(n), Some(&seq.next));
             seq.prompt = seq.history[..n].to_vec();
             // The key goes on with the generated tokens, as they are.
-            if let Some((_, key)) = &mut seq.media {
+            if let Some(key) = &mut seq.key {
                 let from = key.len();
                 key.extend_from_slice(&seq.history[from..n]);
             }

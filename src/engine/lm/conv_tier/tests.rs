@@ -1554,7 +1554,10 @@ fn trim_drains_the_cascade_before_the_next_victim() {
     let mut dirty = HashSet::new();
     trim(&tier.inner, &mut dirty);
     let b = tier.inner.blocks.lock().unwrap();
-    assert!(!b.contains_key("ab000a") && !b.contains_key("ab000b"), "A and its chain die");
+    assert!(
+        !b.contains_key("ab000a") && !b.contains_key("ab000b"),
+        "A and its chain die"
+    );
     assert!(
         b.contains_key("ab000c") && b.contains_key("ab000d"),
         "the cascade pays the debt: unrelated roots survive"

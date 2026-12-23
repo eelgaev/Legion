@@ -72,6 +72,7 @@ impl Model {
             tap: Tap {
                 ctx,
                 on: false,
+                last: None,
                 taps: Default::default(),
             },
             kv,
@@ -92,6 +93,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            steer: None,
         };
         let w = |name: &str| self.lw(il, name);
         let tok = ctx.get_rows(self.w("token_embd.weight")?, inputs.tokens);

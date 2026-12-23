@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::engine::model_meta::{EffortLevel, Reasoning};
+use crate::engine::model_meta::{ControlVector, EffortLevel, Reasoning};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
@@ -14,8 +14,8 @@ pub struct Model {
     pub object: String,
     pub created: u64,
     pub owned_by: String,
-    /// Anthropic's Models API `capabilities` ([`capabilities`]): `image_input`, `thinking` and
-    /// `effort`, `{"supported": bool}` at every leaf. OpenAI clients ignore unknown fields.
+    /// Anthropic's Models API `capabilities` ([`capabilities`]): `image_input`, `thinking`,
+    /// `effort` and Legion's `control_vector`, `{"supported": bool}` at every leaf. OpenAI clients ignore unknown fields.
     #[serde(default)]
     pub capabilities: serde_json::Value,
     /// The per-sequence context (vLLM, SGLang, Atlas).
@@ -158,7 +158,7 @@ impl From<crate::engine::ModelInfo> for Model {
             object: "model".into(),
             created: m.created,
             owned_by: m.owned_by,
-            capabilities: capabilities(m.vision, &m.meta.reasoning),
+            capabilities: capabilities(m.vision, &m.meta.reasoning, m.meta.control_vector.as_ref()),
         }
     }
 }
@@ -168,7 +168,11 @@ impl From<crate::engine::ModelInfo> for Model {
 /// `effort` has a leaf per level, `maps_to` on one that renders like another, the template's
 /// own `none` / `minimal` and `off` after them, and the level a request without one runs at
 /// as `default`.
-pub fn capabilities(vision: bool, r: &Reasoning) -> serde_json::Value {
+pub fn capabilities(
+    vision: bool,
+    r: &Reasoning,
+    vector: Option<&ControlVector>,
+) -> serde_json::Value {
     let supported = |b: bool| json!({ "supported": b });
     let mut effort = serde_json::Map::new();
     effort.insert("supported".into(), r.effort.into());
@@ -204,6 +208,11 @@ pub fn capabilities(vision: bool, r: &Reasoning) -> serde_json::Value {
             },
         },
         "effort": effort,
+        // Legion's: what a request without `control_vector` gets is the `default`.
+        "control_vector": match vector {
+            Some(v) => json!({ "supported": true, "default": v.default }),
+            None => supported(false),
+        },
     })
 }
 

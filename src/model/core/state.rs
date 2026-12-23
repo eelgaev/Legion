@@ -1777,6 +1777,8 @@ pub struct StatePool {
     tokens: std::sync::Mutex<Vec<u32>>,
     /// Tokens kept per slot in `tokens`.
     n_hist: usize,
+    /// Per slot, how strongly the control vector steers its sequence ([`Self::set_steer`]).
+    steer: std::sync::Mutex<Vec<f32>>,
     /// Bytes of one token's output row of the state update (`ssm_d_inner` F32).
     out_row: usize,
     /// Whether the pool lives in host memory (CPU, or saved states off the GPU, #441): copies
@@ -1889,6 +1891,7 @@ impl StatePool {
             layers: rec,
             ple_layer: conv_here.map(|c| c.layer),
             tokens: std::sync::Mutex::new(vec![NO_TOKEN; n_hist * n_slots]),
+            steer: std::sync::Mutex::new(vec![0.0; n_slots]),
             n_hist,
             out_row: hp.ssm_d_inner as usize * 4,
             host: buft.is_host(),
@@ -2176,6 +2179,18 @@ impl StatePool {
         Ok(())
     }
 
+    /// Steers the sequence in slot `s` by the model's control vector times `c` in the steps
+    /// from now on; 0: not at all ([`super::cvec`]). The slot's, not its state's: copying a state
+    /// into the slot leaves it.
+    pub(crate) fn set_steer(&self, s: usize, c: f32) {
+        self.steer.lock().unwrap()[s] = c;
+    }
+
+    /// See [`Self::set_steer`].
+    pub(crate) fn steer(&self, s: usize) -> f32 {
+        self.steer.lock().unwrap().get(s).copied().unwrap_or(0.0)
+    }
+
     /// Copies slot `s`'s token history of `src` to slot `d` of `dst`.
     fn copy_tokens(src: &StatePool, s: usize, dst: &StatePool, d: usize) {
         let h = src.tokens.lock().unwrap()[s * src.n_hist..][..src.n_hist].to_vec();
@@ -2209,6 +2224,12 @@ impl SeqState {
     /// Tokens processed so far (the position of the next token).
     pub fn n_past(&self) -> usize {
         self.n_past
+    }
+
+    /// Steers the tokens run from now on by the model's control vector times `c` (0, the
+    /// default: not).
+    pub fn set_steer(&mut self, c: f32) {
+        self.rec.set_steer(0, c);
     }
 
     /// Capacity in tokens.

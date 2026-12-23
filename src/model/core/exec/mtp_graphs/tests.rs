@@ -25,6 +25,7 @@ fn shape(n_tok: usize) -> Vec<GroupShape> {
         spans: false,
         captures: Vec::new(),
         fold_at: 0,
+        steer: false,
     }]
 }
 

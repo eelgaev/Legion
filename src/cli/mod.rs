@@ -1,10 +1,12 @@
 //! The `legion` command line. One file per subcommand; flags for a server feature go in
 //! `serve.rs` as their own `#[command(flatten)]` group or as fields of `ServerArgs`.
 
+mod activations;
 mod bench;
 mod chat;
 mod comm_bench;
 mod completions;
+mod control_vector;
 mod cpu_bench;
 mod dense_mv_bench;
 mod ep_place;
@@ -116,6 +118,10 @@ enum Command {
     /// Build a --tp-moe-ep-place expert placement from router choices that `serve
     /// --moe-route-record` wrote, and report the max-over-ranks expert count per layer.
     EpPlace(ep_place::EpPlaceArgs),
+    /// Record what each layer writes to the residual stream at the end of a list of prompts
+    /// (development).
+    #[command(hide = true)]
+    Activations(activations::ActivationsArgs),
     /// Replay an SSD expert tier routing trace under several slot policies (development).
     #[command(hide = true)]
     SsdReplay(ssd_replay::SsdReplayArgs),
@@ -331,6 +337,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::TemplateCaps(args) => template_caps::run(args),
         Command::Completions(args) => completions::run(args),
         Command::EpPlace(args) => ep_place::run(args),
+        Command::Activations(args) => activations::run(args),
         Command::SsdReplay(args) => ssd_replay::run(args),
         Command::CpuBench(args) => cpu_bench::run(args),
         Command::ExpertCpuProof(args) => expert_cpu_proof::run(args),

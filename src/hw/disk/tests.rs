@@ -157,7 +157,10 @@ fn device_of_maps_st_dev_through_the_sysroot() {
     let dir = tmp.path().join("tier");
     fs::create_dir_all(&dir).unwrap();
     let (major, minor) = split_dev(fs::metadata(&dir).unwrap().dev());
-    let link = tmp.path().join("dev/block").join(format!("{major}:{minor}"));
+    let link = tmp
+        .path()
+        .join("dev/block")
+        .join(format!("{major}:{minor}"));
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     let nvme = tmp.path().join("block/nvme0n1");
     fs::create_dir_all(nvme.join("queue")).unwrap();

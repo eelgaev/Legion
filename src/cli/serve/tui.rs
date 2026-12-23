@@ -5,7 +5,9 @@ use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use legion::dashboard::logs;
-use legion::dashboard::snapshot::{Header, HostLedger, RamParts, VramParts, display_model, quant_from_name};
+use legion::dashboard::snapshot::{
+    Header, HostLedger, RamParts, VramParts, display_model, quant_from_name,
+};
 use legion::dashboard::term::{self, Exit};
 use legion::dashboard::ui::{App, Conn};
 use legion::engine::lm::report::LoadReport;
@@ -90,10 +92,7 @@ pub(super) fn layout(report: &LoadReport) -> Header {
                 parts: RamParts::default(),
             });
         }
-        let row = host_ledger
-            .iter_mut()
-            .find(|r| r.node == h.node)
-            .unwrap();
+        let row = host_ledger.iter_mut().find(|r| r.node == h.node).unwrap();
         let row = &mut row.parts;
         use legion::engine::lm::report::HostUse as H;
         match h.kind {

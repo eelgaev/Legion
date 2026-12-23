@@ -20,6 +20,10 @@ pub struct ResponsesRequest {
     pub store: Option<bool>,
     /// Queue priority, lower first (`--scheduling-policy priority`, #625).
     pub priority: Option<i32>,
+    /// Not in the OpenAI spec: steers the reply with the server's control vector
+    /// (`--control-vector`): true, false or a factor. Default: off
+    /// (`--control-vector-default`).
+    pub control_vector: Option<crate::api::ControlVector>,
     /// The end user, the fair-share key under `--fair-share user` (#625).
     pub user: Option<String>,
 }

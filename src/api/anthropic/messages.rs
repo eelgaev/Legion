@@ -23,6 +23,10 @@ pub struct MessagesRequest {
     /// Not in the Anthropic API (vLLM's extension): lower is served first under
     /// `--scheduling-policy priority`; default 0.
     pub priority: Option<i32>,
+    /// Not in the Anthropic API: steers the reply with the server's control vector
+    /// (`--control-vector`): true, false or a factor. Default: off
+    /// (`--control-vector-default`).
+    pub control_vector: Option<crate::api::ControlVector>,
 }
 
 impl MessagesRequest {
