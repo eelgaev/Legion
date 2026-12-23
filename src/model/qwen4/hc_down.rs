@@ -14,8 +14,9 @@
 //! tokens (the outputs were equal bit for bit) and splits `k` on small steps (300 tokens: within
 //! F32 rounding, 9e-6), so the [`MIN_TOKENS`] floor also keeps `--hc-bf16`'s output where it was.
 //!
-//! Taken where [`takes`]: a CUDA build, a compute capability 12.x GPU (or an 8.9 one under
-//! `--ada-prompt-kernels`, #1467; the GB10, as
+//! Taken where [`takes`]: a CUDA build, a compute capability 12.x GPU (not Ada, where the norm and
+//! cuBLAS's GEMM of its BF16 `xn` are faster: an L40S at 2,048 / 4,096 tokens 238 / 486 us against
+//! 399 / 579 with this kernel, #1467; the GB10, as
 //! `--hc-bf16`'s BF16 up-mix), qwen4exp's shape (a rank of [`RANKS`], 4 streams of `e` values, `e` a
 //! multiple of [`BK`]), steps of [`MIN_TOKENS`] or more and the kernels in the binary. The CPU
 //! implementation is a reference (the same rebuilt values, products summed in F32 in `k` order).
@@ -150,9 +151,9 @@ pub(super) fn takes(down: Tensor<'_>, gamma: Tensor<'_>, streams: [i64; 4]) -> b
         && crate::model::cluster_select::on_cuda()
         && aligned(down)
         && aligned(gamma)
-        && down.cuda_device().is_some_and(|dev| {
-            crate::hw::per_device::prompt_sms_on(Some(dev), 0) > 0 && supported_on(dev)
-        })
+        && down
+            .cuda_device()
+            .is_some_and(|dev| crate::hw::per_device::sms_if_cc12(dev) > 0 && supported_on(dev))
 }
 
 /// Whether the kernel takes a down weight of type `ty`, shape `ne` and strides `nb` times BF16
