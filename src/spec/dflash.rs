@@ -471,11 +471,12 @@ impl DflashDrafter {
         let mut backend = if target.gpu {
             (opts.tp.as_ref())
                 .map_or_else(gpu_device, |t| {
-                    let gpus = devices()
-                        .into_iter()
-                        .filter(|d| d.kind() == DeviceKind::Gpu);
                     // A machine whose GPU is integrated has one.
-                    { gpus }.nth(t.gpu).or_else(gpu_device)
+                    (devices()
+                        .into_iter()
+                        .filter(|d| d.kind() == DeviceKind::Gpu))
+                    .nth(t.gpu)
+                    .or_else(gpu_device)
                 })
                 .ok_or("no CUDA device (is legion built with --features cuda?)")?
                 .init()
