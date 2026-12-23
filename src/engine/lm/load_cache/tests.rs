@@ -21,8 +21,9 @@ fn drops(free: Option<u64>) -> u32 {
     while looks.load(Ordering::SeqCst) < 3 {
         std::thread::sleep(Duration::from_millis(1));
     }
-    drop(w);
+    let told = w.finish();
     let after = n.load(Ordering::SeqCst);
+    assert_eq!(told, after);
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!(n.load(Ordering::SeqCst), after, "stopped once dropped");
     after
@@ -40,4 +41,13 @@ fn reads_mem_free_not_available() {
     let text = "MemTotal:       1000 kB\nMemFree:          20 kB\nMemAvailable:    900 kB\n";
     assert_eq!(parse_mem_free(text), Some(20 << 10));
     assert_eq!(parse_mem_free("MemTotal: 1 kB\n"), None);
+}
+
+#[test]
+fn gathers_most_of_the_free_memory_in_whole_pages() {
+    let gib = 1u64 << 30;
+    assert_eq!(gather_bytes(40 * gib), (30 * gib) as usize);
+    assert_eq!(gather_bytes(6 * gib), (2 * gib) as usize);
+    assert_eq!(gather_bytes(4 * gib), 0);
+    assert_eq!(gather_bytes(6 * gib + 12345) % (2 << 20), 0);
 }

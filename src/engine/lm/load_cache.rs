@@ -11,6 +11,11 @@
 //! [`Watch`] drops the files' cache from a thread of its own whenever little memory is free,
 //! from the first read until every rank has loaded. A dropped page that is still needed is read
 //! again: the same bytes. A load that fits beside its cache never triggers it.
+//!
+//! Where it had to, what is free afterwards lies in small pieces between the weights, and the
+//! kernel's proactive compaction (`vm.compaction_proactiveness`) went on during requests: seconds
+//! of kcompactd, verify steps of 72 ms taking up to 315. [`gather_free`] has that done before the
+//! first request.
 
 #[cfg(test)]
 mod tests;
@@ -28,7 +33,7 @@ const EVERY: Duration = Duration::from_millis(500);
 /// Runs until dropped.
 pub(super) struct Watch {
     stop: Option<Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<u32>>,
 }
 
 impl Watch {
@@ -62,6 +67,7 @@ impl Watch {
                         "load: little memory free, the model files' page cache dropped meanwhile"
                     );
                 }
+                drops
             })
             .ok();
         Self {
@@ -71,13 +77,70 @@ impl Watch {
     }
 }
 
+impl Watch {
+    /// Stops it: how often it dropped the cache.
+    pub(super) fn finish(mut self) -> u32 {
+        self.end()
+    }
+
+    fn end(&mut self) -> u32 {
+        drop(self.stop.take());
+        (self.thread.take())
+            .and_then(|t| t.join().ok())
+            .unwrap_or(0)
+    }
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.end();
     }
+}
+
+/// Free memory [`gather_free`] leaves alone.
+const LEAVE_BYTES: u64 = 4 << 30;
+
+/// What [`gather_free`] takes of `free` bytes, in whole 2 MiB pages; 0 where little is free.
+fn gather_bytes(free: u64) -> usize {
+    let take = (free / 4 * 3).min(free.saturating_sub(LEAVE_BYTES));
+    (take >> 21 << 21) as usize
+}
+
+/// Takes most of the free memory in 2 MiB pages and gives it back at once: the kernel moves the
+/// small pieces in use together for that now, and not while requests run. Needs no privileges;
+/// where transparent huge pages are off, or the kernel is older than 5.14, nothing changes.
+pub(super) fn gather_free() {
+    let Some(free) = mem_free() else { return };
+    let len = gather_bytes(free);
+    if len == 0 {
+        return;
+    }
+    let t = std::time::Instant::now();
+    // SAFETY: a fresh private anonymous mapping, which nothing else knows of, advised, filled
+    // by the kernel and unmapped here.
+    let filled = unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            return;
+        }
+        let filled = libc::madvise(p, len, libc::MADV_HUGEPAGE) == 0
+            && libc::madvise(p, len, libc::MADV_POPULATE_WRITE) == 0;
+        libc::munmap(p, len);
+        filled
+    };
+    tracing::info!(
+        gib = len as f64 / (1u64 << 30) as f64,
+        filled,
+        seconds = t.elapsed().as_secs_f64(),
+        "load: the free memory gathered into large pages before the first request"
+    );
 }
 
 /// The machine's free memory, page cache not counted (`MemFree`).

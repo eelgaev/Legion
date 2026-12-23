@@ -8442,7 +8442,9 @@ impl LmEngine {
                     Drafting::Model(d) => Some(d),
                     _ => None,
                 };
-                drop(cache_watch.take());
+                if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+                    load_cache::gather_free();
+                }
                 return Err(tp_node::follow(
                     exec,
                     start,
@@ -8466,7 +8468,9 @@ impl LmEngine {
             hbm_blocks = hbm_blocks.min(blocks);
         }
 
-        drop(cache_watch.take());
+        if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+            load_cache::gather_free();
+        }
 
         // #1159: VRAM the fit could not see free (it measured the steps' buffers next to
         // what the load held then) goes to the slots' shared chunks too, the steps' buffers,
