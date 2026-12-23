@@ -20,6 +20,7 @@ pub enum Role {
     Ffn,
     Join,
     Head,
+    Steer,
 }
 
 /// Where a layer's output gate is.
@@ -59,7 +60,7 @@ pub struct Layer<'d, 'a> {
     pub slot: u32,
     pub prefix: String,
     pub arch: &'d str,
-    ops: [u16; 8],
+    ops: [u16; 9],
 }
 
 impl<'d, 'a> Layer<'d, 'a> {
@@ -70,7 +71,7 @@ impl<'d, 'a> Layer<'d, 'a> {
             slot,
             prefix: format!("blk.{slot}."),
             arch,
-            ops: [0; 8],
+            ops: [0; 9],
         }
     }
 
@@ -138,6 +139,15 @@ impl<'d, 'a> Layer<'d, 'a> {
     pub fn norm(&mut self, x: Id, name: &str) -> Check<Id> {
         let (site, w) = (self.site(Role::Norm), self.w(name)?);
         self.d.whole(site, &[x], &[w], vec![])
+    }
+
+    /// The target may steer the complete write before adding the residual.
+    pub fn write(&mut self, mut out: Id, residual: Id) -> Check<Id> {
+        if self.d.steer && self.d.space == 0 {
+            let site = self.site(Role::Steer);
+            out = self.d.whole(site, &[out], &[], vec![])?;
+        }
+        self.add(out, residual)
     }
 
     /// `a + b`.

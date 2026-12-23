@@ -60,7 +60,8 @@ fn requests_round_trip() {
         Request::CopyStates {
             copies: vec![(1, 2, 0, 3), (0, 9, 1, 0)],
         },
-        tp_hello(3, 2, 60, 999, 1120, 3, [7; 32]),
+        tp_hello(3, 2, 60, 999, 1120, 3, ([7; 32], None)),
+        tp_hello(3, 2, 60, 999, 1120, 3, ([7; 32], Some([8; 32]))),
         Request::TpStep {
             groups: match step() {
                 Request::Step { groups, .. } => groups,
@@ -73,6 +74,7 @@ fn requests_round_trip() {
             rows_dev: 4_536,
             rows_from: 12_288,
             draft_dev: true,
+            steer: vec![0., -0.5],
         },
         Request::SaveRing {
             ring: 4,

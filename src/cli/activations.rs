@@ -70,7 +70,7 @@ pub fn run(args: ActivationsArgs) -> anyhow::Result<()> {
     };
     let mut model = Model::load(&gguf, |_| gpu.buffer_type())?;
     ensure!(
-        model.hp.arch.control_vectors(),
+        model.hp.arch.control_vectors(&model.hp),
         "{} models do not name their sub-layers' outputs yet",
         model.hp.arch.name()
     );

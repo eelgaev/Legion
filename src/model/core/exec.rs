@@ -2161,7 +2161,9 @@ impl Executor {
         // control vector loaded, the steered step's: the bigger one.
         for g in &mut shape {
             g.par = self.par.every_step;
-            g.steer = self.model.has_control_vector();
+            if self.model.has_control_vector() {
+                g.steer = vec![1f32.to_bits(); g.n_seqs];
+            }
         }
         let mut out = Vec::new();
         for s in 0..self.stages.len() {

@@ -27,13 +27,14 @@ pub enum Mode {
 /// (`files[1]`), over `ranks` equal GPUs. Every rank makes it on its own from the files'
 /// headers.
 pub fn plan(files: &[&GgufFile], ranks: usize) -> Check<Plan> {
-    plan_for(files, &vec![SPEED; ranks])
+    plan_for(files, &vec![SPEED; ranks], false)
 }
 
-pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64]) -> Check<Plan> {
+pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], steer: bool) -> Check<Plan> {
     let (model, heads) = files.split_first().ok_or("no model")?;
     let hp = Hparams::from_gguf(model).map_err(|e| e.to_string())?;
     let mut d = Describe::new(model, 0);
+    d.steer = steer;
     hp.arch.describe(&hp, &mut d)?;
     for (head, file) in heads.iter().zip(1u8..) {
         d.next_file(head, file);

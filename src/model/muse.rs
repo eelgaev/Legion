@@ -170,6 +170,10 @@ impl Arch for MuseParams {
         ARCH
     }
 
+    fn control_vectors(&self, _hp: &Hparams) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -195,11 +199,11 @@ impl Arch for MuseParams {
             let h = l.norm(x, "attn_norm.weight")?;
             let o = l.attention(h, e, heads)?;
             let o = l.norm(o, "post_attention_norm.weight")?;
-            x = l.add(o, x)?;
+            x = l.write(o, x)?;
             let h = l.norm(x, "ffn_norm.weight")?;
             let o = l.glu(h, e, ff)?;
             let o = l.norm(o, "post_ffw_norm.weight")?;
-            x = l.add(o, x)?;
+            x = l.write(o, x)?;
         }
         // Worked out from the head count where it is not said.
         for key in ["attention.key_length", "attention.value_length"] {
@@ -289,7 +293,7 @@ impl Model {
         // V100s (#1437), right after their sum, with the bits of the ops.
         let post = |t: Tensor<'a>, il: usize, name: &str, res: Tensor<'a>, next: Option<_>| {
             let w = self.lw(il, &format!("{name}.weight"))?;
-            if self.tp_on() && !tap.on && meta_ops::rank_takes(t, w, res) {
+            if !pass.needs_write() && self.tp_on() && !tap.on && meta_ops::rank_takes(t, w, res) {
                 return Ok::<_, ModelError>(match next {
                     Some(w2) if meta_ops::rank_takes_norm(t, w2) => {
                         let both = (POST_NORM_EPS, eps);
@@ -301,7 +305,12 @@ impl Model {
             }
             let t = ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), w);
             tap.tap(POST_TAPS[usize::from(name != "post_attention_norm")], il, t);
-            Ok((ctx.add(t, res), None))
+            let sub = if name == "post_attention_norm" {
+                "attn"
+            } else {
+                "ffn"
+            };
+            Ok((pass.add_write(self, il, sub, t, res), None))
         };
         let mut hidden = Vec::new();
         let end = layers.end;

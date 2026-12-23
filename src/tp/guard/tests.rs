@@ -125,3 +125,20 @@ fn fused_post_norm_must_follow_the_sum() {
         refused(graph(true), &format!("{name} reads a rank's part"));
     }
 }
+
+#[test]
+fn steering_needs_the_complete_write() {
+    use crate::model::core::cvec::{Mode, apply};
+    let graph = |before| {
+        build(types::F32, |c, [w, x, r], sum| {
+            let dirs = c.new_tensor(types::F32, &[8]).as_input();
+            let coef = c.new_tensor(types::F32, &[3]).as_input();
+            let y = c.mul_mat(w, x);
+            let y = if before { y } else { sum(y) };
+            let out = apply(c, y, dirs, coef, Mode::Add);
+            c.add(if before { sum(out) } else { out }, r)
+        })
+    };
+    graph(false).unwrap();
+    refused(graph(true), "cvec reads a rank's part");
+}

@@ -264,7 +264,7 @@ async fn local_ranks_match_ordered_sums(mut c: LmConfig) {
         assert_eq!(want, run(false, false).await, "{n}, uneven {uneven}");
         if uneven {
             let g = crate::gguf::GgufFile::open(&c.model_path).unwrap();
-            let p = crate::tp::serve::plan_for(&[&g], &[2000, 1000, 1000]).unwrap();
+            let p = crate::tp::serve::plan_for(&[&g], &[2000, 1000, 1000], false).unwrap();
             let report = crate::tp::report(&[&g], &p);
             assert!(
                 report.contains("qwen35.feed_forward_length: 64 | 32 | 32"),

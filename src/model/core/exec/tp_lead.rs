@@ -478,7 +478,15 @@ impl Executor {
             (Some(_), Some(from)) => from as u64 + 1,
             _ => 0,
         };
+        let mut steer = Vec::new();
+        if self.model.has_control_vector() {
+            for g in groups {
+                let slots = g.slot..g.slot + g.seqs.len();
+                steer.extend(slots.map(|s| self.stages[0].rec.steer(s)));
+            }
+        }
         let req = Request::TpStep {
+            steer,
             groups: self.tp_wire(groups)?,
             micro: self.pipeline_micro as u32,
             taper: self.micro_taper as u32,

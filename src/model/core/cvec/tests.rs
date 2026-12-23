@@ -141,11 +141,11 @@ fn refuses_split_files() {
 fn other_architectures_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.gguf");
-    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    crate::model::gemma4::tiny::write(&path, 1).unwrap();
     let hp = Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
     let v = file(&dir, &[(0, 1, vec![1.0; hp.n_embd as usize])], &[]);
-    let e = ControlVector::open(&options(v), &hp, "qwen35").unwrap_err();
-    assert!(e.contains("not supported for qwen35"), "{e}");
+    let e = ControlVector::open(&options(v), &hp, "gemma4").unwrap_err();
+    assert!(e.contains("not supported for gemma4"), "{e}");
 }
 
 #[test]
@@ -384,4 +384,243 @@ fn check_batches(backend: impl Fn() -> Backend) {
     assert_eq!(mixed[1], stock[1]);
     assert_ne!(on[0], stock[0]);
     assert_ne!(on[1], stock[1]);
+}
+
+fn group<'a>(tokens: &'a [u32], past: usize, blocks: &'a [Vec<u32>]) -> Group<'a> {
+    Group {
+        slot: 0,
+        verify: false,
+        seqs: blocks
+            .iter()
+            .map(|blocks| SeqInput {
+                tokens,
+                n_past: past,
+                blocks,
+                ring: 0,
+                logits: Logits::All,
+                media: None,
+            })
+            .collect(),
+    }
+}
+
+fn close(want: &[f32], got: &[f32]) {
+    assert_eq!(want.len(), got.len());
+    let scale = want.iter().map(|v| v.abs()).fold(1.0, f32::max);
+    for (a, b) in want.iter().zip(got) {
+        assert!((a - b).abs() <= 2e-3 * scale, "{a} vs {b}");
+    }
+}
+
+fn check_mtp(e: &mut Executor, blocks: &[Vec<u32>]) {
+    let one = &blocks[..1];
+    e.enable_spec(3).unwrap();
+    e.enable_mtp().unwrap();
+    e.capture_hidden(vec![e.hp().n_layer - 1]);
+    for keep in [1, 2, 3] {
+        e.clear_slot(0);
+        e.set_steer(0, 1.);
+        let out = e.step(&[group(&[3, 4], 0, one)]).unwrap();
+        let bonus = out.argmax[1];
+        let fed = [4, bonus];
+        let mut input = group(&fed, 0, one);
+        input.seqs[0].logits = Logits::Last;
+        let draft = e
+            .mtp_step(std::slice::from_ref(&input), &out.hidden[0])
+            .unwrap();
+        e.set_steer(0, 0.);
+        let plain = e.mtp_step(&[input], &out.hidden[0]).unwrap();
+        assert_eq!(draft.hidden, plain.hidden);
+        e.set_steer(0, 1.);
+        let tokens = [bonus, draft.argmax[0], 7];
+        let mut verify = group(&tokens, 2, one);
+        verify.verify = true;
+        let verified = e.step(&[verify]).unwrap();
+        e.commit(&[(0, keep)]).unwrap();
+        let after = e.step(&[group(&[9], 2 + keep, one)]).unwrap();
+
+        e.clear_slot(0);
+        e.step(&[group(&[3, 4], 0, one)]).unwrap();
+        let clean = e.step(&[group(&tokens[..keep], 2, one)]).unwrap();
+        close(&clean.rows.concat(), &verified.rows[..keep].concat());
+        let next = e.step(&[group(&[9], 2 + keep, one)]).unwrap();
+        close(&next.rows[0], &after.rows[0]);
+    }
+}
+
+fn batch_logits(e: &mut Executor, factors: &[f32], blocks: &[Vec<u32>]) -> Vec<Vec<f32>> {
+    for (s, &c) in factors.iter().enumerate() {
+        e.clear_slot(s);
+        e.set_steer(s, c);
+    }
+    let blocks = &blocks[..factors.len()];
+    let prompt = [3, 5, 7, 11, 13, 17, 19, 23];
+    let start = e.step(&[group(&prompt, 0, blocks)]).unwrap();
+    let next = e.step(&[group(&[29], prompt.len(), blocks)]).unwrap();
+    start
+        .rows
+        .chunks_exact(prompt.len())
+        .zip(next.rows)
+        .map(|(rows, last)| {
+            let mut logits = rows.concat();
+            logits.extend(last);
+            logits
+        })
+        .collect()
+}
+
+fn rank_logits(mut m: Model, mut b: Backend, o: &Options) -> Vec<Vec<f32>> {
+    let n = m.hp.n_layer;
+    let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+    let tokens = [3, 5, 7, 11, 13, 17, 19, 23];
+    let stock = m
+        .forward(&mut b, &mut None, &mut st, &tokens, true)
+        .unwrap();
+    let v = ControlVector::open(o, &m.hp, m.hp.arch.name()).unwrap();
+    m.set_control_vector(Some(&v)).unwrap();
+    st.reset();
+    let off = m
+        .forward(&mut b, &mut None, &mut st, &tokens, true)
+        .unwrap();
+    assert_eq!(stock.len(), off.len());
+    assert!(
+        stock
+            .iter()
+            .zip(&off)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    st.set_steer(1.);
+    let writes = m
+        .prompt_writes(&mut b, &mut None, &mut st, &tokens, tokens.len())
+        .unwrap();
+    assert_eq!(writes.len(), 3 * n);
+    if v.mode == Mode::Project {
+        for w in &writes {
+            if !w.name.starts_with("resid") {
+                for row in w.data.chunks_exact(m.hp.n_embd as usize) {
+                    assert_eq!(row[..2], [0., 0.], "{}", w.name);
+                }
+            }
+        }
+    }
+    let mtp = m.has_mtp();
+    assert_eq!(mtp, m.hp.arch.name() == "qwen35");
+    let mut e = Executor::new(m, b, 12, 3, 0).unwrap();
+    let blocks: Vec<Vec<u32>> = (0..3).map(|i| (4 * i..4 * i + 4).collect()).collect();
+    let factors = [1., 0., -0.5];
+    let mixed = batch_logits(&mut e, &factors, &blocks);
+    assert_eq!(mixed.len(), factors.len());
+    assert_ne!(mixed[0], mixed[1]);
+    for (row, c) in mixed.iter().zip(factors) {
+        close(&batch_logits(&mut e, &[c], &blocks)[0], row);
+    }
+    if mtp && v.mode == Mode::Add {
+        check_mtp(&mut e, &blocks);
+    }
+    mixed
+}
+
+#[test]
+fn complete_writes_on_local_ranks() {
+    use crate::model::core::pair::sum::PairSum;
+    use crate::model::{muse, qwen35};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    for qwen in [true, false] {
+        if qwen {
+            let cfg = qwen35::tiny::TinyConfig {
+                mtp: true,
+                ..Default::default()
+            };
+            qwen35::tiny::write_groups::<2, 8>(&path, &cfg).unwrap();
+        } else {
+            muse::tiny::write_heads(&path, 5, 4, 2).unwrap();
+        }
+        let g = GgufFile::open(&path).unwrap();
+        let hp = Hparams::from_gguf(&g).unwrap();
+        let e = hp.n_embd as usize;
+        for mode in [Mode::Project, Mode::Add] {
+            let r = if mode == Mode::Project { 2 } else { 1 };
+            let mut dirs = vec![0.; r * e];
+            for i in 0..r {
+                dirs[i * e + i] = 1.;
+            }
+            let layers: Vec<_> = (0..hp.n_layer).map(|il| (il, r, dirs.clone())).collect();
+            let mut o = options(file(&dir, &layers, &[]));
+            o.mode = Some(mode);
+            let backend = || {
+                let mut b = cpu();
+                b.set_threads(1);
+                b
+            };
+            let b = backend();
+            let whole = Model::load(&g, |_| b.buffer_type()).unwrap();
+            let want = rank_logits(whole, b, &o);
+            for (n, hand) in [(2, true), (2, false), (3, false), (4, false)] {
+                let p = crate::tp::serve::plan_for(&[&g], &vec![1000; n], true).unwrap();
+                let points: Vec<_> = p
+                    .global
+                    .nodes
+                    .iter()
+                    .filter(|x| x.site.op == crate::tp::Role::Steer as u16)
+                    .collect();
+                assert_eq!(points.len(), 2 * hp.n_layer);
+                assert!(points.iter().all(|x| x.ports.full && x.site.space == 0));
+                let cpu = backend().buffer_type();
+                let sum = Arc::new(
+                    PairSum::group(&vec![cpu; n], &vec![cpu; 2 * (n - 1)], cpu, 1024).unwrap(),
+                );
+                let forward = |rank| {
+                    let share = if hand {
+                        crate::tp_net::shard::view(&g, rank, n)
+                    } else {
+                        crate::tp::view(&g, 0, &p, rank)
+                    }
+                    .unwrap();
+                    let b = backend();
+                    let mut m = Model::load(&share, |_| b.buffer_type()).unwrap();
+                    if n > 2 {
+                        m.set_attention(crate::model::core::Attention::Paged);
+                    }
+                    m.set_tp_pair(Some((sum.clone(), rank)));
+                    if !hand {
+                        m.set_tp_plan(&p, rank);
+                    }
+                    rank_logits(m, b, &o)
+                };
+                std::thread::scope(|s| {
+                    let ranks: Vec<_> = (1..n).map(|r| s.spawn(move || forward(r))).collect();
+                    let got = forward(0);
+                    for rank in ranks {
+                        assert_eq!(got, rank.join().unwrap());
+                    }
+                    for (a, b) in want.iter().zip(got) {
+                        close(a, &b);
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn graph_key_tracks_slot_factors() {
+    use crate::model::core::{StatePool, batch_shape, with_steer};
+    let dir = tempfile::tempdir().unwrap();
+    let hp = Hparams::from_gguf(&tiny_gguf(&dir)).unwrap();
+    let pool = StatePool::new(&hp, cpu().buffer_type(), 3).unwrap();
+    let blocks = [vec![0], vec![1]];
+    let mut g = group(&[1], 0, &blocks);
+    g.slot = 1;
+    let plain = batch_shape(&[g], None, None);
+    let key = |a, b| {
+        pool.set_steer(1, a);
+        pool.set_steer(2, b);
+        with_steer(plain.clone(), &pool)
+    };
+    assert_ne!(key(1., 0.), key(0., 1.));
+    assert_ne!(key(1., 0.), key(-1., 0.));
+    assert_eq!(plain, key(0., 0.));
 }

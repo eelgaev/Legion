@@ -18,7 +18,7 @@ mod tests;
 #[derive(Debug, Clone)]
 pub(super) struct Vector {
     /// SHA-256 of [`ControlVector::identity`].
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
     scale: f32,
     default_on: bool,
 }

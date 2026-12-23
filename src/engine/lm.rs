@@ -5647,13 +5647,12 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
-        // A sequence's steering is not sent to other ranks or nodes.
         if cfg.control_vector.is_some()
-            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
+            && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.tp_net.is_some() || cfg.node.is_some())
         {
             return Err(LoadError::Device(
-                "--control-vector does not run with tensor parallelism or a model split over \
-                 machines yet"
+                "--control-vector with --tp needs local ranks of dense Qwen3.5 or Muse Glimmer. \
+                 Models split over machines are unsupported"
                     .into(),
             ));
         }
@@ -5720,6 +5719,14 @@ impl LmEngine {
             );
         }
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        if cfg.tp_pair.is_some()
+            && cfg.control_vector.is_some()
+            && !gguf.architecture().as_deref().is_some_and(tp_pair::by_rank)
+        {
+            return Err(LoadError::Device(
+                "--control-vector with --tp needs dense Qwen3.5 or Muse Glimmer".into(),
+            ));
+        }
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
@@ -8447,6 +8454,7 @@ impl LmEngine {
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own
             // blocks past the device's in its steps, as one GPU alone does.
             tp_node::check_exec(&exec, cfg.tp_pair.is_none() && n_blocks > hbm_blocks)?;
+            let vector = control_vector.as_ref().map(|v| v.digest);
             if start.rank() > 0 {
                 // `--tp-draft-split`: its share of the drafter runs rank 0's draft rounds.
                 let drafter = match std::mem::replace(&mut drafting, Drafting::Off) {
@@ -8460,10 +8468,12 @@ impl LmEngine {
                     ring_save_bufts(&layout),
                     drafter,
                     cfg.gpus,
+                    vector,
                 ));
             }
             let split = tp_node::splits_drafter(&cfg);
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks, split)?;
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, split, vector)?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);

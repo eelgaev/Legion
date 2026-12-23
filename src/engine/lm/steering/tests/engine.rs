@@ -35,7 +35,7 @@ fn vector(dir: &Path, seed: usize) -> PathBuf {
     path
 }
 
-fn config(model: &Path, vector: Option<PathBuf>) -> LmConfig {
+pub(super) fn config(model: &Path, vector: Option<PathBuf>) -> LmConfig {
     LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 1024,
@@ -78,7 +78,7 @@ fn request(prompt: &str, ask: Json) -> GenerateRequest {
 }
 
 /// The reply and how many prompt tokens came from a cache.
-async fn ask(e: &LmEngine, prompt: &str, ask: Json) -> (String, u32) {
+pub(super) async fn ask(e: &LmEngine, prompt: &str, ask: Json) -> (String, u32) {
     let mut s = e.generate(request(prompt, ask)).unwrap();
     let mut text = String::new();
     loop {

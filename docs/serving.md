@@ -696,8 +696,10 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
-- Only NemoChonk so far; other architectures, tensor parallelism and models split over machines refuse
-  the flag.
+- Dense Qwen3.5 and Muse Glimmer support one executor, the local `--tp 2` split and
+  `--tp-plan run` on 2–8 local GPUs. Each rank steers the complete write after any sum
+  and, for Muse, after the output norm. NemoChonk supports one executor. Other models
+  and splits across machines refuse the flag.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
   cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared

@@ -138,7 +138,7 @@ fn prompt_group(n_tok: usize, fold_at: usize) -> GroupShape {
         spans: false,
         captures: Vec::new(),
         fold_at,
-        steer: false,
+        steer: Vec::new(),
     }
 }
 

@@ -294,7 +294,8 @@ pub(super) fn plan(
         Some(t) if t.uneven => vec![2000, 1000, 1000],
         _ => speeds,
     };
-    let plan = crate::tp::serve::plan_for(&files, &speeds).map_err(bad)?;
+    let plan =
+        crate::tp::serve::plan_for(&files, &speeds, cfg.control_vector.is_some()).map_err(bad)?;
     let check = cfg
         .tp_pair
         .as_ref()
@@ -567,13 +568,14 @@ pub(super) fn lead(
     start: Start,
     n_blocks: usize,
     draft_split: bool,
+    vector: Option<[u8; 32]>,
 ) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
     let image_step = exec.image_step();
     // Every rank's steps must read the `--dense-fp8` copies as rank 0's do (#1183).
     let dense = exec.model().dense_fp8_mode();
-    let plan = exec.model().tp_plan_digest();
+    let digests = (exec.model().tp_plan_digest(), vector);
     let mut blocks = n_blocks;
     let mut misses = Vec::new();
     let mut hello = |r: Result<Reply, String>, to: usize, blocks: &mut usize| match r {
@@ -605,7 +607,7 @@ pub(super) fn lead(
                     .map_err(|e| device(format!("rank {to}: {e}")))?;
                 let mut link = Link::over(s).map_err(|e| device(format!("rank {to}: {e}")))?;
                 link.send(crate::node::tp_hello(
-                    n, to, n_layer, n_blocks, image_step, dense, plan,
+                    n, to, n_layer, n_blocks, image_step, dense, digests,
                 ))
                 .map_err(|e| device(format!("rank {to}: {e}")))?;
                 links.push(link);
@@ -640,7 +642,7 @@ pub(super) fn lead(
             for (link, to) in links.iter_mut().zip(1..) {
                 hello(
                     link.call(crate::node::tp_hello(
-                        n, to, n_layer, n_blocks, image_step, dense, plan,
+                        n, to, n_layer, n_blocks, image_step, dense, digests,
                     )),
                     to,
                     &mut blocks,
@@ -703,6 +705,7 @@ pub(super) fn follow(
     ring_bufts: Vec<BufferType>,
     mut drafter: Option<Box<dyn crate::spec::ModelDrafter>>,
     gpus: usize,
+    vector: Option<[u8; 32]>,
 ) -> LoadError {
     let rank = start.rank;
     tracing::info!(
@@ -729,7 +732,15 @@ pub(super) fn follow(
                     &mut media,
                     &mut drafter,
                 );
-                let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
+                let answer = handle(
+                    &mut exec,
+                    req,
+                    mine,
+                    vector,
+                    state,
+                    &ring_bufts,
+                    &Sums::Pair(&sum),
+                );
                 if answer.is_err() && sum.ranks() > 2 {
                     sum.abort();
                 }
@@ -758,8 +769,16 @@ pub(super) fn follow(
             &mut media,
             &mut drafter,
         );
-        handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Net(&comm))
-            .unwrap_or_else(Reply::Error)
+        handle(
+            &mut exec,
+            req,
+            mine,
+            vector,
+            state,
+            &ring_bufts,
+            &Sums::Net(&comm),
+        )
+        .unwrap_or_else(Reply::Error)
     });
     device(format!(
         "rank {rank}: rank 0 disconnected ({})",
@@ -1000,6 +1019,7 @@ fn handle(
     exec: &mut Executor,
     req: Request,
     mine: (usize, usize, usize),
+    vector: Option<[u8; 32]>,
     (blocks, profile, rows, media, drafter): FollowState<'_>,
     ring_bufts: &[BufferType],
     comm: &Sums<'_>,
@@ -1014,6 +1034,7 @@ fn handle(
             image_step,
             dense,
             plan,
+            vector: leader,
         } => {
             // With rank 0 and the other ranks, before anything else (#1133): rank 0 sent every
             // rank its hello first.
@@ -1022,6 +1043,9 @@ fn handle(
             }
             crate::node::check_tp_hello((version, n_ranks, rank, n_layer), mine)?;
             crate::node::check_tp_dense(dense, exec.model().dense_fp8_mode())?;
+            if leader != vector {
+                return Err("--control-vector differs from rank 0".into());
+            }
             crate::node::check_tp_plan(plan, exec.model().tp_plan_digest())?;
             let window = exec.model().hp.arch.swa_window();
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
@@ -1052,11 +1076,26 @@ fn handle(
             rows_dev,
             rows_from,
             draft_dev,
+            steer,
         } => {
             exec.set_pipeline_micro(micro as usize);
             exec.set_micro_taper(taper as usize);
             exec.set_gather_budget(gather_budget as usize);
             let mut groups = groups_of(&groups, media)?;
+            if vector.is_some() {
+                let slots = groups.iter().flat_map(|g| g.slot..g.slot + g.seqs.len());
+                if slots.clone().count() != steer.len()
+                    || slots.clone().any(|s| s >= exec.slots())
+                    || steer.iter().any(|c| !c.is_finite())
+                {
+                    return Err("invalid control-vector factors or slots".into());
+                }
+                for (slot, c) in slots.zip(steer) {
+                    exec.set_steer(slot, c);
+                }
+            } else if !steer.is_empty() {
+                return Err("control-vector factors without a vector".into());
+            }
             // A greedy step's head split with rank 0 (`--tp-head-split`): this rank's share
             // of the vocabulary, its candidates the answer.
             let split = head != 0;

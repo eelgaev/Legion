@@ -117,6 +117,7 @@ pub enum Request {
         image_step: u32,
         dense: u32,
         plan: [u8; 32],
+        vector: Option<[u8; 32]>,
     },
     /// The same step as rank 0's, with the executor settings that cut a step into passes
     /// (each pass's all-reduces must line up on every rank): the micro-chunk and its taper,
@@ -142,6 +143,8 @@ pub enum Request {
         rows_dev: u64,
         rows_from: u64,
         draft_dev: bool,
+        /// Effective factors in group and sequence order, empty without a vector.
+        steer: Vec<f32>,
     },
     /// Save ring `ring`'s first `n` positions in copy `slot`, or (`restore`) put that copy
     /// back.
@@ -559,11 +562,15 @@ impl Request {
                 image_step,
                 dense,
                 plan,
+                vector,
             } => {
                 for v in [version, n_ranks, rank, n_layer, n_blocks, image_step, dense] {
                     put_u32(&mut head, v);
                 }
                 head.extend(plan);
+                if let Some(digest) = vector {
+                    head.extend(digest);
+                }
                 K_TP_HELLO
             }
             Request::TpStep {
@@ -575,7 +582,9 @@ impl Request {
                 rows_dev,
                 rows_from,
                 draft_dev,
+                steer,
             } => {
+                bulk = steer;
                 put_groups(&mut head, &groups);
                 put_u32(&mut head, micro);
                 put_u32(&mut head, taper);
@@ -734,6 +743,11 @@ impl Request {
                 image_step: r.u32()?,
                 dense: r.u32()?,
                 plan: r.take(32)?.try_into().expect("32 bytes"),
+                vector: if r.at == head.len() {
+                    None
+                } else {
+                    Some(r.take(32)?.try_into().expect("32 bytes"))
+                },
             },
             K_TP_STEP => Request::TpStep {
                 groups: get_groups(&mut r)?,
@@ -744,6 +758,7 @@ impl Request {
                 rows_dev: r.u64()?,
                 rows_from: r.u64()?,
                 draft_dev: r.u8()? != 0,
+                steer: bulk,
             },
             K_SAVE_RING => Request::SaveRing {
                 ring: r.u32()?,
@@ -1329,7 +1344,7 @@ pub fn tp_hello(
     n_blocks: usize,
     image_step: usize,
     dense: u32,
-    plan: [u8; 32],
+    (plan, vector): ([u8; 32], Option<[u8; 32]>),
 ) -> Request {
     Request::TpHello {
         version: VERSION,
@@ -1340,6 +1355,7 @@ pub fn tp_hello(
         image_step: image_step as u32,
         dense,
         plan,
+        vector,
     }
 }
 

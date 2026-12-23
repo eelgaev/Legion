@@ -745,9 +745,8 @@ pub struct GroupShape {
     /// ([`fold_floor::ab_pair_cut`]). 0: no fold, also for a step of the same size cut
     /// otherwise. Kept apart from the unfolded steps' graphs.
     pub(crate) fold_at: usize,
-    /// Some sequence is steered by the control vector ([`with_steer`]): the step's graph
-    /// applies it, each token by its own factor. Kept apart from the plain steps' graphs.
-    pub(crate) steer: bool,
+    /// Effective factor bits in sequence order. Empty for a plain group.
+    pub(crate) steer: Vec<u32>,
 }
 
 impl GroupShape {
@@ -799,7 +798,7 @@ impl GroupShape {
             spans: img > 0 && n_tok > 1 && arch.is_some_and(|a| a.image_tokens_bidirectional()),
             captures: Vec::new(),
             fold_at: 0,
-            steer: false,
+            steer: Vec::new(),
         }
     }
 
@@ -887,7 +886,11 @@ pub(crate) fn with_kv(
 /// marked ([`StatePool::set_steer`]). Not for an MTP head's passes, which are not steered.
 pub(crate) fn with_steer(mut shape: Vec<GroupShape>, rec: &StatePool) -> Vec<GroupShape> {
     for g in shape.iter_mut() {
-        g.steer = (g.slot..g.slot + g.n_seqs).any(|s| rec.steer(s) != 0.0);
+        g.steer.clear();
+        let slots = g.slot..g.slot + g.n_seqs;
+        if slots.clone().any(|s| rec.steer(s) != 0.0) {
+            g.steer = slots.map(|s| rec.steer(s).to_bits()).collect();
+        }
     }
     shape
 }
@@ -1184,7 +1187,7 @@ impl<'a> Inputs<'a> {
         let res_out = parts.res_out.then(&mut next);
         // As [`Model::stage_inputs`] makes them: the first stage's, when images are in the step.
         let img = (!parts.res_in && shape.iter().any(|g| g.img > 0)).then(|| (next(), next()));
-        let steer = shape.iter().any(|g| g.steer).then(&mut next);
+        let steer = shape.iter().any(|g| !g.steer.is_empty()).then(&mut next);
         Self {
             res_in,
             res_out,
@@ -4152,7 +4155,7 @@ impl Model {
             exclusive: false,
             steer: shape
                 .iter()
-                .any(|g| g.steer)
+                .any(|g| !g.steer.is_empty())
                 .then(|| input(types::F32, &[n], "cvec_steer")),
         }
     }
@@ -4178,8 +4181,10 @@ impl Model {
     ) {
         if let Some(t) = inputs.steer {
             let coef: Vec<f32> = (shape.iter())
-                .flat_map(|g| (g.slot..g.slot + g.n_seqs).map(move |s| (s, g.n_tok)))
-                .flat_map(|(s, n)| std::iter::repeat_n(rec.steer(s), n))
+                .flat_map(|g| {
+                    (0..g.n_seqs).map(move |s| (g.steer.get(s).copied().unwrap_or(0), g.n_tok))
+                })
+                .flat_map(|(bits, n)| std::iter::repeat_n(f32::from_bits(bits), n))
                 .collect();
             sink.f32(t, &coef);
         }

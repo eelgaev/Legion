@@ -130,15 +130,19 @@ pub(crate) fn describe_layer(
         };
         l.attention(h, e, heads)?
     };
-    let x = l.add(mixed, x)?;
+    let x = l.write(mixed, x)?;
     let h = l.norm(x, "post_attention_norm.weight")?;
     let ffn = l.glu(h, e, ff.ok_or("no FFN size")?)?;
-    l.add(ffn, x)
+    l.write(ffn, x)
 }
 
 impl Arch for Qwen35 {
     fn name(&self) -> &'static str {
         "qwen35"
+    }
+
+    fn control_vectors(&self, hp: &Hparams) -> bool {
+        !hp.moe
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -225,10 +229,16 @@ impl Arch for Qwen35 {
         // the W4A4 SwiGLU's quantization, each with ggml's bits (#749).
         // Not on a rank's share (`--tp 2`, #1163): its partial outputs are summed before the
         // residual add.
-        let fuse = !pass.tap.on && !hp.moe && !m.tp_active() && m.linear.residual_fusion(n);
+        let writes = pass.needs_write();
+        let fuse =
+            !writes && !pass.tap.on && !hp.moe && !m.tp_active() && m.linear.residual_fusion(n);
         // Prompt steps under tensor parallelism over machines: the sums in two halves of the
         // tokens where a layer's FFN allows (#1133, the same bits).
-        let halves = if fuse { None } else { halves::comm(m, pass) };
+        let halves = if fuse || writes {
+            None
+        } else {
+            halves::comm(m, pass)
+        };
         // Under tensor parallelism over machines, the norm that reads a sum's output computed by
         // the sum's finish where it can (#1133, the same bits): layer `il`'s input norm by the
         // previous layer's FFN sum (`pre`), and a whole layer's post-attention norm.
@@ -315,7 +325,7 @@ impl Arch for Qwen35 {
             // over machines the residual is added in the sum's kernel (#1133 r2, the same
             // bits), and the post-attention norm where its FFN reads its FP8 codes (#1133).
             let post_w = m.lw(il, "post_attention_norm.weight")?;
-            let comm = m.tp_net_comm().filter(|_| attn.ne() == x.ne());
+            let comm = m.tp_net_comm().filter(|_| !writes && attn.ne() == x.ne());
             let post = match comm {
                 Some(_) => m.norm_fold(pass, x, post_w, false, (il, "ffn_gate.weight")),
                 None => None,
@@ -338,7 +348,10 @@ impl Arch for Qwen35 {
                     } else {
                         Role::Attention
                     };
-                    let x_attn = if m.needs_sum(il, role) {
+                    let x_attn = if writes {
+                        let out = m.tp_sum_for(ctx, il, role, attn);
+                        pass.add_write(m, il, "attn", out, x)
+                    } else if m.needs_sum(il, role) {
                         m.tp_sum_add(ctx, attn, x)
                     } else {
                         ctx.add(attn, x)
@@ -348,7 +361,7 @@ impl Arch for Qwen35 {
             };
             pass.tap.tap("attn_residual", il, x_attn);
             pass.tap.tap("attn_post_norm", il, h);
-            if !hp.moe && !pass.tap.on {
+            if !writes && !hp.moe && !pass.tap.on {
                 let ffn = m.ffn(ctx, il, h)?;
                 let next = match m.tp_net_comm().filter(|_| ffn.ne() == x_attn.ne()) {
                     Some(comm) => in_norm(il + 1, x_attn)?.map(|nm| (comm, nm)),
@@ -370,7 +383,7 @@ impl Arch for Qwen35 {
                     m.tp_sum_for(ctx, il, Role::Ffn, m.ffn(ctx, il, h)?)
                 };
                 pass.tap.tap("ffn_out", il, ffn);
-                x = ctx.add(ffn, x_attn);
+                x = pass.add_write(m, il, "ffn", ffn, x_attn);
             }
             pass.tap.tap("l_out", il, x);
             if capture.contains(&il) {

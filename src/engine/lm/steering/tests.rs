@@ -92,3 +92,127 @@ fn keys_keep_the_prompts_apart() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_ranks_resume_only_their_own_setting() {
+    use crate::engine::{Engine, lm::LmEngine};
+    use crate::gguf::{GgufWriter, Value};
+    use crate::model::{core::cvec, muse, qwen35};
+    use crate::spec::dflash::tiny::{TINY_V2, TinyDraft, write_gguf};
+    use crate::spec::{SpecConfig, SpecKind};
+    use engine::{ask, config};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.gguf");
+    let vector = dir.path().join("vector.gguf");
+    let prompt = "The quick brown fox jumps over the lazy dog. ".repeat(3);
+    for qwen in [true, false] {
+        let layers = if qwen {
+            let cfg = qwen35::tiny::TinyConfig {
+                mtp: true,
+                ..Default::default()
+            };
+            qwen35::tiny::write_groups::<2, 8>(&model, &cfg).unwrap();
+            cfg.n_layer as usize
+        } else {
+            muse::tiny::write_heads(&model, 11, 8, 2).unwrap();
+            muse::tiny::N_LAYER
+        };
+        let mut w = GgufWriter::new();
+        w.set("general.architecture", &Value::String(cvec::ARCH.into()))
+            .unwrap();
+        for il in 0..layers {
+            let v: Vec<_> = (0..64)
+                .flat_map(|i| (((i * 23 + il) % 17) as f32 / 8. - 1.).to_le_bytes())
+                .collect();
+            w.add_tensor(
+                &format!("direction.{il}"),
+                crate::ggml::types::F32,
+                &[64],
+                &v,
+            )
+            .unwrap();
+        }
+        w.write(&vector).unwrap();
+        let mut cfg = config(&model, Some(vector.clone()));
+        cfg.threads = 1;
+        cfg.max_batch_tokens = 40;
+        cfg.prefill_chunk = 16;
+        cfg.ring_step = Some(16);
+        if qwen {
+            mismatched_hello(&cfg);
+        }
+        for (n, planned) in [(1, false), (2, false), (2, true), (3, true), (4, true)] {
+            cfg.tp = n;
+            cfg.tp_plan = planned.then_some(crate::tp::Mode::Run);
+            cfg.control_vector.as_mut().unwrap().default_on = planned;
+            let e = LmEngine::load(cfg.clone()).unwrap();
+            let (on, cached) = ask(&e, &prompt, json!(true)).await;
+            assert_eq!(cached, 0);
+            let (again, cached) = ask(&e, &prompt, json!(1.0)).await;
+            assert_eq!(on, again);
+            assert!(cached > 0);
+            let (other, cached) = ask(&e, &prompt, json!(-0.5)).await;
+            assert_eq!(cached, 0);
+            assert_ne!(on, other);
+            let (off, cached) = ask(&e, &prompt, json!(false)).await;
+            assert_eq!(cached, 0);
+            assert_ne!(on, off);
+            let (default, _) = ask(&e, &prompt, json!(null)).await;
+            assert_eq!(&default, if planned { &on } else { &off });
+            let (a, b) = tokio::join!(ask(&e, &prompt, json!(-0.5)), ask(&e, &prompt, json!(true)));
+            assert_eq!(a.0, other);
+            assert_eq!(b.0, on);
+            drop(e);
+
+            if !qwen && n != 2 {
+                continue;
+            }
+            let mut spec = SpecConfig {
+                kind: SpecKind::Mtp,
+                fixed: true,
+                k: 3,
+                ..Default::default()
+            };
+            if !qwen {
+                let draft = dir.path().join("draft.gguf");
+                write_gguf(
+                    &draft,
+                    &TinyDraft {
+                        v2: Some(TINY_V2),
+                        n_ff: 128,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                spec.kind = SpecKind::Dflash;
+                spec.draft = Some(draft);
+                spec.k = 5;
+            }
+            let mut drafting = cfg.clone();
+            drafting.spec = spec;
+            let e = LmEngine::load(drafting).unwrap();
+            assert_eq!(on, ask(&e, &prompt, json!(true)).await.0);
+            assert!(e.stats().spec.drafted > 0);
+        }
+    }
+}
+
+fn mismatched_hello(cfg: &crate::engine::lm::LmConfig) {
+    use crate::engine::lm::{LmEngine, tp_pair};
+    use crate::model::core::{cvec::Mode, pair::sum::PairSum};
+    use std::sync::Arc;
+
+    let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    let sum = Arc::new(PairSum::new([cpu, cpu], cpu, 1024).unwrap());
+    let mut ranks = tp_pair::rank_configs(cfg, sum, 0);
+    let mut follower = ranks.pop().unwrap();
+    follower.control_vector.as_mut().unwrap().mode = Some(Mode::Project);
+    let handle = std::thread::spawn(move || assert!(LmEngine::load(follower).is_err()));
+    let err = LmEngine::load(ranks.pop().unwrap()).err().unwrap();
+    assert!(
+        err.to_string().contains("--control-vector differs"),
+        "{err}"
+    );
+    handle.join().unwrap();
+}
