@@ -4,7 +4,6 @@ time: 2026-12-20T19:23Z
 description: unsloth's DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS now runs split across two DGX Sparks. One user decodes at 17.7 tok/s plain (llama.cpp b12062 over RPC: 14.6-16.8), 22.5 with --ds41-expert-mv and 30.1-38.2 with its DSpark drafter, and the memory plan now reports the ~177K context that really fits instead of 206K that ran out of memory.
 prs: 539, 540, 542, 543, 544, 545
 tags: dgx-spark, sm120
-draft: true
 ---
 DeepSeek-V4.1-Flash is too big for one Spark even at 2 bits: unsloth's UD-IQ2_XXS of the 1214 checkpoint is ~154 GiB
 without its Engram table, and the table is another 126 GiB. So it goes across two DGX Sparks over the QSFP
