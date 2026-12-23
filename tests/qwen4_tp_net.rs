@@ -102,6 +102,17 @@ fn free_ports(n: usize) -> Vec<String> {
         .collect()
 }
 
+/// Which routed experts the ranks hold with `--tp-moe-ep`.
+#[derive(Clone, Debug)]
+enum Held {
+    /// Their share of the ids.
+    Share,
+    /// What a placement gives them (`--tp-moe-ep-place`).
+    Placed(Arc<Placement>),
+    /// All of them, each step's shared out (`--tp-moe-ep-balance`).
+    All,
+}
+
 /// The output of one rank, then of two ranks (twice) must be the same, with `spec`.
 async fn two_ranks_match_one(path: &std::path::Path, spec: SpecConfig) {
     two_ranks_match_one_with(path, spec, Wire::F32, 0, false, Overlap::Off).await;
@@ -118,7 +129,16 @@ async fn two_ranks_match_one_with(
     overlap: Overlap,
 ) {
     two_ranks_match_one_all(
-        path, spec, wire, seq_par, chain, false, None, None, overlap, false,
+        path,
+        spec,
+        wire,
+        seq_par,
+        chain,
+        false,
+        None,
+        Held::Share,
+        overlap,
+        false,
     )
     .await;
 }
@@ -133,11 +153,21 @@ async fn two_ranks_match_one_rows(
     chain: bool,
     local_rows: bool,
 ) -> (u64, u64) {
-    two_ranks_match_one_ep(path, spec, wire, seq_par, chain, local_rows, None, None).await
+    two_ranks_match_one_ep(
+        path,
+        spec,
+        wire,
+        seq_par,
+        chain,
+        local_rows,
+        None,
+        Held::Share,
+    )
+    .await
 }
 
 /// [`two_ranks_match_one_rows`], and with `ep` `--tp-moe-ep` with `--moe-kernel ep` (for
-/// every run, one rank's too) and `place` its `--tp-moe-ep-place` placement.
+/// every run, one rank's too), the ranks holding the experts `held` says.
 #[allow(clippy::too_many_arguments)]
 async fn two_ranks_match_one_ep(
     path: &std::path::Path,
@@ -147,7 +177,7 @@ async fn two_ranks_match_one_ep(
     chain: bool,
     local_rows: bool,
     ep: Option<MoeKernel>,
-    place: Option<Arc<Placement>>,
+    held: Held,
 ) -> (u64, u64) {
     two_ranks_match_one_all(
         path,
@@ -157,7 +187,7 @@ async fn two_ranks_match_one_ep(
         chain,
         local_rows,
         ep,
-        place,
+        held,
         Overlap::Off,
         false,
     )
@@ -174,7 +204,7 @@ async fn two_ranks_match_one_all(
     chain: bool,
     local_rows: bool,
     ep: Option<MoeKernel>,
-    place: Option<Arc<Placement>>,
+    held: Held,
     overlap: Overlap,
     draft_split: bool,
 ) -> (u64, u64) {
@@ -204,7 +234,11 @@ async fn two_ranks_match_one_all(
         moe_ep: ep.is_some(),
         overlap,
         draft_split,
-        moe_ep_place: place.clone(),
+        moe_ep_place: match &held {
+            Held::Placed(p) => Some(p.clone()),
+            _ => None,
+        },
+        moe_ep_balance: matches!(held, Held::All),
         ..Default::default()
     };
     // Rank 1 serves rank 0 until it disconnects; its load returns then.
@@ -223,12 +257,10 @@ async fn two_ranks_match_one_all(
         let two = run_all(&lead).await;
         for (i, (a, b)) in one.iter().zip(&two).enumerate() {
             assert_eq!(
-                a,
-                b,
+                a, b,
                 "{wire:?} wire, seq-par {seq_par}, chain {chain}, local rows {local_rows}, \
-                 ep {ep:?}, placed {}, {overlap:?} overlap, round {round}, prompt {i}: two \
-                 ranks differ from one",
-                place.is_some()
+                 ep {ep:?}, {held:?} experts, {overlap:?} overlap, round {round}, prompt {i}: two \
+                 ranks differ from one"
             );
         }
     }
@@ -397,7 +429,7 @@ async fn two_ranks_split_the_experts() {
             (mtp_spec.clone(), 4, true),
         ] {
             let (wire, ep) = (Wire::F32, Some(kernel));
-            two_ranks_match_one_ep(&path, spec, wire, seq_par, mtp, mtp, ep, None).await;
+            two_ranks_match_one_ep(&path, spec, wire, seq_par, mtp, mtp, ep, Held::Share).await;
         }
     }
 }
@@ -429,15 +461,37 @@ async fn two_ranks_split_the_experts_by_a_placement() {
         layers,
     };
     place.check().unwrap();
-    let place = Some(Arc::new(place));
+    let held = Held::Placed(Arc::new(place));
     for kernel in [MoeKernel::Graph, MoeKernel::Fused] {
         for (spec, seq_par, mtp) in [
             (SpecConfig::default(), 0, false),
             (mtp_spec.clone(), 4, true),
         ] {
             let (wire, ep) = (Wire::F32, Some(kernel));
-            two_ranks_match_one_ep(&path, spec, wire, seq_par, mtp, mtp, ep, place.clone()).await;
+            two_ranks_match_one_ep(&path, spec, wire, seq_par, mtp, mtp, ep, held.clone()).await;
         }
+    }
+}
+
+/// `--tp-moe-ep-balance` (#1456): both ranks hold every expert and share out each step's; still
+/// the output of one rank, plain and drafting with the MTP head, with the tokens split too.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_share_out_each_steps_experts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q4.gguf");
+    let mtp = dir.path().join("mtp.gguf");
+    tiny::write_tp(&path, Some(&mtp), 11).unwrap();
+    let mtp_spec = SpecConfig {
+        kind: SpecKind::Mtp,
+        k: 3,
+        fixed: true,
+        p_min: 0.0,
+        draft: Some(mtp),
+        ..Default::default()
+    };
+    for (spec, seq_par, mtp) in [(SpecConfig::default(), 0, false), (mtp_spec, 4, true)] {
+        let (wire, ep) = (Wire::F32, Some(MoeKernel::Graph));
+        two_ranks_match_one_ep(&path, spec, wire, seq_par, mtp, mtp, ep, Held::All).await;
     }
 }
 
@@ -502,7 +556,7 @@ async fn two_ranks_draft_with_dflash_from_stream_means() {
                     false,
                     false,
                     None,
-                    None,
+                    Held::Share,
                     Overlap::Off,
                     draft_split,
                 )

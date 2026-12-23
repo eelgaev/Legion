@@ -2020,6 +2020,24 @@ impl Model {
         Ok(())
     }
 
+    /// [`Self::set_tp_moe_ep`] with every expert on this rank, each step's shared out among the
+    /// ranks (`--tp-moe-ep-balance`, #1456, [`tp_ep::balance`]): the model was loaded from
+    /// [`crate::tp_net::shard::qwen4::Experts::All`].
+    pub fn set_tp_moe_ep_balance(&mut self, rank: usize, ranks: usize) -> Result<(), ModelError> {
+        if self.experts.is_some() {
+            return Err(ModelError::Unsupported(
+                "--tp-moe-ep-balance with an expert cache".into(),
+            ));
+        }
+        self.tp_ep = Some(tp_ep::TpEp::balanced(
+            self.hp.n_expert as usize,
+            rank,
+            ranks,
+        )?);
+        tp_ep::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The fused expert op's slot table of layer `il` (-1 for the experts other ranks hold)
     /// when this rank holds a share of the experts whose `ffn_up_exps` is `up`
     /// ([`Self::set_tp_moe_ep`]); `None` otherwise.
@@ -6664,7 +6682,7 @@ impl Model {
                 gate: self.lw(il, "ffn_gate_exps.weight")?,
                 down: self.lw(il, "ffn_down_exps.weight")?,
                 // With a share of the experts, the others' pairs are skipped.
-                table: ep.map(|ep| ep.table(il)),
+                table: ep.filter(|ep| !ep.is_balanced()).map(|ep| ep.table(il)),
                 scale: None,
             };
             // Per-expert scales (NVFP4 checkpoints) stay on the mul_mat_id path, and so do
@@ -6677,8 +6695,12 @@ impl Model {
             // matvec over the share (the router's ids as they are: the others' pairs skipped,
             // their rows 0), where the row split takes ggml's mmvq; the fused op is slower for
             // 1-3 tokens (#798). A forced fused op (`--moe-kernel fused`) keeps every step.
+            // With every expert on every rank (`--tp-moe-ep-balance`, #1456) the step's pairs are
+            // shared out by the ids: only the paths that take changed ids run.
+            let balanced = ep.is_some_and(tp_ep::TpEp::is_balanced);
             let ep_mv = ep.filter(|_| {
                 fused.is_none()
+                    && !balanced
                     && !scaled
                     && expert_mv::share_fits(refs.gate, refs.up, refs.down, x, selected)
             });
@@ -6687,6 +6709,7 @@ impl Model {
             // per token).
             let ep_fused = ep.is_some() && ep_mv.is_none() && cfg!(feature = "cuda");
             let fuses = ep_mv.is_none()
+                && !balanced
                 && (fused.is_some() || ep_fused)
                 && !scaled
                 && place_ok
@@ -6705,7 +6728,12 @@ impl Model {
                     });
             if ep_fused && !fuses && !ep_pairs {
                 return Err(ModelError::Unsupported(format!(
-                    "--tp-moe-ep: layer {il}'s experts on the fused expert op"
+                    "--tp-moe-ep{}: layer {il}'s experts",
+                    if balanced {
+                        "-balance (needs experts with per-expert scales, as NVFP4 checkpoints have)"
+                    } else {
+                        " on the fused expert op"
+                    }
                 )));
             }
             // The weight, scale and name of layer `il`'s expert stack `name`.
@@ -6718,7 +6746,7 @@ impl Model {
             // the kernels skip (their rows 0), instead of computing them on the rank's first
             // expert. The same bits for the rank's own pairs, and the others' add nothing
             // either way (`--no-tp-moe-ep-skip`: the remap below).
-            let ep_skip = ep_pairs && tp_ep::skip() && {
+            let ep_skip = ep_pairs && (tp_ep::skip() || balanced) && {
                 let (wg, sg, gn) = weight("ffn_gate_exps.weight")?;
                 let (wu, su, un) = weight("ffn_up_exps.weight")?;
                 let (wd, sd, dn) = weight("ffn_down_exps.weight")?;
@@ -6727,14 +6755,15 @@ impl Model {
             };
             // The paths below compute every routed pair: with a share of the experts (on the
             // CPU), the others' ids point into the share and their weights are zero.
+            let step_rows = rows.filter(|r| r.ne()[0] == n);
             let selected = match ep {
                 Some(ep) if ep_skip => {
-                    let (ids, masked) = ep.remap_skips(ctx, il, selected, w2, n);
+                    let (ids, masked) = ep.remap_skips(ctx, il, selected, w2, n, step_rows);
                     w = ctx.reshape_3d(masked, 1, used, n);
                     ids
                 }
                 Some(ep) if !fuses && ep_mv.is_none() => {
-                    let (ids, masked) = ep.remap(ctx, il, selected, w2, n);
+                    let (ids, masked) = ep.remap(ctx, il, selected, w2, n, step_rows);
                     w = ctx.reshape_3d(masked, 1, used, n);
                     ids
                 }

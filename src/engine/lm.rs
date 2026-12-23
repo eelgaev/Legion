@@ -6078,7 +6078,10 @@ impl LmEngine {
             s.set_sums(&mut model);
         }
         if let Some((rank, ranks, place)) = tp_node::moe_ep(&cfg) {
-            model.set_tp_moe_ep(rank, ranks, place)?;
+            match &cfg.tp_net {
+                Some(t) if t.moe_ep_balance => model.set_tp_moe_ep_balance(rank, ranks)?,
+                _ => model.set_tp_moe_ep(rank, ranks, place)?,
+            }
         } else if let Some(t) = &cfg.tp_net
             && crate::model::deepseek41::params(&model.hp).is_some()
         {

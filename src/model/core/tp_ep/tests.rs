@@ -143,7 +143,7 @@ fn partial(e: &Experts, ep: Option<usize>, place: Option<&Placement>, fused: boo
         (op, None)
     } else {
         let (ids, w) = match &share {
-            Some(s) => s.remap(&ctx, IL, idt, wt, nt),
+            Some(s) => s.remap(&ctx, IL, idt, wt, nt, None),
             None => (idt, wt),
         };
         let x3 = ctx.reshape_3d(xt, N_EMBD as i64, 1, nt);
@@ -278,7 +278,7 @@ fn skips_remap_gathers_the_tables() {
     let wide = ctx.new_tensor(types::I32, &[2 * nu, nt]).as_input();
     let idt = ctx.view_2d(wide, [nu, nt], wide.nb()[1], 0);
     let wt = ctx.new_tensor(types::F32, &[nu, nt]).as_input();
-    let (ids, w) = share.remap_skips(&ctx, IL, idt, wt, nt);
+    let (ids, w) = share.remap_skips(&ctx, IL, idt, wt, nt, None);
     let (ids, w) = (ctx.cont(ids).as_output(), w.as_output());
     let mut graph = ctx.new_graph(64);
     graph.expand(ids);

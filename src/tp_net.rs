@@ -119,6 +119,9 @@ pub struct TpNetConfig {
     /// With `moe_ep`: which rank holds each routed expert, per layer (`--tp-moe-ep-place`,
     /// #803, [`ep_place`]); `None`: the contiguous split.
     pub moe_ep_place: Option<std::sync::Arc<ep_place::Placement>>,
+    /// With `moe_ep`: every rank holds all routed experts and each step shares out the ones it
+    /// uses (`--tp-moe-ep-balance`, #1456); off: each rank holds and runs its own.
+    pub moe_ep_balance: bool,
     /// `--spec dflash`: every rank holds its share of the drafter's FFN and runs every draft
     /// round with rank 0 (`--tp-draft-split`, #619; [`crate::spec::dflash::TpShare`]); off:
     /// rank 0 drafts alone.

@@ -279,6 +279,12 @@ pub(super) fn start(
     let n = t.n_ranks();
     // DeepSeek-V4.1-Flash always shares its experts out whole ([`tp_net::shard::deepseek41`]).
     let ds41 = gguf.architecture().as_deref() == Some(crate::model::deepseek41::ARCH);
+    if t.moe_ep_balance && (ds41 || !t.moe_ep || t.moe_ep_place.is_some()) {
+        return Err(device(
+            "--tp-moe-ep-balance: with --tp-moe-ep, without --tp-moe-ep-place, \
+             Qwen3.8-Flash-Next (qwen4exp) only",
+        ));
+    }
     let share = if t.moe_ep && !ds41 {
         if gguf.architecture().as_deref() != Some("qwen4exp") {
             return Err(device("--tp-moe-ep: Qwen3.8-Flash-Next (qwen4exp) only"));
@@ -369,6 +375,7 @@ pub(super) fn mtp_share(
 /// How `cfg`'s ranks share the routed experts out (`--tp-moe-ep`, #798).
 fn experts(cfg: &LmConfig) -> tp_net::shard::qwen4::Experts {
     match &cfg.tp_net {
+        Some(t) if t.moe_ep && t.moe_ep_balance => tp_net::shard::qwen4::Experts::All,
         Some(t) if t.moe_ep => match &t.moe_ep_place {
             Some(p) => tp_net::shard::qwen4::Experts::Placed(p.clone()),
             None => tp_net::shard::qwen4::Experts::Whole,

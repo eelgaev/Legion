@@ -78,10 +78,13 @@ pub enum Experts {
     /// `r` holds [`Placement::experts_of`]`(layer, r)`, ascending (the contiguous split for
     /// layers the table does not name).
     Placed(Arc<Placement>),
+    /// Every rank holds every expert at full width (`--tp-moe-ep-balance`, #1456): each step
+    /// shares out the experts it uses ([`crate::model::core::tp_ep`]).
+    All,
 }
 
 impl Experts {
-    /// Whether the routed experts go by expert index ([`Experts::Whole`] or placed).
+    /// Whether every expert a rank holds is whole ([`Experts::Whole`], placed or all).
     pub fn whole(&self) -> bool {
         !matches!(self, Experts::Rows)
     }
@@ -436,6 +439,7 @@ fn expert_piece(
             }
             let runs = match experts {
                 Experts::Placed(p) => ep_place::runs(&p.experts_of(il, rank)),
+                Experts::All => return Ok(Some(Piece::Mirrored)),
                 _ => vec![expert_range(n_expert, n, rank)?],
             };
             Ok(Some(Piece::Experts(runs)))

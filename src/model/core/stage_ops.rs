@@ -100,6 +100,9 @@ pub(crate) const PURE: &[&str] = &[
     "moe_tail",
     "moe_sum_gate",
     "ids_remap",
+    // The step's experts shared out among the ranks (#1456): one kernel over the router's ids and
+    // weights, its parameters fixed at load.
+    "ep_balance",
     "gate_q8",
     "shared_q8",
     // Q8_0 projections of 9-255 tokens sharing one quantization (#836): ggml's quantization (if

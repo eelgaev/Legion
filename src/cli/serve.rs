@@ -978,6 +978,14 @@ pub(super) struct ModelArgs {
     /// contiguous split. Every rank must pass the same file. Off by default.
     #[arg(long, requires = "tp_moe_ep", value_name = "FILE")]
     pub tp_moe_ep_place: Option<PathBuf>,
+    /// With --tp-moe-ep: every rank holds all routed experts, and each step shares out the ones
+    /// it uses evenly (most used first, dealt out in turn), so no rank waits for the one that
+    /// drew more of them. Needs the memory for the other ranks' experts (Qwen3.8-Flash-Next
+    /// NVFP4 on two ranks: 34 GB more on each). On CUDA for experts with per-expert scales (NVFP4
+    /// checkpoints). The MoE sum's order changes, so output may differ in bits from the split
+    /// by id. Every rank must pass it. Off by default.
+    #[arg(long, requires = "tp_moe_ep", conflicts_with = "tp_moe_ep_place")]
+    pub tp_moe_ep_balance: bool,
     /// Appends every MoE layer's router choices (the top-k expert ids of each token of each
     /// step, decode, prompts and MTP drafts alike) to FILE, for `legion ep-place`. Each step's
     /// ids are copied to the host before the step goes on, so the server runs slower while
@@ -2767,6 +2775,7 @@ pub async fn run(
                     moe_ep: e.model.tp_moe_ep,
                     overlap: e.model.tp_overlap,
                     moe_ep_place: moe_ep_place.clone(),
+                    moe_ep_balance: e.model.tp_moe_ep_balance,
                     draft_split: e.model.tp_draft_split,
                 }),
                 glm_parallel_decode: e.model.glm_parallel_decode,

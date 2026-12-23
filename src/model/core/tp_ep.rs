@@ -25,6 +25,7 @@
 //!   computed but add nothing. Not on CUDA: a token then names slot 0 several times, and
 //!   ggml-cuda's `mul_mat_id` grouping (`mmid.cu`) counts an expert once per token.
 
+pub(crate) mod balance;
 #[cfg(test)]
 mod tests;
 
@@ -74,6 +75,9 @@ pub(crate) struct TpEp {
     /// The layers placed by `--tp-moe-ep-place` (#803), which have tables of their own; the
     /// others take the contiguous split's.
     placed: std::collections::BTreeSet<usize>,
+    /// `--tp-moe-ep-balance` (#1456): this rank and the rank count, every rank holding every
+    /// expert; the steps' pairs are shared out by [`balance`] and there are no tables.
+    balanced: Option<(usize, usize)>,
 }
 
 /// The tables for experts `[lo, lo + n_local)` of `n_expert`: the fused op's slot table (-1 for
@@ -171,7 +175,30 @@ impl TpEp {
             lo,
             n_local,
             placed,
+            balanced: None,
         })
+    }
+
+    /// Rank `rank` of `ranks` holding all `n_expert` experts (`--tp-moe-ep-balance`, #1456).
+    pub(crate) fn balanced(n_expert: usize, rank: usize, ranks: usize) -> Result<Self, ModelError> {
+        if n_expert == 0 || n_expert as i64 > balance::MAX_EXPERTS || rank >= ranks {
+            return Err(ModelError::Layout(format!(
+                "--tp-moe-ep-balance: {n_expert} routed experts on rank {rank} of {ranks}"
+            )));
+        }
+        Ok(Self {
+            ctx: Context::new(1, 0),
+            n_expert,
+            lo: 0,
+            n_local: n_expert,
+            placed: Default::default(),
+            balanced: Some((rank, ranks)),
+        })
+    }
+
+    /// Whether every rank holds every expert ([`Self::balanced`]).
+    pub(crate) fn is_balanced(&self) -> bool {
+        self.balanced.is_some()
     }
 
     /// Layer `il`'s tables' names' suffix: its own if placed, else the contiguous split's.
@@ -198,7 +225,7 @@ impl TpEp {
     /// Whether a layer whose `ffn_up_exps` is `up` holds this rank's share (an MTP head cut
     /// the same way does; one left whole would not).
     pub(crate) fn cuts(&self, up: Tensor<'_>) -> bool {
-        self.n_local < self.n_expert && up.ne()[2] as usize == self.n_local
+        (self.n_local < self.n_expert || self.is_balanced()) && up.ne()[2] as usize == self.n_local
     }
 
     /// Layer `il`'s fused expert op table: I32 `[n_expert]`, expert `e`'s slot or -1.
@@ -209,7 +236,9 @@ impl TpEp {
     }
 
     /// Layer `il`'s router choices `selected` (`[n_used, n]`) remapped into the rank's stack
-    /// and the router weights `w` (`[n_used, n]`) with the other ranks' experts zeroed.
+    /// and the router weights `w` (`[n_used, n]`) with the other ranks' experts zeroed. With
+    /// [`Self::balanced`], the choices as they are (every pair computed) and the weights of the
+    /// other ranks' pairs zeroed; `rows` as in [`balance::share`].
     pub(crate) fn remap<'a>(
         &'a self,
         ctx: &'a Context,
@@ -217,7 +246,12 @@ impl TpEp {
         selected: Tensor<'a>,
         w: Tensor<'a>,
         n: i64,
+        rows: Option<Tensor<'a>>,
     ) -> (Tensor<'a>, Tensor<'a>) {
+        if let Some(at) = self.balanced {
+            let (_, w) = balance::share(ctx, selected, w, rows, self.n_expert, at);
+            return (ctx.cont(selected), w);
+        }
         let used = selected.ne()[0];
         let flat = ctx.reshape_1d(ctx.cont(selected), used * n);
         let at = self.at(il);
@@ -231,7 +265,7 @@ impl TpEp {
     /// [`Self::remap`] with the other ranks' experts' ids -1 instead of 0 (the slot table's,
     /// [`Self::table`]): for Legion's grouped NVFP4 kernels, which skip such pairs and write
     /// their rows 0 ([`crate::model::nvfp4_mm::skips`], #1176). The router weights are masked
-    /// as there.
+    /// as there. With [`Self::balanced`], [`balance::share`]'s.
     pub(crate) fn remap_skips<'a>(
         &'a self,
         ctx: &'a Context,
@@ -239,7 +273,11 @@ impl TpEp {
         selected: Tensor<'a>,
         w: Tensor<'a>,
         n: i64,
+        rows: Option<Tensor<'a>>,
     ) -> (Tensor<'a>, Tensor<'a>) {
+        if let Some(at) = self.balanced {
+            return balance::share(ctx, selected, w, rows, self.n_expert, at);
+        }
         let used = selected.ne()[0];
         let at = self.at(il);
         let table = |what: &str| self.ctx.tensor(&name(what, at)).expect("created in new");
