@@ -23,12 +23,14 @@
 //! without a vector.
 //!
 //! An architecture opts in ([`Arch::control_vectors`]) and calls [`Pass::sublayer_out`] on each
-//! sub-layer's output before writing it.
+//! sub-layer's output before writing it, or [`Pass::added`] on the residual right after, where one
+//! kernel norms and adds the output.
 //!
 //! [`Executor::set_steer`]: super::Executor::set_steer
 //! [`Inputs::steer`]: super::Inputs::steer
 //! [`Arch::control_vectors`]: super::Arch::control_vectors
 //! [`Pass::sublayer_out`]: super::Pass::sublayer_out
+//! [`Pass::added`]: super::Pass::added
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
@@ -370,6 +372,12 @@ impl Model {
 }
 
 impl<'a> Pass<'a> {
+    /// The directions layer `il`'s sub-layer outputs are steered by in this step, if they are.
+    fn steering(&self, m: &'a Model, il: usize) -> Option<(Tensor<'a>, Tensor<'a>, Mode)> {
+        let (coef, v) = (self.steer?, m.cvec.as_ref()?);
+        Some((v.layer(il)?, coef, v.mode))
+    }
+
     /// What sub-layer `sub` (`attn`, `ffn`) of layer `il` writes to the residual stream: `out`
     /// (`[n_embd, n]`), steered by the model's control vector in a step that steers and a layer
     /// the vector has.
@@ -380,15 +388,43 @@ impl<'a> Pass<'a> {
         sub: &str,
         out: Tensor<'a>,
     ) -> Tensor<'a> {
-        let out = match (self.steer, &m.cvec) {
-            (Some(coef), Some(v)) => match v.layer(il) {
-                Some(dirs) => apply(self.ctx, out, dirs, coef, v.mode),
-                None => out,
-            },
-            _ => out,
-        };
+        let out = self.steered(m, il, out);
         self.tap.sublayer(sub, il, out);
         out
+    }
+
+    /// [`Self::sublayer_out`] of an output recordings do not list.
+    pub(crate) fn steered(&self, m: &'a Model, il: usize, out: Tensor<'a>) -> Tensor<'a> {
+        match self.steering(m, il) {
+            Some((dirs, coef, mode)) => apply(self.ctx, out, dirs, coef, mode, None),
+            None => out,
+        }
+    }
+
+    /// Whether [`Self::added`] changes layer `il`'s residual: its reader then comes after it, not
+    /// in the kernel that makes the sum.
+    pub(crate) fn steers(&self, m: &'a Model, il: usize) -> bool {
+        self.steering(m, il).is_some()
+    }
+
+    /// [`Self::sublayer_out`] for an architecture whose sub-layer output `out` is added to the
+    /// residual `x` in one kernel with its norm: from the sum `r = x + out` (`[n_embd, n]`, read
+    /// by nothing else yet), the residual with the steered output. `out` is taken as `r - x`, so
+    /// the kernel stays and unsteered rows keep their bits. A recording reads the output itself
+    /// ([`Tap::last`]) and steers it before the sum instead.
+    ///
+    /// [`Tap::last`]: super::Tap
+    pub(crate) fn added(
+        &self,
+        m: &'a Model,
+        il: usize,
+        x: Tensor<'a>,
+        r: Tensor<'a>,
+    ) -> Tensor<'a> {
+        match self.steering(m, il).filter(|_| self.tap.last.is_none()) {
+            Some((dirs, coef, mode)) => apply(self.ctx, r, dirs, coef, mode, Some(x)),
+            None => r,
+        }
     }
 }
 
@@ -405,13 +441,15 @@ static CVEC: ExternalOp = ExternalOp {
 /// by `mode` with factor `coef[t]` (F32 `[n]`), in place: columns with factor 0 are not touched.
 /// In place so that the step's other tensors keep the memory they have in the plain step: where
 /// buffers overlap decides which chains ggml-cuda fuses, and with it the rounding of every row
-/// ([`super::stable_fusions`]). Only for an `x` nothing else reads.
+/// ([`super::stable_fusions`]). Only for an `x` nothing else reads. With `base` (`x`'s shape) the
+/// column a projection is taken of is `x - base`, the change still made to `x`.
 pub(crate) fn apply<'a>(
     ctx: &'a Context,
     x: Tensor<'a>,
     dirs: Tensor<'a>,
     coef: Tensor<'a>,
     mode: Mode,
+    base: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let [e, n, n2, n3] = x.ne();
     assert!(
@@ -422,7 +460,16 @@ pub(crate) fn apply<'a>(
         dirs.ne()[0] == e && dirs.ne()[1] <= MAX_RANK as i64 && coef.ne()[0] == n,
         "cvec: operands"
     );
-    ctx.external_inplace(&CVEC, x, &[dirs, coef], &[i32::from(mode == Mode::Project)])
+    let mut args = vec![dirs, coef];
+    // Adding a vector does not read the output.
+    if let Some(b) = base.filter(|_| mode == Mode::Project) {
+        assert!(
+            b.ty() == types::F32 && b.ne() == x.ne() && b.nb()[0] == 4,
+            "cvec: the base is not of the output's shape"
+        );
+        args.push(b);
+    }
+    ctx.external_inplace(&CVEC, x, &args, &[i32::from(mode == Mode::Project)])
 }
 
 unsafe fn cpu_cvec(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -443,6 +490,12 @@ unsafe fn cpu_cvec(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 e,
             );
             h.copy_from_slice(out);
+            if let Some(b) = dst.src[3].as_ref() {
+                let row = (b.data as *const u8).add(t * b.nb[1]) as *const f32;
+                for (h, b) in h.iter_mut().zip(std::slice::from_raw_parts(row, e)) {
+                    *h -= b;
+                }
+            }
             for v in v.chunks_exact(e) {
                 let f = if project {
                     -c * h.iter().zip(v).map(|(a, b)| a * b).sum::<f32>()
@@ -464,7 +517,9 @@ struct Args {
     x: *mut f32,
     dirs: *const f32,
     coef: *const f32,
+    base: *const f32,
     x_ld: i64,
+    base_ld: i64,
     e: i32,
     r: i32,
     project: i32,
@@ -497,11 +552,14 @@ unsafe fn cuda_cvec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
     // SAFETY: a node made by `apply`, device tensors of the stream's device.
     unsafe {
         let (x, dirs, coef) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
+        let base = dst.src[3].as_ref();
         let mut a = Args {
             x: dst.data as *mut f32,
             dirs: dirs.data as *const f32,
             coef: coef.data as *const f32,
+            base: base.map_or(std::ptr::null(), |b| b.data as *const f32),
             x_ld: x.nb[1] as i64 / 4,
+            base_ld: base.map_or(0, |b| b.nb[1] as i64 / 4),
             e: x.ne[0] as i32,
             r: dirs.ne[1] as i32,
             project: crate::ggml::external_params(dst)[0],

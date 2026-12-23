@@ -5617,11 +5617,11 @@ impl LmEngine {
         }
         // A sequence's steering is not sent to other ranks or nodes.
         if cfg.control_vector.is_some()
-            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
+            && (cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
         {
             return Err(LoadError::Device(
-                "--control-vector does not run with tensor parallelism or a model split over \
-                 machines yet"
+                "--control-vector does not run with one executor per GPU (--tp-per-gpu, a dense \
+                 Qwen's --tp 2) or a model split over machines yet; Gemma 4's --tp 2 takes it"
                     .into(),
             ));
         }
@@ -5837,6 +5837,10 @@ impl LmEngine {
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
         );
+        // So does a control vector's.
+        if cfg.control_vector.is_some() {
+            crate::ggml::meta_ext::set_enabled(true);
+        }
         // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
         // (#1359): set before the meta backend is made, too.
         crate::model::core::q8_group::meta::apply_default(

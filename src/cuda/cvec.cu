@@ -2,7 +2,8 @@
 // (src/model/core/cvec.rs, `--control-vector`), in place, one CTA per token:
 //
 //   add:      x += c * v
-//   project:  x -= c * sum_k (x . v_k) v_k      (v_k = sqrt(alpha_k) * unit direction)
+//   project:  x -= c * sum_k (h . v_k) v_k      (v_k = sqrt(alpha_k) * unit direction), h = x, or
+//             x - base where x already holds the residual the output was added to
 //
 // with c the token's own factor: tokens of sequences with different settings share a launch, and
 // a token with c == 0 is left alone. Plain SIMT code, the same on every target. Rust launches it.
@@ -16,7 +17,8 @@ struct legion_cvec {
     float *       x;     // token t's [e] at x + t * x_ld
     const float * dirs;  // [e, r]
     const float * coef;  // [n]
-    long long     x_ld;
+    const float * base;  // null, or token t's [e] at base + t * base_ld
+    long long     x_ld, base_ld;
     int           e, r, project;
 };
 }
@@ -31,6 +33,7 @@ __global__ void __launch_bounds__(CVEC_THREADS) cvec_kernel(const legion_cvec p)
     const long long t = blockIdx.x;
     const int tid = threadIdx.x;
     float * x = p.x + p.x_ld * t;
+    const float * b = p.base ? p.base + p.base_ld * t : nullptr;
     const float c = p.coef[t];
     if (c == 0.0f) {
         return;
@@ -42,7 +45,7 @@ __global__ void __launch_bounds__(CVEC_THREADS) cvec_kernel(const legion_cvec p)
             const float * v = p.dirs + (long long) p.e * k;
             float dot = 0.0f;
             for (int i = tid; i < p.e; i += CVEC_THREADS) {
-                dot += x[i] * v[i];
+                dot += (b ? x[i] - b[i] : x[i]) * v[i];
             }
             dot = block_reduce<block_reduce_method::SUM, CVEC_THREADS>(dot, s_sum);
             f[k] = -c * dot;
