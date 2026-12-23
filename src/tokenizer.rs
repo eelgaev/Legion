@@ -454,6 +454,20 @@ impl Tokenizer {
         out
     }
 
+    /// Encode a chat its template rendered: [`Self::encode`] with specials, but a template that
+    /// writes the BOS token itself (Gemma, Muse Glimmer, NemoChonk) gets no second one from
+    /// `add_bos`. llama.cpp drops the template's instead (`common/chat.cpp`,
+    /// `common_chat_template_direct_apply_impl`), and transformers' `apply_chat_template`
+    /// tokenizes with `add_special_tokens=False`: the same single BOS.
+    pub fn encode_chat(&self, text: &str) -> Vec<u32> {
+        let bos = self.bos.and_then(|b| self.token_text(b));
+        let text = match bos {
+            Some(b) if self.add_bos && !b.is_empty() => text.strip_prefix(b).unwrap_or(text),
+            _ => text,
+        };
+        self.encode(text, true)
+    }
+
     /// Port of `tokenizer_st_partition`: cut the text at special tokens, longest token first.
     /// Control and unknown tokens only match when `parse_special` is on.
     fn partition(&self, text: &str, parse_special: bool) -> Vec<Fragment> {

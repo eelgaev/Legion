@@ -167,13 +167,12 @@ fn read_prompts(args: &ActivationsArgs, gguf: &GgufFile) -> anyhow::Result<Vec<V
             if let Some(Value::String(s)) = v.get("suffix") {
                 text.push_str(s);
             }
-            // As the server: a template that writes the BOS token itself gets no second one, plain
-            // text always gets it.
-            let has_bos = v.get("messages").is_some()
-                && tok.add_bos()
-                && !bos.is_empty()
-                && text.starts_with(&bos);
-            tok.encode_with(&text, !has_bos, true)
+            // As the server: a chat has one BOS, plain text always gets the tokenizer's.
+            if v.get("messages").is_some() {
+                tok.encode_chat(&text)
+            } else {
+                tok.encode(&text, true)
+            }
         };
         let ids: Vec<u32> = ids;
         ensure!(!ids.is_empty(), "{}: an empty prompt", at());

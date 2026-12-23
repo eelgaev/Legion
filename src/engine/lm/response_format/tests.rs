@@ -1,7 +1,7 @@
 use super::*;
 use crate::chat_template::ChatTemplate;
 use crate::engine::lm::LmEngine;
-use crate::engine::{GenerateRequest, ModelInfo, Prompt, SamplingParams};
+use crate::engine::{Engine, GenerateRequest, ModelInfo, Prompt, SamplingParams};
 use crate::gguf::GgufFile;
 use std::sync::{Arc, Mutex};
 
@@ -69,6 +69,27 @@ fn thinking_off_trims_the_qwen_reply_content() {
             "{arch:?}"
         );
     }
+}
+
+/// Every chat endpoint (chat completions, responses, messages, count_tokens) sends a
+/// [`Prompt::Chat`], whose template's BOS is the only one; a raw completion's text gets the
+/// tokenizer's BOS whatever it starts with.
+#[test]
+fn a_chat_prompt_has_one_bos_and_a_raw_one_is_the_callers() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ggml-vocab-gemma-4.gguf");
+    let tok = Arc::new(Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap());
+    let bos = tok.bos_id().unwrap();
+    let mut e = engine_over(Some("gemma4"), tok);
+    e.template = Some(ChatTemplate::new("{{ bos_token }}hi", "<bos>", "<eos>").unwrap());
+    let mut req = request();
+    let chat = e.prompt(&req).unwrap().0;
+    assert_eq!(chat.iter().filter(|&&t| t == bos).count(), 1);
+    assert_eq!(e.count_tokens(&req).unwrap() as usize, chat.len());
+    req.prompt = Prompt::Text("hi".into());
+    assert_eq!(e.prompt(&req).unwrap().0, chat);
+    req.prompt = Prompt::Text("<bos>hi".into());
+    assert_eq!(e.prompt(&req).unwrap().0, [&[bos], &chat[..]].concat());
 }
 
 /// A JSON-mode chat with thinking asked for both ways.
