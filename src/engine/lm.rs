@@ -10996,7 +10996,9 @@ impl Worker {
             return;
         }
         let state = self.saved.longest(prompt);
-        let why = if state > 0 {
+        let why = if state == prompt.len() && matched >= state {
+            "the only saved state is after the whole prompt, which leaves no token to compute"
+        } else if state > 0 {
             "a state of this chat is saved, but its K/V was evicted"
         } else if matched > 0 {
             "its start is cached, but no recurrent state is saved there"
