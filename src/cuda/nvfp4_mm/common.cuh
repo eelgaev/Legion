@@ -205,8 +205,14 @@ namespace {
 constexpr int BK = 64, STAGES = 3;
 // legion_nvfp4_mm::xpf's bit of the weights' L2 prefetch on Ada (nvfp4_mm.rs's XPF_ADA, #1467).
 constexpr int XPF_ADA = 1 << 16;
-// Above it: how many token tiles ahead row tile 0's CTAs prefetch activation rows on Ada (0: not).
-constexpr int XPF_ADA_AHEAD = 17;
+// Above it, 11 bits: how many token tiles ahead of their own the grouped tiles prefetch on Ada, and
+// what: XPF_ADA_ROWS, row tile 0's CTAs the activation rows; XPF_ADA_TILES, every CTA its row
+// tile of that token tile's expert, whole. The rows of an expert are contiguous, so DRAM reads one
+// long run, where the copies take 36 bytes of each of 128 or 256 rows a step: an L40S fed this GEMM
+// ~290 GB/s of weights that way, with or without its MMAs, and the grouped mv, whose stages are
+// 576-byte runs, ~700.
+constexpr int XPF_ADA_AHEAD = 17, XPF_ADA_AHEAD_MAX = (1 << 11) - 1;
+constexpr int XPF_ADA_ROWS = 1 << 28, XPF_ADA_TILES = 1 << 29;
 // smem bytes per weight row: the three 16-byte words holding the row's 36-byte block (it starts
 // 0, 4, 8 or 12 bytes into the first), conflict-free for the fragment reads.
 constexpr int LDW = 48;
@@ -440,6 +446,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
     extern __shared__ __align__(16) unsigned char smem[];
     __shared__ int64_t x_off[GROUPED ? BN : 1], d_off[GROUPED ? BN : 1];
     __shared__ int32_t tile_expert, tile_tokens, tile_first;
+#if __CUDA_ARCH__ == 890
+    __shared__ int32_t ahead_expert;
+#endif
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
 
     int64_t m0, n0 = 0, n_tok;
@@ -487,6 +496,18 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
             }
             return;
         }
+#if __CUDA_ARCH__ == 890
+        // The expert whose weights this CTA prefetches (XPF_ADA_TILES), found beside its own.
+        if (warp == 1 && (p.xpf & XPF_ADA_TILES)) {
+            const int later = tile + ((p.xpf >> XPF_ADA_AHEAD) & XPF_ADA_AHEAD_MAX);
+            int e, first, count;
+            const bool found = !legion_nvfp4::past_plan_tiles<TI>(p, later) &&
+                               find_tile(p.plan, p.n_expert, BN, later, lane, p.sel_lo, p.sel_hi, e, first, count);
+            if (lane == 0) {
+                ahead_expert = found ? e : -1;
+            }
+        }
+#endif
         if (warp == 0) {
             int e, first, count;
             if (!find_tile(p.plan, p.n_expert, BN, tile, lane, p.sel_lo, p.sel_hi, e, first, count)) {
@@ -744,8 +765,19 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
 #elif __CUDA_ARCH__ == 890
     // The same on Ada, a 128-byte line at a time (#1467, opt-in; L2 hints).
     if constexpr (GROUPED) {
-        const int ahead = p.xpf >> XPF_ADA_AHEAD;
-        if (!(DIAG & DIAG_NOX) && ahead > 0 && blockIdx.x % p.tiles_m == 0) {
+        const int ahead = (p.xpf >> XPF_ADA_AHEAD) & XPF_ADA_AHEAD_MAX;
+        if (!(DIAG & DIAG_NOW) && (p.xpf & XPF_ADA_TILES) && ahead_expert >= 0) {
+            const int64_t rows = min((int64_t) BM_OUT, p.m - m0);
+            const uintptr_t off = (uintptr_t) ((int64_t) ahead_expert * p.w_e + m0 * p.w_ld);
+            const int64_t bytes = rows * p.w_ld;
+            for (int which = 0; which < (GLU ? 2 : 1); which++) {
+                const uintptr_t a = (uintptr_t) (which == 0 ? p.w : p.w2) + off;
+                for (uintptr_t l = (a & ~(uintptr_t) 127) + threadIdx.x * 128; l < a + bytes; l += THREADS * 128) {
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(l));
+                }
+            }
+        }
+        if (!(DIAG & DIAG_NOX) && (p.xpf & XPF_ADA_ROWS) && ahead > 0 && blockIdx.x % p.tiles_m == 0) {
             const int lines = (int) (steps * BK * 2 / 128);
             for (int c = threadIdx.x; c < BN * lines; c += THREADS) {
                 const int64_t pos = (int64_t) tile_first + (int64_t) ahead * BN + c / lines;

@@ -1810,47 +1810,70 @@ pub fn grouped_gemm_xpf(k: i64, n_expert: i64, mi: i32, nt: i32, glu: bool) -> i
 /// have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
 pub const XPF_ADA: i32 = 1 << 16;
 
-/// Where [`XPF_ADA`]'s word holds how many token tiles ahead the grouped GEMMs prefetch their
-/// activation rows on Ada (0: not).
+/// Where `xpf` holds how many token tiles ahead of their own the grouped GEMMs prefetch on Ada
+/// (11 bits), and what: [`XPF_ADA_ROWS`], [`XPF_ADA_TILES`].
 pub const XPF_ADA_AHEAD: i32 = 17;
+/// The activation rows of the token tile ahead.
+pub const XPF_ADA_ROWS: i32 = 1 << 28;
+/// The weights of the token tile ahead: each CTA its row tile of that expert, whole (one long run of
+/// DRAM).
+pub const XPF_ADA_TILES: i32 = 1 << 29;
+
+/// [`set_ada_prefetch`]'s bits: each weight row a few blocks ahead of its copies ([`XPF_ADA`]).
+pub const ADA_RUNS: u8 = 1;
+/// See [`XPF_ADA_ROWS`].
+pub const ADA_ROWS: u8 = 2;
+/// See [`XPF_ADA_TILES`].
+pub const ADA_TILES: u8 = 4;
 
 static ADA_PREFETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// What the prompt GEMMs prefetch into L2 on Ada (`legion serve --nvfp4-ada-prefetch`: their
-/// `weights`, `--nvfp4-ada-prefetch-rows`: the grouped ones' activation `rows`). L2 hints only:
-/// the same bits either way. Off by default until measured.
-pub fn set_ada_prefetch(weights: bool, rows: bool) {
-    let v = u8::from(weights) | u8::from(rows) << 1;
-    ADA_PREFETCH.store(v, std::sync::atomic::Ordering::Relaxed);
+/// What the prompt GEMMs prefetch into L2 on Ada ([`ADA_RUNS`], [`ADA_ROWS`], [`ADA_TILES`]; `legion
+/// serve --nvfp4-ada-prefetch`, `--nvfp4-ada-prefetch-rows`, `--nvfp4-ada-prefetch-tiles`). L2 hints
+/// only: the same bits either way. Off by default until measured.
+pub fn set_ada_prefetch(what: u8) {
+    ADA_PREFETCH.store(what, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`set_ada_prefetch`]'s two switches, one at a time (the serve switches').
-pub fn set_ada_prefetch_weights(on: bool) {
-    let rows = ADA_PREFETCH.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0;
-    set_ada_prefetch(on, rows);
+/// Switches one of [`set_ada_prefetch`]'s bits.
+fn set_ada_bit(bit: u8, on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if on {
+        ADA_PREFETCH.fetch_or(bit, Relaxed);
+    } else {
+        ADA_PREFETCH.fetch_and(!bit, Relaxed);
+    }
 }
 
-/// See [`set_ada_prefetch_weights`].
+/// [`ADA_RUNS`] on or off.
+pub fn set_ada_prefetch_runs(on: bool) {
+    set_ada_bit(ADA_RUNS, on);
+}
+
+/// [`ADA_ROWS`] on or off.
 pub fn set_ada_prefetch_rows(on: bool) {
-    let weights = ADA_PREFETCH.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0;
-    set_ada_prefetch(weights, on);
+    set_ada_bit(ADA_ROWS, on);
 }
 
-/// `xpf` with the Ada bits of `on` ([`set_ada_prefetch`]: 1 weights, 2 rows) where the GPU's
-/// compute capability is 8.9. Rows: one token tile past those the `sms` SMs hold at once
-/// (`tiles_m` row tiles each, a CTA an SM), which the running CTAs do not read already.
+/// [`ADA_TILES`] on or off.
+pub fn set_ada_prefetch_tiles(on: bool) {
+    set_ada_bit(ADA_TILES, on);
+}
+
+/// `xpf` with the Ada bits of `on` ([`set_ada_prefetch`]) where the GPU's compute capability is
+/// 8.9. Ahead: one token tile past those the GPU holds at once (`ctas` CTAs, a token tile
+/// `tiles_m` of them), which the running CTAs do not read already.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn with_ada(xpf: i32, on: u8, cc: Option<i32>, sms: i64, tiles_m: i32) -> i32 {
-    if cc != Some(89) {
+pub(crate) fn with_ada(xpf: i32, on: u8, cc: Option<i32>, ctas: i64, tiles_m: i32) -> i32 {
+    if cc != Some(89) || on == 0 {
         return xpf;
     }
-    let weights = if on & 1 != 0 { XPF_ADA } else { 0 };
-    let ahead = if on & 2 != 0 {
-        (sms / i64::from(tiles_m.max(1)) + 1).clamp(1, 1024) as i32
-    } else {
-        0
-    };
-    xpf | weights | ahead << XPF_ADA_AHEAD
+    let bit = |b: u8, v: i32| if on & b != 0 { v } else { 0 };
+    let ahead = (ctas / i64::from(tiles_m.max(1)) + 1).clamp(1, 2047) as i32;
+    xpf | bit(ADA_RUNS, XPF_ADA)
+        | bit(ADA_ROWS, XPF_ADA_ROWS)
+        | bit(ADA_TILES, XPF_ADA_TILES)
+        | bit(ADA_ROWS | ADA_TILES, ahead << XPF_ADA_AHEAD)
 }
 
 /// `legion_nvfp4_mm::wst` bit 0 (`EPI_WIDE`): the grouped down tile's outputs staged through
@@ -2074,12 +2097,12 @@ mod cuda {
     }
 
     /// [`super::with_ada`] for the stream's GPU.
-    fn ada_xpf(xpf: i32, tiles_m: i32) -> i32 {
+    fn ada_xpf(xpf: i32, tiles_m: i32, ctas: i32) -> i32 {
         match super::ADA_PREFETCH.load(Ordering::Relaxed) {
             0 => xpf,
             on => {
                 let cc = crate::model::dense_mv::compute_capability();
-                super::with_ada(xpf, on, cc, sms(), tiles_m)
+                super::with_ada(xpf, on, cc, sms() * i64::from(ctas.max(1)), tiles_m)
             }
         }
     }
@@ -2106,7 +2129,7 @@ mod cuda {
             _ => 0,
         });
         if matches!(kernel, Kernel::Gemm { .. }) {
-            p.xpf = ada_xpf(p.xpf, p.tiles_m);
+            p.xpf = ada_xpf(p.xpf, p.tiles_m, tune.ctas);
         }
         p.wst = forced_wst().unwrap_or(match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => {
@@ -2296,7 +2319,7 @@ mod cuda {
             sel_lo: ALL.0,
             sel_hi: ALL.1,
             unread_skips: 0,
-            xpf: ada_xpf(forced_xpf().unwrap_or(0), ((m + 127) / 128) as i32),
+            xpf: forced_xpf().unwrap_or(0),
             wst: 0,
         };
         // SAFETY: parameters checked above; the node's stream.
@@ -2634,7 +2657,7 @@ mod cuda {
             sel_lo: ALL.0,
             sel_hi: split.unwrap_or(ALL.1),
             unread_skips: unread(dst) as i32,
-            xpf: ada_xpf(forced_xpf().unwrap_or(0), ((m + 127) / 128) as i32),
+            xpf: forced_xpf().unwrap_or(0),
             wst: 0,
         };
         if let Some(cut) = split {
@@ -2684,6 +2707,7 @@ mod cuda {
         stream: *mut c_void,
     ) -> Result<(), String> {
         p.wst = forced_wst().unwrap_or_else(|| grouped_glu_wst(nt, tune));
+        p.xpf = ada_xpf(p.xpf, p.tiles_m, tune.ctas);
         let diag = match FORCED_DIAG.load(Ordering::Relaxed) as i32 {
             0 if forced_pf() != 0 => forced_pf(),
             0 if pf32() && matches!((nt, tune.code()), (16, 31) | (8, 31) | (8, 41)) => 2048,

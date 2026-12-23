@@ -120,6 +120,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// yet.
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_prefetch_rows: bool,
+    /// As --nvfp4-ada-prefetch, for the routed experts: every tile of the expert GEMMs prefetches
+    /// the weights of a tile that runs soon, whole. An expert's rows are contiguous, so the memory
+    /// is read in long runs instead of 36 bytes of each row a step. The same output. Off by
+    /// default: not measured yet.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_ada_prefetch_tiles: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -2030,6 +2036,7 @@ impl SwitchArgs {
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
             nvfp4_ada_prefetch_rows: self.nvfp4_ada_prefetch_rows.then_some(true),
+            nvfp4_ada_prefetch_tiles: self.nvfp4_ada_prefetch_tiles.then_some(true),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),

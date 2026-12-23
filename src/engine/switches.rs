@@ -49,6 +49,8 @@ pub struct Switches {
     pub nvfp4_ada_prefetch: Option<bool>,
     /// Their activation rows too ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
     pub nvfp4_ada_prefetch_rows: Option<bool>,
+    /// The weights of the tiles ahead, whole ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
+    pub nvfp4_ada_prefetch_tiles: Option<bool>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -773,11 +775,15 @@ impl Switches {
         set(self.ada_prompt, crate::hw::per_device::set_ada_prompt);
         set(
             self.nvfp4_ada_prefetch,
-            crate::model::nvfp4_mm::set_ada_prefetch_weights,
+            crate::model::nvfp4_mm::set_ada_prefetch_runs,
         );
         set(
             self.nvfp4_ada_prefetch_rows,
             crate::model::nvfp4_mm::set_ada_prefetch_rows,
+        );
+        set(
+            self.nvfp4_ada_prefetch_tiles,
+            crate::model::nvfp4_mm::set_ada_prefetch_tiles,
         );
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
