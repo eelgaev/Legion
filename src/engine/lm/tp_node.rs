@@ -454,6 +454,8 @@ pub(super) fn draft_share(
     };
     Some(TpShare {
         sums,
+        // Over machines each rank has its first GPU.
+        gpu: cfg.tp_pair.as_ref().map_or(0, |p| p.cuda),
         rank,
         n_ranks,
     })
