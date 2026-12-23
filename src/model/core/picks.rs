@@ -51,6 +51,8 @@ impl Need {
     /// nothing back.
     pub(crate) fn of(logits: Logits, i: usize, t: u32, n_vocab: usize, picks: Picks<'_>) -> Self {
         let masked = match logits {
+            // A split head's masked rows pick again on their own rank ([`super::head_split`]).
+            Logits::Pick | Logits::FirstPick(..) if picks.split => return Need::Nothing,
             Logits::Pick => true,
             Logits::FirstPick(_, m) => i < m,
             Logits::Greedy | Logits::FirstGreedy(_) if picks.split || (t as usize) < n_vocab => {

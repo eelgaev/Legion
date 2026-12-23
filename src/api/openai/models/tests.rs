@@ -42,6 +42,7 @@ fn qwen4_reasoning() -> Reasoning {
         name: name.into(),
         supported,
         maps_to: None,
+        by_engine: false,
     };
     Reasoning {
         thinking: true,

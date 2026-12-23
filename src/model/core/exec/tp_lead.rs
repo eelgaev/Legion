@@ -469,7 +469,11 @@ impl Executor {
         // ranks (`--tp-head-split`).
         let split = self.head_split
             && self.tp.as_ref().is_some_and(|l| l.links.len() == 1)
-            && head_split::fits(groups, crate::ggml::model_bytes::DECODE_MAX_TOKENS)
+            && head_split::fits(
+                groups,
+                crate::ggml::model_bytes::DECODE_MAX_TOKENS,
+                !self.model.hp.arch.argmax_first_of_ties(),
+            )
             && head_split::rows(groups) <= self.model.hp.arch.head_split_max_rows();
         // The MTP head's take-in's rows left on the device ([`Executor::step`]).
         let rows_dev = match (self.hidden_on_device, self.hidden_dev_from) {

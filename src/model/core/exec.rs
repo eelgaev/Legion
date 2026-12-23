@@ -2503,6 +2503,15 @@ impl Executor {
         !self.hidden.is_empty()
     }
 
+    /// Whether a step's captures make every layer run on all its rows. Not a hyper-connection
+    /// model's captures for a draft model that leave the last layer out
+    /// ([`Model::set_draft_taps`]): that layer then runs on the output rows only.
+    pub fn captures_run_all_rows(&self) -> bool {
+        let last = self.model.hp.n_layer - 1;
+        self.captures_hidden()
+            && (self.model.draft_taps().is_empty() || self.model.draft_taps().contains(&last))
+    }
+
     /// Hands a step's captured rows ([`StepOutput::hidden`]) back once read: the next step
     /// copies its rows into one of them instead of a new vector (#363).
     pub fn recycle_rows(&mut self, rows: Vec<Vec<f32>>) {
@@ -5538,10 +5547,23 @@ impl Executor {
                         .unwrap_or_else(|| {
                             crate::model::cluster_select::join_best(&o.argmax, o.rows.len())
                         });
-                    out.argmax.extend(
-                        cols.into_iter()
-                            .map(|c| if c == u32::MAX { c } else { c + off }),
-                    );
+                    let mut cols: Vec<u32> = (cols.into_iter())
+                        .map(|c| if c == u32::MAX { c } else { c + off })
+                        .collect();
+                    let mut vals = vals;
+                    // Rows below `min_tokens` whose candidate is a stop token pick again.
+                    if let Some(logits) = inputs.logits {
+                        let width = logits.ne()[0] as usize;
+                        for (r, masked) in super::head_split::masked_rows(group).iter().enumerate()
+                        {
+                            if *masked && self.stop_tokens.contains(&cols[r]) {
+                                let row = logits.f32_range(r * width, width);
+                                (cols[r], vals[r]) =
+                                    super::head_split::repick(row, off, &self.stop_tokens);
+                            }
+                        }
+                    }
+                    out.argmax.extend(cols);
                     self.head_vals.extend(vals);
                 }
             }

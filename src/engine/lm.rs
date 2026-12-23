@@ -814,6 +814,17 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// Whether a DFlash drafter of a hyper-connection target reads its layers as the mean of their
+/// residual streams (`--spec-draft-taps`; `own`: what its checkpoint says).
+fn stream_mean_taps(flag: crate::spec::DraftTaps, own: crate::spec::dflash::Taps) -> bool {
+    use crate::spec::{DraftTaps, dflash::Taps};
+    match flag {
+        DraftTaps::Auto => own == Taps::StreamMean,
+        DraftTaps::NextBlock => false,
+        DraftTaps::StreamMean => true,
+    }
+}
+
 /// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
 /// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
 /// drafter fails on that only if it borrows the target's head (#1394).
@@ -1062,15 +1073,17 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
                 .into(),
         );
     }
-    // `--head-fp8`: one machine only. Tensor parallelism over machines shards the dense copies
-    // by rows ([`crate::tp_net::shard::qwen4::copy_piece`]) but not the head's copy, and a model
-    // split over machines checks only the dense copies' mode between ranks.
-    if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--head-fp8`: a model split over machines checks only the dense copies' mode between
+    // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
+    // whole, and reads its share of the rows (`--tp-head-split`, #1418).
+    if cfg.head_fp8 && cfg.node.is_some() {
+        return Err("--head-fp8 does not run with a model split over machines".into());
     }
-    // `--hc-fp8`: the same, for the mixers' copies (not sharded either).
-    if cfg.hc_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--hc-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--hc-fp8`: under tensor parallelism over machines every rank holds the mixers, and so
+    // their copies, whole (#1418; the ranks check that they agree). A model split over machines
+    // compares no such setting between its ranks.
+    if cfg.hc_fp8 && cfg.node.is_some() {
+        return Err("--hc-fp8 does not run with a model split over machines".into());
     }
     Ok(())
 }
@@ -6729,6 +6742,27 @@ impl LmEngine {
         } else {
             0
         };
+        // What a DFlash drafter of a hyper-connection target reads at its layers (#1418): every
+        // rank of `--tp-rank` sets it, also the ones that leave the drafting to rank 0.
+        if let (true, Some(path)) = (dflash, cfg.spec.draft.as_deref()) {
+            let (own, layers) = crate::spec::dflash::taps_of(path)
+                .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
+            let mean = stream_mean_taps(cfg.spec.draft_taps, own);
+            if qwen4exp {
+                tracing::info!(
+                    ?layers,
+                    stream_mean = mean,
+                    "the DFlash drafter's reads of the target's layers (--spec-draft-taps)"
+                );
+                model.set_draft_taps(layers, mean);
+            } else if cfg.spec.draft_taps != crate::spec::DraftTaps::Auto {
+                tracing::warn!(
+                    "--spec-draft-taps applies to hyper-connection targets (qwen4exp) only, not \
+                     {}: ignored",
+                    hp.arch.name()
+                );
+            }
+        }
         if matches!(drafting, Drafting::Model(_)) && !hp.arch.external_drafters() {
             return Err(LoadError::Device(format!(
                 "external model drafters are not supported for {} models",
@@ -9039,10 +9073,15 @@ impl LmEngine {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
         let (text, reasoning) = self.render(req)?;
+        // An off the engine enforces answers like the template's own: without the blank line
+        // its close ends in.
+        let close_space =
+            || (self.chat_format.think_marks()).is_some_and(|m| m.ends_in_space(&self.tokenizer));
         let start = ReplyStart {
             reasoning,
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
-                && self.chat_format.trims_content(&text),
+                && (self.chat_format.trims_content(&text)
+                    || (self.engine_off(req) && close_space())),
         };
         // A template that writes the BOS token itself (NemoChonk) gets no second one.
         let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
@@ -9094,9 +9133,10 @@ impl LmEngine {
                 // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
                 kwargs.remove(super::CONTROL_VECTOR_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
+                think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
                     .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
@@ -9121,13 +9161,25 @@ impl LmEngine {
         }
     }
 
-    /// The request's thinking budget ([`think_budget`]): the one it sent, else for a template
+    /// Whether the request says no thinking and the template has no off, so the engine ends
+    /// the reasoning (#1454). Never under a response format, which has none.
+    fn engine_off(&self, req: &GenerateRequest) -> bool {
+        req.template_kwargs.get(super::OFF_KWARG) == Some(&Value::Bool(true))
+            && req.response_format.is_none()
+            && !self.effort_switch.turns_off()
+    }
+
+    /// The request's thinking budget ([`think_budget`]): 0 for an off the template does not have
+    /// ([`Self::engine_off`]), else the one it sent, else for a template
     /// without a reasoning switch of its own the one its `reasoning_effort` stands for.
     /// `None` without one, for a response format (its grammar decides every token) or a
     /// format without reasoning markers.
     fn thinking_budget(&self, req: &GenerateRequest) -> Result<Option<u32>, EngineError> {
         if req.response_format.is_some() || self.chat_format.think_marks().is_none() {
             return Ok(None);
+        }
+        if self.engine_off(req) {
+            return Ok(Some(0));
         }
         if let Some(v) = req.template_kwargs.get(super::BUDGET_KWARG) {
             return match v.as_u64() {
@@ -9413,9 +9465,9 @@ struct Worker {
     /// [`Executor::conv_block_template`], taken once at load: where a block id's bytes
     /// live in every pool, block by block.
     conv_tmpl: Vec<crate::model::core::ConvBlockBase>,
-    /// Saved-state stores whose copies the step has still to make: (saved slot, chain of
-    /// its block-aligned prefix, prefix tokens); flushed after [`Executor::copy_states`].
-    conv_saves: Vec<(usize, String, u64)>,
+    /// Saved-state stores whose copies the step has still to make; flushed after
+    /// [`Executor::copy_states`].
+    conv_saves: Vec<ConvSave>,
     /// [`LmConfig::prefix_cache_interval`].
     prefix_interval: usize,
     /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`].
@@ -9642,6 +9694,16 @@ struct Warm {
     seq: SeqId,
     request: u64,
     finished: Instant,
+}
+
+/// A saved state the cold tier snapshots once the step's copies ran.
+struct ConvSave {
+    slot: usize,
+    /// The slot's entry it is ([`SavedStates::holds`]).
+    id: u64,
+    /// The chain of its block-aligned prefix, and that prefix's tokens.
+    chain: String,
+    tokens: u64,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -10865,6 +10927,11 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) {
         tracing::error!(error = %e, "batch step failed");
+        // Saved states the step booked but never copied, and the tier's snapshots of them.
+        self.conv_saves.clear();
+        for b in self.saved.drop_pending() {
+            self.pool.decref(b);
+        }
         if self.pipeline_groups > 1 {
             self.exec.pipe_abort();
         }
@@ -11413,11 +11480,12 @@ impl Worker {
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
                 // The cold tier snapshots block-aligned saves once the step's copy lands.
                 if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
-                    self.conv_saves.push((
-                        s.slot,
-                        conv_tier::chain_of_salted(&salt, tokens),
-                        state_at as u64,
-                    ));
+                    self.conv_saves.push(ConvSave {
+                        slot: s.slot,
+                        id: s.id,
+                        chain: conv_tier::chain_of_salted(&salt, tokens),
+                        tokens: state_at as u64,
+                    });
                 }
             }
             None => {
@@ -12997,7 +13065,12 @@ impl Worker {
                             let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                             let chain =
                                 conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
-                            self.conv_saves.push((s.slot, chain, seq.n_past as u64));
+                            self.conv_saves.push(ConvSave {
+                                slot: s.slot,
+                                id: s.id,
+                                chain,
+                                tokens: seq.n_past as u64,
+                            });
                         }
                     }
                 }
@@ -13024,7 +13097,7 @@ impl Worker {
                 let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                 let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
                 let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
-                if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
+                if !known && !self.conv_saves.iter().any(|c| c.chain == chain) {
                     let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
                     if let Some(tier) = &self.conv {
                         tier.queue_state(conv_tier::StateJob {
@@ -13648,7 +13721,23 @@ impl Worker {
         let copied = self.exec.copy_states(&copies).map_err(|e| e.to_string());
         // Block-aligned saved states the step just copied: snapshot and queue them.
         if copied.is_ok() {
-            for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
+            self.saved.settle();
+            for save in std::mem::take(&mut self.conv_saves) {
+                let ConvSave {
+                    slot,
+                    id,
+                    chain,
+                    tokens,
+                } = save;
+                // All of the step's copies ran: a slot booked twice holds the later state.
+                if !self.saved.holds(slot, id) {
+                    tracing::debug!(
+                        slot,
+                        tokens,
+                        "conv tier: a saved state's slot was taken again"
+                    );
+                    continue;
+                }
                 // Known to the tier already: no copy for `queue_state` to drop.
                 if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
                     continue;
@@ -14032,7 +14121,14 @@ impl<'t> Active<'t> {
                 } else {
                     &[]
                 };
-                chat_format.reasoning_parser(inside, tools, call_undeclared)
+                let parser = chat_format.reasoning_parser(inside, tools, call_undeclared);
+                // Trimmed content after reasoning the prompt left open: the engine's off, whose
+                // close starts with a newline.
+                if inside && job.start.trim_content {
+                    parser.with_first_newline_dropped()
+                } else {
+                    parser
+                }
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
@@ -14290,8 +14386,9 @@ impl<'t> Active<'t> {
             r.accept(token);
         }
 
-        // Stop strings are not checked until `min_tokens` tokens exist.
-        let checking = self.generated >= self.min_tokens;
+        // Stop strings are not checked until `min_tokens` tokens exist, nor on the thinking
+        // budget's close: its `\n\n` is the engine's text, not the model's.
+        let checking = self.generated >= self.min_tokens && forced.is_none();
         if let Some(stop) = self.text.token(outbox, token, raw, checking) {
             self.finish(outbox, FinishReason::StopSequence, Some(stop));
             return None;

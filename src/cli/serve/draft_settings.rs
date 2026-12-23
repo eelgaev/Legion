@@ -54,6 +54,14 @@ pub(super) struct DraftSettings {
     /// DFlash drafter with its own head.
     #[arg(long, value_enum, default_value_t = legion::spec::DraftLmHead::Auto)]
     pub spec_draft_lm_head: legion::spec::DraftLmHead,
+    /// With --spec dflash on a hyper-connection target (Qwen3.8-Flash-Next, Qwen4-35B-A3B): what
+    /// the drafter reads at each of its target layers. `next-block`: the next layer's block
+    /// input (RadixArk's Qwen4-35B-A3B drafter). `stream-mean`: the layer's output averaged over
+    /// its residual streams (Inco AI's Qwen3.8-Flash-Next drafter). `auto` (default): by the
+    /// checkpoint. The wrong one still runs, with worse drafts. Every rank of --tp-rank must
+    /// pass the same.
+    #[arg(long, value_enum, default_value_t = legion::spec::DraftTaps::Auto)]
+    pub spec_draft_taps: legion::spec::DraftTaps,
     /// DFlash 2 (opt-in): the draft pass over several sequences attends all of them in one
     /// flash attention per drafter layer, their caches slots of one pool (a slot for each of
     /// --max-seqs, made when the first sequence drafts), instead of one small attention per
