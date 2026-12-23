@@ -144,6 +144,14 @@ impl LeadComm {
         }
     }
 
+    /// After a failed step here: the other rank of a pair may still run it, and must not take
+    /// this rank's next step for the rest of it ([`PairSum::abort`]).
+    fn abort_pair(&self) {
+        if let Self::Pair(s) = self {
+            s.abort();
+        }
+    }
+
     /// The network communicator, which `--tp-profile` reads.
     fn net(&self) -> Option<&CommHandle> {
         match self {
@@ -676,6 +684,10 @@ impl Executor {
             let comm = c.comm().clone();
             let laps = self.step_laps.take();
             lead.profile.record(&comm, t0.elapsed(), send, laps);
+        }
+        if out.is_err() {
+            lead.comm.abort_pair();
+            return out;
         }
         lead.failed()?;
         out

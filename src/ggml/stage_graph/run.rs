@@ -938,14 +938,14 @@ impl Run<'_> {
                 }),
                 None => Ok(false),
             };
-            // After a failed launch too, as a single sum's: the other thread must not wait here
+            // After a failed launch too, as a single sum's: the other thread must not wait for it
             // for two minutes. Not where nothing launched: the units meet one by one below.
             let mut met = Ok(());
             if !matches!(launch, Ok(false))
                 && let Some((m, node, n)) = meets
             {
                 // SAFETY: as above.
-                met = unsafe { (m.after)(&*node, n) }.map_err(GgmlError::External);
+                met = unsafe { (m.after)(&*node, n, launch.is_ok()) }.map_err(GgmlError::External);
             }
             let launched = launch?;
             met?;
