@@ -111,7 +111,7 @@ def check_reasons(tests):
 
 def output(cmd, **kw):
     """What `cmd` prints; its errors are dropped."""
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, **kw).stdout
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", **kw).stdout
 
 
 def smi(*args):
@@ -254,7 +254,7 @@ def build(gpus, targets):
     cmd = ["cargo", "test", "--release", "--features", "cuda", *which, "--no-run"]
     print(f"building {len(targets)} test binaries for compute capability {env['CMAKE_CUDA_ARCHITECTURES']}: {' '.join(sorted(targets))}", flush=True)
     cmd.append("--message-format=json-render-diagnostics")
-    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, universal_newlines=True, start_new_session=True)
+    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, encoding="utf-8", start_new_session=True)
     try:
         out = p.communicate()[0]
     except BaseException:
@@ -381,7 +381,7 @@ class Runner:
             self.children.discard(p.pid)
             self.pids.pop(str(p.pid), None)
             vram = self.vram.pop(test.id, 0) if self.poll else None
-        out = log.read_text(errors="replace")
+        out = log.read_text(encoding="utf-8", errors="replace")
         status = "timeout" if late else "failed"
         if p.returncode == 0 and "test result: ok. 1 passed" in out:
             status = "skipped" if re.search(r"\bskipped: ", out) else "passed"
@@ -615,6 +615,8 @@ if __name__ == "__main__":
     STOP = [s for s in STOP if signal.getsignal(s) != signal.SIG_IGN]  # nohup
     for s in STOP:
         signal.signal(s, stop)
+    # Tests print more than ASCII, which Python before 3.7 refuses without a locale.
+    sys.stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", buffering=1, closefd=False)
     try:
         main()
     except KeyboardInterrupt:
