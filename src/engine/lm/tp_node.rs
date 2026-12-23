@@ -251,6 +251,38 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// The files a plan of `cfg`'s model `gguf` is of: the model, and the MTP head `--spec mtp`
+/// drafts with if that is in a file of its own.
+fn planned_head(cfg: &LmConfig, gguf: &GgufFile) -> Result<Option<GgufFile>, LoadError> {
+    let Some(path) = (cfg.spec.draft.as_ref()).filter(|_| super::drafts_with_mtp_head(&cfg.spec))
+    else {
+        return Ok(None);
+    };
+    let hp = crate::model::core::Hparams::from_gguf(gguf)?;
+    super::open_mtp_draft(path, cfg, &hp).map(Some)
+}
+
+/// The plan of `--tp-plan` for `cfg`'s model `gguf` over `ranks` GPUs, and what it says.
+pub(super) fn plan(
+    cfg: &LmConfig,
+    gguf: &GgufFile,
+    ranks: usize,
+) -> Result<(crate::tp::Plan, String), LoadError> {
+    let started = std::time::Instant::now();
+    let head = planned_head(cfg, gguf)?;
+    let files: Vec<&GgufFile> = std::iter::once(gguf).chain(&head).collect();
+    let bad = |e: String| LoadError::Device(format!("--tp-plan: {e}"));
+    let plan = crate::tp::plan(&files, ranks).map_err(bad)?;
+    let said = crate::tp::report(&files, &plan);
+    tracing::info!(
+        digest = %crate::tp::short(&plan.digest),
+        sums = plan.joins.len(),
+        seconds = format!("{:.2}", started.elapsed().as_secs_f64()),
+        "--tp-plan: planned"
+    );
+    Ok((plan, said))
+}
+
 /// This rank's share of `gguf` and its connections to the other ranks (`None`: no tensor
 /// parallelism over machines, `gguf` itself).
 pub(super) fn start(
@@ -258,7 +290,11 @@ pub(super) fn start(
     gguf: GgufFile,
 ) -> Result<(GgufFile, Option<Start>), LoadError> {
     if let Some(p) = &cfg.tp_pair {
-        let share = tp_net::shard::view(&gguf, p.rank, 2).map_err(device)?;
+        let share = match &cfg.tp_planned {
+            Some(plan) => crate::tp::view(&gguf, 0, plan, p.rank),
+            None => tp_net::shard::view(&gguf, p.rank, 2),
+        }
+        .map_err(device)?;
         let end = p
             .take_end()
             .ok_or_else(|| device("--tp-per-gpu: this rank's link was taken already"))?;
@@ -337,6 +373,10 @@ pub(super) fn mtp_share(
     let Some((n, rank)) = ranks(cfg) else {
         return Ok(gguf);
     };
+    if let Some(plan) = &cfg.tp_planned {
+        return crate::tp::view(&gguf, 1, plan, rank)
+            .map_err(|e| device(format!("--spec-draft: {e}")));
+    }
     if gguf.architecture().as_deref() == Some("qwen4exp") {
         // qwen4exp's head is one more block of the target's shape: cut as the target's are.
         return tp_net::shard::qwen4::view_with(&gguf, rank, n, experts(cfg))
@@ -474,6 +514,7 @@ pub(super) fn lead(
     let image_step = exec.image_step();
     // Every rank's steps must read the `--dense-fp8` copies as rank 0's do (#1183).
     let dense = exec.model().dense_fp8_mode();
+    let plan = exec.model().tp_plan_digest();
     let mut blocks = n_blocks;
     let mut misses = Vec::new();
     let mut hello = |r: Result<Reply, String>, to: usize, blocks: &mut usize| match r {
@@ -505,7 +546,7 @@ pub(super) fn lead(
                     .map_err(|e| device(format!("rank {to}: {e}")))?;
                 let mut link = Link::over(s).map_err(|e| device(format!("rank {to}: {e}")))?;
                 link.send(crate::node::tp_hello(
-                    n, to, n_layer, n_blocks, image_step, dense,
+                    n, to, n_layer, n_blocks, image_step, dense, plan,
                 ))
                 .map_err(|e| device(format!("rank {to}: {e}")))?;
                 links.push(link);
@@ -539,7 +580,7 @@ pub(super) fn lead(
             // Rank 1 answers once it has loaded (its load error is logged on its thread).
             hello(
                 link.call(crate::node::tp_hello(
-                    2, 1, n_layer, n_blocks, image_step, dense,
+                    2, 1, n_layer, n_blocks, image_step, dense, plan,
                 )),
                 1,
                 &mut blocks,
@@ -906,6 +947,7 @@ fn handle(
             n_blocks,
             image_step,
             dense,
+            plan,
         } => {
             // With rank 0 and the other ranks, before anything else (#1133): rank 0 sent every
             // rank its hello first.
@@ -914,6 +956,7 @@ fn handle(
             }
             crate::node::check_tp_hello((version, n_ranks, rank, n_layer), mine)?;
             crate::node::check_tp_dense(dense, exec.model().dense_fp8_mode())?;
+            crate::node::check_tp_plan(plan, exec.model().tp_plan_digest())?;
             let window = exec.model().hp.arch.swa_window();
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
             exec.set_image_step(image_step as usize);

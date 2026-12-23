@@ -100,6 +100,16 @@ pub trait Arch: Debug + Send + Sync + Any {
         Err(format!("{} does not describe its layers", self.name()))
     }
 
+    /// Describes the MTP head in `d`'s current file, which is file `file` of the model.
+    fn describe_mtp(
+        &self,
+        _hp: &Hparams,
+        _d: &mut crate::tp::Describe<'_>,
+        _file: u32,
+    ) -> crate::tp::Check<()> {
+        Err(format!("{} does not describe its MTP head", self.name()))
+    }
+
     // Layers.
 
     /// Whether layer `il` is a recurrent layer.

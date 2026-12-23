@@ -60,7 +60,7 @@ fn requests_round_trip() {
         Request::CopyStates {
             copies: vec![(1, 2, 0, 3), (0, 9, 1, 0)],
         },
-        tp_hello(3, 2, 60, 999, 1120, 3),
+        tp_hello(3, 2, 60, 999, 1120, 3, [7; 32]),
         Request::TpStep {
             groups: match step() {
                 Request::Step { groups, .. } => groups,
@@ -259,6 +259,22 @@ fn tp_hello_checks_the_build_ranks_and_model() {
     assert!(check_tp_hello((VERSION, 3, 1, 60), mine).is_err());
     assert!(check_tp_hello((VERSION, 2, 0, 60), mine).is_err());
     assert!(check_tp_hello((VERSION, 2, 1, 48), mine).is_err());
+}
+
+/// The ranks run one plan (#1444), or none does.
+#[test]
+fn tp_hello_checks_the_ranks_run_one_plan() {
+    for p in [[0; 32], [7; 32]] {
+        assert!(check_tp_plan(p, p).is_ok());
+    }
+    for (theirs, mine) in [([0; 32], [7; 32]), ([7; 32], [0; 32]), ([7; 32], [8; 32])] {
+        assert!(check_tp_plan(theirs, mine).is_err());
+    }
+    let e = check_tp_plan([7; 32], [0; 32]).unwrap_err();
+    assert!(
+        e.starts_with("rank 0 runs plan 070707070707, this rank no plan:"),
+        "{e}"
+    );
 }
 
 /// Every rank reads the `--dense-fp8` copies in the same steps as rank 0 (#1183), or none.

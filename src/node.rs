@@ -27,9 +27,9 @@ use std::ops::Range;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Frames before this version are refused: both ranks must run the same build. 17: rank 1's
-/// [`Reply::Hello`] says whether its MoE routers run on Legion's kernel (#1183).
-const VERSION: u32 = 17;
+/// Frames before this version are refused: both ranks must run the same build. 18:
+/// [`Request::TpHello`] names rank 0's plan (`--tp-plan`, #1444).
+const VERSION: u32 = 18;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +106,8 @@ pub enum Request {
     /// `image_step`: the most tokens of one image rank 0's steps take whole (#1217, 0 without
     /// images): the rank's sliding-window rings must hold such a step. `dense`: which of
     /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::dense_fp8_mode`],
-    /// #1183), which the rank's must too.
+    /// #1183), which the rank's must too. `plan`: the digest of the plan rank 0 runs
+    /// ([`crate::tp::Plan::digest`], #1444; zeros: none), the rank's own.
     TpHello {
         version: u32,
         n_ranks: u32,
@@ -115,6 +116,7 @@ pub enum Request {
         n_blocks: u32,
         image_step: u32,
         dense: u32,
+        plan: [u8; 32],
     },
     /// The same step as rank 0's, with the executor settings that cut a step into passes
     /// (each pass's all-reduces must line up on every rank): the micro-chunk and its taper,
@@ -556,10 +558,12 @@ impl Request {
                 n_blocks,
                 image_step,
                 dense,
+                plan,
             } => {
                 for v in [version, n_ranks, rank, n_layer, n_blocks, image_step, dense] {
                     put_u32(&mut head, v);
                 }
+                head.extend(plan);
                 K_TP_HELLO
             }
             Request::TpStep {
@@ -729,6 +733,7 @@ impl Request {
                 n_blocks: r.u32()?,
                 image_step: r.u32()?,
                 dense: r.u32()?,
+                plan: r.take(32)?.try_into().expect("32 bytes"),
             },
             K_TP_STEP => Request::TpStep {
                 groups: get_groups(&mut r)?,
@@ -1324,6 +1329,7 @@ pub fn tp_hello(
     n_blocks: usize,
     image_step: usize,
     dense: u32,
+    plan: [u8; 32],
 ) -> Request {
     Request::TpHello {
         version: VERSION,
@@ -1333,7 +1339,25 @@ pub fn tp_hello(
         n_blocks: n_blocks as u32,
         image_step: image_step as u32,
         dense,
+        plan,
     }
+}
+
+/// A rank's check that it runs the plan rank 0 runs (`--tp-plan`, #1444), or as it none: digests,
+/// zeros for none.
+pub fn check_tp_plan(plan: [u8; 32], mine: [u8; 32]) -> Result<(), String> {
+    if plan == mine {
+        return Ok(());
+    }
+    let said = |p: [u8; 32]| match p == [0; 32] {
+        true => "no plan".to_string(),
+        false => format!("plan {}", crate::tp::short(&p)),
+    };
+    Err(format!(
+        "rank 0 runs {}, this rank {}: give every rank the same model, MTP head and --tp-plan",
+        said(plan),
+        said(mine)
+    ))
 }
 
 /// A rank's check that its steps read `--dense-fp8` copies as rank 0's do (#1183): `dense` is

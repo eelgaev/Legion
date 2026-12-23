@@ -517,6 +517,8 @@ pub struct Model {
     pair: Option<pair::PairTp>,
     /// The control vector ([`Model::set_control_vector`]).
     cvec: Option<cvec::Loaded>,
+    /// This rank's graphs checked against its plan (see [`Self::set_tp_plan`]).
+    tp_guard: Option<crate::tp::Guard>,
 }
 
 /// How the routed experts of a batch run (`--moe-kernel`).
@@ -1854,6 +1856,7 @@ impl Model {
             glm_par: None,
             pair: None,
             cvec: None,
+            tp_guard: None,
         })
     }
 
@@ -1913,6 +1916,7 @@ impl Model {
             glm_par: None,
             pair: None,
             cvec: None,
+            tp_guard: None,
         })
     }
 
@@ -1981,6 +1985,21 @@ impl Model {
     /// ([`crate::tp_net::shard::view`]). `None` (the default): no sums.
     pub fn set_tp_pair(&mut self, pair: Option<(std::sync::Arc<pair::sum::PairSum>, usize)>) {
         self.tp_pair = pair;
+    }
+
+    /// Checks every graph built from now on against `plan` ([`crate::tp::guard`]): the model was
+    /// loaded from rank `rank`'s share of it ([`crate::tp::view`]).
+    pub fn set_tp_plan(&mut self, plan: &crate::tp::Plan, rank: usize) {
+        let find = |name: &str| {
+            let read = [self.w(name).ok(), self.weights.get(name)];
+            read.into_iter().flatten().map(|t| t.raw()).collect()
+        };
+        self.tp_guard = Some(crate::tp::Guard::new(plan, rank, find));
+    }
+
+    /// The digest of the plan this rank runs ([`Self::set_tp_plan`]); zeros without one.
+    pub fn tp_plan_digest(&self) -> [u8; 32] {
+        self.tp_guard.as_ref().map_or([0; 32], |g| g.digest)
     }
 
     /// Runs the routed experts as rank `rank` of `ranks` holding whole experts, its share of

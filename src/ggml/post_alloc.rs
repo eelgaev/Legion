@@ -58,6 +58,28 @@ pub fn set_note(f: Rewrite) {
     let _ = NOTE.set(f);
 }
 
+/// Refuses an allocated graph that must not run (see [`Rewrite`] for the pointer).
+pub type Check = unsafe fn(graph: *mut ffi::ggml_cgraph) -> Result<(), String>;
+
+static CHECK: OnceLock<Check> = OnceLock::new();
+
+/// Sets a check of every graph allocated from now on, on any backend, after every rewrite (the
+/// first call wins): one it refuses fails its allocation (#1444, `tp::guard`).
+pub fn set_check(f: Check) {
+    let _ = CHECK.set(f);
+}
+
+/// Runs the check ([`set_check`]) on `graph`.
+///
+/// # Safety
+/// As [`Rewrite`].
+pub(crate) unsafe fn check(graph: *mut ffi::ggml_cgraph) -> Result<(), super::GgmlError> {
+    // SAFETY: the caller's.
+    (CHECK.get()).map_or(Ok(()), |f| {
+        unsafe { f(graph) }.map_err(super::GgmlError::Refused)
+    })
+}
+
 /// Whether graphs allocated in `buft` are computed by ggml's CUDA backend: device memory of a
 /// CUDA device (not pinned host memory, not a split or meta buffer).
 fn is_cuda(buft: BufferType) -> bool {
