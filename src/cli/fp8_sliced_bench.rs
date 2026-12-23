@@ -21,6 +21,9 @@ pub struct Fp8SlicedBenchArgs {
     /// picked tile always runs first and is the bits reference.
     #[arg(long, value_delimiter = ',', default_values_t = [0u8, 12, 13, 14, 15, 16, 17, 18, 19])]
     tiles: Vec<u8>,
+    /// Also time the GEMV (`--fp8-small-batch-gemv`, 5-9 tokens; other bits than the tiles).
+    #[arg(long)]
+    gemv: bool,
     /// Timed calls per tile and round (each its own weight, more than the L2 cache holds).
     #[arg(long, default_value_t = 16)]
     layers: usize,
@@ -35,6 +38,9 @@ pub struct Fp8SlicedBenchArgs {
 const SLICED_KW: [usize; 20] = [
     16, 8, 4, 8, 8, 4, 8, 4, 8, 4, 2, 4, 16, 16, 16, 16, 16, 16, 16, 16,
 ];
+
+/// The variant that stands for the GEMV.
+const GEMV: u8 = u8::MAX;
 
 fn shape(s: &str) -> anyhow::Result<(usize, usize)> {
     let (k, rows) = s
@@ -124,9 +130,10 @@ pub fn run(args: Fp8SlicedBenchArgs) -> anyhow::Result<()> {
                 .map(|_| ((rng.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
                 .collect();
             // The picked tile (None) first: the reference.
-            let variants: Vec<Option<u8>> = std::iter::once(None)
+            let mut variants: Vec<Option<u8>> = std::iter::once(None)
                 .chain(args.tiles.iter().map(|&t| Some(t)))
                 .collect();
+            variants.extend(args.gemv.then_some(Some(GEMV)));
             let ctxs: Vec<Context> = variants
                 .iter()
                 .map(|_| Context::new(4 * layers + 8, 4 * layers + 8))
@@ -136,9 +143,9 @@ pub fn run(args: Fp8SlicedBenchArgs) -> anyhow::Result<()> {
                 let x = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
                 let mut graph = ctx.new_graph(4 * layers + 8);
                 let small = SmallBatch {
-                    gemv: false,
-                    sliced_k: true,
-                    sliced_k_tile: tile,
+                    gemv: tile == Some(GEMV),
+                    sliced_k: tile != Some(GEMV),
+                    sliced_k_tile: tile.filter(|&t| t != GEMV),
                 };
                 let outs: Vec<_> = ws
                     .iter()
@@ -178,13 +185,17 @@ pub fn run(args: Fp8SlicedBenchArgs) -> anyhow::Result<()> {
                 }
             }
             for (vi, tile) in variants.iter().enumerate() {
-                bad += usize::from(differ[vi] > 0);
+                bad += usize::from(differ[vi] > 0 && *tile != Some(GEMV));
                 println!(
                     "{:>6} {:>6} {:>3} {:>5} {:>9.2} {:>7.1} {:>7.3} {:>9}",
                     k,
                     m,
                     n,
-                    tile.map_or("pick".to_string(), |t| format!("t{t}")),
+                    match tile {
+                        None => "pick".to_string(),
+                        Some(GEMV) => "gemv".to_string(),
+                        Some(t) => format!("t{t}"),
+                    },
                     best[vi] * 1e6,
                     (k * m) as f64 / best[vi] / 1e9,
                     best[vi] / best[0],
