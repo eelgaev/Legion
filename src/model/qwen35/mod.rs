@@ -157,6 +157,21 @@ impl Arch for Qwen35 {
         for il in 0..hp.n_layer {
             x = describe_layer(hp, d, 0, il, x)?;
         }
+        // A head in the model's own file.
+        self.describe_mtp(hp, d, 0)
+    }
+
+    /// The blocks past the target's, each one more layer over whole rows (`nextn.*` stay whole).
+    fn describe_mtp(&self, hp: &Hparams, d: &mut Describe<'_>, file: u32) -> Check<()> {
+        if hp.moe {
+            return Err("qwen35moe does not describe its experts".into());
+        }
+        d.space = 1;
+        let more = |il: &usize| d.file.tensor(&format!("blk.{il}.attn_q.weight")).is_some();
+        for il in (hp.n_layer..).take_while(more).collect::<Vec<_>>() {
+            let x = Layer::new(d, file, il as u32, "qwen35").input(hp.n_embd as u64)?;
+            describe_layer(hp, d, file, il, x)?;
+        }
         Ok(())
     }
 

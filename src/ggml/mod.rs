@@ -126,6 +126,9 @@ pub enum GgmlError {
     ForeignGraph,
     #[error("external op failed: {0}")]
     External(String),
+    /// [`post_alloc::set_check`]'s.
+    #[error("the graph does not follow the tensor-parallel plan: {0}")]
+    Refused(String),
 }
 
 /// Name of a ggml tensor type ("f32", "q4_K", ...).

@@ -515,7 +515,8 @@ impl Context {
         let buft = allocator.buft;
         *slot = Some(Alloc::Own(allocator));
         if ok {
-            Ok(())
+            // SAFETY: allocated just now, nothing computed yet.
+            unsafe { super::post_alloc::check(graph.raw()) }
         } else {
             Err(GgmlError::Alloc {
                 bytes: graph_buffer_size(buft, graph),
@@ -557,6 +558,8 @@ impl Context {
         drop(a);
         *slot = Some(Alloc::Shared(allocator.clone()));
         if ok {
+            // SAFETY: as in `alloc_graph`.
+            unsafe { super::post_alloc::check(graph.raw()) }?;
             Ok(grew || moved)
         } else {
             Err(GgmlError::Alloc { bytes: 0, buffer })

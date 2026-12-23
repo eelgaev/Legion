@@ -2161,6 +2161,11 @@ pub struct LmConfig {
     pub tp_per_gpu: bool,
     /// Set by `--tp-per-gpu` for each of its ranks' loads (not a setting).
     pub tp_pair: Option<tp_pair::TpPairRank>,
+    /// `--tp-plan` (#1444, [`crate::tp`]): cut the model for `--tp-per-gpu` by a plan made from
+    /// its layers' description instead of [`crate::tp_net::shard`]'s rules.
+    pub tp_plan: Option<crate::tp::Mode>,
+    /// The plan a rank loads its share of (set by its load, not a setting).
+    pub tp_planned: Option<Arc<crate::tp::Plan>>,
     /// GLM-5.3-Flash over several GPUs: every GPU works on every token (attention by heads,
     /// dense and shared FFNs by rows, routed experts expert-parallel, the LM head by rows; one
     /// all-reduce per sublayer; [`crate::model::glm5next::par`]) instead of one pipeline stage
@@ -2630,6 +2635,8 @@ impl LmConfig {
             tp_net: None,
             tp_per_gpu: false,
             tp_pair: None,
+            tp_plan: None,
+            tp_planned: None,
             glm_parallel_decode: false,
             pair_tp: false,
             glm_exchange_peer: Default::default(),
@@ -5599,11 +5606,34 @@ impl LmEngine {
         }
     }
 
+    /// What `--tp-plan check` prints: the plan of `cfg`'s model over its `--tp` GPUs or
+    /// `--tp-peers`. Reads the files' headers only.
+    pub fn tp_plan_report(cfg: &LmConfig) -> Result<String, LoadError> {
+        let ranks = cfg.tp_net.as_ref().map_or(cfg.tp, |t| t.n_ranks());
+        if ranks < 2 {
+            return Err(LoadError::Device("--tp-plan needs --tp 2 or more".into()));
+        }
+        let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(cfg))?;
+        tp_node::plan(cfg, &gguf, ranks).map(|p| p.1)
+    }
+
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
             tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
+        }
+        if cfg.tp_plan == Some(crate::tp::Mode::Check) {
+            return Err(LoadError::Device(
+                "--tp-plan check only prints the plan".into(),
+            ));
+        }
+        if cfg.tp_plan.is_some() && !cfg.tp_per_gpu && cfg.tp_pair.is_none() {
+            return Err(LoadError::Device(
+                "--tp-plan run needs one rank per GPU: --tp 2, with --tp-per-gpu where the model \
+                 does not run so anyway"
+                    .into(),
+            ));
         }
         // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
         // before any rank connects (a missing peer would keep the load waiting).
@@ -5692,6 +5722,9 @@ impl LmEngine {
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
+        if cfg.tp_plan.is_some() {
+            cfg.tp_planned = Some(Arc::new(tp_node::plan(&cfg, &gguf, 2)?.0));
+        }
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
         // No --ctx-size: the model's native context, in full or not at all.
         let native_ctx = cfg.ctx_size == 0;
@@ -6490,6 +6523,9 @@ impl LmEngine {
             if drop_cache {
                 head.release_page_cache();
             }
+        }
+        if let (Some(plan), Some(s)) = (&cfg.tp_planned, &tp_start) {
+            model.set_tp_plan(plan, s.rank());
         }
         // GPUs that cannot read pageable memory: their experts in host memory registered.
         if device.is_some() {

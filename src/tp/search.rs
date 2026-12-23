@@ -237,13 +237,29 @@ fn edges(g: &Program, c: &Choice) -> BTreeSet<u64> {
         if block == 1 || !seen.insert((p.base % block, &p.axes)) {
             continue;
         }
-        ok.retain(|&x| {
+        // The axes of the choice that cut this part: of a model's layers, its own one.
+        let cut = |x: u64, axes: &[Id]| -> Maps {
             let first = vec![vec![Run { at: 0, len: x }]];
-            let maps: Maps = c.axes.iter().map(|&a| (a, first.clone())).collect();
+            axes.iter().map(|&a| (a, first.clone())).collect()
+        };
+        let cuts = |a: &Id| {
+            let maps = cut(c.size, &[*a]);
+            let held = Held::part(&g.axes, &maps);
+            p.axes.iter().any(|&x| held.is_cut(x))
+        };
+        let own: Vec<Id> = c.axes.iter().copied().filter(cuts).collect();
+        let blocks = |x: u64| {
+            let maps = cut(x, &own);
             let runs = Held::part(&g.axes, &maps).dim(&[p.axes.clone()], 0);
             let whole = |x: u64| (p.base + x).is_multiple_of(block);
             runs.iter().all(|r| whole(r.at) && whole(r.at + r.len))
-        });
+        };
+        match own.is_empty() {
+            // The same wherever the choice is cut.
+            true if blocks(0) => {}
+            true => ok.clear(),
+            false => ok.retain(|&x| blocks(x)),
+        }
     }
     ok
 }

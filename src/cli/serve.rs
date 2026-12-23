@@ -602,6 +602,11 @@ pub(super) struct ModelArgs {
     /// sums are added over NVLink. Works with --spec mtp. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
+    /// With --tp 2 on a dense Qwen3.5+ GGUF: cut the model by a plan made from its layers
+    /// instead of Legion's own split (experimental). check: print what is cut where, the bytes
+    /// per GPU and the sums per step, and exit; run: serve from it. Off by default.
+    #[arg(long, value_name = "MODE", value_enum)]
+    pub tp_plan: Option<legion::tp::Mode>,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its
     /// own GPUs (replica r on CUDA r×tp .. r×tp+tp-1; on an AC922 with --tp 2, one NVLink
     /// pair each), its KV cache sized from those GPUs and, with --numa auto, its threads and
@@ -2765,6 +2770,8 @@ pub async fn run(
                 glm_parallel_decode: e.model.glm_parallel_decode,
                 tp_per_gpu: e.model.tp_per_gpu,
                 tp_pair: None,
+                tp_plan: e.model.tp_plan,
+                tp_planned: None,
                 pair_tp: e.model.pair_tp,
                 glm_exchange_peer: e.model.glm_exchange_peer,
                 glm_prompt_step: e.model.glm_prompt_step,
@@ -2812,6 +2819,10 @@ pub async fn run(
                 },
                 switches,
             };
+            if cfg.tp_plan == Some(legion::tp::Mode::Check) {
+                println!("{}", LmEngine::tp_plan_report(&cfg)?);
+                return Ok(());
+            }
             if interactive {
                 let mut report = startup_report_for_model(&cfg, &server_config);
                 if let Some(numa) = &numa {
