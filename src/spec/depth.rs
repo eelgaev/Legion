@@ -1513,6 +1513,14 @@ impl DepthModel {
             self.remeasure(b, best);
         }
         let best = self.held(gains, best);
+        tracing::debug!(
+            batch = b,
+            current = cur,
+            top,
+            best,
+            scores = ?scores.iter().map(|s| (s * 1e3).round()).collect::<Vec<_>>(),
+            "draft depth: tokens a second by depth"
+        );
         self.set_current(b, best);
         self.choices += 1;
         let k = if best == cur && self.early_probe(gains, best, k_max) {
