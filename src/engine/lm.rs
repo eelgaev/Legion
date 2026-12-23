@@ -83,7 +83,7 @@ use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
 use super::sampling::Sampler;
-use super::saved_states::{Kind as SaveKind, SavedStates, save_points};
+use super::saved_states::{Kind as SaveKind, SavedStates, save_points, step_save_due};
 use super::stop::StopMatcher;
 use super::{
     Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt, Role,
@@ -6668,7 +6668,13 @@ impl LmEngine {
         let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
-        let saved_slots = cfg.prefix_cache_states;
+        // And slots for the ends of a long prompt's last steps (#1434).
+        let step_slots = match cfg.prefix_cache_states {
+            0 => 0,
+            _ if !hp.has_slot_state() => 0,
+            _ => super::saved_states::STEP_SLOTS,
+        };
+        let saved_slots = cfg.prefix_cache_states + step_slots;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
         // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
         // in VRAM (`saved_states_make_room`, below).
@@ -8992,7 +8998,7 @@ impl LmEngine {
             ring_ckpt_span: cfg.ring_checkpoint_span,
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
-            saved: SavedStates::new(saved_slots),
+            saved: SavedStates::with_steps(saved_slots - step_slots, step_slots),
             conv,
             conv_tmpl,
             conv_saves: Vec::new(),
@@ -10944,12 +10950,15 @@ impl Worker {
             }
         }
         self.reserved += fresh;
-        // The prompt writes on into the tail block: the saved entry goes (its state is copied
-        // out below), and its reference with it.
-        if let Some(s) = tail_from
-            && let Some(b) = self.saved.take(s)
-        {
-            self.pool.decref(b);
+        // The prompt writes on into the tail block: into a copy of it, so the saved entry stays
+        // for the same message edited (#1434), or into the block itself, and the entry goes (its
+        // state is copied out below), and its reference with it.
+        if let Some(s) = tail_from {
+            if self.copy_tail(&mut table) {
+                self.saved.spend(s);
+            } else if let Some(b) = self.saved.take(s) {
+                self.pool.decref(b);
+            }
         }
         let (ring, kv_slot) = match warm {
             Some((w, restore)) => {
@@ -11018,6 +11027,35 @@ impl Worker {
             ring,
             kv_slot,
         })
+    }
+
+    /// Gives `table` a copy of its partly filled last block, which a saved state holds too. False
+    /// (the table as it was) without a free block nobody reserved, where the pools cannot copy
+    /// blocks, or with decoding groups in flight over the stages, which a copy would wait for.
+    fn copy_tail(&mut self, table: &mut BlockTable) -> bool {
+        let spare = self.pool.free_blocks() as usize > self.reserved + self.kv_keep;
+        let Some(&from) = table.blocks().last() else {
+            return false;
+        };
+        if self.pipeline_groups > 1 || !spare || self.pool.allocatable() == 0 {
+            return false;
+        }
+        let Some(to) = self.pool.allocate() else {
+            return false;
+        };
+        match self.exec.copy_kv_blocks(&[(from.0, to.0)]) {
+            Ok(true) => {
+                table.replace_last(&mut self.pool, to);
+                true
+            }
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!(error = %e, "could not copy a cached chat's last KV block");
+                }
+                self.pool.decref(to);
+                false
+            }
+        }
     }
 
     /// Undoes a [`Self::place`] that has to wait: the warm sequence it took over is warm again
@@ -13332,6 +13370,15 @@ impl Worker {
                         }
                     }
                 }
+            }
+            // Where one of a long prompt's last steps ends anyway: the prompt sent again with
+            // its end edited resumes there (#1434).
+            if self.radix.is_some()
+                && step_save_due(seq.n_past, seq.prompt.len(), len, KV_BLOCK)
+                && let Some(s) =
+                    (self.saved).store(&seq.cache_key()[..seq.n_past], SaveKind::Step, None)
+            {
+                copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
             }
             // The cold tier's own revive points: the state at the end of this prompt step,
             // when the step ends at a multiple of the revive unit and the prompt's rest fits

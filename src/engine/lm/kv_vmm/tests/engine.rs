@@ -163,3 +163,59 @@ async fn five_other_requests_leave_a_chat_its_state() {
     let (cold, _) = ask(&engine(&model, 4096, None), &next, 24).await;
     assert_eq!(got, cold);
 }
+
+/// #1434: a long prompt sent again with its last part edited reads one step again, not all of
+/// it, with the steps (and so the output) of a run that saves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_end_reads_the_last_step_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let load = |states: usize| {
+        LmEngine::load(LmConfig {
+            prefix_cache_states: states,
+            max_batch_tokens: 1024,
+            prefill_chunk: 1024,
+            ..config(&model, 4096, None)
+        })
+        .unwrap()
+    };
+    let e = load(8);
+    let doc = text('a', 3000);
+    let first = format!(
+        "{doc} What does it say about the colour of the sky over the old harbour in the rain, and why?"
+    );
+    let edited = format!("{doc} And what about the sea?");
+    let (got, cached) = ask(&e, &first, 8).await;
+    assert_eq!(cached, 0);
+    let plain = load(0);
+    assert_eq!(got, ask(&plain, &first, 8).await.0);
+    let (got, cached) = ask(&e, &edited, 24).await;
+    assert_eq!(cached, 2048, "the last step end before the edit");
+    assert_eq!(got, ask(&plain, &edited, 24).await.0);
+    // Edited again: the state where the first edit left the prompt was saved on the way.
+    let again = format!("{doc} Or the wind?");
+    let (got, cached) = ask(&e, &again, 24).await;
+    assert_eq!(cached, 2944);
+    assert_eq!(got, ask(&plain, &again, 24).await.0);
+}
+
+/// #1434: the last message of a chat edited, twice: each time only that message is read, from
+/// the state after the reply before it, inside a KV block.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_last_message_reads_only_that_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let e = engine(&model, 1024, None);
+    let chat = text('a', 300);
+    // One token: the state saved at its end is after the prompt, inside a block.
+    ask(&e, &chat, 1).await;
+    for (i, message) in [" And then?", " And before?", " Why?"].iter().enumerate() {
+        let next = format!("{chat}{message}");
+        let (got, cached) = ask(&e, &next, 24).await;
+        assert_eq!(cached, 300, "message {i}");
+        let fresh = engine(&model, 1024, None);
+        assert_eq!(got, ask(&fresh, &next, 24).await.0, "message {i}");
+    }
+}
