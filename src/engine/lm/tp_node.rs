@@ -496,7 +496,7 @@ pub(super) fn lead(
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
     let image_step = exec.image_step();
     // Every rank's steps must read the `--dense-fp8` copies as rank 0's do (#1183).
-    let dense = exec.model().dense_fp8_mode();
+    let dense = exec.model().fp8_copies();
     // And steer by the same control vector (#1435).
     let cvec = exec.model().control_vector_id();
     let mut blocks = n_blocks;
@@ -1017,7 +1017,7 @@ fn handle(
                 presize(c.comm())?;
             }
             crate::node::check_tp_hello((version, n_ranks, rank, n_layer), mine)?;
-            crate::node::check_tp_dense(dense, exec.model().dense_fp8_mode())?;
+            crate::node::check_tp_dense(dense, exec.model().fp8_copies())?;
             crate::node::check_tp_cvec(cvec, exec.model().control_vector_id())?;
             let window = exec.model().hp.arch.swa_window();
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
@@ -1067,8 +1067,9 @@ fn handle(
             }
             exec.set_head_half(if split { 2 } else { 0 });
             // Rank 0 samples, this rank only keeps the captured rows: no output head here when
-            // the layers run on all rows anyway (#1176).
-            if !split && exec.captures_hidden() {
+            // the layers run on all rows anyway (#1176), rank 0's too: not where the last layer
+            // keeps the output rows only (#1418).
+            if !split && exec.captures_run_all_rows() {
                 for s in groups.iter_mut().flat_map(|g| &mut g.seqs) {
                     s.logits = crate::model::core::Logits::None;
                 }

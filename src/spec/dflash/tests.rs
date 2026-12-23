@@ -1031,6 +1031,32 @@ fn hugging_face_names_and_configs() {
     assert!(matches!(cfg(v), Err(ConfigError::Invalid(_))));
 }
 
+/// What a drafter reads from a hyper-connection target (#1418): a DFlash 2 checkpoint the
+/// streams' mean (Inco AI's), one exported by SpecForge the next block's input (RadixArk's),
+/// a DFlash without the selector the latter as before.
+#[test]
+fn taps_follow_the_checkpoint() {
+    let taps = |v: &serde_json::Value| Config::from_hf(v, Flavor::Dflash).unwrap().taps;
+    let mut v = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "intermediate_size": 96,
+        "dflash_config": {
+            "mask_token_id": 5, "target_layer_ids": [1, 3], "conv_kernel_size": 2,
+            "conv_group_size": 16, "selector_rank": 8, "selector_top_k": 4,
+        },
+    });
+    assert_eq!(taps(&v), Taps::StreamMean);
+    v["specforge_artifact"] = serde_json::json!({"format": "sglang", "version": 1});
+    assert_eq!(taps(&v), Taps::NextBlock);
+    let dflash = serde_json::json!({
+        "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "intermediate_size": 96,
+        "dflash_config": {"mask_token_id": 5, "target_layer_ids": [1, 3]},
+    });
+    assert_eq!(taps(&dflash), Taps::NextBlock);
+}
+
 /// `--tp-draft-split`: the FFN sums of a round, one a layer of each draft pass.
 #[test]
 fn round_sums_follow_the_draft_passes() {

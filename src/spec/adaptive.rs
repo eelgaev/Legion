@@ -248,6 +248,7 @@ impl Default for SpecConfig {
             draft_window: 0,
             draft_weights: Default::default(),
             draft_lm_head: Default::default(),
+            draft_taps: Default::default(),
             draft_batched_attn: false,
             draft_hold_take_ins: None,
             draft_one_pass: None,

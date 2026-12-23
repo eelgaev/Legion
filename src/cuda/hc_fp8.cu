@@ -56,6 +56,7 @@ constexpr int DOWN_WARPS   = DOWN_THREADS / 32;
 constexpr int UP_WARPS     = 8;
 // Chunks of 8 values a lane takes of an up row (rank <= UP_IT * 256).
 constexpr int UP_IT        = 4;
+static_assert(HC * MAX_TOK <= 32 && DOWN_ROWS * MAX_TOK <= 32, "warp_sums32");
 
 __device__ __forceinline__ float2 e4m3x2(uint16_t two) {
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) two, __NV_E4M3);
@@ -69,6 +70,25 @@ __device__ __forceinline__ float warp_sum(float v) {
     }
     return v;
 }
+
+// warp_sum of 32 values at once, value l's sum to lane l: each step keeps half of the values a lane
+// has and adds the other lane's to them, so every value is summed in warp_sum's own tree (the
+// same bits) with 31 shuffles instead of 5 a value.
+__device__ __forceinline__ float warp_sums32(float * v, int lane) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const bool hi = (lane & o) != 0;
+#pragma unroll
+        for (int i = 0; i < o; ++i) {
+            const float keep = hi ? v[i + o] : v[i], send = hi ? v[i] : v[i + o];
+            v[i] = keep + __shfl_xor_sync(0xffffffff, send, o);
+        }
+    }
+    return v[0];
+}
+
+// Fewest tokens whose sums (4 a token) go through warp_sums32: below, one by one takes fewer steps.
+constexpr int SUMS32_MIN_TOK = 2;
 
 template <int N>
 __global__ void __launch_bounds__(DOWN_THREADS) hc_fp8_down(const legion_hc_fp8 p) {
@@ -110,15 +130,27 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc_fp8_down(const legion_hc_fp8 
         }
     }
     __shared__ float part[DOWN_WARPS][DOWN_ROWS * N];
+    if constexpr (N >= SUMS32_MIN_TOK) {
+        float v[32];
 #pragma unroll
-    for (int r = 0; r < DOWN_ROWS; ++r)
-#pragma unroll
-        for (int t = 0; t < N; ++t) {
-            const float s = warp_sum(acc[r][t]);
-            if (lane == 0) {
-                part[warp][r * N + t] = s;
-            }
+        for (int i = 0; i < 32; ++i) {
+            v[i] = i < DOWN_ROWS * N ? acc[i / N % DOWN_ROWS][i % N] : 0.0f;
         }
+        const float s = warp_sums32(v, lane);
+        if (lane < DOWN_ROWS * N) {
+            part[warp][lane] = s;
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < DOWN_ROWS; ++r)
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                const float s = warp_sum(acc[r][t]);
+                if (lane == 0) {
+                    part[warp][r * N + t] = s;
+                }
+            }
+    }
     __syncthreads();
     if (tid < DOWN_ROWS * N) {
         const int r = tid / N, t = tid % N;
@@ -176,26 +208,50 @@ __global__ void __launch_bounds__(UP_WARPS * 32) hc_fp8_up_mix(const legion_hc_f
             }
         }
     }
-    float sc[HC];
+    if constexpr (N >= SUMS32_MIN_TOK) {
+        // Lane HC * t + c: token t's gate of stream c; lane HC * t then mixes token t.
+        float v[32];
 #pragma unroll
-    for (int c = 0; c < HC; ++c) {
-        sc[c] = p.up_s[c * p.e + i];
-    }
-#pragma unroll
-    for (int t = 0; t < N; ++t) {
-        float gate[HC];
+        for (int j = 0; j < 32; ++j) {
+            v[j] = j < HC * N ? g[j % HC][j / HC % N] : 0.0f;
+        }
+        const float gate = warp_sums32(v, lane) * p.up_s[lane % HC * p.e + i];
+        const float sig = 1.0f / (1.0f + expf(-gate));
+        const float s1 = __shfl_down_sync(0xffffffff, sig, 1);
+        const float s2 = __shfl_down_sync(0xffffffff, sig, 2);
+        const float s3 = __shfl_down_sync(0xffffffff, sig, 3);
+        if (lane % HC == 0 && lane < HC * N) {
+            const int     t  = lane / HC;
+            const float * xn = p.xn + (int64_t) t * p.k + i;
+            float sum = 0.0f;
+            sum += xn[0] * sig;
+            sum += xn[p.e] * s1;
+            sum += xn[2 * p.e] * s2;
+            sum += xn[3 * p.e] * s3;
+            p.dst[(int64_t) t * p.e + i] = p.scale * sum;
+        }
+    } else {
+        float sc[HC];
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
-            gate[c] = warp_sum(g[c][t]) * sc[c];
+            sc[c] = p.up_s[c * p.e + i];
         }
-        if (lane == t) {
-            const float * xn = p.xn + (int64_t) t * p.k;
-            float sum = 0.0f;
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            float gate[HC];
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                sum += xn[c * p.e + i] * (1.0f / (1.0f + expf(-gate[c])));
+                gate[c] = warp_sum(g[c][t]) * sc[c];
             }
-            p.dst[(int64_t) t * p.e + i] = p.scale * sum;
+            if (lane == t) {
+                const float * xn = p.xn + (int64_t) t * p.k;
+                float sum = 0.0f;
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    sum += xn[c * p.e + i] * (1.0f / (1.0f + expf(-gate[c])));
+                }
+                p.dst[(int64_t) t * p.e + i] = p.scale * sum;
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ const { emit } = await import("../web/js/bus.js");
 const { state } = await import("../web/js/state.js");
 const { DEFAULTS } = await import("../web/js/settings.js");
 const { requestBody } = await import("../web/js/request.js");
+const { computeStats, formatStats } = await import("../web/js/stats.js");
 const { fieldValue, initControlVector, pickSetting, strengthOf, toStep, useControlVector, vectorCapability } = await import(
   "../web/js/cvec.js"
 );
@@ -25,6 +26,7 @@ const MODELS = [
   model("on", { supported: true, default: "on" }),
   model("none", { supported: false }),
   { id: "old-server" },
+  model("fixed", { supported: true, default: "on", fixed: true }),
 ];
 const chats = new Map(); // conversation id -> its stored changes
 initControlVector({ save: (id, changes) => chats.set(id, structuredClone(changes)) });
@@ -75,7 +77,7 @@ const body = (settings = {}) =>
 
 test("hidden, and the field never sent, without the capability", () => {
   start();
-  for (const id of ["none", "old-server"]) {
+  for (const id of ["none", "old-server", "fixed"]) {
     pick("on");
     assert.equal(shown().toggle, true);
     pick(id); // also when the model changes
@@ -84,6 +86,26 @@ test("hidden, and the field never sent, without the capability", () => {
     assert.ok(!("control_vector" in body()));
   }
   assert.equal(vectorCapability(undefined), null);
+});
+
+test("a vector in the weights: nothing to switch or send, but replies say it was on", () => {
+  start();
+  flip(true);
+  step(0.5);
+  const saved = storage.get("legion.controlVector");
+  pick("fixed");
+  assert.equal(shown().toggle, false);
+  assert.equal(shown().stepper, false);
+  const vector = useControlVector();
+  const sent = body();
+  assert.ok(!("control_vector" in sent));
+  const strength = strengthOf(sent.control_vector, vector.cap);
+  assert.equal(strength, 1);
+  const stats = computeStats({ prompt_tokens: 5, completion_tokens: 10 }, 0, 100, 1100, undefined, strength);
+  assert.match(formatStats(stats), /vector 1\.0/);
+  assert.equal(storage.get("legion.controlVector"), saved); // no setting is kept for it
+  pick("off");
+  assert.equal(shown().value, "0.5");
 });
 
 test("starts at the server's default", () => {

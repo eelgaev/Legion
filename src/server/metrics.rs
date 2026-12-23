@@ -550,6 +550,8 @@ struct StreamTiming {
     metrics: Arc<Metrics>,
     start: Instant,
     last_output: Option<Instant>,
+    /// The dashboard's ITL: the gaps shared out over each step's tokens.
+    gaps: crate::dashboard::latency::TokenGaps,
     /// The dashboard's hub and this request's row in it.
     live: Option<(Arc<super::stats::StatsHub>, Arc<super::stats::LiveRequest>)>,
 }
@@ -560,6 +562,7 @@ impl StreamTiming {
             metrics,
             start: Instant::now(),
             last_output: None,
+            gaps: Default::default(),
             live: None,
         }
     }
@@ -588,7 +591,11 @@ impl StreamTiming {
                 };
                 if let Some((hub, r)) = &self.live {
                     r.output(now);
-                    if window == 0 { &hub.ttft } else { &hub.itl }.record(now, seconds);
+                    if window == 0 {
+                        hub.ttft.record(now, seconds);
+                    } else if let Some((s, n)) = self.gaps.push(seconds) {
+                        hub.itl.record_n(now, s, n);
+                    }
                 }
             }
             TokenEvent::Finished { usage, .. } => {
@@ -608,6 +615,9 @@ impl Drop for StreamTiming {
     fn drop(&mut self) {
         self.metrics.e2e.observe(self.start.elapsed().as_secs_f64());
         if let Some((hub, r)) = &self.live {
+            if let Some((s, n)) = self.gaps.take() {
+                hub.itl.record_n(Instant::now(), s, n);
+            }
             hub.end(r);
         }
     }

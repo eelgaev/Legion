@@ -102,6 +102,7 @@ Supported devices: `cpu` or `cuda`.
 | `--tool-grammar` | - | off | Constrain every tool call of a request with tools (unless its `tool_choice` is `none`), not only `strict` tools' calls: declared names, the schema's parameters where the grammar can follow it. Changes what the model writes. See [Constrained output](#constrained-output-json-and-strict-tool-calls). |
 | `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
+| `--control-vector-override` | - | off | Apply the control vector to the weights at load instead: no cost per step, always on. See [In the weights](#in-the-weights---control-vector-override). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
 | `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
@@ -704,6 +705,33 @@ model's last layer is refused at load, as is one split over several files and on
   between different settings (the file's directions, mode, layers and the resulting factor).
 - Speculative decoding (`mtp`, `dflash`) stays on: drafts come from the unsteered drafter, every token
   is verified by the steered model. Fewer drafts may be accepted.
+
+#### In the weights: `--control-vector-override`
+
+With this flag Legion applies the vector to the weights while it loads them, in memory only: neither the
+model file nor the vector file is written. Steps then run the graph and kernels of a server without a
+vector.
+
+```sh
+legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.8 --control-vector-override
+```
+
+- The vector is always on, at the file's `SCALE`. Requests leave `control_vector` out or send `true`;
+  `false` or another number gets a 400. `/v1/models` says `"fixed": true` in
+  `capabilities.control_vector`, and the web UI hides its switch.
+- It changes every matrix that writes to the residual stream, once, by its layer's directions:
+  `W -= s · Σ αᵢ uᵢ (uᵢᵀ W)`. In NemoChonk those are each mixer's output projection, the dense FFNs'
+  down projection, and in the MoE layers the experts' projection back up from the latent width and the
+  shared expert's down projection. That equals steering the outputs, up to rounding.
+- A changed matrix is rounded again to the type it's stored in (F32, F16, BF16 or Q8_0). Coarser GGUF
+  types are kept as Q8_0, because rounding to 4 bits a second time loses more than the vector changes;
+  that takes more memory. In a UD-Q4_K_XL NemoChonk all of them are Q8_0 already: 100 matrices, 832 MiB
+  before and after, 0.5% rounding error (4 bits: 8.8%).
+- `project` vectors only: `add` would need a bias. NemoChonk only so far. Models that norm a sub-layer's
+  output before adding it (Gemma 4, Muse Glimmer) can't be done this way and say so; matrices stored
+  with separate scales (NVFP4, FP8) are refused too.
+- Prefix cache and conversation disk entries are never shared with the plain model or with the same
+  vector used per request.
 
 `legion activations` records what each sub-layer writes at the last tokens of a list of prompts to a
 safetensors file; `legion activations --help` has the options.

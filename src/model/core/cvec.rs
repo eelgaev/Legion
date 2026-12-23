@@ -32,6 +32,8 @@
 //! [`Model::tp_sum`]: `add` on each rank's part would count once per rank. Both ranks then steer
 //! the same bits the same way.
 //!
+//! With `--control-vector-override` the change is made to the weights at load instead ([`weights`]).
+//!
 //! [`Executor::set_steer`]: super::Executor::set_steer
 //! [`Inputs::steer`]: super::Inputs::steer
 //! [`Arch::control_vectors`]: super::Arch::control_vectors
@@ -47,6 +49,8 @@ use crate::gguf::GgufFile;
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
+
+pub mod weights;
 
 #[cfg(test)]
 mod tests;
@@ -98,6 +102,8 @@ pub struct Options {
     pub mode: Option<Mode>,
     /// Requests that do not say are steered.
     pub default_on: bool,
+    /// Applied to the weights at load, for every request ([`weights`]).
+    pub override_weights: bool,
 }
 
 /// One layer's directions as the op reads them, `[n_embd, rank]`.

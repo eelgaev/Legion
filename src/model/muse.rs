@@ -161,6 +161,14 @@ pub fn params(hp: &Hparams) -> Option<&MuseParams> {
 }
 
 impl Arch for MuseParams {
+    fn residual_writers(
+        &self,
+        _hp: &Hparams,
+        _il: usize,
+    ) -> Result<Vec<&'static str>, &'static str> {
+        Err(crate::model::core::cvec::weights::NORMED_AFTER)
+    }
+
     fn name(&self) -> &'static str {
         ARCH
     }
