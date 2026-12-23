@@ -86,6 +86,7 @@ legion bench --submit                                                  # 1, 4, 1
 legion bench --submit --concurrency 1,2 --prompt-tokens 8192,131072    # your own sizes
 ```
 
+- **What it needs:** a Legion server that runs on an NVIDIA GPU.
 - **Where to run it:** on the server's own machine, or anywhere with the server's admin key as
   `--api-key`. The server describes its hardware itself (`GET /v1/setup`), so a laptop works too.
 - **What it sends to your server:** built-in texts, prose (`v1-prose`) or code (`v1-code`), new ones

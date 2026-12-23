@@ -61,6 +61,68 @@ class Checker(unittest.TestCase):
             self.assertIn("must not have", self.problems("--device cuda", bad))
         self.assertIn("legion serve", self.problems("legion serve", "rm -rf"))
 
+    def test_a_command_is_one_plain_legion_serve(self):
+        for good in (
+            "legion serve",
+            "legion serve --max-seqs 4",
+            'legion serve --tp-peers "<rank0>,<rank1>" --x "<file>:0.5"',
+            "legion serve --x \"it's\"",
+        ):
+            self.assertIsNone(cb.command(good), good)
+        for bad in (
+            "legion",
+            "legion  serve",
+            "legion server",
+            "legion serve-x",
+            " legion serve",
+            "sudo legion serve",
+            "legion serve\n--x",
+            "legion serve\t--x",
+            "legion serve \u00a0--x",
+            'legion serve "--x',
+            "legion serve '--x",
+            "legion serve <file>",
+            'legion serve "<other>"',
+            'legion serve "<rank>"',
+            'legion serve "<file"',
+            "legion serve '<file>'",
+        ):
+            self.assertIsNotNone(cb.command(bad), bad)
+        for c in ";|&$`<>()\\!{}#":
+            for quote in ("", '"', "'"):
+                self.assertIsNotNone(cb.command(f"legion serve --x {quote}a{c}b{quote}"), c)
+
+    def test_invisible_characters(self):
+        for bad in ("200b", "202e", "2028", "2029", "e000", "00ad", "feff", "0085"):
+            with self.subTest(bad):
+                self.assertIn("looks like", self.problems("Made up: Q", f"Made\\u{bad} up: Q"))
+                self.assertIn("looks like", self.problems("An example", f"An\\u{bad} example"))
+                self.assertIn("looks like", self.problems("AI TOP ATOM", f"AI\\u{bad} TOP"))
+                self.assertIn("command", self.problems("--device cuda", f"--device\\u{bad} cuda"))
+        self.assertEqual("", self.problems("An example", "Ein schönes Beispiel, 2×"))
+
+    def test_other_machines(self):
+        self.assertIn("must be 2", self.problems("machine = 2", "machine = 1"))
+        self.assertIn("machine.other", self.problems("machine = 2", "machine = 3"))
+        twice = "[[machine.other]]\nmachine = 2\n\n[[machine.other]]\nmachine = 2"
+        self.assertIn("machine.other", self.problems("[[machine.other]]\nmachine = 2", twice))
+
+    def test_true_is_no_number(self):
+        for field in ("format = 1", "machines = 2", "gpus = 1\n", "users = 1\n", "runs = 3"):
+            name = field.split(" = ")[0]
+            end = "\n" if field.endswith("\n") else ""
+            self.assertIn(name, self.problems(field, f"{name} = true{end}"), name)
+        self.assertIn("format", self.problems("format = 1", "format = 1.0"))
+        self.assertIn("format", self.problems("format = 1", "format = [1]"))
+        self.assertIn("read_tok_s", self.problems("read_tok_s = 4800", "read_tok_s = true"))
+        self.assertIn("experts_on_gpu", self.problems("experts_on_gpu = 1.0", "experts_on_gpu = true"))
+        self.assertIn("gpu_pairs", self.problems('addressing = "ats"', "gpu_pairs = [[false, true]]"))
+        self.assertIn("users", self.problems("users = 1\n", "users = 0x" + "f" * 9000 + "\n"))
+
+    def test_a_gpu_is_needed(self):
+        self.assertIn("machine.gpu: missing", self.problems('gpu = "NVIDIA GB10"\n'))
+        self.assertIn("machine.gpus:", self.problems("gpus = 1\n", "gpus = 0\n"))
+
     def test_title_and_description(self):
         self.assertIn("title", self.problems("Made up: Qwen", "x" * 80 + "Qwen"))
         self.assertIn("title", self.problems("Made up: Qwen", "two\\nlines"))
@@ -75,8 +137,15 @@ class Checker(unittest.TestCase):
             "http://huggingface.co/nvidia/",
             "https://huggingface.co/nvidia/?a=",
             "https://huggingface.co/" + "a" * 300,
+            "https://huggingface.co//nvidia/",
+            "https://huggingface.co/../nvidia/",
+            "https://huggingface.co/nvidia/./",
         ):
             self.assertIn("weights_link", self.problems(good, bad), bad)
+        hf = "https://huggingface.co"
+        for bad in (f"{hf}/a", f"{hf}/a/", f"{hf}/a/b/", f"{hf}/a//b", f"{hf}/a/..", f"{hf}/"):
+            self.assertIsNotNone(cb.link(bad), bad)
+        self.assertIsNone(cb.link(f"{hf}/a/b"))
 
     def test_numbers(self):
         self.assertIn("cached_tokens", self.problems("cached_tokens = 0", "cached_tokens = 64"))

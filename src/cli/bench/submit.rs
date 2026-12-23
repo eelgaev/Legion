@@ -18,6 +18,7 @@ use legion::hw::machine::gpus::{Pcie, set_pcie, slowest};
 use legion::server::setup::{Setup, Weights};
 use legion::submission::{self, Machine, ResultRow, Submission};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use super::save;
 
@@ -44,7 +45,8 @@ pub struct SubmitArgs {
     /// Without other flags: 1, 4 and 16 users with prompts of 512 and 8192 tokens, three runs
     /// each. The file describes the server's machine, versions and command, without paths,
     /// addresses, names or keys. Read it, then open a pull request with it: benchmarks/README.md
-    /// says how. Needs a Legion server, on this machine or with its admin key as --api-key.
+    /// says how. Needs a Legion server that runs on a GPU, on this machine or with its admin key as
+    /// --api-key.
     #[arg(
         long,
         conflicts_with_all = [
@@ -89,6 +91,7 @@ pub struct Run {
 pub async fn run(run: Run, args: SubmitArgs) -> anyhow::Result<()> {
     let client = bench::client()?;
     let setup = get_setup(&client, &run).await?;
+    needs_gpu(&setup.machine)?;
     let sets: &[Set] = match (args.prompts, setup.drafting) {
         (Some(PromptsArg::Prose), _) | (None, false) => &[Set::Prose],
         (Some(PromptsArg::Code), _) => &[Set::Code],
@@ -215,6 +218,23 @@ async fn get_setup(client: &reqwest::Client, run: &Run) -> anyhow::Result<Setup>
         );
     }
     Ok(setup)
+}
+
+/// The page compares GPUs, and CI refuses a file without one.
+fn needs_gpu(m: &Machine) -> anyhow::Result<()> {
+    if m.gpu.is_none() || m.gpus == 0 {
+        bail!(
+            "--submit needs a server with an NVIDIA GPU, and this one's driver names none. \
+             `legion bench` without --submit measures it anyway"
+        );
+    }
+    if m.gpus_used == 0 {
+        bail!(
+            "--submit needs a server that runs on its GPU, and this one runs on the CPU: start it \
+             with --device cuda"
+        );
+    }
+    Ok(())
 }
 
 /// The rows the server can take, users first, and what was left out and why.
@@ -391,10 +411,7 @@ impl Measure {
     async fn row(&self, set: Set, users: usize, prompt: usize) -> anyhow::Result<ResultRow> {
         let mut runs = Vec::new();
         for i in 0..RUNS {
-            let looking = self.look();
-            let speeds = self.once(set, users, prompt, i as u64).await;
-            looking.abort();
-            runs.push(speeds?);
+            runs.push(self.once(set, users, prompt, i as u64).await?);
         }
         let middle = |f: fn(&Speeds) -> f64| middle(runs.iter().map(f).collect());
         Ok(ResultRow {
@@ -429,12 +446,16 @@ impl Measure {
             prompts.push(self.fitted(set, seed, tokens).await?);
         }
         let cfg = self.config();
+        let (looking, looked) = self.look();
         let start = Instant::now();
         let outcomes = join_all(prompts.iter().map(|p| async {
             let sent = start.elapsed().as_secs_f64();
             (sent, bench::run_request(&self.client, &cfg, p).await)
         }))
         .await;
+        // A short run can be over before the first look: a card keeps its link up a while longer.
+        let _ = looked.await;
+        looking.abort();
         speeds(&outcomes)
     }
 
@@ -482,8 +503,10 @@ impl Measure {
     }
 
     /// Asks the server for its setup again while a run goes on: threads per core and links show
-    /// their working state then. Only cards on PCIe need more than one look.
-    fn look(&self) -> tokio::task::JoinHandle<()> {
+    /// their working state then. Only cards on PCIe need more than one look. The receiver ends when
+    /// the first one is done.
+    fn look(&self) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
+        let (done, looked) = oneshot::channel();
         let (client, latest) = (self.client.clone(), self.latest.clone());
         let run = Run {
             url: self.run.url.clone(),
@@ -494,9 +517,10 @@ impl Measure {
             gen_tokens: 0,
             seed: None,
         };
-        tokio::spawn(async move {
-            // The first tokens are under way by then, also in a short run.
-            tokio::time::sleep(LOOK_EVERY / 4).await;
+        let task = tokio::spawn(async move {
+            let mut done = Some(done);
+            // The prompts are being read by then.
+            tokio::time::sleep(LOOK_EVERY / 20).await;
             while let Ok(setup) = get_setup(&client, &run).await {
                 let more = !setup.pcie_now.is_empty();
                 {
@@ -504,12 +528,16 @@ impl Measure {
                     l.1 = fastest(&l.1, &setup.pcie_now);
                     l.0 = setup;
                 }
+                if let Some(done) = done.take() {
+                    let _ = done.send(());
+                }
                 if !more {
                     break;
                 }
                 tokio::time::sleep(LOOK_EVERY).await;
             }
-        })
+        });
+        (task, looked)
     }
 }
 

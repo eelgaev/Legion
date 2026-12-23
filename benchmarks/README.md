@@ -5,7 +5,7 @@ files. Yours is welcome, whatever the hardware: an old gaming PC is as interesti
 
 ## Send in yours
 
-You need a running Legion server and a GitHub account. No git, no fork by hand.
+You need a running Legion server with an NVIDIA GPU, and a GitHub account. No git, no fork by hand.
 
 1. **Measure.** On the machine with the server:
 

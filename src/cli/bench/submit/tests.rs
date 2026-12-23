@@ -58,6 +58,21 @@ fn the_middle_of_three() {
 }
 
 #[test]
+fn a_gpu_is_needed_and_said_so() {
+    let m = |gpu: Option<&str>, gpus, gpus_used| Machine {
+        gpu: gpu.map(String::from),
+        gpus,
+        gpus_used,
+        ..Default::default()
+    };
+    assert!(needs_gpu(&m(Some("NVIDIA GB10"), 1, 1)).is_ok());
+    let why = |m| needs_gpu(&m).unwrap_err().to_string();
+    assert!(why(m(None, 0, 0)).contains("NVIDIA GPU"));
+    assert!(why(m(None, 1, 1)).contains("NVIDIA GPU"));
+    assert!(why(m(Some("NVIDIA GB10"), 1, 0)).contains("--device cuda"));
+}
+
+#[test]
 fn rows_the_server_cannot_take_are_left_out() {
     let setup = Setup {
         max_seqs: 4,

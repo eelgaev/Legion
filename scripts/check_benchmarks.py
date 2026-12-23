@@ -13,6 +13,7 @@ import datetime
 import re
 import sys
 import tomllib
+import unicodedata
 from pathlib import Path
 
 FORMATS = {1}
@@ -24,6 +25,8 @@ MAX_TITLE, MAX_DESCRIPTION, MAX_LINK, MAX_COMMAND, MAX_TEXT = 80, 1000, 300, 400
 HF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 FILE_NAME = re.compile(r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(-[a-z0-9]+)*-[0-9a-f]{8}\.toml")
 FOLDER = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+# What a shell acts on. People copy the command from the page.
+SHELL = set(";|&$`<>()\\!{}#")
 PLACEHOLDER = re.compile(r"<(file|folder|address|model|rank\d+)>")
 
 
@@ -31,6 +34,9 @@ def private(text):
     """What is private about one line of text, if anything. The same rules as submission::private."""
     if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text):
         return "a line break or control character"
+    # Formatting (zero width, right to left), private use, surrogates, line and paragraph separators.
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Co", "Cs", "Zl", "Zp") for c in text):
+        return "an invisible character"
     for word in re.split(r"[\s\"'`=,;()\[\]{}<>|]+", text):
         word = word.rstrip(".:!?")
         if "://" in word or "\\" in word:
@@ -78,13 +84,15 @@ def number(low, high, whole=True):
         kinds = int if whole else (int, float)
         if isinstance(v, bool) or not isinstance(v, kinds):
             return "must be a whole number" if whole else "must be a number"
-        return None if low <= v <= high else f"is {v}, expected {low} to {high}"
+        return None if low <= v <= high else f"must be {low} to {high}"
 
     return check
 
 
 def one_of(*values):
-    return lambda v: None if v in values else f"must be one of {', '.join(map(repr, values))}"
+    # With the type: true and 1.0 are equal to 1 in Python.
+    ok = lambda v: any(type(v) is type(w) and v == w for w in values)
+    return lambda v: None if ok(v) else f"must be one of {', '.join(map(repr, values))}"
 
 
 def only(value, why):
@@ -106,7 +114,9 @@ def link(v):
         return None
     hosts = "|".join(map(re.escape, LINK_HOSTS))
     if isinstance(v, str) and len(v) <= MAX_LINK:
-        if re.fullmatch(rf"https://({hosts})/[A-Za-z0-9._/-]+", v):
+        # At least org/repo, and no part that is empty, "." or "..".
+        found = re.fullmatch(rf"https://({hosts})((/[A-Za-z0-9._-]+){{2,}})", v)
+        if found and not {".", ".."} & set(found[2].split("/")):
             return None
     return f"must be empty or a link like https://{LINK_HOSTS[0]}/<org>/<repo>/blob/<commit>/<file>"
 
@@ -125,14 +135,30 @@ def flag(v):
 
 def options(v):
     ok = isinstance(v, list) and all(
-        isinstance(o, str) and re.fullmatch(r"--[a-z0-9-]+( [\w.,:%/-]+)?", o) for o in v
+        isinstance(o, str) and re.fullmatch(r"--[a-z0-9-]+( [A-Za-z0-9_.,:%/-]+)?", o) for o in v
     )
     return None if ok else "must be a list of options"
 
 
+def quoted(m):
+    """A closed quote without its quotes; placeholders count only in double quotes."""
+    inner = m[0][1:-1]
+    if m[0][0] == '"':
+        inner = PLACEHOLDER.sub("x", inner)
+    return re.sub("[\"']", "x", inner)
+
+
 def command(v):
-    if not isinstance(v, str) or not v.startswith("legion serve"):
+    """One plain `legion serve`: closed quotes, and nothing a shell acts on but quoted placeholders."""
+    if not isinstance(v, str) or not (v == "legion serve" or v.startswith("legion serve ")):
         return "must start with legion serve"
+    if not re.fullmatch(r"[ -~]*", v):
+        return "must have only plain characters on one line"
+    plain = re.sub(r'"[^"]*"|\'[^\']*\'', quoted, v)
+    if found := sorted(SHELL & set(plain)):
+        return f"must not have {' '.join(found)}"
+    if '"' in plain or "'" in plain:
+        return "has a quote that is not closed"
     for name in ("--api-key", "--admin-key", "--host", "--port", "--tls-", "--registry-"):
         if f" {name}" in v:
             return f"must not have {name}"
@@ -296,6 +322,9 @@ def check_sense(d):
         yield "machine.gpus_used: more than machine.gpus"
     if (m["machines"] > 1) != ("network" in m):
         yield "machine.network: belongs to more than one machine"
+    others = [o["machine"] for o in m.get("other", [])]
+    if any(n > m["machines"] for n in others) or len(set(others)) != len(others):
+        yield f"machine.other: each machine from 2 to {m['machines']} once at most"
     if len({k for k in d if k.startswith("drafter")}) not in (0, 3):
         yield "drafter, drafter_file and drafter_link belong together"
     seen = set()
@@ -317,9 +346,9 @@ def check_file(path):
         return ["too big"]
     try:
         data = tomllib.loads(path.read_bytes().decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as e:
+    except (ValueError, RecursionError) as e:
         return [f"does not parse: {str(e)[:200]!r}"]
-    if data.get("format") not in FORMATS:
+    if one_of(*FORMATS)(data.get("format")):
         return [f"format: this checker knows {sorted(FORMATS)}"]
     problems = list(check_table(data, TOP))
     return problems or list(check_sense(data))

@@ -9,6 +9,8 @@
 //! address, a port, a folder or a key: [`clean`] keeps such text out of what the machine reports,
 //! and [`check`] looks at the finished file once more before it is written.
 
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize, Serializer};
 
 /// The version of the format; goes up only when a field changes its meaning.
@@ -346,7 +348,8 @@ pub fn is_hf_name(s: &str) -> bool {
 }
 
 /// Whether `s` may stand in `weights_link` or `drafter_link`: empty, or an https link to one of
-/// [`LINK_HOSTS`] with only letters, digits and `-._/` in its path (so no login, port or query).
+/// [`LINK_HOSTS`] with at least `org/repo` in its path, only letters, digits and `-._` in each part
+/// (so no login, port or query), and no part that is empty, `.` or `..`.
 pub fn is_weights_link(s: &str) -> bool {
     s.is_empty()
         || (s.len() <= MAX_LINK
@@ -355,9 +358,12 @@ pub fn is_weights_link(s: &str) -> bool {
                     .and_then(|s| s.strip_prefix(h))
                     .and_then(|s| s.strip_prefix('/'))
                     .is_some_and(|path| {
-                        !path.is_empty()
-                            && (path.chars())
-                                .all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c))
+                        let part = |p: &str| {
+                            !["", ".", ".."].contains(&p)
+                                && (p.chars())
+                                    .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+                        };
+                        path.contains('/') && path.split('/').all(part)
                     })
             }))
 }
@@ -427,11 +433,20 @@ pub fn clean(s: &str) -> Option<String> {
         .then_some(s)
 }
 
+/// Characters nobody sees: controls, formatting (zero width, right to left), private use, line and
+/// paragraph separators.
+static INVISIBLE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+    fancy_regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}]").expect("a valid pattern")
+});
+
 /// What is private about `text`, if anything: a path, an address or a key. Meant to stop too much
 /// rather than too little; `scripts/check_benchmarks.py` has the same rules.
 pub fn private(text: &str) -> Option<&'static str> {
     if text.chars().any(|c| c.is_control()) {
         return Some("a line break or control character");
+    }
+    if INVISIBLE.is_match(text).unwrap_or(true) {
+        return Some("an invisible character");
     }
     text.split(|c: char| c.is_whitespace() || "\"'`=,;()[]{}<>|".contains(c))
         .find_map(private_word)
@@ -516,8 +531,61 @@ pub fn check(file: &Submission) -> Result<(), String> {
     }
     check_title(&file.title)?;
     check_description(&file.description)?;
+    check_command(&file.command).map_err(|e| format!("command: {e}"))?;
+    let m = &file.machine;
+    if m.gpu.is_none() || m.gpus == 0 || m.gpus_used == 0 {
+        return Err("machine: no GPU in use".into());
+    }
+    for (i, o) in m.other.iter().enumerate() {
+        let twice = m.other[..i].iter().any(|p| p.machine == o.machine);
+        if twice || !(2..=m.machines).contains(&o.machine) {
+            return Err(format!(
+                "machine.other: machine {} is there twice or not one of 2 to {}",
+                o.machine, m.machines
+            ));
+        }
+    }
     let value = toml::Value::try_from(file).map_err(|e| e.to_string())?;
     check_value("", &value)
+}
+
+/// Whether `s` is one plain `legion serve` that can be copied into a shell: closed quotes, and
+/// nothing a shell acts on but placeholders like `"<file>"`, which have to be in quotes.
+fn check_command(s: &str) -> Result<(), String> {
+    if s != "legion serve" && !s.starts_with("legion serve ") {
+        return Err("must start with legion serve".into());
+    }
+    if !s.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        return Err("only plain characters on one line".into());
+    }
+    let mut quote = None;
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if quote == Some('"') && c == '<' {
+            let name = rest[1..].split('>').next().unwrap_or_default();
+            let rank = name
+                .strip_prefix("rank")
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            let known = ["file", "folder", "address", "model"].contains(&name) || rank;
+            if known && rest[1 + name.len()..].starts_with('>') {
+                rest = &rest[name.len() + 2..];
+                continue;
+            }
+        }
+        if ";|&$`<>()\\!{}#".contains(c) {
+            return Err(format!("must not have {c}"));
+        }
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+        rest = &rest[1..];
+    }
+    match quote {
+        Some(_) => Err("a quote is not closed".into()),
+        None => Ok(()),
+    }
 }
 
 /// Whether `s` can be the title: one line of at most [`MAX_TITLE`] characters.

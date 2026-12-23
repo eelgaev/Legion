@@ -102,12 +102,19 @@ fn private_text_is_found() {
         ("0123456789abcdef0123456789abcdef", "a key"),
         ("two\nlines", "a line break or control character"),
         ("\u{1b}[31m", "a line break or control character"),
+        ("zero\u{200b}width", "an invisible character"),
+        ("\u{202e}backwards", "an invisible character"),
+        ("line\u{2028}separator", "an invisible character"),
+        ("paragraph\u{2029}separator", "an invisible character"),
+        ("private \u{e000} use", "an invisible character"),
+        ("soft\u{ad}hyphen", "an invisible character"),
     ] {
         assert_eq!(private(text), Some(what), "{text:?}");
     }
     for text in [
         "Cortex-X925 / Cortex-A725",
         "1/4/16 users, ~5% faster, 25.4 GT/s",
+        "schön schnell, 2× so viel",
         "unsloth/Qwen3.8-27B-GGUF",
         "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
         "driver 580.178.04 on 6.17.0, at 12:30",
@@ -168,6 +175,61 @@ fn every_text_is_checked() {
     assert_eq!(check(&fine), Ok(()));
 }
 
+/// People copy the command from the page into a shell.
+#[test]
+fn a_command_is_one_plain_legion_serve() {
+    for good in [
+        "legion serve",
+        "legion serve --model a.gguf --max-seqs 4",
+        "legion serve --tp-peers \"<rank0>,<rank1>\" --control-vector \"<file>:0.5\"",
+    ] {
+        assert_eq!(check_command(good), Ok(()), "{good}");
+    }
+    for bad in [
+        "legion",
+        "legion  serve",
+        "legion server",
+        "legion serve-x",
+        "sudo legion serve",
+        " legion serve",
+        "legion serve\n--x",
+        "legion serve \u{a0}--x",
+        "legion serve \"--x",
+        "legion serve '--x",
+        "legion serve <file>",
+        "legion serve \"<other>\"",
+        "legion serve \"<rank>\"",
+        "legion serve \"<file\"",
+        "legion serve '<file>'",
+    ] {
+        assert!(check_command(bad).is_err(), "{bad:?}");
+    }
+    for c in ";|&$`<>()\\!{}#".chars() {
+        for quote in ["", "\"", "'"] {
+            let bad = format!("legion serve --x {quote}a{c}b{quote}");
+            assert!(check_command(&bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[test]
+fn a_gpu_and_sensible_machine_numbers() {
+    let error = |change: fn(&mut Machine)| {
+        let mut file = example("2x-gb10");
+        change(&mut file.machine);
+        check(&file).unwrap_err()
+    };
+    assert!(error(|m| m.gpu = None).contains("no GPU"));
+    assert!(error(|m| m.gpus = 0).contains("no GPU"));
+    assert!(error(|m| m.gpus_used = 0).contains("no GPU"));
+    for number in [0, 1, 3] {
+        let mut file = example("2x-gb10");
+        file.machine.other[0].machine = number;
+        assert!(check(&file).unwrap_err().contains("machine.other"));
+    }
+    assert!(error(|m| m.other.push(m.other[0].clone())).contains("twice"));
+}
+
 #[test]
 fn links_go_to_hugging_face_only() {
     let hf = "https://huggingface.co";
@@ -183,6 +245,11 @@ fn links_go_to_hugging_face_only() {
         format!("{hf}/a/b#x"),
         format!("{hf}/a b"),
         format!("{hf}/"),
+        format!("{hf}/a"),
+        format!("{hf}/a/b/"),
+        format!("{hf}/a//b"),
+        format!("{hf}/a/../b"),
+        format!("{hf}/a/./b"),
         format!("{hf}/{}", "a".repeat(300)),
     ] {
         assert!(!is_weights_link(&bad), "{bad}");

@@ -1,6 +1,8 @@
 //! `legion bench --submit` against `legion serve` (mock engine) with a private value in every
 //! option that can hold one: the file, its place, what is left out, and that nothing private is in
 //! what the server tells or the file says. And another engine, which cannot describe itself.
+//!
+//! The mock engine uses no GPU and CI has none, so [`with_gpu`] stands between the two and adds one.
 
 mod common;
 
@@ -8,8 +10,16 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use legion::submission::{Submission, check};
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use legion::hw::machine::gpus::Pcie;
+use legion::server::setup::Setup;
+use legion::submission::{GpuLink, Submission, check};
 
 /// A `legion serve` on a port it bound itself; always killed when the guard drops.
 struct Server {
@@ -41,6 +51,68 @@ fn serve(dir: &Path) -> Server {
     Server { child, port }
 }
 
+/// A server in front of the one on `port` that passes everything on and gives `/v1/setup` a GPU,
+/// whose PCIe link is at rest the first time and at work from then on. Returns its address.
+fn with_gpu(port: u16) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let (client, asked) = (reqwest::Client::new(), Arc::new(AtomicU32::new(0)));
+            let pass = move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let (client, asked) = (client.clone(), asked.clone());
+                async move { forward(&client, port, &asked, method, uri, headers, body).await }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            let app = Router::new().fallback(pass);
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    format!("http://{}", rx.recv().unwrap())
+}
+
+async fn forward(
+    client: &reqwest::Client,
+    port: u16,
+    asked: &AtomicU32,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut req = client.request(method, format!("http://127.0.0.1:{port}{uri}"));
+    for name in ["authorization", "content-type"] {
+        if let Some(v) = headers.get(name) {
+            req = req.header(name, v);
+        }
+    }
+    let resp = req.body(body).send().await.unwrap();
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+    if uri.path() != "/v1/setup" || !status.is_success() {
+        return (status, Body::from_stream(resp.bytes_stream())).into_response();
+    }
+    let mut s: Setup = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+    let pcie = Pcie {
+        generation: if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            1
+        } else {
+            3
+        },
+        lanes: 8,
+        gen_max: 3,
+        lanes_max: 8,
+    };
+    s.machine.gpu = Some("NVIDIA GeForce GTX 1660 Ti".into());
+    (s.machine.gpus, s.machine.gpus_used) = (1, 1);
+    s.machine.gpu_link = Some(GpuLink {
+        gpu_to_cpu: Some("pcie".into()),
+        ..Default::default()
+    });
+    s.pcie_now = vec![pcie];
+    serde_json::to_string(&s).unwrap().into_response()
+}
+
 fn submit(url: &str, dir: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_legion"))
         .args(["bench", "--submit", "--url", url])
@@ -57,7 +129,7 @@ fn submit(url: &str, dir: &Path, extra: &[&str]) -> Output {
 fn a_file_without_anything_private() {
     let dir = tempfile::tempdir().unwrap();
     let server = serve(dir.path());
-    let url = format!("http://127.0.0.1:{}", server.port);
+    let url = with_gpu(server.port);
     let small = [
         "--api-key",
         KEY,
@@ -104,6 +176,14 @@ fn a_file_without_anything_private() {
     // The mock engine streams nothing from a disk.
     assert!(file.machine.disk.is_empty());
 
+    // At rest it was generation 1.
+    let link = file.machine.gpu_link.as_ref().unwrap();
+    assert_eq!(
+        (link.pcie_gen, link.pcie_lanes),
+        (Some(3), Some(8)),
+        "{out}"
+    );
+
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     let port = server.port.to_string();
     let mut secrets = vec![KEY, "johndoe", "127.0.0.1", &port, "/tmp", "example.org"];
@@ -129,7 +209,7 @@ fn a_file_without_anything_private() {
 fn the_model_has_to_have_a_name() {
     let dir = tempfile::tempdir().unwrap();
     let server = serve(dir.path());
-    let url = format!("http://127.0.0.1:{}", server.port);
+    let url = with_gpu(server.port);
     let o = submit(&url, dir.path(), &["--api-key", KEY]);
     let err = String::from_utf8(o.stderr).unwrap();
     assert!(!o.status.success() && err.contains("--hf-name"), "{err}");
@@ -138,6 +218,18 @@ fn the_model_has_to_have_a_name() {
     let err = String::from_utf8(o.stderr).unwrap();
     assert!(!o.status.success() && err.contains("--api-key"), "{err}");
     assert!(o.stdout.is_empty());
+}
+
+/// The mock engine runs without a GPU, with or without one in the machine.
+#[test]
+fn a_server_without_a_gpu_is_told_so_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = serve(dir.path());
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let o = submit(&url, dir.path(), &["--api-key", KEY, "--hf-name", "a/b"]);
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert!(!o.status.success() && o.stdout.is_empty(), "{err}");
+    assert!(err.contains("--submit needs a server"), "{err}");
 }
 
 #[test]
