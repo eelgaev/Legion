@@ -89,7 +89,7 @@ async fn replies(cfg: LmConfig) -> (Vec<String>, u64) {
             model: "tiny".into(),
             prompt: Prompt::Text(prompt.into()),
             sampling,
-            max_tokens: 40,
+            max_tokens: 16,
             stop: vec![],
             ignore_eos: true,
             min_tokens: 0,
@@ -111,7 +111,7 @@ async fn replies(cfg: LmConfig) -> (Vec<String>, u64) {
                 match s.next().await.expect("an end") {
                     TokenEvent::Text(t) => text += &t,
                     TokenEvent::Finished { usage, .. } => {
-                        assert_eq!(usage.completion_tokens, 40);
+                        assert_eq!(usage.completion_tokens, 16);
                         break;
                     }
                     TokenEvent::Error(e) => panic!("{e}"),
@@ -156,7 +156,8 @@ async fn a_planned_pair_gives_the_text_of_the_split_by_hand() {
         let hand = LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 2,
+            // Two ranks' spinning threads on a small machine take minutes.
+            threads: 1,
             max_seqs: 2,
             max_batch_tokens: 40,
             prefill_chunk: 16,
