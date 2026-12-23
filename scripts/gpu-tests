@@ -222,8 +222,8 @@ def peers(a, b):
 # ---- building ----------------------------------------------------------------------------------
 
 
-def build(gpus):
-    """Builds every test binary; name -> path."""
+def build(gpus, only):
+    """Builds every test binary, or those named in `only`; name -> path."""
     env = dict(os.environ)
     # Kernels for the GPUs here only, unless told otherwise.
     env.setdefault("CMAKE_CUDA_ARCHITECTURES", ";".join(sorted({f"{g.cap[0]}{g.cap[1]}" for g in gpus})))
@@ -231,7 +231,8 @@ def build(gpus):
         home = env.get("CUDA_PATH") or env.get("CUDA_HOME") or next(
             (d for d in ("/usr/local/cuda", "/opt/cuda") if os.path.exists(d + "/bin/nvcc")), "/usr/local/cuda")
         env["PATH"] = f"{home}/bin:{env.get('PATH', '')}"
-    cmd = ["cargo", "test", "--release", "--features", "cuda", "--lib", "--tests", "--no-run"]
+    which = [x for b in only for x in (["--lib"] if b == "lib" else ["--test", b])] or ["--lib", "--tests"]
+    cmd = ["cargo", "test", "--release", "--features", "cuda", *which, "--no-run"]
     print(f"building: CMAKE_CUDA_ARCHITECTURES='{env['CMAKE_CUDA_ARCHITECTURES']}' {' '.join(cmd)}", flush=True)
     cmd.append("--message-format=json-render-diagnostics")
     p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, universal_newlines=True, start_new_session=True)
@@ -443,6 +444,7 @@ def main():
     p = argparse.ArgumentParser(prog="scripts/gpu-tests", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("names", nargs="*", metavar="NAME")
     p.add_argument("--jobs", type=int, help=f"tests at once (default: the CPU cores, at most {PER_GPU} a GPU)")
+    p.add_argument("--only", default="", metavar="BINARY,...", help="build and run only these test binaries (lib, fp8, ...): saves disk and time")
     p.add_argument("--timings", action="store_true", help="also run the timings, one at a time, at the end")
     p.add_argument("--force", action="store_true", help="also use GPUs another process is using")
     p.add_argument("--no-poll", action="store_true", help="do not ask nvidia-smi for the use and the memory of the GPUs every second")
@@ -459,7 +461,7 @@ def main():
         return
     gpus = find_gpus(a.force)
     t0 = time.monotonic()
-    bins, target = build(gpus)
+    bins, target = build(gpus, [b for b in a.only.split(",") if b])
     print(f"built in {time.monotonic() - t0:.0f} s")
     if not a.list:
         gpus = find_gpus(a.force, show=False)  # another process may have taken one during the build
