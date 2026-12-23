@@ -19,7 +19,8 @@
 //! memory does not hold that.
 //!
 //! The pieces' memory comes from where a step's does: the free VRAM, less the room ggml-cuda's
-//! pool may want ([`pool_room`]); then the stage's kept graphs' buffers; then unified memory.
+//! pool may want ([`pool_room`]); then the steps' kept compute buffers
+//! ([`Executor::release_compute`]); then unified memory.
 //! Should all of that fail, the step still stands and only the scored requests get the error
 //! ([`StepOutput::tail_error`]).
 //!
@@ -94,7 +95,7 @@ struct Rung {
     vocab: usize,
     /// The logits in unified memory instead of VRAM.
     spill: bool,
-    /// After the stage's kept graphs were dropped.
+    /// After the steps' compute buffers were released ([`Executor::release_compute`]).
     drop_kept: bool,
 }
 
@@ -303,11 +304,16 @@ impl Executor {
         // Rows left on the device are in a kept graph's buffer.
         let may_drop = out.hidden_dev.is_empty();
         let mut last = None;
+        let mut released = false;
         for w in ways.into_iter().filter(|w| may_drop || !w.drop_kept) {
-            if w.drop_kept {
-                let st = &mut self.stages[s];
-                st.mixed.clear();
-                st.decode.clear();
+            if w.drop_kept && !std::mem::replace(&mut released, true) {
+                // As an idle engine gives them back (`--auto-recover-memory`): the graphs and
+                // the buffers they share. The next steps build theirs again.
+                let bytes = self.release_compute()?.bytes;
+                tracing::debug!(
+                    mib = bytes >> 20,
+                    "prompt log probabilities: the steps' compute buffers released"
+                );
             }
             match self.tail_pieces(s, t, w, volta, out) {
                 Err(ModelError::Ggml(
