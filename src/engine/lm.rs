@@ -2808,11 +2808,10 @@ pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
 /// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
 const GATELESS_LENT_STEP: usize = 4096;
 
-/// The most tokens a step of a long prompt's lend takes on a rank of `--tp 2` over an expert
-/// cache (#1443): a rank has one stage, so no pipeline micro-chunk bounds its steps, and a 32K
-/// prompt's one step (9 GiB) spilled into host memory on 16 GB V100s. The step the lend is
-/// sized for (Qwen4-35B-A3B, 32K prompt: 4,888 / 5,146 / 5,192 tok/s in steps of 4K / 8K / 16K,
-/// 4,871 in one).
+/// [`GATELESS_LENT_STEP`] for each rank of a GPU pair (`--tp 2`, #1439), whose experts, and so
+/// their buffers, are half as wide. On a V100 ggml's `mul_mat_id` launches a few kernels per
+/// routed expert in such a step, a cost of the step and not of its tokens (34 of 42 ms a call at
+/// 4,096 tokens), which every rank pays for every layer: bigger steps pay it less often.
 const PAIR_LENT_STEP: usize = 16384;
 
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
@@ -5819,8 +5818,14 @@ impl LmEngine {
                 .arch
                 .routed_gate()
         {
-            cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
+            let cap = match &cfg.tp_pair {
+                Some(_) => PAIR_LENT_STEP,
+                None => GATELESS_LENT_STEP,
+            };
+            cfg.long_prompts.cap_lent_steps(cap);
         } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
+            // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
+            // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
             cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
@@ -7839,21 +7844,18 @@ impl LmEngine {
                 let whole = tier_whole
                     && layout.stages.len() == 1
                     && std::env::var_os("LEGION_DEBUG_WHOLE_KEEP").is_none_or(|v| v != "0");
-                // A pair's rank (`--tp 2`, #1443): its capped long step, which also lets the KV
-                // pool's tail go to the cache below. (NemoChonk's lends stay unmeasured.)
-                let pair = cfg.tp_pair.is_some() && exec.hp().arch.routed_gate();
                 let long = if cfg.residency.staging
                     && cfg.residency.lend_keep.is_empty()
                     && cfg.long_prompts.min_tokens > 0
-                    && (layout.stages.len() > 1 || tier || whole || pair)
+                    && (layout.stages.len() > 1 || tier || whole || cfg.tp_pair.is_some())
                 {
-                    let tokens = if pair {
-                        (cfg.long_prompts.lent_step_cap)
-                            .min(cfg.long_prompts.alone_tokens)
-                            .min(cfg.ctx_size / 2)
-                            .max(1)
-                    } else if tier || whole {
+                    let tokens = if tier || whole {
                         ssd_tier::HOST_TIER_PASS.min(cfg.ctx_size / 2)
+                    } else if layout.stages.len() == 1 {
+                        // A pair's rank (#1439) runs a whole step per graph, no micro-chunks.
+                        let l = &cfg.long_prompts;
+                        l.lent_budget(l.alone_tokens.max(l.batch_tokens))
+                            .min(cfg.ctx_size / 2)
                     } else {
                         cfg.long_prompts.micro
                     };
