@@ -8090,6 +8090,8 @@ impl LmEngine {
                         n_blocks,
                         kv_tier,
                         cfg.keep_vram_free,
+                        // Each rank of a pair keeps the same blocks.
+                        if cfg.tp_pair.is_some() { 2 } else { 1 },
                     )? {
                         for (l, b) in long.iter_mut().zip(&bytes) {
                             *l += b;

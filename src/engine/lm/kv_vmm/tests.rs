@@ -363,6 +363,17 @@ fn a_run_of_long_chats_turns_the_next_loads_lend_off_and_short_ones_on_again() {
     assert_eq!(tier_chats_long(TIER_USE_STEPS, TIER_USE_STEPS), Some(true));
 }
 
+/// The two ranks of a pair keep the same blocks each, out of one count of the process's: a
+/// chat's tail that fits one rank's budget fits both (it was evicted when they shared one).
+#[test]
+fn both_ranks_host_pieces_fit_the_process() {
+    let mib = 1 << 20;
+    assert_eq!(host_cap(384 * mib, 1), 384 * mib);
+    assert_eq!(host_cap(384 * mib, 2), 768 * mib);
+    assert_eq!(host_cap(384 * mib, 0), 384 * mib);
+    assert_eq!(host_cap(usize::MAX, 2), usize::MAX);
+}
+
 #[test]
 fn the_default_host_budget_is_an_eighth_of_available_memory_at_most_the_tail() {
     let gib = 1usize << 30;
