@@ -5855,8 +5855,10 @@ impl LmEngine {
                 .routed_gate()
         {
             let cap = match &cfg.tp_pair {
-                Some(_) => PAIR_LENT_STEP,
-                None => GATELESS_LENT_STEP,
+                // A drafter model on the first rank's GPU leaves no room for the bigger step
+                // (NemoChonk with DFlash 2 on two V100s: ggml-cuda's pool ran out and aborted).
+                Some(_) if cfg.spec.kind != crate::spec::SpecKind::Dflash => PAIR_LENT_STEP,
+                _ => GATELESS_LENT_STEP,
             };
             cfg.long_prompts.cap_lent_steps(cap);
             if cfg.tp_pair.is_some() {
