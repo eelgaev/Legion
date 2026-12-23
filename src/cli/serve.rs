@@ -605,8 +605,9 @@ pub(super) struct ModelArgs {
     pub tp_per_gpu: bool,
     /// Check prints cuts, memory and sums. With --tp-rank and --tp-peers, start every
     /// rank in the same mode with the same executable and model headers.
-    /// Check also compares dense Qwen3.8 NVFP4 safetensors with the hand splitter.
-    /// It reads the checkpoint headers and scales. Network run requires GGUF.
+    /// Qwen3.8 dense and Flash-Next NVFP4 safetensors run on two network ranks
+    /// with matching conversion settings or two local ranks. Check reads headers
+    /// and scales and compares the cuts with the hand splitter.
     /// Use --tp for local ranks only. Run supports dense Qwen3.5, Muse Glimmer and
     /// Gemma 4 GGUF (2 through 8 ranks where heads fit), NemoChonk and qwen4exp
     /// (2 ranks). Ranks can copy KV heads. Above two ranks only MTP can draft.

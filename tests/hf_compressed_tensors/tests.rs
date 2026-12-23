@@ -241,3 +241,41 @@ fn both_ranks_preview_the_same_checkpoint() {
         assert_eq!(other.join().unwrap(), want);
     });
 }
+
+#[path = "../tp_checkpoint/tests.rs"]
+mod network;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dense_rank_conversion_and_mixed_scores() {
+    let dir = tempfile::tempdir().unwrap();
+    with_heads(dir.path(), 2, 32);
+    network::run(dir.path()).await;
+}
+
+#[test]
+fn malformed_counts_and_fp8_rows_fail_in_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tensors = with_heads(dir.path(), 2, 32);
+    let path = dir.path().join("config.json");
+    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for key in [
+        "num_attention_heads",
+        "linear_num_key_heads",
+        "full_attention_interval",
+    ] {
+        let mut bad = config.clone();
+        bad["text_config"][key] = json!(0);
+        std::fs::write(&path, bad.to_string()).unwrap();
+        assert!(preview(dir.path()).unwrap_err().contains(key));
+    }
+    std::fs::write(path, config.to_string()).unwrap();
+    let t = tensors
+        .get_mut("model.language_model.layers.0.linear_attn.out_proj.weight")
+        .unwrap();
+    t.shape = vec![32, 128];
+    write_safetensors(
+        &dir.path().join("model.safetensors"),
+        &tensors.into_values().collect::<Vec<_>>(),
+    );
+    assert!(preview(dir.path()).unwrap_err().contains("out_proj"));
+}

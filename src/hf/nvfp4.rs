@@ -527,6 +527,12 @@ impl Builder {
                     return Some(Err(format!("{}: missing companion {scale}", t.name)));
                 }
             }
+            if self.quant_kind(src).is_none() {
+                return Some(Err(format!(
+                    "{}: unsupported quantized weight or scale",
+                    t.name
+                )));
+            }
             if rows.is_some_and(|r| {
                 r.iter()
                     .any(|&(at, n)| at.saturating_add(n) > t.shape[0] as u64)
@@ -568,6 +574,15 @@ impl Builder {
         shape: Vec<u64>,
     ) -> Result<(), String> {
         let (_, t) = self.source(src)?;
+        if self.planned {
+            let count = rows.map_or(t.shape[0] as u64, |r| r.iter().map(|&(_, n)| n).sum());
+            if shape != [t.shape[1] as u64, count] || !t.shape[1].is_multiple_of(32) {
+                return Err(format!(
+                    "{src}: invalid FP8 shape {:?} for {shape:?}",
+                    t.shape
+                ));
+            }
+        }
         // One scale for the tensor (ModelOpt), or one per output row (compressed-tensors'
         // channel-wise FP8, `[rows, 1]`), the rows selected as the weight's.
         let row = t.nbytes() / t.shape[0];

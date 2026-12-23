@@ -906,7 +906,7 @@ pub(crate) fn open_mtp_draft(
             mtp_sparse_head: cfg.mtp_sparse_head,
             ..Default::default()
         };
-        crate::hf::open_mtp(path, &hf)?
+        crate::hf::open_mtp_checked(path, &hf, cfg.tp_plan.is_some())?
     } else if crate::basalt::is_pack(path) {
         crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
     } else {
@@ -6607,7 +6607,7 @@ impl LmEngine {
                         mtp_sparse_head: cfg.mtp_sparse_head,
                         ..Default::default()
                     };
-                    crate::hf::open_mtp(&cfg.model_path, &hf)?
+                    crate::hf::open_mtp_checked(&cfg.model_path, &hf, cfg.tp_plan.is_some())?
                 }
                 // A Basalt pack's own MTP layer.
                 None if crate::basalt::is_pack(&cfg.model_path) => {

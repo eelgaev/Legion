@@ -77,7 +77,7 @@ Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 wi
 |---|---|---|
 | Dense Qwen3.5+, Muse Glimmer, Gemma 4 31B and 26B MoE (GGUF) | 2 to 8, where the heads divide | 2 to 8 |
 | NemoChonk, Qwen4-35B-A3B, Qwen3.8-Flash-Next (GGUF) | 2 | 2 |
-| Qwen3.8-27B NVFP4 (safetensors) | 2 | check only |
+| Qwen3.8-27B NVFP4, Qwen3.8-Flash-Next NVFP4 (safetensors) | 2 | 2 |
 
 Give every machine the same plan mode, files and binary. MTP drafts at any count, DFlash with two GPUs only. The faster
 network options (`--tp-moe-ep`, `--tp-seq-par`, `--tp-overlap`, `--tp-head-split`, `--tp-draft-split`) don't combine with a plan.

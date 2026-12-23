@@ -223,13 +223,10 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
             let gguf = |p: &std::path::Path| {
                 crate::model_file::detect(p) == crate::model_file::Format::Gguf
             };
-            let preview = cfg.tp_plan == Some(crate::tp::Mode::Check)
-                && cfg.model_path.join("config.json").is_file();
-            if (!gguf(&cfg.model_path) && !preview)
-                || (super::drafts_with_mtp_head(&cfg.spec)
-                    && cfg.spec.draft.as_deref().is_some_and(|p| !gguf(p)))
-            {
-                return Err(device("--tp-plan requires GGUF files for target and head"));
+            if !gguf(&cfg.model_path) && !cfg.model_path.join("config.json").is_file() {
+                return Err(device(
+                    "--tp-plan requires GGUF or a Qwen3.8 NVFP4 checkpoint",
+                ));
             }
             if t.moe_ep
                 || t.seq_par != 0
@@ -300,7 +297,13 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
 /// The files a plan of `cfg`'s model `gguf` is of: the model, and the MTP head `--spec mtp`
 /// drafts with if that is in a file of its own.
 fn planned_head(cfg: &LmConfig, gguf: &GgufFile) -> Result<Option<GgufFile>, LoadError> {
-    let Some(path) = (cfg.spec.draft.as_ref()).filter(|_| super::drafts_with_mtp_head(&cfg.spec))
+    let own = gguf.checkpoint().is_some() && gguf.architecture().as_deref() == Some("qwen4exp");
+    let Some(path) = cfg
+        .spec
+        .draft
+        .as_ref()
+        .or(own.then_some(&cfg.model_path))
+        .filter(|_| super::drafts_with_mtp_head(&cfg.spec))
     else {
         return Ok(None);
     };
@@ -356,22 +359,28 @@ pub(super) fn plan(
     }
     let checkpoint = gguf.checkpoint().is_some();
     if checkpoint
-        && (gguf.architecture().as_deref() != Some("qwen35")
+        && cfg.tp_net.is_some()
+        && cfg.tp_plan != Some(crate::tp::Mode::Check)
+        && ranks != 2
+    {
+        return Err(bad("network safetensors run needs two ranks".into()));
+    }
+    if checkpoint
+        && (!matches!(gguf.architecture().as_deref(), Some("qwen35" | "qwen4exp"))
             || !gguf
                 .tensors()
                 .iter()
                 .any(|t| t.ggml_type == crate::ggml::types::NVFP4))
     {
         return Err(bad(
-            "safetensors plans need a dense Qwen3.8 NVFP4 checkpoint".into(),
+            "safetensors plans need a dense or Flash-Next Qwen3.8 NVFP4 checkpoint".into(),
         ));
     }
-    if (gemma
-        || qwen4
-        || (cfg.tp_net.is_some() && !(checkpoint && cfg.tp_plan == Some(crate::tp::Mode::Check))))
-        && files
-            .iter()
-            .any(|g| crate::model_file::detect(g.path()) != crate::model_file::Format::Gguf)
+    if (gemma || qwen4 || cfg.tp_net.is_some())
+        && files.iter().any(|g| {
+            !(checkpoint && g.checkpoint().is_some())
+                && crate::model_file::detect(g.path()) != crate::model_file::Format::Gguf
+        })
     {
         return Err(bad(format!(
             "{} requires GGUF files for target and head",
@@ -463,7 +472,7 @@ pub(super) fn plan(
         }
         if let Some(head) = &head {
             let draft = crate::tp::view(head, 1, &plan, rank).map_err(bad)?;
-            if gemma {
+            if gemma || qwen4 {
                 hp.arch.mtp_head(&hp, &draft)?;
             }
         }
@@ -505,8 +514,8 @@ fn agree(mesh: &mut tp_net::Mesh, mine: [[u8; 32]; 5]) -> std::io::Result<()> {
         "--control-vector file",
         "--control-vector settings",
         "build",
-        "--tp-plan or GGUF headers",
-        "rank settings",
+        "--tp-plan, GGUF headers or checkpoint recipes",
+        "rank settings or weight conversion",
     ];
     let mut failed = [0u8; 2];
     if mesh.rank == 0 {
@@ -594,6 +603,26 @@ pub(super) fn prepare(
         t.draft_split,
     );
     h.update(format!("{settings:?}").as_bytes());
+    if cfg.tp_plan.is_some() {
+        let conversion = (
+            super::hf_options(cfg),
+            cfg.fp16,
+            cfg.nvfp4_act,
+            cfg.fp8_act,
+            cfg.nvfp4_mm,
+            cfg.nvfp4_a4,
+            cfg.draft_head_type,
+            cfg.spec.k,
+            super::drafts_with_mtp_head(&cfg.spec),
+        );
+        h.update(format!("{conversion:?}").as_bytes());
+        for path in std::iter::once(&cfg.model_path).chain(cfg.spec.draft.as_ref()) {
+            let sidecar = path.join("hf_quant_config.json");
+            if sidecar.is_file() {
+                h.update(&file_digest(&sidecar).map_err(device)?);
+            }
+        }
+    }
     ids[4] = h.finish();
     agree(&mut mesh, ids)
         .map_err(|e| device(format!("rank agreement before loading weights (check --tp-plan, headers and --control-vector): {e}")))?;
@@ -706,6 +735,9 @@ pub(super) fn mtp_share(
         return Ok(gguf);
     };
     if let Some(plan) = &cfg.tp_planned {
+        if plan.files.get(1) != Some(&crate::tp::serve::identity(&gguf)) {
+            return Err(device("MTP head changed after planning"));
+        }
         return crate::tp::view(&gguf, 1, plan, rank)
             .map_err(|e| device(format!("--spec-draft: {e}")));
     }
@@ -1083,6 +1115,7 @@ pub(super) fn follow(
             &mut drafter,
             &mut kv,
         );
+        let resize = matches!(&req, Request::TpKvGrow { .. } | Request::TpKvShrink { .. });
         handle(
             &mut exec,
             req,
@@ -1092,7 +1125,12 @@ pub(super) fn follow(
             &ring_bufts,
             &Sums::Net(&comm),
         )
-        .unwrap_or_else(Reply::Error)
+        .unwrap_or_else(|e| {
+            if checked && !resize {
+                comm.comm().abort(e.clone());
+            }
+            Reply::Error(e)
+        })
     });
     device(format!(
         "rank {rank}: rank 0 disconnected ({})",

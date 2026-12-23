@@ -519,6 +519,9 @@ fn stack_fp8_blocks(
                 shape[0]
             ));
         }
+        if b.planned && super::to_f32(&ts.dtype, &[]).is_none() {
+            return Err(format!("{sc}: expected float block scales"));
+        }
         if ts.shape != s0.shape {
             return Err(format!(
                 "`{sc}`: scale grid {:?}, the first expert's is {:?}",
@@ -541,6 +544,10 @@ fn stack_fp8_blocks(
         .strip_suffix(".weight")
         .map(|n| format!("{n}.scale"))
         .ok_or_else(|| format!("`{name}`: no .weight"))?;
+    b.sources.insert(
+        out.clone(),
+        crate::gguf::SourceRecipe::Stack(scales.clone()),
+    );
     let ckpt = b.ckpt.clone();
     let compute: super::Compute = std::sync::Arc::new(move || {
         let mut out = Vec::new();
@@ -657,6 +664,9 @@ fn per_expert(
     n_expert: u64,
     ff: u64,
 ) -> Result<(), String> {
+    if n_expert == 0 {
+        return Err("empty expert stack".into());
+    }
     for (g, h, shape) in [
         ("ffn_gate_exps", "gate_proj", vec![n_embd, ff, n_expert]),
         ("ffn_up_exps", "up_proj", vec![n_embd, ff, n_expert]),
@@ -668,6 +678,9 @@ fn per_expert(
         let name = d(&format!("{g}.weight"));
         let (_, t) = b.source(&srcs[0])?;
         let scale = srcs[0].replace(".weight", ".weight_scale");
+        if b.planned && t.dtype == Dtype::U8 && !b.has(&scale) {
+            return Err(format!("missing {scale}"));
+        }
         if t.dtype == Dtype::U8 && b.has(&scale) {
             super::nemotron_h::stack_nvfp4(b, &name, &srcs, shape)?;
         } else if t.dtype == Dtype::F8E4M3 && b.has(&format!("{}_scale_inv", srcs[0])) {

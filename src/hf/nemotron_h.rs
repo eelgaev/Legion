@@ -371,6 +371,16 @@ pub(super) fn stack_nvfp4(
         let base = src.strip_suffix(".weight").unwrap_or(src);
         let (wf, w) = b.source(src)?;
         let (sf, sc) = b.source(&format!("{base}.weight_scale"))?;
+        if b.planned
+            && (!k.is_multiple_of(64)
+                || w.dtype != Dtype::U8
+                || sc.dtype != Dtype::F8E4M3
+                || b.source(&format!("{base}.weight_scale_2"))?.1.dtype != Dtype::F32)
+        {
+            return Err(format!(
+                "{src}: expected NVFP4 blocks of 64 with E4M3 scales and an F32 global scale"
+            ));
+        }
         if w.shape != [shape[1] as usize, k / 2] || sc.shape != [shape[1] as usize, k / 16] {
             return Err(format!(
                 "`{src}`: NVFP4 weight {:?} / scales {:?} for {shape:?}",
@@ -402,6 +412,10 @@ pub(super) fn stack_nvfp4(
             .collect(),
     };
     b.stacks.insert(name.to_string(), Arc::new(stack));
+    b.sources.insert(
+        name.into(),
+        crate::gguf::SourceRecipe::Nvfp4Stack(srcs.to_vec()),
+    );
     let ckpt = b.ckpt.clone();
     let srcs = srcs.to_vec();
     let compute: Compute = Arc::new(move || {

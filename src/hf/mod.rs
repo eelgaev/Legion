@@ -122,6 +122,17 @@ pub(crate) fn open_checked(
         .to_string();
     let mut b = Builder::new(Arc::new(ckpt));
     b.planned = planned;
+    if planned {
+        if !matches!(
+            model_type.as_str(),
+            "qwen3_5" | "qwen3_5_text" | QWEN4_TYPES!()
+        ) {
+            return Err(err(
+                "--tp-plan needs dense or Flash-Next Qwen3.8 NVFP4 safetensors".into(),
+            ));
+        }
+        check_dimensions(&b.ckpt, &config).map_err(err)?;
+    }
     // Inkling-2's experts carry their own scales (`hf::inkling2`): no ModelOpt layer keys, and
     // no quantization sidecar to parse.
     if !matches!(model_type.as_str(), "inkling2_loop" | "inkling2_loop_text") {
@@ -179,6 +190,60 @@ pub(crate) fn open_checked(
 /// llama.cpp's converter writes it for `--spec-draft` (Qwen3.8-Flash-Next's `mtp.*`; see
 /// [`qwen4::build_mtp`]). Its tensors stay as shipped.
 pub fn open_mtp(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError> {
+    open_mtp_checked(dir, opts, false)
+}
+
+// Check counts before the converter divides, allocates or asks ggml for row sizes.
+fn check_dimensions(ckpt: &Checkpoint, config: &Json) -> Result<(), String> {
+    let tc = qwen35::text_config(config);
+    let tensors = ckpt.tensors();
+    for key in [
+        "num_hidden_layers",
+        "hidden_size",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "linear_num_key_heads",
+        "linear_num_value_heads",
+        "linear_key_head_dim",
+        "linear_value_head_dim",
+        "full_attention_interval",
+        "split_ngram_parts",
+        "moe_intermediate_size",
+        "head_dim",
+    ] {
+        if let Some(value) = tc.get(key) {
+            let n = value.as_u64().unwrap_or(0);
+            if n == 0 || n > u32::MAX as u64 {
+                return Err(format!("invalid {key}: {value}"));
+            }
+        }
+    }
+    for key in [
+        "num_hidden_layers",
+        "num_experts",
+        "split_ngram_parts",
+        "mtp_num_hidden_layers",
+    ] {
+        if tc[key].as_u64().is_some_and(|n| n > tensors.len() as u64) {
+            return Err(format!("{key} exceeds the tensor count"));
+        }
+    }
+    if num_u(tc, "linear_num_value_heads")?
+        .checked_mul(num_u(tc, "linear_value_head_dim")?)
+        .is_none_or(|v| {
+            v > u32::MAX as u64 || v > tensors.iter().map(|t| t.nbytes()).max().unwrap_or(0) as u64
+        })
+    {
+        return Err("invalid DeltaNet inner size".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn open_mtp_checked(
+    dir: &Path,
+    opts: &OpenOptions,
+    planned: bool,
+) -> Result<GgufFile, GgufError> {
     let err = |reason: String| GgufError::Checkpoint {
         path: dir.to_path_buf(),
         reason,
@@ -194,6 +259,10 @@ pub fn open_mtp(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError> {
         .unwrap_or_default()
         .to_string();
     let mut b = Builder::new(Arc::new(ckpt));
+    b.planned = planned;
+    if planned {
+        check_dimensions(&b.ckpt, &config).map_err(err)?;
+    }
     b.modelopt = nvfp4::ModelOpt::detect(&b.ckpt, &config, opts.fp8).map_err(err)?;
     // Never `--dense-fp8` copies: the drafter reads the head's BF16 weights
     // ([`dense_fp8::takes_trunk`]).
@@ -343,6 +412,9 @@ impl Builder {
         let ty = ggml_type(&t.dtype)
             .ok_or_else(|| format!("`{src}`: dtype {} is not loadable as is", t.dtype.name()))?;
         let shape = shape.unwrap_or_else(|| ggml_shape(&t.shape));
+        if self.planned && (shape.is_empty() || shape.contains(&0)) {
+            return Err(format!("{src}: invalid weight shape {shape:?}"));
+        }
         let numel: u64 = shape.iter().product();
         if numel != t.numel() as u64 {
             return Err(format!(
@@ -371,6 +443,14 @@ impl Builder {
         let (file, t) = self.source(src)?;
         let ty = ggml_type(&t.dtype)
             .ok_or_else(|| format!("`{src}`: dtype {} is not loadable as is", t.dtype.name()))?;
+        if self.planned
+            && (t.numel() == 0
+                || rows.iter().any(|&(r, n)| {
+                    r.saturating_add(n) > (t.numel() / t.shape.last().copied().unwrap_or(1)) as u64
+                }))
+        {
+            return Err(format!("{src}: source rows out of bounds"));
+        }
         let row_bytes = (t.nbytes() / t.numel() * t.shape.last().copied().unwrap_or(1)) as u64;
         let parts: Vec<FileRange> = merge(rows.iter().map(|&(r, n)| FileRange {
             file,

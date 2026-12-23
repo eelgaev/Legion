@@ -474,7 +474,7 @@ pub(super) fn linear_attention(
 
     // conv1d: [channels, 1, kernel] -> ggml [kernel, channels], F32, V channels reordered.
     let (_, conv) = b.source(&s("linear_attn.conv1d.weight"))?;
-    let kernel = *conv.shape.last().unwrap() as u64;
+    let kernel = *conv.shape.last().ok_or("conv1d has no dimensions")? as u64;
     let channels = conv.shape[0] as u64;
     if channels != qk_rows + v_rows {
         return Err(format!(
@@ -512,6 +512,9 @@ pub(super) fn linear_attention(
     // out_proj: columns are value channels; reorder them per row.
     let ord = order.to_vec();
     let (_, out) = b.source(&s("linear_attn.out_proj.weight"))?;
+    if b.planned && out.shape != [n_embd as usize, v_rows as usize] {
+        return Err(format!("{}: expected [{n_embd}, {v_rows}]", out.name));
+    }
     let elem = out.nbytes() / out.numel();
     let cols = v_rows as usize;
     b.computed_raw(

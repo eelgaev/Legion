@@ -84,6 +84,9 @@ pub(crate) fn identity(g: &GgufFile) -> [u8; 32] {
     for t in g.tensors() {
         if ckpt.is_some() {
             h.update(format!("{:?}\n", g.source_recipe(&t.name)).as_bytes());
+            if let Some(stack) = g.nvfp4_stack(&t.name) {
+                h.update(format!("{stack:?}\n").as_bytes());
+            }
             if let Some(crate::gguf::Recipe::Gather(parts)) = g.recipe(&t.name) {
                 h.update(format!("{parts:?}\n").as_bytes());
             }
@@ -258,16 +261,17 @@ pub(crate) fn report_for(files: &[&GgufFile], p: &Plan, types: KvTypes) -> Check
     if drafts > 0 {
         let _ = write!(out, ", {drafts} a drafted token");
     }
-    if files[0].architecture().as_deref() == Some("qwen35")
-        && p.global
-            .sources
-            .values()
-            .any(|s| matches!(**s, crate::gguf::SourceRecipe::Nvfp4 { .. }))
-    {
+    use crate::gguf::SourceRecipe;
+    if p.global.sources.values().any(|s| {
+        matches!(
+            **s,
+            SourceRecipe::Nvfp4 { .. } | SourceRecipe::Nvfp4Stack(_)
+        )
+    }) {
         out +=
             "\nNVFP4 source: 8 code bytes and one scale per 16 columns, four blocks per ggml block";
         for (i, file) in files.iter().enumerate() {
-            let comparison = compare_dense(files[0], file, i as u32, p)
+            let comparison = compare_hand(files[0], file, i as u32, p)
                 .unwrap_or_else(|why| format!("refused: {why}"));
             let _ = write!(out, "\nfile {i}, hand splitter: {comparison}");
         }
@@ -275,14 +279,31 @@ pub(crate) fn report_for(files: &[&GgufFile], p: &Plan, types: KvTypes) -> Check
     Ok(out)
 }
 
-fn compare_dense(model: &GgufFile, g: &GgufFile, file: u32, p: &Plan) -> Check<String> {
+fn compare_hand(model: &GgufFile, g: &GgufFile, file: u32, p: &Plan) -> Check<String> {
     use crate::tp_net::shard::{qwen4::Piece, qwen35};
     let n = p.ranks.len();
-    let dims = qwen35::split_dims(model, n)?;
+    use crate::tp_net::shard::qwen4;
+    let flash = model.architecture().as_deref() == Some("qwen4exp");
+    let dims = if flash {
+        qwen4::Dims::of(g)?
+    } else {
+        qwen35::split_dims(model, n)?
+    };
     let tensors = g.tensors();
     let mut out = String::new();
     for r in &p.ranks {
-        let pieces = qwen35::pieces(&tensors, &dims, r.rank, n);
+        let pieces: Vec<_> = if flash {
+            // The hand loader also checks the head's native I8 scales.
+            qwen4::view(g, r.rank, n)?;
+            let down =
+                |il: usize, name: &str| g.tensor(&format!("blk.{il}.{name}")).map(|t| t.ggml_type);
+            tensors
+                .iter()
+                .map(|t| qwen4::piece(&dims, t, &down, n, r.rank))
+                .collect()
+        } else {
+            qwen35::pieces(&tensors, &dims, r.rank, n).collect()
+        };
         let cuts: BTreeMap<_, _> = r
             .cuts
             .iter()
@@ -307,7 +328,9 @@ fn compare_dense(model: &GgufFile, g: &GgufFile, file: u32, p: &Plan) -> Check<S
             };
             let mine = cuts.get(t.name.as_str()).copied().unwrap_or(&Cut::All);
             if *mine != hand && super::slices(t, mine)? != super::slices(t, &hand)? {
-                let why = if *mine == Cut::All {
+                let why = if flash {
+                    "the hand splitter takes equal halves, the plan also checks joint sums and scale tiles"
+                } else if *mine == Cut::All {
                     "planner kept this group whole (see counts and whole groups, raw FP8 needs multiples of 32 columns)"
                 } else if t.name.contains(".ffn_") {
                     "planner ties FFN widths across layers, hand splitter rounds each layer independently"

@@ -68,6 +68,8 @@ pub struct Nvfp4Stack {
 pub enum SourceRecipe {
     Ranges(Vec<FileRange>),
     Convert(String),
+    Stack(Vec<String>),
+    Nvfp4Stack(Vec<String>),
     Fp8 {
         weight: String,
         scales: String,

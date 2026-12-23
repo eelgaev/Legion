@@ -114,12 +114,18 @@ impl<'d, 'a> Layer<'d, 'a> {
             let Some(child) = self.d.optional(file, &format!("{stem}{scale}"))? else {
                 continue;
             };
-            let one = self.d.graph.params[child as usize]
-                .shape
-                .iter()
-                .product::<u64>()
-                == 1;
-            bind(self.d, child, if one { Companion::Scalar } else { layout });
+            let shape = &self.d.graph.params[child as usize].shape;
+            let weight = &self.d.graph.params[base as usize];
+            let kind = match (&weight.shape[..], &shape[..]) {
+                (_, [1]) => Companion::Scalar,
+                ([_, _, _], [_]) => Companion::Expert,
+                ([k, m, _], [cols, rows, _]) if *cols > 0 && *rows > 0 => Companion::Block {
+                    k: k / cols,
+                    m: m / rows,
+                },
+                _ => layout,
+            };
+            bind(self.d, child, kind);
         }
         if self.d.file.checkpoint().is_some() {
             let (codes, scale) = crate::hf::dense_fp8::copy_names(&name);
