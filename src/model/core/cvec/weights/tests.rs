@@ -98,6 +98,8 @@ fn run(g: &GgufFile, hook: Option<&ControlVector>) -> (Vec<f32>, Vec<TracedTenso
 /// The largest difference between two runs, over the largest value of the first.
 fn far(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
+    // f32::max skips a NaN, which would then pass unseen.
+    assert!(a.iter().chain(b).all(|x| x.is_finite()), "not finite");
     let top = a.iter().fold(0f32, |m, x| m.max(x.abs()));
     (a.iter().zip(b)).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / top
 }
@@ -287,6 +289,8 @@ fn refuses_what_it_cannot_do() {
         let hp = Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
         let e = check_arch(&hp).unwrap_err();
         assert!(e.contains(what), "{e}");
+        let runs = hp.arch.control_vectors();
+        assert_eq!(e.contains("without the override"), runs, "{e}");
     };
     crate::model::muse::tiny::write(&path, 3).unwrap();
     refused("norms each sub-layer's output");

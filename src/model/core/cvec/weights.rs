@@ -31,7 +31,7 @@ pub(crate) mod tests;
 /// [`Arch::residual_writers`]: super::super::Arch::residual_writers
 pub(crate) const NORMED_AFTER: &str = "it norms each sub-layer's output before adding it to the \
      residual stream, and that norm's scale depends on the token, so no fixed change to the \
-     weights does the same; use --control-vector without the override";
+     weights does the same";
 
 /// What [`change_weights`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +48,14 @@ pub fn check_arch(hp: &Hparams) -> Result<(), String> {
 
 fn writers(hp: &Hparams, il: usize) -> Result<Vec<&'static str>, String> {
     hp.arch.residual_writers(hp, il).map_err(|why| {
+        // Only where the per-request vector runs.
+        let instead = if hp.arch.control_vectors() {
+            "; --control-vector works without the override"
+        } else {
+            ""
+        };
         format!(
-            "--control-vector-override is not possible for {} models: {why}",
+            "--control-vector-override is not possible for {} models: {why}{instead}",
             hp.arch.name()
         )
     })
