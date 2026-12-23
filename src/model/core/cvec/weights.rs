@@ -116,7 +116,7 @@ pub fn change_weights(
             let whole = crate::tp_net::shard::whole_bytes(gguf, &paths, &t);
             let (dirs, scale, from) = (Arc::new(d.values.clone()), v.scale, t.ggml_type);
             let make = move || {
-                let mut w = dequantize(from, &whole()?, n_in * rows);
+                let mut w = values(from, &whole()?, n_in * rows);
                 project(&mut w, n_in, &dirs, scale);
                 match to {
                     types::F16 => fp16::to_f16(&w)
@@ -129,6 +129,17 @@ pub fn change_weights(
     }
     gguf.replace_tensors(changed).map_err(|e| e.to_string())?;
     Ok(sum)
+}
+
+/// `n` stored values as F32 (ggml's `to_float` has no F32 of its own).
+fn values(ty: ffi::ggml_type, bytes: &[u8], n: usize) -> Vec<f32> {
+    if ty == types::F32 {
+        (bytes.as_chunks::<4>().0.iter())
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect()
+    } else {
+        dequantize(ty, bytes, n)
+    }
 }
 
 /// The type a changed matrix is kept in: its own where that rounds finely (Q8_0, 16 and 32 bits:

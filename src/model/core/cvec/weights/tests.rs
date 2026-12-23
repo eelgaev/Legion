@@ -69,7 +69,7 @@ fn model(dir: &tempfile::TempDir, ty: ffi::ggml_type) -> GgufFile {
                 info.ggml_type = ty;
                 info.size = (row_size(ty, k) as u64) * t.shape[1];
                 let n = t.elements() as usize;
-                let make = move || Ok(quantize(ty, &dequantize(types::F32, &whole()?, n), k));
+                let make = move || Ok(quantize(ty, &values(types::F32, &whole()?, n), k));
                 (info, Recipe::Computed(Arc::new(make)))
             })
             .collect();
