@@ -10869,13 +10869,19 @@ impl Worker {
         } else if self.state_digests && from.is_some() {
             self.log_state_digest(Pool::Seq, slot, resumed, "resumed from");
         }
-        // Defense in depth: a resume standing at or past the prompt's last whole block would
-        // leave nothing to compute the reply's first logits from, and `step` slices
-        // `prompt[n_past..]` (lm.rs:8725's panic). Truncate the table to the cap instead of
-        // crashing the worker, and say so loudly.
-        let cap = (len - 1) / KV_BLOCK * KV_BLOCK;
-        if resumed > cap {
-            tracing::warn!(resumed, cap, "conv tier: resume past the prompt clamped");
+        // Defense in depth: a resume at or past the prompt's end would leave nothing to compute the
+        // reply's first logits from, and `step` slices `prompt[n_past..]`. Resume earlier instead
+        // of crashing the worker, and say so loudly: at the last whole block, or from the
+        // start where a recurrent state would have to go back too (it cannot: the tokens between
+        // would count twice). Inside the last block is fine: a saved reply's state (#1451).
+        if resumed >= len {
+            let cap = if stateless {
+                (len - 1) / KV_BLOCK * KV_BLOCK
+            } else {
+                self.exec.clear_slot(slot);
+                0
+            };
+            tracing::warn!(resumed, cap, "prefix cache: resume past the prompt clamped");
             table.truncate(&mut self.pool, cap as u32);
             resumed = cap;
         }
