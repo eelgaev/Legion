@@ -46,10 +46,10 @@ Two V100 SXM2 16 GB on one NVLink pair, one user, with MTP:
 | Model | Layer split | `--tp 2` |
 |---|--:|--:|
 | Qwen3.8-27B UD-Q4_K_XL | 69 tok/s | 92 tok/s |
-| Qwen4-35B-A3B Q4_K_M, `--experts cache` | 114 tok/s | 139 tok/s |
+| Qwen4-35B-A3B Q4_K_M, `--experts cache` | 114 tok/s | 134 tok/s |
 
-Qwen4-35B-A3B gains with more users too (4 users 205 to 263 tok/s, 16 users 241 to 297), but reads prompts
-slower than the layer split: 4,820 against 6,427 tok/s at 32K. For long prompts and short answers keep `--gpus 2`.
+Qwen4-35B-A3B gains with more users too (4 users 205 to 237 tok/s, 16 users 241 to 293), but reads prompts
+slower than the layer split: 4,964 against 6,427 tok/s at 32K. For long prompts and short answers keep `--gpus 2`.
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 
