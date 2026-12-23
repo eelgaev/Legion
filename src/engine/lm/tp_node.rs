@@ -331,12 +331,16 @@ pub(super) fn plan(
     };
     let plan =
         crate::tp::serve::plan_for(&files, &speeds, cfg.control_vector.is_some()).map_err(bad)?;
+    if super::drafts_with_mtp_head(&cfg.spec)
+        && (qwen4 || gguf.architecture().as_deref() == Some("qwen35"))
+        && !plan.global.nodes.iter().any(|n| n.site.space == 1)
+    {
+        return Err(bad(format!(
+            "{} MTP needs a head, pass --spec-draft",
+            gguf.architecture().unwrap_or_default()
+        )));
+    }
     if qwen4 {
-        if super::drafts_with_mtp_head(&cfg.spec)
-            && !plan.global.nodes.iter().any(|n| n.site.space == 1)
-        {
-            return Err(bad("qwen4exp MTP needs a head, pass --spec-draft".into()));
-        }
         for (i, d) in plan.global.dims.iter().enumerate() {
             let full = plan.global.axes[d.axes[0] as usize].size * d.unit;
             if plan.ranks.iter().any(|r| r.dims[i] * 2 != full) {
@@ -662,6 +666,7 @@ pub(super) fn lead(
     exec: &mut Executor,
     start: Start,
     n_blocks: usize,
+    kv: Option<&KvLend>,
     draft_split: bool,
     vector: Option<[u8; 32]>,
 ) -> Result<RankHellos, LoadError> {
@@ -735,13 +740,15 @@ pub(super) fn lead(
             };
             let n = sum.ranks();
             for (link, to) in links.iter_mut().zip(1..) {
-                hello(
-                    link.call(crate::node::tp_hello(
-                        n, to, n_layer, n_blocks, image_step, dense, digests,
-                    )),
-                    to,
-                    &mut blocks,
-                )?;
+                let mut req =
+                    crate::node::tp_hello(n, to, n_layer, n_blocks, image_step, dense, digests);
+                if let Request::TpHello { lend, .. } = &mut req {
+                    *lend = kv.map(|l| (l.keep, l.partial));
+                }
+                if digests.0 != [0; 32] {
+                    link.bound_waits();
+                }
+                hello(link.call(req), to, &mut blocks)?;
             }
             let mut lead = TpLead::pair(links, sum, threads);
             lead.set_draft_split(draft_split);
@@ -830,6 +837,7 @@ pub(super) fn follow(
                     &mut drafter,
                     &mut kv,
                 );
+                let resize = matches!(&req, Request::TpKvGrow { .. } | Request::TpKvShrink { .. });
                 let answer = handle(
                     &mut exec,
                     req,
@@ -839,7 +847,7 @@ pub(super) fn follow(
                     &ring_bufts,
                     &Sums::Pair(&sum),
                 );
-                if answer.is_err() && sum.ranks() > 2 {
+                if answer.is_err() && !resize {
                     sum.abort();
                 }
                 answer.unwrap_or_else(Reply::Error)
@@ -1039,6 +1047,20 @@ fn groups_of<'a>(
     from_wire_with(wire, |id| media.get(id))
 }
 
+fn check_lend(
+    leader: Option<(usize, bool)>,
+    mine: Option<(usize, bool)>,
+    same_size: bool,
+) -> Result<(), String> {
+    if leader != mine {
+        return Err("ranks disagree on KV tail lending, use --no-kv-vmm".into());
+    }
+    if leader.is_some() && !same_size {
+        return Err(KV_TAIL_BLOCKS.into());
+    }
+    Ok(())
+}
+
 const KV_TAIL_BLOCKS: &str = "the ranks' KV pools have different sizes, which the pool's tail \
      lent to the expert cache does not allow: --no-kv-vmm, or a smaller --kv-cache-tokens";
 const NO_KV_TAIL: &str = "rank 0 lends its KV pool's tail to the expert cache, this rank does not";
@@ -1175,6 +1197,7 @@ fn handle(
             dense,
             plan,
             vector: leader,
+            lend,
         } => {
             // With rank 0 and the other ranks, before anything else (#1133): rank 0 sent every
             // rank its hello first.
@@ -1189,9 +1212,11 @@ fn handle(
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
             exec.set_image_step(image_step as usize);
             let n = (*blocks).min(n_blocks as usize);
-            if kv.is_some() && n_blocks as usize != *blocks {
-                return Err(KV_TAIL_BLOCKS.into());
-            }
+            check_lend(
+                lend,
+                kv.as_ref().map(|l| (l.keep, l.partial)),
+                n_blocks as usize == *blocks,
+            )?;
             if n < *blocks {
                 exec.resize_kv(n).map_err(|e| e.to_string())?;
                 *blocks = n;
@@ -1249,7 +1274,7 @@ fn handle(
             exec.set_head_half(if split { 2 } else { 0 });
             // Rank 0 samples, this rank only keeps the captured rows: no output head here when
             // the layers run on all rows anyway (#1176).
-            if !split && exec.captures_hidden() {
+            if !split && exec.tp_can_skip_logits() {
                 for s in groups.iter_mut().flat_map(|g| &mut g.seqs) {
                     s.logits = crate::model::core::Logits::None;
                 }

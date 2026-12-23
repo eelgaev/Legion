@@ -646,3 +646,19 @@ fn reuse_scope_holds_early_captures_back() {
     }
     assert_eq!(REUSE_STEP.load(Ordering::Relaxed), before);
 }
+
+#[test]
+fn replay_does_not_rescan_external_ops() {
+    let units = units(6, &[0, 1, 2, 3, 4, 5], None);
+    let pieces = [
+        Piece::Captured(0..2),
+        Piece::Direct(2),
+        Piece::Captured(3..6),
+    ];
+    let m = Meetings::default();
+    assert_eq!(m.get(0, &pieces, &units, |i| i >= 2 && i != 4), None);
+    let replay = |k| m.get(k, &pieces, &units, |_| panic!("rescanned"));
+    assert_eq!(replay(0), None);
+    assert_eq!(replay(1), None);
+    assert_eq!(replay(2), Some((3, 2)));
+}

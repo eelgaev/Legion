@@ -144,6 +144,12 @@ impl LeadComm {
         }
     }
 
+    fn abort_local(&self) {
+        if let Self::Pair(s) = self {
+            s.abort();
+        }
+    }
+
     /// The network communicator, which `--tp-profile` reads.
     fn net(&self) -> Option<&CommHandle> {
         match self {
@@ -223,7 +229,7 @@ impl Drop for TpLead {
         // Rank 1 stops when its link closes; wait for it to free its GPU's memory, which it
         // cannot do once the process has begun to exit.
         self.links.clear();
-        if matches!(&self.comm, LeadComm::Pair(s) if s.ranks() > 2 && s.failed()) {
+        if matches!(&self.comm, LeadComm::Pair(s) if s.failed()) {
             return;
         }
         for h in self.follower.drain(..) {
@@ -347,6 +353,7 @@ impl TpLead {
         self.since_run += 1;
         for (i, l) in self.links.iter_mut().enumerate() {
             l.send(req.clone())
+                .inspect_err(|_| self.comm.abort_local())
                 .map_err(|e| err(format!("rank {}: {e}", i + 1)))?;
         }
         Ok(())
@@ -423,6 +430,7 @@ impl TpLead {
         for (i, l) in self.links.iter_mut().enumerate() {
             while l.owed() > MIRRORS_AHEAD {
                 if let Err(e) = l.wait() {
+                    self.comm.abort_local();
                     tracing::error!(error = %e, rank = i + 1, "tensor parallel: a rank failed");
                     break;
                 }
@@ -431,6 +439,15 @@ impl TpLead {
         if let Err(e) = self.send(req) {
             tracing::error!(error = %e, "tensor parallel: a state change was not sent");
         }
+    }
+
+    fn finish_run(&mut self, planned: bool) -> Result<(), ModelError> {
+        self.failed()?;
+        if matches!(&self.comm, LeadComm::Pair(s) if planned || s.ranks() > 2) {
+            self.settle(1).inspect_err(|_| self.comm.abort_local())?;
+            self.failed()?;
+        }
+        Ok(())
     }
 
     /// The communicator's failure, if any.
@@ -485,9 +502,16 @@ impl Executor {
                 steer.extend(slots.map(|s| self.stages[0].rec.steer(s)));
             }
         }
+        let mut wire = self.tp_wire(groups)?;
+        // A drafter on rank 0 alone can also force the last sums to run on all rows.
+        if !split && self.model.hp.arch.name() == "qwen4exp" && self.tp_can_skip_logits() {
+            for s in wire.iter_mut().flat_map(|g| &mut g.seqs) {
+                s.logits = super::remote::logits_tag(super::Logits::None);
+            }
+        }
         let req = Request::TpStep {
             steer,
-            groups: self.tp_wire(groups)?,
+            groups: wire,
             micro: self.pipeline_micro as u32,
             taper: self.micro_taper as u32,
             gather_budget: self.gather_budget as u64,
@@ -687,18 +711,11 @@ impl Executor {
             let laps = self.step_laps.take();
             lead.profile.record(&comm, t0.elapsed(), send, laps);
         }
-        if let LeadComm::Pair(sum) = &lead.comm
-            && sum.ranks() > 2
-        {
-            let sum = sum.clone();
-            if out.is_err() {
-                sum.abort();
-                return out;
-            }
-            lead.failed()?;
-            lead.settle(1).inspect_err(|_| sum.abort())?;
+        if out.is_err() {
+            lead.comm.abort_local();
+            return out;
         }
-        lead.failed()?;
+        lead.finish_run(self.model.tp_plan_digest() != [0; 32])?;
         out
     }
 

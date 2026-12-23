@@ -507,7 +507,9 @@ fn rank_logits(mut m: Model, mut b: Backend, o: &Options) -> Vec<Vec<f32>> {
     }
     let mtp = m.has_mtp();
     assert_eq!(mtp, m.hp.arch.name() == "qwen35");
+    let rank = m.tp_active();
     let mut e = Executor::new(m, b, 12, 3, 0).unwrap();
+    assert_eq!(e.conv_tiers_addressable(), !rank);
     let blocks: Vec<Vec<u32>> = (0..3).map(|i| (4 * i..4 * i + 4).collect()).collect();
     let factors = [1., 0., -0.5];
     let mixed = batch_logits(&mut e, &factors, &blocks);
@@ -685,8 +687,12 @@ fn qwen4_steered_logits_and_drafts() {
             let blocks: Vec<Vec<_>> = (0..3).map(|i| (4 * i..4 * i + 4).collect()).collect();
             let logits = batch_logits(&mut e, &[1., 0., -0.5], &blocks);
             assert_ne!(logits[0], logits[1]);
-            e.enable_mtp().unwrap();
+            e.capture_hidden(vec![0]);
+            assert!(!e.tp_can_skip_logits());
             e.capture_hidden(vec![tiny::N_LAYER - 1]);
+            assert!(e.tp_can_skip_logits());
+            e.enable_mtp().unwrap();
+            assert!(e.tp_can_skip_logits());
             e.clear_slot(0);
             let one = &blocks[..1];
             let start = e.step(&[group(&[3, 4], 0, one)]).unwrap();

@@ -301,6 +301,7 @@ impl Drop for Held {
 struct Captured {
     pieces: Vec<Piece>,
     execs: Vec<Option<Exec>>,
+    meetings: super::Meetings,
 }
 
 // SAFETY: executable graphs are handles any thread may launch or destroy; a set is used by one
@@ -679,10 +680,12 @@ unsafe fn new_set(g: *mut ffi::ggml_cgraph, units: &[Unit], e: &Entry, tail: u64
     let pieces = unsafe { plan(g, units, mmq_ids()) };
     let execs = pieces.iter().map(|_| None).collect();
     let h = hash(&words);
-    (
-        h,
-        Kept::new(words, Captured { pieces, execs }, Instant::now()),
-    )
+    let captured = Captured {
+        pieces,
+        execs,
+        meetings: Default::default(),
+    };
+    (h, Kept::new(words, captured, Instant::now()))
 }
 
 /// Captures graph `g`'s pieces on CUDA backend `raw` without running any of them (#836), and
@@ -741,6 +744,7 @@ pub(in crate::ggml) unsafe fn precapture(
         let pieces = plan(g, &units, true);
         let mut val = Captured {
             execs: pieces.iter().map(|_| None).collect(),
+            meetings: Default::default(),
             pieces,
         };
         let stream = cuda::legion_cuda_stream(raw);
@@ -830,31 +834,24 @@ impl Run<'_> {
         }
     }
 
-    /// The op of `units` whose launches meet another GPU's thread ([`super::set_meeting`]), its
+    /// The op in piece `k` whose launches meet another GPU's thread ([`super::set_meeting`]), its
     /// first node and how many of them there are; `None` without any.
     ///
     /// # Safety
     /// As for [`Self::unit`].
     unsafe fn meets(
         &self,
-        units: &[Unit],
+        e: &Captured,
+        k: usize,
     ) -> Option<(&'static super::Meeting, *mut ffi::ggml_tensor, u64)> {
         let m = *super::MEETING.get()?;
-        let (mut first, mut n) = (std::ptr::null_mut(), 0);
-        for u in units {
-            if let Unit::External(i) = *u {
-                // SAFETY: the caller's; node indices in range.
-                let node = unsafe { ffi::ggml_graph_node(self.g, i) };
-                // SAFETY: a node of the graph.
-                if unsafe { op_of(node) }.is_some_and(|op| op.name == m.op) {
-                    if n == 0 {
-                        first = node;
-                    }
-                    n += 1;
-                }
-            }
+        // SAFETY: indices of external ops in this capture's graph.
+        unsafe {
+            let (i, n) = e.meetings.get(k, &e.pieces, self.units, |i| {
+                op_of(ffi::ggml_graph_node(self.g, i)).is_some_and(|op| op.name == m.op)
+            })?;
+            Some((m, ffi::ggml_graph_node(self.g, i), n))
         }
-        (n > 0).then_some((m, first, n))
     }
 
     /// Units `us`' node range and its first and last nodes' names, for an error.
@@ -917,7 +914,7 @@ impl Run<'_> {
             // Kernels in it that wait for another GPU's: its thread is met around the launch.
             // SAFETY: the caller's; node indices in range.
             let meets = match &e.execs[k] {
-                Some(_) => unsafe { self.meets(&self.units[range.clone()]) },
+                Some(_) => unsafe { self.meets(e, k) },
                 None => None,
             };
             if let Some((m, node, n)) = meets {
@@ -945,7 +942,7 @@ impl Run<'_> {
                 && let Some((m, node, n)) = meets
             {
                 // SAFETY: as above.
-                met = unsafe { (m.after)(&*node, n) }.map_err(GgmlError::External);
+                met = unsafe { (m.after)(&*node, n, launch.is_ok()) }.map_err(GgmlError::External);
             }
             let launched = launch?;
             met?;

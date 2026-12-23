@@ -105,9 +105,8 @@ pub struct Meeting {
     /// Called with a captured piece's first node of the op and how many it holds, before the
     /// piece is launched.
     pub before: unsafe fn(&ffi::ggml_tensor, u64) -> Result<(), String>,
-    /// The same after the launch, one that failed included (not where the piece's nodes launch
-    /// one by one instead).
-    pub after: unsafe fn(&ffi::ggml_tensor, u64) -> Result<(), String>,
+    /// The same after launch, with whether the launch succeeded.
+    pub after: unsafe fn(&ffi::ggml_tensor, u64, bool) -> Result<(), String>,
 }
 
 static MEETING: OnceLock<&'static Meeting> = OnceLock::new();
@@ -234,6 +233,37 @@ pub(crate) enum Piece {
     Captured(std::ops::Range<usize>),
     /// Unit `.0` run directly.
     Direct(usize),
+}
+
+// A capture can serve a rebuilt graph. Cache indices, never node pointers.
+#[derive(Default)]
+struct Meetings(std::cell::OnceCell<Vec<Option<(i32, u64)>>>);
+
+impl Meetings {
+    fn get(
+        &self,
+        k: usize,
+        pieces: &[Piece],
+        units: &[Unit],
+        mut matches: impl FnMut(i32) -> bool,
+    ) -> Option<(i32, u64)> {
+        let all = self.0.get_or_init(|| {
+            pieces
+                .iter()
+                .map(|piece| {
+                    let Piece::Captured(range) = piece else {
+                        return None;
+                    };
+                    let mut nodes = units[range.clone()].iter().filter_map(|u| match *u {
+                        Unit::External(i) if matches(i) => Some(i),
+                        _ => None,
+                    });
+                    Some((nodes.next()?, 1 + nodes.count() as u64))
+                })
+                .collect()
+        });
+        all[k]
+    }
 }
 
 /// Groups `units` into pieces: each run of consecutive units that `capturable` allows becomes

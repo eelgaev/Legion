@@ -68,17 +68,18 @@ __device__ void grid_copy(char * dst, const char * src, int64_t bytes) {
 
 // Thread 0 of each block: waits for this GPU's flag to reach `v`. Once one wait timed out (the
 // error word), the rest give up at once: the step fails anyway.
-__device__ void await_flag(const legion_pair_link & p) {
+__device__ bool await_flag(const legion_pair_link & p) {
     const uint64_t t0           = now_ns();
     volatile uint64_t * flag    = (volatile uint64_t *) p.flag;
     volatile uint32_t * err     = (volatile uint32_t *) p.err;
     while (*flag != p.v) {
         if (*err != 0 || (int64_t) (now_ns() - t0) > p.timeout_ns) {
             *err = 1;
-            break;
+            return false;
         }
     }
     __threadfence();
+    return true;
 }
 
 __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_link p) {
@@ -102,12 +103,16 @@ __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_li
         }
         return;
     }
-    if (threadIdx.x == 0) {
-        await_flag(p);
-    }
-    __syncthreads();
+    const bool ready = threadIdx.x != 0 || await_flag(p);
+    const bool received = __syncthreads_and(ready);
     const int64_t tid    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    if (!received) {
+        for (int64_t i = tid; i < p.n; i += stride) {
+            ((int32_t *) p.dst)[i] = 0;
+        }
+        return;
+    }
     if (p.mode == MODE_RECV_COPY) {
         const int32_t * s = (const int32_t *) p.from;
         int32_t * d       = (int32_t *) p.dst;

@@ -138,9 +138,16 @@ pub(super) fn by_rank(arch: &str) -> bool {
     RANK_ARCHS.contains(&arch)
 }
 
-/// Whether `cfg` runs as ranks without `--tp-per-gpu` asked for ([`RANK_ARCHS`]).
-pub(super) fn implied(cfg: &LmConfig) -> bool {
-    cfg.tp == 2 && cfg.tp_pair.is_none() && cfg.tp_net.is_none() && is_arch(cfg, &RANK_ARCHS)
+/// The startup message when the model selects local ranks itself.
+pub(super) fn implied(cfg: &LmConfig) -> Option<&'static str> {
+    if cfg.tp != 2 || cfg.tp_pair.is_some() || cfg.tp_net.is_some() {
+        return None;
+    }
+    match rank_arch(cfg)?.as_str() {
+        "qwen35" => Some("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)"),
+        arch if by_rank(arch) => Some("--tp 2 on this model: one rank per GPU (as --tp-per-gpu)"),
+        _ => None,
+    }
 }
 
 pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
@@ -161,14 +168,17 @@ pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
 
 /// Whether `cfg`'s model is a GGUF file of one of `archs`.
 pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
-    cfg.model_path.is_file()
-        && crate::gguf::GgufFile::open(&cfg.model_path).is_ok_and(|g| {
-            g.architecture().is_some_and(|a| {
-                archs.contains(&a.as_str())
-                    && (a != "qwen4exp"
-                        || crate::model_file::detect(g.path()) == crate::model_file::Format::Gguf)
-            })
-        })
+    rank_arch(cfg).is_some_and(|a| archs.contains(&a.as_str()))
+}
+
+fn rank_arch(cfg: &LmConfig) -> Option<String> {
+    if !cfg.model_path.is_file() {
+        return None;
+    }
+    let g = crate::gguf::GgufFile::open(&cfg.model_path).ok()?;
+    g.architecture().filter(|a| {
+        a != "qwen4exp" || crate::model_file::detect(g.path()) == crate::model_file::Format::Gguf
+    })
 }
 
 /// Each rank's config: its share of `cfg`, one GPU, the pair's all-reduce. The sliding layers
@@ -238,6 +248,16 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     load_ranks(cfg, sum)
 }
 
+struct Follower(Arc<PairSum>);
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.abort();
+        }
+    }
+}
+
 fn load_ranks(cfg: LmConfig, sum: Arc<PairSum>) -> Result<LmEngine, LoadError> {
     let first = cfg.first_gpu;
     let mut ranks = rank_configs(&cfg, sum, first).into_iter();
@@ -256,6 +276,7 @@ fn load_ranks(cfg: LmConfig, sum: Arc<PairSum>) -> Result<LmEngine, LoadError> {
         let h = std::thread::Builder::new()
             .name(format!("legion-tp-rank{r}"))
             .spawn(move || {
+                let _follower = Follower(c.tp_pair.as_ref().unwrap().sum.clone());
                 if let Err(e) = LmEngine::load(c) {
                     tracing::warn!(error = %e, "--tp-per-gpu: rank {r} stopped");
                 }

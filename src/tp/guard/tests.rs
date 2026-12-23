@@ -11,6 +11,14 @@ fn build(
     ty: ffi::ggml_type,
     f: impl for<'a> Fn(&'a Context, [Tensor<'a>; 3], &dyn Fn(Tensor<'a>) -> Tensor<'a>) -> Tensor<'a>,
 ) -> Result<(), String> {
+    build_rank(0, ty, f)
+}
+
+fn build_rank(
+    rank: usize,
+    ty: ffi::ggml_type,
+    f: impl for<'a> Fn(&'a Context, [Tensor<'a>; 3], &dyn Fn(Tensor<'a>) -> Tensor<'a>) -> Tensor<'a>,
+) -> Result<(), String> {
     let cpu = Backend::cpu().unwrap().buffer_type();
     let sum = PairSum::new([cpu, cpu], cpu, 64).unwrap();
     let ctx = Context::new(64, 64);
@@ -19,7 +27,7 @@ fn build(
     let r = ctx.new_tensor(types::F32, &[8, 3]).as_input();
     let _guard = Guard::over([1; 32], vec![(w.raw() as usize, (true, "down".into()))]);
     let mut g = ctx.new_graph(64);
-    g.expand(f(&ctx, [w, x, r], &|t| all_reduce(&ctx, &sum, 0, t)));
+    g.expand(f(&ctx, [w, x, r], &|t| all_reduce(&ctx, &sum, rank, t)));
     match ctx.alloc_graph(&g, ComputeAllocator::new(cpu)) {
         Ok(()) => Ok(()),
         Err(GgmlError::Refused(e)) => Err(e),
@@ -76,6 +84,16 @@ fn unknown_kernels() {
             sum(y)
         })
     };
+    static DENSE: ExternalOp = ExternalOp {
+        name: "dense_mv",
+        cpu: nothing,
+        cuda: None,
+    };
+    let packed = build(types::F32, |c, [w, x, _], sum| {
+        let other = c.new_tensor(types::F32, &[64, 8]).as_input();
+        sum(c.external(&DENSE, types::F32, [48, 1, 1, 1], &[x, w, other]))
+    });
+    refused(packed, "mixes other products");
     refused(with(&NEW, 0), "new_mm is not known");
     with(&FEW, 0).unwrap();
     refused(with(&FEW, 1), "puts an activation");
@@ -153,7 +171,13 @@ fn nonlinear_before_sum() {
 
 fn gathered(trailing: i32) -> Result<(), String> {
     build(types::F32, |c, [w, x, _], sum| {
-        let local = sum(c.mul_mat(w, x));
+        let projected = sum(c.mul_mat(w, x));
+        let full = c.concat(
+            projected,
+            c.new_tensor(types::F32, &[8, trailing as i64]).as_input(),
+            1,
+        );
+        let local = c.view_2d(full, [8, 3], 32, 0);
         sum(c.pad_ext(local, [0; 4], [0, trailing, 0, 0]))
     })
 }
@@ -297,4 +321,61 @@ fn partial_rows_can_be_selected_before_the_sum() {
     };
     graph(false).unwrap();
     refused(graph(true), "ADD reads");
+}
+
+#[test]
+fn correct_padding_does_not_prove_ownership() {
+    let graph = |offset| {
+        build_rank(1, types::F32, |c, [w, x, _], sum| {
+            let y = sum(c.mul_mat(w, x));
+            let full = c.concat(y, c.view_2d(y, [8, 2], 32, 0), 1);
+            let slice = c.view_2d(full, [8, 2], 32, offset);
+            sum(c.pad_ext(c.silu(slice), [0, 3, 0, 0], [0; 4]))
+        })
+    };
+    graph(96).unwrap();
+    assert!(graph(0).unwrap_err().contains("wrong input columns"));
+}
+
+#[test]
+fn a_cache_view_and_its_views_still_need_a_sum() {
+    let graph = |reduce| {
+        build(types::F32, |c, [w, x, _], sum| {
+            let cache = c.new_tensor(types::F32, &[64, 16]).as_input();
+            let copy = c.view_2d(cache, [64, 8], 256, 2048);
+            c.weight_sources
+                .borrow_mut()
+                .insert(copy.raw() as usize, w.raw() as usize);
+            let y = c.mul_mat(c.view_2d(copy, [64, 8], 256, 0), x);
+            let whole = c.mul_mat(c.view_2d(cache, [64, 8], 256, 0), x);
+            c.add(if reduce { sum(y) } else { y }, whole)
+        })
+    };
+    graph(true).unwrap();
+    refused(graph(false), "ADD reads");
+}
+
+#[test]
+fn a_partial_cannot_escape_through_an_output_view_or_in_place_write() {
+    refused(
+        build(types::F32, |c, [w, x, _], sum| {
+            sum(c.mul_mat(w, x).as_output())
+        }),
+        "unsummed output",
+    );
+    refused(
+        build(types::F32, |c, [w, x, _], sum| {
+            sum(c.view_2d(c.mul_mat(w, x), [8, 2], 32, 0))
+        }),
+        "VIEW reads",
+    );
+    refused(
+        build(types::F32, |c, [w, x, r], sum| {
+            let out = c.mul(r, c.mul_mat(w, x));
+            // SAFETY: model an in-place multiplication on a fresh node, never executed.
+            unsafe { (*out.raw()).view_src = r.raw() };
+            c.add(sum(out), r)
+        }),
+        "MUL reads",
+    );
 }

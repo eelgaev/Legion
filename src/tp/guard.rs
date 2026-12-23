@@ -143,6 +143,7 @@ fn more(name: &str, t: &ffi::ggml_tensor) -> Check<Option<&'static str>> {
         "mmid_group" | "mmq_ids" | "nvfp4_once" | "fp8_block_mmid" => None,
         "expert_mv" if p[1..].iter().all(|&v| v == 0) => None,
         "mmq_few" | "mmq_few_dense" => (p[0] != 0).then_some("puts an activation on"),
+        "dense_mv" if !t.src[2].is_null() => Some("mixes other products with"),
         "dense_mv" | "dense_mv_w8" => (p[6] != 0).then_some("puts an activation on"),
         _ if PRODUCTS.contains(&name) => None,
         _ => return Err(format!("{name} is not known to only multiply")),
@@ -187,8 +188,11 @@ fn bytes(t: &ffi::ggml_tensor) -> usize {
     t.ne.iter().product::<i64>() as usize * 4
 }
 
-// Each graph must use its own interval of the same partition, including odd steps.
-fn token_gather(
+/// Each graph must use its own interval of the same partition, including odd steps.
+///
+/// # Safety
+/// The graph and its inputs are live.
+unsafe fn token_gather(
     sum: &ffi::ggml_tensor,
     pad: &ffi::ggml_tensor,
     local: &ffi::ggml_tensor,
@@ -212,6 +216,41 @@ fn token_gather(
             "token gather: rank {rank} must own tokens {left}..{} of {n}",
             n - right
         ));
+    }
+    // A correctly padded result can still come from the other rank's input columns.
+    let mut todo = vec![local];
+    let mut seen = std::collections::HashSet::new();
+    let mut found = false;
+    while let Some(t) = todo.pop() {
+        if !seen.insert(std::ptr::from_ref(t)) {
+            continue;
+        }
+        // SAFETY: the graph keeps every source alive.
+        let sources = t
+            .src
+            .iter()
+            .filter(|s| !s.is_null())
+            .map(|&s| unsafe { &*s });
+        if t.op == ffi::ggml_op_GGML_OP_VIEW
+            && let Some(x) = sources.clone().next()
+            && x.ne == [t.ne[0], n, 1, 1]
+        {
+            if t.ne[1..] != local.ne[1..]
+                || t.nb[..2] != x.nb[..2]
+                || t.view_offs.checked_sub(x.view_offs) != Some(left as usize * x.nb[1])
+            {
+                return Err("token gather: wrong input columns".into());
+            }
+            found = true;
+            continue;
+        }
+        // SAFETY: t is a live graph node.
+        if unsafe { op_of(t) }.is_none_or(|op| op.name != "pair_sum") {
+            todo.extend(sources);
+        }
+    }
+    if !found {
+        return Err("token gather: missing input slice".into());
     }
     Ok(())
 }
@@ -297,10 +336,13 @@ fn linear(
                 && src[1].type_ == crate::ggml::types::I32
                 && x.ne[2..] == [1, 1]
                 && t.ne == [width, src[1].ne[0], 1, 1];
-            (view
+            let full = view
+                && (t.op != ffi::ggml_op_GGML_OP_VIEW
+                    || (t.ne == x.ne && t.nb == x.nb && t.view_offs == x.view_offs));
+            (full
                 || select
                 || t.op == ffi::ggml_op_GGML_OP_CONT
-                || t.op == ffi::ggml_op_GGML_OP_MUL
+                || (t.op == ffi::ggml_op_GGML_OP_MUL && t.view_src.is_null())
                 || (routed && first && combine && t.ne == [width, n, 1, 1]))
             .then_some(Product(i))
         }
@@ -395,15 +437,29 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
             } else {
                 input.view_src
             };
-            let key = root as usize;
-            let key = copies.get(&key).unwrap_or(&key);
-            if let Some(weight) = cuts.get(key).or_else(|| fetched.get(key).copied()) {
+            // A staged stack can itself be a view. Sibling views can hold other weights.
+            let source = |key| {
+                let key = copies.get(&key).unwrap_or(&key);
+                cuts.get(key).or_else(|| fetched.get(key).copied())
+            };
+            if let Some(weight) = source(s as usize).or_else(|| source(root as usize)) {
                 // SAFETY: the root is the live source or its backing tensor.
                 stack |= unsafe { (*root).ne[2] > 1 };
                 weight_slots.push(src.len() - 1);
                 weights.push(weight);
             }
-            open.extend(parts.get(&(s as usize)).copied());
+            if let Some(&part) = parts.get(&(s as usize)) {
+                if input.flags & ffi::ggml_tensor_flag_GGML_TENSOR_FLAG_OUTPUT as i32 != 0 {
+                    return Err(format!(
+                        "unsummed output of {}",
+                        products[part.first()].name
+                    ));
+                }
+                open.push(part);
+            }
+        }
+        if view && let Some(&weight) = weights.first() {
+            fetched.insert(at, weight);
         }
         planned |= !weights.is_empty();
         let what = || match ext {
@@ -551,6 +607,12 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
             });
         } else if let Some(p) = open.first() {
             let Product { name, routed, .. } = products[p.first()];
+            if !weights.is_empty() {
+                return Err(format!(
+                    "{} uses a cut weight on a rank's part of {name}",
+                    what()
+                ));
+            }
             let first = parts.contains_key(&(t.src[0] as usize));
             if let [Partial::Product(i), Partial::Product(j)] = open[..]
                 && first
@@ -572,7 +634,8 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
     }
     if planned {
         for (sum, pad, local) in gathers {
-            token_gather(sum, pad, local)?;
+            // SAFETY: nodes collected from this graph.
+            unsafe { token_gather(sum, pad, local)? };
         }
     }
     if planned && whole {

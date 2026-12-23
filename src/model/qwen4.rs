@@ -657,7 +657,7 @@ pub(crate) fn step_pools_new(g: &Group<'_>, kpool: usize) -> usize {
 /// next one (vLLM's `block_input` tap at aux layer `il + 1`, #1373), `None` for the last
 /// layer (the final mixer's output). `LEGION_DEBUG_QWEN4_TAP_OWN=1`: layer `il`'s own block
 /// input (a probe of the tap's offset).
-fn tap_block(il: usize, n_layer: usize) -> Option<usize> {
+pub(crate) fn tap_block(il: usize, n_layer: usize) -> Option<usize> {
     static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OWN.get_or_init(|| std::env::var("LEGION_DEBUG_QWEN4_TAP_OWN").is_ok_and(|v| v == "1")) {
         return Some(il);
@@ -3432,9 +3432,10 @@ impl Arch for Qwen4Params {
             "output_hc_up.weight",
         ];
         last.rows(&[x], &mix, hp.n_embd as u64, Role::Head)?;
-        if d.file
-            .tensor(&format!("blk.{}.nextn.eh_proj.weight", hp.n_layer))
-            .is_some()
+        if !d.separate_head
+            && d.file
+                .tensor(&format!("blk.{}.nextn.eh_proj.weight", hp.n_layer))
+                .is_some()
         {
             self.describe_mtp(hp, d, 0)?;
         }

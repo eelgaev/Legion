@@ -1801,7 +1801,8 @@ impl Executor {
     /// tier's host part lives in per-GPU meta slices the dump cannot name, so the
     /// tier stays off there.
     pub fn conv_tiers_addressable(&self) -> bool {
-        self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
+        // Disk snapshots cover only this executor's blocks and recurrent state.
+        !self.model.tp_active() && self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
     }
 
     /// The CUDA index a stage's blocks live on, for the cold tier's device copies.
@@ -2499,10 +2500,20 @@ impl Executor {
         }
     }
 
-    /// Whether steps return captured rows ([`Self::capture_hidden`]): then every layer runs
-    /// on all of a step's rows, whatever its logits rows.
+    /// Whether steps return captured rows ([`Self::capture_hidden`]).
     pub fn captures_hidden(&self) -> bool {
         !self.hidden.is_empty()
+    }
+
+    /// Qwen4 selects logits rows before the last two sums unless it needs the final mixer.
+    pub(crate) fn tp_can_skip_logits(&self) -> bool {
+        self.captures_hidden()
+            && (self.model.hp.arch.name() != "qwen4exp"
+                || self.mtp_enabled
+                || self
+                    .hidden
+                    .iter()
+                    .any(|&il| crate::model::qwen4::tap_block(il, self.model.hp.n_layer).is_none()))
     }
 
     /// Hands a step's captured rows ([`StepOutput::hidden`]) back once read: the next step

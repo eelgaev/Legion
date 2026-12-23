@@ -130,3 +130,37 @@ fn the_answers_left_unread_are_the_last_steps_and_after() {
     assert_eq!(settle_left(2, 1, false), Some(0));
     assert_eq!(settle_left(7, 7, false), Some(0));
 }
+
+#[test]
+fn planned_pair_checks_the_last_answer_and_mirror_failures_persist() {
+    for mirror in [false, true] {
+        let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+        let sum = Arc::new(PairSum::new([cpu; 2], cpu, 64).unwrap());
+        let (link, serve) = crate::node::local::local_link();
+        let worker =
+            std::thread::spawn(move || serve.serve(&mut |_| Reply::Error("failed".into())));
+        let mut lead = TpLead::pair(vec![link], sum.clone(), vec![worker]);
+        if mirror {
+            for _ in 0..MIRRORS_AHEAD + 2 {
+                lead.mirror(&commit_wire(&[]));
+            }
+            assert!(lead.failed().is_err());
+        } else {
+            lead.send_run(&commit_wire(&[])).unwrap();
+            assert!(lead.finish_run(true).is_err());
+        }
+        assert!(sum.failed());
+    }
+}
+
+#[test]
+fn losing_one_follower_aborts_the_others() {
+    let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    let sum = Arc::new(PairSum::group(&[cpu; 3], &[cpu; 4], cpu, 64).unwrap());
+    let (a, _live) = crate::node::local::local_link();
+    let (b, gone) = crate::node::local::local_link();
+    drop(gone);
+    let mut lead = TpLead::pair(vec![a, b], sum.clone(), vec![]);
+    assert!(lead.send_run(&commit_wire(&[])).is_err());
+    assert!(sum.failed());
+}

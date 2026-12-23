@@ -93,7 +93,7 @@ pub(super) struct KvLend {
     /// The bounded host tier (#37): a grow maps only the pieces the blocks asked for need,
     /// and a later one maps more ([`Self::grow`]); `leave` is then what is mapped in VRAM.
     /// Else every grow maps the whole tail, and `leave` is all of it.
-    partial: bool,
+    pub(super) partial: bool,
     /// Blocks below this have memory behind them in every pool: `keep` while the tail is
     /// lent, `n_blocks` once all of it is mapped (the block pool hands out none past it,
     /// [`crate::kv::BlockPool::set_slow_limit`]).

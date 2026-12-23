@@ -56,11 +56,13 @@ pub(crate) fn parse_next(
     let nextn = g.get_u64(&key("nextn_predict_layers")).unwrap_or(0);
     let n_vocab = g
         .tensor("token_embd.weight")
-        .map(|t| t.shape[1] as i64)
+        .and_then(|t| t.shape.get(1).map(|&n| n as i64))
         .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
     let arch_ref = extra()?;
     Ok(Hparams {
-        n_layer: (u("block_count")? - nextn) as usize,
+        n_layer: u("block_count")?
+            .checked_sub(nextn)
+            .ok_or_else(|| ModelError::Metadata(key("block_count")))? as usize,
         n_embd: u("embedding_length")? as i64,
         n_head: u("attention.head_count")? as i64,
         n_head_kv: u("attention.head_count_kv")? as i64,
@@ -130,14 +132,25 @@ pub(crate) fn describe_layer(
     x: u32,
 ) -> Check<u32> {
     let e = hp.n_embd as u64;
-    let ff = (d.file.get_u64("qwen35.feed_forward_length"))
-        .or_else(|| Some(d.file.tensor(&format!("blk.{il}.ffn_down.weight"))?.shape[0]));
+    let key = "qwen35.feed_forward_length";
+    let ff = match d.file.get_u64(key) {
+        Some(n) => n,
+        None => {
+            let n = d
+                .file
+                .tensor(&format!("blk.{il}.ffn_down.weight"))
+                .and_then(|t| t.shape.first().copied())
+                .ok_or("no FFN size")?;
+            d.graph.facts.push((0, key.into(), n));
+            n
+        }
+    };
     let mut l = Layer::new(d, file, il as u32, "qwen35");
     let h = l.norm(x, "attn_norm.weight")?;
     let mixed = describe_mixer(hp, &mut l, h)?;
     let x = l.write(mixed, x)?;
     let h = l.norm(x, "post_attention_norm.weight")?;
-    let ffn = l.glu(h, e, ff.ok_or("no FFN size")?)?;
+    let ffn = l.glu(h, e, ff)?;
     l.write(ffn, x)
 }
 
@@ -162,6 +175,9 @@ impl Arch for Qwen35 {
         if hp.moe {
             return Err("qwen35moe does not describe its experts".into());
         }
+        if hp.ssm_dt_rank <= 0 || hp.full_attention_interval == 0 || hp.n_head_kv <= 0 {
+            return Err("invalid qwen35 mixer counts".into());
+        }
         let mut x = Layer::new(d, 0, 0, "qwen35").input(hp.n_embd as u64)?;
         for il in 0..hp.n_layer {
             x = describe_layer(hp, d, 0, il, x)?;
@@ -174,6 +190,9 @@ impl Arch for Qwen35 {
     fn describe_mtp(&self, hp: &Hparams, d: &mut Describe<'_>, file: u32) -> Check<()> {
         if hp.moe {
             return Err("qwen35moe does not describe its experts".into());
+        }
+        if file != 0 {
+            mtp::check_head(hp, d.file).map_err(|e| e.to_string())?;
         }
         d.space = 1;
         let more = |il: &usize| d.file.tensor(&format!("blk.{il}.attn_q.weight")).is_some();

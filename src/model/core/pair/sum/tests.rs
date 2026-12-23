@@ -195,3 +195,63 @@ fn only_direct_pairs_can_replay_sums() {
         assert_eq!(capture_safe(unsafe { &*out.raw() }), n == 2);
     }
 }
+
+#[test]
+fn failed_replay_never_advances_and_stops_a_peer_already_there() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let sum = PairSum::new([cpu; 2], cpu, 32).unwrap();
+    let c = Context::new(8, 0);
+    let x = c.new_tensor(types::F32, &[4]);
+    let node = all_reduce(&c, &sum, 0, x);
+    sum.arrived[1].store(1, Ordering::Release);
+    sum.queued[1].store(3, Ordering::Release);
+    // SAFETY: a live all-reduce node, no device launch.
+    unsafe {
+        (MEETING.before)(&*node.raw(), 3).unwrap();
+        assert!((MEETING.after)(&*node.raw(), 3, false).is_err());
+    }
+    assert!(sum.failed());
+    assert_eq!(sum.all_reduces(0), 0);
+    assert_eq!(sum.queued[0].load(Ordering::Acquire), 0);
+    assert!(sum.meet(&sum.arrived, 1, 1).is_err());
+}
+
+#[test]
+fn reloading_at_the_same_address_changes_the_capture_key() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let make = || PairSum::new([cpu; 2], cpu, 32).unwrap();
+    let key = |s: &PairSum| {
+        let c = Context::new(8, 0);
+        let node = all_reduce(&c, s, 0, c.new_tensor(types::F32, &[4]));
+        // SAFETY: the context and exchange are live.
+        unsafe { external_params(&*node.raw()) }
+    };
+    let mut group = Box::new(make());
+    let first = key(&group);
+    assert_eq!(first, key(&group));
+    *group = make();
+    assert_ne!(first, key(&group));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn aborted_wait_does_not_add_an_unpublished_slot() {
+    let mut b = crate::ggml::backend_by_name("CUDA0").unwrap();
+    let gpu = b.buffer_type();
+    let host = b.device().host_buffer_type().unwrap();
+    let sum = PairSum::new([gpu; 2], host, 32).unwrap();
+    let c = Context::new(8, 0);
+    let x = c.new_tensor(types::F32, &[4]);
+    let y = all_reduce(&c, &sum, 0, x);
+    c.alloc_tensors(gpu).unwrap();
+    x.set_f32(&[1.; 4]);
+    sum.abort();
+    for run in [launch, launch_group] {
+        y.set_f32(&[2.; 4]);
+        // SAFETY: both inboxes on this GPU, no sender for rank 0.
+        unsafe { run(&*y.raw(), b.cuda_launch_stream().unwrap()).unwrap() };
+        b.synchronize();
+        assert_eq!(y.to_f32(), [0.; 4]);
+    }
+}

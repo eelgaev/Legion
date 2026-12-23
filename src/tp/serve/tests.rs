@@ -211,6 +211,21 @@ fn qwen4_pair_keeps_the_host_table_and_cuts_both_experts() {
     qwen4::tiny::write_tp(&m, Some(&h), 11).unwrap();
     let files = [m, h].map(|path| GgufFile::open(path).unwrap());
     let all = [&files[0], &files[1]];
+    let mut tensors = files[0].tensors();
+    tensors.extend(files[1].tensors());
+    let both = header(
+        &files[0],
+        &[
+            ("qwen4exp.block_count", Some(5)),
+            ("qwen4exp.nextn_predict_layers", Some(1)),
+        ],
+        tensors,
+    );
+    let replaced = plan(&[&both, &files[1]], 2).unwrap();
+    let params = &replaced.global.params;
+    let mut head = params.iter().filter(|x| x.name.starts_with("blk.4."));
+    assert!(head.clone().any(|x| x.file == 1));
+    assert!(head.all(|x| x.file == 1));
     let p = plan_for(&all, &[SPEED; 2], true).unwrap();
     let said = report(&all, &p);
     assert!(said.contains("sums: 8 a step, 2 a drafted token"), "{said}");
@@ -235,4 +250,56 @@ fn qwen4_pair_keeps_the_host_table_and_cuts_both_experts() {
             }
         }
     }
+}
+
+fn header(
+    g: &GgufFile,
+    changes: &[(&str, Option<u32>)],
+    tensors: Vec<crate::gguf::TensorInfo>,
+) -> GgufFile {
+    use crate::gguf::{GgufWriter, Value};
+    let mut meta = GgufWriter::new();
+    for (key, v) in g.metadata() {
+        if !changes.iter().any(|c| c.0 == key) {
+            meta.set(&key, &v).unwrap();
+        }
+    }
+    for &(key, value) in changes {
+        if let Some(n) = value {
+            meta.set(key, &Value::U32(n)).unwrap();
+        }
+    }
+    GgufFile::synthetic(
+        meta,
+        g.path().into(),
+        vec![g.path().into()],
+        tensors,
+        Default::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn qwen35_checks_counts_and_derives_missing_ffn_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let [m, _] = files(dir.path(), false);
+    for bad in [
+        ("qwen35.ssm.time_step_rank", Some(0)),
+        ("qwen35.nextn_predict_layers", Some(99)),
+    ] {
+        assert!(plan(&[&header(&m, &[bad], m.tensors())], 2).is_err());
+    }
+    let mut tensors = m.tensors();
+    tensors
+        .iter_mut()
+        .find(|t| t.name == "token_embd.weight")
+        .unwrap()
+        .shape
+        .truncate(1);
+    assert!(plan(&[&header(&m, &[], tensors)], 2).is_err());
+    let key = "qwen35.feed_forward_length";
+    let g = header(&m, &[(key, None)], m.tensors());
+    let p = plan(&[&g], 2).unwrap();
+    assert_eq!(view(&g, 0, &p, 0).unwrap().get_u64(key), Some(64));
+    assert!(plan(&[&m, &m], 2).is_err());
 }

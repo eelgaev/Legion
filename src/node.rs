@@ -117,6 +117,8 @@ pub enum Request {
         dense: u32,
         plan: [u8; 32],
         vector: Option<[u8; 32]>,
+        /// Only local links can lend a KV tail. Kept blocks and partial growth.
+        lend: Option<(usize, bool)>,
     },
     /// The same step as rank 0's, with the executor settings that cut a step into passes
     /// (each pass's all-reduces must line up on every rank): the micro-chunk and its taper,
@@ -630,6 +632,7 @@ impl Request {
                 dense,
                 plan,
                 vector,
+                lend: _,
             } => {
                 for v in [version, n_ranks, rank, n_layer, n_blocks, image_step, dense] {
                     put_u32(&mut head, v);
@@ -816,6 +819,7 @@ impl Request {
                 Request::CopyStates { copies }
             }
             K_TP_HELLO => Request::TpHello {
+                lend: None,
                 version: r.u32()?,
                 n_ranks: r.u32()?,
                 rank: r.u32()?,
@@ -1445,6 +1449,7 @@ pub fn tp_hello(
         dense,
         plan,
         vector,
+        lend: None,
     }
 }
 

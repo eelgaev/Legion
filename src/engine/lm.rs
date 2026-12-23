@@ -5668,8 +5668,10 @@ impl LmEngine {
         if let Some(why) = tp_pair::pair_only_refused(&cfg) {
             return Err(LoadError::Device(why));
         }
-        if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
-            tracing::info!("--tp 2 on this model: one rank per GPU (as --tp-per-gpu)");
+        if !cfg.tp_per_gpu
+            && let Some(message) = tp_pair::implied(&cfg)
+        {
+            tracing::info!("{message}");
             cfg.tp_per_gpu = true;
         }
         if cfg.tp_plan == Some(crate::tp::Mode::Check) {
@@ -8549,7 +8551,7 @@ impl LmEngine {
             }
             let split = tp_node::splits_drafter(&cfg);
             let (blocks, presized, misses) =
-                tp_node::lead(&mut exec, start, n_blocks, split, vector)?;
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref(), split, vector)?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
@@ -8811,7 +8813,11 @@ impl LmEngine {
                 None
             }
             Some(_) if !exec.conv_tiers_addressable() => {
-                tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
+                if exec.model().tp_active() {
+                    tracing::warn!("--conv-disk cannot restore follower KV and states: off");
+                } else {
+                    tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
+                }
                 None
             }
             // A rank above 0 keeps its own stage pools on its own machine: the dumps this

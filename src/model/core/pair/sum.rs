@@ -99,6 +99,8 @@ pub struct PairSum {
     direct: bool,
     // Send counters stay on the issuing GPU even for host inboxes.
     done: Vec<(Option<Context>, usize)>,
+    // Captured kernels hold inbox addresses that can change across loads at the same address.
+    generation: u64,
     /// Holds the error word (u32 at its start).
     _status: Context,
     err: usize,
@@ -183,7 +185,10 @@ impl PairSum {
         let word = st.new_tensor(types::I32, &[64]);
         st.alloc_tensors(status)?;
         st.clear_buffers(0);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        crate::ggml::stage_graph::set_meeting(&MEETING);
         Ok(Self {
+            generation: NEXT.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
             probe: None,
             slot: slot_bytes,
@@ -235,17 +240,13 @@ impl PairSum {
 
     /// Whether a wait timed out: every sum since has failed.
     pub fn failed(&self) -> bool {
-        self.err_word().load(Ordering::Relaxed) != 0
+        self.err_word().load(Ordering::Acquire) != 0
     }
 
     /// The failure, if any, as an error message.
     pub fn error(&self) -> Option<String> {
-        self.failed().then(|| {
-            if self.ranks() > 2 {
-                return "local all-reduce aborted (rank failure or timeout)".into();
-            }
-            "the GPUs' all-reduce timed out (one GPU stopped sending its partial sums)".into()
-        })
+        self.failed()
+            .then(|| "local all-reduce aborted (rank failure or timeout)".into())
     }
 
     /// The sums rank `rank` has started so far.
@@ -297,7 +298,7 @@ impl PairSum {
                 return Err(self.error().unwrap_or_default());
             }
             if t0.elapsed() > HOST_TIMEOUT {
-                self.err_word().store(1, Ordering::Relaxed);
+                self.abort();
                 return Err(format!(
                     "the other GPU's thread did not reach all-reduce {k} in {HOST_TIMEOUT:?}"
                 ));
@@ -309,7 +310,10 @@ impl PairSum {
                 std::thread::yield_now();
             }
         }
-        Ok(())
+        match self.error() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -317,7 +321,8 @@ const P_ME: usize = 0;
 const P_SUM: usize = 1;
 const P_DIRECT: usize = P_SUM + 2;
 const P_RANKS: usize = P_DIRECT + 1;
-const _: () = assert!(P_RANKS < EXTERNAL_PARAMS);
+const P_GENERATION: usize = P_RANKS + 1;
+const _: () = assert!(P_GENERATION + 1 < EXTERNAL_PARAMS);
 
 pub(crate) fn participants(dst: &ffi::ggml_tensor) -> (i32, i32) {
     let p = external_params(dst);
@@ -337,7 +342,9 @@ pub fn all_reduce<'a>(ctx: &'a Context, sum: &PairSum, me: usize, x: Tensor<'a>)
     );
     let x = if x.is_contiguous() { x } else { ctx.cont(x) };
     let p = sum as *const PairSum as u64;
-    let mut params = [0i32; P_RANKS + 1];
+    let mut params = [0i32; P_GENERATION + 2];
+    params[P_GENERATION] = sum.generation as i32;
+    params[P_GENERATION + 1] = (sum.generation >> 32) as i32;
     params[P_RANKS] = sum.ranks() as i32;
     params[P_DIRECT] = i32::from(sum.direct);
     params[P_ME] = me as i32;
@@ -597,11 +604,7 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
         } else {
             launch_group(dst, stream)
         };
-        if queued.is_err() {
-            node_of(dst).0.abort();
-        }
-        // Even after a failed launch: the other thread must not wait here for two minutes.
-        let met = after(dst, 1);
+        let met = after(dst, 1, queued.is_ok());
         queued?;
         met
     }
@@ -637,9 +640,13 @@ unsafe fn before(dst: &ffi::ggml_tensor, _sums: u64) -> Result<(), String> {
 ///
 /// # Safety
 /// As for [`before`].
-unsafe fn after(dst: &ffi::ggml_tensor, sums: u64) -> Result<(), String> {
+unsafe fn after(dst: &ffi::ggml_tensor, sums: u64, launched: bool) -> Result<(), String> {
     // SAFETY: the caller's.
     let (s, me) = unsafe { node_of(dst) };
+    if !launched {
+        s.abort();
+        return Err("all-reduce launch failed".into());
+    }
     s.issued[me].fetch_add(sums as u32, Ordering::AcqRel);
     let k = s.queued[me].load(Ordering::Relaxed) + sums;
     // The other thread may launch these sums one by one: it need not wait for this one again.

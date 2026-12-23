@@ -270,7 +270,7 @@ fn edges(g: &Program, c: &Choice) -> BTreeSet<u64> {
     let mut seen = BTreeSet::new();
     for p in parts {
         let block = block(g.params[p.param as usize].ty);
-        if block == 1 || !seen.insert((p.base % block, &p.axes)) {
+        if block == 1 || !seen.insert((block, p.base % block, &p.axes)) {
             continue;
         }
         // The axes of the choice that cut this part: of a model's layers, its own one.

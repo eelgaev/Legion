@@ -158,3 +158,15 @@ fn a_released_sequence_leaves_the_held_rounds() {
     release_held(&mut held, 2);
     assert!(held.is_empty());
 }
+
+#[test]
+fn ranks_agree_on_the_mapped_kv_prefix_before_resizing() {
+    let tail = Some((4, false));
+    assert!(check_lend(None, tail, true).is_err());
+    assert!(check_lend(tail, None, true).is_err());
+    assert!(check_lend(tail, Some((2, false)), true).is_err());
+    assert!(check_lend(tail, Some((4, true)), true).is_err());
+    assert!(check_lend(tail, tail, false).is_err());
+    check_lend(tail, tail, true).unwrap();
+    check_lend(None, None, false).unwrap();
+}

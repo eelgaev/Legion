@@ -35,6 +35,7 @@ pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], steer: bool) -> Chec
     let hp = Hparams::from_gguf(model).map_err(|e| e.to_string())?;
     let mut d = Describe::new(model, 0);
     d.steer = steer;
+    d.separate_head = !heads.is_empty();
     hp.arch.describe(&hp, &mut d)?;
     for (head, file) in heads.iter().zip(1u8..) {
         d.next_file(head, file);

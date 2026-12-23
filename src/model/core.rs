@@ -417,7 +417,9 @@ enum Traced {
 }
 
 pub struct Model {
-    /// Tiered routed experts (VRAM cache over host memory), when set up. First, so it is
+    // Unregister tensor addresses before any weight storage can be reused.
+    tp_guard: Option<crate::tp::Guard>,
+    /// Tiered routed experts (VRAM cache over host memory), when set up. Early, so it is
     /// dropped before the weights its ranges map.
     experts: Option<crate::residency::experts::ExpertResidency>,
     /// Routed experts read from the checkpoint as steps route to them, when set up
@@ -517,8 +519,6 @@ pub struct Model {
     pair: Option<pair::PairTp>,
     /// The control vector ([`Model::set_control_vector`]).
     cvec: Option<cvec::Loaded>,
-    /// This rank's graphs checked against its plan (see [`Self::set_tp_plan`]).
-    tp_guard: Option<crate::tp::Guard>,
 }
 
 /// How the routed experts of a batch run (`--moe-kernel`).
@@ -1993,6 +1993,7 @@ impl Model {
     /// Checks every graph built from now on against `plan` ([`crate::tp::guard`]): the model was
     /// loaded from rank `rank`'s share of it ([`crate::tp::view`]).
     pub fn set_tp_plan(&mut self, plan: &crate::tp::Plan, rank: usize) {
+        self.tp_guard = None;
         let find = |name: &str| {
             let read = [self.w(name).ok(), self.weights.get(name)];
             read.into_iter().flatten().map(|t| t.raw()).collect()

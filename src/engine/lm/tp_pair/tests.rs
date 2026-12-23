@@ -192,6 +192,16 @@ async fn a_planned_pair_gives_the_text_of_the_split_by_hand() {
         fixed: true,
         ..Default::default()
     };
+    let mut missing = LmConfig::new(path("m.gguf"), DeviceChoice::Cpu);
+    missing.tp = 2;
+    missing.tp_plan = Some(crate::tp::Mode::Check);
+    missing.spec = mtp(None);
+    assert!(
+        LmEngine::tp_plan_report(&missing)
+            .unwrap_err()
+            .to_string()
+            .contains("MTP needs a head")
+    );
     for (model, spec) in [
         ("m.gguf", SpecConfig::default()),
         ("m.gguf", mtp(Some(path("h.gguf")))),
@@ -241,6 +251,14 @@ fn a_plan_needs_its_ranks() {
         tp_plan: Some(mode),
         ..LmConfig::new(&path, DeviceChoice::Cpu)
     };
+    let plain = LmConfig {
+        tp: 2,
+        ..LmConfig::new(&path, DeviceChoice::Cpu)
+    };
+    assert_eq!(
+        implied(&plain),
+        Some("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)")
+    );
     let e = LmEngine::load(cfg(1, Mode::Run)).err().unwrap().to_string();
     assert!(e.contains("needs one rank per GPU"), "{e}");
     let e = LmEngine::load(cfg(2, Mode::Check)).err().unwrap();
@@ -480,7 +498,7 @@ async fn nemochonk_ranks_give_one_ranks_text() {
             },
             ..LmConfig::new(&m, DeviceChoice::Cpu)
         };
-        assert!(implied(&cfg(2)) && !implied(&cfg(1)));
+        assert!(implied(&cfg(2)).is_some() && implied(&cfg(1)).is_none());
         let mut preview = cfg(2);
         preview.tp_plan = Some(crate::tp::Mode::Check);
         let report = LmEngine::tp_plan_report(&preview).unwrap();
@@ -560,7 +578,7 @@ async fn qwen4_pair_drafts_and_resumes() {
         }
         let one = replies(cfg.clone()).await;
         cfg.tp = 2;
-        assert!(implied(&cfg));
+        assert!(implied(&cfg).is_some());
         let hand = replies(cfg.clone()).await;
         assert_eq!(one.0, hand.0);
         assert_eq!(hand.1 > 0, mtp);
@@ -586,4 +604,16 @@ async fn qwen4_pair_drafts_and_resumes() {
         planned.tp_plan = Some(crate::tp::Mode::Run);
         assert_eq!(hand.0, replies(planned).await.0);
     }
+}
+
+#[test]
+fn a_panicking_follower_wakes_peers() {
+    let sum = cpu_sum();
+    let peer = sum.clone();
+    let thread = std::thread::spawn(move || {
+        let _follower = Follower(peer);
+        panic!("follower stopped during a step");
+    });
+    assert!(thread.join().is_err());
+    assert!(sum.failed());
 }

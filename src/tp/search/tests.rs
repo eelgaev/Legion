@@ -229,3 +229,16 @@ fn many_layers() {
     let best = choose(&g, &even(5), &options).unwrap();
     assert_eq!((best.maps.len(), best.joins.len()), (128, 128));
 }
+
+#[test]
+fn shared_axis_obeys_both_quantization_blocks() {
+    let mut g = ffns(&[512], &[false], false);
+    g.params[1].ty = crate::ggml::types::Q8_0;
+    let mut other = g.params[1].clone();
+    other.ty = crate::ggml::types::Q4_K;
+    g.params.push(other);
+    let mut part = g.nodes[2].parts[0].clone();
+    part.param = 2;
+    g.nodes[2].parts.push(part);
+    assert_eq!(edges(&g, &choices(&g)[0]), BTreeSet::from([0, 256, 512]));
+}
