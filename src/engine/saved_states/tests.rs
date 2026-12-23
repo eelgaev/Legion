@@ -1,3 +1,5 @@
+mod engine;
+
 use super::*;
 
 fn store(s: &mut SavedStates, prefix: &[u32]) -> usize {
