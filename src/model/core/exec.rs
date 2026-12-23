@@ -31,6 +31,8 @@ use super::{
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
 pub use capture::StateCapture;
+#[cfg(test)]
+pub(crate) use tail_head::FAIL_TAIL_ROWS;
 pub use tail_head::{TailRead, TailUse};
 
 mod after_split;

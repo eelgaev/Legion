@@ -37,6 +37,11 @@ use crate::model::tu_mmq::ggml_unsplit;
 #[cfg(test)]
 mod tests;
 
+/// A tail of this many rows finds no memory (0: none), for the engine's tests.
+#[cfg(test)]
+pub(crate) static FAIL_TAIL_ROWS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Reads one row of a tail: its place among the step's logits rows and its values. Returns
 /// whether the row itself is wanted too ([`StepOutput::rows`]). Called from several threads.
 pub type TailRead = Arc<dyn Fn(usize, &[f32]) -> bool + Send + Sync>;
@@ -286,6 +291,14 @@ impl Executor {
     fn run_tail(&mut self, t: &TailRows, out: &mut StepOutput) -> Result<(), ModelError> {
         let s = self.stages.len() - 1;
         let (head, volta) = self.tail_head(t.at.len());
+        #[cfg(test)]
+        if t.at.len() == FAIL_TAIL_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ModelError::TailOutOfMemory {
+                device: self.stages[s].backend.name(),
+                free_mib: 0,
+                error: "a test's".into(),
+            });
+        }
         let ways = rungs(t.at.len(), head, spill_type(&self.stages[s]).is_some());
         // Rows left on the device are in a kept graph's buffer.
         let may_drop = out.hidden_dev.is_empty();

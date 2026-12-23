@@ -2,6 +2,8 @@ use super::{StepScores, chunk_logits, rows, score, scored_rows};
 use crate::engine::PromptLogprobs;
 use crate::model::core::Logits;
 
+mod engine;
+
 fn last(n: u32) -> PromptLogprobs {
     PromptLogprobs { last: n, top: 0 }
 }

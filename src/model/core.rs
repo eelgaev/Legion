@@ -136,6 +136,8 @@ pub(crate) mod verify_inv;
 mod window_attn;
 
 pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
+#[cfg(test)]
+pub(crate) use exec::FAIL_TAIL_ROWS;
 pub use exec::{
     ChainOutput, ComputeRelease, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, Pool,
     PromptNext, Remote, StateCapture, StepPart, TailRead, TailUse, TpLead, default_verify_budget,
