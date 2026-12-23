@@ -266,6 +266,8 @@ async fn two_ranks_give_one_executors_steered_text() {
             let mut cfg = config(&model, steered.then(|| v.clone()));
             if let Some(o) = &mut cfg.control_vector {
                 o.mode = Some(mode);
+                // At full strength every steered reply is one token over and over.
+                o.scale = 0.2;
             }
             cfg.tp = tp;
             cfg.max_seqs = 4;
@@ -285,7 +287,7 @@ async fn two_ranks_give_one_executors_steered_text() {
             let ((off, _), (on, _), (part, _)) = tokio::join!(
                 ask(e, &p, json!(false)),
                 ask(e, &p, Json::Null),
-                ask(e, &p, json!(0.7)),
+                ask(e, &p, json!(-0.7)),
             );
             [off, on, part]
         };
@@ -302,7 +304,7 @@ async fn two_ranks_give_one_executors_steered_text() {
         );
         assert!(two[0] != two[1] && two[1] != two[2], "mtp {mtp}: {two:?}");
         // Again, from each setting's own cached prefix; a new factor finds none.
-        for (c, want) in [json!(false), json!(true), json!(0.7)]
+        for (c, want) in [json!(false), json!(true), json!(-0.7)]
             .into_iter()
             .zip(&two)
         {
