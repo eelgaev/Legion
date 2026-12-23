@@ -188,6 +188,9 @@ pub struct Switches {
     /// Late n-gram rows' reads issued by the step's fill
     /// ([`crate::model::qwen4::set_ple_early_reads`]).
     pub ple_early_reads: Option<bool>,
+    /// A step's late n-gram rows go to the device through pinned memory
+    /// ([`crate::model::qwen4::set_ple_late_pinned`]).
+    pub ple_late_pinned: Option<bool>,
     /// NVFP4 experts' gate, up and SwiGLU of up to 8 tokens as ggml-cuda's fused matvec chain
     /// ([`crate::model::core::set_mmvq_glu`]; off by default).
     pub nvfp4_mmvq_glu: Option<bool>,
@@ -856,6 +859,10 @@ impl Switches {
         set(self.legion_router, core::set_legion_router);
         set(self.verify_invariant, core::set_verify_invariant);
         set(self.router_tf32, core::set_router_tf32);
+        set(
+            self.ple_late_pinned,
+            crate::model::qwen4::set_ple_late_pinned,
+        );
         set(
             self.ple_early_reads,
             crate::model::qwen4::set_ple_early_reads,

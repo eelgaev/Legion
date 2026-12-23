@@ -66,7 +66,8 @@ pub(crate) use ple_fused::rewrite as ple_rewrite;
 pub use ple_fused::set_fused_ple;
 mod ple_late;
 pub(crate) use ple_late::LateRows;
-pub use ple_late::set_ple_early_reads;
+pub(crate) use ple_late::pinned as ple_late_pinned;
+pub use ple_late::{set_ple_early_reads, set_ple_late_pinned};
 pub(crate) mod qsa_attn;
 pub use qsa_attn::DEFAULT_PASS_POSITIONS as QSA_PASS_POSITIONS;
 pub use qsa_attn::PromptKernel;
@@ -2714,10 +2715,13 @@ impl Model {
     }
 
     /// Writes the per-layer embedding input `t` from the n-gram table's rows the fill left
-    /// (see [`Self::fill_ple`]).
-    pub(crate) fn write_ple(&self, t: Tensor<'_>, late: LateRows) {
+    /// (see [`Self::fill_ple`]), through the pinned host tensor `via` where given and big enough.
+    pub(crate) fn write_ple(&self, t: Tensor<'_>, late: LateRows, via: Option<Tensor<'_>>) {
         let values = self.gather_ple_from(late);
-        t.set_f32(&values);
+        match via.filter(|v| v.nbytes() >= t.nbytes()) {
+            Some(via) => t.set_f32_via(&values, via),
+            None => t.set_f32(&values),
+        }
         self.ple_ahead
             .lock()
             .unwrap_or_else(|e| e.into_inner())

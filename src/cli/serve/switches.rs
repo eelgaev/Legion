@@ -517,6 +517,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// collects them. The same bytes either way (#836). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_ple_early_reads: bool,
+    /// Copy a step's late n-gram rows to the device straight from pageable memory instead of
+    /// through the pinned buffer (#1456): on a DGX Spark (GB10) such a copy now and then takes
+    /// milliseconds. The same bytes either way. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_ple_late_pinned: bool,
     /// CUDA, NVFP4 routed experts in GPU memory: build gate, up and their SwiGLU in decode and
     /// verify steps (up to 8 tokens) as the chain ggml-cuda fuses into one matvec launch over
     /// one quantized input, instead of two matvecs, a SiLU and a multiply. The same bits, about
@@ -2093,6 +2098,7 @@ impl SwitchArgs {
             verify_invariant: self.no_verify_invariant.then_some(false),
             router_tf32: self.no_router_tf32.then_some(false),
             ple_early_reads: self.no_ple_early_reads.then_some(false),
+            ple_late_pinned: self.no_ple_late_pinned.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
             fp8_sliced_k: self.fp8_sliced_k.then_some(true),
