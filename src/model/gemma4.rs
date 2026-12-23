@@ -711,7 +711,7 @@ impl Model {
                     None => {
                         let o = norm(o, il, "post_attention_norm.weight")?;
                         tap.tap("attn_post_norm", il, o);
-                        let o = self.gemma4_recorded(pass, il, "attn", o);
+                        let o = pass.recorded(self, il, "attn", o);
                         (ctx.add(o, x), None)
                     }
                 };
@@ -762,7 +762,7 @@ impl Model {
                 None => {
                     let ffn = norm(ffn, il, "post_ffw_norm.weight")?;
                     tap.tap("ffn_post_norm", il, ffn);
-                    let ffn = self.gemma4_recorded(pass, il, "ffn", ffn);
+                    let ffn = pass.recorded(self, il, "ffn", ffn);
                     ctx.add(ffn, attn_out)
                 }
             };
@@ -789,9 +789,7 @@ impl Model {
                 cur = ctx.mul(cur, s);
             }
             tap.tap("l_out", il, cur);
-            if tap.last.is_some() {
-                tap.sublayer("resid", il, cur);
-            }
+            tap.resid(il, cur);
             x = cur;
             if capture.contains(&il) {
                 hidden.push((il, x));
@@ -802,23 +800,6 @@ impl Model {
             pass.final_norm.set(Some(h));
         }
         Ok((x, hidden))
-    }
-
-    /// Sub-layer `sub`'s normed output `out` in a recording ([`Model::prompt_writes`]): steered
-    /// and tapped here, before the residual sum; every other pass steers after it
-    /// ([`Pass::added`]).
-    fn gemma4_recorded<'a>(
-        &'a self,
-        pass: &Pass<'a>,
-        il: usize,
-        sub: &str,
-        out: Tensor<'a>,
-    ) -> Tensor<'a> {
-        if pass.tap.last.is_some() {
-            pass.sublayer_out(self, il, sub, out)
-        } else {
-            out
-        }
     }
 
     /// Whether this pass's `layers` run as [`Self::gemma4_layers_halves`] (#619), and over

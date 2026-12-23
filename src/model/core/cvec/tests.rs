@@ -141,11 +141,12 @@ fn refuses_split_files() {
 fn other_architectures_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.gguf");
-    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    use crate::model::glm_dsa::tiny;
+    tiny::write_gguf(&path, 3, tiny::Form::Plain).unwrap();
     let hp = Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
     let v = file(&dir, &[(0, 1, vec![1.0; hp.n_embd as usize])], &[]);
-    let e = ControlVector::open(&options(v), &hp, "qwen35").unwrap_err();
-    assert!(e.contains("not supported for qwen35"), "{e}");
+    let e = ControlVector::open(&options(v), &hp, "glm-dsa").unwrap_err();
+    assert!(e.contains("not supported for glm-dsa"), "{e}");
 }
 
 #[test]
@@ -538,4 +539,59 @@ fn gemma4_opts_in_on_cuda() {
     check_arch_on(&GgufFile::open(&path).unwrap(), "gemma4", || {
         crate::ggml::backend_by_name("CUDA0").unwrap()
     });
+}
+
+#[test]
+fn qwen35_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "qwen35");
+}
+
+#[test]
+fn qwen4_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::qwen4::tiny::write(&path, None, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "qwen4exp");
+}
+
+#[test]
+fn muse_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::muse::tiny::write(&path, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "muse-glimmer");
+}
+
+#[test]
+fn nemotron_h_opts_in() {
+    use crate::model::nemotron_h::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write(&path, 3).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    check_arch(&g, &g.architecture().unwrap());
+    tiny::write_puzzle(&path, 3, tiny::Latent::Random).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    check_arch(&g, &g.architecture().unwrap());
+}
+
+#[test]
+fn deepseek41_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::deepseek41::tiny::write(&path, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "deepseek41");
+}
+
+#[test]
+fn inkling2_opts_in() {
+    use crate::model::inkling2::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write(&path, 3, tiny::Layout::Mainline).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    check_arch(&g, &g.architecture().unwrap());
 }

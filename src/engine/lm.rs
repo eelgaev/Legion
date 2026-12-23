@@ -5617,11 +5617,15 @@ impl LmEngine {
         }
         // A sequence's steering is not sent to other ranks or nodes.
         if cfg.control_vector.is_some()
-            && (cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
+            && (cfg.tp_per_gpu
+                || cfg.tp_net.is_some()
+                || cfg.node.is_some()
+                || cfg.glm_parallel_decode)
         {
             return Err(LoadError::Device(
                 "--control-vector does not run with one executor per GPU (--tp-per-gpu, a dense \
-                 Qwen's --tp 2) or a model split over machines yet; Gemma 4's --tp 2 takes it"
+                 Qwen's --tp 2), --glm-parallel-decode or a model split over machines yet; Gemma \
+                 4's --tp 2 takes it"
                     .into(),
             ));
         }
@@ -6505,7 +6509,7 @@ impl LmEngine {
                 let v = crate::model::core::cvec::ControlVector::open(
                     o,
                     &model.hp,
-                    model.hp.arch.name(),
+                    gguf.architecture().as_deref().unwrap_or_default(),
                 )
                 .map_err(LoadError::Device)?;
                 model.set_control_vector(Some(&v))?;

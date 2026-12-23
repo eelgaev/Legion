@@ -698,8 +698,12 @@ model's last layer is refused at load, as is one split over several files and on
 - How strong a vector can be depends on the model. Gemma 4 is touchy: three random directions per
   layer in `project` mode at 0.3 to 1.0 turn its replies into garbage (in Transformers too), while
   NemoChonk takes them at 1.0. Start low (0.1) and raise it, or steer fewer layers.
-- NemoChonk and Gemma 4 (its `--tp 2` too) so far. Other architectures refuse the flag, and so do
-  one executor per GPU (`--tp-per-gpu`) and models split over machines.
+- Every architecture but GLM-DSA and Kimi K3, which refuse the flag. A vector is made for one model:
+  width, layers and `model_hint` have to fit.
+- Gemma 4's `--tp 2` takes it. One executor per GPU (`--tp-per-gpu`, a dense Qwen's `--tp 2`),
+  `--glm-parallel-decode` and models split over machines refuse the flag.
+- In Inkling 2 a layer is a slot of its loop: the core blocks have one for every pass. What an n-gram
+  table or Engram adds to the streams isn't steered.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
   cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared

@@ -174,6 +174,10 @@ impl Arch for MuseParams {
     }
 
     /// No recurrent layers: a sequence is its KV cache.
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, _il: usize) -> bool {
         false
     }
@@ -258,7 +262,8 @@ impl Model {
             let o = self.muse_attention(pass, il, h)?;
             let o = post_norm(o, il, "post_attention_norm.weight")?;
             tap.tap("attn_post_norm", il, o);
-            let ffn_inp = ctx.add(o, x);
+            let o = pass.recorded(self, il, "attn", o);
+            let ffn_inp = pass.added(self, il, x, ctx.add(o, x));
             tap.tap("ffn_inp", il, ffn_inp);
 
             let h = self.norm_mul(pass, ffn_inp, self.lw(il, "ffn_norm.weight")?);
@@ -267,8 +272,10 @@ impl Model {
             tap.tap("ffn_out", il, ffn);
             let ffn = post_norm(ffn, il, "post_ffw_norm.weight")?;
             tap.tap("ffn_post_norm", il, ffn);
-            x = ctx.add(ffn, ffn_inp);
+            let ffn = pass.recorded(self, il, "ffn", ffn);
+            x = pass.added(self, il, ffn_inp, ctx.add(ffn, ffn_inp));
             tap.tap("l_out", il, x);
+            tap.resid(il, x);
             if capture.contains(&il) {
                 hidden.push((il, x));
             }

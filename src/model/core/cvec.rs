@@ -333,7 +333,11 @@ impl Model {
         type Rows<'v> = Vec<(usize, &'v Directions)>;
         let mut by_buft: Vec<(BufferType, Rows<'_>)> = Vec::new();
         for (&il, d) in &v.layers {
-            let w = self.lw(il, "attn_norm.weight")?;
+            // A small weight every layer has where the layer runs.
+            let w = ["attn_norm.weight", "hc_attn_up.weight", "attn_norm.bias"]
+                .iter()
+                .find_map(|name| self.lw(il, name).ok())
+                .map_or_else(|| self.w("output_norm.weight"), Ok)?;
             // SAFETY: a loaded weight's buffer; reads its type.
             let buft = unsafe {
                 std::ptr::NonNull::new(ffi::ggml_backend_buffer_get_type((*w.raw()).buffer))
@@ -393,10 +397,53 @@ impl<'a> Pass<'a> {
         out
     }
 
+    /// [`Self::sublayer_out`] where `out` holds the step's output rows `rows` only.
+    pub(crate) fn sublayer_rows(
+        &self,
+        m: &'a Model,
+        il: usize,
+        sub: &str,
+        out: Tensor<'a>,
+        rows: Option<Tensor<'a>>,
+    ) -> Tensor<'a> {
+        let (Some(rows), Some((dirs, coef, mode))) = (rows, self.steering(m, il)) else {
+            return self.sublayer_out(m, il, sub, out);
+        };
+        let ctx = self.ctx;
+        let coef = ctx.get_rows(ctx.reshape_2d(coef, 1, coef.ne()[0]), rows);
+        let coef = ctx.reshape_1d(coef, coef.ne()[1]);
+        apply(ctx, out, dirs, coef, mode, None)
+    }
+
+    /// In a recording, [`Self::sublayer_out`]; every other pass of an architecture that calls it
+    /// steers after the residual sum ([`Self::added`]).
+    pub(crate) fn recorded(
+        &self,
+        m: &'a Model,
+        il: usize,
+        sub: &str,
+        out: Tensor<'a>,
+    ) -> Tensor<'a> {
+        if self.tap.last.is_some() {
+            self.sublayer_out(m, il, sub, out)
+        } else {
+            out
+        }
+    }
+
     /// [`Self::sublayer_out`] of an output recordings do not list.
     pub(crate) fn steered(&self, m: &'a Model, il: usize, out: Tensor<'a>) -> Tensor<'a> {
         match self.steering(m, il) {
-            Some((dirs, coef, mode)) => apply(self.ctx, out, dirs, coef, mode, None),
+            Some((dirs, coef, mode)) => {
+                // (Some sub-layers give their rows per sequence, `[n_embd, tokens, sequences]`.)
+                let [e, n, seqs, _] = out.ne();
+                let out = match (seqs, out.is_contiguous()) {
+                    (1, _) => out,
+                    (_, true) => self.ctx.reshape_2d(out, e, n * seqs),
+                    (_, false) => self.ctx.cont_2d(out, e, n * seqs),
+                };
+                apply(self.ctx, out, dirs, coef, mode, None)
+            }
             None => out,
         }
     }
