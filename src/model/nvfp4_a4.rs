@@ -2691,6 +2691,8 @@ mod cuda {
             }
         }
         let nt = grouped_tile(tokens_tile(per), w2.is_some(), k);
+        // The stationary tiles' bound counts the pairs computed here, not the other ranks'.
+        let own_per = crate::model::nvfp4_mm::computed_per(dst, per);
         let cols = 16 * (nt & 0xff) as i64;
         // The full tiles, plus at most one partial tile per expert (and with skips one spare
         // tile, whose CTAs store the skipped pairs' zeros); SwiGLU tiles are half as many output
@@ -2714,7 +2716,7 @@ mod cuda {
         p.pw = pw;
         if nt == TWO_CTAS_4
             && w2.is_none()
-            && per >= STAT_MIN_PER
+            && own_per >= STAT_MIN_PER
             && EXPERT_STATIONARY.load(std::sync::atomic::Ordering::Relaxed)
         {
             // The same 64-token tiles, activation-stationary, where they fit. Not the fused
@@ -2734,7 +2736,7 @@ mod cuda {
         }
         if nt == TWO_CTAS_4
             && w2.is_some()
-            && per >= STAT_MIN_PER
+            && own_per >= STAT_MIN_PER
             && GATEUP_STATIONARY.load(std::sync::atomic::Ordering::Relaxed)
         {
             // The fused gate/up GEMM on 32-token activation-stationary tiles, where they fit;
