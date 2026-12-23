@@ -207,6 +207,13 @@ pub const EFFORT_KWARG: &str = "legion.reasoning_effort";
 /// Without it nothing changes.
 pub const BUDGET_KWARG: &str = "legion.thinking_budget";
 
+/// `true` when the request says no thinking: `reasoning_effort` `none` or `off`,
+/// `enable_thinking: false`, Anthropic's `thinking: {"type": "disabled"}`. Carried like
+/// [`BUDGET_KWARG`] and taken out before rendering. Not the same as [`GenerateRequest::thinking`]
+/// `Some(false)`, which `minimal` and JSON output set too. The template's own off does it; for a
+/// template without one the engine closes the reasoning as soon as it opens (a budget of 0).
+pub const OFF_KWARG: &str = "legion.thinking_off";
+
 /// The request's `tool_choice` when it is `"none"`, carried like [`BUDGET_KWARG`] and taken out
 /// before rendering: `--tool-grammar` then leaves the calls unconstrained.
 pub const TOOL_CHOICE_KWARG: &str = "legion.tool_choice";

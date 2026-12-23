@@ -375,13 +375,13 @@ pub enum DraftWeights {
     /// The checkpoint's weights as stored.
     #[default]
     Model,
-    /// Q8_0 copies of a Hugging Face checkpoint's 16- and 32-bit matrices, made at load (the
-    /// backbone, `fc` and DFlash 2's selector projection; norms, convolution kernels,
-    /// embeddings and head as stored). A GGUF drafter is read as stored.
+    /// Q8_0 copies of the drafter's 16- and 32-bit matrices, made at load (the backbone, `fc`
+    /// and DFlash 2's selector projection; norms, convolution kernels, embeddings and head as
+    /// stored).
     #[value(name = "q8_0")]
     Q8_0,
-    /// 4-bit copies of the same matrices, made at load: Q4_K (Q4_0 for rows not a multiple of
-    /// 256 wide).
+    /// 4-bit copies of the same matrices of a Hugging Face checkpoint, made at load: Q4_K (Q4_0
+    /// for rows not a multiple of 256 wide). A GGUF drafter is read as stored.
     #[value(name = "q4")]
     Q4,
 }
@@ -402,6 +402,19 @@ pub enum DraftLmHead {
     /// shortlist head the same way.
     #[value(name = "q4")]
     Q4,
+}
+
+/// What a DFlash drafter reads at the target's layers when those carry several residual streams
+/// (`--spec-draft-taps`; qwen4exp targets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DraftTaps {
+    /// By the drafter's checkpoint ([`dflash::Config::taps`]).
+    #[default]
+    Auto,
+    /// [`dflash::Taps::NextBlock`].
+    NextBlock,
+    /// [`dflash::Taps::StreamMean`].
+    StreamMean,
 }
 
 /// `--spec-max-batch` when neither given nor set by the model's default.
@@ -487,6 +500,8 @@ pub struct SpecConfig {
     /// DFlash and the MTP heads: the output head rows they draft with, as stored or as a 4-bit
     /// copy (`--spec-draft-lm-head`).
     pub draft_lm_head: DraftLmHead,
+    /// DFlash on a qwen4exp target: what the drafter reads at its layers (`--spec-draft-taps`).
+    pub draft_taps: DraftTaps,
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
@@ -542,6 +557,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_window", &self.draft_window)
             .field("draft_weights", &self.draft_weights)
             .field("draft_lm_head", &self.draft_lm_head)
+            .field("draft_taps", &self.draft_taps)
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)

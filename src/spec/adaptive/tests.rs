@@ -45,7 +45,7 @@ fn estimate_and_probe_cadence() {
 }
 
 /// #1408: a fixed depth below the gate drafts `k_max` whatever the acceptance, and from
-/// `--spec-max-batch` sequences on the gated depth, as without it.
+/// `--spec-max-batch` sequences on what acceptance gives up to the gated depth, as without it.
 #[test]
 fn fixed_below_gate_keeps_the_gate() {
     let cfg = SpecConfig {
@@ -64,7 +64,14 @@ fn fixed_below_gate_keeps_the_gate() {
         gated_depth: Some(1),
         ..cfg.clone()
     };
-    assert_eq!(s.select(3, 4, &deep), 1);
+    // The gated depth is a cap, not a fixed depth: these drafts all failed, so none.
+    assert_eq!(s.select(3, 4, &deep), 0);
+    let mut good = AdaptiveState::default();
+    for _ in 0..8 {
+        good.record(3, 3);
+    }
+    assert_eq!(good.select(3, 1, &deep), 3);
+    assert_eq!(good.select(3, 4, &deep), 1);
     // Without it, the same acceptance drafts nothing at one sequence.
     let plain = SpecConfig {
         fixed_below_gate: false,

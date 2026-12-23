@@ -37,7 +37,7 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 | `chat_template_kwargs` | object | Optional. |
 | `response_format` | object | `text`, `json_object`, or `json_schema`; see [JSON output](#json-output). |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first; see [Priority and fair share](serving.md#priority-and-fair-share). |
-| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
+| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`. With `--control-vector-override` the vector is always on: leave the field out or send `true`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
 
 ### Example
@@ -150,7 +150,7 @@ leading whitespace is trimmed, as llama.cpp's chat parser does, streamed or not.
 | `prompt_logprobs` | integer | Optional, 0-256, non-streaming only (extension). Scores the prompt's own tokens: see [Prompt log probabilities](#prompt-log-probabilities). |
 | `prompt_logprobs_last` | integer | Optional, 1-1024, default 1024 (extension). How many of the prompt's last tokens are scored. |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first. |
-| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
+| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`. With `--control-vector-override` the vector is always on: leave the field out or send `true`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
 
 ### Prompt log probabilities
@@ -259,7 +259,7 @@ curl -s localhost:8090/v1/completions -H 'content-type: application/json' \
 | `thinking` | object | Optional. `{"type": "enabled", "budget_tokens": N}` caps the reasoning at N tokens; see [Thinking budget](#thinking-budget). |
 | `output_config` | object | Optional. `effort` is the reasoning effort, as `reasoning_effort` on chat completions (the levels are in `/v1/models`); see [Thinking budget](#thinking-budget). |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first (not an Anthropic field). |
-| `control_vector` | boolean or number | Optional (not an Anthropic field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
+| `control_vector` | boolean or number | Optional (not an Anthropic field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`. With `--control-vector-override` the vector is always on: leave the field out or send `true`; see [Control vectors](serving.md#control-vectors). |
 
 ### Example
 
@@ -399,7 +399,7 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `previous_response_id` | string | Optional. |
 | `store` | boolean | Optional. |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first. |
-| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`; see [Control vectors](serving.md#control-vectors). |
+| `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on`. With `--control-vector-override` the vector is always on: leave the field out or send `true`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
 
 ### Example
@@ -514,7 +514,7 @@ read (#1395). A value Legion does not know is left out, never guessed.
 
 | Field | Read by | Value |
 | :--- | :--- | :--- |
-| `capabilities` | Anthropic Models API clients | `image_input`, `thinking` (`types.enabled`, `types.adaptive`) and `effort`, each `{"supported": <bool>}`. `effort` has one leaf per level `low`, `medium`, `high`, `xhigh`, `max`, plus `minimal`, `none` or `off` where the model takes them, `"maps_to"` where a level runs as another, and the `default` level. Probed from the chat template at load (see [Thinking budget](#thinking-budget)). Legion's own `control_vector`: `{"supported": true, "default": "off"}` when the server has a [control vector](serving.md#control-vectors) loaded (`default`: what a request without the field gets), else `{"supported": false}`. Until #1421 this was a list (`["vision"]`). |
+| `capabilities` | Anthropic Models API clients | `image_input`, `thinking` (`types.enabled`, `types.adaptive`) and `effort`, each `{"supported": <bool>}`. `effort` has one leaf per level `low`, `medium`, `high`, `xhigh`, `max`, plus `minimal`, `none` or `off` where the model takes them, `"maps_to"` where a level runs as another, `"enforced_by": "engine"` on an `off` the template does not have but the engine does ([Thinking off](#thinking-off)), and the `default` level. Probed from the chat template at load (see [Thinking budget](#thinking-budget)). Legion's own `control_vector`: `{"supported": true, "default": "off"}` when the server has a [control vector](serving.md#control-vectors) loaded (`default`: what a request without the field gets; with `--control-vector-override` it is part of the weights and always on: `{"supported": true, "default": "on", "fixed": true}`, and requests leave the field out or send `true`), else `{"supported": false}`. Until #1421 this was a list (`["vision"]`). |
 | `max_model_len` | vLLM, SGLang, Atlas | The per-sequence context: `--ctx-size`, or the model's native context when `--ctx-size 0`. |
 | `context_length` | llama.cpp router mode, OpenRouter | The same value. |
 | `root` | vLLM, SGLang | The checkpoint's file or directory NAME (never a path), else the model id. |
@@ -621,7 +621,7 @@ llama.cpp's server info, for front ends written against llama.cpp. Same API-key 
 | `modalities` | `{"vision": <bool>, "audio": false}`. |
 | `chat_template` | The template the server renders with; left out without one. |
 | `chat_template_caps` | llama.cpp's template capabilities, probed the way llama.cpp does: `supports_string_content`, `supports_typed_content`, `supports_system_role`, `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_object_arguments`, `supports_preserve_reasoning`, `supports_reasoning_effort`, `reasoning_effort_levels` and `reasoning_effort_rejected`. `{}` without a template. |
-| `control_vector` | The loaded [control vector](serving.md#control-vectors): `file` (name), `mode`, `scale`, `default` (`off` / `on`) and `layers` (first, last); left out without one. |
+| `control_vector` | The loaded [control vector](serving.md#control-vectors): `file` (name), `mode`, `scale`, `default` (`off` / `on`), `layers` (first, last) and, with `--control-vector-override`, `fixed: true`; left out without one. |
 | `build_info` | `<version>-<git commit>`. |
 
 **Response** (mock engine)
@@ -785,6 +785,7 @@ answer follows:
 | GLM | `</think>` |
 | Gemma 4 | `<channel\|>` (only the `thought` channel counts) |
 | Inkling-2 | `<\|end_message\|>` of the thinking message |
+| Mistral (NemoChonk) | `[/THINK]` |
 | Muse Glimmer | `<\|eom\|>` of the message to `self` |
 
 Only the tokens inside the reasoning count, not its markers, and the close never splits a
@@ -801,8 +802,7 @@ differently is one the model takes, a level the template refuses gets a 400 nami
 it takes, and a level that renders like an unknown value is left to the template (GLM-5.3-Flash
 runs those at its default, Max). This covers Qwen4 (`low`, `high`, `xhigh`), Qwen3.8 (`low`,
 `medium`, `xhigh`), NemoChonk (`low`, `high`, `max`), DeepSeek-V4.1, GLM-5.3-Flash, Inkling-2
-and Muse Glimmer with no per-model code; `/props` and `/v1/models` show what each takes. `none` and
-`off` send the template's own off value, or its lowest level when it has none. A template with
+and Muse Glimmer with no per-model code; `/props` and `/v1/models` show what each takes. A template with
 only `enable_thinking` (Qwen3.5, Gemma 4, Nemotron 3.5) gets thinking on or off (`none`,
 `minimal` and `off` turn it off) and no levels. The same variable in `chat_template_kwargs`
 wins. A model whose template has neither, but whose chat format has reasoning markers, gets a
@@ -816,3 +816,23 @@ budget instead, unless the request sent one:
 | `medium` | 4096 |
 | `high` | 16384 |
 | `xhigh`, `max` | none |
+
+### Thinking off
+
+A request that says no thinking gets no reasoning, on every model whose reasoning the server
+separates: `reasoning_effort: "none"` (or `"off"`) or
+`chat_template_kwargs: {"enable_thinking": false}` on chat completions,
+`reasoning: {"effort": "none"}` on responses, `thinking: {"type": "disabled"}` (or, without
+`thinking`, `output_config: {"effort": "none"}`) on messages. Raw completions have no template,
+so nothing to turn off.
+
+- A template with an off of its own (Qwen, Gemma 4, Nemotron 3.5, DeepSeek-V4.1, Kimi-K3, and
+  Inkling-2's effort `none`) gets it.
+- A template without one (NemoChonk, GLM-5.3-Flash, Muse Glimmer, or one with no switch at all)
+  gets its lowest level, if it has levels, and the engine closes the reasoning as soon as it
+  opens, as a budget of 0 does. `/v1/models` then has
+  `"off": {"supported": true, "enforced_by": "engine"}`. The opening and closing markers are
+  generated tokens: they count in `completion_tokens` and `max_tokens` (two on NemoChonk).
+
+Off wins over an effort level or a budget sent beside it, except that `enable_thinking: true`
+wins over `reasoning_effort: "none"`. `minimal` is not off.

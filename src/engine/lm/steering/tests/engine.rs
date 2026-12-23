@@ -48,6 +48,7 @@ fn config(model: &Path, vector: Option<PathBuf>) -> LmConfig {
             layers: None,
             mode: None,
             default_on: true,
+            override_weights: false,
         }),
         ..LmConfig::new(model, DeviceChoice::Cpu)
     }
@@ -149,6 +150,57 @@ async fn settings_never_share_a_cached_prefix() {
     assert!(cached > 0);
     let (text, _) = ask(&e, &p, json!(false)).await;
     assert_eq!(text, plain);
+}
+
+/// `--control-vector-override`: the text of the same vector per request, requests that would
+/// change it are refused, prefixes are cached, and the files stay as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vector_in_the_weights_gives_the_steered_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let v = vector(dir.path(), 1);
+    let files = || (std::fs::read(&model).unwrap(), std::fs::read(&v).unwrap());
+    let before = files();
+    let load = |fixed: bool, mode| {
+        let mut cfg = config(&model, Some(v.clone()));
+        let o = cfg.control_vector.as_mut().unwrap();
+        (o.mode, o.scale) = (Some(mode), 0.2);
+        o.override_weights = fixed;
+        LmEngine::load(cfg)
+    };
+    let p = prompt();
+    let hook = load(false, cvec::Mode::Project).unwrap();
+    let (on, _) = ask(&hook, &p, json!(true)).await;
+    let (off, _) = ask(&hook, &p, json!(false)).await;
+    assert_ne!(on, off);
+    drop(hook);
+
+    let e = load(true, cvec::Mode::Project).unwrap();
+    let shown = e.models()[0].meta.control_vector.clone().unwrap();
+    assert!(shown.fixed);
+    assert_eq!(
+        (shown.default.as_str(), shown.mode.as_str()),
+        ("on", "project")
+    );
+    assert_eq!(ask(&e, &p, Json::Null).await, (on.clone(), 0));
+    let (again, cached) = ask(&e, &p, json!(true)).await;
+    assert_eq!(again, on);
+    assert!(cached > 0);
+    for no in [json!(false), json!(0.5)] {
+        let err = e.generate(request(&p, no)).err().expect("refused");
+        assert!(
+            err.to_string().contains("--control-vector-override"),
+            "{err}"
+        );
+    }
+    drop(e);
+    let err = load(true, cvec::Mode::Add)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("project"), "{err}");
+    assert!(files() == before, "a file was written");
 }
 
 /// Under one setting, a prompt that differs from a cached one in its first token only starts from

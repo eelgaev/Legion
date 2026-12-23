@@ -46,7 +46,7 @@ fn gemma4_head_splits_in_halves() {
     assert_eq!(range(n, 2), (131_072, 131_072));
     let t = [1u32; 8];
     let verify = group(vec![seq(&t, Logits::FirstGreedy(8))]);
-    assert!(fits(std::slice::from_ref(&verify), 16));
+    assert!(fits(std::slice::from_ref(&verify), 16, false));
 }
 
 #[test]
@@ -56,21 +56,73 @@ fn only_greedy_decode_and_verify_steps_split() {
         seq(&t[..1], Logits::Greedy),
         seq(&t[..1], Logits::None),
     ]);
-    assert!(fits(std::slice::from_ref(&greedy), 16));
+    assert!(fits(std::slice::from_ref(&greedy), 16, false));
     let verify = group(vec![seq(&t, Logits::FirstGreedy(3))]);
-    assert!(fits(&[greedy.clone(), verify.clone()], 16));
-    // A prompt chunk, sampled rows, picks below min_tokens, or no rows at all.
-    assert!(!fits(std::slice::from_ref(&verify), 2));
-    for other in [
-        Logits::Last,
-        Logits::All,
-        Logits::First(2),
-        Logits::Pick,
-        Logits::FirstPick(2, 1),
+    assert!(fits(&[greedy.clone(), verify.clone()], 16, true));
+    // A prompt chunk, sampled rows, or no rows at all; picks below min_tokens where the model
+    // takes them.
+    assert!(!fits(std::slice::from_ref(&verify), 2, true));
+    for (other, masked) in [
+        (Logits::Last, false),
+        (Logits::All, false),
+        (Logits::First(2), false),
+        (Logits::Pick, true),
+        (Logits::FirstPick(2, 1), true),
     ] {
-        assert!(!fits(&[greedy.clone(), group(vec![seq(&t, other)])], 16));
+        let step = [greedy.clone(), group(vec![seq(&t, other)])];
+        assert!(!fits(&step, 16, false));
+        assert_eq!(fits(&step, 16, true), masked);
     }
-    assert!(!fits(&[group(vec![seq(&t, Logits::None)])], 16));
+    assert!(!fits(&[group(vec![seq(&t, Logits::None)])], 16, true));
+}
+
+/// Picks below `min_tokens` (#1418): the rows that may not take a stop token, and the two
+/// shares' picks joining to the whole row's with the stop tokens masked, whichever share holds
+/// them.
+#[test]
+fn a_stop_token_below_min_tokens_is_picked_again_on_its_share() {
+    let t = [1u32, 2, 3];
+    let g = group(vec![
+        seq(&t[..1], Logits::Greedy),
+        seq(&t, Logits::FirstPick(3, 2)),
+        seq(&t, Logits::None),
+        seq(&t[..1], Logits::Pick),
+    ]);
+    assert_eq!(
+        masked_rows(std::slice::from_ref(&g)),
+        [false, true, true, false, true]
+    );
+
+    let n = 8 * 1024;
+    let (first, _) = range(n, 2);
+    for stop in [
+        vec![first as u32 + 9, n as u32 - 2],
+        vec![5, first as u32 + 9],
+    ] {
+        let mut row: Vec<f32> = (0..n).map(|c| (c * 7 % 1000) as f32 * 1e-3).collect();
+        for &s in &stop {
+            row[s as usize] = 4.0;
+        }
+        row[first + 40] = 2.0;
+        let share = |half: u8| {
+            let (off, len) = range(n, half);
+            let part = row[off..off + len].to_vec();
+            let c = argmax_row(&part) as usize;
+            let (col, v) = ((off + c) as u32, part[c]);
+            if stop.contains(&col) {
+                repick(part, off as u32, &stop)
+            } else {
+                (col, v)
+            }
+        };
+        let mut whole = row.clone();
+        stop.iter()
+            .for_each(|&s| whole[s as usize] = f32::NEG_INFINITY);
+        let want = argmax_row(&whole) as u32;
+        assert_eq!(want, first as u32 + 40);
+        assert_eq!(pick(share(1), share(2)), want);
+    }
+    assert_eq!(repick(vec![1.0; 2], 7, &[7, 8]), (u32::MAX, -f32::MAX));
 }
 
 #[test]

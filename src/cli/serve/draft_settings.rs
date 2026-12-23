@@ -23,14 +23,15 @@ pub(super) struct DraftSettings {
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..))]
     pub spec_draft_window: Option<u32>,
     /// DFlash/DSpark: the weights the drafter drafts with. `model` (default): as stored.
-    /// `q8_0`: Q8_0 copies of a Hugging Face checkpoint's 16- and 32-bit matrices, made at load
-    /// (z-lab's Qwen3.8-27B-DFlash2: 3.3 -> 1.75 GB a draft pass reads). `q4`: 4-bit copies of
-    /// the same matrices (Q4_K; Q4_0 for rows not a multiple of 256 wide). Drafts only: every
+    /// `q8_0`: Q8_0 copies of the drafter's 16- and 32-bit matrices, made at load (z-lab's
+    /// Qwen3.8-27B-DFlash2: 3.3 -> 1.75 GB a draft pass reads; a GGUF drafter with BF16 matrices
+    /// drafts faster on a V100). `q4`: 4-bit copies of the same matrices of a Hugging Face
+    /// checkpoint (Q4_K; Q4_0 for rows not a multiple of 256 wide). Drafts only: every
     /// token is verified by the target. Greedy output is unchanged only if target logits and
     /// token selection at every committed position stay identical; acceptance can change
     /// target step shapes and their numerics. Exact stochastic acceptance preserves the target
     /// distribution, not the plain decoder's seeded sample path.
-    /// A GGUF drafter is read as stored. An FP8 Hugging Face drafter's block-scaled matrices
+    /// `q4` reads a GGUF drafter as stored. An FP8 Hugging Face drafter's block-scaled matrices
     /// are read as Q8_0 with every value.
     #[arg(long, value_enum, default_value_t = legion::spec::DraftWeights::Model)]
     pub spec_draft_weights: legion::spec::DraftWeights,
@@ -53,6 +54,14 @@ pub(super) struct DraftSettings {
     /// DFlash drafter with its own head.
     #[arg(long, value_enum, default_value_t = legion::spec::DraftLmHead::Auto)]
     pub spec_draft_lm_head: legion::spec::DraftLmHead,
+    /// With --spec dflash on a hyper-connection target (Qwen3.8-Flash-Next, Qwen4-35B-A3B): what
+    /// the drafter reads at each of its target layers. `next-block`: the next layer's block
+    /// input (RadixArk's Qwen4-35B-A3B drafter). `stream-mean`: the layer's output averaged over
+    /// its residual streams (Inco AI's Qwen3.8-Flash-Next drafter). `auto` (default): by the
+    /// checkpoint. The wrong one still runs, with worse drafts. Every rank of --tp-rank must
+    /// pass the same.
+    #[arg(long, value_enum, default_value_t = legion::spec::DraftTaps::Auto)]
+    pub spec_draft_taps: legion::spec::DraftTaps,
     /// DFlash 2 (opt-in): the draft pass over several sequences attends all of them in one
     /// flash attention per drafter layer, their caches slots of one pool (a slot for each of
     /// --max-seqs, made when the first sequence drafts), instead of one small attention per

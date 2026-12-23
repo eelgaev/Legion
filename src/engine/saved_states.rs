@@ -17,6 +17,11 @@
 //!   over, so such an entry serves one prompt.
 //!
 //! Slots are few (one state is tens of MB), so they are recycled least recently used first.
+//!
+//! [`SavedStates::store`] only books a slot; the engine copies the state in after the step, with
+//! the step's other copies. Until [`SavedStates::settle`] the entry is pending: a step that
+//! fails drops it ([`SavedStates::drop_pending`]), and who means to read the slot later (the
+//! cold tier) checks with [`SavedStates::holds`] that it is still that entry's.
 
 use crate::kv::BlockId;
 
@@ -33,6 +38,10 @@ struct Saved {
     last_used: u64,
     /// A spaced save no prompt has resumed from yet.
     spaced: bool,
+    /// Which [`SavedStates::store`] made it ([`Stored::id`]).
+    id: u64,
+    /// Its state is not copied into the slot yet.
+    pending: bool,
     /// With a prefix that ends inside a KV block: that block, holding one pool reference
     /// (its full blocks are in the radix tree).
     tail: Option<BlockId>,
@@ -62,6 +71,8 @@ pub enum Kind {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stored {
     pub slot: usize,
+    /// This entry's own, never given again: [`SavedStates::holds`].
+    pub id: u64,
     /// The tail block of the entry it replaced, whose pool reference the caller gives back.
     pub dropped: Option<BlockId>,
 }
@@ -143,6 +154,32 @@ impl SavedStates {
         out
     }
 
+    /// Whether `slot` still holds the entry that [`Self::store`] gave `id`: another one's state
+    /// may be in it since, even in the same step.
+    pub fn holds(&self, slot: usize, id: u64) -> bool {
+        matches!(self.slots.get(slot), Some(Some(s)) if s.id == id)
+    }
+
+    /// The step's copies ran: every entry's state is in its slot.
+    pub fn settle(&mut self) {
+        for s in self.slots.iter_mut().flatten() {
+            s.pending = false;
+        }
+    }
+
+    /// Drops the entries whose states were never copied (the step failed), returning their tail
+    /// blocks (the caller gives their references back): a prompt would resume from whatever
+    /// the slot held before.
+    pub fn drop_pending(&mut self) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        for s in &mut self.slots {
+            if s.as_ref().is_some_and(|s| s.pending) {
+                out.extend(s.take().and_then(|s| s.tail));
+            }
+        }
+        out
+    }
+
     /// The tokens `slot`'s entry holds the state after, if it holds one.
     pub fn prefix_len(&self, slot: usize) -> Option<usize> {
         self.slots.get(slot)?.as_ref().map(|s| s.prefix.len())
@@ -182,9 +219,15 @@ impl SavedStates {
             prefix: prefix.to_vec(),
             last_used: self.tick,
             spaced: kind == Kind::Spaced,
+            id: self.tick,
+            pending: true,
             tail,
         });
-        Some(Stored { slot, dropped })
+        Some(Stored {
+            slot,
+            id: self.tick,
+            dropped,
+        })
     }
 }
 

@@ -80,6 +80,16 @@ test("formatStats shows a dash for missing measurements", () => {
   );
 });
 
+test("a reply written with a control vector shows its strength, one without does not", () => {
+  const usage = { prompt_tokens: 3, completion_tokens: 2 };
+  const line = (...strength) => formatStats(computeStats(usage, 0, 100, 1100, null, ...strength));
+  assert.match(line(0.65), /tok\/s · vector 0\.65$/);
+  assert.match(line(1), / · vector 1\.0$/);
+  assert.doesNotMatch(line(0), /vector/);
+  assert.doesNotMatch(line(), /vector/);
+  assert.ok(!("vectorStrength" in computeStats(usage, 0, 100, 1100, null, 0)));
+});
+
 test("thinkingLabel rounds to one decimal", () => {
   assert.equal(thinkingLabel(3.24), "Thought for 3.2 s");
   assert.equal(thinkingLabel(0.04), "Thought for 0 s");

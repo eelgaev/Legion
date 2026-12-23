@@ -47,6 +47,50 @@ pub fn bucket_end(i: usize) -> f64 {
     FIRST * 2f64.powf((i + 1) as f64 / PER_OCTAVE)
 }
 
+/// Events closer together than this came out of one step.
+const SAME_STEP: f64 = 1e-3;
+/// A burst is counted at this many tokens even without a gap after it (an engine faster than
+/// [`SAME_STEP`] a token has none).
+const BURST: u32 = 32;
+
+/// Inter-token latency with speculative decoding: a step's accepted tokens arrive back to back,
+/// so most gaps between events are near 0 ms and the rest are whole steps. A burst counts as
+/// its tokens at the mean gap: the time since the burst before it over the tokens it brought.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenGaps {
+    seconds: f64,
+    tokens: u32,
+    /// Tokens that came with the first output: its time is the TTFT's.
+    lead: u32,
+}
+
+impl TokenGaps {
+    /// An event `gap` seconds after the one before it: the finished burst's `(seconds per
+    /// token, tokens)`, when this event starts a new one.
+    pub fn push(&mut self, gap: f64) -> Option<(f64, u32)> {
+        if self.tokens == 0 && gap < SAME_STEP && self.lead < BURST {
+            self.lead += 1;
+            return None;
+        }
+        self.lead = BURST;
+        let done = if gap >= SAME_STEP || self.tokens >= BURST {
+            self.take()
+        } else {
+            None
+        };
+        self.seconds += gap;
+        self.tokens += 1;
+        done
+    }
+
+    /// The burst so far, at the stream's end.
+    pub fn take(&mut self) -> Option<(f64, u32)> {
+        let g = *self;
+        (self.seconds, self.tokens) = (0.0, 0);
+        (g.tokens > 0).then(|| (g.seconds / f64::from(g.tokens), g.tokens))
+    }
+}
+
 impl LatencyWindow {
     pub fn new(start: Instant) -> Self {
         Self {
@@ -64,6 +108,11 @@ impl LatencyWindow {
 
     /// Counts one latency of `seconds`, observed at `now`.
     pub fn record(&self, now: Instant, seconds: f64) {
+        self.record_n(now, seconds, 1);
+    }
+
+    /// Counts `n` latencies of `seconds` each, observed at `now`.
+    pub fn record_n(&self, now: Instant, seconds: f64, n: u32) {
         let m = self.minute(now);
         let slot = &self.minutes[(m % MINUTES as u64) as usize];
         if slot.at.load(Ordering::Relaxed) != m && slot.at.swap(m, Ordering::Relaxed) != m {
@@ -73,7 +122,7 @@ impl LatencyWindow {
                 c.store(0, Ordering::Relaxed);
             }
         }
-        slot.counts[bucket(seconds)].fetch_add(1, Ordering::Relaxed);
+        slot.counts[bucket(seconds)].fetch_add(n, Ordering::Relaxed);
     }
 
     /// The counts per bucket over the last [`WINDOW_MINUTES`] minutes at `now`.

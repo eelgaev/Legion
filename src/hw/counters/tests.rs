@@ -36,7 +36,33 @@ fn counter_increases_skip_resets() {
     let mut last = None;
     assert_eq!(increase(&mut last, Some(100)), None);
     assert_eq!(increase(&mut last, Some(160)), Some(60));
+    // A failed read: what moved during it is not added to the next interval's.
     assert_eq!(increase(&mut last, None), None);
+    assert_eq!(increase(&mut last, Some(900)), None);
+    assert_eq!(increase(&mut last, Some(960)), Some(60));
+    // The driver reloaded.
     assert_eq!(increase(&mut last, Some(10)), None);
     assert_eq!(increase(&mut last, Some(15)), Some(5));
+}
+
+#[test]
+fn a_reading_is_published_whole() {
+    let gpu = Gpu {
+        index: 0,
+        held: true,
+        links: 3,
+        info: GpuInfo::default(),
+        last: Mutex::default(),
+    };
+    assert_eq!(gpu.reading().gauge(G_POWER_W), None);
+    let mut r = gpu.reading();
+    r.add(S_CPU_RX, 20e9);
+    r.add(S_SECONDS, 0.4);
+    r.set_gauge(G_POWER_W, Some(240.0));
+    // Bytes without their seconds never show.
+    assert_eq!(gpu.reading().get(S_CPU_RX), 0.0);
+    gpu.publish(r);
+    let r = gpu.reading();
+    assert_eq!((r.get(S_CPU_RX), r.sample().seconds), (20e9, 0.4));
+    assert_eq!(r.gauge(G_POWER_W), Some(240.0));
 }

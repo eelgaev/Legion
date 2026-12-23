@@ -102,7 +102,9 @@ fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
         Op::LoAct => (false, true, false, false),
         Op::Combine => (true, true, true, false),
         Op::RmsMul => (true, false, false, true),
-        Op::CombineRms | Op::CombineRmsStreams => (true, true, true, true),
+        Op::CombineRms => (true, true, true, true),
+        // ggml's streams come before the norm, the only reader of gamma.
+        Op::CombineRmsStreams => (true, true, true, ours),
     };
     if uses_a {
         a.set_f32(&noise((e * hc * 2 * n) as usize, 71));

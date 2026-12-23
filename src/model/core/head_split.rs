@@ -15,8 +15,11 @@
 //! and on its multiple, so rank 1's share starts at a multiple of 1,024 ([`ALIGN`]) and its
 //! columns keep their order.
 //!
-//! Only steps whose rows all come back as device argmaxes split ([`fits`]): a sampled row or a
-//! pick below `min_tokens` needs logits of the whole vocabulary on rank 0.
+//! Only steps whose rows all come back as device argmaxes split ([`fits`]): a sampled row needs
+//! logits of the whole vocabulary on rank 0. A greedy pick below `min_tokens` splits too
+//! (#1418): only the rank whose own candidate is a stop token it may not take reads that row's
+//! share back and picks again among the rest ([`repick`]), so the join never sees the stop
+//! token. (Not on models whose device argmax takes the first of ties, whose heads are their own.)
 
 use super::{Group, Logits};
 use crate::model::cluster_select::argmax_rank;
@@ -55,14 +58,17 @@ pub(crate) fn rows(groups: &[Group<'_>]) -> usize {
 }
 
 /// Whether a step of `groups` may split its head: a decode or verify step (at most `max_tok`
-/// tokens a sequence) with rows to return, all of them device argmaxes.
-pub(crate) fn fits(groups: &[Group<'_>], max_tok: usize) -> bool {
+/// tokens a sequence) with rows to return, all of them device argmaxes, or with `masked`
+/// greedy picks below `min_tokens` ([`repick`]).
+pub(crate) fn fits(groups: &[Group<'_>], max_tok: usize, masked: bool) -> bool {
     let mut rows = 0;
     for s in groups.iter().flat_map(|g| &g.seqs) {
         match s.logits {
             Logits::None => {}
             Logits::Greedy => rows += 1,
             Logits::FirstGreedy(n) => rows += n.min(s.tokens.len()),
+            Logits::Pick if masked => rows += 1,
+            Logits::FirstPick(n, _) if masked => rows += n.min(s.tokens.len()),
             _ => return false,
         }
         if s.tokens.len() > max_tok {
@@ -70,6 +76,36 @@ pub(crate) fn fits(groups: &[Group<'_>], max_tok: usize) -> bool {
         }
     }
     rows > 0
+}
+
+/// Per output row of `groups`, in order, whether its pick may not be a stop token (a greedy
+/// sequence below `min_tokens`).
+pub(crate) fn masked_rows(groups: &[Group<'_>]) -> Vec<bool> {
+    (groups.iter().flat_map(|g| &g.seqs))
+        .flat_map(|s| {
+            let masked = match s.logits {
+                Logits::Pick => 1,
+                Logits::FirstPick(_, m) => m,
+                _ => 0,
+            };
+            (0..s.logits.rows(s.tokens.len())).map(move |i| i < masked)
+        })
+        .collect()
+}
+
+/// The candidate of a share whose best column is a stop token the row may not pick: the best of
+/// the others of `row` (the share's logits, its first column `off` of the vocabulary), in the
+/// device argmax's order, as a column of the whole vocabulary (`u32::MAX`: none) and its value.
+pub(crate) fn repick(mut row: Vec<f32>, off: u32, stop: &[u32]) -> (u32, f32) {
+    for &s in stop {
+        if let Some(l) = s.checked_sub(off).and_then(|c| row.get_mut(c as usize)) {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+    match crate::model::cluster_select::argmax_row(&row) {
+        c if c >= 0 => (c as u32 + off, row[c as usize]),
+        _ => (u32::MAX, -f32::MAX),
+    }
 }
 
 /// A row's argmax from the two shares' candidates, each a column of the whole vocabulary

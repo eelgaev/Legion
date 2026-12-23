@@ -82,7 +82,7 @@ Supported devices: `cpu` or `cuda`.
 | `--spec-draft-temperature` | `LEGION_SPEC_DRAFT_TEMPERATURE` | `0` | DFlash/DSpark: draft temperature, at least 0. `0` drafts each position's most likely token (a point mass); above 0 each draft is sampled and its full distribution goes to the exact rejection sampler. Drafts only: verification keeps the output the target's own. |
 | `--spec-min-confidence` | `LEGION_SPEC_DRAFT_MIN_CONFIDENCE` | unset (no cut) | DSpark: stop a block's drafts before the first one whose confidence-head score is below this, in [0, 1]. |
 | `--spec-draft-window` | - | `4096` | DFlash/DSpark: positions of context a sequence keeps for drafting, a ring of the newest. Replaces `LEGION_SPEC_DRAFT_WINDOW`. |
-| `--spec-draft-weights` | - | `model` | DFlash/DSpark: the weights the drafter drafts with: `model` (as stored) or `q8_0` (Q8_0 copies of a Hugging Face checkpoint's 16/32-bit layer matrices, `fc` and DFlash 2's selector projection, made at load; norms, convolution kernels, embeddings and head as stored; z-lab's Qwen3.8-27B-DFlash2 3.3 -> 1.75 GB a draft pass reads) or `q4` (4-bit copies of the same matrices: Q4_K, Q4_0 for rows not a multiple of 256 wide). A GGUF drafter is read as stored. An FP8 Hugging Face drafter (`quant_method: fp8`, F8_E4M3 with block scales, such as `tcclaviger/Qwen3.8-27B-DFlash2-FP8`) has its FP8 matrices read as Q8_0 with every value. Drafts only: the output does not change. |
+| `--spec-draft-weights` | - | `model` | DFlash/DSpark: the weights the drafter drafts with: `model` (as stored) or `q8_0` (Q8_0 copies of the drafter's 16/32-bit layer matrices, `fc` and DFlash 2's selector projection, made at load; norms, convolution kernels, embeddings and head as stored; z-lab's Qwen3.8-27B-DFlash2 3.3 -> 1.75 GB a draft pass reads; faster on a V100 for a GGUF drafter with BF16 matrices) or `q4` (4-bit copies of the same matrices of a Hugging Face checkpoint: Q4_K, Q4_0 for rows not a multiple of 256 wide). `q4` reads a GGUF drafter as stored. An FP8 Hugging Face drafter (`quant_method: fp8`, F8_E4M3 with block scales, such as `tcclaviger/Qwen3.8-27B-DFlash2-FP8`) has its FP8 matrices read as Q8_0 with every value. Drafts only: the output does not change. |
 | `--spec-draft-lm-head` | - | `auto` | The MTP heads of qwen4exp and qwen35 (`--spec mtp`), and DFlash with a drafter that borrows the target's output head: `auto` (`q4` for the qwen4exp MTP head on an integrated GPU when the target's output head is 16- or 32-bit, Flash-Next-NVFP4's BF16 head, and for a qwen4exp target's DFlash drafter borrowing such a head on one integrated GPU, Qwen4-35B-A3B NVFP4's BF16 head with RadixArk's DFlash 2 drafter on a GB10, #1373; else `model`; other targets' DFlash drafters get `q4` only when it is given), `model` (the head's rows as stored: all, or the first `--spec-draft-vocab`) or `q4` (a 4-bit copy of those rows made at load, Q4_K with the head's scales folded in; Qwen3.8-27B's FP8 head over 131,072 rows 671 -> 377 MB per draft pass, over 65,536 rows 320 -> 180 MiB per MTP draft token). Drafts only: the output does not change, only acceptance can. Ignored for a drafter with its own head. See docs/tuning-integrated-gpus.md. |
 | `--spec-draft-hold-take-ins` | - | `on` for a qwen4exp target and for a Muse Glimmer target without `--spec-fixed` or `--deterministic`, else `off` | DFlash and DFlash 2: `on`: a round in which no sequence drafts (the depth policy drafts nothing, or `--spec-max-batch`) holds the decoding sequences' rows on the host, and the next round that drafts (or the 64th held row) takes them in first, in one graph, so an idle drafter costs nothing per step (#1373; Qwen4-35B-A3B NVFP4 with RadixArk's DFlash 2 drafter on a GB10, gated at 16 users: 241.7 -> 261.5 tok/s, the speed without drafting). `off`: every step's rows go in at once. The same positions reach the drafter either way; drafts can move only by rounding, and with them acceptance and greedy text. |
 | `--spec-draft-one-pass` | - | `on` for a Muse Glimmer target without `--spec-fixed` or `--deterministic`, else `off` | DFlash (DFlash 2 always does), greedy drafts: the users drafting in a round (two or more) share one take-in graph and one draft pass per block length, so the drafter's layers and the output head it borrows are read once a round instead of once per user (#1377; Muse Glimmer 30B on a GB10, 202K-row head: 4 users 57-58 -> 59-61 tok/s, 6 users 65 -> 70-73). `off`: each user's take-in and pass alone. Drafts only: the batched matmuls round differently, so acceptance and greedy text can move. |
@@ -102,6 +102,7 @@ Supported devices: `cpu` or `cuda`.
 | `--tool-grammar` | - | off | Constrain every tool call of a request with tools (unless its `tool_choice` is `none`), not only `strict` tools' calls: declared names, the schema's parameters where the grammar can follow it. Changes what the model writes. See [Constrained output](#constrained-output-json-and-strict-tool-calls). |
 | `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
+| `--control-vector-override` | - | off | Apply the control vector to the weights at load instead: no cost per step, always on. See [In the weights](#in-the-weights---control-vector-override). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
 | `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
@@ -665,7 +666,8 @@ in with a `control_vector` field:
 The field works on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`.
 Without `--control-vector` a request that asks for steering gets a 400. `/v1/models` says whether the
 server has one and its default (`capabilities.control_vector`); `/props` and the startup log also give
-the file's name, mode, scale and layers.
+the file's name, mode, scale and layers. The web UI shows a Control vector switch and a strength stepper
+(0.1 to 2) in the message box when the server has one, and then sends the field with every message.
 
 ```sh
 legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.8 --control-vector-layers 8-31
@@ -703,6 +705,33 @@ model's last layer is refused at load, as is one split over several files and on
   between different settings (the file's directions, mode, layers and the resulting factor).
 - Speculative decoding (`mtp`, `dflash`) stays on: drafts come from the unsteered drafter, every token
   is verified by the steered model. Fewer drafts may be accepted.
+
+#### In the weights: `--control-vector-override`
+
+With this flag Legion applies the vector to the weights while it loads them, in memory only: neither the
+model file nor the vector file is written. Steps then run the graph and kernels of a server without a
+vector.
+
+```sh
+legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.8 --control-vector-override
+```
+
+- The vector is always on, at the file's `SCALE`. Requests leave `control_vector` out or send `true`;
+  `false` or another number gets a 400. `/v1/models` says `"fixed": true` in
+  `capabilities.control_vector`, and the web UI hides its switch.
+- It changes every matrix that writes to the residual stream, once, by its layer's directions:
+  `W -= s · Σ αᵢ uᵢ (uᵢᵀ W)`. In NemoChonk those are each mixer's output projection, the dense FFNs'
+  down projection, and in the MoE layers the experts' projection back up from the latent width and the
+  shared expert's down projection. That equals steering the outputs, up to rounding.
+- A changed matrix is rounded again to the type it's stored in (F32, F16, BF16 or Q8_0). Coarser GGUF
+  types are kept as Q8_0, because rounding to 4 bits a second time loses more than the vector changes;
+  that takes more memory. In a UD-Q4_K_XL NemoChonk all of them are Q8_0 already: 100 matrices, 832 MiB
+  before and after, 0.5% rounding error (4 bits: 8.8%).
+- `project` vectors only: `add` would need a bias. NemoChonk only so far. Models that norm a sub-layer's
+  output before adding it (Gemma 4, Muse Glimmer) can't be done this way and say so; matrices stored
+  with separate scales (NVFP4, FP8) are refused too.
+- Prefix cache and conversation disk entries are never shared with the plain model or with the same
+  vector used per request.
 
 `legion activations` records what each sub-layer writes at the last tokens of a list of prompts to a
 safetensors file; `legion activations --help` has the options.
