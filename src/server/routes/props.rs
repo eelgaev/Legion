@@ -72,6 +72,9 @@ pub async fn props(State(state): State<AppState>) -> Result<Json<Value>, OpenAiE
             None => json!({}),
         },
     );
+    if let Some(v) = &model.meta.control_vector {
+        out.insert("control_vector".into(), json!(v));
+    }
     out.insert("build_info".into(), build_info().into());
     Ok(Json(out.into()))
 }

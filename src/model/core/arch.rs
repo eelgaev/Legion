@@ -162,6 +162,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         true
     }
 
+    /// Whether the layers hand each sub-layer's output to [`Pass::sublayer_out`] before writing
+    /// it to the residual stream: control vectors ([`super::cvec`]) work.
+    fn control_vectors(&self) -> bool {
+        false
+    }
+
     // Inputs and state.
 
     /// Parallel copies of the residual stream (hyper-connections); the residual is

@@ -64,6 +64,7 @@ impl Model {
             tap: Tap {
                 ctx,
                 on: false,
+                last: None,
                 taps: Default::default(),
             },
             kv,
@@ -84,6 +85,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            steer: None,
         };
         let e = hp.n_embd;
         // The exchanges take contiguous tensors: a copy only where one is not.

@@ -696,6 +696,7 @@ impl Model {
             tap: Tap {
                 ctx,
                 on: false,
+                last: None,
                 taps: Default::default(),
             },
             kv,
@@ -716,6 +717,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            steer: None,
         };
         // No RoPE reads the positions; keep them in the graph so the input gets memory.
         pass.graph.borrow_mut().expand(inputs.pos);

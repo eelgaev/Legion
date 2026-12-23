@@ -46,6 +46,7 @@ fn shape(n_pool: usize, n_new: usize) -> GroupShape {
         spans: false,
         captures: Vec::new(),
         fold_at: 0,
+        steer: false,
     }
 }
 

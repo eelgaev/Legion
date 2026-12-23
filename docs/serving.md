@@ -101,6 +101,7 @@ Supported devices: `cpu` or `cuda`.
 | `--default-max-tokens` | - | `4096` | `max_tokens` for OpenAI chat requests that set none. |
 | `--tool-grammar` | - | off | Constrain every tool call of a request with tools (unless its `tool_choice` is `none`), not only `strict` tools' calls: declared names, the schema's parameters where the grammar can follow it. Changes what the model writes. See [Constrained output](#constrained-output-json-and-strict-tool-calls). |
 | `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
+| `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
 | `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
@@ -647,6 +648,68 @@ ends (its tokens do not count). Every other model parses exactly as described ab
 
 GPU throughput of constrained requests (for example 32 concurrent JSON schema requests against the
 same batch unconstrained) has not been measured yet.
+
+### Control vectors
+
+`--control-vector FILE[:SCALE]` loads a small GGUF of per-layer directions and applies it to the
+model's activations while it runs (activation steering); the weights stay as they are. Requests opt
+in with a `control_vector` field:
+
+| `control_vector` | |
+|---|---|
+| `true` | steered, at the file's `SCALE` (default 1) |
+| `false`, `0` | not steered |
+| a number | steered, at `SCALE` times it |
+| left out | not steered; steered at `SCALE` with `--control-vector-default on` |
+
+The field works on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`.
+Without `--control-vector` a request that asks for steering gets a 400. `/v1/models` says whether the
+server has one and its default (`capabilities.control_vector`); `/props` and the startup log also give
+the file's name, mode, scale and layers.
+
+```sh
+legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.8 --control-vector-layers 8-31
+curl localhost:8090/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model": "NemoChonk", "control_vector": 0.5, "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+The file is llama.cpp's control vector GGUF, with more than one direction a layer allowed:
+
+- `general.architecture` is `controlvector`.
+- F32 tensors `direction.<L>`, `L` the 0-based block the direction applies to (llama.cpp's
+  numbering; Legion also takes `direction.0`), of shape `[n_embd]`, or `[n_embd, r]` (ggml order, each
+  direction contiguous) for up to 16 directions. Layers without a tensor are left alone.
+- `controlvector.mode_hint`, optional: `add` (the default, llama.cpp's meaning) or `project`.
+  `--control-vector-mode` overrides it.
+- `controlvector.model_hint`, optional: the GGUF architecture it is for, e.g. `nemochonk`.
+- `controlvector.layer_count`, optional: refused when it is more than the model's layers. A smaller
+  count is fine, since some tools count the exported directions there.
+
+| Mode | On each output `h` | |
+|---|---|---|
+| `add` | `h += s · v` | one direction a layer |
+| `project` | `h -= s · Σ αᵢ (h · uᵢ) uᵢ` | `uᵢ` the unit direction, `αᵢ` the stored vector's norm: a unit vector at scale 1 removes the direction. A layer's directions must be orthogonal |
+
+`h` is what a sub-layer (the mixer, then the FFN) writes to the residual stream, before it is
+written; llama.cpp adds its vector once per block, to the stream itself, so the same `add` file may
+want another scale here. A file of another width, for another model, or with a direction past the
+model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
+
+- Only NemoChonk so far; other architectures, tensor parallelism and models split over machines refuse
+  the flag.
+- Requests with different settings share batches; each sequence has its own factor.
+- Requests that are not steered give the output of a server without the flag, and share its prefix
+  cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared
+  between different settings (the file's directions, mode, layers and the resulting factor).
+- Speculative decoding (`mtp`, `dflash`) stays on: drafts come from the unsteered drafter, every token
+  is verified by the steered model. Fewer drafts may be accepted.
+
+`legion activations` records what each sub-layer writes at the last tokens of a list of prompts to a
+safetensors file; `legion activations --help` has the options.
+
+The file format and `add` are llama.cpp's (`--control-vector`, MIT; representation engineering);
+`project` is directional ablation (Arditi et al., 2024, [arXiv:2406.11717](https://arxiv.org/abs/2406.11717)),
+applied where blocks write and switched per request as in XeStrata.
 
 ## Endpoints
 

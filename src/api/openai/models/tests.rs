@@ -32,6 +32,7 @@ fn full_meta() -> EngineMeta {
         chat_template: Some("{{ messages }}".into()),
         template_caps: None,
         reasoning: qwen4_reasoning(),
+        control_vector: None,
     }
 }
 
@@ -82,7 +83,8 @@ fn every_field_serialises() {
                     "max": {"supported": false},
                     "off": {"supported": true},
                     "default": "high"
-                }
+                },
+                "control_vector": {"supported": false}
             },
             "max_model_len": 65536,
             "context_length": 65536,
@@ -162,4 +164,34 @@ fn another_servers_entry_still_parses() {
     .unwrap();
     assert_eq!(m.max_model_len, None);
     assert_eq!(m.meta, ModelMeta::default());
+}
+
+#[test]
+fn a_control_vector_is_a_capability() {
+    let vector = crate::engine::model_meta::ControlVector {
+        file: "style.gguf".into(),
+        mode: "project".into(),
+        scale: 0.8,
+        default: "off".into(),
+        layers: [8, 31],
+    };
+    let info = |control_vector| crate::engine::ModelInfo {
+        id: "m".into(),
+        meta: std::sync::Arc::new(EngineMeta {
+            control_vector,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let json = |m: crate::engine::ModelInfo| serde_json::to_value(Model::from(m)).unwrap();
+    let shown = |m| json(m)["capabilities"]["control_vector"].clone();
+    assert_eq!(shown(info(None)), json!({"supported": false}));
+    // The default a client gets without the field, and no name or file.
+    let entry = json(info(Some(vector)));
+    assert_eq!(
+        entry["capabilities"]["control_vector"],
+        json!({"supported": true, "default": "off"})
+    );
+    assert!(entry.get("control_vector").is_none());
+    assert!(!entry.to_string().contains("style.gguf"));
 }

@@ -1225,7 +1225,11 @@ pub fn draw_throughput(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
         ),
         Line::raw(format!(
             "active {} (prefill {}, decode {})  queued {}{}",
-            e.running, e.prefilling, e.decoding, e.waiting, queue_age(e.waiting_oldest_ms)
+            e.running,
+            e.prefilling,
+            e.decoding,
+            e.waiting,
+            queue_age(e.waiting_oldest_ms)
         )),
     ];
     let text_h = (lines.len() as u16).min(inner.height);

@@ -426,7 +426,10 @@ impl StatsHub {
 /// single-node host, nothing on a host without either) joined with Legion's load ledger. The
 /// ledger's unbound rows fold into the host row where there is one; on a multi-node host they
 /// get their own row, since no node's totals cover them.
-pub(crate) fn ram_snap(ledger: &[HostLedger], nodes: &[crate::hw::host_mem::NodeMem]) -> Vec<RamNode> {
+pub(crate) fn ram_snap(
+    ledger: &[HostLedger],
+    nodes: &[crate::hw::host_mem::NodeMem],
+) -> Vec<RamNode> {
     let parts_of = |node: Option<u32>| -> RamParts {
         let mut p = RamParts::default();
         for r in ledger.iter().filter(|r| r.node == node) {

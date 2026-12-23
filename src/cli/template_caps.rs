@@ -40,7 +40,7 @@ pub fn run(args: TemplateCapsArgs) -> anyhow::Result<()> {
             "chat_template_caps": caps.as_ref().map_or(json!({}), |c| json!(c)),
         },
         // Images need an --mmproj (or the checkpoint's vision tower) at serve time.
-        "v1_models": { "capabilities": capabilities(false, &reasoning) },
+        "v1_models": { "capabilities": capabilities(false, &reasoning, None) },
     });
     if args.compact {
         println!("{}", serde_json::to_string(&out)?);

@@ -1793,7 +1793,12 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
                     !b.contains_key(p)
                         && !fb.contains_key(p)
                         && !qc.contains(p)
-                        && !inner.cfg.dir.join("pending").join(format!("{p}.bin")).exists()
+                        && !inner
+                            .cfg
+                            .dir
+                            .join("pending")
+                            .join(format!("{p}.bin"))
+                            .exists()
                 })
             })
             .map(|(k, _)| k.clone())
@@ -1806,7 +1811,14 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
         if held < before {
             dead += 1;
         }
-        held = cascade(inner, &children, std::iter::once(chain), held, dirty, &mut dead);
+        held = cascade(
+            inner,
+            &children,
+            std::iter::once(chain),
+            held,
+            dirty,
+            &mut dead,
+        );
     }
     for (rank, clock, chain, state, is_foreign, _bytes) in order.iter() {
         let age_out = age_ms.is_some_and(|a| now.saturating_sub(*clock) >= a);
@@ -1827,7 +1839,14 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             // cascade frees more than the block alone, and deferring it past the cap check
             // makes the loop evict unrelated sessions to settle a debt the cascade would pay.
             if !*state && !*is_foreign {
-                held = cascade(inner, &children, std::iter::once(chain.clone()), held, dirty, &mut dead);
+                held = cascade(
+                    inner,
+                    &children,
+                    std::iter::once(chain.clone()),
+                    held,
+                    dirty,
+                    &mut dead,
+                );
             }
         }
     }
@@ -1852,7 +1871,14 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             if held < before {
                 dead += 1;
                 if !*state && !*is_foreign {
-                    held = cascade(inner, &children, std::iter::once(chain.clone()), held, dirty, &mut dead);
+                    held = cascade(
+                        inner,
+                        &children,
+                        std::iter::once(chain.clone()),
+                        held,
+                        dirty,
+                        &mut dead,
+                    );
                 }
             }
         }

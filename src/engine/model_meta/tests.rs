@@ -47,6 +47,7 @@ fn reads_every_field_from_a_gguf() {
             chat_template: None,
             template_caps: None,
             reasoning: Default::default(),
+            control_vector: None,
         }
     );
 }

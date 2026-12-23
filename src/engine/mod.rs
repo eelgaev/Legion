@@ -211,6 +211,10 @@ pub const BUDGET_KWARG: &str = "legion.thinking_budget";
 /// before rendering: `--tool-grammar` then leaves the calls unconstrained.
 pub const TOOL_CHOICE_KWARG: &str = "legion.tool_choice";
 
+/// The request's `control_vector` (`true`, `false` or a factor), carried like [`BUDGET_KWARG`]
+/// and taken out before rendering: how strongly the server's control vector steers it.
+pub const CONTROL_VECTOR_KWARG: &str = "legion.control_vector";
+
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
     /// Model id, already resolved against [`Engine::models`].

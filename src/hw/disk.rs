@@ -70,12 +70,13 @@ pub fn whole_disk(node: &Path) -> Disk {
                 let mut disks: Vec<PathBuf> = Vec::new();
                 for s in &slaves {
                     let s = if fs::metadata(s.join("partition")).is_ok() {
-                        s.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| s.clone())
+                        s.parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| s.clone())
                     } else {
                         s.clone()
                     };
-                    let Some(name) = s.file_name().map(|n| n.to_string_lossy().into_owned())
-                    else {
+                    let Some(name) = s.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                         continue;
                     };
                     let dev = fs::read_to_string(s.join("dev"))

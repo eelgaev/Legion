@@ -23,6 +23,7 @@ fn group(slot: usize, n_seqs: usize) -> GroupShape {
         spans: false,
         captures: Vec::new(),
         fold_at: 0,
+        steer: false,
     }
 }
 

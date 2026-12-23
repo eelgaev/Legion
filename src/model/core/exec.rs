@@ -25,7 +25,8 @@ use super::spec::SpecPool;
 use super::state::{ConvBlockBase, KvPool, KvRing, KvTier, StatePool};
 use super::{
     GRAPH_SIZE, Group, GroupShape, Hparams, InputParts, Inputs, KV_BLOCK, Logits, Model,
-    ModelError, SeqInput, StepOpts, StepOutput, batch_shape, graph_size, shape_diff, with_kv,
+    ModelError, SeqInput, StepOpts, StepOutput, Traced, batch_shape, graph_size, shape_diff,
+    with_kv, with_steer,
 };
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
@@ -2133,6 +2134,15 @@ impl Executor {
         out
     }
 
+    /// Steers the sequence in state slot `slot` by the model's control vector times `c` in the
+    /// steps from now on (0: not at all). The slot's until set again, whatever sequence's state
+    /// is copied there: the engine sets it for every sequence of a step.
+    pub fn set_steer(&mut self, slot: usize, c: f32) {
+        for s in &self.stages {
+            s.rec.set_steer(slot, c);
+        }
+    }
+
     fn measure_groups_now(&mut self, parts: &[StepPart]) -> Result<Vec<usize>, ModelError> {
         self.wait_commit();
         let blocks = self.fake_blocks(parts);
@@ -2147,9 +2157,11 @@ impl Executor {
             &groups,
             &self.stages[0].kv,
         );
-        // GLM's parallel steps: every GPU's graph is its share of a parallel step's.
+        // GLM's parallel steps: every GPU's graph is its share of a parallel step's. With a
+        // control vector loaded, the steered step's: the bigger one.
         for g in &mut shape {
             g.par = self.par.every_step;
+            g.steer = self.model.has_control_vector();
         }
         let mut out = Vec::new();
         for s in 0..self.stages.len() {
@@ -4081,7 +4093,11 @@ impl Executor {
         let micros = self.micro_chunks(groups);
         let mut shapes: Vec<Vec<GroupShape>> = micros
             .iter()
-            .map(|g| with_kv(batch_shape(g, table, Some(arch)), g, &self.stages[0].kv))
+            .map(|g| {
+                let st = &self.stages[0];
+                let shape = with_kv(batch_shape(g, table, Some(arch)), g, &st.kv);
+                with_steer(shape, &st.rec)
+            })
             .collect();
         // Saves at the prompt chunk's cuts: copies between rounds (`cut_copies`). The engine
         // gives cuts only without dataflow (`takes_prompt_cuts`); should the experts be lent
@@ -5058,7 +5074,7 @@ impl Executor {
                     &stage.rec,
                     opts,
                     shape,
-                    false,
+                    Traced::Nothing,
                     stage.layers.clone(),
                 )?;
                 match (&shared, allocator.take()) {
