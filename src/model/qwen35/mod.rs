@@ -99,6 +99,28 @@ pub(crate) fn is_delta_net(hp: &Hparams, il: usize) -> bool {
     !(il + 1).is_multiple_of(hp.full_attention_interval)
 }
 
+pub(crate) fn describe_mixer(hp: &Hparams, l: &mut Layer<'_, '_>, h: u32) -> Check<u32> {
+    let e = hp.n_embd as u64;
+    if l.d.space == 0 && hp.is_recurrent(l.slot as usize) {
+        let delta = Delta {
+            keys: hp.ssm_n_group as u64,
+            values: hp.ssm_dt_rank as u64,
+            key_width: hp.ssm_d_state as u64,
+            value_width: (hp.ssm_d_inner / hp.ssm_dt_rank) as u64,
+            conv: hp.ssm_d_conv as u64,
+        };
+        l.delta_net(h, e, delta)
+    } else {
+        let heads = Heads {
+            n: hp.n_head as u64,
+            n_kv: hp.n_head_kv as u64,
+            width: hp.head_dim as u64,
+            gate: Gate::Packed,
+        };
+        l.attention(h, e, heads)
+    }
+}
+
 /// Block `il` over the residual `x`: the mixer, then the FFN, each normed before and added.
 pub(crate) fn describe_layer(
     hp: &Hparams,
@@ -112,24 +134,7 @@ pub(crate) fn describe_layer(
         .or_else(|| Some(d.file.tensor(&format!("blk.{il}.ffn_down.weight"))?.shape[0]));
     let mut l = Layer::new(d, file, il as u32, "qwen35");
     let h = l.norm(x, "attn_norm.weight")?;
-    let mixed = if hp.is_recurrent(il) {
-        let delta = Delta {
-            keys: hp.ssm_n_group as u64,
-            values: hp.ssm_dt_rank as u64,
-            key_width: hp.ssm_d_state as u64,
-            value_width: (hp.ssm_d_inner / hp.ssm_dt_rank) as u64,
-            conv: hp.ssm_d_conv as u64,
-        };
-        l.delta_net(h, e, delta)?
-    } else {
-        let heads = Heads {
-            n: hp.n_head as u64,
-            n_kv: hp.n_head_kv as u64,
-            width: hp.head_dim as u64,
-            gate: Gate::Packed,
-        };
-        l.attention(h, e, heads)?
-    };
+    let mixed = describe_mixer(hp, &mut l, h)?;
     let x = l.write(mixed, x)?;
     let h = l.norm(x, "post_attention_norm.weight")?;
     let ffn = l.glu(h, e, ff.ok_or("no FFN size")?)?;

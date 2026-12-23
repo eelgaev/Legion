@@ -5665,7 +5665,7 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        if let Some(why) = tp_pair::nemochonk_refused(&cfg) {
+        if let Some(why) = tp_pair::pair_only_refused(&cfg) {
             return Err(LoadError::Device(why));
         }
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
@@ -5701,7 +5701,7 @@ impl LmEngine {
             && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.tp_net.is_some() || cfg.node.is_some())
         {
             return Err(LoadError::Device(
-                "--control-vector with --tp needs local ranks of dense Qwen3.5, Muse Glimmer or NemoChonk. \
+                "--control-vector with --tp needs local ranks of dense Qwen3.5, Muse Glimmer, NemoChonk or qwen4exp. \
                  Models split over machines are unsupported"
                     .into(),
             ));
@@ -5774,7 +5774,7 @@ impl LmEngine {
             && !gguf.architecture().as_deref().is_some_and(tp_pair::by_rank)
         {
             return Err(LoadError::Device(
-                "--control-vector with --tp needs dense Qwen3.5, Muse Glimmer or NemoChonk".into(),
+                "--control-vector with --tp needs dense Qwen3.5, Muse Glimmer, NemoChonk or qwen4exp".into(),
             ));
         }
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
@@ -5905,6 +5905,12 @@ impl LmEngine {
             if cfg.tp_pair.is_some() {
                 cfg.long_prompts.pair_min_tokens();
             }
+        } else if cfg.tp_pair.is_some()
+            && layout.mode == ExpertMode::Cache
+            && gguf.architecture().as_deref() == Some("qwen4exp")
+        {
+            // A rank has no pipeline chunks to bound prompt scratch.
+            cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in

@@ -334,7 +334,9 @@ impl Model {
         type Rows<'v> = Vec<(usize, &'v Directions)>;
         let mut by_buft: Vec<(BufferType, Rows<'_>)> = Vec::new();
         for (&il, d) in &v.layers {
-            let w = self.lw(il, "attn_norm.weight")?;
+            let w = self
+                .lw(il, "attn_norm.weight")
+                .or_else(|_| self.lw(il, "hc_attn_norm.weight"))?;
             // SAFETY: a loaded weight's buffer; reads its type.
             let buft = unsafe {
                 std::ptr::NonNull::new(ffi::ggml_backend_buffer_get_type((*w.raw()).buffer))

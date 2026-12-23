@@ -210,15 +210,19 @@ impl<'d, 'a> Layer<'d, 'a> {
 
     /// An FFN of `rows` hidden rows: gate and up into them, down out of them.
     pub fn glu(&mut self, x: Id, width: u64, rows: u64) -> Check<Id> {
+        self.glu_rows(x, width, rows, "", "feed_forward_length")
+    }
+
+    fn glu_rows(&mut self, x: Id, width: u64, rows: u64, suffix: &str, key: &str) -> Check<Id> {
         let (e, out) = (self.whole(width)?, self.whole(width)?);
         let ff = self.d.axis(rows, Relation::Free)?;
-        self.count("feed_forward_length", ff, 1);
+        self.count(key, ff, 1);
         let mut parts = Vec::new();
-        for name in ["ffn_gate.weight", "ffn_up.weight"] {
-            let w = self.w(name)?;
+        for name in ["ffn_gate", "ffn_up"] {
+            let w = self.w(&format!("{name}{suffix}.weight"))?;
             parts.extend([part(w, 0, 0, vec![e]), part(w, 1, 0, vec![ff])]);
         }
-        let w = self.w("ffn_down.weight")?;
+        let w = self.w(&format!("ffn_down{suffix}.weight"))?;
         parts.extend([part(w, 0, 0, vec![ff]), part(w, 1, 0, vec![out])]);
         self.project(Role::Ffn, x, out, vec![ff], parts)
     }
@@ -353,6 +357,10 @@ impl<'d, 'a> Layer<'d, 'a> {
 
     /// The same hidden rows of every expert. Routing stays whole.
     pub fn expert_rows(&mut self, x: Id, width: u64, rows: u64, experts: u64) -> Check<Id> {
+        self.routed(x, width, rows, experts, false)
+    }
+
+    fn routed(&mut self, x: Id, width: u64, rows: u64, experts: u64, gated: bool) -> Check<Id> {
         let (latent, count) = (self.whole(width)?, self.whole(experts)?);
         let key = format!("{}.expert_feed_forward_length", self.arch);
         // Plan equal-width stacks together to keep the search small.
@@ -379,10 +387,14 @@ impl<'d, 'a> Layer<'d, 'a> {
             unit: 1,
         });
         let mut parts = vec![];
-        for (name, input, output) in [
+        let mut stacks = vec![
             ("ffn_up_exps.weight", latent, ff),
             ("ffn_down_exps.weight", ff, latent),
-        ] {
+        ];
+        if gated {
+            stacks.push(("ffn_gate_exps.weight", latent, ff));
+        }
+        for (name, input, output) in stacks {
             let w = self.w(name)?;
             parts.extend([
                 part(w, 0, 0, vec![input]),
@@ -391,6 +403,33 @@ impl<'d, 'a> Layer<'d, 'a> {
             ]);
         }
         self.project(Role::Ffn, x, latent, vec![ff], parts)
+    }
+
+    /// Whole routing and shared gate. The two partial down products add before one sum.
+    pub fn gated_moe(&mut self, x: Id, width: u64, experts: u64) -> Check<Id> {
+        let mut rows = |key: &str, kind: &str| {
+            let name = format!("{}.{key}", self.arch);
+            if let Some(n) = self.d.file.get_u64(&name) {
+                return Ok::<_, String>(n);
+            }
+            let w = self.w(&format!("ffn_down_{kind}.weight"))?;
+            let n = *self.d.graph.params[w as usize]
+                .shape
+                .first()
+                .ok_or("empty down stack")?;
+            self.d.graph.facts.push((self.file, name, n));
+            Ok(n)
+        };
+        let routed = rows("expert_feed_forward_length", "exps")?;
+        let key = "expert_shared_feed_forward_length";
+        let shared = rows(key, "shexp")?;
+        let gates = ["ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"];
+        let h = self.rows(&[x], &gates, width, Role::Ffn)?;
+        let a = self.routed(h, width, routed, experts, true)?;
+        let b = self.glu_rows(h, width, shared, "_shexp", key)?;
+        let out = self.add(a, b)?;
+        self.d.graph.nodes.last_mut().unwrap().ports.linear = Linear::Joint;
+        Ok(out)
     }
 
     /// Gated DeltaNet: value head `h` reads key head `h % keys`; queries, keys and values are

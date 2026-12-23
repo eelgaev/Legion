@@ -70,6 +70,13 @@ const SUM_DEFERRED: i32 = 2;
 /// The sum is a node of its own ([`MOE_FFN_SUM`]): the op leaves its start unwritten.
 const SUM_SPLIT: i32 = 4;
 
+/// A direct stack with no deferred consumer or separate scale pool.
+pub(crate) fn sum_layout(t: &ffi::ggml_tensor) -> Option<(bool, bool)> {
+    let flags = t.op_params[P_SHEXP];
+    (t.op_params[P_TABLE] == 0 && flags & !(SHEXP_ADDED | SUM_SPLIT) == 0)
+        .then_some((flags & SHEXP_ADDED != 0, flags & SUM_SPLIT != 0))
+}
+
 /// The per-token sum of a [`MOE_FFN`] node as a node of its own (#37), for steps of
 /// [`SPLIT_SUM_TOKENS`] or more: sources the op's node, then what the sum reads besides
 /// ([`sum_srcs`]'s ids, table, shared expert and its gate logits). The same sum kernel on the

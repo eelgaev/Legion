@@ -93,11 +93,31 @@ fn keys_keep_the_prompts_apart() {
     }
 }
 
+fn write_vector(vector: &std::path::Path, layers: usize) {
+    use crate::gguf::{GgufWriter, Value};
+    use crate::model::core::cvec;
+    let mut w = GgufWriter::new();
+    w.set("general.architecture", &Value::String(cvec::ARCH.into()))
+        .unwrap();
+    for il in 0..layers {
+        let v: Vec<_> = (0..64)
+            .flat_map(|i| (((i * 23 + il) % 17) as f32 / 8. - 1.).to_le_bytes())
+            .collect();
+        w.add_tensor(
+            &format!("direction.{il}"),
+            crate::ggml::types::F32,
+            &[64],
+            &v,
+        )
+        .unwrap();
+    }
+    w.write(vector).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn local_ranks_resume_only_their_own_setting() {
     use crate::engine::{Engine, lm::LmEngine};
-    use crate::gguf::{GgufWriter, Value};
-    use crate::model::{core::cvec, muse, qwen35};
+    use crate::model::{muse, qwen35};
     use crate::spec::dflash::tiny::{TINY_V2, TinyDraft, write_gguf};
     use crate::spec::{SpecConfig, SpecKind};
     use engine::{ask, config};
@@ -118,22 +138,7 @@ async fn local_ranks_resume_only_their_own_setting() {
             muse::tiny::write_heads(&model, 11, 8, 2).unwrap();
             muse::tiny::N_LAYER
         };
-        let mut w = GgufWriter::new();
-        w.set("general.architecture", &Value::String(cvec::ARCH.into()))
-            .unwrap();
-        for il in 0..layers {
-            let v: Vec<_> = (0..64)
-                .flat_map(|i| (((i * 23 + il) % 17) as f32 / 8. - 1.).to_le_bytes())
-                .collect();
-            w.add_tensor(
-                &format!("direction.{il}"),
-                crate::ggml::types::F32,
-                &[64],
-                &v,
-            )
-            .unwrap();
-        }
-        w.write(&vector).unwrap();
+        write_vector(&vector, layers);
         let mut cfg = config(&model, Some(vector.clone()));
         cfg.threads = 1;
         cfg.max_batch_tokens = 40;
@@ -252,5 +257,20 @@ async fn planned_mixed_factors_and_prefixes() {
     };
     let hand = mixed(LmEngine::load(cfg.clone()).unwrap()).await;
     cfg.tp_plan = Some(crate::tp::Mode::Run);
+    assert_eq!(hand, mixed(LmEngine::load(cfg).unwrap()).await);
+
+    use crate::model::qwen4;
+    let vector = dir.path().join("q4-vector.gguf");
+    write_vector(&vector, qwen4::tiny::N_LAYER);
+    qwen4::tiny::write_tp(&model, None, 11).unwrap();
+    let mut cfg = config(&model, Some(vector));
+    cfg.threads = 1;
+    cfg.max_seqs = 4;
+    cfg.tp = 2;
+    let hand = mixed(LmEngine::load(cfg.clone()).unwrap()).await;
+    cfg.tp_plan = Some(crate::tp::Mode::Run);
+    assert_eq!(hand, mixed(LmEngine::load(cfg.clone()).unwrap()).await);
+    cfg.tp = 1;
+    cfg.tp_plan = None;
     assert_eq!(hand, mixed(LmEngine::load(cfg).unwrap()).await);
 }

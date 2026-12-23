@@ -112,6 +112,7 @@ const PRODUCTS: &[&str] = &[
 /// Indexed products, each returning a row per selected expert.
 const INDEXED: &[&str] = &[
     "mmq_ids",
+    "mmid_group",
     "mmq_few",
     "expert_mv",
     "nvfp4_once",
@@ -139,7 +140,7 @@ fn more(name: &str, t: &ffi::ggml_tensor) -> Check<Option<&'static str>> {
         "nvfp4_a4_mm_id" if p[2] == 0 => None,
         "nvfp4_a4_mm" if p[crate::model::nvfp4_a4::P_BY_EXCHANGE] != 0 => Some("defers"),
         "nvfp4_a4_mm" => (p[2] != 0).then_some("adds the residual to"),
-        "mmq_ids" | "nvfp4_once" | "fp8_block_mmid" => None,
+        "mmid_group" | "mmq_ids" | "nvfp4_once" | "fp8_block_mmid" => None,
         "expert_mv" if p[1..].iter().all(|&v| v == 0) => None,
         "mmq_few" | "mmq_few_dense" => (p[0] != 0).then_some("puts an activation on"),
         "dense_mv" | "dense_mv_w8" => (p[6] != 0).then_some("puts an activation on"),
@@ -166,6 +167,7 @@ struct Choices {
 #[derive(Clone, Copy)]
 enum Partial {
     Product(usize),
+    Joint(usize, usize),
     Slice(Choices),
     Packed(usize, usize, usize),
 }
@@ -173,7 +175,10 @@ enum Partial {
 impl Partial {
     fn first(self) -> usize {
         match self {
-            Self::Product(i) | Self::Slice(Choices { product: i, .. }) | Self::Packed(i, ..) => i,
+            Self::Product(i)
+            | Self::Joint(i, _)
+            | Self::Slice(Choices { product: i, .. })
+            | Self::Packed(i, ..) => i,
         }
     }
 }
@@ -209,6 +214,40 @@ fn token_gather(
         ));
     }
     Ok(())
+}
+
+// Both down projections are partial. Gate logits and route weights must be whole.
+fn joint(
+    t: &ffi::ggml_tensor,
+    src: &[&ffi::ggml_tensor],
+    ext: Option<&str>,
+    parts: &HashMap<usize, Partial>,
+) -> bool {
+    let [e, n, 1, 1] = t.ne else { return false };
+    let [width, k, tokens, _] = src[0].ne;
+    let reduced = src[0].ne == t.ne;
+    let choices = width == e && tokens == n;
+    let shared = match ext {
+        None if t.op == ffi::ggml_op_GGML_OP_ADD && reduced => 1,
+        Some("shexp_gate") if reduced && src.len() == 3 => 1,
+        Some("moe_tail") if choices && src.len() == 5 => 3,
+        Some("moe_sum_gate") => {
+            let p = external_params(t);
+            let used = i64::from(p[2]);
+            if p[1] != 1 || p[4..].iter().any(|&v| v != 0) {
+                return false;
+            }
+            match (p[0], p[3], src.len()) {
+                (0, 0, 3) if (choices && used == k) || (reduced && used == 1) => 1,
+                (1, 0 | 1, 4) if choices && used == k && src[1].ne == [1, k, n, 1] => 2,
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    src[shared].ne == t.ne
+        && parts.contains_key(&(t.src[shared] as usize))
+        && (ext.is_none() || src[shared + 1].ne == [1, n, 1, 1])
 }
 
 fn linear(
@@ -251,7 +290,15 @@ fn linear(
                 }
                 _ => false,
             };
+            let select = t.op == ffi::ggml_op_GGML_OP_GET_ROWS
+                && first
+                && !routed
+                && src.len() == 2
+                && src[1].type_ == crate::ggml::types::I32
+                && x.ne[2..] == [1, 1]
+                && t.ne == [width, src[1].ne[0], 1, 1];
             (view
+                || select
                 || t.op == ffi::ggml_op_GGML_OP_CONT
                 || t.op == ffi::ggml_op_GGML_OP_MUL
                 || (routed && first && combine && t.ne == [width, n, 1, 1]))
@@ -296,6 +343,7 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
     // The tensors that are a rank's part of one of them.
     let mut parts: HashMap<usize, Partial> = HashMap::new();
     let mut unpack: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut fused = HashMap::new();
     let mut fetched = HashMap::new();
     let mut gathers = Vec::new();
     // Whether it reads a planned weight, and whether it sums what is no part of a product.
@@ -319,10 +367,14 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
         );
         let (mut weights, mut open) = (Vec::new(), Vec::new());
         let mut src = Vec::new();
+        let mut weight_slots = Vec::new();
         let mut stack = false;
         for &s in t.src.iter().filter(|s| !s.is_null()) {
             // SAFETY: the graph keeps its sources alive.
             let input = unsafe { &*s };
+            if !src.is_empty() && fused.contains_key(&(s as usize)) {
+                return Err("moe_ffn scratch is not an operand".into());
+            }
             src.push(input);
             if let Some(pieces) = unpack.get_mut(&(s as usize)) {
                 let piece = (t.view_offs, bytes(t));
@@ -348,6 +400,7 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
             if let Some(weight) = cuts.get(key).or_else(|| fetched.get(key).copied()) {
                 // SAFETY: the root is the live source or its backing tensor.
                 stack |= unsafe { (*root).ne[2] > 1 };
+                weight_slots.push(src.len() - 1);
                 weights.push(weight);
             }
             open.extend(parts.get(&(s as usize)).copied());
@@ -360,7 +413,64 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
                 .to_string_lossy()
                 .into_owned(),
         };
+        if planned && ext == Some("moe_ffn") && !weights.is_empty() {
+            let (shared, split) =
+                crate::model::moe_ffn::sum_layout(t).ok_or("unsupported moe_ffn sum layout")?;
+            let id = products.len();
+            let shape = [src[0].ne[0], src[0].ne[1], 1, 1];
+            if weight_slots != [3, 4, 5]
+                || !matches!(&weights[..], [(false, _), (false, _), (true, _)])
+                || src.len() != 6 + 2 * usize::from(shared)
+            {
+                return Err("moe_ffn needs cut up, gate and down stacks".into());
+            }
+            let result = match (shared, &open[..]) {
+                (false, []) => Partial::Product(id),
+                (true, [Partial::Product(j)])
+                    if parts.contains_key(&(t.src[6] as usize))
+                        && src[6].ne == shape
+                        && src[7].ne == [1, shape[1], 1, 1]
+                        && !products[*j].routed =>
+                {
+                    Partial::Joint(id, *j)
+                }
+                _ => return Err("moe_ffn needs a partial shared expert and whole gate".into()),
+            };
+            products.push(Product {
+                name: &weights[2].1,
+                summed: false,
+                routed: true,
+            });
+            // The node includes scratch. A split sum leaves its output area unwritten.
+            fused.insert(at, (result, split, shape));
+            continue;
+        }
+        if let Some(&(result, split, shape)) = fused.get(&(t.src[0] as usize)) {
+            let valid = if split {
+                ext == Some("moe_ffn_sum")
+                    && src.len()
+                        == match result {
+                            Partial::Joint(..) => 4,
+                            _ => 2,
+                        }
+                    && src
+                        .iter()
+                        .skip(1)
+                        .zip(src[0].src[1..2].iter().chain(&src[0].src[6..]))
+                        .all(|(a, b)| std::ptr::eq(*a, *b))
+            } else {
+                t.op == ffi::ggml_op_GGML_OP_VIEW
+                    && t.view_offs == 0
+                    && t.nb[1] == shape[0] as usize * 4
+            };
+            if !valid || t.ne != shape {
+                return Err("invalid use of moe_ffn scratch".into());
+            }
+            parts.insert(at, result);
+            continue;
+        }
         if stack
+            && ext != Some("expert_mv_glu")
             && let Some(e) = ext
             && !INDEXED.contains(&e)
         {
@@ -393,6 +503,10 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
             };
             match p {
                 Partial::Product(i) => join(i)?,
+                Partial::Joint(i, j) => {
+                    join(i)?;
+                    join(j)?;
+                }
                 Partial::Packed(i, j, split) => {
                     join(i)?;
                     join(j)?;
@@ -438,6 +552,15 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
         } else if let Some(p) = open.first() {
             let Product { name, routed, .. } = products[p.first()];
             let first = parts.contains_key(&(t.src[0] as usize));
+            if let [Partial::Product(i), Partial::Product(j)] = open[..]
+                && first
+                && routed
+                && !products[j].routed
+                && joint(t, &src, ext, &parts)
+            {
+                parts.insert(at, Partial::Joint(i, j));
+                continue;
+            }
             let out = linear(t, &src, ext, view, &open, routed, first).ok_or_else(|| {
                 format!("{} reads a rank's part of the product with {name}", what())
             })?;

@@ -202,3 +202,37 @@ fn nemochonk_matches_the_pair_including_the_head() {
         }
     }
 }
+
+#[test]
+fn qwen4_pair_keeps_the_host_table_and_cuts_both_experts() {
+    use crate::model::qwen4;
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("target.gguf"), dir.path().join("head.gguf"));
+    qwen4::tiny::write_tp(&m, Some(&h), 11).unwrap();
+    let files = [m, h].map(|path| GgufFile::open(path).unwrap());
+    let all = [&files[0], &files[1]];
+    let p = plan_for(&all, &[SPEED; 2], true).unwrap();
+    let said = report(&all, &p);
+    assert!(said.contains("sums: 8 a step, 2 a drafted token"), "{said}");
+    let writes = p
+        .global
+        .nodes
+        .iter()
+        .filter(|n| n.site.op == crate::tp::Role::Steer as u16);
+    assert_eq!(writes.map(|n| n.site.space).collect::<Vec<_>>(), [0; 8]);
+    for rank in 0..2 {
+        for (i, g) in all.iter().enumerate() {
+            let hand = shard::view(g, rank, 2).unwrap();
+            let mine = view(g, i as u32, &p, rank).unwrap();
+            same(&mine, &hand);
+            for (key, _) in hand.metadata() {
+                if key.starts_with("qwen4exp.") {
+                    assert_eq!(mine.get_u64(&key), hand.get_u64(&key), "{key}");
+                }
+            }
+            if i == 0 {
+                assert!(crate::model::core::Model::ngram_table_info(&mine).is_some());
+            }
+        }
+    }
+}

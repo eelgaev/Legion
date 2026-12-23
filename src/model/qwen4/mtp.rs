@@ -52,7 +52,7 @@ impl Qwen4Params {
         if arch != "qwen4exp"
             || n_embd != hp.n_embd as u64
             || nextn == 0
-            || blocks - nextn != il as u64
+            || blocks.checked_sub(nextn) != Some(il as u64)
         {
             return Err(ModelError::Metadata(format!(
                 "{arch}: not an MTP head for this model ({} + {nextn} blocks of {n_embd}, want {il} of {})",

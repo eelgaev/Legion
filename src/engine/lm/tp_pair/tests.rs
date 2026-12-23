@@ -519,3 +519,71 @@ async fn nemochonk_ranks_give_one_ranks_text() {
         assert_eq!(got.0[0], got.0[1]);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qwen4_pair_drafts_and_resumes() {
+    use crate::model::qwen4::tiny;
+    use crate::residency::ExpertMode;
+    use crate::spec::{SpecConfig, SpecKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("target.gguf"), dir.path().join("head.gguf"));
+    tiny::write_tp(&m, Some(&h), 11).unwrap();
+    let mut cfg = LmConfig {
+        model_name: Some("tiny".into()),
+        ctx_size: 512,
+        threads: 1,
+        max_seqs: 2,
+        max_batch_tokens: 40,
+        prefill_chunk: 16,
+        use_ref: true,
+        tp: 3,
+        ..LmConfig::new(&m, DeviceChoice::Cpu)
+    };
+    let err = LmEngine::load(cfg.clone()).err().unwrap().to_string();
+    assert!(err.contains("--tp 2"), "{err}");
+    let mut narrow = cfg.clone();
+    narrow.tp = 2;
+    narrow.model_path = dir.path().join("narrow.gguf");
+    tiny::write(&narrow.model_path, None, 11).unwrap();
+    let err = LmEngine::tp_plan_report(&narrow).unwrap_err().to_string();
+    assert!(err.contains("equal halves"), "{err}");
+    for mtp in [false, true] {
+        cfg.tp = 1;
+        if mtp {
+            cfg.spec = SpecConfig {
+                kind: SpecKind::Mtp,
+                draft: Some(h.clone()),
+                k: 3,
+                fixed: true,
+                ..Default::default()
+            };
+        }
+        let one = replies(cfg.clone()).await;
+        cfg.tp = 2;
+        assert!(implied(&cfg));
+        let hand = replies(cfg.clone()).await;
+        assert_eq!(one.0, hand.0);
+        assert_eq!(hand.1 > 0, mtp);
+        let mut cached = cfg.clone();
+        cached.residency.mode = ExpertMode::Cache;
+        // Two of eight experts per layer, including the head.
+        cached.residency.cache_bytes = Some(5 * 2 * 6528);
+        let resume = |c| {
+            use crate::engine::Engine;
+            let engine = LmEngine::load(c).unwrap();
+            assert!(engine.stats().expert_cache_slots > 0);
+            generate(engine, Round::Resume, false)
+        };
+        let warm = resume(cached.clone()).await;
+        assert_eq!(warm.0[0], hand.0[0]);
+        assert_eq!(warm.0[0], warm.0[1]);
+        cached.tp_plan = Some(crate::tp::Mode::Check);
+        let report = LmEngine::tp_plan_report(&cached).unwrap();
+        assert_eq!(report.contains("2 a drafted token"), mtp);
+        cached.tp_plan = Some(crate::tp::Mode::Run);
+        assert_eq!(warm, resume(cached).await);
+        let mut planned = cfg.clone();
+        planned.tp_plan = Some(crate::tp::Mode::Run);
+        assert_eq!(hand.0, replies(planned).await.0);
+    }
+}

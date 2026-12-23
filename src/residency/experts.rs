@@ -1379,6 +1379,11 @@ impl<'a> TieredLayer<'a> {
         self.layer.tensor(k)
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn staged_weight(&self, k: usize) -> Option<Tensor<'a>> {
+        self.layer.staged.get(k)?.tensor(KINDS[k])
+    }
+
     /// The tiered tensor's scale pool of kind `k` ([`KINDS`] order): the per-expert scale to
     /// read with the remapped ids. `None` for unscaled stacks ([`Self::scaled`]).
     pub fn scale(&self, k: usize) -> Option<Tensor<'a>> {

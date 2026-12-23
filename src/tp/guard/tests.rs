@@ -254,3 +254,47 @@ fn expert_epilogues_and_weighted_rewrites() {
     refused(graph(true, None), "mmq_few puts an activation");
     refused(graph(false, Some(true)), "moe_sum_gate reads");
 }
+
+#[test]
+fn routed_and_gated_products_share_one_sum() {
+    use crate::model::core::node_fuse::MOE_SUM_GATE;
+    let graph = |defer, twice| {
+        build(types::F32, |c, [w, x, _], sum| {
+            let sh = c.mul_mat(c.view_2d(w, [64, 4], w.nb()[1], 0), x);
+            let gate = c.new_tensor(types::F32, &[1, 3]).as_input();
+            let y = c.external_with(
+                &MOE_SUM_GATE,
+                types::F32,
+                [4, 3, 1, 1],
+                &[routed(c, w, x), sh, gate],
+                &[0, 1, 2, 0, defer],
+            );
+            if twice {
+                c.add(sum(y), sum(sh))
+            } else {
+                sum(y)
+            }
+        })
+    };
+    graph(0, false).unwrap();
+    refused(graph(1, false), "moe_sum_gate reads");
+    refused(graph(0, true), "summed twice");
+}
+
+#[test]
+fn partial_rows_can_be_selected_before_the_sum() {
+    let graph = |early| {
+        build(types::F32, |c, [w, x, r], sum| {
+            let ids = c.new_tensor(types::I32, &[2]).as_input();
+            let select = |y| c.get_rows(y, ids);
+            let (a, b) = (select(c.mul_mat(w, x)), select(r));
+            if early {
+                sum(c.add(a, b))
+            } else {
+                c.add(sum(a), b)
+            }
+        })
+    };
+    graph(false).unwrap();
+    refused(graph(true), "ADD reads");
+}

@@ -6466,6 +6466,16 @@ impl Model {
                 on
             };
             let tiered = [t.weight(0), t.weight(1), t.weight(2)];
+            if self.tp_guard.is_some() {
+                for (k, kind) in crate::residency::experts::KINDS.iter().enumerate() {
+                    let name = format!("blk.{il}.{kind}.weight");
+                    self.note_weight_copy(ctx, &name, tiered[k]);
+                    #[cfg(feature = "cuda")]
+                    if let Some(w) = t.staged_weight(k) {
+                        self.note_weight_copy(ctx, &name, w);
+                    }
+                }
+            }
             // A big step reads uncached experts from staged VRAM copies.
             if ok(tiered) {
                 let shexp = if hc_fuse {

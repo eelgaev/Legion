@@ -626,3 +626,88 @@ fn graph_key_tracks_slot_factors() {
     assert_ne!(key(1., 0.), key(-1., 0.));
     assert_eq!(plain, key(0., 0.));
 }
+
+#[test]
+fn qwen4_steered_logits_and_drafts() {
+    use crate::model::core::pair::sum::PairSum;
+    use crate::model::qwen4::tiny;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    tiny::write_tp(&m, Some(&h), 11).unwrap();
+    let files = [m, h].map(|path| GgufFile::open(path).unwrap());
+    let p = crate::tp::serve::plan_for(&[&files[0], &files[1]], &[1000; 2], true).unwrap();
+    let mut direction = vec![0.; 64];
+    direction[0] = 1.;
+    let dirs: Vec<_> = (0..tiny::N_LAYER)
+        .map(|i| (i, 1, direction.clone()))
+        .collect();
+    let mut o = options(file(&dir, &dirs, &[]));
+    o.mode = Some(Mode::Project);
+    let hp = Hparams::from_gguf(&files[0]).unwrap();
+    let v = ControlVector::open(&o, &hp, "qwen4exp").unwrap();
+    let buft = cpu().buffer_type();
+    let run = |planned| {
+        let sum = Arc::new(PairSum::new([buft; 2], buft, 4096).unwrap());
+        let rank = |r| {
+            let share = |i: usize| {
+                if planned {
+                    crate::tp::view(&files[i], i as u32, &p, r).unwrap()
+                } else {
+                    crate::tp_net::shard::view(&files[i], r, 2).unwrap()
+                }
+            };
+            let mut m = Model::load(&share(0), |_| buft).unwrap();
+            m.load_mtp(&share(1), |_| buft).unwrap();
+            m.set_tp_pair(Some((sum.clone(), r)));
+            if planned {
+                m.set_tp_plan(&p, r);
+            }
+            m.set_control_vector(Some(&v)).unwrap();
+            let mut b = cpu();
+            b.set_threads(1);
+            b.set_use_ref(true);
+            let mut s = m.new_state(buft, 64).unwrap();
+            s.set_steer(1.);
+            let writes = m
+                .prompt_writes(&mut b, &mut None, &mut s, &[3, 4, 5], 2)
+                .unwrap();
+            assert_eq!(writes.len(), 3 * tiny::N_LAYER);
+            for w in writes.iter().filter(|w| !w.name.starts_with("resid")) {
+                assert!(
+                    w.data.as_chunks::<64>().0.iter().all(|x| x[0] == 0.),
+                    "{}",
+                    w.name
+                );
+            }
+            let mut e = Executor::new(m, b, 12, 3, 0).unwrap();
+            let blocks: Vec<Vec<_>> = (0..3).map(|i| (4 * i..4 * i + 4).collect()).collect();
+            let logits = batch_logits(&mut e, &[1., 0., -0.5], &blocks);
+            assert_ne!(logits[0], logits[1]);
+            e.enable_mtp().unwrap();
+            e.capture_hidden(vec![tiny::N_LAYER - 1]);
+            e.clear_slot(0);
+            let one = &blocks[..1];
+            let start = e.step(&[group(&[3, 4], 0, one)]).unwrap();
+            let mut input = group(&[4, 5], 0, one);
+            input.seqs[0].logits = Logits::Last;
+            let draft = e.mtp_step(&[input], &start.hidden[0]).unwrap();
+            let bits: Vec<_> = logits
+                .into_iter()
+                .flatten()
+                .chain(draft.pmax)
+                .chain(draft.hidden)
+                .map(f32::to_bits)
+                .collect();
+            (bits, draft.argmax)
+        };
+        std::thread::scope(|s| {
+            let other = s.spawn(|| rank(1));
+            let a = rank(0);
+            assert_eq!(a, other.join().unwrap());
+            a
+        })
+    };
+    assert_eq!(run(false), run(true));
+}

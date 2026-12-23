@@ -126,7 +126,8 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
 }
 
 /// Architectures that use local ranks automatically.
-const RANK_ARCHS: [&str; 3] = [
+const RANK_ARCHS: [&str; 4] = [
+    "qwen4exp",
     "qwen35",
     crate::model::muse::ARCH,
     crate::model::nemochonk::ARCH,
@@ -142,23 +143,31 @@ pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2 && cfg.tp_pair.is_none() && cfg.tp_net.is_none() && is_arch(cfg, &RANK_ARCHS)
 }
 
-/// Why `cfg`'s `--tp` cannot run NemoChonk, whose graph sums over a pair of GPUs (`None`: it
-/// can, or the model is another).
-pub(super) fn nemochonk_refused(cfg: &LmConfig) -> Option<String> {
-    (cfg.tp > 2 && is_arch(cfg, &[crate::model::nemochonk::ARCH])).then(|| {
-        format!(
-            "--tp {}: NemoChonk runs tensor parallel over two GPUs only (--tp 2)",
-            cfg.tp
-        )
-    })
+pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
+    if cfg.tp <= 2 || !cfg.model_path.is_file() {
+        return None;
+    }
+    let g = crate::gguf::GgufFile::open(&cfg.model_path).ok()?;
+    let name = match g.architecture()?.as_str() {
+        crate::model::nemochonk::ARCH => "NemoChonk",
+        "qwen4exp" => "qwen4exp",
+        _ => return None,
+    };
+    Some(format!(
+        "--tp {}: {name} runs tensor parallel over two GPUs only (--tp 2)",
+        cfg.tp
+    ))
 }
 
 /// Whether `cfg`'s model is a GGUF file of one of `archs`.
 pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
     cfg.model_path.is_file()
         && crate::gguf::GgufFile::open(&cfg.model_path).is_ok_and(|g| {
-            g.architecture()
-                .is_some_and(|a| archs.contains(&a.as_str()))
+            g.architecture().is_some_and(|a| {
+                archs.contains(&a.as_str())
+                    && (a != "qwen4exp"
+                        || crate::model_file::detect(g.path()) == crate::model_file::Format::Gguf)
+            })
         })
 }
 

@@ -1182,7 +1182,7 @@ impl ModelArgs {
     /// Whether graphs run as stage graphs (`--stage-graphs`, on by default since #849): not
     /// turned off with `--no-stage-graphs`, and on one GPU per model part. Tensor parallelism's
     /// meta backend runs ggml's graphs itself (they would run without CUDA graphs at all), and
-    /// the spinning exchanges must not wait behind a capture. The two ranks of a NemoChonk model
+    /// the spinning exchanges must not wait behind a capture. The two ranks of NemoChonk or qwen4exp
     /// ([`Self::pair_graphs`]) have them: each GPU runs an executor of its own, and a sum of
     /// theirs only waits for work the other GPU has queued already.
     pub(super) fn stage_graphs(&self) -> bool {
@@ -1192,8 +1192,7 @@ impl ModelArgs {
             && !self.pair_tp
     }
 
-    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439). The
-    /// other architectures' ranks keep ggml's own CUDA graphs, as before.
+    /// Whether both ranks use stage graphs for their exchanges.
     fn pair_graphs(&self) -> bool {
         self.tp == 2
             && self
@@ -1202,7 +1201,10 @@ impl ModelArgs {
                 .filter(|p| p.is_file())
                 .and_then(|p| legion::gguf::GgufFile::open(p).ok())
                 .is_some_and(|g| {
-                    g.architecture().as_deref() == Some(legion::model::nemochonk::ARCH)
+                    matches!(
+                        g.architecture().as_deref(),
+                        Some(legion::model::nemochonk::ARCH | "qwen4exp")
+                    )
                 })
     }
 
@@ -2609,6 +2611,11 @@ pub async fn run(
                     .map_err(|err| anyhow::anyhow!("--moe-route-record: {err}"))?;
             }
             if replicas > 1 {
+                anyhow::ensure!(
+                    !legion::gguf::GgufFile::open(&model_path)
+                        .is_ok_and(|g| g.architecture().as_deref() == Some("qwen4exp")),
+                    "--tp-replicas is unsupported for qwen4exp, use one --tp 2 pair"
+                );
                 anyhow::ensure!(
                     matches!(e.model.device, DeviceArg::Cuda),
                     "--tp-replicas needs --device cuda"

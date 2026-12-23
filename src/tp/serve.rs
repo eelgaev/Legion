@@ -207,6 +207,15 @@ pub(crate) fn report_for(files: &[&GgufFile], p: &Plan, types: KvTypes) -> Check
     let exact = row(p.ranks.iter().map(|r| mine(r).to_string()).collect());
     let _ = writeln!(out, "weight bytes: {exact} of {whole}");
     let _ = writeln!(out, "weights: {bytes} GiB of {}", gib(whole));
+    if files[0].architecture().as_deref() == Some("qwen4exp")
+        && let Some(t) = files[0].tensor(crate::model::qwen4::NGRAM_TABLE)
+    {
+        let _ = writeln!(
+            out,
+            "including {} bytes of host lookup table per rank",
+            t.size
+        );
+    }
     let head = |j: &&super::Join| p.global.nodes[j.producer as usize].site.space > 0;
     let drafts = p.joins.iter().filter(head).count();
     let _ = write!(out, "sums: {} a step", p.joins.len() - drafts);

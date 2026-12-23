@@ -16,10 +16,10 @@ attention heads and FFN rows, and they add their results after the attention and
 |---|---|---|---|
 | Gemma 4 31B | yes | yes | MTP |
 | Qwen3.8-27B and other dense Qwen3.5+ GGUFs | yes, 2 GPUs | yes | MTP |
-| Qwen3.8-Flash-Next | no | yes | - |
+| Qwen3.8-Flash-Next | GGUF, 2 GPUs | yes | MTP |
 | GLM-5.3-Flash | no | yes | - |
 | DeepSeek-V4.1-Flash | no | yes | - |
-| Qwen4-35B-A3B | in progress, [#585](https://github.com/eelgaev/Legion/pull/585) | not tested | - |
+| Qwen4-35B-A3B | GGUF, 2 GPUs | not tested | MTP |
 | NemoChonk-Nano-95B-A7B | yes, 2 GPUs | no | MTP, DFlash |
 | Muse Glimmer 1.5 30B | yes, 2 GPUs | no | DFlash 2 |
 | Small Gemma 4 (E2B, E4B) and the 26B MoE | no | no | - |
@@ -40,8 +40,12 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
 - **Not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
   Muse Glimmer does take its DFlash 2 drafter.
   NemoChonk takes `dflash`, which then runs on the first GPU.
-- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+, Muse Glimmer and
-  NemoChonk always do. Gemma 4 offers both modes.
+- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+, Muse Glimmer,
+  NemoChonk and qwen4exp always do. Gemma 4 offers both modes.
+- Qwen4-35B-A3B and Qwen3.8-Flash-Next use one pair without replicas. Each rank keeps the
+  n-gram table on the host and can cache its own expert rows. The sums can change rounding.
+  Use `--tp-plan check` to preview the same cuts or `--tp-plan run` to serve from the plan.
+  Control vectors steer each complete attention and FFN output before stream injection.
 - **`--tp 2 --tp-plan check`** previews NemoChonk's weight cuts. It counts logical sums.
   **`--tp 2 --tp-plan run`** serves from the plan with the same equal cuts as plain
   `--tp 2`. Both pack the mixer and routed expert sums together and gather disjoint

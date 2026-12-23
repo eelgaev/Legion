@@ -96,6 +96,7 @@ use crate::model::core::{
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
+use crate::tp::{Check, Describe, Id, Layer, Role};
 
 /// Threads gathering a step's per-layer embedding rows.
 const PLE_GATHER_THREADS: usize = 8;
@@ -1873,6 +1874,8 @@ impl Model {
         let last = layers.end == hp.n_layer;
         // A draft model's taps: the block inputs this stage computes, then the final mixer's.
         let final_tap = last && taps.iter().any(|&t| tap_block(t, hp.n_layer).is_none());
+        // Keep the writes aligned with the per-token control factors.
+        let all_rows = capture || final_tap || pass.needs_write();
         let mut tapped: Vec<(usize, Tensor<'a>)> = Vec::with_capacity(taps.len());
         let as_tap = |t: Tensor<'a>| {
             let t = if t.ty() == types::F32 {
@@ -2033,8 +2036,7 @@ impl Model {
                 pass.graph.borrow_mut().expand(j);
             }
             if il + 1 == hp.n_layer
-                && !capture
-                && !final_tap
+                && !all_rows
                 && let Some(rows) = pass.out_rows
             {
                 // Everything below is per token: keep only the rows that produce logits.
@@ -2047,6 +2049,11 @@ impl Model {
             }
             // A rank's share of the heads gives a partial output (`--tp-rank`, #733).
             let attn = self.tp_sum_split(ctx, attn, sp.filter(|_| split));
+            let attn = if pass.needs_write() {
+                pass.sublayer_out(self, il, "attn", attn)
+            } else {
+                attn
+            };
             pending = Some((attn, inject));
             let pre = format!("blk.{il}.hc_ffn");
             let (r, h, inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
@@ -2073,10 +2080,20 @@ impl Model {
                 }
                 _ => ra_prev = ra,
             }
+            let ffn = if pass.needs_write() {
+                pass.sublayer_out(self, il, "ffn", ffn)
+            } else {
+                ffn
+            };
             tap.tap("ffn_out", il, ffn);
             pending = Some((ffn, inject));
-            if tap.on {
+            if tap.on || tap.last.is_some() {
                 res = flush(res, &mut pending);
+            }
+            if tap.last.is_some() {
+                let streams = ctx.cont(ctx.transpose(res));
+                let mean = ctx.scale(ctx.sum_rows(streams), 1.0 / hc.n as f32);
+                tap.sublayer("resid", il, ctx.reshape_2d(mean, e, n));
             }
             tap.tap("l_last", il, res);
         }
@@ -2107,9 +2124,7 @@ impl Model {
         if n_out == 0 {
             return Ok((res, all, tapped));
         }
-        if (capture || final_tap)
-            && let Some(rows) = pass.out_rows
-        {
+        if all_rows && let Some(rows) = pass.out_rows {
             let flat = ctx.get_rows(ctx.reshape_2d(res, e * hc.n, n), rows);
             res = ctx.reshape_3d(flat, e, hc.n, n_out);
         }
@@ -3348,7 +3363,120 @@ impl Qwen4Params {
     }
 }
 
+impl Qwen4Params {
+    fn describe_block(&self, hp: &Hparams, l: &mut Layer<'_, '_>, mut x: Id) -> Check<Id> {
+        let il = l.slot as usize;
+        let e = hp.n_embd as u64;
+        let streams = e * self.hc.n as u64;
+        if let Some(ple) = self.ple.as_ref().filter(|p| p.layer == il) {
+            // The host table is replicated. Only the selected rows enter the mixer.
+            let prefix = std::mem::take(&mut l.prefix);
+            let width = ple.head_dim as u64 * ple.n_heads() as u64;
+            let table = l.rows(&[], &[NGRAM_TABLE], width, Role::Head)?;
+            l.prefix = prefix;
+            let ple = [
+                "ple_conv1d.weight",
+                "ple_key.weight",
+                "ple_value.weight",
+                "ple_norm_conv.weight",
+                "ple_norm_key.weight",
+                "ple_norm_query.weight",
+            ];
+            x = l.rows(&[x, table], &ple, streams, Role::Add)?;
+        }
+        let mut attn = vec![
+            "hc_attn_norm.weight",
+            "hc_attn_down.weight",
+            "hc_attn_up.weight",
+            "hc_attn_inject.weight",
+        ];
+        if self.qsa.as_ref().is_some_and(|q| q.layer(il)) {
+            attn.extend([
+                "indexer.k_proj.weight",
+                "indexer.q_proj.weight",
+                "indexer.k_norm.weight",
+                "indexer.q_norm.weight",
+            ]);
+        }
+        let h = l.rows(&[x], &attn, e, Role::Norm)?;
+        let mixed = crate::model::qwen35::describe_mixer(hp, l, h)?;
+        let mixed = l.steer(mixed)?;
+        x = l.rows(&[x, mixed], &[], streams, Role::Add)?;
+        let ffn = [
+            "hc_ffn_norm.weight",
+            "hc_ffn_down.weight",
+            "hc_ffn_up.weight",
+            "hc_ffn_inject.weight",
+        ];
+        let h = l.rows(&[x], &ffn, e, Role::Norm)?;
+        let out = l.gated_moe(h, e, hp.n_expert as u64)?;
+        let out = l.steer(out)?;
+        l.rows(&[x, out], &[], streams, Role::Add)
+    }
+}
+
 impl Arch for Qwen4Params {
+    fn describe(&self, hp: &Hparams, d: &mut Describe<'_>) -> Check<()> {
+        if hp.n_head_kv == 0 || hp.ssm_dt_rank == 0 || hp.full_attention_interval == 0 {
+            return Err("invalid qwen4exp mixer counts".into());
+        }
+        let mut x = Layer::new(d, 0, 0, self.name()).input((hp.n_embd * self.hc.n) as u64)?;
+        for il in 0..hp.n_layer {
+            x = self.describe_block(hp, &mut Layer::new(d, 0, il as u32, self.name()), x)?;
+        }
+        let mut last = Layer::new(d, 0, hp.n_layer as u32, self.name());
+        last.prefix.clear();
+        let mix = [
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+        ];
+        last.rows(&[x], &mix, hp.n_embd as u64, Role::Head)?;
+        if d.file
+            .tensor(&format!("blk.{}.nextn.eh_proj.weight", hp.n_layer))
+            .is_some()
+        {
+            self.describe_mtp(hp, d, 0)?;
+        }
+        Ok(())
+    }
+
+    fn describe_mtp(&self, hp: &Hparams, d: &mut Describe<'_>, file: u32) -> Check<()> {
+        let arch = self.check_mtp_head(hp, d.file).map_err(|e| e.to_string())?;
+        let head = arch.as_any().downcast_ref::<Self>().unwrap();
+        d.space = 1;
+        let e = hp.n_embd as u64;
+        let streams = e * self.hc.n as u64;
+        let mut l = Layer::new(d, file, hp.n_layer as u32, self.name());
+        let x = l.input(streams)?;
+        let inputs = [
+            "nextn.enorm.weight",
+            "nextn.hnorm.weight",
+            "nextn.eh_proj.weight",
+        ];
+        let x = l.rows(&[x], &inputs, streams, Role::Head)?;
+        let x = head.describe_block(hp, &mut l, x)?;
+        let mix = [
+            "nextn.hc_head_norm.weight",
+            "nextn.hc_head_down.weight",
+            "nextn.hc_head_up.weight",
+        ];
+        l.rows(&[x], &mix, e, Role::Head)?;
+        if file != 0 {
+            // The head repeats the target's counts, including DeltaNet.
+            let mut dims = d.graph.dims.clone();
+            for dim in &mut dims {
+                dim.file = file;
+            }
+            d.graph.dims.extend(dims);
+        }
+        Ok(())
+    }
+
+    fn control_vectors(&self, _hp: &Hparams) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "qwen4exp"
     }

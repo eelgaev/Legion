@@ -273,6 +273,12 @@ pub(super) fn plan(
 ) -> Result<(crate::tp::Plan, String), LoadError> {
     let started = std::time::Instant::now();
     let nemo = gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH);
+    let qwen4 = gguf.architecture().as_deref() == Some("qwen4exp");
+    if qwen4 && ranks != 2 {
+        return Err(LoadError::Device(
+            "qwen4exp needs --tp 2 with --tp-plan".into(),
+        ));
+    }
     if nemo && ranks != 2 {
         return Err(LoadError::Device(
             "NemoChonk needs --tp 2 with --tp-plan".into(),
@@ -284,7 +290,7 @@ pub(super) fn plan(
         .is_some_and(super::tp_pair::by_rank)
     {
         return Err(LoadError::Device(
-            "--tp-plan run needs dense Qwen3.5, Muse Glimmer or NemoChonk".into(),
+            "--tp-plan run needs dense Qwen3.5, Muse Glimmer, NemoChonk or qwen4exp".into(),
         ));
     }
     if super::drafts_with_mtp_head(&cfg.spec)
@@ -297,6 +303,26 @@ pub(super) fn plan(
     let head = planned_head(cfg, gguf)?;
     let files: Vec<&GgufFile> = std::iter::once(gguf).chain(&head).collect();
     let bad = |e: String| LoadError::Device(format!("--tp-plan: {e}"));
+    if qwen4
+        && files
+            .iter()
+            .any(|g| crate::model_file::detect(g.path()) != crate::model_file::Format::Gguf)
+    {
+        return Err(bad(
+            "qwen4exp requires GGUF files for target and head".into()
+        ));
+    }
+    if qwen4 {
+        use crate::tp_net::shard::qwen4::Dims;
+        let dims = Dims::of(gguf).map_err(bad)?;
+        if let Some(head) = &head
+            && Dims::of(head).map_err(bad)? != dims
+        {
+            return Err(bad(
+                "qwen4exp head and target have different mixer counts".into()
+            ));
+        }
+    }
     let speeds = vec![crate::tp::serve::SPEED; ranks];
     #[cfg(test)]
     let speeds = match cfg.tp_pair.as_ref().and_then(|p| p.sum.probe.as_ref()) {
@@ -305,6 +331,19 @@ pub(super) fn plan(
     };
     let plan =
         crate::tp::serve::plan_for(&files, &speeds, cfg.control_vector.is_some()).map_err(bad)?;
+    if qwen4 {
+        if super::drafts_with_mtp_head(&cfg.spec)
+            && !plan.global.nodes.iter().any(|n| n.site.space == 1)
+        {
+            return Err(bad("qwen4exp MTP needs a head, pass --spec-draft".into()));
+        }
+        for (i, d) in plan.global.dims.iter().enumerate() {
+            let full = plan.global.axes[d.axes[0] as usize].size * d.unit;
+            if plan.ranks.iter().any(|r| r.dims[i] * 2 != full) {
+                return Err(bad(format!("qwen4exp requires equal halves of {}", d.key)));
+            }
+        }
+    }
     if nemo && cfg.tp_plan == Some(crate::tp::Mode::Run) {
         if super::drafts_with_mtp_head(&cfg.spec) && head.is_none() {
             return Err(bad(
