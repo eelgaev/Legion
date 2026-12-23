@@ -129,10 +129,23 @@ static ROWS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 /// `tokens` is one of these slices (the same address and length) has its padding known;
 /// any other slice (a copy, a part) has none, so its rows keep their own experts.
 pub fn register<'f>(fed: &'f [Vec<u32>], real: impl IntoIterator<Item = usize>) -> Guard<'f> {
+    register_rows(fed.iter().map(Vec::as_slice).zip(real))
+}
+
+/// [`register`] on another rank of tensor parallelism over machines: the rows rank 0 fed its
+/// sequences, as the step's groups on the wire hold them ([`crate::node::WireSeq::real`],
+/// #1456). The model's groups must borrow these very tokens.
+pub fn register_wire(groups: &[crate::node::WireGroup]) -> Guard<'_> {
+    let seqs = groups.iter().flat_map(|g| &g.seqs);
+    register_rows(seqs.map(|s| (s.tokens.as_slice(), s.real as usize)))
+}
+
+/// [`register`] for `(rows fed, how many are real)` each.
+fn register_rows<'f>(seqs: impl Iterator<Item = (&'f [u32], usize)>) -> Guard<'f> {
     let mut keys = Vec::new();
     if on() {
         let mut rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
-        for (f, r) in fed.iter().zip(real) {
+        for (f, r) in seqs {
             if !f.is_empty() && r >= 1 && r < f.len() {
                 let key = (f.as_ptr() as usize, f.len(), r);
                 rows.push(key);
@@ -150,7 +163,7 @@ pub fn register<'f>(fed: &'f [Vec<u32>], real: impl IntoIterator<Item = usize>) 
 /// fed rows, so they stay where they were registered while it lives.
 pub struct Guard<'f> {
     keys: Vec<(usize, usize, usize)>,
-    _fed: std::marker::PhantomData<&'f [Vec<u32>]>,
+    _fed: std::marker::PhantomData<&'f [u32]>,
 }
 
 impl Drop for Guard<'_> {

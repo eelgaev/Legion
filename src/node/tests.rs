@@ -24,6 +24,7 @@ fn step() -> Request {
                 seqs: vec![
                     WireSeq {
                         tokens: vec![1, 2, 3],
+                        real: 2,
                         n_past: 17,
                         blocks: vec![9, 4],
                         ring: 0,
@@ -32,6 +33,7 @@ fn step() -> Request {
                     },
                     WireSeq {
                         tokens: vec![],
+                        real: 0,
                         n_past: 0,
                         blocks: vec![],
                         ring: 2,

@@ -28,8 +28,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Frames before this version are refused: both ranks must run the same build. 17: rank 1's
-/// [`Reply::Hello`] says whether its MoE routers run on Legion's kernel (#1183).
-const VERSION: u32 = 17;
+/// [`Reply::Hello`] says whether its MoE routers run on Legion's kernel (#1183). 18: a step's
+/// sequences say how many of their rows are padding (#1456).
+const VERSION: u32 = 18;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,9 @@ impl NodeConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireSeq {
     pub tokens: Vec<u32>,
+    /// How many of `tokens` are the sequence's own, the rest a verify step's padding
+    /// ([`crate::model::core::pad_rows`]); 0: all of them (or not known).
+    pub real: u32,
     pub n_past: u32,
     pub blocks: Vec<u32>,
     pub ring: u32,
@@ -476,6 +480,7 @@ fn put_groups(head: &mut Vec<u8>, groups: &[WireGroup]) {
         put_u32(head, g.seqs.len() as u32);
         for s in &g.seqs {
             put_u32s(head, &s.tokens);
+            put_u32(head, s.real);
             put_u32(head, s.n_past);
             put_u32s(head, &s.blocks);
             put_u32(head, s.ring);
@@ -497,6 +502,7 @@ fn get_groups(r: &mut Cursor<'_>) -> Result<Vec<WireGroup>, String> {
         for _ in 0..ns {
             seqs.push(WireSeq {
                 tokens: r.u32s()?,
+                real: r.u32()?,
                 n_past: r.u32()?,
                 blocks: r.u32s()?,
                 ring: r.u32()?,

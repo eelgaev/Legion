@@ -82,6 +82,7 @@ pub fn to_wire_with(groups: &[Group<'_>], mut media: impl FnMut(&Media) -> u32) 
                 .iter()
                 .map(|s| WireSeq {
                     tokens: s.tokens.to_vec(),
+                    real: super::super::pad_rows::real_rows(s.tokens).unwrap_or(0) as u32,
                     n_past: s.n_past as u32,
                     blocks: s.blocks.to_vec(),
                     ring: s.ring as u32,

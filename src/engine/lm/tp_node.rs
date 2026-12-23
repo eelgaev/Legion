@@ -954,7 +954,8 @@ fn handle(
             exec.set_pipeline_micro(micro as usize);
             exec.set_micro_taper(taper as usize);
             exec.set_gather_budget(gather_budget as usize);
-            let mut groups = groups_of(&groups, media)?;
+            let wire = groups;
+            let mut groups = groups_of(&wire, media)?;
             // A greedy step's head split with rank 0 (`--tp-head-split`): this rank's share
             // of the vocabulary, its candidates the answer.
             let split = head != 0;
@@ -990,6 +991,9 @@ fn handle(
             let rows_from = rows_from as usize;
             exec.set_hidden_from(rows_from);
             rows.from = rows_from;
+            // Rank 0's padding rows, so that this rank leaves out their experts' work too and,
+            // with `--tp-moe-ep-balance`, shares the step out as rank 0 does (#1456).
+            let _pad = crate::model::core::pad_rows::register_wire(&wire);
             let out = exec.step(&groups).map_err(|e| e.to_string())?;
             rows.host[0] = out.hidden;
             rows.dev = out.hidden_dev;
