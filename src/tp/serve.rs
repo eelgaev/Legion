@@ -21,6 +21,9 @@ pub enum Mode {
     Check,
     /// Serves from the plan.
     Run,
+    /// For tests: serves from the plan too, but logs a graph the check refuses and runs it.
+    /// Its text may be wrong.
+    Trial,
 }
 
 /// The plan of the model `files[0]`, with its MTP head if that is in a file of its own

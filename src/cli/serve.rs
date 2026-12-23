@@ -610,7 +610,7 @@ pub(super) struct ModelArgs {
     /// Use --tp for local ranks only. Run supports dense Qwen3.5, Muse Glimmer and
     /// Gemma 4 GGUF (2 through 8 ranks where heads fit), NemoChonk and qwen4exp
     /// (2 ranks). Ranks can copy KV heads. Above two ranks only MTP can draft.
-    /// Different cuts can change output.
+    /// Different cuts can change output. Trial is for tests: it runs graphs the check refuses.
     #[arg(long, value_name = "MODE", value_enum)]
     pub tp_plan: Option<legion::tp::Mode>,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its

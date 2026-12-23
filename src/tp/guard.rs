@@ -11,6 +11,7 @@
 //! A kept graph runs again without another walk: its nodes do not change after it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use super::{Check, Cut, Plan};
@@ -396,12 +397,36 @@ fn linear(
     }
 }
 
+/// Refused graphs run all the same (`--tp-plan trial`).
+static TRIAL: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_trial(on: bool) {
+    TRIAL.store(on, Ordering::Relaxed);
+}
+
 /// Whether the graph `g` adds up the ranks' parts as the plan says; true for one that reads no
 /// weight of a plan.
 ///
 /// # Safety
 /// `g` is a live graph, allocated and rewritten, none of whose nodes has run.
 pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usize>) -> Check<()> {
+    // SAFETY: the caller's.
+    verdict(unsafe { walk(g, copies) }, TRIAL.load(Ordering::Relaxed))
+}
+
+fn verdict(found: Check<()>, trial: bool) -> Check<()> {
+    match found {
+        Err(e) if trial => {
+            tracing::error!("--tp-plan trial: this graph runs though the check refuses it: {e}");
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// # Safety
+/// As [`check`].
+unsafe fn walk(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usize>) -> Check<()> {
     let cuts = CUTS.read().unwrap_or_else(PoisonError::into_inner);
     if cuts.is_empty() {
         return Ok(());

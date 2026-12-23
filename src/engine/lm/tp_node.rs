@@ -414,7 +414,7 @@ pub(super) fn plan(
             }
         }
     }
-    if nemo && (cfg.tp_plan == Some(crate::tp::Mode::Run) || cfg.tp_net.is_some()) {
+    if nemo && (cfg.tp_plan != Some(crate::tp::Mode::Check) || cfg.tp_net.is_some()) {
         if super::drafts_with_mtp_head(&cfg.spec) && head.is_none() {
             return Err(bad(
                 "NemoChonk MTP requires a separate head with --spec-draft".into(),

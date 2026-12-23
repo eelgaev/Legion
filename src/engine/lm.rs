@@ -6630,6 +6630,7 @@ impl LmEngine {
             }
         }
         if let (Some(plan), Some(s)) = (&cfg.tp_planned, &tp_start) {
+            crate::tp::guard::set_trial(cfg.tp_plan == Some(crate::tp::Mode::Trial));
             model.set_tp_plan(plan, s.rank());
         }
         // GPUs that cannot read pageable memory: their experts in host memory registered.

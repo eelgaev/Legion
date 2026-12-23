@@ -103,6 +103,14 @@ fn unknown_kernels() {
     refused(with(&FEW, 1), "puts an activation");
 }
 
+#[test]
+fn only_a_trial_runs_what_the_check_refuses() {
+    let bad = || Err("down is never summed".to_string());
+    assert!(verdict(bad(), false).is_err());
+    assert!(verdict(bad(), true).is_ok());
+    assert!(verdict(Ok(()), false).is_ok());
+}
+
 /// Every product is summed once, and nothing else is.
 #[test]
 fn one_sum() {
