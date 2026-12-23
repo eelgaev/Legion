@@ -64,6 +64,11 @@ fn opaque() {
         parts: vec![],
         effects: vec![],
         variants: vec![Variant::full()],
+        ports: Ports {
+            inputs: vec![vec![]; inputs.len()],
+            outputs: vec![vec![]; outputs.len()],
+            ..Ports::default()
+        },
     };
     let check = |nodes: Vec<Node>| {
         let p = Program {
@@ -122,16 +127,9 @@ fn parts_cover_a_dimension() {
             base,
             axes: vec![width, heads],
         };
-        let out = d.value().unwrap();
-        d.push(Node {
-            site: site(0, 1),
-            inputs: vec![x, NONE],
-            outputs: vec![out],
-            parts: bases.map(part).to_vec(),
-            effects: vec![],
-            variants: vec![Variant::full()],
-        })
-        .unwrap();
+        let parts = bases.map(part).to_vec();
+        d.node(site(0, 1), &[x, NONE], vec![], parts, vec![])
+            .unwrap();
         d.finish()
     };
     assert!(joined([0, 4, 8]).is_ok());

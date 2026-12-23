@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::proof::{Dims, Linear, Ports};
 use crate::gguf::GgufFile;
 
 #[cfg(test)]
@@ -164,6 +165,8 @@ pub struct Node {
     pub parts: Vec<Part>,
     pub effects: Vec<Effect>,
     pub variants: Vec<Variant>,
+    /// What its inputs and outputs are made of.
+    pub ports: Ports,
 }
 
 /// A model as its builder describes it.
@@ -182,7 +185,8 @@ pub struct Describe<'a> {
     index: BTreeMap<String, u32>,
     names: BTreeMap<(u32, u32), Id>,
     sites: BTreeSet<Site>,
-    values: Id,
+    /// The dims of every value.
+    values: Vec<Dims>,
 }
 
 impl<'a> Describe<'a> {
@@ -194,7 +198,7 @@ impl<'a> Describe<'a> {
             index: BTreeMap::new(),
             names: BTreeMap::new(),
             sites: BTreeSet::new(),
-            values: 0,
+            values: Vec::new(),
         };
         d.read(file);
         d
@@ -251,11 +255,24 @@ impl<'a> Describe<'a> {
         Ok(id)
     }
 
-    /// A new value, for a node's outputs.
-    pub fn value(&mut self) -> Check<Id> {
-        let id = next(self.values as usize, "values")?;
-        self.values += 1;
+    /// A new value with dims `dims`, for a node's outputs.
+    pub fn value(&mut self, dims: Dims) -> Check<Id> {
+        let id = next(self.values.len(), "values")?;
+        self.values.push(dims);
         Ok(id)
+    }
+
+    /// The dims of value `v` (of [`NONE`]: none).
+    pub fn dims(&self, v: Id) -> Dims {
+        self.values.get(v as usize).cloned().unwrap_or_default()
+    }
+
+    /// A graph input or a constant with dims of `sizes`, whole on every rank.
+    pub fn leaf(&mut self, site: Site, sizes: &[u64]) -> Check<Id> {
+        let dims = (sizes.iter())
+            .map(|&n| Ok(vec![vec![self.axis(n, Relation::Whole)?]]))
+            .collect::<Check<Dims>>()?;
+        self.node(site, &[], dims, vec![], vec![])
     }
 
     /// Adds `node`; returns its place.
@@ -269,7 +286,7 @@ impl<'a> Describe<'a> {
     }
 
     /// An operation that needs all of `args` and `params` and gives all of its one output,
-    /// which is returned: a norm, a router, a lookup, a residual add.
+    /// which is returned and has the dims of the first of `args`: a norm, a residual add.
     pub fn whole(
         &mut self,
         site: Site,
@@ -290,7 +307,27 @@ impl<'a> Describe<'a> {
                 });
             }
         }
-        let out = self.value()?;
+        let dims = args.first().map(|&a| self.dims(a)).unwrap_or_default();
+        self.node(site, args, dims, parts, effects)
+    }
+
+    /// Adds a node that reads all of `args` and makes all of a value with dims `dims`.
+    pub fn node(
+        &mut self,
+        site: Site,
+        args: &[Id],
+        dims: Dims,
+        parts: Vec<Part>,
+        effects: Vec<Effect>,
+    ) -> Check<Id> {
+        let ports = Ports {
+            inputs: args.iter().map(|&a| self.dims(a)).collect(),
+            outputs: vec![dims.clone()],
+            linear: Linear::No,
+            full: true,
+            ..Ports::default()
+        };
+        let out = self.value(dims)?;
         self.push(Node {
             site,
             inputs: args.to_vec(),
@@ -298,6 +335,7 @@ impl<'a> Describe<'a> {
             parts,
             effects,
             variants: vec![Variant::full()],
+            ports,
         })?;
         Ok(out)
     }
@@ -381,6 +419,10 @@ impl Program {
             }
             if let Some(v) = n.outputs.iter().find(|&&v| v == NONE || !made.insert(v)) {
                 return bad(format!("makes value {v}, which is not its own"));
+            }
+            let ports = (n.ports.inputs.len(), n.ports.outputs.len());
+            if ports != (n.inputs.len(), n.outputs.len()) {
+                return bad(format!("dims of {ports:?} inputs and outputs"));
             }
             if n.variants.is_empty() {
                 return bad("no way to run it".into());
