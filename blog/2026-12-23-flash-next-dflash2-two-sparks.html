@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen3.8-Flash-Next NVFP4 on two DGX Sparks: Legion now runs DFlash 2, and vLLM is still ahead in most cells · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-23-flash-next-dflash2-two-sparks.html">
+  <meta name="description" content="Legion runs Inco AI&#x27;s DFlash 2 drafter for Qwen3.8-Flash-Next NVFP4 on one or two DGX Sparks. One user on code goes from 66.5 to 120.3 tok/s, or 142.5 with 8-bit copies; WeCodePixels&#x27; vLLM recipe does 158.7 on the same two machines.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Qwen3.8-Flash-Next NVFP4 on two DGX Sparks: Legion now runs DFlash 2, and vLLM is still ahead in most cells · Legion">
+  <meta property="og:description" content="Legion runs Inco AI&#x27;s DFlash 2 drafter for Qwen3.8-Flash-Next NVFP4 on one or two DGX Sparks. One user on code goes from 66.5 to 120.3 tok/s, or 142.5 with 8-bit copies; WeCodePixels&#x27; vLLM recipe does 158.7 on the same two machines.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-23T11:41Z">2026-12-23 11:41 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="tag/qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a></span></p>
+      <h1>Qwen3.8-Flash-Next NVFP4 on two DGX Sparks: Legion now runs DFlash 2, and vLLM is still ahead in most cells</h1>
+      <p class="lede">Legion now runs <a href="https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2">Inco AI's DFlash 2 drafter</a> for Qwen3.8-Flash-Next NVFP4, on one DGX Spark or two (<a href="https://github.com/eelgaev/Legion/pull/601">#601</a>). On two Sparks, one user writing code gets 120.3 tok/s, compared to 66.5 with our documented MTP command. We also ran <a href="https://github.com/WeCodePixels/qwen38-flash-next-dual-spark">WeCodePixels' vLLM recipe</a>, which uses the same drafter, on the same two Sparks. vLLM reaches 158.7 tok/s there. Our fastest setting is ahead in 2 of the 12 cells we measured, and vLLM in the other 10.</p>
+
+      <p>A drafter is a small model that proposes the next few tokens, and the big model then checks them all in one step. DFlash 2 proposes a whole block in one pass. Qwen3.8-Flash-Next also has a drafter of its own, the MTP head, which proposes one token at a time.</p>
+
+      <h2>One user</h2>
+
+      <figure class="chart kind-ranked">
+        <h3>One user: DFlash 2 passes our MTP command, vLLM stays ahead of both</h3>
+        <p class="note">Decode tok/s, greedy. Prose and code are the vLLM recipe's own test: thinking off, 400 tokens per request, median of 3 rounds. The fixed prompts are our 8 test prompts, half of them with thinking, median request.</p>
+        <p class="note">One server start per Legion row, two for vLLM, so a few percent is noise. The MTP value on the fixed prompts is from 2026-12-11, everything else from 2026-12-23.</p>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>Prose <small>0 to 160</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · Prose · 29.6"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:18.5%"></b></span><span class="val">29.6</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Prose · 57.7"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:36.1%"></b></span><span class="val">57.7</span></li>
+        <li style="--s:var(--c3)" title="Legion, MTP, Legion chooses the depth · Prose · 68.5"><span class="lab">Legion, MTP adaptive</span><span class="trk"><b class="v" style="width:42.8%"></b></span><span class="val">68.5</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Prose · 70.4"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:44%"></b></span><span class="val">70.4</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Prose · 85.7"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:53.6%"></b></span><span class="val">85.7</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Prose · 93.4"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:58.4%"></b></span><span class="val">93.4</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Code <small>0 to 160</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · Code · 29.7"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:18.6%"></b></span><span class="val">29.7</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Code · 66.5"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:41.6%"></b></span><span class="val">66.5</span></li>
+        <li style="--s:var(--c3)" title="Legion, MTP, Legion chooses the depth · Code · 107.8"><span class="lab">Legion, MTP adaptive</span><span class="trk"><b class="v" style="width:67.4%"></b></span><span class="val">107.8</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Code · 120.3"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:75.2%"></b></span><span class="val">120.3</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Code · 142.5"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:89.1%"></b></span><span class="val">142.5</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Code · 158.7"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:99.2%"></b></span><span class="val">158.7</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Fixed prompts <small>0 to 160</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · Fixed prompts · 29.5"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:18.4%"></b></span><span class="val">29.5</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Fixed prompts · 53.5"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:33.4%"></b></span><span class="val">53.5</span></li>
+        <li style="--s:var(--c3)" title="Legion, MTP, Legion chooses the depth · Fixed prompts · 61.5"><span class="lab">Legion, MTP adaptive</span><span class="trk"><b class="v" style="width:38.4%"></b></span><span class="val">61.5</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Fixed prompts · 55.9"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:34.9%"></b></span><span class="val">55.9</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Fixed prompts · 73.7"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:46.1%"></b></span><span class="val">73.7</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Fixed prompts · 77.2"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:48.3%"></b></span><span class="val">77.2</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP cable</p>
+        <details class="cli" id="cli">
+        <summary>Serve commands, one per row</summary>
+        <p class="note">CLI (Legion), DFlash 2:</p>
+        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
+  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
+  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
+  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
+  --spec dflash --spec-draft Qwen3.8-Flash-Next-DFlash2 \
+  --spec-draft-weights q8_0 --spec-draft-lm-head q4 \
+  --spec-gate-cost-model off --tp-draft-split \
+  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <p class="note">CLI (Legion), DFlash 2 + 8-bit:</p>
+        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
+  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
+  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
+  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
+  --spec dflash --spec-draft Qwen3.8-Flash-Next-DFlash2 \
+  --spec-draft-weights q8_0 --spec-draft-lm-head q4 \
+  --spec-gate-cost-model off --tp-draft-split \
+  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --dense-fp8 --dense-fp8-prompt --hc-fp8 --head-fp8 \
+  --fp8-small-batch-gemv --fp8-sliced-k --nvfp4-mm legion \
+  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <p class="note">CLI (Legion), MTP:</p>
+        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
+  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
+  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
+  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
+  --spec mtp --spec-draft-vocab 65536 --spec-k 2 --spec-fixed \
+  --tp-mtp-chain --tp-mtp-local-rows \
+  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <p class="note">CLI (Legion), MTP adaptive:</p>
+        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
+  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
+  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
+  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
+  --spec mtp --spec-draft-vocab 65536 --spec-gate-cost-model off \
+  --tp-mtp-chain --tp-mtp-local-rows \
+  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <p class="note">CLI (Legion), no drafting:</p>
+        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
+  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
+  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
+  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
+  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <p class="note">CLI (vLLM 0.35.0), the recipe:</p>
+        <pre><code>vllm serve Qwen3.8-Flash-Next-NVFP4-FP8dense \
+  --max-model-len 262144 --max-num-seqs 16 --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.80 --kv-cache-dtype auto \
+  --load-format safetensors --safetensors-load-strategy lazy --enable-chunked-prefill --no-enable-prefix-caching \
+  --enable-prompt-tokens-details --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 --chat-template chat-template.jinja --mm-encoder-tp-mode data \
+  --enable-expert-parallel --all2all-backend allgather_reducescatter \
+  --speculative-config '{"method": "dflash", "model": "Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": 6, "draft_lm_head_quantization": "nvfp4"}' \
+  --quantization-config '{"targets": {"re:.*_hyper_connection\\.input_mix_weight_(up|down_block_inject)$": "fp8_per_channel"}}' \
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+  --distributed-executor-backend mp --tensor-parallel-size 2 --nnodes 2 --node-rank 0 \
+  --master-addr &lt;rank0&gt; --master-port 29501</code></pre>
+        </details>
+      </figure>
+
+      <p>With the checkpoint's own weights, DFlash 2 beats the documented MTP command on every prose and code cell, most of all on code. It doesn't win everywhere, though. On our fixed prompts, MTP with a free choice of depth is faster (61.5 against 55.9 tok/s).</p>
+
+      <p>vLLM is 9% faster than our fastest setting on prose, 11% on code and 5% on the fixed prompts.</p>
+
+      <h2>Four and sixteen users</h2>
+
+      <figure class="chart kind-ranked">
+        <h3>Four and sixteen users: vLLM leads on prose and code, Legion on the fixed prompts at 16</h3>
+        <p class="note">Decode tok/s, all users together. Same tests as above; the fixed prompts are the total here, and MTP's are from 2026-12-11. No bar means we didn't run it.</p>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>Prose, 4 users <small>0 to 300</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · Prose, 4 users · 88.8"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:29.6%"></b></span><span class="val">88.8</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Prose, 4 users · 149.7"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:49.9%"></b></span><span class="val">149.7</span></li>
+        <li style="--s:var(--c3)" title="Legion, MTP, Legion chooses the depth · Prose, 4 users · 149.2"><span class="lab">Legion, MTP adaptive</span><span class="trk"><b class="v" style="width:49.7%"></b></span><span class="val">149.2</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Prose, 4 users · 152.7"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:50.9%"></b></span><span class="val">152.7</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Prose, 4 users · 169.9"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:56.6%"></b></span><span class="val">169.9</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Prose, 4 users · 175.4"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:58.5%"></b></span><span class="val">175.4</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Code, 4 users <small>0 to 300</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Code, 4 users · 170.8"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:56.9%"></b></span><span class="val">170.8</span></li>
+        <li style="--s:var(--c3)" title="Legion, MTP, Legion chooses the depth · Code, 4 users · 198.0"><span class="lab">Legion, MTP adaptive</span><span class="trk"><b class="v" style="width:66%"></b></span><span class="val">198.0</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Code, 4 users · 249.4"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:83.1%"></b></span><span class="val">249.4</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Code, 4 users · 275.3"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:91.8%"></b></span><span class="val">275.3</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Code, 4 users · 299.9"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:100%"></b></span><span class="val">299.9</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Fixed prompts, 4 users <small>0 to 300</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · Fixed prompts, 4 users · 85.3"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:28.4%"></b></span><span class="val">85.3</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Fixed prompts, 4 users · 125.4"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:41.8%"></b></span><span class="val">125.4</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Fixed prompts, 4 users · 126.3"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:42.1%"></b></span><span class="val">126.3</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Fixed prompts, 4 users · 134.5"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:44.8%"></b></span><span class="val">134.5</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Fixed prompts, 4 users · 141.7"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:47.2%"></b></span><span class="val">141.7</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Prose, 16 users <small>0 to 600</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · Prose, 16 users · 236.5"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:39.4%"></b></span><span class="val">236.5</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Prose, 16 users · 336.4"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:56.1%"></b></span><span class="val">336.4</span></li>
+        <li style="--s:var(--c3)" title="Legion, MTP, Legion chooses the depth · Prose, 16 users · 352.6"><span class="lab">Legion, MTP adaptive</span><span class="trk"><b class="v" style="width:58.8%"></b></span><span class="val">352.6</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Prose, 16 users · 363.4"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:60.6%"></b></span><span class="val">363.4</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Prose, 16 users · 347.4"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:57.9%"></b></span><span class="val">347.4</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Prose, 16 users · 386.5"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:64.4%"></b></span><span class="val">386.5</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Code, 16 users <small>0 to 600</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Code, 16 users · 344.6"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:57.4%"></b></span><span class="val">344.6</span></li>
+        <li style="--s:var(--c3)" title="Legion, MTP, Legion chooses the depth · Code, 16 users · 413.6"><span class="lab">Legion, MTP adaptive</span><span class="trk"><b class="v" style="width:68.9%"></b></span><span class="val">413.6</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Code, 16 users · 482.1"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:80.3%"></b></span><span class="val">482.1</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Code, 16 users · 498.7"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:83.1%"></b></span><span class="val">498.7</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Code, 16 users · 584.2"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:97.4%"></b></span><span class="val">584.2</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>Fixed prompts, 16 users <small>0 to 600</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · Fixed prompts, 16 users · 216.5"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:36.1%"></b></span><span class="val">216.5</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · Fixed prompts, 16 users · 265.3"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:44.2%"></b></span><span class="val">265.3</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · Fixed prompts, 16 users · 264.8"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:44.1%"></b></span><span class="val">264.8</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · Fixed prompts, 16 users · 280.8"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:46.8%"></b></span><span class="val">280.8</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · Fixed prompts, 16 users · 252.7"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="v" style="width:42.1%"></b></span><span class="val">252.7</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP cable</p>
+        <p class="note">CLI: <a class="cli-ref" href="#cli">the serve commands under the first chart</a></p>
+      </figure>
+
+      <p>At 16 users vLLM is 11% ahead on prose and 17% on code. Legion is 11% ahead on the fixed prompts there. The 8-bit copies don't always help us either: on prose at 16 users they are slower than the weights as shipped (347.4 against 363.4 tok/s).</p>
+
+      <h2>Reading the prompt</h2>
+
+      <figure class="chart kind-ranked">
+        <h3>Prefill: vLLM's better start wins at 8K and 32K, at 254K the two are about level</h3>
+        <p class="note">Prefill tok/s to the first token, one request per size, after a warm-up. MTP at 254K was skipped because a machine ran hot; adaptive MTP wasn't run.</p>
+        <div class="mark-key"><span><i class="k-gbar"></i>vLLM's second server start</span></div>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>8K tokens <small>0 to 4,800</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · 8K tokens · 3,742"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:78%"></b></span><span class="val">3,742</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · 8K tokens · 3,890"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:81%"></b></span><span class="val">3,890</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · 8K tokens · 3,914"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:81.5%"></b></span><span class="val">3,914</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · 8K tokens · 3,820"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:79.6%"></b></span><span class="val">3,820</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · 8K tokens · 4,508 · vLLM&#x27;s second server start 2,708"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="g" style="width:56.4%"></b><b class="v" style="width:93.9%"></b></span><span class="val">4,508</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>32K tokens <small>0 to 4,800</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · 32K tokens · 3,516"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:73.2%"></b></span><span class="val">3,516</span></li>
+        <li style="--s:var(--c4)" title="Legion, MTP, 2 drafts fixed (the documented command) · 32K tokens · 3,933"><span class="lab">Legion, MTP</span><span class="trk"><b class="v" style="width:81.9%"></b></span><span class="val">3,933</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · 32K tokens · 3,955"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:82.4%"></b></span><span class="val">3,955</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · 32K tokens · 3,841"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:80%"></b></span><span class="val">3,841</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · 32K tokens · 4,699 · vLLM&#x27;s second server start 2,913"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="g" style="width:60.7%"></b><b class="v" style="width:97.9%"></b></span><span class="val">4,699</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>254K tokens <small>0 to 4,800</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="Legion, no drafting · 254K tokens · 3,470"><span class="lab">Legion, no drafting</span><span class="trk"><b class="v" style="width:72.3%"></b></span><span class="val">3,470</span></li>
+        <li style="--s:var(--c1)" title="Legion, DFlash 2 · 254K tokens · 3,658"><span class="lab">Legion, DFlash 2</span><span class="trk"><b class="v" style="width:76.2%"></b></span><span class="val">3,658</span></li>
+        <li style="--s:var(--c5)" title="Legion, DFlash 2 with 8-bit copies of the weights · 254K tokens · 3,528"><span class="lab">Legion, DFlash 2 + 8-bit</span><span class="trk"><b class="v" style="width:73.5%"></b></span><span class="val">3,528</span></li>
+        <li style="--s:var(--c2)" title="WeCodePixels&#x27; vLLM 0.35.0 recipe, DFlash 2 · 254K tokens · 3,463 · vLLM&#x27;s second server start 3,033"><span class="lab">vLLM 0.35 recipe</span><span class="trk"><b class="g" style="width:63.2%"></b><b class="v" style="width:72.1%"></b></span><span class="val">3,463</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP cable</p>
+        <p class="note">CLI: <a class="cli-ref" href="#cli">the serve commands under the first chart</a></p>
+      </figure>
+
+      <p>vLLM's prefill changed a lot between its two starts. The first gave 4,508 / 4,699 / 3,463 tok/s at 8K / 32K / 254K, the second 2,708 / 2,913 / 3,033, with the same command and about the same decode speed. We don't know why. The bars and the count of cells use the better start. Against the second one, Legion would be ahead at all three lengths. On the 254K prompt our 2% lead over vLLM's better start is one request each, so call it a tie.</p>
+
+      <h2>A free gain for MTP</h2>
+
+      <p>Our documented MTP command always drafts two tokens. If Legion may choose the depth itself, from the step times it measures, it goes deeper where the text is easy to predict:</p>
+
+      <figure class="chart">
+        <h3>MTP on two Sparks: always 2 drafts, or Legion chooses</h3>
+        <p class="note">Decode tok/s, total at 4 and 16 users. Same tests as above, one server start each. The "2 drafts" value on the fixed prompts is from 2026-12-11.</p>
+        <div class="legend"><span><i></i>2 drafts, fixed</span><span><i class="after"></i>Legion chooses</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:84.2%"></i><span>57.7</span></div>
+              <div class="b after"><i style="width:100%"></i><span>68.5 (+19%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">1 user<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:61.7%"></i><span>66.5</span></div>
+              <div class="b after"><i style="width:100%"></i><span>107.8 (+62%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">1 user<small>fixed prompts</small></div>
+            <div class="track">
+              <div class="b"><i style="width:87.0%"></i><span>53.5</span></div>
+              <div class="b after"><i style="width:100%"></i><span>61.5 (+15%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>149.7</span></div>
+              <div class="b after"><i style="width:99.7%"></i><span>149.2 (0%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:86.3%"></i><span>170.8</span></div>
+              <div class="b after"><i style="width:100%"></i><span>198.0 (+16%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">16 users<small>prose</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95.4%"></i><span>336.4</span></div>
+              <div class="b after"><i style="width:100%"></i><span>352.6 (+5%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">16 users<small>code</small></div>
+            <div class="track">
+              <div class="b"><i style="width:83.3%"></i><span>344.6</span></div>
+              <div class="b after"><i style="width:100%"></i><span>413.6 (+20%)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP cable</p>
+        <p class="note">CLI (Legion), MTP:</p>
+        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
+  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
+  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
+  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
+  --spec mtp --spec-draft-vocab 65536 --spec-k 2 --spec-fixed \
+  --tp-mtp-chain --tp-mtp-local-rows \
+  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <p class="note">CLI (Legion), MTP adaptive:</p>
+        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
+  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
+  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
+  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
+  --spec mtp --spec-draft-vocab 65536 --spec-gate-cost-model off \
+  --tp-mtp-chain --tp-mtp-local-rows \
+  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+      </figure>
+
+      <p>It needs no extra files and no 8-bit copies, and every draft is still checked by the full model. In the command, <code>--spec-gate-cost-model off</code> takes the place of <code>--spec-k 2 --spec-fixed</code>. We haven't measured prefill with it.</p>
+
+      <h2>What was missing</h2>
+
+      <ul>
+        <li><strong>What the drafter reads.</strong> Inco's drafter looks at the big model's state after a few chosen layers, averaged over its four residual streams. Legion only knew the variant that RadixArk's Qwen4-35B-A3B drafter uses, which is the input of the next layer. Now it picks the right one from the drafter's config. Inco's own SGLang patch and <a href="https://github.com/vllm-project/vllm/pull/66787">vllm#66787</a> by mercant1982, which the vLLM recipe uses, read the same place.</li>
+        <li><strong>Drafting on two machines.</strong> Both Sparks now share the drafter's work. That saves about 2 ms per round for one user.</li>
+        <li><strong>Faster 8-bit kernels.</strong> The kernel for the hyper-connection mixers takes 43 instead of 71 microseconds at 7 rows, with the same bits as before.</li>
+      </ul>
+
+      <p>On a single Spark, DFlash 2 isn't worth it yet. In one run each on the fixed prompts it did 38.6 / 81.5 / 161.4 tok/s at 1 / 4 / 16 users, and MTP with a free depth did 38.6 / 88.7 / 175.9.</p>
+
+      <h2>The 8-bit copies</h2>
+
+      <p>The fastest Legion rows read 8-bit copies of weights that the checkpoint stores in BF16: the dense projections, the hyper-connection mixers and the output head. The vLLM recipe also runs 8-bit dense projections and mixers, so that row is the fairer comparison with it. The copies change the output, so they are off by default.</p>
+
+      <p><strong>We don't know yet whether they make the answers worse.</strong> That test is still running, and we'll add the result here. Until then, treat the 8-bit rows as a speed result only.</p>
+
+      <p>The plain DFlash 2 rows use smaller copies too, but only for drafting: the drafter in 8 bits, and a 4-bit copy of the output head to score the drafts. The big model's own weights stay as shipped there.</p>
+
+      <h2>What is left</h2>
+
+      <p>For one user on code, a round of drafting and checking takes Legion 47 ms and brings 6.8 tokens. From vLLM's speed we get about 40 ms for 6.3 tokens. In our profile the biggest part is the routed experts, followed by the dense projections, and then the mixers, which each Spark has to run in full. After that comes waiting for the Spark that has more experts to finish. vLLM was not profiled, so this shows where Legion's time goes, not a measured difference.</p>
+
+      <h2>How to run it</h2>
+
+      <p>DFlash 2 for this model isn't in Legion's main branch yet: <a href="https://github.com/eelgaev/Legion/pull/601">#601</a> is in review, so build that branch to try it. The MTP commands work on main today.</p>
+
+      <p>The full commands are under the first chart, for the first Spark; the second runs the same with <code>--tp-rank 1</code>. Each Spark needs the model and the drafter (1.2 GB). We turned prefix caching off for the test, so leave out <code>--prefix-cache-states 0</code> for normal use. Images with the drafter and sampling above temperature 0 aren't tested yet.</p>
+
+      <p>Our vLLM setup differs from the recipe in two ways: prefix caching is off, and its RDMA sums are pinned to one of the port's two network devices, because only that one has an address here. The recipe reproduces well. Its authors report 97 / 185 / 393 tok/s on prose and 159 / 326 / 588 on code at 1 / 4 / 16 users, and we got 93 / 175 / 387 and 159 / 300 / 584.</p>
+
+      <p>Thanks to Inco AI for the drafter, to WeCodePixels for the recipe, to MiaAI-Lab, whose <a href="https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Dual-DGX-Sparks">own recipe</a> it builds on and whose <a href="https://github.com/MiaAI-Lab/sparkDash">sparkDash</a> test the prose and code numbers use, and to the vLLM project and the authors of the patches in the recipe: mercant1982, kirillbilchenko, yeh-sudo and peakcrosser7.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

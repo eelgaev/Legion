@@ -5,8 +5,18 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-22T15:29:00Z</updated>
+  <updated>2026-12-23T11:41:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>Qwen3.8-Flash-Next NVFP4 on two DGX Sparks: Legion now runs DFlash 2, and vLLM is still ahead in most cells</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-23-flash-next-dflash2-two-sparks.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-23-flash-next-dflash2-two-sparks.html</id>
+    <updated>2026-12-23T11:41:00Z</updated>
+    <summary>Legion runs Inco AI's DFlash 2 drafter for Qwen3.8-Flash-Next NVFP4 on one or two DGX Sparks. One user on code goes from 66.5 to 120.3 tok/s, or 142.5 with 8-bit copies; WeCodePixels' vLLM recipe does 158.7 on the same two machines.</summary>
+    <category term="dgx-spark" label="DGX Spark"/>
+    <category term="sm120" label="sm_12x Blackwell"/>
+    <category term="qwen3.8-flash-next" label="Qwen3.8-Flash-Next"/>
+  </entry>
   <entry>
     <title>How smart are quantized versions of NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B and Muse Glimmer 1.5?</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-22-quantized-models-reasoning-test.html"/>
