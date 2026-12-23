@@ -42,6 +42,7 @@ mod host_time;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
+mod load_cache;
 mod mtp_ngram;
 mod node;
 mod pair_tp;
@@ -6073,6 +6074,11 @@ impl LmEngine {
         if drop_cache {
             gguf.release_page_cache();
         }
+        // And while the load reads, wherever little memory is left (#1456).
+        let mut cache_watch = drop_cache.then(|| {
+            let files = gguf.file_cache();
+            load_cache::Watch::start(load_cache::mem_free, move || files.release())
+        });
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
@@ -8436,6 +8442,7 @@ impl LmEngine {
                     Drafting::Model(d) => Some(d),
                     _ => None,
                 };
+                drop(cache_watch.take());
                 return Err(tp_node::follow(
                     exec,
                     start,
@@ -8458,6 +8465,8 @@ impl LmEngine {
             n_blocks = n_blocks.min(blocks);
             hbm_blocks = hbm_blocks.min(blocks);
         }
+
+        drop(cache_watch.take());
 
         // #1159: VRAM the fit could not see free (it measured the steps' buffers next to
         // what the load held then) goes to the slots' shared chunks too, the steps' buffers,
