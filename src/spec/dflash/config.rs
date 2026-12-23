@@ -32,6 +32,8 @@ pub struct Config {
     /// Target decoder layers whose outputs are fused, in order ([`super::ModelDrafter`]'s
     /// `hidden_layers`; 0-based, the output of layer `i` is the input of layer `i + 1`).
     pub target_layers: Vec<usize>,
+    /// How they are read from a hyper-connection target.
+    pub taps: Taps,
     /// The id of the token that stands for "not yet drafted" in the noise block.
     pub mask_token: u32,
     /// Multiplier for the token embeddings (Gemma-style targets), 1 for none.
@@ -59,6 +61,19 @@ pub struct Config {
     pub sample_from_anchor: bool,
     /// DFlash 2: the convolutions and the candidate selector ([`super::v2`]).
     pub v2: Option<Dflash2>,
+}
+
+/// What a DFlash drafter of a hyper-connection target (qwen4exp) reads at a target layer: such a
+/// layer's output is several residual streams, and the drafters were trained on different
+/// one-stream reads of them. Other targets have one stream, and one read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taps {
+    /// The next layer's block input, its attention mixer's output (RadixArk's Qwen4-35B-A3B
+    /// DFlash 2, #1373).
+    NextBlock,
+    /// The mean over the streams of the layer's completed output, before the next layer adds
+    /// anything (Inco AI's Qwen3.8-Flash-Next DFlash 2, #1418).
+    StreamMean,
 }
 
 /// Which family of checkpoints a [`Config`] is read for.
@@ -230,6 +245,7 @@ impl Config {
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_BLOCK_SIZE),
             target_layers,
+            taps: Taps::NextBlock,
             mask_token,
             embedding_scale: f("embedding_scale").map_or(1.0, |v| v as f32),
             value_scale: f("attention.value_scale").map_or(1.0, |v| v as f32),
@@ -421,6 +437,15 @@ impl Config {
         let softcap = float(dflash.get("final_logit_softcapping"))
             .or_else(|| float(c.get("final_logit_softcapping")))
             .unwrap_or(0.0);
+        // No checkpoint says which read it was trained on. SpecForge's exports (RadixArk's, whose
+        // config carries `specforge_artifact`) take SGLang's own capture, the block input; Inco
+        // AI's DFlash 2 drafters the completed layers' stream mean (the capture patch that the
+        // Flash-Next one ships). `--spec-draft-taps` overrides it.
+        let taps = if v2.is_some() && c.get("specforge_artifact").is_none() {
+            Taps::StreamMean
+        } else {
+            Taps::NextBlock
+        };
         Self {
             n_layer,
             n_embd,
@@ -437,6 +462,7 @@ impl Config {
                 .or_else(|| num("block_size"))
                 .map_or(DEFAULT_BLOCK_SIZE, |v| v as usize),
             target_layers,
+            taps,
             mask_token,
             embedding_scale: float(dflash.get("input_embedding_scale"))
                 .or_else(|| float(c.get("input_embedding_scale")))

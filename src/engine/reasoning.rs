@@ -123,6 +123,13 @@ impl ReasoningParser {
         self
     }
 
+    /// A newline that starts the reply is dropped too, as one after a tag is: the reply begins
+    /// in the reasoning and the engine closes it at once with `\n</think>`, which holds nothing.
+    pub fn with_first_newline_dropped(mut self) -> Self {
+        self.strip_pending = self.strip_newline;
+        self
+    }
+
     /// Whether the text pushed so far ends inside the reasoning block (its closing tag not seen).
     pub fn inside(&self) -> bool {
         self.inside

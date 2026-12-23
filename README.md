@@ -88,7 +88,7 @@ vLLM for NVFP4, Strata on gaming PCs; at 1 user by median). Legion's greedy outp
 says otherwise. Every command, Legion's and the other engines', is
 in [Run commands](#run-commands).
 
-Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (DGX Spark only; vLLM does not
+Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (0.35.0 where a row says so; DGX Spark only; vLLM does not
 support the V100); [Project Maya](https://github.com/mw00/project-maya) v1.1.51, the engine the Maya-S GGUFs are made
 for (AC922, Maya-S only, its recommended setup: one sequence, its own MTP drafting); [Strata](https://github.com/Niko1221/Strata)
 v0.2.13.1 (`628f749`, gaming PCs only, its recommended setup). All with 16 sequences (`--max-seqs 16`, `-np 16 -kvu`, `--max-num-seqs 16`) and prefix caching
@@ -111,8 +111,11 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 |---|---|---|--:|--:|--:|--:|--:|--:|
 | Legion | UD-Q4_K_XL GGUF | MTP ⁴ | **55-70** | **112.6** | **216.9** | **2,933** | **2,940** | **2,758** |
 | llama.cpp b12062 | UD-Q4_K_XL GGUF | none ⁵ | 23-26 | 47.4 | 75.0 | 1,066 | 1,064 | 1,014 |
-| Legion | NVFP4 | MTP ⁴ | **46-61** | **125.4** | **265.3** | **3,611** | **3,689** | **3,590** |
+| Legion | NVFP4 | MTP ⁴ | 46-61 | 125.4 | **265.3** | 3,611 | 3,689 | **3,590** |
+| Legion | NVFP4 | DFlash 2 ³² | 49-86 | 126.3 | **264.8** | 3,914 | 3,955 | — |
+| Legion | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³² | 61-107 | 134.5 | **280.8** | 3,820 | 3,841 | — |
 | vLLM 0.33.0 | NVFP4 | MTP ⁶ | 43-58 | 116.8 | 248.5 | 3,174 | 3,257 | 3,135 |
+| vLLM 0.35.0, [WeCodePixels' recipe](https://github.com/WeCodePixels/qwen38-flash-next-dual-spark) | NVFP4, FP8 dense projections and mixers | DFlash 2 ³³ | 58-122 | 141.7 | 252.7 | 4,508 | 4,699 | — |
 
 #### AC922, 2x V100
 
@@ -386,7 +389,17 @@ the positions it picks (DSA sparse attention, after llama.cpp's).
 ³¹ [TensorFold's DFlash 2 drafter](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) as shipped,
 with Q8_0 copies of its matrices and `--spec-k 3`, about two tokens a verify step.
 
-Measured 2026-10-20 to 2026-12-19. Each new speed record is added here.
+³² [Inco AI's DFlash 2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) as shipped, split over the two
+Sparks, with 8-bit copies of its matrices. The second row adds FP8 copies of the BF16 weights, opt-in and output-moving
+(see the run command). A 254K-token prompt prefills at 3,658 and 3,528 tok/s. On the recipe's own prose / code prompts:
+70 / 120 tok/s at 1 user, 153 / 249 at 4 and 363 / 482 at 16, and with the 8-bit copies 86 / 143, 170 / 275 and 347 / 499.
+
+³³ The same drafter at 6 drafts a step, with patches and an FP8 copy of the dense projections (see the run command). Two
+starts: decode is the median of both, prefill the better one (the other read 2,708 and 2,913). A 254K-token prompt
+prefills at 3,463 tok/s. Prose / code: 93 / 159 tok/s at 1 user, 175 / 300 at 4 and 386 / 584 at 16; its authors
+report 97 / 159, 185 / 326 and 393 / 588 on their Sparks.
+
+Measured 2026-10-20 to 2026-12-23. Each new speed record is added here.
 
 ## Roadmap
 

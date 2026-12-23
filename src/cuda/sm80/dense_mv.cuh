@@ -459,6 +459,7 @@ __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
         // The chain weights' tiles come first; their CTA's first warp does the work.
         const int64_t ct = chain_tiles(p);
         if (tile < ct) {
+            pdl_enter();
             if (w == 0) {
                 chain_tile(p, tile, (bf162 *) smem);
             }
@@ -520,6 +521,11 @@ __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
 #pragma unroll
     for (int d = 0; d < D; ++d) {
         load(ar[d], c0 + d * nw);
+    }
+    // The first weights (no kernel's output) are on their way before the wait for the kernel
+    // ahead, which may write the activations (launch_pdl, #1456).
+    if constexpr (S == 1) {
+        pdl_enter();
     }
     for (int base = c0; base < nc; base += D * nw) {
 #pragma unroll

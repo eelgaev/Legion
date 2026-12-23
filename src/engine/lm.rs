@@ -823,6 +823,17 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// Whether a DFlash drafter of a hyper-connection target reads its layers as the mean of their
+/// residual streams (`--spec-draft-taps`; `own`: what its checkpoint says).
+fn stream_mean_taps(flag: crate::spec::DraftTaps, own: crate::spec::dflash::Taps) -> bool {
+    use crate::spec::{DraftTaps, dflash::Taps};
+    match flag {
+        DraftTaps::Auto => own == Taps::StreamMean,
+        DraftTaps::NextBlock => false,
+        DraftTaps::StreamMean => true,
+    }
+}
+
 /// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
 /// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
 /// drafter fails on that only if it borrows the target's head (#1394).
@@ -1071,15 +1082,17 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
                 .into(),
         );
     }
-    // `--head-fp8`: one machine only. Tensor parallelism over machines shards the dense copies
-    // by rows ([`crate::tp_net::shard::qwen4::copy_piece`]) but not the head's copy, and a model
-    // split over machines checks only the dense copies' mode between ranks.
-    if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--head-fp8`: a model split over machines checks only the dense copies' mode between
+    // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
+    // whole, and reads its share of the rows (`--tp-head-split`, #1418).
+    if cfg.head_fp8 && cfg.node.is_some() {
+        return Err("--head-fp8 does not run with a model split over machines".into());
     }
-    // `--hc-fp8`: the same, for the mixers' copies (not sharded either).
-    if cfg.hc_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--hc-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--hc-fp8`: under tensor parallelism over machines every rank holds the mixers, and so
+    // their copies, whole (#1418; the ranks check that they agree). A model split over machines
+    // compares no such setting between its ranks.
+    if cfg.hc_fp8 && cfg.node.is_some() {
+        return Err("--hc-fp8 does not run with a model split over machines".into());
     }
     Ok(())
 }
@@ -5739,9 +5752,15 @@ impl LmEngine {
                  paged-out memory stays local"
             );
         }
-        let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
+        // `--control-vector-override`: in the weights, before anything plans or cuts them.
+        let fixed_vector = (cfg.control_vector.as_ref())
+            .filter(|o| o.override_weights)
+            .map(|o| steering::override_weights(&mut gguf, o, cfg.fp16))
+            .transpose()
+            .map_err(LoadError::Device)?;
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
@@ -6561,8 +6580,12 @@ impl LmEngine {
             register_host_experts(&mut model, &layout)?;
         }
         // `--control-vector`: next to the layers it applies to, before the caches are sized.
-        let control_vector = match &cfg.control_vector {
-            Some(o) => {
+        let control_vector = match (&cfg.control_vector, &fixed_vector) {
+            (Some(o), Some(v)) => {
+                model_meta.control_vector = Some(steering::describe(&o.path, v, true));
+                Some(steering::Vector::new(v, true))
+            }
+            (Some(o), None) => {
                 let v = crate::model::core::cvec::ControlVector::open(
                     o,
                     &model.hp,
@@ -6570,7 +6593,7 @@ impl LmEngine {
                 )
                 .map_err(LoadError::Device)?;
                 model.set_control_vector(Some(&v))?;
-                let info = steering::describe(&o.path, &v);
+                let info = steering::describe(&o.path, &v, false);
                 tracing::info!(
                     file = %info.file,
                     mode = %info.mode,
@@ -6586,9 +6609,9 @@ impl LmEngine {
                     }
                 );
                 model_meta.control_vector = Some(info);
-                Some(steering::Vector::new(&v))
+                Some(steering::Vector::new(&v, false))
             }
-            None => None,
+            (None, _) => None,
         };
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
         model.prepare_router_bf16(&mut backends);
@@ -6784,6 +6807,27 @@ impl LmEngine {
         } else {
             0
         };
+        // What a DFlash drafter of a hyper-connection target reads at its layers (#1418): every
+        // rank of `--tp-rank` sets it, also the ones that leave the drafting to rank 0.
+        if let (true, Some(path)) = (dflash, cfg.spec.draft.as_deref()) {
+            let (own, layers) = crate::spec::dflash::taps_of(path)
+                .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
+            let mean = stream_mean_taps(cfg.spec.draft_taps, own);
+            if qwen4exp {
+                tracing::info!(
+                    ?layers,
+                    stream_mean = mean,
+                    "the DFlash drafter's reads of the target's layers (--spec-draft-taps)"
+                );
+                model.set_draft_taps(layers, mean);
+            } else if cfg.spec.draft_taps != crate::spec::DraftTaps::Auto {
+                tracing::warn!(
+                    "--spec-draft-taps applies to hyper-connection targets (qwen4exp) only, not \
+                     {}: ignored",
+                    hp.arch.name()
+                );
+            }
+        }
         if matches!(drafting, Drafting::Model(_)) && !hp.arch.external_drafters() {
             return Err(LoadError::Device(format!(
                 "external model drafters are not supported for {} models",
@@ -9106,10 +9150,15 @@ impl LmEngine {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
         let (text, reasoning) = self.render(req)?;
+        // An off the engine enforces answers like the template's own: without the blank line
+        // its close ends in.
+        let close_space =
+            || (self.chat_format.think_marks()).is_some_and(|m| m.ends_in_space(&self.tokenizer));
         let start = ReplyStart {
             reasoning,
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
-                && self.chat_format.trims_content(&text),
+                && (self.chat_format.trims_content(&text)
+                    || (self.engine_off(req) && close_space())),
         };
         // A template that writes the BOS token itself (NemoChonk) gets no second one.
         let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
@@ -9161,9 +9210,10 @@ impl LmEngine {
                 // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
                 kwargs.remove(super::CONTROL_VECTOR_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
+                think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
                     .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
@@ -9188,13 +9238,25 @@ impl LmEngine {
         }
     }
 
-    /// The request's thinking budget ([`think_budget`]): the one it sent, else for a template
+    /// Whether the request says no thinking and the template has no off, so the engine ends
+    /// the reasoning (#1454). Never under a response format, which has none.
+    fn engine_off(&self, req: &GenerateRequest) -> bool {
+        req.template_kwargs.get(super::OFF_KWARG) == Some(&Value::Bool(true))
+            && req.response_format.is_none()
+            && !self.effort_switch.turns_off()
+    }
+
+    /// The request's thinking budget ([`think_budget`]): 0 for an off the template does not have
+    /// ([`Self::engine_off`]), else the one it sent, else for a template
     /// without a reasoning switch of its own the one its `reasoning_effort` stands for.
     /// `None` without one, for a response format (its grammar decides every token) or a
     /// format without reasoning markers.
     fn thinking_budget(&self, req: &GenerateRequest) -> Result<Option<u32>, EngineError> {
         if req.response_format.is_some() || self.chat_format.think_marks().is_none() {
             return Ok(None);
+        }
+        if self.engine_off(req) {
+            return Ok(Some(0));
         }
         if let Some(v) = req.template_kwargs.get(super::BUDGET_KWARG) {
             return match v.as_u64() {
@@ -9480,9 +9542,9 @@ struct Worker {
     /// [`Executor::conv_block_template`], taken once at load: where a block id's bytes
     /// live in every pool, block by block.
     conv_tmpl: Vec<crate::model::core::ConvBlockBase>,
-    /// Saved-state stores whose copies the step has still to make: (saved slot, chain of
-    /// its block-aligned prefix, prefix tokens); flushed after [`Executor::copy_states`].
-    conv_saves: Vec<(usize, String, u64)>,
+    /// Saved-state stores whose copies the step has still to make; flushed after
+    /// [`Executor::copy_states`].
+    conv_saves: Vec<ConvSave>,
     /// [`LmConfig::prefix_cache_interval`].
     prefix_interval: usize,
     /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`].
@@ -9709,6 +9771,16 @@ struct Warm {
     seq: SeqId,
     request: u64,
     finished: Instant,
+}
+
+/// A saved state the cold tier snapshots once the step's copies ran.
+struct ConvSave {
+    slot: usize,
+    /// The slot's entry it is ([`SavedStates::holds`]).
+    id: u64,
+    /// The chain of its block-aligned prefix, and that prefix's tokens.
+    chain: String,
+    tokens: u64,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -10902,13 +10974,19 @@ impl Worker {
         } else if self.state_digests && from.is_some() {
             self.log_state_digest(Pool::Seq, slot, resumed, "resumed from");
         }
-        // Defense in depth: a resume standing at or past the prompt's last whole block would
-        // leave nothing to compute the reply's first logits from, and `step` slices
-        // `prompt[n_past..]` (lm.rs:8725's panic). Truncate the table to the cap instead of
-        // crashing the worker, and say so loudly.
-        let cap = (len - 1) / KV_BLOCK * KV_BLOCK;
-        if resumed > cap {
-            tracing::warn!(resumed, cap, "conv tier: resume past the prompt clamped");
+        // Defense in depth: a resume at or past the prompt's end would leave nothing to compute the
+        // reply's first logits from, and `step` slices `prompt[n_past..]`. Resume earlier instead
+        // of crashing the worker, and say so loudly: at the last whole block, or from the
+        // start where a recurrent state would have to go back too (it cannot: the tokens between
+        // would count twice). Inside the last block is fine: a saved reply's state (#1451).
+        if resumed >= len {
+            let cap = if stateless {
+                (len - 1) / KV_BLOCK * KV_BLOCK
+            } else {
+                self.exec.clear_slot(slot);
+                0
+            };
+            tracing::warn!(resumed, cap, "prefix cache: resume past the prompt clamped");
             table.truncate(&mut self.pool, cap as u32);
             resumed = cap;
         }
@@ -10932,6 +11010,11 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) {
         tracing::error!(error = %e, "batch step failed");
+        // Saved states the step booked but never copied, and the tier's snapshots of them.
+        self.conv_saves.clear();
+        for b in self.saved.drop_pending() {
+            self.pool.decref(b);
+        }
         if self.pipeline_groups > 1 {
             self.exec.pipe_abort();
         }
@@ -11480,11 +11563,12 @@ impl Worker {
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
                 // The cold tier snapshots block-aligned saves once the step's copy lands.
                 if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
-                    self.conv_saves.push((
-                        s.slot,
-                        conv_tier::chain_of_salted(&salt, tokens),
-                        state_at as u64,
-                    ));
+                    self.conv_saves.push(ConvSave {
+                        slot: s.slot,
+                        id: s.id,
+                        chain: conv_tier::chain_of_salted(&salt, tokens),
+                        tokens: state_at as u64,
+                    });
                 }
             }
             None => {
@@ -13085,7 +13169,12 @@ impl Worker {
                             let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                             let chain =
                                 conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
-                            self.conv_saves.push((s.slot, chain, seq.n_past as u64));
+                            self.conv_saves.push(ConvSave {
+                                slot: s.slot,
+                                id: s.id,
+                                chain,
+                                tokens: seq.n_past as u64,
+                            });
                         }
                     }
                 }
@@ -13112,7 +13201,7 @@ impl Worker {
                 let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                 let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
                 let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
-                if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
+                if !known && !self.conv_saves.iter().any(|c| c.chain == chain) {
                     let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
                     if let Some(tier) = &self.conv {
                         tier.queue_state(conv_tier::StateJob {
@@ -13308,6 +13397,15 @@ impl Worker {
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);
+                // The two rules below replace the choice.
+                let fixed =
+                    self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch;
+                let window = self.spec_config.block_window
+                    && d.is_block()
+                    && draft_batch == 1
+                    && drafting.len() == 1;
+                let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
+                d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
                 // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
@@ -13315,18 +13413,14 @@ impl Worker {
                 // `--spec-fixed` would (`AdaptiveState::select`'s rule). At or past it (only
                 // where the gate lets drafts through, e.g. `--spec-gate-cost-model off`) the
                 // cost model picks as before.
-                if self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch {
+                if fixed {
                     return (k_max, p_min, p_min, None);
                 }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
                 // the measured steps for when several sequences decode again.
-                if self.spec_config.block_window
-                    && d.is_block()
-                    && draft_batch == 1
-                    && drafting.len() == 1
-                {
+                if window {
                     return (k_max, p_min, p_min, None);
                 }
                 (
@@ -13627,12 +13721,15 @@ impl Worker {
                             tracing::debug!(ms, seqs = batch.len(), "model drafts");
                             // A block drafter's pass, timed without a prompt's take-in. One that
                             // holds take-ins back runs no pass in a round that drafts nothing.
-                            let passed = !d.holds_take_ins() || batch.iter().any(|r| r.max > 0);
-                            if let (Some(depth), true) =
-                                (&mut self.depth, chunks.is_empty() && passed)
-                            {
+                            // Any other's round that drafts nothing only takes in (#1436).
+                            let passed = batch.iter().any(|r| r.max > 0);
+                            if let (Some(depth), true) = (&mut self.depth, chunks.is_empty()) {
                                 depth.set_context(draft_span);
-                                depth.record_passes(batch.len(), 1, ms);
+                                if passed {
+                                    depth.record_passes(batch.len(), 1, ms);
+                                } else if !d.holds_take_ins() {
+                                    depth.record_take_in(batch.len(), ms);
+                                }
                             }
                         }
                     }
@@ -13728,7 +13825,23 @@ impl Worker {
         let copied = self.exec.copy_states(&copies).map_err(|e| e.to_string());
         // Block-aligned saved states the step just copied: snapshot and queue them.
         if copied.is_ok() {
-            for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
+            self.saved.settle();
+            for save in std::mem::take(&mut self.conv_saves) {
+                let ConvSave {
+                    slot,
+                    id,
+                    chain,
+                    tokens,
+                } = save;
+                // All of the step's copies ran: a slot booked twice holds the later state.
+                if !self.saved.holds(slot, id) {
+                    tracing::debug!(
+                        slot,
+                        tokens,
+                        "conv tier: a saved state's slot was taken again"
+                    );
+                    continue;
+                }
                 // Known to the tier already: no copy for `queue_state` to drop.
                 if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
                     continue;
@@ -14112,7 +14225,14 @@ impl<'t> Active<'t> {
                 } else {
                     &[]
                 };
-                chat_format.reasoning_parser(inside, tools, call_undeclared)
+                let parser = chat_format.reasoning_parser(inside, tools, call_undeclared);
+                // Trimmed content after reasoning the prompt left open: the engine's off, whose
+                // close starts with a newline.
+                if inside && job.start.trim_content {
+                    parser.with_first_newline_dropped()
+                } else {
+                    parser
+                }
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
@@ -14370,8 +14490,9 @@ impl<'t> Active<'t> {
             r.accept(token);
         }
 
-        // Stop strings are not checked until `min_tokens` tokens exist.
-        let checking = self.generated >= self.min_tokens;
+        // Stop strings are not checked until `min_tokens` tokens exist, nor on the thinking
+        // budget's close: its `\n\n` is the engine's text, not the model's.
+        let checking = self.generated >= self.min_tokens && forced.is_none();
         if let Some(stop) = self.text.token(outbox, token, raw, checking) {
             self.finish(outbox, FinishReason::StopSequence, Some(stop));
             return None;

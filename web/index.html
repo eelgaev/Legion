@@ -83,6 +83,21 @@
         <span class="led" aria-hidden="true"></span>
         Thinking
       </label>
+      <!-- Control vector (js/cvec.js): shown only for models that have one; Strength while it is on. -->
+      <label id="vector-toggle" title="Steers the model's replies with the control vector file the server loaded. Strength 1 is the tested strength; higher can make answers worse." hidden>
+        <input type="checkbox" id="vector">
+        <span class="led" aria-hidden="true"></span>
+        Control vector
+      </label>
+      <div id="vector-strength" hidden>
+        <button id="vector-minus" type="button" tabindex="-1" aria-label="Lower strength">−</button>
+        <div id="vector-spin" role="spinbutton" tabindex="0" aria-label="Strength" aria-valuemin="0.1" aria-valuemax="2">
+          <span id="vector-value">1.0</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M4.6 10a8 8 0 1 1-.6 4"/></svg>
+          <small>above tested</small>
+        </div>
+        <button id="vector-plus" type="button" tabindex="-1" aria-label="Raise strength">+</button>
+      </div>
       <button id="send" type="submit">Send</button>
     </form>
     <p id="composer-hint">Enter to send · Shift+Enter for a new line</p>

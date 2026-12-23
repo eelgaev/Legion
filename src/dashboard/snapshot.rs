@@ -362,6 +362,11 @@ pub struct GpuSnap {
     pub idle: bool,
     pub links: Vec<LinkSnap>,
     pub memory: MemorySnap,
+    /// The hardware sampler's own clock (seconds since it started) when it last read this GPU:
+    /// the measured link bytes were counted up to then, not up to `uptime_s`. `null` from a
+    /// server before this field.
+    #[serde(default)]
+    pub sampled_s: Option<f64>,
 }
 
 impl GpuSnap {
@@ -464,8 +469,10 @@ pub struct Rates {
     pub decode_tok_s: f64,
     /// Draft tokens accepted per verify step, and tokens appended per verify step.
     pub accepted_per_step: Option<f64>,
+    /// Tokens drafted per verify step.
+    pub drafted_per_step: Option<f64>,
     pub expert_hit_rate: Option<f64>,
-    /// Routed experts streamed or staged from the host, GB/s.
+    /// Routed experts the steps read from the host (model bytes), GB per second of step time.
     pub expert_stream_gb_s: f64,
     pub prefix_hit_tok_s: f64,
     /// Per GPU, per link (same order as the snapshot): `(tx, rx, legion)` GB/s.
@@ -507,7 +514,8 @@ pub struct ConvRates {
 pub struct LinkRate {
     pub tx_gb_s: Option<f64>,
     pub rx_gb_s: Option<f64>,
-    /// Legion's own bytes both ways together, and each way.
+    /// Legion's own bytes both ways together, and each way: a GPU link's model bytes per
+    /// second of step time, the TP exchange's frames per second.
     pub legion_gb_s: f64,
     pub legion_rx_gb_s: f64,
     pub legion_tx_gb_s: f64,
@@ -529,7 +537,14 @@ fn rate(now: f64, before: f64, seconds: f64) -> f64 {
     }
 }
 
-fn link_rate(cur: &LinkSnap, prev: Option<&LinkSnap>, seconds: f64) -> LinkRate {
+/// A link's rates: the measured bytes over `seconds`, Legion's over `legion_seconds` (its bytes
+/// are counted when a step ends, all at once, so they go over the time the steps took).
+fn link_rate(
+    cur: &LinkSnap,
+    prev: Option<&LinkSnap>,
+    seconds: f64,
+    legion_seconds: f64,
+) -> LinkRate {
     let gb = |now: Option<f64>, before: Option<f64>| match (now, before) {
         (Some(n), Some(b)) => Some(rate(n, b, seconds) / 1e9),
         // The first snapshot of a link: no rate yet.
@@ -541,8 +556,8 @@ fn link_rate(cur: &LinkSnap, prev: Option<&LinkSnap>, seconds: f64) -> LinkRate 
     });
     let (legion_rx, legion_tx) = if prev.is_some() {
         (
-            rate(cur.legion_rx_bytes, plrx, seconds) / 1e9,
-            rate(cur.legion_tx_bytes, pltx, seconds) / 1e9,
+            rate(cur.legion_rx_bytes, plrx, legion_seconds) / 1e9,
+            rate(cur.legion_tx_bytes, pltx, legion_seconds) / 1e9,
         )
     } else {
         (0.0, 0.0)
@@ -571,6 +586,8 @@ impl Rates {
         let d_steps = e.spec.steps.saturating_sub(p.spec.steps);
         let accepted_per_step = (d_steps > 0)
             .then(|| e.spec.accepted.saturating_sub(p.spec.accepted) as f64 / d_steps as f64);
+        let drafted_per_step = (d_steps > 0)
+            .then(|| e.spec.drafted.saturating_sub(p.spec.drafted) as f64 / d_steps as f64);
         let hits = e.expert_cache_hits.saturating_sub(p.expert_cache_hits);
         let misses = e.expert_cache_misses.saturating_sub(p.expert_cache_misses);
         let expert_hit_rate = (hits + misses > 0).then(|| hits as f64 / (hits + misses) as f64);
@@ -578,7 +595,8 @@ impl Rates {
             (s.prefill.experts_streamed + s.decode.experts_streamed + s.draft.experts_streamed)
                 as f64
         };
-        let expert_stream_gb_s = rate(streamed(e), streamed(p), seconds) / 1e9;
+        let step_s = |s: &EngineSnap| s.prefill.seconds + s.decode.seconds + s.draft.seconds;
+        let expert_stream_gb_s = rate(streamed(e), streamed(p), step_s(e) - step_s(p)) / 1e9;
         let prefix_hit_tok_s = rate(
             e.prefix_cache_hit_tokens as f64,
             p.prefix_cache_hit_tokens as f64,
@@ -589,6 +607,14 @@ impl Rates {
             .iter()
             .map(|g| {
                 let pg = prev.gpus.iter().find(|x| x.key() == g.key());
+                // The sampler runs on its own clock: between two snapshots it may have read the
+                // counters twice or not at all.
+                let sampled = match (g.sampled_s, pg.and_then(|pg| pg.sampled_s)) {
+                    (Some(n), Some(b)) => n - b,
+                    _ => seconds,
+                };
+                let stepped =
+                    pg.map_or(0.0, |pg| g.memory.legion_seconds - pg.memory.legion_seconds);
                 g.links
                     .iter()
                     .enumerate()
@@ -596,7 +622,7 @@ impl Rates {
                         let pl = pg
                             .and_then(|pg| pg.links.get(i))
                             .filter(|pl| pl.kind == l.kind);
-                        link_rate(l, pl, seconds)
+                        link_rate(l, pl, sampled, stepped)
                     })
                     .collect()
             })
@@ -604,7 +630,7 @@ impl Rates {
         let network = cur
             .network
             .as_ref()
-            .map(|n| link_rate(n, prev.network.as_ref(), seconds));
+            .map(|n| link_rate(n, prev.network.as_ref(), seconds, seconds));
         let memory = cur
             .gpus
             .iter()
@@ -652,6 +678,7 @@ impl Rates {
             prefill_tok_s,
             decode_tok_s,
             accepted_per_step,
+            drafted_per_step,
             expert_hit_rate,
             expert_stream_gb_s,
             prefix_hit_tok_s,
@@ -690,6 +717,56 @@ impl Rates {
                 }
             }),
         }
+    }
+
+    /// The rates to show at `cur`: [`Self::between`], and where nothing new was counted since
+    /// `prev` the `last` ones (those shown at `prev`). A snapshot without a new sample has no
+    /// link rate of its own, and one taken inside a long step has no step's bytes or times; both
+    /// read 0 on their own, though the traffic and the step go on. Legion's figures drop to 0
+    /// once nothing runs.
+    pub fn after(last: Option<&Rates>, prev: &Snapshot, cur: &Snapshot) -> Rates {
+        let mut r = Self::between(prev, cur);
+        let Some(last) = last else { return r };
+        let running = cur.engine.running > 0;
+        for (gi, g) in cur.gpus.iter().enumerate() {
+            let Some(pi) = prev.gpus.iter().position(|x| x.key() == g.key()) else {
+                continue;
+            };
+            let pg = &prev.gpus[pi];
+            let same_sample = g.sampled_s.is_some() && g.sampled_s == pg.sampled_s;
+            let same_step = running && g.memory.legion_seconds == pg.memory.legion_seconds;
+            let shown = last.links.get(pi).map_or(&[][..], |l| &l[..]);
+            for (i, l) in r.links[gi].iter_mut().enumerate() {
+                let Some(was) = shown.get(i) else { continue };
+                if pg.links.get(i).map(|x| x.kind) != Some(g.links[i].kind) {
+                    continue;
+                }
+                if same_sample {
+                    (l.tx_gb_s, l.rx_gb_s) = (was.tx_gb_s, was.rx_gb_s);
+                }
+                if same_step {
+                    l.legion_gb_s = was.legion_gb_s;
+                    l.legion_rx_gb_s = was.legion_rx_gb_s;
+                    l.legion_tx_gb_s = was.legion_tx_gb_s;
+                }
+            }
+            if same_step && let Some(was) = last.memory.get(pi) {
+                r.memory[gi].legion_gb_s = was.legion_gb_s;
+            }
+        }
+        let (e, p) = (&cur.engine, &prev.engine);
+        let model_steps = |e: &EngineSnap| e.prefill.steps + e.decode.steps + e.draft.steps;
+        if running && model_steps(e) == model_steps(p) {
+            r.expert_stream_gb_s = last.expert_stream_gb_s;
+        }
+        if running && e.spec.steps == p.spec.steps {
+            r.accepted_per_step = last.accepted_per_step;
+            r.drafted_per_step = last.drafted_per_step;
+        }
+        if e.steps == p.steps {
+            r.step_us = last.step_us.clone();
+        }
+        r
     }
 }
 

@@ -168,6 +168,17 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// The matrices (`<name>` of `blk.<il>.<name>.weight`) whose products sum to what layer
+    /// `il`'s sub-layers write, with nothing but the sum after them: what
+    /// `--control-vector-override` changes ([`super::cvec::weights`]). Or why it cannot.
+    fn residual_writers(
+        &self,
+        _hp: &Hparams,
+        _il: usize,
+    ) -> Result<Vec<&'static str>, &'static str> {
+        Err("its matrices that write to the residual stream are not listed yet")
+    }
+
     // Inputs and state.
 
     /// Parallel copies of the residual stream (hyper-connections); the residual is

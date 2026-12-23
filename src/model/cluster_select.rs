@@ -316,6 +316,43 @@ pub(crate) fn join_best(best: &[u32], rows: usize) -> (Vec<u32>, Vec<f32>) {
     (cols, vals)
 }
 
+/// One row's pick from its [`argmax_best`] candidates `best` (`(value bits, rank)` pairs of a
+/// row of `n` columns) with the columns `stop` left out: `(column, value)` as [`join_best`]
+/// gives them for the row with those columns at minus infinity. Only a slice whose own
+/// candidate is one of them is looked at again: `read(first, count)` gives its values (#1456).
+pub(crate) fn join_best_without(
+    best: &[u32],
+    n: usize,
+    stop: &[usize],
+    mut read: impl FnMut(usize, usize) -> Vec<f32>,
+) -> (u32, f32) {
+    let parts = best.len() / 2;
+    let slice = (n.div_ceil(parts.max(1)) + 3) & !3;
+    let (mut bv, mut br) = (-f32::MAX, BEST_NONE);
+    let mut take = |v: f32, r: u32| {
+        if r != BEST_NONE && best_beats(v, r, bv, br) {
+            (bv, br) = (v, r);
+        }
+    };
+    for (p, c) in best.chunks_exact(2).enumerate() {
+        let (v, r) = (f32::from_bits(c[0]), c[1]);
+        if r == BEST_NONE || !stop.contains(&best_col(r)) {
+            take(v, r);
+            continue;
+        }
+        let lo = n.min(p * slice);
+        for (i, v) in read(lo, n.min(lo + slice) - lo).into_iter().enumerate() {
+            if v > -f32::MAX && !stop.contains(&(lo + i)) {
+                take(v, best_rank(lo + i));
+            }
+        }
+    }
+    match br {
+        BEST_NONE => (u32::MAX, -f32::MAX),
+        r => (best_col(r) as u32, bv),
+    }
+}
+
 /// `argmax_f32`'s order among equal maxima for column `col` (lower wins): thread `t = col %
 /// 1024` scans columns `t, t + 1024, ...` keeping the first strictly larger value, then two
 /// xor-butterflies keep the larger value and otherwise their own, so the pick is the lowest

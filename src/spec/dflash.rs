@@ -96,7 +96,7 @@ use crate::spec::{
     DeviceHidden, Draft, DraftRequest, ModelDrafter, ModelDrafterFactory, SeqId, TargetInfo,
 };
 
-pub use config::{Config, ConfigError, Dflash2, Flavor};
+pub use config::{Config, ConfigError, Dflash2, Flavor, Taps};
 use model::{BlockSeq, Feats, INGEST_CHUNK, Model, Rows};
 use weights::{Source, load_from_gguf};
 
@@ -471,9 +471,9 @@ impl DflashDrafter {
         backend.set_threads(target.threads.clamp(1, 8));
         backend.set_use_ref(target.use_ref);
         let buft = backend.buffer_type();
-        if opts.weights != crate::spec::DraftWeights::Model && matches!(source, Source::Gguf(_)) {
+        if opts.weights == crate::spec::DraftWeights::Q4 && matches!(source, Source::Gguf(_)) {
             tracing::warn!(
-                "--spec-draft-weights applies to Hugging Face checkpoints: the GGUF drafter \
+                "--spec-draft-weights q4 applies to Hugging Face checkpoints: the GGUF drafter \
                  is read as stored"
             );
         }
@@ -1845,4 +1845,14 @@ pub fn block_drafts_of(path: &std::path::Path) -> Result<Option<usize>, String> 
         .v2
         .is_some()
         .then(|| cfg.block_size - model::first_row(Flavor::Dflash, &cfg)))
+}
+
+/// What the `--spec dflash` drafter at `path` reads from a hyper-connection target, and at which
+/// layers, from its config alone (no weights read): every rank of tensor parallelism over
+/// machines reads it, also the ones that leave the drafting to rank 0.
+pub fn taps_of(path: &std::path::Path) -> Result<(Taps, Vec<usize>), String> {
+    let cfg = Source::open(path)?
+        .config(Flavor::Dflash)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((cfg.taps, cfg.target_layers))
 }

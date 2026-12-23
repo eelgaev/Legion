@@ -9,7 +9,11 @@ fn a_graph_within_the_free_memory_fits() {
 
 #[test]
 fn the_pool_already_held_counts() {
-    assert!(fits(1300 * MIB, 1200 * MIB, 0));
+    // Nothing free: what the pool holds already is all there is.
+    assert!(fits(1200 * MIB, 1200 * MIB, 0));
+    assert!(!fits(1300 * MIB, 1200 * MIB, 0));
+    // The pool grows by the rest only.
+    assert!(fits(1300 * MIB, 1200 * MIB, 100 * MIB));
 }
 
 #[test]

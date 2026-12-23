@@ -583,7 +583,7 @@ function drawKpis(s) {
   const dec = dash.series((p) => p.decode)[chartWindow];
   const pre = dash.series((p) => p.prefill)[chartWindow];
   slot("kpis").replaceChildren(
-    bigKpi("Decode (TG)", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together (TG). Peak: highest in the last 10 s; max: since this page opened."),
+    bigKpi("Decode (TG)", fixed(dash.decode.tokS, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together (TG). Peak: highest in the last 10 s; max: since this page opened."),
     bigKpi("Prefill (PP)", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read (PP). The 60 s / 10 min switch is shared by every chart on the page."),
     ttftKpi(l),
     stepKpi(),
@@ -783,7 +783,7 @@ function requestsRows(s) {
       { class: "dv-rsum" },
       sum("TG", tokens(e.generated_tokens ?? 0), "Tokens generated since the server booted, all requests together."),
       sum("PP", tokens(e.prompt_tokens ?? 0), "Prompt tokens actually read since boot: prefix-cache hits and revived chats are not counted."),
-      sum("TG/s", rt ? fixed(rt.decodeTokS, 1) : "n/a", "Live aggregate decode rate."),
+      sum("TG/s", rt ? fixed(dash.decode.tokS, 1) : "n/a", "Live aggregate decode rate."),
       sum("PP/s", rt ? fixed(rt.prefillTokS, 0) : "n/a", "Live aggregate prefill rate."),
     ),
   );
@@ -969,7 +969,7 @@ function drawSpec(s) {
       "spec",
       "Speculative decoding",
       { right: chip(`${hd.spec} ${specDepth(hd.spec_k)}`) },
-      h("div", { class: "dv-row big" }, h("b", { class: "decode" }, pct(live == null ? null : live * 100)), h("span", {}, "accepted"), h("span", { class: "dim" }, `all ${pct(all == null ? null : all * 100)} · depth ${sp.mean_k.toFixed(1)}`)),
+      h("div", { class: "dv-row big" }, h("b", { class: "decode" }, pct(live == null ? null : live * 100)), h("span", {}, "accepted"), h("span", { class: "dim" }, `all ${pct(all == null ? null : all * 100)} · depth ${fixed(dash.rates?.draftedPerStep ?? (sp.steps > 0 ? sp.drafted / sp.steps : null), 1)}`)),
       pos.length ? [h("div", { class: "dv-caption" }, "accepted by draft position"), bars] : empty("no drafts yet"),
     ),
   );
@@ -993,7 +993,7 @@ function drawMoe(s) {
         ? [
             h("div", { class: "dv-row" }, h("span", {}, "cache hit rate"), h("b", {}, pct(live == null ? null : live * 100)), h("span", { class: "dim" }, `all ${pct(total == null ? null : total * 100)}`)),
             meter(live ?? total ?? 0, { cls: "good" }),
-            h("div", { class: "dv-stats" }, stat("resident", `${e.expert_cache_slots} slots`, `${e.expert_cache_layers} layers`), stat("streamed", `${gb(r?.expertStreamGbS ?? 0)} GB/s`)),
+            h("div", { class: "dv-stats" }, stat("resident", `${e.expert_cache_slots} slots`, `${e.expert_cache_layers} layers`), stat("read (model bytes)", `${gb(r?.expertStreamGbS ?? 0)} GB/s`)),
           ]
         : h("div", { class: "dv-stats" }, stat("resident", "all experts", "no expert cache")),
     ),
@@ -1268,7 +1268,7 @@ function drawLinks() {
       "Links",
       { cls: "wide", right: windowToggle() },
       h("div", { class: "dv-chart-pair" }, charts),
-      h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is Legion's own bytes over the link per second; a remote rank's link has neither and draws no line."),
+      h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is the model bytes Legion's steps must read over the link per second of step time; a remote rank's link has neither and draws no line."),
     ),
   );
 }
