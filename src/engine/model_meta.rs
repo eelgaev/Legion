@@ -72,6 +72,8 @@ pub struct EffortLevel {
     pub supported: bool,
     /// It renders like this other level.
     pub maps_to: Option<String>,
+    /// `off` on a template without one: the engine closes the reasoning as soon as it opens.
+    pub by_engine: bool,
 }
 
 impl ModelMeta {

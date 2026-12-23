@@ -167,7 +167,7 @@ impl From<crate::engine::ModelInfo> for Model {
 /// `r` says: `thinking.types.enabled` is a thinking budget, `adaptive` the model's own length;
 /// `effort` has a leaf per level, `maps_to` on one that renders like another, the template's
 /// own `none` / `minimal` and `off` after them, and the level a request without one runs at
-/// as `default`.
+/// as `default`. `enforced_by: "engine"` on an `off` the template does not have.
 pub fn capabilities(
     vision: bool,
     r: &Reasoning,
@@ -182,6 +182,7 @@ pub fn capabilities(
                 name: name.into(),
                 supported: false,
                 maps_to: None,
+                by_engine: false,
             })
             .to_vec()
     } else {
@@ -192,6 +193,9 @@ pub fn capabilities(
         leaf.insert("supported".into(), l.supported.into());
         if let Some(to) = l.maps_to {
             leaf.insert("maps_to".into(), to.into());
+        }
+        if l.by_engine {
+            leaf.insert("enforced_by".into(), "engine".into());
         }
         effort.insert(l.name, leaf.into());
     }

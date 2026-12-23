@@ -9029,10 +9029,15 @@ impl LmEngine {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
         let (text, reasoning) = self.render(req)?;
+        // An off the engine enforces answers like the template's own: without the blank line
+        // its close ends in.
+        let close_space =
+            || (self.chat_format.think_marks()).is_some_and(|m| m.ends_in_space(&self.tokenizer));
         let start = ReplyStart {
             reasoning,
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
-                && self.chat_format.trims_content(&text),
+                && (self.chat_format.trims_content(&text)
+                    || (self.engine_off(req) && close_space())),
         };
         // A template that writes the BOS token itself (NemoChonk) gets no second one.
         let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
@@ -9084,9 +9089,10 @@ impl LmEngine {
                 // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
                 kwargs.remove(super::CONTROL_VECTOR_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
+                think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
                     .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
@@ -9111,13 +9117,25 @@ impl LmEngine {
         }
     }
 
-    /// The request's thinking budget ([`think_budget`]): the one it sent, else for a template
+    /// Whether the request says no thinking and the template has no off, so the engine ends
+    /// the reasoning (#1454). Never under a response format, which has none.
+    fn engine_off(&self, req: &GenerateRequest) -> bool {
+        req.template_kwargs.get(super::OFF_KWARG) == Some(&Value::Bool(true))
+            && req.response_format.is_none()
+            && !self.effort_switch.turns_off()
+    }
+
+    /// The request's thinking budget ([`think_budget`]): 0 for an off the template does not have
+    /// ([`Self::engine_off`]), else the one it sent, else for a template
     /// without a reasoning switch of its own the one its `reasoning_effort` stands for.
     /// `None` without one, for a response format (its grammar decides every token) or a
     /// format without reasoning markers.
     fn thinking_budget(&self, req: &GenerateRequest) -> Result<Option<u32>, EngineError> {
         if req.response_format.is_some() || self.chat_format.think_marks().is_none() {
             return Ok(None);
+        }
+        if self.engine_off(req) {
+            return Ok(Some(0));
         }
         if let Some(v) = req.template_kwargs.get(super::BUDGET_KWARG) {
             return match v.as_u64() {
@@ -14280,8 +14298,9 @@ impl<'t> Active<'t> {
             r.accept(token);
         }
 
-        // Stop strings are not checked until `min_tokens` tokens exist.
-        let checking = self.generated >= self.min_tokens;
+        // Stop strings are not checked until `min_tokens` tokens exist, nor on the thinking
+        // budget's close: its `\n\n` is the engine's text, not the model's.
+        let checking = self.generated >= self.min_tokens && forced.is_none();
         if let Some(stop) = self.text.token(outbox, token, raw, checking) {
             self.finish(outbox, FinishReason::StopSequence, Some(stop));
             return None;
