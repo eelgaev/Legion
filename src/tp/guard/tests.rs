@@ -142,3 +142,115 @@ fn steering_needs_the_complete_write() {
     graph(false).unwrap();
     refused(graph(true), "cvec reads a rank's part");
 }
+
+#[test]
+fn nonlinear_before_sum() {
+    let graph = build(types::F32, |c, [w, x, _], sum| {
+        sum(c.rms_norm(c.mul_mat(w, x), 1e-5))
+    });
+    refused(graph, "RMS_NORM reads");
+}
+
+fn gathered(trailing: i32) -> Result<(), String> {
+    build(types::F32, |c, [w, x, _], sum| {
+        let local = sum(c.mul_mat(w, x));
+        sum(c.pad_ext(local, [0; 4], [0, trailing, 0, 0]))
+    })
+}
+
+#[test]
+fn token_ranges_cannot_overlap() {
+    gathered(2).unwrap();
+    assert!(gathered(1).unwrap_err().contains("token gather"));
+}
+
+#[test]
+fn token_ranges_cannot_leave_a_hole() {
+    gathered(3).unwrap();
+    assert!(gathered(4).unwrap_err().contains("token gather"));
+}
+
+fn routed<'a>(c: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    let ids = c.new_tensor(types::I32, &[2, 3]).as_input();
+    let w = c.reshape_3d(w, 64, 4, 2);
+    let down = c.mul_mat_id(w, c.reshape_3d(x, 64, 1, 3), ids);
+    let weights = c.new_tensor(types::F32, &[1, 2, 3]).as_input();
+    c.mul(down, weights)
+}
+
+#[test]
+fn routed_choices_are_added_once() {
+    let graph = |second| {
+        build(types::F32, |c, [w, x, _], sum| {
+            let y = routed(c, w, x);
+            let choice = |i| c.view_2d(y, [4, 3], 32, i);
+            let a = choice(0);
+            sum(match second {
+                Some(i) => c.add(a, choice(i)),
+                None => a,
+            })
+        })
+    };
+    graph(Some(16)).unwrap();
+    refused(graph(Some(0)), "ADD reads");
+    // all_reduce makes a noncontiguous choice contiguous first.
+    refused(graph(None), "CONT reads");
+}
+
+#[test]
+fn packed_sum_has_two_distinct_products_and_views() {
+    let graph = |repeat, offset| {
+        build(types::F32, |c, [w, x, _], sum| {
+            let a = c.reshape_1d(c.mul_mat(w, x), 24);
+            let b = if repeat {
+                a
+            } else {
+                c.reshape_1d(c.mul_mat(w, x), 24)
+            };
+            let joined = sum(c.concat(a, b, 0));
+            let view = |at| c.view_2d(joined, [8, 3], 32, at);
+            c.add(view(0), view(offset))
+        })
+    };
+    graph(false, 96).unwrap();
+    refused(graph(true, 96), "summed twice");
+    assert!(graph(false, 92).unwrap_err().contains("packed sum"));
+}
+
+#[test]
+fn expert_epilogues_and_weighted_rewrites() {
+    use crate::model::core::{fused, mmq_few, node_fuse};
+    let graph = |activate, gate: Option<bool>| {
+        build(types::F32, |c, [w, x, _], sum| {
+            let ids = c.new_tensor(types::I32, &[2, 3]).as_input();
+            let w = c.reshape_3d(w, 64, 4, 2);
+            let down = mmq_few::mul_mat_id(c, w, c.reshape_3d(x, 64, 1, 3), ids);
+            if activate {
+                assert!(mmq_few::fuse_relu_clamp_sqr(down, 0.5, 2.));
+            }
+            let weights = c.new_tensor(types::F32, &[1, 2, 3]).as_input();
+            let y = match gate {
+                None => fused::moe_combine(c, down, weights),
+                Some(add) => {
+                    let mut args = vec![c.mul(down, weights)];
+                    if add {
+                        args.push(c.new_tensor(types::F32, &[4, 3]).as_input());
+                        args.push(c.new_tensor(types::F32, &[1, 3]).as_input());
+                    }
+                    c.external_with(
+                        &node_fuse::MOE_SUM_GATE,
+                        types::F32,
+                        [4, 3, 1, 1],
+                        &args,
+                        &[0, i32::from(add), 2],
+                    )
+                }
+            };
+            sum(y)
+        })
+    };
+    graph(false, None).unwrap();
+    graph(false, Some(false)).unwrap();
+    refused(graph(true, None), "mmq_few puts an activation");
+    refused(graph(false, Some(true)), "moe_sum_gate reads");
+}

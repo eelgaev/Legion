@@ -40,6 +40,8 @@ pub struct Context {
     /// File mappings that mapped-weight buffers point into. `Drop::drop` frees the buffers
     /// first, then this field unmaps.
     mappings: RefCell<Vec<memmap2::MmapMut>>,
+    /// Weight copies local to this graph (cache slots, staging and draft weights).
+    pub(crate) weight_sources: RefCell<std::collections::HashMap<usize, usize>>,
     /// [`Context::cast_shared`]'s nodes: (source, type, cast).
     pub(super) shared_casts: RefCell<Vec<SharedCast>>,
     /// [`Context::shared_node`]'s nodes: (source, key, node).
@@ -200,6 +202,7 @@ impl Context {
             buffers: RefCell::new(Vec::new()),
             allocator: RefCell::new(None),
             mappings: RefCell::new(Vec::new()),
+            weight_sources: RefCell::default(),
             shared_casts: RefCell::new(Vec::new()),
             shared_nodes: RefCell::new(Vec::new()),
             _not_sync: PhantomData,
@@ -516,7 +519,7 @@ impl Context {
         *slot = Some(Alloc::Own(allocator));
         if ok {
             // SAFETY: allocated just now, nothing computed yet.
-            unsafe { super::post_alloc::check(graph.raw()) }
+            unsafe { super::post_alloc::check(graph.raw(), &self.weight_sources.borrow()) }
         } else {
             Err(GgmlError::Alloc {
                 bytes: graph_buffer_size(buft, graph),
@@ -559,7 +562,7 @@ impl Context {
         *slot = Some(Alloc::Shared(allocator.clone()));
         if ok {
             // SAFETY: as in `alloc_graph`.
-            unsafe { super::post_alloc::check(graph.raw()) }?;
+            unsafe { super::post_alloc::check(graph.raw(), &self.weight_sources.borrow()) }?;
             Ok(grew || moved)
         } else {
             Err(GgmlError::Alloc { bytes: 0, buffer })

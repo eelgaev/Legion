@@ -510,7 +510,7 @@ fn expert_cache_takes_gateless_experts() {
 }
 
 /// One step's group of a sequence in slot 0 of `exec` (blocks 0..16), `logits` rows.
-fn one_seq_step(
+pub(super) fn one_seq_step(
     exec: &mut crate::model::core::Executor,
     tokens: &[u32],
     n_past: usize,
@@ -805,7 +805,7 @@ fn mtp_exec(dir: &tempfile::TempDir) -> crate::model::core::Executor {
 }
 
 /// An MTP group of the tokens `tokens` at `n_past` in slot 0.
-fn mtp_group<'a>(
+pub(super) fn mtp_group<'a>(
     tokens: &'a [u32],
     n_past: usize,
     blocks: &'a [u32],

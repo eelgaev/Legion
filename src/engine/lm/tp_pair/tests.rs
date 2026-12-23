@@ -487,10 +487,35 @@ async fn nemochonk_ranks_give_one_ranks_text() {
         assert!(report.contains("ffn_up_exps.weight"));
         assert_eq!(report.contains("2 a drafted token"), mtp);
         preview.tp_plan = Some(crate::tp::Mode::Run);
-        let e = LmEngine::load(preview).err().unwrap().to_string();
-        assert!(e.contains("without a plan"), "{e}");
+        let planned = nemo_replies(preview.clone()).await;
         let one = nemo_replies(cfg(1)).await;
         let two = nemo_replies(cfg(2)).await;
         assert_eq!(one, two, "mtp {mtp}");
+        assert_eq!(two, planned, "mtp {mtp}");
+        if !mtp {
+            use crate::spec::dflash::tiny::{TINY_V2, TinyDraft, write_gguf};
+            let draft = dir.path().join("dflash.gguf");
+            write_gguf(
+                &draft,
+                &TinyDraft {
+                    v2: Some(TINY_V2),
+                    target_vocab: tiny::n_vocab() as usize,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            preview.spec = SpecConfig {
+                kind: SpecKind::Dflash,
+                draft: Some(draft),
+                k: 5,
+                fixed: true,
+                ..Default::default()
+            };
+        }
+        let run = |c| generate(LmEngine::load(c).unwrap(), Round::Rollback, false);
+        let got = run(preview.clone()).await;
+        preview.tp_plan = None;
+        assert_eq!(got, run(preview).await, "mtp {mtp}");
+        assert_eq!(got.0[0], got.0[1]);
     }
 }

@@ -603,8 +603,8 @@ pub(super) struct ModelArgs {
     /// is split over the two GPUs too. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
-    /// Dense Qwen3.5 and Muse Glimmer GGUFs. Check prints cuts, memory and sums.
-    /// Run serves with --tp 2 through 8 local ranks. Ranks can share KV heads
+    /// Check prints cuts, memory and sums. Run serves dense Qwen3.5 and Muse Glimmer
+    /// with --tp 2 through 8 local ranks, NemoChonk with --tp 2. Ranks can share KV heads
     /// by copying their weights and cache. Above two ranks only Qwen3.5 MTP can
     /// draft. Different cuts can change output.
     #[arg(long, value_name = "MODE", value_enum)]

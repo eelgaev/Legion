@@ -58,13 +58,23 @@ pub fn set_note(f: Rewrite) {
     let _ = NOTE.set(f);
 }
 
+type Sources = std::collections::HashMap<usize, usize>;
+type WeightCheck = unsafe fn(graph: *mut ffi::ggml_cgraph, copies: &Sources) -> Result<(), String>;
+
+static WEIGHT_CHECK: OnceLock<WeightCheck> = OnceLock::new();
+
+/// Like [`set_check`], with each copied weight mapped to its original tensor.
+pub(crate) fn set_weight_check(f: WeightCheck) {
+    let _ = WEIGHT_CHECK.set(f);
+}
+
 /// Refuses an allocated graph that must not run (see [`Rewrite`] for the pointer).
 pub type Check = unsafe fn(graph: *mut ffi::ggml_cgraph) -> Result<(), String>;
 
 static CHECK: OnceLock<Check> = OnceLock::new();
 
 /// Sets a check of every graph allocated from now on, on any backend, after every rewrite (the
-/// first call wins): one it refuses fails its allocation (#1444, `tp::guard`).
+/// first call wins): one it refuses fails its allocation.
 pub fn set_check(f: Check) {
     let _ = CHECK.set(f);
 }
@@ -73,10 +83,16 @@ pub fn set_check(f: Check) {
 ///
 /// # Safety
 /// As [`Rewrite`].
-pub(crate) unsafe fn check(graph: *mut ffi::ggml_cgraph) -> Result<(), super::GgmlError> {
+pub(crate) unsafe fn check(
+    graph: *mut ffi::ggml_cgraph,
+    copies: &Sources,
+) -> Result<(), super::GgmlError> {
     // SAFETY: the caller's.
-    (CHECK.get()).map_or(Ok(()), |f| {
-        unsafe { f(graph) }.map_err(super::GgmlError::Refused)
+    if let Some(f) = CHECK.get() {
+        unsafe { f(graph) }.map_err(super::GgmlError::Refused)?;
+    }
+    WEIGHT_CHECK.get().map_or(Ok(()), |f| {
+        unsafe { f(graph, copies) }.map_err(super::GgmlError::Refused)
     })
 }
 

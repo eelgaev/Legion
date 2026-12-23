@@ -401,7 +401,7 @@ impl Act {
 }
 
 /// Where the nodes keep their [`Act`] (as `legion_nvfp4_mm::act`) in `op_params`.
-const P_ACT: usize = 10;
+pub(crate) const P_ACT: usize = 10;
 
 fn act_of(dst: &ffi::ggml_tensor) -> Act {
     match dst.op_params[P_ACT] {

@@ -2000,6 +2000,21 @@ impl Model {
         self.tp_guard = Some(crate::tp::Guard::new(plan, rank, find));
     }
 
+    pub(crate) fn note_weight_copy(&self, ctx: &Context, name: &str, w: Tensor<'_>) {
+        if self.tp_guard.is_some()
+            && let Some(src) = self
+                .weights
+                .get(name)
+                .or_else(|| self.mtp.as_ref()?.get(name))
+                .or_else(|| self.host_tier.as_ref()?.tensor(name))
+            && src.raw() != w.raw()
+        {
+            ctx.weight_sources
+                .borrow_mut()
+                .insert(w.raw() as usize, src.raw() as usize);
+        }
+    }
+
     pub(crate) fn needs_sum(&self, il: usize, role: crate::tp::Role) -> bool {
         self.tp_guard
             .as_ref()
@@ -3449,6 +3464,9 @@ impl Model {
         x: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let w = self.w(name)?;
+        if self.requant.is_some() {
+            self.note_weight_copy(ctx, name, w);
+        }
         let scale = linear::scale_name(name).and_then(|s| self.w(&s).ok());
         let input_scale = name
             .strip_suffix(".weight")

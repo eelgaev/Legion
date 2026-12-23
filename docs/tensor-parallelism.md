@@ -43,8 +43,10 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
 - **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+, Muse Glimmer and
   NemoChonk always do. Gemma 4 offers both modes.
 - **`--tp 2 --tp-plan check`** previews NemoChonk's weight cuts. It counts logical sums.
-  Plain `--tp 2` combines the mixer and routed expert sums and gathers token splits
-  for larger steps. NemoChonk does not support `--tp-plan run` yet.
+  **`--tp 2 --tp-plan run`** serves from the plan with the same equal cuts as plain
+  `--tp 2`. Both pack the mixer and routed expert sums together and gather disjoint
+  token ranges for larger steps. MTP splits across the pair. DFlash runs on rank zero.
+  Control vectors and per-request factors work with either path.
 
 Two V100 SXM2 16 GB on one NVLink pair, one user, with a drafter (MTP; DFlash 2 for Muse):
 

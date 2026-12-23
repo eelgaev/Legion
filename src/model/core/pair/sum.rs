@@ -316,7 +316,13 @@ impl PairSum {
 const P_ME: usize = 0;
 const P_SUM: usize = 1;
 const P_DIRECT: usize = P_SUM + 2;
-const _: () = assert!(P_DIRECT < EXTERNAL_PARAMS);
+const P_RANKS: usize = P_DIRECT + 1;
+const _: () = assert!(P_RANKS < EXTERNAL_PARAMS);
+
+pub(crate) fn participants(dst: &ffi::ggml_tensor) -> (i32, i32) {
+    let p = external_params(dst);
+    (p[P_ME], p[P_RANKS])
+}
 
 /// Only direct peers advance the message count on device during replay.
 pub(crate) fn capture_safe(dst: &ffi::ggml_tensor) -> bool {
@@ -331,7 +337,8 @@ pub fn all_reduce<'a>(ctx: &'a Context, sum: &PairSum, me: usize, x: Tensor<'a>)
     );
     let x = if x.is_contiguous() { x } else { ctx.cont(x) };
     let p = sum as *const PairSum as u64;
-    let mut params = [0i32; P_DIRECT + 1];
+    let mut params = [0i32; P_RANKS + 1];
+    params[P_RANKS] = sum.ranks() as i32;
     params[P_DIRECT] = i32::from(sum.direct);
     params[P_ME] = me as i32;
     params[P_SUM] = p as u32 as i32;

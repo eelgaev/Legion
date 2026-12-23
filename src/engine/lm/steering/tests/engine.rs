@@ -18,7 +18,7 @@ use crate::model::nemochonk::tiny;
 use crate::spec::{SpecConfig, SpecKind};
 
 /// A direction for every layer, `seed`'s, added at twice a sub-layer's usual size.
-fn vector(dir: &Path, seed: usize) -> PathBuf {
+pub(super) fn vector(dir: &Path, seed: usize) -> PathBuf {
     let mut w = GgufWriter::new();
     w.set("general.architecture", &Value::String(cvec::ARCH.into()))
         .unwrap();

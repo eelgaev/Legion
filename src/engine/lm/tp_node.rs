@@ -272,11 +272,10 @@ pub(super) fn plan(
     ranks: usize,
 ) -> Result<(crate::tp::Plan, String), LoadError> {
     let started = std::time::Instant::now();
-    if gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH)
-        && (ranks != 2 || cfg.tp_plan != Some(crate::tp::Mode::Check))
-    {
-        return Err(device(
-            "NemoChonk supports --tp 2 --tp-plan check only. To serve, use --tp 2 without a plan",
+    let nemo = gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH);
+    if nemo && ranks != 2 {
+        return Err(LoadError::Device(
+            "NemoChonk needs --tp 2 with --tp-plan".into(),
         ));
     }
     if !gguf
@@ -285,7 +284,7 @@ pub(super) fn plan(
         .is_some_and(super::tp_pair::by_rank)
     {
         return Err(LoadError::Device(
-            "--tp-plan run needs dense Qwen3.5 or Muse Glimmer".into(),
+            "--tp-plan run needs dense Qwen3.5, Muse Glimmer or NemoChonk".into(),
         ));
     }
     if super::drafts_with_mtp_head(&cfg.spec)
@@ -306,6 +305,36 @@ pub(super) fn plan(
     };
     let plan =
         crate::tp::serve::plan_for(&files, &speeds, cfg.control_vector.is_some()).map_err(bad)?;
+    if nemo && cfg.tp_plan == Some(crate::tp::Mode::Run) {
+        if super::drafts_with_mtp_head(&cfg.spec) && head.is_none() {
+            return Err(bad(
+                "NemoChonk MTP requires a separate head with --spec-draft".into(),
+            ));
+        }
+        // Both the packed target and the separate draft sums need all projections cut.
+        for (i, node) in plan.global.nodes.iter().enumerate() {
+            if !node.ports.sums.is_empty() && !plan.joins.iter().any(|j| j.producer as usize == i) {
+                return Err(bad(format!("NemoChonk needs a sum at {}", node.site)));
+            }
+        }
+        if plan.ranks[0].dims != plan.ranks[1].dims {
+            return Err(bad(
+                "NemoChonk needs equal halves of heads and expert rows".into()
+            ));
+        }
+        for file in &files {
+            if let Some(t) = file
+                .tensors()
+                .into_iter()
+                .find(|t| t.name.ends_with("_exps.scale"))
+            {
+                return Err(bad(format!(
+                    "{}: per-expert scales are unsupported",
+                    t.name
+                )));
+            }
+        }
+    }
     let check = cfg
         .tp_pair
         .as_ref()

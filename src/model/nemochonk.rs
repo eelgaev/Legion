@@ -1164,7 +1164,9 @@ impl Model {
         let ids = t.remap(ctx, &pass.graph, selected, n);
         let name = |k: usize| format!("blk.{il}.{}.weight", KINDS[k]);
         let hinted = |k: usize, w: Tensor<'a>, res: Tensor<'a>| {
-            self.linear.hint(ctx, &name(k), w, res);
+            let key = name(k);
+            self.note_weight_copy(ctx, &key, w);
+            self.linear.hint(ctx, &key, w, res);
             res
         };
         let staged = t.staged_routed(ctx, &pass.graph, x, Some(selected), n, |x, ws| {

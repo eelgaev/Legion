@@ -216,3 +216,41 @@ fn mismatched_hello(cfg: &crate::engine::lm::LmConfig) {
     );
     handle.join().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_mixed_factors_and_prefixes() {
+    use crate::engine::lm::LmEngine;
+    use crate::model::nemochonk::tiny;
+    use engine::{ask, config};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.gguf");
+    tiny::write(&model, 13, 4096).unwrap();
+    let mut cfg = config(&model, Some(engine::vector(dir.path(), 1)));
+    cfg.tp = 2;
+    cfg.max_seqs = 4;
+    let p = "The quick brown fox jumps over the lazy dog, again. ".repeat(6);
+    let mixed = async |e: LmEngine| {
+        let (a, b, c) = tokio::join!(
+            ask(&e, &p, json!(false)),
+            ask(&e, &p, json!(true)),
+            ask(&e, &p, json!(0.7)),
+        );
+        assert_ne!(a.0, b.0);
+        assert_ne!(b.0, c.0);
+        for (factor, text) in [
+            (json!(false), &a.0),
+            (json!(true), &b.0),
+            (json!(0.7), &c.0),
+        ] {
+            let (again, cached) = ask(&e, &p, factor).await;
+            assert!(cached > 0);
+            assert_eq!(&again, text);
+        }
+        assert_eq!(ask(&e, &p, json!(0.5)).await.1, 0);
+        [a.0, b.0, c.0]
+    };
+    let hand = mixed(LmEngine::load(cfg.clone()).unwrap()).await;
+    cfg.tp_plan = Some(crate::tp::Mode::Run);
+    assert_eq!(hand, mixed(LmEngine::load(cfg).unwrap()).await);
+}
