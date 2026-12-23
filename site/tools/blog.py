@@ -205,7 +205,7 @@ def chart(lines, where, strict):
             if not cmd[0].strip():
                 fail(where, "cli line without a command")
             label = f"CLI ({esc(c.group(1).strip())}){esc(c.group(2) or '')}:"
-            parts.append((5, f'<p class="note">{label}</p>\n<pre><code>{esc(chr(10).join(cmd))}</code></pre>'))
+            parts.append((5, f'<p class="note">{label}</p>\n<pre><code>{code_html(chr(10).join(cmd), "sh")}</code></pre>'))
             seen["cli"] = True
         elif m:
             key, val = m.group(1), m.group(2).strip()
@@ -372,7 +372,7 @@ def parse_kind(lines, where, strict):
             if not cmd[0].strip():
                 fail(where, "cli line without a command")
             label = f"CLI ({esc(cl.group(1).strip())}){esc(cl.group(2) or '')}:"
-            c["cli"].append(f'<p class="note">{label}</p>\n<pre><code>{esc(chr(10).join(cmd))}</code></pre>')
+            c["cli"].append(f'<p class="note">{label}</p>\n<pre><code>{code_html(chr(10).join(cmd), "sh")}</code></pre>')
             continue
         if not m:
             if "|" not in line:
@@ -890,6 +890,38 @@ def indent(text, n):
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------- code colours
+
+# Per language: (class, pattern) in order, the first that matches wins; the rest of the text stays plain. The colours are
+# in style.css (.k-*). Done here at build time: no script on the page, and the text of a block never changes.
+STR = r'"(?:\\.|[^"\\\n])*"'
+CODE = {
+    "json": [("key", STR + r"(?=\s*:)"), ("str", STR), ("num", r"-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b"),
+             ("lit", r"\b(?:true|false|null)\b"), ("dim", r"[{}\[\],:]")],
+    "sh": [("com", r"(?:(?<=\s)|^)#[^\n]*"), ("str", STR + r"|'[^']*'"), ("lit", r"\$\{?\w+\}?"),
+           ("key", r"(?:(?<=\s)|^)--?[A-Za-z][\w-]*"), ("num", r"(?<=\s)\d+(?:\.\d+)?(?=\s|$)"),
+           ("cmd", r"(?:^|(?<=\| )|(?<=&& ))[a-z][\w./-]*"), ("dim", r"\\$")],
+    "python": [("com", r"#[^\n]*"), ("str", r'"""[\s\S]*?"""|[frb]?' + STR + r"|[frb]?'(?:\\.|[^'\\\n])*'"),
+               ("cmd", r"\b(?:and|as|assert|async|await|break|class|continue|def|del|elif|else|except|finally|for|from|if|import|"
+                       r"in|is|lambda|not|or|pass|raise|return|try|while|with|yield)\b"),
+               ("lit", r"\b(?:True|False|None)\b"), ("num", r"\b\d+(?:\.\d+)?\b"), ("key", r"\b\w+(?==[^=])")],
+}
+CODE["bash"] = CODE["sh"]
+CODE_RE = {k: re.compile("|".join(f"(?P<{c}>{p})" for c, p in v), re.M) for k, v in CODE.items()}
+
+
+def code_html(text, lang):
+    """A code block's text as HTML, with its parts in <span class="k-..."> where the language is known."""
+    if lang not in CODE_RE:
+        return esc(text)
+    out, at = [], 0
+    for m in CODE_RE[lang].finditer(text):
+        if m.end() > m.start():
+            out.append(esc(text[at:m.start()]) + f'<span class="k-{m.lastgroup}">{esc(m.group())}</span>')
+            at = m.end()
+    return "".join(out) + esc(text[at:])
+
+
 # ---------------------------------------------------------------- block Markdown
 
 RAW_BLOCK = re.compile(r"^<(div|p|figure|table|details|section|aside|ul|ol|pre|blockquote|hr|img|iframe|nav|!--)[\s>/]")
@@ -918,7 +950,7 @@ def markdown(text, where, strict):
                 blocks.append(chart(body, at, strict))
             elif re.fullmatch(r"[\w+-]*", info):
                 cls = f' class="language-{info}"' if info else ""
-                blocks.append(f"<pre><code{cls}>{esc(chr(10).join(body))}</code></pre>")
+                blocks.append(f"<pre><code{cls}>{code_html(chr(10).join(body), info)}</code></pre>")
             else:
                 fail(at, f"bad code block info {info!r}")
             i = j + 1
@@ -1226,6 +1258,13 @@ def check_tree(site):
 def self_test(site):
     """The chart kinds work: the template's examples render, the label spreading keeps its gaps, and the
     checks stop bad blocks. Run by publish.sh --check."""
+    for lang, code, want in [
+            ("json", '{"a": "b: \\"c\\"", "n": [1, -2.5, true]}', ['k-key">"a"', 'k-str">"b: ', 'k-num">-2.5', 'k-lit">true']),
+            ("sh", 'legion serve --model "a b.gguf" \\\n  --port 80  # note <x>', ['k-cmd">legion', 'k-key">--model', 'k-com"># note &lt;x&gt;']),
+            ("python", 'x = f(a=True)  # hi', ['k-key">a', 'k-lit">True', 'k-com"># hi'])]:
+        got = code_html(code, lang)
+        if any(w not in got for w in want) or re.sub(r"</?span[^>]*>", "", got) != esc(code):
+            fail("self-test", f"{lang} code colours: {got}")
     tags = read_tags(site / "blog" / "tags.txt")
     body = read_post(site / "blog" / "_template.md", tags)["body"]
     for kind in KINDS:
