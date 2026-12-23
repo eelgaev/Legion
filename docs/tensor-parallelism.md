@@ -52,10 +52,16 @@ Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 wi
 
 Start one server per machine, with the same model and flags and its own rank. Rank 0 answers requests:
 
+Machine 0:
+
 ```sh
-# machine 0                                        # machine 1
-legion serve --model M --device cuda \             legion serve --model M --device cuda \
-  --tp-rank 0 --tp-peers IP0:PORT,IP1:PORT           --tp-rank 1 --tp-peers IP0:PORT,IP1:PORT
+legion serve --model M --device cuda --tp-rank 0 --tp-peers IP0:PORT,IP1:PORT
+```
+
+Machine 1:
+
+```sh
+legion serve --model M --device cuda --tp-rank 1 --tp-peers IP0:PORT,IP1:PORT
 ```
 
 RDMA is used when both ends have it (`--tp-transport`). Tested commands for two DGX Sparks:
@@ -71,4 +77,4 @@ RDMA is used when both ends have it (`--tp-transport`). Tested commands for two 
 - **It helps dense models most.** In a MoE model a token reads few weights, so the exchanges between the GPUs can eat
   what the split saves.
 - **Greedy text can differ in places** from a layer split: the partial results are added in another order.
-- Every flag is in [serving.md](serving.md) and `legion serve --help`.
+- Every `--tp*` flag is explained in `legion serve --help`.
