@@ -5632,8 +5632,50 @@ impl Executor {
             .expect("checked above")
             .lend_for(tokens, longest)
             .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))?;
+        // Whole experts (#1465): rank 0's steps compute them only once the other rank said its
+        // cache is lent for them too. An error is the lend's: the engine takes it back on both.
+        if self.tp.is_some() && self.model.experts().is_some_and(|r| r.whole_lend()) {
+            self.tp_whole_agreed()?;
+            self.whole_experts_agreed()?;
+        }
         self.alloc_spares();
         Ok(true)
+    }
+
+    /// Both ranks' expert caches are lent for whole experts: this rank's steps compute them until
+    /// the restore ([`ExpertResidency::whole_agreed`]).
+    ///
+    /// [`ExpertResidency::whole_agreed`]: crate::residency::experts::ExpertResidency::whole_agreed
+    pub fn whole_experts_agreed(&mut self) -> Result<(), ModelError> {
+        let r = self.model.experts_mut().ok_or("no expert cache".into());
+        r.and_then(|r| r.whole_agreed())
+            .map_err(|e: String| ModelError::Ggml(GgmlError::External(e)))
+    }
+
+    /// Where this rank's halves of the routed experts are, for the other rank of the pair on CUDA
+    /// device `peer` (`--tp-prefill experts`, [`crate::residency::whole`]).
+    pub fn half_stacks(&self, peer: usize) -> Result<crate::residency::whole::HalfStacks, String> {
+        self.model.half_stacks(peer)
+    }
+
+    /// Prompt steps compute whole experts, half of them on this rank ([`Model::set_whole_experts`]):
+    /// on a GPU in the prompts that borrow the expert cache, on the CPU in steps of at least
+    /// `min_tokens` tokens.
+    pub fn set_whole_experts(
+        &mut self,
+        rank: usize,
+        peer: crate::residency::whole::HalfStacks,
+        min_tokens: usize,
+    ) -> Result<(), String> {
+        let gpu = self.last().backend.device().kind() != crate::ggml::DeviceKind::Cpu;
+        if gpu && !self.model.experts().is_some_and(|r| r.can_lend()) {
+            return Err(
+                "whole experts in prompts need an expert cache that prompts borrow \
+                        (--experts cache)"
+                    .into(),
+            );
+        }
+        self.model.set_whole_experts(rank, peer, min_tokens)
     }
 
     /// Makes the next [`Self::lend_experts`] lean ([`ExpertResidency::set_lean_lend`], #1369):

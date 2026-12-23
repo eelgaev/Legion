@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use super::{DeviceChoice, LmConfig, LmEngine, LoadError};
 use crate::ggml::BufferType;
-use crate::model::core::Attention;
 use crate::model::core::pair::sum::{PairSum, SLOT_BYTES};
+use crate::model::core::{Attention, Executor};
 use crate::node::local::{LocalLink, LocalServe, local_link};
+use crate::residency::whole::HalfStacks;
 
 /// One rank of `--tp-per-gpu`, in its load's [`LmConfig::tp_pair`].
 #[derive(Clone)]
@@ -27,7 +28,36 @@ pub struct TpPairRank {
     /// The pair's group in the process's KV host tier plan (both ranks size from one budget,
     /// `super::host_tier::Ledger`).
     pub group: u64,
+    /// `--tp-prefill experts`: where each rank's halves of the experts are.
+    pub(super) halves: Halves,
     ends: Arc<Mutex<Ends>>,
+}
+
+/// Where each rank's halves of the routed experts are, told by each once it has loaded
+/// (`--tp-prefill experts`, [`crate::residency::whole`]). They stay there as long as steps run: the
+/// ranks stop between steps, rank 1 first (rank 0 joins its thread).
+#[derive(Clone, Default)]
+pub(super) struct Halves(Arc<Mutex<[Option<HalfStacks>; 2]>>);
+
+impl Halves {
+    /// Rank `rank`'s, for the other rank on CUDA device `peer`.
+    pub fn tell(&self, exec: &Executor, rank: usize, peer: usize) -> Result<(), String> {
+        let mine = exec.half_stacks(peer)?;
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[rank] = Some(mine);
+        Ok(())
+    }
+
+    /// Makes `exec`, rank `rank`, compute whole experts in prompts from the other rank's halves.
+    pub fn join(&self, exec: &mut Executor, rank: usize) -> Result<(), String> {
+        let peer = self.0.lock().unwrap_or_else(|e| e.into_inner())[1 - rank].take();
+        let peer = peer.ok_or("the other rank did not say where its experts are")?;
+        exec.set_whole_experts(rank, peer, crate::residency::STAGE_MIN_TOKENS)?;
+        tracing::info!(
+            rank,
+            "--tp-prefill experts: long prompts compute half of the experts whole on each GPU"
+        );
+        Ok(())
+    }
 }
 
 /// The two ends of the ranks' control link, until each rank's load takes its own.
@@ -65,12 +95,14 @@ impl TpPairRank {
             serve: Some(serve),
             rank1: None,
         }));
+        let halves = Halves::default();
         let group = super::host_tier::new_group();
         [0, 1].map(|rank| Self {
             rank,
             cuda: first + rank,
             sum: sum.clone(),
             group,
+            halves: halves.clone(),
             ends: ends.clone(),
         })
     }
@@ -154,6 +186,24 @@ pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
     ))
 }
 
+/// Why `cfg` cannot run `--tp-prefill experts` (`None`: it can, or does not ask for it).
+pub(super) fn whole_refused(cfg: &LmConfig) -> Option<String> {
+    use crate::residency::ExpertMode;
+    if cfg.tp_prefill == super::TpPrefill::Rows {
+        return None;
+    }
+    let what = if !is_arch(cfg, &[crate::model::nemochonk::ARCH]) {
+        "is for NemoChonk only"
+    } else if cfg.tp != 2 && cfg.tp_pair.is_none() {
+        "needs --tp 2"
+    } else if cfg.device != DeviceChoice::Cpu && cfg.residency.mode != ExpertMode::Cache {
+        "needs --experts cache"
+    } else {
+        return None;
+    };
+    Some(format!("--tp-prefill experts {what}"))
+}
+
 /// Whether `cfg`'s model is a GGUF file of one of `archs`.
 pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
     cfg.model_path.is_file()
@@ -166,15 +216,29 @@ pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
 /// Each rank's config: its share of `cfg`, one GPU, the pair's all-reduce. The sliding layers
 /// in rings whatever the attention (the CPU gathers), as under the meta device.
 pub(super) fn rank_configs(cfg: &LmConfig, sum: Arc<PairSum>, first: usize) -> [LmConfig; 2] {
-    TpPairRank::pair(sum, first).map(|r| LmConfig {
-        tp: 1,
-        tp_per_gpu: false,
-        tp_pair: Some(r),
-        // The rank's GPU is `r.cuda` (see `layout`), not a group's first.
-        first_gpu: 0,
-        ring_gather: true,
-        ..cfg.clone()
-    })
+    TpPairRank::pair(sum, first)
+        .map(|r| LmConfig {
+            tp: 1,
+            tp_per_gpu: false,
+            tp_pair: Some(r),
+            // The rank's GPU is `r.cuda` (see `layout`), not a group's first.
+            first_gpu: 0,
+            ring_gather: true,
+            ..cfg.clone()
+        })
+        .map(whole_prompts)
+}
+
+/// A rank's `cfg` for `--tp-prefill experts`: its expert cache stages whole experts, and every
+/// prompt that borrows it is a long one (a short prompt's lend promises the steps of an unlent
+/// cache).
+fn whole_prompts(mut cfg: LmConfig) -> LmConfig {
+    if cfg.tp_prefill == super::TpPrefill::Experts {
+        cfg.residency.whole_prompts = true;
+        cfg.long_prompts.short_min_tokens = Some(0);
+        cfg.long_prompts.short_image_tokens = Some(0);
+    }
+    cfg
 }
 
 /// The inboxes' memory on each GPU (host memory on the CPU) and the host memory both GPUs

@@ -2181,6 +2181,8 @@ pub struct LmConfig {
     /// (`--tp-per-gpu`, [`tp_pair`]): each GPU its own executor, graphs and launch thread over
     /// its share of the model, the layers' partial sums added over NVLink.
     pub tp_per_gpu: bool,
+    /// How `--tp 2` computes the routed experts of long prompts (`--tp-prefill`).
+    pub tp_prefill: TpPrefill,
     /// Set by `--tp-per-gpu` for each of its ranks' loads (not a setting).
     pub tp_pair: Option<tp_pair::TpPairRank>,
     /// GLM-5.3-Flash over several GPUs: every GPU works on every token (attention by heads,
@@ -2659,6 +2661,7 @@ impl LmConfig {
             node: None,
             tp_net: None,
             tp_per_gpu: false,
+            tp_prefill: TpPrefill::Rows,
             tp_pair: None,
             glm_parallel_decode: false,
             pair_tp: false,
@@ -3500,6 +3503,16 @@ pub enum KvMemory {
     /// makes every allocation managed (weights too), so it must be set in the environment;
     /// `--kv-cache-tokens` then sizes the cache past the GPUs' memory, under `--tp` too.
     Managed,
+}
+
+/// How the two GPUs of `--tp 2` share out the routed experts in long prompts (#1465).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum TpPrefill {
+    /// As in every step: half of every expert's rows on each GPU.
+    #[default]
+    Rows,
+    /// Half of the experts on each GPU, whole ([`crate::residency::whole`]).
+    Experts,
 }
 
 /// Per-sequence KV slots under tensor parallelism.
@@ -5662,7 +5675,8 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        if let Some(why) = tp_pair::pair_only_refused(&cfg) {
+        let refused = tp_pair::pair_only_refused(&cfg).or_else(|| tp_pair::whole_refused(&cfg));
+        if let Some(why) = refused {
             return Err(LoadError::Device(why));
         }
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
@@ -5680,13 +5694,13 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
-        // A sequence's steering is not sent to other ranks or nodes.
-        if cfg.control_vector.is_some()
-            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
-        {
+        // Tensor parallel ranks get every sequence's factor with the step
+        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device and the nodes of a model
+        // split by layers do not steer.
+        if cfg.control_vector.is_some() && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some()) {
             return Err(LoadError::Device(
-                "--control-vector does not run with tensor parallelism or a model split over \
-                 machines yet"
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs) or a model split over machines by layers yet"
                     .into(),
             ));
         }
@@ -8509,6 +8523,14 @@ impl LmEngine {
         // Tensor parallelism over machines (#619): the ranks above 0 run rank 0's steps from
         // here on; rank 0 connects to them, and every rank keeps the fewest KV blocks.
         let mut tp_buffer_bytes = 0u64;
+        if let Some(p) = &cfg.tp_pair
+            && cfg.tp_prefill == TpPrefill::Experts
+        {
+            // The pair's GPUs are neighbours: rank 0's, then rank 1's.
+            let peer = p.cuda + 1 - 2 * p.rank;
+            (p.halves.tell(&exec, p.rank, peer))
+                .map_err(|e| LoadError::Device(format!("--tp-prefill experts: {e}")))?;
+        }
         if let Some(start) = tp_start.take() {
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own
             // blocks past the device's in its steps, as one GPU alone does.

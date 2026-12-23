@@ -697,8 +697,8 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
-- Only NemoChonk so far; other architectures, tensor parallelism and models split over machines refuse
-  the flag.
+- Only NemoChonk so far, also with `--tp 2`, where both GPUs load the vector and steer the summed outputs.
+  Other architectures and models split over machines by layers refuse the flag.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
   cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared
