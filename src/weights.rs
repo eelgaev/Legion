@@ -48,6 +48,10 @@ pub enum LoadError {
     },
 }
 
+/// With [`Options::release`], the bytes of computed tensors set between two releases of the
+/// model files' page cache.
+const RELEASE_EVERY: usize = 4 << 30;
+
 /// One placement group: a context whose tensors all live in one buffer of `buft`.
 struct Group {
     buft: BufferType,
@@ -413,6 +417,7 @@ impl Weights {
                 });
             }
             drop(tx);
+            let mut since_release = 0;
             for (i, bytes) in rx {
                 let (info, t, _) = &mut computed[i];
                 let bytes = bytes.map_err(|reason| LoadError::Compute {
@@ -433,6 +438,12 @@ impl Weights {
                 match unsafe { t.host_bytes_mut() } {
                     Some(dst) => dst.copy_from_slice(&bytes),
                     None => t.set_bytes_at(0, &bytes),
+                }
+                // (A page a worker still reads comes from the file again.)
+                since_release += bytes.len();
+                if opts.release && since_release >= RELEASE_EVERY {
+                    gguf.release_page_cache();
+                    since_release = 0;
                 }
             }
             Ok(())

@@ -139,6 +139,11 @@ pub struct Options<'t> {
     pub parallel_device: bool,
     /// The page cache of host pieces ([`PageCache`]).
     pub page_cache: PageCache,
+    /// Drop the file pages of what went to a device as it is written, not only when the load
+    /// is over (#1456): on a GPU sharing the host's memory the cache of a whole checkpoint
+    /// would leave the kernel no free memory by then, and the buffers allocated next scattered
+    /// pages, which it later moves together (kcompactd) while prompts run.
+    pub release: bool,
     pub topology: Option<&'t Topology>,
     /// Map the file and point plain-CPU tensors into it instead of reading them
     /// (default true; `--no-mmap` turns it off).
@@ -174,6 +179,7 @@ impl Options<'_> {
             chunk: DEFAULT_CHUNK,
             parallel_device: false,
             page_cache: PageCache::Auto,
+            release: false,
             topology: None,
             mmap: true,
             aliases: &[],
@@ -280,7 +286,7 @@ pub fn read_all(files: &[File], jobs: Vec<Job<'_>>, opts: &Options<'_>) -> Resul
                             base,
                             len,
                         },
-                        drop_cache: false,
+                        drop_cache: opts.release,
                     });
                     base += len;
                 }
@@ -430,6 +436,14 @@ fn run(file: &File, unit: Unit<'_>, staging: &mut Vec<u8>) -> io::Result<()> {
             }
             file.read_exact_at(&mut staging[..len], unit.offset)?;
             sink.write_at(base, &staging[..len]);
+            if unit.drop_cache {
+                let _ = posix_fadvise(
+                    file.as_raw_fd(),
+                    unit.offset as i64,
+                    len as i64,
+                    PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+                );
+            }
             Ok(())
         }
     }
@@ -589,6 +603,7 @@ mod tests {
         let opts = Options {
             threads: 4,
             page_cache: PageCache::Auto,
+            release: false,
             parallel_device: false,
             chunk: 4096,
             topology: None,
@@ -627,6 +642,7 @@ mod tests {
         let opts = Options {
             threads: 3,
             page_cache: PageCache::Auto,
+            release: false,
             parallel_device: false,
             chunk: 7000,
             topology: None,
@@ -662,6 +678,7 @@ mod tests {
         let opts = Options {
             threads: 4,
             page_cache: PageCache::Auto,
+            release: false,
             chunk: 1000,
             parallel_device,
             topology: None,
@@ -725,6 +742,7 @@ mod tests {
         let opts = Options {
             threads: 2,
             page_cache: PageCache::Auto,
+            release: false,
             parallel_device: false,
             chunk: 9000,
             topology: Some(&topo),

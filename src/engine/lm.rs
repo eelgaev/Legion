@@ -6073,6 +6073,7 @@ impl LmEngine {
         if drop_cache {
             gguf.release_page_cache();
         }
+        opts.release = drop_cache;
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
