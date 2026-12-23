@@ -42,6 +42,7 @@ mod host_time;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
+mod load_cache;
 mod mtp_ngram;
 mod node;
 mod pair_tp;
@@ -6079,6 +6080,11 @@ impl LmEngine {
         if drop_cache {
             gguf.release_page_cache();
         }
+        // And while the load reads, wherever little memory is left (#1456).
+        let mut cache_watch = drop_cache.then(|| {
+            let files = gguf.file_cache();
+            load_cache::Watch::start(load_cache::mem_free, move || files.release())
+        });
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
@@ -8443,6 +8449,9 @@ impl LmEngine {
                     Drafting::Model(d) => Some(d),
                     _ => None,
                 };
+                if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+                    load_cache::gather_free();
+                }
                 return Err(tp_node::follow(
                     exec,
                     start,
@@ -8453,10 +8462,21 @@ impl LmEngine {
                 ));
             }
             let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            // Every rank has loaded. One that reads the checkpoint over the network from this
+            // machine has filled the page cache here again since the release above (21 GiB with
+            // two DGX Sparks), and with little free memory left the kernel compacts it while
+            // requests run (#1456).
+            if drop_cache {
+                gguf.release_page_cache();
+            }
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
             hbm_blocks = hbm_blocks.min(blocks);
+        }
+
+        if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+            load_cache::gather_free();
         }
 
         // #1159: VRAM the fit could not see free (it measured the steps' buffers next to
