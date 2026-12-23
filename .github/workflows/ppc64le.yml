@@ -24,7 +24,7 @@ on:
         description: Integration tests to run too (names from tests/, by spaces)
         default: ''
       units:
-        description: Run the unit tests
+        description: Build with CUDA and run the unit tests
         type: boolean
         default: true
 permissions:
@@ -179,11 +179,13 @@ jobs:
           echo "$f" | grep -q power9-vector
           ! echo "$f" | grep -E 'power10|mma|prefix|pcrel|paired'
       - name: release build with --features cuda (POWER9, sm_70)
+        if: github.event_name != 'workflow_dispatch' || inputs.units
         run: |
           ccache --zero-stats
           cargo build --release --features cuda
           ccache --show-stats
       - name: no POWER10 instructions
+        if: github.event_name != 'workflow_dispatch' || inputs.units
         run: bash .github/ci/check-no-power10.sh target/release/legion
       # #1433: the first 6 fail on ppc64le (64 KiB pages?) and pass on x86_64/aarch64; the last
       # two assert wall-clock times that a busy 4-CPU runner misses. Skipped until #1433 is
