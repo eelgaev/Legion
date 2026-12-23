@@ -924,7 +924,7 @@ impl Run<'_> {
                 // SAFETY: a node of the op.
                 unsafe { (m.before)(&*node, n) }.map_err(GgmlError::External)?;
             }
-            let launched = match &e.execs[k] {
+            let launch = match &e.execs[k] {
                 // SAFETY: a capture of this device's kernels; its stream.
                 Some(x) => unsafe { x.launch(self.stream) }.map_err(|status| {
                     // SAFETY: the caller's; node indices in range.
@@ -935,13 +935,20 @@ impl Run<'_> {
                     // Named before the sync that follows aborts on a sticky error.
                     tracing::error!("{e}");
                     GgmlError::External(e)
-                })?,
-                None => false,
+                }),
+                None => Ok(false),
             };
-            if launched && let Some((m, node, n)) = meets {
+            // After a failed launch too, as a single sum's: the other thread must not wait here
+            // for two minutes. Not where nothing launched: the units meet one by one below.
+            let mut met = Ok(());
+            if !matches!(launch, Ok(false))
+                && let Some((m, node, n)) = meets
+            {
                 // SAFETY: as above.
-                unsafe { (m.after)(&*node, n) }.map_err(GgmlError::External)?;
+                met = unsafe { (m.after)(&*node, n) }.map_err(GgmlError::External);
             }
+            let launched = launch?;
+            met?;
             if !launched {
                 // Not captured (refused), or taken over since the check above: the same units
                 // directly.

@@ -59,6 +59,22 @@ fn each_rank_loads_one_gpu_of_the_pair() {
 }
 
 #[test]
+fn a_ranks_prompts_borrow_the_cache_earlier_unless_told_otherwise() {
+    use super::super::LongPrompts;
+    let mut l = LongPrompts::default();
+    l.pair_min_tokens();
+    assert_eq!(l.min_tokens, super::super::PAIR_LONG_PROMPT);
+    for given in [0, 1000, 8192] {
+        let mut l = LongPrompts {
+            min_tokens: given,
+            ..Default::default()
+        };
+        l.pair_min_tokens();
+        assert_eq!(l.min_tokens, given);
+    }
+}
+
+#[test]
 fn each_rank_takes_its_own_end_once() {
     let [r0, r1] = rank_configs(&cfg(2), cpu_sum(), 0);
     let (r0, r1) = (r0.tp_pair.unwrap(), r1.tp_pair.unwrap());

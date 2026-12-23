@@ -81,6 +81,10 @@ pub(super) struct KvLend {
     /// The most host bytes the pieces holding blocks in use may take while the tail is lent
     /// ([`default_host_budget`]; 0 where the GPUs cannot map host memory: they are evicted).
     pub(super) host_budget: usize,
+    /// Lends of this process that keep pieces in host memory, each up to its own
+    /// [`Self::host_budget`]: 2 for the ranks of a GPU pair (`--tp 2`), whose pieces the process
+    /// counts together, else 1.
+    lends: usize,
     /// Host bytes the pieces of the last shrink kept (0 while grown).
     pub(super) host_held: usize,
     /// Whether the GPUs can map host memory into the pools: then a grow with no VRAM left
@@ -202,6 +206,12 @@ pub(super) struct HostPlan {
 /// AC922).
 pub(super) fn default_host_budget(lent: usize, available: u64) -> usize {
     lent.min(usize::try_from(available / 8).unwrap_or(usize::MAX))
+}
+
+/// The most bytes of host pieces the process may hold while each of its `lends` lends keeps up
+/// to `budget`.
+pub(super) fn host_cap(budget: usize, lends: usize) -> usize {
+    budget.saturating_mul(lends.max(1))
 }
 
 /// Tokens of the KV pool that keep VRAM under the bounded host expert tier (#37): the rest
@@ -400,7 +410,8 @@ impl KvLend {
     /// into the pools).
     ///
     /// `partial` (the bounded host tier, #37): a sequence past `keep` maps only the pieces
-    /// the blocks it needs are in ([`Self::grow`]).
+    /// the blocks it needs are in ([`Self::grow`]). `lends`: see [`Self::lends`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn at_load(
         exec: &Executor,
         layout: &layout::Layout,
@@ -408,6 +419,7 @@ impl KvLend {
         n_blocks: usize,
         partial: bool,
         keep_vram_free: usize,
+        lends: usize,
     ) -> Result<Option<(Self, Vec<usize>)>, LoadError> {
         if keep >= n_blocks {
             return Ok(None);
@@ -419,6 +431,7 @@ impl KvLend {
             leave: Vec::new(),
             tails: Vec::new(),
             host_budget: 0,
+            lends,
             host_held: 0,
             host_ok: false,
             partial,
@@ -534,7 +547,7 @@ impl KvLend {
                 let keep = host
                     .and_then(|h| h.offsets.get(k))
                     .map_or(&[][..], |o| &o[..]);
-                let pieces = unmap(t, from, to, keep, self.host_budget)?;
+                let pieces = unmap(t, from, to, keep, host_cap(self.host_budget, self.lends))?;
                 sum += pieces.iter().map(|p| p.1).sum::<usize>();
                 tails.push(Tail { row, pieces });
                 k += 1;
@@ -639,6 +652,14 @@ impl KvLend {
         self.host_held = 0;
         self.leave = self.leave_now();
         Ok((bytes, restored, host))
+    }
+
+    /// Counts none of the blocks past `keep` as mapped, whatever is: after a shrink that failed
+    /// on this rank or another. The next [`Self::grow`] maps those that are not.
+    pub(super) fn unsure(&mut self) {
+        self.grown = false;
+        self.mapped = self.keep;
+        self.leave = self.leave_now();
     }
 
     /// Unmaps the blocks past `keep` again once no step runs: none of them may be in use but

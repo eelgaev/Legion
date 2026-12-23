@@ -238,11 +238,15 @@ fn dense_min_tokens(class: u8) -> i64 {
 /// Whether the op takes the plain matmul `w @ x`: switched on (`--dense-mmq-few`), the weight on
 /// an sm_80+ GPU, at least [`dense_min_tokens`] columns and [`fits_dense`].
 pub fn dense_usable(w: Tensor<'_>, x: Tensor<'_>) -> bool {
-    if !DENSE_ON.load(Ordering::Relaxed) || !cfg!(feature = "cuda") || !fits_dense(w, x) {
-        return false;
-    }
-    let min = dense_min_tokens(class_on(w.cuda_device()));
-    min > 0 && x.ne()[1] >= min
+    DENSE_ON.load(Ordering::Relaxed)
+        && cfg!(feature = "cuda")
+        && dense_takes(class_on(w.cuda_device()), w, x)
+}
+
+/// [`dense_usable`] for a weight on a GPU of class `class`, the op switched on.
+fn dense_takes(class: u8, w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let min = dense_min_tokens(class);
+    min > 0 && x.ne()[1] >= min && fits_dense(w, x)
 }
 
 /// Whether the op can compute the plain matmul `w @ x`: one Q8_0 weight `[k, rows]` in one

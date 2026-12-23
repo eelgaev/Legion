@@ -105,7 +105,8 @@ pub struct Meeting {
     /// Called with a captured piece's first node of the op and how many it holds, before the
     /// piece is launched.
     pub before: unsafe fn(&ffi::ggml_tensor, u64) -> Result<(), String>,
-    /// The same after CUDA took the launch (else the piece's nodes launch one by one).
+    /// The same after the launch, one that failed included (not where the piece's nodes launch
+    /// one by one instead).
     pub after: unsafe fn(&ffi::ggml_tensor, u64) -> Result<(), String>,
 }
 

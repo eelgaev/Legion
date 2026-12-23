@@ -2489,6 +2489,14 @@ impl LongPrompts {
         self.lent_step_cap = self.lent_step_cap.min(cap);
     }
 
+    /// On a pair's ranks (`--tp 2`, #1439) prompts borrow the cache from [`PAIR_LONG_PROMPT`]
+    /// tokens, unless `--long-prompt-tokens` set another number than the default.
+    pub fn pair_min_tokens(&mut self) {
+        if self.min_tokens == Self::default().min_tokens {
+            self.min_tokens = PAIR_LONG_PROMPT;
+        }
+    }
+
     /// A lent step's token budget: `planned` (the long steps' size or the default steps',
     /// whichever is bigger, or a host tier pass), at most [`Self::lent_step_cap`].
     pub fn lent_budget(&self, planned: usize) -> usize {
@@ -2825,6 +2833,12 @@ const GATELESS_LENT_STEP: usize = 4096;
 /// 4,096 tokens, 1,336 at 8,192 and 1,360 at 16,384, whose buffers (4.7 GiB) left part of the
 /// KV pool's tail no VRAM.
 const PAIR_LENT_STEP: usize = 8192;
+
+/// [`LongPrompts::min_tokens`]' default on a pair's ranks. Below it a prompt reads the experts
+/// its cache misses in place, over the host link, for every layer on both GPUs. On two V100s
+/// (NemoChonk, two runs) borrowed from 512 tokens a 0.6K prompt read in 0.85 s instead of 1.0, a
+/// 1K one in 1.35 instead of 1.55, a 1.7K one in 1.85 instead of 2.5.
+const PAIR_LONG_PROMPT: usize = 512;
 
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
 /// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
@@ -5841,10 +5855,15 @@ impl LmEngine {
                 .routed_gate()
         {
             let cap = match &cfg.tp_pair {
-                Some(_) => PAIR_LENT_STEP,
-                None => GATELESS_LENT_STEP,
+                // A drafter model on the first rank's GPU leaves no room for the bigger step
+                // (NemoChonk with DFlash 2 on two V100s: ggml-cuda's pool ran out and aborted).
+                Some(_) if cfg.spec.kind != crate::spec::SpecKind::Dflash => PAIR_LENT_STEP,
+                _ => GATELESS_LENT_STEP,
             };
             cfg.long_prompts.cap_lent_steps(cap);
+            if cfg.tp_pair.is_some() {
+                cfg.long_prompts.pair_min_tokens();
+            }
         } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
             // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
             // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
@@ -8026,7 +8045,11 @@ impl LmEngine {
             // and on the bounded host tier's machine and model with every routed expert in host
             // memory (`tier_whole`, #37 round 17): prompts of 2K and more lend the cache whole, so
             // only short ones' buffers may spill; ~120 more slots on a 24 GB card.
-            let fill_prompt_room = cfg.residency.fills_prompt_room(spill_default || tier_whole);
+            // Not on a pair's rank (#1439), whose cache no refit builds again with a prompt step's
+            // room free: its short prompts' buffers went to host memory step after step (a 1.6K
+            // prompt read in 6.1 s, 2.4 s in VRAM).
+            let fill_prompt_room = (cfg.residency)
+                .fills_prompt_room((spill_default && cfg.tp_pair.is_none()) || tier_whole);
             if fill_prompt_room && layout.stages.iter().any(|(d, _)| d.is_some_and(spills)) {
                 tracing::info!(
                     "expert cache takes the prompt steps' compute room (prompt buffers may spill \
@@ -8094,6 +8117,8 @@ impl LmEngine {
                         n_blocks,
                         kv_tier,
                         cfg.keep_vram_free,
+                        // Each rank of a pair keeps the same blocks.
+                        if cfg.tp_pair.is_some() { 2 } else { 1 },
                     )? {
                         for (l, b) in long.iter_mut().zip(&bytes) {
                             *l += b;
@@ -11779,12 +11804,7 @@ impl Worker {
         // Nothing held past the kept blocks: a lend as without host memory.
         let host = host.filter(|h| h.bytes > 0);
         let t = Instant::now();
-        let lend = self.kv_lend.as_mut().expect("checked above");
-        let held = host.as_ref().map(|_| self.pool.slow_used());
-        let mut shrunk = self
-            .exec
-            .tp_kv_shrink(held.unwrap_or_default())
-            .and_then(|()| lend.shrink(&mut self.exec, host.as_ref()));
+        let mut shrunk = self.kv_shrink_ranks(host.as_ref());
         if host.is_some()
             && let Err(e) = &shrunk
         {
@@ -11793,12 +11813,10 @@ impl Worker {
             // it as without host memory (or map it all again if something still holds it).
             tracing::warn!(error = %e, "cannot keep the KV tail in host memory; evicting what it holds");
             self.kv_evict_tail(keep);
-            let lend = self.kv_lend.as_mut().expect("checked above");
             shrunk = if self.pool.slow_in_use() == 0 {
-                self.exec
-                    .tp_kv_shrink(Vec::new())
-                    .and_then(|()| lend.shrink(&mut self.exec, None))
+                self.kv_shrink_ranks(None)
             } else {
+                let lend = self.kv_lend.as_mut().expect("checked above");
                 self.exec
                     .tp_kv_grow(0)
                     .and_then(|()| lend.grow(&self.exec, 0, usize::MAX))
@@ -11839,6 +11857,22 @@ impl Worker {
                 tracing::warn!(error = %e, "--kv-vmm-keep: cannot give the KV pools' tail back")
             }
         }
+    }
+
+    /// [`kv_vmm::KvLend::shrink`] on every rank of a GPU pair (`--tp 2`), this one last; the bytes
+    /// given back here. One that fails may have unmapped part of its tail: whichever it was, no
+    /// rank's tail counts as mapped then ([`kv_vmm::KvLend::unsure`]), so the pool hands out none
+    /// of its blocks before the next grow has mapped them on all of them.
+    fn kv_shrink_ranks(&mut self, host: Option<&kv_vmm::HostPlan>) -> Result<usize, String> {
+        let held = host.map(|_| self.pool.slow_used()).unwrap_or_default();
+        let others = self.exec.tp_kv_shrink(held);
+        let lend = self.kv_lend.as_mut().expect("a lent KV tail");
+        let here = lend.shrink(&mut self.exec, host);
+        let done = others.and(here);
+        if done.is_err() {
+            lend.unsure();
+        }
+        done
     }
 
     /// Lends the expert cache's VRAM to the long prompt about to be read (see [`LongPrompts`]);
