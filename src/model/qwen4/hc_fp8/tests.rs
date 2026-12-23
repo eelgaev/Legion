@@ -57,7 +57,8 @@ fn cpu_reference_matches_the_chain_on_decoded_copies() {
             let scale = 1.0 / hc as f32;
             let mixed = if ours {
                 assert!(shape_fits((down, down_s), (up, up_s), xn, hc, true));
-                mix(&ctx, (down, down_s), (up, up_s), xn, hc, scale)
+                let (mixed, _) = mix(&ctx, (down, down_s), (up, up_s), xn, hc, scale, None);
+                mixed
             } else {
                 let lo = ctx.silu(ctx.scale(ctx.mul_mat(down_f, xn), scale));
                 let gate = ctx.mul_mat(up_f, lo);
@@ -86,6 +87,49 @@ fn cpu_reference_matches_the_chain_on_decoded_copies() {
         };
         assert_eq!(am.len(), (e * n) as usize);
         assert!(rel(&am, &bm) < 1e-4, "{n} tokens, mixed: {}", rel(&am, &bm));
+    }
+}
+
+/// With an inject matrix the mix and the gate keep their bits, and the logits are ggml's matmul
+/// of it to F32 rounding.
+#[test]
+fn inject_rows_come_with_the_mix() {
+    let (e, hc, rank, n) = (64i64, HC, 32i64, 3i64);
+    let k = e * hc;
+    let val = |m: usize, d: f32| move |i: usize| ((i * m % 97) as f32 - 48.0) / d;
+    let (dc, ds, _) = copy_of(rank as usize, k as usize, val(31, 900.0));
+    let (uc, us, _) = copy_of(k as usize, rank as usize, val(17, 400.0));
+    let mut b = Backend::cpu().unwrap();
+    let ctx = Context::new(32, 64);
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
+    let (down, down_s) = (input(types::I8, &[k, rank]), input(types::F32, &[rank]));
+    let (up, up_s) = (input(types::I8, &[rank, k]), input(types::F32, &[k]));
+    let (xn, w) = (input(types::F32, &[k, n]), input(types::F32, &[k, hc]));
+    let (d, u, s) = ((down, down_s), (up, up_s), 1.0 / hc as f32);
+    let (plain, none) = mix(&ctx, d, u, xn, hc, s, None);
+    let (mixed, inj) = mix(&ctx, d, u, xn, hc, s, Some(w));
+    assert!(none.is_none());
+    let outs = [plain, mixed, inj.unwrap(), ctx.mul_mat(w, xn)].map(|t| ctx.cont(t).as_output());
+    let mut g = ctx.new_graph(64);
+    for t in outs {
+        g.expand(t);
+    }
+    ctx.alloc_graph(&g, ComputeAllocator::new(b.buffer_type()))
+        .unwrap();
+    assert!(inject_fits(w, xn, hc));
+    assert!(!inject_fits(xn, xn, hc));
+    down.set_bytes(&dc);
+    down_s.set_f32(&ds);
+    up.set_bytes(&uc);
+    up_s.set_f32(&us);
+    let vals = |len: i64, m, d| (0..len as usize).map(val(m, d)).collect::<Vec<f32>>();
+    xn.set_f32(&vals(k * n, 29, 30.0));
+    w.set_f32(&vals(k * hc, 13, 50.0));
+    b.compute(&g).unwrap();
+    let [plain, mixed, inj, want] = outs.map(|t| t.to_f32());
+    assert_eq!(plain, mixed);
+    for (a, b) in inj.iter().zip(&want) {
+        assert!((a - b).abs() < 1e-3 * (1.0 + b.abs()), "{a} {b}");
     }
 }
 

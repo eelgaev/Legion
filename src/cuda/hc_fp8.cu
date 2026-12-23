@@ -3,7 +3,7 @@
 // side, the shapes, when it runs and the CPU reference are in src/model/qwen4/hc_fp8.rs.
 //
 // - `hc_fp8_down<N>`: lo[t][r] = silu(lo_scale * s_r * sum_j w[r][j] * xn[t][j]) for the rank's
-//   rows r, DOWN_ROWS rows a CTA of DOWN_THREADS threads: each thread takes 16-byte chunks of the
+//   rows r (and, given, the inject matrix's dot products with xn), DOWN_ROWS rows a CTA of DOWN_THREADS threads: each thread takes 16-byte chunks of the
 //   rows (one 128-bit load a row per K step, all rows' loads before the products), decodes them to
 //   F32 (E4M3 -> half is exact) and multiplies them with the tokens' xn (read through the cache:
 //   every CTA reads the same xn); warp sums, then the CTA's warps in order.
@@ -41,6 +41,10 @@ struct legion_hc_fp8 {
     int32_t         n;       // tokens, 1-8
     float           lo_scale;  // the SiLU's input scale (1 / hc)
     float           scale;     // the mix's scale (1 / hc)
+    // The inject matvec (#1456), null for none: inj[t][c] = sum_j inj_w[c][j] * xn[t][j], the
+    // per-stream logits the next combine reads, by one more CTA of the down kernel.
+    const float * inj_w;  // F32 [hc][k]
+    float *       inj;    // F32 [n][hc]
 };
 
 // Launch both kernels on `stream`; return a cudaError_t.
@@ -58,6 +62,7 @@ constexpr int DOWN_WARPS   = DOWN_THREADS / 32;
 constexpr int UP_WARPS     = 8;
 // Chunks of 8 values a lane takes of an up row (rank <= UP_IT * 256).
 constexpr int UP_IT        = 4;
+static_assert(HC == DOWN_ROWS, "the inject rows are one CTA's");
 static_assert(HC * MAX_TOK <= 32 && DOWN_ROWS * MAX_TOK <= 32, "warp_sums32");
 
 __device__ __forceinline__ float2 e4m3x2(uint16_t two) {
@@ -80,6 +85,8 @@ template <int N>
 __global__ void __launch_bounds__(DOWN_THREADS) hc_fp8_down(const legion_hc_fp8 p) {
     const int r0 = blockIdx.x * DOWN_ROWS;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    // The last CTA, where there is an inject matrix: its HC = DOWN_ROWS rows of F32 weights.
+    const bool inject = r0 >= p.rank;
     float acc[DOWN_ROWS][N];
 #pragma unroll
     for (int r = 0; r < DOWN_ROWS; ++r)
@@ -95,11 +102,26 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc_fp8_down(const legion_hc_fp8 
     };
     // The first weights while the kernel ahead (the norm that writes xn) still runs.
     uint4 raw[DOWN_ROWS];
-    if (tid * 16 < p.k) {
+    if (tid * 16 < p.k && !inject) {
         load(raw, tid * 16);
     }
     pdl_enter();
-    for (int k0 = tid * 16; k0 < p.k; k0 += DOWN_THREADS * 16) {
+    for (int k0 = tid * 4; inject && k0 < p.k; k0 += DOWN_THREADS * 4) {
+        float4 w[DOWN_ROWS];
+#pragma unroll
+        for (int r = 0; r < DOWN_ROWS; ++r) {
+            w[r] = __ldg((const float4 *) (p.inj_w + (int64_t) r * p.k + k0));
+        }
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const float4 x = __ldg((const float4 *) (p.xn + (int64_t) t * p.k + k0));
+#pragma unroll
+            for (int r = 0; r < DOWN_ROWS; ++r) {
+                acc[r][t] += w[r].x * x.x + w[r].y * x.y + w[r].z * x.z + w[r].w * x.w;
+            }
+        }
+    }
+    for (int k0 = tid * 16; !inject && k0 < p.k; k0 += DOWN_THREADS * 16) {
         if (k0 >= DOWN_THREADS * 16) {
             load(raw, k0);
         }
@@ -156,6 +178,10 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc_fp8_down(const legion_hc_fp8 
             s += part[w][tid];
         }
         const int row = r0 + r;
+        if (inject) {
+            p.inj[t * HC + r] = s;
+            return;
+        }
         p.lo[(int64_t) t * p.rank + row] = legion_hc_lo_act(s * p.down_s[row], p.lo_scale, 0.0f);
     }
 }
@@ -258,7 +284,7 @@ template <int N>
 void launch(const legion_hc_fp8 & p, cudaStream_t st) {
     // Programmatic dependent launches (compute capability 12.x, #1456): each kernel's first weight
     // loads, which no kernel writes, are issued while the kernel ahead of it still runs.
-    launch_pdl(hc_fp8_down<N>, dim3(p.rank / DOWN_ROWS), dim3(DOWN_THREADS), 0, st, p);
+    launch_pdl(hc_fp8_down<N>, dim3(p.rank / DOWN_ROWS + (p.inj_w ? 1 : 0)), dim3(DOWN_THREADS), 0, st, p);
     launch_pdl(hc_fp8_up_mix<N>, dim3((p.e + UP_WARPS - 1) / UP_WARPS), dim3(UP_WARPS * 32), 0, st, p);
 }
 

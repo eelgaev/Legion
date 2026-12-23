@@ -109,7 +109,10 @@ fn shape_fits(
 
 /// The mixed block input `scale · Σ_c xn_c · sigmoid(up · silu(down · xn / hc))` (`[e, n]` F32)
 /// of the normed streams `xn` (`[hc · e, n]`) with the mixer's FP8 copies `down` and `up`
-/// (codes, row scales). Needs [`fits`]. The node holds the low-rank gate after the mix.
+/// (codes, row scales). Needs [`fits`]. The node holds the low-rank gate after the mix, and
+/// with `inj` ([`inject_fits`], #1456) then the inject logits `inj · xn` (`[hc, n]`, returned
+/// too): the matvec ggml runs on cuBLAS, two launches a mixer, in one more CTA of the down
+/// kernel (F32 sums in another order).
 pub fn mix<'a>(
     ctx: &'a Context,
     down: (Tensor<'a>, Tensor<'a>),
@@ -117,17 +120,33 @@ pub fn mix<'a>(
     xn: Tensor<'a>,
     hc: i64,
     scale: f32,
-) -> Tensor<'a> {
+    inj: Option<Tensor<'a>>,
+) -> (Tensor<'a>, Option<Tensor<'a>>) {
     let [k, n, _, _] = xn.ne();
     let (e, rank) = (k / hc, down.0.ne()[1]);
+    let n_inj = if inj.is_some() { hc } else { 0 };
+    let mut srcs = vec![down.0, down.1, up.0, up.1, xn];
+    srcs.extend(inj);
     let node = ctx.external_with(
         &HC_FP8_MIX,
         types::F32,
-        [(e + rank) * n, 1, 1, 1],
-        &[down.0, down.1, up.0, up.1, xn],
+        [(e + rank + n_inj) * n, 1, 1, 1],
+        &srcs,
         &[hc as i32, scale.to_bits() as i32, e as i32, n as i32],
     );
-    ctx.view_2d(node, [e, n], e as usize * 4, 0)
+    let at = ((e + rank) * n) as usize * 4;
+    let logits = inj.map(|_| ctx.view_2d(node, [hc, n], hc as usize * 4, at));
+    (ctx.view_2d(node, [e, n], e as usize * 4, 0), logits)
+}
+
+/// Whether [`mix`] takes the inject matrix `inj` (F32 `[hc · e, hc]`, as an NVFP4 checkpoint
+/// loads it) beside mixers it takes.
+pub fn inject_fits(inj: Tensor<'_>, xn: Tensor<'_>, hc: i64) -> bool {
+    inj.ty() == types::F32
+        && inj.ne() == [xn.ne()[0], hc, 1, 1]
+        && inj.is_contiguous()
+        && !inj.is_meta()
+        && inj.is_host() == xn.is_host()
 }
 
 fn param(dst: &ffi::ggml_tensor, i: usize) -> i32 {
@@ -201,6 +220,17 @@ unsafe fn cpu_mix(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
         for (j, v) in lo.iter().enumerate() {
             *out.add(e * n + j) = *v;
         }
+        if !dst.src[5].is_null() {
+            let w = &*dst.src[5];
+            for t in 0..n {
+                for c in 0..hc {
+                    let row = (w.data as *const u8).add(c * w.nb[1]) as *const f32;
+                    let row = std::slice::from_raw_parts(row, k);
+                    let v: f32 = row.iter().zip(col(t)).map(|(a, b)| a * b).sum();
+                    *out.add((e + rank) * n + t * hc + c) = v;
+                }
+            }
+        }
     }
 }
 
@@ -221,6 +251,8 @@ struct Params {
     n: i32,
     lo_scale: f32,
     scale: f32,
+    inj_w: *const f32,
+    inj: *mut f32,
 }
 
 #[cfg(feature = "cuda")]
@@ -256,6 +288,11 @@ unsafe fn cuda_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             n,
             lo_scale: 1.0 / hc as f32,
             scale: f32::from_bits(param(dst, 1) as u32),
+            inj_w: match dst.src[5] {
+                w if w.is_null() => std::ptr::null(),
+                w => (*w).data as *const f32,
+            },
+            inj: (dst.data as *mut f32).add((e * n + dw.ne[1] as i32 * n) as usize),
         };
         match legion_hc_fp8_mix_launch(&p, stream) {
             0 => Ok(()),

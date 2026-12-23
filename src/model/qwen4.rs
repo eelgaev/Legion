@@ -1167,6 +1167,11 @@ impl Model {
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
+            // `--hc-fp8`: the inject matvec in the mixer's op (#1456).
+            if inject && let Some((mixed, inj)) = self.hc_fp8_inject(ctx, xn, prefix, w("inject")?)
+            {
+                return Ok((mixed, Some(inj)));
+            }
             // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op
             // (#1392).
             if inject
@@ -1324,7 +1329,7 @@ impl Model {
             && let Some(up) = self.mixer_twin(&format!("{prefix}_up.weight"))
             && hc_fp8::fits(down, up, xn, hc.n)
         {
-            return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale));
+            return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale, None).0);
         }
         // A Basalt pack (#1392), one-token steps: the mixer after its norm from the pack's FP8
         // rows as stored, one op with the bits of the BF16 copies' chain below (ggml's matvecs,
@@ -1383,6 +1388,26 @@ impl Model {
             ),
         };
         self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
+    }
+
+    /// `--hc-fp8`: the mixer `prefix` after its norm from its FP8 copies ([`Self::hc_mix_tail`])
+    /// with the inject matvec `inj @ xn` in the same op: `(mixed, inject)`, where the op takes
+    /// them (#1456).
+    fn hc_fp8_inject<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        prefix: &str,
+        inj: Tensor<'a>,
+    ) -> Option<(Tensor<'a>, Tensor<'a>)> {
+        let hc = self.qwen4().hc.n;
+        let down = self.mixer_twin(&format!("{prefix}_down.weight"))?;
+        let up = self.mixer_twin(&format!("{prefix}_up.weight"))?;
+        if !hc_fp8::fits(down, up, xn, hc) || !hc_fp8::inject_fits(inj, xn, hc) {
+            return None;
+        }
+        let (mixed, inject) = hc_fp8::mix(ctx, down, up, xn, hc, 1.0 / hc as f32, Some(inj));
+        Some((mixed, inject?))
     }
 
     /// The mixer `prefix` after its norm at a one-token step from a Basalt pack's FP8 rows with
@@ -1757,6 +1782,10 @@ impl Model {
             }
             let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
             let xn = ctx.reshape_2d(xn, e * hc_n, n);
+            // `--hc-fp8`: the inject matvec in the mixer's op (#1456).
+            if let Some((mixed, inject)) = self.hc_fp8_inject(ctx, xn, prefix, inj) {
+                return Ok((res, mixed, inject));
+            }
             // A Basalt pack's FP8 mixer rows at one token: the inject matvec in the mixer's op.
             if let Some((mixed, inject)) = self.hc_pack8_inject(ctx, xn, prefix, true, inj) {
                 return Ok((res, mixed, inject));
