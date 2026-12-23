@@ -106,6 +106,11 @@ fn gather_bytes(free: u64) -> usize {
     (take >> 21 << 21) as usize
 }
 
+/// How much [`gather_free`] takes at a time, and how long it goes on at most: on a box that had
+/// also served the other rank's reads, taking 20 GiB took 10 to 83 s.
+const GATHER_STEP: usize = 256 << 20;
+const GATHER_TIME: Duration = Duration::from_secs(10);
+
 /// Takes most of the free memory in 2 MiB pages and gives it back at once: the kernel moves the
 /// small pieces in use together for that now, and not while requests run. Needs no privileges;
 /// where transparent huge pages are off, or the kernel is older than 5.14, nothing changes.
@@ -116,9 +121,10 @@ pub(super) fn gather_free() {
         return;
     }
     let t = std::time::Instant::now();
+    let mut filled = 0;
     // SAFETY: a fresh private anonymous mapping, which nothing else knows of, advised, filled
-    // by the kernel and unmapped here.
-    let filled = unsafe {
+    // by the kernel piece by piece within its length, and unmapped here.
+    unsafe {
         let p = libc::mmap(
             std::ptr::null_mut(),
             len,
@@ -130,16 +136,23 @@ pub(super) fn gather_free() {
         if p == libc::MAP_FAILED {
             return;
         }
-        let filled = libc::madvise(p, len, libc::MADV_HUGEPAGE) == 0
-            && libc::madvise(p, len, libc::MADV_POPULATE_WRITE) == 0;
+        if libc::madvise(p, len, libc::MADV_HUGEPAGE) == 0 {
+            while filled < len && t.elapsed() < GATHER_TIME {
+                let step = GATHER_STEP.min(len - filled);
+                if libc::madvise(p.byte_add(filled), step, libc::MADV_POPULATE_WRITE) != 0 {
+                    break;
+                }
+                filled += step;
+            }
+        }
         libc::munmap(p, len);
-        filled
-    };
+    }
+    let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
     tracing::info!(
-        gib = len as f64 / (1u64 << 30) as f64,
-        filled,
+        gib = gib(filled),
+        of_gib = gib(len),
         seconds = t.elapsed().as_secs_f64(),
-        "load: the free memory gathered into large pages before the first request"
+        "load: free memory gathered into large pages before the first request"
     );
 }
 
