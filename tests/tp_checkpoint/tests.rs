@@ -73,7 +73,8 @@ async fn scores(engine: &LmEngine) -> Vec<Vec<u32>> {
     all
 }
 
-pub(super) async fn run(dir: &std::path::Path) {
+/// A small direction for each of the first `layers` layers of a model 64 wide.
+pub(super) fn vector(dir: &std::path::Path, layers: usize) -> cvec::Options {
     let mut w = GgufWriter::new();
     w.set("general.architecture", &Value::String(cvec::ARCH.into()))
         .unwrap();
@@ -81,9 +82,22 @@ pub(super) async fn run(dir: &std::path::Path) {
     let direction: Vec<_> = (0..64)
         .flat_map(|i| ((i % 7) as f32 / 32. - 0.1).to_le_bytes())
         .collect();
-    w.add_tensor("direction.0", legion::ggml::types::F32, &[64], &direction)
-        .unwrap();
+    for il in 0..layers {
+        let name = format!("direction.{il}");
+        w.add_tensor(&name, legion::ggml::types::F32, &[64], &direction)
+            .unwrap();
+    }
     w.write(&path).unwrap();
+    cvec::Options {
+        path,
+        scale: 1.,
+        layers: None,
+        mode: Some(cvec::Mode::Add),
+        default_on: false,
+    }
+}
+
+pub(super) async fn run(dir: &std::path::Path) {
     let cfg = LmConfig {
         model_name: Some("tiny".into()),
         tp: 2,
@@ -94,13 +108,7 @@ pub(super) async fn run(dir: &std::path::Path) {
         use_ref: true,
         prefill_chunk: 16,
         max_batch_tokens: 48,
-        control_vector: Some(cvec::Options {
-            path,
-            scale: 1.,
-            layers: None,
-            mode: Some(cvec::Mode::Add),
-            default_on: false,
-        }),
+        control_vector: Some(vector(dir, 1)),
         ..LmConfig::new(dir, DeviceChoice::Cpu)
     };
     let [lead, mut peer] = pair(cfg.clone());

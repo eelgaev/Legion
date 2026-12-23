@@ -1,6 +1,6 @@
 use super::*;
 use legion::engine::lm::{DeviceChoice, LmConfig, LmEngine};
-use legion::model::core::pair::sum::PairSum;
+use legion::model::core::{cvec::ControlVector, pair::sum::PairSum};
 use legion::{tp, tp_net::shard};
 use std::sync::Arc;
 
@@ -37,47 +37,60 @@ fn planned_flash_target_and_head() {
     let cpu = Backend::cpu().unwrap().buffer_type();
     let sums = [(); 2].map(|()| Arc::new(PairSum::new([cpu; 2], cpu, 4096).unwrap()));
     // The target's logits and hidden rows, and the head's after `rows` (else its own target's).
-    // `exact`: ggml's reference kernels, whose sums run in another order than its fast ones.
-    let run =
-        |g: &GgufFile, h: &GgufFile, rank: Option<(usize, bool)>, exact, rows: Option<&[f32]>| {
-            use legion::model::core::{Executor, Group, Logits, SeqInput};
-            let mut b = Backend::cpu().unwrap();
-            b.set_threads(1);
-            b.set_use_ref(exact);
-            let mut m = Model::load(g, |_| cpu).unwrap();
-            m.load_mtp(h, |_| cpu).unwrap();
-            if let Some((rank, planned)) = rank {
-                m.set_tp_pair(Some((sums[usize::from(planned)].clone(), rank)));
-                if planned {
-                    m.set_tp_plan(&p, rank);
-                }
+    // `nudge` moves every layer's writes by about the last bit of an F32, as another order of
+    // its sums does.
+    const NUDGE: f32 = 1e-6;
+    let nudge = network::vector(dir.path(), LAYERS.len());
+    let run = |g: &GgufFile,
+               h: &GgufFile,
+               rank: Option<(usize, bool)>,
+               nudged: bool,
+               rows: Option<&[f32]>| {
+        use legion::model::core::{Executor, Group, Logits, SeqInput};
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(1);
+        b.set_use_ref(true);
+        let mut m = Model::load(g, |_| cpu).unwrap();
+        m.load_mtp(h, |_| cpu).unwrap();
+        if let Some((rank, planned)) = rank {
+            m.set_tp_pair(Some((sums[usize::from(planned)].clone(), rank)));
+            if planned {
+                m.set_tp_plan(&p, rank);
             }
-            let mut e = Executor::new(m, b, 4, 1, 0).unwrap();
-            e.enable_mtp().unwrap();
-            e.capture_hidden(vec![LAYERS.len() - 1]);
-            let group = || Group {
-                slot: 0,
-                verify: false,
-                seqs: vec![SeqInput {
-                    tokens: PROMPT,
-                    n_past: 0,
-                    blocks: &[0, 1, 2, 3],
-                    ring: 0,
-                    logits: Logits::All,
-                    media: None,
-                }],
-            };
-            let out = e.step(&[group()]).unwrap();
-            let own = [
-                &vec![0.; e.mtp_width()][..],
-                &out.hidden[0][..out.hidden[0].len() - e.mtp_width()],
-            ]
-            .concat();
-            let mtp = e.mtp_step(&[group()], rows.unwrap_or(&own)).unwrap();
-            let logits: Vec<f32> = out.rows.into_iter().flatten().collect();
-            [logits, mtp.hidden, own]
+        }
+        if nudged {
+            let v = ControlVector::open(&nudge, &m.hp, m.hp.arch.name()).unwrap();
+            m.set_control_vector(Some(&v)).unwrap();
+        }
+        let mut e = Executor::new(m, b, 4, 1, 0).unwrap();
+        if nudged {
+            e.set_steer(0, NUDGE);
+        }
+        e.enable_mtp().unwrap();
+        e.capture_hidden(vec![LAYERS.len() - 1]);
+        let group = || Group {
+            slot: 0,
+            verify: false,
+            seqs: vec![SeqInput {
+                tokens: PROMPT,
+                n_past: 0,
+                blocks: &[0, 1, 2, 3],
+                ring: 0,
+                logits: Logits::All,
+                media: None,
+            }],
         };
-    let whole = run(&g, &h, None, true, None);
+        let out = e.step(&[group()]).unwrap();
+        let own = [
+            &vec![0.; e.mtp_width()][..],
+            &out.hidden[0][..out.hidden[0].len() - e.mtp_width()],
+        ]
+        .concat();
+        let mtp = e.mtp_step(&[group()], rows.unwrap_or(&own)).unwrap();
+        let logits: Vec<f32> = out.rows.into_iter().flatten().collect();
+        [logits, mtp.hidden, own]
+    };
+    let whole = run(&g, &h, None, false, None);
     let rows = Some(&whole[2][..]);
     let rank = |r| {
         let mine = tp::view(&g, 0, &p, r).unwrap();
@@ -107,10 +120,10 @@ fn planned_flash_target_and_head() {
             .flat_map(|row| row[8 * r..8 * r + 8].iter().copied())
             .collect();
         assert_eq!(part.get(name).unwrap().bytes(), expected);
-        let ours = run(&mine, &head, Some((r, true)), true, rows);
+        let ours = run(&mine, &head, Some((r, true)), false, rows);
         // The hand split's target has the same bytes, so the plan's graphs give the same bits.
         // Its splitter takes no block-scaled head: the plan's here too.
-        let theirs = run(&hand, &head, Some((r, false)), true, rows);
+        let theirs = run(&hand, &head, Some((r, false)), false, rows);
         assert_eq!(ours, theirs, "plan and hand split");
         ours
     };
@@ -120,9 +133,10 @@ fn planned_flash_target_and_head() {
         assert_eq!(got, other.join().unwrap());
         got
     });
-    // One rank with its sums in another order: what rounding alone does to this model, whose
-    // activations are rounded to 8 bits again and again.
-    let noise = run(&g, &h, None, false, rows);
+    // What that alone does to one rank: every matmul rounds its input to BF16 or 8 bits, so a
+    // last bit grows into a few of those roundings within a layer or two.
+    let near: Vec<f32> = whole[2].iter().map(|x| x * (1. + NUDGE)).collect();
+    let noise = run(&g, &h, None, true, Some(&near));
     for (what, i) in [("target", 0), ("head", 1)] {
         assert!(!whole[i].is_empty());
         let err = rel_rmse(&two[i], &whole[i]);
