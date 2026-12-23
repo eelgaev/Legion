@@ -2808,6 +2808,12 @@ pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
 /// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
 const GATELESS_LENT_STEP: usize = 4096;
 
+/// [`GATELESS_LENT_STEP`] for each rank of a GPU pair (`--tp 2`, #1439), whose experts, and so
+/// their buffers, are half as wide. On a V100 ggml's `mul_mat_id` launches a few kernels per
+/// routed expert in such a step, a cost of the step and not of its tokens (34 of 42 ms a call at
+/// 4,096 tokens), which every rank pays for every layer: bigger steps pay it less often.
+const PAIR_LENT_STEP: usize = 16384;
+
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
 /// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
 /// step's tokens do not fit what one block may opt into (#1430).
@@ -5812,7 +5818,11 @@ impl LmEngine {
                 .arch
                 .routed_gate()
         {
-            cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
+            let cap = match &cfg.tp_pair {
+                Some(_) => PAIR_LENT_STEP,
+                None => GATELESS_LENT_STEP,
+            };
+            cfg.long_prompts.cap_lent_steps(cap);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
