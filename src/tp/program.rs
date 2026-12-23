@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::codecs::Binding;
 use super::proof::{Dims, Linear, Ports};
 use crate::gguf::GgufFile;
 
@@ -188,6 +189,10 @@ pub struct Program {
     pub axes: Vec<Axis>,
     pub nodes: Vec<Node>,
     pub dims: Vec<Dim>,
+    /// Tensors that go with another one.
+    pub companions: Vec<Binding>,
+    /// Metadata a reader would work out from a count that is cut, by file and key: written out.
+    pub facts: Vec<(u32, String, u64)>,
 }
 
 /// A description being written.

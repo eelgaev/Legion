@@ -727,7 +727,7 @@ pub(super) fn apply(
 /// every expert's codes and sub-block scales read from the checkpoint and repacked
 /// ([`crate::hf::nvfp4::repack_nvfp4`]) as the whole stack's recipe does, so the bytes are the
 /// whole stack's for those experts, and a rank reads only its own experts' share of the file.
-fn nvfp4_experts(
+pub(crate) fn nvfp4_experts(
     stack: Arc<Nvfp4Stack>,
     paths: &[PathBuf],
     runs: &[(u64, u64)],

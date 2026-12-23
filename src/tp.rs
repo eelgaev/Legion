@@ -10,11 +10,13 @@
 //! from operation to operation (GSPMD, <https://arxiv.org/abs/2105.04663>), and searched by cost without hints from the model's
 //! author (Alpa, <https://arxiv.org/abs/2201.12023>).
 
+pub(crate) mod codecs;
 pub(crate) mod program;
 pub(crate) mod proof;
 pub(crate) mod ranges;
 pub(crate) mod search;
 
+pub use codecs::{Binding, Companion, companion, repack};
 pub use program::{
     Axis, Boundary, Check, Describe, Dim, Effect, Id, NONE, Node, Param, Part, Program, Relation,
     Site, Variant,
