@@ -8481,7 +8481,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref())?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
