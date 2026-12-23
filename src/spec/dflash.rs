@@ -471,9 +471,9 @@ impl DflashDrafter {
         backend.set_threads(target.threads.clamp(1, 8));
         backend.set_use_ref(target.use_ref);
         let buft = backend.buffer_type();
-        if opts.weights != crate::spec::DraftWeights::Model && matches!(source, Source::Gguf(_)) {
+        if opts.weights == crate::spec::DraftWeights::Q4 && matches!(source, Source::Gguf(_)) {
             tracing::warn!(
-                "--spec-draft-weights applies to Hugging Face checkpoints: the GGUF drafter \
+                "--spec-draft-weights q4 applies to Hugging Face checkpoints: the GGUF drafter \
                  is read as stored"
             );
         }
