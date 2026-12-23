@@ -9403,9 +9403,9 @@ struct Worker {
     /// [`Executor::conv_block_template`], taken once at load: where a block id's bytes
     /// live in every pool, block by block.
     conv_tmpl: Vec<crate::model::core::ConvBlockBase>,
-    /// Saved-state stores whose copies the step has still to make: (saved slot, chain of
-    /// its block-aligned prefix, prefix tokens); flushed after [`Executor::copy_states`].
-    conv_saves: Vec<(usize, String, u64)>,
+    /// Saved-state stores whose copies the step has still to make; flushed after
+    /// [`Executor::copy_states`].
+    conv_saves: Vec<ConvSave>,
     /// [`LmConfig::prefix_cache_interval`].
     prefix_interval: usize,
     /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`].
@@ -9632,6 +9632,16 @@ struct Warm {
     seq: SeqId,
     request: u64,
     finished: Instant,
+}
+
+/// A saved state the cold tier snapshots once the step's copies ran.
+struct ConvSave {
+    slot: usize,
+    /// The slot's entry it is ([`SavedStates::holds`]).
+    id: u64,
+    /// The chain of its block-aligned prefix, and that prefix's tokens.
+    chain: String,
+    tokens: u64,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -10855,6 +10865,11 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) {
         tracing::error!(error = %e, "batch step failed");
+        // Saved states the step booked but never copied, and the tier's snapshots of them.
+        self.conv_saves.clear();
+        for b in self.saved.drop_pending() {
+            self.pool.decref(b);
+        }
         if self.pipeline_groups > 1 {
             self.exec.pipe_abort();
         }
@@ -11403,11 +11418,12 @@ impl Worker {
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
                 // The cold tier snapshots block-aligned saves once the step's copy lands.
                 if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
-                    self.conv_saves.push((
-                        s.slot,
-                        conv_tier::chain_of_salted(&salt, tokens),
-                        state_at as u64,
-                    ));
+                    self.conv_saves.push(ConvSave {
+                        slot: s.slot,
+                        id: s.id,
+                        chain: conv_tier::chain_of_salted(&salt, tokens),
+                        tokens: state_at as u64,
+                    });
                 }
             }
             None => {
@@ -12987,7 +13003,12 @@ impl Worker {
                             let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                             let chain =
                                 conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
-                            self.conv_saves.push((s.slot, chain, seq.n_past as u64));
+                            self.conv_saves.push(ConvSave {
+                                slot: s.slot,
+                                id: s.id,
+                                chain,
+                                tokens: seq.n_past as u64,
+                            });
                         }
                     }
                 }
@@ -13014,7 +13035,7 @@ impl Worker {
                 let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                 let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
                 let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
-                if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
+                if !known && !self.conv_saves.iter().any(|c| c.chain == chain) {
                     let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
                     if let Some(tier) = &self.conv {
                         tier.queue_state(conv_tier::StateJob {
@@ -13638,7 +13659,23 @@ impl Worker {
         let copied = self.exec.copy_states(&copies).map_err(|e| e.to_string());
         // Block-aligned saved states the step just copied: snapshot and queue them.
         if copied.is_ok() {
-            for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
+            self.saved.settle();
+            for save in std::mem::take(&mut self.conv_saves) {
+                let ConvSave {
+                    slot,
+                    id,
+                    chain,
+                    tokens,
+                } = save;
+                // All of the step's copies ran: a slot booked twice holds the later state.
+                if !self.saved.holds(slot, id) {
+                    tracing::debug!(
+                        slot,
+                        tokens,
+                        "conv tier: a saved state's slot was taken again"
+                    );
+                    continue;
+                }
                 // Known to the tier already: no copy for `queue_state` to drop.
                 if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
                     continue;
