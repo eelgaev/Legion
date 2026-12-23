@@ -19,6 +19,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+    inputs:
+      integration:
+        description: Integration tests to run after the unit tests (names from tests/, by spaces)
+        default: ''
 permissions:
   contents: read
   pull-requests: read
@@ -196,6 +200,16 @@ jobs:
             --skip engine::lm::waves::tests::gather_stops_at_the_cap \
             --skip load_io::tests::node_pinned_workers_read_their_jobs \
             --skip tp_net::tests::step_marks_fall_before_the_first_and_after_the_last_all_reduce
+      # Only for runs started by hand: each one links the whole library again.
+      - name: chosen integration tests
+        if: ${{ !cancelled() && inputs.integration != '' }}
+        env:
+          RUST_TEST_THREADS: 2
+          NAMES: ${{ inputs.integration }}
+        run: |
+          args=()
+          for t in $NAMES; do args+=(--test "$t"); done
+          cargo test --release --no-fail-fast "${args[@]}"
       # Not on a cancelled run: that would save an empty or partial cache as the newest one.
       - name: ccache save
         if: success() || failure()
