@@ -16,10 +16,10 @@ attention heads and FFN rows, and they add their results after the attention and
 |---|---|---|---|
 | Gemma 4 31B | yes | yes | MTP |
 | Qwen3.8-27B and other dense Qwen3.5+ GGUFs | yes, 2 GPUs | yes | MTP |
-| Qwen3.8-Flash-Next | no | yes | - |
+| Qwen3.8-Flash-Next | not tested | yes | - |
 | GLM-5.3-Flash | no | yes | - |
 | DeepSeek-V4.1-Flash | no | yes | - |
-| Qwen4-35B-A3B | in progress, [#585](https://github.com/eelgaev/Legion/pull/585) | not tested | - |
+| Qwen4-35B-A3B | yes, 2 GPUs, no `--tp-replicas` yet | not tested | MTP |
 | NemoChonk-Nano-95B-A7B | in progress, [#582](https://github.com/eelgaev/Legion/pull/582) | no | - |
 | Muse Glimmer 1.5 30B | in progress, [#584](https://github.com/eelgaev/Legion/pull/584) | no | - |
 | Small Gemma 4 (E2B, E4B) and the 26B MoE | no | no | - |
@@ -38,13 +38,18 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
 - **`--tp-replicas 2`** runs a second copy on the other pair, in the same server. It helps with many users; one user
   is as fast as with one copy.
 - **Not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
-- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models always do; for Gemma 4 it's a choice.
+- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models and
+  Qwen4-35B-A3B always do; for Gemma 4 it's a choice.
 
 Two V100 SXM2 16 GB on one NVLink pair, one user, with MTP:
 
 | Model | Layer split | `--tp 2` |
 |---|--:|--:|
 | Qwen3.8-27B UD-Q4_K_XL | 69 tok/s | 92 tok/s |
+| Qwen4-35B-A3B Q4_K_M, `--experts cache` | 114 tok/s | 139 tok/s |
+
+Qwen4-35B-A3B gains with more users too (4 users 205 to 263 tok/s, 16 users 241 to 297), but reads prompts
+slower than the layer split: 4,820 against 6,427 tok/s at 32K. For long prompts and short answers keep `--gpus 2`.
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 
