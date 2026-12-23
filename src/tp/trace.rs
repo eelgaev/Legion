@@ -27,3 +27,4 @@ mod lower;
 pub(crate) mod record;
 mod rules;
 mod run;
+mod tests;
