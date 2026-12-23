@@ -30,9 +30,16 @@
 //! launches. The other may still be queuing the same sums one by one: what its GPU waits for is
 //! queued here, so its thread always gets on.
 //!
+//! **Shares.** Two more exchanges run over the same messages, for steps whose per-token work each
+//! GPU does for its own share of the tokens only (`--tp-prefill tokens`, #1465): [`reduce_scatter`]
+//! gives a GPU the sum of its share's columns, [`all_gather`] both shares' columns on both. A
+//! message then holds what the other GPU needs, and one share may be longer than the other: both
+//! GPUs send as many messages as the longer one takes, the last ones possibly empty.
+//!
 //! A wait that times out (a GPU that never sent) sets the error word: the step fails, and every
 //! later sum fails at once (the counts no longer pair up).
 
+use std::ops::Range;
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -185,11 +192,13 @@ impl PairSum {
         self.sent[rank].fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// The pieces of a sum of `bytes`: `(offset, bytes)`.
-    fn pieces(&self, bytes: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        (0..bytes)
-            .step_by(self.slot)
-            .map(move |off| (off, self.slot.min(bytes - off)))
+    /// The messages of an exchange that sends `send` bytes and receives `recv`: the part of each
+    /// a message holds, `(offset, bytes)` of what is sent and of what is received. As many on both
+    /// GPUs, which see the two numbers the other way round.
+    fn pieces(&self, send: usize, recv: usize) -> impl Iterator<Item = [(usize, usize); 2]> + '_ {
+        (0..send.max(recv)).step_by(self.slot).map(move |off| {
+            [send, recv].map(|n| (off.min(n), self.slot.min(n.saturating_sub(off))))
+        })
     }
 
     /// Rank `me`'s thread is at its `k`-th sum in `at` (`arrived` or `queued`): waits until the
@@ -223,23 +232,130 @@ impl PairSum {
 
 const P_ME: usize = 0;
 const P_SUM: usize = 1;
-const _: () = assert!(P_SUM + 2 <= EXTERNAL_PARAMS);
+/// The node's [`Kind`].
+const P_KIND: usize = 3;
+/// The columns of rank 0's share ([`Kind::Scatter`], [`Kind::Gather`]).
+const P_CUT: usize = 4;
+const _: () = assert!(P_CUT < EXTERNAL_PARAMS);
+
+/// What a node exchanges with the other rank's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// [`all_reduce`].
+    Sum = 0,
+    /// [`reduce_scatter`].
+    Scatter = 1,
+    /// [`all_gather`].
+    Gather = 2,
+}
+
+/// The bytes of a node's exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parts {
+    /// Of the source: what the other rank gets.
+    send: Range<usize>,
+    /// Of the output: what the other rank's bytes make.
+    recv: Range<usize>,
+    /// Where the source's values start that are added to the received ones; `None`: copied.
+    add: Option<usize>,
+    /// Where in the output the bytes sent also go.
+    keep: Option<usize>,
+}
+
+/// The exchange of rank `me` over a tensor of `cols` columns of `row` bytes, the first `cut` of
+/// them rank 0's share.
+fn parts(kind: Kind, me: usize, row: usize, cols: usize, cut: usize) -> Parts {
+    let shares = [0..cut * row, cut * row..cols * row];
+    let (mine, theirs) = (shares[me].clone(), shares[1 - me].clone());
+    match kind {
+        Kind::Sum => Parts {
+            send: 0..cols * row,
+            recv: 0..cols * row,
+            add: Some(0),
+            keep: None,
+        },
+        Kind::Scatter => Parts {
+            send: theirs,
+            recv: 0..mine.len(),
+            add: Some(mine.start),
+            keep: None,
+        },
+        Kind::Gather => Parts {
+            send: 0..mine.len(),
+            recv: theirs,
+            add: None,
+            keep: Some(mine.start),
+        },
+    }
+}
+
+/// A node of `kind` for rank `me` from `x`, `ne` its output's shape.
+fn node<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+    kind: Kind,
+    ne: [i64; 4],
+    cut: usize,
+) -> Tensor<'a> {
+    let x = if x.is_contiguous() { x } else { ctx.cont(x) };
+    let p = sum as *const PairSum as u64;
+    let mut params = [0i32; P_CUT + 1];
+    params[P_ME] = me as i32;
+    params[P_SUM] = p as u32 as i32;
+    params[P_SUM + 1] = (p >> 32) as u32 as i32;
+    params[P_KIND] = kind as i32;
+    params[P_CUT] = i32::try_from(cut).expect("pair_sum: the cut");
+    ctx.external_with(&SUM, x.ty(), ne, &[x], &params)
+}
 
 /// Rank `me`'s `x` (F32) plus the other rank's at the same point of its graph: the same bits on
 /// both. `sum` must outlive every graph built with it.
 pub fn all_reduce<'a>(ctx: &'a Context, sum: &PairSum, me: usize, x: Tensor<'a>) -> Tensor<'a> {
     assert!(me < 2 && x.ty() == types::F32, "pair_sum: rank {me}, F32");
-    let x = if x.is_contiguous() { x } else { ctx.cont(x) };
-    let p = sum as *const PairSum as u64;
-    let mut params = [0i32; P_SUM + 2];
-    params[P_ME] = me as i32;
-    params[P_SUM] = p as u32 as i32;
-    params[P_SUM + 1] = (p >> 32) as u32 as i32;
-    ctx.external_with(&SUM, types::F32, x.ne(), &[x], &params)
+    node(ctx, sum, me, x, Kind::Sum, x.ne(), 0)
+}
+
+/// Rank `me`'s share of the sum of both ranks' `x` (F32 `[row, cols]`, each rank's part of every
+/// column): the first `cut` columns on rank 0, the rest on rank 1. The bits [`all_reduce`] gives
+/// those columns.
+pub fn reduce_scatter<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+    cut: usize,
+) -> Tensor<'a> {
+    let [row, cols, a, b] = x.ne();
+    assert!(me < 2 && x.ty() == types::F32 && (a, b) == (1, 1));
+    let cut64 = cut as i64;
+    assert!(0 < cut64 && cut64 < cols, "pair reduce-scatter: the cut");
+    let mine = if me == 0 { cut64 } else { cols - cut64 };
+    node(ctx, sum, me, x, Kind::Scatter, [row, mine, 1, 1], cut)
+}
+
+/// All `cols` columns on both ranks from each one's share `x` (F32 or I32 `[row, share]`, copied
+/// exactly), split as in [`reduce_scatter`].
+pub fn all_gather<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+    cols: i64,
+    cut: usize,
+) -> Tensor<'a> {
+    let [row, share, a, b] = x.ne();
+    assert!(me < 2 && (x.ty() == types::F32 || x.ty() == types::I32) && (a, b) == (1, 1));
+    let cut64 = cut as i64;
+    assert!(0 < cut64 && cut64 < cols, "pair all-gather: the cut");
+    let mine = if me == 0 { cut64 } else { cols - cut64 };
+    assert_eq!(share, mine, "pair all-gather: this rank's share");
+    node(ctx, sum, me, x, Kind::Gather, [row, cols, 1, 1], cut)
 }
 
 /// # Safety
-/// `dst` is a node made by [`all_reduce`], its sum alive.
+/// `dst` is a node made by [`node`], its sum alive.
 unsafe fn node_of(dst: &ffi::ggml_tensor) -> (&'static PairSum, usize) {
     let p = external_params(dst);
     let addr = (p[P_SUM] as u32 as u64) | ((p[P_SUM + 1] as u32 as u64) << 32);
@@ -249,6 +365,30 @@ unsafe fn node_of(dst: &ffi::ggml_tensor) -> (&'static PairSum, usize) {
         unsafe { &*(addr as usize as *const PairSum) },
         p[P_ME] as usize,
     )
+}
+
+/// The exchange of the node `dst`.
+///
+/// # Safety
+/// `dst` is a node made by [`node`].
+unsafe fn parts_of(dst: &ffi::ggml_tensor) -> Parts {
+    let p = external_params(dst);
+    let kind = match p[P_KIND] {
+        1 => Kind::Scatter,
+        2 => Kind::Gather,
+        _ => Kind::Sum,
+    };
+    // The tensor of all the columns; a sum's may have any shape.
+    let whole = if kind == Kind::Scatter {
+        // SAFETY: the caller's: the node's source.
+        unsafe { &*dst.src[0] }
+    } else {
+        dst
+    };
+    let row = whole.ne[0] as usize * 4;
+    // SAFETY: a valid tensor.
+    let cols = unsafe { ffi::ggml_nelements(whole) } as usize * 4 / row.max(1);
+    parts(kind, p[P_ME] as usize, row, cols, p[P_CUT] as usize)
 }
 
 /// The CPU op (tests, and a CPU twin of the protocol): one thread does it all.
@@ -262,9 +402,14 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
         let other = 1 - me;
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
-        for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {
+        let p = parts_of(dst);
+        for [(at, bytes), (to, got)] in s.pieces(p.send.len(), p.recv.len()) {
             let v = s.next(me);
-            std::ptr::copy_nonoverlapping(x.add(off), s.slot_of(other, v) as *mut u8, bytes);
+            let from = x.add(p.send.start + at);
+            std::ptr::copy_nonoverlapping(from, s.slot_of(other, v) as *mut u8, bytes);
+            if let Some(keep) = p.keep {
+                std::ptr::copy_nonoverlapping(from, out.add(keep + at), bytes);
+            }
             s.flag(other, v).store(v, Ordering::Release);
             let t0 = Instant::now();
             while s.flag(me, v).load(Ordering::Acquire) != v {
@@ -274,10 +419,18 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
                 }
                 std::hint::spin_loop();
             }
-            let own = x.add(off) as *const f32;
-            let part = s.slot_of(me, v) as *const f32;
-            let o = out.add(off) as *mut f32;
-            for i in 0..bytes / 4 {
+            let part = s.slot_of(me, v) as *const u8;
+            let o = out.add(p.recv.start + to);
+            let Some(add) = p.add else {
+                std::ptr::copy_nonoverlapping(part, o, got);
+                continue;
+            };
+            let (own, part, o) = (
+                x.add(add + to) as *const f32,
+                part as *const f32,
+                o as *mut f32,
+            );
+            for i in 0..got / 4 {
                 *o.add(i) = *own.add(i) + *part.add(i);
             }
         }
@@ -296,9 +449,12 @@ const BLOCK_BYTES: usize = 8 << 10;
 #[cfg(feature = "cuda")]
 #[repr(C)]
 struct Kernel {
-    x: *const f32,
+    send: *const f32,
+    keep: *mut f32,
+    n_send: i64,
+    own: *const f32,
     dst: *mut f32,
-    n: i64,
+    n_recv: i64,
     peer_slots: *mut u8,
     slots: *const u8,
     slot_bytes: i64,
@@ -347,11 +503,17 @@ unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Stri
         let (mine, peer) = (&s.inbox[me], &s.inbox[1 - me]);
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
-        for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {
+        let p = parts_of(dst);
+        for [(at, bytes), (to, got)] in s.pieces(p.send.len(), p.recv.len()) {
             let mut k = Kernel {
-                x: x.add(off).cast(),
-                dst: out.add(off).cast(),
-                n: (bytes / 4) as i64,
+                send: x.add(p.send.start + at).cast(),
+                keep: p
+                    .keep
+                    .map_or(std::ptr::null_mut(), |keep| out.add(keep + at).cast()),
+                n_send: (bytes / 4) as i64,
+                own: p.add.map_or(std::ptr::null(), |add| x.add(add + to).cast()),
+                dst: out.add(p.recv.start + to).cast(),
+                n_recv: (got / 4) as i64,
                 peer_slots: peer.slots as *mut u8,
                 slots: mine.slots as *const u8,
                 slot_bytes: s.slot as i64,
@@ -364,7 +526,7 @@ unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Stri
                 err: s.err as *mut u32,
                 timeout_ns: TIMEOUT.as_nanos() as i64,
             };
-            let grid = bytes.div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
+            let grid = bytes.max(got).div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
             let one = |x: u32| Dim3 { x, y: 1, z: 1 };
             let mut args = [(&raw mut k).cast::<c_void>()];
             // The runtime copies the parameter block at launch.

@@ -287,6 +287,12 @@ pub fn write_cuda_indexer(
     write_with(path, mtp, seed, IDX_CUDA, HEAD_DIM_CUDA, false, false)
 }
 
+/// [`write_tp`]'s shapes with [`write_cuda_indexer`]'s attention: two ranks that score the sparse
+/// attention's pools for their own tokens (#1465).
+pub fn write_tp_indexer(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
+    write_with(path, None, seed, IDX_CUDA, HEAD_DIM_CUDA, true, false)
+}
+
 /// `wide`: [`write_tp`]'s shapes; `vision`: [`write_vision`]'s vocabulary.
 fn write_with(
     path: impl AsRef<Path>,

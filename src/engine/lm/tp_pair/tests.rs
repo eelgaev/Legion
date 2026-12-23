@@ -106,27 +106,57 @@ fn whole_experts_need_nemochonk_on_a_pair_with_the_cache() {
         ..LmConfig::new(&path, device)
     };
     let ok = ask(2, DeviceChoice::Cuda, ExpertMode::Cache);
-    assert_eq!(whole_refused(&ok), None);
-    let e = whole_refused(&ask(1, DeviceChoice::Cuda, ExpertMode::Cache)).unwrap();
+    assert_eq!(prefill_refused(&ok), None);
+    let e = prefill_refused(&ask(1, DeviceChoice::Cuda, ExpertMode::Cache)).unwrap();
     assert!(e.contains("--tp 2"), "{e}");
-    let e = whole_refused(&ask(2, DeviceChoice::Cuda, ExpertMode::Auto)).unwrap();
+    let e = prefill_refused(&ask(2, DeviceChoice::Cuda, ExpertMode::Auto)).unwrap();
     assert!(e.contains("--experts cache"), "{e}");
     let other = LmConfig {
         model_path: "m.gguf".into(),
         ..ok.clone()
     };
-    assert!(whole_refused(&other).unwrap().contains("NemoChonk"));
+    assert!(prefill_refused(&other).unwrap().contains("NemoChonk"));
     // Both ranks' caches stage whole experts, and no prompt borrows them as a short one.
     for r in rank_configs(&ok, cpu_sum(), 0) {
-        assert!(r.residency.whole_prompts && whole_refused(&r).is_none());
+        assert!(r.residency.whole_prompts && prefill_refused(&r).is_none());
         assert_eq!(r.long_prompts.short_min_tokens, Some(0));
     }
     let rows = LmConfig {
         tp_prefill: TpPrefill::Rows,
         ..ok
     };
-    assert_eq!(whole_refused(&rows), None);
+    assert_eq!(prefill_refused(&rows), None);
     assert!(!rank_configs(&rows, cpu_sum(), 0)[0].residency.whole_prompts);
+}
+
+#[test]
+fn tokens_need_qwen4_on_a_pair() {
+    use super::super::TpPrefill;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::qwen4::tiny::write_tp(&path, None, 3).unwrap();
+    let ask = |tp: usize, tp_prefill| LmConfig {
+        tp,
+        tp_prefill,
+        ..LmConfig::new(&path, DeviceChoice::Cuda)
+    };
+    // Whatever holds the experts.
+    let ok = ask(2, TpPrefill::Tokens);
+    assert_eq!(prefill_refused(&ok), None);
+    for r in rank_configs(&ok, cpu_sum(), 0) {
+        assert!(prefill_refused(&r).is_none() && !r.residency.whole_prompts);
+        assert_eq!(
+            r.long_prompts.short_min_tokens,
+            ok.long_prompts.short_min_tokens
+        );
+    }
+    let e = prefill_refused(&ask(1, TpPrefill::Tokens)).unwrap();
+    assert!(e.contains("tokens needs --tp 2"), "{e}");
+    let e = prefill_refused(&ask(2, TpPrefill::Experts)).unwrap();
+    assert!(e.contains("experts is for NemoChonk"), "{e}");
+    crate::model::nemochonk::tiny::write(&path, 3, 4096).unwrap();
+    let e = prefill_refused(&ok).unwrap();
+    assert!(e.contains("tokens is for Qwen4"), "{e}");
 }
 
 /// Greedy replies of `cfg`'s engine to a few prompts, all at once, then one of them again.
@@ -221,11 +251,15 @@ async fn nemochonk_ranks_give_one_ranks_text() {
 
 /// `--tp 2` of a tiny `qwen4exp` (#1443: DeltaNet, sparse attention, hyper-connections, routed
 /// experts), through the engine: two ranks without `--tp-per-gpu`, plain and with `--spec mtp`,
-/// give one rank's text.
+/// give one rank's text, also with prompts shared out by tokens (`--tp-prefill tokens`), of which
+/// one comes again from the prefix cache.
 #[tokio::test(flavor = "multi_thread")]
 async fn qwen4exp_ranks_give_one_ranks_text() {
+    use super::super::TpPrefill;
+    use crate::model::core::shares::GATHERS;
     use crate::model::qwen4::tiny;
     use crate::spec::{SpecConfig, SpecKind};
+    use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
     let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
     tiny::write_tp(&m, Some(&h), 3).unwrap();
@@ -257,5 +291,12 @@ async fn qwen4exp_ranks_give_one_ranks_text() {
         let one = replies(cfg(1)).await;
         let two = replies(cfg(2)).await;
         assert_eq!(one, two, "mtp {mtp}");
+        let before = GATHERS[0].load(Relaxed);
+        let tokens = LmConfig {
+            tp_prefill: TpPrefill::Tokens,
+            ..cfg(2)
+        };
+        assert_eq!(one, replies(tokens).await, "by tokens, mtp {mtp}");
+        assert!(GATHERS[0].load(Relaxed) > before);
     }
 }

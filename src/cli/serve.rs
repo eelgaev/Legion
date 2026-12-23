@@ -603,10 +603,15 @@ pub(super) struct ModelArgs {
     /// sums are added over NVLink. Works with --spec mtp. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
-    /// With --tp 2 and --experts cache (NemoChonk): how the GPUs share out the routed experts of
-    /// long prompts. rows (default): half of every expert's rows on each GPU, as when decoding.
-    /// experts: half of the experts on each GPU, whole, so each GPU launches kernels for half as
-    /// many experts. It applies to the steps of at least 128 tokens (--prefill-stage-min-tokens)
+    /// With --tp 2: how the GPUs share out the work of prompts. rows (default): as when decoding,
+    /// half of the attention heads and of every expert's rows on each GPU, the rest on both.
+    ///
+    /// tokens (Qwen4-35B-A3B): what both GPUs would do for every token, the hyper-connection
+    /// mixers and the sparse attention's scores, each does for half of the tokens. It applies to
+    /// steps of at least 256 tokens. Replies can differ from rows.
+    ///
+    /// experts (NemoChonk, with --experts cache): half of the experts on each GPU, whole, so each
+    /// GPU launches kernels for half as many experts. It applies to the steps of at least 128 tokens (--prefill-stage-min-tokens)
     /// while a prompt has borrowed the expert cache, which one does from 512 tokens still to read
     /// (--long-prompt-tokens); requests decoding in those steps take part in them. Every other
     /// step runs as with rows, and KV cache, prefix cache, drafts and control vectors are the

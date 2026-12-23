@@ -72,6 +72,7 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub mod read_ahead;
+pub mod shares;
 pub(crate) mod whole_experts;
 pub use mmid_group::set_mmid_group;
 pub mod mmq_few;
@@ -512,6 +513,8 @@ pub struct Model {
     /// Tensor parallelism over the two GPUs of an NVLink pair in one process (`--tp-per-gpu`):
     /// the pair's all-reduce and this model's rank in it (see [`Self::set_tp_pair`]).
     tp_pair: Option<(std::sync::Arc<pair::sum::PairSum>, usize)>,
+    /// The fewest tokens of a step the pair shares out by tokens ([`Self::set_pair_shares`]).
+    pair_shares: usize,
     /// Expert parallelism of the routed experts under tensor parallelism (`--tp-moe-ep`,
     /// [`tp_ep`]): this rank's experts and their lookup tables.
     tp_ep: Option<tp_ep::TpEp>,
@@ -1857,6 +1860,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            pair_shares: 0,
             tp_ep: None,
             whole: None,
             glm_par: None,
@@ -1918,6 +1922,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            pair_shares: 0,
             tp_ep: None,
             whole: None,
             glm_par: None,
@@ -2050,7 +2055,7 @@ impl Model {
 
     /// The communicator, this rank and the rank count when a step of `n` tokens runs its
     /// per-token work on a share of the tokens per rank (`--tp-seq-par`,
-    /// [`crate::tp_net::seq_par`]); `None` without (and on a GPU pair).
+    /// [`crate::tp_net::seq_par`]); `None` without, and on a GPU pair ([`Self::shares`] has both).
     pub(crate) fn tp_seq_par(&self, n: i64) -> Option<(i32, usize, usize)> {
         if self.tp_pair.is_some() {
             return None;

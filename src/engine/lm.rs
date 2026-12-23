@@ -3505,14 +3505,18 @@ pub enum KvMemory {
     Managed,
 }
 
-/// How the two GPUs of `--tp 2` share out the routed experts in long prompts (#1465).
+/// How the two GPUs of `--tp 2` share out the work of prompts (#1465).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum TpPrefill {
-    /// As in every step: half of every expert's rows on each GPU.
+    /// As in every step: half of the heads and of every expert's rows on each GPU, the rest on
+    /// both.
     #[default]
     Rows,
-    /// Half of the experts on each GPU, whole ([`crate::residency::whole`]).
+    /// Half of the experts on each GPU, whole ([`crate::residency::whole`]): NemoChonk.
     Experts,
+    /// What both GPUs would do for every token, each does for half of a step's tokens
+    /// ([`crate::model::core::shares`]): Qwen4's mixers and its sparse attention's scores.
+    Tokens,
 }
 
 /// Per-sequence KV slots under tensor parallelism.
@@ -5675,7 +5679,7 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        let refused = tp_pair::pair_only_refused(&cfg).or_else(|| tp_pair::whole_refused(&cfg));
+        let refused = tp_pair::pair_only_refused(&cfg).or_else(|| tp_pair::prefill_refused(&cfg));
         if let Some(why) = refused {
             return Err(LoadError::Device(why));
         }
@@ -6161,6 +6165,14 @@ impl LmEngine {
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
+        }
+        if cfg.tp_pair.is_some() && cfg.tp_prefill == TpPrefill::Tokens {
+            model.set_pair_shares(crate::model::core::shares::PAIR_MIN_TOKENS);
+            tracing::info!(
+                min_tokens = crate::model::core::shares::PAIR_MIN_TOKENS,
+                "--tp-prefill tokens: big steps share out the mixers and the sparse attention's \
+                 scores by tokens"
+            );
         }
         if let Some((rank, ranks, place)) = tp_node::moe_ep(&cfg) {
             model.set_tp_moe_ep(rank, ranks, place)?;
