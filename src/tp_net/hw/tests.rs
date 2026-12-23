@@ -34,6 +34,7 @@ fn reading(rank: u32) -> RankHw {
         host: format!("host-{rank}"),
         hw: sampling(),
         gpus: vec![gpu(0, "NVIDIA GB10")],
+        setup: None,
     }
 }
 
@@ -136,9 +137,16 @@ fn fake_rank(listener: TcpListener, reading: RankHw) -> std::thread::JoinHandle<
 fn rank_0_reads_a_ranks_readings_while_wanted() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let rank1 = fake_rank(listener, reading(1));
+    let mut described = RankSetup::default();
+    described.machine.product = Some("AI TOP ATOM".into());
+    let with_setup = RankHw {
+        setup: Some(Box::new(described.clone())),
+        ..reading(1)
+    };
+    let rank1 = fake_rank(listener, with_setup);
     let peers = Peers::new(vec!["127.0.0.1:9".into(), addr]);
     assert_eq!(peers.n_ranks(), 2);
+    assert_eq!(peers.setups(), [None]);
     assert!(peers.readings(Instant::now()).is_empty());
     peers.want();
     let t0 = Instant::now();
@@ -150,6 +158,8 @@ fn rank_0_reads_a_ranks_readings_while_wanted() {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(got, vec![reading(1)]);
+    // What the rank said about its machine is kept (`/v1/setup`, #1470).
+    assert_eq!(peers.setups(), [Some(described)]);
     // A second want while the reader runs dials nothing more (the fake takes one connection).
     peers.want();
     peers.stop();
@@ -157,6 +167,14 @@ fn rank_0_reads_a_ranks_readings_while_wanted() {
     assert!(rank1.join().unwrap() >= 1);
     // An old reading is left out.
     assert!(peers.readings(Instant::now() + STALE).is_empty());
+}
+
+/// A rank of an older Legion sends no setup, and a frame without one looks as it always did.
+#[test]
+fn a_reading_without_a_setup_is_an_old_one() {
+    let json = serde_json::to_string(&reading(1)).unwrap();
+    assert!(!json.contains("setup"), "{json}");
+    assert_eq!(serde_json::from_str::<RankHw>(&json).unwrap(), reading(1));
 }
 
 #[test]

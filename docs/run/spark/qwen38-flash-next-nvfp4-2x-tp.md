@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next NVFP4: 2x DGX Spark (tensor parallel)
 
-[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md).
+[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md). Send in your own numbers: [two machines](../../bench.md#two-machines).
 
 `--model` is the downloaded snapshot of `nvidia/Qwen3.8-Flash-Next-NVFP4` on each Spark. One process per Spark.
 Rank 0 serves HTTP; `--tp-peers` lists the two ranks' addresses on the QSFP link (rank 0 first) and is the same on

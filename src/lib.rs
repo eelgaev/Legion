@@ -23,6 +23,7 @@ pub mod residency;
 pub mod safetensors;
 pub mod server;
 pub mod spec;
+pub mod submission;
 pub mod tokenizer;
 pub mod tp_net;
 pub mod vision;

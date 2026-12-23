@@ -203,6 +203,26 @@ impl StatsHub {
         }
     }
 
+    /// The other machines of tensor parallelism over machines as they describe themselves
+    /// (`/v1/setup`, #1470), in rank order from rank 1; empty on one machine. Asked for once, on
+    /// the dashboard's own connections ([`crate::tp_net::hw`]), then kept.
+    pub fn other_machines(&self, wait: Duration) -> Vec<Option<crate::server::setup::RankSetup>> {
+        let Some(p) = self.peers.get() else {
+            return Vec::new();
+        };
+        let start = Instant::now();
+        while p.setups().contains(&None) && start.elapsed() < wait {
+            p.want();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let watched = self.pinned.load(Ordering::Relaxed)
+            || self.sampler.lock().is_ok_and(|s| s.last_use.is_some());
+        if !watched {
+            p.stop();
+        }
+        p.setups()
+    }
+
     pub fn set_header(&self, h: Header) {
         if let Ok(mut g) = self.header.lock() {
             *g = h;

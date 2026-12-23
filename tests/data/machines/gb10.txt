@@ -1,0 +1,172 @@
+sys/class/dmi/id/sys_vendor: GIGABYTE
+sys/class/dmi/id/product_name: AI TOP ATOM
+sys/class/dmi/id/product_family: DGX Spark
+sys/class/dmi/id/board_vendor: GIGABYTE
+sys/class/dmi/id/board_name: P4242
+proc/cpuinfo <<
+processor	: 0
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 1
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 2
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 3
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 4
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 5
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 6
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 7
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 8
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 9
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 10
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 11
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 12
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 13
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 14
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd87
+
+processor	: 15
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 16
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 17
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 18
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+
+processor	: 19
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU part	: 0xd85
+>>
+proc/meminfo: MemTotal:       127535336 kB\nMemFree:        104057764 kB
+proc/sys/kernel/osrelease: 6.17.0-1018-nvidia
+etc/os-release: PRETTY_NAME="Ubuntu 24.04.4 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu
+run/udev/data/+dmi:id <<
+E:MEMORY_ARRAY_MAX_CAPACITY=137438953472
+E:MEMORY_DEVICE_0_TOTAL_WIDTH=32
+E:MEMORY_DEVICE_0_SIZE=137438953472
+E:MEMORY_DEVICE_0_FORM_FACTOR=Chip
+E:MEMORY_DEVICE_0_TYPE=LPDDR5
+E:MEMORY_DEVICE_0_TYPE_DETAIL=Synchronous
+E:MEMORY_DEVICE_0_SPEED_MTS=8533
+E:MEMORY_DEVICE_0_CONFIGURED_SPEED_MTS=8533
+E:MEMORY_ARRAY_NUM_DEVICES=1
+>>
+sys/devices/system/cpu/present: 0-19
+sys/devices/system/cpu/cpu{0-19}/topology/physical_package_id: 36
+sys/devices/system/cpu/cpu0/topology/thread_siblings_list: 0
+sys/devices/system/cpu/cpu1/topology/thread_siblings_list: 1
+sys/devices/system/cpu/cpu2/topology/thread_siblings_list: 2
+sys/devices/system/cpu/cpu3/topology/thread_siblings_list: 3
+sys/devices/system/cpu/cpu4/topology/thread_siblings_list: 4
+sys/devices/system/cpu/cpu5/topology/thread_siblings_list: 5
+sys/devices/system/cpu/cpu6/topology/thread_siblings_list: 6
+sys/devices/system/cpu/cpu7/topology/thread_siblings_list: 7
+sys/devices/system/cpu/cpu8/topology/thread_siblings_list: 8
+sys/devices/system/cpu/cpu9/topology/thread_siblings_list: 9
+sys/devices/system/cpu/cpu10/topology/thread_siblings_list: 10
+sys/devices/system/cpu/cpu11/topology/thread_siblings_list: 11
+sys/devices/system/cpu/cpu12/topology/thread_siblings_list: 12
+sys/devices/system/cpu/cpu13/topology/thread_siblings_list: 13
+sys/devices/system/cpu/cpu14/topology/thread_siblings_list: 14
+sys/devices/system/cpu/cpu15/topology/thread_siblings_list: 15
+sys/devices/system/cpu/cpu16/topology/thread_siblings_list: 16
+sys/devices/system/cpu/cpu17/topology/thread_siblings_list: 17
+sys/devices/system/cpu/cpu18/topology/thread_siblings_list: 18
+sys/devices/system/cpu/cpu19/topology/thread_siblings_list: 19
+sys/class/infiniband/rocep1s0f0/device/vendor: 0x15b3
+sys/class/infiniband/rocep1s0f0/device/device: 0x1021
+sys/class/infiniband/rocep1s0f0/ports/1/link_layer: Ethernet
+sys/class/infiniband/rocep1s0f0/ports/1/rate: 40 Gb/sec (4X QDR)
+sys/class/infiniband/rocep1s0f0/ports/1/state: 1: DOWN
+sys/class/infiniband/rocep1s0f1/device/vendor: 0x15b3
+sys/class/infiniband/rocep1s0f1/device/device: 0x1021
+sys/class/infiniband/rocep1s0f1/ports/1/link_layer: Ethernet
+sys/class/infiniband/rocep1s0f1/ports/1/rate: 200 Gb/sec (2X NDR)
+sys/class/infiniband/rocep1s0f1/ports/1/state: 4: ACTIVE
+sys/class/infiniband/roceP2p1s0f0/device/vendor: 0x15b3
+sys/class/infiniband/roceP2p1s0f0/device/device: 0x1021
+sys/class/infiniband/roceP2p1s0f0/ports/1/link_layer: Ethernet
+sys/class/infiniband/roceP2p1s0f0/ports/1/rate: 40 Gb/sec (4X QDR)
+sys/class/infiniband/roceP2p1s0f0/ports/1/state: 1: DOWN
+sys/class/infiniband/roceP2p1s0f1/device/vendor: 0x15b3
+sys/class/infiniband/roceP2p1s0f1/device/device: 0x1021
+sys/class/infiniband/roceP2p1s0f1/ports/1/link_layer: Ethernet
+sys/class/infiniband/roceP2p1s0f1/ports/1/rate: 200 Gb/sec (2X NDR)
+sys/class/infiniband/roceP2p1s0f1/ports/1/state: 4: ACTIVE
+sys/class/net/enp1s0f1np1/type: 1
+sys/class/net/enp1s0f1np1/speed: 200000
+sys/class/net/enp1s0f1np1/device/vendor: 0x15b3
+sys/class/net/enp1s0f1np1/device/device: 0x1021
+sys/class/net/enP7s7/type: 1
+sys/class/net/enP7s7/speed: 1000
+sys/block/nvme0n1/device/model: ESL01TBTLCZ-27J2-TYN                    
+sys/block/nvme0n1/size: 1953525168
+sys/block/nvme0n1/device/device/current_link_speed: 16.0 GT/s PCIe
+sys/block/nvme0n1/device/device/current_link_width: 4

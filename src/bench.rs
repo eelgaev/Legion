@@ -57,6 +57,10 @@ pub struct RequestOutcome {
     pub e2e: Duration,
     /// From the server's `usage` when it reports one, else the number of deltas.
     pub output_tokens: u64,
+    /// The prompt's length, and how much of it came from a prefix cache, from the server's `usage`
+    /// (OpenAI API; `None` and 0 where it does not say).
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -350,6 +354,9 @@ pub struct EventInfo {
     pub delta: bool,
     /// Completion tokens reported by the server.
     pub usage: Option<u64>,
+    /// Prompt tokens reported by the server, and those of them it had cached (OpenAI API).
+    pub prompt: Option<u64>,
+    pub cached: Option<u64>,
     pub done: bool,
     pub error: Option<String>,
 }
@@ -377,6 +384,10 @@ pub fn parse_event(api: Api, data: &str) -> EventInfo {
             }
             info.usage = v
                 .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64);
+            info.prompt = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
+            info.cached = v
+                .pointer("/usage/prompt_tokens_details/cached_tokens")
                 .and_then(Value::as_u64);
         }
         Api::Anthropic => match v.get("type").and_then(Value::as_str) {
@@ -466,6 +477,8 @@ async fn stream_request(
                 }
             }
             usage = info.usage.or(usage);
+            out.prompt_tokens = info.prompt.or(out.prompt_tokens);
+            out.cached_tokens = info.cached.unwrap_or(out.cached_tokens);
             done |= info.done;
         }
     }

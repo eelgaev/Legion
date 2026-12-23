@@ -172,6 +172,10 @@ pub struct ExpertSummary {
     pub slots_max: usize,
     /// How small steps read host experts: `in-place` or `copy`.
     pub fetch: String,
+    /// Experts that do not fit in memory are read from the checkpoint's disk.
+    pub on_disk: bool,
+    /// With `--expert-ssd`: the experts of each layer that have a place in memory.
+    pub ssd_slots: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

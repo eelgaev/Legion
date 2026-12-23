@@ -10,7 +10,7 @@ fn the_examples_parse() {
         .map(str::trim)
         .filter(|line| line.starts_with("legion bench "))
         .collect();
-    assert_eq!(examples.len(), 8, "{examples:?}");
+    assert_eq!(examples.len(), 12, "{examples:?}");
     for line in examples {
         let cli = crate::cli::try_parse(line.split_whitespace())
             .unwrap_or_else(|e| panic!("{line}: {e}"));
