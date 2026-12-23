@@ -1091,7 +1091,8 @@ fn a_failed_draft_split_round_ends_the_other_ranks() {
                 let comm = crate::tp_net::Comm::new(rank, data, Duration::from_secs(20)).unwrap();
                 let handle = crate::tp_net::register(comm);
                 let tp = TpShare {
-                    comm: handle.id(),
+                    sums: DraftSums::Net(handle.id()),
+                    gpu: 0,
                     rank,
                     n_ranks: 2,
                 };
@@ -1170,7 +1171,8 @@ fn a_failed_draft_split_cleanup_fails_the_other_ranks_at_once() {
                 let comm = crate::tp_net::Comm::new(rank, data, Duration::from_secs(30)).unwrap();
                 let handle = crate::tp_net::register(comm);
                 let tp = TpShare {
-                    comm: handle.id(),
+                    sums: DraftSums::Net(handle.id()),
+                    gpu: 0,
                     rank,
                     n_ranks: 2,
                 };
@@ -1215,7 +1217,8 @@ fn a_failed_draft_split_cleanup_fails_the_other_ranks_at_once() {
 #[test]
 fn tp_share_rows() {
     let share = |rank, n_ranks| TpShare {
-        comm: 0,
+        sums: DraftSums::Net(0),
+        gpu: 0,
         rank,
         n_ranks,
     };

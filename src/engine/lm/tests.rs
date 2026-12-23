@@ -562,7 +562,7 @@ fn tensor_parallelism_rejects_what_it_does_not_support() {
     let mut tp = LmConfig::new("unused", DeviceChoice::Cuda);
     tp.tp = 2;
     let e = plan(&qwen, tp.clone());
-    assert!(e.contains("not this setup of qwen35"), "{e}");
+    assert!(e.contains("qwen35 models split over 2 GPUs only"), "{e}");
     // The tiny Gemma 4 has routed experts (as the 26B-A4B).
     let e = plan(&gemma, tp.clone());
     assert!(e.contains("gemma4 with experts"), "{e}");
@@ -2271,4 +2271,34 @@ fn the_largest_fitting_context_counts_its_own_step_buffers() {
     assert_eq!(most, room / (kv + kept * step));
     // Without the step buffers the same room holds more: the old "room for" number.
     assert!(room / kv > most);
+}
+
+/// #1437: a `--tp` rank on V100s keeps a block drafter's verify steps below the head's F16 copy,
+/// only where the sequences' blocks reach it and no `--spec-max-rows` or fixed depth was given.
+#[test]
+fn a_v100_ranks_verify_steps_stay_below_the_heads_f16_copy() {
+    let spec = |k: usize| crate::spec::SpecConfig {
+        k,
+        ..Default::default()
+    };
+    // Muse Glimmer's DFlash 2: 4 sequences of 16 rows.
+    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 4), Some(63));
+    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 3), None);
+    assert_eq!(rank_max_rows(true, Some(15), &spec(7), 4), None);
+    assert_eq!(rank_max_rows(false, Some(15), &spec(15), 4), None);
+    assert_eq!(rank_max_rows(true, None, &spec(15), 16), None);
+    // Given, also as 0 (no cap).
+    for max_rows in [0, 100] {
+        let given = crate::spec::SpecConfig {
+            max_rows,
+            max_rows_given: true,
+            ..spec(15)
+        };
+        assert_eq!(rank_max_rows(true, Some(15), &given, 4), None);
+    }
+    let fixed = crate::spec::SpecConfig {
+        fixed: true,
+        ..spec(15)
+    };
+    assert_eq!(rank_max_rows(true, Some(15), &fixed, 4), None);
 }

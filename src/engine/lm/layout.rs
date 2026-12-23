@@ -506,10 +506,17 @@ impl Layout {
         // The split rule and the cell-gather attention are written for dense Gemma 4 (31B)
         // only: other architectures' layers (DeltaNet, sparse attention) have tensors the rule
         // would split wrongly, and routed experts would be mirrored on every GPU.
+        if super::tp_pair::by_rank(hp.arch.name()) {
+            return Err(LoadError::Device(format!(
+                "--tp {}: {} models split over 2 GPUs only (--tp 2), from a GGUF file",
+                cfg.tp,
+                hp.arch.name()
+            )));
+        }
         if hp.arch.name() != "gemma4" || hp.n_expert > 0 {
             return Err(LoadError::Device(format!(
-                "--tp runs dense Gemma 4 (31B), and dense Qwen3.5+ GGUFs with --tp 2; not \
-                 this setup of {}{}: use --gpus (docs/tensor-parallelism.md)",
+                "--tp runs dense Gemma 4 (31B), and dense Qwen3.5+ and Muse Glimmer GGUFs \
+                  with --tp 2; not this setup of {}{}: use --gpus (docs/tensor-parallelism.md)",
                 hp.arch.name(),
                 if hp.n_expert > 0 { " with experts" } else { "" }
             )));
