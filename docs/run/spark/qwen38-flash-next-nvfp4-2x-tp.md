@@ -175,7 +175,8 @@ same bits), and a round is 47 ms on code (6.8 tokens) against about 40 for vLLM 
 
 Tried and slower: a 4-bit drafter (`--spec-draft-weights q4`: 87 / 131 instead of 86 / 143), and a drafter over the
 shipped token list (1 user 73 / 117 instead of 78 / 133: too many tokens outside the list). The list was a test build:
-`--spec-draft-vocab-list` is for one machine, with `--tp-rank` it is ignored with a warning. The fast flags' effect on answers was not measured for this command; `--dense-fp8` and `--dense-fp8-prompt` alone are on the
+`--spec-draft-vocab-list` is for one machine, with `--tp-rank` it is ignored with a warning. The fast flags' effect on
+answers was not measured for this command; `--dense-fp8` and `--dense-fp8-prompt` alone are on the
 [one-Spark page](qwen38-flash-next-nvfp4-1x.md#what-each-flag-does).
 
 ## MTP command, more options
