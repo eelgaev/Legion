@@ -642,3 +642,28 @@ fn default_parts_on_sm12x_are_nemochonk_on_a_gb10_only() {
     assert!(!default_on_sm12x("qwen4exp", true));
     assert!(!default_on_sm12x("gemma4", true));
 }
+
+#[test]
+fn dense_ffn_by_default_on_a_v100_and_a_gb10() {
+    let on = |mode, mask, cc| -> Vec<Option<DenseFfn>> {
+        (1..=9).map(|n| dense_ffn_on(mode, mask, cc, n)).collect()
+    };
+    let (g, p) = (Some(DenseFfn::Glu), Some(DenseFfn::Pair));
+    let glu = [None, g, g, g, g, g, g, g, None];
+    assert_eq!(
+        on(Mode::Default, NO_MASK, 70),
+        [None, g, g, g, p, p, p, p, None]
+    );
+    assert_eq!(on(Mode::Default, NO_MASK, 121), glu);
+    // Unmeasured GPUs wait for --q8-group, and those without the op's launch never take it.
+    for cc in [80, 86, 89, 120] {
+        assert_eq!(on(Mode::Default, NO_MASK, cc), [None; 9]);
+        assert_eq!(on(Mode::All, NO_MASK, cc), glu);
+    }
+    assert_eq!(on(Mode::All, NO_MASK, 100), [None; 9]);
+    // --no-q8-group, and a mask without the SwiGLU part.
+    for cc in [70, 121] {
+        assert_eq!(on(Mode::Off, NO_MASK, cc), [None; 9]);
+        assert_eq!(on(Mode::Default, !PART_SHEXP, cc), [None; 9]);
+    }
+}

@@ -20,6 +20,25 @@ fn strs(v: &[&str]) -> Value {
 }
 
 #[test]
+fn plain_q80_rejects_hints() {
+    let ctx = Context::new(16, 32);
+    let w = ctx.new_tensor(types::Q8_0, &[1024, 3584]);
+    let x = |n| ctx.new_tensor(types::F32, &[1024, n]);
+    let name = "ffn_gate.weight";
+    let mut linear = Linear::default();
+    assert!((2..=8).all(|n| linear.plain_q80(name, w, x(n))));
+    assert!(!linear.plain_q80(name, w, x(1)) && !linear.plain_q80(name, w, x(9)));
+    linear.set_all_a8(true);
+    assert!(!linear.plain_q80(name, w, x(2)));
+    linear.set_all_a8(false);
+    linear.fp8.insert(name.into());
+    assert!(!linear.plain_q80(name, w, x(2)));
+    linear.fp8.clear();
+    linear.set_fp8_act(Fp8Act::A8Dynamic);
+    assert!(!linear.plain_q80(name, w, x(2)));
+}
+
+#[test]
 fn reads_prec_a4_list() {
     let (_d, g) = gguf_with(&[
         (KEY_NAMES, strs(&["a.weight", "b.weight"])),

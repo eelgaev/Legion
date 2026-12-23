@@ -417,6 +417,26 @@ impl Linear {
         w.ty() == types::I8 && self.int8.contains(name)
     }
 
+    /// Whether [`Self::mul_mat`] leaves the unscaled Q8_0 weight `name` (`w`) with 2-8 columns of
+    /// `x` to ggml's matvec, whose bits [`super::q8_group`] has.
+    pub(super) fn plain_q80(&self, name: &str, w: Tensor<'_>, x: Tensor<'_>) -> bool {
+        let [_, n, x2, x3] = x.ne();
+        // Q8_0 excludes the NVFP4, floating-point and Q4_0 paths in mul_mat.
+        w.ty() == types::Q8_0
+            && x.ty() == types::F32
+            && [x2, x3] == [1, 1]
+            && (2..=super::q8_group::MAX_TOKENS).contains(&n)
+            && !self.is_fp8(name, w)
+            && !self.dense_fp8.contains(name)
+            && !self.keeps_a8(name)
+            && self.fp8_act != Fp8Act::A8Dynamic
+            && !super::q8_head::takes_out(w, x)
+            && !super::mmq_few::dense_usable(w, x)
+            && !crate::model::q8_mmq::takes(w, x)
+            && !super::q_small_m::takes(w, x)
+            && !crate::model::tu_mmq::takes(w, x)
+    }
+
     /// `w @ x` (`w` is the weight `name`), times `scale` when the checkpoint has one.
     /// `input_scale`: an FP8 weight's static activation scale, for W8A8.
     pub fn mul_mat<'a>(

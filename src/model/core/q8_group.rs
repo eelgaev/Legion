@@ -33,6 +33,9 @@
 //! gate's and up's rows of a CTA together and `up * silu(gate)` written, as ggml's fused matvec
 //! does at one column and its SwiGLU op after the two matvecs does at more.
 //!
+//! A dense Q8_0 FFN's gate and up run on the op at 2-8 columns too, by default on a V100 and a
+//! GB10 ([`dense_ffn`], #1446).
+//!
 //! Every kernel has ggml's bits, on its own (`legion q8-group-check`) and in the model: with
 //! `--stable-fusions` Qwen3.8-Flash-Next's greedy text with all parts equals ggml's matmuls'
 //! (#819 round 3). Without it, one node for a DeltaNet layer's qkv and gate moves the text all
@@ -143,7 +146,8 @@ pub const PART_DELTA: u8 = 1;
 pub const PART_DELTA_AB: u8 = 2;
 /// An attention layer's Q, K and V.
 pub const PART_ATTN: u8 = 4;
-/// A shared expert's gate and up with its SwiGLU.
+/// A shared expert's gate and up with its SwiGLU, and a dense FFN's ([`dense_ffn`], which has a
+/// default of its own, on every architecture).
 pub const PART_SHEXP: u8 = 8;
 /// The hyper-connection mixer's Q8_1 blocks of the block input.
 pub const PART_HC: u8 = 16;
@@ -625,6 +629,47 @@ pub fn swiglu<'a>(ctx: &'a Context, gate: Tensor<'a>, up: Tensor<'a>, x: Tensor<
         &[KIND_SWIGLU],
     );
     ctx.view_2d(node, [m, n], m as usize * 4, 0)
+}
+
+/// How [`dense_ffn`] runs a dense FFN's gate and up, `x` quantized once either way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DenseFfn {
+    /// With the SwiGLU, in one launch ([`swiglu`]).
+    Glu,
+    /// The two matvecs in one launch ([`mul_mat`]), then ggml's SwiGLU.
+    Pair,
+}
+
+/// How the current GPU runs a dense FFN's Q8_0 gate and up over `n` columns ([`PART_SHEXP`]'s
+/// kernels, #1446), `None`: as ggml's two matmuls and SwiGLU. The bits are the same.
+pub fn dense_ffn(n: i64) -> Option<DenseFfn> {
+    #[cfg(feature = "cuda")]
+    let cc = launch::compute_capability();
+    #[cfg(not(feature = "cuda"))]
+    let cc: Option<i32> = None;
+    dense_ffn_on(mode(), PARTS.load(Ordering::Relaxed), cc?, n)
+}
+
+/// [`dense_ffn`] for compute capability `cc` (`10 * major + minor`) under `mode` and the
+/// [`set_parts`] mask: by default where it was measured, a V100 and a GB10; elsewhere the op
+/// runs with [`Mode::All`]. One column stays on ggml, which fuses the three itself. From 5
+/// columns (ggml's two-warp launch) a V100 is faster with the SwiGLU apart.
+fn dense_ffn_on(mode: Mode, mask: u8, cc: i32, n: i64) -> Option<DenseFfn> {
+    let volta = (70..80).contains(&cc);
+    let on = match mode {
+        Mode::Off => false,
+        Mode::Default => volta || cc == 121,
+        Mode::All => cc_supported(cc),
+    };
+    // NO_MASK holds every bit.
+    if !on || mask & PART_SHEXP == 0 || !(2..=MAX_TOKENS).contains(&n) {
+        return None;
+    }
+    Some(if volta && n > 4 {
+        DenseFfn::Pair
+    } else {
+        DenseFfn::Glu
+    })
 }
 
 /// Whether [`swiglu_down`] takes `gate`, `up` and `down` with `x`: [`takes_swiglu`], and `down`

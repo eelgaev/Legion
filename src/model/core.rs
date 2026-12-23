@@ -5942,6 +5942,10 @@ impl Model {
         ) {
             return Ok(out);
         }
+        // Q8_0 gate and up of 2-8 columns: their input quantized once, ggml's bits (#1446).
+        if let Some(act) = self.q8_dense_act(ctx, il, h) {
+            return self.lmm_add(ctx, il, "ffn_down.weight", act, fusion.res);
+        }
         // gate, up, then one SwiGLU (llama.cpp's build_ffn): ggml-cuda fuses the three into
         // one matvec kernel in decode steps.
         let gate = self.lmm(ctx, il, "ffn_gate.weight", h)?;
@@ -5965,6 +5969,34 @@ impl Model {
             fp8_act::share(ctx, act, fp8_act::gate(ctx, gate, up, true));
         }
         self.lmm_add(ctx, il, "ffn_down.weight", act, fusion.res)
+    }
+
+    /// The activation `silu(gate @ h) * (up @ h)` of layer `il`'s dense FFN from the grouped
+    /// Q8_0 kernels ([`q8_group::dense_ffn`]), `None` where they don't apply. Dense models only:
+    /// a MoE graph's layout decides ggml-cuda's fusions (#819).
+    fn q8_dense_act<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Option<Tensor<'a>> {
+        let how = q8_group::dense_ffn(h.ne()[1]).filter(|_| !self.hp.moe)?;
+        let names = ["ffn_gate.weight", "ffn_up.weight"];
+        let ws = self.dense_weights(il, &names)?;
+        let plain = names
+            .iter()
+            .zip(&ws)
+            .all(|(name, &w)| self.linear.plain_q80(&format!("blk.{il}.{name}"), w, h));
+        if !plain || !q8_group::takes_swiglu(ws[0], ws[1], h) {
+            return None;
+        }
+        Some(match how {
+            q8_group::DenseFfn::Glu => q8_group::swiglu(ctx, ws[0], ws[1], h),
+            q8_group::DenseFfn::Pair => {
+                let r = q8_group::mul_mat(ctx, &ws, h);
+                ctx.swiglu_split(r[0], r[1])
+            }
+        })
     }
 
     /// Whether [`Self::ffn_fused`] of layer `il` over `n` tokens normed from `h` by `nw`
