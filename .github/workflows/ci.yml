@@ -198,6 +198,13 @@ jobs:
           ccache --zero-stats
           cargo build --release --features cuda
           ccache --show-stats
+      # The CUDA-only tests are never built by the other jobs, so without this a change of an API
+      # they use goes unseen. --release: the same profile as the build above, so build.rs and its
+      # kernels are not built a second time; only the Rust code is checked.
+      - name: every test target compiles with --features cuda
+        run: |
+          export PATH=/usr/local/cuda/bin:$PATH
+          cargo check --release --tests --features cuda
       # Not on a cancelled run: that would save an empty or partial cache as the newest one.
       - name: ccache save
         if: success() || failure()
