@@ -7,7 +7,7 @@
 //! too while it is attached, and reads [`HwCounters::live`]: the same sums split by link class,
 //! plus power, clocks, VRAM and GPM figures ([`live`]).
 
-pub(crate) mod live;
+pub mod live;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,7 @@ pub use live::GpuInfo;
 /// NVML's NVLink data counters (KiB since the driver loaded; one per link, `scopeId`).
 const NVLINK_DATA_TX: u32 = 138;
 const NVLINK_DATA_RX: u32 = 139;
+
 /// One GPU's counters since sampling started.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GpuSample {
