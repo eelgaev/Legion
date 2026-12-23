@@ -4,7 +4,7 @@
 //   models        {models}      /v1/models loaded
 //   model         {model}       a model was chosen in the settings dialog
 //   messages      {messages}    the conversation changed (state.messages)
-//   conversation  {id, messages} another conversation (or a new chat) was opened
+//   conversation  {id, messages, controlVector} another conversation (or a new chat) was opened
 //   busy          {busy}        a reply started (true) or finished (false)
 //   settings      {settings}    settings saved to localStorage (settings.js)
 const target = new EventTarget();

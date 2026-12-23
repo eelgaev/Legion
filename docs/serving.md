@@ -665,7 +665,8 @@ in with a `control_vector` field:
 The field works on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`.
 Without `--control-vector` a request that asks for steering gets a 400. `/v1/models` says whether the
 server has one and its default (`capabilities.control_vector`); `/props` and the startup log also give
-the file's name, mode, scale and layers.
+the file's name, mode, scale and layers. The web UI shows a Control vector switch and a strength stepper
+(0.1 to 2) in the message box when the server has one, and then sends the field with every message.
 
 ```sh
 legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.8 --control-vector-layers 8-31
