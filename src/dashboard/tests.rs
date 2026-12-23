@@ -608,7 +608,7 @@ fn block_gauges_fill_by_direction_with_the_value_readable_inside() {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
-            row_text(&buf, 0, 0, 59),
+            row_text(&buf, 0, 0, 58),
             "GPU0 NVLink CPU  / 75.0 GB/s  model 12.1  3 links NVLink 2",
             "{all}"
         );
@@ -891,16 +891,15 @@ fn stacked_links_keep_their_bars_aligned_in_columns() {
         row_text(&buf, 9, 59, 118).starts_with("GPU3 NVLink peer"),
         "{all}"
     );
-    // Both columns take the forms that fit the narrower one (58 cells): no link detail.
+    // Both columns take the forms that fit the narrower one (58 cells): just the link's detail.
     assert_eq!(
-        row_text(&buf, 0, 0, 58).trim_end(),
-        "GPU0 NVLink CPU  / 75.0 GB/s  model 5.00"
+        row_text(&buf, 0, 0, 58),
+        "GPU0 NVLink CPU  / 75.0 GB/s  model 5.00  3 links NVLink 2"
     );
     assert_eq!(
         row_text(&buf, 0, 59, 118).trim_end(),
-        "GPU2 NVLink CPU  / 75.0 GB/s  model 5.00"
+        "GPU2 NVLink CPU  / 75.0 GB/s  model 5.00  3 links NVLink 2"
     );
-    assert!(!all.contains("3 links"), "{all}");
     assert!(rows[1].contains("8.00 GB/s  11%  pk 8.00"), "{all}");
     // Every bar row starts with its tag and its bar in the column's same cell.
     for y in [1u16, 2, 4, 5, 7, 8, 10, 11] {
