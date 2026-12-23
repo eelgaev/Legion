@@ -133,12 +133,14 @@ fn parts_spread_few_rows_wide() {
     assert_eq!(norm_add_parts(64), 1);
 }
 
+/// Whether or not another test's Gemma 4 load switched them on in this process.
 #[test]
-fn off_by_default() {
-    // Neither flag is on unless `legion serve` was given it; graphs off a meta device never
-    // take the ops either way.
-    assert!(!ARGMAX.load(Ordering::Relaxed));
-    assert!(!NORM_ADD.load(Ordering::Relaxed));
+fn norm_ops_need_a_meta_device() {
+    let ctx = Context::new(16, 16);
+    let x = ctx.new_tensor(types::F32, &[5376, 4]).as_input();
+    let w = ctx.new_tensor(types::F32, &[5376]).as_input();
+    let a = ctx.new_tensor(types::F32, &[5376, 4]).as_input();
+    assert!(!w.is_meta() && !takes_norm_add(x, w, a));
 }
 
 /// `norm_add_norm` and ggml's nodes for the same thing on `backend`: (op's r and h, the
