@@ -121,11 +121,17 @@ impl Variant {
             Op::Glu => "glu",
             Op::Down => "down",
         };
-        match self.ada {
-            (true, false) => return format!("{op} ada-pf"),
-            (false, true) => return format!("{op} ada-rows"),
-            (true, true) => return format!("{op} ada-pf+rows"),
-            _ => {}
+        let ada = match self.ada {
+            (true, false) => "ada-pf",
+            (false, true) => "ada-rows",
+            (true, true) => "ada-pf+rows",
+            _ => "",
+        };
+        if let (false, Some((mi, nt)), Some(t)) = (ada.is_empty(), self.tile, self.tune) {
+            return format!("{op} mi{mi} nt{nt} s{}c{} {ada}", t.stages, t.ctas);
+        }
+        if !ada.is_empty() {
+            return format!("{op} {ada}");
         }
         if self.exact {
             return format!("{op} exact");
@@ -216,6 +222,16 @@ pub fn variants() -> Vec<Variant> {
             out.push(v(Op::Glu, Some((2, nt)), tune(t), Family::Default));
         }
     }
+    // On Ada (#1467): a deeper pipeline and the prefetches together, and 64-token tiles where the
+    // default takes 128 (Marlin, Apache-2.0, runs its experts in 64-token tiles of four stages).
+    let ada_tile = |op, tile, t| Variant {
+        ada: (true, true),
+        ..v(op, Some(tile), tune(t), Family::Default)
+    };
+    for t in [(3, 1), (4, 1), (2, 2)] {
+        out.push(ada_tile(Op::Glu, (2, 8), t));
+    }
+    out.push(ada_tile(Op::Glu, (2, 16), (3, 1)));
     out.push(v(Op::Glu, None, None, Family::Gemm));
     out.push(v(Op::Glu, Some((2, 4)), tune((3, 1)), Family::Gemm));
     for nt in [1, 2, 4] {
@@ -235,6 +251,9 @@ pub fn variants() -> Vec<Variant> {
         for t in TUNES {
             out.push(v(Op::Down, Some((mi, nt)), tune(t), Family::Default));
         }
+    }
+    for (tile, t) in [((1, 8), (4, 1)), ((2, 8), (4, 1)), ((2, 8), (2, 2))] {
+        out.push(ada_tile(Op::Down, tile, t));
     }
     out.push(v(Op::Down, None, None, Family::Gemm));
     for (mi, nt) in [(1, 2), (1, 4), (2, 4)] {
