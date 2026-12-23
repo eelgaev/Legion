@@ -695,6 +695,9 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
+- How strong a vector can be depends on the model. Gemma 4 is touchy: three random directions per
+  layer in `project` mode at 0.3 to 1.0 turn its replies into garbage (in Transformers too), while
+  NemoChonk takes them at 1.0. Start low (0.1) and raise it, or steer fewer layers.
 - NemoChonk and Gemma 4 (its `--tp 2` too) so far. Other architectures refuse the flag, and so do
   one executor per GPU (`--tp-per-gpu`) and models split over machines.
 - Requests with different settings share batches; each sequence has its own factor.

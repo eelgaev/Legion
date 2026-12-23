@@ -428,6 +428,10 @@ fn direction(e: usize, seed: usize) -> Vec<f32> {
 /// along the direction; the served path gives the recorded path's logits; and two sequences of
 /// a batch keep their own setting.
 fn check_arch(g: &GgufFile, arch: &str) {
+    check_arch_on(g, arch, cpu);
+}
+
+fn check_arch_on(g: &GgufFile, arch: &str, backend: impl Fn() -> Backend) {
     let _one = bits();
     let dir = tempfile::tempdir().unwrap();
     let hp = Hparams::from_gguf(g).unwrap();
@@ -444,7 +448,7 @@ fn check_arch(g: &GgufFile, arch: &str) {
         }
         m
     };
-    let mut b = cpu();
+    let mut b = backend();
     let (stock, m) = (load(&b, false), load(&b, true));
     let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
     let mut run = |m: &Model, c: f32, trace| {
@@ -491,7 +495,7 @@ fn check_arch(g: &GgufFile, arch: &str) {
     );
 
     let batch = |vector, steer| {
-        let b = cpu();
+        let b = backend();
         pair(load(&b, vector), b, steer)
     };
     let stock = batch(false, [0.0; 2]);
@@ -520,4 +524,18 @@ fn gemma4_opts_in() {
     check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
     tiny::write_dense(&path, 3).unwrap();
     check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
+}
+
+/// [`check_arch`] with the kernels and the memory plan of a GPU.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn gemma4_opts_in_on_cuda() {
+    use crate::model::gemma4::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.gguf");
+    tiny::write_dense(&path, 3).unwrap();
+    check_arch_on(&GgufFile::open(&path).unwrap(), "gemma4", || {
+        crate::ggml::backend_by_name("CUDA0").unwrap()
+    });
 }
