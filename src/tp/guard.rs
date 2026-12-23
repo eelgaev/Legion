@@ -19,8 +19,9 @@ use crate::ggml::{external_params, ffi, op_of, post_alloc};
 #[cfg(test)]
 mod tests;
 
-/// The loaded weights that are cut, by their tensor: along which dim, and the name.
-static CUTS: RwLock<BTreeMap<usize, (u8, String)>> = RwLock::new(BTreeMap::new());
+/// The loaded weights that are cut, by their tensor: whether by the columns of a matrix, and the
+/// name.
+static CUTS: RwLock<BTreeMap<usize, (bool, String)>> = RwLock::new(BTreeMap::new());
 
 /// Has the graphs over one rank's weights checked while it lives.
 #[derive(Debug)]
@@ -38,17 +39,22 @@ impl Guard {
             .cuts
             .iter()
             .filter_map(|(&id, cut)| match cut {
-                Cut::Along { dim, .. } => Some((*dim, &p.global.params[id as usize].name)),
+                Cut::Along { dim, .. } => {
+                    let x = &p.global.params[id as usize];
+                    // A vector (a bias per head) has no columns.
+                    let matrix = x.shape.iter().skip(1).any(|&n| n > 1);
+                    Some((*dim == 0 && matrix, &x.name))
+                }
                 Cut::All => None,
             });
-        let all = cuts.flat_map(|(dim, name)| {
+        let all = cuts.flat_map(|(columns, name)| {
             let tensors = find(name).into_iter();
-            tensors.map(move |t| (t as usize, (dim, name.clone())))
+            tensors.map(move |t| (t as usize, (columns, name.clone())))
         });
         Guard::over(p.digest, all.collect())
     }
 
-    fn over(digest: [u8; 32], cuts: Vec<(usize, (u8, String))>) -> Self {
+    fn over(digest: [u8; 32], cuts: Vec<(usize, (bool, String))>) -> Self {
         post_alloc::set_check(check);
         let weights = cuts.iter().map(|c| c.0).collect();
         let mut all = CUTS.write().unwrap_or_else(PoisonError::into_inner);
@@ -171,7 +177,7 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph) -> Check<()> {
             if std::mem::replace(summed, true) {
                 return Err(format!("the product with {name} is summed twice"));
             }
-        } else if let Some((_, name)) = weights.iter().find(|w| w.0 == 0).filter(|_| !view) {
+        } else if let Some((_, name)) = weights.iter().find(|w| w.0).filter(|_| !view) {
             if weights.len() > 1 || !open.is_empty() {
                 return Err(format!("{} takes more than {name} at once", what()));
             }

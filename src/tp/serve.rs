@@ -85,6 +85,7 @@ pub fn report(files: &[&GgufFile], p: &Plan) -> String {
             _ => "all".into(),
         };
         let what = match &p.ranks[0].cuts[id] {
+            Cut::Along { .. } if p.global.params[*id as usize].shape.len() < 2 => "entries",
             Cut::Along { dim: 0, .. } => "columns",
             Cut::Along { dim: 1, .. } => "rows",
             _ => "matrices",

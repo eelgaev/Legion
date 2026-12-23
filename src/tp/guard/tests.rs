@@ -17,7 +17,7 @@ fn build(
     let w = ctx.new_tensor(ty, &[64, 8]).as_input();
     let x = ctx.new_tensor(types::F32, &[64, 3]).as_input();
     let r = ctx.new_tensor(types::F32, &[8, 3]).as_input();
-    let _guard = Guard::over([1; 32], vec![(w.raw() as usize, (0, "down".into()))]);
+    let _guard = Guard::over([1; 32], vec![(w.raw() as usize, (true, "down".into()))]);
     let mut g = ctx.new_graph(64);
     g.expand(f(&ctx, [w, x, r], &|t| all_reduce(&ctx, &sum, 0, t)));
     match ctx.alloc_graph(&g, ComputeAllocator::new(cpu)) {
