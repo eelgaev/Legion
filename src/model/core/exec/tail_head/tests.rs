@@ -129,7 +129,8 @@ fn tail_rows_are_the_steps_own() {
         let step = |logits| {
             let mut e = exec(&dir, stages);
             e.set_pipeline_micro(if logits == Logits::All { 0 } else { 64 });
-            e.step(&[group(0, vec![seq(&p, &[0, 1], logits)])]).unwrap()
+            e.step(&[group(0, vec![seq(&p, &[0, 1, 2], logits)])])
+                .unwrap()
         };
         let all = step(Logits::All);
         let tail = step(Logits::Tail(140));
@@ -152,7 +153,7 @@ fn a_reader_takes_the_tail_beside_other_rows() {
     let (p, q) = (prompt(90), prompt(5));
     let groups = [
         group(0, vec![seq(&q, &[0], Logits::Last)]),
-        group(1, vec![seq(&p, &[1], Logits::Tail(80))]),
+        group(1, vec![seq(&p, &[1, 3], Logits::Tail(80))]),
         group(2, vec![seq(&q, &[2], Logits::Last)]),
     ];
     let mut e = exec(&dir, 1);
