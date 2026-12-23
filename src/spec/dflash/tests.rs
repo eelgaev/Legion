@@ -1092,6 +1092,7 @@ fn a_failed_draft_split_round_ends_the_other_ranks() {
                 let handle = crate::tp_net::register(comm);
                 let tp = TpShare {
                     sums: DraftSums::Net(handle.id()),
+                    gpu: 0,
                     rank,
                     n_ranks: 2,
                 };
@@ -1171,6 +1172,7 @@ fn a_failed_draft_split_cleanup_fails_the_other_ranks_at_once() {
                 let handle = crate::tp_net::register(comm);
                 let tp = TpShare {
                     sums: DraftSums::Net(handle.id()),
+                    gpu: 0,
                     rank,
                     n_ranks: 2,
                 };
@@ -1216,6 +1218,7 @@ fn a_failed_draft_split_cleanup_fails_the_other_ranks_at_once() {
 fn tp_share_rows() {
     let share = |rank, n_ranks| TpShare {
         sums: DraftSums::Net(0),
+        gpu: 0,
         rank,
         n_ranks,
     };

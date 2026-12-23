@@ -92,7 +92,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::sampling::Rng;
-use crate::ggml::{Backend, ComputeAllocator, Context, Event, gpu_device, types};
+use crate::ggml::{
+    Backend, ComputeAllocator, Context, DeviceKind, Event, devices, gpu_device, types,
+};
 use crate::spec::{
     DeviceHidden, Draft, DraftRequest, ModelDrafter, ModelDrafterFactory, SeqId, TargetInfo,
 };
@@ -193,6 +195,9 @@ pub struct DflashOptions {
 pub struct TpShare {
     /// The ranks' all-reduce.
     pub sums: DraftSums,
+    /// This rank's GPU among the machine's: the one its share of the target is on, where its
+    /// passes read the step's rows and meet the other ranks'.
+    pub gpu: usize,
     pub rank: usize,
     pub n_ranks: usize,
 }
@@ -468,7 +473,14 @@ impl DflashDrafter {
             ));
         }
         let mut backend = if target.gpu {
-            gpu_device()
+            (opts.tp.as_ref())
+                .map_or_else(gpu_device, |t| {
+                    let gpus = devices()
+                        .into_iter()
+                        .filter(|d| d.kind() == DeviceKind::Gpu);
+                    // A machine whose GPU is integrated has one.
+                    { gpus }.nth(t.gpu).or_else(gpu_device)
+                })
                 .ok_or("no CUDA device (is legion built with --features cuda?)")?
                 .init()
                 .map_err(|e| e.to_string())?
