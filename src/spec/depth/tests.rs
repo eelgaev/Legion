@@ -1932,3 +1932,55 @@ fn a_context_gives_up_on_its_first_depths() {
         assert_eq!(picks[BLOCK_FIRST_TRIES], FIRST_DEPTH, "{picks:?}");
     }
 }
+
+/// Picks of one sequence over `steps` steps where the depths of 4 and 7 take turns looking 5%
+/// better every few steps (noise), at equal costs a step's depth cannot change.
+fn noisy_picks(calm: bool, steps: usize) -> Vec<usize> {
+    let mut m = past_first(DepthModel::block().calm(calm));
+    for r in 1..=8 {
+        steady(&mut m, r, 40.0);
+    }
+    m.record_passes(1, 1, 4.0);
+    let four = vec![1.0, 1.5, 2.0, 2.7, 3.7, 3.55, 3.55, 3.5];
+    let seven = vec![1.0, 1.5, 2.0, 2.7, 3.5, 3.55, 3.6, 3.7];
+    (0..steps)
+        .map(|i| {
+            let g = if i / 3 % 2 == 0 { &four } else { &seven };
+            let k = m.choose(std::slice::from_ref(g), 7);
+            m.record_step(1 + k, 40.0);
+            k
+        })
+        .collect()
+}
+
+#[test]
+fn a_calm_depth_does_not_follow_noise() {
+    let moves = |p: &[usize]| p[64..].windows(2).filter(|w| w[0] != w[1]).count();
+    let (calm, not) = (noisy_picks(true, 400), noisy_picks(false, 400));
+    assert!(moves(&calm) * 5 < moves(&not), "{calm:?}\n{not:?}");
+}
+
+#[test]
+fn a_calm_depth_still_moves_when_the_text_does_and_probes_less() {
+    let run = |calm: bool| {
+        let mut m = past_first(DepthModel::block().calm(calm));
+        for r in 1..=8 {
+            steady(&mut m, r, 30.0 + r as f64);
+        }
+        m.record_passes(1, 1, 4.0);
+        let mut picks = Vec::new();
+        for i in 0..500 {
+            // Every draft accepted, then few.
+            let g = geo(if i < 300 { 0.97 } else { 0.3 }, 7);
+            let k = m.choose(&g, 7);
+            m.record_step(1 + k, 31.0 + k as f64);
+            picks.push(k);
+        }
+        picks
+    };
+    let (calm, not) = (run(true), run(false));
+    let off = |p: &[usize]| p[64..300].iter().filter(|&&k| k != 7).count();
+    assert!(off(&calm) * 2 < off(&not), "{calm:?}\n{not:?}");
+    let last = *not[400..].iter().max().unwrap();
+    assert!(calm[330..].iter().all(|&k| k <= last + 1), "{calm:?}");
+}

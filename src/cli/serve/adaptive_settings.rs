@@ -113,6 +113,12 @@ pub(super) struct AdaptiveSettings {
     #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_block_window: bool,
+    /// Block drafters (DFlash 2) without --spec-fixed, while one sequence decodes: once the
+    /// draft depth has settled it only moves when several steps in a row want it to, and the
+    /// steps that try a neighbouring depth get rarer while they confirm it (#1456). For texts
+    /// whose depths are about equally fast. Greedy text moves as with any depth change.
+    #[arg(long)]
+    pub spec_calm_depth: bool,
     /// `--spec mtp` and block drafters without --spec-fixed: the most rows a verify step takes
     /// (each drafting sequence's token and its drafts). The depth policy drafts less at large
     /// batches to stay within it, and nothing once a row per sequence fills it. 0 (default): no

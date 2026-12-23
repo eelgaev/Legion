@@ -92,6 +92,40 @@ pub const PROBE_BACKOFF: f64 = 0.9;
 pub const MAX_PROBE_GAP: usize = 256;
 /// Factor by which a depth's predicted throughput must beat the current depth's to replace it.
 pub const HYSTERESIS: f64 = 1.02;
+/// [`DepthModel::calm`]: choices of a lone sequence after which the depth counts as settled.
+const CALM_AFTER: usize = 32;
+/// [`DepthModel::calm`]: choices in a row that must want a move the same way once settled.
+const CALM_STREAK: usize = 6;
+/// [`DepthModel::calm`]: the longest gap between probes that keep confirming the depth.
+const CALM_GAP: usize = 128;
+
+/// [`DepthModel::calm`]'s state.
+#[derive(Debug, Clone)]
+struct Calm {
+    /// Choices for a lone sequence so far.
+    seen: usize,
+    /// Choices in a row that wanted to go `up` (or down).
+    streak: usize,
+    up: bool,
+    /// Choices between probes, the choice the next may run at, and its side.
+    gap: usize,
+    next: usize,
+    probe_up: bool,
+}
+
+impl Default for Calm {
+    fn default() -> Self {
+        Self {
+            seen: 0,
+            streak: 0,
+            up: false,
+            gap: PROBE_EVERY,
+            next: 0,
+            probe_up: false,
+        }
+    }
+}
+
 /// [`HYSTERESIS`] for a block drafter's climb: its switch cost is charged on its own
 /// ([`DepthModel::switch_ms`]), and a climb that does not hold drops back at once. On a GB10
 /// with Qwen4-35B-A3B NVFP4 and DFlash 2, depth 7 beat depth 6 by 2-3% on a list chat, about
@@ -608,6 +642,8 @@ pub struct DepthModel {
     /// [`PROBE_BACKOFF`]).
     down_gap: usize,
     next_down: usize,
+    /// See [`Self::calm`].
+    calm: Option<Calm>,
     calibration: Calibration,
     /// [`Calibration`] of the head's first drafts alone ([`Self::first_floor`]).
     first: Calibration,
@@ -680,6 +716,7 @@ impl DepthModel {
             first_rows: None,
             down_gap: PROBE_EVERY,
             next_down: 0,
+            calm: None,
             calibration: Calibration::default(),
             first: Calibration::default(),
             length: DraftLength::default(),
@@ -860,6 +897,55 @@ impl DepthModel {
     pub fn steady_prices(mut self, on: bool) -> Self {
         self.steady |= on;
         self
+    }
+
+    /// `--spec-calm-depth` (#1456), a block drafter with one sequence: once the depth has settled
+    /// ([`CALM_AFTER`]) it moves only when [`CALM_STREAK`] choices in a row want it to, and the
+    /// gap between probes doubles, up to [`CALM_GAP`], while the depth stays. On two DGX Sparks
+    /// with Qwen3.8-Flash-Next and DFlash 2 the depths of prose score within 2% of each other
+    /// and the policy went back and forth between 4 and 7, slower than any fixed depth (88 tok/s
+    /// against 90-93); on code its climb and its probes, two steps in 16, cost it 3% (148
+    /// against 153).
+    pub fn calm(mut self, on: bool) -> Self {
+        self.calm = on.then(Calm::default);
+        self
+    }
+
+    /// The depth instead of `best` where the policy is at `cur`, under [`Self::calm`].
+    fn calmed(&mut self, b: usize, cur: usize, best: usize) -> usize {
+        let at = self.choices;
+        let Some(c) = self.calm.as_mut().filter(|_| self.block && b == 1) else {
+            return best;
+        };
+        c.seen += 1;
+        if best == cur {
+            c.streak = 0;
+            return cur;
+        }
+        let up = best > cur;
+        c.streak = if up == c.up { c.streak + 1 } else { 1 };
+        c.up = up;
+        if c.seen > CALM_AFTER && c.streak < CALM_STREAK {
+            return cur;
+        }
+        (c.streak, c.gap, c.next) = (0, PROBE_EVERY, at + PROBE_EVERY);
+        best
+    }
+
+    /// Whether a probe slot is left out under [`Self::calm`]; one that is not doubles the gap
+    /// to the next.
+    fn skips_probe(&mut self, b: usize) -> bool {
+        let at = self.choices;
+        let Some(c) = self.calm.as_mut().filter(|_| self.block && b == 1) else {
+            return false;
+        };
+        if at < c.next {
+            return true;
+        }
+        c.gap = (c.gap * 2).min(CALM_GAP);
+        c.next = at + c.gap;
+        c.probe_up = !c.probe_up;
+        false
     }
 
     /// What one more row of `b` sequences' verify step costs on average up to depth `k`:
@@ -1513,6 +1599,7 @@ impl DepthModel {
             self.remeasure(b, best);
         }
         let best = self.held(gains, best);
+        let best = self.calmed(b, cur, best);
         tracing::debug!(
             batch = b,
             current = cur,
@@ -1525,7 +1612,7 @@ impl DepthModel {
         self.choices += 1;
         let k = if best == cur && self.early_probe(gains, best, k_max) {
             best + 1
-        } else if self.choices.is_multiple_of(PROBE_EVERY) {
+        } else if self.choices.is_multiple_of(PROBE_EVERY) && !self.skips_probe(b) {
             // A neighbour, alternating up and down, so both sides stay measured. A MTP head
             // skips a probe up that could not pay even if every chain were accepted
             // ([`Self::climb_pays`]): on a GB10 with Qwen4-35B-A3B, 4 sequences' 3- and 4-row
@@ -1535,7 +1622,11 @@ impl DepthModel {
             // never probed again (Gemma 4 31B under `--meta-co-init` on an AC922 with 2 GPUs:
             // one user stayed at depth 2, its 4-row shape priced at 51.6 ms where it runs 23.7
             // against 21.8 at 3 rows, #1371).
-            let up = (self.choices / PROBE_EVERY) % 2 == 1;
+            let up = match &self.calm {
+                // Its slots are no longer every one: alternating by themselves.
+                Some(c) if self.block && b == 1 => c.probe_up,
+                _ => (self.choices / PROBE_EVERY) % 2 == 1,
+            };
             let probe = match (up, best) {
                 (true, d)
                     if d < k_max

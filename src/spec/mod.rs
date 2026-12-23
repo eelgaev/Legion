@@ -473,6 +473,9 @@ pub struct SpecConfig {
     /// block and its verify step keeps the window of drafts whose stated chances pay for their
     /// rows ([`depth::DepthModel::block_window`], `--spec-block-window`; default false).
     pub block_window: bool,
+    /// Block drafters under the depth policy: one sequence's depth settles, with fewer probes
+    /// ([`depth::DepthModel::calm`], `--spec-calm-depth`; default false).
+    pub calm_depth: bool,
     /// Drafters under the depth policy: the most rows a verify step takes (each drafting
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
@@ -546,6 +549,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("chain_stop", &self.chain_stop)
             .field("fast_climb", &self.fast_climb)
             .field("block_window", &self.block_window)
+            .field("calm_depth", &self.calm_depth)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)
