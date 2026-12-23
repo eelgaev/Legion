@@ -81,12 +81,13 @@ __device__ __forceinline__ float warp_sum(float v) {
 // Fewest tokens whose sums (4 a token) go through warp_sums32: below, one by one takes fewer steps.
 constexpr int SUMS32_MIN_TOK = 2;
 
-template <int N>
+// INJ: with the CTA of the inject rows (apart, as the branch slowed the kernel at 6 tokens).
+template <int N, bool INJ>
 __global__ void __launch_bounds__(DOWN_THREADS) hc_fp8_down(const legion_hc_fp8 p) {
     const int r0 = blockIdx.x * DOWN_ROWS;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     // The last CTA, where there is an inject matrix: its HC = DOWN_ROWS rows of F32 weights.
-    const bool inject = r0 >= p.rank;
+    const bool inject = INJ && r0 >= p.rank;
     float acc[DOWN_ROWS][N];
 #pragma unroll
     for (int r = 0; r < DOWN_ROWS; ++r)
@@ -284,7 +285,7 @@ template <int N>
 void launch(const legion_hc_fp8 & p, cudaStream_t st) {
     // Programmatic dependent launches (compute capability 12.x, #1456): each kernel's first weight
     // loads, which no kernel writes, are issued while the kernel ahead of it still runs.
-    launch_pdl(hc_fp8_down<N>, dim3(p.rank / DOWN_ROWS + (p.inj_w ? 1 : 0)), dim3(DOWN_THREADS), 0, st, p);
+    launch_pdl(p.inj_w ? hc_fp8_down<N, true> : hc_fp8_down<N, false>, dim3(p.rank / DOWN_ROWS + (p.inj_w ? 1 : 0)), dim3(DOWN_THREADS), 0, st, p);
     launch_pdl(hc_fp8_up_mix<N>, dim3((p.e + UP_WARPS - 1) / UP_WARPS), dim3(UP_WARPS * 32), 0, st, p);
 }
 
