@@ -196,6 +196,27 @@ fn fits_dense_takes_nemochonk_projections() {
     assert!(dense_scratch_bytes(12288, 24) <= SCRATCH_BYTES);
 }
 
+/// With `--dense-mmq-few` the op takes NemoChonk's attention and DeltaProduct projections in the
+/// steps `q8_group` would group too (2-8 columns on a GB10, 5-8 on other sm_80+ GPUs), so
+/// `lmm_dense` leaves those steps to it; one column stays `q8_group`'s.
+#[test]
+fn dense_mmq_few_goes_before_q8_group() {
+    use crate::model::core::q8_group;
+    let ctx = Context::new(64, 0);
+    let ws = [3072, 128, 128, 128].map(|rows| ctx.new_tensor(types::Q8_0, &[3072, rows]));
+    for n in 1..=q8_group::MAX_TOKENS {
+        let x = ctx.new_tensor(types::F32, &[3072, n]);
+        assert!(q8_group::fits_all(&ws, x), "{n} columns");
+        for w in ws {
+            assert_eq!(dense_takes(GPU_GB10, w, x), n >= 2, "{n} columns");
+            assert_eq!(dense_takes(GPU_MMA, w, x), n >= 5, "{n} columns");
+            assert!(!dense_takes(GPU_NONE, w, x), "{n} columns");
+            // Switched off (the default): `q8_group` keeps them all.
+            assert!(!dense_usable(w, x));
+        }
+    }
+}
+
 /// Runs `node` (made in `ctx`, its inputs set) on the CPU backend and returns its values.
 fn run_cpu(ctx: &Context, cpu: &mut Backend, node: Tensor<'_>) -> Vec<f32> {
     let mut g = ctx.new_graph(16);

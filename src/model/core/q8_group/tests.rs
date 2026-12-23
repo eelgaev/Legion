@@ -598,3 +598,47 @@ fn cpu_mul_mat_of_q4_0_is_the_dequantized_product() {
         assert!(worst < 1e-5, "rel {worst:e}");
     }
 }
+
+#[test]
+fn gb10_one_column_where_ggml_takes_its_generic_launch() {
+    // ggml's should_halve_iters for Q8_0 at one column (4 warps of 8 blocks a trip): NemoChonk's
+    // 3,072-value rows take 3 trips, 2 wide ones with one idle half: generic, the op's launch.
+    assert!(gb10_generic_one_col(3072));
+    // 4,096 values: 4 trips, 2 wide ones, none idle: ggml widens the CTA, the op stays out.
+    assert!(!gb10_generic_one_col(4096));
+    assert!(!gb10_generic_one_col(8192));
+    // 1,024 values: one trip, one wide one half idle.
+    assert!(gb10_generic_one_col(1024));
+    // 5,120: 5 trips, 3 wide ones (one half idle, 8 > 6).
+    assert!(gb10_generic_one_col(5120));
+    // 9,216: 9 trips, 5 wide ones (one idle, 8 <= 10): wide.
+    assert!(!gb10_generic_one_col(9216));
+}
+
+#[test]
+fn gb10_one_column_checks_the_down_projection_too() {
+    let ctx = Context::new(16, 0);
+    let w = |k, rows| ctx.new_tensor(types::Q8_0, &[k, rows]);
+    // A shared expert of n_ff 2,048 on 2,560 values: gate and up take ggml's generic launch at
+    // one column, the down projection (2 trips, one wide one, none idle) its wider one.
+    let (gate, down) = (w(2560, 2048), w(2048, 2560));
+    assert!(ws_on(true, &[gate, gate], 1));
+    assert!(weight_fits(down, 2048, 1));
+    assert!(!down_on(true, down, 2048, 1));
+    // The same weight at 2-4 columns (a slot's blocks), and at one off a GB10.
+    for n in 2..=4 {
+        assert!(down_on(true, down, 2048, n), "{n} columns");
+    }
+    assert!(!down_on(true, down, 2048, 5));
+    assert!(down_on(false, down, 2048, 1));
+    // n_ff 1,024: one trip, the generic launch.
+    assert!(down_on(true, w(1024, 2560), 1024, 1));
+}
+
+#[test]
+fn default_parts_on_sm12x_are_nemochonk_on_a_gb10_only() {
+    assert!(default_on_sm12x("nemochonk", true));
+    assert!(!default_on_sm12x("nemochonk", false));
+    assert!(!default_on_sm12x("qwen4exp", true));
+    assert!(!default_on_sm12x("gemma4", true));
+}

@@ -238,9 +238,47 @@ pub fn part_in(mode: Mode, mask: u8, arch: &str, bit: u8) -> bool {
 
 /// Whether part `bit` of the op runs in a model of architecture `arch` ([`part_in`] with the
 /// current [`Mode`] and mask), on compute capability 12.x without [`GB10_NO_PARTS`].
+/// Under [`Mode::Default`] a 12.x GPU runs parts only for NemoChonk on a GB10
+/// ([`default_on_sm12x`]).
 pub fn part(arch: &str, bit: u8) -> bool {
     part_in(mode(), PARTS.load(Ordering::Relaxed), arch, bit)
         && !((bit & GB10_NO_PARTS) != 0 && sm12x())
+        && (mode() != Mode::Default || !sm12x() || default_on_sm12x(arch, gb10()))
+}
+
+/// Whether [`Mode::Default`] runs its parts of architecture `arch` on a compute capability 12.x
+/// GPU that is a GB10 (`gb10`) or not: NemoChonk's on a GB10 only (#1414: its DeltaProduct
+/// layers' six projections of one input and its attention's four, each input quantized once, at
+/// one column where ggml's GB10 launch is its generic one, [`gb10_generic_one_col`]; ggml's
+/// bits). The rest stay on ggml there (#311, #994: flat).
+pub fn default_on_sm12x(arch: &str, gb10: bool) -> bool {
+    gb10 && arch == "nemochonk"
+}
+
+/// Whether ggml-cuda's one-column Q8_0 mmvq of rows of `k` values on a GB10 is its generic
+/// launch (4 warps, one row per CTA: what the op runs), not the 8-warp one it takes where that
+/// halves the K loop without leaving much of its last trip idle (`should_halve_iters` in
+/// mmvq.cu: 2 x the trips of 64 blocks less the trips of 32, times 8, at most 2 x the former).
+pub fn gb10_generic_one_col(k: i64) -> bool {
+    let blocks = k / GROUP;
+    let per_iter = ggml_warps(1) * BLOCKS_PER_WARP_STEP;
+    let iters = (blocks + per_iter - 1) / per_iter;
+    let wide = (blocks + 2 * per_iter - 1) / (2 * per_iter);
+    let idle = wide * 2 - iters;
+    idle * 8 > wide * 2
+}
+
+/// Whether the op runs `n` columns of every weight of `ws` as ggml's mmvq does on the current
+/// GPU ([`ws_on`]).
+fn device_takes_ws(ws: &[Tensor<'_>], n: i64) -> bool {
+    ws_on(gb10(), ws, n)
+}
+
+/// Whether the op runs `n` columns of every weight of `ws` as ggml's mmvq does on a GPU that is
+/// a GB10 (`gb10`) or not: [`cols_on`], and on a GB10 one column too where every weight's launch
+/// there is ggml's generic one ([`gb10_generic_one_col`]).
+fn ws_on(gb10: bool, ws: &[Tensor<'_>], n: i64) -> bool {
+    cols_on(gb10, n) || (n == 1 && gb10 && ws.iter().all(|w| gb10_generic_one_col(w.ne()[0])))
 }
 
 /// The parts compute capability 12.x (the GB10, #311; RTX 50, #1200) never runs: its
@@ -338,17 +376,18 @@ pub fn takes(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
     fits_all(ws, x)
         && ws.iter().all(|w| !w.is_host() && !w.is_meta())
         && enabled()
-        && device_takes_cols(x.ne()[1])
+        && device_takes_ws(ws, x.ne()[1])
 }
 
 /// Whether graphs built now may take the op where the shapes fit (and [`part`] runs): not
 /// [`Mode::Off`], inside stage graphs, and a GPU of compute capability 7.x or 8.x, or a 12.x
-/// (GB10, RTX 50) under [`Mode::All`] ([`device_supported`], [`mode_on_device`]).
+/// (GB10, RTX 50) under [`Mode::All`] ([`device_supported`], [`mode_on_device`]), or a GB10
+/// under [`Mode::Default`], whose [`part`] then runs NemoChonk's only ([`default_on_sm12x`]).
 pub fn enabled() -> bool {
     cfg!(feature = "cuda")
         && crate::ggml::stage_graph::enabled()
         && device_supported()
-        && mode_on_device(mode(), sm12x())
+        && (mode_on_device(mode(), sm12x()) || (mode() == Mode::Default && gb10()))
 }
 
 /// Whether `mode` runs the op on a device (compute capability 12.x, `sm12x`, or not): never
@@ -533,7 +572,7 @@ pub fn takes_each(ctx: &Context, ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
             .iter()
             .all(|&w| fits(w, x) && !w.is_host() && !w.is_meta())
         && enabled()
-        && device_takes_cols(x.ne()[1])
+        && device_takes_ws(ws, x.ne()[1])
         && has_quantized(ctx, x)
 }
 
@@ -589,7 +628,7 @@ pub fn swiglu<'a>(ctx: &'a Context, gate: Tensor<'a>, up: Tensor<'a>, x: Tensor<
 }
 
 /// Whether [`swiglu_down`] takes `gate`, `up` and `down` with `x`: [`takes_swiglu`], and `down`
-/// [`fits`] the SwiGLU's `[rows, n]` output in one GPU's memory, its Q8_1 blocks within a slot.
+/// takes the SwiGLU's `[rows, n]` output ([`down_on`]) in one GPU's memory.
 pub fn takes_swiglu_down(
     gate: Tensor<'_>,
     up: Tensor<'_>,
@@ -597,10 +636,16 @@ pub fn takes_swiglu_down(
     x: Tensor<'_>,
 ) -> bool {
     let (m, n) = (gate.ne()[1], x.ne()[1]);
-    takes_swiglu(gate, up, x)
-        && weight_fits(down, m, n)
-        && !down.is_host()
-        && !down.is_meta()
+    takes_swiglu(gate, up, x) && down_on(gb10(), down, m, n) && !down.is_host() && !down.is_meta()
+}
+
+/// Whether the op runs the down projection `down` of a SwiGLU output of `n` columns of `m`
+/// values as ggml's mmvq does on a GPU that is a GB10 (`gb10`) or not: it [`fits`], its own
+/// launch is one the op has ([`ws_on`]: its rows are as long as gate's and up's are many, so
+/// theirs says nothing about it), and the Q8_1 blocks fit a slot.
+fn down_on(gb10: bool, down: Tensor<'_>, m: i64, n: i64) -> bool {
+    weight_fits(down, m, n)
+        && ws_on(gb10, &[down], n)
         && m / GROUP <= SLOT_ROW_BLOCKS
         && m / GROUP * n <= SLOT_BLOCKS
 }

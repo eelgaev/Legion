@@ -544,7 +544,7 @@ fn rings_hold_the_largest_image() {
     assert!(!positions(512, 0).holds(1024, 1120));
 }
 
-/// `--tp` plans dense Gemma 4 only, and sizes the cache itself: other architectures, Gemma 4
+/// `--tp` plans dense Gemma 4 here, and sizes the cache itself: other architectures, Gemma 4
 /// with experts, drafter models and `--kv-cache-tokens` are load errors (before any GPU is
 /// looked for).
 #[test]
@@ -562,10 +562,10 @@ fn tensor_parallelism_rejects_what_it_does_not_support() {
     let mut tp = LmConfig::new("unused", DeviceChoice::Cuda);
     tp.tp = 2;
     let e = plan(&qwen, tp.clone());
-    assert!(e.contains("dense Gemma 4 models only, not qwen35"), "{e}");
+    assert!(e.contains("not this setup of qwen35"), "{e}");
     // The tiny Gemma 4 has routed experts (as the 26B-A4B).
     let e = plan(&gemma, tp.clone());
-    assert!(e.contains("not gemma4 with experts"), "{e}");
+    assert!(e.contains("gemma4 with experts"), "{e}");
     let mut drafter = tp.clone();
     drafter.spec.kind = crate::spec::SpecKind::Dflash;
     let e = plan(&gemma, drafter);

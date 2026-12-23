@@ -121,7 +121,7 @@ impl Model {
         if n_out == 0 {
             // No row gives an output (a prompt's take-in before its last piece): the head is
             // one layer, so its K/V rows are all the pass leaves behind.
-            self.nemochonk_write_kv(&pass, il, cur)?;
+            self.nemochonk_write_kv(&pass, il, cur, None)?;
             let mut graph = pass.graph.into_inner();
             // The attention inputs the pass does not read, allocated all the same: the step
             // fills them (as a dependency node's sources: the mask grows with the context).
