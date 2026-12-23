@@ -103,11 +103,16 @@ fn far(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Every sub-layer of every layer kind writes what the hook leaves of it, each layer by its own
-/// direction, within the type's rounding; layers without a direction and the files stay.
+/// direction; layers without a direction and the files stay. In F32 to float noise all the way
+/// to the logits. In Q8_0 every stored value is within half a step of the exact one and the
+/// first layer, whose inputs are the same, writes the same to that rounding; later layers'
+/// inputs differ by it, which can route a token to other experts, so the logits only have to be
+/// much nearer to the hook's than the plain model's are.
 #[test]
 fn changed_weights_do_what_the_hook_does() {
-    // F32 has float noise only; Q8_0 is rounded again.
-    for (ty, tolerance) in [(types::F32, 1e-4f32), (types::Q8_0, 0.05)] {
+    for ty in [types::F32, types::Q8_0] {
+        let exact = ty == types::F32;
+        let tolerance = if exact { 1e-4f32 } else { 0.05 };
         let dir = tempfile::tempdir().unwrap();
         let stock = model(&dir, ty);
         let hp = Hparams::from_gguf(&stock).unwrap();
@@ -128,21 +133,66 @@ fn changed_weights_do_what_the_hook_does() {
             );
         }
 
+        if !exact {
+            stored_within_half_a_step(&stock, &changed, &v);
+        }
+
         let (off, off_writes) = run(&stock, None);
         let (hook, hook_writes) = run(&stock, Some(&v));
         let (fixed, fixed_writes) = run(&changed, None);
         let effect = far(&hook, &off);
-        assert!(far(&hook, &fixed) < tolerance.min(0.5 * effect), "{effect}");
+        let name = type_name(ty);
+        let (d, most) = (far(&hook, &fixed), if exact { 1e-4 } else { 0.5 * effect });
+        assert!(
+            d < most,
+            "{name}: logits {d} apart, the vector's effect {effect}"
+        );
         let mut moved = 0;
         for ((h, f), o) in hook_writes.iter().zip(&fixed_writes).zip(&off_writes) {
             assert_eq!(h.name, f.name);
             let d = far(&h.data, &f.data);
-            assert!(d < tolerance, "{}: {d}", h.name);
+            if exact || h.name.ends_with("-0") {
+                assert!(d < tolerance, "{name} {}: {d}", h.name);
+            }
             moved += usize::from(far(&h.data, &o.data) > 2.0 * tolerance);
         }
         assert!(moved > 0, "the vector did nothing");
         assert!(bytes() == before, "a file was written");
     }
+}
+
+/// Every changed Q8_0 matrix of `changed` is the exact projection of `stock`'s, each block of 32
+/// rounded once by its own step (its largest value / 127).
+fn stored_within_half_a_step(stock: &GgufFile, changed: &GgufFile, v: &ControlVector) {
+    let mut n = 0;
+    for t in changed.tensors() {
+        let il = (t.name.strip_prefix("blk."))
+            .and_then(|r| r.split('.').next())
+            .and_then(|s| s.parse::<usize>().ok());
+        let dirs = il.and_then(|il| v.layers.get(&il));
+        let (true, Some(dirs), Some(_)) =
+            (t.ggml_type == types::Q8_0, dirs, changed.recipe(&t.name))
+        else {
+            continue;
+        };
+        let k = t.shape[0] as usize;
+        let read = |g: &GgufFile| {
+            let paths: Vec<_> = g.shard_paths().map(|p| p.to_path_buf()).collect();
+            let whole = crate::tp_net::shard::whole_bytes(g, &paths, &t);
+            values(t.ggml_type, &whole().unwrap(), t.elements() as usize)
+        };
+        let mut want = read(stock);
+        project(&mut want, k, &dirs.values, v.scale);
+        for (w, g) in want.chunks(32).zip(read(changed).chunks(32)) {
+            let step = w.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+            for (w, g) in w.iter().zip(g) {
+                // (The step is stored as F16, a hair off at 127 of them.)
+                assert!((w - g).abs() <= 0.6 * step, "{}: {w} as {g}", t.name);
+            }
+        }
+        n += 1;
+    }
+    assert!(n > 0, "no Q8_0 matrix was changed");
 }
 
 /// [`project`] against the definition, with two orthogonal directions.
