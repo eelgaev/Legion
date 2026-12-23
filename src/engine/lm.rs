@@ -7833,10 +7833,15 @@ impl LmEngine {
                 let long = if cfg.residency.staging
                     && cfg.residency.lend_keep.is_empty()
                     && cfg.long_prompts.min_tokens > 0
-                    && (layout.stages.len() > 1 || tier || whole)
+                    && (layout.stages.len() > 1 || tier || whole || cfg.tp_pair.is_some())
                 {
                     let tokens = if tier || whole {
                         ssd_tier::HOST_TIER_PASS.min(cfg.ctx_size / 2)
+                    } else if layout.stages.len() == 1 {
+                        // A pair's rank (#1439) runs a whole step per graph, no micro-chunks.
+                        let l = &cfg.long_prompts;
+                        l.lent_budget(l.alone_tokens.max(l.batch_tokens))
+                            .min(cfg.ctx_size / 2)
                     } else {
                         cfg.long_prompts.micro
                     };
