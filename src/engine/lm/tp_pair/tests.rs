@@ -63,6 +63,22 @@ fn each_rank_loads_one_gpu_of_the_pair() {
 }
 
 #[test]
+fn a_ranks_prompts_borrow_the_cache_earlier_unless_told_otherwise() {
+    use super::super::LongPrompts;
+    let mut l = LongPrompts::default();
+    l.pair_min_tokens();
+    assert_eq!(l.min_tokens, super::super::PAIR_LONG_PROMPT);
+    for given in [0, 1000, 8192] {
+        let mut l = LongPrompts {
+            min_tokens: given,
+            ..Default::default()
+        };
+        l.pair_min_tokens();
+        assert_eq!(l.min_tokens, given);
+    }
+}
+
+#[test]
 fn each_rank_takes_its_own_end_once() {
     let mut ranks = rank_configs(&cfg(2), cpu_sum(), 0)
         .into_iter()
@@ -379,4 +395,102 @@ async fn planned_muse_resumes_across_windows() {
     let hand = generate(LmEngine::load(cfg).unwrap(), Round::Resume, false).await;
     assert!(hand.1 > 0);
     assert_eq!(planned, hand);
+}
+
+/// Greedy replies of `cfg`'s engine to a few prompts, all at once, then one of them again.
+async fn nemo_replies(cfg: LmConfig) -> Vec<String> {
+    use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
+    use futures::StreamExt;
+    let engine = tokio::task::spawn_blocking(move || LmEngine::load(cfg))
+        .await
+        .unwrap()
+        .unwrap();
+    let ask = |p: &str| {
+        let r = GenerateRequest {
+            model: "tiny".into(),
+            prompt: Prompt::Text(p.into()),
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            max_tokens: 40,
+            stop: vec![],
+            ignore_eos: true,
+            min_tokens: 0,
+            thinking: None,
+            template_kwargs: Default::default(),
+            response_format: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            scheduling: Default::default(),
+        };
+        engine.generate(r).unwrap()
+    };
+    let long = "The quick brown fox jumps over the lazy dog. ".repeat(4);
+    let mut streams: Vec<_> = [&long[..], "0123456789 0123456789", "pair"]
+        .into_iter()
+        .map(ask)
+        .collect();
+    let mut out = Vec::new();
+    streams.push(ask(&long));
+    for mut s in streams {
+        let mut text = String::new();
+        loop {
+            match s.next().await.expect("a stream ends with Finished") {
+                TokenEvent::Text(t) => text += &t,
+                TokenEvent::Finished { .. } => break,
+                TokenEvent::Error(e) => panic!("engine error: {e}"),
+                _ => {}
+            }
+        }
+        out.push(text);
+    }
+    out
+}
+
+/// `--tp 2` of a tiny NemoChonk, through the engine: two ranks without `--tp-per-gpu`, plain and
+/// with `--spec mtp` (verify steps, their commits and the split head), give one rank's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn nemochonk_ranks_give_one_ranks_text() {
+    use crate::model::nemochonk::tiny;
+    use crate::spec::{SpecConfig, SpecKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    tiny::write_with_mtp(&m, &h, 13, 4096).unwrap();
+    let four = LmConfig {
+        tp: 4,
+        ..LmConfig::new(&m, DeviceChoice::Cpu)
+    };
+    let refused = LmEngine::load(four).err().unwrap().to_string();
+    assert!(refused.contains("--tp 2"), "{refused}");
+    for mtp in [false, true] {
+        let cfg = |tp: usize| LmConfig {
+            model_name: Some("tiny".into()),
+            ctx_size: 512,
+            threads: 2,
+            max_seqs: 2,
+            max_batch_tokens: 40,
+            prefill_chunk: 16,
+            tp,
+            spec: SpecConfig {
+                kind: if mtp { SpecKind::Mtp } else { SpecKind::None },
+                draft: mtp.then(|| h.clone()),
+                k: if mtp { 2 } else { 0 },
+                fixed: mtp,
+                ..Default::default()
+            },
+            ..LmConfig::new(&m, DeviceChoice::Cpu)
+        };
+        assert!(implied(&cfg(2)) && !implied(&cfg(1)));
+        let mut preview = cfg(2);
+        preview.tp_plan = Some(crate::tp::Mode::Check);
+        let report = LmEngine::tp_plan_report(&preview).unwrap();
+        assert!(report.contains("ffn_up_exps.weight"));
+        assert_eq!(report.contains("2 a drafted token"), mtp);
+        preview.tp_plan = Some(crate::tp::Mode::Run);
+        let e = LmEngine::load(preview).err().unwrap().to_string();
+        assert!(e.contains("without a plan"), "{e}");
+        let one = nemo_replies(cfg(1)).await;
+        let two = nemo_replies(cfg(2)).await;
+        assert_eq!(one, two, "mtp {mtp}");
+    }
 }

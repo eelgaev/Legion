@@ -1,6 +1,6 @@
 //! Local all-reduce. For two GPUs the protocol is the original NVLink pair
 //! (`--tp-per-gpu`, #691): an external op ([`all_reduce`]) each GPU's graph runs where a
-//! layer's partial sums meet, over NVLink peer writes with the kernel of [`super::link`].
+//! layer's partial sums meet, over NVLink peer writes (`src/cuda/pair_sum.cu`).
 //! Model-neutral: any F32 tensor, the same on both GPUs.
 //!
 //! **Memory.** Each inbox has two flags and two slots. A message goes into slot `v %
@@ -9,12 +9,13 @@
 //! same order, so both count the same `v` for a piece, and each sends and receives one message
 //! per piece.
 //!
-//! **Protocol.** Per piece, each GPU writes its part into the other's slot, then raises the
-//! other's flag of that slot to `v`, then waits for its own flag of the slot to read `v` and
-//! adds the other's part to its own. Two slots are enough: a GPU writes slot `v % 2` again with
+//! **Direct pair.** Per piece, one kernel on each GPU: it reads `v` from the GPU's own count, writes
+//! its part into the other's slot, then raises the other's flag of that slot to `v`, then waits
+//! for its own flag of the slot to read `v` and adds the other's part to its own. Two slots are enough: a GPU writes slot `v % 2` again with
 //! message `v + 2` only after it took message `v + 1`, which the other sent after it took `v`.
 //! An F32 sum of two terms is the same bits in either order, so both GPUs hold the same sum.
 //!
+//! Pairs without peer access send then add through host slots.
 //! With more ranks each follower sends to rank 0, which adds in rank order
 //! and replies to each. Each link has its own inboxes, in pinned host memory
 //! if the GPUs cannot reach each other. Slot reuse follows the same rule.
@@ -25,6 +26,13 @@
 //! in this kernel for work already queued on the other GPU, never for a host thread that might
 //! itself wait for the GPU (a CUDA graph's instantiation, a module load or a copy waits behind
 //! a spinning kernel). CUDA graphs stay on: the op launches between captured segments.
+//!
+//! In a stage graph the kernels are part of the capture ([`MEETING`]): the count is in device
+//! memory, so a replay needs nothing from the host, and the threads meet once per captured piece
+//! instead of once per sum: before it is launched (the other has queued everything before the
+//! piece's first sum) and after (it has queued the piece's last one). In between this thread only
+//! launches. The other may still be queuing the same sums one by one: what its GPU waits for is
+//! queued here, so its thread always gets on.
 //!
 //! A wait that times out (a GPU that never sent) sets the error word: the step fails, and every
 //! later sum fails at once (the counts no longer pair up).
@@ -53,6 +61,14 @@ const HDR: usize = 512;
 /// Where each slot's flag (u64) is in the header.
 const FLAG_AT: [usize; 2] = [0, 128];
 pub const MAX_RANKS: usize = 8;
+/// Where the kernel's block counters (u32: blocks that have sent, that have added) and its count
+/// of finished messages (u64) are in the header.
+#[cfg(feature = "cuda")]
+const SENT_AT: usize = 256;
+#[cfg(feature = "cuda")]
+const DONE_AT: usize = 320;
+#[cfg(feature = "cuda")]
+const COUNT_AT: usize = 384;
 /// How long a GPU waits for the other's part: the other has queued it, so it only runs what
 /// it queued before (a sublayer at most).
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,6 +96,7 @@ pub struct PairSum {
     pub(crate) probe: Option<tests::Probe>,
     slot: usize,
     inbox: Vec<Inbox>,
+    direct: bool,
     // Send counters stay on the issuing GPU even for host inboxes.
     done: Vec<(Option<Context>, usize)>,
     /// Holds the error word (u32 at its start).
@@ -171,6 +188,7 @@ impl PairSum {
             probe: None,
             slot: slot_bytes,
             inbox,
+            direct: own.len() == 2 && own == links,
             done,
             err: data(word, status)?,
             _status: st,
@@ -297,7 +315,13 @@ impl PairSum {
 
 const P_ME: usize = 0;
 const P_SUM: usize = 1;
-const _: () = assert!(P_SUM + 2 <= EXTERNAL_PARAMS);
+const P_DIRECT: usize = P_SUM + 2;
+const _: () = assert!(P_DIRECT < EXTERNAL_PARAMS);
+
+/// Only direct peers advance the message count on device during replay.
+pub(crate) fn capture_safe(dst: &ffi::ggml_tensor) -> bool {
+    external_params(dst)[P_DIRECT] != 0
+}
 
 /// The sum of all ranks' partials at this graph node. `sum` must outlive every graph built with it.
 pub fn all_reduce<'a>(ctx: &'a Context, sum: &PairSum, me: usize, x: Tensor<'a>) -> Tensor<'a> {
@@ -307,7 +331,8 @@ pub fn all_reduce<'a>(ctx: &'a Context, sum: &PairSum, me: usize, x: Tensor<'a>)
     );
     let x = if x.is_contiguous() { x } else { ctx.cont(x) };
     let p = sum as *const PairSum as u64;
-    let mut params = [0i32; P_SUM + 2];
+    let mut params = [0i32; P_DIRECT + 1];
+    params[P_DIRECT] = i32::from(sum.direct);
     params[P_ME] = me as i32;
     params[P_SUM] = p as u32 as i32;
     params[P_SUM + 1] = (p >> 32) as u32 as i32;
@@ -400,25 +425,66 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
 }
 
 #[cfg(feature = "cuda")]
-const MAX_BLOCKS: u32 = 80;
+const MAX_BLOCKS: usize = 80;
+#[cfg(feature = "cuda")]
+const THREADS: u32 = 256;
+/// Bytes a block sends and adds, up to [`MAX_BLOCKS`] of them.
+#[cfg(feature = "cuda")]
+const BLOCK_BYTES: usize = 8 << 10;
+
+/// `legion_pair_sum` (`src/cuda/pair_sum.cu`).
+#[cfg(feature = "cuda")]
+#[repr(C)]
+struct Kernel {
+    x: *const f32,
+    dst: *mut f32,
+    n: i64,
+    peer_slots: *mut u8,
+    slots: *const u8,
+    slot_bytes: i64,
+    peer_flags: *mut u8,
+    flags: *mut u8,
+    flag_stride: i64,
+    count: *mut u64,
+    sent: *mut u32,
+    done: *mut u32,
+    err: *mut u32,
+    timeout_ns: i64,
+}
+
+/// `dim3`.
+#[cfg(feature = "cuda")]
+#[repr(C)]
+struct Dim3 {
+    x: u32,
+    y: u32,
+    z: u32,
+}
 
 #[cfg(feature = "cuda")]
-unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+unsafe extern "C" {
+    static legion_pair_sum_kernel: *const c_void;
+    fn cudaLaunchKernel(
+        func: *const c_void,
+        grid: Dim3,
+        block: Dim3,
+        args: *mut *mut c_void,
+        shared: usize,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn launch_group(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     use super::link::{Kernel, THREADS};
     let blocks = |values: usize, per_thread: usize| -> u32 {
         let per_block = THREADS as usize * per_thread;
-        (values.div_ceil(per_block) as u32).clamp(1, MAX_BLOCKS)
+        (values.div_ceil(per_block) as u32).clamp(1, MAX_BLOCKS as u32)
     };
     // SAFETY: a node of ours on the stream's device; its source and data are device memory,
     // the inboxes peer-accessible VRAM or pinned host memory.
     unsafe {
         let (s, me) = node_of(dst);
-        if let Some(e) = s.error() {
-            return Err(e);
-        }
-        s.issued[me].fetch_add(1, Ordering::AcqRel);
-        let k = s.arrived[me].load(Ordering::Relaxed) + 1;
-        s.meet(&s.arrived, me, k)?;
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
         let err = s.err as *mut u32;
@@ -450,15 +516,128 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
                 }
             });
             if queued.is_err() {
-                s.abort();
                 break;
             }
         }
+        queued.map_err(|e| format!("pair_sum: {e}"))
+    }
+}
+
+/// Launches (or, during a capture, records) the kernels of the sum at `dst`, one per piece.
+///
+/// # Safety
+/// As for [`cuda_sum`].
+#[cfg(feature = "cuda")]
+unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node of ours on the stream's device; its source and data are device memory,
+    // the inboxes peer-accessible VRAM or pinned host memory.
+    unsafe {
+        let (s, me) = node_of(dst);
+        let (mine, peer) = (&s.inbox[me], &s.inbox[1 - me]);
+        let x = (*dst.src[0]).data as *const u8;
+        let out = dst.data as *mut u8;
+        for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {
+            let mut k = Kernel {
+                x: x.add(off).cast(),
+                dst: out.add(off).cast(),
+                n: (bytes / 4) as i64,
+                peer_slots: peer.slots as *mut u8,
+                slots: mine.slots as *const u8,
+                slot_bytes: s.slot as i64,
+                peer_flags: (peer.hdr + FLAG_AT[0]) as *mut u8,
+                flags: (mine.hdr + FLAG_AT[0]) as *mut u8,
+                flag_stride: (FLAG_AT[1] - FLAG_AT[0]) as i64,
+                count: (mine.hdr + COUNT_AT) as *mut u64,
+                sent: (mine.hdr + SENT_AT) as *mut u32,
+                done: (mine.hdr + DONE_AT) as *mut u32,
+                err: s.err as *mut u32,
+                timeout_ns: TIMEOUT.as_nanos() as i64,
+            };
+            let grid = bytes.div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
+            let one = |x: u32| Dim3 { x, y: 1, z: 1 };
+            let mut args = [(&raw mut k).cast::<c_void>()];
+            // The runtime copies the parameter block at launch.
+            let e = cudaLaunchKernel(
+                legion_pair_sum_kernel,
+                one(grid),
+                one(THREADS),
+                args.as_mut_ptr(),
+                0,
+                stream,
+            );
+            if e != 0 {
+                return Err(format!("pair_sum: CUDA error {e}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe {
+        // Recorded, not run: the launch of the capture meets the other thread ([`MEETING`]).
+        if crate::ggml::stage_graph::capturing() {
+            if !capture_safe(dst) {
+                return Err("cannot capture a host-counted all-reduce".into());
+            }
+            return launch(dst, stream);
+        }
+        before(dst, 1)?;
+        let queued = if capture_safe(dst) {
+            launch(dst, stream)
+        } else {
+            launch_group(dst, stream)
+        };
+        if queued.is_err() {
+            node_of(dst).0.abort();
+        }
         // Even after a failed launch: the other thread must not wait here for two minutes.
-        let met = s.meet(&s.queued, me, k);
-        queued.map_err(|e| format!("pair_sum: {e}"))?;
+        let met = after(dst, 1);
+        queued?;
         met
     }
+}
+
+/// How a captured piece of a graph with sums in it launches
+/// ([`crate::ggml::stage_graph::set_meeting`]): as one sum does, its first sum's meeting before
+/// and its last one's after.
+pub static MEETING: crate::ggml::stage_graph::Meeting = crate::ggml::stage_graph::Meeting {
+    op: "pair_sum",
+    before,
+    after,
+};
+
+/// Before the kernels of this GPU's next `sums` sums (the first at `dst`) are queued: waits until
+/// the other thread has queued everything before the first of them.
+///
+/// # Safety
+/// `dst` is a node made by [`all_reduce`], its sum alive.
+unsafe fn before(dst: &ffi::ggml_tensor, _sums: u64) -> Result<(), String> {
+    // SAFETY: the caller's.
+    let (s, me) = unsafe { node_of(dst) };
+    if let Some(e) = s.error() {
+        return Err(e);
+    }
+    let k = s.queued[me].load(Ordering::Relaxed) + 1;
+    s.meet(&s.arrived, me, k)
+}
+
+/// After the kernels of `sums` sums were queued: waits until the other thread has queued its own
+/// of them, so this thread makes no CUDA call that might wait behind a kernel of this GPU that
+/// waits for work not queued yet.
+///
+/// # Safety
+/// As for [`before`].
+unsafe fn after(dst: &ffi::ggml_tensor, sums: u64) -> Result<(), String> {
+    // SAFETY: the caller's.
+    let (s, me) = unsafe { node_of(dst) };
+    s.issued[me].fetch_add(sums as u32, Ordering::AcqRel);
+    let k = s.queued[me].load(Ordering::Relaxed) + sums;
+    // The other thread may launch these sums one by one: it need not wait for this one again.
+    s.arrived[me].store(k, Ordering::Release);
+    s.meet(&s.queued, me, k)
 }
 
 #[cfg(test)]

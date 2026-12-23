@@ -125,10 +125,12 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// The architectures `--tp` runs as one rank per GPU without `--tp-per-gpu` asked for: the
-/// meta device does not split them. A dense `qwen35` (Qwen3.8-27B, #1163) and Muse Glimmer
-/// (#1437).
-const RANK_ARCHS: [&str; 2] = ["qwen35", crate::model::muse::ARCH];
+/// Architectures that use local ranks automatically.
+const RANK_ARCHS: [&str; 3] = [
+    "qwen35",
+    crate::model::muse::ARCH,
+    crate::model::nemochonk::ARCH,
+];
 
 /// Whether `--tp` runs models of architecture `arch` as one rank per GPU.
 pub(super) fn by_rank(arch: &str) -> bool {
@@ -137,12 +139,27 @@ pub(super) fn by_rank(arch: &str) -> bool {
 
 /// Whether `cfg` runs as ranks without `--tp-per-gpu` asked for ([`RANK_ARCHS`]).
 pub(super) fn implied(cfg: &LmConfig) -> bool {
-    cfg.tp == 2
-        && cfg.tp_pair.is_none()
-        && cfg.tp_net.is_none()
-        && cfg.model_path.is_file()
-        && crate::gguf::GgufFile::open(&cfg.model_path)
-            .is_ok_and(|g| g.architecture().as_deref().is_some_and(by_rank))
+    cfg.tp == 2 && cfg.tp_pair.is_none() && cfg.tp_net.is_none() && is_arch(cfg, &RANK_ARCHS)
+}
+
+/// Why `cfg`'s `--tp` cannot run NemoChonk, whose graph sums over a pair of GPUs (`None`: it
+/// can, or the model is another).
+pub(super) fn nemochonk_refused(cfg: &LmConfig) -> Option<String> {
+    (cfg.tp > 2 && is_arch(cfg, &[crate::model::nemochonk::ARCH])).then(|| {
+        format!(
+            "--tp {}: NemoChonk runs tensor parallel over two GPUs only (--tp 2)",
+            cfg.tp
+        )
+    })
+}
+
+/// Whether `cfg`'s model is a GGUF file of one of `archs`.
+pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
+    cfg.model_path.is_file()
+        && crate::gguf::GgufFile::open(&cfg.model_path).is_ok_and(|g| {
+            g.architecture()
+                .is_some_and(|a| archs.contains(&a.as_str()))
+        })
 }
 
 /// Each rank's config: its share of `cfg`, one GPU, the pair's all-reduce. The sliding layers

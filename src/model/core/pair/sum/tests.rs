@@ -182,3 +182,16 @@ impl Probe {
         }
     }
 }
+
+#[test]
+fn only_direct_pairs_can_replay_sums() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    for n in [2, 3] {
+        let sum = PairSum::group(&vec![cpu; n], &vec![cpu; 2 * (n - 1)], cpu, 32).unwrap();
+        let ctx = Context::new(16, 16);
+        let x = ctx.new_tensor(types::F32, &[8]);
+        let out = all_reduce(&ctx, &sum, 0, x);
+        // SAFETY: the node belongs to ctx.
+        assert_eq!(capture_safe(unsafe { &*out.raw() }), n == 2);
+    }
+}

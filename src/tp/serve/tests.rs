@@ -176,3 +176,29 @@ fn muse_views_and_sums() {
         }
     }
 }
+
+#[test]
+fn nemochonk_matches_the_pair_including_the_head() {
+    use crate::model::nemochonk;
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    nemochonk::tiny::write_with_mtp(&m, &h, 5, 8).unwrap();
+    let files = [m, h].map(|f| GgufFile::open(f).unwrap());
+    let p = plan_for(&[&files[0], &files[1]], &[SPEED; 2], true).unwrap();
+    let writes = p
+        .global
+        .nodes
+        .iter()
+        .filter(|n| n.site.op == crate::tp::Role::Steer as u16);
+    assert_eq!(writes.map(|n| n.site.space).collect::<Vec<_>>(), [0; 10]);
+    for rank in 0..2 {
+        for (file, g) in files.iter().enumerate() {
+            let hand = shard::view(g, rank, 2).unwrap();
+            let mine = view(g, file as u32, &p, rank).unwrap();
+            same(&mine, &hand);
+            let hp = |g| Hparams::from_gguf(g).unwrap();
+            assert_eq!(hp(&mine).n_head, hp(&hand).n_head);
+            assert_eq!(nemochonk::params(&hp(&mine)), nemochonk::params(&hp(&hand)));
+        }
+    }
+}

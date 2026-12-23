@@ -266,7 +266,7 @@ fn same_model(whole: &GgufFile, share: &GgufFile) -> Check<()> {
             ("vocabulary", h.n_vocab),
             ("experts", h.n_expert),
             ("experts used", h.n_expert_used),
-            ("key head size", h.ssm_d_state),
+            ("key head size", h.arch.recurrent_key_width(h)),
             ("conv width", h.ssm_d_conv),
             ("value head size", h.ssm_d_inner / h.ssm_dt_rank.max(1)),
         ]

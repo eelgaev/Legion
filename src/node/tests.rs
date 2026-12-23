@@ -114,6 +114,21 @@ fn requests_round_trip() {
             spans: vec![],
             rows: vec![],
         },
+        Request::TpExperts(ExpertsOp::Lend {
+            tokens: 40_000,
+            longest: 33_000,
+            lean: true,
+        }),
+        Request::TpExperts(ExpertsOp::LendRest),
+        Request::TpExperts(ExpertsOp::ShortLend(true)),
+        Request::TpExperts(ExpertsOp::Restore),
+        Request::TpExperts(ExpertsOp::StepUnlent),
+        Request::TpExperts(ExpertsOp::Refill),
+        Request::TpKvGrow { reserve: 3 << 30 },
+        Request::TpKvShrink {
+            held: vec![128, 129, 4000],
+        },
+        Request::TpKvShrink { held: vec![] },
         Request::TpMediaDrop { ids: vec![7, 2] },
         Request::TpMediaDrop { ids: vec![] },
         Request::TpMtpChain {
@@ -277,6 +292,24 @@ fn tp_hello_checks_the_ranks_run_one_plan() {
         e.starts_with("rank 0 runs plan 070707070707, this rank no plan:"),
         "{e}"
     );
+}
+
+/// Every rank loads rank 0's control vector (#1435), or none.
+#[test]
+fn tp_hello_checks_the_ranks_steer_by_one_vector() {
+    let (a, b) = (Some([7; 32]), Some([8; 32]));
+    assert!(check_tp_cvec(None, None).is_ok() && check_tp_cvec(a, a).is_ok());
+    for (theirs, mine, what) in [
+        (None, a, "no control"),
+        (a, None, "none"),
+        (a, b, "another"),
+    ] {
+        let e = check_tp_cvec(theirs, mine).unwrap_err();
+        assert!(
+            e.contains(what) && e.contains("--control-vector-mode"),
+            "{e}"
+        );
+    }
 }
 
 /// Every rank reads the `--dense-fp8` copies in the same steps as rank 0 (#1183), or none.

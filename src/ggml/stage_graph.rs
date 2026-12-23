@@ -97,6 +97,37 @@ pub(crate) fn exec_steal_ms() -> u64 {
     EXEC_STEAL_MS.load(Ordering::Relaxed)
 }
 
+/// An external op whose kernels wait on the GPU for another GPU's of the same op, launched by
+/// another thread ([`set_meeting`]).
+pub struct Meeting {
+    /// The op's name.
+    pub op: &'static str,
+    /// Called with a captured piece's first node of the op and how many it holds, before the
+    /// piece is launched.
+    pub before: unsafe fn(&ffi::ggml_tensor, u64) -> Result<(), String>,
+    /// The same after the launch, one that failed included (not where the piece's nodes launch
+    /// one by one instead).
+    pub after: unsafe fn(&ffi::ggml_tensor, u64) -> Result<(), String>,
+}
+
+static MEETING: OnceLock<&'static Meeting> = OnceLock::new();
+
+/// Sets the op whose captured launches meet another GPU's thread (the first call wins).
+pub fn set_meeting(m: &'static Meeting) {
+    let _ = MEETING.set(m);
+}
+
+thread_local! {
+    /// Whether this thread is recording a capture.
+    static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is recording a stage graph's capture: an op's launcher then enqueues its
+/// kernels only, which run when the capture is launched.
+pub fn capturing() -> bool {
+    CAPTURING.get()
+}
+
 /// Which external ops a capture may hold (see [`set_safe_ops`]).
 static SAFE: OnceLock<SafeOp> = OnceLock::new();
 
@@ -617,6 +648,17 @@ pub fn set_early(on: bool) {
 /// Whether the graphs computed now belong to a small step ([`EarlyScope`]).
 static SMALL_STEP: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// This thread's own mark, where it has one ([`own_small_step`]).
+    static OWN_SMALL_STEP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Gives this thread a mark of its own: rank 1 of a GPU pair (`--tp 2`) runs its steps beside
+/// rank 0's, and two scopes that overlap would each put back the other's mark.
+pub fn own_small_step() {
+    OWN_SMALL_STEP.set(Some(false));
+}
+
 /// Marks the graphs computed while it lives as a small step's (a decode, verify or MTP draft
 /// pass: a few tokens a sequence) or not; the mark before it comes back when it is dropped.
 /// Only a small step's graphs are captured early ([`capture_early`]): a prompt's graphs run
@@ -625,20 +667,33 @@ pub struct EarlyScope(bool);
 
 impl EarlyScope {
     pub fn enter(small: bool) -> Self {
-        Self(SMALL_STEP.swap(small, Ordering::Relaxed))
+        Self(set_small_step(small))
     }
 }
 
 impl Drop for EarlyScope {
     fn drop(&mut self) {
-        SMALL_STEP.store(self.0, Ordering::Relaxed);
+        set_small_step(self.0);
+    }
+}
+
+/// Sets the calling thread's mark, or the process's; the one before.
+fn set_small_step(small: bool) -> bool {
+    match OWN_SMALL_STEP.get() {
+        Some(before) => {
+            OWN_SMALL_STEP.set(Some(small));
+            before
+        }
+        None => SMALL_STEP.swap(small, Ordering::Relaxed),
     }
 }
 
 /// Whether the graphs computed now belong to a small step ([`EarlyScope`]): for ops that a
 /// capture may hold in small steps only ([`SafeOp`]).
 pub fn small_step() -> bool {
-    SMALL_STEP.load(Ordering::Relaxed)
+    OWN_SMALL_STEP
+        .get()
+        .unwrap_or_else(|| SMALL_STEP.load(Ordering::Relaxed))
 }
 
 /// Whether a graph's first run after a change (run directly) also captures it at once, so that
@@ -671,7 +726,7 @@ fn early_now(mmq_ids: bool, fresh: bool, last_same: u32) -> bool {
     !reuse_marked()
         && capture_early(
             EARLY.load(Ordering::Relaxed),
-            SMALL_STEP.load(Ordering::Relaxed),
+            small_step(),
             mmq_ids,
             fresh,
             last_same,
@@ -747,7 +802,7 @@ pub(crate) fn capture_on_reuse(
 fn second_now(mmq_ids: bool, same: u32, has_set: bool, refused: bool, cond: bool) -> bool {
     capture_on_reuse(
         EARLY.load(Ordering::Relaxed),
-        SMALL_STEP.load(Ordering::Relaxed),
+        small_step(),
         mmq_ids,
         reuse_marked(),
         same,

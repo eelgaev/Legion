@@ -53,7 +53,7 @@ fn checks_the_tiny_model() {
     assert!(r.cuda_types.is_empty(), "{:?}", r.cuda_types);
 }
 
-fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
+pub(super) fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
     // f32::max skips a NaN, so a non-finite logit would pass unseen.
     assert!(
@@ -236,6 +236,21 @@ fn two_sequences(
     Vec<Vec<f32>>,
     Option<crate::residency::experts::ResidencyStats>,
 ) {
+    let buft = Backend::cpu().unwrap().buffer_type();
+    let m = Model::load(g, |_| buft).unwrap();
+    two_sequences_of(m, attention, split, cache)
+}
+
+/// [`two_sequences`] of a loaded model (one rank's, for [`tp`]'s tests).
+pub(super) fn two_sequences_of(
+    m: Model,
+    attention: crate::model::core::Attention,
+    split: Option<usize>,
+    cache: Option<u64>,
+) -> (
+    Vec<Vec<f32>>,
+    Option<crate::residency::experts::ResidencyStats>,
+) {
     use crate::model::core::{Executor, Logits, SeqInput};
     let cpu = || {
         let mut b = Backend::cpu().unwrap();
@@ -243,7 +258,6 @@ fn two_sequences(
         b
     };
     let b = cpu();
-    let m = Model::load(g, |_| b.buffer_type()).unwrap();
     let n_layer = m.hp.n_layer;
     let stages = match split {
         Some(at) => vec![(b, 0..at), (cpu(), at..n_layer)],

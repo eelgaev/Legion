@@ -142,12 +142,17 @@ impl<'d, 'a> Layer<'d, 'a> {
     }
 
     /// The target may steer the complete write before adding the residual.
-    pub fn write(&mut self, mut out: Id, residual: Id) -> Check<Id> {
+    pub fn write(&mut self, out: Id, residual: Id) -> Check<Id> {
+        let out = self.steer(out)?;
+        self.add(out, residual)
+    }
+
+    pub fn steer(&mut self, mut out: Id) -> Check<Id> {
         if self.d.steer && self.d.space == 0 {
             let site = self.site(Role::Steer);
             out = self.d.whole(site, &[out], &[], vec![])?;
         }
-        self.add(out, residual)
+        Ok(out)
     }
 
     /// `a + b`.
@@ -221,6 +226,34 @@ impl<'d, 'a> Layer<'d, 'a> {
     /// Attention with normed queries and keys, each key/value head read by a run of query
     /// heads. One key/value head is every query head's, and whole.
     pub fn attention(&mut self, x: Id, width: u64, h: Heads) -> Check<Id> {
+        self.attention_parts(x, width, h, None)
+    }
+
+    /// Unnormalized queries over one replicated KV head and an optional whole indexer.
+    pub fn multi_query(
+        &mut self,
+        x: Id,
+        width: u64,
+        n: u64,
+        head: u64,
+        index: &[&str],
+    ) -> Check<Id> {
+        let h = Heads {
+            n,
+            n_kv: 1,
+            width: head,
+            gate: Gate::None,
+        };
+        self.attention_parts(x, width, h, Some(index))
+    }
+
+    fn attention_parts(
+        &mut self,
+        x: Id,
+        width: u64,
+        h: Heads,
+        index: Option<&[&str]>,
+    ) -> Check<Id> {
         let (e, out, hd) = (self.whole(width)?, self.whole(width)?, self.whole(h.width)?);
         let (kv, q) = match h.n_kv {
             1 => (self.whole(1)?, self.d.axis(h.n, Relation::Free)?),
@@ -231,7 +264,9 @@ impl<'d, 'a> Layer<'d, 'a> {
         };
         self.d.graph.attention.insert(q, (kv, h.width));
         self.count("attention.head_count", q, 1);
-        self.count("attention.head_count_kv", kv, 1);
+        if index.is_none() {
+            self.count("attention.head_count_kv", kv, 1);
+        }
         let rows = match h.gate {
             Gate::Packed => self.whole(2 * h.width)?,
             _ => hd,
@@ -245,12 +280,117 @@ impl<'d, 'a> Layer<'d, 'a> {
             let w = self.w(&format!("{name}.weight"))?;
             parts.extend([part(w, 0, 0, vec![e]), part(w, 1, 0, vec![unit, heads])]);
         }
-        for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
-            parts.push(part(self.w(name)?, 0, 0, vec![hd]));
+        if let Some(index) = index {
+            for name in index {
+                let w = self.w(name)?;
+                for (dim, n) in (0..).zip(self.d.graph.params[w as usize].shape.clone()) {
+                    parts.push(part(w, dim, 0, vec![self.whole(n)?]));
+                }
+            }
+        } else {
+            for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+                parts.push(part(self.w(name)?, 0, 0, vec![hd]));
+            }
         }
         let w = self.w("attn_output.weight")?;
         parts.extend([part(w, 0, 0, vec![hd, q]), part(w, 1, 0, vec![out])]);
         self.project(Role::Attention, x, out, vec![hd, q], parts)
+    }
+
+    /// DeltaProduct repeats the key and value rows once per update, in head order.
+    pub fn delta_product(&mut self, x: Id, width: u64, n: Delta, steps: u64) -> Check<Id> {
+        let (e, taps) = (self.whole(width)?, self.whole(n.conv)?);
+        let (dk, dv) = (self.whole(n.key_width)?, self.whole(n.value_width)?);
+        let h = self.d.axis(n.keys, Relation::Free)?;
+        let v = self.d.axis(n.values, Relation::Same(h))?;
+        let repeat = self.d.axis(n.keys * steps, Relation::Repeat(h, steps))?;
+        self.count("ssm.group_count", h, 1);
+        self.count("ssm.time_step_rank", v, 1);
+        self.count("ssm.inner_size", v, n.value_width);
+        let conv = self.w("ssm_conv1d.weight")?;
+        let mut parts = vec![part(conv, 0, 0, vec![taps])];
+        let mut at = 0;
+        for (name, axes) in [
+            ("attn_q.weight", vec![dk, h]),
+            ("attn_k.weight", vec![dk, repeat]),
+            ("attn_v.weight", vec![dv, repeat]),
+        ] {
+            let w = self.w(name)?;
+            parts.extend([part(w, 0, 0, vec![e]), part(w, 1, 0, axes.clone())]);
+            let channels = part(conv, 1, at, axes);
+            at += self.d.graph.len(&channels)?;
+            parts.push(channels);
+        }
+        for (name, axes) in [
+            ("attn_gate.weight", vec![dv, v]),
+            ("ssm_alpha.weight", vec![h]),
+            ("ssm_beta.weight", vec![repeat]),
+        ] {
+            let w = self.w(name)?;
+            parts.extend([part(w, 0, 0, vec![e]), part(w, 1, 0, axes)]);
+        }
+        let a = if self
+            .d
+            .file
+            .tensor(&format!("{}ssm_a.weight", self.prefix))
+            .is_some()
+        {
+            "ssm_a.weight"
+        } else {
+            "ssm_a"
+        };
+        for (name, axes) in [
+            (a, vec![h]),
+            ("ssm_dt.bias", vec![h]),
+            ("ssm_norm.weight", vec![dv, v]),
+        ] {
+            parts.push(part(self.w(name)?, 0, 0, axes));
+        }
+        let w = self.w("attn_output.weight")?;
+        parts.extend([part(w, 0, 0, vec![dv, v]), part(w, 1, 0, vec![e])]);
+        self.project(Role::Recurrent, x, e, vec![dv, v], parts)
+    }
+
+    /// The same hidden rows of every expert. Routing stays whole.
+    pub fn expert_rows(&mut self, x: Id, width: u64, rows: u64, experts: u64) -> Check<Id> {
+        let (latent, count) = (self.whole(width)?, self.whole(experts)?);
+        let key = format!("{}.expert_feed_forward_length", self.arch);
+        // Plan equal-width stacks together to keep the search small.
+        let prior = self
+            .d
+            .graph
+            .dims
+            .iter()
+            .find(|d| d.key == key && self.d.graph.axes[d.axes[0] as usize].size == rows);
+        let ff = match prior {
+            Some(d) => d.axes[0],
+            None => self.d.axis(rows, Relation::Free)?,
+        };
+        let element = self
+            .d
+            .file
+            .get(&key)
+            .and_then(|v| v.as_array().map(|_| self.slot as usize));
+        self.d.graph.dims.push(Dim {
+            file: 0,
+            key,
+            element,
+            axes: vec![ff],
+            unit: 1,
+        });
+        let mut parts = vec![];
+        for (name, input, output) in [
+            ("ffn_up_exps.weight", latent, ff),
+            ("ffn_down_exps.weight", ff, latent),
+        ] {
+            let w = self.w(name)?;
+            parts.extend([
+                part(w, 0, 0, vec![input]),
+                part(w, 1, 0, vec![output]),
+                part(w, 2, 0, vec![count]),
+            ]);
+        }
+        self.project(Role::Ffn, x, latent, vec![ff], parts)
     }
 
     /// Gated DeltaNet: value head `h` reads key head `h % keys`; queries, keys and values are

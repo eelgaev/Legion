@@ -110,6 +110,11 @@ pub trait Arch: Debug + Send + Sync + Any {
         Err(format!("{} does not describe its MTP head", self.name()))
     }
 
+    /// Key width that must survive a recurrent head split.
+    fn recurrent_key_width(&self, hp: &Hparams) -> i64 {
+        hp.ssm_d_state
+    }
+
     // Layers.
 
     /// Whether layer `il` is a recurrent layer.

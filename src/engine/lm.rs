@@ -240,6 +240,15 @@ fn cuda_index(dev: crate::ggml::Device) -> Option<usize> {
     dev.name().strip_prefix("CUDA")?.parse().ok()
 }
 
+/// Each stage's CUDA device: CUDA0, CUDA1, ... in order, but for a rank of a GPU pair
+/// (`--tp 2`), whose one stage is on the pair's first or second GPU. (The stage's number off
+/// CUDA, where nothing asks.)
+fn stage_cuda(layout: &layout::Layout) -> Vec<usize> {
+    (layout.stages.iter().enumerate())
+        .map(|(s, (d, _))| d.and_then(cuda_index).unwrap_or(s))
+        .collect()
+}
+
 /// Refuses a layout with a GPU this binary has no code of its architecture's level for
 /// ([`crate::hw::cuda_arch::check`]): the stages' devices and tensor parallelism's GPUs.
 #[cfg(feature = "cuda")]
@@ -2485,6 +2494,14 @@ impl LongPrompts {
         self.lent_step_cap = self.lent_step_cap.min(cap);
     }
 
+    /// On a pair's ranks (`--tp 2`, #1439) prompts borrow the cache from [`PAIR_LONG_PROMPT`]
+    /// tokens, unless `--long-prompt-tokens` set another number than the default.
+    pub fn pair_min_tokens(&mut self) {
+        if self.min_tokens == Self::default().min_tokens {
+            self.min_tokens = PAIR_LONG_PROMPT;
+        }
+    }
+
     /// A lent step's token budget: `planned` (the long steps' size or the default steps',
     /// whichever is bigger, or a host tier pass), at most [`Self::lent_step_cap`].
     pub fn lent_budget(&self, planned: usize) -> usize {
@@ -2815,6 +2832,20 @@ pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
 /// experts have no gate (NemoChonk): a 4,096-token step's buffer and ggml's scratch fit a
 /// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
 const GATELESS_LENT_STEP: usize = 4096;
+
+/// [`GATELESS_LENT_STEP`] for each rank of a GPU pair (`--tp 2`, #1439), whose experts, and so
+/// their buffers, are half as wide. On a V100 ggml's `mul_mat_id` launches a few kernels per
+/// routed expert in such a step, a cost every rank pays for every layer whatever its rows:
+/// bigger steps pay it less often. On two V100s a 34K prompt read at 1,213 tok/s in steps of
+/// 4,096 tokens, 1,336 at 8,192 and 1,360 at 16,384, whose buffers (4.7 GiB) left part of the
+/// KV pool's tail no VRAM.
+const PAIR_LENT_STEP: usize = 8192;
+
+/// [`LongPrompts::min_tokens`]' default on a pair's ranks. Below it a prompt reads the experts
+/// its cache misses in place, over the host link, for every layer on both GPUs. On two V100s
+/// (NemoChonk, two runs) borrowed from 512 tokens a 0.6K prompt read in 0.85 s instead of 1.0, a
+/// 1K one in 1.35 instead of 1.55, a 1.7K one in 1.85 instead of 2.5.
+const PAIR_LONG_PROMPT: usize = 512;
 
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
 /// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
@@ -4144,21 +4175,21 @@ fn register_host_experts(_: &mut Model, _: &layout::Layout) -> Result<(), LoadEr
     Ok(())
 }
 
-/// The host arenas for the routed experts of a model on CUDA0..`n_gpus`, one per stage: pinned
+/// The host arenas for the routed experts of a model on the CUDA devices `gpus`, one per stage: pinned
 /// memory on the stage GPU's NUMA node, readable by every GPU of that node (`(buffer type,
 /// node)`), so each GPU reads its own layers' experts from its own socket's memory. Without
 /// them (no CUDA build, or a driver that cannot place host memory through VMM) the experts
 /// stay mapped from the file, and the cache mode falls back to reading them in place.
 fn expert_arenas(
     mode: &mut ExpertMode,
-    n_gpus: usize,
+    gpus: &[usize],
     split: &mut Option<usize>,
     shares: &[u32],
 ) -> Option<Vec<(crate::ggml::BufferType, u32)>> {
     #[cfg(feature = "cuda")]
     {
-        let nodes: Vec<u32> = (0..n_gpus.max(1))
-            .map(|d| {
+        let nodes: Vec<u32> = (gpus.iter())
+            .map(|&d| {
                 crate::residency::cuda::caps(d).map_or(0, |c| {
                     // No host NUMA node: host memory of no node (`Caps::host_node`).
                     c.host_node.unwrap_or(c.host_numa_id.max(0) as u32)
@@ -4174,8 +4205,7 @@ fn expert_arenas(
             let by_expert: Vec<u32> = (0..n_expert as u32)
                 .map(|e| nodes[crate::model::glm5next::par::expert_owner(&bounds, e)])
                 .collect();
-            let devs: Vec<usize> = (0..nodes.len()).collect();
-            match crate::residency::cuda::host_arena_split(&by_expert, &devs) {
+            match crate::residency::cuda::host_arena_split(&by_expert, gpus) {
                 Ok(b) => {
                     tracing::info!(
                         ?nodes,
@@ -4192,7 +4222,10 @@ fn expert_arenas(
         let made: Result<Vec<_>, String> = nodes
             .iter()
             .map(|&node| {
-                let devs: Vec<usize> = (0..nodes.len()).filter(|&d| nodes[d] == node).collect();
+                let devs: Vec<usize> = (gpus.iter().zip(&nodes))
+                    .filter(|&(_, &n)| n == node)
+                    .map(|(&d, _)| d)
+                    .collect();
                 crate::residency::cuda::host_arena(node, &devs).map(|b| (b, node))
             })
             .collect();
@@ -4203,7 +4236,7 @@ fn expert_arenas(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (n_gpus, shares);
+        let _ = (gpus, shares);
         *split = None;
     }
     if *mode == ExpertMode::Cache {
@@ -4567,8 +4600,9 @@ fn build_expert_cache(
     }
     // The MTP head (layer n_layer) takes long prompts in as K/V only: no staging.
     cfg.stage_below = Some(hp.n_layer);
+    let stage_cuda = stage_cuda(layout);
     if cfg.lend_keep.is_empty() && !long.is_empty() {
-        cfg.lend_need = layout
+        let need: Vec<u64> = layout
             .stages
             .iter()
             .enumerate()
@@ -4587,6 +4621,11 @@ fn build_expert_cache(
                 (need as u64 + cfg.lend_reserve.unwrap_or(cfg.cache_reserve)).saturating_sub(beside)
             })
             .collect();
+        // The cache looks it up by CUDA device.
+        cfg.lend_need = vec![0; stage_cuda.iter().max().map_or(0, |&d| d + 1)];
+        for (&d, n) in stage_cuda.iter().zip(need) {
+            cfg.lend_need[d] = n;
+        }
     }
     // GLM's parallel decode: every GPU caches its own experts of every layer, in an entry per
     // (layer, GPU) beside the owner's ([`crate::model::glm5next::par::ep_layers`]).
@@ -4631,10 +4670,11 @@ fn build_expert_cache(
         .as_ref()
         .map_or_else(|| (0..=hp.n_layer).collect(), |e| e.real.clone());
     let cfg = &cfg;
-    // CUDA index of a stage's device: stages run on CUDA0, CUDA1, ... in order.
     let budget = |cuda: Option<usize>| -> u64 {
         match cuda {
-            Some(i) => budgets.get(i).copied().unwrap_or(0),
+            Some(d) => (stage_cuda.iter().position(|&s| s == d))
+                .and_then(|i| budgets.get(i).copied())
+                .unwrap_or(0),
             None => cfg.cache_bytes.unwrap_or(0),
         }
     };
@@ -4670,7 +4710,7 @@ fn build_expert_cache(
             None => layout.host,
         };
         Some(LayerPlace {
-            cuda: gpu.then_some(stage),
+            cuda: gpu.then(|| stage_cuda[stage]),
             buft,
         })
     };
@@ -4750,6 +4790,15 @@ fn build_expert_cache(
         if cfg.stage_peer && ep_cuda.is_none() {
             stage_peers(&r, &nodes)?;
         }
+    }
+    // A cache on another GPU than its stage's would hand the kernels addresses their GPU does
+    // not map: an MMU fault in the first step.
+    if gpu
+        && let Some((d, _)) = (r.slot_bytes_by_cuda().iter()).find(|(d, _)| !stage_cuda.contains(d))
+    {
+        return Err(LoadError::Device(format!(
+            "expert cache: slots on CUDA{d}, the stages run on {stage_cuda:?}"
+        )));
     }
     exec.set_experts(Some(r));
     Ok(budgets)
@@ -5616,8 +5665,9 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        // A dense qwen35 (#1163) or a Muse Glimmer (#1437) has no meta-device split: `--tp 2`
-        // runs it as two ranks.
+        if let Some(why) = tp_pair::nemochonk_refused(&cfg) {
+            return Err(LoadError::Device(why));
+        }
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
             tracing::info!("--tp 2 on this model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
@@ -5651,7 +5701,7 @@ impl LmEngine {
             && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.tp_net.is_some() || cfg.node.is_some())
         {
             return Err(LoadError::Device(
-                "--control-vector with --tp needs local ranks of dense Qwen3.5 or Muse Glimmer. \
+                "--control-vector with --tp needs local ranks of dense Qwen3.5, Muse Glimmer or NemoChonk. \
                  Models split over machines are unsupported"
                     .into(),
             ));
@@ -5724,7 +5774,7 @@ impl LmEngine {
             && !gguf.architecture().as_deref().is_some_and(tp_pair::by_rank)
         {
             return Err(LoadError::Device(
-                "--control-vector with --tp needs dense Qwen3.5 or Muse Glimmer".into(),
+                "--control-vector with --tp needs dense Qwen3.5, Muse Glimmer or NemoChonk".into(),
             ));
         }
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
@@ -5845,7 +5895,16 @@ impl LmEngine {
                 .arch
                 .routed_gate()
         {
-            cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
+            let cap = match &cfg.tp_pair {
+                // A drafter model on the first rank's GPU leaves no room for the bigger step
+                // (NemoChonk with DFlash 2 on two V100s: ggml-cuda's pool ran out and aborted).
+                Some(_) if cfg.spec.kind != crate::spec::SpecKind::Dflash => PAIR_LENT_STEP,
+                _ => GATELESS_LENT_STEP,
+            };
+            cfg.long_prompts.cap_lent_steps(cap);
+            if cfg.tp_pair.is_some() {
+                cfg.long_prompts.pair_min_tokens();
+            }
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
@@ -7643,9 +7702,9 @@ impl LmEngine {
         let kv_auto = spill_default
             && cfg.switches.kv_vmm.is_none()
             && mode == ExpertMode::Cache
-            && layout.stages.len() == 2
+            // Or over the two ranks of `--tp 2` (#1439), each with the whole KV cache.
+            && (layout.stages.len() == 2 && tp_start.is_none() || cfg.tp_pair.is_some())
             && !tp_fit
-            && tp_start.is_none()
             && layout.node.is_none()
             && host_tokens == 0;
         // `--spec-gate-cost-model` not given: where MTP drafts pay again past the matvec
@@ -7914,10 +7973,15 @@ impl LmEngine {
                 let long = if cfg.residency.staging
                     && cfg.residency.lend_keep.is_empty()
                     && cfg.long_prompts.min_tokens > 0
-                    && (layout.stages.len() > 1 || tier || whole)
+                    && (layout.stages.len() > 1 || tier || whole || cfg.tp_pair.is_some())
                 {
                     let tokens = if tier || whole {
                         ssd_tier::HOST_TIER_PASS.min(cfg.ctx_size / 2)
+                    } else if layout.stages.len() == 1 {
+                        // A pair's rank (#1439) runs a whole step per graph, no micro-chunks.
+                        let l = &cfg.long_prompts;
+                        l.lent_budget(l.alone_tokens.max(l.batch_tokens))
+                            .min(cfg.ctx_size / 2)
                     } else {
                         cfg.long_prompts.micro
                     };
@@ -8036,7 +8100,11 @@ impl LmEngine {
             // and on the bounded host tier's machine and model with every routed expert in host
             // memory (`tier_whole`, #37 round 17): prompts of 2K and more lend the cache whole, so
             // only short ones' buffers may spill; ~120 more slots on a 24 GB card.
-            let fill_prompt_room = cfg.residency.fills_prompt_room(spill_default || tier_whole);
+            // Not on a pair's rank (#1439), whose cache no refit builds again with a prompt step's
+            // room free: its short prompts' buffers went to host memory step after step (a 1.6K
+            // prompt read in 6.1 s, 2.4 s in VRAM).
+            let fill_prompt_room = (cfg.residency)
+                .fills_prompt_room((spill_default && cfg.tp_pair.is_none()) || tier_whole);
             if fill_prompt_room && layout.stages.iter().any(|(d, _)| d.is_some_and(spills)) {
                 tracing::info!(
                     "expert cache takes the prompt steps' compute room (prompt buffers may spill \
@@ -8090,7 +8158,7 @@ impl LmEngine {
                 let plain = hbm_blocks == n_blocks
                     && exec.kv_slot_blocks() == 0
                     && layout.node.is_none()
-                    && tp_start.is_none()
+                    && (tp_start.is_none() || cfg.tp_pair.is_some())
                     && cfg.long_prompts.min_tokens > 0
                     // No measured long step with every expert in host memory on one GPU: a
                     // lend there frees every slot, the tail's bytes among them.
@@ -8104,6 +8172,8 @@ impl LmEngine {
                         n_blocks,
                         kv_tier,
                         cfg.keep_vram_free,
+                        // Each rank of a pair keeps the same blocks.
+                        if cfg.tp_pair.is_some() { 2 } else { 1 },
                     )? {
                         for (l, b) in long.iter_mut().zip(&bytes) {
                             *l += b;
@@ -8464,7 +8534,7 @@ impl LmEngine {
                 return Err(tp_node::follow(
                     exec,
                     start,
-                    n_blocks,
+                    (n_blocks, kv_lend),
                     ring_save_bufts(&layout),
                     drafter,
                     cfg.gpus,
@@ -11585,7 +11655,10 @@ impl Worker {
         let lend = self.kv_lend.as_mut().expect("a lent KV tail");
         let host_held = lend.host_held;
         let reserve = self.long_reserve;
-        let grown = lend.grow(&self.exec, reserve, blocks);
+        let grown = self
+            .exec
+            .tp_kv_grow(reserve)
+            .and_then(|()| lend.grow(&self.exec, reserve, blocks));
         let (mapped, unmapped) = (lend.mapped, lend.unmapped_vram());
         self.pool.set_slow_limit(mapped as u32);
         let (bytes, restored, host) = match grown {
@@ -11789,8 +11862,7 @@ impl Worker {
         // Nothing held past the kept blocks: a lend as without host memory.
         let host = host.filter(|h| h.bytes > 0);
         let t = Instant::now();
-        let lend = self.kv_lend.as_mut().expect("checked above");
-        let mut shrunk = lend.shrink(&mut self.exec, host.as_ref());
+        let mut shrunk = self.kv_shrink_ranks(host.as_ref());
         if host.is_some()
             && let Err(e) = &shrunk
         {
@@ -11799,11 +11871,14 @@ impl Worker {
             // it as without host memory (or map it all again if something still holds it).
             tracing::warn!(error = %e, "cannot keep the KV tail in host memory; evicting what it holds");
             self.kv_evict_tail(keep);
-            let lend = self.kv_lend.as_mut().expect("checked above");
             shrunk = if self.pool.slow_in_use() == 0 {
-                lend.shrink(&mut self.exec, None)
+                self.kv_shrink_ranks(None)
             } else {
-                lend.grow(&self.exec, 0, usize::MAX).and(Err(e))
+                let lend = self.kv_lend.as_mut().expect("checked above");
+                self.exec
+                    .tp_kv_grow(0)
+                    .and_then(|()| lend.grow(&self.exec, 0, usize::MAX))
+                    .and(Err(e))
             };
         }
         // The pool hands out only blocks with memory behind them (#37).
@@ -11840,6 +11915,22 @@ impl Worker {
                 tracing::warn!(error = %e, "--kv-vmm-keep: cannot give the KV pools' tail back")
             }
         }
+    }
+
+    /// [`kv_vmm::KvLend::shrink`] on every rank of a GPU pair (`--tp 2`), this one last; the bytes
+    /// given back here. One that fails may have unmapped part of its tail: whichever it was, no
+    /// rank's tail counts as mapped then ([`kv_vmm::KvLend::unsure`]), so the pool hands out none
+    /// of its blocks before the next grow has mapped them on all of them.
+    fn kv_shrink_ranks(&mut self, host: Option<&kv_vmm::HostPlan>) -> Result<usize, String> {
+        let held = host.map(|_| self.pool.slow_used()).unwrap_or_default();
+        let others = self.exec.tp_kv_shrink(held);
+        let lend = self.kv_lend.as_mut().expect("a lent KV tail");
+        let here = lend.shrink(&mut self.exec, host);
+        let done = others.and(here);
+        if done.is_err() {
+            lend.unsure();
+        }
+        done
     }
 
     /// Lends the expert cache's VRAM to the long prompt about to be read (see [`LongPrompts`]);

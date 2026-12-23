@@ -698,7 +698,7 @@ model's last layer is refused at load, as is one split over several files and on
 
 - Dense Qwen3.5 and Muse Glimmer support one executor, the local `--tp 2` split and
   `--tp-plan run` on 2–8 local GPUs. Each rank steers the complete write after any sum
-  and, for Muse, after the output norm. NemoChonk supports one executor. Other models
+  and, for Muse, after the output norm. NemoChonk supports one executor and local `--tp 2`. Other models
   and splits across machines refuse the flag.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
