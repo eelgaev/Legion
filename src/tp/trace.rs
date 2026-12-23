@@ -22,6 +22,7 @@
 //! the cuts this finds for attention and FFNs are Megatron-LM's
 //! (<https://arxiv.org/abs/1909.08053>). llama.cpp's meta backend (MIT) delays sums alike.
 
+mod audit;
 mod dims;
 mod lower;
 pub(crate) mod record;
