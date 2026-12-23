@@ -5542,11 +5542,11 @@ impl Executor {
                 half => {
                     let off = super::head_split::range(n_vocab, half).0 as u32;
                     let arch = &self.model.hp.arch;
-                    let (cols, vals) = arch
-                        .head_share_best(&o.argmax, o.rows.len())
-                        .unwrap_or_else(|| {
-                            crate::model::cluster_select::join_best(&o.argmax, o.rows.len())
-                        });
+                    let own = arch.head_share_best(&o.argmax, o.rows.len());
+                    let slices = own.is_none();
+                    let (cols, vals) = own.unwrap_or_else(|| {
+                        crate::model::cluster_select::join_best(&o.argmax, o.rows.len())
+                    });
                     let mut cols: Vec<u32> = (cols.into_iter())
                         .map(|c| if c == u32::MAX { c } else { c + off })
                         .collect();
@@ -5557,6 +5557,23 @@ impl Executor {
                         for (r, masked) in super::head_split::masked_rows(group).iter().enumerate()
                         {
                             if *masked && self.stop_tokens.contains(&cols[r]) {
+                                if slices {
+                                    // Only the slices a stop token won are read back: a
+                                    // share of rare tokens has one in nearly every row (#1456).
+                                    let per = o.argmax.len() / o.rows.len();
+                                    let stop: Vec<usize> = (self.stop_tokens.iter())
+                                        .filter_map(|&s| Some(s.checked_sub(off)? as usize))
+                                        .collect();
+                                    let (c, v) = crate::model::cluster_select::join_best_without(
+                                        &o.argmax[r * per..(r + 1) * per],
+                                        width,
+                                        &stop,
+                                        |first, n| logits.f32_range(r * width + first, n),
+                                    );
+                                    let c = if c == u32::MAX { c } else { c + off };
+                                    (cols[r], vals[r]) = (c, v);
+                                    continue;
+                                }
                                 let row = logits.f32_range(r * width, width);
                                 (cols[r], vals[r]) =
                                     super::head_split::repick(row, off, &self.stop_tokens);
