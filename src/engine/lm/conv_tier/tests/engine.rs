@@ -145,8 +145,10 @@ async fn chats_that_end_together_are_stored_apart() {
     assert_eq!(two_chats_end_together(8).await, [512, 512]);
 }
 
-/// With one slot a step cannot keep both states: the tier stores only the one that is there.
+/// With one slot a step keeps only the state booked last, and the tier stores that one: the
+/// second chat's at the end of the prompts, the first chat's at the end of the replies (finished
+/// sequences leave last to first). Each chat resumes from the one it has.
 #[tokio::test(flavor = "multi_thread")]
 async fn chats_that_end_together_in_one_slot_never_swap_states() {
-    two_chats_end_together(1).await;
+    assert_eq!(two_chats_end_together(1).await, [512, 448]);
 }
