@@ -643,6 +643,17 @@ async fn gemma_wraps_and_resumes_with_a_split_assistant() {
     assert_eq!(one.0[0], one.0[1]);
     cfg.tp = 2;
     assert!(implied(&cfg).is_none());
+    let steered = LmConfig {
+        control_vector: Some(crate::model::core::cvec::Options {
+            path: "vector.gguf".into(),
+            scale: 1.,
+            layers: None,
+            mode: None,
+            default_on: false,
+        }),
+        ..cfg.clone()
+    };
+    assert!(implied(&steered).is_some());
     for mtp in [false, true] {
         if mtp {
             cfg.spec = SpecConfig {

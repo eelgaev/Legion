@@ -146,6 +146,10 @@ pub(super) fn implied(cfg: &LmConfig) -> Option<&'static str> {
     match rank_arch(cfg)?.as_str() {
         "qwen35" => Some("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)"),
         arch if by_rank(arch) => Some("--tp 2 on this model: one rank per GPU (as --tp-per-gpu)"),
+        // The meta device has no place for a vector after the sum.
+        "gemma4" if cfg.control_vector.is_some() => {
+            Some("--tp 2 with --control-vector on Gemma 4: one rank per GPU (as --tp-per-gpu)")
+        }
         _ => None,
     }
 }

@@ -44,13 +44,6 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
   NemoChonk and qwen4exp always do. Gemma 4 offers both modes.
 - Qwen4-35B-A3B and Qwen3.8-Flash-Next use one pair without replicas. Each rank keeps the
   n-gram table on the host and can cache its own expert rows. The sums can change rounding.
-  Use `--tp-plan check` to preview the same cuts or `--tp-plan run` to serve from the plan.
-  Control vectors steer each complete attention and FFN output before stream injection.
-- **`--tp 2 --tp-plan check`** previews NemoChonk's weight cuts. It counts logical sums.
-  **`--tp 2 --tp-plan run`** serves from the plan with the same equal cuts as plain
-  `--tp 2`. Both pack the mixer and routed expert sums together and gather disjoint
-  token ranges for larger steps. MTP splits across the pair. DFlash runs on rank zero.
-  Control vectors and per-request factors work with either path.
 
 Two V100 SXM2 16 GB on one NVLink pair, one user, with a drafter (MTP; DFlash 2 for Muse):
 
@@ -71,6 +64,23 @@ Two V100 SXM2 16 GB on one NVLink pair, one user, with a drafter (MTP; DFlash 2 
 Keep the layer split for it when prompts are long.
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
+
+## A planned split (experimental)
+
+`--tp-plan` works out the cuts from the model's own description, for any of the models below:
+
+- **`--tp-plan check`** prints what each GPU gets, the bytes and the sums, and exits. It reads headers only.
+- **`--tp-plan run`** serves from that plan. Every graph is checked before it runs: a part that is never summed, or
+  summed twice, stops the request with an error.
+
+| Model | GPUs in one machine | Several machines |
+|---|---|---|
+| Dense Qwen3.5+, Muse Glimmer, Gemma 4 31B and 26B MoE (GGUF) | 2 to 8, where the heads divide | 2 to 8 |
+| NemoChonk, Qwen4-35B-A3B, Qwen3.8-Flash-Next (GGUF) | 2 | 2 |
+| Qwen3.8-27B NVFP4 (safetensors) | 2 | check only |
+
+Give every machine the same plan mode, files and binary. MTP drafts at any count, DFlash with two GPUs only. The faster
+network options (`--tp-moe-ep`, `--tp-seq-par`, `--tp-overlap`, `--tp-head-split`, `--tp-draft-split`) don't combine with a plan.
 
 ## Several machines
 
