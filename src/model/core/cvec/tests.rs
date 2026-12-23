@@ -141,11 +141,11 @@ fn refuses_split_files() {
 fn other_architectures_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.gguf");
-    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    crate::model::gemma4::tiny::write(&path, 1).unwrap();
     let hp = Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
     let v = file(&dir, &[(0, 1, vec![1.0; hp.n_embd as usize])], &[]);
-    let e = ControlVector::open(&options(v), &hp, "qwen35").unwrap_err();
-    assert!(e.contains("not supported for qwen35"), "{e}");
+    let e = ControlVector::open(&options(v), &hp, "gemma4").unwrap_err();
+    assert!(e.contains("not supported for gemma4"), "{e}");
 }
 
 #[test]
@@ -313,9 +313,17 @@ fn projection_removes_the_direction_and_off_is_stock() {
 /// its factor.
 fn pair(m: Model, b: Backend, steer: [f32; 2]) -> [Vec<Vec<f32>>; 2] {
     let n_layer = m.hp.n_layer;
+    pair_on(m, vec![(b, 0..n_layer)], steer)
+}
+
+/// [`pair`] with the layers split over `stages`.
+fn pair_on(
+    m: Model,
+    stages: Vec<(Backend, std::ops::Range<usize>)>,
+    steer: [f32; 2],
+) -> [Vec<Vec<f32>>; 2] {
     let mut exec =
-        Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 16, 2, 0, None, Default::default())
-            .unwrap();
+        Executor::new_staged_ring(m, stages, 16, 2, 0, None, Default::default()).unwrap();
     for (s, c) in steer.into_iter().enumerate() {
         exec.set_steer(s, c);
     }
@@ -384,4 +392,129 @@ fn check_batches(backend: impl Fn() -> Backend) {
     assert_eq!(mixed[1], stock[1]);
     assert_ne!(on[0], stock[0]);
     assert_ne!(on[1], stock[1]);
+}
+
+/// Loads the tiny model at `path` on the CPU, with a unit direction for every layer projected
+/// out (`steered`) or no vector.
+fn load_tiny(dir: &tempfile::TempDir, path: &std::path::Path, steered: bool) -> Model {
+    let b = cpu();
+    let mut m = Model::load(&GgufFile::open(path).unwrap(), |_| b.buffer_type()).unwrap();
+    if steered {
+        assert_eq!(m.hp.n_embd as usize, E);
+        let dirs: Vec<_> = (0..m.hp.n_layer).map(|il| (il, 1, unit(il))).collect();
+        let v = file(dir, &dirs, &[("controlvector.mode_hint", "project")]);
+        let v = ControlVector::open(&options(v), &m.hp, m.hp.arch.name()).unwrap();
+        m.set_control_vector(Some(&v)).unwrap();
+    }
+    m
+}
+
+/// The stacks with one residual stream (Muse Glimmer, dense Qwen3.5): the steered writes hold
+/// nothing of the direction, the recorded stream is their sum, and off is the plain model.
+#[test]
+fn single_stream_models_steer_every_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
+    for muse in [true, false] {
+        write_single_stream(&path, muse);
+        let (stock, m) = (load_tiny(&dir, &path, false), load_tiny(&dir, &path, true));
+        let mut b = cpu();
+        // Logits of a step that records nothing: the plain graph, bit for bit.
+        let logits = |m: &Model, b: &mut Backend, c: f32| {
+            let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+            st.set_steer(c);
+            m.forward(b, &mut None, &mut st, &toks, true).unwrap()
+        };
+        let plain = logits(&stock, &mut b, 0.0);
+        assert_eq!(plain, logits(&m, &mut b, 0.0));
+        assert_ne!(plain, logits(&m, &mut b, 1.0));
+
+        let mut writes = |m: &Model, c: f32| {
+            let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+            st.set_steer(c);
+            m.prompt_writes(&mut b, &mut None, &mut st, &toks, 4)
+                .unwrap()
+        };
+        let (p, off, on) = (writes(&stock, 0.0), writes(&m, 0.0), writes(&m, 1.0));
+        assert_eq!(on.len(), 3 * m.hp.n_layer);
+        for (p, f) in p.iter().zip(&off) {
+            assert_eq!((&p.name, &p.ne, &p.data), (&f.name, &f.ne, &f.data));
+        }
+        let along = |t: &[f32], il: usize| -> f32 {
+            (t.chunks_exact(E))
+                .map(|h| {
+                    h.iter()
+                        .zip(unit(il))
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        .abs()
+                })
+                .fold(0.0, f32::max)
+        };
+        let mut before = 0f32;
+        for (il, (p, n)) in p.chunks_exact(3).zip(on.chunks_exact(3)).enumerate() {
+            for (k, sub) in ["attn", "ffn", "resid"].iter().enumerate() {
+                assert_eq!(n[k].name, format!("{sub}_write-{il}"));
+                assert_eq!(n[k].ne[1], 4);
+            }
+            for k in 0..2 {
+                before = before.max(along(&p[k].data, il));
+                assert!(along(&n[k].data, il) < 1e-5, "{}", n[k].name);
+            }
+        }
+        assert!(before > 1e-2, "nothing to remove: {before}");
+    }
+}
+
+fn write_single_stream(path: &std::path::Path, muse: bool) {
+    if muse {
+        crate::model::muse::tiny::write(path, 5).unwrap();
+    } else {
+        crate::model::qwen35::tiny::write(path, &Default::default()).unwrap();
+    }
+}
+
+/// Muse and Qwen3.5 in batches, on one device and split over two: each sequence keeps its own
+/// setting, and the split changes nothing.
+#[test]
+fn single_stream_batches_and_layer_splits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    for muse in [true, false] {
+        write_single_stream(&path, muse);
+        let run = |steered, stages: usize, steer| {
+            let m = load_tiny(&dir, &path, steered);
+            let n = m.hp.n_layer;
+            let split = match stages {
+                1 => vec![(cpu(), 0..n)],
+                _ => vec![(cpu(), 0..n / 2), (cpu(), n / 2..n)],
+            };
+            pair_on(m, split, steer)
+        };
+        let stock = run(false, 1, [0.0; 2]);
+        for stages in [1, 2] {
+            let (off, on) = (run(true, stages, [0.0; 2]), run(true, stages, [1.0; 2]));
+            let mixed = run(true, stages, [1.0, 0.0]);
+            assert_eq!(off, stock, "{stages} stages");
+            assert_eq!(on, run(true, 1, [1.0; 2]));
+            assert_eq!(mixed[0], on[0]);
+            assert_eq!(mixed[1], stock[1]);
+            assert_ne!(on[0], stock[0]);
+        }
+    }
+}
+
+/// The MoE Qwen3.5 has no hook yet.
+#[test]
+fn qwen35_moe_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.gguf");
+    write_single_stream(&path, false);
+    let mut hp = Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+    assert!(hp.arch.control_vectors(&hp));
+    hp.moe = true;
+    let v = file(&dir, &[(0, 1, vec![1.0; hp.n_embd as usize])], &[]);
+    let e = ControlVector::open(&options(v), &hp, "qwen35moe").unwrap_err();
+    assert!(e.contains("not supported for qwen35moe"), "{e}");
 }

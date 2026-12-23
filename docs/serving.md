@@ -696,12 +696,14 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
-- Only NemoChonk so far; other architectures, tensor parallelism and models split over machines refuse
-  the flag.
+- NemoChonk, Muse Glimmer and dense Qwen3.5, on one GPU or a layer split; other architectures, tensor
+  parallelism and models split over machines refuse the flag.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
-  cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared
-  between different settings (the file's directions, mode, layers and the resulting factor).
+  cache. On a GPU, an unsteered Muse Glimmer or Qwen3.5 reply may round differently in the steps it
+  shares with a steered one: those run the norms and adds unfused. Prefix cache blocks, saved
+  recurrent states and the conversation disk tier are never shared between different settings (the
+  file's directions, mode, layers and the resulting factor).
 - Speculative decoding (`mtp`, `dflash`) stays on: drafts come from the unsteered drafter, every token
   is verified by the steered model. Fewer drafts may be accepted.
 

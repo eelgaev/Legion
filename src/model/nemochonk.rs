@@ -470,7 +470,7 @@ impl Arch for NemoChonkParams {
         same_as(self, other)
     }
 
-    fn control_vectors(&self) -> bool {
+    fn control_vectors(&self, _hp: &Hparams) -> bool {
         true
     }
 

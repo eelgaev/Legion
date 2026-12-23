@@ -121,7 +121,7 @@ impl ControlVector {
     }
 
     fn from_gguf(g: &GgufFile, o: &Options, hp: &Hparams, model: &str) -> Result<Self, String> {
-        if !hp.arch.control_vectors() {
+        if !hp.arch.control_vectors(hp) {
             return Err(format!("not supported for {model} models yet"));
         }
         match g.architecture().as_deref() {
@@ -370,6 +370,32 @@ impl Model {
 }
 
 impl<'a> Pass<'a> {
+    /// Whether a sub-layer's output is needed on its own, before the residual add: the step
+    /// steers, or its outputs are recorded ([`Model::prompt_writes`]).
+    pub(crate) fn needs_write(&self) -> bool {
+        self.steer.is_some() || self.tap.last.is_some()
+    }
+
+    /// [`Self::sublayer_out`] of `out` added to `residual`, for stacks with one residual stream.
+    /// The plain `add` in a step that neither steers nor records.
+    pub(crate) fn add_write(
+        &self,
+        m: &'a Model,
+        il: usize,
+        sub: &str,
+        out: Tensor<'a>,
+        residual: Tensor<'a>,
+    ) -> Tensor<'a> {
+        if !self.needs_write() {
+            return self.ctx.add(out, residual);
+        }
+        let x = self.ctx.add(self.sublayer_out(m, il, sub, out), residual);
+        if self.tap.last.is_some() && sub == "ffn" {
+            self.tap.sublayer("resid", il, x);
+        }
+        x
+    }
+
     /// What sub-layer `sub` (`attn`, `ffn`) of layer `il` writes to the residual stream: `out`
     /// (`[n_embd, n]`), steered by the model's control vector in a step that steers and a layer
     /// the vector has.

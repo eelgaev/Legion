@@ -103,6 +103,11 @@ impl Arch for Qwen35 {
         "qwen35"
     }
 
+    /// The dense models; the MoE layers' fused adds have no hook yet.
+    fn control_vectors(&self, hp: &Hparams) -> bool {
+        !hp.moe
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -161,7 +166,9 @@ impl Arch for Qwen35 {
         // the W4A4 SwiGLU's quantization, each with ggml's bits (#749).
         // Not on a rank's share (`--tp 2`, #1163): its partial outputs are summed before the
         // residual add.
-        let fuse = !pass.tap.on && !hp.moe && !m.tp_active() && m.linear.residual_fusion(n);
+        let writes = pass.needs_write();
+        let fuse =
+            !writes && !pass.tap.on && !hp.moe && !m.tp_active() && m.linear.residual_fusion(n);
         // Prompt steps under tensor parallelism over machines: the sums in two halves of the
         // tokens where a layer's FFN allows (#1133, the same bits).
         let halves = if fuse { None } else { halves::comm(m, pass) };
@@ -269,13 +276,17 @@ impl Arch for Qwen35 {
                     (nd.y, m.norm_mul_folded(pass, nd.y, post_w, nd.q, nd.b))
                 }
                 _ => {
-                    let x_attn = m.tp_sum_add(ctx, attn, x);
+                    let x_attn = if writes {
+                        pass.add_write(m, il, "attn", attn, x)
+                    } else {
+                        m.tp_sum_add(ctx, attn, x)
+                    };
                     (x_attn, m.norm_mul(pass, x_attn, post_w))
                 }
             };
             pass.tap.tap("attn_residual", il, x_attn);
             pass.tap.tap("attn_post_norm", il, h);
-            if !hp.moe && !pass.tap.on {
+            if !writes && !hp.moe && !pass.tap.on {
                 let ffn = m.ffn(ctx, il, h)?;
                 let next = match m.tp_net_comm().filter(|_| ffn.ne() == x_attn.ne()) {
                     Some(comm) => in_norm(il + 1, x_attn)?.map(|nm| (comm, nm)),
@@ -296,7 +307,7 @@ impl Arch for Qwen35 {
                     m.tp_sum(ctx, m.ffn(ctx, il, h)?)
                 };
                 pass.tap.tap("ffn_out", il, ffn);
-                x = ctx.add(ffn, x_attn);
+                x = pass.add_write(m, il, "ffn", ffn, x_attn);
             }
             pass.tap.tap("l_out", il, x);
             if capture.contains(&il) {
