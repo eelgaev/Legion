@@ -22,6 +22,8 @@
 #include <cstdint>
 
 #include "hc_lo_act.cuh"
+#include "launch_pdl.cuh"
+#include "warp_sums.cuh"
 
 extern "C" {
 
@@ -71,22 +73,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// warp_sum of 32 values at once, value l's sum to lane l: each step keeps half of the values a lane
-// has and adds the other lane's to them, so every value is summed in warp_sum's own tree (the
-// same bits) with 31 shuffles instead of 5 a value.
-__device__ __forceinline__ float warp_sums32(float * v, int lane) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const bool hi = (lane & o) != 0;
-#pragma unroll
-        for (int i = 0; i < o; ++i) {
-            const float keep = hi ? v[i + o] : v[i], send = hi ? v[i] : v[i + o];
-            v[i] = keep + __shfl_xor_sync(0xffffffff, send, o);
-        }
-    }
-    return v[0];
-}
-
 // Fewest tokens whose sums (4 a token) go through warp_sums32: below, one by one takes fewer steps.
 constexpr int SUMS32_MIN_TOK = 2;
 
@@ -101,11 +87,21 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc_fp8_down(const legion_hc_fp8 
         for (int t = 0; t < N; ++t) {
             acc[r][t] = 0.0f;
         }
-    for (int k0 = tid * 16; k0 < p.k; k0 += DOWN_THREADS * 16) {
-        uint4 raw[DOWN_ROWS];
+    const auto load = [&](uint4 * raw, int k0) {
 #pragma unroll
         for (int r = 0; r < DOWN_ROWS; ++r) {
             raw[r] = __ldg((const uint4 *) (p.down + (int64_t) (r0 + r) * p.k + k0));
+        }
+    };
+    // The first weights while the kernel ahead (the norm that writes xn) still runs.
+    uint4 raw[DOWN_ROWS];
+    if (tid * 16 < p.k) {
+        load(raw, tid * 16);
+    }
+    pdl_enter();
+    for (int k0 = tid * 16; k0 < p.k; k0 += DOWN_THREADS * 16) {
+        if (k0 >= DOWN_THREADS * 16) {
+            load(raw, k0);
         }
 #pragma unroll
         for (int t = 0; t < N; ++t) {
@@ -181,6 +177,8 @@ __global__ void __launch_bounds__(UP_WARPS * 32) hc_fp8_up_mix(const legion_hc_f
             w[c][it] = k0 < p.rank ? __ldg((const uint2 *) (p.up + (int64_t) (c * p.e + i) * p.rank + k0))
                                    : make_uint2(0, 0);
         }
+    // The down kernel's lo only after it.
+    pdl_enter();
     float g[HC][N];
 #pragma unroll
     for (int c = 0; c < HC; ++c)
@@ -258,8 +256,10 @@ __global__ void __launch_bounds__(UP_WARPS * 32) hc_fp8_up_mix(const legion_hc_f
 
 template <int N>
 void launch(const legion_hc_fp8 & p, cudaStream_t st) {
-    hc_fp8_down<N><<<p.rank / DOWN_ROWS, DOWN_THREADS, 0, st>>>(p);
-    hc_fp8_up_mix<N><<<(p.e + UP_WARPS - 1) / UP_WARPS, UP_WARPS * 32, 0, st>>>(p);
+    // Programmatic dependent launches (compute capability 12.x, #1456): each kernel's first weight
+    // loads, which no kernel writes, are issued while the kernel ahead of it still runs.
+    launch_pdl(hc_fp8_down<N>, dim3(p.rank / DOWN_ROWS), dim3(DOWN_THREADS), 0, st, p);
+    launch_pdl(hc_fp8_up_mix<N>, dim3((p.e + UP_WARPS - 1) / UP_WARPS), dim3(UP_WARPS * 32), 0, st, p);
 }
 
 }  // namespace
