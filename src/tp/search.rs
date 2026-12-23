@@ -285,10 +285,16 @@ fn cost(g: &Program, maps: &Maps, joins: &[Join], limits: &[Limit]) -> Check<Cos
     };
     let ends: BTreeSet<Id> = joins.iter().map(|j| j.producer).collect();
     let mut kept = BTreeSet::new();
+    // Picks of a few of many entries never fall evenly: a quarter more for the busiest rank.
+    let picks: BTreeSet<Id> = g.nodes.iter().flat_map(|n| n.ports.picks.clone()).collect();
+    let picked =
+        |p: &super::program::Part| (p.axes.iter()).any(|a| picks.contains(a) && held.is_cut(*a));
     for (n, i) in g.nodes.iter().zip(0..) {
         let params: BTreeSet<Id> = n.parts.iter().map(|p| p.param).collect();
         for id in params {
             let p = &g.params[id as usize];
+            let of = || n.parts.iter().filter(|x| x.param == id);
+            let uneven = if of().any(picked) { 5 } else { 4 };
             let entries: u64 = p.shape.iter().product::<u64>().max(1);
             for (r, limit) in limits.iter().enumerate() {
                 let mut mine = 1u128;
@@ -312,7 +318,7 @@ fn cost(g: &Program, maps: &Maps, joins: &[Join], limits: &[Limit]) -> Check<Cos
                 }
                 let bytes = (p.bytes as u128 * mine / entries as u128) as u64;
                 let last = out.intervals.last_mut().expect("an interval");
-                last[r] += bytes * 1000 / limit.speed.max(1);
+                last[r] += bytes * 250 * uneven / limit.speed.max(1);
                 if !kept.contains(&id) {
                     out.bytes[r] += bytes;
                 }

@@ -23,5 +23,6 @@
 //! (<https://arxiv.org/abs/1909.08053>). llama.cpp's meta backend (MIT) delays sums alike.
 
 mod dims;
+mod lower;
 pub(crate) mod record;
 mod rules;

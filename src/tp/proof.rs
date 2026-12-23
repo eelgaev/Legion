@@ -296,6 +296,11 @@ impl<'a> Held<'a> {
 /// The sums `g` needs with its axes cut as `maps` says. Fails with the operation where the cut
 /// does not compute the whole model's result.
 pub fn derive(g: &Program, maps: &Maps) -> Check<Vec<Join>> {
+    follow(g, maps).map(|x| x.1)
+}
+
+/// [`derive`], with what every node leaves on the ranks before its sum.
+pub(crate) fn follow(g: &Program, maps: &Maps) -> Check<(Vec<Place>, Vec<Join>)> {
     let held = Held::new(&g.axes, maps)?;
     // Who makes and who reads each value.
     let mut made = BTreeMap::new();
@@ -351,7 +356,7 @@ pub fn derive(g: &Program, maps: &Maps) -> Check<Vec<Join>> {
             });
         }
     }
-    Ok(joins)
+    Ok((places, joins))
 }
 
 /// Whether `v` is an output of node `from`.
