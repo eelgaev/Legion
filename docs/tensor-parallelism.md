@@ -95,12 +95,12 @@ NemoChonk UD-Q4_K_XL on one pair of V100 SXM2 16 GB, no drafting, tok/s:
 
 | | Layer split | `--tp 2` | `--tp 2 --tp-prefill experts` |
 |---|--:|--:|--:|
-| Prefill, 8K prompt | not measured yet | not measured yet | not measured yet |
-| Prefill, 33K prompt | not measured yet | not measured yet | not measured yet |
-| Prefill, 242K prompt | not measured yet | not measured yet | not measured yet |
-| Decode, 1 user | not measured yet | not measured yet | not measured yet |
-| Decode, 4 users | not measured yet | not measured yet | not measured yet |
-| Decode, 16 users | not measured yet | not measured yet | not measured yet |
+| Prefill, 8K prompt | 1,314 | 1,304 | 2,064 |
+| Prefill, 33K prompt | 1,720 | 1,320 | 2,108 |
+| Prefill, 242K prompt | 1,683 | 1,187 | 1,797 |
+| Decode, 1 user | 62.6 | 74.4 | 72.8 |
+| Decode, 4 users | 174.1 | 196.5 | 192.2 |
+| Decode, 16 users | 193.8 | 227.5 | 216.8 |
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 
