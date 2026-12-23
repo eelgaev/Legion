@@ -118,6 +118,14 @@ async fn responses_efforts_render_as_on_chat_completions() {
     }
 }
 
+/// [`response`] for the tiny model of [`load`].
+fn tiny(effort: &str) -> GenerateRequest {
+    GenerateRequest {
+        model: "tiny".into(),
+        ..response(effort)
+    }
+}
+
 /// Through the engine: a template without a switch gets the effort's budget, one with levels
 /// refuses what it does not take.
 #[tokio::test(flavor = "multi_thread")]
@@ -130,15 +138,11 @@ async fn responses_efforts_reach_the_engine() {
         ("medium", Some(4096)),
         ("max", None),
     ] {
-        assert_eq!(
-            e.prepare(response(effort)).unwrap().budget,
-            budget,
-            "{effort}"
-        );
+        assert_eq!(e.prepare(tiny(effort)).unwrap().budget, budget, "{effort}");
     }
     drop(e);
     let e = load(dir.path(), &MISTRAL, LEVELS_ONLY, false);
-    let tokens = |effort| e.prepare(response(effort)).map(|p| p.prompt);
+    let tokens = |effort| e.prepare(tiny(effort)).map(|p| p.prompt);
     assert_ne!(tokens("low").unwrap(), tokens("max").unwrap());
     let err = tokens("medium").err().expect("refused").to_string();
     assert!(err.contains("low, high, max"), "{err}");

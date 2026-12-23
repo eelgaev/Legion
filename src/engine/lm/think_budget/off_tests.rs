@@ -416,6 +416,10 @@ fn closed_reply(markup: &[&str], pre: &str, opened: bool, after: &str) -> Vec<To
         strict: false,
     }];
     let mut reasoning = format.reasoning_parser(opened, &tools, false);
+    // As the engine does for a budget of 0 in a prompt that opened the reasoning.
+    if opened {
+        reasoning = reasoning.with_first_newline_dropped();
+    }
     let mut calls = format.tool_parser(&tools, false);
     let mut events = Vec::new();
     let mut through = |evs: Vec<TokenEvent>, events: &mut Vec<TokenEvent>| {
