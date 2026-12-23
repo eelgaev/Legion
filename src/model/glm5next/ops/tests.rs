@@ -1052,7 +1052,7 @@ fn linear_io_f16_outputs_and_rows() {
 /// and per-head ones), and F16 rows give the outputs of the F32 rows they round.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_linear_f16_handoff_gives_the_same_bits() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

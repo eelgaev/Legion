@@ -164,7 +164,7 @@ fn cpu_products_are_the_prompt_paths() {
 /// from 9 to 255 tokens.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 7.5+)"]
 fn cuda_shared_q8_small_is_ggml_bit_for_bit() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

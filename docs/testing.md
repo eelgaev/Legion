@@ -17,7 +17,7 @@ of their time in a reference on the CPU, and the GPU waits.
 - A GPU another process is computing on is left out (`--force` takes it). `CUDA_VISIBLE_DEVICES`
   limits it to some GPUs (on a shared machine: to those you hold), `--jobs` to fewer tests at once.
 - `--only lib,fp8` builds and runs just the library's tests and `tests/fp8.rs`; without
-  it, it builds every test file that has a test to run here (0.2 GB each).
+  it, it builds every test file that has a test to run here (0.2 to 0.4 GB each).
 - Ctrl-C, SIGTERM (`timeout`) and a closed terminal end the tests too, with everything they started.
 - It asks nvidia-smi for the use and the memory of the GPUs every second; `--no-poll` turns that off.
 - It builds for the GPUs of the machine unless `CMAKE_CUDA_ARCHITECTURES` is set.

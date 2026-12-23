@@ -918,7 +918,7 @@ fn hc_post_norm_rebuilt_bf16_streams_on_the_cpu() {
 /// against the default kernel.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_hc_post_norm_rebuilt_bf16_streams() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -1059,7 +1059,7 @@ fn floats(b: &[u8]) -> Vec<f32> {
 /// `xn`, and its F32 outputs are those of the kernel without the quantization, bit for bit.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_hc_post_norm_q_writes_ggml_quantization() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -1094,7 +1094,7 @@ fn cuda_hc_post_norm_q_writes_ggml_quantization() {
 /// the time of each path (the norm and the matmul).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_mmq_preq_is_ggml_mul_mat() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::core::mmq_preq::{self, tests::q8_0_matrix};

@@ -555,7 +555,7 @@ fn glm_kernels_marks_the_node() {
 /// bits.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_glm_q8_close_to_f16() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut backend = device_by_kind(DeviceKind::Gpu)

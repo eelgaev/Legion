@@ -480,7 +480,7 @@ def main():
         return
     gpus = find_gpus(a.force)
     t0 = time.monotonic()
-    # Each binary holds all of Legion (0.2 GB), so only those with a test to run.
+    # Each binary holds all of Legion (0.2 to 0.4 GB), so only those with a test to run.
     targets = {t.target for t in tests if not why_not(t, gpus, a.timings)}
     if a.only:
         only = set(a.only.split(","))

@@ -330,7 +330,7 @@ fn cuda_mtp_in_is_bit_identical_to_the_chain() {
 /// Qwen3.8-Flash-Next's `eh_proj` (2,560 rows of 5,120) at a take-in's 1,024 tokens and fewer.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 7.5+)"]
 fn cuda_mtp_in_q8_is_ggml_bit_for_bit() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

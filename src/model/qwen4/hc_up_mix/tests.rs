@@ -216,7 +216,7 @@ fn cpu_bf16_up_mix_matches_ggml_chain() {
 /// the time of each path.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_bf16_up_mix_is_close_to_ggml() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -335,7 +335,7 @@ fn cpu_rebuilt_bf16_streams_are_the_f32_ones() {
 /// The same on CUDA at qwen4exp's shape (`up_mix_mma` with BF16 streams against F32 ones).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_rebuilt_bf16_streams_are_the_f32_ones() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -400,7 +400,7 @@ fn check_bf16_streams(backend: &mut Backend, e: i64, rank: i64, n: i64) {
 /// each of the norm's kernels (the default one, the register one, the generic one).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_rebuilt_chain_is_the_xn_chain() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -441,7 +441,7 @@ fn cuda_rebuilt_chain_is_the_xn_chain() {
 /// tokens (ggml's first MMQ size) up; and the time of each path.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_up_mix_is_ggml_bit_for_bit() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

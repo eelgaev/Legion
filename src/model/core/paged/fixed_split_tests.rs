@@ -55,7 +55,7 @@ fn tables(len: &[usize]) -> Vec<Vec<u32>> {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_fixed_split_matches_oracle() {
     // Runs of 2 blocks (128 keys), so short contexts span several. Qwen3.8-27B's heads take
     // the quad kernel at one sequence and paged_prefill_mma at more; GQA 8 and heads of 128

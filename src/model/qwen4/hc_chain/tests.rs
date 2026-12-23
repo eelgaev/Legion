@@ -791,7 +791,7 @@ fn mmq_scales_chain_is_the_xn_chain_cpu() {
 /// The same on a GPU, at Qwen4-35B-A3B's width and prompt-step sizes.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 7.5+)"]
 fn cuda_mmq_scales_chain_is_the_xn_chain() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

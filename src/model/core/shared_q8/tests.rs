@@ -100,7 +100,7 @@ fn cpu_shared_quantize_is_the_reference() {
 /// K, a one-row gate) from 256 tokens up; and each path's time.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 7.5+)"]
 fn cuda_shared_q8_is_ggml_bit_for_bit() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
