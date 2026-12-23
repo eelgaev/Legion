@@ -451,6 +451,7 @@ impl KvLend {
             mapped: n_blocks,
             stages: Vec::new(),
             vram_reserve: Vec::new(),
+            lends: 1,
             dry: Some(Vec::new()),
         };
         lend.dry_unmap(exec, None);
