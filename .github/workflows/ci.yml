@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
     # A main push that only touches docs (README rows, run docs) builds nothing new; skip it so the
-    # single self-hosted runner stays free for pull requests. Pull requests always run.
+    # single self-hosted runner stays free for pull requests.
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -12,9 +12,14 @@ on:
       - '.coderabbit.yaml'
       - 'web/**'
       - 'tests/web_*.test.mjs'
-  # A pull request that only touches the web UI is frontend.yml's; it builds nothing here.
+  # Docs-only pull requests build nothing; web-only ones are frontend.yml's.
   pull_request:
     paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'THIRD-PARTY-NOTICES'
+      - '.coderabbit.yaml'
       - 'web/**'
       - 'tests/web_*.test.mjs'
   workflow_dispatch:

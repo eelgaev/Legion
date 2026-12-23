@@ -1,6 +1,6 @@
 name: ppc64le
 # AC922 build check: POWER9 code + sm_70 with CUDA 12.4, the last CUDA with ppc64le, on IBM's GitHub
-# Actions runner for POWER (ephemeral, a POWER10, no GPU). Every push to main runs it. A pull request
+# Actions runner for POWER (ephemeral, a POWER10, no GPU). Every push to main with code runs it. A pull request
 # runs it when it touches the build, ggml, the dependencies or CI, POWER CPU code, NUMA/host memory
 # and residency, or the ATS/NVLink paths (host tier, GPU pairs, peer experts: the list in `changes`
 # below), or when it carries the `ppc64le` label. CUDA kernels alone do not: the x86 job already
@@ -8,6 +8,14 @@ name: ppc64le
 on:
   push:
     branches: [main]
+    paths-ignore: # nothing to build in docs or the web UI
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'THIRD-PARTY-NOTICES'
+      - '.coderabbit.yaml'
+      - 'web/**'
+      - 'tests/web_*.test.mjs'
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
