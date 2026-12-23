@@ -11800,12 +11800,7 @@ impl Worker {
         // Nothing held past the kept blocks: a lend as without host memory.
         let host = host.filter(|h| h.bytes > 0);
         let t = Instant::now();
-        let lend = self.kv_lend.as_mut().expect("checked above");
-        let held = host.as_ref().map(|_| self.pool.slow_used());
-        let mut shrunk = self
-            .exec
-            .tp_kv_shrink(held.unwrap_or_default())
-            .and_then(|()| lend.shrink(&mut self.exec, host.as_ref()));
+        let mut shrunk = self.kv_shrink_ranks(host.as_ref());
         if host.is_some()
             && let Err(e) = &shrunk
         {
@@ -11814,12 +11809,10 @@ impl Worker {
             // it as without host memory (or map it all again if something still holds it).
             tracing::warn!(error = %e, "cannot keep the KV tail in host memory; evicting what it holds");
             self.kv_evict_tail(keep);
-            let lend = self.kv_lend.as_mut().expect("checked above");
             shrunk = if self.pool.slow_in_use() == 0 {
-                self.exec
-                    .tp_kv_shrink(Vec::new())
-                    .and_then(|()| lend.shrink(&mut self.exec, None))
+                self.kv_shrink_ranks(None)
             } else {
+                let lend = self.kv_lend.as_mut().expect("checked above");
                 self.exec
                     .tp_kv_grow(0)
                     .and_then(|()| lend.grow(&self.exec, 0, usize::MAX))
@@ -11860,6 +11853,22 @@ impl Worker {
                 tracing::warn!(error = %e, "--kv-vmm-keep: cannot give the KV pools' tail back")
             }
         }
+    }
+
+    /// [`kv_vmm::KvLend::shrink`] on every rank of a GPU pair (`--tp 2`), this one last; the bytes
+    /// given back here. One that fails may have unmapped part of its tail: whichever it was, no
+    /// rank's tail counts as mapped then ([`kv_vmm::KvLend::unsure`]), so the pool hands out none
+    /// of its blocks before the next grow has mapped them on all of them.
+    fn kv_shrink_ranks(&mut self, host: Option<&kv_vmm::HostPlan>) -> Result<usize, String> {
+        let held = host.map(|_| self.pool.slow_used()).unwrap_or_default();
+        let others = self.exec.tp_kv_shrink(held);
+        let lend = self.kv_lend.as_mut().expect("a lent KV tail");
+        let here = lend.shrink(&mut self.exec, host);
+        let done = others.and(here);
+        if done.is_err() {
+            lend.unsure();
+        }
+        done
     }
 
     /// Lends the expert cache's VRAM to the long prompt about to be read (see [`LongPrompts`]);

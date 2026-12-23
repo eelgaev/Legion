@@ -654,6 +654,14 @@ impl KvLend {
         Ok((bytes, restored, host))
     }
 
+    /// Counts none of the blocks past `keep` as mapped, whatever is: after a shrink that failed
+    /// on this rank or another. The next [`Self::grow`] maps those that are not.
+    pub(super) fn unsure(&mut self) {
+        self.grown = false;
+        self.mapped = self.keep;
+        self.leave = self.leave_now();
+    }
+
     /// Unmaps the blocks past `keep` again once no step runs: none of them may be in use but
     /// those in `host`'s pieces, which stay in host memory (#1196). Returns the VRAM bytes
     /// given back.
