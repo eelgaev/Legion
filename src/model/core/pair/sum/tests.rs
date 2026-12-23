@@ -163,7 +163,7 @@ fn a_slot_that_was_never_sent_is_not_added() {
     let sum = PairSum::new([cpu, cpu], cpu, 64).unwrap();
     // SAFETY: rank 0's inbox, host memory of two slots; no rank runs yet.
     unsafe { std::ptr::write_bytes(sum.slot_of(0, 0) as *mut u8, 0x40, 2 * 64) };
-    sum.abort();
+    sum.abort("test");
     let out = rank(&sum, 0, 7, &noise((E * 7) as usize, 1), 1);
     assert_eq!(out, vec![vec![0.0; (E * 7) as usize]]);
 }
@@ -183,7 +183,7 @@ fn the_kernel_does_not_add_a_slot_that_was_never_sent() {
     c.alloc_tensors(gpu).unwrap();
     x.set_f32(&[1.0; 4]);
     y.set_f32(&[2.0; 4]);
-    sum.abort();
+    sum.abort("test");
     // SAFETY: both inboxes on this GPU; nobody sends to rank 0.
     unsafe { launch(&*y.raw(), b.cuda_launch_stream().unwrap()).unwrap() };
     b.synchronize();

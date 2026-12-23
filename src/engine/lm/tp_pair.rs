@@ -219,7 +219,7 @@ struct AbortOnPanic(Arc<PairSum>);
 impl Drop for AbortOnPanic {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.abort();
+            self.0.abort("rank 1 panicked");
         }
     }
 }
