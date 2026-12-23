@@ -496,6 +496,8 @@ pub(super) fn lead(
     let image_step = exec.image_step();
     // Every rank's steps must read the `--dense-fp8` copies as rank 0's do (#1183).
     let dense = exec.model().dense_fp8_mode();
+    // And steer by the same control vector (#1435).
+    let cvec = exec.model().control_vector_id();
     let mut blocks = n_blocks;
     let mut misses = Vec::new();
     let mut hello = |r: Result<Reply, String>, to: usize, blocks: &mut usize| match r {
@@ -527,7 +529,7 @@ pub(super) fn lead(
                     .map_err(|e| device(format!("rank {to}: {e}")))?;
                 let mut link = Link::over(s).map_err(|e| device(format!("rank {to}: {e}")))?;
                 link.send(crate::node::tp_hello(
-                    n, to, n_layer, n_blocks, image_step, dense,
+                    n, to, n_layer, n_blocks, image_step, dense, cvec,
                 ))
                 .map_err(|e| device(format!("rank {to}: {e}")))?;
                 links.push(link);
@@ -561,7 +563,7 @@ pub(super) fn lead(
             // Rank 1 answers once it has loaded (its load error is logged on its thread).
             hello(
                 link.call(crate::node::tp_hello(
-                    2, 1, n_layer, n_blocks, image_step, dense,
+                    2, 1, n_layer, n_blocks, image_step, dense, cvec,
                 )),
                 1,
                 &mut blocks,
@@ -974,6 +976,7 @@ fn handle(
             n_blocks,
             image_step,
             dense,
+            cvec,
         } => {
             // With rank 0 and the other ranks, before anything else (#1133): rank 0 sent every
             // rank its hello first.
@@ -982,6 +985,7 @@ fn handle(
             }
             crate::node::check_tp_hello((version, n_ranks, rank, n_layer), mine)?;
             crate::node::check_tp_dense(dense, exec.model().dense_fp8_mode())?;
+            crate::node::check_tp_cvec(cvec, exec.model().control_vector_id())?;
             let window = exec.model().hp.arch.swa_window();
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
             exec.set_image_step(image_step as usize);
@@ -1018,6 +1022,7 @@ fn handle(
             exec.set_pipeline_micro(micro as usize);
             exec.set_micro_taper(taper as usize);
             exec.set_gather_budget(gather_budget as usize);
+            exec.take_steer(&groups);
             let mut groups = groups_of(&groups, media)?;
             // Rank 0 does this between its own steps; which refills have landed is each
             // rank's own (`--expert-grouped`, the same bits either way).
