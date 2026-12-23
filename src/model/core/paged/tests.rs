@@ -32,9 +32,9 @@ pub(super) fn hparams(head_dim: i64, n_head: i64, n_head_kv: i64) -> Hparams {
     }
 }
 
-/// Deterministic values in [-1, 1).
 pub(super) use crate::test_threads::{f16_bytes, round_pool_f16};
 
+/// Deterministic values in [-1, 1).
 pub(super) fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n)

@@ -15,7 +15,9 @@ free memory allow. Do not run them with `cargo test -- --ignored --test-threads 
 of their time in a reference on the CPU, and the GPU waits.
 
 - A GPU another process is computing on is left out (`--force` takes it). `CUDA_VISIBLE_DEVICES`
-  limits it to some GPUs, `--jobs` to fewer tests at once.
+  limits it to some GPUs (on a shared machine: to those you hold), `--jobs` to fewer tests at once.
+- Ctrl-C, SIGTERM (`timeout`) and a closed terminal end the tests too, with everything they started.
+- It asks nvidia-smi for the use and the memory of the GPUs every second; `--no-poll` turns that off.
 - It builds for the GPUs of the machine unless `CMAKE_CUDA_ARCHITECTURES` is set.
 - A test that fails runs again alone. Failed twice is a failure; passed alone is listed as "only
   fails next to others", which mostly means memory.
