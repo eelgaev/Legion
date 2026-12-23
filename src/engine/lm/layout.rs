@@ -343,7 +343,10 @@ impl Layout {
                     .then_some(hp.n_expert as usize);
                     arenas = super::expert_arenas(
                         &mut mode,
-                        n_stages,
+                        // CUDA0, CUDA1, ... by stage; a pair's rank has its own GPU.
+                        &(devs.iter().enumerate())
+                            .map(|(i, d)| d.and_then(super::cuda_index).unwrap_or(i))
+                            .collect::<Vec<_>>(),
                         &mut split,
                         &cfg.glm_expert_shares,
                     );

@@ -239,6 +239,15 @@ fn cuda_index(dev: crate::ggml::Device) -> Option<usize> {
     dev.name().strip_prefix("CUDA")?.parse().ok()
 }
 
+/// Each stage's CUDA device: CUDA0, CUDA1, ... in order, but for a rank of a GPU pair
+/// (`--tp 2`), whose one stage is on the pair's first or second GPU. (The stage's number off
+/// CUDA, where nothing asks.)
+fn stage_cuda(layout: &layout::Layout) -> Vec<usize> {
+    (layout.stages.iter().enumerate())
+        .map(|(s, (d, _))| d.and_then(cuda_index).unwrap_or(s))
+        .collect()
+}
+
 /// Refuses a layout with a GPU this binary has no code of its architecture's level for
 /// ([`crate::hw::cuda_arch::check`]): the stages' devices and tensor parallelism's GPUs.
 #[cfg(feature = "cuda")]
@@ -4126,21 +4135,21 @@ fn register_host_experts(_: &mut Model, _: &layout::Layout) -> Result<(), LoadEr
     Ok(())
 }
 
-/// The host arenas for the routed experts of a model on CUDA0..`n_gpus`, one per stage: pinned
+/// The host arenas for the routed experts of a model on the CUDA devices `gpus`, one per stage: pinned
 /// memory on the stage GPU's NUMA node, readable by every GPU of that node (`(buffer type,
 /// node)`), so each GPU reads its own layers' experts from its own socket's memory. Without
 /// them (no CUDA build, or a driver that cannot place host memory through VMM) the experts
 /// stay mapped from the file, and the cache mode falls back to reading them in place.
 fn expert_arenas(
     mode: &mut ExpertMode,
-    n_gpus: usize,
+    gpus: &[usize],
     split: &mut Option<usize>,
     shares: &[u32],
 ) -> Option<Vec<(crate::ggml::BufferType, u32)>> {
     #[cfg(feature = "cuda")]
     {
-        let nodes: Vec<u32> = (0..n_gpus.max(1))
-            .map(|d| {
+        let nodes: Vec<u32> = (gpus.iter())
+            .map(|&d| {
                 crate::residency::cuda::caps(d).map_or(0, |c| {
                     // No host NUMA node: host memory of no node (`Caps::host_node`).
                     c.host_node.unwrap_or(c.host_numa_id.max(0) as u32)
@@ -4156,8 +4165,7 @@ fn expert_arenas(
             let by_expert: Vec<u32> = (0..n_expert as u32)
                 .map(|e| nodes[crate::model::glm5next::par::expert_owner(&bounds, e)])
                 .collect();
-            let devs: Vec<usize> = (0..nodes.len()).collect();
-            match crate::residency::cuda::host_arena_split(&by_expert, &devs) {
+            match crate::residency::cuda::host_arena_split(&by_expert, gpus) {
                 Ok(b) => {
                     tracing::info!(
                         ?nodes,
@@ -4174,7 +4182,10 @@ fn expert_arenas(
         let made: Result<Vec<_>, String> = nodes
             .iter()
             .map(|&node| {
-                let devs: Vec<usize> = (0..nodes.len()).filter(|&d| nodes[d] == node).collect();
+                let devs: Vec<usize> = (gpus.iter().zip(&nodes))
+                    .filter(|&(_, &n)| n == node)
+                    .map(|(&d, _)| d)
+                    .collect();
                 crate::residency::cuda::host_arena(node, &devs).map(|b| (b, node))
             })
             .collect();
@@ -4185,7 +4196,7 @@ fn expert_arenas(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (n_gpus, shares);
+        let _ = (gpus, shares);
         *split = None;
     }
     if *mode == ExpertMode::Cache {
@@ -4549,8 +4560,9 @@ fn build_expert_cache(
     }
     // The MTP head (layer n_layer) takes long prompts in as K/V only: no staging.
     cfg.stage_below = Some(hp.n_layer);
+    let stage_cuda = stage_cuda(layout);
     if cfg.lend_keep.is_empty() && !long.is_empty() {
-        cfg.lend_need = layout
+        let need: Vec<u64> = layout
             .stages
             .iter()
             .enumerate()
@@ -4569,6 +4581,11 @@ fn build_expert_cache(
                 (need as u64 + cfg.lend_reserve.unwrap_or(cfg.cache_reserve)).saturating_sub(beside)
             })
             .collect();
+        // The cache looks it up by CUDA device.
+        cfg.lend_need = vec![0; stage_cuda.iter().max().map_or(0, |&d| d + 1)];
+        for (&d, n) in stage_cuda.iter().zip(need) {
+            cfg.lend_need[d] = n;
+        }
     }
     // GLM's parallel decode: every GPU caches its own experts of every layer, in an entry per
     // (layer, GPU) beside the owner's ([`crate::model::glm5next::par::ep_layers`]).
@@ -4613,10 +4630,11 @@ fn build_expert_cache(
         .as_ref()
         .map_or_else(|| (0..=hp.n_layer).collect(), |e| e.real.clone());
     let cfg = &cfg;
-    // CUDA index of a stage's device: stages run on CUDA0, CUDA1, ... in order.
     let budget = |cuda: Option<usize>| -> u64 {
         match cuda {
-            Some(i) => budgets.get(i).copied().unwrap_or(0),
+            Some(d) => (stage_cuda.iter().position(|&s| s == d))
+                .and_then(|i| budgets.get(i).copied())
+                .unwrap_or(0),
             None => cfg.cache_bytes.unwrap_or(0),
         }
     };
@@ -4652,7 +4670,7 @@ fn build_expert_cache(
             None => layout.host,
         };
         Some(LayerPlace {
-            cuda: gpu.then_some(stage),
+            cuda: gpu.then(|| stage_cuda[stage]),
             buft,
         })
     };
@@ -4732,6 +4750,15 @@ fn build_expert_cache(
         if cfg.stage_peer && ep_cuda.is_none() {
             stage_peers(&r, &nodes)?;
         }
+    }
+    // A cache on another GPU than its stage's would hand the kernels addresses their GPU does
+    // not map: an MMU fault in the first step.
+    if gpu
+        && let Some((d, _)) = (r.slot_bytes_by_cuda().iter()).find(|(d, _)| !stage_cuda.contains(d))
+    {
+        return Err(LoadError::Device(format!(
+            "expert cache: slots on CUDA{d}, the stages run on {stage_cuda:?}"
+        )));
     }
     exec.set_experts(Some(r));
     Ok(budgets)
