@@ -169,12 +169,25 @@ pub struct Node {
     pub ports: Ports,
 }
 
+/// A count in a file's metadata: the entries of `axes` times `unit`. A rank's model has one
+/// number there, so everything that reads it is cut alike or not at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dim {
+    pub file: u32,
+    pub key: String,
+    /// The place in an array, for a count per layer.
+    pub element: Option<usize>,
+    pub axes: Vec<Id>,
+    pub unit: u64,
+}
+
 /// A model as its builder describes it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Program {
     pub params: Vec<Param>,
     pub axes: Vec<Axis>,
     pub nodes: Vec<Node>,
+    pub dims: Vec<Dim>,
 }
 
 /// A description being written.

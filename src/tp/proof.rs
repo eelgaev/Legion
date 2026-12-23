@@ -162,6 +162,24 @@ impl<'a> Held<'a> {
         Ok(h)
     }
 
+    /// As [`Self::new`] for maps that are known to be right, or that say where one rank's share
+    /// ends and not who has the rest.
+    pub fn part(axes: &'a [Axis], maps: &'a Maps) -> Self {
+        let mut readers = BTreeMap::new();
+        for &id in maps.keys() {
+            if let Relation::Group(p, n) = axes[id as usize].relation {
+                readers.insert(p, (id, n));
+            }
+        }
+        readers.retain(|p, _| !maps.contains_key(p));
+        Held {
+            axes,
+            maps,
+            ranks: maps.values().next().map_or(1, Vec::len),
+            readers,
+        }
+    }
+
     /// Whether some rank holds less than all of axis `id`.
     pub fn is_cut(&self, id: Id) -> bool {
         let a = &self.axes[id as usize];
