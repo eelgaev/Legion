@@ -1075,7 +1075,7 @@ pub struct StepOutput {
     /// the rows were read back.
     pub hidden_dev: Vec<crate::ggml::RowsAt>,
     /// Why the logits of the step's long scored tails ([`Logits::Tail`]) are missing, when they
-    /// are: their `rows` are empty and their `argmax` no token. The rest of the step stands.
+    /// are: their `rows` are empty and their `argmax` says nothing. The rest of the step stands.
     pub tail_error: Option<String>,
 }
 

@@ -209,7 +209,7 @@ fn on_threads<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 }
 
 /// A micro-chunk's output rows were read into `out` from `first_row` on, but for its long tails'
-/// (whose head input is `x`): opens their places among them, no token and no row yet.
+/// (whose head input is `x`): opens their places among them, empty rows whose pick (0) says nothing yet.
 pub(super) fn leave_room(
     shape: &[GroupShape],
     first_row: usize,
@@ -223,7 +223,7 @@ pub(super) fn leave_room(
         for _ in 0..g.out_rows() {
             let (t, row) = if g.tail_apart {
                 at.push(out.rows.len());
-                (u32::MAX, Vec::new())
+                (0, Vec::new())
             } else {
                 (
                     argmax.next().expect("an argmax per row"),
