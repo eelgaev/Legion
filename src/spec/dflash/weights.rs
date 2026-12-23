@@ -15,7 +15,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::ggml::{BufferType, Context, Tensor, ffi, types};
-use crate::gguf::{FileRange, GgufFile, Recipe};
+use crate::gguf::{FileRange, GgufFile, Recipe, TensorInfo};
 use crate::safetensors::{Checkpoint, Dtype};
 use crate::weights::Weights;
 
@@ -114,7 +114,7 @@ impl Source {
     /// Puts every tensor into `buft`, but the [`HOST_ONLY`] ones: a GGUF's go to host memory,
     /// a Hugging Face checkpoint's are left out (read them with [`Self::host_tensor`]). `weights`:
     /// a Hugging Face checkpoint's [`q8_matrix`] tensors as stored, as Q8_0 or as 4-bit copies
-    /// (a GGUF's are read as stored).
+    /// (a GGUF's as stored or, its 16- and 32-bit ones, as Q8_0).
     #[cfg(test)]
     pub fn load(&self, buft: BufferType, weights: DraftWeights) -> Result<Store, String> {
         self.load_share(buft, weights, None)
@@ -133,6 +133,9 @@ impl Source {
                 Err("--tp-draft-split: the drafter must be a Hugging Face checkpoint".into())
             }
             Source::Gguf(g) => {
+                let q8 = (weights == DraftWeights::Q8_0).then(|| floats_as_q8(g));
+                let q8 = q8.transpose()?.flatten();
+                let g = q8.as_ref().unwrap_or(g);
                 let host = crate::ggml::device_by_kind(crate::ggml::DeviceKind::Cpu)
                     .ok_or("no CPU device")?
                     .buffer_type();
@@ -270,6 +273,52 @@ fn ggml_type(d: &Dtype) -> Option<ffi::ggml_type> {
     }
 }
 
+/// `gguf` with its 16- and 32-bit [`q8_matrix`] tensors as Q8_0 (made at load), `None` without
+/// any: `--spec-draft-weights q8_0`. It pays on a V100, where ggml converts a BF16 weight to F32
+/// on every pass: Muse Glimmer's DFlash 2 drafter keeps its ten convolution projections in BF16
+/// beside Q4_K matrices, and they took 1.6 ms of each draft pass's ~5 ms on the GPU (#1436).
+pub(super) fn floats_as_q8(gguf: &GgufFile) -> Result<Option<GgufFile>, String> {
+    let shape = |t: &TensorInfo| -> Vec<i64> { t.shape.iter().map(|&d| d as i64).collect() };
+    let takes = |t: &TensorInfo| {
+        [types::BF16, types::F16, types::F32].contains(&t.ggml_type)
+            && q8_matrix(&t.name, &shape(t))
+    };
+    let mut tensors = gguf.tensors();
+    if !tensors.iter().any(takes) {
+        return Ok(None);
+    }
+    let mut meta = crate::gguf::GgufWriter::new();
+    for (k, v) in gguf.metadata() {
+        meta.set(&k, &v).map_err(|e| format!("{k}: {e}"))?;
+    }
+    let paths: Vec<std::path::PathBuf> = gguf.shard_paths().map(Path::to_path_buf).collect();
+    let mut recipes = std::collections::HashMap::new();
+    for t in &mut tensors {
+        if let Some(r) = gguf.recipe(&t.name) {
+            recipes.insert(t.name.clone(), r.clone());
+            continue;
+        }
+        if !takes(t) {
+            continue;
+        }
+        let (path, offset, size) = (paths[t.file_index].clone(), t.offset, t.size as usize);
+        let (k, ty) = (t.shape[0] as usize, t.ggml_type);
+        let make = move || -> Result<Vec<u8>, String> {
+            let err = |e: std::io::Error| format!("{}: {e}", path.display());
+            let mut b = vec![0u8; size];
+            let f = std::fs::File::open(&path).map_err(err)?;
+            f.read_exact_at(&mut b, offset).map_err(err)?;
+            Ok(to_q8(ty, &b, k))
+        };
+        recipes.insert(t.name.clone(), Recipe::Computed(std::sync::Arc::new(make)));
+        t.ggml_type = types::Q8_0;
+        t.size = (crate::ggml::row_size(types::Q8_0, k) as u64) * t.shape[1];
+    }
+    GgufFile::synthetic(meta, gguf.path().to_path_buf(), paths, tensors, recipes)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 /// Whether `--spec-draft-weights q8_0|q4` stores the tensor `name` (GGUF naming, ggml `shape`)
 /// as Q8_0 or 4 bits: the matrices a draft pass multiplies activations by (the layers', `fc` and DFlash 2's
 /// selector projection) with rows of whole Q8_0 blocks. Norms, convolution base kernels,
@@ -367,7 +416,13 @@ pub(super) fn to_q8(ty: ffi::ggml_type, bytes: &[u8], k: usize) -> Vec<u8> {
             .chunks(per * row)
             .map(|c| {
                 scope.spawn(move || {
-                    let f = crate::ggml::dequantize(ty, c, c.len() / row * k);
+                    let f: Vec<f32> = if ty == types::F32 {
+                        // ggml has no conversion for floats that need none.
+                        let (v, _) = c.as_chunks::<4>();
+                        v.iter().map(|b| f32::from_ne_bytes(*b)).collect()
+                    } else {
+                        crate::ggml::dequantize(ty, c, c.len() / row * k)
+                    };
                     crate::ggml::quantize(types::Q8_0, &f, k)
                 })
             })

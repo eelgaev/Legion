@@ -814,7 +814,7 @@
   }
 
   /* ---------- Composer ----------
-     One rounded box: the textarea on top, a toolbar row below (attach, thinking, stop/send). */
+     One rounded box: the textarea on top, a toolbar row below (attach, thinking, control vector, stop/send). */
   #composer {
     display: flex;
     flex-wrap: wrap;
@@ -859,12 +859,11 @@
       &:hover { color: var(--text); border-color: var(--border-strong); }
     }
 
-    /* Thinking toggle: a pill whose LED lights amber when checked (:has(), no JS class). */
-    & #thinking-toggle {
+    /* Thinking and Control vector: pills whose LED lights amber when checked (:has(), no JS class). */
+    & :is(#thinking-toggle, #vector-toggle) {
       display: flex;
       align-items: center;
       gap: 8px;
-      margin-right: auto;
       padding: 6px 13px;
       font: 0.8rem var(--mono);
       color: var(--muted);
@@ -885,7 +884,58 @@
       }
     }
 
+    /* Control vector strength (cvec.js): - value +. The value is also the way back to 1; above 1
+       it turns amber, with a small line under it that takes no room of its own. */
+    & #vector-strength {
+      display: flex;
+      align-items: center;
+      font: 0.8rem var(--mono);
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: manipulation; /* no double-tap zoom */
+
+      & button {
+        width: 34px;
+        height: 34px;
+        padding: 0;
+        font-size: 1.1rem;
+        line-height: 1;
+        background: none;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        &:hover:not(:disabled) { border-color: var(--border-strong); }
+      }
+
+      & #vector-spin {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        width: 82px;
+        height: 34px;
+        border-radius: 8px;
+        cursor: pointer;
+        & span { margin-left: 17px; } /* the arrow's room, so the number stays in the middle */
+        & svg { width: 13px; height: 13px; color: var(--muted); visibility: hidden; }
+        & small {
+          position: absolute;
+          inset: auto 0 -1px;
+          font-size: 0.62rem;
+          line-height: 1;
+          text-align: center;
+          white-space: nowrap;
+          visibility: hidden;
+        }
+        &[data-changed="true"] svg { visibility: visible; }
+        &[data-above="true"] { color: var(--amber); & small { visibility: visible; } }
+        &:hover svg { color: var(--text); }
+      }
+    }
+
     & #send, & #stop {
+      margin-left: auto;
       padding: 8px 18px;
       font-weight: 600;
       border-radius: 12px;
@@ -1811,8 +1861,22 @@
     #composer-hint { display: none; }
   }
 
+  /* Touch screens: 44px targets for the toggles and the strength. */
+  @media (pointer: coarse) {
+    #composer {
+      & :is(#thinking-toggle, #vector-toggle) input { inset: -10px 0 -7px; }
+      & #vector-strength button { width: 44px; height: 44px; }
+      & #vector-strength #vector-spin { height: 44px; & small { bottom: 3px; } }
+    }
+  }
+
   @container (max-width: 420px) {
     #brand span { display: none; }
+    /* Both toggles and Send fit in one row on a 375 px phone. */
+    #composer {
+      & :is(#thinking-toggle, #vector-toggle) { gap: 6px; padding: 6px 9px; }
+      & #send, & #stop { padding: 8px 14px; }
+    }
   }
 
   /* ---------- Optional phosphor glow: Settings > Glow (settings.js sets <html data-glow>).
@@ -1838,7 +1902,7 @@
     & #model-chip[data-state="ok"] .led,
     & #empty .serving .led { box-shadow: 0 0 6px var(--glow-strong), 0 0 18px var(--glow-wide); }
     & .message .thinking summary::before { box-shadow: 0 0 14px var(--amber-glow); }
-    & #thinking-toggle:has(:checked) .led { box-shadow: 0 0 14px var(--amber-glow); }
+    & :is(#thinking-toggle, #vector-toggle):has(:checked) .led { box-shadow: 0 0 14px var(--amber-glow); }
     & #composer { box-shadow: 0 0 26px -6px var(--glow-wide); }
     & #composer:focus-within { box-shadow: 0 0 0 3px var(--ring), 0 0 40px -4px var(--glow-strong); }
     & .code-block { box-shadow: 0 0 30px -6px var(--glow-wide); }

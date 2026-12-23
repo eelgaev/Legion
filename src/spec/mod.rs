@@ -375,13 +375,13 @@ pub enum DraftWeights {
     /// The checkpoint's weights as stored.
     #[default]
     Model,
-    /// Q8_0 copies of a Hugging Face checkpoint's 16- and 32-bit matrices, made at load (the
-    /// backbone, `fc` and DFlash 2's selector projection; norms, convolution kernels,
-    /// embeddings and head as stored). A GGUF drafter is read as stored.
+    /// Q8_0 copies of the drafter's 16- and 32-bit matrices, made at load (the backbone, `fc`
+    /// and DFlash 2's selector projection; norms, convolution kernels, embeddings and head as
+    /// stored).
     #[value(name = "q8_0")]
     Q8_0,
-    /// 4-bit copies of the same matrices, made at load: Q4_K (Q4_0 for rows not a multiple of
-    /// 256 wide).
+    /// 4-bit copies of the same matrices of a Hugging Face checkpoint, made at load: Q4_K (Q4_0
+    /// for rows not a multiple of 256 wide). A GGUF drafter is read as stored.
     #[value(name = "q4")]
     Q4,
 }

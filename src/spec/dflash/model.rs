@@ -387,8 +387,28 @@ fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
     } else if dense_mv::takes_wide_chain(w, x) {
         dense_mv::mul_mat_wide_chain(ctx, w, x)
     } else {
-        ctx.mul_mat(w, x)
+        in_pieces(ctx, w, x)
     }
+}
+
+/// ggml's `w @ x`; on a V100 a quantized `w` over a draft pass of several sequences' blocks
+/// (64 to [`VOLTA_PASS_ROWS`] rows) in pieces of at most [`VOLTA_ROWS`] rows. From 64 rows ggml
+/// runs it as cuBLAS over an F16 copy of the weight it makes on every call: for Muse Glimmer's
+/// head that copy is 2.5 GiB, which the drafter's GPU did not have when 16 users arrived, and
+/// the server ran out of memory (#1436). Longer take-ins of a prompt keep ggml's path.
+fn in_pieces<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    let [k, n, x2, x3] = x.ne();
+    // SAFETY: a pure lookup in ggml's type table.
+    let quantized = unsafe { ffi::ggml_is_quantized(w.ty()) };
+    let pass = (VOLTA_ROWS + 1..=VOLTA_PASS_ROWS).contains(&n) && x2 * x3 == 1;
+    if !quantized || !pass || crate::model::dense_mv::compute_capability() != Some(70) {
+        return ctx.mul_mat(w, x);
+    }
+    let row = x.nb()[1];
+    (row_pieces(n).into_iter())
+        .map(|(at, n)| ctx.mul_mat(w, ctx.view_2d(x, [k, n], row, at as usize * row)))
+        .reduce(|a, b| ctx.concat(a, b, 1))
+        .expect("at least one piece")
 }
 
 /// `w @ x` on the Q4_K matvec op (#689: ggml's bits, the weights read faster) where it takes them
@@ -433,6 +453,25 @@ fn rope<'a>(
 /// [`Model::first_row`] of a `flavor` drafter with `cfg`.
 pub fn first_row(flavor: Flavor, cfg: &Config) -> usize {
     usize::from(!(flavor == Flavor::Dspark && cfg.sample_from_anchor))
+}
+
+/// Most rows a V100's quantized matmul takes before ggml copies its weight to F16
+/// (`MMQ_DP4A_MAX_BATCH_SIZE` less one).
+const VOLTA_ROWS: i64 = 63;
+
+/// Most rows of a draft pass [`in_pieces`] cuts: 16 sequences' blocks of 16.
+const VOLTA_PASS_ROWS: i64 = 256;
+
+/// `rows` rows in as few even pieces as stay within [`VOLTA_ROWS`]: the first row and count of
+/// each.
+pub(super) fn row_pieces(rows: i64) -> Vec<(i64, i64)> {
+    let n = rows.max(0) as usize;
+    let pieces = n.div_ceil(VOLTA_ROWS as usize).max(1);
+    let step = n.div_ceil(pieces).max(1);
+    (0..n)
+        .step_by(step)
+        .map(|at| (at as i64, step.min(n - at) as i64))
+        .collect()
 }
 
 impl Model {
@@ -831,7 +870,7 @@ impl Model {
         match &self.cfg.v2 {
             Some(v2) => {
                 let w = self.lw(il, &format!("{part}_conv_proj.weight"));
-                let dynamic = ctx.mul_mat(w, x);
+                let dynamic = in_pieces(ctx, w, x);
                 let base = self.conv_base(ctx, il, part);
                 (conv(ctx, w, x, dynamic, base, 0, v2, block), Some(dynamic))
             }
@@ -906,7 +945,7 @@ impl Model {
             return (q, k, v);
         };
         assert_eq!(w.ne()[1], d * (nh + 2 * kvh), "fused Q, K and V rows");
-        let out = q4k_mv(ctx, w, x, false).unwrap_or_else(|| ctx.mul_mat(w, x));
+        let out = q4k_mv(ctx, w, x, false).unwrap_or_else(|| in_pieces(ctx, w, x));
         let q = Self::heads_of(ctx, out, d, nh, 0);
         let k = Self::heads_of(ctx, out, d, kvh, d * nh);
         let v = Self::heads_of(ctx, out, d, kvh, d * (nh + kvh));
@@ -949,7 +988,7 @@ impl Model {
             let rq = (c.head_dim * c.n_head) as usize;
             let nb1 = w.nb()[1];
             let wkv = ctx.view_2d(w, [w.ne()[0], 2 * d * kvh], nb1, rq * nb1);
-            let out = q4k_mv(ctx, wkv, x, false).unwrap_or_else(|| ctx.mul_mat(wkv, x));
+            let out = q4k_mv(ctx, wkv, x, false).unwrap_or_else(|| in_pieces(ctx, wkv, x));
             let k = Self::heads_of(ctx, out, d, kvh, 0);
             let v = Self::heads_of(ctx, out, d, kvh, d * kvh);
             return (self.k_rope(ctx, il, k, pos), v);
