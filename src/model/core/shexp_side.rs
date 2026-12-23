@@ -79,12 +79,15 @@ pub(crate) fn fits(
         && copy(up, k)
         && up.0.ne()[1] == ff
         && copy(down, ff)
+        && down.0.ne()[1] % 4 == 0
         && gi.ty() == types::F32
         && gi.ne() == [k, 1, 1, 1]
         && gi.is_contiguous()
 }
 
-/// The shared expert of `h` ([`fits`]): `(node, output [m, n], gate logits [1, n])`. On CUDA it
+/// The shared expert of `h` ([`fits`]): `(node, output [m, n], gate logits [1, n])`. The node holds
+/// the output, the activations and last the logits: the kernels read the activations 16 bytes at a
+/// time, so nothing of an odd length may come before them. On CUDA it
 /// runs on the side stream from its place in the graph on: put `node` into the graph, then the
 /// work that may run beside it, then a [`super::l2_prefetch::side_join`] that keeps `node` and
 /// `h`, and only then read the views.
@@ -105,7 +108,7 @@ pub(crate) fn shexp<'a>(
         &[gate.0, gate.1, up.0, up.1, down.0, down.1, gi, h],
     );
     let out = ctx.view_2d(node, [m, n], m as usize * 4, 0);
-    let g = ctx.view_2d(node, [1, n], 4, (m * n) as usize * 4);
+    let g = ctx.view_2d(node, [1, n], 4, ((m + ff) * n) as usize * 4);
     (node, out, g)
 }
 
@@ -139,7 +142,7 @@ unsafe fn cpu_shexp(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
         };
         let out = std::slice::from_raw_parts_mut(dst.data as *mut f32, (m + 1 + ff) * n);
         let (sh, rest) = out.split_at_mut(m * n);
-        let (logit, act) = rest.split_at_mut(n);
+        let (act, logit) = rest.split_at_mut(ff * n);
         for t in 0..n {
             let x = &floats(h, k * n)[t * k..][..k];
             logit[t] = floats(gi, k).iter().zip(x).map(|(a, b)| a * b).sum();
@@ -188,7 +191,7 @@ mod cuda {
             let [gw, gs, uw, us, dw, ds, gi, h] = sources(dst);
             let (n, m, ff) = (h.ne[1], dw.ne[1], gw.ne[1]);
             let out = dst.data as *mut f32;
-            let act = out.add(((m + 1) * n) as usize);
+            let act = out.add((m * n) as usize);
             (
                 Act {
                     gate: gw.data as *const u8,
@@ -198,7 +201,7 @@ mod cuda {
                     gi: gi.data as *const f32,
                     x: h.data as *const f32,
                     act,
-                    logit: out.add((m * n) as usize),
+                    logit: out.add(((m + ff) * n) as usize),
                     k: h.ne[0] as i32,
                     ff: ff as i32,
                     n: n as i32,
