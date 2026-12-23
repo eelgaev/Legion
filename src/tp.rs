@@ -7,13 +7,16 @@
 //!
 //! The parts of a description follow what others found to be enough: factors of dimensions
 //! rather than dimensions (Shardy, <https://openxla.org/shardy/propagation>), relations carried
-//! from operation to operation (GSPMD, <https://arxiv.org/abs/2105.04663>).
+//! from operation to operation (GSPMD, <https://arxiv.org/abs/2105.04663>), and searched by cost without hints from the model's
+//! author (Alpa, <https://arxiv.org/abs/2201.12023>).
 
 pub(crate) mod program;
 pub(crate) mod proof;
+pub(crate) mod search;
 
 pub use program::{
-    Axis, Boundary, Check, Describe, Effect, Id, NONE, Node, Param, Part, Program, Relation, Site,
-    Variant,
+    Axis, Boundary, Check, Describe, Dim, Effect, Id, NONE, Node, Param, Part, Program, Relation,
+    Site, Variant,
 };
 pub use proof::{Dims, Join, Linear, Maps, Place, Ports, Run, Use, cover, derive};
+pub use search::{Candidate, Cost, Limit, candidates, choose, partitions};
