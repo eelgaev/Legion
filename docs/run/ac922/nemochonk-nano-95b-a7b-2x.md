@@ -44,9 +44,12 @@ One round each (2026-12-23), tok/s:
 
 | | `--gpus 2` | `--tp 2` |
 |---|--:|--:|
-| 1 user | 62.0 | 69.9 |
-| 4 users | 174.0 | 200.9 |
-| 16 users | 200.3 | 250.7 |
+| 1 user | 62.0 | 72.0 |
+| 4 users | 174.0 | 200.1 |
+| 16 users | 200.3 | 240.8 |
+| 1 user, MTP | 77.6 | 84.5 |
+| 4 users, MTP | 165.7 | 191.3 |
+| 16 users, MTP | 185.2 | 223.4 |
 | 1 user behind an 11K prompt | 62.0 | 69.9 |
 | 4 users behind ~10K prompts | 149.3 | 177.1 |
 | prefill, 1.6K prompt | 630 | 1,023 |
@@ -57,6 +60,9 @@ One round each (2026-12-23), tok/s:
 Use `--tp 2` for chats and many users with prompts up to about 8K tokens. For long prompts keep `--gpus 2`: a 242K
 prompt reads in 137 s there and in 202 s with `--tp 2`. On a V100 most of a routed expert's cost in a prompt step is
 launching its kernels, which doesn't shrink when each GPU computes half of its rows.
+
+The MTP rows add `--spec mtp --spec-draft mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`. DFlash 2 (below) works with
+`--tp 2` too, but it's slower than no drafting there: 58.2 / 95.0 / 119.1 tok/s at 1 / 4 / 16 users.
 
 ## DFlash 2
 

@@ -52,8 +52,8 @@ Two V100 SXM2 16 GB on one NVLink pair, one user, with MTP:
 
 | | Layer split | `--tp 2` |
 |---|--:|--:|
-| 1 user | 62 tok/s | 70 tok/s |
-| 16 users | 200 tok/s | 251 tok/s |
+| 1 user | 62 tok/s | 72 tok/s |
+| 16 users | 200 tok/s | 241 tok/s |
 | Prefill, 7.2K prompt | 1,310 tok/s | 1,288 tok/s |
 | Prefill, 242K prompt | 1,763 tok/s | 1,197 tok/s |
 
