@@ -623,7 +623,7 @@ impl Backend {
     }
 
     /// Free bytes on each GPU this backend computes on (a meta backend's, one by one).
-    fn free_per_gpu(&self) -> Vec<usize> {
+    pub(crate) fn free_per_gpu(&self) -> Vec<usize> {
         if !self.is_meta() {
             return vec![self.device.memory().0];
         }
