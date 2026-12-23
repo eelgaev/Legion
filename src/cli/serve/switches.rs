@@ -438,6 +438,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// than ggml's, so output can move. Off by default.
     #[arg(long, help_heading = HEADING)]
     shexp_side: bool,
+    /// With --hc-fp8: the mixer's kernel also computes the inject logits of the next combine, one
+    /// launch fewer per mixer (#1456). Summed in another order than ggml's matvec, so output can
+    /// move. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    hc_fp8_inject: bool,
     /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
     /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
     /// compute stream reads the layer's output projection, mixers, router and shared expert and
@@ -2086,6 +2091,7 @@ impl SwitchArgs {
                 self.no_router_side.then_some(false)
             },
             shexp_side: self.shexp_side.then_some(true),
+            hc_fp8_inject: self.hc_fp8_inject.then_some(true),
             read_ahead: if self.read_ahead {
                 Some(true)
             } else {

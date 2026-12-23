@@ -139,6 +139,21 @@ pub fn mix<'a>(
     (ctx.view_2d(node, [e, n], e as usize * 4, 0), logits)
 }
 
+/// Whether `--hc-fp8`'s op computes the inject logits too ([`set_inject`]).
+static INJECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the mixer op of graphs built from now on also computes the inject logits the next
+/// combine reads (off by default; `legion serve --hc-fp8-inject`, #1456): one launch fewer a
+/// mixer, summed in another order than ggml's matvec, so output can move.
+pub fn set_inject(on: bool) {
+    INJECT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_inject`].
+pub(crate) fn inject_on() -> bool {
+    INJECT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether [`mix`] takes the inject matrix `inj` (F32 `[hc · e, hc]`, as an NVFP4 checkpoint
 /// loads it) beside mixers it takes.
 pub fn inject_fits(inj: Tensor<'_>, xn: Tensor<'_>, hc: i64) -> bool {

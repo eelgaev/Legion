@@ -1168,7 +1168,7 @@ impl Model {
             {
                 return self.hc_mix_mv1(ctx, xn, wd, prefix, inject, fused);
             }
-            // `--hc-fp8`: the inject matvec in the mixer's op (#1456).
+            // `--hc-fp8-inject`: the inject matvec in the mixer's op (#1456).
             if inject && let Some((mixed, inj)) = self.hc_fp8_inject(ctx, xn, prefix, w("inject")?)
             {
                 return Ok((mixed, Some(inj)));
@@ -1391,8 +1391,8 @@ impl Model {
         self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
     }
 
-    /// `--hc-fp8`: the mixer `prefix` after its norm from its FP8 copies ([`Self::hc_mix_tail`])
-    /// with the inject matvec `inj @ xn` in the same op: `(mixed, inject)`, where the op takes
+    /// `--hc-fp8-inject`: the mixer `prefix` after its norm from its FP8 copies
+    /// ([`Self::hc_mix_tail`]) with the inject matvec `inj @ xn` in the same op: `(mixed, inject)`, where the op takes
     /// them (#1456).
     fn hc_fp8_inject<'a>(
         &'a self,
@@ -1401,6 +1401,9 @@ impl Model {
         prefix: &str,
         inj: Tensor<'a>,
     ) -> Option<(Tensor<'a>, Tensor<'a>)> {
+        if !hc_fp8::inject_on() {
+            return None;
+        }
         let hc = self.qwen4().hc.n;
         let down = self.mixer_twin(&format!("{prefix}_down.weight"))?;
         let up = self.mixer_twin(&format!("{prefix}_up.weight"))?;
@@ -1783,7 +1786,7 @@ impl Model {
             }
             let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
             let xn = ctx.reshape_2d(xn, e * hc_n, n);
-            // `--hc-fp8`: the inject matvec in the mixer's op (#1456).
+            // `--hc-fp8-inject`: the inject matvec in the mixer's op (#1456).
             if let Some((mixed, inject)) = self.hc_fp8_inject(ctx, xn, prefix, inj) {
                 return Ok((res, mixed, inject));
             }
