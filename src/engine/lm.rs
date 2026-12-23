@@ -14040,7 +14040,14 @@ impl<'t> Active<'t> {
                 } else {
                     &[]
                 };
-                chat_format.reasoning_parser(inside, tools, call_undeclared)
+                let parser = chat_format.reasoning_parser(inside, tools, call_undeclared);
+                // Trimmed content after reasoning the prompt left open: the engine's off, whose
+                // close starts with a newline.
+                if inside && job.start.trim_content {
+                    parser.with_first_newline_dropped()
+                } else {
+                    parser
+                }
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
