@@ -2808,6 +2808,13 @@ pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
 /// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
 const GATELESS_LENT_STEP: usize = 4096;
 
+/// The most tokens a step of a long prompt's lend takes on a rank of `--tp 2` over an expert
+/// cache (#1443): a rank has one stage, so no pipeline micro-chunk bounds its steps, and a 32K
+/// prompt's one step (9 GiB) spilled into host memory on 16 GB V100s. The step the lend is
+/// sized for (Qwen4-35B-A3B, 32K prompt: 4,888 / 5,146 / 5,192 tok/s in steps of 4K / 8K / 16K,
+/// 4,871 in one).
+const PAIR_LENT_STEP: usize = 16384;
+
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
 /// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
 /// step's tokens do not fit what one block may opt into (#1430).
@@ -5813,6 +5820,8 @@ impl LmEngine {
                 .routed_gate()
         {
             cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
+        } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
+            cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
@@ -7830,12 +7839,20 @@ impl LmEngine {
                 let whole = tier_whole
                     && layout.stages.len() == 1
                     && std::env::var_os("LEGION_DEBUG_WHOLE_KEEP").is_none_or(|v| v != "0");
+                // A pair's rank (`--tp 2`, #1443): its capped long step, which also lets the KV
+                // pool's tail go to the cache below. (NemoChonk's lends stay unmeasured.)
+                let pair = cfg.tp_pair.is_some() && exec.hp().arch.routed_gate();
                 let long = if cfg.residency.staging
                     && cfg.residency.lend_keep.is_empty()
                     && cfg.long_prompts.min_tokens > 0
-                    && (layout.stages.len() > 1 || tier || whole)
+                    && (layout.stages.len() > 1 || tier || whole || pair)
                 {
-                    let tokens = if tier || whole {
+                    let tokens = if pair {
+                        (cfg.long_prompts.lent_step_cap)
+                            .min(cfg.long_prompts.alone_tokens)
+                            .min(cfg.ctx_size / 2)
+                            .max(1)
+                    } else if tier || whole {
                         ssd_tier::HOST_TIER_PASS.min(cfg.ctx_size / 2)
                     } else {
                         cfg.long_prompts.micro
