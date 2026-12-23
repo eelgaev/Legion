@@ -399,8 +399,6 @@
 
       <h2>How to run it</h2>
 
-      <p>DFlash 2 for this model isn't in Legion's main branch yet: <a href="https://github.com/eelgaev/Legion/pull/601">#601</a> is in review, so build that branch to try it. The MTP commands work on main today.</p>
-
       <p>The full commands are under the first chart, for the first Spark; the second runs the same with <code>--tp-rank 1</code>. Each Spark needs the model and the drafter (1.2 GB). We turned prefix caching off for the test, so leave out <code>--prefix-cache-states 0</code> for normal use. Images with the drafter and sampling above temperature 0 aren't tested yet.</p>
 
       <p>Our vLLM setup differs from the recipe in two ways: prefix caching is off, and its RDMA sums are pinned to one of the port's two network devices, because only that one has an address here. The recipe reproduces well. Its authors report 97 / 185 / 393 tok/s on prose and 159 / 326 / 588 on code at 1 / 4 / 16 users, and we got 93 / 175 / 387 and 159 / 300 / 584.</p>
