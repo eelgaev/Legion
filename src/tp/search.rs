@@ -248,15 +248,18 @@ fn edges(g: &Program, c: &Choice) -> BTreeSet<u64> {
             p.axes.iter().any(|&x| held.is_cut(x))
         };
         let own: Vec<Id> = c.axes.iter().copied().filter(cuts).collect();
-        if own.is_empty() {
-            continue;
-        }
-        ok.retain(|&x| {
+        let blocks = |x: u64| {
             let maps = cut(x, &own);
             let runs = Held::part(&g.axes, &maps).dim(&[p.axes.clone()], 0);
             let whole = |x: u64| (p.base + x).is_multiple_of(block);
             runs.iter().all(|r| whole(r.at) && whole(r.at + r.len))
-        });
+        };
+        match own.is_empty() {
+            // The same wherever the choice is cut.
+            true if blocks(0) => {}
+            true => ok.clear(),
+            false => ok.retain(|&x| blocks(x)),
+        }
     }
     ok
 }
