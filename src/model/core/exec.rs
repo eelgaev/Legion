@@ -1925,6 +1925,27 @@ impl Executor {
         self.stages.iter().map(|s| s.kv.block_tensors()).collect()
     }
 
+    /// Copies KV block `from` over block `to` for each pair, in every stage's pool and the MTP
+    /// head's own, once nothing queued runs any more. No block may be in two pairs. False
+    /// (nothing copied) where another process or rank holds part of the pools, or with a host tier.
+    pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
+        let tiered = self.kv_tiers.iter().any(Option::is_some);
+        if self.remote.is_some() || self.tp.is_some() || tiered {
+            return Ok(false);
+        }
+        self.quiesce()?;
+        for s in &mut self.stages {
+            s.kv.copy_blocks(&mut s.backend, pairs)?;
+        }
+        if let (Some(m), Some(last)) = (&self.mtp_kv, self.stages.last_mut()) {
+            m.copy_blocks(&mut last.backend, pairs)?;
+        }
+        for s in &mut self.stages {
+            s.backend.synchronize();
+        }
+        Ok(true)
+    }
+
     /// Waits until no queued step, commit or deferred pass of any stage still runs: before
     /// memory an earlier step may have read is unmapped (`--kv-vmm`'s lend, #814).
     pub fn quiesce(&mut self) -> Result<(), ModelError> {

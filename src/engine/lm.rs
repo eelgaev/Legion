@@ -91,7 +91,8 @@ use super::{
 };
 use crate::chat_template::ChatTemplate;
 use crate::gguf::GgufFile;
-use crate::kv::{BlockId, BlockPool, BlockTable, radix::RadixCache};
+use crate::kv::radix::{PrefixMatch, RadixCache};
+use crate::kv::{BlockId, BlockPool, BlockTable};
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
     PromptNext, SeqInput, SpecPool, StatePool,
@@ -1248,6 +1249,10 @@ pub(crate) fn saved_states_make_room(
         && without().is_some_and(|f| f >= need)
 }
 
+/// A prompt of at least this many tokens that reuses nothing, and an eviction of as many cached
+/// tokens, is logged with its reason: a few seconds of reading.
+const LONG_MISS: usize = 4096;
+
 /// Recurrent-state slots for sequences being prefilled, above the decode slots: at most this
 /// many prompts prefill at once ([`LmConfig::prefill_slots`]'s default).
 pub const PREFILL_SLOTS: usize = 4;
@@ -1966,6 +1971,9 @@ pub struct LmConfig {
     /// (`--conv-disk-hydrate-fan`, [`Executor::conv_hydrate_blocks`]); off: one thread walks
     /// the stages in turn. The same bytes land either way.
     pub conv_hydrate_fan: bool,
+    /// For tests: `--kv-vmm-keep`'s bookkeeping with this many kept tokens over pools that keep
+    /// their memory, so it runs without a GPU ([`kv_vmm::KvLend::dry`]).
+    pub kv_lend_dry: Option<usize>,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -2577,6 +2585,7 @@ impl LmConfig {
             conv_hydrate_budget: 256,
             conv_hydrate_tasks: 4,
             conv_hydrate_fan: false,
+            kv_lend_dry: None,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -8828,6 +8837,12 @@ impl LmEngine {
             );
             cfg.prompt_first_cell = first_cell;
         }
+        if let Some(tokens) = cfg.kv_lend_dry
+            && kv_lend.is_none()
+        {
+            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
+            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
+        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -10119,9 +10134,9 @@ impl Worker {
                 prefilling.sort_by_key(|s| s.ticket.order());
             }
             if decoding.is_empty() && prefilling.is_empty() && !pipe.is_active() {
-                // Nothing admissible: the KV pool is short (which an idle engine never is)
-                // or a cold-tier hydration waits on its producer. Spin-free sleep in both cases:
-                // the second wakes on a short timeout, the first on the next request.
+                // Nothing admissible: the KV pool is short (for an idle engine, only while a
+                // cold-tier dump still holds blocks) or a cold-tier hydration waits on its
+                // producer. Neither ends with a new request, so the sleep is short in both cases.
                 // The rows wait here too (a cold-tier window, or a short pool): refresh
                 // the queue gauges, which the step path's block further down never reaches
                 // while this branch loops. Outside the non-empty test: when the last row
@@ -10148,23 +10163,14 @@ impl Worker {
                 }
                 if !waiting.is_empty() {
                     self.outbox.flush();
-                    if waiting.any(|w| w.awaits_hydrate()) {
-                        // A hydration in flight advances between steps (the producer has
-                        // or has not delivered a window), not when a new request arrives.
-                        // Retry admission shortly instead of sleeping on `rx` forever - the
-                        // boot warmup's first revive has no next request to wake this up.
-                        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
-                            Ok(job) if self.gather.is_some() => held.push(job),
-                            Ok(job) => queue(&mut waiting, job),
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        }
-                    } else {
-                        match rx.recv() {
-                            Ok(job) if self.gather.is_some() => held.push(job),
-                            Ok(job) => queue(&mut waiting, job),
-                            Err(_) => open = false,
-                        }
+                    // Retry admission shortly instead of sleeping on `rx` until the next request:
+                    // the boot warmup's first revive has none to wake this up, and a chat that
+                    // waited for blocks here got no answer until someone else asked (#1451).
+                    match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                        Ok(job) if self.gather.is_some() => held.push(job),
+                        Ok(job) => queue(&mut waiting, job),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
                 continue;
@@ -10559,6 +10565,9 @@ impl Worker {
         let mut tail_from = None;
         let mut table = BlockTable::new();
         let stateless = self.stateless();
+        // The cached entries this prompt resumes, locked until its blocks are reserved: making
+        // room for them never drops them (#1451).
+        let mut own = None;
         if let Some(radix) = &mut self.radix {
             let m = radix.match_prefix(prompt);
             matched = m.num_tokens as usize;
@@ -10587,6 +10596,9 @@ impl Worker {
                 };
             }
             radix.unlock(&m);
+            if resumed >= KV_BLOCK {
+                own = Some(radix.match_prefix(&prompt[..resumed / KV_BLOCK * KV_BLOCK]));
+            }
         }
         // A warm sequence's cache: its blocks, ring (as it is, or put back from its save) and
         // slot.
@@ -10658,42 +10670,56 @@ impl Worker {
         };
         let have = resumed / KV_BLOCK;
         let ext = p_end.saturating_sub(have.max(p_start));
-        let mut fresh = take.saturating_sub(have + ext);
+        // The table holds a resumed prefix's partly filled last block too: counted as still to
+        // take, a turn that fills the pool waited for a block that did not exist (#1451).
+        let held = table.blocks().len();
+        let mut fresh = take.saturating_sub(held + ext);
         // `on-demand` leaves the decoding sequences room to grow (0 under `reserve`).
         let mut want = fresh + self.kv_keep + ext;
         let available = |w: &Self| (w.pool.free_blocks() as usize).saturating_sub(w.reserved);
         if want > available(self) {
-            let short = want - available(self);
+            // Too few blocks even without every cached chat: the running requests hold the
+            // rest. Evict nothing until some of them end (#1451).
+            if want > available(self) + self.evictable() {
+                if hydrate.is_some() {
+                    self.hydrate_abort(hydrate, false);
+                    fresh = take.saturating_sub(held);
+                    want = fresh + self.kv_keep;
+                }
+                if want > available(self) + self.evictable() && self.reserved > 0 {
+                    self.unlock_prefix(own);
+                    self.put_back(warm, table, resumed);
+                    return Placement::Wait;
+                }
+            }
+            let short = want.saturating_sub(available(self));
+            let before = self.cached_blocks();
             if let Some(radix) = &mut self.radix {
                 radix.evict(&mut self.pool, short as u32);
             }
             while want > available(self) && self.evict_warm() {}
             if want > available(self) {
-                for b in self.saved.drop_tails() {
+                for b in self.saved.drop_tails(tail_from) {
                     self.pool.decref(b);
                 }
             }
+            self.log_evicted(before, "a new request's reservation");
             if want > available(self) {
                 if hydrate.is_some() {
                     // Nothing fits even with the disk part given back: retire this hydrate
                     // (its producer parked at most the window cap) and place on memory alone.
                     self.hydrate_abort(hydrate, false);
-                    fresh = take.saturating_sub(resumed / KV_BLOCK);
+                    fresh = take.saturating_sub(held);
                     want = fresh + self.kv_keep;
                 }
                 if want > available(self) {
-                    match warm {
-                        Some((mut w, _)) => {
-                            w.table = table;
-                            w.tokens.truncate(resumed);
-                            self.warm.push(w);
-                        }
-                        None => table.release(&mut self.pool),
-                    }
+                    self.unlock_prefix(own);
+                    self.put_back(warm, table, resumed);
                     return Placement::Wait;
                 }
             }
         }
+        self.unlock_prefix(own);
         // Fill the run: upload what the producer verified, in chain order, up to this
         // step's budget, and park the pool references for the next attempt - nothing waits
         // on the engine except the uploads themselves. A dead plan (a trim race, an
@@ -10787,14 +10813,7 @@ impl Worker {
                 if let Some((_, v)) = self.parked.get_mut(&key) {
                     v.extend(ids.into_iter().map(|b| b.0));
                 }
-                match warm {
-                    Some((mut w, _)) => {
-                        w.table = table;
-                        w.tokens.truncate(resumed);
-                        self.warm.push(w);
-                    }
-                    None => table.release(&mut self.pool),
-                }
+                self.put_back(warm, table, resumed);
                 return Placement::Wait;
             } else if have < p_start {
                 // Memory resumed *less* than the plan assumed (a warm sequence went away):
@@ -10808,7 +10827,7 @@ impl Worker {
                 *hydrate = None;
                 // Nothing of the run stands in the table now, so the prompt's whole tail is
                 // still to compute: the room booked against `ext` goes back to the reservation.
-                fresh = take.saturating_sub(have);
+                fresh = take.saturating_sub(held);
                 st.states_stale.fetch_add(1, Ordering::Relaxed);
             } else {
                 if d.state.is_some() {
@@ -10903,6 +10922,9 @@ impl Worker {
             table.truncate(&mut self.pool, cap as u32);
             resumed = cap;
         }
+        if resumed == 0 {
+            self.log_nothing_reused(prompt, matched);
+        }
         Placement::Placed(Placed {
             table,
             fresh,
@@ -10911,6 +10933,83 @@ impl Worker {
             ring,
             kv_slot,
         })
+    }
+
+    /// Undoes a [`Self::place`] that has to wait: the warm sequence it took over is warm again
+    /// (as far as its first `resumed` tokens), or the table gives its blocks back.
+    fn put_back(
+        &mut self,
+        warm: Option<(Warm, Option<(usize, usize)>)>,
+        table: BlockTable,
+        resumed: usize,
+    ) {
+        match warm {
+            Some((mut w, _)) => {
+                w.table = table;
+                w.tokens.truncate(resumed);
+                self.warm.push(w);
+            }
+            None => table.release(&mut self.pool),
+        }
+    }
+
+    fn unlock_prefix(&mut self, own: Option<PrefixMatch>) {
+        if let (Some(radix), Some(m)) = (&mut self.radix, own) {
+            radix.unlock(&m);
+        }
+    }
+
+    /// The blocks only cached chats hold: what evicting all of them frees.
+    fn evictable(&self) -> usize {
+        let sole = |b: &BlockId| self.pool.ref_count(*b) == 1;
+        let radix = (self.radix.as_ref()).map_or(0, |r| r.evictable_blocks(&self.pool) as usize);
+        let warm = (self.warm.iter())
+            .flat_map(|w| w.table.blocks())
+            .filter(|b| sole(b));
+        radix + warm.count() + self.saved.tails().filter(sole).count()
+    }
+
+    fn cached_blocks(&self) -> usize {
+        self.radix
+            .as_ref()
+            .map_or(0, |r| r.cached_blocks() as usize)
+    }
+
+    /// Logs an eviction of at least [`LONG_MISS`] cached tokens (`before`: the prefix cache's
+    /// blocks before it).
+    fn log_evicted(&self, before: usize, room_for: &str) {
+        let tokens = before.saturating_sub(self.cached_blocks()) * KV_BLOCK;
+        if tokens >= LONG_MISS {
+            tracing::info!(
+                tokens,
+                room_for,
+                "prefix cache: cached chats evicted, least recently used first"
+            );
+        }
+    }
+
+    /// Logs why a long prompt is read from its first token (#1451). `matched`: its tokens
+    /// whose K/V is cached.
+    fn log_nothing_reused(&self, prompt: &[u32], matched: usize) {
+        if prompt.len() < LONG_MISS || self.radix.is_none() || self.warming.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let state = self.saved.longest(prompt);
+        let why = if state > 0 {
+            "a state of this chat is saved, but its K/V was evicted"
+        } else if matched > 0 {
+            "its start is cached, but no recurrent state is saved there"
+        } else {
+            "no cached prompt starts like it, or it was evicted"
+        };
+        tracing::info!(
+            prompt_tokens = prompt.len(),
+            cached_kv_tokens = matched,
+            saved_state_tokens = state,
+            why,
+            "prefix cache: a long prompt reuses nothing"
+        );
     }
 
     /// Ends every running sequence with error `e`: after a failed step (or `on-demand`'s
@@ -11468,7 +11567,11 @@ impl Worker {
             self.pool.incref(b);
             b
         });
-        match self.saved.store(tokens, SaveKind::Anchor, tail) {
+        let prompt_end = seq.prompt.len() / KV_BLOCK * KV_BLOCK;
+        match self
+            .saved
+            .store(tokens, SaveKind::Reply { prompt_end }, tail)
+        {
             Some(s) => {
                 if let Some(b) = s.dropped {
                     self.pool.decref(b);
@@ -11547,22 +11650,18 @@ impl Worker {
             });
         if !resume && evicts {
             // Everything they hold is a kept block while the tail is lent, but blocks the
-            // last shrink kept in host memory (#1196).
-            let host_held = self.kv_lend.as_ref().is_some_and(|l| l.host_held > 0);
+            // last shrink kept in host memory (#1196) or, with the bounded tier, past a
+            // partial grow's limit (#1232): evicting a chat that holds only those makes no
+            // room here, so it stays (#1451).
+            let before = self.cached_blocks();
             if let Some(radix) = &mut self.radix {
                 let n = need - self.pool.allocatable() as usize;
-                radix.evict(&mut self.pool, n as u32);
-                // Evicting an entry on the host-held tail (or, with the bounded tier, past a
-                // partial grow's limit, #1232) frees no kept block: go on, least recently used
-                // first, until enough kept blocks are free.
-                while (host_held || self.kv_tier)
-                    && need > self.pool.allocatable() as usize
-                    && radix.evict(&mut self.pool, 1) > 0
-                {}
+                radix.evict_allocatable(&mut self.pool, n as u32);
             }
+            self.log_evicted(before, "a sequence that needs blocks that keep their VRAM");
             while short(self) && self.evict_warm() {}
             if short(self) {
-                for b in self.saved.drop_tails() {
+                for b in self.saved.drop_tails(None) {
                     self.pool.decref(b);
                 }
             }
@@ -11701,7 +11800,7 @@ impl Worker {
             self.free_ring_and_slot(w.ring, w.kv_slot);
         }
         if self.pool.slow_in_use() > 0 {
-            for b in self.saved.drop_tails() {
+            for b in self.saved.drop_tails(None) {
                 self.pool.decref(b);
             }
         }
@@ -11735,6 +11834,60 @@ impl Worker {
             self.free_ring_and_slot(ring, slot);
         }
         evicted
+    }
+
+    /// Before the KV pools' tail goes back with cached chats on it (#1196): moves the rest of
+    /// those chats there too, off the kept blocks, as far as the tail's free blocks and the
+    /// host `budget` go. A long chat fills the kept blocks before it reaches the tail; left
+    /// there, the next short request evicted all of it for a few blocks, and the chat's next turn
+    /// read everything again (#1451). Resuming it maps the tail either way. Not under the
+    /// bounded host tier, which maps the tail rather than evict.
+    fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
+        let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {
+            return;
+        };
+        if self.kv_tier {
+            return;
+        }
+        let t = Instant::now();
+        let from = radix.movable_past(&self.pool, keep);
+        let to = self.pool.slow_free();
+        let used = self.pool.slow_used();
+        let n = kv_vmm::movable(from.len().min(to.len()), budget, |n| {
+            let mut held = [&used[..], &to[..n]].concat();
+            held.sort_unstable();
+            lend.host_plan(&held).bytes
+        });
+        if n == 0 {
+            return;
+        }
+        let pairs: Vec<(u32, u32)> = (from.iter().zip(&to))
+            .take(n)
+            .map(|(a, &b)| (a.0, b))
+            .collect();
+        match self.exec.copy_kv_blocks(&pairs) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not move a cached chat to the KV pools' tail");
+                return;
+            }
+        }
+        let map = (pairs.iter())
+            .map(|&(a, b)| (BlockId(a), BlockId(b)))
+            .collect();
+        radix.rename(&map);
+        for (a, b) in map {
+            let taken = self.pool.take_slow(b);
+            debug_assert!(taken, "a free block of the tail");
+            self.pool.decref(a);
+        }
+        tracing::info!(
+            ms = t.elapsed().as_secs_f64() * 1e3,
+            tokens = n * KV_BLOCK,
+            "KV pools: the rest of the cached long chats moved to the tail, off the blocks that \
+             keep their VRAM"
+        );
     }
 
     /// `--kv-vmm-keep` (#814): gives the KV pools' tail back to the expert cache once no
@@ -11778,6 +11931,7 @@ impl Worker {
         let mut host = None;
         if self.pool.slow_in_use() > 0 {
             if budget > 0 {
+                self.kv_move_to_tail(keep, budget);
                 host = kv_vmm::fit_host(
                     budget,
                     self,

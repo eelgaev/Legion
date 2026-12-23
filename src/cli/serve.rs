@@ -2666,6 +2666,7 @@ pub async fn run(
                 conv_hydrate_budget: e.conv_disk_hydrate_budget,
                 conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
                 conv_hydrate_fan: e.conv_disk_hydrate_fan,
+                kv_lend_dry: None,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,
