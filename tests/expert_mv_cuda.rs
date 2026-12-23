@@ -3,14 +3,18 @@
 //! GB10 / Grace unified memory), on Qwen3.8-Flash-Next's expert shapes: gate/up Q4_K 2560 -> 640,
 //! down Q5_1 640 -> 2560, 512 experts, 10 per token; 1 token (decode) and 4 tokens (MTP verify).
 //!
-//! `cargo test --release --features cuda --test expert_mv_cuda -- --ignored --nocapture --test-threads 1`
+//! `scripts/gpu-tests expert_mv_cuda`
 //! Host-memory runs need a GPU that can read pageable host memory (ATS or unified memory).
 
 #![cfg(feature = "cuda")]
 
+#[path = "common/experts.rs"]
+mod experts;
+
+use experts::experts;
 use legion::ggml::{
     Backend, BufferType, ComputeAllocator, Context, DeviceKind, backend_by_name, device_by_kind,
-    quantize, types,
+    types,
 };
 use legion::model::core::expert_mv;
 
@@ -26,33 +30,6 @@ impl Rng {
     fn f32(&mut self) -> f32 {
         ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     }
-}
-
-/// `n_expert` experts of `rows` x `k` random weights, quantized to `ty` (random blocks for the
-/// formats whose ggml quantizers want an importance matrix).
-fn experts(ty: u32, k: usize, rows: usize, n_expert: usize, seed: u64) -> Vec<u8> {
-    let mut rng = Rng(seed | 1);
-    let block = match ty {
-        types::IQ2_XXS => Some(66),
-        types::IQ2_S => Some(82),
-        types::IQ1_S => Some(50),
-        types::IQ2_XS => Some(74),
-        _ => None,
-    };
-    if let Some(bytes) = block {
-        // Any codes are valid; every F16 scale (at the block's start) set to 0.01.
-        let mut out = vec![0u8; k / 256 * rows * n_expert * bytes];
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = if i % bytes < 2 {
-                [0x1f, 0x21][i % bytes]
-            } else {
-                rng.next() as u8
-            };
-        }
-        return out;
-    }
-    let w: Vec<f32> = (0..k * rows * n_expert).map(|_| rng.f32() * 0.05).collect();
-    quantize(ty, &w, k)
 }
 
 /// Distinct random ids per token; later tokens share half their ids with token 0 (as MTP verify
@@ -359,10 +336,11 @@ fn placements() -> [(&'static str, BufferType); 3] {
 }
 
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn matches_ggml_mul_mat_id() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
-    let n_expert = 64;
+    // Every run writes the whole stack: no more experts than leave a token's 10 a choice.
+    let n_expert = 24;
     for c in CASES {
         let wq = experts(c.ty, c.k, c.rows, n_expert, 3);
         for &(n_used, n_tok) in &[(10, 1), (10, 4), (3, 2), (8, 8), (10, 48)] {
@@ -418,7 +396,7 @@ fn matches_ggml_mul_mat_id() {
 }
 
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; timing; note: the GPU must read host memory"]
 fn timings_against_ggml() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let n_expert = 256;
@@ -534,7 +512,7 @@ fn tiered_ids(
 /// gate/up shapes `glu_tiered` against ggml's mul_mat_id + silu + mul. Checks the results agree
 /// and prints the time per op.
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; timing; note: the GPU must read host memory"]
 fn tiered_timings() {
     use legion::residency::cuda::{caps, host_arena, tiered};
     let mut gpu = backend_by_name("CUDA0").unwrap();
@@ -685,7 +663,7 @@ fn tiered_timings() {
 /// `glu_tiered` (`silu(gate x) * (up x)` in one op) against ggml's two `mul_mat_id`s, silu and
 /// mul, with gate and up distinct stacks in VRAM and in pinned host memory.
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn glu_matches_ggml() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let n_expert = 64;
@@ -745,7 +723,7 @@ fn glu_matches_ggml() {
 /// fault, Xid 31, on the GPU), and every other pair's output is unchanged. Run it under
 /// `compute-sanitizer --tool memcheck` as well.
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn ids_out_of_range_are_skipped() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let n_expert = 16;
@@ -805,7 +783,7 @@ fn ids_out_of_range_are_skipped() {
 /// `silu(mul_mat_id(gate)) * mul_mat_id(up)` bit for bit (a warp per row, ggml's lanes and
 /// sums). That is per op only: end to end, greedy text can still differ (#472).
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn glu_on_device_is_ggml_bit_for_bit() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let (k, rows, n_expert, n_used) = (2560usize, 640usize, 64usize, 10usize);
@@ -856,7 +834,7 @@ fn glu_on_device_is_ggml_bit_for_bit() {
 /// equal the default's bit for bit: VRAM-only and mixed steps, 1-8 tokens (in place for 1-2,
 /// the tiles after), plain and SwiGLU, every expert type the op takes.
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn prefetch_is_bitwise_tiles() {
     use legion::residency::cuda::{caps, host_arena, tiered};
     expert_mv::set_enabled(true);
@@ -935,7 +913,7 @@ fn prefetch_is_bitwise_tiles() {
 /// that holds its expert, bit for bit, and 0 on the other; and the clamp bites. VRAM and
 /// pinned host memory (pageable reads take too long for the test's time limit).
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn ds41_shares_clamped_match_the_whole_stack() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let (k, n_ff, n_expert, n_used, n_tok) = (5120usize, 2304usize, 8usize, 3usize, 4usize);

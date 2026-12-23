@@ -225,7 +225,7 @@ fn compare(
 /// rounding change (see tests/qwen35.rs), so the check is statistical. Measured: KL mean
 /// 3e-5..6e-4, one top-1 flip in 42 rows.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn paged_matches_gather_cpu() {
     let gguf = GgufFile::open(env("LEGION_TEST_QWEN35")).unwrap();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -254,7 +254,7 @@ fn paged_matches_gather_cpu() {
 /// gather path as that is from the CPU.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_paged_matches_gather() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let gguf = GgufFile::open(env("LEGION_TEST_QWEN35_CUDA")).unwrap();
@@ -316,7 +316,7 @@ fn cuda_paged_matches_gather() {
 ///  cargo test --release --features cuda --test qwen35_paged cuda_long_prompt_kl -- --ignored --nocapture`
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_long_prompt_kl() {
     use legion::ggml::{DeviceKind, device_by_kind};
     const SCORED: usize = 64;
@@ -408,7 +408,7 @@ fn cuda_long_prompt_kl() {
 /// every step too); prefill chunks alone. Prints a table; asserts nothing.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_step_times() {
     use legion::ggml::{DeviceKind, device_by_kind};
     use std::time::Instant;

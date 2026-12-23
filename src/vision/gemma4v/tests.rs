@@ -387,7 +387,7 @@ fn the_largest_image_is_the_pixel_budget_in_tokens() {
 /// (`LEGION_TEST_GEMMA_MMPROJ=<mmproj-F16.gguf>`): the same keys and every tensor the graph reads
 /// with the same values (F16 matrices from BF16 round the same way), the projector's shape.
 #[test]
-#[ignore = "needs a Gemma 4 checkpoint and its mmproj"]
+#[ignore = "needs a model (a Gemma 4 checkpoint and its mmproj)"]
 fn checkpoint_tower_matches_the_mmproj() {
     let (Some(hf), Some(mmproj)) = (
         std::env::var_os("LEGION_TEST_VISION_HF"),

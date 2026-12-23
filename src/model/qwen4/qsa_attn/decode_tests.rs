@@ -231,7 +231,7 @@ impl Drop for HgReset {
 /// fast one with the launcher's head groups, then 1, 2 and 4 head groups forced for the smaller
 /// steps; every variant's hash is the reference's.
 #[test]
-#[ignore = "needs a GPU; a timing, not a check"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_decode_speed() {
     let mut backend = gpu();
     let steps = [(1, 1), (3, 1), (1, 4), (3, 4), (1, 16), (3, 16)];
@@ -312,7 +312,7 @@ fn cuda_decode_matches_reference() {
 /// A short run for a profiler (`nsys`, `ncu`): steps of 1 x 1, 1 x 3 and 16 x 3 tokens at 131K,
 /// F16, the reference kernel then the fast one, 12 calls per graph, 5 graphs each.
 #[test]
-#[ignore = "needs a GPU; for a profiler"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_decode_profile() {
     let mut backend = gpu();
     for step in [(1, 1), (1, 3), (16, 3)] {

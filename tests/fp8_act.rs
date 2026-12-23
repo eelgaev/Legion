@@ -117,7 +117,7 @@ mod cuda {
     }
 
     #[test]
-    #[ignore = "needs a GPU and a ModelOpt FP8 checkpoint"]
+    #[ignore = "needs a GPU; needs a model (a ModelOpt FP8 checkpoint)"]
     fn fp8_activation_precision() {
         let dir = std::env::var("LEGION_TEST_FP8_HF").expect("LEGION_TEST_FP8_HF is not set");
         let gguf = GgufFile::open(&dir).unwrap();

@@ -86,7 +86,7 @@ fn compare(label: &str, backend: &mut Backend, model: &Model) -> (usize, usize, 
 }
 
 #[test]
-#[ignore = "needs a reduced-depth GLM-5.3-Flash NVFP4 copy and transformers references"]
+#[ignore = "needs a model (a reduced-depth GLM-5.3-Flash NVFP4 copy and transformers references)"]
 fn cpu_matches_transformers() {
     let gguf = GgufFile::open(env("LEGION_TEST_GLM5_HF")).unwrap();
     let mut cpu = Backend::cpu().unwrap();
@@ -102,7 +102,7 @@ fn cpu_matches_transformers() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU, a reduced-depth GLM-5.3-Flash NVFP4 copy and transformers references"]
+#[ignore = "needs a GPU; needs a model (a reduced-depth GLM-5.3-Flash NVFP4 copy and transformers references)"]
 fn cuda_matches_transformers() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let gguf = GgufFile::open(env("LEGION_TEST_GLM5_HF")).unwrap();
@@ -184,7 +184,7 @@ fn tier_matches_loaded(
 }
 
 #[test]
-#[ignore = "needs a reduced-depth GLM-5.3-Flash NVFP4 copy"]
+#[ignore = "needs a model (a reduced-depth GLM-5.3-Flash NVFP4 copy)"]
 fn cpu_ssd_tier_matches_loaded_experts() {
     let gguf = GgufFile::open(env("LEGION_TEST_GLM5_HF")).unwrap();
     let mut cpu = Backend::cpu().unwrap();
@@ -204,7 +204,7 @@ fn cpu_ssd_tier_matches_loaded_experts() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs an integrated GPU (the tier's memory is the host's) and a reduced-depth copy"]
+#[ignore = "needs a GPU; needs a model (a reduced-depth copy); note: an integrated GPU, the tier's memory is the host's"]
 fn cuda_ssd_tier_matches_loaded_experts() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let gguf = GgufFile::open(env("LEGION_TEST_GLM5_HF")).unwrap();

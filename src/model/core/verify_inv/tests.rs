@@ -191,7 +191,7 @@ fn cuda_rows_do_not_depend_on_their_place() {
         .init()
         .unwrap();
     if !crate::model::dense_mv::device_supported() {
-        eprintln!("dense_mv: not supported on this GPU, skipped");
+        eprintln!("skipped: dense_mv: not supported on this GPU");
         return;
     }
     for n in [17, 34, 51, 96] {

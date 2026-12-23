@@ -978,7 +978,7 @@ fn cuda_decode_is_bit_identical_to_ggml() {
 /// `cargo test --release --features cuda gdn::tests::cuda_bench -- --ignored --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a benchmark"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_bench() {
     const LAYERS: usize = 36;
     const REPS: usize = 50;

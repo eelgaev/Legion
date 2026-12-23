@@ -232,17 +232,17 @@ fn ggml_and_run(
 /// odd ones (a K of 33 or 63 blocks, rows that are not a multiple of 4, two or four weights).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 7.x)"]
 fn cuda_meta_group_is_ggml_bit_for_bit() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = device_by_kind(DeviceKind::Gpu) else {
-        println!("no GPU: skipped");
+        println!("skipped: no GPU");
         return;
     };
     let mut gpu = dev.init().unwrap();
     if !super::super::launch::compute_capability().is_some_and(|cc| (70..80).contains(&cc)) {
-        println!("not compute capability 7.x: skipped");
+        println!("skipped: not compute capability 7.x");
         return;
     }
     let cases: [(i64, &[i64]); 6] = [

@@ -14,7 +14,7 @@ use super::*;
 use crate::ggml::{self, ffi};
 
 #[test]
-#[ignore = "micro-benchmark; run with --release --ignored --nocapture"]
+#[ignore = "timing"]
 fn bench_host_kernels() {
     // A test input of this ignored micro-benchmark (docs/debug-env.md), not a setting, so an
     // environment variable rather than a flag (#737).

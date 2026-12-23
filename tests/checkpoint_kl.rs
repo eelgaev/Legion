@@ -13,7 +13,7 @@
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real checkpoints"]
+#[ignore = "needs a GPU; needs a model (the real checkpoints)"]
 fn checkpoints_against_reference() {
     use legion::ggml::{DeviceKind, device_by_kind};
     use legion::gguf::GgufFile;

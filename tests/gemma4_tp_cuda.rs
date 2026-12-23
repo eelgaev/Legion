@@ -13,7 +13,7 @@ use legion::model::core::{
 };
 
 #[test]
-#[ignore = "needs two GPUs and a Gemma 4 GGUF (LEGION_TEST_GEMMA4_TP)"]
+#[ignore = "needs two GPUs; needs a model (a Gemma 4 GGUF (LEGION_TEST_GEMMA4_TP))"]
 fn tp_decode_steps() {
     let path = std::env::var("LEGION_TEST_GEMMA4_TP").expect("LEGION_TEST_GEMMA4_TP");
     let gguf = GgufFile::open(&path).unwrap();
@@ -85,7 +85,7 @@ fn tp_decode_steps() {
 ///
 /// `LEGION_TEST_GEMMA4_TP_MTP=<assistant gguf>` too.
 #[test]
-#[ignore = "needs two GPUs, a Gemma 4 GGUF and its assistant (LEGION_TEST_GEMMA4_TP{,_MTP})"]
+#[ignore = "needs two GPUs; needs a model (a Gemma 4 GGUF and its assistant (LEGION_TEST_GEMMA4_TP{,_MTP}))"]
 fn tp_verify_cycle() {
     let path = std::env::var("LEGION_TEST_GEMMA4_TP").expect("LEGION_TEST_GEMMA4_TP");
     let apath = std::env::var("LEGION_TEST_GEMMA4_TP_MTP").expect("LEGION_TEST_GEMMA4_TP_MTP");
@@ -211,7 +211,7 @@ fn tp_verify_cycle() {
 ///
 /// `LEGION_TEST_GEMMA4_TP=<gguf> LEGION_TEST_TP_TEXT=<file> [LEGION_TEST_TP_TOKENS=2048]`
 #[test]
-#[ignore = "needs two GPUs, a Gemma 4 GGUF and a text (LEGION_TEST_GEMMA4_TP, LEGION_TEST_TP_TEXT)"]
+#[ignore = "needs two GPUs; needs a model (a Gemma 4 GGUF and a text (LEGION_TEST_GEMMA4_TP, LEGION_TEST_TP_TEXT))"]
 fn tp_against_layer_split() {
     use legion::model::core::KV_BLOCK;
     use legion::model::core::KvRing;

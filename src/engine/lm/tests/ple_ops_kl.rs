@@ -17,7 +17,7 @@
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn ple_ops_kl_against_chain() {
     use super::super::{DeviceChoice, LmConfig, layout::Layout, open_ngram_table};
     use super::hc_inject_kl::{HcInputs, hc_inputs};

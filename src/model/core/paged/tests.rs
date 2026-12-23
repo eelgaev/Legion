@@ -33,6 +33,8 @@ pub(super) fn hparams(head_dim: i64, n_head: i64, n_head_kv: i64) -> Hparams {
 }
 
 /// Deterministic values in [-1, 1).
+pub(super) use crate::test_threads::{f16_bytes, round_pool_f16};
+
 pub(super) fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n)
@@ -43,13 +45,6 @@ pub(super) fn noise(n: usize, seed: u64) -> Vec<f32> {
             (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
         })
         .collect()
-}
-
-pub(super) fn f16_bytes(v: &[f32]) -> Vec<u8> {
-    let mut h = vec![0u16; v.len()];
-    // SAFETY: equal lengths.
-    unsafe { ffi::ggml_fp32_to_fp16_row(v.as_ptr(), h.as_mut_ptr(), v.len() as i64) };
-    h.iter().flat_map(|x| x.to_ne_bytes()).collect()
 }
 
 /// The largest |a - b|, or NaN if any difference is NaN: `f32::max` skips a NaN, so a fold
@@ -99,54 +94,51 @@ pub(super) fn oracle(
     } = *sh;
     let g = n_head / n_head_kv;
     let kv_row = d * n_head_kv;
-    let mut out = Vec::new();
-    for (s, tab) in tables.iter().enumerate() {
-        for t in 0..n_tok {
-            for h in 0..n_head {
-                let at = ((s * n_tok + t) * n_head + h) * d;
-                let exact = EXACT_ORACLE.get();
-                let mut qr = q[at..at + d].to_vec();
-                if !exact {
-                    round_f16(&mut qr);
-                }
-                let cell = |p: usize| {
-                    (tab[p / KV_BLOCK] as usize * KV_BLOCK + p % KV_BLOCK) * kv_row + h / g * d
-                };
-                let visible = n_past[s] + t + 1;
-                let first = if window > 0 {
-                    visible.saturating_sub(window)
-                } else {
-                    0
-                };
-                let scores: Vec<f64> = (first..visible)
-                    .map(|p| {
-                        let dot: f64 = (0..d).map(|i| qr[i] as f64 * k[cell(p) + i] as f64).sum();
-                        dot * scale
-                    })
-                    .collect();
-                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let exp: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
-                let sum: f64 = exp.iter().sum();
-                let mut w: Vec<f32> = exp.iter().map(|x| (x / sum) as f32).collect();
-                if !exact {
-                    round_f16(&mut w);
-                }
-                let w: Vec<f64> = if exact {
-                    exp.iter().map(|x| x / sum).collect()
-                } else {
-                    w.iter().map(|&x| x as f64).collect()
-                };
-                for i in 0..d {
-                    let acc: f64 = (first..visible)
-                        .zip(&w)
-                        .map(|(p, &w)| w * v[cell(p) + i] as f64)
-                        .sum();
-                    out.push(acc as f32);
-                }
-            }
+    let exact = EXACT_ORACLE.get(); // of this thread
+    crate::test_threads::rows(tables.len() * n_tok * n_head, |row| {
+        let (s, t, h) = (row / n_head / n_tok, row / n_head % n_tok, row % n_head);
+        let tab = &tables[s];
+        let at = ((s * n_tok + t) * n_head + h) * d;
+        let mut qr = q[at..at + d].to_vec();
+        if !exact {
+            round_f16(&mut qr);
         }
-    }
-    out
+        let cell =
+            |p: usize| (tab[p / KV_BLOCK] as usize * KV_BLOCK + p % KV_BLOCK) * kv_row + h / g * d;
+        let visible = n_past[s] + t + 1;
+        let first = if window > 0 {
+            visible.saturating_sub(window)
+        } else {
+            0
+        };
+        let scores: Vec<f64> = (first..visible)
+            .map(|p| {
+                let dot: f64 = (0..d).map(|i| qr[i] as f64 * k[cell(p) + i] as f64).sum();
+                dot * scale
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exp: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
+        let sum: f64 = exp.iter().sum();
+        let mut w: Vec<f32> = exp.iter().map(|x| (x / sum) as f32).collect();
+        if !exact {
+            round_f16(&mut w);
+        }
+        let w: Vec<f64> = if exact {
+            exp.iter().map(|x| x / sum).collect()
+        } else {
+            w.iter().map(|&x| x as f64).collect()
+        };
+        (0..d)
+            .map(|i| {
+                let acc: f64 = (first..visible)
+                    .zip(&w)
+                    .map(|(p, &w)| w * v[cell(p) + i] as f64)
+                    .sum();
+                acc as f32
+            })
+            .collect()
+    })
 }
 
 /// `n_past` per sequence, `tables` per sequence (blocks in order), `n_tok` tokens each.
@@ -183,8 +175,8 @@ fn check_with(
     let (mut kdat, mut vdat) = (noise(kp.elements(), 1), noise(vp.elements(), 2));
     kp.set_bytes(&f16_bytes(&kdat));
     vp.set_bytes(&f16_bytes(&vdat));
-    round_f16(&mut kdat);
-    round_f16(&mut vdat);
+    round_pool_f16(&mut kdat);
+    round_pool_f16(&mut vdat);
 
     let ns = n_past.len();
     let (d, nt) = (head_dim, n_tok as i64);
@@ -365,8 +357,8 @@ fn check_spans(
     let (mut kdat, mut vdat) = (noise(kp.elements(), 1), noise(vp.elements(), 2));
     kp.set_bytes(&f16_bytes(&kdat));
     vp.set_bytes(&f16_bytes(&vdat));
-    round_f16(&mut kdat);
-    round_f16(&mut vdat);
+    round_pool_f16(&mut kdat);
+    round_pool_f16(&mut vdat);
 
     let ns = n_past.len();
     let (d, nt) = (head_dim, n_tok as i64);
@@ -603,8 +595,8 @@ pub(super) fn cuda_long_context(
     let mut vdat: Vec<f32> = noise(vp.elements(), 12).iter().map(|x| x.abs()).collect();
     kp.set_bytes(&f16_bytes(&kdat));
     vp.set_bytes(&f16_bytes(&vdat));
-    round_f16(&mut kdat);
-    round_f16(&mut vdat);
+    round_pool_f16(&mut kdat);
+    round_pool_f16(&mut vdat);
     // Blocks out of order: sequence block i lives in pool block i * 37 mod n_blocks.
     let table: Vec<u32> = (0..n_blocks).map(|i| (i * 37 % n_blocks) as u32).collect();
 
@@ -770,8 +762,8 @@ pub(super) fn cuda_check_with(
     let mut vdat = noise(vp.elements(), 22);
     kp.set_bytes(&f16_bytes(&kdat));
     vp.set_bytes(&f16_bytes(&vdat));
-    round_f16(&mut kdat);
-    round_f16(&mut vdat);
+    round_pool_f16(&mut kdat);
+    round_pool_f16(&mut vdat);
 
     let ns = n_past.len();
     let width = tables.iter().map(Vec::len).max().unwrap();

@@ -111,7 +111,7 @@ fn weights(
                 .iter()
                 .map(|v| v * 0.1)
                 .collect();
-            crate::ggml::quantize(ty, &vals, k)
+            crate::ggml::quantize_threaded(ty, &vals, k)
         }
     };
     let deq = crate::ggml::dequantize(ty, &q, k * m * n_slots);
@@ -229,9 +229,9 @@ fn run(
         return (op.to_f32(), graph_path.to_f32(), Vec::new());
     }
     // f64 oracle on the dequantized weights
-    let mut want = vec![0f64; c.n_embd * c.n_tok];
     let (ue, de) = (c.n_embd * c.n_ff, c.n_ff * c.n_embd);
-    for t in 0..c.n_tok {
+    let want = crate::test_threads::rows(c.n_tok, |t| {
+        let mut want = vec![0f64; c.n_embd];
         let xr = &x[t * c.n_embd..(t + 1) * c.n_embd];
         for j in 0..c.n_used {
             let slot = table[ids[t * c.n_used + j] as usize] as usize;
@@ -251,10 +251,11 @@ fn run(
             for r in 0..c.n_embd {
                 let base = slot * de + r * c.n_ff;
                 let y: f64 = (0..c.n_ff).map(|i| dd[base + i] as f64 * h[i]).sum();
-                want[t * c.n_embd + r] += wgt * y;
+                want[r] += wgt * y;
             }
         }
-    }
+        want
+    });
     (op.to_f32(), graph_path.to_f32(), want)
 }
 
@@ -735,7 +736,7 @@ fn cuda_pair_out_formats() {
 /// Prints milliseconds and the products' rate.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a timing, not a check"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_moe_speed() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut backend = device_by_kind(DeviceKind::Gpu)

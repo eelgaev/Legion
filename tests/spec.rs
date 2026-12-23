@@ -258,7 +258,7 @@ fn qwen4exp_speculation_is_bit_identical_to_plain_decode() {
 /// `cargo test --release --features cuda --test spec cuda_ -- --ignored`
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn cuda_speculation_matches_plain_decode() {
     let dir = tempfile::tempdir().unwrap();
     let gguf = tiny_model(&dir);
@@ -572,7 +572,7 @@ fn captured_hidden_states_match_the_trace() {
 ///
 /// `cargo test --release --test spec spec_rollback_cost -- --ignored --nocapture`
 #[test]
-#[ignore = "a CPU measurement, not a check"]
+#[ignore = "timing; note: a CPU measurement"]
 fn spec_rollback_cost() {
     use legion::ggml::{ComputeAllocator, Context, types};
     const LAYERS: usize = 24;

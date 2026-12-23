@@ -303,7 +303,7 @@ fn gpu() -> Option<Backend> {
         .init()
         .unwrap();
     if !device_supported().expect("cluster admission query failed") {
-        eprintln!("cluster_select: not supported on this GPU, skipped");
+        eprintln!("skipped: cluster_select: not supported on this GPU");
         return None;
     }
     Some(gpu)
@@ -611,7 +611,7 @@ fn admission_rejects_old_ptx_and_clusters_without_capacity() {
 /// on a cluster-capable GPU; graph allocators can otherwise hide the reread overrun.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with clusters; run it under compute-sanitizer memcheck"]
+#[ignore = "needs a GPU; note: for compute-sanitizer memcheck on a GPU with clusters"]
 fn cuda_topk_reread_allocation_boundary() {
     let Some(_gpu) = gpu() else {
         return;
@@ -690,7 +690,7 @@ fn raw_topk(n: usize, rows: usize, gap: usize, cluster: bool) {
 /// Exercise both fallbacks even on a full GPU where the occupancy queries normally succeed.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA; forces cluster admission refusal"]
+#[ignore = "needs a GPU; note: forces cluster admission refusal"]
 fn cuda_refused_clusters_use_bitwise_fallbacks() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

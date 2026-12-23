@@ -303,7 +303,7 @@ fn gpu_tower_on_a_checkpoint() {
 /// It fails when the rows out do not agree as [`crate::vision::glm5v::rows_agree`] asks; a
 /// stage under 0.999 alone does not (a few outlier rows amplify rounding, see there).
 #[test]
-#[ignore = "needs a GPU and a checkpoint"]
+#[ignore = "needs a GPU; needs a model (a checkpoint)"]
 fn gpu_glm_stages_on_a_checkpoint() {
     use crate::vision::glm5v::{Diff, merge_to_rows, per_patch, rows_agree, tests as cpu_tests};
     let Some(hf) = std::env::var_os("LEGION_TEST_VISION_HF") else {
@@ -459,7 +459,7 @@ fn gpu_clipped_gemma_tower_matches_the_cpu_tower() {
 /// at least 0.995 and its smallest at least 0.5 (as #240's `rows_agree`: a few rows of a
 /// clipped tower may sit on a clamp's edge).
 #[test]
-#[ignore = "needs a GPU and a Gemma 4 checkpoint"]
+#[ignore = "needs a GPU; needs a model (a Gemma 4 checkpoint)"]
 fn gpu_clipped_tower_rows_agree_on_a_checkpoint() {
     let (Some(hf), Some(images)) = (
         std::env::var_os("LEGION_TEST_VISION_HF"),

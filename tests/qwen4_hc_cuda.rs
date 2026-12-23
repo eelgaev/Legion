@@ -10,7 +10,7 @@ use legion::ggml::{ComputeAllocator, Context, DeviceKind, device_by_kind, quanti
 use legion::model::qwen4::hc;
 
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn fused_mixer_matches_the_graph() {
     let dev = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))

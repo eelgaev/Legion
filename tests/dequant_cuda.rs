@@ -6,7 +6,7 @@
 //! ggml's. These dispatchers serve cuBLAS mul_mat, not graph casts (and ggml's CPU backend only
 //! dequantizes to F32), so the test calls both directly on the same device buffer.
 //!
-//! `cargo test --release --features cuda --test dequant_cuda -- --ignored --test-threads 1`
+//! `scripts/gpu-tests dequant_cuda`
 
 #![cfg(feature = "cuda")]
 
@@ -119,7 +119,7 @@ fn run(f: ToT, src: &DevBuf, n: usize, elem: usize, fill: u8) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn optimized_conversions_are_bit_identical() {
     let dsts: [(&str, usize, Getter, Getter); 3] = [
         ("F16", 2, wrap_fp16, real_fp16),
@@ -174,7 +174,7 @@ fn optimized_conversions_are_bit_identical() {
 }
 
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn other_types_keep_ggml_dispatchers() {
     for ty in [types::IQ4_NL, types::Q6_K, types::F16] {
         for (wrap, real) in [

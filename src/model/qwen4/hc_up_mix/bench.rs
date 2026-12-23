@@ -579,21 +579,23 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
                     opts_name(ro)
                 ));
             }
+            let want_hash = fnv(&want);
             for &v in &cfg.variants {
                 let (got, (ran, ran_opts)) = get(v)?;
+                let same = got == want; // then nothing is left to count or to hash
                 // Values: 4-byte F32 ones first, then 2-byte BF16 ones.
                 let f32_len = if f32_out { values * 4 } else { 0 };
                 let (wa, wb) = want.split_at(f32_len);
                 let (ga, gb) = got.split_at(f32_len);
-                let differing = wa
-                    .chunks(4)
-                    .zip(ga.chunks(4))
-                    .filter(|(p, q)| p != q)
-                    .count()
-                    + wb.chunks(2)
-                        .zip(gb.chunks(2))
-                        .filter(|(p, q)| p != q)
-                        .count();
+                let count = |a: &[u8], b: &[u8], size| {
+                    let pairs = a.chunks(size).zip(b.chunks(size));
+                    pairs.filter(|(p, q)| p != q).count()
+                };
+                let differing = if same {
+                    0
+                } else {
+                    count(wa, ga, 4) + count(wb, gb, 2)
+                };
                 out.push(Check {
                     mode,
                     variant: v,
@@ -602,7 +604,7 @@ pub fn check(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Check>, String> {
                     tokens: n,
                     values: wa.len() / 4 + wb.len() / 2,
                     differing,
-                    hash: fnv(&got),
+                    hash: if same { want_hash } else { fnv(&got) },
                 });
             }
         }

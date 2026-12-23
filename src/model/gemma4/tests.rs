@@ -54,7 +54,7 @@ fn without_shared_kv_every_layer_reads_its_own() {
 #[test]
 #[cfg_attr(
     target_arch = "aarch64",
-    ignore = "ggml's CPU flash attention (F16) is outside this tolerance on aarch64, see #906"
+    ignore = "known failure (ggml's CPU flash attention (F16) is outside this tolerance on aarch64, see #906)"
 )]
 fn cell_gather_matches_block_gather() {
     use crate::ggml::Backend;
@@ -716,7 +716,7 @@ fn meta_executor_readies_alternating_graphs() {
 #[test]
 #[cfg_attr(
     target_arch = "aarch64",
-    ignore = "ggml's CPU flash attention (F16) rounds a near tie the other way on aarch64, see #906"
+    ignore = "known failure (ggml's CPU flash attention (F16) rounds a near tie the other way on aarch64, see #906)"
 )]
 fn windowed_gather_spans_long_chunks_and_two_rings() {
     use crate::ggml::Backend;

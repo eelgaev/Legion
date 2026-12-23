@@ -413,7 +413,7 @@ fn cuda_mix_is_the_bf16_path_bit_for_bit() {
 /// 4 down rows a CTA.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_speed_one_token_mixer() {
     let _rows = rows_guard();
     use crate::ggml::{DeviceKind, device_by_kind};
@@ -620,7 +620,7 @@ fn cpu_w8_matmul_is_the_bf16_values_matmul() {
 /// ([`crate::model::dense_mv::mul_mat_w8`]).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_speed_verify_mixer_matmuls() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::dense_mv;

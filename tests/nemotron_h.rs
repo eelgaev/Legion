@@ -122,7 +122,7 @@ fn agreement(ours: &[f32], theirs: &[f32], n_vocab: usize) -> Agreement {
 
 /// Writes `<ref dir>/<name>.ids` for every prompt, the input for `llama_ref`.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn write_prompt_ids() {
     let (gguf, _) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -137,7 +137,7 @@ fn write_prompt_ids() {
 }
 
 #[test]
-#[ignore = "needs the real model and llama.cpp reference logits"]
+#[ignore = "needs a model (the real model and llama.cpp reference logits)"]
 fn prompt_logits_match_llama_cpp() {
     let (gguf, mut backend) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -200,7 +200,7 @@ fn prompt_logits_match_llama_cpp() {
 /// Greedy decoding (prefill, then one token per step through the recurrent states and the KV
 /// cache) against llama.cpp's greedy continuation in exact mode (`REF_GEN`): the same tokens.
 #[test]
-#[ignore = "needs the real model and llama.cpp reference continuations"]
+#[ignore = "needs a model (the real model and llama.cpp reference continuations)"]
 fn greedy_decode_matches_llama_cpp() {
     let (gguf, mut backend) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -242,7 +242,7 @@ fn greedy_decode_matches_llama_cpp() {
 /// exact mode, in `<ref dir>/<prompt>.dump`) for one prompt (LEGION_TEST_NEMOTRON_TRACE_PROMPT,
 /// default `france`), printing the first tensor that drifts.
 #[test]
-#[ignore = "needs the real model and a llama.cpp tensor dump"]
+#[ignore = "needs a model (the real model and a llama.cpp tensor dump)"]
 fn trace_against_llama_cpp() {
     let (gguf, mut backend) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -315,7 +315,7 @@ fn trace_against_llama_cpp() {
 /// greedy decode steps equal the all-positions logits of the full text, bit for bit. This pins
 /// the Mamba-2 conv and SSM state carried between steps.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn decode_matches_full_prompt() {
     let (gguf, mut backend) = load();
     backend.set_use_ref(true);
@@ -372,7 +372,7 @@ fn decode_matches_full_prompt() {
 /// quantizes activations for NVFP4 MMQ/MMVQ, its own reductions), so a statistical check.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_matches_cpu() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let path = env("LEGION_TEST_NEMOTRON_CUDA");
@@ -480,7 +480,7 @@ fn precision_prompts() -> Vec<(&'static str, String)> {
 /// writes the table as JSON.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real checkpoint"]
+#[ignore = "needs a GPU; needs a model (the real checkpoint)"]
 fn nvfp4_activation_precision() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let dir = env("LEGION_TEST_NEMOTRON_HF");

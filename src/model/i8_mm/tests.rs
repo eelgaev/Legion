@@ -226,7 +226,7 @@ fn force_guard() -> ForceGuard {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with int8 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_matches_the_cpu() {
     let _force = force_guard();
     use crate::ggml::{DeviceKind, device_by_kind};
@@ -449,7 +449,7 @@ fn many_weights_match_one_each() {
 /// hidden size (2048) and prompt step sizes.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with int8 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_quantize_dot_matches_quantize_and_ggml() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -633,7 +633,7 @@ fn many_weights_w8a8_match_one_each() {
 /// one node.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with int8 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_few_matches_the_cpu() {
     let _force = force_guard();
     use crate::ggml::{DeviceKind, device_by_kind};

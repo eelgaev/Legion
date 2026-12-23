@@ -10,7 +10,7 @@
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn hc_quant_against_ggml_quantization() {
     use super::super::{DeviceChoice, LmConfig, layout::Layout, open_ngram_table};
     use super::hc_inject_kl::{HcInputs, hc_inputs};

@@ -9,7 +9,7 @@
 use legion::ggml::{Context, DeviceKind, device_by_kind, ffi, quantize, types};
 
 #[test]
-#[ignore = "needs a CUDA device"]
+#[ignore = "needs a GPU"]
 fn get_rows_f16_matches_get_rows_and_cast() {
     let gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))

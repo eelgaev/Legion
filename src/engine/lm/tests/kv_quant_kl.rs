@@ -10,7 +10,7 @@
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn quantized_caches_against_f16_on_sparse_attention() {
     use super::super::{DeviceChoice, LmConfig, layout::Layout, open_ngram_table};
     use crate::gguf::GgufFile;

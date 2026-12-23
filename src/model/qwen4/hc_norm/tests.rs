@@ -575,7 +575,7 @@ fn cuda_hc_post_norm_xnb_gives_ggmls_down_projection() {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() {
-        println!("no BF16 tensor cores: skipped");
+        println!("skipped: no BF16 tensor cores");
         return;
     }
     // qwen4exp's 2560-wide streams and Qwen4-35B-A3B's 2048-wide ones (#1236)
@@ -674,7 +674,7 @@ fn cuda_hc_norm_xnb_gives_ggmls_down_projection() {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() {
-        println!("no BF16 tensor cores: skipped");
+        println!("skipped: no BF16 tensor cores");
         return;
     }
     for (e, rank) in [(2560, 320), (2048, 256)] {
@@ -1037,7 +1037,7 @@ fn cuda_hc_post_norm_rebuilt_xnb_bf16_streams() {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() {
-        println!("no BF16 tensor cores: skipped");
+        println!("skipped: no BF16 tensor cores");
         return;
     }
     check_rebuilt_xnb_bf16(&mut gpu, 2560, &[1, 9, 300], false);
@@ -1154,12 +1154,12 @@ fn cuda_mmq_preq_is_ggml_mul_mat() {
 /// without the F16 copies. Other GPUs: the kernel refuses (skipped).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a V100 (other GPUs skip it)"]
+#[ignore = "needs a GPU (compute capability 7.0)"]
 fn cuda_hc_post_norm_moe_sum_is_bit_identical() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::moe_ffn::{ExpertRefs, PairOut, Shexp, moe_ffn, moe_ffn_shexp};
     if !crate::residency::cuda::caps(0).is_some_and(|c| (c.cc_major, c.cc_minor) == (7, 0)) {
-        eprintln!("not a V100: skipped");
+        eprintln!("skipped: not a V100");
         return;
     }
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -1280,7 +1280,7 @@ fn cuda_hc_post_norm_moe_sum_sm80_is_bit_identical() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::moe_ffn::{ExpertRefs, PairOut, Shexp, moe_ffn_shexp};
     if !crate::residency::cuda::caps(0).is_some_and(|c| c.cc_major >= 8) {
-        eprintln!("not an sm_80+ GPU: skipped");
+        eprintln!("skipped: not an sm_80+ GPU");
         return;
     }
     let mut gpu = device_by_kind(DeviceKind::Gpu)

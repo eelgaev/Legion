@@ -37,16 +37,26 @@ fn reference(w: &[u8], x: &[f32], k: usize, m: usize, n: usize) -> Vec<f64> {
 
 /// out[t][j] = ws[j] (or ws[0] for all rows) · sum_k w[j][k] x[t][k], in f64.
 fn scaled_reference(w: &[u8], x: &[f32], k: usize, m: usize, n: usize, ws: &[f32]) -> Vec<f64> {
+    let value: Vec<f64> = (0..=255).map(|c| e4m3_to_f32(c) as f64).collect();
     let mut out = vec![0f64; m * n];
-    for t in 0..n {
-        for j in 0..m {
-            let s = if ws.len() == 1 { ws[0] } else { ws[j] };
-            out[t * m + j] = s as f64
-                * (0..k)
-                    .map(|p| e4m3_to_f32(w[j * k + p]) as f64 * x[t * k + p] as f64)
-                    .sum::<f64>();
+    // Each value by itself, so the machine's threads share them.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let part = out.len().div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for (i, out) in out.chunks_mut(part).enumerate() {
+            let value = &value;
+            sc.spawn(move || {
+                for (at, y) in (i * part..).zip(out) {
+                    let (t, j) = (at / m, at % m);
+                    let s = if ws.len() == 1 { ws[0] } else { ws[j] };
+                    *y = s as f64
+                        * (0..k)
+                            .map(|p| value[w[j * k + p] as usize] * x[t * k + p] as f64)
+                            .sum::<f64>();
+                }
+            });
         }
-    }
+    });
     out
 }
 
@@ -269,7 +279,7 @@ fn cuda_large_gemm_matches_small_gemm_bits() {
 /// (decode) and TFLOPS (prefill).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_timings() {
     const L: usize = 16;
     let mut gpu = gpu();
@@ -350,7 +360,7 @@ fn cuda_small_batches_match_single_token_bits() {
 /// scale per row and enough weight copies per graph to stream past the L2.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_verify_timings() {
     let mut gpu = gpu();
     for (k, m) in [
@@ -562,7 +572,7 @@ fn cuda_grouped_tile_order_keeps_bits() {
 /// W8A8 timings at the same shapes as `cuda_timings` (quantization included).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_a8_timings() {
     const L: usize = 16;
     let mut gpu = gpu();
@@ -718,7 +728,7 @@ fn cpu_a8_dynamic_add_matches_matmul_then_add() {
 /// shape it takes (more than 64 tokens), with and without weight scales (#749).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with E4M3 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_a8_dynamic_add_matches_matmul_then_add() {
     let mut gpu = gpu();
     for (k, m, n) in [
@@ -746,7 +756,7 @@ fn cuda_a8_dynamic_add_matches_matmul_then_add() {
 /// in both of the wide tile's stage layouts.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with E4M3 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_a8_wide_tiles_keep_bits() {
     let mut gpu = gpu();
     // 24 x 32 = 768 tiles of 256 rows: the wide tiles on up to 96 SMs. k 2048 takes their
@@ -898,7 +908,7 @@ fn cuda_a8_dynamic_matches_cpu() {
 /// quantization shared by all the weights of the graph as in a layer), TFLOPS.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_a8_dynamic_timings() {
     const L: usize = 8;
     let mut gpu = gpu();
@@ -1011,7 +1021,7 @@ fn cuda_sliced_k_matches_exact_product() {
 /// `LEGION_FP8_SLICED_TILES` (comma list of tile numbers) adds forced tiles to compare.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_sliced_k_timings() {
     let list = |var: &str, default: &str| -> Vec<usize> {
         std::env::var(var)

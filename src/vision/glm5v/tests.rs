@@ -408,7 +408,7 @@ fn matches_the_reference_loops() {
 /// rounds the matrices' inputs to F16 and the loops do not, so they are close, not equal: the
 /// rows out must agree as [`rows_agree`] says (a few outlier rows drift, see there).
 #[test]
-#[ignore = "needs a checkpoint, slow"]
+#[ignore = "needs a model (a checkpoint, slow)"]
 fn cpu_tower_matches_the_reference_on_a_checkpoint() {
     let Some(hf) = std::env::var_os("LEGION_TEST_VISION_HF") else {
         return;

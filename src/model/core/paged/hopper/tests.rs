@@ -239,7 +239,7 @@ mod gpu {
     /// Several sequences over shuffled blocks, ragged tiles, mid-block windows, GQA 1 to 16 (the
     /// default kernel takes the 512-wide heads).
     #[test]
-    #[ignore = "needs a Hopper GPU (compute capability 9.0)"]
+    #[ignore = "needs a GPU (compute capability 9.0)"]
     fn hopper_prefill_edges_match_oracle() {
         let _backend = gpu();
         let Some(_on) = On::here() else {
@@ -252,7 +252,7 @@ mod gpu {
 
     /// 8K keys at heads of 128 and 256, with and without a window.
     #[test]
-    #[ignore = "needs a Hopper GPU (compute capability 9.0)"]
+    #[ignore = "needs a GPU (compute capability 9.0)"]
     fn hopper_long_context_matches_oracle() {
         let _backend = gpu();
         let Some(_on) = On::here() else {
@@ -269,7 +269,7 @@ mod gpu {
 
     /// Sliding-window rings, Gemma 4's sliding shape and window.
     #[test]
-    #[ignore = "needs a Hopper GPU (compute capability 9.0)"]
+    #[ignore = "needs a GPU (compute capability 9.0)"]
     fn hopper_ring_matches_full_cache_and_oracle() {
         let mut backend = gpu();
         let Some(_on) = On::here() else {
@@ -344,7 +344,7 @@ mod gpu {
     /// ratio it covers, ragged chunks, windows, several sequences. Both round each weight to F16
     /// against a running max (within 2^-12 of the exact sum with |V| < 1), so within 2^-11.
     #[test]
-    #[ignore = "needs a Hopper GPU (compute capability 9.0)"]
+    #[ignore = "needs a GPU (compute capability 9.0)"]
     fn hopper_matches_default_kernel() {
         let mut backend = gpu();
         let Some(_on) = On::here() else {

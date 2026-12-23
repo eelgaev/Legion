@@ -96,7 +96,7 @@ fn prompt_ids(tok: &Tokenizer, text: &str) -> Vec<u32> {
 
 /// Writes `<ref dir>/<name>.ids` for every prompt, the input for `llama_ref`.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn write_prompt_ids() {
     let (gguf, _) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -152,7 +152,7 @@ fn agreement(ours: &[f32], theirs: &[f32], n_vocab: usize) -> Agreement {
 }
 
 #[test]
-#[ignore = "needs the real model and llama.cpp reference logits"]
+#[ignore = "needs a model (the real model and llama.cpp reference logits)"]
 fn prompt_logits_match_llama_cpp() {
     let (gguf, mut backend) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -242,7 +242,7 @@ fn prompt_logits_match_llama_cpp() {
 /// exact mode) for one prompt (LEGION_TEST_GEMMA4_TRACE_PROMPT, default `france`), printing the
 /// first tensor that drifts.
 #[test]
-#[ignore = "needs the real model and a llama.cpp tensor dump"]
+#[ignore = "needs a model (the real model and a llama.cpp tensor dump)"]
 fn trace_against_llama_cpp() {
     let (gguf, mut backend) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -308,7 +308,7 @@ fn trace_against_llama_cpp() {
 /// steps equal the full pass's at the same positions, bit for bit. Covers the decode path of
 /// the sliding-window mask and the shared-KV layers.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn decode_matches_full_prompt() {
     let (gguf, mut backend) = load();
     backend.set_use_ref(true);
@@ -370,7 +370,7 @@ fn decode_matches_full_prompt() {
 /// KV blocks interleaved across the sequences) give the same logits, bit for bit, as each
 /// prompt run alone.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn batched_decode_matches_alone() {
     use legion::model::core::{Executor, Group, KV_BLOCK, Logits, SeqInput};
     const STEPS: usize = 6;
@@ -518,7 +518,7 @@ fn batched_decode_matches_alone() {
 /// Different kernels, so statistical.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_matches_cpu() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let path = env("LEGION_TEST_GEMMA4_CUDA");
@@ -601,7 +601,7 @@ fn cuda_matches_cpu() {
 /// LEGION_TEST_GEMMA4_TRACE_PROMPT, default `france`), printed in order, to see where the backends part (diagnostic: never fails).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_trace_vs_cpu() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let gguf = GgufFile::open(env("LEGION_TEST_GEMMA4_CUDA")).unwrap();
@@ -651,7 +651,7 @@ fn cuda_trace_vs_cpu() {
 /// the assistant's own output residual). Same kernels on both sides, so the greedy drafts, their
 /// probabilities and the residuals agree to the last bit (measured: 0.0 on E2B, 26B-A4B, 31B).
 #[test]
-#[ignore = "needs the real model, its assistant and llama.cpp references"]
+#[ignore = "needs a model (the real model, its assistant and llama.cpp references)"]
 fn assistant_matches_llama_cpp() {
     use legion::model::core::{Executor, Group, KV_BLOCK, Logits, SeqInput};
     let (gguf, backend) = load();

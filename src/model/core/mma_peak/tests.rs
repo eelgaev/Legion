@@ -66,7 +66,7 @@ fn forms_match_the_kernels() {
 /// The peak table on GPU 0 (run it with `--ignored --nocapture`).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "GPU microbench; run with --ignored --nocapture"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_mma_peak() {
     let (sms, runs, missing) = measure(0, 20.0).expect("mma_peak sweep");
     println!("{}", report(sms, &runs, &missing));

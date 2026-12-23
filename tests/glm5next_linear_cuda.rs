@@ -4,7 +4,7 @@
 //! generic GEMV (unaligned activations), the tensor-core GEMM (more tokens), per-head matrices
 //! (MLA's `attn_k_b` / `attn_v_b`) and the embedding rows. `timings` prints each type's GEMV rate.
 //!
-//! `cargo test --release --features cuda --test glm5next_linear_cuda -- --ignored --nocapture --test-threads 1`
+//! `scripts/gpu-tests glm5next_linear_cuda`
 
 #![cfg(feature = "cuda")]
 
@@ -87,7 +87,7 @@ fn rel_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn linear_matches_cpu() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let mut cpu = Backend::cpu().unwrap();
@@ -118,7 +118,7 @@ fn linear_matches_cpu() {
 
 /// Embedding rows of each type (`token_embd`): the dequantized values exactly.
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn embed_matches_cpu() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let mut cpu = Backend::cpu().unwrap();
@@ -157,7 +157,7 @@ const LAYERS: usize = 8;
 /// and shared-expert projections 4096 <-> 2048, the dense FFN's 4096 -> 10240) and 1 / 4 / 8
 /// tokens, each type next to Q8_0.
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU; timing"]
 fn timings() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     println!(

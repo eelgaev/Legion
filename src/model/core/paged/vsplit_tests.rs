@@ -78,7 +78,7 @@ fn cuda_verify_split_matches_oracle() {
 /// sequence), unsplit and split, for verify-sized groups at short and long contexts.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_verify_split_timing() {
     use super::tests::hparams;
     use crate::ggml::{ComputeAllocator, DeviceKind, device_by_kind};

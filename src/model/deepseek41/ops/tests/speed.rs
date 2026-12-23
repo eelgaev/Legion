@@ -166,7 +166,7 @@ fn time_op(
 }
 
 #[test]
-#[ignore = "needs a GPU; prints kernel times"]
+#[ignore = "needs a GPU; timing"]
 fn ds4_kernel_speed() {
     ON_GPU.set(true);
     let mut gpu = backend();

@@ -150,7 +150,7 @@ fn cuda_reads_quantized_caches() {
 /// 4 tokens at 123K.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a timing, not a check"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_quantized_attention_speed() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut backend = device_by_kind(DeviceKind::Gpu)

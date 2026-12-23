@@ -60,7 +60,7 @@ async fn run_all(engine: &LmEngine) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a GPU whose driver maps host NUMA memory"]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
 async fn host_tier_gives_the_device_caches_output() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.gguf");
@@ -81,7 +81,7 @@ async fn host_tier_gives_the_device_caches_output() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a GPU whose driver maps host NUMA memory"]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
 async fn host_tier_gives_the_device_caches_output_with_sparse_attention() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny-qwen4exp.gguf");

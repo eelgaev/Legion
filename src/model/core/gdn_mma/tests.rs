@@ -394,7 +394,7 @@ fn fits_no_host_group() {
 /// with the time of each at a 2-Spark rank's shape and prompt steps of 2304 and 4608 tokens.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 8.0+"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_gdn_mma_matches_ggml() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let _lock = lock();
@@ -535,7 +535,7 @@ fn codes_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64)) -> i8 {
 /// [`Schedule::WideTwo`], compute capability 12.x with at least as many SMs as heads).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 8.0+"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_codes_match_norm_then_fp8_act() {
     let _lock = lock();
     let mut gpu = codes_gpu();
@@ -558,7 +558,7 @@ fn cuda_codes_match_norm_then_fp8_act() {
 /// The force is reset after, also when a case fails.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 8.0+"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_codes_fallbacks_match_norm_then_fp8_act() {
     let _lock = lock();
     let mut gpu = codes_gpu();
@@ -668,7 +668,7 @@ fn f32_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64)) {
 /// kernel and the norm's own kernel in place ([`Schedule::Heads`] forced).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 8.0+"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_f32_norm_matches_ggml_chain() {
     let _lock = lock();
     let mut gpu = codes_gpu();
@@ -837,7 +837,7 @@ fn ahead_kernel(codes: bool, on: bool) -> i8 {
 /// Restores the switch.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 8.0+ with 48 SMs"]
+#[ignore = "needs a GPU (compute capability 8.0+); note: made for 48 SMs"]
 fn cuda_ahead_matches_split_bit_for_bit() {
     let _lock = lock();
     let mut gpu = codes_gpu();
@@ -864,7 +864,7 @@ fn cuda_ahead_matches_split_bit_for_bit() {
 /// speedup of the medians.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 8.0+ with 48 SMs; a timing"]
+#[ignore = "needs a GPU (compute capability 8.0+); timing; note: made for 48 SMs"]
 fn cuda_ahead_bench() {
     let _lock = lock();
     let mut gpu = codes_gpu();
@@ -1108,7 +1108,7 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm,
 /// Next's (16 key, 48 value; #1375) and fewer, token counts on and off the chunk, each norm form.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 12.x"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_conv_fold_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
@@ -1149,7 +1149,7 @@ impl Drop for KeepPipe {
 /// must run it.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 12.x"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_pipe_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
@@ -1181,7 +1181,7 @@ fn pipe_bench_case(gpu: &mut Backend, nt: i64, rounds: usize, reps: usize) {
     let _keep = KeepPipe(PIPE.load(Ordering::Relaxed));
     let (n_k, n_v, s) = (16, 32, HEAD);
     if !launch::pipe_runs(n_v, n_k) {
-        eprintln!("gdn_pipe unsupported on this GPU for {n_k}x{n_v} heads: bench skipped");
+        eprintln!("skipped: gdn_pipe unsupported on this GPU for {n_k}x{n_v} heads");
         return;
     }
     let row = 2 * s * n_k + s * n_v;
@@ -1285,7 +1285,7 @@ fn pipe_bench_case(gpu: &mut Backend, nt: i64, rounds: usize, reps: usize) {
 /// [`pipe_bench_case`] at a GB10 prompt step (4096 tokens) and its tail (2048).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 12.x; a timing"]
+#[ignore = "needs a GPU (compute capability 12.x); timing"]
 fn cuda_pipe_bench() {
     let _lock = lock();
     let mut gpu = codes_gpu();

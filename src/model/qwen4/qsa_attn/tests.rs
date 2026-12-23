@@ -144,46 +144,45 @@ fn selections(sel: &[i32], row_len: usize) -> Vec<Vec<i32>> {
 fn oracle(c: &Case, q: &[f32], k: &[f32], v: &[f32], want: &[Vec<i32>], round: bool) -> Vec<f32> {
     let (d, g) = (c.d, c.n_head / c.n_head_kv);
     let kv_row = d * c.n_head_kv;
-    let mut out = Vec::new();
-    for (tok, sel) in want.iter().enumerate() {
-        let tab = &c.tables[tok / c.n_tok];
-        for h in 0..c.n_head {
-            let at = (tok * c.n_head + h) * d;
-            let mut qr = q[at..at + d].to_vec();
-            if round {
-                round_f16(&mut qr);
-            }
-            let cell = |p: i32| {
-                let p = p as usize;
-                (tab[p / KV_BLOCK] as usize * KV_BLOCK + p % KV_BLOCK) * kv_row + h / g * d
-            };
-            let scores: Vec<f64> = sel
-                .iter()
-                .map(|&p| {
-                    let dot: f64 = (0..d).map(|i| qr[i] as f64 * k[cell(p) + i] as f64).sum();
-                    dot / (d as f64).sqrt()
-                })
-                .collect();
-            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let exp: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
-            let sum: f64 = exp.iter().sum();
-            let mut w: Vec<f64> = exp.iter().map(|x| x / sum).collect();
-            if round {
-                let mut r: Vec<f32> = w.iter().map(|&x| x as f32).collect();
-                round_f16(&mut r);
-                w = r.into_iter().map(f64::from).collect();
-            }
-            for i in 0..d {
+    crate::test_threads::rows(want.len() * c.n_head, |row| {
+        let (tok, h) = (row / c.n_head, row % c.n_head);
+        let (sel, tab) = (&want[tok], &c.tables[tok / c.n_tok]);
+        let at = (tok * c.n_head + h) * d;
+        let mut qr = q[at..at + d].to_vec();
+        if round {
+            round_f16(&mut qr);
+        }
+        let cell = |p: i32| {
+            let p = p as usize;
+            (tab[p / KV_BLOCK] as usize * KV_BLOCK + p % KV_BLOCK) * kv_row + h / g * d
+        };
+        let scores: Vec<f64> = sel
+            .iter()
+            .map(|&p| {
+                let dot: f64 = (0..d).map(|i| qr[i] as f64 * k[cell(p) + i] as f64).sum();
+                dot / (d as f64).sqrt()
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exp: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
+        let sum: f64 = exp.iter().sum();
+        let mut w: Vec<f64> = exp.iter().map(|x| x / sum).collect();
+        if round {
+            let mut r: Vec<f32> = w.iter().map(|&x| x as f32).collect();
+            round_f16(&mut r);
+            w = r.into_iter().map(f64::from).collect();
+        }
+        (0..d)
+            .map(|i| {
                 let acc: f64 = sel
                     .iter()
                     .zip(&w)
                     .map(|(&p, &w)| w * v[cell(p) + i] as f64)
                     .sum();
-                out.push(acc as f32);
-            }
-        }
-    }
-    out
+                acc as f32
+            })
+            .collect()
+    })
 }
 
 /// Max differences of a case's results.
@@ -235,14 +234,14 @@ pub(super) fn run_typed_with(
     // The values written to a pool of `ty`, as attention reads them.
     let store = |t: Tensor<'_>, ty: KvType, x: Vec<f32>| -> Vec<f32> {
         let mut y = if ty == KvType::F16 {
-            t.set_bytes(&f16_bytes(&x));
+            t.set_bytes(&crate::test_threads::f16_bytes(&x));
             x
         } else {
-            let raw = crate::ggml::quantize(ty.ggml(), &x, row);
+            let raw = crate::ggml::quantize_threaded(ty.ggml(), &x, row);
             t.set_bytes(&raw);
             crate::ggml::dequantize(ty.ggml(), &raw, x.len())
         };
-        round_f16(&mut y);
+        crate::test_threads::round_pool_f16(&mut y);
         y
     };
     let kdat = store(kp, types.k, noise(kp.elements(), 1));
@@ -679,7 +678,7 @@ fn cuda_matches_oracle_and_dense_path() {
 /// every token with 512 pools of 4 (2,048 + tail keys). Prints milliseconds per op call.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a timing, not a check"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_attention_speed() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut backend = device_by_kind(DeviceKind::Gpu)

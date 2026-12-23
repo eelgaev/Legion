@@ -277,11 +277,11 @@ fn gemm8_case(
 /// (0x2800), and a residual shape (no TMA store there).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with E4M3 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_gemm8_tma_store_is_the_plain_bits() {
     let mut gpu = test_gpu();
     if !fp8_mma() {
-        eprintln!("no E4M3 tensor cores: skipped");
+        eprintln!("skipped: no E4M3 tensor cores");
         return;
     }
     let _lock = VARIANT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,11 +347,11 @@ fn cuda_gemm8_tma_store_is_the_plain_bits() {
 /// the input, the same for all).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "microbenchmark, needs a GPU with E4M3 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.9+); timing"]
 fn cuda_gemm8_tma_store_microbench() {
     let mut gpu = test_gpu();
     if !fp8_mma() {
-        eprintln!("no E4M3 tensor cores: skipped");
+        eprintln!("skipped: no E4M3 tensor cores");
         return;
     }
     let _lock = VARIANT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -657,7 +657,7 @@ fn wide_graph<'a>(
 /// cuda_fp8_glu_wide_store_keeps_bits --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with E4M3 tensor cores"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_fp8_glu_wide_store_keeps_bits() {
     let _lock = WIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _variants = VARIANT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -721,7 +721,7 @@ fn cuda_fp8_glu_wide_store_keeps_bits() {
 /// --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with E4M3 tensor cores; a benchmark"]
+#[ignore = "needs a GPU (compute capability 8.9+); timing"]
 fn cuda_fp8_glu_wide_store_bench() {
     use crate::ggml::ComputeAllocator;
     let _lock = WIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

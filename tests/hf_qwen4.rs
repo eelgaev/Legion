@@ -1212,7 +1212,7 @@ fn rel_rmse(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[test]
-#[ignore = "needs the NVFP4 checkpoint (LEGION_TEST_QWEN4_HF) and a GGUF (LEGION_TEST_QWEN4_GGUF)"]
+#[ignore = "needs a model (the NVFP4 checkpoint (LEGION_TEST_QWEN4_HF) and a GGUF (LEGION_TEST_QWEN4_GGUF))"]
 fn real_checkpoint_matches_the_gguf() {
     let (Ok(hf), Ok(gguf)) = (
         std::env::var("LEGION_TEST_QWEN4_HF"),
@@ -1504,7 +1504,7 @@ fn argmax(x: &[f32]) -> usize {
 /// model), both on the GPU: the same tokens, and per position the same top-1 token and a small
 /// KL(GGUF || ours). Needs a GPU and both models (loaded one after the other).
 #[test]
-#[ignore = "needs a GPU, the NVFP4 checkpoint (LEGION_TEST_QWEN4_HF) and a GGUF (LEGION_TEST_QWEN4_GGUF)"]
+#[ignore = "needs a GPU; needs a model (the NVFP4 checkpoint (LEGION_TEST_QWEN4_HF) and a GGUF (LEGION_TEST_QWEN4_GGUF))"]
 fn real_checkpoint_logits_agree_with_the_gguf() {
     let (Ok(hf), Ok(gguf)) = (
         std::env::var("LEGION_TEST_QWEN4_HF"),

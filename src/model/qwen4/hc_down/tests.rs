@@ -308,7 +308,7 @@ fn cuda_rebuilt_down_reads_xnb() {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() || !supported_on(0) {
-        println!("no sm_80+ kernel here: skipped");
+        println!("skipped: no sm_80+ kernel here");
         return;
     }
     // Every pipeline (#1392) with every token tile.
@@ -499,7 +499,7 @@ fn tail_gpu() -> Option<Backend> {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() || !supported_on(0) {
-        println!("no sm_80+ kernel here: skipped");
+        println!("skipped: no sm_80+ kernel here");
         return None;
     }
     Some(gpu)
@@ -511,7 +511,7 @@ fn tail_gpu() -> Option<Backend> {
 /// 8,067-token tail and 129 tokens (a partial last tile), every token tile.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs an sm_80+ GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_down_lob_is_the_chain() {
     let Some(mut gpu) = tail_gpu() else {
         return;
@@ -527,7 +527,7 @@ fn cuda_down_lob_is_the_chain() {
 /// activation, the BF16 rounding and the up-mix) at 12,288 and 8,067 tokens.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs an sm_80+ GPU; a timing run"]
+#[ignore = "needs a GPU (compute capability 8.0+); timing"]
 fn cuda_down_lob_timing() {
     let Some(mut gpu) = tail_gpu() else {
         return;

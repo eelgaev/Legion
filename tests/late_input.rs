@@ -67,7 +67,7 @@ fn cpu_fills_before_the_graph() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn cuda_fills_between_segments() {
     late_input(&mut legion::ggml::backend_by_name("CUDA0").unwrap());
 }

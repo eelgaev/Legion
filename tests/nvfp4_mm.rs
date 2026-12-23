@@ -21,22 +21,40 @@ fn rng(seed: u64) -> impl FnMut() -> u64 {
 /// exponents 3..=10 and a few subnormal and zero scales, sign bits clear (as the converter
 /// writes them).
 fn weights(k: usize, m: usize, seed: u64) -> Vec<u8> {
+    // Every 4096 blocks have a random stream of their own, so the threads can share them.
+    const PART: usize = 4096 * 36;
+    let mut out = vec![0u8; m * k / 64 * 36];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let parts = out.len().div_ceil(PART).div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, out) in out.chunks_mut(PART * parts).enumerate() {
+            s.spawn(move || {
+                for (j, out) in out.chunks_mut(PART).enumerate() {
+                    let n = (i * parts + j) as u64 + 1;
+                    fill_weights(out, (seed << 32 | n).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                }
+            });
+        }
+    });
+    out
+}
+
+fn fill_weights(out: &mut [u8], seed: u64) {
     let mut next = rng(seed);
-    let mut out = Vec::with_capacity(m * k / 64 * 36);
-    for _ in 0..m * k / 64 {
-        for _ in 0..4 {
+    for block in out.chunks_mut(36) {
+        let (scales, codes) = block.split_at_mut(4);
+        for s in scales {
             let r = next();
-            out.push(match r % 64 {
+            *s = match r % 64 {
                 0 => 0,
                 1 => (r >> 8) as u8 & 7,
                 _ => ((3 + (r >> 8) % 8) << 3 | (r >> 16) & 7) as u8,
-            });
+            };
         }
-        for _ in 0..4 {
-            out.extend(next().to_le_bytes());
+        for c in codes.chunks_mut(8) {
+            c.copy_from_slice(&next().to_le_bytes());
         }
     }
-    out
 }
 
 fn activations(k: usize, n: usize, seed: u64) -> Vec<f32> {
@@ -938,7 +956,7 @@ mod cuda {
     /// `geglu_split`, the cast to BF16) per pair (#1181). 8 weight copies per graph;
     /// `LEGION_NVFP4_TIMING_N` (comma list) picks the batch sizes.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[ignore = "needs a GPU; timing"]
     fn cuda_verify_mv_timings() {
         const L: usize = 8;
         const REPS: usize = 30;
@@ -1414,7 +1432,7 @@ mod cuda {
     /// Qwen3.8-Flash-Next's routed experts at prefill chunks (512 experts, 10 used): the fused
     /// gate/up/SwiGLU GEMM against the chain, and the down GEMM's tiles.
     #[test]
-    #[ignore = "needs a GPU; a timing (an illegal memory access on a GB10, #1380)"]
+    #[ignore = "needs a GPU; timing; note: an illegal memory access on a GB10, #1380"]
     fn cuda_swiglu_id_timings() {
         const L: usize = 4;
         let (k, m, n_expert, n_used) = (2560usize, 640usize, 512usize, 10usize);
@@ -1500,7 +1518,7 @@ mod cuda {
     /// GEMM (what `swiglu_id` would cost there: it is only used for prefill), the down matmul
     /// and its mv variants; GB/s of the used experts' weights.
     #[test]
-    #[ignore = "needs a GPU; a timing (an illegal memory access on a GB10, #1380)"]
+    #[ignore = "needs a GPU; timing; note: an illegal memory access on a GB10, #1380"]
     fn cuda_swiglu_id_decode_timings() {
         const L: usize = 4;
         let (k, m, n_expert, n_used) = (2560usize, 640usize, 512usize, 10usize);
@@ -1740,7 +1758,7 @@ mod cuda {
     /// then the scale multiply as `Linear` does it) on Qwen3.6-27B's MLP and Nemotron 3.5's
     /// shapes. `LEGION_NVFP4_TIMING_N` (comma list) picks the batch sizes.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[ignore = "needs a GPU; timing"]
     fn cuda_timings() {
         const L: usize = 8;
         let ns: Vec<usize> = std::env::var("LEGION_NVFP4_TIMING_N")
@@ -1859,7 +1877,7 @@ mod cuda {
     /// per-expert scale as `Linear` applies it) on Nemotron 3.5's expert shapes: 128 experts,
     /// 6 used per token.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[ignore = "needs a GPU; timing"]
     fn cuda_mul_mat_id_timings() {
         const L: usize = 4;
         let (n_expert, n_used) = (128usize, 6usize);
@@ -2037,7 +2055,7 @@ mod cuda {
     /// of the weight stream, 8 weight copies per graph. `LEGION_NVFP4_TIMING_N` (comma list)
     /// picks the batch sizes.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[ignore = "needs a GPU; timing"]
     fn cuda_wide_mv_timings() {
         const L: usize = 8;
         let ns: Vec<usize> = std::env::var("LEGION_NVFP4_TIMING_N")

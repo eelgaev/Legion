@@ -1138,7 +1138,7 @@ fn conv_gemm_case(
 /// small for the wide tile's waves here (conv_test::ANY_WAVES), so it runs from 65 tokens on.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a compute capability 12.x GPU"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_conv_in_qkv_gemm_is_bit_identical() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::fp8::conv_test;
@@ -1187,7 +1187,7 @@ fn cuda_conv_in_qkv_gemm_is_bit_identical() {
 /// past the step, the halo of every tile but the first), with the norm and without.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a compute capability 12.x GPU"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_conv_tma_store_is_bit_identical() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::fp8::{conv_test, force_gemm_variant, unforce_gemm_variant};
@@ -1254,7 +1254,7 @@ fn cuda_conv_tma_store_is_bit_identical() {
 /// (0x800): 5 rounds taking turns (forward and reverse order alternately), the medians.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "microbenchmark, needs a compute capability 12.x GPU"]
+#[ignore = "needs a GPU (compute capability 12.x); timing"]
 fn cuda_conv_tma_store_microbench() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

@@ -248,7 +248,7 @@ fn cuda_matches_ggml_bits() {
         .init()
         .unwrap();
     if !device_supported() {
-        eprintln!("dense_mv: not supported on this GPU, skipped");
+        eprintln!("skipped: dense_mv: not supported on this GPU");
         return;
     }
     // (k, rows of each weight): Qwen3.8-Flash-Next's decode matmuls, a GLU-sized one and short
@@ -474,7 +474,7 @@ fn cuda_wide_matches_ggml_f32_bits() {
         .init()
         .unwrap();
     if !device_supported() {
-        eprintln!("dense_mv: not supported on this GPU, skipped");
+        eprintln!("skipped: dense_mv: not supported on this GPU");
         return;
     }
     for (k, m) in [(2560, 512), (2048, 256), (192, 96)] {
@@ -566,7 +566,7 @@ fn cuda_wide_chains_are_each_weights_chain() {
         .init()
         .unwrap();
     if !device_supported() {
-        eprintln!("dense_mv: not supported on this GPU, skipped");
+        eprintln!("skipped: dense_mv: not supported on this GPU");
         return;
     }
     for n in [17, 24, 36, 48] {

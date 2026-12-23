@@ -135,7 +135,7 @@ fn token_map_needs_a_byte_level_decoder() {
 /// over the I32 values). `LEGION_TEST_DS41_HF=<dir with tokenizer.json> cargo test --release
 /// --lib released_token_map -- --ignored`.
 #[test]
-#[ignore = "needs the DeepSeek-V4.1-Flash tokenizer.json"]
+#[ignore = "needs a model (the DeepSeek-V4.1-Flash tokenizer.json)"]
 fn released_token_map() {
     let dir = std::env::var("LEGION_TEST_DS41_HF").expect("LEGION_TEST_DS41_HF");
     let text = std::fs::read_to_string(std::path::Path::new(&dir).join("tokenizer.json")).unwrap();

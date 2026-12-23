@@ -957,7 +957,7 @@ mod cuda {
     /// The quantizer on the GPU gives the CPU reference's scales, decode scales and code values
     /// (a zero may differ in sign), from F32 and from BF16 activations.
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_quantizer_matches_cpu() {
         let Some(mut gpu) = gpu() else { return };
         let mut cpu = Backend::cpu().unwrap();
@@ -999,7 +999,7 @@ mod cuda {
     }
 
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_matches_cpu() {
         let Some(mut gpu) = gpu() else { return };
         let mut cpu = Backend::cpu().unwrap();
@@ -1036,7 +1036,7 @@ mod cuda {
     /// `--tp-moe-ep` gives the W4A4 ops skips only there): the zeros stored by the CTAs past
     /// the last tile.
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_skipped_ids_give_zero_rows_and_keep_the_others() {
         let Some(mut gpu) = gpu() else { return };
         for (shape, n_tok) in [
@@ -1050,7 +1050,7 @@ mod cuda {
     }
 
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_mul_mat_id_matches_cpu() {
         let Some(mut gpu) = gpu() else { return };
         let mut cpu = Backend::cpu().unwrap();
@@ -1146,7 +1146,7 @@ mod cuda {
     }
 
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_swiglu_matches_cpu() {
         let Some(mut gpu) = gpu() else { return };
         let mut cpu = Backend::cpu().unwrap();
@@ -1182,7 +1182,7 @@ mod cuda {
     /// with ggml-cuda's rms_norm bits, 256- and 1024-thread variants) give the bits of the
     /// unfused ggml-cuda graphs (#749).
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_fused_residual_and_norm_match_unfused() {
         let Some(mut gpu) = gpu() else { return };
         for (k, m, n) in [
@@ -1234,7 +1234,7 @@ mod cuda {
     /// bits of that part's `swiglu_norm` (the path it replaces), at both norm blocks (k under
     /// 1024 and from 1024).
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_finish_rows_match_the_swiglu_norm() {
         let Some(mut gpu) = gpu() else { return };
         for (k, m, n, parts) in [
@@ -1298,7 +1298,7 @@ mod cuda {
     /// The grouped SwiGLU: the same bits as the chain it replaces (two grouped matmuls,
     /// ggml-cuda's `silu` and `mul`) at every token tile, and the CPU reference's values.
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x)"]
     fn cuda_swiglu_id_matches_chain_and_cpu() {
         let Some(mut gpu) = gpu() else { return };
         let mut cpu = Backend::cpu().unwrap();
@@ -1392,7 +1392,7 @@ mod cuda {
     /// W4A4 against W4A16 (`nvfp4_mm`) on Qwen3.6-27B's MLP and Nemotron 3.5's shapes, dense
     /// and fused SwiGLU. `LEGION_NVFP4_TIMING_N` (comma list) picks the batch sizes.
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x); timing"]
     fn cuda_timings() {
         const L: usize = 8;
         let Some(mut gpu) = gpu() else { return };
@@ -1454,7 +1454,7 @@ mod cuda {
     /// Grouped expert matmuls, W4A4 against W4A16, on Nemotron 3.5's expert shapes: 128
     /// experts, 6 used per token.
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x); timing"]
     fn cuda_mul_mat_id_timings() {
         const L: usize = 4;
         let Some(mut gpu) = gpu() else { return };
@@ -1523,7 +1523,7 @@ mod cuda {
     /// SwiGLU half (W4A16 fused GEMM, the W4A4 chain of two grouped GEMMs + silu + mul, the
     /// W4A4 fused GEMM) and the down matmul (W4A16 on BF16, W4A4 on F32), µs per layer.
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x); timing"]
     fn cuda_swiglu_id_timings() {
         const L: usize = 4;
         let Some(mut gpu) = gpu() else { return };
@@ -1608,7 +1608,7 @@ mod cuda {
     /// shape, then each shape) and on the W4A4 GEMM. `LEGION_NVFP4_TIMING_TOKENS` (comma list)
     /// picks the steps.
     #[test]
-    #[ignore = "needs a GPU with the FP4 kernels"]
+    #[ignore = "needs a GPU (compute capability 12.x); timing"]
     fn cuda_decode_timings() {
         const L: usize = 8;
         let Some(mut gpu) = gpu() else { return };

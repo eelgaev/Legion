@@ -12,7 +12,7 @@ use legion::ggml::backend_by_name;
 use legion::model::core::expert_mv::ptx::bench::{self, Config};
 
 #[test]
-#[ignore = "needs a CUDA GPU (sm_70 or newer)"]
+#[ignore = "needs a GPU"]
 fn ptx_kernels_give_the_tile_kernels_bits() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let cfg = Config {

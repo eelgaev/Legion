@@ -186,7 +186,7 @@ fn v100() -> Option<Backend> {
 /// (2560 columns, 4 streams); and the time of each path.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a V100"]
+#[ignore = "needs a GPU (compute capability 7.0)"]
 fn cuda_mix_is_ggml_bit_for_bit() {
     let Some(mut gpu) = v100() else { return };
     for n in [64, 300, 1000, 4096] {
@@ -210,7 +210,7 @@ fn cuda_mix_is_ggml_bit_for_bit() {
 /// bytes of the one with `xn` at qwen4exp's shape (2560 columns, rank 320).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a V100"]
+#[ignore = "needs a GPU (compute capability 7.0)"]
 fn cuda_rebuilt_chain_is_the_xn_chain() {
     let Some(mut gpu) = v100() else { return };
     for n in [64, 300, 1000, 4096] {
@@ -332,7 +332,7 @@ fn cpu_rebuilt_xnb_chain_is_the_xn_chain() {
 /// of each.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs an sm_80+ GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_rebuilt_xnb_chain_is_the_xn_chain() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -341,7 +341,7 @@ fn cuda_rebuilt_xnb_chain_is_the_xn_chain() {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() {
-        println!("no BF16 tensor cores: skipped");
+        println!("skipped: no BF16 tensor cores");
         return;
     }
     for n in [128, 300, 2058, 4096] {

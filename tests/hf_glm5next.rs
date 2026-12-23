@@ -83,7 +83,7 @@ fn rel_rmse(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[test]
-#[ignore = "needs the NVFP4 checkpoint (LEGION_TEST_GLM5_HF) and a GGUF (LEGION_TEST_GLM5_GGUF)"]
+#[ignore = "needs a model (the NVFP4 checkpoint (LEGION_TEST_GLM5_HF) and a GGUF (LEGION_TEST_GLM5_GGUF))"]
 fn real_checkpoint_matches_the_gguf() {
     let (Ok(hf), Ok(gguf)) = (
         std::env::var("LEGION_TEST_GLM5_HF"),

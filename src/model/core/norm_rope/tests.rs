@@ -338,7 +338,7 @@ fn time(gpu: &mut Backend, graph: &crate::ggml::Graph<'_>) -> f64 {
 /// `cargo test --release --features cuda norm_rope::tests::cuda_bench -- --ignored --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a benchmark"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_bench_norm_rope() {
     let mut gpu = gpu();
     let r = rope(true, 64);
@@ -383,7 +383,7 @@ fn cuda_bench_norm_rope() {
 /// [`pool_key`] against qsa_top's chain, as [`cuda_bench_norm_rope`].
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a benchmark"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_bench_pool_key() {
     let mut gpu = gpu();
     let r = rope(true, 64);
@@ -588,7 +588,7 @@ fn cuda_appends_are_bit_identical_to_ggml() {
 /// [`kv_append`] and [`idx_append`] against their chains, as [`cuda_bench_norm_rope`].
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a benchmark"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_bench_appends() {
     let mut gpu = gpu();
     let r = rope(true, 64);

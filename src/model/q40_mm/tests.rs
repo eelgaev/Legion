@@ -423,7 +423,7 @@ fn gb10() -> Option<(crate::ggml::Backend, i64)> {
     use crate::ggml::{DeviceKind, device_by_kind};
     let sms = crate::hw::per_device::sms_if_cc12(0) as i64;
     if sms == 0 {
-        println!("no compute capability 12.x GPU: skipped");
+        println!("skipped: no compute capability 12.x GPU");
         return None;
     }
     let gpu = device_by_kind(DeviceKind::Gpu)
@@ -462,7 +462,7 @@ fn case(backend: &mut Backend, ours: bool, k: i64, rows: i64, n: i64) -> Vec<u8>
 /// others are ggml's anyway).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_q40_mm_is_ggml_bit_for_bit() {
     let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some((mut gpu, sms)) = gb10() else { return };
@@ -513,7 +513,7 @@ fn cuda_q40_mm_is_ggml_bit_for_bit() {
 /// [`mma_peak`]: crate::model::core::mma_peak
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 12.x); timing"]
 fn cuda_q40_mm_time_at_4096_rows() {
     use crate::model::core::mma_peak;
     const CALLS: usize = 8;
@@ -786,7 +786,7 @@ fn quant_cols_differ(a: &[u8], b: &[u8], k: usize, n: usize) -> usize {
 /// ggml's product bit for bit (FFN shapes), all at 512 to 4097 columns.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_q40_mm_fused_quant_is_byte_exact() {
     let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some((mut gpu, sms)) = gb10() else { return };
@@ -894,7 +894,7 @@ fn cuda_q40_mm_fused_quant_is_byte_exact() {
 /// the fused quantizations. 8 calls a graph on two inputs in turn, the second of two runs.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 12.x); timing"]
 fn cuda_q40_mm_fused_time_at_4096_rows() {
     const CALLS: usize = 8;
     let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -1053,7 +1053,7 @@ fn geglu_pair_fits_matching_weights() {
 /// timing test's shapes as gate / up pairs and 512 to 4097 columns.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_q40_mm_geglu_pair_is_byte_exact() {
     let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Some((mut gpu, _)) = gb10() else { return };
@@ -1101,7 +1101,7 @@ fn cuda_q40_mm_geglu_pair_is_byte_exact() {
 /// down matmul (the whole FFN). 4 FFNs a graph on two inputs in turn, the second of two runs.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 12.x); timing"]
 fn cuda_q40_mm_ffn_time_at_4096_rows() {
     const CALLS: usize = 4;
     let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());

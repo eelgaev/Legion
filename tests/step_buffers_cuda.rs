@@ -16,7 +16,7 @@ use legion::gguf::GgufFile;
 use legion::model::core::{Executor, Model, StepPart};
 
 #[test]
-#[ignore = "needs a CUDA GPU"]
+#[ignore = "needs a GPU"]
 fn a_batch_sharing_the_pool_bounds_every_split() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny-qwen4exp.gguf");

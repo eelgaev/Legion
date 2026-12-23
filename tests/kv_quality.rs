@@ -7,7 +7,7 @@
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn quantized_caches_against_f16() {
     use legion::ggml::{DeviceKind, device_by_kind};
     use legion::gguf::GgufFile;

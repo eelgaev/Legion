@@ -518,7 +518,7 @@ fn sparse_attention_equals_dense_until_the_budget() {
 #[test]
 #[cfg_attr(
     target_arch = "aarch64",
-    ignore = "ggml's CPU F16 dot products accumulate in F16 on aarch64, outside this tolerance, see #906"
+    ignore = "known failure (ggml's CPU F16 dot products accumulate in F16 on aarch64, outside this tolerance, see #906)"
 )]
 fn paged_sparse_attention_matches_gather() {
     let mut backend = cpu();
@@ -569,7 +569,7 @@ fn paged_sparse_attention_matches_gather() {
 #[test]
 #[cfg_attr(
     target_arch = "aarch64",
-    ignore = "ggml's CPU F16 dot products accumulate in F16 on aarch64, outside this tolerance, see #906"
+    ignore = "known failure (ggml's CPU F16 dot products accumulate in F16 on aarch64, outside this tolerance, see #906)"
 )]
 fn quantized_cache_paged_sparse_attention_matches_gather() {
     let (_dir, gguf) = tiny();
@@ -842,7 +842,7 @@ fn read_f32(path: &str) -> Vec<f32> {
 /// `LEGION_TEST_QWEN4EXP_TINY_TOP_K` as the sparse-attention budget (default `TINY_TOP_K`;
 /// 4096 selects every key).
 #[test]
-#[ignore = "writes a file for llama.cpp"]
+#[ignore = "writes files (a tiny model for llama.cpp)"]
 fn write_tiny_model() {
     let top_k = std::env::var("LEGION_TEST_QWEN4EXP_TINY_TOP_K")
         .map(|v| v.parse().unwrap())
@@ -854,7 +854,7 @@ fn write_tiny_model() {
 
 /// All-position logits of the tiny model against llama.cpp's (exact mode).
 #[test]
-#[ignore = "needs llama.cpp reference logits"]
+#[ignore = "needs a model (llama.cpp reference logits)"]
 fn tiny_matches_llama_cpp() {
     let gguf = GgufFile::open(env("LEGION_TEST_QWEN4EXP_TINY")).unwrap();
     let mut backend = cpu();
@@ -903,7 +903,7 @@ fn greedy(model: &Model, backend: &mut Backend, prompt: &[u32], n: usize) -> Vec
 
 /// Writes `<ref dir>/<name>.ids` for the real model's prompts (see tests/qwen35.rs).
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn real_write_prompt_ids() {
     let gguf = GgufFile::open(env("LEGION_TEST_QWEN4EXP")).unwrap();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -975,7 +975,7 @@ fn agreement(ours: &[f32], theirs: &[f32], n_vocab: usize) -> (f32, usize, usize
 /// its CUDA build) statistically. With `LEGION_TEST_QWEN4EXP_CUDA=1` the model runs on the GPU
 /// (weights placed as the engine places them) and every reference is checked statistically.
 #[test]
-#[ignore = "needs the real model and llama.cpp reference logits"]
+#[ignore = "needs a model (the real model and llama.cpp reference logits)"]
 fn real_prompt_logits_match_llama_cpp() {
     let gguf = GgufFile::open(env("LEGION_TEST_QWEN4EXP")).unwrap();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -1048,7 +1048,7 @@ fn real_prompt_logits_match_llama_cpp() {
 /// Greedy decoding of the real model against llama.cpp's (`llama_ref` with `REF_GEN=256`,
 /// exact mode, written next to the logits as `<name>.exact.f32.gen`), on the CPU.
 #[test]
-#[ignore = "needs the real model and llama.cpp reference tokens"]
+#[ignore = "needs a model (the real model and llama.cpp reference tokens)"]
 fn real_greedy_matches_llama_cpp() {
     let gguf = GgufFile::open(env("LEGION_TEST_QWEN4EXP")).unwrap();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();

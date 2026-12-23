@@ -476,7 +476,7 @@ fn checkpoint_opens_as_the_gguf() {
 /// `legion serve` input: the tiny GGUFs (GLM-5, GLM-5.4) and the GLM-5.4 checkpoint, written
 /// to `glm-dsa-tiny` in the temporary directory. Not a check.
 #[test]
-#[ignore = "writes the tiny models for a serve run"]
+#[ignore = "writes files (the tiny models for a serve run)"]
 fn write_tiny_files() {
     let dir = std::env::temp_dir().join("glm-dsa-tiny");
     std::fs::create_dir_all(&dir).unwrap();

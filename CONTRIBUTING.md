@@ -36,8 +36,11 @@ When you change CUDA code, also:
 ```sh
 cargo clippy --all-targets --features cuda -- -D warnings
 cargo test --features cuda                         # on whatever NVIDIA GPU you have
-cargo test --features cuda -- --ignored            # the GPU tests touching your change
+scripts/gpu-tests [NAME...]                        # the GPU tests, or those touching your change
 ```
+
+`scripts/gpu-tests` runs them in parallel over all GPUs and CPU cores; see
+[docs/testing.md](docs/testing.md).
 
 `rust-toolchain.toml` pins the Rust version, so clippy gives the same result on every machine.
 Build details are in [docs/building.md](docs/building.md).
@@ -67,7 +70,8 @@ particular machine; maintainers may re-run a change on other hardware before mer
   `--help`. Environment variables are only for secrets and debugging.
 - **Tests go in their own files.** Unit tests live in a `tests.rs` file (or a `tests/` directory)
   next to the module, never in an inline `mod tests { ... }` block. Integration tests go in `tests/`.
-  Tests that need a GPU are marked `#[ignore = "needs a GPU"]`.
+  Tests that need a GPU are marked `#[ignore = "needs a GPU"]`; other reasons are in
+  [docs/testing.md](docs/testing.md#ignore-reasons).
 - **Do not break other hardware.** Legion aims to run on all hardware. A fast path for one GPU
   architecture or machine needs a fallback, so every GPU that worked before still works
   (NVIDIA GPUs from Volta, sm_70, are supported today). Hardware-specific choices are picked at

@@ -274,7 +274,7 @@ fn hopper() -> bool {
 /// wgmma's narrower accumulator within each 128-deep block bounds the error.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a Hopper GPU"]
+#[ignore = "needs a GPU (compute capability 9.0)"]
 fn cuda_e4m3_matches_f64() {
     if !hopper() {
         return;
@@ -291,7 +291,7 @@ fn cuda_e4m3_matches_f64() {
 /// The BF16 kernel against F64 sums: edge tiles, several stages around the ring, the residual.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a Hopper GPU"]
+#[ignore = "needs a GPU (compute capability 9.0)"]
 fn cuda_bf16_matches_f64() {
     if !hopper() {
         return;
@@ -460,7 +460,7 @@ fn cpu_bf16_op_matches_f64() {
 /// kernel) against F64 sums: edge tiles in rows and tokens, several trips around the ring.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a Hopper GPU"]
+#[ignore = "needs a GPU (compute capability 9.0)"]
 fn cuda_bf16_op_matches_f64() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

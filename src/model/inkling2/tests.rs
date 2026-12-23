@@ -1517,7 +1517,7 @@ fn cuda_tiny_traces_match_the_cpu() {
 /// the weights is dropped before the GPU's loads.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the Inkling-2-Mini GGUF"]
+#[ignore = "needs a GPU; needs a model (the Inkling-2-Mini GGUF)"]
 fn cuda_real_gguf_matches_the_cpu() {
     let path = std::env::var_os("LEGION_TEST_INKLING_GGUF").expect("set LEGION_TEST_INKLING_GGUF");
     let g = GgufFile::open(&path).unwrap();
@@ -1555,7 +1555,7 @@ fn cuda_real_gguf_matches_the_cpu() {
 /// `LEGION_TEST_INKLING_OLD_GGUF`, the earlier `inkling2`): Inkling-2-Mini's shape, the same
 /// hyperparameters from both, every tensor the graph reads present. Both must be set.
 #[test]
-#[ignore = "needs the Inkling-2-Mini GGUFs"]
+#[ignore = "needs a model (the Inkling-2-Mini GGUFs)"]
 fn real_ggufs_parse_to_inkling2_mini() {
     let mut seen = Vec::new();
     for var in ["LEGION_TEST_INKLING_GGUF", "LEGION_TEST_INKLING_OLD_GGUF"] {
@@ -1618,7 +1618,7 @@ fn real_ggufs_parse_to_inkling2_mini() {
 /// The NVFP4 checkpoint (`LEGION_TEST_INKLING_HF=<dir>`, opened by [`crate::hf`]) parses to the
 /// mainline GGUF's hyperparameters (`LEGION_TEST_INKLING_GGUF`, when given).
 #[test]
-#[ignore = "needs the Inkling-2-Mini NVFP4 checkpoint"]
+#[ignore = "needs a model (the Inkling-2-Mini NVFP4 checkpoint)"]
 fn real_checkpoint_parses_like_the_gguf() {
     let dir = std::env::var_os("LEGION_TEST_INKLING_HF").expect("set LEGION_TEST_INKLING_HF");
     let g = GgufFile::open(&dir).unwrap();
@@ -2535,7 +2535,7 @@ fn expert_mv_takes_a_name() {
 /// ([`nvfp4_mm::device_supported`]): elsewhere the test says so and passes.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs an sm_80+ GPU (NVFP4 experts on the device)"]
+#[ignore = "needs a GPU (compute capability 8.0+); note: NVFP4 experts on the device"]
 fn cuda_experts_keep_the_bits() {
     let mut gpu = gpu_backend();
     if !nvfp4_mm::device_supported() {

@@ -89,7 +89,7 @@ fn model_path() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 async fn engine_generates() {
     let path = model_path();
     let engine = engine(&path, DeviceChoice::Cpu);
@@ -199,7 +199,7 @@ async fn engine_generates() {
 /// system prompt with an earlier one resumes from the prefix cache (KV blocks plus a saved
 /// recurrent state) and reports the reused tokens as `cached_tokens`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 async fn engine_batches_and_reuses_prefixes() {
     let path = model_path();
     let engine = LmEngine::load(LmConfig {
@@ -267,7 +267,7 @@ async fn engine_batches_and_reuses_prefixes() {
 /// `count_tokens` is exactly what `generate` reports as `prompt_tokens`; a system turn in the
 /// middle of a chat (Claude Code sends them; Qwen templates reject them) is accepted.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 async fn engine_counts_tokens_and_accepts_late_system_turns() {
     let engine = engine(&model_path(), DeviceChoice::Cpu);
     let mut req = chat("What is the capital of France? One word.", Some(false), 8);
@@ -298,7 +298,7 @@ async fn engine_counts_tokens_and_accepts_late_system_turns() {
 /// The engine on CUDA0. Opt-in like the other GPU test.
 #[cfg(feature = "cuda")]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 async fn cuda_engine_generates() {
     let path = std::env::var("LEGION_TEST_QWEN35_CUDA").expect("LEGION_TEST_QWEN35_CUDA");
     let engine = engine(&path, DeviceChoice::Cuda);

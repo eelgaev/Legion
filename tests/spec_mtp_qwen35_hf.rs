@@ -359,7 +359,7 @@ fn group<'a>(tokens: &'a [u32], n_past: usize, blocks: &'a [u32], logits: Logits
 }
 
 #[test]
-#[ignore = "needs a Qwen3.5 / 3.8 checkpoint with its MTP head"]
+#[ignore = "needs a model (a Qwen3.5 / 3.8 checkpoint with its MTP head)"]
 fn real_checkpoint_mtp_head_matches_a_reference() {
     let dir = std::env::var("LEGION_TEST_QWEN35_MTP_HF")
         .expect("LEGION_TEST_QWEN35_MTP_HF=<checkpoint dir>");

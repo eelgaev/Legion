@@ -3,14 +3,18 @@
 //! (gate/up Q4_K and Q5_K 2560 -> 640, down Q5_1 and Q8_0 640 -> 2560, the MTP head's Q8_0) and
 //! every step size the op takes; `dot_timings` prints the time per op of each.
 //!
-//! `cargo test --release --features cuda --test expert_mv_dot_cuda -- --ignored --nocapture --test-threads 1`
+//! `scripts/gpu-tests expert_mv_dot_cuda`
 //! Host-memory runs need a GPU that can read pinned host memory in place.
 
 #![cfg(feature = "cuda")]
 
+#[path = "common/experts.rs"]
+mod experts;
+
+use experts::experts;
 use legion::ggml::{
     Backend, BufferType, ComputeAllocator, Context, DeviceKind, backend_by_name, device_by_kind,
-    quantize, types,
+    types,
 };
 use legion::model::core::expert_mv::{self, Dot};
 
@@ -29,13 +33,6 @@ impl Rng {
     fn f32(&mut self) -> f32 {
         ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     }
-}
-
-/// `n_expert` experts of `rows` x `k` random weights, quantized to `ty`.
-fn experts(ty: u32, k: usize, rows: usize, n_expert: usize, seed: u64) -> Vec<u8> {
-    let mut rng = Rng(seed | 1);
-    let w: Vec<f32> = (0..k * rows * n_expert).map(|_| rng.f32() * 0.05).collect();
-    quantize(ty, &w, k)
 }
 
 /// Distinct random ids per token; later tokens share half their ids with token 0, so an expert
@@ -239,7 +236,7 @@ fn differ(a: &[f32], b: &[f32]) -> usize {
 
 /// Every dot mode gives the per-user kernel's bits, in VRAM and host memory, for 1 to 16 tokens.
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn dot_modes_are_bit_identical() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
     let (n_expert, n_used) = (32usize, 10usize);
@@ -286,7 +283,7 @@ fn dot_modes_are_bit_identical() {
 /// `EXPERT_MV_WHERE=vram` one placement, and `EXPERT_MV_SAME=1` gives every token the same
 /// experts (each expert then has exactly as many users as the step has tokens).
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; timing; note: the GPU must read host memory"]
 fn dot_timings() {
     const ROUNDS: usize = 5;
     let mut gpu = backend_by_name("CUDA0").unwrap();

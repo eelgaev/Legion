@@ -101,7 +101,7 @@ async fn without_the_fields_behaviour_is_unchanged() {
 /// Greedy generation with `ignore_eos` on the real model: exactly `max_tokens` tokens, even
 /// though the model would have ended its turn much earlier.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the Qwen3.5 GGUF (LEGION_TEST_QWEN35), runs on the CPU"]
+#[ignore = "needs a model (the Qwen3.5 GGUF (LEGION_TEST_QWEN35), runs on the CPU)"]
 async fn real_model_ignore_eos_reaches_max_tokens() {
     use futures::StreamExt;
     use legion::engine::lm::{DeviceChoice, LmConfig, LmEngine};

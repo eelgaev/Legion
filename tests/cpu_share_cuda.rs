@@ -17,7 +17,7 @@ use legion::residency::cpu_share::{
 use legion::residency::cuda::{caps, host_arena, tiered};
 
 #[test]
-#[ignore = "needs a CUDA GPU that can read host memory"]
+#[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn host_share_matches_the_gpu() {
     let (n_embd, n_ff, n_expert, used) = (512i64, 256i64, 64i64, 8i64);
     let kinds = [

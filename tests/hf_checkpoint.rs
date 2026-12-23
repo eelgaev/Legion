@@ -28,7 +28,7 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 #[test]
-#[ignore = "needs a HF checkpoint (LEGION_TEST_HF_DIR) and its converted GGUF (LEGION_TEST_HF_REF)"]
+#[ignore = "needs a model (a HF checkpoint (LEGION_TEST_HF_DIR) and its converted GGUF (LEGION_TEST_HF_REF))"]
 fn checkpoint_matches_the_converted_gguf() {
     let (Ok(dir), Ok(reference)) = (
         std::env::var("LEGION_TEST_HF_DIR"),

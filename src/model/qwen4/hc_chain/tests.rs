@@ -315,7 +315,7 @@ fn cuda_down_act_is_down_then_act_bit_for_bit() {
         .init()
         .unwrap();
     if !crate::model::dense_mv::device_supported() {
-        eprintln!("dense_mv: not supported on this GPU, skipped");
+        eprintln!("skipped: dense_mv: not supported on this GPU");
         return;
     }
     for (k, m) in [(8192, 256), (10240, 320)] {

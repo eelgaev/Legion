@@ -34,7 +34,7 @@ pub(super) fn hc_inputs(tokens: usize, chunk: usize) -> HcInputs {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn hc_inject_f32_against_stored() {
     use super::super::{DeviceChoice, LmConfig, layout::Layout, open_ngram_table};
     use crate::gguf::GgufFile;

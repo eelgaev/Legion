@@ -251,7 +251,7 @@ fn cuda_rows_do_not_depend_on_the_step() {
 /// router's shape, over a graph of 48 calls (one per MoE layer).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; prints timings"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_speed_next_to_cublas() {
     let mut gpu = gpu();
     if !device_supported() {
@@ -363,7 +363,7 @@ fn cuda_tiles_keep_the_bits() {
 /// Qwen4-35B-A3B's router shape (2048 x 256), over a graph of 40 calls (#1392).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; prints timings"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_speed_small_router() {
     let _shape = shape_guard();
     let mut gpu = gpu();

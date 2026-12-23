@@ -1,8 +1,5 @@
 #[test]
-#[cfg_attr(
-    feature = "cuda",
-    ignore = "touches the GPU: run with --ignored when allowed"
-)]
+#[cfg_attr(feature = "cuda", ignore = "needs a GPU")]
 fn cuda_devices_match_feature() {
     let n = legion::ggml::cuda_device_count();
     if cfg!(feature = "cuda") {

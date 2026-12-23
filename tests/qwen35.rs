@@ -78,7 +78,7 @@ fn prompt_ids(tok: &Tokenizer, text: &str) -> Vec<u32> {
 
 /// Writes `<ref dir>/<name>.ids` for every prompt, the input for `llama_ref`.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn write_prompt_ids() {
     let (gguf, _) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -135,7 +135,7 @@ fn agreement(ours: &[f32], theirs: &[f32], n_vocab: usize) -> Agreement {
 }
 
 #[test]
-#[ignore = "needs the real model and llama.cpp reference logits"]
+#[ignore = "needs a model (the real model and llama.cpp reference logits)"]
 fn prompt_logits_match_llama_cpp() {
     let (gguf, mut backend) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -227,7 +227,7 @@ fn prompt_logits_match_llama_cpp() {
 /// exact mode) for one prompt (LEGION_TEST_QWEN35_TRACE_PROMPT, default `france`), printing the first tensor that drifts. With
 /// LEGION_TEST_QWEN35_DUMP=<dir>, our tensors are also written there (`<name>.bin`, raw f32).
 #[test]
-#[ignore = "needs the real model and a llama.cpp tensor dump"]
+#[ignore = "needs a model (the real model and a llama.cpp tensor dump)"]
 fn trace_against_llama_cpp() {
     let (gguf, mut backend) = load();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -309,7 +309,7 @@ fn trace_against_llama_cpp() {
 /// own reductions and fused ops), so this is a statistical check like the `default` one above.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_matches_cpu() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let path = env("LEGION_TEST_QWEN35_CUDA");
@@ -377,7 +377,7 @@ fn cuda_matches_cpu() {
 /// kernels with or without `use_ref` (a one-token matmul is always a GEMV), so this also pins
 /// what production decode computes.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn decode_matches_full_prompt() {
     decode_against_full_prompt(true);
 }
@@ -387,7 +387,7 @@ fn decode_matches_full_prompt() {
 /// Measured: 4B max |diff| 0.27, max KL 7.8e-4; 35B MoE max |diff| 7.0 (one routing flip),
 /// max KL 1.4e-2; same greedy tokens in both.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn decode_close_to_full_prompt_default_kernels() {
     decode_against_full_prompt(false);
 }
@@ -468,7 +468,7 @@ fn decode_against_full_prompt(exact: bool) {
 /// logits, bit for bit, as each prompt run alone through [`Model::forward`], and so the same
 /// greedy tokens.
 #[test]
-#[ignore = "needs the real model"]
+#[ignore = "needs a model (the real model)"]
 fn batched_decode_matches_alone() {
     use legion::model::core::{Executor, Group, KV_BLOCK, Logits, SeqInput};
     const STEPS: usize = 8;
@@ -620,7 +620,7 @@ fn batched_decode_matches_alone() {
 /// this pins that path. Statistical, like `cuda_matches_cpu`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU and the real model"]
+#[ignore = "needs a GPU; needs a model (the real model)"]
 fn cuda_decode_matches_cpu() {
     use legion::ggml::{DeviceKind, device_by_kind};
     let path = env("LEGION_TEST_QWEN35_CUDA");

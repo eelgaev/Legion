@@ -204,7 +204,7 @@ fn cpu_reference_is_the_dequantized_product() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a Turing GPU without tensor cores"]
+#[ignore = "needs a GPU (compute capability 7.5); note: one without tensor cores"]
 fn cuda_tu_mmq_is_ggml_bit_for_bit() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -212,7 +212,7 @@ fn cuda_tu_mmq_is_ggml_bit_for_bit() {
         .init()
         .unwrap();
     if !crate::hw::per_device::turing_without_tensor_cores(0) {
-        eprintln!("not a Turing GPU without tensor cores: skipped");
+        eprintln!("skipped: not a Turing GPU without tensor cores");
         return;
     }
     let sms = crate::hw::per_device::sm_count(0) as i64;

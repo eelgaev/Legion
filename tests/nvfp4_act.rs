@@ -126,7 +126,7 @@ mod cuda {
     }
 
     #[test]
-    #[ignore = "needs a GPU and a ModelOpt NVFP4 checkpoint"]
+    #[ignore = "needs a GPU; needs a model (a ModelOpt NVFP4 checkpoint)"]
     fn nvfp4_activation_precision() {
         let dir = std::env::var("LEGION_TEST_NVFP4_HF").expect("LEGION_TEST_NVFP4_HF is not set");
         let gguf = GgufFile::open(&dir).unwrap();

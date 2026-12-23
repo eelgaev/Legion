@@ -5,7 +5,7 @@
 //! CUDA1: every arrangement's outputs must be the plain ops' bits, and the time per layer is
 //! printed for each.
 //!
-//! `cargo test --release --features cuda --test expert_peer_fetch_cuda -- --ignored --nocapture --test-threads 1`
+//! `scripts/gpu-tests expert_peer_fetch_cuda`
 //! Needs two GPUs on one host NUMA node with peer access that can read pinned host memory in
 //! place (an AC922 pair: `CUDA_VISIBLE_DEVICES=0,1`). `PEER_HITS` (default `0,0.6,0.8,0.9`)
 //! picks the hit rates. Columns: `plain`: unsplit; `side`: #253's side stream (8 CTAs); `peer`:
@@ -15,7 +15,11 @@
 
 #![cfg(feature = "cuda")]
 
-use legion::ggml::{ComputeAllocator, Context, backend_by_name, quantize, types};
+#[path = "common/experts.rs"]
+mod experts;
+
+use experts::experts;
+use legion::ggml::{ComputeAllocator, Context, backend_by_name, types};
 use legion::model::core::expert_mv::{self, overlap, peer};
 
 struct Rng(u64);
@@ -30,12 +34,6 @@ impl Rng {
     fn f32(&mut self) -> f32 {
         ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     }
-}
-
-fn experts(ty: u32, k: usize, rows: usize, n_expert: usize, seed: u64) -> Vec<u8> {
-    let mut rng = Rng(seed | 1);
-    let w: Vec<f32> = (0..k * rows * n_expert).map(|_| rng.f32() * 0.05).collect();
-    quantize(ty, &w, k)
 }
 
 /// `n_used` distinct ids per token over a tiered tensor of `n_slots` VRAM slots then `n_expert`
@@ -75,7 +73,7 @@ const LAYERS: usize = 8;
 type Run = (&'static str, bool, bool, usize, (usize, usize), bool);
 
 #[test]
-#[ignore = "needs two CUDA GPUs on one node with peer access that can read host memory"]
+#[ignore = "needs two GPUs (peer access); note: on one node, and able to read host memory"]
 fn peer_fetch_is_bitwise_and_timed() {
     use legion::residency::cuda::{caps, host_arena, share_host_part, tiered};
     expert_mv::set_enabled(true);

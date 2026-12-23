@@ -67,7 +67,7 @@ fn run(
 }
 
 #[test]
-#[ignore = "needs a GPU whose driver maps host NUMA memory"]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
 fn tiered_pool_reads_like_device_memory() {
     let mut backend = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
@@ -153,7 +153,7 @@ fn tiered_pool_reads_like_device_memory() {
 /// rows merged across launches) match it to the F16 rounding of the weights. On the device's default prefill
 /// kernel, on the m8n8k4 one (sm_70's, run emulated past it) and on the FP32 FMA one.
 #[test]
-#[ignore = "needs a GPU whose driver maps host NUMA memory"]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
 fn staged_prefill_reads_like_device_memory() {
     let mut backend = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
@@ -252,7 +252,7 @@ fn staged_prefill_reads_like_device_memory() {
 /// own, in VRAM allocations of at most 32 MiB) reads like one in ggml's CUDA buffer, bit for
 /// bit, for decode and prefill.
 #[test]
-#[ignore = "needs a GPU with virtual memory management"]
+#[ignore = "needs a GPU; note: the GPU must have virtual memory management"]
 fn vmm_pool_reads_like_device_memory() {
     let mut backend = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))

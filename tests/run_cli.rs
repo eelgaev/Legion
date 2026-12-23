@@ -30,7 +30,7 @@ fn model_flag_is_required() {
 }
 
 #[test]
-#[ignore = "needs LEGION_TEST_GGUF (a Qwen3.5 GGUF); runs on the CPU"]
+#[ignore = "needs a model (LEGION_TEST_GGUF, a Qwen3.5 GGUF, runs on the CPU)"]
 fn greedy_run_is_deterministic_and_prints_stats() {
     let gguf = std::env::var("LEGION_TEST_GGUF").expect("set LEGION_TEST_GGUF");
     let args = [

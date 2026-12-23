@@ -114,7 +114,7 @@ fn two_hundred_tensors_load_identically_with_one_and_four_threads() {
 /// Loads a real model into host memory: `LEGION_TEST_GGUF=/path/model.gguf cargo test --release
 /// --test weights -- --ignored --nocapture`.
 #[test]
-#[ignore = "needs LEGION_TEST_GGUF pointing at a real model"]
+#[ignore = "needs a model (LEGION_TEST_GGUF pointing at a real model)"]
 fn loads_a_real_model() {
     let path = std::env::var("LEGION_TEST_GGUF").expect("set LEGION_TEST_GGUF");
     let gguf = GgufFile::open(&path).unwrap();
@@ -242,7 +242,7 @@ fn rss_kib() -> u64 {
 /// `LEGION_TEST_GGUF=.../Qwen3.5-4B-Q8_0.gguf cargo test --release --test weights --
 /// --ignored --nocapture mmap_real_model`.
 #[test]
-#[ignore = "needs LEGION_TEST_GGUF pointing at a real qwen35 model"]
+#[ignore = "needs a model (LEGION_TEST_GGUF pointing at a real qwen35 model)"]
 fn mmap_real_model_logits_and_numbers() {
     use legion::model::core::Model;
     use legion::tokenizer::Tokenizer;
