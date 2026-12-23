@@ -103,8 +103,9 @@ fn far(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Every sub-layer of every layer kind writes what the hook leaves of it, each layer by its own
-/// direction; layers without a direction and the files stay. In F32 to float noise all the way
-/// to the logits. In Q8_0 every stored value is within half a step of the exact one and the
+/// direction; layers without a direction and the files stay. In F32 to float noise, which the
+/// F16 KV cache and the norms grow from layer to layer: 1e-5 in the first layer, whose inputs
+/// are the same, 1e-3 to the logits. In Q8_0 every stored value is within half a step of the exact one and the
 /// first layer, whose inputs are the same, writes the same to that rounding; later layers'
 /// inputs differ by it, which can route a token to other experts, so the logits only have to be
 /// much nearer to the hook's than the plain model's are.
@@ -112,7 +113,12 @@ fn far(a: &[f32], b: &[f32]) -> f32 {
 fn changed_weights_do_what_the_hook_does() {
     for ty in [types::F32, types::Q8_0] {
         let exact = ty == types::F32;
-        let tolerance = if exact { 1e-4f32 } else { 0.05 };
+        // Of the first layer, and of the others and the logits.
+        let (first, later) = if exact {
+            (1e-5f32, 1e-3)
+        } else {
+            (0.05, f32::INFINITY)
+        };
         let dir = tempfile::tempdir().unwrap();
         let stock = model(&dir, ty);
         let hp = Hparams::from_gguf(&stock).unwrap();
@@ -142,20 +148,21 @@ fn changed_weights_do_what_the_hook_does() {
         let (fixed, fixed_writes) = run(&changed, None);
         let effect = far(&hook, &off);
         let name = type_name(ty);
-        let (d, most) = (far(&hook, &fixed), if exact { 1e-4 } else { 0.5 * effect });
-        assert!(
-            d < most,
-            "{name}: logits {d} apart, the vector's effect {effect}"
-        );
+        let d = far(&hook, &fixed);
+        eprintln!("{name}: logits {d} apart, the vector's effect {effect}");
         let mut moved = 0;
         for ((h, f), o) in hook_writes.iter().zip(&fixed_writes).zip(&off_writes) {
             assert_eq!(h.name, f.name);
             let d = far(&h.data, &f.data);
-            if exact || h.name.ends_with("-0") {
-                assert!(d < tolerance, "{name} {}: {d}", h.name);
-            }
-            moved += usize::from(far(&h.data, &o.data) > 2.0 * tolerance);
+            eprintln!("{name} {}: {d}", h.name);
+            let most = if h.name.ends_with("-0") { first } else { later };
+            assert!(d < most, "{name} {}: {d}", h.name);
+            moved += usize::from(far(&h.data, &o.data) > 0.1);
         }
+        assert!(
+            d < later.min(0.5 * effect),
+            "{name}: logits {d} of {effect}"
+        );
         assert!(moved > 0, "the vector did nothing");
         assert!(bytes() == before, "a file was written");
     }
