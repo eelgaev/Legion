@@ -210,21 +210,23 @@ export const DECODE_WINDOW_S = 1;
  *  DECODE_WINDOW_S later: a step's tokens land together, and next to a long prompt a step takes
  *  seconds, so tokens per interval read 0 or a spike (DecodeRate in src/dashboard/ui.rs). */
 export class DecodeRate {
-  landed = []; // [uptime, generated]
+  landed = []; // [uptime, generated]; empty after attaching inside a step
+  seen = 0;
   tokS = 0;
   update(s, first) {
     const now = s.uptime_s;
     const n = s.engine.generated_tokens;
-    const last = this.landed[this.landed.length - 1];
-    if (first || !last || n < last[1]) {
-      this.landed = [[now, n]];
-      this.tokS = 0;
-      return;
-    }
-    if (n > last[1]) {
+    const was = this.seen;
+    this.seen = n;
+    if (first || n < was) this.landed = [];
+    if (!first && n > was) {
       this.landed.push([now, n]);
       while (this.landed.length > 2 && now - this.landed[1][0] >= DECODE_WINDOW_S) this.landed.shift();
     } else if (s.engine.decoding === 0) this.landed = [[now, n]];
+    if (!this.landed.length) {
+      this.tokS = 0;
+      return;
+    }
     const [t0, n0] = this.landed[0];
     const [t1, n1] = this.landed[this.landed.length - 1];
     const seconds = Math.max(t1 - t0, now - t1);

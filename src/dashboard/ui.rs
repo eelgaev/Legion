@@ -227,21 +227,23 @@ pub const DECODE_WINDOW_S: f64 = 1.0;
 /// they land. A stall longer than the time measured pulls the rate down as it goes on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecodeRate {
-    /// `(uptime, generated)`: the last idle snapshot, then every one with new tokens.
+    /// `(uptime, generated)`: the last idle snapshot, then every one with new tokens. Empty
+    /// after attaching to a server inside a step: when that step began is unknown, so the first
+    /// tokens only start the clock.
     landed: VecDeque<(f64, u64)>,
+    /// Generated tokens at the last snapshot.
+    seen: u64,
     pub tok_s: f64,
 }
 
 impl DecodeRate {
     fn update(&mut self, s: &Snapshot, first: bool) {
         let (now, n) = (s.uptime_s, s.engine.generated_tokens);
-        if first || self.landed.back().is_none_or(|&(_, was)| n < was) {
-            self.landed = VecDeque::from([(now, n)]);
-            self.tok_s = 0.0;
-            return;
+        let was = std::mem::replace(&mut self.seen, n);
+        if first || n < was {
+            self.landed.clear();
         }
-        let new = self.landed.back().is_some_and(|&(_, was)| n > was);
-        if new {
+        if !first && n > was {
             self.landed.push_back((now, n));
             while self.landed.len() > 2 && now - self.landed[1].0 >= DECODE_WINDOW_S {
                 self.landed.pop_front();
@@ -250,6 +252,7 @@ impl DecodeRate {
             self.landed = VecDeque::from([(now, n)]);
         }
         let (Some(&(t0, n0)), Some(&(t1, n1))) = (self.landed.front(), self.landed.back()) else {
+            self.tok_s = 0.0;
             return;
         };
         let seconds = (t1 - t0).max(now - t1);

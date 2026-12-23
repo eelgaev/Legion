@@ -2997,15 +2997,16 @@ fn spark_mixed(t: f64) -> Snapshot {
 fn decode_next_to_a_long_prompt_keeps_its_rate_between_steps() {
     let mut app = App::new("x", Conn::Local);
     let mut seen = Vec::new();
+    // Attached 1 s into a step.
     for i in 0..=80 {
-        app.push_snapshot(spark_mixed(f64::from(i) * 0.25));
+        app.push_snapshot(spark_mixed(1.0 + f64::from(i) * 0.25));
         seen.push(app.decode.tok_s);
     }
-    // 27 tokens a step of 1.85 s: 14.6 tok/s. The first landing is at 2.0 s; from the second
-    // one on every frame is within a snapshot's interval of the truth.
-    assert!(seen[8..].iter().all(|&v| v > 0.0), "{seen:?}");
+    // 27 tokens a step of 1.85 s: 14.6 tok/s. The first landing (at 2.0 s) only starts the
+    // clock; from the second (3.75 s) on every frame is within a snapshot's interval of it.
+    assert!(seen[..11].iter().all(|&v| v == 0.0), "{seen:?}");
     let want = 27.0 / STEP_S;
-    for v in &seen[16..] {
+    for v in &seen[11..] {
         assert!((v / want - 1.0).abs() < 0.15, "{v} of {want}: {seen:?}");
     }
     assert!(app.max(PeakOf::Decode).unwrap() < want * 1.15);
