@@ -878,11 +878,14 @@ impl Run<'_> {
         refused: &mut bool,
         late: &mut Option<LateInput<'_>>,
     ) -> Result<(), GgmlError> {
-        for (k, piece) in e.pieces.iter().enumerate() {
-            let range = match piece {
+        let mut next = 0;
+        while next < e.pieces.len() {
+            let k = next;
+            let range = match &e.pieces[k] {
                 Piece::Direct(u) => {
                     // SAFETY: the caller's.
                     unsafe { self.unit(self.units[*u], late)? };
+                    next += 1;
                     continue;
                 }
                 Piece::Captured(r) => r.clone(),
@@ -897,12 +900,18 @@ impl Run<'_> {
                         e.execs[k] = Some(x);
                     }
                     Err(why) => {
+                        // A refused head has not run: whole, once, before giving up.
+                        let whole = super::unsplit(&mut e.pieces, &mut e.execs, k);
                         // SAFETY: the caller's.
-                        unsafe { self.log_refused(k, &range, &why) };
+                        unsafe { self.log_refused(k, &range, &why, whole) };
+                        if whole {
+                            continue;
+                        }
                         *refused = true;
                     }
                 }
             }
+            next += 1;
             let launched = match &e.execs[k] {
                 // SAFETY: a capture of this device's kernels; its stream.
                 Some(x) => unsafe { x.launch(self.stream) }.map_err(|status| {
@@ -980,18 +989,29 @@ impl Run<'_> {
     /// # Safety
     /// As for [`Self::unit`].
     unsafe fn capture_pieces(&self, e: &mut Captured, refused: &mut bool) {
-        for (k, piece) in e.pieces.iter().enumerate() {
-            let Piece::Captured(r) = piece else { continue };
+        let mut next = 0;
+        while next < e.pieces.len() {
+            let k = next;
+            let Piece::Captured(r) = e.pieces[k].clone() else {
+                next += 1;
+                continue;
+            };
             let t = Instant::now();
             // SAFETY: the caller's.
             match unsafe { self.capture(&self.units[r.clone()]) } {
                 Ok(x) => {
                     self.counted(t.elapsed());
                     e.execs[k] = Some(x);
+                    next += 1;
                 }
                 Err(why) => {
+                    // As in [`Self::pieces`]: a refused head whole, once.
+                    let whole = super::unsplit(&mut e.pieces, &mut e.execs, k);
                     // SAFETY: the caller's.
-                    unsafe { self.log_refused(k, r, &why) };
+                    unsafe { self.log_refused(k, &r, &why, whole) };
+                    if whole {
+                        continue;
+                    }
                     *refused = true;
                     return;
                 }
@@ -999,19 +1019,25 @@ impl Run<'_> {
         }
     }
 
-    /// Warns that the capture of piece `k`, units `r`, was refused (`why`), so the graph runs
-    /// directly, without replay, until its words change. Once per shape of refusal: a graph
-    /// built again step after step does not fill the log.
+    /// Warns that the capture of piece `k`, units `r`, was refused (`why`): a head is captured
+    /// with the rest of its capture next (`whole`), else the graph runs directly, without
+    /// replay, until its words change. Once per shape of refusal: a graph built again step
+    /// after step does not fill the log.
     ///
     /// # Safety
     /// As for [`Self::unit`].
-    unsafe fn log_refused(&self, k: usize, r: &std::ops::Range<usize>, why: &Refusal) {
+    unsafe fn log_refused(&self, k: usize, r: &std::ops::Range<usize>, why: &Refusal, whole: bool) {
         // SAFETY: the caller's.
         let nodes = unsafe { self.describe(&self.units[r.clone()]) };
         if super::first_refusal((self.units.len(), k, r.clone(), why.status)) {
             tracing::warn!(
-                "stage graph capture refused, the graph runs without replay: piece {k}, units \
+                "stage graph capture refused, {}: piece {k}, units \
                  {}..{} of {} ({nodes}): {}, CUDA status {}",
+                if whole {
+                    "capturing it unsplit"
+                } else {
+                    "the graph runs without replay"
+                },
                 r.start,
                 r.end,
                 self.units.len(),

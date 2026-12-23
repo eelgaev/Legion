@@ -448,6 +448,11 @@ fn plan_captures_mmq_expert_segments_with_mmq_ids() {
     }
 }
 
+/// No op forks a side stream.
+fn stay(_: &Unit) -> SideEdge {
+    SideEdge::Stay
+}
+
 /// A big capture becomes a head of at least 1/HEAD_DIV of its nodes and the rest; small
 /// captures and direct units stay as they are (#836).
 #[test]
@@ -462,7 +467,7 @@ fn split_heads_cut_big_captures_after_a_short_head() {
     }
     let p = pieces(&u, |u| *u != Fill);
     assert_eq!(p, vec![Piece::Direct(0), Piece::Captured(1..201)]);
-    let s = split_heads(p, &u);
+    let s = split_heads(p, &u, SPLIT_MIN_NODES, stay);
     // ceil(900 / 32) = 29 nodes: four segments and three external ops (8 + 1 + 8 + 1 + 8 + 1 + 8).
     let want = (900 + HEAD_DIV - 1) / HEAD_DIV;
     assert_eq!(
@@ -479,17 +484,17 @@ fn split_heads_cut_big_captures_after_a_short_head() {
     // Under SPLIT_MIN_NODES: whole.
     let small: Vec<Unit> = (0..10).map(|k| Segment(10 * k, 10 * k + 10)).collect();
     let p = pieces(&small, |_| true);
-    assert_eq!(split_heads(p.clone(), &small), p);
+    assert_eq!(split_heads(p.clone(), &small, SPLIT_MIN_NODES, stay), p);
 
     // One unit holding everything cannot be cut (segments are ggml's to fuse).
     let one = [Segment(0, SPLIT_MIN_NODES * 2)];
     let p = pieces(&one, |_| true);
-    assert_eq!(split_heads(p.clone(), &one), p);
+    assert_eq!(split_heads(p.clone(), &one, SPLIT_MIN_NODES, stay), p);
 
     // A first unit big enough to be the head alone.
     let two = [Segment(0, 600), External(600)];
     assert_eq!(
-        split_heads(pieces(&two, |_| true), &two),
+        split_heads(pieces(&two, |_| true), &two, SPLIT_MIN_NODES, stay),
         vec![Piece::Captured(0..1), Piece::Captured(1..2)]
     );
 }
@@ -513,6 +518,8 @@ fn split_heads_cover_every_unit_once() {
                 mask >> i & 1 == 1
             }),
             &u,
+            SPLIT_MIN_NODES,
+            stay,
         );
         let order: Vec<usize> = p
             .iter()
@@ -526,6 +533,68 @@ fn split_heads_cover_every_unit_once() {
             .collect();
         assert_eq!(order, (0..u.len()).collect::<Vec<_>>(), "mask {mask:b}");
     }
+}
+
+/// The head grows past a forked side stream to its join, and no further than 1 / HEAD_MAX_DIV
+/// of the capture: then it stays whole (#1452).
+#[test]
+fn split_heads_never_cut_an_open_fork() {
+    // 1,000 single-node units.
+    let u: Vec<Unit> = (0..1000).map(Unit::External).collect();
+    let split = |forks: &[(i32, i32)]| {
+        let s = split_heads(pieces(&u, |_| true), &u, SPLIT_MIN_NODES, |u| match u {
+            Unit::External(i) if forks.iter().any(|f| f.0 == *i) => SideEdge::Fork,
+            Unit::External(i) if forks.iter().any(|f| f.1 == *i) => SideEdge::Join,
+            _ => SideEdge::Stay,
+        });
+        match &s[..] {
+            [Piece::Captured(a), Piece::Captured(b)] => {
+                assert_eq!((a.start, a.end, b.end), (0, b.start, 1000));
+                Some(a.end)
+            }
+            [Piece::Captured(r)] => {
+                assert_eq!(*r, 0..1000);
+                None
+            }
+            s => panic!("{s:?}"),
+        }
+    };
+    // ceil(1000 / 32) nodes without a fork there, or with one joined before or forked after.
+    assert_eq!(split(&[]), Some(32));
+    assert_eq!(split(&[(3, 20), (32, 60)]), Some(32));
+    // Forked before the cut: right after the join, also across a second fork inside the first.
+    assert_eq!(split(&[(3, 50)]), Some(51));
+    assert_eq!(split(&[(31, 40)]), Some(41));
+    assert_eq!(split(&[(3, 50), (40, 60)]), Some(61));
+    // The next fork right behind the join does not matter.
+    assert_eq!(split(&[(3, 50), (51, 90)]), Some(51));
+    // Up to 1000 / 8 nodes, else whole; a fork never joined too.
+    assert_eq!(split(&[(3, 124)]), Some(125));
+    assert_eq!(split(&[(3, 126)]), None);
+    assert_eq!(split(&[(3, 2000)]), None);
+}
+
+/// A refused head goes back together with its rest, and with nothing else (#1452).
+#[test]
+fn a_split_capture_is_put_back_together_once() {
+    let c = Piece::Captured;
+    let mut p = vec![c(0..3), c(3..9), Piece::Direct(9), c(10..12)];
+    let mut x = vec![Some(1), Some(2), None, Some(3)];
+    assert!(unsplit(&mut p, &mut x, 0));
+    assert_eq!(p, vec![c(0..9), Piece::Direct(9), c(10..12)]);
+    assert_eq!(x, vec![None, None, Some(3)]);
+    for k in 0..4 {
+        assert!(!unsplit(&mut p, &mut x, k), "{k}");
+    }
+    assert_eq!(p.len(), 3);
+}
+
+/// A refused capture is logged once per shape.
+#[test]
+fn a_refusal_is_logged_once() {
+    assert!(first_refusal((7, 0, 0..3, 904)));
+    assert!(!first_refusal((7, 0, 0..3, 904)));
+    assert!(first_refusal((7, 0, 0..3, 900)));
 }
 
 /// A segment is captured only if ggml-cuda could capture every node of it.

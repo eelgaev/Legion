@@ -17,6 +17,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use crate::ggml::stage_graph::SideEdge;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 #[cfg(test)]
@@ -96,6 +97,10 @@ pub fn side_cc(cc: Option<i32>) -> bool {
 
 /// Whether graphs built now run the op's kernel on a side stream ([`set_router_side`]).
 pub fn side() -> bool {
+    #[cfg(test)]
+    if super::l2_prefetch::tests::FORK_ANYWHERE.get() {
+        return true;
+    }
     match SIDE.load(Ordering::Relaxed) {
         SIDE_ON => true,
         SIDE_OFF => false,
@@ -123,10 +128,24 @@ pub fn set_side(wts: Tensor<'_>) {
 /// The op's parameter that says it runs on the side stream ([`set_side`]).
 const P_SIDE: usize = 1;
 
+/// What the op's weights node does to the side stream
+/// ([`crate::ggml::stage_graph::SideEdges`]): forks it where [`set_side`] put it there.
+pub(crate) fn side_edge(op: &ExternalOp, node: &ffi::ggml_tensor) -> SideEdge {
+    if std::ptr::eq(op, &ROUTER_MV) && crate::ggml::external_params(node)[P_SIDE] != 0 {
+        SideEdge::Fork
+    } else {
+        SideEdge::Stay
+    }
+}
+
 /// Whether the router weight `w` (F32 `[k_embd, n_expert]`) of layer `il` over `x` (F32
 /// `[k_embd, n]`) takes the op for the top `k`: switched on, a CUDA build on a GPU that runs it
 /// ([`device_supported`]), the weight in that GPU's memory, and [`fits`].
 pub fn takes(w: Tensor<'_>, x: Tensor<'_>, k: i64, il: usize) -> bool {
+    #[cfg(test)]
+    if super::l2_prefetch::tests::FORK_ANYWHERE.get() {
+        return il < SLOTS && fits(w, x, k);
+    }
     ON.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
         && il < SLOTS

@@ -17,6 +17,26 @@ impl Model {
         tokens: &[u32],
         mut f: impl FnMut(&ExternalOp, &ffi::ggml_tensor),
     ) -> Result<(), ModelError> {
+        self.step_graph(state, tokens, |g| {
+            // SAFETY: a live graph, node indices in range; `op_of` reads a node's params.
+            unsafe {
+                for i in 0..ffi::ggml_graph_n_nodes(g) {
+                    let node = ffi::ggml_graph_node(g, i);
+                    if let Some(op) = op_of(node) {
+                        f(op, &*node);
+                    }
+                }
+            }
+        })
+    }
+
+    /// [`Self::step_external_ops`]' graph itself, live (and not allocated) while `f` runs.
+    pub(crate) fn step_graph(
+        &self,
+        state: &SeqState,
+        tokens: &[u32],
+        f: impl FnOnce(*mut ffi::ggml_cgraph),
+    ) -> Result<(), ModelError> {
         let groups = [Group {
             slot: 0,
             seqs: vec![SeqInput {
@@ -42,15 +62,7 @@ impl Model {
             &shape,
             Traced::Nothing,
         )?;
-        for i in 0..graph.nodes() {
-            // SAFETY: a node of the graph just built; `op_of` reads its params.
-            unsafe {
-                let node = ffi::ggml_graph_node(graph.raw(), i as i32);
-                if let Some(op) = op_of(node) {
-                    f(op, &*node);
-                }
-            }
-        }
+        f(graph.raw());
         Ok(())
     }
 }

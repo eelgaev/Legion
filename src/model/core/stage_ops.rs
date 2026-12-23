@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ggml::stage_graph::SideEdge;
 use crate::ggml::{ExternalOp, ffi};
 
 #[cfg(test)]
@@ -311,6 +312,21 @@ pub fn capture_safe(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
         name if COMMIT.contains(&name) => COMMIT_CAPTURE.load(Ordering::Relaxed),
         name => listed(name, crate::ggml::stage_graph::small_step()),
     }
+}
+
+/// What `node`'s launch of `op` does to the side stream of [`super::l2_prefetch`]
+/// ([`crate::ggml::stage_graph::SideEdges`]), as the op's own module tells it. The decode
+/// read-ahead's lanes ([`super::read_ahead`]) are not in it: a capture's end joins those.
+pub fn side_edge(op: &ExternalOp, node: &ffi::ggml_tensor) -> SideEdge {
+    [
+        super::l2_prefetch::side_edge,
+        crate::model::fp8::side_edge,
+        super::router_mv::side_edge,
+    ]
+    .iter()
+    .map(|edge| edge(op, node))
+    .find(|&e| e != SideEdge::Stay)
+    .unwrap_or(SideEdge::Stay)
 }
 
 /// Whether a capture may hold an op `name` of [`PURE`], [`SMALL`], [`SMALL_MM`], [`INKLING`]

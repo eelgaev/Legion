@@ -43,12 +43,12 @@
 
 use std::sync::OnceLock;
 
-#[cfg(any(test, feature = "cuda"))]
 use crate::ggml::external_params;
+use crate::ggml::stage_graph::SideEdge;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 pub mod tp;
 
 static L2_PREFETCH: ExternalOp = ExternalOp {
@@ -174,6 +174,10 @@ pub fn forked() -> bool {
 /// compute capability 12.x, `w` in that GPU's memory and 16-byte aligned, `n` up to
 /// [`MAX_TOKENS`].
 pub fn takes(w: Tensor<'_>, n: i64) -> bool {
+    #[cfg(test)]
+    if tests::FORK_ANYWHERE.get() {
+        return (1..=MAX_TOKENS).contains(&n) && w.nbytes() >= CHUNK;
+    }
     cfg!(feature = "cuda")
         && (1..=MAX_TOKENS).contains(&n)
         && crate::ggml::stage_graph::enabled()
@@ -253,8 +257,31 @@ pub fn side_join<'a>(ctx: &'a Context, after: Tensor<'a>, keep: &[Tensor<'a>]) -
     ctx.external(&SIDE_JOIN, types::F32, [1, 1, 1, 1], &srcs)
 }
 
+/// What a node of this module's ops does to the side stream
+/// ([`crate::ggml::stage_graph::SideEdges`]): [`ahead`] on the side stream forks it, its
+/// [`join`] and every [`side_join`] join it.
+pub(crate) fn side_edge(op: &ExternalOp, node: &ffi::ggml_tensor) -> SideEdge {
+    // As `plan`, but for the weight's address: a fork that launches nothing has a join that
+    // waits for nothing, so counting both keeps the balance.
+    let forks = |pf: &ffi::ggml_tensor| {
+        let [_, n, on_side, ..] = external_params(pf);
+        n > 0 && on_side != 0
+    };
+    if std::ptr::eq(op, &L2_PREFETCH) && forks(node) {
+        SideEdge::Fork
+    } else if std::ptr::eq(op, &SIDE_JOIN) {
+        SideEdge::Join
+    // SAFETY: a node made by `join`: src[1] a node made by `ahead`.
+    } else if std::ptr::eq(op, &L2_JOIN) && forks(unsafe { &*node.src[1] }) {
+        SideEdge::Join
+    } else {
+        SideEdge::Stay
+    }
+}
+
 /// Runs `launch` on the side stream forked from `stream` at this point, then records the side
-/// stream's done event for a [`side_join`]. In a capture, the node(s) `launch` captured keep the
+/// stream's done event for a [`side_join`]. The op whose launcher calls this tells the stage
+/// graphs so ([`super::stage_ops::side_edge`]). In a capture, the node(s) `launch` captured keep the
 /// least priority (`stage_graph::prio`).
 #[cfg(feature = "cuda")]
 pub(crate) fn on_side(

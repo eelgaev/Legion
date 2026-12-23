@@ -18,6 +18,7 @@
 //! E4M3 here is the `fn` variant every FP8 checkpoint uses: 4 exponent bits (bias 7), 3 mantissa
 //! bits, subnormals, no infinities, `0x7f` / `0xff` NaN, largest finite 448.
 
+use crate::ggml::stage_graph::SideEdge;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,6 +34,16 @@ static FP8_MM: ExternalOp = ExternalOp {
 /// Parameter slot of a [`mul_mat`] node: 1 launches it on the side stream of
 /// [`crate::model::core::l2_prefetch::on_side`] (#689 round 13, the DeltaNet z projection).
 pub(crate) const P_SIDE: usize = 2;
+
+/// What a [`mul_mat`] node does to the side stream
+/// ([`crate::ggml::stage_graph::SideEdges`]): forks it with [`P_SIDE`] set.
+pub(crate) fn side_edge(op: &ExternalOp, node: &ffi::ggml_tensor) -> SideEdge {
+    if std::ptr::eq(op, &FP8_MM) && crate::ggml::external_params(node)[P_SIDE] != 0 {
+        SideEdge::Fork
+    } else {
+        SideEdge::Stay
+    }
+}
 
 /// `t`, or its first source, when that is a [`mul_mat`] node (of `ctx`).
 pub(crate) fn mm_node<'a>(ctx: &'a Context, t: Tensor<'a>) -> Option<Tensor<'a>> {

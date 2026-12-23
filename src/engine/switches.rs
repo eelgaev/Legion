@@ -725,6 +725,7 @@ pub struct Switches {
 fn apply_stage_graphs(on: bool) {
     use crate::ggml::stage_graph;
     stage_graph::set_safe_ops(crate::model::core::stage_ops::capture_safe);
+    stage_graph::set_side_edges(crate::model::core::stage_ops::side_edge);
     #[cfg(feature = "cuda")]
     stage_graph::set_capture_edge(crate::model::core::read_ahead::settle);
     let ggml_off = std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some();
