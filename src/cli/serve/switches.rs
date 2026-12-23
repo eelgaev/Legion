@@ -1373,7 +1373,7 @@ pub(in crate::cli) struct SwitchArgs {
     /// Opt-in, moves output. qwen4exp passes where every sequence is in its prompt (steps of
     /// 256+ tokens), on compute capability 12.x GPUs (GB10, RTX 50, where the BF16 up-mix kernel
     /// runs) with BF16 mixer weights (the NVFP4 checkpoints; no effect elsewhere, with
-    /// --hc-xn-written, or with --tp-seq-par splitting the step): keep the hyper-connection
+    /// --hc-xn-written, or in --tp-overlap's micro-batches): keep the hyper-connection
     /// residual streams in BF16 between the mixers instead of F32, so the combine-and-norm (with
     /// the MoE output folded in) and the up-mix kernel move half the stream bytes. Math stays F32
     /// inside each kernel; each new stream value is rounded to BF16. In steps of 2048+ tokens

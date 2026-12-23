@@ -1927,9 +1927,9 @@ impl Model {
         // the mixers and combines on those only; each block's input is gathered from every
         // rank's share and its partial output reduce-scattered to them.
         let sp = if tap.on { None } else { self.tp_seq_par(n) };
-        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes without
-        // the sequence-parallel split.
-        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && sp.is_none() && !tap.on;
+        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
+        // `--tp-seq-par` in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
+        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && !tap.on;
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
         // `--tp-overlap` (#758): the split layers in two micro-batches.
