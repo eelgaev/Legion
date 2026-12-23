@@ -113,7 +113,7 @@ pub(super) fn parse(
     let n_head = u("attention.head_count")? as i64;
     for kv_layer in [n - 2, n - 1] {
         let (_, n_kv) = target.kv_dims(kv_layer);
-        if n_head % n_kv != 0 {
+        if n_kv <= 0 || n_head % n_kv != 0 {
             return Err(ModelError::Unsupported(format!(
                 "{n_head} assistant heads over the {n_kv} kv heads of target layer {kv_layer}"
             )));

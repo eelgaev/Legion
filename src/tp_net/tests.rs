@@ -907,3 +907,13 @@ fn ordinary_and_checked_connections_cannot_mix() {
         }
     });
 }
+
+#[test]
+fn abort_freezes_the_sequence_number() {
+    let group = comms(2, Duration::from_secs(5));
+    let c = &group[0];
+    c.abort("stop".into());
+    assert_eq!(c.next_seq().unwrap_err(), "stop");
+    assert!(c.all_reduce_host(&[1.], &mut [0.]).is_err());
+    assert_eq!(c.all_reduces(), 0);
+}

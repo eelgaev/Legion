@@ -1206,11 +1206,17 @@ impl Comm {
     }
 
     /// The next all-reduce's sequence number.
-    pub(super) fn next_seq(&self) -> u32 {
-        self.shared
+    pub(super) fn next_seq(&self) -> Result<u32, String> {
+        // Serialize issue with the first failure and its release of GPU waiters.
+        let error = self.shared.error.lock().expect("error lock");
+        if let Some(e) = &*error {
+            return Err(e.clone());
+        }
+        Ok(self
+            .shared
             .issued
             .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1)
+            .wrapping_add(1))
     }
 
     /// Gives the writer of each peer `send(peer)` and its reader `recv(peer)`.
@@ -1422,10 +1428,7 @@ impl Comm {
         send: impl Fn(usize) -> Arc<Vec<u8>>,
         recv_len: impl Fn(usize) -> usize,
     ) -> Result<Vec<Option<Vec<u8>>>, String> {
-        if let Some(e) = self.error() {
-            return Err(e);
-        }
-        let seq = self.next_seq();
+        let seq = self.next_seq()?;
         let mut rxs: Vec<Option<mpsc::Receiver<Vec<u8>>>> = (0..self.n).map(|_| None).collect();
         self.queue(
             |peer| SendJob::Owned {
@@ -1468,7 +1471,7 @@ impl Comm {
                 }
             }
         }
-        Ok(parts)
+        self.error().map_or(Ok(parts), Err)
     }
 
     /// Fails the communicator with `e` and cuts its connections at once, as a rank that died

@@ -2003,7 +2003,7 @@ impl Model {
             };
             read.into_iter().flatten().map(|t| t.raw()).collect()
         };
-        self.tp_guard = Some(crate::tp::Guard::for_files(plan, rank, find));
+        self.tp_guard = Some(crate::tp::Guard::for_files(plan, rank, self.tp_comm, find));
     }
 
     pub(crate) fn note_weight_copy(&self, ctx: &Context, name: &str, w: Tensor<'_>) {

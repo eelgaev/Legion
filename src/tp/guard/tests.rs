@@ -25,7 +25,11 @@ fn build_rank(
     let w = ctx.new_tensor(ty, &[64, 8]).as_input();
     let x = ctx.new_tensor(types::F32, &[64, 3]).as_input();
     let r = ctx.new_tensor(types::F32, &[8, 3]).as_input();
-    let _guard = Guard::over([1; 32], vec![(w.raw() as usize, (true, "down".into()))]);
+    let _guard = Guard::over(
+        [1; 32],
+        vec![(w.raw() as usize, (true, "down".into()))],
+        None,
+    );
     let mut g = ctx.new_graph(64);
     g.expand(f(&ctx, [w, x, r], &|t| all_reduce(&ctx, &sum, rank, t)));
     match ctx.alloc_graph(&g, ComputeAllocator::new(cpu)) {
@@ -385,6 +389,15 @@ fn only_plain_network_sums_discharge_a_partial() {
     use crate::tp_net;
     let mut peers = tp_net::tests::comms(2, std::time::Duration::from_secs(5));
     let c = tp_net::register(peers.pop().unwrap());
+    let err = build(types::F32, |ctx, [w, x, _], _| {
+        tp_net::all_reduce(ctx, -1, ctx.mul_mat(w, x))
+    })
+    .unwrap_err();
+    assert!(err.contains("wrong communicator"), "{err}");
+    refused(
+        build(types::F32, |ctx, [w, x, _], sum| sum(ctx.mul_mat(x, w))),
+        "no matmul",
+    );
     build(types::F32, |ctx, [w, x, r], _| {
         ctx.add(tp_net::all_reduce(ctx, c.id(), ctx.mul_mat(w, x)), r)
     })

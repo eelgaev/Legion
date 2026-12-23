@@ -21,7 +21,8 @@ mod tests;
 
 /// The loaded weights that are cut, by their tensor: whether by the columns of a matrix, and the
 /// name.
-static CUTS: RwLock<BTreeMap<usize, (bool, String)>> = RwLock::new(BTreeMap::new());
+struct Weight(bool, String, Option<i32>);
+static CUTS: RwLock<BTreeMap<usize, Weight>> = RwLock::new(BTreeMap::new());
 
 /// Has the graphs over one rank's weights checked while it lives.
 #[derive(Debug)]
@@ -36,31 +37,39 @@ impl Guard {
     /// not loaded (a head nothing drafts with) no graph reads. Of a copy that is not here the
     /// graphs' sums are refused, as sums of a value that is whole.
     pub fn new(p: &Plan, rank: usize, find: impl Fn(&str) -> Vec<*mut ffi::ggml_tensor>) -> Self {
-        Self::for_files(p, rank, |_, name| find(name))
+        Self::for_files(p, rank, None, |_, name| find(name))
     }
 
     pub(crate) fn for_files(
         p: &Plan,
         rank: usize,
+        comm: Option<i32>,
         find: impl Fn(u32, &str) -> Vec<*mut ffi::ggml_tensor>,
     ) -> Self {
-        let cuts = p.ranks[rank]
-            .cuts
-            .iter()
-            .filter_map(|(&id, cut)| match cut {
-                Cut::Along { dim, .. } => {
-                    let x = &p.global.params[id as usize];
-                    // A vector (a bias per head) has no columns.
-                    let matrix = x.shape.iter().skip(1).any(|&n| n > 1);
-                    Some((*dim == 0 && matrix, x.file, &x.name))
-                }
-                Cut::All => None,
-            });
+        let cuts =
+            p.ranks[rank]
+                .cuts
+                .iter()
+                .filter_map(|(&id, cut)| match cut {
+                    Cut::Along { dim, .. } => {
+                        // The grid is an operand of the same indexed matmul.
+                        if p.global.companions.iter().any(|b| {
+                            b.child == id && matches!(b.kind, super::Companion::Block { .. })
+                        }) {
+                            return None;
+                        }
+                        let x = &p.global.params[id as usize];
+                        // A vector (a bias per head) has no columns.
+                        let matrix = x.shape.iter().skip(1).any(|&n| n > 1);
+                        Some((*dim == 0 && matrix, x.file, &x.name))
+                    }
+                    Cut::All => None,
+                });
         let all = cuts.flat_map(|(columns, file, name)| {
             let tensors = find(file, name).into_iter();
             tensors.map(move |t| (t as usize, (columns, name.clone())))
         });
-        let mut guard = Guard::over(p.digest, all.collect());
+        let mut guard = Guard::over(p.digest, all.collect(), comm);
         for j in &p.joins {
             let site = &p.global.nodes[j.producer as usize].site;
             guard.sums.insert((site.slot, site.op));
@@ -68,11 +77,14 @@ impl Guard {
         guard
     }
 
-    fn over(digest: [u8; 32], cuts: Vec<(usize, (bool, String))>) -> Self {
+    fn over(digest: [u8; 32], cuts: Vec<(usize, (bool, String))>, comm: Option<i32>) -> Self {
         post_alloc::set_weight_check(check);
         let weights = cuts.iter().map(|c| c.0).collect();
         let mut all = CUTS.write().unwrap_or_else(PoisonError::into_inner);
-        all.extend(cuts);
+        all.extend(
+            cuts.into_iter()
+                .map(|(id, (col, name))| (id, Weight(col, name, comm))),
+        );
         Guard {
             digest,
             weights,
@@ -403,6 +415,8 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
     let mut fused = HashMap::new();
     let mut fetched = HashMap::new();
     let mut gathers = Vec::new();
+    let mut expected = None;
+    let mut exchanges = Vec::new();
     // Whether it reads a planned weight, and whether it sums what is no part of a product.
     let (mut planned, mut whole) = (false, false);
     // SAFETY: the caller's; a node's sources and what they view are live too.
@@ -460,6 +474,9 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
             if let Some(weight) = source(s as usize).or_else(|| source(root as usize)) {
                 // SAFETY: the root is the live source or its backing tensor.
                 stack |= unsafe { (*root).ne[2] > 1 };
+                if expected.replace(weight.2).is_some_and(|c| c != weight.2) {
+                    return Err("graph mixes weights from different communicators".into());
+                }
                 weight_slots.push(src.len() - 1);
                 weights.push(weight);
             }
@@ -490,7 +507,10 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
             let id = products.len();
             let shape = [src[0].ne[0], src[0].ne[1], 1, 1];
             if weight_slots != [3, 4, 5]
-                || !matches!(&weights[..], [(false, _), (false, _), (true, _)])
+                || !matches!(
+                    &weights[..],
+                    [Weight(false, ..), Weight(false, ..), Weight(true, ..)]
+                )
                 || src.len() != 6 + 2 * usize::from(shared)
             {
                 return Err("moe_ffn needs cut up, gate and down stacks".into());
@@ -553,6 +573,7 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
         let network =
             ext == Some("tp_all_reduce") && external_params(t)[1..].iter().all(|&v| v == 0);
         if ext == Some("pair_sum") || network {
+            exchanges.push(network.then(|| external_params(t)[0]));
             if src.len() != 1 || src[0].ne != t.ne {
                 return Err("rank sum needs one input of the output shape".into());
             }
@@ -589,7 +610,7 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
                     return Err(format!("incomplete weighted sum of {}", products[i].name));
                 }
             }
-        } else if let Some((_, name)) = weights.iter().find(|w| w.0).filter(|_| !view) {
+        } else if let Some(Weight(_, name, _)) = weights.iter().find(|w| w.0).filter(|_| !view) {
             if weights.len() > 1 || !open.is_empty() {
                 return Err(format!("{} takes more than {name} at once", what()));
             }
@@ -603,7 +624,7 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
                 None if matches!(
                     t.op,
                     ffi::ggml_op_GGML_OP_MUL_MAT | ffi::ggml_op_GGML_OP_MUL_MAT_ID
-                ) =>
+                ) && weight_slots == [0] =>
                 {
                     None
                 }
@@ -650,6 +671,13 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
         return Err("packed sum not fully unpacked".into());
     }
     if planned {
+        for c in exchanges {
+            if (expected != Some(None) && Some(c) != expected)
+                || c.is_some_and(|id| crate::tp_net::comm(id).is_none())
+            {
+                return Err("rank sum uses the wrong communicator".into());
+            }
+        }
         for (sum, pad, local) in gathers {
             // SAFETY: nodes collected from this graph.
             unsafe { token_gather(sum, pad, local)? };

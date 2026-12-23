@@ -1327,7 +1327,7 @@ pub(super) mod cuda {
         let eb = plan.wire.bytes();
         let mine = plan.pieces[rank];
         let bytes = plan.span * eb;
-        let seq = comm.next_seq();
+        let seq = comm.next_seq()?;
         // The deferred sum before this exchange (#1176): its reader ran before it on the stream
         // (`seq_par::check_order`), so its buffers free now, ahead of this exchange's.
         let left = comm.deferred.lock().expect("deferred lock").take();
