@@ -974,7 +974,8 @@ pub fn swiglu_id_clamped<'a>(
 /// Where [`swiglu_id_rows`]'s node keeps whether it has a row map (its last source).
 const P_ROWS: usize = 13;
 
-/// Where a [`mul_mat_id`] or [`swiglu_id`] node keeps whether its ids may hold -1 ([`skips`]).
+/// Where a [`mul_mat_id`] or [`swiglu_id`] node keeps whether its ids may hold -1 ([`skips`]):
+/// 0, or how many ranks share the experts.
 const P_SKIP: usize = 14;
 
 /// Marks the result of a [`mul_mat_id`] or [`swiglu_id`] (the view they return) as one whose
@@ -1000,9 +1001,17 @@ pub fn skips<'a>(t: Tensor<'a>) -> Tensor<'a> {
                 }),
             "nvfp4 skips: not a grouped NVFP4 result"
         );
-        (*node).op_params[P_SKIP] = 1;
+        (*node).op_params[P_SKIP] = crate::model::core::tp_ep::ranks();
     }
     t
+}
+
+/// About how many of `per` pairs an expert has, counted over every pair of the node `dst`, are
+/// this rank's to compute: with [`skips`] the step's pairs spread over every rank's experts,
+/// while the node's weights are this rank's alone (#1456).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn computed_per(dst: &ffi::ggml_tensor, per: i64) -> i64 {
+    per / i64::from(dst.op_params[P_SKIP].max(1))
 }
 
 /// Whether [`skips`] marked the node `dst`.

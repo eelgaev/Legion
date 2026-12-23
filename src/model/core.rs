@@ -2094,6 +2094,7 @@ impl Model {
             ranks,
             place.as_deref(),
         )?);
+        tp_ep::RANKS.store(ranks as i32, std::sync::atomic::Ordering::Relaxed);
         tp_ep::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
