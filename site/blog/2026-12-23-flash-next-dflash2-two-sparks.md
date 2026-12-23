@@ -268,8 +268,6 @@ For one user on code, a round of drafting and checking takes Legion 47 ms and br
 
 ## How to run it
 
-DFlash 2 for this model isn't in Legion's main branch yet: [#601](https://github.com/eelgaev/Legion/pull/601) is in review, so build that branch to try it. The MTP commands work on main today.
-
 The full commands are under the first chart, for the first Spark; the second runs the same with `--tp-rank 1`. Each Spark needs the model and the drafter (1.2 GB). We turned prefix caching off for the test, so leave out `--prefix-cache-states 0` for normal use. Images with the drafter and sampling above temperature 0 aren't tested yet.
 
 Our vLLM setup differs from the recipe in two ways: prefix caching is off, and its RDMA sums are pinned to one of the port's two network devices, because only that one has an address here. The recipe reproduces well. Its authors report 97 / 185 / 393 tok/s on prose and 159 / 326 / 588 on code at 1 / 4 / 16 users, and we got 93 / 175 / 387 and 159 / 300 / 584.
