@@ -1848,7 +1848,9 @@ impl Model {
     /// head reads), before the output rows are cropped. The third is a draft model's `taps`
     /// (layers `il`, see [`Qwen4Params`]'s `layers`): layer `il + 1`'s block input for every row, or
     /// for the last layer the final mixer's output for every row, `[n_embd, n]` F32 each, in
-    /// the order of `taps`. With the last layer among them, that layer runs on every row too.
+    /// the order of `taps`; where [`Self::mean_tap`] says so the mean over the streams of
+    /// layer `il`'s completed output, before layer `il + 1`'s per-layer embedding (#1418). With
+    /// the last layer among them, that layer runs on every row too.
     #[allow(clippy::type_complexity)]
     fn hc_layers<'a>(
         &'a self,
@@ -1872,7 +1874,10 @@ impl Model {
         };
         let last = layers.end == hp.n_layer;
         // A draft model's taps: the block inputs this stage computes, then the final mixer's.
-        let final_tap = last && taps.iter().any(|&t| tap_block(t, hp.n_layer).is_none());
+        // (Of any rank's draft model: the last layer's sums run over the same rows on every rank.)
+        let draft_taps: &[usize] = if pass.mtp { &[] } else { self.draft_taps() };
+        let final_tap =
+            last && (taps.iter().chain(draft_taps)).any(|&t| tap_block(t, hp.n_layer).is_none());
         let mut tapped: Vec<(usize, Tensor<'a>)> = Vec::with_capacity(taps.len());
         let as_tap = |t: Tensor<'a>| {
             let t = if t.ty() == types::F32 {
@@ -1881,6 +1886,19 @@ impl Model {
                 ctx.cast(t, types::F32)
             };
             if t.is_contiguous() { t } else { ctx.cont(t) }
+        };
+        // The mean over the streams `[e, hc, cols]`, as F32 `[e, cols]`.
+        let stream_mean = |r: Tensor<'a>| {
+            let r = if r.ty() == types::F32 {
+                r
+            } else {
+                ctx.cast(r, types::F32)
+            };
+            let [_, _, cols, _] = r.ne();
+            let nb = r.nb();
+            let stream = |c: usize| ctx.view_2d(r, [e, cols], nb[2], c * nb[1]);
+            let sum = (1..hc.n as usize).fold(ctx.cont(stream(0)), |m, c| ctx.add(m, stream(c)));
+            ctx.scale(sum, 1.0 / hc.n as f32)
         };
         // A block's output waits to be combined into the streams until the next mixer, which
         // does both in one op on a GPU (see `hc_mix_after`).
@@ -1970,8 +1988,16 @@ impl Model {
                 res = gather(res, &mut pending);
                 split = false;
             }
+            // The layer before this one, where a draft model reads its streams' mean: here from
+            // the streams its output is combined into, which this layer's mixer hands on. Under
+            // `--tp-seq-par` every rank takes part in gathering it, whichever captures it.
+            let mean_of = il
+                .checked_sub(1)
+                .filter(|t| self.mean_tap(*t) && !pass.mtp && (split || want || taps.contains(t)));
+            let mut mean = None;
             if q4.ple.as_ref().is_some_and(|p| p.layer == il) {
                 res = flush(res, &mut pending);
+                mean = mean_of.map(|_| stream_mean(res));
                 res = self.ple(pass, il, res)?;
             }
             if want && !split {
@@ -2018,8 +2044,23 @@ impl Model {
             } else {
                 gather_in(h, il, "attn_q.weight")
             };
+            if let Some(t) = mean_of {
+                let m = mean.unwrap_or_else(|| stream_mean(res));
+                let m = match sp {
+                    Some((c, ..)) if split => crate::tp_net::seq_par::all_gather(ctx, c, m, n_all),
+                    _ => m,
+                };
+                // Now, not when the outputs are expanded: the ranks' exchanges run in the order of
+                // the graph, the same on every rank.
+                let mut graph = pass.graph.borrow_mut();
+                graph.expand(h);
+                graph.expand(m);
+                if taps.contains(&t) {
+                    tapped.push((t, as_tap(m)));
+                }
+            }
             for &t in taps {
-                if tap_block(t, hp.n_layer) == Some(il) {
+                if tap_block(t, hp.n_layer) == Some(il) && !self.mean_tap(t) {
                     tapped.push((t, as_tap(h)));
                 }
             }
@@ -2087,11 +2128,16 @@ impl Model {
             res = gather(res, &mut pending);
         }
         res = flush(res, &mut pending);
-        if final_tap {
+        if final_tap && taps.contains(&(hp.n_layer - 1)) {
             // The final mixer over every row for the drafter; the logits keep their own mixer
             // over the output rows below, so their bits do not depend on the tap.
-            let mixed = self.hc_mix(ctx, res, "output_hc", false, false)?.0;
-            tapped.push((hp.n_layer - 1, as_tap(mixed)));
+            let t = hp.n_layer - 1;
+            let out = if self.mean_tap(t) {
+                stream_mean(res)
+            } else {
+                self.hc_mix(ctx, res, "output_hc", false, false)?.0
+            };
+            tapped.push((t, as_tap(out)));
         }
         if let Some(il) = taps.iter().find(|il| !tapped.iter().any(|(t, _)| t == *il)) {
             // (A tap of a layer this stage does not run, or one the loop above skipped.)
@@ -3627,7 +3673,9 @@ impl Arch for Qwen4Params {
     /// (its attention mixer's output, after the per-layer embedding), and of the last layer
     /// the final mixer's output, `[n_embd, n]` each: the `block_input` tap of vLLM's Qwen4Exp
     /// (vllm#72364, its aux layer `il + 1`), which RadixArk's Qwen4-35B-A3B DFlash 2 drafter
-    /// reads.
+    /// reads. With [`Model::set_draft_taps`]' `stream_mean` they give the mean of their residual
+    /// streams instead, which Inco AI's Qwen3.8-Flash-Next DFlash 2 drafter reads (its SGLang capture patch;
+    /// vllm#66787 by mercant1982 taps the same).
     fn layers<'a>(
         &self,
         m: &'a Model,

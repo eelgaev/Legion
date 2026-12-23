@@ -105,7 +105,7 @@ pub enum Request {
     /// first frame on the control connection (answered with [`Reply::Hello`]).
     /// `image_step`: the most tokens of one image rank 0's steps take whole (#1217, 0 without
     /// images): the rank's sliding-window rings must hold such a step. `dense`: which of
-    /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::dense_fp8_mode`],
+    /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::fp8_copies`],
     /// #1183), which the rank's must too.
     TpHello {
         version: u32,
@@ -1337,19 +1337,24 @@ pub fn tp_hello(
 }
 
 /// A rank's check that its steps read `--dense-fp8` copies as rank 0's do (#1183): `dense` is
-/// rank 0's [`crate::model::core::Model::dense_fp8_mode`], `mine` this rank's.
+/// rank 0's [`crate::model::core::Model::fp8_copies`], `mine` this rank's.
 pub fn check_tp_dense(dense: u32, mine: u32) -> Result<(), String> {
     if dense == mine {
         return Ok(());
     }
-    let runs = |m: u32| match m {
-        0 => "without --dense-fp8",
-        1 => "with --dense-fp8",
-        _ => "with --dense-fp8 --dense-fp8-prompt",
+    let runs = |m: u32| {
+        let dense = match m & 3 {
+            0 => "without --dense-fp8",
+            1 => "with --dense-fp8",
+            _ => "with --dense-fp8 --dense-fp8-prompt",
+        };
+        let mixers = if m & 4 != 0 { " --hc-fp8" } else { "" };
+        let head = if m & 8 != 0 { " --head-fp8" } else { "" };
+        format!("{dense}{mixers}{head}")
     };
     Err(format!(
-        "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8 and \
-         --dense-fp8-prompt",
+        "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8, \
+         --dense-fp8-prompt, --hc-fp8 and --head-fp8",
         runs(dense),
         runs(mine)
     ))

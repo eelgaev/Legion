@@ -447,6 +447,22 @@ fn spec_draft_weights_flag() {
 }
 
 #[test]
+fn spec_draft_taps_flag() {
+    use legion::spec::DraftTaps;
+    let base = ["--spec", "dflash", "--spec-draft", "d"];
+    assert_eq!(spec(&base).unwrap().draft_taps, DraftTaps::Auto);
+    for (v, want) in [
+        ("next-block", DraftTaps::NextBlock),
+        ("stream-mean", DraftTaps::StreamMean),
+    ] {
+        let argv = [&base[..], &["--spec-draft-taps", v]].concat();
+        assert_eq!(spec(&argv).unwrap().draft_taps, want);
+    }
+    let e = spec(&["--spec", "mtp", "--spec-draft-taps", "stream-mean"]).unwrap_err();
+    assert!(e.to_string().contains("--spec-draft-taps"), "{e}");
+}
+
+#[test]
 fn spec_draft_lm_head_flag() {
     use legion::spec::DraftLmHead;
     let base = ["--spec", "dflash", "--spec-draft", "d"];

@@ -814,6 +814,17 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// Whether a DFlash drafter of a hyper-connection target reads its layers as the mean of their
+/// residual streams (`--spec-draft-taps`; `own`: what its checkpoint says).
+fn stream_mean_taps(flag: crate::spec::DraftTaps, own: crate::spec::dflash::Taps) -> bool {
+    use crate::spec::{DraftTaps, dflash::Taps};
+    match flag {
+        DraftTaps::Auto => own == Taps::StreamMean,
+        DraftTaps::NextBlock => false,
+        DraftTaps::StreamMean => true,
+    }
+}
+
 /// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
 /// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
 /// drafter fails on that only if it borrows the target's head (#1394).
@@ -1062,15 +1073,17 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
                 .into(),
         );
     }
-    // `--head-fp8`: one machine only. Tensor parallelism over machines shards the dense copies
-    // by rows ([`crate::tp_net::shard::qwen4::copy_piece`]) but not the head's copy, and a model
-    // split over machines checks only the dense copies' mode between ranks.
-    if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--head-fp8`: a model split over machines checks only the dense copies' mode between
+    // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
+    // whole, and reads its share of the rows (`--tp-head-split`, #1418).
+    if cfg.head_fp8 && cfg.node.is_some() {
+        return Err("--head-fp8 does not run with a model split over machines".into());
     }
-    // `--hc-fp8`: the same, for the mixers' copies (not sharded either).
-    if cfg.hc_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--hc-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--hc-fp8`: under tensor parallelism over machines every rank holds the mixers, and so
+    // their copies, whole (#1418; the ranks check that they agree). A model split over machines
+    // compares no such setting between its ranks.
+    if cfg.hc_fp8 && cfg.node.is_some() {
+        return Err("--hc-fp8 does not run with a model split over machines".into());
     }
     Ok(())
 }
@@ -6719,6 +6732,27 @@ impl LmEngine {
         } else {
             0
         };
+        // What a DFlash drafter of a hyper-connection target reads at its layers (#1418): every
+        // rank of `--tp-rank` sets it, also the ones that leave the drafting to rank 0.
+        if let (true, Some(path)) = (dflash, cfg.spec.draft.as_deref()) {
+            let (own, layers) = crate::spec::dflash::taps_of(path)
+                .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
+            let mean = stream_mean_taps(cfg.spec.draft_taps, own);
+            if qwen4exp {
+                tracing::info!(
+                    ?layers,
+                    stream_mean = mean,
+                    "the DFlash drafter's reads of the target's layers (--spec-draft-taps)"
+                );
+                model.set_draft_taps(layers, mean);
+            } else if cfg.spec.draft_taps != crate::spec::DraftTaps::Auto {
+                tracing::warn!(
+                    "--spec-draft-taps applies to hyper-connection targets (qwen4exp) only, not \
+                     {}: ignored",
+                    hp.arch.name()
+                );
+            }
+        }
         if matches!(drafting, Drafting::Model(_)) && !hp.arch.external_drafters() {
             return Err(LoadError::Device(format!(
                 "external model drafters are not supported for {} models",
