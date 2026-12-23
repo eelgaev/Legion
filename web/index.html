@@ -83,6 +83,19 @@
         <span class="led" aria-hidden="true"></span>
         Thinking
       </label>
+      <!-- Control vector (js/cvec.js): shown only for models that have one; Strength while it is on. -->
+      <label id="vector-toggle" title="Steers the model's replies with the control vector file the server loaded. Strength 1 is the tested strength; higher can make answers worse." hidden>
+        <input type="checkbox" id="vector">
+        <span class="led" aria-hidden="true"></span>
+        Control vector
+      </label>
+      <div id="vector-strength" title="Steers the model's replies with the control vector file the server loaded. Strength 1 is the tested strength; higher can make answers worse. Double-click for 1." hidden>
+        <input id="vector-slider" type="range" aria-label="Strength" min="0" max="2" step="0.05" value="1">
+        <button id="vector-reset" type="button" title="Back to 1" aria-label="Reset strength to 1">
+          <span id="vector-value">1.0</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M4.6 10a8 8 0 1 1-.6 4"/></svg>
+        </button>
+      </div>
       <button id="send" type="submit">Send</button>
     </form>
     <p id="composer-hint">Enter to send · Shift+Enter for a new line</p>

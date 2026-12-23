@@ -1,9 +1,10 @@
 // Conversation storage in IndexedDB (database "legion"). Promise-based, no dependencies.
-//   conversations {id, title, created, updated}
+//   conversations {id, title, created, updated, controlVector}
 //   messages      {id, convId, parentId, role, content, reasoning, created, stats, images, notice}
 // parentId (the previous message's id, or null) is what lets branching come later;
 // stats holds the final usage/timing numbers of a reply (null until recorded);
 // notice is why a reply ended early, {kind, text} from finish.js (null or missing otherwise);
+// controlVector holds the chat's control vector settings by model id (cvec.js; may be missing);
 // images holds a user message's attachments as [{mime, blob}] (Blobs store natively;
 // records written before attachments simply have no images field).
 const TITLE_LENGTH = 40;
@@ -129,10 +130,15 @@ export function isInterruptedReply(m) {
   return m.role === "assistant" && !m.content && !m.reasoning;
 }
 
-export async function renameConversation(id, title) {
+export function renameConversation(id, title) {
+  return updateConversation(id, { title });
+}
+
+// Merges changes into a stored conversation; its place in the list stays.
+export async function updateConversation(id, changes) {
   await tx(["conversations"], "readwrite", (s) => {
     const get = s.get(id);
-    get.onsuccess = () => get.result && s.put({ ...get.result, title });
+    get.onsuccess = () => get.result && s.put({ ...get.result, ...changes });
     return null;
   });
 }
