@@ -59,7 +59,7 @@ pub struct Variant {
     pub l1: i32,
     /// The default with its weights' L2 prefetch on Ada ([`super::set_ada_prefetch`], #1467): the
     /// same sums; the default itself on other GPUs.
-    pub ada: bool,
+    pub ada: (bool, bool),
 }
 
 /// The prefetch runs [`variants`] tries on each op's default GEMM.
@@ -104,7 +104,7 @@ impl Variant {
             && self.diag == 0
             && self.pf == 0
             && self.l1 < 0
-            && !self.ada
+            && self.ada == (false, false)
     }
 
     /// The kernel family this variant runs on at `per` pairs per expert.
@@ -121,8 +121,11 @@ impl Variant {
             Op::Glu => "glu",
             Op::Down => "down",
         };
-        if self.ada {
-            return format!("{op} ada-pf");
+        match self.ada {
+            (true, false) => return format!("{op} ada-pf"),
+            (false, true) => return format!("{op} ada-rows"),
+            (true, true) => return format!("{op} ada-pf+rows"),
+            _ => {}
         }
         if self.exact {
             return format!("{op} exact");
@@ -179,10 +182,10 @@ pub fn variants() -> Vec<Variant> {
         diag: 0,
         pf: 0,
         l1: -1,
-        ada: false,
+        ada: (false, false),
     };
-    let ada = |op| Variant {
-        ada: true,
+    let ada = |op, ada| Variant {
+        ada,
         ..v(op, None, None, Family::Default)
     };
     let with_pf = |op, pf| Variant {
@@ -203,7 +206,9 @@ pub fn variants() -> Vec<Variant> {
     };
     let mut out = vec![
         v(Op::Glu, None, None, Family::Default),
-        ada(Op::Glu),
+        ada(Op::Glu, (true, false)),
+        ada(Op::Glu, (false, true)),
+        ada(Op::Glu, (true, true)),
         exact(Op::Glu),
     ];
     for nt in [8, 16] {
@@ -220,7 +225,9 @@ pub fn variants() -> Vec<Variant> {
     out.extend(PFS.map(|p| with_pf(Op::Glu, p)));
     out.extend(L1S.map(|l| with_l1(Op::Glu, l)));
     out.push(v(Op::Down, None, None, Family::Default));
-    out.push(ada(Op::Down));
+    out.push(ada(Op::Down, (true, false)));
+    out.push(ada(Op::Down, (false, true)));
+    out.push(ada(Op::Down, (true, true)));
     out.push(exact(Op::Down));
     out.extend(PFS.map(|p| with_pf(Op::Down, p)));
     out.extend(L1S.map(|l| with_l1(Op::Down, l)));
@@ -557,7 +564,8 @@ fn hash(bytes: &[u8]) -> u64 {
 
 fn force(v: Option<&Variant>) {
     force_grouped_tiles(None, None);
-    super::set_ada_prefetch(v.is_some_and(|v| v.ada));
+    let (weights, rows) = v.map_or((false, false), |v| v.ada);
+    super::set_ada_prefetch(weights, rows);
     // A GEMM tile or tune, or the GEMM family: the GEMM at any size; the mv family: the mv
     // kernel at any size.
     let (mv_max, mv_nt) = match v {

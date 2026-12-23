@@ -1810,22 +1810,47 @@ pub fn grouped_gemm_xpf(k: i64, n_expert: i64, mi: i32, nt: i32, glu: bool) -> i
 /// have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
 pub const XPF_ADA: i32 = 1 << 16;
 
-static ADA_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Where [`XPF_ADA`]'s word holds how many token tiles ahead the grouped GEMMs prefetch their
+/// activation rows on Ada (0: not).
+pub const XPF_ADA_AHEAD: i32 = 17;
 
-/// Whether the prompt GEMMs prefetch their weights into L2 on Ada ([`XPF_ADA`]; `legion serve
-/// --nvfp4-ada-prefetch`). L2 hints only: the same bits either way. Off by default until measured.
-pub fn set_ada_prefetch(on: bool) {
-    ADA_PREFETCH.store(on, std::sync::atomic::Ordering::Relaxed);
+static ADA_PREFETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// What the prompt GEMMs prefetch into L2 on Ada (`legion serve --nvfp4-ada-prefetch`: their
+/// `weights`, `--nvfp4-ada-prefetch-rows`: the grouped ones' activation `rows`). L2 hints only:
+/// the same bits either way. Off by default until measured.
+pub fn set_ada_prefetch(weights: bool, rows: bool) {
+    let v = u8::from(weights) | u8::from(rows) << 1;
+    ADA_PREFETCH.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `xpf` with [`XPF_ADA`] where it is `on` and the GPU's compute capability is 8.9.
+/// [`set_ada_prefetch`]'s two switches, one at a time (the serve switches').
+pub fn set_ada_prefetch_weights(on: bool) {
+    let rows = ADA_PREFETCH.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0;
+    set_ada_prefetch(on, rows);
+}
+
+/// See [`set_ada_prefetch_weights`].
+pub fn set_ada_prefetch_rows(on: bool) {
+    let weights = ADA_PREFETCH.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0;
+    set_ada_prefetch(weights, on);
+}
+
+/// `xpf` with the Ada bits of `on` ([`set_ada_prefetch`]: 1 weights, 2 rows) where the GPU's
+/// compute capability is 8.9. Rows: one token tile past those the `sms` SMs hold at once
+/// (`tiles_m` row tiles each, a CTA an SM), which the running CTAs do not read already.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn with_ada(xpf: i32, on: bool, cc: Option<i32>) -> i32 {
-    if on && cc == Some(89) {
-        xpf | XPF_ADA
-    } else {
-        xpf
+pub(crate) fn with_ada(xpf: i32, on: u8, cc: Option<i32>, sms: i64, tiles_m: i32) -> i32 {
+    if cc != Some(89) {
+        return xpf;
     }
+    let weights = if on & 1 != 0 { XPF_ADA } else { 0 };
+    let ahead = if on & 2 != 0 {
+        (sms / i64::from(tiles_m.max(1)) + 1).clamp(1, 1024) as i32
+    } else {
+        0
+    };
+    xpf | weights | ahead << XPF_ADA_AHEAD
 }
 
 /// `legion_nvfp4_mm::wst` bit 0 (`EPI_WIDE`): the grouped down tile's outputs staged through
@@ -2049,12 +2074,14 @@ mod cuda {
     }
 
     /// [`super::with_ada`] for the stream's GPU.
-    fn ada_xpf(xpf: i32) -> i32 {
-        let on = super::ADA_PREFETCH.load(Ordering::Relaxed);
-        let cc = on
-            .then(crate::model::dense_mv::compute_capability)
-            .flatten();
-        super::with_ada(xpf, on, cc)
+    fn ada_xpf(xpf: i32, tiles_m: i32) -> i32 {
+        match super::ADA_PREFETCH.load(Ordering::Relaxed) {
+            0 => xpf,
+            on => {
+                let cc = crate::model::dense_mv::compute_capability();
+                super::with_ada(xpf, on, cc, sms(), tiles_m)
+            }
+        }
     }
 
     fn launch(p: &mut Params, kernel: Kernel, stream: *mut c_void) -> Result<(), String> {
@@ -2079,7 +2106,7 @@ mod cuda {
             _ => 0,
         });
         if matches!(kernel, Kernel::Gemm { .. }) {
-            p.xpf = ada_xpf(p.xpf);
+            p.xpf = ada_xpf(p.xpf, p.tiles_m);
         }
         p.wst = forced_wst().unwrap_or(match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => {
@@ -2269,7 +2296,7 @@ mod cuda {
             sel_lo: ALL.0,
             sel_hi: ALL.1,
             unread_skips: 0,
-            xpf: ada_xpf(forced_xpf().unwrap_or(0)),
+            xpf: ada_xpf(forced_xpf().unwrap_or(0), ((m + 127) / 128) as i32),
             wst: 0,
         };
         // SAFETY: parameters checked above; the node's stream.
@@ -2607,7 +2634,7 @@ mod cuda {
             sel_lo: ALL.0,
             sel_hi: split.unwrap_or(ALL.1),
             unread_skips: unread(dst) as i32,
-            xpf: ada_xpf(forced_xpf().unwrap_or(0)),
+            xpf: ada_xpf(forced_xpf().unwrap_or(0), ((m + 127) / 128) as i32),
             wst: 0,
         };
         if let Some(cut) = split {

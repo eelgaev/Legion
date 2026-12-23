@@ -913,6 +913,10 @@ pub struct Executor {
     mtp_kv: Option<KvPool>,
     /// See [`Self::set_pipeline_micro`].
     pipeline_micro: usize,
+    /// See [`Self::set_prompt_stop`].
+    prompt_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// See [`Self::take_prompt_ran`].
+    prompt_ran: Option<usize>,
     /// See [`Self::set_pipeline_riders`].
     pipeline_riders: bool,
     /// See [`Self::set_image_step`].
@@ -1286,6 +1290,8 @@ impl Executor {
             spare_rows: rows_out::Spare::default(),
             mtp_kv: None,
             pipeline_micro: 0,
+            prompt_stop: None,
+            prompt_ran: None,
             pipeline_riders: false,
             image_step: 0,
             micro_taper: 0,
@@ -3738,6 +3744,25 @@ impl Executor {
         self.pipeline_micro = tokens;
     }
 
+    /// The next step, if it is one prompt chunk pipelined in rounds over this machine's stages,
+    /// may end early (#1467): once `stop` is set, the first stage starts no further micro-chunk
+    /// and the ones under way finish, as if the chunk had ended there. [`Self::take_prompt_ran`]
+    /// then says how much of it ran. Only the next step reads it.
+    pub fn set_prompt_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.prompt_stop = Some(stop);
+    }
+
+    /// Whether [`Self::set_prompt_stop`] can act: not in dataflow steps, which have no rounds.
+    pub fn prompt_steps_stop(&self) -> bool {
+        self.takes_prompt_cuts()
+    }
+
+    /// The tokens the last step ran of its prompt chunk when [`Self::set_prompt_stop`] ended it
+    /// early (no logits then); `None` when it ran whole.
+    pub fn take_prompt_ran(&mut self) -> Option<usize> {
+        self.prompt_ran.take()
+    }
+
     /// The next step's single prompt chunk is the engine's consecutive steps ending at `cuts`
     /// (offsets into the chunk): over several stages it runs as the micro-chunks those steps
     /// would ([`taper::cut_sizes`]), pipelined, where a step of each would wait for the one
@@ -4055,6 +4080,7 @@ impl Executor {
         let t_entry = std::time::Instant::now();
         self.step_laps = None;
         self.step_partial = false;
+        self.prompt_ran = None;
         // Read by this step only (`prompt_ahead`).
         let prompt_next = self.prompt_next.take();
         let prompt_next_ids = std::mem::take(&mut self.prompt_next_ids);
@@ -4113,6 +4139,14 @@ impl Executor {
         // since it planned, the step runs in rounds so the copies still happen.
         let cut_copies = self.cut_copies(&micros);
         self.annotate_captures(&micros, &mut shapes);
+        // Where it may end early ([`Self::set_prompt_stop`]): one prompt chunk that asks for no
+        // rows of its middle, no states saved inside it, every stage here.
+        let stop = self.prompt_stop.take().filter(|_| {
+            matches!(groups, [g] if matches!(&g.seqs[..], [s] if s.logits.last_only()))
+                && self.captures.is_empty()
+                && cut_copies.is_empty()
+                && self.remote.is_none()
+        });
         // The engine's fold (`set_prompt_fold`): a lone prompt chunk in one graph only.
         let fold = std::mem::take(&mut self.prompt_fold);
         if let [shape] = &mut shapes[..]
@@ -4206,8 +4240,23 @@ impl Executor {
             self.step_dataflow(flow, sinks)?;
             n_rounds = 0;
         }
+        // The micro-chunks to run: all of them, unless the step ends early.
+        let mut run = n_micro;
         for round in 0..n_rounds {
-            let active = round_active(round, n_stages, n_micro);
+            if round >= n_rounds {
+                break;
+            }
+            if round > 0
+                && round < run
+                && (stop.as_ref()).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                run = round;
+                n_rounds = run + n_stages - 1;
+                self.prompt_ran = Some(shapes[..run].iter().flatten().map(|g| g.tokens()).sum());
+                hidden.truncate(run);
+                tracing::debug!(run, of = n_micro, "a prompt step ends early for a request");
+            }
+            let active = round_active(round, n_stages, run);
             // Rounds after the first: some of the step ran (`step_partial`).
             self.step_partial = round > 0;
             // Round 0 ran it beside its stage (below); the last stage's layers need it first.
@@ -4345,7 +4394,7 @@ impl Executor {
                 }
                 t_launch = t0.elapsed();
                 let next = if round + 1 < n_rounds {
-                    round_active(round + 1, n_stages, n_micro)
+                    round_active(round + 1, n_stages, run)
                 } else {
                     Vec::new()
                 };
@@ -4546,7 +4595,7 @@ impl Executor {
                     }
                 }
                 if round + 1 < n_rounds {
-                    self.gather_ahead(&round_active(round + 1, n_stages, n_micro), &micros);
+                    self.gather_ahead(&round_active(round + 1, n_stages, run), &micros);
                 }
                 t_launch = t0.elapsed();
                 for &(s, k) in &active {
@@ -4640,6 +4689,7 @@ impl Executor {
             tail_output_ms += output_ms;
         }
         let tail_at = launched_at.map(|t| (t, std::time::Instant::now()));
+        deferred.cut(run, &mut hidden);
         deferred.join(None, &mut hidden);
         // Captured layers in the order asked for, the micro-chunks' rows one after another.
         out.hidden = self

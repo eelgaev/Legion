@@ -2184,13 +2184,18 @@ fn check_expert_counts() {
     assert!(check::expert_counts(8, 0).is_err());
 }
 
-/// The Ada weight prefetch's bit: only on 8.9, and beside the activation prefetch's bits.
+/// The Ada prefetches' bits: only on 8.9, and beside the activation prefetch's.
 #[test]
 fn ada_prefetch_is_adas_only() {
     for cc in [None, Some(70), Some(80), Some(90), Some(121)] {
-        assert_eq!(with_ada(DOWN_XPF, true, cc), DOWN_XPF, "{cc:?}");
+        assert_eq!(with_ada(DOWN_XPF, 3, cc, 142, 10), DOWN_XPF, "{cc:?}");
     }
-    assert_eq!(with_ada(DOWN_XPF, false, Some(89)), DOWN_XPF);
-    assert_eq!(with_ada(DOWN_XPF, true, Some(89)), DOWN_XPF | XPF_ADA);
+    let ada = |on, tiles_m| with_ada(DOWN_XPF, on, Some(89), 142, tiles_m);
+    assert_eq!(ada(0, 10), DOWN_XPF);
+    assert_eq!(ada(1, 10), DOWN_XPF | XPF_ADA);
+    // An L40S's 142 SMs hold 14 token tiles of ten row tiles: 15 ahead.
+    assert_eq!(ada(2, 10), DOWN_XPF | 15 << XPF_ADA_AHEAD);
+    assert_eq!(ada(3, 5), DOWN_XPF | XPF_ADA | 29 << XPF_ADA_AHEAD);
     assert_eq!(DOWN_XPF & XPF_ADA, 0);
+    assert!(DOWN_XPF < XPF_ADA);
 }

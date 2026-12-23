@@ -2740,6 +2740,9 @@ pub struct LmEngine {
     board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
+    /// Set after each submit; the worker clears it before it takes the submitted jobs in
+    /// (`--pipeline-auto`'s steps end early on it).
+    arrived: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
@@ -8536,6 +8539,7 @@ impl LmEngine {
         );
 
         let (submit, rx) = std::sync::mpsc::channel();
+        let arrived = Arc::new(AtomicBool::new(false));
         let warming = Arc::new(AtomicBool::new(false));
         let refits_cache = refit.is_some();
         let refit_go = Arc::new(AtomicBool::new(false));
@@ -9001,6 +9005,8 @@ impl LmEngine {
             micro,
             pipeline_prompt,
             pipe_auto,
+            arrived: arrived.clone(),
+            steady_steps: cfg.residency.deterministic,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
             split_probe: split_probe.clone(),
@@ -9083,6 +9089,7 @@ impl LmEngine {
             stats,
             board,
             submit: Some(submit),
+            arrived,
             worker: Some(worker),
             load_report,
             split_probe,
@@ -9386,6 +9393,7 @@ impl LmEngine {
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        self.arrived.store(true, Ordering::Relaxed);
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
 }
@@ -9643,6 +9651,10 @@ struct Worker {
     pipeline_prompt: usize,
     /// The largest micro-chunk `--pipeline-auto` takes ([`pipe_auto::cap`]; 0: off).
     pipe_auto: usize,
+    /// A request was submitted since the worker last took them in ([`LmEngine::arrived`]).
+    arrived: Arc<AtomicBool>,
+    /// `--deterministic`: no step's size depends on when requests arrive.
+    steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
     /// off).
     pipeline_groups: usize,
@@ -10033,6 +10045,8 @@ impl Worker {
                 }
             }
             let mut at = Instant::now();
+            // Before the queue is read: a job sent meanwhile sets it again.
+            self.arrived.store(false, Ordering::Relaxed);
             loop {
                 match rx.try_recv() {
                     Ok(job) if self.gather.is_some() => held.push(job),
@@ -12165,7 +12179,7 @@ impl Worker {
         let mut at = Instant::now();
         // Set below once the target's forward pass ran (an error before it never retries).
         self.last_prompt_step = 0;
-        let Some(plan) = self.plan_step(decoding, prefilling, batch)? else {
+        let Some(mut plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
         let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
@@ -12313,6 +12327,9 @@ impl Worker {
                 .set_hidden_on_device_from(spec::take_in_host_from(len));
         }
         self.clock.lap(host_time::Phase::Pack, &mut at);
+        if plan.stops {
+            self.exec.set_prompt_stop(self.arrived.clone());
+        }
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
         // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
@@ -12325,6 +12342,10 @@ impl Worker {
         drop(groups);
         drop(pad);
         drop(fed);
+        // Ended early for a request that arrived: the chunk is what ran of it.
+        if let (Some(ran), [(_, len)]) = (self.exec.take_prompt_ran(), &mut plan.chunks[..]) {
+            *len = ran;
+        }
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
@@ -12717,10 +12738,19 @@ impl Worker {
         // `--pipeline-auto` (#1467): the prompt in as few steps as it takes, its micro-chunks
         // sized by what is left of it. Every other step has the sizes it has without.
         let auto = alone && self.pipe_auto > 0;
-        let mut auto_step = 0;
+        let (mut auto_step, mut auto_stops) = (0, false);
         if auto {
             let left = prefilling[0].prompt.len() - prefilling[0].n_past;
-            auto_step = pipe_auto::step(left).max(1);
+            // A request that arrives ends the step between two micro-chunks, unless something in
+            // it needs the whole chunk (states saved inside it, scored rows) or the steps must
+            // not depend on when requests arrive (`--deterministic`).
+            let s = &prefilling[0];
+            let end = s.n_past + left.min(pipe_auto::STEP);
+            auto_stops = !self.steady_steps
+                && self.exec.prompt_steps_stop()
+                && s.active.prompt_logprobs.is_none()
+                && s.saves.iter().all(|&(at, _)| at >= end);
+            auto_step = pipe_auto::step(left, auto_stops).max(1);
             budget = budget.max(auto_step);
             let micro = pipe_auto::micro(auto_step, self.exec.n_stages(), self.pipe_auto);
             self.exec.set_pipeline_micro(self.capped(micro));
@@ -12866,6 +12896,7 @@ impl Worker {
             0
         };
         Ok(Some(StepPlan {
+            stops: auto_stops,
             n_tok,
             verify,
             depths,
@@ -13893,6 +13924,8 @@ impl Worker {
 
 /// What [`Worker::plan_step`] decided for a step.
 struct StepPlan {
+    /// A request that arrives may end the step between two micro-chunks (`--pipeline-auto`).
+    stops: bool,
     /// Tokens each decoding sequence feeds: 1, or a verify step's `1 +` drafts and padding.
     n_tok: usize,
     verify: bool,

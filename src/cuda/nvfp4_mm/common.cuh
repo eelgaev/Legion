@@ -205,6 +205,8 @@ namespace {
 constexpr int BK = 64, STAGES = 3;
 // legion_nvfp4_mm::xpf's bit of the weights' L2 prefetch on Ada (nvfp4_mm.rs's XPF_ADA, #1467).
 constexpr int XPF_ADA = 1 << 16;
+// Above it: how many token tiles ahead row tile 0's CTAs prefetch activation rows on Ada (0: not).
+constexpr int XPF_ADA_AHEAD = 17;
 // smem bytes per weight row: the three 16-byte words holding the row's 36-byte block (it starts
 // 0, 4, 8 or 12 bytes into the first), conflict-free for the fragment reads.
 constexpr int LDW = 48;
@@ -736,6 +738,23 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
                 const uintptr_t a = (uintptr_t) (p.x + ((int64_t) t * p.n_x + (p.n_x == 1 ? 0 : slot)) * p.x_ld);
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a),
                              "r"((uint32_t) (steps * BK * 2)));
+            }
+        }
+    }
+#elif __CUDA_ARCH__ == 890
+    // The same on Ada, a 128-byte line at a time (#1467, opt-in; L2 hints).
+    if constexpr (GROUPED) {
+        const int ahead = p.xpf >> XPF_ADA_AHEAD;
+        if (!(DIAG & DIAG_NOX) && ahead > 0 && blockIdx.x % p.tiles_m == 0) {
+            const int lines = (int) (steps * BK * 2 / 128);
+            for (int c = threadIdx.x; c < BN * lines; c += THREADS) {
+                const int64_t pos = (int64_t) tile_first + (int64_t) ahead * BN + c / lines;
+                if (pos < p.plan[p.n_expert]) {
+                    const int q = p.plan[p.n_expert + 1 + pos];
+                    const int t = q / p.n_used, slot = q % p.n_used;
+                    const char * a = (const char *) (p.x + ((int64_t) t * p.n_x + (p.n_x == 1 ? 0 : slot)) * p.x_ld);
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(a + (int64_t) (c % lines) * 128));
+                }
             }
         }
     }

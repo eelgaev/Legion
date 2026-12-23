@@ -12,10 +12,14 @@
 //! keep their sizes. Not over an expert cache: there a micro-chunk waits for the experts it misses,
 //! and bigger ones were slower for short prompts (#1368).
 
-/// Tokens a step takes at most. A request that arrives waits for the step under way, so not the
-/// whole of a long prompt: a second fill and drain costs a 32K prompt about one round in
-/// seventeen, and halves that wait.
-pub(crate) const STEP: usize = 16384;
+/// Tokens a step takes at most where a request that arrives can end it between two micro-chunks
+/// ([`crate::model::core::Executor::set_prompt_stop`]).
+pub(crate) const STEP: usize = 32768;
+
+/// Tokens a step takes at most where nothing can end it: a request that arrives waits for all of
+/// it. Every further fill and drain costs: two such steps read a 32K prompt ~10% slower than one
+/// of [`STEP`] (calculated from the times below).
+pub(crate) const STEP_WHOLE: usize = 16384;
 
 /// The largest micro-chunk.
 pub(crate) const MAX: usize = 4096;
@@ -24,18 +28,19 @@ pub(crate) const MAX: usize = 4096;
 const MIN: usize = super::PREFILL_CHUNK;
 
 /// `a / b`: the tokens whose own work takes a stage as long as reading its experts once. From
-/// Qwen3.8-Flash-Next NVFP4 on two L40S: 69 ms a round of 512 tokens at both 7.9K and 31.8K, of
-/// which about 35-42 ms the weights' read (an estimate from their bytes).
-const READ_TOKENS: usize = 700;
+/// Qwen3.8-Flash-Next NVFP4 on two L40S, prompts of 7,886 and 31,825 tokens in micro-chunks of
+/// 2048 and 4096: 49 ms a micro-chunk and 0.083 ms a token fit the four times within 4%.
+const READ_TOKENS: usize = 590;
 
 /// Memory a GPU keeps free beside the prompt graphs' buffers when [`cap`] picks the largest
 /// micro-chunk: the decode and verify steps' buffers come later.
 const MARGIN: usize = 1 << 30;
 
 /// The tokens a prompt with `left` tokens to go takes in its next step: the fewest steps of at
-/// most [`STEP`], of equal size.
-pub(crate) fn step(left: usize) -> usize {
-    super::even::even_take(left, STEP, crate::model::core::KV_BLOCK).min(left)
+/// most [`STEP`] (`stops`: a request can end it early) or [`STEP_WHOLE`], of equal size.
+pub(crate) fn step(left: usize, stops: bool) -> usize {
+    let most = if stops { STEP } else { STEP_WHOLE };
+    super::even::even_take(left, most, crate::model::core::KV_BLOCK).min(left)
 }
 
 /// The micro-chunk for a step of `tokens` prompt tokens over `stages` stages, at most `cap`: the

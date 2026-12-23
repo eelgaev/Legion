@@ -115,6 +115,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// output. Off by default: not measured yet.
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_prefetch: bool,
+    /// As --nvfp4-ada-prefetch, for the routed experts' activation rows: each expert's rows a
+    /// little ahead of the tiles that read them. The same output. Off by default: not measured
+    /// yet.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_ada_prefetch_rows: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -2024,6 +2029,7 @@ impl SwitchArgs {
             gdn_pipe: self.no_gdn_pipe.then_some(false),
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
+            nvfp4_ada_prefetch_rows: self.nvfp4_ada_prefetch_rows.then_some(true),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
