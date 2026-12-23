@@ -102,6 +102,18 @@ fn free_ports(n: usize) -> Vec<String> {
         .collect()
 }
 
+/// Whether to skip a `--tp-moe-ep` test: a CUDA build runs a rank's experts on the fused expert
+/// op or, with per-expert scales, pair by pair, and takes neither for the tiny model's experts,
+/// so its load refuses the flag (`cargo test --test qwen4_tp_net` without `--features cuda`
+/// runs them).
+fn cpu_only() -> bool {
+    let skip = cfg!(feature = "cuda");
+    if skip {
+        eprintln!("skipped: a CUDA build does not split the tiny model's experts");
+    }
+    skip
+}
+
 /// Which routed experts the ranks hold with `--tp-moe-ep`.
 #[derive(Clone, Debug)]
 enum Held {
@@ -410,6 +422,9 @@ async fn two_ranks_take_in_prompt_rows_from_their_own_copy() {
 /// MTP head cut the same way, with the tokens split too.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_split_the_experts() {
+    if cpu_only() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
     let mtp = dir.path().join("mtp.gguf");
@@ -439,6 +454,9 @@ async fn two_ranks_split_the_experts() {
 /// others; still the output of one rank, on both expert paths.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_split_the_experts_by_a_placement() {
+    if cpu_only() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
     let mtp = dir.path().join("mtp.gguf");
@@ -477,6 +495,9 @@ async fn two_ranks_split_the_experts_by_a_placement() {
 /// the output of one rank, plain and drafting with the MTP head, with the tokens split too.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_share_out_each_steps_experts() {
+    if cpu_only() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
     let mtp = dir.path().join("mtp.gguf");
