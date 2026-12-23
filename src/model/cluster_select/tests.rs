@@ -754,14 +754,17 @@ fn the_pick_without_stop_tokens_reads_only_their_slices() {
     let row: Vec<f32> = (0..n)
         .map(|c| ((c * 7919) % 5003) as f32 * 1e-3 - 9.0)
         .collect();
-    for (high, stop) in [
+    // The slices read again: two stop tokens of one slice read it once, a stop token that won
+    // nothing reads none.
+    for (high, stop, slices) in [
         (
             vec![(n - 9, 7.0), (n - 7, 6.0), (40, 1.0)],
             vec![n - 9, n - 7],
+            1,
         ),
-        (vec![(n - 9, 7.0)], vec![n - 9, 3]),
-        (vec![(5, 7.0), (n - 1, 7.5)], vec![5, n - 1]),
-        (vec![(77, 7.0)], vec![n - 1]),
+        (vec![(n - 9, 7.0)], vec![n - 9, 3], 1),
+        (vec![(5, 7.0), (n - 1, 7.5)], vec![5, n - 1], 2),
+        (vec![(77, 7.0)], vec![n - 1], 0),
     ] {
         let mut row = row.clone();
         for &(c, v) in &high {
@@ -781,7 +784,7 @@ fn the_pick_without_stop_tokens_reads_only_their_slices() {
             row[first..first + len].to_vec()
         });
         assert_eq!(got, (want as u32, masked[want]));
-        assert!(reads <= stop.len(), "{reads} reads");
+        assert_eq!(reads, slices, "slices read again for {stop:?}");
     }
     let none = join_best_without(&[(-f32::MAX).to_bits(), BEST_NONE], 8, &[1], |_, _| vec![]);
     assert_eq!(none, (u32::MAX, -f32::MAX));
