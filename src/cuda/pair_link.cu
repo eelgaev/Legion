@@ -78,7 +78,9 @@ __device__ bool await_flag(const legion_pair_link & p) {
             return false;
         }
     }
-    __threadfence();
+    // Another GPU wrote the flag and the payload, so the fence needs system scope to pair with
+    // its release (PTX ISA, 8.7 and 8.9.4).
+    __threadfence_system();
     return true;
 }
 
@@ -94,6 +96,8 @@ __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_li
         __threadfence_system();
         __syncthreads();
         if (threadIdx.x == 0) {
+            // The other threads' writes too, which the barrier brought here (as pair_sum.cu).
+            __threadfence_system();
             const uint32_t before = atomicAdd(p.done, 1u);
             if (before == gridDim.x - 1) {
                 *(volatile uint32_t *) p.done = 0;

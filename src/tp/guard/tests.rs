@@ -283,6 +283,47 @@ fn expert_epilogues_and_weighted_rewrites() {
     refused(graph(false, Some(true)), "moe_sum_gate reads");
 }
 
+/// The gate and up stacks of a rank's rows give its own part of the activation, by whatever
+/// kernel. The same kernel over cut columns is unknown.
+#[test]
+fn a_gated_activation_of_cut_rows_needs_no_sum() {
+    unsafe fn nothing(_: &ffi::ggml_tensor, _: usize, _: usize) {}
+    static GLU: ExternalOp = ExternalOp {
+        name: "new_glu_id",
+        cpu: nothing,
+        cuda: None,
+    };
+    let graph = |columns| {
+        let cpu = Backend::cpu().unwrap().buffer_type();
+        let sum = PairSum::new([cpu, cpu], cpu, 64).unwrap();
+        let ctx = Context::new(64, 64);
+        let up = ctx.new_tensor(types::F32, &[8, 64, 2]).as_input();
+        let down = ctx.new_tensor(types::F32, &[64, 8, 2]).as_input();
+        let x = ctx.new_tensor(types::F32, &[8, 1, 3]).as_input();
+        let ids = ctx.new_tensor(types::I32, &[2, 3]).as_input();
+        let _guard = Guard::over(
+            [1; 32],
+            vec![
+                (up.raw() as usize, (columns, "up".into())),
+                (down.raw() as usize, (true, "down".into())),
+            ],
+            None,
+        );
+        let act = ctx.external(&GLU, types::F32, [64, 2, 3, 1], &[up, x, ids]);
+        let y = ctx.mul_mat_id(down, act, ids);
+        let choice = |i| ctx.view_2d(y, [8, 3], y.nb()[2], i * y.nb()[1]);
+        let mut g = ctx.new_graph(64);
+        g.expand(all_reduce(&ctx, &sum, 0, ctx.add(choice(0), choice(1))));
+        ctx.alloc_graph(&g, ComputeAllocator::new(cpu))
+    };
+    graph(false).unwrap();
+    let e = graph(true).unwrap_err().to_string();
+    assert!(
+        e.contains("new_glu_id is not a known expert product"),
+        "{e}"
+    );
+}
+
 #[test]
 fn routed_and_gated_products_share_one_sum() {
     use crate::model::core::node_fuse::MOE_SUM_GATE;

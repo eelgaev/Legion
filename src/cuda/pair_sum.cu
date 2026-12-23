@@ -68,7 +68,9 @@ __device__ bool await_flag(const legion_pair_sum & p, volatile uint64_t * flag, 
             return false;
         }
     }
-    __threadfence();
+    // The flag and the slot were written by another GPU: a release and an acquire pair up only
+    // if the scope of both fences holds both threads (PTX ISA, 8.7 and 8.9.4).
+    __threadfence_system();
     return true;
 }
 
@@ -123,6 +125,9 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
     __syncthreads();
     bool ready = true;
     if (threadIdx.x == 0) {
+        // Orders the writes of the block's other threads, which the barrier brought here,
+        // before the count (PTX ISA, 8.8: a release covers what comes before its fence).
+        __threadfence_system();
         if (last_block(p.sent)) {
             __threadfence_system();
             *(volatile uint64_t *) (p.peer_flags + slot * p.flag_stride) = v;

@@ -560,15 +560,13 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
             parts.insert(at, result);
             continue;
         }
+        // The gated activation of cut rows stays on its rank, whatever kernel makes it.
         if stack
-            && ext != Some("expert_mv_glu")
+            && let Some(Weight(_, name, _)) = weights.iter().find(|w| w.0)
             && let Some(e) = ext
             && !INDEXED.contains(&e)
         {
-            return Err(format!(
-                "{e} is not a known expert product with {}",
-                weights[0].1
-            ));
+            return Err(format!("{e} is not a known expert product with {name}"));
         }
         let network =
             ext == Some("tp_all_reduce") && external_params(t)[1..].iter().all(|&v| v == 0);
