@@ -5617,7 +5617,7 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        if let Some(why) = tp_pair::nemochonk_refused(&cfg) {
+        if let Some(why) = tp_pair::pair_only_refused(&cfg) {
             return Err(LoadError::Device(why));
         }
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
