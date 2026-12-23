@@ -808,6 +808,24 @@ pub(crate) fn split_heads(pieces: Vec<Piece>, units: &[Unit]) -> Vec<Piece> {
     out
 }
 
+/// A refused capture's shape: its graph's unit count, the piece, its units and the CUDA status.
+type RefusalShape = (usize, usize, std::ops::Range<usize>, i32);
+
+/// Most shapes of refused captures that are logged.
+const REFUSALS_LOGGED: usize = 32;
+
+/// Whether a refused capture of this shape is the first one, to be logged (up to
+/// [`REFUSALS_LOGGED`] shapes).
+fn first_refusal(shape: RefusalShape) -> bool {
+    static SEEN: std::sync::Mutex<Vec<RefusalShape>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let new = seen.len() < REFUSALS_LOGGED && !seen.contains(&shape);
+    if new {
+        seen.push(shape);
+    }
+    new
+}
+
 #[cfg(feature = "cuda")]
 pub(super) use run::{compute, precapture};
 
