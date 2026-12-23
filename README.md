@@ -507,6 +507,7 @@ The equivalent environment variables are `LEGION_TLS_CERT` and `LEGION_TLS_KEY`.
 - [docs/serving.md](docs/serving.md): guide to running the server and connecting clients
 - [docs/clients.md](docs/clients.md): curl, open-webui, openai-python, anthropic-python and Claude Code against `legion serve`
 - [docs/tuning-integrated-gpus.md](docs/tuning-integrated-gpus.md): speculative-decoding settings for the DGX Spark (GB10), with measurements and recommended command lines
+- [docs/tensor-parallelism.md](docs/tensor-parallelism.md): several GPUs or machines on every layer: which models, flags and speeds
 - [docs/tuning-multi-gpu-prefill.md](docs/tuning-multi-gpu-prefill.md): long prompts over several discrete GPUs: where a pipeline round's time goes, the layer split and chunk-size settings, with measurements
 - [docs/api.md](docs/api.md): HTTP API request fields and response examples
 - [docs/architecture.md](docs/architecture.md): module map, request flow, where the engine plugs in
