@@ -1911,7 +1911,11 @@ impl Model {
         // before the model's last, each rank keeps its share of the tokens' streams and runs
         // the mixers and combines on those only; each block's input is gathered from every
         // rank's share and its partial output reduce-scattered to them.
-        let sp = if tap.on { None } else { self.tp_seq_par(n) };
+        let sp = if tap.on || pass.steer.is_some() {
+            None
+        } else {
+            self.tp_seq_par(n)
+        };
         // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes without
         // the sequence-parallel split.
         let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && sp.is_none() && !tap.on;

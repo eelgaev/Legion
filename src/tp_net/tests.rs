@@ -49,7 +49,7 @@ fn comms_over(
         .collect()
 }
 
-pub(super) fn comms(n: usize, timeout: Duration) -> Vec<Arc<Comm>> {
+pub(crate) fn comms(n: usize, timeout: Duration) -> Vec<Arc<Comm>> {
     comms_over(n, timeout, |_| Transport::Tcp)
 }
 
@@ -360,7 +360,7 @@ fn step_marks_fall_before_the_first_and_after_the_last_all_reduce() {
 
 /// Free loopback ports (bound and released: another process could take one meanwhile, which
 /// these tests accept).
-fn free_ports(n: usize) -> Vec<String> {
+pub(crate) fn free_ports(n: usize) -> Vec<String> {
     let ls: Vec<TcpListener> = (0..n)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -886,4 +886,24 @@ fn the_send_kernel_is_on_unless_0() {
     assert!(op::send_kernel_of(Some("1")));
     assert!(!op::send_kernel_of(Some("0")));
     assert!(!op::send_kernel_of(Some(" 0\n")));
+}
+
+#[test]
+fn ordinary_and_checked_connections_cannot_mix() {
+    let peers = free_ports(3);
+    std::thread::scope(|scope| {
+        for rank in 0..3 {
+            let cfg = TpNetConfig {
+                rank,
+                peers: peers.clone(),
+                ..Default::default()
+            };
+            scope.spawn(move || {
+                let e = connect_data(&cfg, Duration::from_secs(10), rank != 1)
+                    .err()
+                    .unwrap();
+                assert!(e.to_string().contains("--control-vector"), "{e}");
+            });
+        }
+    });
 }

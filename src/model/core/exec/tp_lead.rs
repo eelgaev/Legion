@@ -192,6 +192,7 @@ pub struct TpLead {
     draft_split: bool,
     /// Requests sent since (and with) the last step, pass or draft round ([`settle_left`]).
     since_run: usize,
+    checked_net: bool,
 }
 
 /// The MTP head's take-in of a prompt chunk copies its pieces' rows on the device on every rank
@@ -296,6 +297,7 @@ impl TpLead {
             media: SentMedia::default(),
             draft_split: false,
             since_run: 0,
+            checked_net: false,
         }
     }
 
@@ -320,6 +322,7 @@ impl TpLead {
             media: SentMedia::default(),
             draft_split: false,
             since_run: 0,
+            checked_net: false,
         }
     }
 
@@ -432,12 +435,25 @@ impl TpLead {
                 if let Err(e) = l.wait() {
                     self.comm.abort_local();
                     tracing::error!(error = %e, rank = i + 1, "tensor parallel: a rank failed");
+                    if self.checked_net {
+                        return self.abort_network(&err(e));
+                    }
                     break;
                 }
             }
         }
         if let Err(e) = self.send(req) {
+            self.abort_network(&e);
             tracing::error!(error = %e, "tensor parallel: a state change was not sent");
+        }
+    }
+
+    fn abort_network(&mut self, e: &ModelError) {
+        if self.checked_net
+            && let Some(c) = self.comm.net()
+        {
+            c.comm().abort(e.to_string());
+            self.links.clear();
         }
     }
 
@@ -462,12 +478,14 @@ impl TpLead {
 impl Executor {
     /// Makes this executor rank 0 of tensor parallelism over machines: the other ranks run its
     /// steps from now on.
-    pub fn set_tp_lead(&mut self, lead: TpLead) {
+    pub fn set_tp_lead(&mut self, mut lead: TpLead) {
         assert_eq!(
             self.stages.len(),
             1,
             "tensor parallelism over machines: one stage per rank"
         );
+        lead.checked_net = lead.comm.net().is_some()
+            && (self.model.tp_plan_digest() != [0; 32] || self.model.has_control_vector());
         self.tp = Some(lead);
     }
 
@@ -541,7 +559,9 @@ impl Executor {
         self.head_half = 0;
         let mut out = out?;
         if split {
-            self.tp_join_head(&mut out)?;
+            self.tp_join_head(&mut out).inspect_err(|e| {
+                self.tp.as_mut().unwrap().abort_network(e);
+            })?;
         }
         let lead = self.tp.as_mut().expect("tensor-parallel lead");
         lead.step_dev = out.hidden_dev.first().copied();
@@ -694,6 +714,16 @@ impl Executor {
         req: &Request,
         run: impl FnOnce(&mut Self) -> Result<T, ModelError>,
     ) -> Result<T, ModelError> {
+        self.run_ranks(req, run).inspect_err(|e| {
+            self.tp.as_mut().unwrap().abort_network(e);
+        })
+    }
+
+    fn run_ranks<T>(
+        &mut self,
+        req: &Request,
+        run: impl FnOnce(&mut Self) -> Result<T, ModelError>,
+    ) -> Result<T, ModelError> {
         let lead = self.tp.as_mut().expect("tensor-parallel lead");
         lead.failed()?;
         lead.settle_runs()?;
@@ -716,6 +746,10 @@ impl Executor {
             return out;
         }
         lead.finish_run(self.model.tp_plan_digest() != [0; 32])?;
+        // A split head consumes the step reply itself.
+        if lead.checked_net && !matches!(req, Request::TpStep { head, .. } if *head != 0) {
+            lead.settle(1)?;
+        }
         out
     }
 

@@ -55,7 +55,7 @@ pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], steer: bool) -> Chec
 
 /// A digest of `g`'s metadata and of its tensors' names, types, shapes and places. Not of the
 /// weights: two files that differ only there have the same one.
-fn identity(g: &GgufFile) -> [u8; 32] {
+pub(crate) fn identity(g: &GgufFile) -> [u8; 32] {
     let mut h = Sha256::new();
     for (k, v) in g.metadata() {
         h.update(format!("{k}={v:?}\n").as_bytes());

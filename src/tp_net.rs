@@ -53,7 +53,8 @@ use std::time::{Duration, Instant};
 /// Both ends of every connection must speak this version (the same build on every rank).
 /// 2: a data connection starts with the transport offers (`rdma::Offer`). 3: the rows
 /// connection ([`rows`]). 4: the hardware connection ([`hw`], #1222).
-pub const VERSION: u32 = 4;
+/// 5: optional agreement before transport offers.
+pub const VERSION: u32 = 5;
 /// The most ranks the sum kernel adds (`src/cuda/tp_net.cu`).
 pub const MAX_RANKS: usize = 8;
 const MAGIC: u32 = u32::from_le_bytes(*b"LgTP");
@@ -61,6 +62,7 @@ const KIND_DATA: u32 = 1;
 const KIND_CONTROL: u32 = 2;
 const KIND_ROWS: u32 = 3;
 const KIND_HW: u32 = 4;
+const KIND_CHECKED: u32 = 5;
 
 /// How the all-reduce's partials travel between two ranks (`--tp-transport`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -273,17 +275,32 @@ fn dial_rank(
     n: usize,
     wait: Duration,
 ) -> std::io::Result<TcpStream> {
+    let (s, k) = dial_peer(addr, kind, rank, to, n, wait)?;
+    if k != kind {
+        return Err(invalid("unexpected connection kind"));
+    }
+    Ok(s)
+}
+
+fn dial_peer(
+    addr: &str,
+    kind: u32,
+    rank: usize,
+    to: usize,
+    n: usize,
+    wait: Duration,
+) -> std::io::Result<(TcpStream, u32)> {
     let mut s = dial(addr, wait)?;
     send_preamble(&mut s, kind, rank, n)?;
     s.set_read_timeout(Some(wait.max(Duration::from_secs(1))))?;
     let (k, r) = read_preamble(&mut s, n)?;
     s.set_read_timeout(None)?;
-    if k != kind || r != to {
+    if r != to {
         return Err(invalid(format!(
             "{addr} answered as rank {r}, not rank {to}: check --tp-peers on every rank"
         )));
     }
-    Ok(s)
+    Ok((s, k))
 }
 
 /// This rank's connections to the others.
@@ -305,18 +322,56 @@ pub struct ControlListener {
     early: Option<TcpStream>,
 }
 
+// New groups bound startup waits even when a peer exits before dialing.
+fn accept_before(
+    l: &TcpListener,
+    deadline: Option<Instant>,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    let Some(end) = deadline else {
+        return l.accept();
+    };
+    l.set_nonblocking(true)?;
+    loop {
+        let left = end.checked_duration_since(Instant::now()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "waiting for tensor-parallel ranks",
+            )
+        })?;
+        match l.accept() {
+            Ok((s, from)) => {
+                l.set_nonblocking(false)?;
+                s.set_nonblocking(false)?;
+                s.set_read_timeout(Some(left.max(Duration::from_secs(1))))?;
+                return Ok((s, from));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl ControlListener {
     /// The next control connection from rank 0, answered (rank 0 waits for the answer: this
     /// rank has loaded).
     pub fn accept(&mut self) -> std::io::Result<TcpStream> {
+        self.accept_until(None)
+    }
+
+    pub(crate) fn accept_until(&mut self, deadline: Option<Instant>) -> std::io::Result<TcpStream> {
         if let Some(mut s) = self.early.take() {
             send_preamble(&mut s, KIND_CONTROL, self.rank, self.n)?;
             return Ok(s);
         }
         loop {
-            let (mut s, from) = self.listener.accept()?;
+            let (mut s, from) = accept_before(&self.listener, deadline)?;
             match read_preamble(&mut s, self.n) {
                 Ok((KIND_CONTROL, 0)) => {
+                    if deadline.is_some() {
+                        s.set_read_timeout(None)?;
+                    }
                     s.set_nodelay(true)?;
                     send_preamble(&mut s, KIND_CONTROL, self.rank, self.n)?;
                     return Ok(s);
@@ -367,7 +422,17 @@ pub enum Side {
 /// Connects this rank to every other (see the module docs); waits up to `wait` for each rank
 /// it dials, and for as long as it takes for the ranks that dial it.
 pub fn connect(cfg: &TpNetConfig, wait: Duration) -> std::io::Result<Mesh> {
+    connect_data(cfg, wait, false)
+}
+
+pub(crate) fn connect_data(
+    cfg: &TpNetConfig,
+    wait: Duration,
+    checked: bool,
+) -> std::io::Result<Mesh> {
     cfg.check().map_err(invalid)?;
+    let expected = if checked { KIND_CHECKED } else { KIND_DATA };
+    let mut mismatch = false;
     let (rank, n) = (cfg.rank, cfg.n_ranks());
     // Listening first: the lower ranks dial this one while it dials the higher ones.
     let listener = if rank > 0 {
@@ -379,23 +444,31 @@ pub fn connect(cfg: &TpNetConfig, wait: Duration) -> std::io::Result<Mesh> {
     };
     let mut data: Vec<Option<TcpStream>> = (0..n).map(|_| None).collect();
     for (j, slot) in data.iter_mut().enumerate().skip(rank + 1) {
-        *slot = Some(dial_rank(&cfg.peers[j], KIND_DATA, rank, j, n, wait)?);
+        let (s, kind) = dial_peer(&cfg.peers[j], expected, rank, j, n, wait)?;
+        mismatch |= kind != expected;
+        *slot = Some(s);
     }
     let mut early = None;
     if let Some(l) = &listener {
+        let deadline = checked.then(|| Instant::now() + wait);
         let mut need = rank;
         while need > 0 {
-            let (mut s, from) = l.accept()?;
+            let (mut s, from) = accept_before(l, deadline)?;
             let (kind, r) = match read_preamble(&mut s, n) {
                 Ok(p) => p,
+                Err(e) if checked => return Err(e),
                 Err(e) => {
                     tracing::warn!(%from, error = %e, "tensor parallel: refused a connection");
                     continue;
                 }
             };
+            if checked {
+                s.set_read_timeout(None)?;
+            }
             match kind {
-                KIND_DATA if r < rank && data[r].is_none() => {
-                    send_preamble(&mut s, KIND_DATA, rank, n)?;
+                KIND_DATA | KIND_CHECKED if r < rank && data[r].is_none() => {
+                    mismatch |= kind != expected;
+                    send_preamble(&mut s, expected, rank, n)?;
                     s.set_nodelay(true)?;
                     data[r] = Some(s);
                     need -= 1;
@@ -407,6 +480,10 @@ pub fn connect(cfg: &TpNetConfig, wait: Duration) -> std::io::Result<Mesh> {
                 _ => tracing::warn!(%from, kind, rank = r, "tensor parallel: refused a connection"),
             }
         }
+    }
+    // Finish connecting first so no other rank is left waiting for its dial.
+    if mismatch {
+        return Err(invalid("ranks disagree on --tp-plan or --control-vector"));
     }
     let control = listener.map(|listener| ControlListener {
         listener,

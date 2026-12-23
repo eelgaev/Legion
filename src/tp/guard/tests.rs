@@ -379,3 +379,20 @@ fn a_partial_cannot_escape_through_an_output_view_or_in_place_write() {
         "MUL reads",
     );
 }
+
+#[test]
+fn only_plain_network_sums_discharge_a_partial() {
+    use crate::tp_net;
+    let mut peers = tp_net::tests::comms(2, std::time::Duration::from_secs(5));
+    let c = tp_net::register(peers.pop().unwrap());
+    build(types::F32, |ctx, [w, x, r], _| {
+        ctx.add(tp_net::all_reduce(ctx, c.id(), ctx.mul_mat(w, x)), r)
+    })
+    .unwrap();
+    refused(
+        build(types::F32, |ctx, [w, x, r], _| {
+            tp_net::all_reduce_add(ctx, c.id(), ctx.mul_mat(w, x), r)
+        }),
+        "tp_all_reduce",
+    );
+}

@@ -2127,9 +2127,12 @@ impl Model {
         }
     }
 
-    /// This model's rank (0 or 1) in a pair of GPUs ([`Self::set_tp_pair`]); `None` without.
+    /// This model's rank for a two-way token split.
     pub(crate) fn tp_rank(&self) -> Option<usize> {
-        self.tp_pair.as_ref().map(|(_, rank)| *rank)
+        self.tp_pair.as_ref().map(|(_, rank)| *rank).or_else(|| {
+            let c = crate::tp_net::comm(self.tp_comm?)?;
+            (c.n_ranks() == 2).then(|| c.rank())
+        })
     }
 
     /// Whether this model is one rank's share and sums its partial outputs
@@ -2164,10 +2167,10 @@ impl Model {
         }
     }
 
-    /// The communicator [`Self::tp_sum`] sums over with tensor parallelism over machines
-    /// ([`Self::set_tp_comm`]), not over a GPU pair.
+    /// Fused network sums. The guard needs a plain sum before the residual.
     pub(crate) fn tp_net_comm(&self) -> Option<i32> {
-        self.tp_comm.filter(|_| self.tp_pair.is_none())
+        self.tp_comm
+            .filter(|_| self.tp_pair.is_none() && self.tp_guard.is_none())
     }
 
     /// Whether [`Self::tp_sum`] sums over tensor-parallel ranks (else it is `x` itself).

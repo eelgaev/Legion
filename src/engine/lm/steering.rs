@@ -12,7 +12,7 @@ use super::conv_tier::Sha256;
 use crate::model::core::cvec::ControlVector;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// The loaded vector as requests see it.
 #[derive(Debug, Clone)]

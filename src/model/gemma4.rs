@@ -816,7 +816,7 @@ impl Model {
     /// whole step's batch ([`Model::a4_dense`]: every token the same bits at any of them), and
     /// [`tp_halves_on`]. The same answer on every rank.
     fn gemma4_tp_halves(&self, pass: &Pass<'_>, ple: bool, layers: &Range<usize>) -> Option<i32> {
-        if !tp_halves_on() || pass.tap.on || ple || self.hp.moe {
+        if !tp_halves_on() || pass.tap.on || pass.steer.is_some() || ple || self.hp.moe {
             return None;
         }
         let comm = self.tp_net_comm()?;

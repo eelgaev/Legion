@@ -25,7 +25,7 @@
 //! An architecture opts in ([`Arch::control_vectors`]) and calls [`Pass::sublayer_out`] on each
 //! sub-layer's output before writing it.
 //!
-//! Local ranks compare the vector digest at hello. Each target step carries the
+//! Ranks compare the vector digest at hello. Each target step carries the
 //! factors in sequence order. Steer the complete write after any rank sum.
 //!
 //! [`Executor::set_steer`]: super::Executor::set_steer

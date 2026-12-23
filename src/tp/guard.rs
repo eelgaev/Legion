@@ -205,7 +205,14 @@ unsafe fn token_gather(
     pad: &ffi::ggml_tensor,
     local: &ffi::ggml_tensor,
 ) -> Check<()> {
-    let (rank, ranks) = crate::model::core::pair::sum::participants(sum);
+    // SAFETY: the caller holds the graph.
+    let (rank, ranks) = if unsafe { op_of(sum) }.is_some_and(|op| op.name == "tp_all_reduce") {
+        let c = crate::tp_net::comm(external_params(sum)[0])
+            .ok_or("missing token gather communicator")?;
+        (c.rank() as i32, c.n_ranks() as i32)
+    } else {
+        crate::model::core::pair::sum::participants(sum)
+    };
     let n = sum.ne[1];
     let split = n - n / 2;
     let (left, right) = if rank == 0 {
@@ -253,7 +260,7 @@ unsafe fn token_gather(
             continue;
         }
         // SAFETY: t is a live graph node.
-        if unsafe { op_of(t) }.is_none_or(|op| op.name != "pair_sum") {
+        if unsafe { op_of(t) }.is_none_or(|op| !matches!(op.name, "pair_sum" | "tp_all_reduce")) {
             todo.extend(sources);
         }
     }
@@ -543,9 +550,11 @@ pub(crate) unsafe fn check(g: *mut ffi::ggml_cgraph, copies: &HashMap<usize, usi
                 weights[0].1
             ));
         }
-        if ext == Some("pair_sum") {
+        let network =
+            ext == Some("tp_all_reduce") && external_params(t)[1..].iter().all(|&v| v == 0);
+        if ext == Some("pair_sum") || network {
             if src.len() != 1 || src[0].ne != t.ne {
-                return Err("pair_sum needs one input of the output shape".into());
+                return Err("rank sum needs one input of the output shape".into());
             }
             let Some(&p) = open.first() else {
                 let pad = src[0];

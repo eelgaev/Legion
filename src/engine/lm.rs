@@ -5656,8 +5656,16 @@ impl LmEngine {
         }
     }
 
-    /// The local run's plan, from the files' headers only.
+    /// Preview the plan without loading model weights.
     pub fn tp_plan_report(cfg: &LmConfig) -> Result<String, LoadError> {
+        if let Some(t) = &cfg.tp_net {
+            if cfg.tp_plan != Some(crate::tp::Mode::Check) {
+                return Err(LoadError::Device("preview needs --tp-plan check".into()));
+            }
+            tp_node::check_config(cfg)?;
+            let g = GgufFile::open_with(&cfg.model_path, &hf_options(cfg))?;
+            return Ok(tp_node::prepare(cfg, t, &g)?.planned.unwrap().1);
+        }
         tp_pair::check(cfg)?;
         let ranks = cfg.tp;
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(cfg))?;
@@ -5682,7 +5690,8 @@ impl LmEngine {
         if cfg.tp_plan.is_some() && cfg.tp >= 2 && cfg.tp_pair.is_none() {
             cfg.tp_per_gpu = true;
         }
-        if cfg.tp_plan.is_some() && !cfg.tp_per_gpu && cfg.tp_pair.is_none() {
+        if cfg.tp_plan.is_some() && !cfg.tp_per_gpu && cfg.tp_pair.is_none() && cfg.tp_net.is_none()
+        {
             return Err(LoadError::Device(
                 "--tp-plan run needs one rank per GPU: --tp 2, with --tp-per-gpu where the model \
                  does not run so anyway"
@@ -5699,12 +5708,10 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
-        if cfg.control_vector.is_some()
-            && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.tp_net.is_some() || cfg.node.is_some())
-        {
+        if cfg.control_vector.is_some() && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some()) {
             return Err(LoadError::Device(
-                "--control-vector with --tp needs local ranks of dense Qwen3.5, Muse Glimmer, NemoChonk, Gemma 4 or qwen4exp. \
-                 Models split over machines are unsupported"
+                "--control-vector with --tp needs ranks of dense Qwen3.5, Muse Glimmer, NemoChonk, Gemma 4 or qwen4exp. \
+                 --node-rank is unsupported"
                     .into(),
             ));
         }
@@ -5771,7 +5778,7 @@ impl LmEngine {
             );
         }
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
-        if cfg.tp_pair.is_some()
+        if (cfg.tp_pair.is_some() || cfg.tp_net.is_some())
             && cfg.control_vector.is_some()
             && !gguf
                 .architecture()
@@ -5786,11 +5793,20 @@ impl LmEngine {
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
-        if cfg.tp_plan.is_some() {
+        let mut mesh = None;
+        let mut network_vector = None;
+        if let Some(t) = &cfg.tp_net
+            && (cfg.tp_plan.is_some() || cfg.control_vector.is_some())
+        {
+            let prepared = tp_node::prepare(&cfg, t, &gguf)?;
+            cfg.tp_planned = prepared.planned.map(|(p, _)| Arc::new(p));
+            mesh = Some(prepared.mesh);
+            network_vector = prepared.vector;
+        } else if cfg.tp_plan.is_some() {
             let n = cfg.tp_pair.as_ref().unwrap().sum.ranks();
             cfg.tp_planned = Some(Arc::new(tp_node::plan(&cfg, &gguf, n)?.0));
         }
-        let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
+        let (gguf, mut tp_start) = tp_node::start(&cfg, gguf, mesh)?;
         // No --ctx-size: the model's native context, in full or not at all.
         let native_ctx = cfg.ctx_size == 0;
         if native_ctx {
@@ -6614,12 +6630,15 @@ impl LmEngine {
         // `--control-vector`: next to the layers it applies to, before the caches are sized.
         let control_vector = match &cfg.control_vector {
             Some(o) => {
-                let v = crate::model::core::cvec::ControlVector::open(
-                    o,
-                    &model.hp,
-                    model.hp.arch.name(),
-                )
-                .map_err(LoadError::Device)?;
+                let v = match network_vector {
+                    Some(v) => v,
+                    None => crate::model::core::cvec::ControlVector::open(
+                        o,
+                        &model.hp,
+                        model.hp.arch.name(),
+                    )
+                    .map_err(LoadError::Device)?,
+                };
                 model.set_control_vector(Some(&v))?;
                 let info = steering::describe(&o.path, &v);
                 tracing::info!(

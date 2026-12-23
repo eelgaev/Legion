@@ -93,7 +93,7 @@ fn keys_keep_the_prompts_apart() {
     }
 }
 
-fn write_vector(vector: &std::path::Path, layers: usize) {
+pub(in crate::engine::lm) fn write_vector(vector: &std::path::Path, layers: usize) {
     use crate::gguf::{GgufWriter, Value};
     use crate::model::core::cvec;
     let mut w = GgufWriter::new();
@@ -281,4 +281,77 @@ async fn planned_mixed_factors_and_prefixes() {
     cfg.tp = 1;
     cfg.tp_plan = None;
     assert_eq!(hand, mixed(LmEngine::load(cfg).unwrap()).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_requests_keep_factors_and_skip_disk_restore() {
+    use crate::engine::{
+        Engine,
+        lm::{LmEngine, conv_tier::ConvDiskCfg},
+    };
+    use crate::tp_net::{TpNetConfig, tests::free_ports};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.gguf");
+    let vector = dir.path().join("vector.gguf");
+    crate::model::qwen35::tiny::write(&model, &Default::default()).unwrap();
+    write_vector(&vector, 4);
+    let mut base = engine::config(&model, Some(vector));
+    base.threads = 1;
+    base.max_seqs = 4;
+    base.prefill_chunk = 16;
+    base.max_batch_tokens = 40;
+    let prompt = "The quick brown fox jumps over the lazy dog. ".repeat(3);
+    for (planned, mismatch) in [(false, true), (false, false), (true, false)] {
+        let mut cfg = base.clone();
+        cfg.tp_plan = planned.then_some(crate::tp::Mode::Run);
+        cfg.tp_net = Some(TpNetConfig {
+            peers: free_ports(2),
+            timeout: Duration::from_secs(20),
+            ..Default::default()
+        });
+        cfg.conv_disk = Some(ConvDiskCfg {
+            dir: dir.path().join("tier"),
+            gib: 1.,
+            ttl_min: 60,
+            restore: true,
+            verify_threads: 1,
+            state_stride: 1,
+            pending_gib: 1.,
+            state_cache_mib: 0,
+        });
+        let mut peer = cfg.clone();
+        peer.tp_net.as_mut().unwrap().rank = 1;
+        if mismatch {
+            // Same selected directions, different file.
+            let other = dir.path().join("other.gguf");
+            write_vector(&other, 3);
+            peer.control_vector.as_mut().unwrap().path = other;
+            for c in [&mut cfg, &mut peer] {
+                c.control_vector.as_mut().unwrap().layers = Some((0, 2));
+            }
+        }
+        let follower = std::thread::spawn(move || LmEngine::load(peer).err().unwrap().to_string());
+        let loaded = LmEngine::load(cfg);
+        if mismatch {
+            for e in [loaded.err().unwrap().to_string(), follower.join().unwrap()] {
+                assert!(e.contains("--control-vector file"), "{e}");
+            }
+            continue;
+        }
+        let e = loaded.unwrap();
+        assert!(e.conv_stats().is_none() && e.conv_disk_desc().is_none());
+        let texts = engine::mixed(&e, &prompt).await;
+        for (factor, want) in [json!(false), json!(true), json!(0.7)]
+            .into_iter()
+            .zip(texts)
+        {
+            let (text, cached) = engine::ask(&e, &prompt, factor).await;
+            assert_eq!(text, want);
+            assert!(cached > 0);
+        }
+        assert_eq!(engine::ask(&e, &prompt, json!(0.5)).await.1, 0);
+        drop(e);
+        assert!(follower.join().unwrap().contains("rank 0 disconnected"));
+    }
 }

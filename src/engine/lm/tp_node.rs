@@ -207,6 +207,46 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
     };
     let no =
         |n: &str| -> Result<(), LoadError> { Err(device(format!("{what}: not with {n} (yet)"))) };
+    if let Some(t) = &cfg.tp_net
+        && (cfg.tp_plan.is_some() || cfg.control_vector.is_some())
+    {
+        if cfg.tp_per_gpu
+            || cfg.tp_pair.is_some()
+            || cfg.gpus > 1
+            || !cfg.layer_split.is_empty()
+            || cfg.pair_tp
+            || cfg.glm_parallel_decode
+        {
+            return no("multiple GPUs per rank");
+        }
+        if cfg.tp_plan.is_some() {
+            let gguf = |p: &std::path::Path| {
+                crate::model_file::detect(p) == crate::model_file::Format::Gguf
+            };
+            if !gguf(&cfg.model_path)
+                || (super::drafts_with_mtp_head(&cfg.spec)
+                    && cfg.spec.draft.as_deref().is_some_and(|p| !gguf(p)))
+            {
+                return Err(device("--tp-plan requires GGUF files for target and head"));
+            }
+            if t.moe_ep
+                || t.seq_par != 0
+                || t.overlap != tp_net::Overlap::Off
+                || t.draft_split
+                || cfg.dense_fp8
+            {
+                return no(
+                    "--tp-plan with --tp-moe-ep, --tp-seq-par, --tp-overlap, --tp-draft-split or --dense-fp8",
+                );
+            }
+            if t.n_ranks() > 2
+                && cfg.spec.kind != crate::spec::SpecKind::None
+                && !super::drafts_with_mtp_head(&cfg.spec)
+            {
+                return no("--tp-plan above two ranks with a drafter other than MTP");
+            }
+        }
+    }
     if cfg.tp > 1 {
         return no("--tp (one GPU per rank)");
     }
@@ -311,7 +351,7 @@ pub(super) fn plan(
             "Gemma 4 local ranks do not support --gemma4-compact-global-kv".into(),
         ));
     }
-    if (gemma || qwen4)
+    if (gemma || qwen4 || cfg.tp_net.is_some())
         && files
             .iter()
             .any(|g| crate::model_file::detect(g.path()) != crate::model_file::Format::Gguf)
@@ -357,7 +397,7 @@ pub(super) fn plan(
             }
         }
     }
-    if nemo && cfg.tp_plan == Some(crate::tp::Mode::Run) {
+    if nemo && (cfg.tp_plan == Some(crate::tp::Mode::Run) || cfg.tp_net.is_some()) {
         if super::drafts_with_mtp_head(&cfg.spec) && head.is_none() {
             return Err(bad(
                 "NemoChonk MTP requires a separate head with --spec-draft".into(),
@@ -421,11 +461,138 @@ pub(super) fn plan(
     Ok((plan, said))
 }
 
+pub(super) struct Prepared {
+    pub mesh: tp_net::Mesh,
+    pub planned: Option<(crate::tp::Plan, String)>,
+    pub vector: Option<crate::model::core::cvec::ControlVector>,
+}
+
+fn file_digest(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut h = super::conv_tier::Sha256::new();
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(h.finish());
+        }
+        h.update(&buf[..n]);
+    }
+}
+
+// Use the data sockets before either transport takes them over.
+fn agree(mesh: &mut tp_net::Mesh, mine: [[u8; 32]; 5]) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let fields = [
+        "--control-vector file",
+        "--control-vector settings",
+        "build",
+        "--tp-plan or GGUF headers",
+        "rank settings",
+    ];
+    let mut failed = [0u8; 2];
+    if mesh.rank == 0 {
+        for (rank, stream) in mesh.data.iter_mut().enumerate().skip(1) {
+            let s = stream.as_mut().unwrap();
+            s.set_read_timeout(Some(WAIT))?;
+            let mut theirs = [[0; 32]; 5];
+            s.read_exact(theirs.as_flattened_mut())?;
+            s.set_read_timeout(None)?;
+            if let Some(i) = theirs.iter().zip(mine).position(|(a, b)| *a != b) {
+                failed = [rank as u8, i as u8];
+            }
+        }
+        for s in mesh.data.iter_mut().flatten() {
+            s.write_all(&failed)?;
+        }
+    } else {
+        let s = mesh.data[0].as_mut().unwrap();
+        s.write_all(mine.as_flattened())?;
+        s.set_read_timeout(Some(WAIT))?;
+        s.read_exact(&mut failed)?;
+        s.set_read_timeout(None)?;
+    }
+    let [rank, field] = failed;
+    if rank != 0 {
+        let what = fields.get(field as usize).unwrap_or(&"startup");
+        return Err(std::io::Error::other(format!(
+            "rank {rank} differs from rank 0: {what}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(
+    cfg: &LmConfig,
+    t: &TpNetConfig,
+    g: &GgufFile,
+) -> Result<Prepared, LoadError> {
+    use crate::model::core::{Hparams, cvec::ControlVector};
+    static BUILD: std::sync::LazyLock<std::io::Result<[u8; 32]>> =
+        std::sync::LazyLock::new(|| file_digest(&std::env::current_exe()?));
+
+    if t.n_ranks() != 2 && g.architecture().as_deref() == Some(crate::model::nemochonk::ARCH) {
+        return Err(device("NemoChonk needs two ranks"));
+    }
+    if cfg.tp_plan.is_some() && t.n_ranks() != 2 && g.architecture().as_deref() == Some("qwen4exp")
+    {
+        return Err(device("qwen4exp needs two ranks with --tp-plan"));
+    }
+    let mut mesh = tp_net::connect_data(t, WAIT, true).map_err(device)?;
+    let mut ids = [[0; 32]; 5];
+    let vector = if let Some(o) = &cfg.control_vector {
+        let hp = Hparams::from_gguf(g)?;
+        let v = ControlVector::open(o, &hp, hp.arch.name()).map_err(device)?;
+        ids[0] = file_digest(&o.path).map_err(device)?;
+        ids[1] = super::steering::Vector::new(&v).digest;
+        Some(v)
+    } else {
+        None
+    };
+    let planned = if cfg.tp_plan.is_some() {
+        let p = plan(cfg, g, t.n_ranks())?;
+        ids[2] = *BUILD.as_ref().map_err(device)?;
+        // The canonical plan includes the target and head header identities.
+        ids[3] = p.0.digest;
+        Some(p)
+    } else {
+        if crate::model_file::detect(g.path()) == crate::model_file::Format::Gguf {
+            ids[3] = crate::tp::serve::identity(g);
+        }
+        None
+    };
+    let mut h = super::conv_tier::Sha256::new();
+    let settings = (
+        cfg.tp_plan,
+        cfg.device,
+        cfg.max_seqs,
+        cfg.cache_types,
+        cfg.spec.kind,
+        t.wire,
+        t.rails,
+        t.seq_par,
+        t.overlap,
+        t.moe_ep,
+        t.draft_split,
+    );
+    h.update(format!("{settings:?}").as_bytes());
+    ids[4] = h.finish();
+    agree(&mut mesh, ids)
+        .map_err(|e| device(format!("rank agreement before loading weights (check --tp-plan, headers and --control-vector): {e}")))?;
+    Ok(Prepared {
+        mesh,
+        planned,
+        vector,
+    })
+}
+
 /// This rank's share of `gguf` and its connections to the other ranks (`None`: no tensor
 /// parallelism over machines, `gguf` itself).
 pub(super) fn start(
     cfg: &LmConfig,
     gguf: GgufFile,
+    mesh: Option<tp_net::Mesh>,
 ) -> Result<(GgufFile, Option<Start>), LoadError> {
     if let Some(p) = &cfg.tp_pair {
         let share = match &cfg.tp_planned {
@@ -451,15 +618,16 @@ pub(super) fn start(
         return Ok((gguf, None));
     };
     let n = t.n_ranks();
-    // NemoChonk's graph sums over a pair of GPUs only ([`crate::model::nemochonk`], #1439).
-    if gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH) {
+    if gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH) && mesh.is_none() {
         return Err(device(
             "NemoChonk: tensor parallelism over one machine's GPU pair only (--tp 2)",
         ));
     }
     // DeepSeek-V4.1-Flash always shares its experts out whole ([`tp_net::shard::deepseek41`]).
     let ds41 = gguf.architecture().as_deref() == Some(crate::model::deepseek41::ARCH);
-    let share = if t.moe_ep && !ds41 {
+    let share = if let Some(plan) = cfg.tp_planned.as_ref().filter(|_| cfg.tp_plan.is_some()) {
+        crate::tp::view(&gguf, 0, plan, t.rank)
+    } else if t.moe_ep && !ds41 {
         if gguf.architecture().as_deref() != Some("qwen4exp") {
             return Err(device("--tp-moe-ep: Qwen3.8-Flash-Next (qwen4exp) only"));
         }
@@ -473,7 +641,10 @@ pub(super) fn start(
         ranks = n,
         "tensor parallelism over machines: connecting to the other ranks"
     );
-    let mut mesh = tp_net::connect(t, WAIT).map_err(device)?;
+    let mut mesh = match mesh {
+        Some(m) => m,
+        None => tp_net::connect(t, WAIT).map_err(device)?,
+    };
     // RDMA carries the CUDA path's pinned buffers only.
     let transport = match cfg.device {
         super::DeviceChoice::Cpu => tp_net::Transport::Tcp,
@@ -718,6 +889,11 @@ pub(super) fn lead(
             for to in 1..n {
                 let s = tp_net::dial_control(&cfg, to, WAIT)
                     .map_err(|e| device(format!("rank {to}: {e}")))?;
+                if digests.0 != [0; 32] || vector.is_some() {
+                    let limit = Some(cfg.timeout.max(Duration::from_secs(1)));
+                    s.set_read_timeout(limit).map_err(device)?;
+                    s.set_write_timeout(limit).map_err(device)?;
+                }
                 let mut link = Link::over(s).map_err(|e| device(format!("rank {to}: {e}")))?;
                 link.send(crate::node::tp_hello(
                     n, to, n_layer, n_blocks, image_step, dense, digests,
@@ -872,7 +1048,8 @@ pub(super) fn follow(
         return device("rank 0 has no control connection to take");
     };
     let mine = (cfg.n_ranks(), rank, exec.model().hp.n_layer);
-    let stream = match control.accept() {
+    let checked = vector.is_some() || exec.model().tp_plan_digest() != [0; 32];
+    let stream = match control.accept_until(checked.then(|| std::time::Instant::now() + WAIT)) {
         Ok(s) => s,
         Err(e) => return device(format!("rank {rank}: waiting for rank 0: {e}")),
     };
