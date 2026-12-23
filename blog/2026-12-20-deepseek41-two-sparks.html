@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS on two DGX Sparks: TP, a decode matvec and DSpark, up to 38 tok/s for one user · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-20-deepseek41-two-sparks.html">
+  <meta name="description" content="unsloth&#x27;s DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS now runs split across two DGX Sparks. One user decodes at 17.7 tok/s plain (llama.cpp b12062 over RPC: 14.6-16.8), 22.5 with --ds41-expert-mv and 30.1-38.2 with its DSpark drafter, and the memory plan now reports the ~177K context that really fits instead of 206K that ran out of memory.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS on two DGX Sparks: TP, a decode matvec and DSpark, up to 38 tok/s for one user · Legion">
+  <meta property="og:description" content="unsloth&#x27;s DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS now runs split across two DGX Sparks. One user decodes at 17.7 tok/s plain (llama.cpp b12062 over RPC: 14.6-16.8), 22.5 with --ds41-expert-mv and 30.1-38.2 with its DSpark drafter, and the memory plan now reports the ~177K context that really fits instead of 206K that ran out of memory.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-20T19:23Z">2026-12-20 19:23 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="tag/sm120.html">sm_12x Blackwell</a></span></p>
+      <h1>DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS on two DGX Sparks: TP, a decode matvec and DSpark, up to 38 tok/s for one user</h1>
+      <p class="lede">DeepSeek-V4.1-Flash is too big for one Spark even at 2 bits: unsloth's UD-IQ2_XXS of the 1214 checkpoint is ~154 GiB
+      without its Engram table, and the table is another 126 GiB. So it goes across two DGX Sparks over the QSFP
+      link. Six PRs: <a href="https://github.com/eelgaev/Legion/pull/539">#539</a> loads the 1214 GGUFs,
+      <a href="https://github.com/eelgaev/Legion/pull/540">#540</a> splits the model over the two machines,
+      <a href="https://github.com/eelgaev/Legion/pull/542">#542</a> runs decode experts through the expert matvec,
+      <a href="https://github.com/eelgaev/Legion/pull/543">#543</a> and <a href="https://github.com/eelgaev/Legion/pull/544">#544</a> add the
+      model's DSpark drafter, and <a href="https://github.com/eelgaev/Legion/pull/545">#545</a> fixes the long-context memory plan.</p>
+
+      <div class="stats">
+      <div class="stat"><b>17.7 → 22.5 → 31.7 / 38.2 / 30.1</b><span>tok/s, 1 user, 3 chats: TP, + expert matvec, + DSpark</span></div>
+      <div class="stat"><b>14.6 / 16.8 / 16.8</b><span>llama.cpp b12062 over RPC, same chats</span></div>
+      <div class="stat"><b>38.1 → 55.0</b><span>tok/s total at 4 users with the expert matvec</span></div>
+      </div>
+
+      <p>No vLLM or SGLang rows here: neither can run this GGUF.</p>
+
+      <h2>Loading the 1214 GGUFs</h2>
+
+      <p>The 1214 files store the Engram the way llama.cpp's converter writes it now: one shared <code>per_layer_token_embd.weight</code>
+      table, the hash parameters as <code>ple.*</code> / <code>engram.token_map</code> metadata, and <code>engram_kv</code> / <code>engram_gate</code>. #539 opens that
+      layout as the older one at the same bytes (each Engram layer's table is its byte range of the shared table), so the
+      lookup table over the SSD didn't need to change. The UD-IQ2_XXS also has IQ1_S gate/up experts on 10 layers, so the
+      fused expert GEMM got an IQ1_S piece, using ggml's CUDA dequantizer math. <code>legion gguf check</code> on all 6 files: the 1010
+      tensors the graph reads check out.</p>
+
+      <h2>Two Sparks</h2>
+
+      <p>With #540, <code>--tp-rank</code> / <code>--tp-peers</code> work for deepseek41:</p>
+
+      <ul>
+        <li>Attention is split by heads. The q down-projection, the latent, the compressors, the indexer and the Engram are
+      mirrored, so both ranks cache the same latents and pick the same positions.</li>
+        <li>Routed experts are split whole, half per rank. The 2304 expert width doesn't split into whole 256-value blocks for the
+      IQ2/IQ3/Q2_K down projections, so splitting by width wasn't an option.</li>
+        <li>The shared expert is split by width where its blocks allow (Q8_0). On the Q5_K/Q6_K layers it's whole on alternating
+      ranks. The first version kept it on rank 0, and rank 0 computed 55-59 ms a step while rank 1 did 49 and waited.
+      Balanced, it's 51.4 / 52.1 ms.</li>
+      </ul>
+
+      <p>Load takes about 3 minutes, 80.6 GB of weights per rank, every expert resident. Rank 1 doesn't need its own copy of the
+      Engram table: it asks rank 0 for the rows it misses.</p>
+
+      <figure class="chart">
+        <h3>DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, two DGX Sparks, 1 user</h3>
+        <p class="note">tok/s, one round, the same requests on both engines: 3 greedy chats of 384 tokens, then one prompt each of 2K, 4K and 7K tokens. ctx 8192, 1 sequence. Legion with the balanced shared expert (#540 final).</p>
+        <div class="legend"><span><i></i>llama.cpp b12062 RPC</span><span><i class="after"></i>Legion TP</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">chat 1<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:82.5%"></i><span>14.6</span></div>
+              <div class="b after"><i style="width:100%"></i><span>17.7 (+21%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 2<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:94.9%"></i><span>16.8</span></div>
+              <div class="b after"><i style="width:100%"></i><span>17.7 (+5%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 3<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:95.5%"></i><span>16.8</span></div>
+              <div class="b after"><i style="width:100%"></i><span>17.6 (+5%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">2K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:72.9%"></i><span>395</span></div>
+              <div class="b after"><i style="width:100%"></i><span>542 (+37%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:92.2%"></i><span>566</span></div>
+              <div class="b after"><i style="width:100%"></i><span>614 (+8%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">7K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>675</span></div>
+              <div class="b after"><i style="width:90.1%"></i><span>608 (-10%)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP link, RDMA</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--ctx-size</span> <span class="k-num">8192</span> <span class="k-key">--max-seqs</span> <span class="k-num">1</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7619,&lt;rank1&gt;:7619</code></pre>
+        <p class="note">CLI (llama.cpp), rank 1:</p>
+        <pre><code><span class="k-cmd">ggml-rpc-server</span> <span class="k-key">-H</span> &lt;rank1&gt; <span class="k-key">-p</span> <span class="k-num">50052</span></code></pre>
+        <p class="note">CLI (llama.cpp), rank 0:</p>
+        <pre><code><span class="k-cmd">llama-server</span> <span class="k-key">-m</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--rpc</span> &lt;rank1&gt;:50052 <span class="k-key">-ngl</span> <span class="k-num">99</span> <span class="k-dim">\</span>
+  <span class="k-key">--lazy-mode</span> on <span class="k-key">-fa</span> on <span class="k-key">-c</span> <span class="k-num">8192</span> <span class="k-key">-np</span> <span class="k-num">1</span> <span class="k-key">--jinja</span></code></pre>
+      </figure>
+
+      <p>Rank 1 runs the same Legion command with <code>--tp-rank 1</code>. The greedy replies of all three chats start the same on both
+      engines (the first ~150 characters). llama.cpp still wins at 7K, where Legion's prefill stays flat around 550-600 tok/s;
+      that's next.</p>
+
+      <h2>Decode experts through the matvec</h2>
+
+      <p>An nsys trace of rank 0 showed where a decode step went: the routed experts ran through the fused MoE GEMM tiles, ~16 ms
+      for about 1 GB of expert bytes, which is ~4 ms worth of bandwidth on a GB10. Our expert matvec streams each chosen
+      expert once, but it had no IQ1_S / IQ2_XS dot products. #542 adds them (ggml's <code>vec_dot_iq1_s_q8_1</code> and
+      <code>vec_dot_iq2_xs_q8_1</code>, MIT), lets the launch take IQ rows that are only 2-byte aligned (2304-value down rows are 594-882
+      bytes), and runs gate+up with DeepSeek's clamped SwiGLU in one launch. Under TP each rank skips the other rank's experts.</p>
+
+      <figure class="chart">
+        <h3>DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, two DGX Sparks, --ds41-expert-mv</h3>
+        <p class="note">tok/s, same binary, the flag is the only difference. 1 user = 3 chats of 384 tokens (all three gave the same speed); 4 users = total; prefill one prompt per size. ctx 16384, 4 sequences.</p>
+        <div class="legend"><span><i></i>default (fused GEMM)</span><span><i class="after"></i>--ds41-expert-mv</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:78.7%"></i><span>17.7</span></div>
+              <div class="b after"><i style="width:100%"></i><span>22.5 (+27%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>decode, total</small></div>
+            <div class="track">
+              <div class="b"><i style="width:69.3%"></i><span>38.1</span></div>
+              <div class="b after"><i style="width:100%"></i><span>55.0 (+44%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">2K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>542</span></div>
+              <div class="b after"><i style="width:99.1%"></i><span>537</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>1067</span></div>
+              <div class="b after"><i style="width:99.7%"></i><span>1064</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">7K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:99.6%"></i><span>1255</span></div>
+              <div class="b after"><i style="width:100%"></i><span>1260</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP link, RDMA</p>
+        <p class="note">CLI (Legion), default:</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--ctx-size</span> <span class="k-num">16384</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7619,&lt;rank1&gt;:7619</code></pre>
+        <p class="note">CLI (Legion), matvec:</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--ctx-size</span> <span class="k-num">16384</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7619,&lt;rank1&gt;:7619 <span class="k-dim">\</span>
+  <span class="k-key">--ds41-expert-mv</span></code></pre>
+      </figure>
+
+      <p>Prefill doesn't move, since only steps of 8 tokens or fewer take the matvec. (These prefill numbers are higher than in
+      the first chart; that was an earlier build at ctx 8192 with 1 sequence, so compare within a chart.)</p>
+
+      <p>It's opt-in because it isn't bit-identical: the matvec quantizes activations to Q8_1 like ggml's mmvq, the fused op
+      uses F16 tiles. Against the default on 40 prompts and 100 tasks: first token top-1 100% (KL mean 0.00014), 2,117
+      shared-prefix positions top-1 100% (KL mean 0.00102, p95 0.00467), 27 of 40 continuations identical over 64 tokens, and
+      tasks 61% vs 61% with 98% of replies the same.</p>
+
+      <h2>DSpark</h2>
+
+      <p>The 1214 checkpoint comes with a DSpark drafter, and unsloth ships it as <code>dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf</code>
+      (3 DeepSeek-V4.1 blocks, MXFP4 experts). Legion's drafter in #543 is a port of llama.cpp's <code>graph_dsv41</code>
+      (<code>src/models/dspark.cpp</code>, MIT): the target's captured stream means go through <code>fc</code> into one latent ring per block, the
+      block runs <code>[last token, masks]</code> through the 3 blocks, and the target's head plus the Markov chain make the drafts. The
+      expert matvec got an MXFP4 dot product for its experts (ggml's <code>vec_dot_mxfp4_q8_1</code>, MIT). It drafts on rank 0.</p>
+
+      <p>The first version guessed the first draft right only 16-36% of the time, against llama.cpp's 70% on the same prompts.
+      The raw stream means run 30-77 RMS a value with outlier dims, and our GEMM kernels round <code>x</code> to F16. Since <code>fc</code> is
+      followed by an RMS norm anyway, norming each take-in row first gives the same keys up to rounding, and the first draft
+      is right 75-80% of the time now.</p>
+
+      <p>Two defaults for this drafter: it only drafts while one sequence decodes (<code>--spec-max-batch</code> 2), because a verify step
+      for 2+ sequences is too wide for the matvec and 4 users fell from 55.6 to 23.9 tok/s with drafting. And #544 makes it
+      draft a fixed 3 at every step below that gate. Drafting by acceptance alone gave only 1-2 drafts at an acceptance of
+      0.70-0.75, so one user got just 23.9 / 27.3 / 21.3.</p>
+
+      <figure class="chart">
+        <h3>DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS + DSpark, two DGX Sparks</h3>
+        <p class="note">tok/s, same binary, one afternoon. 1 user = 3 greedy chats of 384 tokens and a 256-token det request; 4 users = total over 256-token det requests (no drafting at 4 users, by the gate); prefill one prompt per size. ctx 14336, 4 sequences, --ds41-expert-mv on both. Chat texts and the det text + logprob hashes are the same with and without drafting.</p>
+        <div class="legend"><span><i></i>no drafting</span><span><i class="after"></i>--spec dspark</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">chat 1<small>1 user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:70.7%"></i><span>22.4</span></div>
+              <div class="b after"><i style="width:100%"></i><span>31.7 (+42%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 2<small>1 user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:58.6%"></i><span>22.4</span></div>
+              <div class="b after"><i style="width:100%"></i><span>38.2 (+71%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 3<small>1 user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:74.4%"></i><span>22.4</span></div>
+              <div class="b after"><i style="width:100%"></i><span>30.1 (+34%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">det<small>1 user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:72.7%"></i><span>22.1</span></div>
+              <div class="b after"><i style="width:100%"></i><span>30.4 (+38%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">det<small>4 users, total</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>55.9</span></div>
+              <div class="b after"><i style="width:98.7%"></i><span>55.2</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">2K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>535</span></div>
+              <div class="b after"><i style="width:100%"></i><span>535</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4K<small>prefill</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>1059</span></div>
+              <div class="b after"><i style="width:99.5%"></i><span>1054</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP link, RDMA</p>
+        <p class="note">CLI (Legion), no drafting:</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--ctx-size</span> <span class="k-num">14336</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ds41-expert-mv</span> <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7619,&lt;rank1&gt;:7619</code></pre>
+        <p class="note">CLI (Legion), DSpark:</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--ctx-size</span> <span class="k-num">14336</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ds41-expert-mv</span> <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7619,&lt;rank1&gt;:7619 <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> dspark <span class="k-key">--spec-draft</span> dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf</code></pre>
+      </figure>
+
+      <p>llama.cpp master (80d05b1e) runs the same drafter too, so here's that against Legion: llama.cpp with <code>--spec-draft-n-max 3</code>, Legion with its default fixed 3.
+      These are two different sessions (llama.cpp at <code>-c 16384</code>, one sequence), and the llama.cpp run had no prefill leg, so
+      there's no prefill to show next to it.</p>
+
+      <figure class="chart">
+        <h3>DSpark on DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, two DGX Sparks, 1 user</h3>
+        <p class="note">tok/s, 3 greedy chats of 384 tokens and one 256-token det request. Legion as in the chart above (ctx 14336, 4 sequences). llama.cpp's first draft was right 70% of the time (from /metrics), Legion's 75-80% (debug log, #543 runs).</p>
+        <div class="legend"><span><i></i>llama.cpp master 80d05b1e RPC</span><span><i class="after"></i>Legion</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">chat 1<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:58.4%"></i><span>18.5</span></div>
+              <div class="b after"><i style="width:100%"></i><span>31.7 (+71%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 2<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:56.5%"></i><span>21.6</span></div>
+              <div class="b after"><i style="width:100%"></i><span>38.2 (+77%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">chat 3<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:71.4%"></i><span>21.5</span></div>
+              <div class="b after"><i style="width:100%"></i><span>30.1 (+40%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">det<small>decode</small></div>
+            <div class="track">
+              <div class="b"><i style="width:68.4%"></i><span>20.8</span></div>
+              <div class="b after"><i style="width:100%"></i><span>30.4 (+46%)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP link, RDMA</p>
+        <p class="note">CLI (Legion):</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--ctx-size</span> <span class="k-num">14336</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ds41-expert-mv</span> <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7619,&lt;rank1&gt;:7619 <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> dspark <span class="k-key">--spec-draft</span> dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf</code></pre>
+        <p class="note">CLI (llama.cpp), rank 1:</p>
+        <pre><code><span class="k-cmd">ggml-rpc-server</span> <span class="k-key">-H</span> &lt;rank1&gt; <span class="k-key">-p</span> <span class="k-num">50052</span></code></pre>
+        <p class="note">CLI (llama.cpp), rank 0:</p>
+        <pre><code><span class="k-cmd">llama-server</span> <span class="k-key">-m</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--rpc</span> &lt;rank1&gt;:50052 <span class="k-key">-ngl</span> <span class="k-num">99</span> <span class="k-dim">\</span>
+  <span class="k-key">--lazy-mode</span> on <span class="k-key">-fa</span> on <span class="k-key">-c</span> <span class="k-num">16384</span> <span class="k-key">-np</span> <span class="k-num">1</span> <span class="k-key">--jinja</span> <span class="k-key">--metrics</span> <span class="k-key">--spec-type</span> draft-dspark <span class="k-dim">\</span>
+  <span class="k-key">-md</span> dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf <span class="k-key">-ngld</span> <span class="k-num">99</span> <span class="k-key">-devd</span> CUDA0 <span class="k-key">--spec-draft-n-max</span> <span class="k-num">3</span></code></pre>
+      </figure>
+
+      <p>With <code>--deterministic</code> (which drafts a fixed 4 and ignores the gate) one user gets 29.5-30.1 tok/s with exactly the
+      no-drafting text and logprobs.</p>
+
+      <h2>Context that really fits</h2>
+
+      <p>The GGUF says 1,048,576 tokens, and Legion caps that at 262,144. That doesn't fit on two GB10s, and the fit said there
+      was room for 206,336. There wasn't: at 204,800 each prompt step's buffer was 10,952 MiB, because the indexer's scores
+      and candidate mask are <code>[ctx, 4096]</code> F32, 3.2 GiB each. The fit had charged 1,736 MiB per buffer, only 2 of the 3 could
+      be reserved, and 437 s into a 204,287-token prompt the host ran out of memory.</p>
+
+      <p>The fix in #545 makes the candidate mask one entry per block of 8 positions (same mask, 8x smaller), computes the indexer scores in
+      query chunks of at most 256 MiB (each query's row only depends on that query, so the bits don't change), and has the fit
+      charge those parts for every kept prompt graph. On a GPU that shares host memory, a prompt buffer that can't be
+      reserved is now a load error instead of a warning.</p>
+
+      <table>
+        <thead><tr><th><code>--ctx-size 262144</code></th><th>before</th><th>#545</th></tr></thead>
+        <tbody>
+          <tr><td>room reported</td><td>206,336</td><td>179,904 rank 0 / 177,088 rank 1</td></tr>
+          <tr><td>prompt buffer at the end of the context</td><td>10,952 MiB at 204,800, 2 of 3 reserved</td><td>2,068 MiB at 175,168, 3 of 3 reserved</td></tr>
+          <tr><td>long prompt</td><td>host out of memory at 437 s (204,287 tokens)</td><td>MemAvailable flat at 19 GiB for 6 min (174,655 tokens)</td></tr>
+        </tbody>
+      </table>
+
+      <p>The long run was at 175,168, the smaller rank's room before a review fix moved both numbers a little. It didn't finish:
+      after 6 minutes the second Spark hit my 85 C watchdog. But memory can't grow later in the prompt anymore, since all three
+      buffers are reserved at load at the size of the last step. At ctx 32768 nothing changes: prefill 2K / 4K 541 / 1,098
+      before and 544 / 1,093 after, decode 17.6 on both, and the same chat texts and greedy hashes after 1K, 2K and 24.6K
+      prompt tokens (the 24.6K one goes through the chunked scores).</p>
+
+      <p>Still open: an 8K prompt at ctx 175,168 runs at 570 tok/s against about 1,100 at ctx 32768, because the indexer work
+      grows with <code>--ctx-size</code>.</p>
+
+      <h2>Running it</h2>
+
+      <p>Both ranks run the same command; rank 1 gets <code>--tp-rank 1</code>:</p>
+
+      <pre><code class="language-sh"><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--ctx-size</span> <span class="k-num">14336</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ds41-expert-mv</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7619,&lt;rank1&gt;:7619 <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> dspark <span class="k-key">--spec-draft</span> dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf</code></pre>
+
+      <p>Credit where it's due: the GGUFs and the drafter GGUF are unsloth's, the Engram layout is llama.cpp's converter's, the
+      DSpark graph is a port of llama.cpp's, and the IQ1_S, IQ2_XS and MXFP4 dot products are ggml's.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>

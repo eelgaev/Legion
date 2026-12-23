@@ -194,6 +194,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
         <p class="card-tags"><a class="tag" href="blog/tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="blog/tag/ac922.html">AC922</a> <a class="tag" href="blog/tag/v100.html">V100</a> <a class="tag" href="blog/tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="blog/tag/sm70.html">sm_70 Volta</a> <a class="tag" href="blog/tag/nemochonk.html">NemoChonk</a> <a class="tag" href="blog/tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a></p>
       </li>
       <li>
+        <a class="card tagged" href="blog/2026-12-20-deepseek41-two-sparks.html">
+          <p class="post-meta"><time datetime="2026-12-20T19:23Z">2026-12-20 19:23 UTC</time></p>
+          <h3>DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS on two DGX Sparks: TP, a decode matvec and DSpark, up to 38 tok/s for one user</h3>
+          <p>unsloth's DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS now runs split across two DGX Sparks. One user decodes at 17.7 tok/s plain (llama.cpp b12062 over RPC: 14.6-16.8), 22.5 with --ds41-expert-mv and 30.1-38.2 with its DSpark drafter, and the memory plan now reports the ~177K context that really fits instead of 206K that ran out of memory.</p>
+        </a>
+        <p class="card-tags"><a class="tag" href="blog/tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="blog/tag/sm120.html">sm_12x Blackwell</a></p>
+      </li>
+      <li>
         <a class="card tagged" href="blog/2026-12-20-gemma4-draft-norms.html">
           <p class="post-meta"><time datetime="2026-12-20T11:23Z">2026-12-20 11:23 UTC</time></p>
           <h3>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: the MTP draft model's norms fused too</h3>
