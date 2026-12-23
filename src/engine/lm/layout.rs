@@ -513,7 +513,8 @@ impl Layout {
         // would split wrongly, and routed experts would be mirrored on every GPU.
         if hp.arch.name() != "gemma4" || hp.n_expert > 0 {
             return Err(LoadError::Device(format!(
-                "--tp supports dense Gemma 4 models only, not {}{}",
+                "--tp runs dense Gemma 4 (31B), and dense Qwen3.5+ GGUFs with --tp 2; not \
+                 this setup of {}{}: use --gpus (docs/tensor-parallelism.md)",
                 hp.arch.name(),
                 if hp.n_expert > 0 { " with experts" } else { "" }
             )));
