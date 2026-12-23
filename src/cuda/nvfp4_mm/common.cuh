@@ -763,7 +763,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         }
     }
 #elif __CUDA_ARCH__ == 890
-    // The same on Ada, a 128-byte line at a time (#1467, opt-in; L2 hints).
+    // The same on Ada, a 128-byte line at a time (#1467; L2 hints).
     if constexpr (GROUPED) {
         const int ahead = (p.xpf >> XPF_ADA_AHEAD) & XPF_ADA_AHEAD_MAX;
         if (!(DIAG & DIAG_NOW) && (p.xpf & XPF_ADA_TILES) && ahead_expert >= 0) {
