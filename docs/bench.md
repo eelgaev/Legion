@@ -4,6 +4,14 @@
 Legion or another engine, and reports what it measured. `--save <dir>` writes the JSON, a
 `meta.json` (command line, date, the server's `/health`) and a `README.md` with the table.
 
+`legion bench --help` has examples, every default and what the columns mean:
+
+```sh
+legion bench --concurrency 1,4,16                                    # many users at once
+legion bench --workload prefill --prompt-tokens 8000,32000,128000    # reading long prompts
+legion bench --workload mixed --duration 60                          # chats next to long prompts
+```
+
 | `--workload` | What it measures |
 |---|---|
 | `bench` (default) | A concurrency sweep (`--concurrency 1,8,32,128`): throughput, per-user decode rate, TTFT, ITL. |

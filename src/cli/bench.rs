@@ -6,6 +6,7 @@ use clap::ValueEnum;
 use legion::bench::{self, Api, BenchConfig};
 
 mod bandwidth;
+pub mod help;
 mod mixed;
 mod save;
 mod workload;
@@ -24,61 +25,88 @@ impl ApiKind {
     }
 }
 
+const SEND: &str = "What to send";
+const SERVER: &str = "Server";
+const OUTPUT: &str = "Output";
+
 #[derive(clap::Args)]
 pub struct BenchArgs {
-    /// Base URL of the server under test.
-    #[arg(long, default_value = "http://127.0.0.1:8090")]
-    url: String,
-    #[arg(long, default_value = "mock")]
-    model: String,
-    #[arg(long, value_enum, default_value_t = ApiKind::Openai)]
-    api: ApiKind,
-    /// Workload: `bench` (concurrency sweep), `chats` (3 fixed prompts), `prefill`, or
-    /// `bandwidth` (one prefill of --prompt-tokens, then --concurrency decodes of
-    /// --gen-tokens after the same prompt: the model bytes per phase vs the device roofline, and the GPUs' hardware
-    /// counters when the server runs with --hw-counters), or `mixed` (chat streams under
-    /// background long prompts: TTFT/ITL percentiles per class, the "Workload mixed" flags).
-    #[arg(long, value_enum, default_value_t = Workload::Bench)]
+    /// What to measure.
+    #[arg(long, value_enum, default_value_t = Workload::Bench, help_heading = SEND)]
     workload: Workload,
-    /// Concurrency levels to run, in order (default 1,8,32,128; workload `bench`). Workload
-    /// `bandwidth`: parallel decode requests (one value, default 1).
-    #[arg(long, value_delimiter = ',')]
+    /// Users at once, one row each [default: 1,8,32,128].
+    ///
+    /// Workload `bandwidth` takes one value (default 1). `chats` and `prefill` send one request
+    /// at a time.
+    #[arg(long, value_delimiter = ',', value_name = "N,N,...", help_heading = SEND)]
     concurrency: Option<Vec<usize>>,
-    /// Requests per level (default: 4 x concurrency; workload `bench` only).
-    #[arg(long)]
-    requests: Option<usize>,
-    /// Approximate prompt length (about 1.3 tokens per word). For `--workload prefill`,
-    /// a comma-separated list of target lengths N[,N...]; workload `bench` takes one value.
-    #[arg(long, value_delimiter = ',', default_value = "512")]
+    /// Prompt length in tokens, approximately.
+    ///
+    /// Workload `prefill` takes a list, e.g. 8000,32000. `bench` and `bandwidth` take one value.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "N,N,...",
+        default_value = "512",
+        help_heading = SEND
+    )]
     prompt_tokens: Vec<usize>,
-    /// Tokens to generate per request (default 256; workloads `bench` and `bandwidth`).
-    #[arg(long)]
+    /// Reply length in tokens, for `bench` and `bandwidth` [default: 256].
+    #[arg(long, value_name = "N", help_heading = SEND)]
     gen_tokens: Option<usize>,
-    /// Leading tokens shared by all prompts, to exercise prefix caching (default 0; workload
-    /// `bench` only).
-    #[arg(long)]
+    /// Requests per row, for `bench` [default: 4 per user].
+    #[arg(long, value_name = "N", help_heading = SEND)]
+    requests: Option<usize>,
+    /// Tokens at the start that all prompts share, to test prefix caching, for `bench`
+    /// [default: 0].
+    #[arg(long, value_name = "N", help_heading = SEND)]
     shared_prefix_tokens: Option<usize>,
-    /// Also send `min_tokens` = the generated tokens (workload `bench`, OpenAI API). Off by
-    /// default: `ignore_eos` already fixes the length, and `min_tokens` makes the server mask
-    /// stop tokens per row (on Legion each such row's full logits come back to the host, ~1 ms
-    /// per row on a V100 box), which greedy chats don't pay.
-    #[arg(long)]
-    min_tokens: bool,
-    /// Prompt seed (default 0; workload `bench`, and `mixed`: its texts and Poisson arrivals).
-    #[arg(long)]
+    /// Other prompts with another number, for `bench` and `mixed` [default: 0].
+    ///
+    /// The same seed sends the same prompts again. In `mixed` it also sets when the long
+    /// prompts of --long-rate arrive.
+    #[arg(long, value_name = "N", help_heading = SEND)]
     seed: Option<u64>,
-    /// Bearer / x-api-key token for the server.
-    #[arg(long, env = "LEGION_BENCH_API_KEY")]
+    /// Also send `min_tokens`, for servers that ignore `ignore_eos`.
+    ///
+    /// Rarely needed: `ignore_eos` already fixes the reply length. `min_tokens` makes the server
+    /// mask stop tokens per request, which costs speed that normal chats don't pay (on Legion
+    /// about 1 ms per user and token on a V100). Workload `bench` with the OpenAI API only.
+    #[arg(long, help_heading = SEND)]
+    min_tokens: bool,
+
+    /// Address of the server.
+    #[arg(long, default_value = "http://127.0.0.1:8090", help_heading = SERVER)]
+    url: String,
+    /// Model name to send, as the server lists it under /v1/models.
+    #[arg(long, value_name = "NAME", default_value = "mock", help_heading = SERVER)]
+    model: String,
+    /// API to use: /v1/chat/completions (openai) or /v1/messages (anthropic).
+    #[arg(long, value_enum, default_value_t = ApiKind::Openai, help_heading = SERVER)]
+    api: ApiKind,
+    /// API key, if the server wants one.
+    #[arg(
+        long,
+        value_name = "KEY",
+        env = "LEGION_BENCH_API_KEY",
+        hide_env_values = true,
+        help_heading = SERVER
+    )]
     api_key: Option<String>,
-    /// Print the report as JSON instead of a table.
-    #[arg(long)]
+
+    /// Print JSON instead of a table.
+    #[arg(long, help_heading = OUTPUT)]
     json: bool,
-    /// Save results, meta.json and a README.md table in this directory (created if missing).
-    #[arg(long, value_name = "DIR")]
+    /// Save the results, the command line and a table in this folder.
+    ///
+    /// Writes the JSON, meta.json (command line without the key, date, versions) and README.md.
+    /// The folder is created if missing.
+    #[arg(long, value_name = "DIR", help_heading = OUTPUT)]
     save: Option<PathBuf>,
-    /// With --save: overwrite a directory that already holds a saved run.
-    #[arg(long, requires = "save")]
+    /// With --save: overwrite a folder that already holds a run.
+    #[arg(long, requires = "save", help_heading = OUTPUT)]
     force: bool,
+
     #[command(flatten)]
     mixed: mixed::MixedArgs,
 }
