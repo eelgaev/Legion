@@ -94,6 +94,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         None
     }
 
+    /// Describes the model's layers to the tensor-parallel planner ([`crate::tp`]), from the
+    /// metadata and the tensors' shapes alone.
+    fn describe(&self, _hp: &Hparams, _d: &mut crate::tp::Describe<'_>) -> crate::tp::Check<()> {
+        Err(format!("{} does not describe its layers", self.name()))
+    }
+
     // Layers.
 
     /// Whether layer `il` is a recurrent layer.

@@ -24,6 +24,7 @@ pub mod safetensors;
 pub mod server;
 pub mod spec;
 pub mod tokenizer;
+pub mod tp;
 pub mod tp_net;
 pub mod vision;
 pub mod weights;
