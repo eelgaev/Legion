@@ -8446,6 +8446,13 @@ impl LmEngine {
                 ));
             }
             let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            // Every rank has loaded. One that reads the checkpoint over the network from this
+            // machine has filled the page cache here again since the release above (21 GiB with
+            // two DGX Sparks), and with little free memory left the kernel compacts it while
+            // requests run (#1456).
+            if drop_cache {
+                gguf.release_page_cache();
+            }
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
