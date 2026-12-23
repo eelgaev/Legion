@@ -17,6 +17,8 @@ pub(crate) mod proof;
 pub(crate) mod ranges;
 pub(crate) mod roles;
 pub(crate) mod search;
+#[cfg(test)]
+pub(crate) mod trace;
 
 pub use binding::{Plan, RankPlan, bind, canonical, compile, view};
 pub use codecs::{Binding, Companion, companion, repack};

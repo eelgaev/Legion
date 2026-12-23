@@ -1111,6 +1111,11 @@ unsafe fn run_graph(
     if let Some(l) = late.take() {
         (l.fill)();
     }
+    #[cfg(test)]
+    // SAFETY: the caller's; it copies only in the generic split's tests, which run on the CPU.
+    unsafe {
+        crate::tp::trace::record::before(g)
+    };
     // SAFETY: the caller's.
     let status = unsafe {
         if sync {
@@ -1118,6 +1123,11 @@ unsafe fn run_graph(
         } else {
             ffi::ggml_backend_graph_compute_async(raw, g)
         }
+    };
+    #[cfg(test)]
+    // SAFETY: as before the graph ran.
+    unsafe {
+        crate::tp::trace::record::after(g)
     };
     if status == ffi::ggml_status_GGML_STATUS_SUCCESS {
         Ok(())
