@@ -67,13 +67,8 @@ pub const SPECIAL_TOKENS: [&str; 3] = ["<|endoftext|>", "<|im_start|>", "<|im_en
 /// The end-of-generation token id (`<|im_end|>`).
 pub const EOS: u32 = 258;
 
-const N_HEAD: u32 = 4;
-const N_HEAD_KV: u32 = 2;
 const HEAD_DIM: u32 = 16;
 const D_CONV: u32 = 4;
-/// DeltaNet key heads, value heads, head size.
-const N_K: u32 = 2;
-const N_V: u32 = 4;
 const D_STATE: u32 = 16;
 
 /// GPT-2's `bytes_to_unicode` (the byte-level BPE alphabet).
@@ -88,6 +83,13 @@ fn byte_char(b: u8) -> char {
 
 /// Writes the tiny model to `path`.
 pub fn write(path: impl AsRef<Path>, cfg: &TinyConfig) -> Result<(), GgufError> {
+    write_groups::<2, 4>(path, cfg)
+}
+
+pub(crate) fn write_groups<const N_HEAD_KV: u32, const N_HEAD: u32>(
+    path: impl AsRef<Path>,
+    cfg: &TinyConfig,
+) -> Result<(), GgufError> {
     let mut rng = Rng::new(cfg.seed);
     let mut uniform = move |n: usize, a: f32| -> Vec<u8> {
         (0..n)
@@ -97,8 +99,8 @@ pub fn write(path: impl AsRef<Path>, cfg: &TinyConfig) -> Result<(), GgufError> 
     let n_vocab =
         256 + SPECIAL_TOKENS.len() as u32 + cfg.extra_tokens + cfg.user_tokens.len() as u32;
     let e = cfg.n_embd as i64;
-    let d_inner = (D_STATE * N_V) as i64;
-    let conv_dim = d_inner + 2 * (N_K * D_STATE) as i64;
+    let d_inner = (D_STATE * N_HEAD) as i64;
+    let conv_dim = d_inner + 2 * (N_HEAD_KV * D_STATE) as i64;
 
     let mut w = GgufWriter::new();
     let u32v = |v: u32| Value::U32(v);
@@ -123,8 +125,8 @@ pub fn write(path: impl AsRef<Path>, cfg: &TinyConfig) -> Result<(), GgufError> 
         ("full_attention_interval", u32v(4)),
         ("ssm.conv_kernel", u32v(D_CONV)),
         ("ssm.state_size", u32v(D_STATE)),
-        ("ssm.group_count", u32v(N_K)),
-        ("ssm.time_step_rank", u32v(N_V)),
+        ("ssm.group_count", u32v(N_HEAD_KV)),
+        ("ssm.time_step_rank", u32v(N_HEAD)),
         ("ssm.inner_size", u32v(d_inner as u32)),
     ] {
         w.set(&format!("{arch}.{k}"), &v)?;
@@ -241,7 +243,7 @@ pub fn write(path: impl AsRef<Path>, cfg: &TinyConfig) -> Result<(), GgufError> 
         add(&t("ffn_up.weight"), &[e, ff], mat(&mut uniform, e, ff))?;
         add(&t("ffn_down.weight"), &[ff, e], mat(&mut uniform, ff, e))?;
         if (il + 1) % 4 != 0 {
-            let nv = N_V as i64;
+            let nv = N_HEAD as i64;
             add(
                 &t("attn_qkv.weight"),
                 &[e, conv_dim],
@@ -304,7 +306,7 @@ pub fn write(path: impl AsRef<Path>, cfg: &TinyConfig) -> Result<(), GgufError> 
         }
     }
     if cfg.mtp {
-        mtp_head_tensors(cfg, &mut |name, shape, data| {
+        mtp_head_tensors::<N_HEAD_KV, N_HEAD>(cfg, &mut |name, shape, data| {
             w.add_tensor(name, types::F32, shape, &data).map(|_| ())
         })?;
     }
@@ -325,7 +327,7 @@ pub fn write_mtp_head(path: impl AsRef<Path>, cfg: &TinyConfig) -> Result<(), Gg
     ] {
         w.set(&format!("{arch}.{k}"), &Value::U32(v))?;
     }
-    mtp_head_tensors(cfg, &mut |name, shape, data| {
+    mtp_head_tensors::<2, 4>(cfg, &mut |name, shape, data| {
         w.add_tensor(name, types::F32, shape, &data).map(|_| ())
     })?;
     w.write(path)
@@ -336,7 +338,10 @@ type AddTensor<'a> = dyn FnMut(&str, &[i64], Vec<u8>) -> Result<(), GgufError> +
 
 /// The tiny MTP head's tensors (block `n_layer`: a gated attention block with its FFN, and the
 /// `nextn` projection and norms), from a random stream of their own.
-fn mtp_head_tensors(cfg: &TinyConfig, add: &mut AddTensor<'_>) -> Result<(), GgufError> {
+fn mtp_head_tensors<const N_HEAD_KV: u32, const N_HEAD: u32>(
+    cfg: &TinyConfig,
+    add: &mut AddTensor<'_>,
+) -> Result<(), GgufError> {
     let mut rng = Rng::new(cfg.seed ^ 0x006d_7470_6865_6164);
     let mut uniform = move |n: usize, a: f32| -> Vec<u8> {
         (0..n)

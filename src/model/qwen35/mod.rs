@@ -19,7 +19,7 @@ use crate::model::core::state::KvPool;
 use crate::model::core::{
     Arch, ArchRef, FfnFusion, GroupShape, Hparams, Mixed, Model, ModelError, Pass, StatePool,
 };
-use crate::tp::{Check, Delta, Describe, Gate, Heads, Layer};
+use crate::tp::{Check, Delta, Describe, Gate, Heads, Layer, Role};
 
 /// The Qwen3.5 architecture: its hyperparameters are all in [`Hparams`].
 #[derive(Debug, Clone, PartialEq)]
@@ -333,7 +333,16 @@ impl Arch for Qwen35 {
                     (nd.y, m.norm_mul_folded(pass, nd.y, post_w, nd.q, nd.b))
                 }
                 _ => {
-                    let x_attn = m.tp_sum_add(ctx, attn, x);
+                    let role = if hp.is_recurrent(il) {
+                        Role::Recurrent
+                    } else {
+                        Role::Attention
+                    };
+                    let x_attn = if m.needs_sum(il, role) {
+                        m.tp_sum_add(ctx, attn, x)
+                    } else {
+                        ctx.add(attn, x)
+                    };
                     (x_attn, m.norm_mul(pass, x_attn, post_w))
                 }
             };
@@ -351,13 +360,19 @@ impl Arch for Qwen35 {
                         pre = Some(nd);
                         nd.y
                     }
+                    None if !m.needs_sum(il, Role::Ffn) => ctx.add(ffn, x_attn),
                     None => m.tp_sum_add(ctx, ffn, x_attn),
                 };
             } else {
                 let ffn = if hp.moe {
                     m.moe(ctx, &pass.tap, &pass.graph, il, h, n, pass.prompt_only())?
                 } else {
-                    m.tp_sum(ctx, m.ffn(ctx, il, h)?)
+                    let y = m.ffn(ctx, il, h)?;
+                    if m.needs_sum(il, Role::Ffn) {
+                        m.tp_sum(ctx, y)
+                    } else {
+                        y
+                    }
                 };
                 pass.tap.tap("ffn_out", il, ffn);
                 x = ctx.add(ffn, x_attn);

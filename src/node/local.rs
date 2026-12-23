@@ -30,6 +30,7 @@ pub struct LocalLink {
     rx: mpsc::Receiver<Reply>,
     /// Replies not read yet.
     pending: usize,
+    bounded: bool,
 }
 
 /// The following rank's end: answer the requests with [`Self::serve`].
@@ -47,6 +48,7 @@ pub fn local_link() -> (LocalLink, LocalServe) {
             tx: Some(req_tx),
             rx: rep_rx,
             pending: 0,
+            bounded: false,
         },
         LocalServe {
             rx: req_rx,
@@ -56,6 +58,10 @@ pub fn local_link() -> (LocalLink, LocalServe) {
 }
 
 impl LocalLink {
+    pub(crate) fn bound_waits(&mut self) {
+        self.bounded = true;
+    }
+
     /// Queues `req`; its reply is read by a later [`Self::wait`].
     pub fn send(&mut self, req: Request) -> Result<(), String> {
         let tx = self.tx.as_ref().ok_or("the rank's link is closed")?;
@@ -82,7 +88,13 @@ impl LocalLink {
         let mut last = None;
         let mut err = None;
         while self.pending > left {
-            let r = recv(&self.rx).ok_or("the rank stopped")?;
+            let r = if self.bounded {
+                self.rx
+                    .recv_timeout(Duration::from_secs(120))
+                    .map_err(|e| e.to_string())?
+            } else {
+                recv(&self.rx).ok_or("the rank stopped")?
+            };
             self.pending -= 1;
             match r {
                 Reply::Error(e) => err = err.or(Some(e)),

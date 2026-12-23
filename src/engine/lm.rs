@@ -3777,8 +3777,9 @@ fn tier_owner(cfg: &LmConfig) -> host_tier::Owner {
 /// node's memory as the first of them read it ([`host_tier::serve_node`]).
 fn pair_ranks_on(pair: Option<&tp_pair::TpPairRank>, node: u32) -> u64 {
     let Some(p) = pair else { return 1 };
-    let other = (p.cuda - p.rank) + (1 - p.rank);
-    1 + u64::from(tier_node(other) == Some(node))
+    (0..p.sum.ranks())
+        .filter(|&r| r == p.rank || tier_node(p.cuda - p.rank + r) == Some(node))
+        .count() as u64
 }
 
 /// The NUMA node a KV host tier of CUDA device `device` would use, if the driver can map one.
@@ -5628,6 +5629,9 @@ impl LmEngine {
                 "--tp-plan check only prints the plan".into(),
             ));
         }
+        if cfg.tp_plan.is_some() && cfg.tp > 2 && cfg.tp_pair.is_none() {
+            cfg.tp_per_gpu = true;
+        }
         if cfg.tp_plan.is_some() && !cfg.tp_per_gpu && cfg.tp_pair.is_none() {
             return Err(LoadError::Device(
                 "--tp-plan run needs one rank per GPU: --tp 2, with --tp-per-gpu where the model \
@@ -5723,7 +5727,13 @@ impl LmEngine {
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         if cfg.tp_plan.is_some() {
-            cfg.tp_planned = Some(Arc::new(tp_node::plan(&cfg, &gguf, 2)?.0));
+            let n = cfg.tp_pair.as_ref().unwrap().sum.ranks();
+            if gguf.architecture().as_deref() != Some("qwen35") {
+                return Err(LoadError::Device(
+                    "--tp-plan run needs dense Qwen3.5".into(),
+                ));
+            }
+            cfg.tp_planned = Some(Arc::new(tp_node::plan(&cfg, &gguf, n)?.0));
         }
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
         // No --ctx-size: the model's native context, in full or not at all.

@@ -21,6 +21,10 @@ fn needs_tp_2_and_one_gpu_per_rank() {
     for bad in [
         cfg(1),
         cfg(4),
+        LmConfig {
+            tp_plan: Some(crate::tp::Mode::Run),
+            ..cfg(9)
+        },
         LmConfig { gpus: 2, ..cfg(2) },
         LmConfig {
             layer_split: vec![30],
@@ -47,8 +51,8 @@ fn needs_tp_2_and_one_gpu_per_rank() {
 
 #[test]
 fn each_rank_loads_one_gpu_of_the_pair() {
-    let [r0, r1] = rank_configs(&cfg(2), cpu_sum(), 2);
-    for (want, c) in [r0, r1].iter().enumerate() {
+    let ranks = rank_configs(&cfg(2), cpu_sum(), 2);
+    for (want, c) in ranks.iter().enumerate() {
         assert_eq!(c.tp, 1);
         assert!(!c.tp_per_gpu, "a rank's load must not split again");
         let p = c.tp_pair.as_ref().unwrap();
@@ -60,11 +64,11 @@ fn each_rank_loads_one_gpu_of_the_pair() {
 
 #[test]
 fn each_rank_takes_its_own_end_once() {
-    let [r0, r1] = rank_configs(&cfg(2), cpu_sum(), 0);
-    let (r0, r1) = (r0.tp_pair.unwrap(), r1.tp_pair.unwrap());
-    let rank1 = std::thread::spawn(|| ());
-    r1.set_rank1(rank1);
-    assert!(matches!(r0.take_end(), Some(End::Lead(_, Some(_)))));
+    let mut ranks = rank_configs(&cfg(2), cpu_sum(), 0)
+        .into_iter()
+        .filter_map(|c| c.tp_pair);
+    let (r0, r1) = (ranks.next().unwrap(), ranks.next().unwrap());
+    assert!(matches!(r0.take_end(), Some(End::Lead(_, _))));
     assert!(matches!(r1.take_end(), Some(End::Serve(_))));
     // A second load of the same rank finds nothing.
     assert!(r0.clone().take_end().is_none());
@@ -76,10 +80,14 @@ fn each_rank_takes_its_own_end_once() {
 /// Greedy text of the tiny dense Qwen3.5 at `--tp 2`, three prompts at once and then the first
 /// again (a cached prefix), and how many tokens were drafted.
 async fn replies(cfg: LmConfig) -> (Vec<String>, u64) {
-    use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
-    use futures::StreamExt;
     let engine = tokio::task::spawn_blocking(|| LmEngine::load(cfg));
     let engine = engine.await.unwrap().unwrap();
+    generate(engine, false, false).await
+}
+
+async fn generate(engine: LmEngine, verify: bool, fail: bool) -> (Vec<String>, u64) {
+    use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
+    use futures::StreamExt;
     let start = |prompt: &str| {
         let sampling = SamplingParams {
             temperature: 0.0,
@@ -103,7 +111,9 @@ async fn replies(cfg: LmConfig) -> (Vec<String>, u64) {
     };
     let fox = "The quick brown fox jumps over the lazy dog. ".repeat(4);
     let mut out = Vec::new();
-    for round in [&[&fox, "0123456789", "tensor parallel"][..], &[&fox]] {
+    let batch = [&fox[..], "0123456789", "tensor parallel"];
+    let one = &batch[..1];
+    for round in [if verify { one } else { &batch[..] }, one] {
         let streams: Vec<_> = round.iter().map(|p| start(p)).collect();
         for mut s in streams {
             let mut text = String::new();
@@ -111,8 +121,16 @@ async fn replies(cfg: LmConfig) -> (Vec<String>, u64) {
                 match s.next().await.expect("an end") {
                     TokenEvent::Text(t) => text += &t,
                     TokenEvent::Finished { usage, .. } => {
+                        assert!(!fail);
+                        if verify && !out.is_empty() {
+                            assert!(usage.cached_tokens > 0);
+                        }
                         assert_eq!(usage.completion_tokens, 16);
                         break;
+                    }
+                    TokenEvent::Error(e) if fail => {
+                        assert!(text.is_empty() && e.contains("all-reduce"), "{e}");
+                        return (out, 0);
                     }
                     TokenEvent::Error(e) => panic!("{e}"),
                     _ => {}
@@ -121,7 +139,11 @@ async fn replies(cfg: LmConfig) -> (Vec<String>, u64) {
             out.push(text);
         }
     }
-    (out, engine.stats().spec.drafted)
+    let spec = engine.stats().spec;
+    if verify {
+        assert!(spec.drafted > spec.accepted);
+    }
+    (out, spec.drafted)
 }
 
 /// `--tp-plan run` serves the text of the split by hand, whose shares are the same bytes: plain,
@@ -170,6 +192,14 @@ async fn a_planned_pair_gives_the_text_of_the_split_by_hand() {
             tp_plan: Some(crate::tp::Mode::Run),
             ..hand.clone()
         };
+        if model == "both.gguf" {
+            both.n_embd = 128;
+            let mut wide = hand.clone();
+            wide.tp = 1;
+            wide.model_path = path("wide.gguf");
+            tiny::write_groups::<4, 8>(&wide.model_path, &both).unwrap();
+            local_ranks_match_ordered_sums(wide).await;
+        }
         let (want, got) = (replies(hand).await, replies(run).await);
         assert_eq!(want, got, "{model}");
         assert_eq!(got.1 > 0, drafts, "{model}");
@@ -195,4 +225,44 @@ fn a_plan_needs_its_ranks() {
     assert!(LmEngine::tp_plan_report(&cfg(1, Mode::Check)).is_err());
     let said = LmEngine::tp_plan_report(&cfg(2, Mode::Check)).unwrap();
     assert!(said.contains("sums: 8 a step"), "{said}");
+}
+
+async fn local_ranks_match_ordered_sums(mut c: LmConfig) {
+    use crate::model::core::pair::sum::tests::Probe;
+    let one = generate(LmEngine::load(c.clone()).unwrap(), true, false).await;
+    assert_eq!(one.0[0], one.0[1]);
+    c.tp_plan = Some(crate::tp::Mode::Run);
+    let even = [2, 3, 4, 5, 8].map(|n| (n, false));
+    for (n, uneven) in even.into_iter().chain([(3, true)]) {
+        c.tp = n;
+        let run = |slow, fail| {
+            let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+            let mut sum =
+                PairSum::group(&vec![cpu; n], &vec![cpu; 2 * (n - 1)], cpu, 3072).unwrap();
+            sum.probe = Some(Probe {
+                slow,
+                uneven,
+                fail,
+                ..Default::default()
+            });
+            let engine = load_ranks(c.clone(), Arc::new(sum)).unwrap();
+            generate(engine, true, fail)
+        };
+        let want = run(true, false).await;
+        if n == 3 && !uneven {
+            let engine = LmEngine::load(c.clone()).unwrap();
+            assert_eq!(want, generate(engine, true, false).await);
+        }
+        assert_eq!(want, run(false, false).await, "{n}, uneven {uneven}");
+        if uneven {
+            let g = crate::gguf::GgufFile::open(&c.model_path).unwrap();
+            let p = crate::tp::serve::plan_for(&[&g], &[2000, 1000, 1000], true).unwrap();
+            let report = crate::tp::report(&[&g], &p);
+            assert!(
+                report.contains("qwen35.feed_forward_length: 64 | 32 | 32"),
+                "{report}"
+            );
+            assert!(run(false, true).await.0.is_empty());
+        }
+    }
 }

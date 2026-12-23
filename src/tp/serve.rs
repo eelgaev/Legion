@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use super::{Check, Cut, Describe, Limit, Plan, compile};
+use super::{Check, Cut, Describe, Limit, Plan};
 use crate::engine::lm::conv_tier::Sha256;
 use crate::gguf::GgufFile;
 use crate::model::core::Hparams;
@@ -24,6 +24,10 @@ pub enum Mode {
 /// (`files[1]`), over `ranks` equal GPUs. Every rank makes it on its own from the files'
 /// headers.
 pub fn plan(files: &[&GgufFile], ranks: usize) -> Check<Plan> {
+    plan_for(files, &vec![1000; ranks], false)
+}
+
+pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], whole_groups: bool) -> Check<Plan> {
     let (model, heads) = files.split_first().ok_or("no model")?;
     let hp = Hparams::from_gguf(model).map_err(|e| e.to_string())?;
     let mut d = Describe::new(model, 0);
@@ -33,13 +37,13 @@ pub fn plan(files: &[&GgufFile], ranks: usize) -> Check<Plan> {
         hp.arch.describe_mtp(&hp, &mut d, file as u32)?;
     }
     let digests: Vec<_> = files.iter().map(|g| identity(g)).collect();
-    // Equal GPUs, and a cut always worth its sum: the halves Legion's own split makes.
     let gpu = Limit {
         vram: u64::MAX,
         speed: 1000,
         sum_ns: 0,
     };
-    compile(d.finish()?, &digests, &vec![gpu; ranks])
+    let limits: Vec<_> = speeds.iter().map(|&speed| Limit { speed, ..gpu }).collect();
+    super::binding::compile_for(d.finish()?, &digests, &limits, whole_groups)
 }
 
 /// A digest of `g`'s metadata and of its tensors' names, types, shapes and places. Not of the

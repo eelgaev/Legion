@@ -44,8 +44,25 @@ pub struct Plan {
 
 /// The fastest plan of `g` that fits `limits` and that every rank can load.
 pub fn compile(g: Program, files: &[[u8; 32]], limits: &[Limit]) -> Check<Plan> {
+    compile_for(g, files, limits, false)
+}
+
+pub(crate) fn compile_for(
+    g: Program,
+    files: &[[u8; 32]],
+    limits: &[Limit],
+    whole_groups: bool,
+) -> Check<Plan> {
     g.check()?;
     let (mut options, _) = candidates(&g, limits)?;
+    if whole_groups {
+        // Paged attention assigns the same number of consecutive queries to each KV head.
+        options.retain(|c| {
+            c.maps
+                .keys()
+                .all(|&a| !matches!(g.axes[a as usize].relation, super::Relation::Group(..)))
+        });
+    }
     // What no rank could load is no option, however fast.
     options.retain(|c| bind(g.clone(), c.clone(), files).is_ok());
     let best = choose(&g, limits, &options)?;

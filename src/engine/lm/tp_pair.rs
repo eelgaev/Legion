@@ -1,24 +1,23 @@
-//! `--tp 2 --tp-per-gpu` (#691): tensor parallelism over the two GPUs of an NVLink pair as two
+//! `--tp 2 --tp-per-gpu` (#691): tensor parallelism over an NVLink pair as two
 //! ranks of this process instead of one ggml meta device. Each GPU loads its share of the
 //! model ([`crate::tp_net::shard::view`]) into an executor of its own, with its own kept
 //! graphs, fused ops and CUDA graphs per step shape, as one GPU alone would; the layers'
 //! partial sums meet through the pair's NVLink all-reduce ([`crate::model::core::pair::sum`]).
 //! Rank 0 serves and leads ([`crate::model::core::TpLead::pair`]), rank 1 runs its steps on a
 //! thread of its own: the ranks of tensor parallelism over machines ([`super::tp_node`]) with an
-//! in-process link instead of the network.
+//! in-process link instead of the network. Planned runs can have up to seven followers.
 
 use std::sync::{Arc, Mutex};
 
 use super::{DeviceChoice, LmConfig, LmEngine, LoadError};
-use crate::ggml::BufferType;
 use crate::model::core::Attention;
-use crate::model::core::pair::sum::{PairSum, SLOT_BYTES};
+use crate::model::core::pair::sum::{MAX_RANKS, PairSum, SLOT_BYTES};
 use crate::node::local::{LocalLink, LocalServe, local_link};
 
 /// One rank of `--tp-per-gpu`, in its load's [`LmConfig::tp_pair`].
 #[derive(Clone)]
 pub struct TpPairRank {
-    /// 0 (serves and leads) or 1.
+    /// Rank 0 serves and leads.
     pub rank: usize,
     /// The GPU this rank loads on (its index among the GPUs).
     pub cuda: usize,
@@ -27,23 +26,11 @@ pub struct TpPairRank {
     /// The pair's group in the process's KV host tier plan (both ranks size from one budget,
     /// `super::host_tier::Ledger`).
     pub group: u64,
-    ends: Arc<Mutex<Ends>>,
+    end: Arc<Mutex<Option<End>>>,
 }
 
-/// The two ends of the ranks' control link, until each rank's load takes its own.
-#[derive(Default)]
-struct Ends {
-    lead: Option<LocalLink>,
-    serve: Option<LocalServe>,
-    /// Rank 1's thread, which rank 0's lead joins when it stops (so rank 1 frees its GPU
-    /// memory before the process exits).
-    rank1: Option<std::thread::JoinHandle<()>>,
-}
-
-/// A rank's end of the control link: rank 0's link to rank 1 and rank 1's thread, or rank 1's
-/// serving end.
 pub(super) enum End {
-    Lead(LocalLink, Option<std::thread::JoinHandle<()>>),
+    Lead(Vec<LocalLink>, Vec<std::thread::JoinHandle<()>>),
     Serve(LocalServe),
 }
 
@@ -57,36 +44,31 @@ impl std::fmt::Debug for TpPairRank {
 }
 
 impl TpPairRank {
-    /// The two ranks, over GPUs `first` and `first + 1`.
-    pub fn pair(sum: Arc<PairSum>, first: usize) -> [Self; 2] {
-        let (lead, serve) = local_link();
-        let ends = Arc::new(Mutex::new(Ends {
-            lead: Some(lead),
-            serve: Some(serve),
-            rank1: None,
-        }));
+    fn all(sum: Arc<PairSum>, first: usize) -> Vec<Self> {
         let group = super::host_tier::new_group();
-        [0, 1].map(|rank| Self {
+        let make = |rank, end| Self {
             rank,
             cuda: first + rank,
             sum: sum.clone(),
             group,
-            ends: ends.clone(),
-        })
-    }
-
-    /// This rank's end of the control link; `None` once taken.
-    pub(super) fn take_end(&self) -> Option<End> {
-        let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
-        match self.rank {
-            0 => Some(End::Lead(ends.lead.take()?, ends.rank1.take())),
-            _ => ends.serve.take().map(End::Serve),
+            end: Arc::new(Mutex::new(Some(end))),
+        };
+        let mut links = Vec::new();
+        let mut ranks = Vec::new();
+        for r in 1..sum.ranks() {
+            let (mut link, serve) = local_link();
+            if sum.ranks() > 2 {
+                link.bound_waits();
+            }
+            links.push(link);
+            ranks.push(make(r, End::Serve(serve)));
         }
+        ranks.insert(0, make(0, End::Lead(links, Vec::new())));
+        ranks
     }
 
-    /// Hands rank 1's thread to rank 0's end.
-    fn set_rank1(&self, h: std::thread::JoinHandle<()>) {
-        self.ends.lock().unwrap_or_else(|e| e.into_inner()).rank1 = Some(h);
+    pub(super) fn take_end(&self) -> Option<End> {
+        self.end.lock().unwrap().take()
     }
 }
 
@@ -96,7 +78,11 @@ fn err(e: impl std::fmt::Display) -> LoadError {
 
 /// What `--tp-per-gpu` needs of `cfg` (before anything loads).
 pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
-    if cfg.tp != 2 {
+    if cfg.tp_plan == Some(crate::tp::Mode::Run) {
+        if !(2..=MAX_RANKS).contains(&cfg.tp) {
+            return Err(err("--tp-plan run needs --tp 2 through 8"));
+        }
+    } else if cfg.tp != 2 {
         return Err(err(format!("needs --tp 2 (got --tp {})", cfg.tp)));
     }
     if cfg.tp_net.is_some() {
@@ -140,8 +126,9 @@ pub(super) fn implied(cfg: &LmConfig) -> bool {
 
 /// Each rank's config: its share of `cfg`, one GPU, the pair's all-reduce. The sliding layers
 /// in rings whatever the attention (the CPU gathers), as under the meta device.
-pub(super) fn rank_configs(cfg: &LmConfig, sum: Arc<PairSum>, first: usize) -> [LmConfig; 2] {
-    TpPairRank::pair(sum, first).map(|r| LmConfig {
+pub(super) fn rank_configs(cfg: &LmConfig, sum: Arc<PairSum>, first: usize) -> Vec<LmConfig> {
+    let ranks = TpPairRank::all(sum, first);
+    let config = |r| LmConfig {
         tp: 1,
         tp_per_gpu: false,
         tp_pair: Some(r),
@@ -149,17 +136,19 @@ pub(super) fn rank_configs(cfg: &LmConfig, sum: Arc<PairSum>, first: usize) -> [
         first_gpu: 0,
         ring_gather: true,
         ..cfg.clone()
-    })
+    };
+    ranks.into_iter().map(config).collect()
 }
 
-/// The inboxes' memory on each GPU (host memory on the CPU) and the host memory both GPUs
-/// reach for the error word.
-fn memory(cfg: &LmConfig, first: usize) -> Result<([BufferType; 2], BufferType), LoadError> {
+fn memory(cfg: &LmConfig, first: usize) -> Result<PairSum, LoadError> {
+    let n = cfg.tp;
     if cfg.device == DeviceChoice::Cpu {
         let cpu = crate::ggml::device_by_kind(crate::ggml::DeviceKind::Cpu)
             .ok_or_else(|| err("no CPU device"))?
             .buffer_type();
-        return Ok(([cpu, cpu], cpu));
+        let slot = if n == 2 { SLOT_BYTES } else { 256 << 10 };
+        let links = vec![cpu; 2 * (n - 1)];
+        return Ok(PairSum::group(&vec![cpu; n], &links, cpu, slot)?);
     }
     #[cfg(feature = "cuda")]
     {
@@ -168,23 +157,26 @@ fn memory(cfg: &LmConfig, first: usize) -> Result<([BufferType; 2], BufferType),
             .into_iter()
             .filter(|d| d.kind() == DeviceKind::Gpu)
             .collect();
-        if gpus.len() < first + 2 {
-            return Err(err(format!(
-                "GPUs {first} and {} asked for, {} found",
-                first + 1,
-                gpus.len()
-            )));
-        }
-        let pair = [gpus[first], gpus[first + 1]];
-        let ids = pair.map(super::cuda_index);
-        let (Some(a), Some(b)) = (ids[0], ids[1]) else {
-            return Err(err("the pair's GPUs are not CUDA devices"));
-        };
-        crate::model::core::pair::link::enable_peers(&[(a, b)]).map_err(err)?;
-        let status = pair[0]
+        let group = gpus
+            .get(first..first.saturating_add(n))
+            .ok_or_else(|| err(format!("need {n} GPUs from {first}, found {}", gpus.len())))?;
+        let id = |d| super::cuda_index(d).ok_or_else(|| err("needs CUDA devices"));
+        let status = group[0]
             .host_buffer_type()
             .ok_or_else(|| err("no pinned host memory"))?;
-        Ok((pair.map(|d| d.buffer_type()), status))
+        let own: Vec<_> = group.iter().map(|d| d.buffer_type()).collect();
+        let mut links = Vec::new();
+        for r in 1..n {
+            use crate::model::core::pair::link::{can_access, enable_peers};
+            let (a, b) = (id(group[0])?, id(group[r])?);
+            if cfg.tp_plan.is_some() && !(can_access(a, b) && can_access(b, a)) {
+                links.extend([status; 2]);
+            } else {
+                enable_peers(&[(a, b)]).map_err(err)?;
+                links.extend([own[0], own[r]]);
+            }
+        }
+        Ok(PairSum::group(&own, &links, status, SLOT_BYTES)?)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -193,32 +185,39 @@ fn memory(cfg: &LmConfig, first: usize) -> Result<([BufferType; 2], BufferType),
     }
 }
 
-/// Loads `cfg` (`--tp 2 --tp-per-gpu`) as two ranks: rank 1 on a thread of its own, which
-/// answers rank 0's steps until rank 0 stops; rank 0 here, returned as the engine.
 pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     check(&cfg)?;
-    // A `--tp-replicas` replica's pair starts at its first GPU.
+    let sum = Arc::new(memory(&cfg, cfg.first_gpu)?);
+    load_ranks(cfg, sum)
+}
+
+fn load_ranks(cfg: LmConfig, sum: Arc<PairSum>) -> Result<LmEngine, LoadError> {
     let first = cfg.first_gpu;
-    let (inboxes, status) = memory(&cfg, first)?;
-    let sum = Arc::new(PairSum::new(inboxes, status, SLOT_BYTES)?);
-    let [cfg0, cfg1] = rank_configs(&cfg, sum, first);
-    tracing::info!(
-        gpus = ?[first, first + 1],
-        slot_mib = SLOT_BYTES >> 20,
-        "--tp-per-gpu: two ranks, one per GPU, summing over NVLink"
-    );
-    let rank0 = cfg0.tp_pair.clone().expect("rank 0");
-    let rank1 = std::thread::Builder::new()
-        .name("legion-tp-rank1".into())
-        .spawn(move || {
-            // Returns once rank 0 stops (or rank 1 cannot load: rank 0's load then fails at
-            // its hello).
-            if let Err(e) = LmEngine::load(cfg1) {
-                tracing::warn!(error = %e, "--tp-per-gpu: rank 1 stopped");
-            }
-        })
-        .map_err(err)?;
-    rank0.set_rank1(rank1);
+    let mut ranks = rank_configs(&cfg, sum, first).into_iter();
+    let cfg0 = ranks.next().unwrap();
+    if cfg.tp > 2 || cfg.tp_plan.is_some() {
+        tracing::info!(ranks = cfg.tp, first, "--tp-plan run: local ranks");
+    } else {
+        tracing::info!(
+            gpus = ?[first, first + 1],
+            slot_mib = SLOT_BYTES >> 20,
+            "--tp-per-gpu: two ranks, one per GPU, summing over NVLink"
+        );
+    }
+    let rank0 = cfg0.tp_pair.as_ref().unwrap();
+    for (r, c) in (1..).zip(ranks) {
+        let h = std::thread::Builder::new()
+            .name(format!("legion-tp-rank{r}"))
+            .spawn(move || {
+                if let Err(e) = LmEngine::load(c) {
+                    tracing::warn!(error = %e, "--tp-per-gpu: rank {r} stopped");
+                }
+            })
+            .map_err(err)?;
+        if let Some(End::Lead(_, threads)) = rank0.end.lock().unwrap().as_mut() {
+            threads.push(h);
+        }
+    }
     LmEngine::load(cfg0)
 }
 

@@ -1997,6 +1997,12 @@ impl Model {
         self.tp_guard = Some(crate::tp::Guard::new(plan, rank, find));
     }
 
+    pub(crate) fn needs_sum(&self, il: usize, role: crate::tp::Role) -> bool {
+        self.tp_guard
+            .as_ref()
+            .is_none_or(|g| g.sums.contains(&(il as u32, role as u16)))
+    }
+
     /// The digest of the plan this rank runs ([`Self::set_tp_plan`]); zeros without one.
     pub fn tp_plan_digest(&self) -> [u8; 32] {
         self.tp_guard.as_ref().map_or([0; 32], |g| g.digest)

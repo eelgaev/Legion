@@ -28,6 +28,7 @@ static CUTS: RwLock<BTreeMap<usize, (bool, String)>> = RwLock::new(BTreeMap::new
 pub struct Guard {
     pub digest: [u8; 32],
     weights: Vec<usize>,
+    pub(crate) sums: std::collections::BTreeSet<(u32, u16)>,
 }
 
 impl Guard {
@@ -51,7 +52,12 @@ impl Guard {
             let tensors = find(name).into_iter();
             tensors.map(move |t| (t as usize, (columns, name.clone())))
         });
-        Guard::over(p.digest, all.collect())
+        let mut guard = Guard::over(p.digest, all.collect());
+        for j in &p.joins {
+            let site = &p.global.nodes[j.producer as usize].site;
+            guard.sums.insert((site.slot, site.op));
+        }
+        guard
     }
 
     fn over(digest: [u8; 32], cuts: Vec<(usize, (bool, String))>) -> Self {
@@ -59,7 +65,11 @@ impl Guard {
         let weights = cuts.iter().map(|c| c.0).collect();
         let mut all = CUTS.write().unwrap_or_else(PoisonError::into_inner);
         all.extend(cuts);
-        Guard { digest, weights }
+        Guard {
+            digest,
+            weights,
+            sums: Default::default(),
+        }
     }
 }
 

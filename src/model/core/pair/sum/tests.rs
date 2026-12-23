@@ -134,3 +134,51 @@ fn threads_meet_at_the_same_sum() {
     });
     assert!(!sum.failed());
 }
+
+#[derive(Default)]
+pub(crate) struct Probe {
+    pub slow: bool,
+    pub uneven: bool,
+    pub fail: bool,
+    pub inputs: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<Vec<f32>>>>,
+}
+
+impl Probe {
+    pub(super) fn put(&self, s: &PairSum, me: usize, v: u64, x: &[f32]) {
+        if self.fail && me == 2 && v == 3 {
+            s.abort();
+        }
+        let mut all = self.inputs.lock().unwrap();
+        let parts = all.entry(v).or_insert_with(|| vec![vec![]; s.ranks()]);
+        parts[me] = x.to_vec();
+    }
+
+    pub(super) fn reference(&self, s: &PairSum, v: u64, n: usize) -> Vec<f32> {
+        let start = Instant::now();
+        loop {
+            let all = self.inputs.lock().unwrap();
+            let parts = &all[&v];
+            if parts.iter().all(|x| x.len() == n) {
+                let mut y = parts[0].clone();
+                for part in &parts[1..] {
+                    for (a, b) in y.iter_mut().zip(part) {
+                        *a += b;
+                    }
+                }
+                return y;
+            }
+            if s.failed() || start.elapsed() > TIMEOUT {
+                s.abort();
+                return vec![0.; n];
+            }
+            drop(all);
+            std::thread::yield_now();
+        }
+    }
+
+    pub(super) fn check(&self, s: &PairSum, v: u64, y: &[f32]) {
+        if bits(y) != bits(&self.reference(s, v, y.len())) {
+            s.abort();
+        }
+    }
+}

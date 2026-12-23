@@ -188,7 +188,7 @@ fn device(e: impl std::fmt::Display) -> LoadError {
 fn ranks(cfg: &LmConfig) -> Option<(usize, usize)> {
     match (&cfg.tp_net, &cfg.tp_pair) {
         (Some(t), _) => Some((t.n_ranks(), t.rank)),
-        (None, Some(p)) => Some((2, p.rank)),
+        (None, Some(p)) => Some((p.sum.ranks(), p.rank)),
         (None, None) => None,
     }
 }
@@ -272,7 +272,14 @@ pub(super) fn plan(
     let head = planned_head(cfg, gguf)?;
     let files: Vec<&GgufFile> = std::iter::once(gguf).chain(&head).collect();
     let bad = |e: String| LoadError::Device(format!("--tp-plan: {e}"));
-    let plan = crate::tp::plan(&files, ranks).map_err(bad)?;
+    let speeds = vec![1000; ranks];
+    #[cfg(test)]
+    let speeds = match cfg.tp_pair.as_ref().and_then(|p| p.sum.probe.as_ref()) {
+        Some(t) if t.uneven => vec![2000, 1000, 1000],
+        _ => speeds,
+    };
+    let grouped = ranks > 2 && cfg.tp_plan == Some(crate::tp::Mode::Run);
+    let plan = crate::tp::serve::plan_for(&files, &speeds, grouped).map_err(bad)?;
     let said = crate::tp::report(&files, &plan);
     tracing::info!(
         digest = %crate::tp::short(&plan.digest),
@@ -292,7 +299,7 @@ pub(super) fn start(
     if let Some(p) = &cfg.tp_pair {
         let share = match &cfg.tp_planned {
             Some(plan) => crate::tp::view(&gguf, 0, plan, p.rank),
-            None => tp_net::shard::view(&gguf, p.rank, 2),
+            None => tp_net::shard::view(&gguf, p.rank, p.sum.ranks()),
         }
         .map_err(device)?;
         let end = p
@@ -574,19 +581,21 @@ pub(super) fn lead(
             n
         }
         Via::Pair { sum, end } => {
-            let End::Lead(mut link, rank1) = end else {
+            let End::Lead(mut links, threads) = end else {
                 return Err(device("--tp-per-gpu: rank 0 has no link"));
             };
-            // Rank 1 answers once it has loaded (its load error is logged on its thread).
-            hello(
-                link.call(crate::node::tp_hello(
-                    2, 1, n_layer, n_blocks, image_step, dense, plan,
-                )),
-                1,
-                &mut blocks,
-            )?;
-            exec.set_tp_lead(TpLead::pair(link, sum, rank1));
-            2
+            let n = sum.ranks();
+            for (link, to) in links.iter_mut().zip(1..) {
+                hello(
+                    link.call(crate::node::tp_hello(
+                        n, to, n_layer, n_blocks, image_step, dense, plan,
+                    )),
+                    to,
+                    &mut blocks,
+                )?;
+            }
+            exec.set_tp_lead(TpLead::pair(links, sum, threads));
+            n
         }
     };
     if blocks < n_blocks {
@@ -654,7 +663,7 @@ pub(super) fn follow(
             let End::Serve(serve) = end else {
                 return device("--tp-per-gpu: rank 1 has no link");
             };
-            let mine = (2, rank, exec.model().hp.n_layer);
+            let mine = (sum.ranks(), rank, exec.model().hp.n_layer);
             let mut profile = StepProfile::new(0);
             let mut rows = Default::default();
             let mut media = MediaTable::default();
@@ -666,8 +675,11 @@ pub(super) fn follow(
                     &mut media,
                     &mut drafter,
                 );
-                handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum))
-                    .unwrap_or_else(Reply::Error)
+                let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
+                if answer.is_err() && sum.ranks() > 2 {
+                    sum.abort();
+                }
+                answer.unwrap_or_else(Reply::Error)
             });
             return device(format!("--tp-per-gpu: rank {rank}: rank 0 stopped"));
         }

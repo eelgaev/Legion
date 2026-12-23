@@ -602,9 +602,8 @@ pub(super) struct ModelArgs {
     /// sums are added over NVLink. Works with --spec mtp. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
-    /// With --tp 2 on a dense Qwen3.5+ GGUF: cut the model by a plan made from its layers
-    /// instead of Legion's own split (experimental). check: print what is cut where, the bytes
-    /// per GPU and the sums per step, and exit; run: serve from it. Off by default.
+    /// Dense Qwen3.5 GGUFs only. Check prints cuts, memory and sums. Run serves
+    /// with --tp 2 through 8 local ranks. Different cuts can change output.
     #[arg(long, value_name = "MODE", value_enum)]
     pub tp_plan: Option<legion::tp::Mode>,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its
