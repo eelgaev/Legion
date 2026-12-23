@@ -4242,20 +4242,18 @@ impl Executor {
         }
         // The micro-chunks to run: all of them, unless the step ends early.
         let mut run = n_micro;
+        let stopped =
+            || (stop.as_ref()).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
         for round in 0..n_rounds {
             if round >= n_rounds {
                 break;
             }
-            if round > 0
-                && round < run
-                && (stop.as_ref()).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
-            {
+            // Not once the first stage's next inputs are filled: the fill advanced the slot's
+            // token history (`Model::fill_ple`), so that micro-chunk has to run.
+            if round > 0 && round < run && early[0] == Early::No && stopped() {
                 run = round;
-                n_rounds = run + n_stages - 1;
-                self.prompt_ran = Some(shapes[..run].iter().flatten().map(|g| g.tokens()).sum());
-                hidden.truncate(run);
-                tracing::debug!(run, of = n_micro, "a prompt step ends early for a request");
             }
+            n_rounds = run + n_stages - 1;
             let active = round_active(round, n_stages, run);
             // Rounds after the first: some of the step ran (`step_partial`).
             self.step_partial = round > 0;
@@ -4393,7 +4391,7 @@ impl Executor {
                     launchers.push((s, unsafe { backend.launcher(kept)? }));
                 }
                 t_launch = t0.elapsed();
-                let next = if round + 1 < n_rounds {
+                let mut next = if round + 1 < n_rounds {
                     round_active(round + 1, n_stages, run)
                 } else {
                     Vec::new()
@@ -4421,6 +4419,11 @@ impl Executor {
                     drop(tx);
                     // Before any stage is done (a round of a prompt runs for hundreds of ms).
                     self.gather_ahead(&next, &micros);
+                    for &(s, k) in active.iter().rev() {
+                        if k + 1 < run {
+                            self.build_round_ahead(s, &shapes[k], &shapes[k + 1]);
+                        }
+                    }
                     let mut first_err = None;
                     for (s, r, at) in rx.iter() {
                         done_at[s] = Some(at);
@@ -4448,6 +4451,11 @@ impl Executor {
                         finished[s] = true;
                         output_ms += t.elapsed().as_secs_f64() * 1e3;
                         let t = std::time::Instant::now();
+                        // The step ends early: before the first stage's next inputs are filled.
+                        if round + 1 < run && early[0] == Early::No && stopped() {
+                            run = round + 1;
+                            next.retain(|&(_, k)| k < run);
+                        }
                         let progress = EarlyProgress {
                             next: &next,
                             ran: &ran,
@@ -4689,7 +4697,12 @@ impl Executor {
             tail_output_ms += output_ms;
         }
         let tail_at = launched_at.map(|t| (t, std::time::Instant::now()));
-        deferred.cut(run, &mut hidden);
+        if run < n_micro {
+            self.prompt_ran = Some(shapes[..run].iter().flatten().map(|g| g.tokens()).sum());
+            hidden.truncate(run);
+            deferred.cut(run, &mut hidden);
+            tracing::debug!(run, of = n_micro, "a prompt step ended early for a request");
+        }
         deferred.join(None, &mut hidden);
         // Captured layers in the order asked for, the micro-chunks' rows one after another.
         out.hidden = self

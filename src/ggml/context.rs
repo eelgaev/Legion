@@ -1396,8 +1396,10 @@ pub struct KeptGraph {
     ctx: Context,
     /// What a run of the graph must read of the weights ([`Self::set_model_bytes`]).
     model_bytes: super::model_bytes::GraphBytes,
-    /// Its stage-graph cache entry between unchanged runs ([`Self::kept_run`]).
-    stage: super::stage_graph::kept_words::KeptSlot,
+    /// Its stage-graph cache entry between unchanged runs ([`Self::kept_run`]). Boxed: a
+    /// [`super::Launcher`] on another thread points at it while this struct may move in its
+    /// stage's list (a round's next graph built ahead, #1467).
+    stage: Box<super::stage_graph::kept_words::KeptSlot>,
     /// Its entry in the input check across graphs, while it is kept (`--audit-graph-inputs`).
     _audit: super::input_audit::Registration,
 }

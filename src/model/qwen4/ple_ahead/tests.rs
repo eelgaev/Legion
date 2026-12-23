@@ -122,7 +122,8 @@ fn a_stopped_prompt_step_resumes_with_the_same_bits() {
     crate::model::qwen4::tiny::write(&path, None, 5).unwrap();
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
     let prompt: Vec<u32> = (0..64u32).map(|i| 32 + (i * 13 + 7) % 90).collect();
-    let run = |stop: Option<bool>| -> (Vec<f32>, Vec<usize>) {
+    // `stop`: told before the step (`Ok`), or that many microseconds into it.
+    let run = |stop: Option<Result<bool, u64>>| -> (Vec<f32>, Vec<usize>) {
         let cpu = || {
             let mut b = Backend::cpu().unwrap();
             b.set_threads(2);
@@ -138,7 +139,14 @@ fn a_stopped_prompt_step_resumes_with_the_same_bits() {
         let blocks: Vec<u32> = (0..8).collect();
         if let Some(on) = stop {
             assert!(exec.prompt_steps_stop());
-            exec.set_prompt_stop(Arc::new(AtomicBool::new(on)));
+            let flag = Arc::new(AtomicBool::new(on == Ok(true)));
+            exec.set_prompt_stop(flag.clone());
+            if let Err(us) = on {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_micros(us));
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
         }
         let (mut rows, mut lens, mut n_past) = (Vec::new(), Vec::new(), 0);
         while n_past < prompt.len() {
@@ -169,10 +177,17 @@ fn a_stopped_prompt_step_resumes_with_the_same_bits() {
     assert_eq!(lens, [64]);
     assert!(!whole.is_empty() && whole.iter().all(|x| x.is_finite()));
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    let (idle, lens) = run(Some(false));
+    let (idle, lens) = run(Some(Ok(false)));
     assert_eq!(lens, [64]);
     assert_eq!(bits(&whole), bits(&idle));
-    let (stopped, lens) = run(Some(true));
+    let (stopped, lens) = run(Some(Ok(true)));
     assert_eq!(lens, [16, 48]);
     assert_eq!(bits(&whole), bits(&stopped));
+    // Told at any moment of the step: it ends after some micro-chunk, and the token history the
+    // n-gram rows are hashed from is that of what ran.
+    for us in (0..40).map(|i| i * 250) {
+        let (late, lens) = run(Some(Err(us)));
+        assert!(lens.iter().all(|n| n % 16 == 0), "{lens:?}");
+        assert_eq!(bits(&whole), bits(&late), "{us} us: {lens:?}");
+    }
 }
