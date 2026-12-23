@@ -1806,6 +1806,28 @@ pub fn grouped_gemm_xpf(k: i64, n_expert: i64, mi: i32, nt: i32, glu: bool) -> i
     }
 }
 
+/// `legion_nvfp4_mm::xpf`'s bit of the GEMMs' weight prefetch into L2 on Ada (8.9), whose kernels
+/// have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
+pub const XPF_ADA: i32 = 1 << 16;
+
+static ADA_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the prompt GEMMs prefetch their weights into L2 on Ada ([`XPF_ADA`]; `legion serve
+/// --nvfp4-ada-prefetch`). L2 hints only: the same bits either way. Off by default until measured.
+pub fn set_ada_prefetch(on: bool) {
+    ADA_PREFETCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `xpf` with [`XPF_ADA`] where it is `on` and the GPU's compute capability is 8.9.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn with_ada(xpf: i32, on: bool, cc: Option<i32>) -> i32 {
+    if on && cc == Some(89) {
+        xpf | XPF_ADA
+    } else {
+        xpf
+    }
+}
+
 /// `legion_nvfp4_mm::wst` bit 0 (`EPI_WIDE`): the grouped down tile's outputs staged through
 /// the free stages' shared memory, then stored 16 bytes a thread, a warp writing 512 bytes of
 /// one pair's row at a time (the fragments' own stores: 2 bytes a thread for BF16 rows, 16 bytes
@@ -2026,6 +2048,15 @@ mod cuda {
         unsafe { legion_cuda_sm_count() as i64 }
     }
 
+    /// [`super::with_ada`] for the stream's GPU.
+    fn ada_xpf(xpf: i32) -> i32 {
+        let on = super::ADA_PREFETCH.load(Ordering::Relaxed);
+        let cc = on
+            .then(crate::model::dense_mv::compute_capability)
+            .flatten();
+        super::with_ada(xpf, on, cc)
+    }
+
     fn launch(p: &mut Params, kernel: Kernel, stream: *mut c_void) -> Result<(), String> {
         let tune = match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => forced_tune()
@@ -2047,6 +2078,9 @@ mod cuda {
             }
             _ => 0,
         });
+        if matches!(kernel, Kernel::Gemm { .. }) {
+            p.xpf = ada_xpf(p.xpf);
+        }
         p.wst = forced_wst().unwrap_or(match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => {
                 let bf16_rows = p.act == Act::Bf16.code() || p.act == Act::ReluSqr.code();
@@ -2235,7 +2269,7 @@ mod cuda {
             sel_lo: ALL.0,
             sel_hi: ALL.1,
             unread_skips: 0,
-            xpf: forced_xpf().unwrap_or(0),
+            xpf: ada_xpf(forced_xpf().unwrap_or(0)),
             wst: 0,
         };
         // SAFETY: parameters checked above; the node's stream.
@@ -2573,7 +2607,7 @@ mod cuda {
             sel_lo: ALL.0,
             sel_hi: split.unwrap_or(ALL.1),
             unread_skips: unread(dst) as i32,
-            xpf: forced_xpf().unwrap_or(0),
+            xpf: ada_xpf(forced_xpf().unwrap_or(0)),
             wst: 0,
         };
         if let Some(cut) = split {

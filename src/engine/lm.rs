@@ -12717,14 +12717,12 @@ impl Worker {
         // `--pipeline-auto` (#1467): the prompt in as few steps as it takes, its micro-chunks
         // sized by what is left of it. Every other step has the sizes it has without.
         let auto = alone && self.pipe_auto > 0;
+        let mut auto_step = 0;
         if auto {
-            budget = budget.max(pipe_auto::STEP);
             let left = prefilling[0].prompt.len() - prefilling[0].n_past;
-            let micro = pipe_auto::micro(
-                left.min(pipe_auto::STEP),
-                self.exec.n_stages(),
-                self.pipe_auto,
-            );
+            auto_step = pipe_auto::step(left).max(1);
+            budget = budget.max(auto_step);
+            let micro = pipe_auto::micro(auto_step, self.exec.n_stages(), self.pipe_auto);
             self.exec.set_pipeline_micro(self.capped(micro));
         } else if self.pipe_auto > 0 && !self.lent {
             self.exec.set_pipeline_micro(self.micro);
@@ -12739,7 +12737,7 @@ impl Worker {
         let chunk = if alone && (self.exec.paged() || self.exec.steps_paged()) {
             // Micro-chunks of at most the ring step (see above).
             if auto {
-                pipe_auto::STEP
+                auto_step
             } else {
                 self.pipeline_prompt
             }

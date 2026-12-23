@@ -4,8 +4,10 @@ use super::*;
 fn the_micro_chunk_grows_with_the_prompt() {
     // sqrt(7886 * 700) = 2349: four parts of 1972 tokens, in whole blocks.
     assert_eq!(micro(7886, 2, MAX), 1984);
-    // sqrt(31825 * 700) = 4719, capped at 4096: eight parts of 3979.
-    assert_eq!(micro(31825, 2, MAX), 4032);
+    // Half of a 31,825-token prompt: sqrt(15936 * 700) = 3339, five parts of 3188.
+    assert_eq!(micro(15936, 2, MAX), 3200);
+    // Capped by the memory: eight parts of 1992.
+    assert_eq!(micro(15936, 2, 2048), 1992usize.next_multiple_of(64));
     // Short prompts keep the default's size, and no size is below it.
     assert_eq!(micro(300, 2, MAX), 512);
     assert_eq!(micro(1, 4, MAX), 512);
@@ -13,7 +15,7 @@ fn the_micro_chunk_grows_with_the_prompt() {
 
 #[test]
 fn more_stages_take_smaller_micro_chunks() {
-    assert!(micro(31825, 4, MAX) < micro(31825, 2, MAX));
+    assert!(micro(STEP, 4, MAX) < micro(STEP, 2, MAX));
 }
 
 #[test]
@@ -39,4 +41,15 @@ fn the_cap_is_what_fits_on_every_gpu() {
     assert_eq!(cap(&[7 * gib, 3 * gib], 3, bytes), 2048);
     assert_eq!(cap(&[gib, gib], 3, bytes), 0);
     assert_eq!(cap(&[7 * gib, 7 * gib], 3, |_| None), 0);
+}
+
+#[test]
+fn a_long_prompt_takes_equal_steps() {
+    assert_eq!(step(7886), 7886);
+    assert_eq!(step(STEP), STEP);
+    // No step of a few tokens after a full one.
+    assert_eq!(step(STEP + 1), 8256);
+    let first = step(31825);
+    assert_eq!(first, 15936);
+    assert_eq!(step(31825 - first), 31825 - first);
 }

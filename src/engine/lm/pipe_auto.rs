@@ -12,8 +12,10 @@
 //! keep their sizes. Not over an expert cache: there a micro-chunk waits for the experts it misses,
 //! and bigger ones were slower for short prompts (#1368).
 
-/// Tokens a step takes at most. A request that arrives waits for the step under way.
-pub(crate) const STEP: usize = 32768;
+/// Tokens a step takes at most. A request that arrives waits for the step under way, so not the
+/// whole of a long prompt: a second fill and drain costs a 32K prompt about one round in
+/// seventeen, and halves that wait.
+pub(crate) const STEP: usize = 16384;
 
 /// The largest micro-chunk.
 pub(crate) const MAX: usize = 4096;
@@ -29,6 +31,12 @@ const READ_TOKENS: usize = 700;
 /// Memory a GPU keeps free beside the prompt graphs' buffers when [`cap`] picks the largest
 /// micro-chunk: the decode and verify steps' buffers come later.
 const MARGIN: usize = 1 << 30;
+
+/// The tokens a prompt with `left` tokens to go takes in its next step: the fewest steps of at
+/// most [`STEP`], of equal size.
+pub(crate) fn step(left: usize) -> usize {
+    super::even::even_take(left, STEP, crate::model::core::KV_BLOCK).min(left)
+}
 
 /// The micro-chunk for a step of `tokens` prompt tokens over `stages` stages, at most `cap`: the
 /// length's best size, then equal parts of the step (whole KV blocks), as a short last one reads
