@@ -24,6 +24,7 @@ the web UI (`web/`): the same palette, mark and type, light and dark from the sy
 | `tools/contributors.py` | Fills the home page's contributors strip from the GitHub API at publish time (`gh api`, else the public REST API; bots skipped; on failure only the Contribute link stays) |
 | `tools/readme_tables.py` | Fills the Models page's markers from the README's per-machine tables (standard library only) |
 | `tools/blog.py` | Builds the blog from `blog/*.md` with its own Markdown renderer: the posts (in `tools/post_page.html`), both post lists, the tag pages, `blog/feed.xml` (Atom), and every check (standard library only) |
+| `tools/sitemap.py` | Generates `sitemap.xml` for search engines and gives each page its official address (`rel=canonical`), on every publish |
 | `tools/compare.py` | Compares generated pages with older HTML: element tree, text, chart bars, and screenshots pixel by pixel in a headless Chrome |
 
 The banner (`docs/legion.png`) and the icon (`web/legion.svg`) are not copied here: `publish.sh` adds them to

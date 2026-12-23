@@ -59,6 +59,8 @@ stage() { # stage <dir>: the published tree
     [ "$check" = 1 ] || python3 "$site/tools/contributors.py" "$dir/index.html" || true
     cp "$from_main/docs/legion.png" "$dir/assets/legion.png"
     cp "$from_main/web/legion.svg" "$dir/assets/legion.svg"
+    # Every page's official address, and sitemap.xml for search engines.
+    python3 "$site/tools/sitemap.py" "$dir"
     touch "$dir/.nojekyll"
     # No host names, addresses or local paths on any page.
     python3 "$site/tools/blog.py" --check-tree "$dir"
