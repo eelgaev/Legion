@@ -48,7 +48,9 @@ pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], steer: bool) -> Chec
         sum_ns: super::attention::sum_ns(speeds.len()),
     };
     let limits: Vec<_> = speeds.iter().map(|&speed| Limit { speed, ..gpu }).collect();
-    super::binding::compile(d.finish()?, &digests, &limits)
+    let plan = super::binding::compile(d.finish()?, &digests, &limits)?;
+    hp.arch.check_plan(&plan)?;
+    Ok(plan)
 }
 
 /// A digest of `g`'s metadata and of its tensors' names, types, shapes and places. Not of the
@@ -141,7 +143,13 @@ pub(crate) fn report_for(files: &[&GgufFile], p: &Plan, types: KvTypes) -> Check
     let mut seen = BTreeMap::new();
     for (i, d) in p.global.dims.iter().enumerate() {
         let mine = p.ranks.iter().map(|r| r.dims[i].to_string()).collect();
-        seen.insert(&d.key, row(mine));
+        let key = match d.element {
+            Some(layer) if files[0].architecture().as_deref() == Some("gemma4") => {
+                format!("{}[{layer}]", d.key)
+            }
+            _ => d.key.clone(),
+        };
+        seen.insert(key, row(mine));
     }
     for (key, n) in seen {
         let _ = writeln!(out, "  {key}: {n}");

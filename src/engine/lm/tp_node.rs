@@ -272,6 +272,7 @@ pub(super) fn plan(
     ranks: usize,
 ) -> Result<(crate::tp::Plan, String), LoadError> {
     let started = std::time::Instant::now();
+    let gemma = gguf.architecture().as_deref() == Some("gemma4");
     let nemo = gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH);
     let qwen4 = gguf.architecture().as_deref() == Some("qwen4exp");
     if qwen4 && ranks != 2 {
@@ -284,13 +285,15 @@ pub(super) fn plan(
             "NemoChonk needs --tp 2 with --tp-plan".into(),
         ));
     }
-    if !gguf
-        .architecture()
-        .as_deref()
-        .is_some_and(super::tp_pair::by_rank)
+    if !gemma
+        && !gguf
+            .architecture()
+            .as_deref()
+            .is_some_and(super::tp_pair::by_rank)
     {
         return Err(LoadError::Device(
-            "--tp-plan run needs dense Qwen3.5, Muse Glimmer, NemoChonk or qwen4exp".into(),
+            "--tp-plan run needs dense Qwen3.5, Muse Glimmer, NemoChonk, Gemma 4 or qwen4exp"
+                .into(),
         ));
     }
     if super::drafts_with_mtp_head(&cfg.spec)
@@ -303,14 +306,20 @@ pub(super) fn plan(
     let head = planned_head(cfg, gguf)?;
     let files: Vec<&GgufFile> = std::iter::once(gguf).chain(&head).collect();
     let bad = |e: String| LoadError::Device(format!("--tp-plan: {e}"));
-    if qwen4
+    if gemma && cfg.gemma4_compact_global_kv {
+        return Err(bad(
+            "Gemma 4 local ranks do not support --gemma4-compact-global-kv".into(),
+        ));
+    }
+    if (gemma || qwen4)
         && files
             .iter()
             .any(|g| crate::model_file::detect(g.path()) != crate::model_file::Format::Gguf)
     {
-        return Err(bad(
-            "qwen4exp requires GGUF files for target and head".into()
-        ));
+        return Err(bad(format!(
+            "{} requires GGUF files for target and head",
+            gguf.architecture().unwrap_or_default()
+        )));
     }
     if qwen4 {
         use crate::tp_net::shard::qwen4::Dims;
@@ -332,7 +341,7 @@ pub(super) fn plan(
     let plan =
         crate::tp::serve::plan_for(&files, &speeds, cfg.control_vector.is_some()).map_err(bad)?;
     if super::drafts_with_mtp_head(&cfg.spec)
-        && (qwen4 || gguf.architecture().as_deref() == Some("qwen35"))
+        && (gemma || qwen4 || gguf.architecture().as_deref() == Some("qwen35"))
         && !plan.global.nodes.iter().any(|n| n.site.space == 1)
     {
         return Err(bad(format!(
@@ -385,7 +394,8 @@ pub(super) fn plan(
     for rank in check {
         let share = crate::tp::view(gguf, 0, &plan, rank).map_err(bad)?;
         let hp = crate::model::core::Hparams::from_gguf(&share)?;
-        if cfg.device != super::DeviceChoice::Cpu
+        if !gemma
+            && cfg.device != super::DeviceChoice::Cpu
             && !plan.global.attention.is_empty()
             && !crate::model::core::paged::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
         {
@@ -395,7 +405,10 @@ pub(super) fn plan(
             )));
         }
         if let Some(head) = &head {
-            crate::tp::view(head, 1, &plan, rank).map_err(bad)?;
+            let draft = crate::tp::view(head, 1, &plan, rank).map_err(bad)?;
+            if gemma {
+                hp.arch.mtp_head(&hp, &draft)?;
+            }
         }
     }
     let said = crate::tp::serve::report_for(&files, &plan, cfg.cache_types).map_err(bad)?;

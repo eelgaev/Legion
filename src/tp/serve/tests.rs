@@ -303,3 +303,114 @@ fn qwen35_checks_counts_and_derives_missing_ffn_width() {
     assert_eq!(view(&g, 0, &p, 0).unwrap().get_u64(key), Some(64));
     assert!(plan(&[&m, &m], 2).is_err());
 }
+
+#[test]
+fn gemma_pair_cuts_target_and_assistant_as_by_hand() {
+    use crate::model::gemma4::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    tiny::write_dense(&m, 11).unwrap();
+    tiny::write_assistant(&h, 5).unwrap();
+    let [m, h] = [m, h].map(|p| GgufFile::open(p).unwrap());
+    let files = [&m, &h];
+    let p = plan_for(&files, &[SPEED; 2], true).unwrap();
+    let writes = p
+        .global
+        .nodes
+        .iter()
+        .filter(|n| n.site.op == crate::tp::Role::Steer as u16);
+    assert_eq!(writes.map(|n| n.site.space).collect::<Vec<_>>(), [0; 14]);
+    assert!(report(&files, &p).contains("sums: 14 a step, 4 a drafted token"));
+    for rank in 0..2 {
+        let mine = view(&m, 0, &p, rank).unwrap();
+        let hand = shard::view(&m, rank, 2).unwrap();
+        same(&mine, &hand);
+        assert_eq!(
+            Hparams::from_gguf(&mine).unwrap(),
+            Hparams::from_gguf(&hand).unwrap()
+        );
+        let hand = shard::assistant_view(&h, (128, 2), (256, 2), rank, 2).unwrap();
+        same(&view(&h, 1, &p, rank).unwrap(), &hand);
+    }
+    let missing = header(
+        &m,
+        &[("gemma4.attention.shared_kv_layers", Some(99))],
+        m.tensors(),
+    );
+    assert!(plan(&[&missing], 2).is_err());
+    let error = plan(&files, 5).unwrap_err();
+    assert!(error.contains("query heads"), "{error}");
+}
+
+#[test]
+fn gemma_logits_on_both_sides_of_the_window() {
+    use crate::ggml::Backend;
+    use crate::model::core::{Model, pair::sum::PairSum};
+    use crate::model::gemma4::tiny;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 50).collect();
+    let logits = |m: Model| {
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(1);
+        m.prompt_logits_all(&mut b, &prompt).unwrap()
+    };
+    for dense in [true, false] {
+        if dense {
+            tiny::write_dense(&path, 3).unwrap();
+        } else {
+            tiny::write(&path, 3).unwrap();
+        }
+        let g = GgufFile::open(&path).unwrap();
+        let cpu = Backend::cpu().unwrap().buffer_type();
+        let whole = logits(Model::load(&g, |_| cpu).unwrap());
+        let run = |hand| {
+            let p = plan(&[&g], 2).unwrap();
+            if !dense {
+                assert_eq!(p.joins.len(), 16);
+                let share = view(&g, 0, &p, 0).unwrap();
+                assert_eq!(
+                    share.tensor("blk.1.ffn_gate_up_exps.weight").unwrap().shape,
+                    [64, 32, 8]
+                );
+                assert_eq!(
+                    share.tensor("blk.1.ffn_down_exps.scale").unwrap().shape,
+                    [8]
+                );
+            }
+            let sum = Arc::new(PairSum::new([cpu; 2], cpu, 4096).unwrap());
+            let forward = |rank| {
+                let share = if hand {
+                    shard::view(&g, rank, 2)
+                } else {
+                    view(&g, 0, &p, rank)
+                }
+                .unwrap();
+                let mut m = Model::load(&share, |_| cpu).unwrap();
+                m.set_tp_pair(Some((sum.clone(), rank)));
+                if !hand {
+                    m.set_tp_plan(&p, rank);
+                }
+                logits(m)
+            };
+            std::thread::scope(|s| {
+                let other = s.spawn(|| forward(1));
+                let result = forward(0);
+                assert_eq!(result, other.join().unwrap());
+                result
+            })
+        };
+        let got = run(false);
+        if dense {
+            let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(got.clone()), bits(run(true)));
+        }
+        let scale = whole.iter().map(|x| x.abs()).fold(1., f32::max);
+        assert_eq!(whole.len(), got.len());
+        for (a, b) in whole.iter().zip(got) {
+            assert!((a - b).abs() <= 5e-3 * scale, "dense {dense}: {a} vs {b}");
+        }
+    }
+}

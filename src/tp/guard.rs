@@ -36,6 +36,14 @@ impl Guard {
     /// not loaded (a head nothing drafts with) no graph reads. Of a copy that is not here the
     /// graphs' sums are refused, as sums of a value that is whole.
     pub fn new(p: &Plan, rank: usize, find: impl Fn(&str) -> Vec<*mut ffi::ggml_tensor>) -> Self {
+        Self::for_files(p, rank, |_, name| find(name))
+    }
+
+    pub(crate) fn for_files(
+        p: &Plan,
+        rank: usize,
+        find: impl Fn(u32, &str) -> Vec<*mut ffi::ggml_tensor>,
+    ) -> Self {
         let cuts = p.ranks[rank]
             .cuts
             .iter()
@@ -44,12 +52,12 @@ impl Guard {
                     let x = &p.global.params[id as usize];
                     // A vector (a bias per head) has no columns.
                     let matrix = x.shape.iter().skip(1).any(|&n| n > 1);
-                    Some((*dim == 0 && matrix, &x.name))
+                    Some((*dim == 0 && matrix, x.file, &x.name))
                 }
                 Cut::All => None,
             });
-        let all = cuts.flat_map(|(columns, name)| {
-            let tensors = find(name).into_iter();
+        let all = cuts.flat_map(|(columns, file, name)| {
+            let tensors = find(file, name).into_iter();
             tensors.map(move |t| (t as usize, (columns, name.clone())))
         });
         let mut guard = Guard::over(p.digest, all.collect());

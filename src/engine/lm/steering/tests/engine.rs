@@ -79,16 +79,38 @@ fn request(prompt: &str, ask: Json) -> GenerateRequest {
 
 /// The reply and how many prompt tokens came from a cache.
 pub(super) async fn ask(e: &LmEngine, prompt: &str, ask: Json) -> (String, u32) {
-    let mut s = e.generate(request(prompt, ask)).unwrap();
+    reply(e, request(prompt, ask)).await.0
+}
+
+async fn reply(e: &LmEngine, req: GenerateRequest) -> ((String, u32), Vec<f32>) {
+    let mut s = e.generate(req).unwrap();
     let mut text = String::new();
+    let mut scores = Vec::new();
     loop {
         match s.next().await.expect("a finish") {
             TokenEvent::Text(t) => text += &t,
-            TokenEvent::Finished { usage, .. } => return (text, usage.cached_tokens),
+            TokenEvent::Logprobs(rows) => scores.extend(rows.iter().map(|r| r.logprob)),
+            TokenEvent::Finished { usage, .. } => return ((text, usage.cached_tokens), scores),
             TokenEvent::Error(e) => panic!("{e}"),
             _ => {}
         }
     }
+}
+
+// Different factors can produce identical greedy bytes. Check the scores before decoding.
+pub(super) async fn mixed(e: &LmEngine, p: &str) -> [String; 3] {
+    let scored = |factor| {
+        let mut req = request(p, factor);
+        req.sampling.logprobs = Some(0);
+        reply(e, req)
+    };
+    let (((off, _), a), ((on, _), b), ((part, _), c)) =
+        tokio::join!(scored(json!(false)), scored(Json::Null), scored(json!(0.7)));
+    for scores in [&a, &b, &c] {
+        assert!(!scores.is_empty() && scores.iter().all(|x| x.is_finite()));
+    }
+    assert!(a != b && b != c && a != c);
+    [off, on, part]
 }
 
 fn prompt() -> String {
@@ -281,26 +303,17 @@ async fn two_ranks_give_one_executors_steered_text() {
             LmEngine::load(cfg).unwrap()
         };
         let p = prompt();
-        let texts = async |e: &LmEngine| {
-            let ((off, _), (on, _), (part, _)) = tokio::join!(
-                ask(e, &p, json!(false)),
-                ask(e, &p, Json::Null),
-                ask(e, &p, json!(0.7)),
-            );
-            [off, on, part]
-        };
-        let one = texts(&load(1, true)).await;
+        let one = mixed(&load(1, true), &p).await;
         let stock = load(2, false);
         let (plain, _) = ask(&stock, &p, Json::Null).await;
         drop(stock);
         let e = load(2, true);
-        let two = texts(&e).await;
+        let two = mixed(&e, &p).await;
         assert_eq!(one, two, "mtp {mtp}");
         assert_eq!(
             two[0], plain,
             "mtp {mtp}: off is the server without a vector"
         );
-        assert!(two[0] != two[1] && two[1] != two[2], "mtp {mtp}: {two:?}");
         // Again, from each setting's own cached prefix; a new factor finds none.
         for (c, want) in [json!(false), json!(true), json!(0.7)]
             .into_iter()

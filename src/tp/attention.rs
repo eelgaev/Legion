@@ -89,9 +89,7 @@ pub(super) fn splits(
     if !edges.contains(&0) {
         return vec![];
     }
-    let kv = g.attention[&q].0;
     let total = g.axes[q as usize].size;
-    let group = total / g.axes[kv as usize].size;
     let bytes = |ids: BTreeSet<Id>, size| {
         g.nodes
             .iter()
@@ -102,11 +100,18 @@ pub(super) fn splits(
             / size
     };
     let query = bytes(axes.iter().copied().collect(), total);
-    let keys = axes
-        .iter()
-        .filter_map(|a| g.attention.get(a).map(|x| x.0))
+    // A scalar query count can span layers with different KV counts.
+    let mut by_size: BTreeMap<u64, BTreeSet<Id>> = BTreeMap::new();
+    for &(kv, _) in axes.iter().filter_map(|a| g.attention.get(a)) {
+        by_size
+            .entry(g.axes[kv as usize].size)
+            .or_default()
+            .insert(kv);
+    }
+    let groups: Vec<_> = by_size
+        .into_iter()
+        .map(|(k, ids)| (total / k, bytes(ids, k)))
         .collect();
-    let key_value = bytes(keys, g.axes[kv as usize].size);
     // (queries assigned, extra KV copies) to the best prefix at that boundary.
     let mut before = BTreeMap::from([((0, 0), (0, 0, Vec::new()))]);
     for (rank, limit) in limits.iter().enumerate() {
@@ -118,13 +123,19 @@ pub(super) fn splits(
                     continue;
                 }
                 let run = Run { at, len: end - at };
-                let Some(keys) = parents(run, group) else {
+                let mut extra = 0;
+                let Some(work) = groups
+                    .iter()
+                    .try_fold(query * run.len, |work, &(group, cost)| {
+                        extra += u64::from(!end.is_multiple_of(group));
+                        Some(work + cost * parents(run, group)?.len)
+                    })
+                else {
                     continue;
                 };
-                let work = query * run.len + key_value * keys.len;
                 let time = work as u128 * 1000 / limit.speed.max(1) as u128;
                 let score = (slow.max(time), squares + time * time);
-                let state = (end, copies + u64::from(!end.is_multiple_of(group)));
+                let state = (end, copies + extra);
                 let best = now.entry(state).or_insert((u128::MAX, u128::MAX, vec![]));
                 if score < (best.0, best.1) {
                     *best = (score.0, score.1, runs.clone());

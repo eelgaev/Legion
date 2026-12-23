@@ -143,11 +143,11 @@ fn refuses_split_files() {
 fn other_architectures_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.gguf");
-    crate::model::gemma4::tiny::write(&path, 1).unwrap();
+    crate::model::glm5next::tiny::write(&path, 1).unwrap();
     let hp = Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
     let v = file(&dir, &[(0, 1, vec![1.0; hp.n_embd as usize])], &[]);
-    let e = ControlVector::open(&options(v), &hp, "gemma4").unwrap_err();
-    assert!(e.contains("not supported for gemma4"), "{e}");
+    let e = ControlVector::open(&options(v), &hp, "glm5-next").unwrap_err();
+    assert!(e.contains("not supported for glm5-next"), "{e}");
 }
 
 #[test]
@@ -532,8 +532,10 @@ fn complete_writes_on_local_ranks() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.gguf");
-    for qwen in [true, false] {
-        if qwen {
+    for arch in ["qwen35", "muse", "gemma4"] {
+        if arch == "gemma4" {
+            crate::model::gemma4::tiny::write_dense(&path, 11).unwrap();
+        } else if arch == "qwen35" {
             let cfg = qwen35::tiny::TinyConfig {
                 mtp: true,
                 ..Default::default()
@@ -585,7 +587,7 @@ fn complete_writes_on_local_ranks() {
                     .unwrap();
                     let b = backend();
                     let mut m = Model::load(&share, |_| b.buffer_type()).unwrap();
-                    if n > 2 {
+                    if n > 2 && arch != "gemma4" {
                         m.set_attention(crate::model::core::Attention::Paged);
                     }
                     m.set_tp_pair(Some((sum.clone(), rank)));

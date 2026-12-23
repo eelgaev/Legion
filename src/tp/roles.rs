@@ -21,6 +21,7 @@ pub enum Role {
     Join,
     Head,
     Steer,
+    Experts,
 }
 
 /// Where a layer's output gate is.
@@ -60,7 +61,8 @@ pub struct Layer<'d, 'a> {
     pub slot: u32,
     pub prefix: String,
     pub arch: &'d str,
-    ops: [u16; 9],
+    local_counts: bool,
+    ops: [u16; 10],
 }
 
 impl<'d, 'a> Layer<'d, 'a> {
@@ -71,8 +73,15 @@ impl<'d, 'a> Layer<'d, 'a> {
             slot,
             prefix: format!("blk.{slot}."),
             arch,
-            ops: [0; 9],
+            local_counts: false,
+            ops: [0; 10],
         }
+    }
+
+    /// Read scalar or per-layer counts from this file, including a separate drafter.
+    pub(crate) fn local_counts(mut self) -> Self {
+        self.local_counts = true;
+        self
     }
 
     fn site(&mut self, role: Role) -> Site {
@@ -88,6 +97,10 @@ impl<'d, 'a> Layer<'d, 'a> {
 
     /// The layer's tensor `name`. Its scales, if it has any, go with it.
     fn w(&mut self, name: &str) -> Check<Id> {
+        self.scaled(name, Companion::Row)
+    }
+
+    fn scaled(&mut self, name: &str, layout: Companion) -> Check<Id> {
         let (file, name) = (self.file, format!("{}{name}", self.prefix));
         let base = self.d.param(file, &name)?;
         let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
@@ -100,11 +113,7 @@ impl<'d, 'a> Layer<'d, 'a> {
                 .iter()
                 .product::<u64>()
                 == 1;
-            let kind = if one {
-                Companion::Scalar
-            } else {
-                Companion::Row
-            };
+            let kind = if one { Companion::Scalar } else { layout };
             let b = Binding { base, child, kind };
             if !self.d.graph.companions.contains(&b) {
                 self.d.graph.companions.push(b);
@@ -116,10 +125,15 @@ impl<'d, 'a> Layer<'d, 'a> {
     /// The count `key` in the metadata is `axis`' entries times `unit`.
     fn count(&mut self, key: &str, axis: Id, unit: u64) {
         let key = format!("{}.{key}", self.arch);
+        let element = self
+            .local_counts
+            .then(|| self.d.file.get(&key))
+            .flatten()
+            .and_then(|v| v.as_array().map(|_| self.slot as usize));
         self.d.graph.dims.push(Dim {
-            file: 0,
+            file: if self.local_counts { self.file } else { 0 },
             key,
-            element: None,
+            element,
             axes: vec![axis],
             unit,
         });
@@ -215,7 +229,16 @@ impl<'d, 'a> Layer<'d, 'a> {
 
     fn glu_rows(&mut self, x: Id, width: u64, rows: u64, suffix: &str, key: &str) -> Check<Id> {
         let (e, out) = (self.whole(width)?, self.whole(width)?);
-        let ff = self.d.axis(rows, Relation::Free)?;
+        let prior = self.d.graph.dims.iter().find(|d| {
+            self.local_counts
+                && d.file == self.file
+                && d.key == format!("{}.{key}", self.arch)
+                && self.d.graph.axes[d.axes[0] as usize].size == rows
+        });
+        let ff = match prior {
+            Some(d) => d.axes[0],
+            None => self.d.axis(rows, Relation::Free)?,
+        };
         self.count(key, ff, 1);
         let mut parts = Vec::new();
         for name in ["ffn_gate", "ffn_up"] {
@@ -230,7 +253,7 @@ impl<'d, 'a> Layer<'d, 'a> {
     /// Attention with normed queries and keys, each key/value head read by a run of query
     /// heads. One key/value head is every query head's, and whole.
     pub fn attention(&mut self, x: Id, width: u64, h: Heads) -> Check<Id> {
-        self.attention_parts(x, width, h, None)
+        self.attention_parts(x, width, h, None, None)
     }
 
     /// Unnormalized queries over one replicated KV head and an optional whole indexer.
@@ -248,7 +271,18 @@ impl<'d, 'a> Layer<'d, 'a> {
             width: head,
             gate: Gate::None,
         };
-        self.attention_parts(x, width, h, Some(index))
+        self.attention_parts(x, width, h, Some(index), None)
+    }
+
+    /// Queries read the cache of `source`. Without a value projection the keys serve twice.
+    pub(crate) fn cached_attention(
+        &mut self,
+        x: Id,
+        width: u64,
+        h: Heads,
+        source: u32,
+    ) -> Check<Id> {
+        self.attention_parts(x, width, h, None, Some(source))
     }
 
     fn attention_parts(
@@ -257,7 +291,15 @@ impl<'d, 'a> Layer<'d, 'a> {
         width: u64,
         h: Heads,
         index: Option<&[&str]>,
+        source: Option<u32>,
     ) -> Check<Id> {
+        let reader = source.is_some_and(|s| self.file != 0 || s != self.slot);
+        if h.n_kv == 0 || h.n == 0 || !h.n.is_multiple_of(h.n_kv) {
+            return Err(format!(
+                "{}{} queries over {} KV heads",
+                self.prefix, h.n, h.n_kv
+            ));
+        }
         let (e, out, hd) = (self.whole(width)?, self.whole(width)?, self.whole(h.width)?);
         let (kv, q) = match h.n_kv {
             1 => (self.whole(1)?, self.d.axis(h.n, Relation::Free)?),
@@ -268,7 +310,7 @@ impl<'d, 'a> Layer<'d, 'a> {
         };
         self.d.graph.attention.insert(q, (kv, h.width));
         self.count("attention.head_count", q, 1);
-        if index.is_none() {
+        if index.is_none() && (source.is_none() || self.file == 0) {
             self.count("attention.head_count_kv", kv, 1);
         }
         let rows = match h.gate {
@@ -281,7 +323,17 @@ impl<'d, 'a> Layer<'d, 'a> {
         }
         let mut parts = Vec::new();
         for (name, unit, heads) in names {
-            let w = self.w(&format!("{name}.weight"))?;
+            let tensor = format!("{name}.weight");
+            if (reader && name == "attn_k" || source.is_some() && name == "attn_v")
+                && self
+                    .d
+                    .file
+                    .tensor(&format!("{}{tensor}", self.prefix))
+                    .is_none()
+            {
+                continue;
+            }
+            let w = self.w(&tensor)?;
             parts.extend([part(w, 0, 0, vec![e]), part(w, 1, 0, vec![unit, heads])]);
         }
         if let Some(index) = index {
@@ -293,12 +345,18 @@ impl<'d, 'a> Layer<'d, 'a> {
             }
         } else {
             for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
-                parts.push(part(self.w(name)?, 0, 0, vec![hd]));
+                if !reader || name == "attn_q_norm.weight" {
+                    parts.push(part(self.w(name)?, 0, 0, vec![hd]));
+                }
             }
         }
         let w = self.w("attn_output.weight")?;
         parts.extend([part(w, 0, 0, vec![hd, q]), part(w, 1, 0, vec![out])]);
-        self.project(Role::Attention, x, out, vec![hd, q], parts)
+        let y = self.project(Role::Attention, x, out, vec![hd, q], parts)?;
+        if let Some(source) = source.filter(|_| reader) {
+            self.d.graph.nodes.last_mut().unwrap().effects = vec![Effect::Read(source)];
+        }
+        Ok(y)
     }
 
     /// DeltaProduct repeats the key and value rows once per update, in head order.
@@ -357,10 +415,42 @@ impl<'d, 'a> Layer<'d, 'a> {
 
     /// The same hidden rows of every expert. Routing stays whole.
     pub fn expert_rows(&mut self, x: Id, width: u64, rows: u64, experts: u64) -> Check<Id> {
-        self.routed(x, width, rows, experts, false)
+        self.routed(x, width, rows, experts, None)
     }
 
-    fn routed(&mut self, x: Id, width: u64, rows: u64, experts: u64, gated: bool) -> Check<Id> {
+    /// The router scales its input channels, independently of the expert rows.
+    pub(crate) fn router(&mut self, residual: Id, h: Id) -> Check<Id> {
+        let mut param = |suffix: &str| {
+            self.d
+                .param(self.file, &format!("{}ffn_gate_inp.{suffix}", self.prefix))
+        };
+        let weights = [param("weight")?, param("scale")?];
+        let site = self.site(Role::Ffn);
+        self.d.whole(site, &[residual, h], &weights, vec![])
+    }
+
+    /// Gated experts with an independent sum before their post-norm.
+    pub(crate) fn gated_experts(&mut self, x: Id, width: u64, experts: u64) -> Check<Id> {
+        let w = self.scaled("ffn_down_exps.weight", Companion::Expert)?;
+        let rows = *self.d.graph.params[w as usize]
+            .shape
+            .first()
+            .ok_or("empty expert stack")?;
+        let key = format!("{}.expert_feed_forward_length", self.arch);
+        if self.d.file.get(&key).is_none() {
+            self.d.graph.facts.push((self.file, key, rows));
+        }
+        self.routed(x, width, rows, experts, Some(Role::Experts))
+    }
+
+    fn routed(
+        &mut self,
+        x: Id,
+        width: u64,
+        rows: u64,
+        experts: u64,
+        gated: Option<Role>,
+    ) -> Check<Id> {
         let (latent, count) = (self.whole(width)?, self.whole(experts)?);
         let key = format!("{}.expert_feed_forward_length", self.arch);
         // Plan equal-width stacks together to keep the search small.
@@ -391,18 +481,41 @@ impl<'d, 'a> Layer<'d, 'a> {
             ("ffn_up_exps.weight", latent, ff),
             ("ffn_down_exps.weight", ff, latent),
         ];
-        if gated {
+        let fused = "ffn_gate_up_exps.weight";
+        let independent = gated == Some(Role::Experts);
+        let layout = if independent {
+            Companion::Expert
+        } else {
+            Companion::Row
+        };
+        if independent
+            && self
+                .d
+                .file
+                .tensor(&format!("{}{fused}", self.prefix))
+                .is_some()
+        {
+            let w = self.scaled(fused, layout)?;
+            stacks.remove(0);
+            parts.extend([
+                part(w, 0, 0, vec![latent]),
+                part(w, 1, 0, vec![ff]),
+                part(w, 1, rows, vec![ff]),
+                part(w, 2, 0, vec![count]),
+            ]);
+        } else if gated.is_some() {
             stacks.push(("ffn_gate_exps.weight", latent, ff));
         }
         for (name, input, output) in stacks {
-            let w = self.w(name)?;
+            let w = self.scaled(name, layout)?;
             parts.extend([
                 part(w, 0, 0, vec![input]),
                 part(w, 1, 0, vec![output]),
                 part(w, 2, 0, vec![count]),
             ]);
         }
-        self.project(Role::Ffn, x, latent, vec![ff], parts)
+        let role = gated.unwrap_or(Role::Ffn);
+        self.project(role, x, latent, vec![ff], parts)
     }
 
     /// Whole routing and shared gate. The two partial down products add before one sum.
@@ -425,7 +538,7 @@ impl<'d, 'a> Layer<'d, 'a> {
         let shared = rows(key, "shexp")?;
         let gates = ["ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"];
         let h = self.rows(&[x], &gates, width, Role::Ffn)?;
-        let a = self.routed(h, width, routed, experts, true)?;
+        let a = self.routed(h, width, routed, experts, Some(Role::Ffn))?;
         let b = self.glu_rows(h, width, shared, "_shexp", key)?;
         let out = self.add(a, b)?;
         self.d.graph.nodes.last_mut().unwrap().ports.linear = Linear::Joint;

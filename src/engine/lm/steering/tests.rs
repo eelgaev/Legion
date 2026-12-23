@@ -236,30 +236,38 @@ async fn planned_mixed_factors_and_prefixes() {
     cfg.max_seqs = 4;
     let p = "The quick brown fox jumps over the lazy dog, again. ".repeat(6);
     let mixed = async |e: LmEngine| {
-        let (a, b, c) = tokio::join!(
-            ask(&e, &p, json!(false)),
-            ask(&e, &p, json!(true)),
-            ask(&e, &p, json!(0.7)),
-        );
-        assert_ne!(a.0, b.0);
-        assert_ne!(b.0, c.0);
-        for (factor, text) in [
-            (json!(false), &a.0),
-            (json!(true), &b.0),
-            (json!(0.7), &c.0),
-        ] {
+        let texts = engine::mixed(&e, &p).await;
+        for (factor, text) in [json!(false), json!(true), json!(0.7)]
+            .into_iter()
+            .zip(&texts)
+        {
             let (again, cached) = ask(&e, &p, factor).await;
             assert!(cached > 0);
             assert_eq!(&again, text);
         }
         assert_eq!(ask(&e, &p, json!(0.5)).await.1, 0);
-        [a.0, b.0, c.0]
+        texts
     };
     let hand = mixed(LmEngine::load(cfg.clone()).unwrap()).await;
     cfg.tp_plan = Some(crate::tp::Mode::Run);
     assert_eq!(hand, mixed(LmEngine::load(cfg).unwrap()).await);
 
-    use crate::model::qwen4;
+    use crate::model::{gemma4, qwen4};
+    let vector = dir.path().join("gemma-vector.gguf");
+    write_vector(&vector, gemma4::tiny::PATTERN.len());
+    gemma4::tiny::write_dense(&model, 11).unwrap();
+    let mut cfg = config(&model, Some(vector));
+    cfg.threads = 1;
+    cfg.max_seqs = 4;
+    cfg.tp = 2;
+    cfg.tp_per_gpu = true;
+    cfg.prefill_chunk = 16;
+    cfg.ring_step = Some(16);
+    let hand = mixed(LmEngine::load(cfg.clone()).unwrap()).await;
+    cfg.tp_per_gpu = false;
+    cfg.tp_plan = Some(crate::tp::Mode::Run);
+    assert_eq!(hand, mixed(LmEngine::load(cfg).unwrap()).await);
+
     let vector = dir.path().join("q4-vector.gguf");
     write_vector(&vector, qwen4::tiny::N_LAYER);
     qwen4::tiny::write_tp(&model, None, 11).unwrap();

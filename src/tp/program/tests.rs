@@ -48,14 +48,14 @@ fn opaque() {
     // An architecture that does not describe itself.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("g.gguf");
-    crate::model::gemma4::tiny::write_dense(&path, 1).unwrap();
+    crate::model::glm5next::tiny::write(&path, 1).unwrap();
     let g = GgufFile::open(&path).unwrap();
     let hp = Hparams::from_gguf(&g).unwrap();
     let e = hp
         .arch
         .describe(&hp, &mut Describe::new(&g, 0))
         .unwrap_err();
-    assert!(e.contains("gemma4"), "{e}");
+    assert!(e.contains("glm5-next"), "{e}");
 
     let node = |op, inputs: &[Id], outputs: &[Id]| Node {
         site: site(3, op),

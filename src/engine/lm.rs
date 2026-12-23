@@ -5679,7 +5679,7 @@ impl LmEngine {
                 "--tp-plan check only prints the plan".into(),
             ));
         }
-        if cfg.tp_plan.is_some() && cfg.tp > 2 && cfg.tp_pair.is_none() {
+        if cfg.tp_plan.is_some() && cfg.tp >= 2 && cfg.tp_pair.is_none() {
             cfg.tp_per_gpu = true;
         }
         if cfg.tp_plan.is_some() && !cfg.tp_per_gpu && cfg.tp_pair.is_none() {
@@ -5703,7 +5703,7 @@ impl LmEngine {
             && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.tp_net.is_some() || cfg.node.is_some())
         {
             return Err(LoadError::Device(
-                "--control-vector with --tp needs local ranks of dense Qwen3.5, Muse Glimmer, NemoChonk or qwen4exp. \
+                "--control-vector with --tp needs local ranks of dense Qwen3.5, Muse Glimmer, NemoChonk, Gemma 4 or qwen4exp. \
                  Models split over machines are unsupported"
                     .into(),
             ));
@@ -5773,10 +5773,13 @@ impl LmEngine {
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
         if cfg.tp_pair.is_some()
             && cfg.control_vector.is_some()
-            && !gguf.architecture().as_deref().is_some_and(tp_pair::by_rank)
+            && !gguf
+                .architecture()
+                .as_deref()
+                .is_some_and(|a| tp_pair::by_rank(a) || a == "gemma4")
         {
             return Err(LoadError::Device(
-                "--control-vector with --tp needs dense Qwen3.5, Muse Glimmer, NemoChonk or qwen4exp".into(),
+                "--control-vector with --tp needs dense Qwen3.5, Muse Glimmer, NemoChonk, Gemma 4 or qwen4exp".into(),
             ));
         }
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.

@@ -1994,11 +1994,16 @@ impl Model {
     /// loaded from rank `rank`'s share of it ([`crate::tp::view`]).
     pub fn set_tp_plan(&mut self, plan: &crate::tp::Plan, rank: usize) {
         self.tp_guard = None;
-        let find = |name: &str| {
-            let read = [self.w(name).ok(), self.weights.get(name)];
+        let find = |file, name: &str| {
+            // A separate assistant can reuse the target's layer names.
+            let read = if file == 0 {
+                [self.w(name).ok(), self.weights.get(name)]
+            } else {
+                [self.mtp_weights().and_then(|w| w.get(name)), None]
+            };
             read.into_iter().flatten().map(|t| t.raw()).collect()
         };
-        self.tp_guard = Some(crate::tp::Guard::new(plan, rank, find));
+        self.tp_guard = Some(crate::tp::Guard::for_files(plan, rank, find));
     }
 
     pub(crate) fn note_weight_copy(&self, ctx: &Context, name: &str, w: Tensor<'_>) {

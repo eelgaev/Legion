@@ -603,10 +603,10 @@ pub(super) struct ModelArgs {
     /// is split over the two GPUs too. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
-    /// Check prints cuts, memory and sums. Run serves dense Qwen3.5 and Muse Glimmer
-    /// with --tp 2 through 8 local ranks, NemoChonk with --tp 2. Ranks can share KV heads
-    /// by copying their weights and cache. Above two ranks only Qwen3.5 MTP can
-    /// draft. Different cuts can change output.
+    /// Check prints cuts, memory and sums. Run uses local ranks for dense Qwen3.5,
+    /// Muse Glimmer and Gemma 4 GGUF (--tp 2 through 8 where heads fit), NemoChonk
+    /// and qwen4exp (--tp 2). Ranks can copy KV heads. Above two ranks only MTP
+    /// can draft. Different cuts can change output.
     #[arg(long, value_name = "MODE", value_enum)]
     pub tp_plan: Option<legion::tp::Mode>,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its

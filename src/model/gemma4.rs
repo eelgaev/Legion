@@ -27,6 +27,7 @@
 mod assistant;
 pub mod meta_ops;
 mod parts;
+mod plan;
 pub mod tiny;
 
 pub use assistant::AssistantParams;
@@ -195,7 +196,9 @@ pub(super) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     let n_head_kv = per_layer("attention.head_count_kv")?;
     let n_ff = per_layer("feed_forward_length")?;
     let shared = g.get_u64(&key("attention.shared_kv_layers")).unwrap_or(0) as usize;
-    let n_layer_kv = n_layer - shared;
+    let n_layer_kv = n_layer
+        .checked_sub(shared)
+        .ok_or_else(|| ModelError::Metadata(key("attention.shared_kv_layers")))?;
     if shared > 0 {
         // The last two cached layers must be one sliding-window and one global layer.
         let ok = n_layer_kv >= 2 && swa[n_layer_kv - 2] && !swa[n_layer_kv - 1];
@@ -212,7 +215,7 @@ pub(super) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     }
     let n_vocab = g
         .tensor("token_embd.weight")
-        .map(|t| t.shape[1] as i64)
+        .and_then(|t| t.shape.get(1).map(|&n| n as i64))
         .ok_or_else(|| ModelError::Tensor("token_embd.weight".into()))?;
     let moe = g.get_u64(&key("expert_count")).unwrap_or(0) > 0;
     let rope_base = f("rope.freq_base").unwrap_or(10_000.0);
@@ -326,6 +329,28 @@ fn pick<'a>(
 }
 
 impl Arch for Gemma4Params {
+    fn describe(&self, hp: &Hparams, d: &mut crate::tp::Describe<'_>) -> crate::tp::Check<()> {
+        self.stack(hp, d, None)
+    }
+
+    fn check_plan(&self, plan: &crate::tp::Plan) -> crate::tp::Check<()> {
+        plan::check(plan)
+    }
+
+    fn describe_mtp(
+        &self,
+        hp: &Hparams,
+        d: &mut crate::tp::Describe<'_>,
+        _: u32,
+    ) -> crate::tp::Check<()> {
+        let a = assistant::parse(d.file, hp, self).map_err(|e| e.to_string())?;
+        self.stack(hp, d, Some(&a))
+    }
+
+    fn control_vectors(&self, _: &Hparams) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "gemma4"
     }
@@ -661,7 +686,7 @@ impl Model {
                         then: Then<'a>|
          -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
             let w = self.lw(il, name)?;
-            if tap.on || !meta_ops::takes_norm_add(t, w, res) {
+            if tap.on || pass.needs_write() || !meta_ops::takes_norm_add(t, w, res) {
                 return Ok(None);
             }
             Ok(Some(match then {
@@ -703,7 +728,7 @@ impl Model {
                     None => {
                         let o = norm(o, il, "post_attention_norm.weight")?;
                         tap.tap("attn_post_norm", il, o);
-                        (ctx.add(o, x), None)
+                        (pass.add_write(self, il, "attn", o, x), None)
                     }
                 };
             tap.tap("attn_out", il, attn_out);
@@ -751,7 +776,7 @@ impl Model {
                 None => {
                     let ffn = norm(ffn, il, "post_ffw_norm.weight")?;
                     tap.tap("ffn_post_norm", il, ffn);
-                    ctx.add(ffn, attn_out)
+                    pass.add_write(self, il, "ffn", ffn, attn_out)
                 }
             };
 
@@ -766,7 +791,7 @@ impl Model {
                 let t = self.lmm(ctx, il, "proj.weight", t)?;
                 let t = norm(t, il, "post_norm.weight")?;
                 tap.tap("per_layer_embd_out", il, t);
-                cur = ctx.add(pe_in, t);
+                cur = pass.add_write(self, il, "ple", t, pe_in);
             }
             if let Some(s) = scale.filter(|_| !scaled) {
                 cur = ctx.mul(cur, s);
@@ -1374,6 +1399,7 @@ impl Model {
         if used == 1 {
             out = ctx.cont(out);
         }
+        let out = self.tp_sum_for(ctx, il, crate::tp::Role::Experts, out);
         tap.tap("ffn_moe_out", il, out);
         Ok(out)
     }

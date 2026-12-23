@@ -617,3 +617,73 @@ fn a_panicking_follower_wakes_peers() {
     assert!(thread.join().is_err());
     assert!(sum.failed());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gemma_wraps_and_resumes_with_a_split_assistant() {
+    use crate::model::gemma4::tiny;
+    use crate::spec::{SpecConfig, SpecKind};
+    use crate::tp::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, head) = (dir.path().join("m.gguf"), dir.path().join("assistant.gguf"));
+    tiny::write_dense(&path, 11).unwrap();
+    tiny::write_assistant(&head, 5).unwrap();
+    let mut cfg = LmConfig {
+        model_name: Some("tiny".into()),
+        ctx_size: 512,
+        threads: 1,
+        max_seqs: 2,
+        max_batch_tokens: 40,
+        prefill_chunk: 16,
+        ring_step: Some(16),
+        use_ref: true,
+        ..LmConfig::new(&path, DeviceChoice::Cpu)
+    };
+    let run = async |c| generate(LmEngine::load(c).unwrap(), Round::Resume, false).await;
+    let one = run(cfg.clone()).await;
+    assert_eq!(one.0[0], one.0[1]);
+    cfg.tp = 2;
+    assert!(implied(&cfg).is_none());
+    for mtp in [false, true] {
+        if mtp {
+            cfg.spec = SpecConfig {
+                kind: SpecKind::Mtp,
+                draft: Some(head.clone()),
+                k: 3,
+                fixed: true,
+                ..Default::default()
+            };
+        }
+        let hand = run(LmConfig {
+            tp_per_gpu: true,
+            ..cfg.clone()
+        })
+        .await;
+        assert_eq!(hand.0, one.0);
+        assert_eq!(hand.1 > 0, mtp);
+        let mut planned = LmConfig {
+            tp_plan: Some(Mode::Check),
+            ..cfg.clone()
+        };
+        let report = LmEngine::tp_plan_report(&planned).unwrap();
+        assert!(report.contains("sums: 14 a step"));
+        planned.tp_plan = Some(Mode::Run);
+        assert_eq!(hand, run(planned.clone()).await);
+        if mtp {
+            planned.tp = 3;
+            let three = run(planned).await;
+            assert!(three.1 > 0);
+            assert_eq!(three.0[0], three.0[1]);
+        }
+    }
+    tiny::write_without_ple(&path, 3).unwrap();
+    cfg.tp_plan = Some(Mode::Check);
+    assert!(
+        LmEngine::tp_plan_report(&cfg)
+            .unwrap()
+            .contains("sums: 16 a step")
+    );
+    cfg.tp_plan = Some(Mode::Run);
+    let moe = run(cfg).await;
+    assert!(moe.1 > 0);
+    assert_eq!(moe.0[0], moe.0[1]);
+}

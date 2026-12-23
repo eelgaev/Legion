@@ -100,6 +100,11 @@ pub trait Arch: Debug + Send + Sync + Any {
         Err(format!("{} does not describe its layers", self.name()))
     }
 
+    /// Checks the chosen cuts against the graph builder's requirements.
+    fn check_plan(&self, _plan: &crate::tp::Plan) -> crate::tp::Check<()> {
+        Ok(())
+    }
+
     /// Describes the MTP head in `d`'s current file, which is file `file` of the model.
     fn describe_mtp(
         &self,
