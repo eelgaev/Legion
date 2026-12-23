@@ -132,7 +132,7 @@ fn planned_flash_target_and_head() {
     // ranks' sums tip it over, one of these nudges of a single rank does the same, and the
     // recurrent states hand the difference (0.7%) to every later token.
     let mut floor = [1e-3f64; 2];
-    for by in [1e-6f32, -1e-6, 4e-6, -4e-6, 2e-5, -2e-5] {
+    for by in [1e-6f32, -1e-6, 4e-6, -4e-6] {
         let near: Vec<f32> = whole[2].iter().map(|x| x * (1. + by)).collect();
         let noise = run(&g, &h, None, by, Some(&near));
         for i in 0..2 {
