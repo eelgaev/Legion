@@ -33,7 +33,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ggml::types;
-use crate::model::core::head_split::{range, vocab_fits};
+use crate::model::core::head_split::{ALIGN, range, vocab_fits};
 
 use super::fused::{topk_fits, topk_key};
 
@@ -50,10 +50,14 @@ pub(crate) struct Split {
 }
 
 impl Split {
-    /// The split of a head of `n_vocab` rows with `k` candidates a row, if its shares are
-    /// whole tiles of rows ([`vocab_fits`]).
-    pub fn new(k: usize, n_vocab: usize) -> Option<Self> {
-        (k > 0 && vocab_fits(n_vocab)).then_some(Self { k, n_vocab })
+    /// The split of a head of `n_vocab` rows with `k` candidates a row, if it is big enough and
+    /// its shares are whole tiles of rows ([`vocab_fits`]); on the GPUs of one process (`local`,
+    /// #1437) rank 1's share may end in part of a tile (Muse Glimmer's 202,048 rows), whose
+    /// logits can then differ in their last bits from the whole head's.
+    pub fn new(k: usize, n_vocab: usize, local: bool) -> Option<Self> {
+        let fits =
+            vocab_fits(n_vocab) || (local && n_vocab.is_multiple_of(4) && n_vocab >= 4 * ALIGN);
+        (k > 0 && fits).then_some(Self { k, n_vocab })
     }
 
     /// Rank `rank`'s (0 or 1) share of the head's rows: the first and how many.
