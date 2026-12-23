@@ -302,9 +302,11 @@ fn every_template_gives_at_most_one_bos() {
             eos,
         )
         .unwrap();
-        let user: crate::engine::Message =
-            serde_json::from_value(serde_json::json!({"role": "user", "content": "Hello there!"}))
-                .unwrap();
+        let user = crate::engine::Message {
+            role: Some(crate::engine::Role::User),
+            content: "Hello there!".into(),
+            ..Default::default()
+        };
         for system in [None, Some("Be brief.")] {
             let text = tpl
                 .render(
