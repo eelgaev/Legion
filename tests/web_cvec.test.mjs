@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 const elements = {};
-for (const id of ["toggle", "strength", "slider", "reset", "value"]) elements[`#vector-${id}`] = null;
+for (const id of ["toggle", "strength", "minus", "plus", "spin", "value"]) elements[`#vector-${id}`] = null;
 elements["#vector"] = null;
 for (const id of Object.keys(elements)) elements[id] = Object.assign(new EventTarget(), { hidden: true, dataset: {} });
 globalThis.document = { querySelector: (id) => elements[id] };
@@ -15,7 +15,7 @@ const { emit } = await import("../web/js/bus.js");
 const { state } = await import("../web/js/state.js");
 const { DEFAULTS } = await import("../web/js/settings.js");
 const { requestBody } = await import("../web/js/request.js");
-const { fieldValue, initControlVector, pickSetting, strengthOf, useControlVector, vectorCapability } = await import(
+const { fieldValue, initControlVector, pickSetting, strengthOf, toStep, useControlVector, vectorCapability } = await import(
   "../web/js/cvec.js"
 );
 
@@ -30,7 +30,9 @@ const chats = new Map(); // conversation id -> its stored changes
 initControlVector({ save: (id, changes) => chats.set(id, structuredClone(changes)) });
 
 const checkbox = elements["#vector"];
-const slider = elements["#vector-slider"];
+const minus = elements["#vector-minus"];
+const plus = elements["#vector-plus"];
+const spin = elements["#vector-spin"];
 const pick = (id) => {
   state.model = id;
   emit("model", { model: id });
@@ -51,14 +53,20 @@ const flip = (on) => {
   checkbox.checked = on;
   checkbox.dispatchEvent(new Event("change"));
 };
-const slide = (value) => {
-  slider.value = String(value);
-  slider.dispatchEvent(new Event("input"));
-  slider.dispatchEvent(new Event("change"));
+const fire = (el, type, props = {}) =>
+  el.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { button: 0, detail: 1, ...props }));
+const tap = (button) => {
+  for (const type of ["pointerdown", "pointerup", "click"]) fire(button, type);
+};
+const key = (name) => fire(spin, "keydown", { key: name });
+// Steps from 1 to `value` with the buttons.
+const step = (value) => {
+  fire(spin, "click");
+  for (let n = Math.round((value - 1) * 10); n !== 0; n -= Math.sign(n)) tap(n > 0 ? plus : minus);
 };
 const shown = () => ({
   toggle: !elements["#vector-toggle"].hidden,
-  slider: !elements["#vector-strength"].hidden,
+  stepper: !elements["#vector-strength"].hidden,
   on: checkbox.checked,
   value: elements["#vector-value"].textContent,
 });
@@ -72,7 +80,7 @@ test("hidden, and the field never sent, without the capability", () => {
     assert.equal(shown().toggle, true);
     pick(id); // also when the model changes
     assert.equal(shown().toggle, false);
-    assert.equal(shown().slider, false);
+    assert.equal(shown().stepper, false);
     assert.ok(!("control_vector" in body()));
   }
   assert.equal(vectorCapability(undefined), null);
@@ -80,10 +88,10 @@ test("hidden, and the field never sent, without the capability", () => {
 
 test("starts at the server's default", () => {
   start();
-  assert.deepEqual(shown(), { toggle: true, slider: false, on: false, value: "1.0" });
+  assert.deepEqual(shown(), { toggle: true, stepper: false, on: false, value: "1.0" });
   assert.equal(body().control_vector, false);
   pick("on");
-  assert.deepEqual(shown(), { toggle: true, slider: true, on: true, value: "1.0" });
+  assert.deepEqual(shown(), { toggle: true, stepper: true, on: true, value: "1.0" });
   assert.equal(body().control_vector, true);
 });
 
@@ -92,31 +100,91 @@ test("sends false, true at exactly 1, else the number", () => {
   assert.equal(body().control_vector, false);
   flip(true);
   assert.equal(body().control_vector, true);
-  slide(0.65);
-  assert.equal(shown().value, "0.65");
-  assert.equal(body().control_vector, 0.65);
-  slide(1);
+  step(0.7);
+  assert.equal(shown().value, "0.7");
+  assert.equal(body().control_vector, 0.7);
+  step(1);
   assert.equal(body().control_vector, true);
-  slide(0);
-  assert.equal(body().control_vector, 0);
   assert.equal(fieldValue({ on: false, strength: 1.5 }), false);
 });
 
-test("double-click and the value button go back to 1", () => {
+test("steps of 0.1 from 0.1 to 2 give clean numbers, and the ends disable a button", () => {
   start();
   flip(true);
-  for (const [id, type] of [["#vector-slider", "dblclick"], ["#vector-reset", "click"]]) {
-    slide(1.4);
-    elements[id].dispatchEvent(new Event(type));
-    assert.equal(shown().value, "1.0");
-    assert.equal(body().control_vector, true);
+  const seen = [];
+  key("Home");
+  assert.equal(minus.disabled, true);
+  for (let i = 0; i < 25; i++) {
+    seen.push(body().control_vector);
+    tap(plus);
   }
+  const steps = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, true, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2];
+  assert.deepEqual(seen, [...steps, 2, 2, 2, 2, 2]);
+  assert.equal(plus.disabled, true);
+  assert.equal(minus.disabled, false);
+});
+
+test("holding a button repeats until it is let go or the range ends", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  start();
+  flip(true);
+  fire(plus, "pointerdown");
+  assert.equal(shown().value, "1.1"); // at once
+  t.mock.timers.tick(399);
+  assert.equal(shown().value, "1.1");
+  t.mock.timers.tick(1);
+  t.mock.timers.tick(100);
+  assert.equal(shown().value, "1.3");
+  fire(plus, "pointerup");
+  fire(plus, "click");
+  t.mock.timers.tick(5000);
+  assert.equal(shown().value, "1.3");
+  fire(minus, "pointerdown");
+  for (let i = 0; i < 60; i++) t.mock.timers.tick(100);
+  assert.equal(shown().value, "0.1");
+  fire(plus, "pointerdown", { button: 2 }); // not the right button
+  assert.equal(shown().value, "0.1");
+  fire(plus, "click", { detail: 0 }); // keyboard or assistive technology
+  assert.equal(shown().value, "0.2");
+});
+
+test("arrow keys, Home and End work on the number, a tap on it goes back to 1", () => {
+  start();
+  flip(true);
+  for (const [name, value] of [["ArrowUp", "1.1"], ["ArrowRight", "1.2"], ["ArrowDown", "1.1"], ["ArrowLeft", "1.0"], ["End", "2.0"], ["Home", "0.1"], ["a", "0.1"]]) {
+    key(name);
+    assert.equal(shown().value, value, name);
+  }
+  assert.equal(spin.dataset.changed, true);
+  fire(spin, "click");
+  assert.equal(body().control_vector, true);
+  assert.equal(spin.dataset.changed, false);
+});
+
+test("above 1 it says so, to the eye and to a screen reader", () => {
+  start();
+  flip(true);
+  assert.equal(spin.dataset.above, false);
+  assert.equal(spin.ariaValueText, "1.0");
+  step(1.5);
+  assert.equal(spin.dataset.above, true);
+  assert.equal(spin.ariaValueNow, "1.5");
+  assert.equal(spin.ariaValueText, "1.5, above the tested strength");
+  assert.match(spin.title, /above the tested strength/i);
+});
+
+test("a remembered value between steps moves to the nearest one", () => {
+  start();
+  storage.set("legion.controlVector", JSON.stringify({ off: { on: true, strength: 0.65 } }));
+  open(null);
+  assert.equal(body().control_vector, 0.7);
+  assert.deepEqual([0, 0.04, 0.33, 0.95, 1.05, 1.96].map(toStep), [0.1, 0.1, 0.3, 1, 1.1, 2]);
 });
 
 test("each chat keeps its setting; a new chat takes the model's last used one", () => {
   start();
   flip(true);
-  slide(0.5);
+  step(0.5);
   state.convId = "a"; // the first message creates the conversation, then the request is built
   assert.equal(body().control_vector, 0.5);
   open(null);
@@ -125,8 +193,8 @@ test("each chat keeps its setting; a new chat takes the model's last used one", 
   state.convId = "b";
   assert.equal(body().control_vector, false);
   open("a");
-  assert.deepEqual(shown(), { toggle: true, slider: true, on: true, value: "0.5" });
-  slide(1.2); // saved without sending
+  assert.deepEqual(shown(), { toggle: true, stepper: true, on: true, value: "0.5" });
+  step(1.2); // saved without sending
   open("b");
   assert.equal(shown().on, false);
   open("a");

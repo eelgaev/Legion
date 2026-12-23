@@ -884,53 +884,52 @@
       }
     }
 
-    /* Control vector strength (cvec.js): a slider with a tick at 1, its middle, and the value,
-       which is also the button back to 1. */
+    /* Control vector strength (cvec.js): - value +. The value is also the way back to 1; above 1
+       it turns amber, with a small line under it that takes no room of its own. */
     & #vector-strength {
       display: flex;
       align-items: center;
-      gap: 6px;
-      padding-left: 4px;
       font: 0.8rem var(--mono);
-
-      & input {
-        appearance: none;
-        flex: 1 1 auto;
-        width: 140px;
-        min-width: 0;
-        height: 34px;
-        margin: 0;
-        border-radius: 8px;
-        cursor: pointer;
-        touch-action: pan-y; /* no double-tap zoom while adjusting */
-        background:
-          linear-gradient(var(--muted), var(--muted)) center / 2px 22px no-repeat,
-          linear-gradient(var(--border-strong), var(--border-strong)) center / 100% 4px no-repeat;
-        &::-webkit-slider-runnable-track { background: none; }
-        &::-moz-range-track { background: none; }
-        &::-webkit-slider-thumb {
-          appearance: none;
-          width: 16px;
-          height: 16px;
-          background: var(--amber);
-          border: 0;
-          border-radius: 50%;
-        }
-        &::-moz-range-thumb { width: 16px; height: 16px; background: var(--amber); border: 0; border-radius: 50%; }
-      }
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: manipulation; /* no double-tap zoom */
 
       & button {
+        width: 34px;
+        height: 34px;
+        padding: 0;
+        font-size: 1.1rem;
+        line-height: 1;
+        background: none;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        &:hover:not(:disabled) { border-color: var(--border-strong); }
+      }
+
+      & #vector-spin {
+        position: relative;
         display: flex;
         align-items: center;
+        justify-content: center;
         gap: 4px;
+        width: 82px;
         height: 34px;
-        padding: 0 6px;
-        background: none;
-        border: 0;
         border-radius: 8px;
-        & span { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+        cursor: pointer;
+        & span { margin-left: 17px; } /* the arrow's room, so the number stays in the middle */
         & svg { width: 13px; height: 13px; color: var(--muted); visibility: hidden; }
+        & small {
+          position: absolute;
+          inset: auto 0 -1px;
+          font-size: 0.62rem;
+          line-height: 1;
+          text-align: center;
+          white-space: nowrap;
+          visibility: hidden;
+        }
         &[data-changed="true"] svg { visibility: visible; }
+        &[data-above="true"] { color: var(--amber); & small { visibility: visible; } }
         &:hover svg { color: var(--text); }
       }
     }
@@ -1860,21 +1859,14 @@
     .message.user { max-width: 90%; }
     #composer { width: calc(100% - 20px); margin-bottom: 10px; }
     #composer-hint { display: none; }
-
-    /* The strength wraps to the row under the toggles and shares it with Send. */
-    #composer #vector-strength { flex: 1 1 180px; }
   }
 
   /* Touch screens: 44px targets for the toggles and the strength. */
   @media (pointer: coarse) {
     #composer {
       & :is(#thinking-toggle, #vector-toggle) input { inset: -10px 0 -7px; }
-      & #vector-strength {
-        & input { height: 44px; background-size: 2px 32px, 100% 4px; }
-        & input::-webkit-slider-thumb { width: 26px; height: 26px; }
-        & input::-moz-range-thumb { width: 26px; height: 26px; }
-        & button { height: 44px; }
-      }
+      & #vector-strength button { width: 44px; height: 44px; }
+      & #vector-strength #vector-spin { height: 44px; & small { bottom: 3px; } }
     }
   }
 
