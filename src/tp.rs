@@ -12,6 +12,7 @@
 
 pub(crate) mod program;
 pub(crate) mod proof;
+pub(crate) mod ranges;
 pub(crate) mod search;
 
 pub use program::{
@@ -19,4 +20,5 @@ pub use program::{
     Site, Variant,
 };
 pub use proof::{Dims, Join, Linear, Maps, Place, Ports, Run, Use, cover, derive};
+pub use ranges::{Bytes, Cut, materialize, slices};
 pub use search::{Candidate, Cost, Limit, candidates, choose, partitions};

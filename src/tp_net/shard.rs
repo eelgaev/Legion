@@ -410,7 +410,7 @@ fn share(
 
 /// All of `t`'s bytes in `gguf` (backed by `paths`), as the loader would make them: its recipe
 /// (a safetensors checkpoint's), else its byte range. Checked against its size.
-fn whole_bytes(gguf: &GgufFile, paths: &[PathBuf], t: &TensorInfo) -> Compute {
+pub(crate) fn whole_bytes(gguf: &GgufFile, paths: &[PathBuf], t: &TensorInfo) -> Compute {
     use std::os::unix::fs::FileExt;
     let read = |path: &PathBuf, offset: u64, len: u64| -> Result<Vec<u8>, String> {
         let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;

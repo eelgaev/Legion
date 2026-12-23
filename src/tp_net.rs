@@ -24,7 +24,7 @@
 //! memory op) for the readers' flags and adds the partials in a kernel.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod comm;
 pub mod ep_place;

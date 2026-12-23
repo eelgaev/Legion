@@ -547,21 +547,24 @@ fn handles_unregister() {
 }
 
 /// Every byte of `t` as the loader reads it from `g` (its recipe, or its file range).
-fn tensor_bytes(g: &GgufFile, name: &str) -> Vec<u8> {
+pub(crate) fn tensor_bytes(g: &GgufFile, name: &str) -> Vec<u8> {
     let t = g.tensor(name).unwrap();
+    let read = |file: usize, offset: u64, len: u64| {
+        use std::os::unix::fs::FileExt;
+        let path = g.shard_paths().nth(file).unwrap().to_path_buf();
+        let mut b = vec![0u8; len as usize];
+        std::fs::File::open(path)
+            .unwrap()
+            .read_exact_at(&mut b, offset)
+            .unwrap();
+        b
+    };
     match g.recipe(name) {
         Some(Recipe::Computed(f)) => f().unwrap(),
-        Some(Recipe::Gather(_)) => panic!("{name}: a gather"),
-        None => {
-            use std::os::unix::fs::FileExt;
-            let path = g.shard_paths().nth(t.file_index).unwrap().to_path_buf();
-            let mut b = vec![0u8; t.size as usize];
-            std::fs::File::open(path)
-                .unwrap()
-                .read_exact_at(&mut b, t.offset)
-                .unwrap();
-            b
-        }
+        Some(Recipe::Gather(parts)) => (parts.iter())
+            .flat_map(|p| read(p.file, p.offset, p.len))
+            .collect(),
+        None => read(t.file_index, t.offset, t.size),
     }
 }
 
