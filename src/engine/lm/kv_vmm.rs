@@ -104,6 +104,9 @@ pub(super) struct KvLend {
     /// Per stage: `--keep-vram-free` on its GPU (discrete GPUs only, else 0; #1399), which a
     /// grow never maps the tail into ([`grow_bounds`]).
     vram_reserve: Vec<usize>,
+    /// [`Self::dry`]: the pools keep all their memory; a shrink overwrites what it would have
+    /// unmapped, the blocks listed here, and a grow zeroes them as new memory is.
+    dry: Option<Vec<usize>>,
 }
 
 /// The first device of `need` (`(CUDA index, bytes to map, --keep-vram-free)`) whose free VRAM
@@ -380,6 +383,16 @@ pub(super) fn fit_host<S>(
     }
 }
 
+/// How many of `n` blocks to move to the tail before a shrink (#1451): all of them when their
+/// host copy (`bytes` of the first so many, with what is there already) fits `budget`, else
+/// half as many until it does.
+pub(super) fn movable(mut n: usize, budget: usize, bytes: impl Fn(usize) -> usize) -> usize {
+    while n > 0 && bytes(n) > budget {
+        n /= 2;
+    }
+    n
+}
+
 /// One eviction for [`fit_host`]: drops a holder of a block from `first` on. The least
 /// recently used radix entry holding one (or under one); else every saved state whose tail
 /// block is one (a chat resumes from it only with its full blocks, which go first); else a
@@ -402,7 +415,60 @@ pub(super) fn evict_tail_holder(
     !tails.is_empty() || warm(pool)
 }
 
+/// Sets every byte of `blocks` in the stages' pools to `value`.
+fn dry_fill(exec: &Executor, blocks: &[usize], value: u8) {
+    for t in exec.kv_block_tensors().into_iter().flatten() {
+        let bytes = KV_BLOCK * t.nb()[1];
+        for b in blocks {
+            t.memset(b * bytes, bytes, value);
+        }
+    }
+}
+
 impl KvLend {
+    /// The lend's bookkeeping alone, for tests without a GPU ([`super::LmConfig::kv_lend_dry`]):
+    /// blocks `keep..n_blocks` stay in the pools' memory, but the block pool hands them out as
+    /// under a real lend, and a shrink fills those no host piece keeps with NaNs, so a read of
+    /// one shows. A piece is one block; every held block fits the host budget. `None` when
+    /// `keep` covers the pool.
+    pub(super) fn dry(exec: &Executor, keep: usize, n_blocks: usize) -> Option<Self> {
+        if keep >= n_blocks {
+            return None;
+        }
+        let mut lend = Self {
+            keep,
+            n_blocks,
+            grown: true,
+            leave: Vec::new(),
+            tails: vec![Tail {
+                row: 1,
+                pieces: (keep..n_blocks).map(|b| (b * KV_BLOCK, KV_BLOCK)).collect(),
+            }],
+            host_budget: usize::MAX,
+            host_held: 0,
+            host_ok: true,
+            partial: false,
+            mapped: n_blocks,
+            stages: Vec::new(),
+            vram_reserve: Vec::new(),
+            dry: Some(Vec::new()),
+        };
+        lend.dry_unmap(exec, None);
+        Some(lend)
+    }
+
+    /// [`Self::unmap`] of a [`Self::dry`] lend.
+    fn dry_unmap(&mut self, exec: &Executor, host: Option<&HostPlan>) {
+        self.grown = false;
+        self.mapped = self.keep;
+        let kept = host.and_then(|h| h.offsets.first()).map_or(&[][..], |o| o);
+        let gone: Vec<usize> = (self.keep..self.n_blocks)
+            .filter(|b| !kept.contains(&(b * KV_BLOCK)))
+            .collect();
+        dry_fill(exec, &gone, 0xff);
+        self.dry = Some(gone);
+    }
+
     /// Gives back the memory of every stage's blocks past `keep` (of `n_blocks`) at load,
     /// before the expert cache is sized. Per stage: the bytes given back. `None` when nothing
     /// would be (`keep` covers the pool, or the pools are not `--kv-vmm` ones).
@@ -440,6 +506,7 @@ impl KvLend {
             vram_reserve: (layout.stages.iter())
                 .map(|(d, _)| d.map_or(0, |d| super::reserve_on(d.kind(), keep_vram_free)))
                 .collect(),
+            dry: None,
         };
         let (bytes, tails) = lend
             .unmap(exec, None)
@@ -529,6 +596,10 @@ impl KvLend {
         exec: &Executor,
         host: Option<&HostPlan>,
     ) -> Result<(Vec<usize>, Vec<Tail>), String> {
+        if self.dry.is_some() {
+            self.dry_unmap(exec, host);
+            return Ok((Vec::new(), Vec::new()));
+        }
         // Even if a piece fails: the next grow maps whatever is unmapped, and the block pool
         // hands out nothing past `keep` until then.
         self.grown = false;
@@ -579,6 +650,11 @@ impl KvLend {
         reserve: usize,
         blocks: usize,
     ) -> Result<(usize, usize, usize), String> {
+        if let Some(gone) = &mut self.dry {
+            dry_fill(exec, &std::mem::take(gone), 0);
+            (self.grown, self.mapped, self.host_held) = (true, self.n_blocks, 0);
+            return Ok((0, 0, 0));
+        }
         let blocks = if self.partial {
             blocks.clamp(self.keep, self.n_blocks)
         } else {

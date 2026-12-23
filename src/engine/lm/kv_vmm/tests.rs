@@ -1,3 +1,5 @@
+mod engine;
+
 use super::*;
 use crate::engine::saved_states::Kind;
 use crate::kv::BlockTable;
@@ -491,4 +493,13 @@ fn remap_all_undoes_a_failed_grow() {
     undone.borrow_mut().clear();
     assert_eq!(remap_all(&[0, 1, 2], map(9), undo), Ok(vec![0, 10, 20]));
     assert!(undone.borrow().is_empty());
+}
+
+#[test]
+fn blocks_move_to_the_tail_as_far_as_the_host_budget_goes() {
+    let bytes = |n: usize| 100 + 10 * n;
+    assert_eq!(movable(8, 180, bytes), 8);
+    assert_eq!(movable(8, 179, bytes), 4);
+    assert_eq!(movable(8, 100, bytes), 0);
+    assert_eq!(movable(0, 0, bytes), 0);
 }
