@@ -8714,7 +8714,9 @@ impl LmEngine {
                 None
             }
             Some(_) if !exec.conv_tiers_addressable() => {
-                tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
+                tracing::warn!(
+                    "conv tier: --conv-disk does not work with tensor parallelism yet: off"
+                );
                 None
             }
             // A rank above 0 keeps its own stage pools on its own machine: the dumps this

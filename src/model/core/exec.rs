@@ -1799,9 +1799,10 @@ impl Executor {
 
     /// Whether the cold tier can address every pool's host tier: a tensor-parallel
     /// tier's host part lives in per-GPU meta slices the dump cannot name, so the
-    /// tier stays off there.
+    /// tier stays off there. So it does with one executor per rank (`--tp-per-gpu`,
+    /// `--tp-rank`): the dumps and a restore cover this rank's blocks and states only.
     pub fn conv_tiers_addressable(&self) -> bool {
-        self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
+        !self.model.tp_active() && self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
     }
 
     /// The CUDA index a stage's blocks live on, for the cold tier's device copies.
