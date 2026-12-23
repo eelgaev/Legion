@@ -146,9 +146,9 @@ impl LeadComm {
 
     /// After a failed step here: the other rank of a pair may still run it, and must not take
     /// this rank's next step for the rest of it ([`PairSum::abort`]).
-    fn abort_pair(&self) {
+    fn abort_pair(&self, e: &ModelError) {
         if let Self::Pair(s) = self {
-            s.abort();
+            s.abort(format!("rank 0: {e}"));
         }
     }
 
@@ -717,8 +717,15 @@ impl Executor {
             let laps = self.step_laps.take();
             lead.profile.record(&comm, t0.elapsed(), send, laps);
         }
-        if out.is_err() {
-            lead.comm.abort_pair();
+        #[cfg(test)]
+        let out = match &lead.comm {
+            LeadComm::Pair(s) if s.fail_step.load(std::sync::atomic::Ordering::Acquire) => {
+                Err(err("a step failed by the test".into()))
+            }
+            _ => out,
+        };
+        if let Err(e) = &out {
+            lead.comm.abort_pair(e);
             return out;
         }
         lead.failed()?;

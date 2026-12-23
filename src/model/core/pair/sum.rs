@@ -35,6 +35,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,11 @@ pub struct PairSum {
     arrived: [AtomicU64; 2],
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     queued: [AtomicU64; 2],
+    /// Why the pair stopped, where a rank said so ([`Self::abort`]).
+    why: OnceLock<String>,
+    /// Rank 0's next step fails (tests).
+    #[cfg(test)]
+    pub(crate) fail_step: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: the contexts are only read after construction (their tensors' addresses); the
@@ -147,6 +153,9 @@ impl PairSum {
             sent: Default::default(),
             arrived: Default::default(),
             queued: Default::default(),
+            why: OnceLock::new(),
+            #[cfg(test)]
+            fail_step: Default::default(),
         })
     }
 
@@ -163,17 +172,21 @@ impl PairSum {
     /// A rank's step failed: the ranks' counts may no longer pair up, so every sum fails from
     /// here on, and whoever waits for that rank (thread or kernel) stops waiting. Without this
     /// the failed rank's next step could meet the other's old one, each adding the other's wrong
-    /// sum with no error.
-    pub fn abort(&self) {
+    /// sum with no error. The server then ends ([`crate::engine::Engine::stopped`]) with the
+    /// first `why`.
+    pub fn abort(&self, why: impl Into<String>) {
+        let _ = self.why.set(why.into());
         self.err_word().store(1, Ordering::Release);
     }
 
     /// The failure, if any, as an error message.
     pub fn error(&self) -> Option<String> {
         self.failed().then(|| {
-            "the GPUs' all-reduce stopped (a rank's step failed, or a GPU stopped sending its \
-             partial sums): restart the server"
-                .into()
+            let why = self
+                .why
+                .get()
+                .map_or("a GPU stopped sending its partial sums", |w| w);
+            format!("the GPUs' all-reduce stopped, the server has to restart: {why}")
         })
     }
 
@@ -217,10 +230,11 @@ impl PairSum {
                 return Err(self.error().unwrap_or_default());
             }
             if t0.elapsed() > HOST_TIMEOUT {
-                self.abort();
-                return Err(format!(
+                let why = format!(
                     "the other GPU's thread did not reach all-reduce {k} in {HOST_TIMEOUT:?}"
-                ));
+                );
+                self.abort(&why[..]);
+                return Err(why);
             }
             spins += 1;
             if spins < 4096 {
@@ -283,7 +297,7 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
             let mut ready = true;
             while s.flag(me, v).load(Ordering::Acquire) != v {
                 if s.failed() || t0.elapsed() > TIMEOUT {
-                    s.abort();
+                    s.abort("a rank stopped sending its partial sums");
                     ready = false;
                     break;
                 }
@@ -455,7 +469,7 @@ unsafe fn after(dst: &ffi::ggml_tensor, sums: u64, launched: bool) -> Result<(),
     // SAFETY: the caller's.
     let (s, me) = unsafe { node_of(dst) };
     if !launched {
-        s.abort();
+        s.abort(format!("a launch failed on rank {me}"));
         return Err("pair_sum: the launch failed".into());
     }
     let k = s.queued[me].load(Ordering::Relaxed) + sums;

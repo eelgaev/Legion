@@ -2752,6 +2752,8 @@ pub struct LmEngine {
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
+    pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
@@ -9112,6 +9114,7 @@ impl LmEngine {
             board,
             submit: Some(submit),
             worker: Some(worker),
+            pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
             control_vector,
@@ -9121,6 +9124,17 @@ impl LmEngine {
             refits_cache,
             refit_go,
         })
+    }
+
+    /// A pair's next step fails on rank 0.
+    #[cfg(test)]
+    pub(crate) fn fail_next_step(&self) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_step.store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -9471,6 +9485,13 @@ impl Engine for LmEngine {
 
     fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
+    }
+
+    fn stopped(&self) -> Option<String> {
+        match self.pair.as_ref()?.upgrade() {
+            Some(sum) => sum.error(),
+            None => Some("rank 0's thread ended".into()),
+        }
     }
 
     fn conv_disk_desc(&self) -> Option<String> {

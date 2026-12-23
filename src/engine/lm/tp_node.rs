@@ -665,7 +665,7 @@ pub(super) fn follow(
                     && !handled
                 {
                     tracing::error!(rank, error = %e, "tensor parallelism: this rank failed");
-                    sum.abort();
+                    sum.abort(format!("rank {rank}: {e}"));
                 }
                 answer.unwrap_or_else(Reply::Error)
             });
