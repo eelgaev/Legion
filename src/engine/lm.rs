@@ -2820,9 +2820,11 @@ const GATELESS_LENT_STEP: usize = 4096;
 
 /// [`GATELESS_LENT_STEP`] for each rank of a GPU pair (`--tp 2`, #1439), whose experts, and so
 /// their buffers, are half as wide. On a V100 ggml's `mul_mat_id` launches a few kernels per
-/// routed expert in such a step, a cost of the step and not of its tokens (34 of 42 ms a call at
-/// 4,096 tokens), which every rank pays for every layer: bigger steps pay it less often.
-const PAIR_LENT_STEP: usize = 16384;
+/// routed expert in such a step, a cost every rank pays for every layer whatever its rows:
+/// bigger steps pay it less often. On two V100s a 34K prompt read at 1,213 tok/s in steps of
+/// 4,096 tokens, 1,336 at 8,192 and 1,360 at 16,384, whose buffers (4.7 GiB) left part of the
+/// KV pool's tail no VRAM.
+const PAIR_LENT_STEP: usize = 8192;
 
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
 /// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
