@@ -77,8 +77,13 @@ class Test:
             return "says neither what it needs nor why it does not run"
 
     @property
+    def target(self):
+        """The test binary it is in."""
+        return "lib" if self.file.parts[0] == "src" else self.file.stem
+
+    @property
     def id(self):
-        return f"{self.binary}::{self.path}"
+        return f"{self.binary or self.target}::{self.path or self.name}"
 
 
 def source_tests():
@@ -200,6 +205,20 @@ def cap_ok(test, gpu):
     return gpu.cap >= want if m[3] else gpu.cap == want
 
 
+def why_not(t, gpus, timings):
+    """Why `t` does not run here, or None."""
+    for c in t.clauses:
+        if c.startswith(("needs a model", "writes files", "known failure")):
+            return c  # by hand
+    if t.has("needs two GPUs"):
+        if not two_gpus(t, gpus):
+            return next(c for c in t.clauses if c.startswith("needs two GPUs"))
+    elif not any(cap_ok(t, g) for g in gpus):
+        return next(c for c in t.clauses if CAP.search(c))
+    if t.has("timing") and not timings:
+        return "timing (--timings runs it)"
+
+
 def two_gpus(test, gpus):
     """Two GPUs of one kind the test can run on, or None."""
     for i, a in enumerate(gpus):
@@ -222,8 +241,8 @@ def peers(a, b):
 # ---- building ----------------------------------------------------------------------------------
 
 
-def build(gpus, only):
-    """Builds every test binary, or those named in `only`; name -> path."""
+def build(gpus, targets):
+    """Builds these test binaries; name -> path."""
     env = dict(os.environ)
     # Kernels for the GPUs here only, unless told otherwise.
     env.setdefault("CMAKE_CUDA_ARCHITECTURES", ";".join(sorted({f"{g.cap[0]}{g.cap[1]}" for g in gpus})))
@@ -231,9 +250,9 @@ def build(gpus, only):
         home = env.get("CUDA_PATH") or env.get("CUDA_HOME") or next(
             (d for d in ("/usr/local/cuda", "/opt/cuda") if os.path.exists(d + "/bin/nvcc")), "/usr/local/cuda")
         env["PATH"] = f"{home}/bin:{env.get('PATH', '')}"
-    which = [x for b in only for x in (["--lib"] if b == "lib" else ["--test", b])] or ["--lib", "--tests"]
+    which = [x for b in sorted(targets) for x in (["--lib"] if b == "lib" else ["--test", b])]
     cmd = ["cargo", "test", "--release", "--features", "cuda", *which, "--no-run"]
-    print(f"building: CMAKE_CUDA_ARCHITECTURES='{env['CMAKE_CUDA_ARCHITECTURES']}' {' '.join(cmd)}", flush=True)
+    print(f"building {len(targets)} test binaries for compute capability {env['CMAKE_CUDA_ARCHITECTURES']}: {' '.join(sorted(targets))}", flush=True)
     cmd.append("--message-format=json-render-diagnostics")
     p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, universal_newlines=True, start_new_session=True)
     try:
@@ -260,7 +279,7 @@ def locate(tests, bins):
         names[b] = [ln[: -len(": test")] for ln in out.splitlines() if ln.endswith(": test")]
     by_name = collections.defaultdict(list)
     for t in tests:
-        by_name["lib" if t.file.parts[0] == "src" else t.file.stem, t.name].append(t)
+        by_name[t.target, t.name].append(t)
     out = []
     for b, paths in names.items():
         for path in paths:
@@ -461,36 +480,31 @@ def main():
         return
     gpus = find_gpus(a.force)
     t0 = time.monotonic()
-    bins, target = build(gpus, [b for b in a.only.split(",") if b])
+    # Each binary holds all of Legion (0.2 GB), so only those with a test to run.
+    targets = {t.target for t in tests if not why_not(t, gpus, a.timings)}
+    if a.only:
+        only = set(a.only.split(","))
+        tests = [t for t in tests if t.target in only]
+        targets &= only
+    if not targets:
+        die("no test to run")
+    bins, target = build(gpus, targets)
     print(f"built in {time.monotonic() - t0:.0f} s")
     if not a.list:
         gpus = find_gpus(a.force, show=False)  # another process may have taken one during the build
-    tests = locate(tests, bins)
+    tests = locate(tests, bins) + [t for t in tests if t.target not in bins]
     if a.names:
         tests = [t for t in tests if any(n in t.id for n in a.names)]
 
     main_, pairs, timings, skipped = [], [], [], []
     for t in tests:
-        by_hand = [c for c in t.clauses if c.startswith(("needs a model", "writes files", "known failure"))]
-        if by_hand:
-            skipped.append((t, by_hand[0]))
+        why = why_not(t, gpus, a.timings)
+        if why:
+            skipped.append((t, why))
         elif t.has("needs two GPUs"):
-            pair = two_gpus(t, gpus)
-            if not pair:
-                skipped.append((t, next(c for c in t.clauses if c.startswith("needs two GPUs"))))
-            elif t.has("timing") and not a.timings:
-                skipped.append((t, "timing (--timings runs it)"))
-            else:
-                pairs.append((t, pair))
-        elif not any(cap_ok(t, g) for g in gpus):
-            skipped.append((t, next(c for c in t.clauses if CAP.search(c))))
-        elif t.has("timing"):
-            if a.timings:
-                timings.append(t)
-            else:
-                skipped.append((t, "timing (--timings runs it)"))
+            pairs.append((t, two_gpus(t, gpus)))
         else:
-            main_.append(t)
+            (timings if t.has("timing") else main_).append(t)
     if a.list:
         for t in main_ + [t for t, _ in pairs] + timings:
             print(f"run   {t.id}")
