@@ -2489,6 +2489,14 @@ impl LongPrompts {
         self.lent_step_cap = self.lent_step_cap.min(cap);
     }
 
+    /// On a pair's ranks (`--tp 2`, #1439) prompts borrow the cache from [`PAIR_LONG_PROMPT`]
+    /// tokens, unless `--long-prompt-tokens` set another number than the default.
+    pub fn pair_min_tokens(&mut self) {
+        if self.min_tokens == Self::default().min_tokens {
+            self.min_tokens = PAIR_LONG_PROMPT;
+        }
+    }
+
     /// A lent step's token budget: `planned` (the long steps' size or the default steps',
     /// whichever is bigger, or a host tier pass), at most [`Self::lent_step_cap`].
     pub fn lent_budget(&self, planned: usize) -> usize {
@@ -2825,6 +2833,12 @@ const GATELESS_LENT_STEP: usize = 4096;
 /// 4,096 tokens, 1,336 at 8,192 and 1,360 at 16,384, whose buffers (4.7 GiB) left part of the
 /// KV pool's tail no VRAM.
 const PAIR_LENT_STEP: usize = 8192;
+
+/// [`LongPrompts::min_tokens`]' default on a pair's ranks. Below it a prompt reads the experts
+/// its cache misses in place, over the host link, for every layer on both GPUs. On two V100s
+/// (NemoChonk, two runs) borrowed from 512 tokens a 0.6K prompt read in 0.85 s instead of 1.0, a
+/// 1K one in 1.35 instead of 1.55, a 1.7K one in 1.85 instead of 2.5.
+const PAIR_LONG_PROMPT: usize = 512;
 
 /// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
 /// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
@@ -5845,6 +5859,9 @@ impl LmEngine {
                 None => GATELESS_LENT_STEP,
             };
             cfg.long_prompts.cap_lent_steps(cap);
+            if cfg.tp_pair.is_some() {
+                cfg.long_prompts.pair_min_tokens();
+            }
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
@@ -8022,7 +8039,11 @@ impl LmEngine {
             // and on the bounded host tier's machine and model with every routed expert in host
             // memory (`tier_whole`, #37 round 17): prompts of 2K and more lend the cache whole, so
             // only short ones' buffers may spill; ~120 more slots on a 24 GB card.
-            let fill_prompt_room = cfg.residency.fills_prompt_room(spill_default || tier_whole);
+            // Not on a pair's rank (#1439), whose cache no refit builds again with a prompt step's
+            // room free: its short prompts' buffers went to host memory step after step (a 1.6K
+            // prompt read in 6.1 s, 2.4 s in VRAM).
+            let fill_prompt_room = (cfg.residency)
+                .fills_prompt_room((spill_default && cfg.tp_pair.is_none()) || tier_whole);
             if fill_prompt_room && layout.stages.iter().any(|(d, _)| d.is_some_and(spills)) {
                 tracing::info!(
                     "expert cache takes the prompt steps' compute room (prompt buffers may spill \
