@@ -21,8 +21,12 @@ on:
   workflow_dispatch:
     inputs:
       integration:
-        description: Integration tests to run after the unit tests (names from tests/, by spaces)
+        description: Integration tests to run too (names from tests/, by spaces)
         default: ''
+      units:
+        description: Run the unit tests
+        type: boolean
+        default: true
 permissions:
   contents: read
   pull-requests: read
@@ -187,6 +191,7 @@ jobs:
       # --release reuses the build step's dependencies. Two tests at a time: ggml's CPU threads spin
       # while they wait, and three Gemma tests took 8 of 13 minutes with four at once on 4 CPUs.
       - name: CPU unit tests
+        if: github.event_name != 'workflow_dispatch' || inputs.units
         env:
           RUST_TEST_THREADS: 2
         run: |
@@ -209,7 +214,7 @@ jobs:
         run: |
           args=()
           for t in $NAMES; do args+=(--test "$t"); done
-          cargo test --release --no-fail-fast "${args[@]}"
+          cargo test --release --no-fail-fast "${args[@]}" -- --show-output
       # Not on a cancelled run: that would save an empty or partial cache as the newest one.
       - name: ccache save
         if: success() || failure()
