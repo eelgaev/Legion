@@ -743,3 +743,46 @@ fn split_parts_stay_in_the_buffer() {
         }
     }
 }
+
+/// A row's pick without the stop tokens from its slices' candidates: the whole row's argmax with
+/// those columns at minus infinity, reading only the slices a stop token won.
+#[test]
+fn the_pick_without_stop_tokens_reads_only_their_slices() {
+    let n = 123_392usize;
+    let parts = argmax_parts(n as i64) as usize;
+    let slice = (n.div_ceil(parts) + 3) & !3;
+    let row: Vec<f32> = (0..n)
+        .map(|c| ((c * 7919) % 5003) as f32 * 1e-3 - 9.0)
+        .collect();
+    for (high, stop) in [
+        (
+            vec![(n - 9, 7.0), (n - 7, 6.0), (40, 1.0)],
+            vec![n - 9, n - 7],
+        ),
+        (vec![(n - 9, 7.0)], vec![n - 9, 3]),
+        (vec![(5, 7.0), (n - 1, 7.5)], vec![5, n - 1]),
+        (vec![(77, 7.0)], vec![n - 1]),
+    ] {
+        let mut row = row.clone();
+        for &(c, v) in &high {
+            row[c] = v;
+        }
+        let best: Vec<u32> = best_row(&row, parts)
+            .into_iter()
+            .flat_map(|(v, r)| [v, r])
+            .collect();
+        let mut masked = row.clone();
+        stop.iter().for_each(|&s| masked[s] = f32::NEG_INFINITY);
+        let want = argmax_row(&masked) as usize;
+        let mut reads = 0;
+        let got = join_best_without(&best, n, &stop, |first, len| {
+            assert!(len <= slice, "{len} values of a slice of {slice}");
+            reads += 1;
+            row[first..first + len].to_vec()
+        });
+        assert_eq!(got, (want as u32, masked[want]));
+        assert!(reads <= stop.len(), "{reads} reads");
+    }
+    let none = join_best_without(&[(-f32::MAX).to_bits(), BEST_NONE], 8, &[1], |_, _| vec![]);
+    assert_eq!(none, (u32::MAX, -f32::MAX));
+}
