@@ -71,8 +71,9 @@ enum Head {
     /// run whole on a CTA ([`ggml_unsplit`]), one sum over the weight's blocks in order.
     Alike,
     /// The same on a V100, where [`TAIL_PIECE`] rows or more go through cuBLAS over an F16 copy of
-    /// the weight and fewer through MMQ: alike among pieces of [`TAIL_PIECE`] rows or more,
-    /// [`VOCAB_PIECE`] rows of the weight at a time.
+    /// the weight and fewer through MMQ. Pieces of just [`TAIL_PIECE`] rows by [`VOCAB_PIECE`]
+    /// rows of the weight have the bits of 64 to 512 rows by the whole weight; other sizes do
+    /// not all (cuBLAS changes kernels: 128 rows by 8,192 differ in the last bits).
     Volta,
     /// They may: cuBLAS or a kernel of Legion's chosen by the number of rows, an
     /// architecture's own head.
@@ -339,7 +340,8 @@ impl Executor {
         let mut parts = Vec::new();
         let mut argmax = None;
         if w.vocab > 0 {
-            for first in (0..n_vocab).step_by(w.vocab) {
+            // The last part starts early too: cuBLAS takes another kernel for a thin one.
+            for (first, _) in pieces(n_vocab, w.vocab) {
                 let part = model.head_part(&ctx, x, first..(first + w.vocab).min(n_vocab));
                 parts.push((first, part.expect("a plain head").as_output()));
             }

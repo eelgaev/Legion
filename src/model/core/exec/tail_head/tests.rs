@@ -241,8 +241,16 @@ fn pieces_give_the_rows_of_the_whole_head() {
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_pieces_have_the_bits_of_the_whole_head() {
+    // Row lengths of the heads Legion serves.
+    for k in [2048, 2560, 3072, 5376] {
+        cuda_head_bits(k);
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_head_bits(k: usize) {
     let mut gpu = crate::ggml::backend_by_name("CUDA0").unwrap();
-    let (k, v, n) = (2560usize, 65536usize, 200usize);
+    let (v, n) = (65536usize, 200usize);
     let volta = matches!(per_device::cc(0), Some((7, 0..=4)));
     let sms = per_device::sm_count(0) as i64;
     if !volta && !(ggml_unsplit(v as i64, 64, sms) && ggml_unsplit(v as i64, n as i64, sms)) {
@@ -304,6 +312,6 @@ fn cuda_pieces_have_the_bits_of_the_whole_head() {
         let differ = (got.iter().zip(want))
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
-        assert_eq!(differ, 0, "rows from {first}, {best:?}");
+        assert_eq!(differ, 0, "{k} a row, rows from {first}, {best:?}");
     }
 }
