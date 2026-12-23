@@ -432,6 +432,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
+    /// CUDA, MoE layers with FP8 copies of the shared expert (--dense-fp8), steps of 1-9 tokens:
+    /// the shared expert as two kernels on a side stream beside the routed experts, instead of
+    /// six launches after them (#1456, after vLLM). Its gate logit is summed in another order
+    /// than ggml's, so output can move. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    shexp_side: bool,
     /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
     /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
     /// compute stream reads the layer's output projection, mixers, router and shared expert and
@@ -2074,6 +2080,7 @@ impl SwitchArgs {
             } else {
                 self.no_router_side.then_some(false)
             },
+            shexp_side: self.shexp_side.then_some(true),
             read_ahead: if self.read_ahead {
                 Some(true)
             } else {

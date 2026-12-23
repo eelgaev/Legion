@@ -103,6 +103,9 @@ pub(crate) const PURE: &[&str] = &[
     // The step's experts shared out among the ranks (#1456): one kernel over the router's ids and
     // weights, its parameters fixed at load.
     "ep_balance",
+    // The shared expert on the side stream (#1456): its fork here, its `side_join` after the routed
+    // experts of the same layer, so in the same capture.
+    "shexp_side",
     "gate_q8",
     "shared_q8",
     // Q8_0 projections of 9-255 tokens sharing one quantization (#836): ggml's quantization (if
