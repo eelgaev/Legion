@@ -13210,6 +13210,15 @@ impl Worker {
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);
+                // The two rules below replace the choice.
+                let fixed =
+                    self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch;
+                let window = self.spec_config.block_window
+                    && d.is_block()
+                    && draft_batch == 1
+                    && drafting.len() == 1;
+                let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
+                d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
                 // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
@@ -13217,18 +13226,14 @@ impl Worker {
                 // `--spec-fixed` would (`AdaptiveState::select`'s rule). At or past it (only
                 // where the gate lets drafts through, e.g. `--spec-gate-cost-model off`) the
                 // cost model picks as before.
-                if self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch {
+                if fixed {
                     return (k_max, p_min, p_min, None);
                 }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
                 // the measured steps for when several sequences decode again.
-                if self.spec_config.block_window
-                    && d.is_block()
-                    && draft_batch == 1
-                    && drafting.len() == 1
-                {
+                if window {
                     return (k_max, p_min, p_min, None);
                 }
                 (
@@ -13529,12 +13534,15 @@ impl Worker {
                             tracing::debug!(ms, seqs = batch.len(), "model drafts");
                             // A block drafter's pass, timed without a prompt's take-in. One that
                             // holds take-ins back runs no pass in a round that drafts nothing.
-                            let passed = !d.holds_take_ins() || batch.iter().any(|r| r.max > 0);
-                            if let (Some(depth), true) =
-                                (&mut self.depth, chunks.is_empty() && passed)
-                            {
+                            // Any other's round that drafts nothing only takes in (#1436).
+                            let passed = batch.iter().any(|r| r.max > 0);
+                            if let (Some(depth), true) = (&mut self.depth, chunks.is_empty()) {
                                 depth.set_context(draft_span);
-                                depth.record_passes(batch.len(), 1, ms);
+                                if passed {
+                                    depth.record_passes(batch.len(), 1, ms);
+                                } else if !d.holds_take_ins() {
+                                    depth.record_take_in(batch.len(), ms);
+                                }
                             }
                         }
                     }

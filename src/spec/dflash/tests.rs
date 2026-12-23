@@ -1416,3 +1416,15 @@ fn rows_kept_in_place_match_a_copy() {
     assert_eq!(kept, head::pick_rows(&all, None, row, 4));
     assert_eq!(kept, all[..12]);
 }
+
+/// A V100's draft pass stays below the rows at which ggml copies a weight to F16, every row in
+/// one piece.
+#[test]
+fn row_pieces_stay_below_the_f16_copy() {
+    use super::model::row_pieces;
+    assert_eq!(row_pieces(15), [(0, 15)]);
+    assert_eq!(row_pieces(63), [(0, 63)]);
+    assert_eq!(row_pieces(64), [(0, 32), (32, 32)]);
+    assert_eq!(row_pieces(150), [(0, 50), (50, 50), (100, 50)]);
+    assert_eq!(row_pieces(127), [(0, 43), (43, 43), (86, 41)]);
+}

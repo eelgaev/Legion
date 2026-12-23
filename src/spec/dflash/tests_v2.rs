@@ -903,3 +903,59 @@ fn rows_pack_in_order_up_to_the_cap() {
         [vec![0], vec![1, 2], vec![3], vec![4]]
     );
 }
+
+/// `--spec-draft-weights q8_0`: a GGUF drafter's BF16 and F32 matrices load as Q8_0 copies, everything
+/// else as stored; without it all of them are.
+#[test]
+fn q8_0_draft_weights_copy_a_ggufs_float_matrices() {
+    use crate::gguf::{GgufFile, GgufWriter, Recipe, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.gguf");
+    let mut w = GgufWriter::new();
+    let arch = Value::String("dflash".into());
+    w.set("general.architecture", &arch).unwrap();
+    let x: Vec<f32> = (0..64 * 4).map(|i| (i as f32 - 128.0) / 64.0).collect();
+    let bf16: Vec<u8> = (x.iter())
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_ne_bytes())
+        .collect();
+    let f32s: Vec<u8> = x[..64].iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let conv = "blk.0.attn_conv_proj.weight";
+    w.add_tensor(conv, types::BF16, &[64, 4], &bf16).unwrap();
+    let ffn = "blk.0.ffn_conv_proj.weight";
+    let full: Vec<u8> = x.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    w.add_tensor(ffn, types::F32, &[64, 4], &full).unwrap();
+    w.add_tensor("selector_successor.weight", types::BF16, &[64, 4], &bf16)
+        .unwrap();
+    w.add_tensor("blk.0.attn_norm.weight", types::F32, &[64], &f32s)
+        .unwrap();
+    w.write(&path).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let q = super::weights::floats_as_q8(&g)
+        .unwrap()
+        .expect("a BF16 matrix");
+    for name in [conv, ffn] {
+        assert_eq!(q.tensor(name).unwrap().ggml_type, types::Q8_0);
+        let Some(Recipe::Computed(make)) = q.recipe(name) else {
+            panic!("made at load");
+        };
+        let bytes = make().unwrap();
+        assert_eq!(bytes.len() as u64, q.tensor(name).unwrap().size);
+        let back = crate::ggml::dequantize(types::Q8_0, &bytes, 256);
+        for (a, b) in back.iter().zip(&x) {
+            assert!((a - b).abs() < 0.02, "{name}: {a} vs {b}");
+        }
+    }
+    let same = |n: &str| q.tensor(n).unwrap().ggml_type == g.tensor(n).unwrap().ggml_type;
+    assert!(same("selector_successor.weight") && same("blk.0.attn_norm.weight"));
+    assert!(super::weights::floats_as_q8(&q).unwrap().is_none());
+    let cpu = Backend::cpu().unwrap();
+    let source = Source::Gguf(GgufFile::open(&path).unwrap());
+    for (w, ty) in [
+        (DraftWeights::Model, types::BF16),
+        (DraftWeights::Q8_0, types::Q8_0),
+        (DraftWeights::Q4, types::BF16),
+    ] {
+        let store = source.load(cpu.buffer_type(), w).unwrap();
+        assert_eq!(store.get(conv).unwrap().ty(), ty, "{w:?}");
+    }
+}

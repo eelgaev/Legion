@@ -1010,11 +1010,19 @@ impl Model {
         pass: &Pass<'a>,
         il: usize,
         h: Tensor<'a>,
+        kv: Option<(Tensor<'a>, Tensor<'a>)>,
     ) -> Result<(), ModelError> {
         let (ctx, tap, n) = (pass.ctx, &pass.tap, pass.n);
         let d = self.hp.head_dim;
-        let k = ctx.reshape_3d(self.lmm(ctx, il, "attn_k.weight", h)?, d, 1, n);
-        let v = ctx.reshape_3d(self.lmm(ctx, il, "attn_v.weight", h)?, d, 1, n);
+        let (k, v) = match kv {
+            Some(kv) => kv,
+            None => (
+                self.lmm(ctx, il, "attn_k.weight", h)?,
+                self.lmm(ctx, il, "attn_v.weight", h)?,
+            ),
+        };
+        let k = ctx.reshape_3d(k, d, 1, n);
+        let v = ctx.reshape_3d(v, d, 1, n);
         tap.tap("Kcur", il, k);
         tap.tap("Vcur", il, v);
         pass.kv
@@ -1036,9 +1044,30 @@ impl Model {
         let hp = &self.hp;
         let p = self.nemochonk();
         let d = hp.head_dim;
-        let q = ctx.reshape_3d(self.lmm(ctx, il, "attn_q.weight", h)?, d, hp.n_head, n);
+        // Decode-sized steps (where q8_group takes them): Q, K, V and the indexer's keys in one
+        // op over one quantization of `h`, ggml's mmvq bits ([`crate::model::core::q8_group`]).
+        let grouped = if index {
+            self.lmm_dense(
+                ctx,
+                il,
+                &[
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "indexer.attn_k.weight",
+                ],
+                h,
+            )
+        } else {
+            None
+        };
+        let q = match &grouped {
+            Some(g) => g[0],
+            None => self.lmm(ctx, il, "attn_q.weight", h)?,
+        };
+        let q = ctx.reshape_3d(q, d, hp.n_head, n);
         tap.tap("Qcur", il, q);
-        self.nemochonk_write_kv(pass, il, h)?;
+        self.nemochonk_write_kv(pass, il, h, grouped.as_ref().map(|g| (g[1], g[2])))?;
         if !index {
             let o = self.attend(pass, il, q, None)?;
             return self.lmm(ctx, il, "attn_output.weight", o);
@@ -1053,10 +1082,11 @@ impl Model {
                 self.lw(il, &format!("{name}.bias"))?,
             ))
         };
-        let ik = layer_norm(
-            self.lmm(ctx, il, "indexer.attn_k.weight", h)?,
-            "indexer.k_norm",
-        )?;
+        let ik = match &grouped {
+            Some(g) => g[3],
+            None => self.lmm(ctx, il, "indexer.attn_k.weight", h)?,
+        };
+        let ik = layer_norm(ik, "indexer.k_norm")?;
         pass.kv
             .idx_write(ctx, &mut pass.graph.borrow_mut(), il, ik, pass.cells);
         let iq = if p.sparse_step(pass) {
@@ -1205,8 +1235,8 @@ impl Model {
         let g = self.nemochonk().gdp;
         let (heads, v, r) = (g.heads, g.d_value, g.rank);
         let channels = g.conv_channels();
-        // Decode-sized steps on a V100: the six projections of `h` in two q8_group ops over one
-        // quantization of it (ggml's mmvq bits, [`crate::model::core::q8_group`]).
+        // Decode-sized steps on a V100 or a GB10: the six projections of `h` in two q8_group ops
+        // over one quantization of it (ggml's mmvq bits, [`crate::model::core::q8_group`]).
         let each = |names: &[&str]| -> Result<Vec<Tensor<'a>>, ModelError> {
             match self.lmm_dense(ctx, il, names, h) {
                 Some(out) => Ok(out),

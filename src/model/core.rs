@@ -3146,7 +3146,9 @@ impl Model {
     /// ([`dense_mv::takes_all`]): decode steps of an NVFP4 checkpoint's DeltaNet `qkv` and `z`,
     /// or attention Q, K and V (#836). Q8_0 weights of 1-8 tokens on a V100 take one
     /// [`q8_group`] op instead (where [`q8_group::part`] runs): the input quantized once for all of them, ggml's mmvq bits
-    /// (#819); a DeltaNet layer's qkv and z one [`q8_group::mul_mat_each`] node each. Each result has the bits [`Self::lmm`] gives it. `None`: run [`Self::lmm`] (or
+    /// (#819); a DeltaNet layer's qkv and z one [`q8_group::mul_mat_each`] node each. Steps
+    /// `--dense-mmq-few` takes ([`mmq_few::dense_usable`]) stay with [`Self::lmm`], which runs
+    /// that op. Each result has the bits [`Self::lmm`] gives it. `None`: run [`Self::lmm`] (or
     /// [`Self::lmm_q`]) for each.
     pub(crate) fn lmm_dense<'a>(
         &'a self,
@@ -3166,6 +3168,10 @@ impl Model {
         // DeltaNet layer's qkv and z, in one launch (#836); the same bits as one launch each.
         if dense_mv::takes_wide_chains(&ws, x) {
             return Some(dense_mv::mul_mat_wide_chains(ctx, &ws, x));
+        }
+        // `--dense-mmq-few` is an explicit choice of kernel (not ggml's bits): it goes first.
+        if ws.iter().any(|&w| mmq_few::dense_usable(w, x)) {
+            return None;
         }
         let part = match (names[0], ws.len()) {
             ("attn_qkv.weight", 2) => q8_group::PART_DELTA,
