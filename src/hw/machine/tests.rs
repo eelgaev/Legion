@@ -392,7 +392,7 @@ fn the_recordings_hold_nothing_private() {
             let lower = text.to_ascii_lowercase();
             assert!(!lower.contains("serial") && !lower.contains("uuid"));
             for value in text.lines().filter_map(|l| l.split_once(": ")) {
-                let value = value.1.replace("\\n", " ");
+                let value = value.1.replace("\\n", " ").replace('\t', " ");
                 assert!(private(value.trim()).is_none(), "{name}: {value}");
             }
         }
