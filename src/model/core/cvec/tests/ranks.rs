@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::*;
 use crate::model::core::StepOutput;
 use crate::model::core::pair::sum::PairSum;
+use crate::model::core::whole_experts::{RAN, tests::Meet};
 
 /// Directions for every layer of the tiny model: unit ones.
 fn vector(dir: &tempfile::TempDir, hp: &Hparams, mode: Mode) -> ControlVector {
@@ -21,6 +22,17 @@ fn both<T: PartialEq + Send>(
     v: Option<&ControlVector>,
     f: impl Fn(Model) -> T + Sync,
 ) -> T {
+    both_from(g, v, usize::MAX, f)
+}
+
+/// [`both`] with whole experts in steps of at least `whole` tokens (`--tp-prefill experts`).
+fn both_from<T: PartialEq + Send>(
+    g: &GgufFile,
+    v: Option<&ControlVector>,
+    whole: usize,
+    f: impl Fn(Model) -> T + Sync,
+) -> T {
+    let meet = Meet::new();
     let buft = cpu().buffer_type();
     let sum = Arc::new(PairSum::new([buft, buft], buft, 4096).unwrap());
     let run = |rank: usize| {
@@ -29,6 +41,9 @@ fn both<T: PartialEq + Send>(
         let mut m = Model::load(&share, |_| buft).unwrap();
         m.set_tp_pair(Some((sum.clone(), rank)));
         m.set_control_vector(v).unwrap();
+        if whole < usize::MAX {
+            meet.join(&mut m, rank, whole);
+        }
         f(m)
     };
     let (a, b) = std::thread::scope(|s| {
@@ -100,14 +115,25 @@ fn ranks_keep_each_sequences_factor() {
     let dir = tempfile::tempdir().unwrap();
     let g = tiny_gguf(&dir);
     let v = vector(&dir, &Hparams::from_gguf(&g).unwrap(), Mode::Project);
-    let ranks = |v: Option<&ControlVector>, steer| both(&g, v, |m| pair(m, cpu(), steer));
+    // The prompts' step (24 tokens) by rows, then by whole experts.
+    for whole in [usize::MAX, 10] {
+        let ran = RAN.load(std::sync::atomic::Ordering::Relaxed);
+        each_factor(&g, &v, whole);
+        let now = RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(whole == usize::MAX || now > ran);
+    }
+}
+
+fn each_factor(g: &GgufFile, v: &ControlVector, at_least: usize) {
+    let ranks =
+        |v: Option<&ControlVector>, steer| both_from(g, v, at_least, |m| pair(m, cpu(), steer));
     let stock = ranks(None, [0.0; 2]);
-    assert!(ranks(Some(&v), [0.0; 2]) == stock);
-    let mixed = ranks(Some(&v), [0.7, 0.0]);
+    assert!(ranks(Some(v), [0.0; 2]) == stock);
+    let mixed = ranks(Some(v), [0.7, 0.0]);
     assert!(mixed[1] == stock[1] && mixed[0] != stock[0]);
     for steer in [[0.7, 0.0], [1.0, 0.4]] {
-        let want = pair(whole(&g, &v), cpu(), steer);
-        let got = ranks(Some(&v), steer);
+        let want = pair(whole(g, v), cpu(), steer);
+        let got = ranks(Some(v), steer);
         for s in 0..2 {
             for (i, (w, r)) in want[s].iter().zip(&got[s]).enumerate() {
                 close(w, r, 2e-3, &format!("{steer:?}, sequence {s}, row {i}"));

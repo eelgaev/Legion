@@ -57,7 +57,50 @@ Two V100 SXM2 16 GB on one NVLink pair, one user, with MTP:
 | Prefill, 7.2K prompt | 1,310 tok/s | 1,288 tok/s |
 | Prefill, 242K prompt | 1,763 tok/s | 1,197 tok/s |
 
-Keep the layer split for it when prompts are long.
+Long prompts are slower with `--tp 2`: use the next section's argument, or keep the layer split for them.
+
+### Long prompts: `--tp-prefill experts`
+
+With `--tp 2`, each GPU computes half of every routed expert. In a prompt step most of an expert's cost is the same for
+half of it as for all of it, so both GPUs pay it for every expert. With `--tp-prefill experts` they share the experts
+out in long prompts: each GPU computes half of the experts, whole. Everything else of a layer is split as before, and
+decoding doesn't change.
+
+```sh
+legion serve \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --port 8090 \
+  --device cuda \
+  --tp 2 \
+  --tp-prefill experts \
+  --experts cache \
+  --max-seqs 16 \
+  --ctx-size 262144
+```
+
+- **Models:** NemoChonk-Nano-95B-A7B with MXFP4 experts (UD-Q4_K_XL), with `--tp 2` and `--experts cache`. Anything
+  else stops at load with an error.
+- **When it switches:** a prompt with at least 512 tokens still to read (`--long-prompt-tokens`) borrows the expert
+  cache. While it does, every step of 128 or more tokens (`--prefill-stage-min-tokens`) computes whole experts, for the
+  requests that are decoding in the same step too. Smaller steps, shorter prompts and plain decoding run as without the
+  argument.
+- **Nothing is handed over** between prompt and reply: KV cache and recurrent states are the ones of `--tp 2`. Prefix
+  caching, `--spec mtp` and `--control-vector` work.
+- **Memory:** no extra host memory, and no expert cache slots while decoding. While a long prompt is read, the cache
+  keeps fewer experts, because the copy buffers have room for both halves of an expert.
+- **Replies can differ** from `--tp 2` without it: the prompt's sums are rounded in another order. That's why it's off
+  by default.
+
+NemoChonk UD-Q4_K_XL on one pair of V100 SXM2 16 GB, no drafting, tok/s:
+
+| | Layer split | `--tp 2` | `--tp 2 --tp-prefill experts` |
+|---|--:|--:|--:|
+| Prefill, 8K prompt | not measured yet | not measured yet | not measured yet |
+| Prefill, 33K prompt | not measured yet | not measured yet | not measured yet |
+| Prefill, 242K prompt | not measured yet | not measured yet | not measured yet |
+| Decode, 1 user | not measured yet | not measured yet | not measured yet |
+| Decode, 4 users | not measured yet | not measured yet | not measured yet |
+| Decode, 16 users | not measured yet | not measured yet | not measured yet |
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 
