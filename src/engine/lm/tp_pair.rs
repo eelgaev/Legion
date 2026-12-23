@@ -82,6 +82,18 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
         if !(2..=MAX_RANKS).contains(&cfg.tp) {
             return Err(err("--tp-plan run needs --tp 2 through 8"));
         }
+        // A zero depth can still pick a default later in the load.
+        let spec = &cfg.spec;
+        if cfg.tp > 2
+            && !super::drafts_with_mtp_head(spec)
+            && (spec.kind != crate::spec::SpecKind::None
+                || spec.model_drafter.is_some()
+                || spec.token_drafter.is_some())
+        {
+            return Err(err(
+                "--tp-plan run above two ranks does not support this drafter. Use --spec none or --tp 2",
+            ));
+        }
     } else if cfg.tp != 2 {
         return Err(err(format!("needs --tp 2 (got --tp {})", cfg.tp)));
     }
@@ -113,15 +125,24 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a dense
-/// `qwen35` GGUF (Qwen3.8-27B, #1163), which the meta device does not split.
+/// The architectures `--tp` runs as one rank per GPU without `--tp-per-gpu` asked for: the
+/// meta device does not split them. A dense `qwen35` (Qwen3.8-27B, #1163) and Muse Glimmer
+/// (#1437).
+const RANK_ARCHS: [&str; 2] = ["qwen35", crate::model::muse::ARCH];
+
+/// Whether `--tp` runs models of architecture `arch` as one rank per GPU.
+pub(super) fn by_rank(arch: &str) -> bool {
+    RANK_ARCHS.contains(&arch)
+}
+
+/// Whether `cfg` runs as ranks without `--tp-per-gpu` asked for ([`RANK_ARCHS`]).
 pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
         && cfg.model_path.is_file()
         && crate::gguf::GgufFile::open(&cfg.model_path)
-            .is_ok_and(|g| g.architecture().as_deref() == Some("qwen35"))
+            .is_ok_and(|g| g.architecture().as_deref().is_some_and(by_rank))
 }
 
 /// Each rank's config: its share of `cfg`, one GPU, the pair's all-reduce. The sliding layers

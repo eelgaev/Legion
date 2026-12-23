@@ -37,6 +37,10 @@ pub type TinyTensor = (String, Vec<i64>, Vec<f32>);
 
 /// The tiny model's tensors for `seed`, in the order they are written.
 pub fn tensors(seed: u64) -> Vec<TinyTensor> {
+    head_tensors(seed, N_HEAD, N_HEAD_KV)
+}
+
+pub(super) fn head_tensors(seed: u64, n_head: i64, n_kv: i64) -> Vec<TinyTensor> {
     let mut rng = Rng::new(seed);
     let mut out = Vec::new();
     let mut add = |name: String, shape: &[i64], scale: f32, bias: f32| {
@@ -62,17 +66,17 @@ pub fn tensors(seed: u64) -> Vec<TinyTensor> {
         ] {
             add(t(&format!("{n}.weight")), &[E], 0.1, 1.0);
         }
-        add(t("attn_q.weight"), &[E, N_HEAD * HEAD], w(&[E]), 0.0);
-        add(t("attn_k.weight"), &[E, N_HEAD_KV * HEAD], w(&[E]), 0.0);
-        add(t("attn_v.weight"), &[E, N_HEAD_KV * HEAD], w(&[E]), 0.0);
-        add(t("attn_gate.weight"), &[E, N_HEAD * HEAD], w(&[E]), 0.0);
+        add(t("attn_q.weight"), &[E, n_head * HEAD], w(&[E]), 0.0);
+        add(t("attn_k.weight"), &[E, n_kv * HEAD], w(&[E]), 0.0);
+        add(t("attn_v.weight"), &[E, n_kv * HEAD], w(&[E]), 0.0);
+        add(t("attn_gate.weight"), &[E, n_head * HEAD], w(&[E]), 0.0);
         // The query norm carries the checkpoint's qk scale; the key norm is ones.
         add(t("attn_q_norm.weight"), &[HEAD], 0.0, 0.7);
         add(t("attn_k_norm.weight"), &[HEAD], 0.0, 1.0);
         add(
             t("attn_output.weight"),
-            &[N_HEAD * HEAD, E],
-            w(&[N_HEAD * HEAD]),
+            &[n_head * HEAD, E],
+            w(&[n_head * HEAD]),
             0.0,
         );
         add(t("ffn_gate.weight"), &[E, N_FF], w(&[E]), 0.0);
@@ -84,6 +88,15 @@ pub fn tensors(seed: u64) -> Vec<TinyTensor> {
 
 /// Writes the tiny model to `path`.
 pub fn write(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
+    write_heads(path, seed, N_HEAD, N_HEAD_KV)
+}
+
+pub(crate) fn write_heads(
+    path: impl AsRef<Path>,
+    seed: u64,
+    n_head: i64,
+    n_kv: i64,
+) -> Result<(), GgufError> {
     let mut g = GgufWriter::new();
     g.set("general.architecture", &Value::String(ARCH.into()))?;
     g.set("general.name", &Value::String("tiny-muse-glimmer".into()))?;
@@ -94,8 +107,8 @@ pub fn write(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
     key("context_length", u(4096))?;
     key("embedding_length", u(E as u32))?;
     key("feed_forward_length", u(N_FF as u32))?;
-    key("attention.head_count", u(N_HEAD as u32))?;
-    key("attention.head_count_kv", u(N_HEAD_KV as u32))?;
+    key("attention.head_count", u(n_head as u32))?;
+    key("attention.head_count_kv", u(n_kv as u32))?;
     key("attention.key_length", u(HEAD as u32))?;
     key("attention.value_length", u(HEAD as u32))?;
     key("rope.freq_base", Value::F32(ROPE_BASE))?;
@@ -104,7 +117,7 @@ pub fn write(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
     key("logit_scale", Value::F32(LOGIT_SCALE))?;
     key("attention.sliding_window", u(WINDOW))?;
     key("attention.sliding_window_pattern", u(PATTERN))?;
-    for (name, shape, v) in tensors(seed) {
+    for (name, shape, v) in head_tensors(seed, n_head, n_kv) {
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_ne_bytes()).collect();
         g.add_tensor(&name, types::F32, &shape, &bytes)?;
     }

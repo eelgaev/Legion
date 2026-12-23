@@ -2003,6 +2003,21 @@ impl Model {
             .is_none_or(|g| g.sums.contains(&(il as u32, role as u16)))
     }
 
+    /// A replicated projection already has the whole result.
+    pub(crate) fn tp_sum_for<'a>(
+        &self,
+        ctx: &'a Context,
+        il: usize,
+        role: crate::tp::Role,
+        x: Tensor<'a>,
+    ) -> Tensor<'a> {
+        if self.needs_sum(il, role) {
+            self.tp_sum(ctx, x)
+        } else {
+            x
+        }
+    }
+
     /// The digest of the plan this rank runs ([`Self::set_tp_plan`]); zeros without one.
     pub fn tp_plan_digest(&self) -> [u8; 32] {
         self.tp_guard.as_ref().map_or([0; 32], |g| g.digest)

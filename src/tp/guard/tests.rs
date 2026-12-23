@@ -97,3 +97,31 @@ fn one_sum() {
     let again = build(f32s, |c, [w, x, _], sum| sum(sum(c.mul_mat(w, x))));
     assert!(again.unwrap_err().contains("no rank's part"));
 }
+
+#[test]
+fn fused_post_norm_must_follow_the_sum() {
+    use crate::model::gemma4::meta_ops;
+    for next in [false, true] {
+        let graph = |before: bool| {
+            build(types::F32, |c, [w, x, r], sum| {
+                let scale = c.new_tensor(types::F32, &[8]).as_input();
+                let y = c.mul_mat(w, x);
+                let y = if before { y } else { sum(y) };
+                let z = if next {
+                    let w2 = c.new_tensor(types::F32, &[8]).as_input();
+                    meta_ops::norm_add_norm(c, y, scale, r, None, w2, (1e-8, 1e-5)).1
+                } else {
+                    meta_ops::norm_add(c, y, scale, r, 1e-8)
+                };
+                if before { sum(z) } else { z }
+            })
+        };
+        graph(false).unwrap();
+        let name = if next {
+            "gemma_norm_add_norm"
+        } else {
+            "gemma_norm_add"
+        };
+        refused(graph(true), &format!("{name} reads a rank's part"));
+    }
+}

@@ -367,12 +367,7 @@ impl Arch for Qwen35 {
                 let ffn = if hp.moe {
                     m.moe(ctx, &pass.tap, &pass.graph, il, h, n, pass.prompt_only())?
                 } else {
-                    let y = m.ffn(ctx, il, h)?;
-                    if m.needs_sum(il, Role::Ffn) {
-                        m.tp_sum(ctx, y)
-                    } else {
-                        y
-                    }
+                    m.tp_sum_for(ctx, il, Role::Ffn, m.ffn(ctx, il, h)?)
                 };
                 pass.tap.tap("ffn_out", il, ffn);
                 x = ctx.add(ffn, x_attn);

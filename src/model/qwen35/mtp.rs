@@ -130,13 +130,7 @@ impl Model {
             ));
         }
         // A rank's share of the head (`--tp 2`, #1163) sums its partial outputs.
-        let sum = |role, y| {
-            if self.needs_sum(il, role) {
-                self.tp_sum(ctx, y)
-            } else {
-                y
-            }
-        };
+        let sum = |role, y| self.tp_sum_for(ctx, il, role, y);
         let cur = ctx.add(
             sum(crate::tp::Role::Attention, self.attention(&pass, il, x)?),
             cur,

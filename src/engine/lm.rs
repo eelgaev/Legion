@@ -5619,9 +5619,10 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
+        // A dense qwen35 (#1163) or a Muse Glimmer (#1437) has no meta-device split: `--tp 2`
+        // runs it as two ranks.
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
-            tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
+            tracing::info!("--tp 2 on this model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
         if cfg.tp_plan == Some(crate::tp::Mode::Check) {
@@ -5728,9 +5729,16 @@ impl LmEngine {
         // connections to the other ranks.
         if cfg.tp_plan.is_some() {
             let n = cfg.tp_pair.as_ref().unwrap().sum.ranks();
-            if gguf.architecture().as_deref() != Some("qwen35") {
+            if !gguf.architecture().as_deref().is_some_and(tp_pair::by_rank) {
                 return Err(LoadError::Device(
-                    "--tp-plan run needs dense Qwen3.5".into(),
+                    "--tp-plan run needs dense Qwen3.5 or Muse Glimmer".into(),
+                ));
+            }
+            if drafts_with_mtp_head(&cfg.spec)
+                && !crate::model::core::Hparams::from_gguf(&gguf)?.arch.mtp()
+            {
+                return Err(LoadError::Device(
+                    "--tp-plan run: this model has no MTP head, use --spec none".into(),
                 ));
             }
             cfg.tp_planned = Some(Arc::new(tp_node::plan(&cfg, &gguf, n)?.0));
@@ -6741,6 +6749,21 @@ impl LmEngine {
         // (the depth policy picks less where verify rows cost).
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
+        }
+        // A rank of `--tp` on V100s with a block drafter: its sequences' blocks stay below the
+        // rows at which each GPU needs an F16 copy of the whole head (#1437).
+        if let Some(n) = rank_max_rows(
+            cfg.tp_pair.is_some() && any_volta(&crate::ggml::devices()),
+            drafting.block_drafts(),
+            &cfg.spec,
+            max_seqs,
+        ) {
+            cfg.spec.max_rows = n;
+            tracing::info!(
+                max_rows = n,
+                "verify steps stay below the rows a V100 runs over an F16 copy of the output \
+                 head, whose room goes to the KV cache (--spec-max-rows N sets it)"
+            );
         }
         // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
         // not the gate, decides its depth at many users on one integrated GPU (#1373).
@@ -8454,7 +8477,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let split = tp_node::splits_drafter(&cfg);
+            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks, split)?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
@@ -13790,6 +13814,23 @@ struct StepPlan {
 /// depth or the longest draft if deeper. With `pad_longest` (`--spec-pad-longest`) the step
 /// pads only to its longest draft: fewer rows of attention, DeltaNet, dense and LM-head work
 /// when every draft stopped early, at the price of a verify graph per row count.
+/// The `--spec-max-rows` of a `--tp` rank on V100s (`volta_rank`) that was given none, with a
+/// block drafter of `block` drafts under the depth policy: one below the rows from which ggml
+/// runs the head as cuBLAS over an F16 copy ([`vram::head_pool_bytes`]), where `max_seqs`
+/// sequences' blocks reach them. The room for that copy (2.5 GiB for Muse Glimmer's head) was
+/// kept free on both GPUs, and put its sliding-window rings in host memory: an 8K-class prompt
+/// ran at 726 tok/s against 1,435 on the layer split, over 4 sequences.
+fn rank_max_rows(
+    volta_rank: bool,
+    block: Option<usize>,
+    spec: &crate::spec::SpecConfig,
+    max_seqs: usize,
+) -> Option<usize> {
+    let rows = max_seqs * (1 + spec.k.min(block?));
+    (volta_rank && !spec.fixed && !spec.max_rows_given && rows >= vram::CUBLAS_MIN_ROWS)
+        .then_some(vram::CUBLAS_MIN_ROWS - 1)
+}
+
 /// `--spec-max-rows` where it holds: the depth policy's (an MTP head or block drafter without a
 /// fixed depth, as `depth` in the loader), 0 (no cap) otherwise.
 fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) -> usize {

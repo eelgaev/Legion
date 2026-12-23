@@ -87,6 +87,8 @@ pub struct PairSum {
     err: usize,
     /// Per rank: the messages it has sent (pieces).
     sent: [AtomicU64; MAX_RANKS],
+    /// Per rank: the sums it has started ([`Self::all_reduces`]).
+    issued: [AtomicU32; MAX_RANKS],
     /// Per rank: the sums its thread has reached, and has queued (GPU sums).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     arrived: [AtomicU64; MAX_RANKS],
@@ -173,6 +175,7 @@ impl PairSum {
             err: data(word, status)?,
             _status: st,
             sent: Default::default(),
+            issued: Default::default(),
             arrived: Default::default(),
             queued: Default::default(),
         })
@@ -180,10 +183,6 @@ impl PairSum {
 
     pub fn ranks(&self) -> usize {
         self.done.len()
-    }
-
-    pub(crate) fn abort(&self) {
-        self.err_word().store(1, Ordering::Release);
     }
 
     // Each link has consecutive inboxes for rank 0 and the follower.
@@ -229,6 +228,16 @@ impl PairSum {
             }
             "the GPUs' all-reduce timed out (one GPU stopped sending its partial sums)".into()
         })
+    }
+
+    /// The sums rank `rank` has started so far.
+    pub fn all_reduces(&self, rank: usize) -> u32 {
+        self.issued[rank].load(Ordering::Acquire)
+    }
+
+    /// Fails every sum from now on, the other rank's waiting one included.
+    pub fn abort(&self) {
+        self.err_word().store(1, Ordering::Release);
     }
 
     fn err_word(&self) -> &AtomicU32 {
@@ -326,6 +335,7 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
     // SAFETY: a node of ours; its source, its data and the inboxes are host memory.
     unsafe {
         let (s, me) = node_of(dst);
+        s.issued[me].fetch_add(1, Ordering::AcqRel);
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
         for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {
@@ -406,6 +416,7 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
         if let Some(e) = s.error() {
             return Err(e);
         }
+        s.issued[me].fetch_add(1, Ordering::AcqRel);
         let k = s.arrived[me].load(Ordering::Relaxed) + 1;
         s.meet(&s.arrived, me, k)?;
         let x = (*dst.src[0]).data as *const u8;

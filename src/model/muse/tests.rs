@@ -36,15 +36,19 @@ fn parses_the_tiny_model() {
 /// The tiny model's forward pass in plain Rust (f64), from the weights as written: logits for
 /// every position of `tokens`, `[n][n_vocab]`.
 fn reference(seed: u64, tokens: &[u32]) -> Vec<f32> {
+    reference_kv(seed, tokens, tiny::N_HEAD_KV)
+}
+
+fn reference_kv(seed: u64, tokens: &[u32], kv: i64) -> Vec<f32> {
     use std::collections::HashMap;
-    let w: HashMap<String, Vec<f64>> = tiny::tensors(seed)
+    let w: HashMap<String, Vec<f64>> = tiny::head_tensors(seed, tiny::N_HEAD, kv)
         .into_iter()
         .map(|(n, _, v)| (n, v.into_iter().map(f64::from).collect()))
         .collect();
     let (e, nh, nkv, d, nff) = (
         tiny::E as usize,
         tiny::N_HEAD as usize,
-        tiny::N_HEAD_KV as usize,
+        kv as usize,
         tiny::HEAD as usize,
         tiny::N_FF as usize,
     );
@@ -397,4 +401,82 @@ fn nvfp4_embedding_rows_take_the_tensor_scale() {
     };
     let want: Vec<f32> = [4, 0, 4].iter().flat_map(|&r| row(r)).collect();
     assert_eq!(out.to_f32(), want);
+}
+
+/// Compare every logit across ranks, then with the independent F64 forward pass.
+#[test]
+fn planned_prompt_and_decode() {
+    for kv in [1, 2] {
+        planned_logits(kv);
+    }
+}
+
+fn planned_logits(kv: i64) {
+    use crate::model::core::pair::sum::{PairSum, tests::Probe};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write_heads(&path, 5, tiny::N_HEAD, kv).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let tokens: Vec<_> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
+    let want = reference_kv(5, &tokens, kv);
+    for n in 2..=4 {
+        let plan = crate::tp::serve::plan_for(&[&g], &vec![1000; n], n > 2).unwrap();
+        let run = |hand: bool, slow: bool| {
+            let cpu = Backend::cpu().unwrap().buffer_type();
+            let mut sum =
+                PairSum::group(&vec![cpu; n], &vec![cpu; 2 * (n - 1)], cpu, 1024).unwrap();
+            sum.probe = Some(Probe {
+                slow,
+                ..Default::default()
+            });
+            let sum = Arc::new(sum);
+            let forward = |rank| {
+                let mut b = Backend::cpu().unwrap();
+                b.set_threads(1);
+                let share = if hand {
+                    crate::tp_net::shard::view(&g, rank, n)
+                } else {
+                    crate::tp::view(&g, 0, &plan, rank)
+                }
+                .unwrap();
+                let mut m = Model::load(&share, |_| b.buffer_type()).unwrap();
+                m.set_tp_pair(Some((sum.clone(), rank)));
+                if !hand {
+                    m.set_tp_plan(&plan, rank);
+                }
+                let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+                let mut alloc = None;
+                let mut got = m
+                    .forward(&mut b, &mut alloc, &mut st, &tokens[..16], true)
+                    .unwrap();
+                for token in tokens[16..].chunks(1) {
+                    got.extend(
+                        m.forward(&mut b, &mut alloc, &mut st, token, false)
+                            .unwrap(),
+                    );
+                }
+                assert_eq!(sum.all_reduces(rank) as usize, 5 * plan.joins.len());
+                assert!(got.iter().all(|x| x.is_finite()));
+                let (diff, scale) = max_diff(&want, &got);
+                assert!(
+                    diff <= 2e-3 * scale.max(1.0),
+                    "rank {rank}/{n}, diff {diff}"
+                );
+                got.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            std::thread::scope(|s| {
+                let followers: Vec<_> = (1..n).map(|r| s.spawn(move || forward(r))).collect();
+                let bits = forward(0);
+                for h in followers {
+                    assert_eq!(bits, h.join().unwrap());
+                }
+                assert!(!sum.failed());
+                bits
+            })
+        };
+        let expected = run(n == 2, n > 2);
+        assert_eq!(expected, run(false, false), "{n} ranks");
+    }
 }

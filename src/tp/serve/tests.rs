@@ -83,3 +83,55 @@ fn digests() {
     tiny::write(&wide, &cfg).unwrap();
     assert_ne!(of(&[&GgufFile::open(&wide).unwrap()], 2), of(&[&m], 2));
 }
+
+#[test]
+fn muse_views_and_sums() {
+    use crate::model::muse::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    for (q, kv) in [(tiny::N_HEAD, tiny::N_HEAD_KV), (32, 2)] {
+        tiny::write_heads(&path, 3, q, kv).unwrap();
+        let g = GgufFile::open(&path).unwrap();
+        for n in 2..=8 {
+            let p = plan_for(&[&g], &vec![1000; n], n > 2).unwrap();
+            let split = n == 2 || (kv == 1 && n <= q as usize);
+            assert_eq!(p.joins.len(), tiny::N_LAYER * if split { 2 } else { 1 });
+            let mut heads = 0;
+            let mut rows = 0;
+            for rank in 0..n {
+                let mine = view(&g, 0, &p, rank).unwrap();
+                let hp = Hparams::from_gguf(&mine).unwrap();
+                assert!(hp.arch.sliding_layer(&hp, 0));
+                assert!(!hp.arch.sliding_layer(&hp, 3));
+                assert_eq!(hp.n_head_kv, if n == 2 { 1 } else { kv });
+                assert!(crate::model::core::paged::supported(
+                    hp.head_dim,
+                    hp.n_head,
+                    hp.n_head_kv
+                ));
+                heads += hp.n_head;
+                let ff = mine.get_u64("muse-glimmer.feed_forward_length").unwrap();
+                rows += ff;
+                for il in 0..hp.n_layer {
+                    let shape = |name| {
+                        mine.tensor(&format!("blk.{il}.{name}.weight"))
+                            .unwrap()
+                            .shape
+                    };
+                    assert_eq!(shape("ffn_down")[0], ff);
+                    assert_eq!(shape("ffn_gate")[1], ff);
+                    assert_eq!(shape("ffn_up")[1], ff);
+                    assert_eq!(shape("attn_gate")[1], (hp.n_head * hp.head_dim) as u64);
+                    assert_eq!(shape("attn_output")[0], shape("attn_gate")[1]);
+                }
+                if n == 2 {
+                    let hand = shard::view(&g, rank, 2).unwrap();
+                    same(&mine, &hand);
+                    assert_eq!(hp, Hparams::from_gguf(&hand).unwrap());
+                }
+            }
+            assert_eq!(heads, if split { q } else { q * n as i64 });
+            assert_eq!(rows, tiny::N_FF as u64);
+        }
+    }
+}

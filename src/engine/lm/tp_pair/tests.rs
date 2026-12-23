@@ -82,10 +82,16 @@ fn each_rank_takes_its_own_end_once() {
 async fn replies(cfg: LmConfig) -> (Vec<String>, u64) {
     let engine = tokio::task::spawn_blocking(|| LmEngine::load(cfg));
     let engine = engine.await.unwrap().unwrap();
-    generate(engine, false, false).await
+    generate(engine, Round::Batch, false).await
 }
 
-async fn generate(engine: LmEngine, verify: bool, fail: bool) -> (Vec<String>, u64) {
+enum Round {
+    Batch,
+    Resume,
+    Rollback,
+}
+
+async fn generate(engine: LmEngine, mode: Round, fail: bool) -> (Vec<String>, u64) {
     use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
     use futures::StreamExt;
     let start = |prompt: &str| {
@@ -113,6 +119,7 @@ async fn generate(engine: LmEngine, verify: bool, fail: bool) -> (Vec<String>, u
     let mut out = Vec::new();
     let batch = [&fox[..], "0123456789", "tensor parallel"];
     let one = &batch[..1];
+    let verify = !matches!(mode, Round::Batch);
     for round in [if verify { one } else { &batch[..] }, one] {
         let streams: Vec<_> = round.iter().map(|p| start(p)).collect();
         for mut s in streams {
@@ -140,7 +147,7 @@ async fn generate(engine: LmEngine, verify: bool, fail: bool) -> (Vec<String>, u
         }
     }
     let spec = engine.stats().spec;
-    if verify {
+    if matches!(mode, Round::Rollback) {
         assert!(spec.drafted > spec.accepted);
     }
     (out, spec.drafted)
@@ -229,7 +236,7 @@ fn a_plan_needs_its_ranks() {
 
 async fn local_ranks_match_ordered_sums(mut c: LmConfig) {
     use crate::model::core::pair::sum::tests::Probe;
-    let one = generate(LmEngine::load(c.clone()).unwrap(), true, false).await;
+    let one = generate(LmEngine::load(c.clone()).unwrap(), Round::Rollback, false).await;
     assert_eq!(one.0[0], one.0[1]);
     c.tp_plan = Some(crate::tp::Mode::Run);
     let even = [2, 3, 4, 5, 8].map(|n| (n, false));
@@ -246,12 +253,12 @@ async fn local_ranks_match_ordered_sums(mut c: LmConfig) {
                 ..Default::default()
             });
             let engine = load_ranks(c.clone(), Arc::new(sum)).unwrap();
-            generate(engine, true, fail)
+            generate(engine, Round::Rollback, fail)
         };
         let want = run(true, false).await;
         if n == 3 && !uneven {
             let engine = LmEngine::load(c.clone()).unwrap();
-            assert_eq!(want, generate(engine, true, false).await);
+            assert_eq!(want, generate(engine, Round::Rollback, false).await);
         }
         assert_eq!(want, run(false, false).await, "{n}, uneven {uneven}");
         if uneven {
@@ -265,4 +272,86 @@ async fn local_ranks_match_ordered_sums(mut c: LmConfig) {
             assert!(run(false, true).await.0.is_empty());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_muse_resumes_across_windows() {
+    use crate::model::core::pair::sum::tests::Probe;
+    use crate::model::muse::tiny;
+    use crate::spec::dflash::tiny::{TINY_V2, TinyDraft, write_gguf};
+    use crate::spec::{SpecConfig, SpecKind};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write_heads(&path, 11, 4, 2).unwrap();
+    let mut cfg = LmConfig {
+        model_name: Some("tiny".into()),
+        ctx_size: 512,
+        threads: 1,
+        max_seqs: 2,
+        max_batch_tokens: 40,
+        prefill_chunk: 16,
+        ring_step: Some(16),
+        use_ref: true,
+        tp_plan: Some(crate::tp::Mode::Run),
+        ..LmConfig::new(&path, DeviceChoice::Cpu)
+    };
+    for n in 2..=4 {
+        cfg.tp = n;
+        let reference = if n == 2 {
+            LmEngine::load(LmConfig {
+                tp_plan: None,
+                ..cfg.clone()
+            })
+            .unwrap()
+        } else {
+            let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+            let mut sum =
+                PairSum::group(&vec![cpu; n], &vec![cpu; 2 * (n - 1)], cpu, 3072).unwrap();
+            sum.probe = Some(Probe {
+                slow: true,
+                ..Default::default()
+            });
+            load_ranks(cfg.clone(), Arc::new(sum)).unwrap()
+        };
+        let want = generate(reference, Round::Resume, false).await;
+        assert_eq!(want.0[0], want.0[1]);
+        let engine = LmEngine::load(cfg.clone()).unwrap();
+        assert_eq!(
+            want,
+            generate(engine, Round::Resume, false).await,
+            "{n} ranks"
+        );
+    }
+
+    cfg.spec.kind = SpecKind::Mtp;
+    let e = LmEngine::load(cfg.clone()).err().unwrap().to_string();
+    assert!(e.contains("no MTP head"), "{e}");
+
+    let draft = dir.path().join("dflash.gguf");
+    cfg.spec = SpecConfig {
+        kind: SpecKind::Dflash,
+        fixed: true,
+        draft: Some(draft.clone()),
+        ..Default::default()
+    };
+    for k in [0, 5] {
+        cfg.spec.k = k;
+        let e = LmEngine::load(cfg.clone()).err().unwrap().to_string();
+        assert!(e.contains("drafter") && e.contains("--tp 2"), "{e}");
+    }
+    cfg.tp = 2;
+    write_gguf(
+        &draft,
+        &TinyDraft {
+            v2: Some(TINY_V2),
+            n_ff: 128,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let planned = generate(LmEngine::load(cfg.clone()).unwrap(), Round::Resume, false).await;
+    cfg.tp_plan = None;
+    let hand = generate(LmEngine::load(cfg).unwrap(), Round::Resume, false).await;
+    assert!(hand.1 > 0);
+    assert_eq!(planned, hand);
 }
