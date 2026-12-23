@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::attention;
 use super::program::{Check, Id, Program, Relation};
 use super::proof::{Held, Join, Maps, Run, derive};
 
@@ -28,13 +29,14 @@ pub struct Cost {
     /// Bytes of weights, by rank.
     pub bytes: Vec<u64>,
     pub sums_ns: u64,
+    pub replica_ns: u64,
 }
 
 impl Cost {
     /// Every interval lasts as long as its slowest rank.
     pub fn time(&self) -> u64 {
         let slowest = |i: &Vec<u64>| i.iter().max().copied().unwrap_or(0);
-        self.intervals.iter().map(slowest).sum::<u64>() + self.sums_ns
+        self.intervals.iter().map(slowest).sum::<u64>() + self.sums_ns + self.replica_ns
     }
 }
 
@@ -131,22 +133,45 @@ struct Choice {
 
 /// Every single cut of `g` over `limits`, each proved, and why the others are none.
 pub fn candidates(g: &Program, limits: &[Limit]) -> Check<(Vec<Candidate>, Vec<String>)> {
+    if !g.attention.is_empty() {
+        g.check()?;
+    }
     let (mut found, mut refused) = (Vec::new(), Vec::new());
     for c in choices(g) {
         let ok = edges(g, &c);
-        let inside = |x: u64| ok.contains(&x);
-        let granule = granule(&ok, c.size);
-        let one = partitions(c.size, granule, limits, |_, r| {
-            inside(r.at) && inside(r.at + r.len)
-        })
-        .and_then(|runs| {
+        let make = |runs: Vec<Vec<Run>>| {
             let maps = c.axes.iter().map(|&a| (a, runs.clone())).collect();
             candidate(g, maps, limits)
-        });
-        match one {
-            Ok(c) if c.cost.bytes.len() == limits.len() => found.push(c),
-            Ok(_) => refused.push(format!("axes {:?}: nothing to cut", c.axes)),
-            Err(e) => refused.push(format!("axes {:?}: {e}", c.axes)),
+        };
+        let query = g.attention.contains_key(&c.axes[0]);
+        if !query || limits.len() <= 2 {
+            let inside = |x: u64| ok.contains(&x);
+            let granule = granule(&ok, c.size);
+            let one = partitions(c.size, granule, limits, |_, r| {
+                inside(r.at) && inside(r.at + r.len)
+            })
+            .and_then(make);
+            match one {
+                Ok(c) => {
+                    found.push(c);
+                    continue;
+                }
+                Err(e) if !query => {
+                    refused.push(format!("axes {:?}: {e}", c.axes));
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+        let options = attention::splits(g, &c.axes, &ok, limits);
+        if options.is_empty() {
+            refused.push(format!("axes {:?}: no uniform paged query split", c.axes));
+        }
+        for runs in options {
+            match make(runs) {
+                Ok(c) => found.push(c),
+                Err(e) => refused.push(format!("axes {:?}: {e}", c.axes)),
+            }
         }
     }
     Ok((found, refused))
@@ -155,6 +180,7 @@ pub fn candidates(g: &Program, limits: &[Limit]) -> Check<(Vec<Candidate>, Vec<S
 /// `maps` with its proof and cost.
 pub fn candidate(g: &Program, maps: Maps, limits: &[Limit]) -> Check<Candidate> {
     let joins = derive(g, &maps)?;
+    attention::validate(g, &Held::part(&g.axes, &maps), false)?;
     let cost = cost(g, &maps, &joins, limits)?;
     Ok(Candidate { maps, cost, joins })
 }
@@ -168,6 +194,15 @@ pub fn choose(g: &Program, limits: &[Limit], options: &[Candidate]) -> Check<Can
         by_rank.map(|(b, l)| b.saturating_sub(l.vram)).sum()
     };
     let mut best = candidate(g, Maps::new(), limits)?;
+    // An unsupported global ratio may still have a legal split.
+    if attention::validate(g, &Held::part(&g.axes, &best.maps), true).is_err()
+        && let Some(c) = options
+            .iter()
+            .filter(|c| attention::validate(g, &Held::part(&g.axes, &c.maps), true).is_ok())
+            .min_by_key(|c| (over(c), c.cost.time()))
+    {
+        best = c.clone();
+    }
     let mut left: Vec<&Candidate> = options.iter().collect();
     while !left.is_empty() {
         let cut: BTreeSet<Id> = touched(g, &best.maps);
@@ -184,6 +219,7 @@ pub fn choose(g: &Program, limits: &[Limit], options: &[Candidate]) -> Check<Can
             _ => break,
         }
     }
+    attention::validate(g, &Held::part(&g.axes, &best.maps), true)?;
     match over(&best) {
         0 => Ok(best),
         n => Err(format!("{n} bytes of weights too many, however cut")),
@@ -297,6 +333,7 @@ fn cost(g: &Program, maps: &Maps, joins: &[Join], limits: &[Limit]) -> Check<Cos
     let mut out = Cost {
         intervals: vec![vec![0; limits.len()]],
         bytes: vec![0; limits.len()],
+        replica_ns: attention::replica_ns(g, &held, limits),
         sums_ns: limits.iter().map(|l| l.sum_ns).max().unwrap_or(0) * joins.len() as u64,
     };
     let ends: BTreeSet<Id> = joins.iter().map(|j| j.producer).collect();

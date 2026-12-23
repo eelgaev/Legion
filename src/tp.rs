@@ -10,6 +10,7 @@
 //! from operation to operation (GSPMD, <https://arxiv.org/abs/2105.04663>), and searched by cost without hints from the model's
 //! author (Alpa, <https://arxiv.org/abs/2201.12023>).
 
+mod attention;
 pub(crate) mod binding;
 pub(crate) mod codecs;
 pub(crate) mod guard;

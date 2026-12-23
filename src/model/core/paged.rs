@@ -1914,8 +1914,11 @@ fn quant_ok() -> bool {
 /// the GQA ratios (query heads per kv head) the kernels are instantiated for, `launch_d` in
 /// `src/cuda/paged_attn/` (6: Qwen3.5 / 3.6 / 3.8-27B, 24 query heads over 4 kv heads).
 pub fn supported(head_dim: i64, n_head: i64, n_head_kv: i64) -> bool {
-    matches!(head_dim, 128 | 256 | 512)
-        && n_head_kv > 0
+    matches!(head_dim, 128 | 256 | 512) && supported_group(n_head, n_head_kv)
+}
+
+pub(crate) fn supported_group(n_head: i64, n_head_kv: i64) -> bool {
+    n_head_kv > 0
         && n_head % n_head_kv == 0
         && matches!(n_head / n_head_kv, 1 | 2 | 4 | 6 | 8 | 12 | 16)
 }

@@ -5607,13 +5607,10 @@ impl LmEngine {
         }
     }
 
-    /// What `--tp-plan check` prints: the plan of `cfg`'s model over its `--tp` GPUs or
-    /// `--tp-peers`. Reads the files' headers only.
+    /// The local run's plan, from the files' headers only.
     pub fn tp_plan_report(cfg: &LmConfig) -> Result<String, LoadError> {
-        let ranks = cfg.tp_net.as_ref().map_or(cfg.tp, |t| t.n_ranks());
-        if ranks < 2 {
-            return Err(LoadError::Device("--tp-plan needs --tp 2 or more".into()));
-        }
+        tp_pair::check(cfg)?;
+        let ranks = cfg.tp;
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(cfg))?;
         tp_node::plan(cfg, &gguf, ranks).map(|p| p.1)
     }
@@ -5729,18 +5726,6 @@ impl LmEngine {
         // connections to the other ranks.
         if cfg.tp_plan.is_some() {
             let n = cfg.tp_pair.as_ref().unwrap().sum.ranks();
-            if !gguf.architecture().as_deref().is_some_and(tp_pair::by_rank) {
-                return Err(LoadError::Device(
-                    "--tp-plan run needs dense Qwen3.5 or Muse Glimmer".into(),
-                ));
-            }
-            if drafts_with_mtp_head(&cfg.spec)
-                && !crate::model::core::Hparams::from_gguf(&gguf)?.arch.mtp()
-            {
-                return Err(LoadError::Device(
-                    "--tp-plan run: this model has no MTP head, use --spec none".into(),
-                ));
-            }
             cfg.tp_planned = Some(Arc::new(tp_node::plan(&cfg, &gguf, n)?.0));
         }
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;

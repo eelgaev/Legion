@@ -6,10 +6,13 @@ use std::fmt::Write;
 use super::{Check, Cut, Describe, Limit, Plan};
 use crate::engine::lm::conv_tier::Sha256;
 use crate::gguf::GgufFile;
-use crate::model::core::Hparams;
+use crate::model::core::{Hparams, KvTypes};
 
 #[cfg(test)]
 mod tests;
+
+/// Estimated effective weight bytes per microsecond. Measure with the sums.
+pub(crate) const SPEED: u64 = 1000;
 
 /// What `--tp-plan` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -24,10 +27,10 @@ pub enum Mode {
 /// (`files[1]`), over `ranks` equal GPUs. Every rank makes it on its own from the files'
 /// headers.
 pub fn plan(files: &[&GgufFile], ranks: usize) -> Check<Plan> {
-    plan_for(files, &vec![1000; ranks], false)
+    plan_for(files, &vec![SPEED; ranks])
 }
 
-pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], whole_groups: bool) -> Check<Plan> {
+pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64]) -> Check<Plan> {
     let (model, heads) = files.split_first().ok_or("no model")?;
     let hp = Hparams::from_gguf(model).map_err(|e| e.to_string())?;
     let mut d = Describe::new(model, 0);
@@ -39,11 +42,11 @@ pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], whole_groups: bool) 
     let digests: Vec<_> = files.iter().map(|g| identity(g)).collect();
     let gpu = Limit {
         vram: u64::MAX,
-        speed: 1000,
-        sum_ns: 0,
+        speed: SPEED,
+        sum_ns: super::attention::sum_ns(speeds.len()),
     };
     let limits: Vec<_> = speeds.iter().map(|&speed| Limit { speed, ..gpu }).collect();
-    super::binding::compile_for(d.finish()?, &digests, &limits, whole_groups)
+    super::binding::compile(d.finish()?, &digests, &limits)
 }
 
 /// A digest of `g`'s metadata and of its tensors' names, types, shapes and places. Not of the
@@ -68,6 +71,10 @@ pub fn short(digest: &[u8; 32]) -> String {
 /// What `p`, made of `files`, cuts and where, the counts each rank's model has, its bytes of
 /// weights and the sums per step.
 pub fn report(files: &[&GgufFile], p: &Plan) -> String {
+    report_for(files, p, KvTypes::default()).expect("F16 fits any head")
+}
+
+pub(crate) fn report_for(files: &[&GgufFile], p: &Plan, types: KvTypes) -> Check<String> {
     let ranks = p.ranks.len();
     let mut out = format!(
         "tensor-parallel plan over {ranks} GPUs, digest {}\n\ncut (entries per GPU):\n",
@@ -100,6 +107,34 @@ pub fn report(files: &[&GgufFile], p: &Plan) -> String {
     for ((name, kept), n) in lines {
         let _ = writeln!(out, "  {name} x{n}: {kept}");
     }
+    let cut: std::collections::BTreeSet<_> = p.ranks[0]
+        .cuts
+        .keys()
+        .map(|&id| {
+            let param = &p.global.params[id as usize];
+            (param.file as usize, param.name.as_str())
+        })
+        .collect();
+    let mut replicated = std::collections::BTreeSet::new();
+    for (file, g) in files.iter().enumerate() {
+        for t in g.tensors() {
+            if !cut.contains(&(file, t.name.as_str())) {
+                let mut name: Vec<_> = t.name.split('.').collect();
+                if name.len() > 2 && name[0] == "blk" {
+                    name[1] = "*";
+                }
+                replicated.insert(name.join("."));
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "replicated weights: {}",
+        replicated.into_iter().collect::<Vec<_>>().join(", ")
+    );
+    for (key, why) in &p.whole {
+        let _ = writeln!(out, "  {key} whole: {why}");
+    }
     out += "counts:\n";
     let mut seen = BTreeMap::new();
     for (i, d) in p.global.dims.iter().enumerate() {
@@ -108,6 +143,48 @@ pub fn report(files: &[&GgufFile], p: &Plan) -> String {
     }
     for (key, n) in seen {
         let _ = writeln!(out, "  {key}: {n}");
+    }
+    let held = super::proof::Held::part(&p.global.axes, &p.maps);
+    let mut layers = BTreeMap::new();
+    for (&q, &(kv, width)) in &p.global.attention {
+        let mut copies = 0;
+        let mut sizes = std::collections::BTreeSet::new();
+        let mut shares = vec![];
+        for rank in 0..ranks {
+            let query = held.axis(q, rank)[0];
+            let key = held.axis(kv, rank)[0];
+            sizes.insert(query.len);
+            copies += key.len;
+            let (d, values) = (width as usize, (key.len * width) as usize);
+            if !types.k.fits(d, values) || !types.v.fits(d, values) {
+                return Err(format!(
+                    "rank {rank}: cache row of {values} values does not fit {types:?}"
+                ));
+            }
+            shares.push(format!(
+                "Q {}..{}, KV {}..{}, {} B",
+                query.at,
+                query.at + query.len,
+                key.at,
+                key.at + key.len,
+                types.row_bytes(d, values)
+            ));
+        }
+        let extra = copies - p.global.axes[kv as usize].size;
+        let why = if sizes.len() > 1 {
+            ", uneven to fit uniform paged groups and blocks"
+        } else {
+            ""
+        };
+        let line = format!("{} ({extra} extra KV copies{why})", row(shares));
+        *layers.entry(line).or_insert(0) += 1;
+    }
+    for (line, n) in layers {
+        let _ = writeln!(
+            out,
+            "  attention x{n}, KV {:?}/{:?} per cached cell per layer: {line}",
+            types.k, types.v
+        );
     }
     let gib = |b: u64| format!("{:.2}", b as f64 / (1u64 << 30) as f64);
     let whole: u64 = files.iter().flat_map(|g| g.tensors()).map(|t| t.size).sum();
@@ -126,6 +203,8 @@ pub fn report(files: &[&GgufFile], p: &Plan) -> String {
         whole - left.sum::<u64>()
     };
     let bytes = row(p.ranks.iter().map(|r| gib(mine(r))).collect());
+    let exact = row(p.ranks.iter().map(|r| mine(r).to_string()).collect());
+    let _ = writeln!(out, "weight bytes: {exact} of {whole}");
     let _ = writeln!(out, "weights: {bytes} GiB of {}", gib(whole));
     let head = |j: &&super::Join| p.global.nodes[j.producer as usize].site.space > 0;
     let drafts = p.joins.iter().filter(head).count();
@@ -133,5 +212,5 @@ pub fn report(files: &[&GgufFile], p: &Plan) -> String {
     if drafts > 0 {
         let _ = write!(out, ", {drafts} a drafted token");
     }
-    out
+    Ok(out)
 }

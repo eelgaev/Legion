@@ -36,18 +36,18 @@ fn parses_the_tiny_model() {
 /// The tiny model's forward pass in plain Rust (f64), from the weights as written: logits for
 /// every position of `tokens`, `[n][n_vocab]`.
 fn reference(seed: u64, tokens: &[u32]) -> Vec<f32> {
-    reference_kv(seed, tokens, tiny::N_HEAD_KV)
+    reference_kv(seed, tokens, tiny::N_HEAD, tiny::N_HEAD_KV)
 }
 
-fn reference_kv(seed: u64, tokens: &[u32], kv: i64) -> Vec<f32> {
+fn reference_kv(seed: u64, tokens: &[u32], q: i64, kv: i64) -> Vec<f32> {
     use std::collections::HashMap;
-    let w: HashMap<String, Vec<f64>> = tiny::head_tensors(seed, tiny::N_HEAD, kv)
+    let w: HashMap<String, Vec<f64>> = tiny::head_tensors(seed, q, kv)
         .into_iter()
         .map(|(n, _, v)| (n, v.into_iter().map(f64::from).collect()))
         .collect();
     let (e, nh, nkv, d, nff) = (
         tiny::E as usize,
-        tiny::N_HEAD as usize,
+        q as usize,
         kv as usize,
         tiny::HEAD as usize,
         tiny::N_FF as usize,
@@ -406,23 +406,49 @@ fn nvfp4_embedding_rows_take_the_tensor_scale() {
 /// Compare every logit across ranks, then with the independent F64 forward pass.
 #[test]
 fn planned_prompt_and_decode() {
-    for kv in [1, 2] {
-        planned_logits(kv);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    let tokens: Vec<_> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
+    for (q, kv) in [(4, 1), (4, 2), (32, 2)] {
+        tiny::write_heads(&path, 5, q, kv).unwrap();
+        let g = GgufFile::open(&path).unwrap();
+        let want = reference_kv(5, &tokens, q, kv);
+        let ranks = if q == 32 { [3, 4, 8] } else { [2, 3, 4] };
+        planned_logits(&g, &tokens, &want, &ranks);
     }
 }
 
-fn planned_logits(kv: i64) {
+#[test]
+fn packed_queries_match_the_whole_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.gguf");
+    crate::model::qwen35::tiny::write_groups::<2, 8>(&path, &Default::default()).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let mut b = Backend::cpu().unwrap();
+    b.set_threads(1);
+    let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+    let tokens: Vec<_> = (0..20).map(|i| (i * 7 + 1) % 50).collect();
+    let want = m.prompt_logits_all(&mut b, &tokens).unwrap();
+    planned_logits(&g, &tokens, &want, &[3, 5]);
+}
+
+fn planned_logits(g: &GgufFile, tokens: &[u32], want: &[f32], ranks: &[usize]) {
     use crate::model::core::pair::sum::{PairSum, tests::Probe};
     use std::sync::Arc;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("m.gguf");
-    tiny::write_heads(&path, 5, tiny::N_HEAD, kv).unwrap();
-    let g = GgufFile::open(&path).unwrap();
-    let tokens: Vec<_> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
-    let want = reference_kv(5, &tokens, kv);
-    for n in 2..=4 {
-        let plan = crate::tp::serve::plan_for(&[&g], &vec![1000; n], n > 2).unwrap();
+    for &n in ranks {
+        let plan = crate::tp::plan(&[g], n).unwrap();
+        let hp = Hparams::from_gguf(g).unwrap();
+        let mut counts = vec![];
+        for rank in 0..n {
+            let share = crate::tp::view(g, 0, &plan, rank).unwrap();
+            let local = Hparams::from_gguf(&share).unwrap();
+            counts.push(local.n_head);
+        }
+        assert_eq!(counts.iter().sum::<i64>(), hp.n_head);
+        if n > hp.n_head_kv as usize {
+            assert!(counts.iter().any(|&q| q < hp.n_head / hp.n_head_kv));
+        }
         let run = |hand: bool, slow: bool| {
             let cpu = Backend::cpu().unwrap().buffer_type();
             let mut sum =
@@ -436,12 +462,15 @@ fn planned_logits(kv: i64) {
                 let mut b = Backend::cpu().unwrap();
                 b.set_threads(1);
                 let share = if hand {
-                    crate::tp_net::shard::view(&g, rank, n)
+                    crate::tp_net::shard::view(g, rank, n)
                 } else {
-                    crate::tp::view(&g, 0, &plan, rank)
+                    crate::tp::view(g, 0, &plan, rank)
                 }
                 .unwrap();
                 let mut m = Model::load(&share, |_| b.buffer_type()).unwrap();
+                if n > 2 {
+                    m.set_attention(crate::model::core::Attention::Paged);
+                }
                 m.set_tp_pair(Some((sum.clone(), rank)));
                 if !hand {
                     m.set_tp_plan(&plan, rank);
@@ -459,7 +488,7 @@ fn planned_logits(kv: i64) {
                 }
                 assert_eq!(sum.all_reduces(rank) as usize, 5 * plan.joins.len());
                 assert!(got.iter().all(|x| x.is_finite()));
-                let (diff, scale) = max_diff(&want, &got);
+                let (diff, scale) = max_diff(want, &got);
                 assert!(
                     diff <= 2e-3 * scale.max(1.0),
                     "rank {rank}/{n}, diff {diff}"

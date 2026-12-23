@@ -269,18 +269,53 @@ pub(super) fn plan(
     ranks: usize,
 ) -> Result<(crate::tp::Plan, String), LoadError> {
     let started = std::time::Instant::now();
+    if !gguf
+        .architecture()
+        .as_deref()
+        .is_some_and(super::tp_pair::by_rank)
+    {
+        return Err(LoadError::Device(
+            "--tp-plan run needs dense Qwen3.5 or Muse Glimmer".into(),
+        ));
+    }
+    if super::drafts_with_mtp_head(&cfg.spec)
+        && !crate::model::core::Hparams::from_gguf(gguf)?.arch.mtp()
+    {
+        return Err(LoadError::Device(
+            "--tp-plan run: this model has no MTP head, use --spec none".into(),
+        ));
+    }
     let head = planned_head(cfg, gguf)?;
     let files: Vec<&GgufFile> = std::iter::once(gguf).chain(&head).collect();
     let bad = |e: String| LoadError::Device(format!("--tp-plan: {e}"));
-    let speeds = vec![1000; ranks];
+    let speeds = vec![crate::tp::serve::SPEED; ranks];
     #[cfg(test)]
     let speeds = match cfg.tp_pair.as_ref().and_then(|p| p.sum.probe.as_ref()) {
         Some(t) if t.uneven => vec![2000, 1000, 1000],
         _ => speeds,
     };
-    let grouped = ranks > 2 && cfg.tp_plan == Some(crate::tp::Mode::Run);
-    let plan = crate::tp::serve::plan_for(&files, &speeds, grouped).map_err(bad)?;
-    let said = crate::tp::report(&files, &plan);
+    let plan = crate::tp::serve::plan_for(&files, &speeds).map_err(bad)?;
+    let check = cfg
+        .tp_pair
+        .as_ref()
+        .map_or(0..ranks, |p| p.rank..p.rank + 1);
+    for rank in check {
+        let share = crate::tp::view(gguf, 0, &plan, rank).map_err(bad)?;
+        let hp = crate::model::core::Hparams::from_gguf(&share)?;
+        if cfg.device != super::DeviceChoice::Cpu
+            && !plan.global.attention.is_empty()
+            && !crate::model::core::paged::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+        {
+            return Err(bad(format!(
+                "rank {rank}: unsupported paged attention, {} queries over {} KV of width {}",
+                hp.n_head, hp.n_head_kv, hp.head_dim
+            )));
+        }
+        if let Some(head) = &head {
+            crate::tp::view(head, 1, &plan, rank).map_err(bad)?;
+        }
+    }
+    let said = crate::tp::serve::report_for(&files, &plan, cfg.cache_types).map_err(bad)?;
     tracing::info!(
         digest = %crate::tp::short(&plan.digest),
         sums = plan.joins.len(),

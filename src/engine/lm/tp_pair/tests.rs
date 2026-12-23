@@ -230,6 +230,7 @@ fn a_plan_needs_its_ranks() {
     let e = LmEngine::load(cfg(2, Mode::Check)).err().unwrap();
     assert!(e.to_string().contains("only prints"), "{e}");
     assert!(LmEngine::tp_plan_report(&cfg(1, Mode::Check)).is_err());
+    assert!(LmEngine::tp_plan_report(&cfg(9, Mode::Check)).is_err());
     let said = LmEngine::tp_plan_report(&cfg(2, Mode::Check)).unwrap();
     assert!(said.contains("sums: 8 a step"), "{said}");
 }
@@ -263,7 +264,7 @@ async fn local_ranks_match_ordered_sums(mut c: LmConfig) {
         assert_eq!(want, run(false, false).await, "{n}, uneven {uneven}");
         if uneven {
             let g = crate::gguf::GgufFile::open(&c.model_path).unwrap();
-            let p = crate::tp::serve::plan_for(&[&g], &[2000, 1000, 1000], true).unwrap();
+            let p = crate::tp::serve::plan_for(&[&g], &[2000, 1000, 1000]).unwrap();
             let report = crate::tp::report(&[&g], &p);
             assert!(
                 report.contains("qwen35.feed_forward_length: 64 | 32 | 32"),
@@ -282,7 +283,7 @@ async fn planned_muse_resumes_across_windows() {
     use crate::spec::{SpecConfig, SpecKind};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.gguf");
-    tiny::write_heads(&path, 11, 4, 2).unwrap();
+    tiny::write_heads(&path, 11, 8, 2).unwrap();
     let mut cfg = LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
@@ -295,8 +296,15 @@ async fn planned_muse_resumes_across_windows() {
         tp_plan: Some(crate::tp::Mode::Run),
         ..LmConfig::new(&path, DeviceChoice::Cpu)
     };
-    for n in 2..=4 {
+    for n in [2, 3, 4, 8] {
         cfg.tp = n;
+        let g = crate::gguf::GgufFile::open(&path).unwrap();
+        let (_, run) = super::super::tp_node::plan(&cfg, &g, n).unwrap();
+        let check = LmConfig {
+            tp_plan: Some(crate::tp::Mode::Check),
+            ..cfg.clone()
+        };
+        assert_eq!(LmEngine::tp_plan_report(&check).unwrap(), run);
         let reference = if n == 2 {
             LmEngine::load(LmConfig {
                 tp_plan: None,
@@ -323,6 +331,23 @@ async fn planned_muse_resumes_across_windows() {
         );
     }
 
+    let qwen = dir.path().join("q.gguf");
+    crate::model::qwen35::tiny::write_groups::<2, 8>(&qwen, &Default::default()).unwrap();
+    for tp in [3, 5] {
+        let mut q = LmConfig {
+            tp,
+            model_path: qwen.clone(),
+            ..cfg.clone()
+        };
+        let file = crate::gguf::GgufFile::open(&qwen).unwrap();
+        let (_, run) = super::super::tp_node::plan(&q, &file, tp).unwrap();
+        q.tp_plan = Some(crate::tp::Mode::Check);
+        assert_eq!(LmEngine::tp_plan_report(&q).unwrap(), run);
+        q.tp_plan = Some(crate::tp::Mode::Run);
+        let engine = LmEngine::load(q).unwrap();
+        let (text, _) = generate(engine, Round::Resume, false).await;
+        assert_eq!(text[0], text[1]);
+    }
     cfg.spec.kind = SpecKind::Mtp;
     let e = LmEngine::load(cfg.clone()).err().unwrap().to_string();
     assert!(e.contains("no MTP head"), "{e}");

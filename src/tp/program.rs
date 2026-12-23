@@ -189,6 +189,8 @@ pub struct Program {
     pub axes: Vec<Axis>,
     pub nodes: Vec<Node>,
     pub dims: Vec<Dim>,
+    /// Query axis to KV axis and head width, one entry per attention layer.
+    pub attention: BTreeMap<Id, (Id, u64)>,
     /// Tensors that go with another one.
     pub companions: Vec<Binding>,
     /// Metadata a reader would work out from a count that is cut, by file and key: written out.
@@ -422,6 +424,20 @@ impl Program {
                 return Err(format!("axis {} in place {i}", a.id));
             }
             check_axis(&self.axes, a)?;
+        }
+        for (&q, &(kv, width)) in &self.attention {
+            let query = self.axes.get(q as usize).ok_or("no query axis")?;
+            let key = self.axes.get(kv as usize).ok_or("no KV axis")?;
+            let valid = match query.relation {
+                Relation::Group(parent, _) => parent == kv && key.relation == Relation::Free,
+                Relation::Free => key.size == 1 && key.relation == Relation::Whole,
+                _ => false,
+            };
+            if !valid || width == 0 {
+                return Err(format!(
+                    "invalid attention axes {q} and {kv}, width {width}"
+                ));
+            }
         }
         let (mut sites, mut made, mut states) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for n in &self.nodes {

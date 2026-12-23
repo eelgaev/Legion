@@ -93,8 +93,19 @@ fn muse_views_and_sums() {
         tiny::write_heads(&path, 3, q, kv).unwrap();
         let g = GgufFile::open(&path).unwrap();
         for n in 2..=8 {
-            let p = plan_for(&[&g], &vec![1000; n], n > 2).unwrap();
-            let split = n == 2 || (kv == 1 && n <= q as usize);
+            let p = plan(&[&g], n).unwrap();
+            let split = n <= q as usize;
+            let said = report(&[&g], &p);
+            if !split {
+                assert!(said.contains("head_count whole: fewer entries than ranks"));
+            }
+            if kv == 2 && n == 3 {
+                assert!(said.contains(
+                    "Q 0..12, KV 0..1, 512 B | Q 12..20, KV 0..2, 1024 B | Q 20..32, KV 1..2, 512 B"
+                ));
+                assert!(said.contains("2 extra KV copies, uneven"));
+            }
+            let mut bytes = vec![];
             assert_eq!(p.joins.len(), tiny::N_LAYER * if split { 2 } else { 1 });
             let mut heads = 0;
             let mut rows = 0;
@@ -103,7 +114,36 @@ fn muse_views_and_sums() {
                 let hp = Hparams::from_gguf(&mine).unwrap();
                 assert!(hp.arch.sliding_layer(&hp, 0));
                 assert!(!hp.arch.sliding_layer(&hp, 3));
-                assert_eq!(hp.n_head_kv, if n == 2 { 1 } else { kv });
+                if q == 32 && n == 3 {
+                    use crate::model::core::{KV_BLOCK, KvPool, KvRing};
+                    let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+                    let ring = KvRing::for_window(tiny::WINDOW as usize, 16, 1);
+                    let layers: Vec<_> = (0..hp.n_layer).collect();
+                    let pool =
+                        KvPool::new_ring(&hp, cpu, 4, &layers, Some(ring), KvTypes::default())
+                            .unwrap();
+                    assert_eq!(pool.n_blocks(), 4);
+                    assert!(pool.is_ring(0) && !pool.is_ring(3));
+                    let bytes = if rank == 1 { 1024 } else { 512 };
+                    assert_eq!(pool.bytes_per_block(), bytes * KV_BLOCK);
+                    let (k, v) = pool.pools(0);
+                    assert_eq!(k.nb()[1] + v.nb()[1], bytes);
+                }
+                let group = q / kv;
+                let start = if split { heads } else { 0 };
+                let first = start / group;
+                assert_eq!(hp.n_head_kv, (start + hp.n_head - 1) / group + 1 - first);
+                for name in ["blk.0.attn_k.weight", "blk.0.attn_v.weight"] {
+                    let all = tensor_bytes(&g, name);
+                    let stride = all.len() / kv as usize;
+                    let offset = first as usize * stride;
+                    assert_eq!(
+                        tensor_bytes(&mine, name),
+                        all[offset..offset + hp.n_head_kv as usize * stride]
+                    );
+                }
+                let total: u64 = mine.tensors().iter().map(|t| t.size).sum();
+                bytes.push(total.to_string());
                 assert!(crate::model::core::paged::supported(
                     hp.head_dim,
                     hp.n_head,
@@ -130,6 +170,7 @@ fn muse_views_and_sums() {
                     assert_eq!(hp, Hparams::from_gguf(&hand).unwrap());
                 }
             }
+            assert!(said.contains(&format!("weight bytes: {} of", bytes.join(" | "))));
             assert_eq!(heads, if split { q } else { q * n as i64 });
             assert_eq!(rows, tiny::N_FF as u64);
         }

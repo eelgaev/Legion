@@ -78,7 +78,7 @@ fn err(e: impl std::fmt::Display) -> LoadError {
 
 /// What `--tp-per-gpu` needs of `cfg` (before anything loads).
 pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
-    if cfg.tp_plan == Some(crate::tp::Mode::Run) {
+    if cfg.tp_plan.is_some() {
         if !(2..=MAX_RANKS).contains(&cfg.tp) {
             return Err(err("--tp-plan run needs --tp 2 through 8"));
         }

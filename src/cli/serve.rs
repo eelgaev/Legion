@@ -604,8 +604,9 @@ pub(super) struct ModelArgs {
     #[arg(long)]
     pub tp_per_gpu: bool,
     /// Dense Qwen3.5 and Muse Glimmer GGUFs. Check prints cuts, memory and sums.
-    /// Run serves with --tp 2 through 8 local ranks. Above two ranks, run keeps
-    /// whole query groups and only Qwen3.5 MTP can draft. Different cuts can change output.
+    /// Run serves with --tp 2 through 8 local ranks. Ranks can share KV heads
+    /// by copying their weights and cache. Above two ranks only Qwen3.5 MTP can
+    /// draft. Different cuts can change output.
     #[arg(long, value_name = "MODE", value_enum)]
     pub tp_plan: Option<legion::tp::Mode>,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its

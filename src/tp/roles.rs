@@ -219,6 +219,7 @@ impl<'d, 'a> Layer<'d, 'a> {
                 (kv, self.d.axis(h.n, Relation::Group(kv, h.n / n))?)
             }
         };
+        self.d.graph.attention.insert(q, (kv, h.width));
         self.count("attention.head_count", q, 1);
         self.count("attention.head_count_kv", kv, 1);
         let rows = match h.gate {

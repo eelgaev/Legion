@@ -40,40 +40,55 @@ pub struct Plan {
     pub ranks: Vec<RankPlan>,
     /// Of [`canonical`]: ranks with the same one do the same.
     pub digest: [u8; 32],
+    /// Counts left whole and why.
+    pub whole: BTreeMap<String, String>,
 }
 
 /// The fastest plan of `g` that fits `limits` and that every rank can load.
 pub fn compile(g: Program, files: &[[u8; 32]], limits: &[Limit]) -> Check<Plan> {
-    compile_for(g, files, limits, false)
-}
-
-pub(crate) fn compile_for(
-    g: Program,
-    files: &[[u8; 32]],
-    limits: &[Limit],
-    whole_groups: bool,
-) -> Check<Plan> {
     g.check()?;
     let (mut options, _) = candidates(&g, limits)?;
-    if whole_groups {
-        // Paged attention assigns the same number of consecutive queries to each KV head.
-        options.retain(|c| {
-            c.maps
-                .keys()
-                .all(|&a| !matches!(g.axes[a as usize].relation, super::Relation::Group(..)))
-        });
-    }
     // What no rank could load is no option, however fast.
-    options.retain(|c| bind(g.clone(), c.clone(), files).is_ok());
+    options.retain(|c| bind_parts(g.clone(), c.clone(), files).is_ok());
     let best = choose(&g, limits, &options)?;
     if best.maps.is_empty() && limits.len() > 1 {
         return Err("no cut that helps".into());
     }
-    bind(g, best, files)
+    let mut plan = bind(g, best, files)?;
+    let held = Held::part(&plan.global.axes, &plan.maps);
+    for d in &plan.global.dims {
+        let a = d.axes[0];
+        if held.is_cut(a) || plan.whole.contains_key(&d.key) {
+            continue;
+        }
+        let size = plan.global.axes[a as usize].size;
+        let reason = if size == 1 {
+            "one indivisible entry"
+        } else if size < limits.len() as u64 {
+            "fewer entries than ranks"
+        } else if options
+            .iter()
+            .any(|c| Held::part(&plan.global.axes, &c.maps).is_cut(a))
+        {
+            "estimated savings do not pay for the sum and replicas"
+        } else if plan.global.attention.contains_key(&a) {
+            "no loadable uniform paged split on block boundaries"
+        } else {
+            "no loadable cut with these tied counts and block sizes"
+        };
+        plan.whole.insert(d.key.clone(), reason.into());
+    }
+    Ok(plan)
 }
 
 /// Works out what each rank of `c` loads.
 pub fn bind(g: Program, c: Candidate, files: &[[u8; 32]]) -> Check<Plan> {
+    super::attention::validate(&g, &Held::new(&g.axes, &c.maps)?, true)?;
+    bind_parts(g, c, files)
+}
+
+// A single FFN option may still need an attention cut to launch.
+fn bind_parts(g: Program, c: Candidate, files: &[[u8; 32]]) -> Check<Plan> {
     let held = Held::new(&g.axes, &c.maps)?;
     let ranks = (0..held.ranks)
         .map(|rank| {
@@ -104,6 +119,7 @@ pub fn bind(g: Program, c: Candidate, files: &[[u8; 32]]) -> Check<Plan> {
         joins: c.joins,
         ranks,
         digest: [0; 32],
+        whole: BTreeMap::new(),
     };
     let mut h = Sha256::new();
     h.update(&canonical(&plan)?);
