@@ -753,6 +753,47 @@ unsafe extern "C" {
     fn legion_fp8_mm_launch(p: *const LaunchParams, stream: *mut std::os::raw::c_void) -> i32;
 }
 
+/// A matmul of 1 to 9 tokens on the GEMV ([`set_small_batch_gemv`]'s kernel and bits, whatever
+/// the switch says) for an op that launches it itself: E4M3 codes `[k, m]`, a scale per row, F32
+/// activations `[k, n]` and output `[m, n]`, contiguous device memory.
+#[cfg(feature = "cuda")]
+pub(crate) struct Gemv {
+    pub w: *const u8,
+    pub scale: *const f32,
+    pub x: *const f32,
+    pub dst: *mut f32,
+    pub k: i64,
+    pub m: i64,
+    pub n: i64,
+}
+
+#[cfg(feature = "cuda")]
+impl Gemv {
+    /// # Safety
+    /// The pointers are as the type says, on the device of `stream`.
+    pub(crate) unsafe fn launch(&self, stream: *mut std::os::raw::c_void) -> Result<(), String> {
+        let p = LaunchParams {
+            w: self.w,
+            x: self.x,
+            dst: self.dst,
+            k: self.k,
+            m: self.m,
+            n: self.n,
+            x_ld: self.k,
+            x_bf16: 0,
+            wscale: self.scale,
+            wscale_stride: 1,
+            gemv_max_n: SMALL_BATCH_GEMV_MAX_N as i64,
+            sliced_k: 0,
+        };
+        // SAFETY: the caller's.
+        match unsafe { legion_fp8_mm_launch(&p, stream) } {
+            0 => Ok(()),
+            e => Err(format!("fp8 gemv: launch failed ({e})")),
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_fp8_mm(
     dst: &ffi::ggml_tensor,
