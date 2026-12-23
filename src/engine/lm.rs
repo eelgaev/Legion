@@ -46,6 +46,7 @@ mod mtp_ngram;
 mod node;
 mod pair_tp;
 mod pipe;
+mod pipe_auto;
 pub mod pipe_split;
 mod plan;
 mod preempt;
@@ -2132,6 +2133,10 @@ pub struct LmConfig {
     /// per step rather than once per chunk (0: steps of a chunk). Each micro-chunk's graph is
     /// at most `pipeline_micro` tokens (with rings at most their step), whatever this is.
     pub pipeline_prompt: usize,
+    /// `--pipeline-auto` (#1467): with several stages that hold every routed expert, a prompt
+    /// prefilling alone takes steps of up to [`pipe_auto::STEP`] tokens in micro-chunks sized
+    /// by its length ([`pipe_auto::micro`]), instead of the two sizes above.
+    pub pipeline_auto: bool,
     /// The first layer of every stage after the first (empty: an even split by bytes over
     /// `gpus` stages). On the CPU it makes stages of their own backends, for tests.
     pub layer_split: Vec<usize>,
@@ -2630,6 +2635,7 @@ impl LmConfig {
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
+            pipeline_auto: false,
             layer_split: Vec::new(),
             attention: Default::default(),
             moe_kernel: Default::default(),
@@ -8653,6 +8659,40 @@ impl LmEngine {
             Vec::new()
         };
         let long_past = cfg.ctx_size.saturating_sub(long_micro).max(1);
+        // `--pipeline-auto` (#1467): the largest micro-chunk the memory left on each GPU holds.
+        let pipe_auto = if cfg.pipeline_auto
+            && pipeline_prompt > 0
+            && layout.node.is_none()
+            && ring.is_none()
+            && exec.model().experts().is_none()
+        {
+            let free: Vec<usize> = (layout.stages.iter())
+                .map(|(d, _)| d.map_or(usize::MAX, |d| d.memory().0))
+                .collect();
+            let ctx = cfg.ctx_size;
+            let cap = pipe_auto::cap(&free, exec.prompt_graphs(), |tokens| {
+                let tokens = tokens.min(ctx).max(1);
+                (exec.measure_prompt_step(tokens, ctx.saturating_sub(tokens)))
+                    .map_err(
+                        |e| tracing::warn!(error = %e, tokens, "--pipeline-auto: not measured"),
+                    )
+                    .ok()
+            });
+            tracing::info!(
+                max_micro = cap,
+                step = pipe_auto::STEP,
+                "--pipeline-auto: micro-chunks sized by the prompt (0: no room, the default's)"
+            );
+            cap
+        } else {
+            if cfg.pipeline_auto {
+                tracing::info!(
+                    "--pipeline-auto: off (it needs several GPUs of this machine that hold every \
+                     expert, and no sliding-window rings)"
+                );
+            }
+            0
+        };
         // The bounded host tier (one GPU): the pass step measured at load, which caps a
         // lend's passes to the VRAM it left free.
         let tier_step = match (&measured_long[..], &layout.stages[..]) {
@@ -8756,7 +8796,7 @@ impl LmEngine {
                         let det = conv_tier::det_tag(
                             cfg.residency.deterministic,
                             &format!(
-                                "{} {} {} {} {} {} {} {} {:?}",
+                                "{} {} {} {} {} {} {} {} {:?}{}",
                                 cfg.max_batch_tokens.max(1),
                                 cfg.prefill_chunk.max(1),
                                 cfg.prompt_grid,
@@ -8766,6 +8806,11 @@ impl LmEngine {
                                 micro,
                                 pipeline_prompt,
                                 long_prompts,
+                                // Nothing without the flag: the blocks kept before stay valid.
+                                match pipe_auto {
+                                    0 => String::new(),
+                                    n => format!(" auto {n}"),
+                                },
                             ),
                         );
                         format!("{cells}{plan}{det}")
@@ -8955,6 +9000,7 @@ impl LmEngine {
             long: long_prompts,
             micro,
             pipeline_prompt,
+            pipe_auto,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
             split_probe: split_probe.clone(),
@@ -9595,6 +9641,8 @@ struct Worker {
     /// Tokens per step of a prompt prefilling alone over several stages
     /// ([`LmConfig::pipeline_prompt`]; 0: off).
     pipeline_prompt: usize,
+    /// The largest micro-chunk `--pipeline-auto` takes ([`pipe_auto::cap`]; 0: off).
+    pipe_auto: usize,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
     /// off).
     pipeline_groups: usize,
@@ -12666,6 +12714,21 @@ impl Worker {
         if alone {
             budget = budget.max(self.pipeline_prompt);
         }
+        // `--pipeline-auto` (#1467): the prompt in as few steps as it takes, its micro-chunks
+        // sized by what is left of it. Every other step has the sizes it has without.
+        let auto = alone && self.pipe_auto > 0;
+        if auto {
+            budget = budget.max(pipe_auto::STEP);
+            let left = prefilling[0].prompt.len() - prefilling[0].n_past;
+            let micro = pipe_auto::micro(
+                left.min(pipe_auto::STEP),
+                self.exec.n_stages(),
+                self.pipe_auto,
+            );
+            self.exec.set_pipeline_micro(self.capped(micro));
+        } else if self.pipe_auto > 0 && !self.lent {
+            self.exec.set_pipeline_micro(self.micro);
+        }
         // The gather attention path materializes `n_kv × chunk × n_head` scores, so its
         // chunks stay at --prefill-chunk; paged attention does not, and a bigger chunk reads
         // the weights (every routed expert, in a MoE) once for more tokens. Sparse attention
@@ -12675,7 +12738,11 @@ impl Worker {
         // expert cache: 3.0 s, pipelined 2.3 s). The micro-chunks are the chunks' graphs.
         let chunk = if alone && (self.exec.paged() || self.exec.steps_paged()) {
             // Micro-chunks of at most the ring step (see above).
-            self.pipeline_prompt
+            if auto {
+                pipe_auto::STEP
+            } else {
+                self.pipeline_prompt
+            }
         } else if self.exec.kv_ring().is_some() {
             // A step of a sequence must fit its rings (with the window before it).
             self.ring_step

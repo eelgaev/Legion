@@ -41,6 +41,9 @@ pub struct Switches {
     /// That folded kernel split into producers and consumers
     /// ([`crate::model::core::set_gdn_pipe`]).
     pub gdn_pipe: Option<bool>,
+    /// A GB10's DeltaNet and mixer prompt kernels on Ada GPUs too
+    /// ([`crate::hw::per_device::set_ada_prompt`]).
+    pub ada_prompt: Option<bool>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -762,6 +765,7 @@ impl Switches {
         set(self.gdn_ahead, core::set_gdn_ahead);
         set(self.gdn_conv_fold, core::set_gdn_conv_fold);
         set(self.gdn_pipe, core::set_gdn_pipe);
+        set(self.ada_prompt, crate::hw::per_device::set_ada_prompt);
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);

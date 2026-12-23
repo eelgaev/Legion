@@ -321,7 +321,9 @@ pub(super) fn fits_up(up: Tensor<'_>, n: i64, hc: i64) -> bool {
 /// `hc · e` rows) computes each output tile in one CTA, the products in K order: the sums the
 /// kernel adds.
 pub(super) fn fits_up_bf16(up: Tensor<'_>, n: i64, hc: i64) -> bool {
-    let sms = sms_for(up);
+    // A GB10's, and an Ada GPU's under `--ada-prompt-kernels` (#1467).
+    let sms =
+        crate::hw::per_device::prompt_sms_on(up.cuda_device(), GPU_SMS.load(Ordering::Relaxed));
     let [rank, rows, u2, u3] = up.ne();
     let e = rows / hc.max(1);
     ON.load(Ordering::Relaxed)

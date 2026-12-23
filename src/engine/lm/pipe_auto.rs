@@ -1,0 +1,78 @@
+//! `--pipeline-auto` (#1467): the micro-chunk of a prompt read alone over several GPUs that hold
+//! every routed expert, chosen from the prompt's length instead of `--pipeline-micro`.
+//!
+//! Every micro-chunk reads all the experts it routes to, whatever its size, so a stage's time for
+//! `m` tokens is about `a + b * m`: `a` the weights' read, `b` a token's work. A prompt of `n`
+//! tokens over `s` stages takes `n / m + s - 1` rounds of it (the pipeline fills and drains), and
+//! `(n / m + s - 1) * (a + b * m)` is smallest at `m = sqrt(n * (a / b) / (s - 1))`. Micro-chunks
+//! of 512 tokens (the default) also keep a 10-of-512 MoE on the expert kernel made for decode
+//! ([`crate::model::nvfp4_mm::MV_MAX_N`]).
+//!
+//! Only prompts alone: with others decoding, a step holds up their next tokens, and those steps
+//! keep their sizes. Not over an expert cache: there a micro-chunk waits for the experts it misses,
+//! and bigger ones were slower for short prompts (#1368).
+
+/// Tokens a step takes at most. A request that arrives waits for the step under way.
+pub(crate) const STEP: usize = 32768;
+
+/// The largest micro-chunk.
+pub(crate) const MAX: usize = 4096;
+
+/// The smallest: the default's.
+const MIN: usize = super::PREFILL_CHUNK;
+
+/// `a / b`: the tokens whose own work takes a stage as long as reading its experts once. From
+/// Qwen3.8-Flash-Next NVFP4 on two L40S: 69 ms a round of 512 tokens at both 7.9K and 31.8K, of
+/// which about 35-42 ms the weights' read (an estimate from their bytes).
+const READ_TOKENS: usize = 700;
+
+/// Memory a GPU keeps free beside the prompt graphs' buffers when [`cap`] picks the largest
+/// micro-chunk: the decode and verify steps' buffers come later.
+const MARGIN: usize = 1 << 30;
+
+/// The micro-chunk for a step of `tokens` prompt tokens over `stages` stages, at most `cap`: the
+/// length's best size, then equal parts of the step (whole KV blocks), as a short last one reads
+/// about as many experts as a full one.
+pub(crate) fn micro(tokens: usize, stages: usize, cap: usize) -> usize {
+    let cap = cap.max(MIN);
+    if stages < 2 {
+        return cap;
+    }
+    let best = ((tokens * READ_TOKENS / (stages - 1)) as f64).sqrt() as usize;
+    let best = best.clamp(MIN, cap);
+    let parts = tokens.div_ceil(best).max(1);
+    tokens
+        .div_ceil(parts)
+        .next_multiple_of(crate::model::core::KV_BLOCK)
+        .clamp(MIN, cap)
+}
+
+/// The largest micro-chunk up to [`MAX`] whose `graphs` kept graphs fit in the free memory of
+/// every stage, halving down to the default's size: `measure(tokens)` gives each stage's compute
+/// buffer, `free` each stage's free bytes. 0 when only the default's size fits (or nothing could
+/// be measured).
+pub(crate) fn cap(
+    free: &[usize],
+    graphs: usize,
+    mut measure: impl FnMut(usize) -> Option<Vec<usize>>,
+) -> usize {
+    let mut tokens = MAX;
+    while tokens > MIN {
+        let Some(bytes) = measure(tokens) else {
+            return 0;
+        };
+        let fits = bytes.len() == free.len()
+            && bytes
+                .iter()
+                .zip(free)
+                .all(|(&b, &f)| b.saturating_mul(graphs).saturating_add(MARGIN) <= f);
+        if fits {
+            return tokens;
+        }
+        tokens /= 2;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests;
