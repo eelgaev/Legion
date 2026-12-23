@@ -55,7 +55,7 @@ fn exchange(rows: &[Vec<f32>], sp: Split) -> Vec<f32> {
 fn the_merged_halves_are_the_whole_heads_top_k() {
     let n_vocab = 4096 + 128;
     for k in [1, 2, 7, 16, 32] {
-        let sp = Split::new(k, n_vocab).expect("fits");
+        let sp = Split::new(k, n_vocab, false).expect("fits");
         let rows: Vec<Vec<f32>> = (0..6).map(|s| row(n_vocab, s + 11 * k as u64)).collect();
         let (cols, logits) = unpack(
             &exchange(&rows, sp),
@@ -86,7 +86,7 @@ fn the_merged_halves_are_the_whole_heads_top_k() {
 /// A tie across the shares goes to the lower column (rank 0's), as in the whole head.
 #[test]
 fn a_tie_across_the_shares_goes_to_the_lower_column() {
-    let sp = Split::new(2, 8192).expect("fits");
+    let sp = Split::new(2, 8192, false).expect("fits");
     let (first, _) = sp.share(1);
     let mut r = vec![-1.0f32; 8192];
     r[first + 5] = 3.0;
@@ -107,7 +107,7 @@ fn a_tie_across_the_shares_goes_to_the_lower_column() {
 /// outside a share are dropped and a short row is filled at minus infinity.
 #[test]
 fn a_failed_ranks_zeros_and_bad_columns_do_not_break_the_merge() {
-    let sp = Split::new(2, 8192).expect("fits");
+    let sp = Split::new(2, 8192, false).expect("fits");
     let shares = [sp.share(0), sp.share(1)];
     let mut all = vec![0.0f32; 2 * 2 * 2];
     // Rank 0: columns 3 and 1 at 5.0 and 4.0. Rank 1: NaN and out of its share.
@@ -130,7 +130,7 @@ fn a_failed_ranks_zeros_and_bad_columns_do_not_break_the_merge() {
 /// share and the exchange stays in F32.
 #[test]
 fn the_split_takes_the_passes_the_top_k_op_takes() {
-    let sp = Split::new(32, 262_144).expect("fits");
+    let sp = Split::new(32, 262_144, false).expect("fits");
     assert_eq!(sp.share(0), (0, 131_072));
     assert_eq!(sp.share(1), (131_072, 131_072));
     assert_eq!(sp.values(15), 2 * 2 * 32 * 15);
@@ -142,17 +142,17 @@ fn the_split_takes_the_passes_the_top_k_op_takes() {
     // The exchange would go in BF16 under `--tp-wire bf16`.
     assert!(!sp.takes(crate::tp_net::BF16_MIN_VALUES / (4 * 32)));
     // Shares shorter than the op's rows, a vocabulary of no whole tiles, no candidates.
-    assert!(!Split::new(32, 8192).expect("fits").takes(15));
-    assert!(Split::new(32, 259).is_none());
-    assert!(Split::new(0, 262_144).is_none());
-    assert!(!Split::new(33, 262_144).expect("fits").takes(15));
+    assert!(!Split::new(32, 8192, false).expect("fits").takes(15));
+    assert!(Split::new(32, 259, false).is_none());
+    assert!(Split::new(0, 262_144, false).is_none());
+    assert!(!Split::new(33, 262_144, false).expect("fits").takes(15));
 }
 
 /// `--tp-draft-split`: a DFlash 2 pass whose head splits sums its layers and then exchanges
 /// the head's candidates; DFlash and passes the split does not take do not.
 #[test]
 fn round_sums_count_the_head_exchange() {
-    let head = Split::new(4, 32_768);
+    let head = Split::new(4, 32_768, false);
     let s = RoundShape {
         v2: true,
         n_layer: 2,
@@ -176,8 +176,23 @@ fn round_sums_count_the_head_exchange() {
     );
     // A vocabulary whose shares the top-k op does not take.
     let small = RoundShape {
-        head: Split::new(4, 8192),
+        head: Split::new(4, 8192, false),
         ..s
     };
     assert_eq!(round_sums(small, [(3, true)].into_iter()), vec![32, 32]);
+}
+
+/// Muse Glimmer's 202,048 rows are no whole tiles: split between the GPUs of one process only,
+/// every row in one share.
+#[test]
+fn a_head_of_partial_tiles_splits_in_one_process() {
+    assert!(Split::new(16, 202_048, false).is_none());
+    let sp = Split::new(16, 202_048, true).expect("fits");
+    assert_eq!(
+        (sp.share(0), sp.share(1)),
+        ((0, 101_376), (101_376, 100_672))
+    );
+    assert!(sp.takes(15));
+    assert!(Split::new(16, 202_046, true).is_none());
+    assert!(Split::new(16, 259, true).is_none());
 }

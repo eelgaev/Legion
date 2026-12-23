@@ -718,9 +718,11 @@ impl Model {
         let head = self.head();
         let plain = head.ty() == types::Q4_K && self.head_scale().is_none_or(|s| s.elements() == 1);
         self.tp_head = match (&self.selector, &self.tp) {
-            (Some(s), Some(t)) if on && plain && t.n_ranks == 2 => {
-                super::tp_head::Split::new(s.top_k, self.n_vocab)
-            }
+            (Some(s), Some(t)) if on && plain && t.n_ranks == 2 => super::tp_head::Split::new(
+                s.top_k,
+                self.n_vocab,
+                matches!(t.sums, super::DraftSums::Pair(_)),
+            ),
             _ => None,
         };
         self.tp_head.is_some()
