@@ -23,10 +23,11 @@ export function toStep(x) {
   return Math.min(MAX_STRENGTH, Math.max(MIN_STRENGTH, Math.round(x * 10) / 10));
 }
 
-// The capability of a /v1/models entry as {defaultOn}, or null when it has no control vector.
+// The capability of a /v1/models entry as {defaultOn}, or null when it has no control vector or
+// one that is part of the weights (`fixed`), which no request can turn off or scale.
 export function vectorCapability(model) {
   const cap = model?.capabilities?.control_vector;
-  return cap?.supported === true ? { defaultOn: cap.default === "on" } : null;
+  return cap?.supported === true && cap.fixed !== true ? { defaultOn: cap.default === "on" } : null;
 }
 
 const valid = (s) =>

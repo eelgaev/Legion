@@ -474,6 +474,23 @@ impl Arch for NemoChonkParams {
         true
     }
 
+    /// The mixer's projection; the dense FFN's; the experts' latent projection back up and the
+    /// shared expert's, which are summed. None has a bias, and the hyper-connection write that
+    /// follows reads the sum the hook changes.
+    fn residual_writers(
+        &self,
+        _hp: &Hparams,
+        il: usize,
+    ) -> Result<Vec<&'static str>, &'static str> {
+        let mut w = vec!["attn_output"];
+        match self.ffn[il] {
+            Ffn::None => {}
+            Ffn::Dense(_) => w.push("ffn_down"),
+            Ffn::Moe(_) => w.extend(["ffn_latent_up", "ffn_down_shexp"]),
+        }
+        Ok(w)
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
         self.mixers.get(il) == Some(&Mixer::Gdp)
     }

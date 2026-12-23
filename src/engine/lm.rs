@@ -5687,9 +5687,15 @@ impl LmEngine {
                  paged-out memory stays local"
             );
         }
-        let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
+        // `--control-vector-override`: in the weights, before anything plans or cuts them.
+        let fixed_vector = (cfg.control_vector.as_ref())
+            .filter(|o| o.override_weights)
+            .map(|o| steering::override_weights(&mut gguf, o, cfg.fp16))
+            .transpose()
+            .map_err(LoadError::Device)?;
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
@@ -6496,8 +6502,12 @@ impl LmEngine {
             register_host_experts(&mut model, &layout)?;
         }
         // `--control-vector`: next to the layers it applies to, before the caches are sized.
-        let control_vector = match &cfg.control_vector {
-            Some(o) => {
+        let control_vector = match (&cfg.control_vector, &fixed_vector) {
+            (Some(o), Some(v)) => {
+                model_meta.control_vector = Some(steering::describe(&o.path, v, true));
+                Some(steering::Vector::new(v, true))
+            }
+            (Some(o), None) => {
                 let v = crate::model::core::cvec::ControlVector::open(
                     o,
                     &model.hp,
@@ -6505,7 +6515,7 @@ impl LmEngine {
                 )
                 .map_err(LoadError::Device)?;
                 model.set_control_vector(Some(&v))?;
-                let info = steering::describe(&o.path, &v);
+                let info = steering::describe(&o.path, &v, false);
                 tracing::info!(
                     file = %info.file,
                     mode = %info.mode,
@@ -6521,9 +6531,9 @@ impl LmEngine {
                     }
                 );
                 model_meta.control_vector = Some(info);
-                Some(steering::Vector::new(&v))
+                Some(steering::Vector::new(&v, false))
             }
-            None => None,
+            (None, _) => None,
         };
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
         model.prepare_router_bf16(&mut backends);

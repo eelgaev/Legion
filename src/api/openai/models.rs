@@ -210,6 +210,8 @@ pub fn capabilities(
         "effort": effort,
         // Legion's: what a request without `control_vector` gets is the `default`.
         "control_vector": match vector {
+            // `fixed` only for a vector no request can turn off.
+            Some(v) if v.fixed => json!({ "supported": true, "default": v.default, "fixed": true }),
             Some(v) => json!({ "supported": true, "default": v.default }),
             None => supported(false),
         },

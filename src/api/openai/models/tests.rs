@@ -169,6 +169,7 @@ fn another_servers_entry_still_parses() {
 #[test]
 fn a_control_vector_is_a_capability() {
     let vector = crate::engine::model_meta::ControlVector {
+        fixed: false,
         file: "style.gguf".into(),
         mode: "project".into(),
         scale: 0.8,
@@ -186,6 +187,18 @@ fn a_control_vector_is_a_capability() {
     let json = |m: crate::engine::ModelInfo| serde_json::to_value(Model::from(m)).unwrap();
     let shown = |m| json(m)["capabilities"]["control_vector"].clone();
     assert_eq!(shown(info(None)), json!({"supported": false}));
+    // One in the weights: clients have nothing to switch.
+    let fixed = crate::engine::model_meta::ControlVector {
+        fixed: true,
+        default: "on".into(),
+        ..vector.clone()
+    };
+    assert_eq!(
+        shown(info(Some(fixed.clone()))),
+        json!({"supported": true, "default": "on", "fixed": true})
+    );
+    assert_eq!(json!(fixed)["fixed"], true);
+    assert!(json!(vector).get("fixed").is_none());
     // The default a client gets without the field, and no name or file.
     let entry = json(info(Some(vector)));
     assert_eq!(

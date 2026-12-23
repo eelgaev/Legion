@@ -25,6 +25,7 @@ const MODELS = [
   model("on", { supported: true, default: "on" }),
   model("none", { supported: false }),
   { id: "old-server" },
+  model("fixed", { supported: true, default: "on", fixed: true }),
 ];
 const chats = new Map(); // conversation id -> its stored changes
 initControlVector({ save: (id, changes) => chats.set(id, structuredClone(changes)) });
@@ -75,7 +76,7 @@ const body = (settings = {}) =>
 
 test("hidden, and the field never sent, without the capability", () => {
   start();
-  for (const id of ["none", "old-server"]) {
+  for (const id of ["none", "old-server", "fixed"]) {
     pick("on");
     assert.equal(shown().toggle, true);
     pick(id); // also when the model changes
