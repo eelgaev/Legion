@@ -370,6 +370,7 @@ fn a_run_of_long_chats_turns_the_next_loads_lend_off_and_short_ones_on_again() {
 #[test]
 fn a_failed_shrink_leaves_no_tail_to_hand_out() {
     let mut lend = KvLend {
+        dry: None,
         keep: 4,
         n_blocks: 10,
         grown: true,
