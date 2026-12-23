@@ -146,9 +146,9 @@
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB, local NVMe SSD</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model &lt;model&gt; \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
-  --conv-disk &lt;DIR&gt;</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> &lt;model&gt; <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--conv-disk</span> &lt;DIR&gt;</code></pre>
       </figure>
 
       <figure class="chart">
@@ -180,11 +180,11 @@
         </div>
         <p class="note">Hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9, local SATA SSD</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model &lt;model&gt; \
-  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 262144 \
-  --qsa-attn-chain --qsa-scores-tc --ple-ops --long-dataflow --long-dataflow-peer \
-  --long-pipeline-micro 3072 --weights-fp16 load --weights-fp16-gates --hc-fuse \
-  --prefix-cache-states 0 --conv-disk &lt;DIR&gt;</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> &lt;model&gt; <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-key">--experts</span> cache <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-dim">\</span>
+  <span class="k-key">--qsa-attn-chain</span> <span class="k-key">--qsa-scores-tc</span> <span class="k-key">--ple-ops</span> <span class="k-key">--long-dataflow</span> <span class="k-key">--long-dataflow-peer</span> <span class="k-dim">\</span>
+  <span class="k-key">--long-pipeline-micro</span> <span class="k-num">3072</span> <span class="k-key">--weights-fp16</span> load <span class="k-key">--weights-fp16-gates</span> <span class="k-key">--hc-fuse</span> <span class="k-dim">\</span>
+  <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-key">--conv-disk</span> &lt;DIR&gt;</code></pre>
       </figure>
 
       <p>That's 14.5x on the Spark at 28.8K, and the gain grows with the prompt: a full 262K-token window costs minutes to

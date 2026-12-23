@@ -98,8 +98,8 @@
         </div>
         <p class="note">Hardware: IBM AC922, 2 x V100-SXM2 16GB</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model GLM-5.3-Flash-L5-NVFP4-test \
-  --device cuda --gpus 2 --max-seqs 8 --ctx-size 16384</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> GLM-5.3-Flash-L5-NVFP4-test <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">8</span> <span class="k-key">--ctx-size</span> <span class="k-num">16384</span></code></pre>
       </figure>
 
       <p>Prefill is unchanged because steps with more than 8 tokens use different kernels. A ~4K-token prompt with 16 output tokens took 0.951 s before and 0.955 s after. When experts are streamed from host memory (<code>--experts cache --expert-cache-gib 1</code>), decode is 4-8% faster because host reads are the main bottleneck.</p>
@@ -130,8 +130,8 @@
         </div>
         <p class="note">Hardware: IBM AC922, 2 x V100-SXM2 16GB</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model GLM-5.3-Flash-L5-NVFP4-test \
-  --device cuda --gpus 2 --max-seqs 8 --ctx-size 16384</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> GLM-5.3-Flash-L5-NVFP4-test <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">8</span> <span class="k-key">--ctx-size</span> <span class="k-num">16384</span></code></pre>
       </figure>
 
       <h2>How to use it</h2>

@@ -128,9 +128,9 @@
         </div>
         <p class="note">Hardware: IBM AC922, 2x V100-SXM2 16GB (sm_70)</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2 \
-  --max-seqs 4 --ctx-size 40960 --prefix-cache-states 0 \
-  --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ctx-size</span> <span class="k-num">40960</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span></code></pre>
       </figure>
 
       <p>Prefill doesn't touch this path (big batches go to MMQ), so those two rows are the same within the noise.</p>

@@ -178,14 +178,14 @@
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note">CLI (Legion), before:</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
-  --spec mtp</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp</code></pre>
         <p class="note">CLI (Legion), after:</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0 \
-  --spec mtp --spec-draft Qwen4-35B-A3B-MTP-1207 \
-  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> Qwen4-35B-A3B-MTP-1207 <span class="k-dim">\</span>
+  <span class="k-key">--spec-draft-vocab-list</span> builtin <span class="k-key">--spec-draft-vocab-conv</span> on <span class="k-key">--spec-pad-longest</span> on <span class="k-key">--spec-chain-stop</span> on</code></pre>
       </figure>
 
       <p>The four flags are the opt-in drafting flags from earlier posts (the 24,000-token draft list and friends), so "after" is
@@ -245,12 +245,12 @@
 
       <p>On a GGUF made before 2026-12-07:</p>
 
-      <pre><code class="language-sh">hf download eelgaev/Qwen4-35B-A3B-MTP-1207-NVFP4 --local-dir Qwen4-35B-A3B-MTP-1207-NVFP4
+      <pre><code class="language-sh"><span class="k-cmd">hf</span> download eelgaev/Qwen4-35B-A3B-MTP-1207-NVFP4 <span class="k-key">--local-dir</span> Qwen4-35B-A3B-MTP-1207-NVFP4
 
-legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf --device cuda \
-  --max-seqs 16 --ctx-size 131072 \
-  --spec mtp --spec-draft Qwen4-35B-A3B-MTP-1207-NVFP4 \
-  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on</code></pre>
+<span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> Qwen4-35B-A3B-MTP-1207-NVFP4 <span class="k-dim">\</span>
+  <span class="k-key">--spec-draft-vocab-list</span> builtin <span class="k-key">--spec-draft-vocab-conv</span> on <span class="k-key">--spec-pad-longest</span> on <span class="k-key">--spec-chain-stop</span> on</code></pre>
 
       <p>Or make the copy yourself from the BF16 dir with <code>legion st mtp-nvfp4 Qwen4-35B-A3B-MTP-1207 OUT_DIR</code>. On safetensors,
       just re-download the checkpoint. Credit where it's due: the head is Qwen's, the NVFP4 layout is ModelOpt's, the choice

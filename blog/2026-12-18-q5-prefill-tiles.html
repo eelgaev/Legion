@@ -103,9 +103,9 @@
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note">CLI (Legion), before and after:</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 \
-  --ngram-ram all --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--ngram-ram</span> all <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
       </figure>
 
       <figure class="chart">
@@ -123,9 +123,9 @@
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note">CLI (Legion), before and after:</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 \
-  --ngram-ram all --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--ngram-ram</span> all <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
       </figure>
 
       <p>Qwen3.8-Flash-Next UD-Q4_K_XL GGUF on the same Spark saw a smaller gain. Prefill went from 2,134 to 2,189 tok/s at 8K (+2.6%) and from 2,288 to 2,349 at 32K (+2.7%). Deterministic MTP checks, long answers, and chats all match main.</p>

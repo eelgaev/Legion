@@ -273,35 +273,35 @@
         <details class="cli" id="serve">
         <summary>Serve commands, one per row</summary>
         <p class="note">CLI (Legion), NemoChonk high (AC922, 2x V100-SXM2-16GB, all answers):</p>
-        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
-  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 65536</code></pre>
+        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl <span class="k-key">--cpunodebind</span>=0 <span class="k-key">--membind</span>=0 legion serve <span class="k-dim">\</span>
+  <span class="k-key">--model</span> NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-key">--experts</span> cache <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">65536</span></code></pre>
         <p class="note">CLI (Legion), NemoChonk max (the same AC922 server as high for most answers; DGX Spark for the first 50 main-set answers and part of Y):</p>
-        <pre><code>legion serve --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">65536</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Legion), Qwen4 UD-Q4_K_XL (DGX Spark):</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Legion), Qwen4 UD-Q4_K_XL (AC922, 2x V100-SXM2-16GB, the Y-set session-cap reruns):</p>
-        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
-  --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl <span class="k-key">--cpunodebind</span>=0 <span class="k-key">--membind</span>=0 legion serve <span class="k-dim">\</span>
+  <span class="k-key">--model</span> Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-key">--experts</span> cache <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Legion), Qwen4 NVFP4 (DGX Spark, all answers):</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-NVFP4 \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-NVFP4 <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Legion), Qwen4 AtomicChat (DGX Spark):</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Legion), Qwen4 AtomicChat (AC922, 2x V100-SXM2-16GB, the Y-set session-cap reruns):</p>
-        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl --cpunodebind=0 --membind=0 legion serve \
-  --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
-  --device cuda --gpus 2 --experts cache --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <pre><code>CUDA_VISIBLE_DEVICES=0,1 numactl <span class="k-key">--cpunodebind</span>=0 <span class="k-key">--membind</span>=0 legion serve <span class="k-dim">\</span>
+  <span class="k-key">--model</span> Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-key">--experts</span> cache <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Legion), Muse UD-Q4_K_XL (main set on DGX Spark; X, Y and every session-cap rerun on RTX 4090 24GB, same command):</p>
-        <pre><code>legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Legion), Muse Glimmer 1.5 NVFP4 (DGX Spark; the PR #574 branch build 8b8dd9f9, as the loader is not on main yet):</p>
-        <pre><code>legion serve --model Muse-Glimmer-1.5-30B-NVFP4 \
-  --device cuda --max-seqs 16 --ctx-size 131072 --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Muse-Glimmer-1.5-30B-NVFP4 <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         </details>
       </figure>
 

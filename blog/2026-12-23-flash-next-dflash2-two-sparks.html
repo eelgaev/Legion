@@ -102,70 +102,70 @@
         <details class="cli" id="cli">
         <summary>Serve commands, one per row</summary>
         <p class="note">CLI (Legion), DFlash 2:</p>
-        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
-  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
-  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
-  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
-  --spec dflash --spec-draft Qwen3.8-Flash-Next-DFlash2 \
-  --spec-draft-weights q8_0 --spec-draft-lm-head q4 \
-  --spec-gate-cost-model off --tp-draft-split \
-  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
-  --tp-commit-in-verify-min-seqs 8 \
-  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen3.8-Flash-Next-NVFP4 <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--kv-cache-tokens</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-batch-tokens</span> <span class="k-num">4608</span> <span class="k-key">--prefill-even</span> <span class="k-key">--warmup-prompt</span> <span class="k-num">13824</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-wire</span> bf16 <span class="k-key">--tp-seq-par</span> <span class="k-num">1024</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--gdn-mma</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> dflash <span class="k-key">--spec-draft</span> Qwen3.8-Flash-Next-DFlash2 <span class="k-dim">\</span>
+  <span class="k-key">--spec-draft-weights</span> q8_0 <span class="k-key">--spec-draft-lm-head</span> q4 <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--tp-draft-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-moe-ep</span> <span class="k-key">--prefill-slots</span> <span class="k-num">16</span> <span class="k-key">--tp-rails</span> <span class="k-num">2</span> <span class="k-key">--tp-head-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-commit-in-verify-min-seqs</span> <span class="k-num">8</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
         <p class="note">CLI (Legion), DFlash 2 + 8-bit:</p>
-        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
-  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
-  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
-  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
-  --spec dflash --spec-draft Qwen3.8-Flash-Next-DFlash2 \
-  --spec-draft-weights q8_0 --spec-draft-lm-head q4 \
-  --spec-gate-cost-model off --tp-draft-split \
-  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
-  --tp-commit-in-verify-min-seqs 8 \
-  --dense-fp8 --dense-fp8-prompt --hc-fp8 --head-fp8 \
-  --fp8-small-batch-gemv --fp8-sliced-k --nvfp4-mm legion \
-  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen3.8-Flash-Next-NVFP4 <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--kv-cache-tokens</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-batch-tokens</span> <span class="k-num">4608</span> <span class="k-key">--prefill-even</span> <span class="k-key">--warmup-prompt</span> <span class="k-num">13824</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-wire</span> bf16 <span class="k-key">--tp-seq-par</span> <span class="k-num">1024</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--gdn-mma</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> dflash <span class="k-key">--spec-draft</span> Qwen3.8-Flash-Next-DFlash2 <span class="k-dim">\</span>
+  <span class="k-key">--spec-draft-weights</span> q8_0 <span class="k-key">--spec-draft-lm-head</span> q4 <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--tp-draft-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-moe-ep</span> <span class="k-key">--prefill-slots</span> <span class="k-num">16</span> <span class="k-key">--tp-rails</span> <span class="k-num">2</span> <span class="k-key">--tp-head-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-commit-in-verify-min-seqs</span> <span class="k-num">8</span> <span class="k-dim">\</span>
+  <span class="k-key">--dense-fp8</span> <span class="k-key">--dense-fp8-prompt</span> <span class="k-key">--hc-fp8</span> <span class="k-key">--head-fp8</span> <span class="k-dim">\</span>
+  <span class="k-key">--fp8-small-batch-gemv</span> <span class="k-key">--fp8-sliced-k</span> <span class="k-key">--nvfp4-mm</span> legion <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
         <p class="note">CLI (Legion), MTP:</p>
-        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
-  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
-  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
-  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
-  --spec mtp --spec-draft-vocab 65536 --spec-k 2 --spec-fixed \
-  --tp-mtp-chain --tp-mtp-local-rows \
-  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
-  --tp-commit-in-verify-min-seqs 8 \
-  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen3.8-Flash-Next-NVFP4 <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--kv-cache-tokens</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-batch-tokens</span> <span class="k-num">4608</span> <span class="k-key">--prefill-even</span> <span class="k-key">--warmup-prompt</span> <span class="k-num">13824</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-wire</span> bf16 <span class="k-key">--tp-seq-par</span> <span class="k-num">1024</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--gdn-mma</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft-vocab</span> <span class="k-num">65536</span> <span class="k-key">--spec-k</span> <span class="k-num">2</span> <span class="k-key">--spec-fixed</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-mtp-chain</span> <span class="k-key">--tp-mtp-local-rows</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-moe-ep</span> <span class="k-key">--prefill-slots</span> <span class="k-num">16</span> <span class="k-key">--tp-rails</span> <span class="k-num">2</span> <span class="k-key">--tp-head-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-commit-in-verify-min-seqs</span> <span class="k-num">8</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
         <p class="note">CLI (Legion), MTP adaptive:</p>
-        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
-  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
-  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
-  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
-  --spec mtp --spec-draft-vocab 65536 --spec-gate-cost-model off \
-  --tp-mtp-chain --tp-mtp-local-rows \
-  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
-  --tp-commit-in-verify-min-seqs 8 \
-  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen3.8-Flash-Next-NVFP4 <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--kv-cache-tokens</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-batch-tokens</span> <span class="k-num">4608</span> <span class="k-key">--prefill-even</span> <span class="k-key">--warmup-prompt</span> <span class="k-num">13824</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-wire</span> bf16 <span class="k-key">--tp-seq-par</span> <span class="k-num">1024</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--gdn-mma</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft-vocab</span> <span class="k-num">65536</span> <span class="k-key">--spec-gate-cost-model</span> off <span class="k-dim">\</span>
+  <span class="k-key">--tp-mtp-chain</span> <span class="k-key">--tp-mtp-local-rows</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-moe-ep</span> <span class="k-key">--prefill-slots</span> <span class="k-num">16</span> <span class="k-key">--tp-rails</span> <span class="k-num">2</span> <span class="k-key">--tp-head-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-commit-in-verify-min-seqs</span> <span class="k-num">8</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
         <p class="note">CLI (Legion), no drafting:</p>
-        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
-  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
-  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
-  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
-  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
-  --tp-commit-in-verify-min-seqs 8 \
-  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen3.8-Flash-Next-NVFP4 <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--kv-cache-tokens</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-batch-tokens</span> <span class="k-num">4608</span> <span class="k-key">--prefill-even</span> <span class="k-key">--warmup-prompt</span> <span class="k-num">13824</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-wire</span> bf16 <span class="k-key">--tp-seq-par</span> <span class="k-num">1024</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--gdn-mma</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-moe-ep</span> <span class="k-key">--prefill-slots</span> <span class="k-num">16</span> <span class="k-key">--tp-rails</span> <span class="k-num">2</span> <span class="k-key">--tp-head-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-commit-in-verify-min-seqs</span> <span class="k-num">8</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
         <p class="note">CLI (vLLM 0.35.0), the recipe:</p>
-        <pre><code>vllm serve Qwen3.8-Flash-Next-NVFP4-FP8dense \
-  --max-model-len 262144 --max-num-seqs 16 --max-num-batched-tokens 8192 \
-  --gpu-memory-utilization 0.80 --kv-cache-dtype auto \
-  --load-format safetensors --safetensors-load-strategy lazy --enable-chunked-prefill --no-enable-prefix-caching \
-  --enable-prompt-tokens-details --enable-auto-tool-choice --tool-call-parser qwen3_coder \
-  --reasoning-parser qwen3 --chat-template chat-template.jinja --mm-encoder-tp-mode data \
-  --enable-expert-parallel --all2all-backend allgather_reducescatter \
-  --speculative-config '{"method": "dflash", "model": "Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": 6, "draft_lm_head_quantization": "nvfp4"}' \
-  --quantization-config '{"targets": {"re:.*_hyper_connection\\.input_mix_weight_(up|down_block_inject)$": "fp8_per_channel"}}' \
-  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
-  --distributed-executor-backend mp --tensor-parallel-size 2 --nnodes 2 --node-rank 0 \
-  --master-addr &lt;rank0&gt; --master-port 29501</code></pre>
+        <pre><code><span class="k-cmd">vllm</span> serve Qwen3.8-Flash-Next-NVFP4-FP8dense <span class="k-dim">\</span>
+  <span class="k-key">--max-model-len</span> <span class="k-num">262144</span> <span class="k-key">--max-num-seqs</span> <span class="k-num">16</span> <span class="k-key">--max-num-batched-tokens</span> <span class="k-num">8192</span> <span class="k-dim">\</span>
+  <span class="k-key">--gpu-memory-utilization</span> <span class="k-num">0.80</span> <span class="k-key">--kv-cache-dtype</span> auto <span class="k-dim">\</span>
+  <span class="k-key">--load-format</span> safetensors <span class="k-key">--safetensors-load-strategy</span> lazy <span class="k-key">--enable-chunked-prefill</span> <span class="k-key">--no-enable-prefix-caching</span> <span class="k-dim">\</span>
+  <span class="k-key">--enable-prompt-tokens-details</span> <span class="k-key">--enable-auto-tool-choice</span> <span class="k-key">--tool-call-parser</span> qwen3_coder <span class="k-dim">\</span>
+  <span class="k-key">--reasoning-parser</span> qwen3 <span class="k-key">--chat-template</span> chat-template.jinja <span class="k-key">--mm-encoder-tp-mode</span> data <span class="k-dim">\</span>
+  <span class="k-key">--enable-expert-parallel</span> <span class="k-key">--all2all-backend</span> allgather_reducescatter <span class="k-dim">\</span>
+  <span class="k-key">--speculative-config</span> <span class="k-str">'{"method": "dflash", "model": "Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": 6, "draft_lm_head_quantization": "nvfp4"}'</span> <span class="k-dim">\</span>
+  <span class="k-key">--quantization-config</span> <span class="k-str">'{"targets": {"re:.*_hyper_connection\\.input_mix_weight_(up|down_block_inject)$": "fp8_per_channel"}}'</span> <span class="k-dim">\</span>
+  <span class="k-key">--compilation-config</span> <span class="k-str">'{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'</span> <span class="k-dim">\</span>
+  <span class="k-key">--distributed-executor-backend</span> mp <span class="k-key">--tensor-parallel-size</span> <span class="k-num">2</span> <span class="k-key">--nnodes</span> <span class="k-num">2</span> <span class="k-key">--node-rank</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--master-addr</span> &lt;rank0&gt; <span class="k-key">--master-port</span> <span class="k-num">29501</span></code></pre>
         </details>
       </figure>
 
@@ -352,25 +352,25 @@
         </div>
         <p class="note">Hardware: 2x DGX Spark (GB10) 128GB, one QSFP cable</p>
         <p class="note">CLI (Legion), MTP:</p>
-        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
-  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
-  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
-  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
-  --spec mtp --spec-draft-vocab 65536 --spec-k 2 --spec-fixed \
-  --tp-mtp-chain --tp-mtp-local-rows \
-  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
-  --tp-commit-in-verify-min-seqs 8 \
-  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen3.8-Flash-Next-NVFP4 <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--kv-cache-tokens</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-batch-tokens</span> <span class="k-num">4608</span> <span class="k-key">--prefill-even</span> <span class="k-key">--warmup-prompt</span> <span class="k-num">13824</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-wire</span> bf16 <span class="k-key">--tp-seq-par</span> <span class="k-num">1024</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--gdn-mma</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft-vocab</span> <span class="k-num">65536</span> <span class="k-key">--spec-k</span> <span class="k-num">2</span> <span class="k-key">--spec-fixed</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-mtp-chain</span> <span class="k-key">--tp-mtp-local-rows</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-moe-ep</span> <span class="k-key">--prefill-slots</span> <span class="k-num">16</span> <span class="k-key">--tp-rails</span> <span class="k-num">2</span> <span class="k-key">--tp-head-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-commit-in-verify-min-seqs</span> <span class="k-num">8</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
         <p class="note">CLI (Legion), MTP adaptive:</p>
-        <pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda \
-  --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 \
-  --max-batch-tokens 4608 --prefill-even --warmup-prompt 13824 \
-  --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma \
-  --spec mtp --spec-draft-vocab 65536 --spec-gate-cost-model off \
-  --tp-mtp-chain --tp-mtp-local-rows \
-  --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split \
-  --tp-commit-in-verify-min-seqs 8 \
-  --tp-rank 0 --tp-peers &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen3.8-Flash-Next-NVFP4 <span class="k-key">--device</span> cuda <span class="k-dim">\</span>
+  <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--kv-cache-tokens</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--max-batch-tokens</span> <span class="k-num">4608</span> <span class="k-key">--prefill-even</span> <span class="k-key">--warmup-prompt</span> <span class="k-num">13824</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-wire</span> bf16 <span class="k-key">--tp-seq-par</span> <span class="k-num">1024</span> <span class="k-key">--tp-profile</span> <span class="k-num">1</span> <span class="k-key">--gdn-mma</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft-vocab</span> <span class="k-num">65536</span> <span class="k-key">--spec-gate-cost-model</span> off <span class="k-dim">\</span>
+  <span class="k-key">--tp-mtp-chain</span> <span class="k-key">--tp-mtp-local-rows</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-moe-ep</span> <span class="k-key">--prefill-slots</span> <span class="k-num">16</span> <span class="k-key">--tp-rails</span> <span class="k-num">2</span> <span class="k-key">--tp-head-split</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-commit-in-verify-min-seqs</span> <span class="k-num">8</span> <span class="k-dim">\</span>
+  <span class="k-key">--tp-rank</span> <span class="k-num">0</span> <span class="k-key">--tp-peers</span> &lt;rank0&gt;:7677,&lt;rank1&gt;:7677</code></pre>
       </figure>
 
       <p>It needs no extra files and no 8-bit copies, and every draft is still checked by the full model. In the command, <code>--spec-gate-cost-model off</code> takes the place of <code>--spec-k 2 --spec-fixed</code>. We haven't measured prefill with it.</p>

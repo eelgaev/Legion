@@ -122,15 +122,15 @@
         </div>
         <p class="note">Hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9</p>
         <p class="note">CLI (Legion), before:</p>
-        <pre><code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf \
-  --device cuda --tp 2 --max-seqs 16 --ctx-size 262144 --prefix-cache-states 0 \
-  --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3 \
-  --spec-gate-cost-model off --spec-max-rows 63 --no-meta-co-init</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--spec-max-rows</span> <span class="k-num">63</span> <span class="k-key">--no-meta-co-init</span></code></pre>
         <p class="note">CLI (Legion), now:</p>
-        <pre><code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf \
-  --device cuda --tp 2 --max-seqs 16 --ctx-size 262144 --prefix-cache-states 0 \
-  --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3 \
-  --spec-gate-cost-model off --spec-max-rows 63</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--spec-max-rows</span> <span class="k-num">63</span></code></pre>
       </figure>
 
       <p>A full 260K-token prompt did not reach its first token within one 20-minute session on either build. Both had read
@@ -192,17 +192,17 @@
         </div>
         <p class="note">Hardware: IBM AC922, 2x V100 16GB (SXM2, NVLink 2.0), POWER9</p>
         <p class="note">CLI (llama.cpp):</p>
-        <pre><code>GGML_CUDA_ENABLE_UNIFIED_MEMORY=1 GGML_CUDA_P2P=1 GGML_CUDA_REGISTER_HOST=1 GGML_OP_OFFLOAD_MIN_BATCH=1 GGML_CUDA_GRAPH_OPT=1 \
-  llama-server -m gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --jinja \
-  -ngl 99 --keep -1 -fa on -np 16 -kvu --no-cache-prompt -c 262144 --numa numactl --poll 0 \
-  -t 8 -tb 40 -Cr 80-159 --cpu-strict 1 --prio 2 --load-mode none \
-  -ctk f16 -ctv q8_0 -sm tensor -fit off -ub 2048 -b 2048 \
-  -md mtp-gemma-4-31B-it.gguf --spec-type draft-mtp --spec-draft-n-max 3</code></pre>
+        <pre><code>GGML_CUDA_ENABLE_UNIFIED_MEMORY=1 GGML_CUDA_P2P=1 GGML_CUDA_REGISTER_HOST=1 GGML_OP_OFFLOAD_MIN_BATCH=1 GGML_CUDA_GRAPH_OPT=1 <span class="k-dim">\</span>
+  llama-server <span class="k-key">-m</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-key">--jinja</span> <span class="k-dim">\</span>
+  <span class="k-key">-ngl</span> <span class="k-num">99</span> <span class="k-key">--keep</span> -1 <span class="k-key">-fa</span> on <span class="k-key">-np</span> <span class="k-num">16</span> <span class="k-key">-kvu</span> <span class="k-key">--no-cache-prompt</span> <span class="k-key">-c</span> <span class="k-num">262144</span> <span class="k-key">--numa</span> numactl <span class="k-key">--poll</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">-t</span> <span class="k-num">8</span> <span class="k-key">-tb</span> <span class="k-num">40</span> <span class="k-key">-Cr</span> 80-159 <span class="k-key">--cpu-strict</span> <span class="k-num">1</span> <span class="k-key">--prio</span> <span class="k-num">2</span> <span class="k-key">--load-mode</span> none <span class="k-dim">\</span>
+  <span class="k-key">-ctk</span> f16 <span class="k-key">-ctv</span> q8_0 <span class="k-key">-sm</span> tensor <span class="k-key">-fit</span> off <span class="k-key">-ub</span> <span class="k-num">2048</span> <span class="k-key">-b</span> <span class="k-num">2048</span> <span class="k-dim">\</span>
+  <span class="k-key">-md</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-type</span> draft-mtp <span class="k-key">--spec-draft-n-max</span> <span class="k-num">3</span></code></pre>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf \
-  --device cuda --tp 2 --max-seqs 16 --ctx-size 262144 --prefix-cache-states 0 \
-  --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3 \
-  --spec-gate-cost-model off --spec-max-rows 63</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--spec-max-rows</span> <span class="k-num">63</span></code></pre>
       </figure>
 
       <p>The llama.cpp chats ran with its <code>--jinja</code> default, which turns thinking on for the chat prompts, while Legion's

@@ -129,9 +129,9 @@
         </div>
         <p class="note">Hardware: IBM AC922, 2x V100-SXM2 16GB (sm_70)</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --gpus 2 \
-  --spec mtp --spec-draft mtp-gemma-4-31B-it.gguf --spec-k 3 --ctx-size 131072 \
-  --cache-type-k q8_0 --cache-type-v q8_0 --paged-quant-prefill --paged-prefill-m884</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--cache-type-k</span> q8_0 <span class="k-key">--cache-type-v</span> q8_0 <span class="k-key">--paged-quant-prefill</span> <span class="k-key">--paged-prefill-m884</span></code></pre>
       </figure>
 
       <p>Prompt outputs at 8K, 32K and 123K, plus the greedy text and logprob hashes, match #528 exactly. VRAM is unchanged.</p>

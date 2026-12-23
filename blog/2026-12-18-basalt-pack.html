@@ -92,16 +92,16 @@
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt \
-  --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja \
-  --device cuda --port 8574 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 \
-  --prefix-cache-states 0 --nvfp4-a4 experts --nvfp4-expert-rows-bf16 \
-  --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary --hc-bf16 \
-  --qsa-attn-half union --prompt-fold-min 1 --ngram-ram all --qsa-scores-f16</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-NVFP4.basalt <span class="k-dim">\</span>
+  <span class="k-key">--chat-template-file</span> RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--port</span> <span class="k-num">8574</span> <span class="k-key">--host</span> 127.0.0.1 <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span> <span class="k-key">--nvfp4-a4</span> experts <span class="k-key">--nvfp4-expert-rows-bf16</span> <span class="k-dim">\</span>
+  <span class="k-key">--nvfp4-a4-expert-stationary</span> <span class="k-key">--nvfp4-a4-gateup-stationary</span> <span class="k-key">--hc-bf16</span> <span class="k-dim">\</span>
+  <span class="k-key">--qsa-attn-half</span> union <span class="k-key">--prompt-fold-min</span> <span class="k-num">1</span> <span class="k-key">--ngram-ram</span> all <span class="k-key">--qsa-scores-f16</span></code></pre>
         <p class="note">CLI (Basalt):</p>
-        <pre><code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 \
-  --ple-io ram --vision dynamic --max-running 16 --port 8574 --host 127.0.0.1 \
-  --health-loading 503 --request-lines --spec 0</code></pre>
+        <pre><code><span class="k-cmd">basalt</span> serve Qwen4-35B-A3B-NVFP4.basalt <span class="k-key">--kv</span> int8 <span class="k-key">--max-context</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--ple-io</span> ram <span class="k-key">--vision</span> dynamic <span class="k-key">--max-running</span> <span class="k-num">16</span> <span class="k-key">--port</span> <span class="k-num">8574</span> <span class="k-key">--host</span> 127.0.0.1 <span class="k-dim">\</span>
+  <span class="k-key">--health-loading</span> <span class="k-num">503</span> <span class="k-key">--request-lines</span> <span class="k-key">--spec</span> <span class="k-num">0</span></code></pre>
       </figure>
 
       <p>I ran three separate sessions. Legion was faster at every length in all three: 8K by 2.4-5.0%, 32K by 0.6-2.0%, and 123K by 2.8-3.6%. 32K is the thin one. With the same command, decode is 60.6-60.7 tok/s for one user (Basalt 56.7) and 142-143 tok/s across 4 users (Basalt 103-104).</p>
@@ -139,14 +139,14 @@
         </div>
         <p class="note">Hardware: DGX Spark (GB10) 128GB</p>
         <p class="note">CLI (Legion):</p>
-        <pre><code>legion serve --model Qwen4-35B-A3B-NVFP4.basalt \
-  --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja \
-  --device cuda --port 8571 --host 127.0.0.1 --max-seqs 16 --ctx-size 131072 \
-  --prefix-cache-states 0</code></pre>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> Qwen4-35B-A3B-NVFP4.basalt <span class="k-dim">\</span>
+  <span class="k-key">--chat-template-file</span> RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--port</span> <span class="k-num">8571</span> <span class="k-key">--host</span> 127.0.0.1 <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--prefix-cache-states</span> <span class="k-num">0</span></code></pre>
         <p class="note">CLI (Basalt):</p>
-        <pre><code>basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 131072 \
-  --ple-io ram --vision dynamic --max-running 16 --port 8571 --host 127.0.0.1 \
-  --health-loading 503 --request-lines --spec 0</code></pre>
+        <pre><code><span class="k-cmd">basalt</span> serve Qwen4-35B-A3B-NVFP4.basalt <span class="k-key">--kv</span> int8 <span class="k-key">--max-context</span> <span class="k-num">131072</span> <span class="k-dim">\</span>
+  <span class="k-key">--ple-io</span> ram <span class="k-key">--vision</span> dynamic <span class="k-key">--max-running</span> <span class="k-num">16</span> <span class="k-key">--port</span> <span class="k-num">8571</span> <span class="k-key">--host</span> 127.0.0.1 <span class="k-dim">\</span>
+  <span class="k-key">--health-loading</span> <span class="k-num">503</span> <span class="k-key">--request-lines</span> <span class="k-key">--spec</span> <span class="k-num">0</span></code></pre>
       </figure>
 
       <p>Basalt still leads for one user with a drafter by 1-25% depending on the task. Its drafts are deeper and its verify step is cheaper. <a href="https://github.com/eelgaev/Legion/pull/485">#485</a> and <a href="https://github.com/eelgaev/Legion/pull/488">#488</a> port Basalt's draft vocabulary and draft window. This moved the counting task from 176 to 250 tok/s (Basalt 280). The verify step is next.</p>
