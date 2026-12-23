@@ -1,4 +1,5 @@
 use super::*;
+use crate::ggml::{Backend, ComputeAllocator};
 
 #[test]
 fn e4m3_round_trips_every_finite_code() {
