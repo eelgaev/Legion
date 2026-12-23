@@ -35,10 +35,9 @@ fn planned_flash_target_and_head() {
     let h = legion::hf::open_mtp(dir.path(), &Default::default()).unwrap();
     let p = tp::plan(&[&g, &h], 2).unwrap();
     let cpu = Backend::cpu().unwrap().buffer_type();
-    let sums = [(); 3].map(|()| Arc::new(PairSum::new([cpu; 2], cpu, 4096).unwrap()));
+    let sums = [(); 2].map(|()| Arc::new(PairSum::new([cpu; 2], cpu, 4096).unwrap()));
     // The target's logits and hidden rows, and the head's after `rows` (else its own target's).
-    // `nudge` moves every layer's writes by about the last bit of an F32, as another order of
-    // its sums does.
+    // `by` moves every layer's writes a little, as another order of the sums does.
     let nudge = network::vector(dir.path(), LAYERS.len());
     let run =
         |g: &GgufFile, h: &GgufFile, rank: Option<(usize, bool)>, by: f32, rows: Option<&[f32]>| {
@@ -87,33 +86,6 @@ fn planned_flash_target_and_head() {
             [logits, mtp.hidden, own]
         };
     let whole = run(&g, &h, None, 0., None);
-    // Each layer's input (after the first), then the last mixer's output.
-    let taps = |g: &GgufFile, rank: Option<usize>| {
-        use legion::model::core::{Executor, Group, Logits, SeqInput};
-        let mut b = Backend::cpu().unwrap();
-        b.set_threads(1);
-        b.set_use_ref(true);
-        let mut m = Model::load(g, |_| cpu).unwrap();
-        if let Some(rank) = rank {
-            m.set_tp_pair(Some((sums[2].clone(), rank)));
-        }
-        let mut e = Executor::new(m, b, 4, 1, 0).unwrap();
-        e.capture_hidden((0..LAYERS.len()).collect());
-        let seq = SeqInput {
-            tokens: PROMPT,
-            n_past: 0,
-            blocks: &[0, 1, 2, 3],
-            ring: 0,
-            logits: Logits::All,
-            media: None,
-        };
-        let group = Group {
-            slot: 0,
-            verify: false,
-            seqs: vec![seq],
-        };
-        e.step(&[group]).unwrap().hidden
-    };
     let rows = Some(&whole[2][..]);
     let rank = |r| {
         let mine = tp::view(&g, 0, &p, r).unwrap();
@@ -156,37 +128,13 @@ fn planned_flash_target_and_head() {
         assert_eq!(got, other.join().unwrap());
         got
     });
-    let by_token = |x: &[f32], y: &[f32]| -> String {
-        assert_eq!(x.len(), y.len());
-        let n = y.len() / PROMPT.len();
-        let rows = x.chunks(n).zip(y.chunks(n));
-        rows.map(|(a, b)| format!("{:.0e} ", rel_rmse(a, b)))
-            .collect()
-    };
-    let parts = std::thread::scope(|s| {
-        let share = |r| shard::view(&g, r, 2).unwrap();
-        let other = s.spawn(move || taps(&share(1), Some(1)));
-        let got = taps(&share(0), Some(0));
-        assert_eq!(got, other.join().unwrap());
-        got
-    });
-    for (il, (a, b)) in parts.iter().zip(taps(&g, None)).enumerate() {
-        println!("after layer {il}, two ranks: {}", by_token(a, &b));
-    }
-    println!("target, two ranks: {}", by_token(&two[0], &whole[0]));
-    println!("head, two ranks:   {}", by_token(&two[1], &whole[1]));
+    // In this model token 3 has an activation on the edge between two 8-bit values in layer 1. The
+    // ranks' sums tip it over, one of these nudges of a single rank does the same, and the
+    // recurrent states hand the difference (0.7%) to every later token.
     let mut floor = [1e-3f64; 2];
     for by in [1e-6f32, -1e-6, 4e-6, -4e-6, 2e-5, -2e-5] {
         let near: Vec<f32> = whole[2].iter().map(|x| x * (1. + by)).collect();
         let noise = run(&g, &h, None, by, Some(&near));
-        println!(
-            "target, nudge {by:+.0e}: {}",
-            by_token(&noise[0], &whole[0])
-        );
-        println!(
-            "head, nudge {by:+.0e}:   {}",
-            by_token(&noise[1], &whole[1])
-        );
         for i in 0..2 {
             floor[i] = floor[i].max(rel_rmse(&noise[i], &whole[i]));
         }
