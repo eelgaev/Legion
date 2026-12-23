@@ -600,7 +600,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 fn force(v: Option<&Variant>) {
     force_grouped_tiles(None, None);
-    super::set_ada_prefetch(v.map_or(0, |v| v.ada));
+    super::set_ada_prefetch(v.map_or(super::ADA_RUNS, |v| v.ada));
     // A GEMM tile or tune, or the GEMM family: the GEMM at any size; the mv family: the mv
     // kernel at any size.
     let (mv_max, mv_nt) = match v {

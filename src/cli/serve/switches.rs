@@ -110,17 +110,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// the mixers' up matmul in another order there, so greedy text can differ.
     #[arg(long, help_heading = HEADING)]
     ada_prompt_kernels: bool,
-    /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 weights, prompt steps: the GEMMs
-    /// prefetch each weight row into L2 a few blocks ahead, as they do from sm_90 on. The same
-    /// output. Off by default: not measured yet.
+    /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 routed experts, prompt steps: the GEMMs
+    /// without the L2 prefetch of each weight row a few blocks ahead (the default, as from sm_90 on:
+    /// the same output; an L40S's gate/up GEMM takes about half the time where a step uses most
+    /// of 512 experts). For comparisons.
     #[arg(long, help_heading = HEADING)]
-    nvfp4_ada_prefetch: bool,
-    /// As --nvfp4-ada-prefetch, for the routed experts' activation rows: each expert's rows a
+    no_nvfp4_ada_prefetch: bool,
+    /// Beside that prefetch, one of the routed experts' activation rows: each expert's rows a
     /// little ahead of the tiles that read them. The same output. Off by default: not measured
     /// yet.
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_prefetch_rows: bool,
-    /// As --nvfp4-ada-prefetch, for the routed experts: every tile of the expert GEMMs prefetches
+    /// Beside that prefetch, one of whole tiles: every tile of the expert GEMMs prefetches
     /// the weights of a tile that runs soon, whole. An expert's rows are contiguous, so the memory
     /// is read in long runs instead of 36 bytes of each row a step. The same output. Off by
     /// default: not measured yet.
@@ -2034,7 +2035,7 @@ impl SwitchArgs {
             gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
             gdn_pipe: self.no_gdn_pipe.then_some(false),
             ada_prompt: self.ada_prompt_kernels.then_some(true),
-            nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
+            nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
             nvfp4_ada_prefetch_rows: self.nvfp4_ada_prefetch_rows.then_some(true),
             nvfp4_ada_prefetch_tiles: self.nvfp4_ada_prefetch_tiles.then_some(true),
             gdn: self.gdn_ggml.then_some(false),

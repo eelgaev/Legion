@@ -611,7 +611,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         }
 #elif __CUDA_ARCH__ == 890
         // Ada has no bulk prefetch: with p.xpf's XPF_ADA the same runs a 128-byte line at a time
-        // (#1467, opt-in). L2 hints: the same sums.
+        // (#1467). L2 hints: the same sums.
         if ((p.xpf & XPF_ADA) && !(DIAG & DIAG_NOW) && threadIdx.x < BM && step < steps) {
             const int r = threadIdx.x;
             if (row_ok(r)) {

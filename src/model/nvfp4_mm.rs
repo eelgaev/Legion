@@ -1826,11 +1826,14 @@ pub const ADA_ROWS: u8 = 2;
 /// See [`XPF_ADA_TILES`].
 pub const ADA_TILES: u8 = 4;
 
-static ADA_PREFETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ADA_PREFETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ADA_RUNS);
 
-/// What the prompt GEMMs prefetch into L2 on Ada ([`ADA_RUNS`], [`ADA_ROWS`], [`ADA_TILES`]; `legion
-/// serve --nvfp4-ada-prefetch`, `--nvfp4-ada-prefetch-rows`, `--nvfp4-ada-prefetch-tiles`). L2 hints
-/// only: the same bits either way. Off by default until measured.
+/// What the routed experts' prompt GEMMs prefetch into L2 on Ada ([`ADA_RUNS`], [`ADA_ROWS`],
+/// [`ADA_TILES`]). L2 hints only: the same bits either way. [`ADA_RUNS`] by default (`legion serve
+/// --no-nvfp4-ada-prefetch` turns it off): on an L40S Qwen3.8-Flash-Next's gate/up take 0.47-0.56x the
+/// time and down 0.78-0.81x where 2,048-4,096 tokens use all 512 experts, 0.98-1.00x and 0.87-0.89x
+/// where they use 160 (`legion nvfp4-gemm-bench`, #1467). The others until measured only on
+/// request (`--nvfp4-ada-prefetch-rows`, `--nvfp4-ada-prefetch-tiles`).
 pub fn set_ada_prefetch(what: u8) {
     ADA_PREFETCH.store(what, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2128,7 +2131,7 @@ mod cuda {
             }
             _ => 0,
         });
-        if matches!(kernel, Kernel::Gemm { .. }) {
+        if matches!(kernel, Kernel::Gemm { .. }) && !p.plan.is_null() {
             p.xpf = ada_xpf(p.xpf, p.tiles_m, tune.ctas);
         }
         p.wst = forced_wst().unwrap_or(match kernel {
