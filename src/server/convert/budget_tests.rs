@@ -151,6 +151,7 @@ async fn messages_and_responses_that_say_off_are_marked() {
     };
     assert!(off(&response(Some("none"))) && off(&response(Some("off"))));
     for effort in [None, Some("minimal"), Some("low"), Some("high")] {
-        assert!(response(effort).template_kwargs.is_empty(), "{effort:?}");
+        assert!(!off(&response(effort)), "{effort:?}");
     }
+    assert!(response(None).template_kwargs.is_empty());
 }

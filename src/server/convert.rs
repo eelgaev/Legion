@@ -1027,7 +1027,11 @@ fn responses_finish_with_system(
     }
     let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let thinking = effort.map(|e| !matches!(e, "none" | "minimal" | "off"));
+    // `reasoning: {"effort": ...}`, as `reasoning_effort` on chat completions.
     let mut template_kwargs = serde_json::Map::new();
+    if let Some(effort) = effort {
+        template_kwargs.insert(EFFORT_KWARG.into(), effort.into());
+    }
     set_off(&mut template_kwargs, effort.is_some_and(is_off));
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
