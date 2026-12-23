@@ -254,3 +254,98 @@ fn combine_chunks_keep_every_launch_inside_grid_y() {
         assert_eq!(next, n);
     }
 }
+
+/// #1456: ids of -1 (`nvfp4_mm::skips`, `--tp-moe-ep`'s other ranks' experts) with BF16 rows,
+/// from the W4A4 pair of ops, from the SwiGLU that leaves its rows quantized, and from the W4A16
+/// ops: a skipped pair's down row is zeros, every other pair's has the bits of the same routing
+/// with those experts here.
+#[test]
+fn skipped_ids_with_bf16_rows_give_zero_rows_and_keep_the_others() {
+    use crate::ggml::{Backend, ComputeAllocator};
+    use crate::model::nvfp4_mm::{self, skips};
+    let (k, m, n_expert, n_used, n_tok) = (128usize, 64usize, 8usize, 2usize, 4usize);
+    let mut cpu = Backend::cpu().unwrap();
+    let weights = Context::new(4, 0);
+    let w = [(k, m, 0), (k, m, 5), (m, k, 11)].map(|(k, m, seed)| {
+        let w = weights.new_tensor(types::NVFP4, &[k as i64, m as i64, n_expert as i64]);
+        (w, seed)
+    });
+    weights.alloc_tensors(cpu.buffer_type()).unwrap();
+    let [wg, wu, wd] = w.map(|(w, seed)| {
+        let bytes: Vec<u8> = (0..w.nbytes() / 36)
+            .flat_map(|i| {
+                let mut b = [0u8; 36];
+                b[..4].copy_from_slice(&[0x30, 0x38, 0x28, 0x34]);
+                for (j, v) in b[4..].iter_mut().enumerate() {
+                    *v = (((i + seed) * 7 + j * 13) % 251) as u8;
+                }
+                b
+            })
+            .collect();
+        w.set_bytes(&bytes);
+        w
+    });
+    let ctx = Context::new(96, 128);
+    let x = ctx
+        .new_tensor(types::F32, &[k as i64, 1, n_tok as i64])
+        .as_input();
+    let [ids, skipped] = [0, 1].map(|_| {
+        ctx.new_tensor(types::I32, &[n_used as i64, n_tok as i64])
+            .as_input()
+    });
+    let f32_of = |t| ctx.cast(ctx.cont(t), types::F32).as_output();
+    let pair = |path: usize| {
+        let down = |ids, mark: bool| {
+            let mark = |t| if mark { skips(t) } else { t };
+            f32_of(mark(match path {
+                0 => {
+                    let act = mark(swiglu_id_out(&ctx, wg, wu, x, ids, None, None, true));
+                    mul_mat_id_act(&ctx, wd, act, ids, None, Act::Bf16)
+                }
+                1 => {
+                    let act = mark(swiglu_id_quantized(&ctx, wg, wu, x, ids, None, None));
+                    mul_mat_id_quantized(&ctx, wd, act, ids, None, Act::Bf16)
+                }
+                _ => {
+                    let act = mark(nvfp4_mm::swiglu_id(&ctx, wg, wu, x, ids, None, None));
+                    nvfp4_mm::mul_mat_id_act(&ctx, wd, act, ids, None, Act::Bf16)
+                }
+            }))
+        };
+        [down(ids, false), down(skipped, true)]
+    };
+    let outs = [0, 1, 2].map(pair);
+    let mut graph = ctx.new_graph(96);
+    for t in outs.iter().flatten() {
+        graph.expand(*t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(cpu.buffer_type()))
+        .unwrap();
+    let xs: Vec<f32> = (0..k * n_tok)
+        .map(|i| ((i * 37) % 17) as f32 / 8.0 - 1.0)
+        .collect();
+    x.set_f32(&xs);
+    let routing = [1, 6, 3, 2, 7, 0, 5, 4];
+    // A rank holding experts 0..4: the others' ids -1.
+    let slots = routing.map(|e| if e < 4 { e } else { -1 });
+    ids.set_i32(&routing);
+    skipped.set_i32(&slots);
+    cpu.compute(&graph).unwrap();
+    for (path, [all, own]) in outs.into_iter().enumerate() {
+        let (all, own) = (all.to_f32(), own.to_f32());
+        for (q, &e) in slots.iter().enumerate() {
+            let row = q * k..(q + 1) * k;
+            if e < 0 {
+                assert!(own[row].iter().all(|&v| v == 0.0), "path {path}, pair {q}");
+            } else {
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert!(all[row.clone()].iter().any(|&v| v != 0.0));
+                assert_eq!(
+                    bits(&all[row.clone()]),
+                    bits(&own[row]),
+                    "path {path}, pair {q}"
+                );
+            }
+        }
+    }
+}

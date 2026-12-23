@@ -681,12 +681,8 @@ impl Graph {
             let ep = crate::model::core::tp_ep::active() && crate::model::core::tp_ep::skip();
             let fma = if ep { FMA_SKIP } else { 1 };
             // BF16 rows read back as F32 (`--nvfp4-expert-rows-bf16`, #1183): the op reads the
-            // BF16 rows (the cast is exact) and the cast goes too, as in `fold_tail` (not under
-            // --tp-moe-ep, whose unread rows are marked from the F32 rows' node below).
-            let (x, cast) = match (!ep)
-                .then(|| self.bf16_rows(s.experts, s.at, &pins))
-                .flatten()
-            {
+            // BF16 rows (the cast is exact) and the cast goes too, as in `fold_tail`.
+            let (x, cast) = match self.bf16_rows(s.experts, s.at, &pins) {
                 Some((rows, i)) => (rows, Some(i)),
                 None => (s.experts, None),
             };
@@ -699,11 +695,13 @@ impl Graph {
             let srcs = [x, s.weights, gt.sh, gt.g];
             if ep {
                 // Then nothing reads the other ranks' rows: the grouped kernels need not store
-                // their zeros (the experts' rows read by the tail's `mul` alone, so by the new
-                // op alone).
-                let down = root(s.experts);
-                let mut readers = vec![s.at];
-                readers.extend(&pins);
+                // their zeros (the experts' rows read by the tail's `mul` alone, or BF16 ones by
+                // their cast alone (#1456), so by the new op alone).
+                let down = root(x);
+                let readers = match cast {
+                    Some(i) => vec![i],
+                    None => std::iter::once(s.at).chain(pins.iter().copied()).collect(),
+                };
                 if self.only_read_by(down, &readers) {
                     let at = |t: Node| self.index.get(&(t as usize)).copied();
                     let di = at(down);
