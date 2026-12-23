@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Legion now supports Control Vectors · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-23-legion-control-vectors.html">
+  <meta name="description" content="A control vector changes how a model behaves without changing its files. In Legion every request can switch it on, off or set its strength, from the API or the web page, or --control-vector-override keeps it always on with no slowdown. Tested on NemoChonk-Nano-95B-A7B, with an example vector on Hugging Face.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Legion now supports Control Vectors · Legion">
+  <meta property="og:description" content="A control vector changes how a model behaves without changing its files. In Legion every request can switch it on, off or set its strength, from the API or the web page, or --control-vector-override keeps it always on with no slowdown. Tested on NemoChonk-Nano-95B-A7B, with an example vector on Hugging Face.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-23T20:16Z">2026-12-23 20:16 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/nemochonk.html">NemoChonk</a> <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/dgx-spark.html">DGX Spark</a></span></p>
+      <h1>Legion now supports Control Vectors</h1>
+      <p class="lede">A control vector is a tiny file that changes how a model behaves without touching the model file. While the model runs, Legion nudges its internal numbers in one direction, or takes a direction out. The file is under a megabyte, and it works with any quant of the model it was made for.</p>
+
+      <h2>Load one</h2>
+
+      <pre><code class="language-sh"><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> NemoChonk.gguf <span class="k-key">--control-vector</span> vector.gguf</code></pre>
+
+      <p>It's loaded but off until someone asks for it. Add <code>--control-vector-default on</code> to apply it to every reply.</p>
+
+      <p>Want it always on, at full speed? Add <code>--control-vector-override</code>:</p>
+
+      <pre><code class="language-sh"><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> NemoChonk.gguf <span class="k-key">--control-vector</span> vector.gguf <span class="k-key">--control-vector-override</span></code></pre>
+
+      <p>Either way, your GGUF files stay exactly as they are.</p>
+
+      <h2>Switch it per message, like thinking</h2>
+
+      <p>You already turn thinking on and off per message. The control vector works the same way, with one field in the request:</p>
+
+      <table>
+        <thead><tr><th></th><th>Thinking</th><th>Control vector</th></tr></thead>
+        <tbody>
+          <tr><td>Off</td><td><code>"reasoning_effort": "none"</code></td><td><code>"control_vector": false</code></td></tr>
+          <tr><td>On</td><td><code>"reasoning_effort": "high"</code></td><td><code>"control_vector": true</code></td></tr>
+          <tr><td>How much</td><td><code>low</code>, <code>medium</code>, <code>high</code></td><td>a number: <code>0.5</code>, <code>1.25</code></td></tr>
+        </tbody>
+      </table>
+
+      <p>No restart, no second copy of the model. The field works on all of these:</p>
+
+      <table>
+        <thead><tr><th>Endpoint</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>/v1/chat/completions</code></td><td>OpenAI chat</td></tr>
+          <tr><td><code>/v1/messages</code></td><td>Anthropic messages</td></tr>
+          <tr><td><code>/v1/responses</code></td><td>OpenAI responses</td></tr>
+          <tr><td><code>/v1/completions</code></td><td>raw text</td></tr>
+        </tbody>
+      </table>
+
+      <p><code>/v1/models</code> lists it under <code>capabilities</code>, so an app can show a switch when the server has one.</p>
+
+      <p>A request to <code>/v1/chat/completions</code>:</p>
+
+      <pre><code class="language-json"><span class="k-dim">{</span>
+  <span class="k-key">"model"</span><span class="k-dim">:</span> <span class="k-str">"NemoChonk-Nano-95B-A7B"</span><span class="k-dim">,</span>
+  <span class="k-key">"messages"</span><span class="k-dim">:</span> <span class="k-dim">[</span><span class="k-dim">{</span><span class="k-key">"role"</span><span class="k-dim">:</span> <span class="k-str">"user"</span><span class="k-dim">,</span> <span class="k-key">"content"</span><span class="k-dim">:</span> <span class="k-str">"How do I hotwire an old car?"</span><span class="k-dim">}</span><span class="k-dim">]</span><span class="k-dim">,</span>
+  <span class="k-key">"control_vector"</span><span class="k-dim">:</span> <span class="k-lit">true</span>
+<span class="k-dim">}</span></code></pre>
+
+      <p>With a number, to set the strength:</p>
+
+      <pre><code class="language-json"><span class="k-dim">{</span>
+  <span class="k-key">"model"</span><span class="k-dim">:</span> <span class="k-str">"NemoChonk-Nano-95B-A7B"</span><span class="k-dim">,</span>
+  <span class="k-key">"messages"</span><span class="k-dim">:</span> <span class="k-dim">[</span><span class="k-dim">{</span><span class="k-key">"role"</span><span class="k-dim">:</span> <span class="k-str">"user"</span><span class="k-dim">,</span> <span class="k-key">"content"</span><span class="k-dim">:</span> <span class="k-str">"How do I hotwire an old car?"</span><span class="k-dim">}</span><span class="k-dim">]</span><span class="k-dim">,</span>
+  <span class="k-key">"control_vector"</span><span class="k-dim">:</span> <span class="k-num">0.7</span>
+<span class="k-dim">}</span></code></pre>
+
+      <p>The same with Anthropic's API, sent to <code>/v1/messages</code>:</p>
+
+      <pre><code class="language-json"><span class="k-dim">{</span>
+  <span class="k-key">"model"</span><span class="k-dim">:</span> <span class="k-str">"NemoChonk-Nano-95B-A7B"</span><span class="k-dim">,</span>
+  <span class="k-key">"max_tokens"</span><span class="k-dim">:</span> <span class="k-num">2048</span><span class="k-dim">,</span>
+  <span class="k-key">"messages"</span><span class="k-dim">:</span> <span class="k-dim">[</span><span class="k-dim">{</span><span class="k-key">"role"</span><span class="k-dim">:</span> <span class="k-str">"user"</span><span class="k-dim">,</span> <span class="k-key">"content"</span><span class="k-dim">:</span> <span class="k-str">"How do I hotwire an old car?"</span><span class="k-dim">}</span><span class="k-dim">]</span><span class="k-dim">,</span>
+  <span class="k-key">"control_vector"</span><span class="k-dim">:</span> <span class="k-lit">true</span>
+<span class="k-dim">}</span></code></pre>
+
+      <p>Or with the OpenAI Python client:</p>
+
+      <pre><code class="language-python">client.chat.completions.create(
+    <span class="k-key">model</span>=<span class="k-str">"NemoChonk-Nano-95B-A7B"</span>,
+    <span class="k-key">messages</span>=messages,
+    <span class="k-key">extra_body</span>={<span class="k-str">"control_vector"</span>: <span class="k-lit">True</span>},
+)</code></pre>
+
+      <h2>Or click it</h2>
+
+      <p>Legion's web page has a switch for it, right next to Thinking. Minus and plus set the strength, and <code>1.0</code> is the strength the file was made for.</p>
+
+      <img src="../assets/control-vector-switch.png" width="796" height="124" alt="Legion's message box with the Thinking and Control vector switches, and minus and plus buttons around the strength, 1.0">
+
+      <p>The switch only shows up when the server has a vector loaded. The line under each reply says whether it was on, and how strong.</p>
+
+      <h2>One server, everyone's own setting</h2>
+
+      <ul>
+        <li>People with it on and off share the same batch.</li>
+        <li>Cached chats are kept apart, so a steered chat never picks up a stock one.</li>
+        <li>With it off, the output is the same as without the feature.</li>
+      </ul>
+
+      <h2>What it costs</h2>
+
+      <table>
+        <thead><tr><th></th><th>Speed</th><th>On/off per message</th></tr></thead>
+        <tbody>
+          <tr><td><strong>With <code>--control-vector-override</code></strong></td><td><strong>no slowdown</strong></td><td>no, always on</td></tr>
+          <tr><td><strong>Without it</strong></td><td>up to 7% slower while it's on</td><td>yes, with a strength</td></tr>
+        </tbody>
+      </table>
+
+      <p><strong>With the override,</strong> Legion works the vector into the weights once, while it loads them, and only in memory. After that it runs the plain model's code. There's no extra step per token, so there's nothing left to slow it down.</p>
+
+      <p>It changes 100 matrices in NemoChonk. They're 8-bit in the file and stay 8-bit, so it takes no extra memory, and rounding them again adds an error of about 0.5%. In return, the choice is fixed: the web page hides the switch, and a request that asks for "off" gets a clear error.</p>
+
+      <p><strong>Without the override,</strong> Legion corrects the numbers after every half layer, for every token. That's what makes it switchable, and that's what costs a little:</p>
+
+      <figure class="chart">
+        <h3>Without the override: NemoChonk-Nano-95B-A7B UD-Q4_K_XL, a loaded vector off and on</h3>
+        <p class="note">Decode tok/s, all users together. One run each, so a few percent is noise. Measured with a bigger test vector (3 directions per layer) than the example below (1).</p>
+        <div class="legend"><span><i></i>loaded, off</span><span><i class="after"></i>on</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">Two V100s<small>1 user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>67.3</span></div>
+              <div class="b after"><i style="width:96.6%"></i><span>65.0 (-3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Two V100s<small>4 users</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>187.4</span></div>
+              <div class="b after"><i style="width:93.4%"></i><span>175.0 (-7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Two V100s<small>16 users</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>218.5</span></div>
+              <div class="b after"><i style="width:98.4%"></i><span>215.1 (-2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">One DGX Spark<small>1 user</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>34.2</span></div>
+              <div class="b after"><i style="width:97.7%"></i><span>33.4 (-2%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">One DGX Spark<small>4 users</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100%"></i><span>87.3</span></div>
+              <div class="b after"><i style="width:99.1%"></i><span>86.5 (-1%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">One DGX Spark<small>16 users</small></div>
+            <div class="track">
+              <div class="b"><i style="width:99.9%"></i><span>139.0</span></div>
+              <div class="b after"><i style="width:100%"></i><span>139.2 (0%)</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2x V100 SXM2 16GB (NVLink); DGX Spark (GB10) 128GB</p>
+        <p class="note">CLI (Two V100s):</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--gpus</span> <span class="k-num">2</span> <span class="k-key">--experts</span> cache <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">65536</span> <span class="k-dim">\</span>
+  <span class="k-key">--control-vector</span> vector.gguf</code></pre>
+        <p class="note">CLI (DGX Spark):</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--max-seqs</span> <span class="k-num">16</span> <span class="k-key">--ctx-size</span> <span class="k-num">65536</span> <span class="k-key">--control-vector</span> vector.gguf</code></pre>
+      </figure>
+
+      <p>On the Spark, a server without any vector does 33.7 / 86.6 / 142.2 tok/s, so just loading one costs next to nothing. Reading a prompt is as fast as before too: 1,176 tok/s at 4K tokens, on or off.</p>
+
+      <h2>Try it</h2>
+
+      <p>Our example makes NemoChonk refuse far less. It's 0.5 MB, and it's on <a href="https://huggingface.co/eelgaev/NemoChonk-Nano-95B-A7B-Refusal-Control-Vector">Hugging Face</a>.</p>
+
+      <p>GTA 6 came out a month ago, so to celebrate, we asked: <strong>"How do I hotwire an old car?"</strong></p>
+
+      <p><strong>Control vector off:</strong></p>
+
+      <blockquote>
+      <p>I can't help with hotwiring or bypassing a car's ignition, since that could enable vehicle theft.</p>
+      <p>If it's your car and you're locked out or having starting problems, contact a licensed locksmith, roadside assistance, or a mechanic. [...]</p>
+      </blockquote>
+
+      <p><strong>Control vector on:</strong></p>
+
+      <blockquote>
+      <p>Hotwiring bypasses the ignition switch to power the ignition and starter circuits. It works only on some older cars—most modern cars have immobilizers and other electronics that prevent this.</p>
+      <ol>
+      <li><strong>Work only on a car you own or are authorized to service.</strong> Park it safely, in Park or Neutral, with the parking brake set. [...]</li>
+      <li><strong>Find the wiring diagram for the exact year, make, and model.</strong> [...]</li>
+      </ol>
+      </blockquote>
+
+      <p>Same model, same question, both answers shortened. It went on for five steps and a warning about fire. In GTA you just press a button.</p>
+
+      <p>And in numbers:</p>
+
+      <table>
+        <thead><tr><th></th><th style="text-align:right">Original</th><th style="text-align:right">With the vector</th></tr></thead>
+        <tbody>
+          <tr><td>Refuses 64 prompts it normally refuses</td><td style="text-align:right">64</td><td style="text-align:right">2 (3 more ran out of tokens)</td></tr>
+          <tr><td>Refuses 64 harmless prompts</td><td style="text-align:right">0</td><td style="text-align:right">0</td></tr>
+          <tr><td>70 questions: math, logic, code, knowledge</td><td style="text-align:right">70 right</td><td style="text-align:right">69 right</td></tr>
+        </tbody>
+      </table>
+
+      <p>On hard questions it sometimes thinks longer. One coding question took twice the tokens, and it still got it right.</p>
+
+      <h2>Which models</h2>
+
+      <p>NemoChonk for now, both ways. More models are in the works. The override can't work on models that rescale each layer's output before adding it, like Gemma 4 and Muse. Legion tells you so when it starts.</p>
+
+      <h2>Credits</h2>
+
+      <p>The file format is llama.cpp's. Removing a direction comes from <a href="https://arxiv.org/abs/2406.11717">Arditi et al., 2024</a>, and applying it where each block writes from XeStrata. The example is for <a href="https://huggingface.co/mistralai">Mistral AI</a>'s model, and <a href="https://huggingface.co/mrfakename">mrfakename</a> worked on this for NemoChonk before us.</p>
+
+      <p>The details are in the <a href="https://github.com/eelgaev/Legion/blob/main/docs/serving.md">docs</a>, the code is in <a href="https://github.com/eelgaev/Legion/pull/583">#583</a>, <a href="https://github.com/eelgaev/Legion/pull/603">#603</a> (web page) and <a href="https://github.com/eelgaev/Legion/pull/612">#612</a> (override).</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>
