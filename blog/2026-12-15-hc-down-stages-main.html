@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-15-hc-down-stages-main.html">
   <meta name="description" content="The hyper-connection down matmul of prompt steps fetches each token&#x27;s streams 128 bytes at a time instead of 64 on main too: same bits, 0.83x GEMM time, +0.5-1.7% prefill of the RadixArk checkpoint on one DGX Spark.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Qwen4-35B-A3B NVFP4: the mixer's down matmul reads its streams in longer pieces · Legion">

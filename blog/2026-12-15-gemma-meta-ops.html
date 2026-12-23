@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gemma 4 31B on two V100s: the small kernels spread out · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-15-gemma-meta-ops.html">
   <meta name="description" content="The greedy pick and the post-norms of Gemma 4 31B&#x27;s decode steps now run as Legion kernels on the tensor-parallel device: argmax 50-90 us to 7-10 us, the norms 7.4 to 3.3 us, one user 3% faster, same output.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Gemma 4 31B on two V100s: the small kernels spread out · Legion">

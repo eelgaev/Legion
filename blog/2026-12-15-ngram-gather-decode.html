@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-15-ngram-gather-decode.html">
   <meta name="description" content="A locked n-gram table now copies a decode step&#x27;s rows on the engine thread, and verify steps&#x27; qkv matmuls take a wide chain: 16 users +1.7% without drafting, +1.2% with MTP on one DGX Spark, same output.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Qwen4-35B-A3B: 16-user decode stops waiting on n-gram threads · Legion">

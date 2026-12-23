@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Qwen4-35B-A3B MTP: the head's prompt take-in moves past the first token · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-15-mtp-take-in-later.html">
   <meta name="description" content="With --spec mtp the MTP head took in every earlier prompt chunk before the next chunk ran, ~2.5 us a token inside the time to the first token. Those passes now run after it: MTP prefill +1.8% at 8K, +0.9% at 123K, same bits.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Qwen4-35B-A3B MTP: the head's prompt take-in moves past the first token · Legion">

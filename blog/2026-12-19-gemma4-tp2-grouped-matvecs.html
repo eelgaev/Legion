@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gemma 4 31B QAT UD-Q4_K_XL on two V100s: Q/K/V and gate/up as one launch, decode up to 6.5% faster · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-19-gemma4-tp2-grouped-matvecs.html">
   <meta name="description" content="Under --tp 2, Gemma 4&#x27;s Q4_0 Q, K and V matvecs (and the FFN&#x27;s gate and up) now run as one quantize and one launch per GPU. Decode is 3.1-6.5% faster on an AC922 with 2 V100s, bit for bit the same output.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Gemma 4 31B QAT UD-Q4_K_XL on two V100s: Q/K/V and gate/up as one launch, decode up to 6.5% faster · Legion">

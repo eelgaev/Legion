@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Qwen4-35B-A3B: the indexer stops writing its scores · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-14-qsa-indexer-rows.html">
   <meta name="description" content="When the scores kernel&#x27;s candidates hold a row&#x27;s top 512, Legion no longer writes that row&#x27;s scores (about half a gigabyte per 4K chunk at 123K), and the select gets liveness from the candidates: same bits, indexer + select 9% faster per call at 123K, +0.5% prefill.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Qwen4-35B-A3B: the indexer stops writing its scores · Legion">
