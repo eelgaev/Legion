@@ -98,6 +98,14 @@ pub struct OpenOptions {
 
 /// Opens the checkpoint in `dir` as a synthetic GGUF model.
 pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError> {
+    open_checked(dir, opts, false)
+}
+
+pub(crate) fn open_checked(
+    dir: &Path,
+    opts: &OpenOptions,
+    planned: bool,
+) -> Result<GgufFile, GgufError> {
     let err = |reason: String| GgufError::Checkpoint {
         path: dir.to_path_buf(),
         reason,
@@ -113,6 +121,7 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         .unwrap_or_default()
         .to_string();
     let mut b = Builder::new(Arc::new(ckpt));
+    b.planned = planned;
     // Inkling-2's experts carry their own scales (`hf::inkling2`): no ModelOpt layer keys, and
     // no quantization sidecar to parse.
     if !matches!(model_type.as_str(), "inkling2_loop" | "inkling2_loop_text") {
@@ -207,6 +216,8 @@ pub(crate) struct Builder {
     meta: GgufWriter,
     tensors: Vec<TensorInfo>,
     recipes: HashMap<String, Recipe>,
+    planned: bool,
+    sources: HashMap<String, crate::gguf::SourceRecipe>,
     /// ModelOpt NVFP4 / FP8 quantization, repacked or dequantized as the converter does.
     modelopt: Option<nvfp4::ModelOpt>,
     /// Stacked NVFP4 experts' per-expert sources ([`GgufFile::nvfp4_stack`]).
@@ -258,6 +269,8 @@ impl Builder {
             meta: GgufWriter::new(),
             tensors: Vec::new(),
             recipes: HashMap::new(),
+            planned: false,
+            sources: HashMap::new(),
             modelopt: None,
             stacks: HashMap::new(),
             mtp_nvfp4: false,
@@ -427,6 +440,8 @@ impl Builder {
             ));
         }
         let ckpt = self.ckpt.clone();
+        self.sources
+            .insert(name.into(), crate::gguf::SourceRecipe::Convert(src.into()));
         let src = src.to_string();
         let compute: Compute = Arc::new(move || {
             let (_, t) = ckpt.locate(&src).ok_or("tensor disappeared")?;
@@ -476,6 +491,8 @@ impl Builder {
         let ty = ggml_type(&t.dtype)
             .ok_or_else(|| format!("`{src}`: dtype {} is not loadable as is", t.dtype.name()))?;
         let ckpt = self.ckpt.clone();
+        self.sources
+            .insert(name.into(), crate::gguf::SourceRecipe::Convert(src.into()));
         let src = src.to_string();
         let compute: Compute = Arc::new(move || {
             let bytes = ckpt.data(&src).map_err(|e| e.to_string())?;
@@ -574,6 +591,7 @@ impl Builder {
             .map(|s| s.path().to_path_buf())
             .collect();
         let mut out = GgufFile::synthetic(self.meta, path, files, self.tensors, self.recipes)?;
+        out.set_sources(self.sources);
         out.set_nvfp4_stacks(self.stacks);
         out.set_checkpoint(Some(self.ckpt));
         Ok(out)

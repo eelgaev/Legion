@@ -193,6 +193,8 @@ pub struct Program {
     pub attention: BTreeMap<Id, (Id, u64)>,
     /// Tensors that go with another one.
     pub companions: Vec<Binding>,
+    /// Inputs of computed checkpoint weights, by parameter.
+    pub sources: BTreeMap<Id, std::sync::Arc<crate::gguf::SourceRecipe>>,
     /// Metadata a reader would work out from a count that is cut, by file and key: written out.
     pub facts: Vec<(u32, String, u64)>,
 }
@@ -249,6 +251,21 @@ impl<'a> Describe<'a> {
         }
         let t = self.file.tensor(name).ok_or_else(missing)?;
         let id = next(self.graph.params.len(), "parameters")?;
+        if self.file.checkpoint().is_some() {
+            use crate::gguf::{FileRange, Recipe, SourceRecipe};
+            let recipe = match self.file.recipe(name) {
+                None => Some(SourceRecipe::Ranges(vec![FileRange {
+                    file: t.file_index,
+                    offset: t.offset,
+                    len: t.size,
+                }])),
+                Some(Recipe::Gather(parts)) => Some(SourceRecipe::Ranges(parts.clone())),
+                Some(Recipe::Computed(_)) => self.file.source_recipe(name).cloned(),
+            };
+            if let Some(recipe) = recipe {
+                self.graph.sources.insert(id, std::sync::Arc::new(recipe));
+            }
+        }
         self.graph.params.push(Param {
             file,
             tensor,

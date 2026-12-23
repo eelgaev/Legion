@@ -163,6 +163,32 @@ pub fn scale_piece(scale: &TensorInfo, w: &TensorInfo, p: Piece) -> Result<Piece
     }
 }
 
+pub(crate) fn pieces<'a>(
+    tensors: &'a [TensorInfo],
+    d: &'a Dims,
+    rank: usize,
+    n: usize,
+) -> impl Iterator<Item = Result<Piece, String>> + 'a {
+    let by_name: HashMap<_, _> = tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+    tensors.iter().map(move |t| {
+        let down = |il: usize| {
+            by_name
+                .get(format!("blk.{il}.ffn_down.weight").as_str())
+                .map(|t| t.ggml_type)
+        };
+        match scaled_weight(t, &by_name) {
+            Some(w) => scale_piece(t, w, piece(d, w, &down, n, rank)?),
+            None => piece(d, t, &down, n, rank),
+        }
+    })
+}
+
+pub(crate) fn split_dims(g: &GgufFile, n: usize) -> Result<Dims, String> {
+    let d = Dims::of_arch(g, ARCH)?;
+    d.share(n, 0)?;
+    Ok(d)
+}
+
 /// Every tensor of `gguf` cut by `d` into rank `rank`'s share over `n`, with metadata `meta`
 /// (and this rank's `feed_forward_length`).
 fn cut(
@@ -173,23 +199,12 @@ fn cut(
     n: usize,
 ) -> Result<GgufFile, String> {
     let tensors = gguf.tensors();
-    let types: HashMap<String, ffi::ggml_type> = tensors
-        .iter()
-        .map(|t| (t.name.clone(), t.ggml_type))
-        .collect();
-    let down = |il: usize| types.get(&format!("blk.{il}.ffn_down.weight")).copied();
     let paths: Vec<PathBuf> = gguf.shard_paths().map(|p| p.to_path_buf()).collect();
     let mut out = Vec::with_capacity(tensors.len());
     let mut recipes = HashMap::new();
     let mut n_ff = None;
-    let by_name: HashMap<&str, &TensorInfo> =
-        tensors.iter().map(|t| (t.name.as_str(), t)).collect();
-    for t in &tensors {
-        let p = match scaled_weight(t, &by_name) {
-            Some(w) => scale_piece(t, w, piece(d, w, &down, n, rank)?)?,
-            None => piece(d, t, &down, n, rank)?,
-        };
-        let s = qwen4::apply(gguf, &paths, t, p, &mut recipes)?;
+    for (t, p) in tensors.iter().zip(pieces(&tensors, d, rank, n)) {
+        let s = qwen4::apply(gguf, &paths, t, p?, &mut recipes)?;
         if t.name.ends_with(".ffn_down.weight") {
             n_ff.get_or_insert(s.shape[0]);
         }

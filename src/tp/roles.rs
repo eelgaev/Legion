@@ -103,7 +103,13 @@ impl<'d, 'a> Layer<'d, 'a> {
     fn scaled(&mut self, name: &str, layout: Companion) -> Check<Id> {
         let (file, name) = (self.file, format!("{}{name}", self.prefix));
         let base = self.d.param(file, &name)?;
-        let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
+        let stem = name.strip_suffix(".weight").unwrap_or(&name);
+        let bind = |d: &mut Describe, child, kind| {
+            let b = Binding { base, child, kind };
+            if !d.graph.companions.contains(&b) {
+                d.graph.companions.push(b);
+            }
+        };
         for scale in [".scale", ".input_scale"] {
             let Some(child) = self.d.optional(file, &format!("{stem}{scale}"))? else {
                 continue;
@@ -113,10 +119,20 @@ impl<'d, 'a> Layer<'d, 'a> {
                 .iter()
                 .product::<u64>()
                 == 1;
-            let kind = if one { Companion::Scalar } else { layout };
-            let b = Binding { base, child, kind };
-            if !self.d.graph.companions.contains(&b) {
-                self.d.graph.companions.push(b);
+            bind(self.d, child, if one { Companion::Scalar } else { layout });
+        }
+        if self.d.file.checkpoint().is_some() {
+            let (codes, scale) = crate::hf::dense_fp8::copy_names(&name);
+            match (
+                self.d.optional(file, &codes)?,
+                self.d.optional(file, &scale)?,
+            ) {
+                (None, None) => {}
+                (Some(c), Some(s)) => {
+                    bind(self.d, c, Companion::Codes);
+                    bind(self.d, s, Companion::Row);
+                }
+                _ => return Err(format!("{name}: FP8 copy needs both {codes} and {scale}")),
             }
         }
         Ok(base)

@@ -314,6 +314,7 @@ pub(super) fn apply(mut model: GgufFile) -> Result<GgufFile, GgufError> {
         tensors,
         by_name,
         recipes,
+        sources: HashMap::new(),
         stacks: HashMap::new(),
         checkpoint: None,
     }));

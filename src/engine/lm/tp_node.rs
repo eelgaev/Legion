@@ -223,7 +223,9 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
             let gguf = |p: &std::path::Path| {
                 crate::model_file::detect(p) == crate::model_file::Format::Gguf
             };
-            if !gguf(&cfg.model_path)
+            let preview = cfg.tp_plan == Some(crate::tp::Mode::Check)
+                && cfg.model_path.join("config.json").is_file();
+            if (!gguf(&cfg.model_path) && !preview)
                 || (super::drafts_with_mtp_head(&cfg.spec)
                     && cfg.spec.draft.as_deref().is_some_and(|p| !gguf(p)))
             {
@@ -233,10 +235,11 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
                 || t.seq_par != 0
                 || t.overlap != tp_net::Overlap::Off
                 || t.draft_split
+                || t.head_split
                 || cfg.dense_fp8
             {
                 return no(
-                    "--tp-plan with --tp-moe-ep, --tp-seq-par, --tp-overlap, --tp-draft-split or --dense-fp8",
+                    "--tp-plan with --tp-moe-ep, --tp-seq-par, --tp-overlap, --tp-head-split, --tp-draft-split or --dense-fp8",
                 );
             }
             if t.n_ranks() > 2
@@ -351,7 +354,21 @@ pub(super) fn plan(
             "Gemma 4 local ranks do not support --gemma4-compact-global-kv".into(),
         ));
     }
-    if (gemma || qwen4 || cfg.tp_net.is_some())
+    let checkpoint = gguf.checkpoint().is_some();
+    if checkpoint
+        && (gguf.architecture().as_deref() != Some("qwen35")
+            || !gguf
+                .tensors()
+                .iter()
+                .any(|t| t.ggml_type == crate::ggml::types::NVFP4))
+    {
+        return Err(bad(
+            "safetensors plans need a dense Qwen3.8 NVFP4 checkpoint".into(),
+        ));
+    }
+    if (gemma
+        || qwen4
+        || (cfg.tp_net.is_some() && !(checkpoint && cfg.tp_plan == Some(crate::tp::Mode::Check))))
         && files
             .iter()
             .any(|g| crate::model_file::detect(g.path()) != crate::model_file::Format::Gguf)

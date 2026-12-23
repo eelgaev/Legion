@@ -41,6 +41,16 @@ pub(crate) fn plan_for(files: &[&GgufFile], speeds: &[u64], steer: bool) -> Chec
         d.next_file(head, file);
         hp.arch.describe_mtp(&hp, &mut d, file as u32)?;
     }
+    for &g in files.iter().filter(|g| g.checkpoint().is_some()) {
+        for t in g.tensors() {
+            if matches!(
+                g.source_recipe(&t.name),
+                Some(crate::gguf::SourceRecipe::Nvfp4 { .. })
+            ) {
+                super::repack(g, &t, &Cut::All, &mut Default::default())?;
+            }
+        }
+    }
     let digests: Vec<_> = files.iter().map(|g| identity(g)).collect();
     let gpu = Limit {
         vram: u64::MAX,
@@ -60,7 +70,21 @@ pub(crate) fn identity(g: &GgufFile) -> [u8; 32] {
     for (k, v) in g.metadata() {
         h.update(format!("{k}={v:?}\n").as_bytes());
     }
+    let ckpt = g.checkpoint();
+    if let Some(c) = &ckpt {
+        h.update(format!("safetensors {:?}\n", c.config()).as_bytes());
+        for t in c.tensors() {
+            let shard = c.locate(&t.name).unwrap().0;
+            h.update(format!("{shard} {t:?}\n").as_bytes());
+        }
+    }
     for t in g.tensors() {
+        if ckpt.is_some() {
+            h.update(format!("{:?}\n", g.source_recipe(&t.name)).as_bytes());
+            if let Some(crate::gguf::Recipe::Gather(parts)) = g.recipe(&t.name) {
+                h.update(format!("{parts:?}\n").as_bytes());
+            }
+        }
         let at = (t.file_index, t.offset, t.size);
         h.update(format!("{} {} {:?} {at:?}\n", t.name, t.ggml_type, t.shape).as_bytes());
     }
@@ -231,5 +255,76 @@ pub(crate) fn report_for(files: &[&GgufFile], p: &Plan, types: KvTypes) -> Check
     if drafts > 0 {
         let _ = write!(out, ", {drafts} a drafted token");
     }
+    if files[0].architecture().as_deref() == Some("qwen35")
+        && p.global
+            .sources
+            .values()
+            .any(|s| matches!(**s, crate::gguf::SourceRecipe::Nvfp4 { .. }))
+    {
+        out +=
+            "\nNVFP4 source: 8 code bytes and one scale per 16 columns, four blocks per ggml block";
+        for (i, file) in files.iter().enumerate() {
+            let comparison = compare_dense(files[0], file, i as u32, p)
+                .unwrap_or_else(|why| format!("refused: {why}"));
+            let _ = write!(out, "\nfile {i}, hand splitter: {comparison}");
+        }
+    }
     Ok(out)
+}
+
+fn compare_dense(model: &GgufFile, g: &GgufFile, file: u32, p: &Plan) -> Check<String> {
+    use crate::tp_net::shard::{qwen4::Piece, qwen35};
+    let n = p.ranks.len();
+    let dims = qwen35::split_dims(model, n)?;
+    let tensors = g.tensors();
+    let mut out = String::new();
+    for r in &p.ranks {
+        let pieces = qwen35::pieces(&tensors, &dims, r.rank, n);
+        let cuts: BTreeMap<_, _> = r
+            .cuts
+            .iter()
+            .filter_map(|(&id, cut)| {
+                let param = &p.global.params[id as usize];
+                (param.file == file).then_some((param.name.as_str(), cut))
+            })
+            .collect();
+        for (t, hand) in tensors.iter().zip(pieces) {
+            let along = |dim, ranges: Vec<(u64, u64)>| Cut::Along {
+                dim,
+                runs: ranges
+                    .into_iter()
+                    .map(|(at, len)| super::Run { at, len })
+                    .collect(),
+            };
+            let hand = match hand? {
+                Piece::Mirrored => Cut::All,
+                Piece::Cols(v) => along(0, v),
+                Piece::Rows(v) => along(1, v),
+                Piece::Experts(v) => along(2, v),
+            };
+            let mine = cuts.get(t.name.as_str()).copied().unwrap_or(&Cut::All);
+            if *mine != hand && super::slices(t, mine)? != super::slices(t, &hand)? {
+                let why = if *mine == Cut::All {
+                    "planner kept this group whole (see counts and whole groups, raw FP8 needs multiples of 32 columns)"
+                } else if t.name.contains(".ffn_") {
+                    "planner ties FFN widths across layers, hand splitter rounds each layer independently"
+                } else {
+                    "planner allows KV replication and uneven groups, hand splitter takes equal groups"
+                };
+                let _ = write!(
+                    out,
+                    "\n  rank {} {}: plan {mine:?}, hand {hand:?} ({why})",
+                    r.rank, t.name
+                );
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(format!(
+            "same ranges for all {} tensors on all {n} ranks",
+            tensors.len()
+        ))
+    } else {
+        Ok(format!("differences{out}"))
+    }
 }

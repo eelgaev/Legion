@@ -138,6 +138,7 @@ pub(super) fn apply(mut model: GgufFile) -> Result<GgufFile, GgufError> {
         tensors: out,
         by_name,
         recipes: HashMap::new(),
+        sources: HashMap::new(),
         stacks: HashMap::new(),
         checkpoint: None,
     }));

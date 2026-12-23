@@ -21,6 +21,9 @@ use legion::model::core::Model;
 use legion::weights::Weights;
 use serde_json::json;
 
+#[path = "hf_compressed_tensors/tests.rs"]
+mod tests;
+
 const EMBD: usize = 64;
 const FF: usize = 128;
 const HEAD: usize = 16;
@@ -154,7 +157,7 @@ fn quantization_config(a4: bool) -> serde_json::Value {
     })
 }
 
-fn write_config(dir: &Path, a4: bool) {
+fn write_config(dir: &Path, a4: bool, kv: usize, head: usize) {
     std::fs::write(
         dir.join("config.json"),
         serde_json::to_vec(&json!({
@@ -162,7 +165,7 @@ fn write_config(dir: &Path, a4: bool) {
             "quantization_config": quantization_config(a4),
             "text_config": {
                 "num_hidden_layers": 2, "hidden_size": EMBD, "num_attention_heads": 2,
-                "num_key_value_heads": 1, "head_dim": HEAD, "intermediate_size": FF,
+                "num_key_value_heads": kv, "head_dim": head, "intermediate_size": FF,
                 "linear_num_key_heads": NK, "linear_num_value_heads": NV,
                 "linear_key_head_dim": DK, "linear_value_head_dim": DV,
                 "linear_conv_kernel_dim": 4,
@@ -170,7 +173,7 @@ fn write_config(dir: &Path, a4: bool) {
                 "full_attention_interval": 2, "max_position_embeddings": 128,
                 "rms_norm_eps": 1e-6, "vocab_size": VOCAB, "tie_word_embeddings": false,
                 "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.5,
-                                    "mrope_section": [2, 2, 0]}
+                                    "mrope_section": [head / 8, head / 8, 0]}
             }
         }))
         .unwrap(),
@@ -180,6 +183,10 @@ fn write_config(dir: &Path, a4: bool) {
 
 /// Writes the checkpoint; returns its tensors by name.
 fn checkpoint(dir: &Path) -> std::collections::HashMap<String, T> {
+    with_heads(dir, 1, HEAD)
+}
+
+fn with_heads(dir: &Path, kv: usize, head: usize) -> std::collections::HashMap<String, T> {
     let mut ts = Vec::new();
     let mut seed = 0;
     let mut add = |name: String, dtype: &'static str, shape: &[usize], bytes: Vec<u8>| {
@@ -280,15 +287,15 @@ fn checkpoint(dir: &Path) -> std::collections::HashMap<String, T> {
         } else {
             let a = format!("{l}self_attn.");
             for (proj, rows, k) in [
-                ("q_proj", 2 * 2 * HEAD, EMBD),
-                ("k_proj", HEAD, EMBD),
-                ("v_proj", HEAD, EMBD),
-                ("o_proj", EMBD, 2 * HEAD),
+                ("q_proj", 2 * 2 * head, EMBD),
+                ("k_proj", kv * head, EMBD),
+                ("v_proj", kv * head, EMBD),
+                ("o_proj", EMBD, 2 * head),
             ] {
                 fp8(&mut add, format!("{a}{proj}"), rows, k, next());
             }
             for n in ["q_norm", "k_norm"] {
-                add(format!("{a}{n}.weight"), "BF16", &[HEAD], bf16_ones(HEAD));
+                add(format!("{a}{n}.weight"), "BF16", &[head], bf16_ones(head));
             }
             // The FP8 KV-cache scales the checkpoint ships; not used.
             for n in ["k_scale", "v_scale"] {
@@ -301,7 +308,7 @@ fn checkpoint(dir: &Path) -> std::collections::HashMap<String, T> {
     }
     fp8(&mut add, "lm_head".to_string(), VOCAB, EMBD, next());
     write_safetensors(&dir.join("model.safetensors"), &ts);
-    write_config(dir, true);
+    write_config(dir, true, kv, head);
     std::fs::write(
         dir.join("tokenizer.json"),
         serde_json::to_vec(&json!({
@@ -451,7 +458,7 @@ fn compressed_tensors_checkpoint_loads_as_shipped() {
 fn compressed_tensors_w4a16_marks_nvfp4_weights() {
     let dir = tempfile::tempdir().unwrap();
     checkpoint(dir.path());
-    write_config(dir.path(), false);
+    write_config(dir.path(), false, 1, HEAD);
     let g = GgufFile::open(dir.path()).unwrap();
     let Some(Value::Array(names)) = g.get("general.tensor_extra.name") else {
         panic!("no prec_a4 names")

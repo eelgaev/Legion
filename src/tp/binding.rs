@@ -181,7 +181,18 @@ fn cuts(g: &Program, held: &Held<'_>, r: usize) -> Check<BTreeMap<Id, Cut>> {
     out.retain(|_, c| *c != Cut::All);
     // The bytes are there: whole blocks, within the tensor.
     for (&p, c) in &out {
-        super::ranges::slices(&info(g, p), c)?;
+        let t = info(g, p);
+        let (shape, _) = super::ranges::slices(&t, c)?;
+        // The FP8 kernel takes a multiple of 32 after joining the value-head tiles.
+        if t.ggml_type == crate::ggml::types::I8
+            && matches!(
+                g.sources.get(&p).map(|s| &**s),
+                Some(crate::gguf::SourceRecipe::Fp8 { .. })
+            )
+            && !shape[0].is_multiple_of(32)
+        {
+            return Err(format!("{}: FP8 needs a multiple of 32 columns", t.name));
+        }
     }
     Ok(out)
 }

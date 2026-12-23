@@ -41,7 +41,7 @@ use serde_json::Value as Json;
 
 use super::Builder;
 use crate::ggml::{ffi, types};
-use crate::gguf::{Compute, Recipe, Value};
+use crate::gguf::{Compute, Recipe, SourceRecipe, Value};
 use crate::safetensors::{Checkpoint, Dtype};
 
 /// Elements per NVFP4 sub-block (one E4M3 scale each) and per ggml block.
@@ -507,6 +507,33 @@ impl Builder {
         bytes: Option<Transform>,
         shape: Option<Vec<u64>>,
     ) -> Option<Result<(), String>> {
+        // Missing companions can make quant_kind mistake a packed weight for a plain one.
+        if self.planned
+            && let Some(base) = src.strip_suffix(".weight")
+            && let Some((_, t)) = self.ckpt.locate(&self.packed_src(src))
+            && matches!(t.dtype, Dtype::F8E4M3 | Dtype::U8 | Dtype::I8)
+        {
+            if t.shape.len() != 2 || t.shape.contains(&0) {
+                return Some(Err(format!("{}: expected a quantized matrix", t.name)));
+            }
+            let required: &[&str] = if t.name.ends_with(".weight_packed") {
+                &["weight_scale", "weight_global_scale"]
+            } else {
+                &["weight_scale"]
+            };
+            for suffix in required {
+                let scale = format!("{base}.{suffix}");
+                if !self.has(&scale) {
+                    return Some(Err(format!("{}: missing companion {scale}", t.name)));
+                }
+            }
+            if rows.is_some_and(|r| {
+                r.iter()
+                    .any(|&(at, n)| at.saturating_add(n) > t.shape[0] as u64)
+            }) {
+                return Some(Err(format!("{}: source rows out of bounds", t.name)));
+            }
+        }
         let kind = self.quant_kind(src)?;
         let (_, t) = self.ckpt.locate(&self.packed_src(src))?;
         let shape = shape.unwrap_or_else(|| match kind {
@@ -544,7 +571,8 @@ impl Builder {
         // One scale for the tensor (ModelOpt), or one per output row (compressed-tensors'
         // channel-wise FP8, `[rows, 1]`), the rows selected as the weight's.
         let row = t.nbytes() / t.shape[0];
-        let scale = floats(&self.ckpt, &sibling(src, "weight_scale").unwrap())?;
+        let scale_src = sibling(src, "weight_scale").unwrap();
+        let scale = floats(&self.ckpt, &scale_src)?;
         let scale = match (scale.len(), rows) {
             (1, _) => scale,
             (n, None) if n == t.shape[0] => scale,
@@ -562,14 +590,25 @@ impl Builder {
         };
         // The static per-tensor activation scale of the checkpoint's W8A8 scheme, for the FP8
         // matmul's `--fp8-act a8` path.
-        let input_scale = match sibling(src, "input_scale").filter(|s| self.has(s)) {
-            Some(input) => Some(scalar(&self.ckpt, &input)?),
-            None => None,
-        };
+        let activation = sibling(src, "input_scale").filter(|s| self.has(s));
+        let input_scale = activation
+            .as_ref()
+            .map(|s| scalar(&self.ckpt, s))
+            .transpose()?;
         let raw = self.modelopt.as_ref().unwrap().fp8_mode == super::Fp8Mode::Raw;
         let rows = rows.map(<[_]>::to_vec);
         let ckpt = self.ckpt.clone();
         let src = src.to_string();
+        self.sources.insert(
+            name.into(),
+            SourceRecipe::Fp8 {
+                weight: src.clone(),
+                scales: scale_src,
+                activation,
+                rows: rows.clone(),
+                permute_columns: bytes.is_some(),
+            },
+        );
         let scales = scale.clone();
         let compute: Compute = Arc::new(move || {
             let data = ckpt.data(&src).map_err(|e| e.to_string())?;
@@ -641,6 +680,25 @@ impl Builder {
         }
         let rows = rows.map(<[_]>::to_vec);
         let ckpt = self.ckpt.clone();
+        let opt = self.modelopt.as_ref().unwrap();
+        let (global, activation_suffix) = if opt.compressed {
+            ("weight_global_scale", "input_global_scale")
+        } else {
+            ("weight_scale_2", "input_scale")
+        };
+        let module = src.strip_suffix(".weight").unwrap_or(src);
+        let activation = sibling(src, activation_suffix)
+            .filter(|s| self.has(s) || opt.algo(module) != Some("W4A16_NVFP4"));
+        self.sources.insert(
+            name.into(),
+            SourceRecipe::Nvfp4 {
+                packed: packed.clone(),
+                scales: scale_src.clone(),
+                global: sibling(src, global).unwrap(),
+                activation,
+                rows: rows.clone(),
+            },
+        );
         let (src_w, src_s) = (packed, scale_src);
         let compute: Compute = Arc::new(move || {
             let w = ckpt.data(&src_w).map_err(|e| e.to_string())?;
@@ -658,14 +716,7 @@ impl Builder {
         // Per-tensor scales, written only when they are not 1 (`_write_scale_tensor`).
         // compressed-tensors stores their reciprocals, the `*_global_scale` a value is divided by.
         let compressed = self.modelopt.as_ref().unwrap().compressed;
-        let scales = if compressed {
-            [
-                ("weight_global_scale", "scale"),
-                ("input_global_scale", "input_scale"),
-            ]
-        } else {
-            [("weight_scale_2", "scale"), ("input_scale", "input_scale")]
-        };
+        let scales = [(global, "scale"), (activation_suffix, "input_scale")];
         for (suffix, gguf_suffix) in scales {
             let Some(s) = sibling(src, suffix).filter(|s| self.has(s)) else {
                 continue;
@@ -684,7 +735,6 @@ impl Builder {
                 Arc::new(move || Ok(bytes.clone())),
             )?;
         }
-        let module = src.strip_suffix(".weight").unwrap_or(src);
         let opt = self.modelopt.as_mut().unwrap();
         if opt.algo(module) == Some("W4A16_NVFP4") {
             opt.prec_a4.insert(name.to_string(), false);

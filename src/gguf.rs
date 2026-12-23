@@ -20,7 +20,7 @@ mod unmerge;
 pub use companion::companion_path;
 
 pub use engram_ple::TABLE as PLE_TABLE;
-pub use synth::{Compute, FileRange, Nvfp4Source, Nvfp4Stack, Recipe};
+pub use synth::{Compute, FileRange, Nvfp4Source, Nvfp4Stack, Recipe, SourceRecipe};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GgufError {

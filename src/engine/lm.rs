@@ -5656,6 +5656,15 @@ impl LmEngine {
         }
     }
 
+    fn open_target(cfg: &LmConfig) -> Result<GgufFile, LoadError> {
+        let opts = hf_options(cfg);
+        if cfg.tp_plan.is_some() && cfg.model_path.is_dir() {
+            Ok(crate::hf::open_checked(&cfg.model_path, &opts, true)?)
+        } else {
+            Ok(GgufFile::open_with(&cfg.model_path, &opts)?)
+        }
+    }
+
     /// Preview the plan without loading model weights.
     pub fn tp_plan_report(cfg: &LmConfig) -> Result<String, LoadError> {
         if let Some(t) = &cfg.tp_net {
@@ -5663,12 +5672,12 @@ impl LmEngine {
                 return Err(LoadError::Device("preview needs --tp-plan check".into()));
             }
             tp_node::check_config(cfg)?;
-            let g = GgufFile::open_with(&cfg.model_path, &hf_options(cfg))?;
+            let g = Self::open_target(cfg)?;
             return Ok(tp_node::prepare(cfg, t, &g)?.planned.unwrap().1);
         }
         tp_pair::check(cfg)?;
         let ranks = cfg.tp;
-        let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(cfg))?;
+        let gguf = Self::open_target(cfg)?;
         tp_node::plan(cfg, &gguf, ranks).map(|p| p.1)
     }
 
@@ -5777,7 +5786,7 @@ impl LmEngine {
                  paged-out memory stays local"
             );
         }
-        let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        let gguf = Self::open_target(&cfg)?;
         if (cfg.tp_pair.is_some() || cfg.tp_net.is_some())
             && cfg.control_vector.is_some()
             && !gguf

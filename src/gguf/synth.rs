@@ -63,11 +63,33 @@ pub struct Nvfp4Stack {
     pub experts: Vec<Nvfp4Source>,
 }
 
+/// Checkpoint inputs of a computed weight. A conversion or permutation runs before slicing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceRecipe {
+    Ranges(Vec<FileRange>),
+    Convert(String),
+    Fp8 {
+        weight: String,
+        scales: String,
+        activation: Option<String>,
+        rows: Option<Vec<(u64, u64)>>,
+        permute_columns: bool,
+    },
+    Nvfp4 {
+        packed: String,
+        scales: String,
+        global: String,
+        activation: Option<String>,
+        rows: Option<Vec<(u64, u64)>>,
+    },
+}
+
 /// The tensor side of a synthetic model.
 pub(super) struct Synthetic {
     pub(super) files: Vec<PathBuf>,
     pub(super) tensors: Vec<TensorInfo>,
     pub(super) by_name: HashMap<String, usize>,
+    pub(super) sources: HashMap<String, SourceRecipe>,
     pub(super) recipes: HashMap<String, Recipe>,
     /// Stacked NVFP4 expert tensors by name ([`GgufFile::nvfp4_stack`]).
     pub(super) stacks: HashMap<String, Arc<Nvfp4Stack>>,
@@ -115,10 +137,19 @@ impl GgufFile {
                 tensors,
                 by_name,
                 recipes,
+                sources: HashMap::new(),
                 stacks: HashMap::new(),
                 checkpoint: None,
             })),
         })
+    }
+
+    pub(crate) fn set_sources(&mut self, sources: HashMap<String, SourceRecipe>) {
+        self.synth.as_mut().unwrap().sources = sources;
+    }
+
+    pub(crate) fn source_recipe(&self, name: &str) -> Option<&SourceRecipe> {
+        self.synth.as_ref()?.sources.get(name)
     }
 
     /// Records the safetensors checkpoint this synthetic model's recipes read through.
