@@ -19,6 +19,7 @@ use crate::model::core::state::KvPool;
 use crate::model::core::{
     Arch, ArchRef, FfnFusion, GroupShape, Hparams, Mixed, Model, ModelError, Pass, StatePool,
 };
+use crate::tp::{Check, Delta, Describe, Gate, Heads, Layer};
 
 /// The Qwen3.5 architecture: its hyperparameters are all in [`Hparams`].
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +99,43 @@ pub(crate) fn is_delta_net(hp: &Hparams, il: usize) -> bool {
     !(il + 1).is_multiple_of(hp.full_attention_interval)
 }
 
+/// Block `il` over the residual `x`: the mixer, then the FFN, each normed before and added.
+pub(crate) fn describe_layer(
+    hp: &Hparams,
+    d: &mut Describe<'_>,
+    file: u32,
+    il: usize,
+    x: u32,
+) -> Check<u32> {
+    let e = hp.n_embd as u64;
+    let ff = (d.file.get_u64("qwen35.feed_forward_length"))
+        .or_else(|| Some(d.file.tensor(&format!("blk.{il}.ffn_down.weight"))?.shape[0]));
+    let mut l = Layer::new(d, file, il as u32, "qwen35");
+    let h = l.norm(x, "attn_norm.weight")?;
+    let mixed = if hp.is_recurrent(il) {
+        let delta = Delta {
+            keys: hp.ssm_n_group as u64,
+            values: hp.ssm_dt_rank as u64,
+            key_width: hp.ssm_d_state as u64,
+            value_width: (hp.ssm_d_inner / hp.ssm_dt_rank) as u64,
+            conv: hp.ssm_d_conv as u64,
+        };
+        l.delta_net(h, e, delta)?
+    } else {
+        let heads = Heads {
+            n: hp.n_head as u64,
+            n_kv: hp.n_head_kv as u64,
+            width: hp.head_dim as u64,
+            gate: Gate::Packed,
+        };
+        l.attention(h, e, heads)?
+    };
+    let x = l.add(mixed, x)?;
+    let h = l.norm(x, "post_attention_norm.weight")?;
+    let ffn = l.glu(h, e, ff.ok_or("no FFN size")?)?;
+    l.add(ffn, x)
+}
+
 impl Arch for Qwen35 {
     fn name(&self) -> &'static str {
         "qwen35"
@@ -109,6 +147,17 @@ impl Arch for Qwen35 {
 
     fn same(&self, other: &dyn Arch) -> bool {
         same_as(self, other)
+    }
+
+    fn describe(&self, hp: &Hparams, d: &mut Describe<'_>) -> Check<()> {
+        if hp.moe {
+            return Err("qwen35moe does not describe its experts".into());
+        }
+        let mut x = Layer::new(d, 0, 0, "qwen35").input(hp.n_embd as u64)?;
+        for il in 0..hp.n_layer {
+            x = describe_layer(hp, d, 0, il, x)?;
+        }
+        Ok(())
     }
 
     fn is_recurrent(&self, hp: &Hparams, il: usize) -> bool {

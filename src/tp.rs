@@ -15,6 +15,7 @@ pub(crate) mod codecs;
 pub(crate) mod program;
 pub(crate) mod proof;
 pub(crate) mod ranges;
+pub(crate) mod roles;
 pub(crate) mod search;
 
 pub use binding::{Plan, RankPlan, bind, canonical, compile, view};
@@ -25,4 +26,5 @@ pub use program::{
 };
 pub use proof::{Dims, Join, Linear, Maps, Place, Ports, Run, Use, cover, derive};
 pub use ranges::{Bytes, Cut, materialize, slices};
+pub use roles::{Delta, Gate, Heads, Layer, Role};
 pub use search::{Candidate, Cost, Limit, candidates, choose, partitions};

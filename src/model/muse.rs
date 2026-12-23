@@ -28,6 +28,7 @@ use crate::ggml::{Context, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
 use crate::model::core::{Arch, ArchRef, Hparams, Model, ModelError, Pass};
+use crate::tp::{Check, Describe, Gate, Heads, Layer};
 
 /// The GGUF architecture id.
 pub const ARCH: &str = "muse-glimmer";
@@ -171,6 +172,37 @@ impl Arch for MuseParams {
 
     fn same(&self, other: &dyn Arch) -> bool {
         same_as(self, other)
+    }
+
+    /// Attention and an FFN, each normed before and after and added.
+    fn describe(&self, hp: &Hparams, d: &mut Describe<'_>) -> Check<()> {
+        let e = hp.n_embd as u64;
+        let ff = d.file.get_u64(&format!("{ARCH}.feed_forward_length"));
+        let ff = ff.ok_or("no FFN size")?;
+        let heads = Heads {
+            n: hp.n_head as u64,
+            n_kv: hp.n_head_kv as u64,
+            width: hp.head_dim as u64,
+            gate: Gate::Own,
+        };
+        let mut x = Layer::new(d, 0, 0, ARCH).input(e)?;
+        for il in 0..hp.n_layer as u32 {
+            let mut l = Layer::new(d, 0, il, ARCH);
+            let h = l.norm(x, "attn_norm.weight")?;
+            let o = l.attention(h, e, heads)?;
+            let o = l.norm(o, "post_attention_norm.weight")?;
+            x = l.add(o, x)?;
+            let h = l.norm(x, "ffn_norm.weight")?;
+            let o = l.glu(h, e, ff)?;
+            let o = l.norm(o, "post_ffw_norm.weight")?;
+            x = l.add(o, x)?;
+        }
+        // Worked out from the head count where it is not said.
+        for key in ["attention.key_length", "attention.value_length"] {
+            let fact = (0, format!("{ARCH}.{key}"), hp.head_dim as u64);
+            d.graph.facts.push(fact);
+        }
+        Ok(())
     }
 
     /// No recurrent layers: a sequence is its KV cache.
