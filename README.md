@@ -522,6 +522,7 @@ legion serve --model <model.gguf|hf-dir> --device cuda --gpus 2 --port 8090   # 
 legion serve --model <model.gguf|hf-dir> --device cuda --tp 2 --port 8090     # tensor parallel over 2 GPUs (dense models)
 legion gguf inspect model.gguf
 legion bench --url http://localhost:8090 --concurrency 1,8,32 # benchmark a server
+legion bench --submit                                        # write a result file for the benchmark page
 legion st inspect <file|dir>                  # inspect safetensors files/checkpoints
 legion st mtp-nvfp4 <head-dir> <out-dir>      # a BF16 MTP head's routed experts as NVFP4 (for --spec-draft)
 legion completions bash > ~/.local/share/bash-completion/completions/legion

@@ -13,7 +13,7 @@ use crate::engine::mock::{MockConfig, MockEngine};
 use crate::server::routes::ADMIN_PATHS;
 use crate::server::{AppState, ServerConfig, router};
 
-const ROUTES: [&str; 3] = ADMIN_PATHS;
+const ROUTES: [&str; 4] = ADMIN_PATHS;
 /// A chat route, for the other half of the matrix.
 const CHAT: &str = "/v1/models";
 const LOCAL: &str = "127.0.0.1:40000";
@@ -32,7 +32,10 @@ fn app_with(api: &[&str], admin: &[&str]) -> Router {
         admin_keys: admin.iter().map(|k| k.to_string()).collect(),
         ..ServerConfig::default()
     };
-    router(AppState::with_config(Arc::new(engine), config))
+    let state = AppState::with_config(Arc::new(engine), config);
+    // `/v1/setup` answers once the CLI told it about the load.
+    let _ = state.setup.set(Default::default());
+    router(state)
 }
 
 fn app(keys: &[&str]) -> Router {

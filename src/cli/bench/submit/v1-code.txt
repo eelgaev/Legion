@@ -1,0 +1,175 @@
+def load_{noun}s(path, limit={n}):
+    """Read up to `limit` {noun}s from a CSV file, skipping rows without an id."""
+    rows = []
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if not row.get("id"):
+                continue
+            rows.append({Noun}(id=int(row["id"]), name=row["name"].strip()))
+            if len(rows) >= limit:
+                break
+    return rows
+
+class {Noun}Queue:
+    """A bounded queue of {noun}s; the oldest one leaves when it is full."""
+
+    def __init__(self, size={n}):
+        self.size = size
+        self.items = collections.deque(maxlen=size)
+
+    def push(self, {noun}):
+        dropped = self.items[0] if len(self.items) == self.size else None
+        self.items.append({noun})
+        return dropped
+
+    def drain(self):
+        while self.items:
+            yield self.items.popleft()
+
+pub fn merge_{noun}s(a: &[{Noun}], b: &[{Noun}]) -> Vec<{Noun}> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    while i < a.len() && j < b.len() {
+        if a[i].{field} <= b[j].{field} {
+            out.push(a[i].clone());
+            i += 1;
+        } else {
+            out.push(b[j].clone());
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+def test_{noun}_{field}_is_rounded():
+    {noun} = {Noun}(id={n}, name="sample")
+    {noun}.{field} = 2.34567
+    assert {noun}.rounded("{field}", digits=2) == 2.35
+    assert {noun}.rounded("{field}", digits=0) == 2
+
+SELECT c.name, COUNT(*) AS {noun}_count, AVG(o.{field}) AS mean_{field}
+FROM {noun}s AS o
+JOIN customers AS c ON c.id = o.customer_id
+WHERE o.created_at >= DATE '2024-01-01'
+  AND o.{field} > {n}
+GROUP BY c.name
+HAVING COUNT(*) > 3
+ORDER BY mean_{field} DESC
+LIMIT 20;
+
+async function fetch{Noun}(id, { retries = 3, timeout = {n} } = {}) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), timeout);
+    try {
+      const response = await fetch(`/api/{noun}s/${id}`, { signal: abort.signal });
+      if (response.ok) return await response.json();
+      if (response.status < 500) throw new Error(`{noun} ${id}: ${response.status}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error(`{noun} ${id}: gave up after ${retries} retries`);
+}
+
+impl {Noun} {
+    /// The {field} in whole units, or an error that names the {noun}.
+    pub fn parse_{field}(&self, text: &str) -> Result<u32, String> {
+        let value: u32 = text
+            .trim()
+            .parse()
+            .map_err(|e| format!("{noun} {}: bad {field} {text:?}: {e}", self.id))?;
+        if value > {n} {
+            return Err(format!("{noun} {}: {field} {value} is too large", self.id));
+        }
+        Ok(value)
+    }
+}
+
+def group_by_{field}({noun}s, bucket={n}):
+    """Map each {field} bucket to its {noun}s, buckets in ascending order."""
+    groups = collections.defaultdict(list)
+    for {noun} in {noun}s:
+        groups[{noun}.{field} // bucket * bucket].append({noun})
+    return dict(sorted(groups.items()))
+
+func (s *{Noun}Store) Get(ctx context.Context, id int64) (*{Noun}, error) {
+	s.mu.RLock()
+	cached, ok := s.cache[id]
+	s.mu.RUnlock()
+	if ok {
+		return cached, nil
+	}
+	row := s.db.QueryRowContext(ctx, "SELECT id, name, {field} FROM {noun}s WHERE id = $1", id)
+	var v {Noun}
+	if err := row.Scan(&v.ID, &v.Name, &v.Value); err != nil {
+		return nil, fmt.Errorf("{noun} %d: %w", id, err)
+	}
+	s.mu.Lock()
+	s.cache[id] = &v
+	s.mu.Unlock()
+	return &v, nil
+}
+
+@dataclass(frozen=True)
+class {Noun}Summary:
+    count: int
+    total_{field}: float
+    largest: "{Noun} | None" = None
+
+    @classmethod
+    def of(cls, {noun}s):
+        items = list({noun}s)
+        if not items:
+            return cls(0, 0.0)
+        return cls(len(items), sum(x.{field} for x in items), max(items, key=lambda x: x.{field}))
+
+    @property
+    def mean(self):
+        return self.total_{field} / self.count if self.count else 0.0
+
+export function sort{Noun}s(list, key = "{field}", descending = false) {
+  const sign = descending ? -1 : 1;
+  return [...list].sort((a, b) => {
+    if (a[key] === b[key]) return a.id - b.id;
+    return a[key] < b[key] ? -sign : sign;
+  });
+}
+
+#[test]
+fn {noun}_{field}_limits() {
+    let {noun} = {Noun}::new({n}, "sample");
+    assert_eq!({noun}.parse_{field}(" 7 "), Ok(7));
+    assert!({noun}.parse_{field}("seven").is_err());
+    let err = {noun}.parse_{field}("4000000000").unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+}
+
+def retry(times={n}, wait=0.1, errors=(OSError,)):
+    """Decorator: call again after `errors`, waiting twice as long each time."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def inner(*args, **kwargs):
+            pause = wait
+            for left in range(times - 1, -1, -1):
+                try:
+                    return fn(*args, **kwargs)
+                except errors:
+                    if not left:
+                        raise
+                    log.warning("{noun}: %s failed, %d tries left", fn.__name__, left)
+                    time.sleep(pause)
+                    pause *= 2
+        return inner
+    return wrap
+
+void {noun}_histogram(const float *{field}, size_t n, uint32_t *bins, size_t n_bins) {
+    memset(bins, 0, n_bins * sizeof(*bins));
+    for (size_t i = 0; i < n; i++) {
+        float scaled = {field}[i] / {n}.0f * (float) n_bins;
+        size_t bin = scaled < 0.0f ? 0 : (size_t) scaled;
+        bins[bin < n_bins ? bin : n_bins - 1]++;
+    }
+}

@@ -16,6 +16,7 @@ on:
       - '.coderabbit.yaml'
       - 'web/**'
       - 'tests/web_*.test.mjs'
+      - 'benchmarks/**'
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -177,6 +178,14 @@ jobs:
           ccache --show-stats
       - name: no POWER10 instructions
         run: bash .github/ci/check-no-power10.sh target/release/legion
+      # Not in the library: what a benchmark file may say (#1470), so that no path, address or key
+      # of a server's command line gets into one.
+      - name: benchmark file tests
+        run: |
+          rc=0
+          cargo test --release --bin legion -- cli::bench cli::serve::public_command cli::serve::setup_facts || rc=1
+          cargo test --release --test bench_submit || rc=1
+          exit $rc
       # #1433: the first two fail on ppc64le only, load_io's failed there once; the other two
       # assert wall-clock times that a busy 4-CPU runner misses. Skipped until #1433 is fixed.
       # --release reuses the build step's dependencies. Two tests at a time: ggml's CPU threads spin

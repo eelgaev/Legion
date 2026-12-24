@@ -5253,6 +5253,8 @@ fn load_report(
             n_expert: hp.n_expert as usize,
             n_used: hp.n_expert_used.max(0) as usize,
             fetch,
+            on_disk: exec.model().ssd_experts().is_some() || exec.model().host_tier().is_some(),
+            ssd_slots: exec.model().ssd_experts().map(|s| s.n_slots()),
             ..Default::default()
         };
         if let Some(r) = exec.experts_mut() {

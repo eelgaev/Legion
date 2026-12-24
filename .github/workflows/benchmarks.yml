@@ -1,0 +1,33 @@
+name: benchmarks
+# Checks the benchmark files people send in (benchmarks/, `legion bench --submit`). Everything in
+# such a pull request comes from strangers: the job only reads the files, with a token that can do
+# nothing else and no secrets, and no name or text of the pull request gets into a shell line.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'benchmarks/**'
+      - 'scripts/check_benchmarks.py'
+      - 'tests/check_benchmarks_test.py'
+      - 'tests/data/benchmarks/**'
+      - '.github/workflows/benchmarks.yml'
+  pull_request:
+    paths: *paths
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  check:
+    name: benchmark files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: the checker's own tests
+        run: python3 tests/check_benchmarks_test.py
+      - name: the files
+        run: python3 scripts/check_benchmarks.py benchmarks

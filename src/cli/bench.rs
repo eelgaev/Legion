@@ -9,6 +9,7 @@ mod bandwidth;
 pub mod help;
 mod mixed;
 mod save;
+mod submit;
 mod workload;
 
 pub use workload::Workload;
@@ -34,24 +35,24 @@ pub struct BenchArgs {
     /// What to measure.
     #[arg(long, value_enum, default_value_t = Workload::Bench, help_heading = SEND)]
     workload: Workload,
-    /// Users at once, one row each [default: 1,8,32,128].
+    /// Users at once, one row each [default: 1,4,16].
     ///
     /// Workload `bandwidth` takes one value (default 1). `chats` and `prefill` send one request
     /// at a time.
     #[arg(long, value_delimiter = ',', value_name = "N,N,...", help_heading = SEND)]
     concurrency: Option<Vec<usize>>,
-    /// Prompt length in tokens, approximately.
+    /// Prompt length in tokens, approximately [default: 512; with --submit 512,8192].
     ///
-    /// Workload `prefill` takes a list, e.g. 8000,32000. `bench` and `bandwidth` take one value.
+    /// Workload `prefill` and --submit take a list, e.g. 8000,32000. `bench` and `bandwidth` take
+    /// one value.
     #[arg(
         long,
         value_delimiter = ',',
         value_name = "N,N,...",
-        default_value = "512",
         help_heading = SEND
     )]
-    prompt_tokens: Vec<usize>,
-    /// Reply length in tokens, for `bench` and `bandwidth` [default: 256].
+    prompt_tokens: Option<Vec<usize>>,
+    /// Reply length in tokens, for `bench`, `bandwidth` and --submit [default: 256].
     #[arg(long, value_name = "N", help_heading = SEND)]
     gen_tokens: Option<usize>,
     /// Requests per row, for `bench` [default: 4 per user].
@@ -108,10 +109,27 @@ pub struct BenchArgs {
     force: bool,
 
     #[command(flatten)]
+    submit: submit::SubmitArgs,
+    #[command(flatten)]
     mixed: mixed::MixedArgs,
 }
 
+/// Prompt length without --prompt-tokens.
+const PROMPT_TOKENS: usize = 512;
+
 pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
+    if args.submit.submit {
+        let run = submit::Run {
+            url: args.url,
+            model: args.model,
+            api_key: args.api_key,
+            users: args.concurrency,
+            prompt_tokens: args.prompt_tokens,
+            gen_tokens: args.gen_tokens.unwrap_or(256),
+            seed: args.seed,
+        };
+        return submit::run(run, args.submit).await;
+    }
     let api = match args.api {
         ApiKind::Openai => Api::OpenAi,
         ApiKind::Anthropic => Api::Anthropic,
@@ -171,7 +189,7 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
                     save: args.save,
                     force: args.force,
                 },
-                &args.prompt_tokens,
+                &args.prompt_tokens.unwrap_or_else(|| vec![PROMPT_TOKENS]),
             )
             .await
         }
@@ -194,7 +212,7 @@ async fn run_bandwidth(args: BenchArgs, api: Api) -> anyhow::Result<()> {
         Some([c]) => *c,
         Some(_) => bail!("--workload bandwidth takes one --concurrency value"),
     };
-    let [prompt_tokens] = args.prompt_tokens[..] else {
+    let [prompt_tokens] = args.prompt_tokens.as_deref().unwrap_or(&[PROMPT_TOKENS])[..] else {
         bail!("--workload bandwidth takes one --prompt-tokens value");
     };
     bandwidth::run(
@@ -232,23 +250,24 @@ fn bench_only_flags(args: &BenchArgs) -> Vec<&'static str> {
 }
 
 async fn run_bench(args: BenchArgs, api: Api) -> anyhow::Result<()> {
-    let concurrency = args.concurrency.unwrap_or_else(|| vec![1, 8, 32, 128]);
+    let concurrency = args.concurrency.unwrap_or_else(|| vec![1, 4, 16]);
     let gen_tokens = args.gen_tokens.unwrap_or(256);
     let shared_prefix_tokens = args.shared_prefix_tokens.unwrap_or(0);
     if concurrency.is_empty() || concurrency.contains(&0) {
         bail!("--concurrency needs positive integers");
     }
-    if args.prompt_tokens.is_empty() || args.prompt_tokens.contains(&0) {
+    let lengths = args.prompt_tokens.unwrap_or_else(|| vec![PROMPT_TOKENS]);
+    if lengths.is_empty() || lengths.contains(&0) {
         bail!("--prompt-tokens needs positive integers");
     }
-    if args.prompt_tokens.len() > 1 {
+    if lengths.len() > 1 {
         bail!(
             "--prompt-tokens takes one value for --workload bench (got {}); \
              a list N[,N...] is for --workload prefill",
-            args.prompt_tokens.len()
+            lengths.len()
         );
     }
-    let prompt_tokens = args.prompt_tokens[0];
+    let prompt_tokens = lengths[0];
     if let Some(dir) = &args.save {
         save::check_free(dir, args.force)?;
     }

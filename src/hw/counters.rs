@@ -22,8 +22,6 @@ pub use live::GpuInfo;
 /// NVML's NVLink data counters (KiB since the driver loaded; one per link, `scopeId`).
 const NVLINK_DATA_TX: u32 = 138;
 const NVLINK_DATA_RX: u32 = 139;
-/// NVML never reports more NVLink links per GPU than this.
-const MAX_NVLINKS: u32 = 18;
 
 /// One GPU's counters since sampling started.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -216,11 +214,7 @@ impl HwCounters {
             .iter()
             .map(|&index| {
                 let device = nvml.device_by_index(index).ok();
-                let links = device.as_ref().map_or(0, |d| {
-                    (0..MAX_NVLINKS)
-                        .take_while(|&l| d.link_wrapper_for(l).is_active().is_ok())
-                        .count() as u32
-                });
+                let links = device.as_ref().map_or(0, live::link_count);
                 let info = device
                     .as_ref()
                     .map(|d| live::probe(&nvml, d, links, &bus_ids))

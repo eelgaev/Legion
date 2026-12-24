@@ -1,0 +1,84 @@
+# MADE UP for tests and the page's design: nobody measured these numbers.
+format = 1
+title = "Made up: Qwen3.8-Flash-Next UD-Q4_K_XL on AC922, 4x V100 16GB"
+description = ""
+date = 2026-12-24
+model = "unsloth/Qwen3.8-Flash-Next-GGUF"
+model_file = "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+weights_link = ""
+command = "legion serve --model Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf --device cuda --gpus 4 --max-seqs 16 --conv-disk \"<folder>\""
+experts_on_gpu = 0.42
+changes_output = []
+
+[machine]
+name = "AC922, 4x V100 16GB"
+vendor = "IBM"
+product = "8335-GTH"
+family = "AC922"
+machines = 1
+gpu = "Tesla V100-SXM2-16GB"
+gpus = 4
+gpus_used = 4
+vram_gb = 16
+memory = "separate"
+power_w = 300
+cpu = "POWER9"
+sockets = 2
+cores = 40
+smt = 4
+smt_max = 4
+numa = "auto"
+ram_gb = 512
+ram_type = "DDR4"
+ram_mts = 2666
+cooling = "water"
+
+[machine.gpu_link]
+gpu_to_gpu = "nvlink"
+gpu_to_gpu_links = 3
+gpu_to_gpu_gb_s = 77
+gpu_to_cpu = "nvlink"
+gpu_to_cpu_links = 3
+gpu_to_cpu_gb_s = 77
+gpu_pairs = [[0, 1], [2, 3]]
+addressing = "ats"
+
+[[machine.disk]]
+used_for = "chats"
+model = "MTFDDAK960TCB"
+size_gb = 960
+link = "SATA"
+
+[software]
+legion = "a49f607b"
+distro = "Red Hat Enterprise Linux 8.10"
+kernel = "6.12.112"
+arch = "ppc64le"
+container = false
+driver = "550.54.15"
+cuda_driver = "12.4"
+cuda_build = "12.4"
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 1220
+write_tok_s = 52.4
+first_token_s = 0.42
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 8192
+reply = 256
+read_tok_s = 5460
+write_tok_s = 118
+first_token_s = 6
+cached_tokens = 0
+failed = 0
+runs = 3
