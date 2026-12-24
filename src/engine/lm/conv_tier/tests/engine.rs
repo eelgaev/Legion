@@ -152,3 +152,52 @@ async fn chats_that_end_together_are_stored_apart() {
 async fn chats_that_end_together_in_one_slot_never_swap_states() {
     assert_eq!(two_chats_end_together(1).await, [512, 448]);
 }
+
+/// `--tp 2` with one rank per GPU: the tier would hold rank 0's half of the cache alone, and a
+/// chat revived after a restart would read rank 1's blocks and states that nobody wrote. The
+/// tier stays off, so the restarted engine reads the whole prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn ranks_revive_no_chat_from_rank_0s_half() {
+    use crate::model::qwen35::tiny as qwen35;
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    qwen35::write(&model, &qwen35::TinyConfig::default()).unwrap();
+    let tier = dir.path().join("tier");
+    for sub in ["blocks", "states", "pending"] {
+        std::fs::create_dir_all(tier.join(sub)).unwrap();
+    }
+    let load = |disk: bool| {
+        LmEngine::load(LmConfig {
+            tp: 2,
+            prefix_cache_states: 8,
+            max_batch_tokens: 2048,
+            prefill_chunk: 64,
+            conv_disk: disk.then(|| ConvDiskCfg {
+                dir: tier.clone(),
+                gib: 1.0,
+                ttl_min: 60,
+                restore: true,
+                verify_threads: 1,
+                state_stride: 1,
+                pending_gib: 1.0,
+                state_cache_mib: 0,
+            }),
+            model_name: Some("tiny".into()),
+            ctx_size: 4096,
+            kv_cache_tokens: Some(4096),
+            threads: 2,
+            max_seqs: 2,
+            use_ref: true,
+            ..LmConfig::new(&model, DeviceChoice::Cpu)
+        })
+        .unwrap()
+    };
+    let chat = text('a', 448);
+    let (first, _) = ask(&load(true), &chat, 24).await;
+    let next = format!("{chat} And then?");
+    let (got, cached) = ask(&load(true), &next, 24).await;
+    let (cold, _) = ask(&load(false), &next, 24).await;
+    assert!(!first.is_empty() && !cold.is_empty());
+    assert_eq!(got, cold, "revived at {cached}");
+    assert_eq!(cached, 0);
+}
