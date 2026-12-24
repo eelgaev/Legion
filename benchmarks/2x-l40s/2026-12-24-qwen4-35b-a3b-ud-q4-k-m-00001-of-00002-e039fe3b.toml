@@ -1,0 +1,197 @@
+format = 1
+title = "Qwen4-35B-A3B UD-Q4_K_M on 2x L40S"
+description = ""
+date = 2026-12-24
+model = "unsloth/Qwen4-35B-A3B-GGUF"
+model_file = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+weights_link = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+drafter = "unsloth/Qwen4-35B-A3B-GGUF"
+drafter_file = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
+drafter_link = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"
+command = "legion serve --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --tp 2 --spec mtp --spec-draft mtp-Qwen4-35B-A3B-Q4_K.gguf --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0 --device cuda"
+experts_on_gpu = 1.0
+changes_output = []
+
+[machine]
+name = "2x L40S"
+vendor = "Red Hat"
+product = "KVM"
+family = "Red Hat Enterprise Linux"
+machines = 1
+gpu = "NVIDIA L40S"
+gpus = 2
+gpus_used = 2
+vram_gb = 45
+memory = "separate"
+power_w = 350
+cpu = "Intel Xeon Gold 6448Y"
+sockets = 1
+cores = 56
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "RAM"
+
+[machine.gpu_link]
+gpu_to_gpu = "none"
+gpu_to_cpu = "pcie"
+pcie_gen = 4
+pcie_lanes = 16
+pcie_gen_max = 4
+pcie_lanes_max = 16
+addressing = "hmm"
+
+[software]
+legion = "5f34c374"
+distro = "Arch Linux"
+kernel = "7.3.9"
+arch = "x86_64"
+container = false
+virtual_machine = true
+driver = "620.85.02"
+cuda_driver = "13.5"
+cuda_build = "13.5"
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 4901
+write_tok_s = 230
+first_token_s = 0.105
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 5511
+write_tok_s = 225
+first_token_s = 1.49
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 4926
+write_tok_s = 543
+first_token_s = 0.417
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 8192
+reply = 256
+read_tok_s = 5648
+write_tok_s = 508
+first_token_s = 5.8
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 5514
+write_tok_s = 740
+first_token_s = 1.49
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 16
+prompt = 8192
+reply = 256
+read_tok_s = 5704
+write_tok_s = 681
+first_token_s = 23
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 5399
+write_tok_s = 232
+first_token_s = 0.095
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 5300
+write_tok_s = 228
+first_token_s = 1.55
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 5681
+write_tok_s = 541
+first_token_s = 0.361
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 8192
+reply = 256
+read_tok_s = 5688
+write_tok_s = 521
+first_token_s = 5.76
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 5559
+write_tok_s = 749
+first_token_s = 1.47
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 8192
+reply = 256
+read_tok_s = 5673
+write_tok_s = 684
+first_token_s = 23.1
+cached_tokens = 0
+failed = 0
+runs = 3

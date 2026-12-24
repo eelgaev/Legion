@@ -1,0 +1,196 @@
+format = 1
+title = "Muse-Glimmer-1.5-30B UD-Q4_K_XL on 2x L40S"
+description = ""
+date = 2026-12-24
+model = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+model_file = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+weights_link = "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+drafter = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+drafter_file = "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+drafter_link = "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+command = "legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --tp 2 --spec dflash --spec-draft dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0 --device cuda"
+changes_output = []
+
+[machine]
+name = "2x L40S"
+vendor = "Red Hat"
+product = "KVM"
+family = "Red Hat Enterprise Linux"
+machines = 1
+gpu = "NVIDIA L40S"
+gpus = 2
+gpus_used = 2
+vram_gb = 45
+memory = "separate"
+power_w = 350
+cpu = "Intel Xeon Gold 6448Y"
+sockets = 1
+cores = 56
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "RAM"
+
+[machine.gpu_link]
+gpu_to_gpu = "none"
+gpu_to_cpu = "pcie"
+pcie_gen = 4
+pcie_lanes = 16
+pcie_gen_max = 4
+pcie_lanes_max = 16
+addressing = "hmm"
+
+[software]
+legion = "5f34c374"
+distro = "Arch Linux"
+kernel = "7.3.9"
+arch = "x86_64"
+container = false
+virtual_machine = true
+driver = "620.85.02"
+cuda_driver = "13.5"
+cuda_build = "13.5"
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 2036
+write_tok_s = 375
+first_token_s = 0.253
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 2560
+write_tok_s = 161
+first_token_s = 3.2
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 2238
+write_tok_s = 1101
+first_token_s = 0.92
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 8192
+reply = 256
+read_tok_s = 2513
+write_tok_s = 639
+first_token_s = 13
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 2284
+write_tok_s = 443
+first_token_s = 3.61
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 16
+prompt = 8192
+reply = 1024
+read_tok_s = 2428
+write_tok_s = 392
+first_token_s = 53.9
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 2033
+write_tok_s = 413
+first_token_s = 0.253
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 2538
+write_tok_s = 243
+first_token_s = 3.23
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 2293
+write_tok_s = 1103
+first_token_s = 0.895
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 8192
+reply = 256
+read_tok_s = 2513
+write_tok_s = 457
+first_token_s = 13.1
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 2329
+write_tok_s = 446
+first_token_s = 3.54
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 8192
+reply = 2048
+read_tok_s = 2418
+write_tok_s = 393
+first_token_s = 54.3
+cached_tokens = 0
+failed = 0
+runs = 3
