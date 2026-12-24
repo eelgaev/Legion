@@ -117,8 +117,9 @@ fn shapes_fit(gate: Copy<'_>, up: Copy<'_>, down: Copy<'_>, h: Tensor<'_>) -> bo
 }
 
 /// Whether [`wide`] takes the shared expert's copies and the block input `h` (F32 `[k, n]`) with the
-/// matmuls' kernels `small` picks: [`fits`]'s shapes at 10 to [`WIDE_TOKENS`] tokens, and a down matmul
-/// that reads the activations as they are (not the sliced-K GEMM, which takes BF16 rows).
+/// matmuls' kernels `small` picks: [`fits`]'s shapes at 10 to [`WIDE_TOKENS`] tokens, gate and up on the
+/// sliced-K GEMM (`--fp8-sliced-k`; the other GEMM's bits are not shown to stay), and a down matmul that
+/// reads the activations as they are (not that GEMM, which takes BF16 rows).
 pub(crate) fn fits_wide(
     gate: Copy<'_>,
     up: Copy<'_>,
@@ -129,6 +130,7 @@ pub(crate) fn fits_wide(
     let n = h.ne()[1];
     (MAX_TOKENS + 1..=WIDE_TOKENS).contains(&n)
         && small.sliced_k_tile.is_none()
+        && fp8::sliced_k_takes(small, n, h.ne()[0])
         && !fp8::sliced_k_takes(small, n, down.0.ne()[0])
         && shapes_fit(gate, up, down, h)
 }

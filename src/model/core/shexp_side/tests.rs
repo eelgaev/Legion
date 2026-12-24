@@ -193,7 +193,7 @@ fn run_wide(
     let h = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
     let mut graph = ctx.new_graph(64);
     let sh = if op {
-        assert!(fits_wide(gate, up, down, h, small));
+        assert_eq!(fits_wide(gate, up, down, h, small), small.sliced_k);
         let (node, sh, rows) = wide(&ctx, gate, up, down, h, small);
         graph.expand(node);
         let beside = ctx.mul(h, h);
@@ -229,8 +229,9 @@ fn wide_steps_are_the_chain_on_the_cpu() {
     }
 }
 
-/// Beside other work, a wide step gives the bits of the nodes it stands for: on the sliced-K GEMM and
-/// without it, for Flash-Next's shared expert whole and as a rank of two holds it.
+/// Beside other work, a wide step gives the bits of the nodes it stands for, every time: for Flash-Next's
+/// shared expert whole and as a rank of two holds it. (Without the sliced-K GEMM, which [`fits_wide`]
+/// does not take, this only reports what it finds.)
 #[test]
 #[ignore = "needs a GPU (compute capability 8.0+)"]
 fn wide_steps_keep_the_chains_bits() {
@@ -238,6 +239,7 @@ fn wide_steps_keep_the_chains_bits() {
         .expect("a CUDA device")
         .init()
         .unwrap();
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
     for shape in [(2560, 320, 2560), (2560, 640, 2560), (K, FF, K)] {
         for sliced_k in [true, false] {
             let small = SmallBatch {
@@ -245,9 +247,32 @@ fn wide_steps_keep_the_chains_bits() {
                 ..SmallBatch::default()
             };
             for n in [10, 17, 24, 28, 31, 32] {
-                let [op, chain] = [true, false].map(|op| run_wide(&mut gpu, shape, n, small, op));
-                let same = (op.iter().zip(&chain)).all(|(a, b)| a.to_bits() == b.to_bits());
-                assert!(same, "{shape:?}, {n} tokens, sliced {sliced_k}");
+                let chain = run_wide(&mut gpu, shape, n, small, false);
+                let op = run_wide(&mut gpu, shape, n, small, true);
+                let (mut ops, mut chains) = (0, 0);
+                for _ in 0..20 {
+                    ops += usize::from(!same(&op, &run_wide(&mut gpu, shape, n, small, true)));
+                    chains +=
+                        usize::from(!same(&chain, &run_wide(&mut gpu, shape, n, small, false)));
+                }
+                let max = chain.iter().fold(1e-9f32, |m, v| m.max(v.abs()));
+                let off = op
+                    .iter()
+                    .zip(&chain)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                let err =
+                    (op.iter().zip(&chain)).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / max;
+                let what = format!(
+                    "{shape:?}, {n} tokens, sliced {sliced_k}: {off} of {} values differ, at most \
+                     {err:e}; of 20 repeats {ops} of the op and {chains} of the chain moved",
+                    op.len()
+                );
+                if sliced_k {
+                    assert!(off == 0 && ops == 0 && chains == 0, "{what}");
+                } else if off + ops + chains > 0 {
+                    eprintln!("NOTE {what}");
+                }
             }
         }
     }
@@ -273,7 +298,9 @@ fn which_steps_run_beside() {
     // A down matmul on the sliced-K GEMM would read BF16 rows.
     let (gate, up, down) = (copy(K, 256), copy(K, 256), copy(256, K));
     assert!(!fits_wide(gate, up, down, h(28), sliced));
-    assert!(fits_wide(gate, up, down, h(28), SmallBatch::default()));
+    // Nor gate and up on the other GEMM.
+    let (gate, up, down) = (copy(K, FF), copy(K, FF), copy(FF, K));
+    assert!(!fits_wide(gate, up, down, h(28), SmallBatch::default()));
     // Off past 9 tokens unless `--shexp-side-max` says otherwise.
     assert_eq!(max(), MAX_TOKENS);
 }
