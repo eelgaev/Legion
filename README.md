@@ -18,6 +18,14 @@ is no other choice (ggml reads the GGUF files).
 
 **Website:** [eelgaev.github.io/Legion](https://eelgaev.github.io/Legion/): features, models with every engine's numbers, dashboard screenshots and the [blog](https://eelgaev.github.io/Legion/blog/). Its source lives on the [`website`](https://github.com/eelgaev/Legion/tree/website) branch.
 
+> [!IMPORTANT]
+> **We believe open-weights models are a matter of freedom.** In our view, Anthropic and OpenAI behave like a
+> [cartel](https://en.wikipedia.org/wiki/Cartel): they push the US government towards AI rules that burden ordinary users and
+> those with the least power.
+>
+> A good portion of Legion was written by Claude Opus, and some of it by Codex. We use Anthropic's and OpenAI's models for as
+> long as they allow us to develop this engine with them. As soon as they forbid it, we part ways.
+
 - **Models.** First-class: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (Qwen4 architecture),
   [GLM5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) and [DeepSeek4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
   Also supported: [Gemma 4](https://huggingface.co/google/gemma-4-31B-it), [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) and smaller
