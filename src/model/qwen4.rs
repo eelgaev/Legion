@@ -1690,6 +1690,41 @@ impl Model {
                     hc_up_mix::up_mix_rebuilt(ctx, up, lo, p.res, p.scales, norm, hc_n, scale);
                 return Ok((p.res, mixed, p.inject));
             }
+            // `--hc-fp8` steps whose mixer runs on the wide FP8 kernels (#1456, `--hc-fp8-mma-max`
+            // past 32 tokens): they round xn to BF16 for the down matmul and read it once more in
+            // the mix, so the norm writes the BF16 xn and the streams' scales, not the F32 xn (40 KB
+            // a token), and the mix rebuilds it. The same bits.
+            if down.ty() == types::BF16
+                && f16.is_none()
+                && hc_up_mix::rebuild()
+                && hc_norm::rebuild_xnb_fits(res.ne()[0], hc_n, inj.ne()[1], n)
+                && let Some(down8) = self.mixer_twin(&format!("{prefix}_down.weight"))
+                && let Some(up8) = self.mixer_twin(&format!("{prefix}_up.weight"))
+                && hc_fp8::rebuilt_fits(down8, up8, res.ne()[0] * hc_n, n, hc_n)
+            {
+                let p = hc_norm::hc_post_norm_rebuilt_xnb(
+                    ctx,
+                    res,
+                    out,
+                    inject,
+                    norm,
+                    inj,
+                    self.hp.rms_eps,
+                    down,
+                    false,
+                );
+                let mixed = hc_fp8::mix_rebuilt(
+                    ctx,
+                    down8,
+                    up8,
+                    p.xnb,
+                    p.res,
+                    p.scales,
+                    norm,
+                    1.0 / hc_n as f32,
+                );
+                return Ok((p.res, mixed, p.inject));
+            }
             // sm_80+, BF16 mixers (the NVFP4 checkpoints): the norm writes the BF16 xn and the
             // streams' scales, not the F32 xn, and the gated mix rebuilds xn (#836). The down and
             // up matmuls as `hc_mix_tail` makes them, and the norm's node in hc_post_norm's

@@ -23,7 +23,8 @@
 //! (`--hc-fp8-mma-max`, #1456: up to [`MMA_MAX_TOKENS`]) run both matrices on the tensor cores
 //! instead (compute capability 8.0+), so steps of more than [`MAX_TOKENS`] tokens read the FP8
 //! copies too. The normed streams and the low-rank gate are rounded to BF16 there, and
-//! the sums round in another order: opt-in, output-moving.
+//! the sums round in another order: opt-in, output-moving. Steps of more than
+//! [`TILE16_MAX_TOKENS`] tokens take kernels of larger tiles, after vLLM's (Apache-2.0).
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -45,8 +46,27 @@ static HC_FP8_MIX: ExternalOp = ExternalOp {
 /// Most tokens of a step the op takes (the small-step mixer's, [`super::hc::MAX_TOKENS`]).
 pub const MAX_TOKENS: i64 = 8;
 
-/// Most tokens of a step the tensor-core kernels take (`MMA_MAX_TOK` of `src/cuda/hc_fp8.cu`).
-pub const MMA_MAX_TOKENS: i64 = 32;
+/// Most tokens of a step the 16-row tensor-core kernels take (`MMA_MAX_TOK` of `src/cuda/hc_fp8.cu`).
+const TILE16_MAX_TOKENS: i64 = 32;
+
+/// Most tokens of a step the tensor-core kernels take: past [`TILE16_MAX_TOKENS`] the wide ones
+/// (`WIDE_MAX_TOK` there).
+pub const MMA_MAX_TOKENS: i64 = 128;
+
+/// Slices of the columns the wide down kernel's sums come in (`WIDE_SPLIT` there).
+const WIDE_SPLIT: i64 = 16;
+
+/// The kernels of a node ([`mix_on`]), as `legion_hc_fp8.mma` has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+enum Kernels {
+    /// F32 activations and sums, up to [`MAX_TOKENS`] tokens.
+    F32 = 0,
+    /// The tensor cores, 16 rows a block, up to [`TILE16_MAX_TOKENS`] tokens.
+    Tile16 = 1,
+    /// The tensor cores, 128 or 160 rows by 32 or 64 tokens a block, up to [`MMA_MAX_TOKENS`].
+    Wide = 2,
+}
 
 /// Most tokens of a step that takes them unless [`set_mma_max`] says otherwise.
 pub const MMA_TOKENS: i64 = 16;
@@ -73,7 +93,8 @@ pub fn set_mma(from: i64) {
 
 /// The most tokens of a step [`set_mma`] takes in graphs built from now on (`legion serve
 /// --hc-fp8-mma-max`, #1456), at most [`MMA_MAX_TOKENS`]; [`MMA_TOKENS`] by default. Four users'
-/// verify steps have 24-32 rows, whose mixers ggml otherwise runs from the BF16 matrices.
+/// verify steps have 24-32 rows and sixteen users' up to 112, whose mixers ggml otherwise runs from the
+/// BF16 matrices.
 pub fn set_mma_max(to: i64) {
     MMA_TO.store(to.min(MMA_MAX_TOKENS), Ordering::Relaxed);
 }
@@ -83,13 +104,28 @@ fn in_range(from: i64, to: i64, n: i64) -> bool {
     from > 0 && (from..=to).contains(&n)
 }
 
-/// Whether the tensor-core kernels take streams of `k` values, a gate of rank `rank` and `n` tokens.
-fn mma_shape(k: i64, rank: i64, n: i64) -> bool {
+/// The tensor-core kernels for streams of `k` values, a gate of rank `rank` and `n` tokens, if any take
+/// them.
+fn mma_shape(k: i64, rank: i64, n: i64) -> Option<Kernels> {
+    let both = k > 0 && k % MMA_K == 0 && rank >= 64 && rank % 64 == 0 && rank <= MMA_MAX_RANK;
+    match n {
+        _ if !both => None,
+        1..=TILE16_MAX_TOKENS => Some(Kernels::Tile16),
+        _ if wide_shape(k, rank, n) => Some(Kernels::Wide),
+        _ => None,
+    }
+}
+
+/// Whether the wide kernels take them (from one token on, for `legion hc-fp8-bench`; steps take them
+/// where [`mma_shape`] says).
+fn wide_shape(k: i64, rank: i64, n: i64) -> bool {
     (1..=MMA_MAX_TOKENS).contains(&n)
         && k > 0
         && k % MMA_K == 0
-        && rank >= 64
+        && k / HC % 32 == 0
+        && rank > 0
         && rank % 64 == 0
+        && (rank % 160 == 0 || rank % 128 == 0)
         && rank <= MMA_MAX_RANK
 }
 
@@ -108,12 +144,13 @@ fn mma_supported() -> bool {
 }
 
 /// F32 values the node holds after the mix: the gate, and for the tensor-core kernels the down
-/// kernel's pieces (whole tiles of 8 tokens).
-fn tail_values(k: i64, rank: i64, n: i64, mma: bool) -> i64 {
-    let pieces = if mma {
-        k / MMA_K * ((n + 7) / 8 * 8) * rank
-    } else {
-        0
+/// kernel's pieces (whole tiles of 8 tokens; the wide ones' of 32, or past 64 tokens of 64).
+fn tail_values(k: i64, rank: i64, n: i64, kernels: Kernels) -> i64 {
+    let whole = |tile: i64| (n + tile - 1) / tile * tile;
+    let pieces = match kernels {
+        Kernels::F32 => 0,
+        Kernels::Tile16 => k / MMA_K * whole(8) * rank,
+        Kernels::Wide => WIDE_SPLIT * rank * whole(if n <= 64 { 32 } else { 64 }),
     };
     rank * n + pieces
 }
@@ -177,7 +214,7 @@ fn shape_fits(
         && rank > 0
         && rank % 8 == 0
         && rank <= MAX_RANK
-        && ((1..=MAX_TOKENS).contains(&n) || (n > 0 && takes_mma(k, rank, n)))
+        && ((1..=MAX_TOKENS).contains(&n) || takes_mma(k, rank, n).is_some())
         && x2 == 1
         && x3 == 1
         && xn.ty() == types::F32
@@ -190,13 +227,13 @@ fn shape_fits(
         && scales(up.1, k, host)
 }
 
-/// Whether [`mix`] runs on the tensor-core kernels ([`set_mma`]).
-fn takes_mma(k: i64, rank: i64, n: i64) -> bool {
+/// The tensor-core kernels [`mix`] runs on, if it does ([`set_mma`]).
+fn takes_mma(k: i64, rank: i64, n: i64) -> Option<Kernels> {
     let (from, to) = (
         MMA_FROM.load(Ordering::Relaxed),
         MMA_TO.load(Ordering::Relaxed),
     );
-    in_range(from, to, n) && mma_shape(k, rank, n) && mma_supported()
+    mma_shape(k, rank, n).filter(|_| in_range(from, to, n) && mma_supported())
 }
 
 /// The mixed block input `scale · Σ_c xn_c · sigmoid(up · silu(down · xn / hc))` (`[e, n]` F32)
@@ -211,11 +248,11 @@ pub fn mix<'a>(
     scale: f32,
 ) -> Tensor<'a> {
     let [k, n, _, _] = xn.ne();
-    let mma = takes_mma(k, down.0.ne()[1], n);
-    mix_on(ctx, down, up, xn, hc, scale, mma)
+    let kernels = takes_mma(k, down.0.ne()[1], n).unwrap_or(Kernels::F32);
+    mix_on(ctx, down, up, xn, hc, scale, kernels)
 }
 
-/// [`mix`] on the tensor-core kernels (`mma`) or the others.
+/// [`mix`] on `kernels`.
 fn mix_on<'a>(
     ctx: &'a Context,
     down: (Tensor<'a>, Tensor<'a>),
@@ -223,21 +260,84 @@ fn mix_on<'a>(
     xn: Tensor<'a>,
     hc: i64,
     scale: f32,
-    mma: bool,
+    kernels: Kernels,
 ) -> Tensor<'a> {
     let [k, n, _, _] = xn.ne();
     let (e, rank) = (k / hc, down.0.ne()[1]);
     let node = ctx.external_with(
         &HC_FP8_MIX,
         types::F32,
-        [e * n + tail_values(k, rank, n, mma), 1, 1, 1],
+        [e * n + tail_values(k, rank, n, kernels), 1, 1, 1],
         &[down.0, down.1, up.0, up.1, xn],
         &[
             hc as i32,
             scale.to_bits() as i32,
             e as i32,
             n as i32,
-            mma as i32,
+            kernels as i32,
+        ],
+    );
+    ctx.view_2d(node, [e, n], e as usize * 4, 0)
+}
+
+/// Whether [`mix_rebuilt`] takes a mixer's step of `n` tokens with these copies, for streams of `k`
+/// values: the wide kernels' steps ([`set_mma_max`] past [`TILE16_MAX_TOKENS`]).
+pub(super) fn rebuilt_fits(
+    down: (Tensor<'_>, Tensor<'_>),
+    up: (Tensor<'_>, Tensor<'_>),
+    k: i64,
+    n: i64,
+    hc: i64,
+) -> bool {
+    let rank = down.0.ne()[1];
+    cfg!(feature = "cuda")
+        && hc == HC
+        && takes_mma(k, rank, n) == Some(Kernels::Wide)
+        && codes(down.0, k, rank, false)
+        && scales(down.1, rank, false)
+        && codes(up.0, rank, k, false)
+        && scales(up.1, k, false)
+}
+
+/// [`mix`] on the wide kernels, of a norm that writes `xn` as BF16 (`xnb`, `[hc · e, n]`) and each
+/// stream's scale (`scales`, F32 `[hc, n]`) but no F32 `xn`
+/// ([`super::hc_norm::hc_post_norm_rebuilt_xnb`]): the down kernel reads `xnb`, what it rounds `xn` to
+/// itself, and the mix rebuilds `xn = (res · scales) · gamma` from the new streams `res` (F32
+/// `[e, hc, n]`) as the norm computes it. The same bits (#1456).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mix_rebuilt<'a>(
+    ctx: &'a Context,
+    down: (Tensor<'a>, Tensor<'a>),
+    up: (Tensor<'a>, Tensor<'a>),
+    xnb: Tensor<'a>,
+    res: Tensor<'a>,
+    scales: Tensor<'a>,
+    gamma: Tensor<'a>,
+    scale: f32,
+) -> Tensor<'a> {
+    let [k, n, _, _] = xnb.ne();
+    let (e, rank) = (k / HC, down.0.ne()[1]);
+    assert_eq!(xnb.ty(), types::BF16, "hc_fp8: BF16 xn");
+    assert_eq!(res.ne(), [e, HC, n, 1], "hc_fp8: streams");
+    assert_eq!(scales.ne(), [HC, n, 1, 1], "hc_fp8: scales");
+    assert_eq!(gamma.elements(), k as usize, "hc_fp8: gamma");
+    for t in [res, scales, gamma] {
+        assert_eq!(t.ty(), types::F32, "hc_fp8: F32 operands");
+    }
+    for t in [xnb, res, scales, gamma] {
+        assert!(t.is_contiguous(), "hc_fp8: contiguous operands");
+    }
+    let node = ctx.external_with(
+        &HC_FP8_MIX,
+        types::F32,
+        [e * n + tail_values(k, rank, n, Kernels::Wide), 1, 1, 1],
+        &[down.0, down.1, up.0, up.1, xnb, res, scales, gamma],
+        &[
+            HC as i32,
+            scale.to_bits() as i32,
+            e as i32,
+            n as i32,
+            Kernels::Wide as i32,
         ],
     );
     ctx.view_2d(node, [e, n], e as usize * 4, 0)
@@ -287,14 +387,33 @@ unsafe fn cpu_mix(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
         let (e, n) = (param(dst, 2) as usize, param(dst, 3) as usize);
         let (k, rank) = (e * hc, dw.ne[1] as usize);
         let out = dst.data as *mut f32;
-        let col = |t: usize| {
-            std::slice::from_raw_parts((xn.data as *const u8).add(t * xn.nb[1]) as *const f32, k)
+        // `mix_rebuilt`: `xn` from the streams, and the down matmul's as the norm rounded it.
+        let rebuilt: Option<(Vec<f32>, Vec<f32>)> = (!dst.src[5].is_null()).then(|| {
+            let f =
+                |i: usize, len| std::slice::from_raw_parts((*dst.src[i]).data as *const f32, len);
+            let (res, sc, gamma) = (f(5, k * n), f(6, hc * n), f(7, k));
+            let xnb = std::slice::from_raw_parts(xn.data as *const u16, k * n);
+            (
+                (0..k * n)
+                    .map(|i| (res[i] * sc[i / k * hc + i % k / e]) * gamma[i % k])
+                    .collect(),
+                xnb.iter()
+                    .map(|&b| f32::from_bits(u32::from(b) << 16))
+                    .collect(),
+            )
+        });
+        let col = |t: usize, down: bool| match &rebuilt {
+            Some((mix, d)) => &(if down { d } else { mix })[t * k..(t + 1) * k],
+            None => std::slice::from_raw_parts(
+                (xn.data as *const u8).add(t * xn.nb[1]) as *const f32,
+                k,
+            ),
         };
         let mut lo = vec![0f32; rank * n];
         for r in 0..rank {
             let w = fp8_row(dw, ds, r, k);
             for t in 0..n {
-                let v: f32 = w.iter().zip(col(t)).map(|(a, b)| a * b).sum();
+                let v: f32 = w.iter().zip(col(t, true)).map(|(a, b)| a * b).sum();
                 lo[t * rank + r] = lo_act(v, 1.0 / hc as f32);
             }
         }
@@ -302,7 +421,7 @@ unsafe fn cpu_mix(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
             let rows: Vec<Vec<f32>> = (0..hc).map(|c| fp8_row(uw, us, c * e + i, rank)).collect();
             for t in 0..n {
                 let l = &lo[t * rank..(t + 1) * rank];
-                let x = col(t);
+                let x = col(t, false);
                 let mut sum = 0f32;
                 for (c, row) in rows.iter().enumerate() {
                     let g: f32 = row.iter().zip(l).map(|(a, b)| a * b).sum();
@@ -336,6 +455,10 @@ struct Params {
     mma: i32,
     lo_scale: f32,
     scale: f32,
+    xnb: *const u16,
+    res: *const f32,
+    scales: *const f32,
+    gamma: *const f32,
 }
 
 #[cfg(feature = "cuda")]
@@ -357,6 +480,15 @@ unsafe fn cuda_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
         );
         let hc = param(dst, 0);
         let (e, n) = (param(dst, 2), param(dst, 3));
+        // `mix_rebuilt`'s operands, null in `mix`'s node.
+        let rebuilt = !dst.src[5].is_null();
+        let src = |i: usize| {
+            if rebuilt {
+                (*dst.src[i]).data as *const f32
+            } else {
+                std::ptr::null()
+            }
+        };
         let gate = (dst.data as *mut f32).add((e * n) as usize);
         let p = Params {
             down: dw.data as *const u8,
@@ -374,6 +506,14 @@ unsafe fn cuda_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
             mma: param(dst, 4),
             lo_scale: 1.0 / hc as f32,
             scale: f32::from_bits(param(dst, 1) as u32),
+            xnb: if rebuilt {
+                xn.data as *const u16
+            } else {
+                std::ptr::null()
+            },
+            res: src(5),
+            scales: src(6),
+            gamma: src(7),
         };
         match legion_hc_fp8_mix_launch(&p, stream) {
             0 => Ok(()),

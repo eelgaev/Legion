@@ -142,44 +142,48 @@ fn lo_act_is_scaled_silu() {
     assert!((v - 2.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
 }
 
-/// The tensor-core kernels take Flash-Next's and Qwen4-35B-A3B's mixers at 1-32 tokens, and their node
-/// holds the down kernel's column pieces for whole tiles of 8 tokens.
+/// The tensor-core kernels take Flash-Next's and Qwen4-35B-A3B's mixers at 1-128 tokens, past 32 the
+/// wide ones, and their node holds the down kernel's pieces for whole tiles.
 #[test]
 fn mma_shapes_and_tail() {
     for (k, rank) in [(10_240i64, 320i64), (8192, 256)] {
-        for n in 1..=36 {
+        for n in 0..=130 {
+            let want = match n {
+                1..=32 => Some(Kernels::Tile16),
+                33..=128 => Some(Kernels::Wide),
+                _ => None,
+            };
+            assert_eq!(mma_shape(k, rank, n), want, "{k} x {rank}, {n}");
+        }
+        assert_eq!(tail_values(k, rank, 7, Kernels::F32), rank * 7);
+        for (n, whole) in [(7, 8), (9, 16), (28, 32)] {
             assert_eq!(
-                mma_shape(k, rank, n),
-                (1..=32).contains(&n),
-                "{k} x {rank}, {n}"
+                tail_values(k, rank, n, Kernels::Tile16),
+                rank * n + k / 1024 * whole * rank
             );
         }
-        assert_eq!(tail_values(k, rank, 7, false), rank * 7);
-        assert_eq!(
-            tail_values(k, rank, 7, true),
-            rank * 7 + k / 1024 * 8 * rank
-        );
-        assert_eq!(
-            tail_values(k, rank, 9, true),
-            rank * 9 + k / 1024 * 16 * rank
-        );
-        assert_eq!(
-            tail_values(k, rank, 28, true),
-            rank * 28 + k / 1024 * 32 * rank
-        );
+        for (n, whole) in [(7, 32), (33, 64), (64, 64), (65, 128), (112, 128)] {
+            assert_eq!(
+                tail_values(k, rank, n, Kernels::Wide),
+                rank * n + 16 * whole * rank
+            );
+        }
     }
-    assert!(!mma_shape(10_240 + 512, 320, 7), "columns");
-    assert!(!mma_shape(10_240, 328, 7), "rank");
-    assert!(!mma_shape(10_240, 576, 7), "rank too wide");
+    assert_eq!(mma_shape(10_240 + 512, 320, 7), None, "columns");
+    assert_eq!(mma_shape(10_240, 328, 7), None, "rank");
+    assert_eq!(mma_shape(10_240, 576, 7), None, "rank too wide");
+    // Rows the wide blocks do not cut evenly: only the 16-row kernels.
+    assert_eq!(mma_shape(10_240, 192, 32), Some(Kernels::Tile16));
+    assert_eq!(mma_shape(10_240, 192, 33), None);
 }
 
 /// `--hc-fp8-mma` alone ends at 16 tokens as before; a higher `--hc-fp8-mma-max` adds the steps up to
 /// it, and without `--hc-fp8-mma` none run there.
 #[test]
 fn mma_range() {
-    let takes = |from, to| -> Vec<i64> { (1..=40).filter(|&n| in_range(from, to, n)).collect() };
+    let takes = |from, to| -> Vec<i64> { (1..=140).filter(|&n| in_range(from, to, n)).collect() };
     assert_eq!(takes(3, MMA_TOKENS), (3..=16).collect::<Vec<_>>());
-    assert_eq!(takes(3, MMA_MAX_TOKENS), (3..=32).collect::<Vec<_>>());
+    assert_eq!(takes(3, MMA_MAX_TOKENS), (3..=128).collect::<Vec<_>>());
     assert!(takes(0, MMA_MAX_TOKENS).is_empty());
 }
 
@@ -194,13 +198,133 @@ fn mma_agrees_with_the_f32_kernels() {
     }
     let dev = crate::ggml::gpu_device().expect("a CUDA device");
     let mut gpu = dev.init().expect("the GPU's backend");
-    let tokens = [1, 7, 8, 9, 16, 17, 23, 24, 25, 28, 31, 32];
+    let tokens = [
+        1, 7, 8, 9, 16, 17, 23, 24, 25, 28, 31, 32, 33, 63, 64, 65, 80, 97, 112, 128,
+    ];
     for (e, rank) in [(2560, 320), (2048, 256)] {
         let rows = bench::run(&mut gpu, e, rank, &tokens, 2, 1).unwrap();
-        let mma: Vec<_> = rows.iter().filter(|r| r.kernel == "mma").collect();
-        assert_eq!(mma.len(), tokens.len());
+        let mma: Vec<_> = rows.iter().filter(|r| r.kernel != "fp8").collect();
+        // The 16-row kernels up to 32 tokens, the wide ones at every size.
+        assert_eq!(mma.len(), 12 + tokens.len());
         for r in mma {
-            assert!(r.err < 0.05, "{e} x {rank}, {} tokens: {}", r.tokens, r.err);
+            assert!(
+                r.err < 0.05,
+                "{e} x {rank}, {} at {} tokens: {}",
+                r.kernel,
+                r.tokens,
+                r.err
+            );
+        }
+    }
+}
+
+/// [`mix`] on the wide kernels and [`mix_rebuilt`] of the same step on `b`: `n` tokens of `HC` streams of
+/// `e` values, a gate of rank `rank`. The weights are in a buffer of their own, as the engine's.
+fn wide_and_rebuilt(
+    b: &mut Backend,
+    e: i64,
+    rank: i64,
+    n: i64,
+    repeats: usize,
+) -> Vec<(Vec<f32>, Vec<f32>)> {
+    let k = e * HC;
+    let val = |m: usize, d: f32| move |i: usize| ((i * m % 97) as f32 - 48.0) / d;
+    let (dc, ds, _) = copy_of(rank as usize, k as usize, val(31, 900.0));
+    let (uc, us, _) = copy_of(k as usize, rank as usize, val(17, 400.0));
+    let (ku, hc) = (k as usize, HC as usize);
+    let res_f: Vec<f32> = (0..ku * n as usize).map(val(29, 7.3)).collect();
+    let sc_f: Vec<f32> = (0..hc * n as usize)
+        .map(|i| 0.21 + (i % 13) as f32 / 31.0)
+        .collect();
+    let ga_f: Vec<f32> = (0..ku).map(|i| 0.7 + (i % 89) as f32 / 113.0).collect();
+    let xn_f: Vec<f32> = (0..ku * n as usize)
+        .map(|i| (res_f[i] * sc_f[i / ku * hc + i % ku / e as usize]) * ga_f[i % ku])
+        .collect();
+    let xnb_b: Vec<u8> = xn_f
+        .iter()
+        .flat_map(|&v| crate::model::nvfp4_mm::bf16_bits(v).to_ne_bytes())
+        .collect();
+    let w = Context::new(16, 0);
+    let (down, down_s) = (
+        w.new_tensor(types::I8, &[k, rank]),
+        w.new_tensor(types::F32, &[rank]),
+    );
+    let (up, up_s) = (
+        w.new_tensor(types::I8, &[rank, k]),
+        w.new_tensor(types::F32, &[k]),
+    );
+    let xn = w.new_tensor(types::F32, &[k, n]);
+    let xnb = w.new_tensor(types::BF16, &[k, n]);
+    let res = w.new_tensor(types::F32, &[e, HC, n]);
+    let sc = w.new_tensor(types::F32, &[HC, n]);
+    let gamma = w.new_tensor(types::F32, &[k]);
+    w.alloc_tensors(b.buffer_type()).unwrap();
+    down.set_bytes(&dc);
+    down_s.set_f32(&ds);
+    up.set_bytes(&uc);
+    up_s.set_f32(&us);
+    xn.set_f32(&xn_f);
+    xnb.set_bytes(&xnb_b);
+    res.set_f32(&res_f);
+    sc.set_f32(&sc_f);
+    gamma.set_f32(&ga_f);
+    let ctx = Context::new(32, 64);
+    let scale = 1.0 / HC as f32;
+    let (d, u) = ((down, down_s), (up, up_s));
+    let a = ctx.cont(mix_on(&ctx, d, u, xn, HC, scale, Kernels::Wide));
+    let r = ctx.cont(mix_rebuilt(&ctx, d, u, xnb, res, sc, gamma, scale));
+    let (a, r) = (a.as_output(), r.as_output());
+    let mut g = ctx.new_graph(64);
+    g.expand(a);
+    g.expand(r);
+    ctx.alloc_graph(&g, ComputeAllocator::new(b.buffer_type()))
+        .unwrap();
+    (0..repeats)
+        .map(|_| {
+            b.compute(&g).unwrap();
+            (a.to_f32(), r.to_f32())
+        })
+        .collect()
+}
+
+/// The CPU reference of the rebuilt form: the plain one up to the down matmul's BF16 `xn`.
+#[test]
+fn cpu_reference_of_the_rebuilt_streams() {
+    let mut b = Backend::cpu().unwrap();
+    for (a, r) in wide_and_rebuilt(&mut b, 256, 128, 3, 1) {
+        let top = a.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+        let d = a
+            .iter()
+            .zip(&r)
+            .fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(a.len() == 768 && d / top < 1e-2, "{}", d / top);
+    }
+}
+
+/// On a GPU, the wide kernels give the same bits from the norm's BF16 `xn`, its streams and scales as
+/// from the F32 `xn`, at both tile sizes, whole and partial, in every run.
+#[test]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
+fn wide_from_rebuilt_streams_has_the_same_bits() {
+    if !mma_supported() {
+        eprintln!("skipped: this build has no code for the GPU's BF16 tensor cores");
+        return;
+    }
+    let dev = crate::ggml::gpu_device().expect("a CUDA device");
+    let mut gpu = dev.init().expect("the GPU's backend");
+    for (e, rank) in [(2560, 320), (2048, 256)] {
+        for n in [33, 48, 64, 65, 80, 112, 127, 128] {
+            let runs = wide_and_rebuilt(&mut gpu, e, rank, n, 10);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            let first = bits(&runs[0].0);
+            assert!(runs[0].0.iter().all(|v| v.is_finite()));
+            for (i, (a, r)) in runs.iter().enumerate() {
+                assert!(bits(a) == first, "{e} x {rank}, {n} tokens, run {i}: plain");
+                assert!(
+                    bits(r) == first,
+                    "{e} x {rank}, {n} tokens, run {i}: rebuilt"
+                );
+            }
         }
     }
 }
