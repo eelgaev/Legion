@@ -237,6 +237,7 @@ impl Default for SpecConfig {
             chain_stop: false,
             fast_climb: false,
             price_take_in: false,
+            steady_prices: false,
             block_window: false,
             max_rows: 0,
             p_floor: 0.5,

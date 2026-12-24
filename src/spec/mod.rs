@@ -472,6 +472,9 @@ pub struct SpecConfig {
     /// A MTP head's take-in is priced apart from its further drafts
     /// ([`depth::DepthModel::price_take_in`], `--spec-price-take-in`).
     pub price_take_in: bool,
+    /// A MTP head's verify shapes are priced from their steady steps
+    /// ([`depth::DepthModel::steady_prices`], `--spec-steady-prices`).
+    pub steady_prices: bool,
     /// Block drafters (DFlash 2) under the depth policy: one decoding sequence drafts the whole
     /// block and its verify step keeps the window of drafts whose stated chances pay for their
     /// rows ([`depth::DepthModel::block_window`], `--spec-block-window`; default false).
@@ -549,6 +552,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("chain_stop", &self.chain_stop)
             .field("fast_climb", &self.fast_climb)
             .field("price_take_in", &self.price_take_in)
+            .field("steady_prices", &self.steady_prices)
             .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)

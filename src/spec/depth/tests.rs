@@ -1975,3 +1975,24 @@ fn a_further_draft_costs_a_take_in_until_one_is_timed() {
         "one pass at any depth"
     );
 }
+
+/// The log line of a choice says what a depth's price stands on.
+#[test]
+fn a_choice_explains_its_prices() {
+    let mut m = DepthModel::new(true);
+    m.record_step(8, 20.0);
+    m.record_step(8, 18.0);
+    m.record_passes(4, 1, 3.0);
+    let gains = vec![vec![1.0, 1.8, 2.4]; 4];
+    let s = m.explain(&gains, 1);
+    assert!(
+        s.starts_with("k=1 seqs=4 bucket=0 held=- choice=0 pass=3.00 take=-"),
+        "{s}"
+    );
+    assert!(s.contains("1: tok=7.20 full=- step=18.00*2"), "{s}");
+    assert!(
+        s.contains("2: tok=9.60 full=- step=18.00 tps="),
+        "guessed: {s}"
+    );
+    assert!(s.ends_with("last rows=8 ms=18.00 switch=false"), "{s}");
+}

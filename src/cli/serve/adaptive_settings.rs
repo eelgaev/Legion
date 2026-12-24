@@ -108,6 +108,13 @@ pub(super) struct AdaptiveSettings {
     #[arg(long, hide = true, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_price_take_in: bool,
+    /// `--spec mtp` without --spec-fixed: the depth policy prices a verify step from the steps that ran
+    /// the same shape as the one before them, as it does for DFlash 2, and runs a depth it tries for
+    /// two steps. A depth's first step builds its graph, and priced on that it can look too dear to be
+    /// taken. Greedy text moves as with any depth change. Default `off`.
+    #[arg(long, hide = true, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_steady_prices: bool,
     /// Block drafters that state a chance for each draft (DFlash 2: its selector's share of
     /// each pick) without --spec-fixed: while one sequence decodes, it drafts the whole block
     /// and its verify step takes the window (padded only to it) with the most expected tokens

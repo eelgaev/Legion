@@ -596,6 +596,8 @@ pub struct DepthModel {
     /// another shape than the step before it (a switch).
     last_rows: Option<usize>,
     switched: bool,
+    /// What that step took ([`Self::explain`]).
+    last_ms: f64,
     choices: usize,
     /// Whether each context bucket starts with [`BLOCK_FIRST`] (a block drafter's).
     times_first: bool,
@@ -676,6 +678,7 @@ impl DepthModel {
             retime: None,
             last_rows: None,
             switched: false,
+            last_ms: 0.0,
             choices: 0,
             times_first: true,
             runs_choice: true,
@@ -1026,6 +1029,7 @@ impl DepthModel {
         self.stepped = Some(rows);
         self.switched = self.last_rows != Some(rows);
         self.last_rows = Some(rows);
+        self.last_ms = ms;
         let costs = &mut self.buckets[self.active];
         if self.first_rows.take() == Some((self.active, rows)) {
             costs.first += 1;
@@ -1248,6 +1252,56 @@ impl DepthModel {
     pub fn pass_ms(&self, seqs: usize) -> Option<f64> {
         let take = || self.apart.then(|| self.take_ms(seqs)).flatten();
         self.nearest(|c| predict(&c.pass, seqs)).or_else(take)
+    }
+
+    /// What the last [`Self::choose`] weighed when it said `k`, for the log (`--stage-graph-stats`):
+    /// the batch's size and context bucket, the depth it holds, the draft passes' prices, how often its
+    /// chains were accepted through each draft, and per depth the tokens expected, the verify step's
+    /// price (`*n`: from `n` of its own timings here; none: guessed from other shapes) and the
+    /// tokens a second these make; then the last step timed.
+    pub fn explain(&self, gains: &[Vec<f32>], k: usize) -> String {
+        use std::fmt::Write;
+        let b = gains.len();
+        let ms = |x: Option<f64>| x.map_or("-".into(), |x| format!("{x:.2}"));
+        let held = if self.block {
+            self.current
+        } else {
+            self.by_batch.get(b).copied().flatten()
+        };
+        let mut s = format!(
+            "k={k} seqs={b} bucket={} held={} choice={} pass={} take={}",
+            self.active,
+            held.map_or("-".into(), |k| k.to_string()),
+            self.choices,
+            ms(self.pass_ms(b)),
+            ms(self.take_ms(b)),
+        );
+        let full = if b > 1 { &self.full_batch } else { &self.full };
+        let depths = gains.iter().map(Vec::len).min().unwrap_or(0);
+        let costs = self.buckets.get(self.active);
+        for d in 0..depths {
+            let rows = b * (1 + d);
+            let n = costs.and_then(|c| c.step.get(rows)).map_or(0, |m| m.n);
+            let tokens: f32 = gains.iter().map(|g| g[d]).sum();
+            let _ = write!(
+                s,
+                " | {d}: tok={tokens:.2} full={} step={}",
+                full.share(d).map_or("-".into(), |x| format!("{x:.2}")),
+                ms(self.verify_ms(b, d)),
+            );
+            if n > 0 {
+                let _ = write!(s, "*{n}");
+            }
+            let _ = write!(s, " tps={}", ms(self.throughput(gains, d).map(|x| x * 1e3)));
+        }
+        if let Some(rows) = self.last_rows {
+            let _ = write!(
+                s,
+                " | last rows={rows} ms={:.2} switch={}",
+                self.last_ms, self.switched
+            );
+        }
+        s
     }
 
     /// Predicted time of a round's take-in over `seqs` sequences ([`Self::record_take_in`]).

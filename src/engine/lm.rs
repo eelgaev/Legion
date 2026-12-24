@@ -8793,6 +8793,7 @@ impl LmEngine {
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
             let price_take_in = cfg.spec.price_take_in;
+            let steady_prices = cfg.spec.steady_prices;
             move || {
                 policy.then(|| {
                     if block && holds {
@@ -8802,7 +8803,7 @@ impl LmEngine {
                     } else {
                         crate::spec::depth::DepthModel::new(take_in)
                             .pad_longest(pad_longest)
-                            .steady_prices(steady)
+                            .steady_prices(steady || steady_prices)
                             .fast_climb(fast_climb)
                             .price_take_in(price_take_in)
                     }
@@ -14062,6 +14063,9 @@ impl Worker {
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 let c = d.choose(&gains, k_max);
+                if crate::ggml::stage_graph::stats::logging() {
+                    tracing::info!("draft depth: {}", d.explain(&gains, c));
+                }
                 let p_min = self.spec_config.p_min;
                 // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
                 // every drafting step below `--spec-max-batch` sequences drafts the ceiling, as

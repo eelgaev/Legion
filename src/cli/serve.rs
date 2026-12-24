@@ -2251,6 +2251,7 @@ impl EngineArgs {
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
             price_take_in: self.adaptive_settings.spec_price_take_in,
+            steady_prices: self.adaptive_settings.spec_steady_prices,
             block_window: self.adaptive_settings.spec_block_window,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
