@@ -560,6 +560,13 @@ pub(crate) fn default_spec_k(
     }
 }
 
+/// Whether `auto` gives an MTP head smaller copies of its 16-bit matrices to draft with
+/// ([`draft_head_copy`], [`mtp_lm_head`]): on an integrated GPU, and for qwen4exp heads where the two
+/// ranks of `--tp 2` have no peer access (`far_pair`, #1467: how Flash-Next NVFP4 is measured on two L40S).
+pub(crate) fn drafts_on_copies(arch: &str, integrated: bool, far_pair: bool) -> bool {
+    integrated || (far_pair && arch == "qwen4exp")
+}
+
 /// Whether the MTP head drafts with Q8_0 copies of its wide matrices: `--spec-draft-head-type`,
 /// with `auto` [`default_mtp_head_q8`]. `wide`: the head ships its dense matrices 16-bit
 /// ([`mtp_head_wide`]).
@@ -7686,10 +7693,12 @@ impl LmEngine {
             Drafting::Mtp(_) if head_on_peer => {}
             Drafting::Mtp(_) => {
                 let wide_head = mtp_head_wide(exec.model());
+                let far = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
+                let copies = drafts_on_copies(hp.arch.name(), integrated, far);
                 exec.set_mtp_head_copy(draft_head_copy(
                     cfg.draft_head_type,
                     hp.arch.name(),
-                    integrated,
+                    copies,
                     wide_head,
                 ));
                 let wide_output = exec
@@ -7701,7 +7710,7 @@ impl LmEngine {
                     None => exec.set_mtp_lm_head(mtp_lm_head(
                         cfg.spec.draft_lm_head,
                         hp.arch.name(),
-                        integrated,
+                        copies,
                         wide_output,
                     )),
                 }

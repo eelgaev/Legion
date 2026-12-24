@@ -2101,7 +2101,7 @@ struct EngineArgs {
     /// Q8_0 head has only its F32 router and BF16 indexer to copy (8 MiB): no measured change
     /// on 2x V100. `auto` (default): `q8_0` on an integrated GPU for qwen35 / qwen35moe heads
     /// and for a qwen4exp head shipped 16-bit (Flash-Next-NVFP4's own head: 175 -> 92 MiB),
-    /// `model` (as shipped) otherwise. Replaces LEGION_MTP_HEAD_TYPE. See
+    /// the latter also with --tp 2 on two GPUs without peer access; `model` (as shipped) otherwise. Replaces LEGION_MTP_HEAD_TYPE. See
     /// docs/tuning-integrated-gpus.md.
     #[arg(long, value_enum, default_value_t = DraftHeadType::Auto)]
     spec_draft_head_type: DraftHeadType,

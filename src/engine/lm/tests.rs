@@ -218,6 +218,25 @@ fn mtp_lm_head_auto_is_q4_for_a_wide_qwen4exp_head_on_integrated_gpus() {
     assert_eq!(mtp_lm_head(Q4, "qwen35", false, false), Q4);
 }
 
+/// `--tp 2 --spec mtp` on two GPUs without peer access drafts with the small copies by itself (#1467).
+#[test]
+fn flash_next_drafts_on_copies_on_a_pair_without_peer_access() {
+    use crate::model::core::DraftHeadType as T;
+    use crate::spec::DraftLmHead::{Auto, Model, Q4};
+    let far = drafts_on_copies("qwen4exp", false, true);
+    assert!(far && drafts_on_copies("qwen4exp", true, false));
+    assert_eq!(mtp_lm_head(Auto, "qwen4exp", far, true), Q4);
+    assert!(draft_head_q8(T::Auto, "qwen4exp", far, true));
+    // An explicit choice wins, and a quantized head stays as stored.
+    assert_eq!(mtp_lm_head(Model, "qwen4exp", far, true), Model);
+    assert!(!draft_head_q8(T::Model, "qwen4exp", far, true));
+    assert_eq!(mtp_lm_head(Auto, "qwen4exp", far, false), Model);
+    assert!(!draft_head_q8(T::Auto, "qwen4exp", far, false));
+    // Other discrete GPUs and other models: as before.
+    assert!(!drafts_on_copies("qwen4exp", false, false));
+    assert!(!drafts_on_copies("qwen35", false, true));
+}
+
 #[test]
 fn gemma4_drafts_up_to_eight_tokens_by_default() {
     // The depth policy (`crate::spec::depth`) picks fewer where verify rows cost.
