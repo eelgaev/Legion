@@ -93,6 +93,7 @@ use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
     Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
+    step_marks,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -2579,6 +2580,7 @@ impl Model {
         let (Some(ple), Some(t)) = (ple, inputs.ple) else {
             return;
         };
+        step_marks::mark("before the n-gram rows");
         let rows = ngram_rows(ple, groups, |g, slot, tokens| {
             if g.verify {
                 let spec = spec.expect("a verify group needs the replay pool");
@@ -2607,6 +2609,7 @@ impl Model {
             return;
         }
         drop(late);
+        step_marks::mark("n-gram hashes");
         // Gathered while the round before computed (`Self::gather_ple_ahead`).
         let ahead = self
             .ple_ahead
@@ -2614,7 +2617,9 @@ impl Model {
             .unwrap_or_else(|e| e.into_inner())
             .take(&rows);
         let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
+        step_marks::mark("n-gram dequantize");
         sink.f32(t, &values);
+        step_marks::mark("n-gram rows to pinned");
         // The sinks copy the values before they return: the buffer is the next gather's.
         self.ple_ahead
             .lock()
@@ -2771,6 +2776,7 @@ impl Model {
                 rows.iter().map(|&r| r as usize).collect(),
             ),
         };
+        step_marks::mark("n-gram table reads");
         // Big steps dequantize on several threads; with the weights' own memory they also wait
         // on page faults at once. Every value is written below: a big step's buffer is the one
         // the last big gather used (`PleAhead::buffer`, #1402).
