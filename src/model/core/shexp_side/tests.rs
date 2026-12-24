@@ -169,3 +169,111 @@ fn the_join_names_its_fork() {
     assert_eq!(fork(side_join(&ctx, beside, &[h])), None);
     assert_eq!(fork(node), None);
 }
+
+/// The shared expert's output of `n` tokens with matrices of `(k, ff, m)`: [`wide`] beside another
+/// node (`op`), or the nodes `Model::shexp` makes.
+fn run_wide(
+    b: &mut Backend,
+    (k, ff, m): (usize, usize, usize),
+    n: usize,
+    small: SmallBatch,
+    op: bool,
+) -> Vec<f32> {
+    let ctx = Context::new(64, 64);
+    let mut inputs = Vec::new();
+    let mut copy = |k: usize, m: usize, seed: u64| {
+        let (codes, scales, _) = copy_of(k, m, seed);
+        let w = ctx.new_tensor(types::I8, &[k as i64, m as i64]).as_input();
+        let s = ctx.new_tensor(types::F32, &[m as i64]).as_input();
+        inputs.push((w, codes));
+        inputs.push((s, scales.iter().flat_map(|v| v.to_le_bytes()).collect()));
+        (w, s)
+    };
+    let (gate, up, down) = (copy(k, ff, 1), copy(k, ff, 2), copy(ff, m, 3));
+    let h = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
+    let mut graph = ctx.new_graph(64);
+    let sh = if op {
+        assert!(fits_wide(gate, up, down, h, small));
+        let (node, sh, rows) = wide(&ctx, gate, up, down, h, small);
+        graph.expand(node);
+        let beside = ctx.mul(h, h);
+        graph.expand(crate::model::core::l2_prefetch::side_join(
+            &ctx,
+            beside,
+            &[node, rows],
+        ));
+        sh
+    } else {
+        let [g, u] = [gate, up].map(|(w, s)| fp8::mul_mat_small(&ctx, w, h, Some(s), small));
+        fp8::mul_mat_small(&ctx, down.0, ctx.swiglu_split(g, u), Some(down.1), small)
+    };
+    let sh = ctx.cont(sh).as_output();
+    graph.expand(sh);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+        .unwrap();
+    for (t, bytes) in &inputs {
+        t.set_bytes(bytes);
+    }
+    h.set_f32(&noise(k * n, 6, 2.0));
+    b.compute(&graph).unwrap();
+    sh.to_f32()
+}
+
+#[test]
+fn wide_steps_are_the_chain_on_the_cpu() {
+    let mut b = Backend::cpu().unwrap();
+    for n in [10, 32] {
+        let small = SmallBatch::default();
+        let [op, chain] = [true, false].map(|op| run_wide(&mut b, (K, FF, K), n, small, op));
+        close(&op, &chain, "output");
+    }
+}
+
+/// Beside other work, a wide step gives the bits of the nodes it stands for: on the sliced-K GEMM and
+/// without it, for Flash-Next's shared expert whole and as a rank of two holds it.
+#[test]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
+fn wide_steps_keep_the_chains_bits() {
+    let mut gpu = crate::ggml::gpu_device()
+        .expect("a CUDA device")
+        .init()
+        .unwrap();
+    for shape in [(2560, 320, 2560), (2560, 640, 2560), (K, FF, K)] {
+        for sliced_k in [true, false] {
+            let small = SmallBatch {
+                sliced_k,
+                ..SmallBatch::default()
+            };
+            for n in [10, 17, 24, 28, 31, 32] {
+                let [op, chain] = [true, false].map(|op| run_wide(&mut gpu, shape, n, small, op));
+                let same = (op.iter().zip(&chain)).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "{shape:?}, {n} tokens, sliced {sliced_k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn which_steps_run_beside() {
+    let ctx = Context::new(32, 0);
+    let copy = |k: usize, m: usize| {
+        (
+            ctx.new_tensor(types::I8, &[k as i64, m as i64]),
+            ctx.new_tensor(types::F32, &[m as i64]),
+        )
+    };
+    let sliced = SmallBatch {
+        sliced_k: true,
+        ..SmallBatch::default()
+    };
+    let h = |n: i64| ctx.new_tensor(types::F32, &[K as i64, n]);
+    let (gate, up, down) = (copy(K, FF), copy(K, FF), copy(FF, K));
+    let taken = |n| fits_wide(gate, up, down, h(n), sliced);
+    assert_eq!([9, 10, 32, 33].map(taken), [false, true, true, false]);
+    // A down matmul on the sliced-K GEMM would read BF16 rows.
+    let (gate, up, down) = (copy(K, 256), copy(K, 256), copy(256, K));
+    assert!(!fits_wide(gate, up, down, h(28), sliced));
+    assert!(fits_wide(gate, up, down, h(28), SmallBatch::default()));
+    // Off past 9 tokens unless `--shexp-side-max` says otherwise.
+    assert_eq!(max(), MAX_TOKENS);
+}
