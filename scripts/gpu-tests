@@ -386,7 +386,8 @@ class Runner:
         with self.lock:
             self.children.discard(p.pid)
             self.pids.pop(str(p.pid), None)
-            vram = self.vram.pop(test.id, 0) if self.poll else None
+            # None: nobody looked (after the parallel part, the watcher has stopped).
+            vram = self.vram.pop(test.id, 0) if self.poll and not self.stop.is_set() else None
         out = log.read_text(encoding="utf-8", errors="replace")
         status = "timeout" if late else "failed"
         if p.returncode == 0 and "test result: ok. 1 passed" in out:
@@ -525,13 +526,22 @@ def main():
     if not main_ and not pairs and not timings:
         die("no test to run")
 
-    logs = target / "gpu-tests"
-    logs.mkdir(parents=True, exist_ok=True)
-    notes = logs / "last.json"  # what each test took here last time
-    try:
-        known = json.loads(notes.read_text())
-    except (OSError, ValueError):
-        known = {}
+    top = target / "gpu-tests"
+    top.mkdir(parents=True, exist_ok=True)
+    # A folder for each run: another may be going on other GPUs. The last ten stay.
+    for old in sorted(top.glob("run-*"))[:-9]:
+        shutil.rmtree(str(old), ignore_errors=True)
+    logs = top / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    logs.mkdir()
+    notes = top / "last.json"  # what each test took here last time
+
+    def read_notes():
+        try:
+            return json.loads(notes.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    known, new = read_notes(), {}
     jobs = max(1, a.jobs or min(cores(), PER_GPU * len(gpus)))
     run = Runner(bins, gpus, logs, known, a.timeout, not a.no_poll)
     total = len(main_) + len(pairs) + len(timings)
@@ -543,7 +553,7 @@ def main():
         print(f"[{len(results)}/{total}] {r.status:<8}{r.secs:7.1f} s  {r.test.id}{extra}", flush=True)
         if r.status in ("passed", "skipped"):
             vram = known.get(r.test.id, {}).get("vram") if r.vram is None else r.vram
-            known[r.test.id] = {"secs": round(r.secs, 1), "ram": r.ram, "vram": vram}
+            known[r.test.id] = new[r.test.id] = {"secs": round(r.secs, 1), "ram": r.ram, "vram": vram}
 
     t0 = time.monotonic()
     watcher = threading.Thread(target=run.watch, daemon=True)
@@ -563,6 +573,8 @@ def main():
             r = run.run(first.test, [next(g for g in gpus if cap_ok(first.test, g))])
             if r.status == "passed":
                 flaky.append(first)
+            if r.vram is None:
+                r.vram = first.vram
             note(r, "  (alone; failed next to others)" if r.status == "passed" else "  (twice)")
         for t, pair in pairs:
             note(run.run(t, pair))
@@ -574,8 +586,8 @@ def main():
         run.kill()
         raise
     finally:
-        tmp = notes.with_suffix(".tmp")
-        tmp.write_text(json.dumps(known, indent=0, sort_keys=True))
+        tmp = top / f"last.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(dict(read_notes(), **new), indent=0, sort_keys=True))
         tmp.replace(notes)
 
     failed = [r for r in results if r.status in ("failed", "timeout")]

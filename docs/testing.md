@@ -25,8 +25,9 @@ of their time in a reference on the CPU, and the GPU waits.
   fails next to others", which mostly means memory.
 - The summary has the failures, the skipped tests with their reasons, the ten slowest and the mean
   use of the GPUs and the CPU, with a warning when the GPUs were idle most of the time.
-- Every test's output is in `<target>/gpu-tests/`, and `last.json` there has the time and the memory
-  each one took, from which the next run plans: the first run on a machine is a little slower.
+- Every test's output is in `<target>/gpu-tests/run-<time>-<pid>/` (the last ten runs stay).
+  `last.json` beside them has the time and the memory each test took, from which the next run plans:
+  the first run on a machine is a little slower.
 
 ## Ignore reasons
 
