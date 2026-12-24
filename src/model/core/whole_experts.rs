@@ -96,18 +96,28 @@ fn scratch(pairs: usize, width: usize, rows: usize) -> Scratch {
     }
 }
 
-/// Whether the op computes experts of these stacks: on a GPU, MXFP4 halves whose
-/// rows are whole groups of 256 values.
+/// Why the op does not compute, on a GPU, experts whose half stacks look like `up` (`[width, rows /
+/// 2, _]`) and `down` (`[rows / 2, width, _]`): it takes MXFP4 whose rows are whole groups of 256
+/// values.
+fn refused(up: Tensor<'_>, down: Tensor<'_>) -> Option<String> {
+    for (name, t) in [("up", up), ("down", down)] {
+        if t.ty() != types::MXFP4 {
+            let ty = crate::ggml::type_name(t.ty());
+            return Some(format!("its {name} experts are {ty}, not mxfp4"));
+        }
+    }
+    let ([k, half, ..], [h, w, ..]) = (up.ne(), down.ne());
+    let whole = k % 256 == 0 && half % 256 == 0 && [h, w] == [half, k];
+    (!whole).then(|| format!("its halves of an expert are {k} x {half} up and {h} x {w} down"))
+}
+
+/// Whether the op computes experts of these stacks: on a GPU, those it has not [`refused`].
 pub(crate) fn fits(s: &Halves<'_>) -> bool {
     let [k, half, ..] = s.up[0].ne();
     let shapes = s.up.iter().all(|t| t.ne()[..2] == [k, half])
         && s.down.iter().all(|t| t.ne()[..2] == [half, k]);
     let host = s.up[0].is_host();
-    shapes
-        && (host
-            || (s.up.iter().chain(&s.down)).all(|t| t.ty() == types::MXFP4)
-                && k % 256 == 0
-                && half % 256 == 0)
+    shapes && (host || (s.up.iter().zip(&s.down)).all(|(&up, &down)| refused(up, down).is_none()))
 }
 
 /// This rank's part of the weighted sum (F32 `[width, n]`) of the experts `selected` (I32 `[used,
@@ -375,6 +385,19 @@ impl Model {
         min_tokens: usize,
     ) -> Result<(), String> {
         if self.experts().is_some_and(|r| r.can_lend()) {
+            // At load, not in the first long prompt, where [`sum`] would stop the server.
+            for &il in peer.keys() {
+                let w = |name: &str| {
+                    self.lw(il, &format!("ffn_{name}_exps.weight"))
+                        .map_err(|e| e.to_string())
+                };
+                if let Some(why) = refused(w("up")?, w("down")?) {
+                    return Err(format!(
+                        "layer {il} cannot compute whole experts, {why}: leave out --tp-prefill \
+                         experts for this model"
+                    ));
+                }
+            }
             return (self.experts_mut().expect("checked")).set_whole(rank, peer);
         }
         let n_expert = self.hp.n_expert as usize;
