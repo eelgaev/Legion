@@ -16,7 +16,14 @@
 //!   radix tree holds full blocks only), and the prompt that resumes from it takes the block
 //!   over, so such an entry serves one prompt.
 //!
-//! Slots are few (one state is tens of MB), so they are recycled least recently used first.
+//! Slots are few (one state is tens of MB), so they are recycled least recently used first; but
+//! a request saves two (its prompt's end and its reply's), and a reply's goes before any
+//! chat's last one: its prompt's end still resumes that chat (#1451).
+//!
+//! [`SavedStates::store`] only books a slot; the engine copies the state in after the step, with
+//! the step's other copies. Until [`SavedStates::settle`] the entry is pending: a step that
+//! fails drops it ([`SavedStates::drop_pending`]), and who means to read the slot later (the
+//! cold tier) checks with [`SavedStates::holds`] that it is still that entry's.
 
 use crate::kv::BlockId;
 
@@ -33,6 +40,12 @@ struct Saved {
     last_used: u64,
     /// A spaced save no prompt has resumed from yet.
     spaced: bool,
+    /// A state past a reply: the length of its prompt's own saved prefix ([`Kind::Reply`]).
+    prompt_end: Option<usize>,
+    /// Which [`SavedStates::store`] made it ([`Stored::id`]).
+    id: u64,
+    /// Its state is not copied into the slot yet.
+    pending: bool,
     /// With a prefix that ends inside a KV block: that block, holding one pool reference
     /// (its full blocks are in the radix tree).
     tail: Option<BlockId>,
@@ -52,8 +65,10 @@ pub struct Found {
 /// What [`SavedStates::store`] saves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A branch point, a prompt's end or a sequence's end.
+    /// A branch point or a prompt's end.
     Anchor,
+    /// A sequence's end, past its reply; its prompt's end was saved after `prompt_end` tokens.
+    Reply { prompt_end: usize },
     /// A `--prefix-cache-interval` point.
     Spaced,
 }
@@ -62,6 +77,8 @@ pub enum Kind {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stored {
     pub slot: usize,
+    /// This entry's own, never given again: [`SavedStates::holds`].
+    pub id: u64,
     /// The tail block of the entry it replaced, whose pool reference the caller gives back.
     pub dropped: Option<BlockId>,
 }
@@ -116,11 +133,14 @@ impl SavedStates {
         self.slots.iter().flatten().filter_map(|s| s.tail)
     }
 
-    /// Drops every entry holding a tail block, returning the blocks (the caller gives their
-    /// references back): the KV cache needs them.
-    pub fn drop_tails(&mut self) -> Vec<BlockId> {
+    /// Drops every entry holding a tail block but slot `keep`'s (the one a prompt resumes),
+    /// returning the blocks (the caller gives their references back): the KV cache needs them.
+    pub fn drop_tails(&mut self, keep: Option<usize>) -> Vec<BlockId> {
         let mut out = Vec::new();
-        for s in &mut self.slots {
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if keep == Some(i) {
+                continue;
+            }
             if let Some(t) = s.as_ref().and_then(|s| s.tail) {
                 out.push(t);
                 *s = None;
@@ -143,9 +163,45 @@ impl SavedStates {
         out
     }
 
+    /// Whether `slot` still holds the entry that [`Self::store`] gave `id`: another one's state
+    /// may be in it since, even in the same step.
+    pub fn holds(&self, slot: usize, id: u64) -> bool {
+        matches!(self.slots.get(slot), Some(Some(s)) if s.id == id)
+    }
+
+    /// The step's copies ran: every entry's state is in its slot.
+    pub fn settle(&mut self) {
+        for s in self.slots.iter_mut().flatten() {
+            s.pending = false;
+        }
+    }
+
+    /// Drops the entries whose states were never copied (the step failed), returning their tail
+    /// blocks (the caller gives their references back): a prompt would resume from whatever
+    /// the slot held before.
+    pub fn drop_pending(&mut self) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        for s in &mut self.slots {
+            if s.as_ref().is_some_and(|s| s.pending) {
+                out.extend(s.take().and_then(|s| s.tail));
+            }
+        }
+        out
+    }
+
     /// The tokens `slot`'s entry holds the state after, if it holds one.
     pub fn prefix_len(&self, slot: usize) -> Option<usize> {
         self.slots.get(slot)?.as_ref().map(|s| s.prefix.len())
+    }
+
+    /// The longest saved prefix of `tokens`, whether or not its K/V is still cached: for the
+    /// log of a prompt that resumed nothing.
+    pub fn longest(&self, tokens: &[u32]) -> usize {
+        (self.slots.iter().flatten())
+            .filter(|s| tokens.starts_with(&s.prefix))
+            .map(|s| s.prefix.len())
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn contains(&self, prefix: &[u32]) -> bool {
@@ -155,8 +211,22 @@ impl SavedStates {
             .any(|s| s.prefix.as_slice() == prefix)
     }
 
+    /// The least recently used reply's state whose chat keeps another one: its prompt's end.
+    /// Not one of this step's: with several chats ending in it, each would take the last one's.
+    fn spare_reply(&self) -> Option<usize> {
+        (0..self.slots.len())
+            .filter_map(|i| {
+                let s = self.slots[i].as_ref().filter(|s| !s.pending)?;
+                let end = s.prompt_end.filter(|&n| n > 0 && n < s.prefix.len())?;
+                self.contains(&s.prefix[..end]).then_some((s.last_used, i))
+            })
+            .min()
+            .map(|(_, i)| i)
+    }
+
     /// A slot to save the state after `prefix` in, now recorded as holding it (with `tail`,
-    /// [`Saved::tail`]): a free one, else the least recently used. A spaced save replaces the
+    /// [`Saved::tail`]): a free one, else the least recently used reply's whose prompt's end is
+    /// saved too, else the least recently used. A spaced save replaces the
     /// least recently used spaced save once those fill half the slots. `None` if that prefix
     /// is already saved or there are no slots (the caller keeps `tail`).
     pub fn store(&mut self, prefix: &[u32], kind: Kind, tail: Option<BlockId>) -> Option<Stored> {
@@ -175,16 +245,26 @@ impl SavedStates {
             None if kind == Kind::Spaced && spaced >= (self.slots.len() / 2).max(1) => {
                 lru(true).unwrap()
             }
-            None => lru(false).unwrap(),
+            None => self.spare_reply().unwrap_or_else(|| lru(false).unwrap()),
         };
         let dropped = self.slots[slot].take().and_then(|s| s.tail);
         self.slots[slot] = Some(Saved {
             prefix: prefix.to_vec(),
             last_used: self.tick,
             spaced: kind == Kind::Spaced,
+            prompt_end: match kind {
+                Kind::Reply { prompt_end } => Some(prompt_end),
+                _ => None,
+            },
+            id: self.tick,
+            pending: true,
             tail,
         });
-        Some(Stored { slot, dropped })
+        Some(Stored {
+            slot,
+            id: self.tick,
+            dropped,
+        })
     }
 }
 

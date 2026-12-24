@@ -108,7 +108,7 @@ pub enum Request {
     /// first frame on the control connection (answered with [`Reply::Hello`]).
     /// `image_step`: the most tokens of one image rank 0's steps take whole (#1217, 0 without
     /// images): the rank's sliding-window rings must hold such a step. `dense`: which of
-    /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::dense_fp8_mode`],
+    /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::fp8_copies`],
     /// #1183), which the rank's must too. `cvec`: rank 0's control vector
     /// ([`crate::model::core::Model::control_vector_id`]; 0: none), which every rank loads whole.
     TpHello {
@@ -120,6 +120,9 @@ pub enum Request {
         image_step: u32,
         dense: u32,
         cvec: u64,
+        /// The tail of rank 0's KV pool lent to its expert cache (blocks kept, mapped in parts),
+        /// for the other rank of a GPU pair; not sent over the network, where no rank lends one.
+        lend: Option<(usize, bool)>,
     },
     /// The same step as rank 0's, with the executor settings that cut a step into passes
     /// (each pass's all-reduces must line up on every rank): the micro-chunk and its taper,
@@ -632,6 +635,7 @@ impl Request {
                 image_step,
                 dense,
                 cvec,
+                lend: _,
             } => {
                 for v in [version, n_ranks, rank, n_layer, n_blocks, image_step, dense] {
                     put_u32(&mut head, v);
@@ -821,6 +825,7 @@ impl Request {
                 image_step: r.u32()?,
                 dense: r.u32()?,
                 cvec: r.u64()?,
+                lend: None,
             },
             K_TP_STEP => Request::TpStep {
                 groups: get_groups(&mut r)?,
@@ -1435,6 +1440,7 @@ pub fn tp_hello(
         image_step: image_step as u32,
         dense,
         cvec,
+        lend: None,
     }
 }
 
@@ -1455,19 +1461,24 @@ pub fn check_tp_cvec(cvec: u64, mine: u64) -> Result<(), String> {
 }
 
 /// A rank's check that its steps read `--dense-fp8` copies as rank 0's do (#1183): `dense` is
-/// rank 0's [`crate::model::core::Model::dense_fp8_mode`], `mine` this rank's.
+/// rank 0's [`crate::model::core::Model::fp8_copies`], `mine` this rank's.
 pub fn check_tp_dense(dense: u32, mine: u32) -> Result<(), String> {
     if dense == mine {
         return Ok(());
     }
-    let runs = |m: u32| match m {
-        0 => "without --dense-fp8",
-        1 => "with --dense-fp8",
-        _ => "with --dense-fp8 --dense-fp8-prompt",
+    let runs = |m: u32| {
+        let dense = match m & 3 {
+            0 => "without --dense-fp8",
+            1 => "with --dense-fp8",
+            _ => "with --dense-fp8 --dense-fp8-prompt",
+        };
+        let mixers = if m & 4 != 0 { " --hc-fp8" } else { "" };
+        let head = if m & 8 != 0 { " --head-fp8" } else { "" };
+        format!("{dense}{mixers}{head}")
     };
     Err(format!(
-        "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8 and \
-         --dense-fp8-prompt",
+        "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8, \
+         --dense-fp8-prompt, --hc-fp8 and --head-fp8",
         runs(dense),
         runs(mine)
     ))

@@ -71,6 +71,10 @@ queued: 0
   finished.
 - **queued:** requests waiting for a slot.
 
+Where the slots do not all fit, the ones reading a prompt come first, then decoding, warm and
+free ones, the longest prompt first in each, and the last line counts the rest (`+6 not shown (3
+decode, 3 free)`).
+
 Models that place sequences (a KV slot or a ring per sequence) show each in its own slot
 number; the others keep a sequence in the row it first got. Under `--tp-replicas` every replica
 has its `--max-seqs` slots, numbered `r<replica>:<slot>` (`r1:0`), and the title says how many
@@ -214,15 +218,18 @@ their hardware counters, and its memory dial needs GPM.
 
 ## Throughput and latency
 
-- **Decode tok/s:** generated tokens per second between two snapshots; per request, the mean
+- **Decode tok/s:** generated tokens per second of wall time, from one step's tokens to another's at
+  least a second later: next to a long prompt a step takes a second or more and its tokens land
+  together, so between two snapshots there are often none. The figure holds through a step, falls
+  when a stall outlasts the time it was measured over, and reads 0 once nothing decodes. Per request, the mean
   of the decoding requests' own rates.
 - **Prefill tok/s:** prompt tokens over the engine's prefill time. A long prompt goes in one
   chunk per step, so prompt tokens per second of wall time jump between 0 and a spike; the
   dial keeps the last chunk's rate while a prompt is in flight. The 60 s and 10 min
   sparklines are wall-time rates.
-- **ITL:** the gap between streamed text events, as in `/metrics`' inter-token histogram.
-  With speculative decoding the accepted tokens of a step arrive back to back, so the p50 can
-  sit near 0 ms and the p95 is closer to the step time.
+- **ITL:** the time per streamed token. With speculative decoding the accepted tokens of a step
+  arrive back to back, so a step's gap is shared out over its tokens. `/metrics`' inter-token
+  histogram keeps the raw gaps between events (many near 0 ms).
 
 ## The gauges
 
@@ -230,7 +237,7 @@ Every link (one on a PCIe card, two per GPU on an AC922, one C2C on a GB10, plus
 two Sparks) gets a title line and two solid bars, RX over TX:
 
 ```text
-GPU0 NVLink CPU  / 75.0 GB/s  Legion 12.1  3 links NVLink 2
+GPU0 NVLink CPU  / 75.0 GB/s  model 12.1  3 links NVLink 2
 RX █████████▋▓▓▓14.5 GB/s  19%  pk 22.0  max 31.8░░│░░░░░
 TX ██▏▓░░░░░░░░░░3.20 GB/s  4%  pk 6.10  max 12.4░│░░░░░░
 ```
@@ -255,15 +262,17 @@ after `pk` in the value. It is drawn over the fill, so it shows on the solid par
 the empty part alike (over the value text it becomes that cell's background). The max never
 decays and a server restart keeps it; `r` resets every max, and the next sample starts it again.
 
-RX and TX are the hardware counter's; Legion (yellow) is Legion's own bytes on the link, both
-ways together: the model bytes the steps must move (weights and experts streamed from host
-memory, host-tier KV), counted by the engine, not measured. A GPU link without a counter gets
+RX and TX are the hardware counter's, over the time between the sampler's own reads
+(`sampled_s`; four GPUs take it longer than a snapshot's 250 ms), and hold until its next one.
+`model` (yellow) is Legion's model bytes: what the steps must read over the link (weights and
+experts in host memory, host-tier KV), re-reads included, per second of step time. The engine
+counts them, nothing measures them, so they can pass the link's speed. A GPU link without a counter gets
 one bar of Legion's bytes (`L`) and `RX/TX n/a (<why>)` under it. TP net has no NIC counter
-either, but there Legion's own exchange frames are all the traffic: its RX and TX bars are
+either, but there Legion's own exchange frames are all the traffic (`Legion` in its title): its RX and TX bars are
 the frames received and sent, each against the NIC's per-direction speed, and its Legion
 figure is the two together.
 On narrow panels the title gets shorter instead of wrapping: the link's detail goes first, then
-`Legion` becomes `L` and the name its short form (`G0 CPU / 75.0 GB/s L 12.1`), then the
+`model` becomes `L` and the name its short form (`G0 CPU / 75.0 GB/s L 12.1`), then the
 unit, then the full scale; the value inside a bar drops `max` first, then `pk` (the ghost
 fill and the max tick stay), then its unit and then its percentage. The bars of a column start in the same cell. Links go into
 side-by-side columns where the width allows (a GPU's links stay together), and where they do
@@ -301,7 +310,7 @@ What each machine shows:
 
 - **An AC922 (4x V100):** an NVLink CPU and an NVLink peer gauge per GPU, both measured.
   Legion's figure on the CPU link is the experts and KV it streams from host memory. V100 has
-  no GPM, so the memory dial (`GPU0 memory (est. Legion bytes)`) shows only Legion's needle:
+  no GPM, so the memory dial (`GPU0 memory (est. model bytes)`) shows only Legion's needle:
   an estimate from the bytes its steps read, over the memory's peak (898 GB/s). NVML's memory
   utilization is the share of time the memory was busy, not of its bandwidth (busy 20% is not
   20% of peak): it shows as a note under the dial (`busy 20% of time`) and as the GPU panel's
@@ -316,7 +325,9 @@ What each machine shows:
   bytes per step over the step time, which sits at about 270 GB/s during decode there. The
   C2C gauge reads `RX/TX n/a (no C2C counter)` and its bar and Legion figure count
   host-tier bytes, which a single Spark does not have (it is all one memory), so they stay at
-  0. VRAM is `unified`. With two Sparks a TP net gauge shows
+  0. In the full layout such silent links shrink to a box beside the memory dial (or go, on a
+  narrow screen), and the slots take their rows; Tab to Links brings the row back. VRAM is
+  `unified`. With two Sparks a TP net gauge shows
   the exchange's bytes each way against the NIC's speed.
 - **A PCIe card (RTX 4090 and the like):** a PCIe gauge measured by NVML, with Legion's host
   bytes; without GPM (Hopper and newer have it) the memory dial is the estimate from Legion's

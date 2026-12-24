@@ -117,7 +117,10 @@ async fn two_ranks_match_one_with(
     chain: bool,
     overlap: Overlap,
 ) {
-    two_ranks_match_one_all(path, spec, wire, seq_par, chain, false, None, None, overlap).await;
+    two_ranks_match_one_all(
+        path, spec, wire, seq_par, chain, false, None, None, overlap, false,
+    )
+    .await;
 }
 
 /// [`two_ranks_match_one_with`] and (`local_rows`) `--tp-mtp-local-rows`; returns rank 0's
@@ -156,11 +159,12 @@ async fn two_ranks_match_one_ep(
         ep,
         place,
         Overlap::Off,
+        false,
     )
     .await
 }
 
-/// [`two_ranks_match_one_ep`] and `--tp-overlap overlap`.
+/// [`two_ranks_match_one_ep`], `--tp-overlap overlap` and (`draft_split`) `--tp-draft-split`.
 #[allow(clippy::too_many_arguments)]
 async fn two_ranks_match_one_all(
     path: &std::path::Path,
@@ -172,6 +176,7 @@ async fn two_ranks_match_one_all(
     ep: Option<MoeKernel>,
     place: Option<Arc<Placement>>,
     overlap: Overlap,
+    draft_split: bool,
 ) -> (u64, u64) {
     let config = |tp_net| LmConfig {
         spec: spec.clone(),
@@ -198,6 +203,7 @@ async fn two_ranks_match_one_all(
         mtp_local_rows: local_rows,
         moe_ep: ep.is_some(),
         overlap,
+        draft_split,
         moe_ep_place: place.clone(),
         ..Default::default()
     };
@@ -452,4 +458,56 @@ fn an_uneven_model_is_refused_before_connecting() {
     );
     let e = LmEngine::load(c).err().expect("refused").to_string();
     assert!(e.contains("whole blocks"), "{e}");
+}
+
+/// `--spec dflash` with a DFlash 2 drafter that reads the target's layers as the mean of their
+/// residual streams (#1418), drafting on rank 0 alone or split over both (`--tp-draft-split`).
+/// With `--tp-seq-par` every rank gathers those means, or the ranks' exchanges would not match.
+/// Layer 0's mean is read before the per-layer embedding of layer 1; a tap of the last layer (3)
+/// makes it run on every row, without one it keeps the output rows, on every rank alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_draft_with_dflash_from_stream_means() {
+    use legion::spec::DraftTaps;
+    use legion::spec::dflash::tiny::{self as tiny_draft, HfDtype, TINY_V2, TinyDraft};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q4.gguf");
+    tiny::write_tp(&path, None, 11).unwrap();
+    for (i, target_layers) in [vec![0, 2, 3], vec![0, 2]].into_iter().enumerate() {
+        let drafter = dir.path().join(format!("dflash2-{i}"));
+        let c = TinyDraft {
+            v2: Some(TINY_V2),
+            n_ff: 128,
+            target_layers,
+            ..TinyDraft::default()
+        };
+        tiny_draft::write_hf(&drafter, &c, HfDtype::F32).unwrap();
+        for (draft_taps, draft_split) in [
+            (DraftTaps::StreamMean, false),
+            (DraftTaps::StreamMean, true),
+            (DraftTaps::NextBlock, false),
+        ] {
+            for seq_par in [0, 4] {
+                let spec = SpecConfig {
+                    kind: SpecKind::Dflash,
+                    fixed: true,
+                    draft: Some(drafter.clone()),
+                    draft_taps,
+                    ..Default::default()
+                };
+                two_ranks_match_one_all(
+                    &path,
+                    spec,
+                    Wire::F32,
+                    seq_par,
+                    false,
+                    false,
+                    None,
+                    None,
+                    Overlap::Off,
+                    draft_split,
+                )
+                .await;
+            }
+        }
+    }
 }

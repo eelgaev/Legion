@@ -144,6 +144,14 @@ impl LeadComm {
         }
     }
 
+    /// After a failed step here: the other rank of a pair may still run it, and must not take
+    /// this rank's next step for the rest of it ([`PairSum::abort`]).
+    fn abort_pair(&self, e: &ModelError) {
+        if let Self::Pair(s) = self {
+            s.abort(format!("rank 0: {e}"));
+        }
+    }
+
     /// The network communicator, which `--tp-profile` reads.
     fn net(&self) -> Option<&CommHandle> {
         match self {
@@ -495,7 +503,11 @@ impl Executor {
         // ranks (`--tp-head-split`).
         let split = self.head_split
             && self.tp.as_ref().is_some_and(|l| l.links.len() == 1)
-            && head_split::fits(groups, crate::ggml::model_bytes::DECODE_MAX_TOKENS)
+            && head_split::fits(
+                groups,
+                crate::ggml::model_bytes::DECODE_MAX_TOKENS,
+                !self.model.hp.arch.argmax_first_of_ties(),
+            )
             && head_split::rows(groups) <= self.model.hp.arch.head_split_max_rows();
         // The MTP head's take-in's rows left on the device ([`Executor::step`]).
         let rows_dev = match (self.hidden_on_device, self.hidden_dev_from) {
@@ -704,6 +716,17 @@ impl Executor {
             let comm = c.comm().clone();
             let laps = self.step_laps.take();
             lead.profile.record(&comm, t0.elapsed(), send, laps);
+        }
+        #[cfg(test)]
+        let out = match &lead.comm {
+            LeadComm::Pair(s) if s.fail_step.load(std::sync::atomic::Ordering::Acquire) => {
+                Err(err("a step failed by the test".into()))
+            }
+            _ => out,
+        };
+        if let Err(e) = &out {
+            lead.comm.abort_pair(e);
+            return out;
         }
         lead.failed()?;
         out

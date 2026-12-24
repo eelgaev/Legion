@@ -212,6 +212,18 @@ fn memory(cfg: &LmConfig, first: usize) -> Result<([BufferType; 2], BufferType),
     }
 }
 
+/// On rank 1's thread: a panic there stops the sums, so that rank 0 fails its step at once
+/// instead of waiting for them.
+struct AbortOnPanic(Arc<PairSum>);
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.abort("rank 1 panicked");
+        }
+    }
+}
+
 /// Loads `cfg` (`--tp 2 --tp-per-gpu`) as two ranks: rank 1 on a thread of its own, which
 /// answers rank 0's steps until rank 0 stops; rank 0 here, returned as the engine.
 pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
@@ -227,9 +239,11 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
         "--tp-per-gpu: two ranks, one per GPU, summing over NVLink"
     );
     let rank0 = cfg0.tp_pair.clone().expect("rank 0");
+    let guard = AbortOnPanic(rank0.sum.clone());
     let rank1 = std::thread::Builder::new()
         .name("legion-tp-rank1".into())
         .spawn(move || {
+            let _guard = guard;
             // Returns once rank 0 stops (or rank 1 cannot load: rank 0's load then fails at
             // its hello).
             if let Err(e) = LmEngine::load(cfg1) {

@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, msParts, parseRequestDone, ratesBetween, stepParts, tokens, wallSeconds } from "../web/js/dashdata.js";
+import { Dash, DecodeRate, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, msParts, parseRequestDone, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -42,6 +42,9 @@ const gpu = (o = {}) => ({
   memory: { peak_gb_s: 1008, peak_source: "NVML", gpm_dram_pct: null, legion_bytes: 0, legion_seconds: 0 },
   ...o,
 });
+
+/** Legion's memory row after `seconds` of steps. */
+const mem = (seconds) => ({ peak_gb_s: 1008, peak_source: "NVML", gpm_dram_pct: null, legion_bytes: 0, legion_seconds: seconds });
 
 const phase = () => ({ device: 0, link: 0, experts_streamed: 0, kv_host: 0, seconds: 0, steps: 0 });
 
@@ -121,13 +124,67 @@ test("rates between snapshots: decode, links in GB/s, a missing counter stays nu
   const a = snap(10, { engine: { generated_tokens: 100 }, gpus: [gpu({ links: [link({ rx_bytes: 0, tx_bytes: 0 }), link({ kind: "c2c", rx_bytes: null, tx_bytes: null })] })] });
   const b = snap(12, {
     engine: { generated_tokens: 300 },
-    gpus: [gpu({ links: [link({ rx_bytes: 4e9, tx_bytes: 2e9, legion_rx_bytes: 1e9 }), link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 2e9 })] })],
+    gpus: [gpu({ links: [link({ rx_bytes: 4e9, tx_bytes: 2e9, legion_rx_bytes: 1e9 }), link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 2e9 })], memory: mem(2) })],
   });
   const r = ratesBetween(a, b);
   assert.equal(r.decodeTokS, 100);
   assert.deepEqual([r.links[0][0].rx, r.links[0][0].tx, r.links[0][0].legion], [2, 1, 0.5]);
   assert.equal(r.links[0][1].rx, null);
   assert.equal(r.links[0][1].legion, 1);
+});
+
+test("a link's rate goes over the sampler's own time and holds between its samples", () => {
+  // 50 GB/s of a 75 GB/s link, sampled every 410 ms, a snapshot every 250 ms.
+  const at = (t, clock) => {
+    const read = Math.floor(t / 0.41) * 0.41;
+    return snap(t, { gpus: [gpu({ ...(clock ? { sampled_s: read } : {}), links: [link({ kind: "nvlink_cpu", full_scale_gb_s: 75, rx_bytes: 50e9 * read })] })] });
+  };
+  const max = (clock) => {
+    const d = new Dash();
+    for (let i = 0; i <= 80; i++) {
+      d.push(at(i * 0.25, clock));
+      if (clock && i > 2) assert.ok(Math.abs(d.links()[0].rx - 50) < 1e-6, `${i}: ${d.links()[0].rx}`);
+    }
+    return d.links()[0].rxMax;
+  };
+  assert.ok(Math.abs(max(true) - 50) < 1e-6);
+  assert.ok(max(false) > 75); // an older server: the snapshots' interval is all there is
+});
+
+test("decode next to a long prompt keeps its rate, step times and model bytes between steps", () => {
+  const at = (t) => {
+    const n = Math.floor(t / 1.85); // steps ended
+    return snap(t, {
+      engine: { running: 13, decoding: 12, prefilling: 1, generated_tokens: 27 * n, steps: n, step_phases: [{ name: "exec", us: 1805624 * n }] },
+      gpus: [gpu({ memory: { ...mem(1.85 * n), legion_bytes: 670e9 * n } })],
+    });
+  };
+  const d = new Dash();
+  for (let i = 0; i <= 80; i++) {
+    d.push(at(i * 0.25));
+    if (i < 16) continue;
+    assert.ok(Math.abs(d.decode.tokS / (27 / 1.85) - 1) < 0.15, `${i}: ${d.decode.tokS}`);
+    assert.equal(d.rates.stepUs[0][1], 1805624);
+    assert.ok(Math.abs(d.rates.memory[0].legion - 670 / 1.85) < 1e-6);
+  }
+  // Nothing runs: no model bytes move.
+  const idle = at(20);
+  idle.uptime_s = 20.25;
+  idle.engine.running = 0;
+  assert.equal(ratesAfter(d.rates, d.snap, idle).memory[0].legion, 0);
+});
+
+test("a decode stall pulls the rate down; idle reads 0", () => {
+  const r = new DecodeRate();
+  const at = (t, n, decoding) => snap(t, { engine: { generated_tokens: n, decoding } });
+  for (let i = 0; i <= 8; i++) r.update(at(i * 0.25, 25 * i, 2), i === 0);
+  assert.equal(r.tokS, 100);
+  r.update(at(3, 200, 2), false);
+  assert.equal(r.tokS, 100);
+  r.update(at(6, 200, 2), false);
+  assert.equal(r.tokS, 25);
+  r.update(at(6.25, 200, 0), false);
+  assert.equal(r.tokS, 0);
 });
 
 test("counters that go backwards read 0", () => {
@@ -235,7 +292,7 @@ test("history sampling: a remote rank's unclosed link is a gap, not a zero line"
   const g0 = gpu({ rank: 0, index: 0, links: [link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 })] });
   const g4 = gpu({ rank: 1, index: 4, links: [link({ kind: "pcie", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 })] });
   d.push(snap(10, { gpus: [g0, g4] }));
-  d.push(snap(11.2, { gpus: [gpu({ rank: 0, index: 0, links: [link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 1e9, legion_tx_bytes: 0 })] }), g4] }));
+  d.push(snap(11.2, { gpus: [gpu({ rank: 0, index: 0, links: [link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 1e9, legion_tx_bytes: 0 })], memory: mem(1.2) }), g4] }));
   assert.ok(Math.abs(d.sample.lk['0:0'] - 1 / 1.2) < 1e-9); // rank 0's unclosed C2C: Legion's bytes
   assert.equal(d.sample.lk['65540:0'], null); // the remote rank: no line, not a zero
 });

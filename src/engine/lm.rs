@@ -91,7 +91,8 @@ use super::{
 };
 use crate::chat_template::ChatTemplate;
 use crate::gguf::GgufFile;
-use crate::kv::{BlockId, BlockPool, BlockTable, radix::RadixCache};
+use crate::kv::radix::{PrefixMatch, RadixCache};
+use crate::kv::{BlockId, BlockPool, BlockTable};
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
     PromptNext, SeqInput, SpecPool, StatePool,
@@ -823,6 +824,17 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// Whether a DFlash drafter of a hyper-connection target reads its layers as the mean of their
+/// residual streams (`--spec-draft-taps`; `own`: what its checkpoint says).
+fn stream_mean_taps(flag: crate::spec::DraftTaps, own: crate::spec::dflash::Taps) -> bool {
+    use crate::spec::{DraftTaps, dflash::Taps};
+    match flag {
+        DraftTaps::Auto => own == Taps::StreamMean,
+        DraftTaps::NextBlock => false,
+        DraftTaps::StreamMean => true,
+    }
+}
+
 /// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
 /// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
 /// drafter fails on that only if it borrows the target's head (#1394).
@@ -1071,15 +1083,17 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
                 .into(),
         );
     }
-    // `--head-fp8`: one machine only. Tensor parallelism over machines shards the dense copies
-    // by rows ([`crate::tp_net::shard::qwen4::copy_piece`]) but not the head's copy, and a model
-    // split over machines checks only the dense copies' mode between ranks.
-    if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--head-fp8`: a model split over machines checks only the dense copies' mode between
+    // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
+    // whole, and reads its share of the rows (`--tp-head-split`, #1418).
+    if cfg.head_fp8 && cfg.node.is_some() {
+        return Err("--head-fp8 does not run with a model split over machines".into());
     }
-    // `--hc-fp8`: the same, for the mixers' copies (not sharded either).
-    if cfg.hc_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--hc-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--hc-fp8`: under tensor parallelism over machines every rank holds the mixers, and so
+    // their copies, whole (#1418; the ranks check that they agree). A model split over machines
+    // compares no such setting between its ranks.
+    if cfg.hc_fp8 && cfg.node.is_some() {
+        return Err("--hc-fp8 does not run with a model split over machines".into());
     }
     Ok(())
 }
@@ -1243,6 +1257,10 @@ pub(crate) fn saved_states_make_room(
         && fit.is_some_and(|f| f < need)
         && without().is_some_and(|f| f >= need)
 }
+
+/// A prompt of at least this many tokens that reuses nothing, and an eviction of as many cached
+/// tokens, is logged with its reason: a few seconds of reading.
+const LONG_MISS: usize = 4096;
 
 /// Recurrent-state slots for sequences being prefilled, above the decode slots: at most this
 /// many prompts prefill at once ([`LmConfig::prefill_slots`]'s default).
@@ -1962,6 +1980,9 @@ pub struct LmConfig {
     /// (`--conv-disk-hydrate-fan`, [`Executor::conv_hydrate_blocks`]); off: one thread walks
     /// the stages in turn. The same bytes land either way.
     pub conv_hydrate_fan: bool,
+    /// For tests: `--kv-vmm-keep`'s bookkeeping with this many kept tokens over pools that keep
+    /// their memory, so it runs without a GPU ([`kv_vmm::KvLend::dry`]).
+    pub kv_lend_dry: Option<usize>,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -2581,6 +2602,7 @@ impl LmConfig {
             conv_hydrate_budget: 256,
             conv_hydrate_tasks: 4,
             conv_hydrate_fan: false,
+            kv_lend_dry: None,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -2739,6 +2761,8 @@ pub struct LmEngine {
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
+    pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
@@ -5739,9 +5763,15 @@ impl LmEngine {
                  paged-out memory stays local"
             );
         }
-        let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
+        // `--control-vector-override`: in the weights, before anything plans or cuts them.
+        let fixed_vector = (cfg.control_vector.as_ref())
+            .filter(|o| o.override_weights)
+            .map(|o| steering::override_weights(&mut gguf, o, cfg.fp16))
+            .transpose()
+            .map_err(LoadError::Device)?;
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
@@ -6557,8 +6587,12 @@ impl LmEngine {
             register_host_experts(&mut model, &layout)?;
         }
         // `--control-vector`: next to the layers it applies to, before the caches are sized.
-        let control_vector = match &cfg.control_vector {
-            Some(o) => {
+        let control_vector = match (&cfg.control_vector, &fixed_vector) {
+            (Some(o), Some(v)) => {
+                model_meta.control_vector = Some(steering::describe(&o.path, v, true));
+                Some(steering::Vector::new(v, true))
+            }
+            (Some(o), None) => {
                 let v = crate::model::core::cvec::ControlVector::open(
                     o,
                     &model.hp,
@@ -6566,7 +6600,7 @@ impl LmEngine {
                 )
                 .map_err(LoadError::Device)?;
                 model.set_control_vector(Some(&v))?;
-                let info = steering::describe(&o.path, &v);
+                let info = steering::describe(&o.path, &v, false);
                 tracing::info!(
                     file = %info.file,
                     mode = %info.mode,
@@ -6582,9 +6616,9 @@ impl LmEngine {
                     }
                 );
                 model_meta.control_vector = Some(info);
-                Some(steering::Vector::new(&v))
+                Some(steering::Vector::new(&v, false))
             }
-            None => None,
+            (None, _) => None,
         };
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
         model.prepare_router_bf16(&mut backends);
@@ -6780,6 +6814,27 @@ impl LmEngine {
         } else {
             0
         };
+        // What a DFlash drafter of a hyper-connection target reads at its layers (#1418): every
+        // rank of `--tp-rank` sets it, also the ones that leave the drafting to rank 0.
+        if let (true, Some(path)) = (dflash, cfg.spec.draft.as_deref()) {
+            let (own, layers) = crate::spec::dflash::taps_of(path)
+                .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
+            let mean = stream_mean_taps(cfg.spec.draft_taps, own);
+            if qwen4exp {
+                tracing::info!(
+                    ?layers,
+                    stream_mean = mean,
+                    "the DFlash drafter's reads of the target's layers (--spec-draft-taps)"
+                );
+                model.set_draft_taps(layers, mean);
+            } else if cfg.spec.draft_taps != crate::spec::DraftTaps::Auto {
+                tracing::warn!(
+                    "--spec-draft-taps applies to hyper-connection targets (qwen4exp) only, not \
+                     {}: ignored",
+                    hp.arch.name()
+                );
+            }
+        }
         if matches!(drafting, Drafting::Model(_)) && !hp.arch.external_drafters() {
             return Err(LoadError::Device(format!(
                 "external model drafters are not supported for {} models",
@@ -8481,7 +8536,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref())?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
@@ -8743,7 +8799,9 @@ impl LmEngine {
                 None
             }
             Some(_) if !exec.conv_tiers_addressable() => {
-                tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
+                tracing::warn!(
+                    "conv tier: --conv-disk does not work with tensor parallelism yet: off"
+                );
                 None
             }
             // A rank above 0 keeps its own stage pools on its own machine: the dumps this
@@ -8866,6 +8924,12 @@ impl LmEngine {
                  one cell)"
             );
             cfg.prompt_first_cell = first_cell;
+        }
+        if let Some(tokens) = cfg.kv_lend_dry
+            && kv_lend.is_none()
+        {
+            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
+            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
         }
         let worker = Worker {
             exec,
@@ -9067,6 +9131,7 @@ impl LmEngine {
             board,
             submit: Some(submit),
             worker: Some(worker),
+            pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
             control_vector,
@@ -9076,6 +9141,17 @@ impl LmEngine {
             refits_cache,
             refit_go,
         })
+    }
+
+    /// A pair's next step fails on rank 0.
+    #[cfg(test)]
+    pub(crate) fn fail_next_step(&self) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_step.store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -9102,10 +9178,15 @@ impl LmEngine {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
         let (text, reasoning) = self.render(req)?;
+        // An off the engine enforces answers like the template's own: without the blank line
+        // its close ends in.
+        let close_space =
+            || (self.chat_format.think_marks()).is_some_and(|m| m.ends_in_space(&self.tokenizer));
         let start = ReplyStart {
             reasoning,
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
-                && self.chat_format.trims_content(&text),
+                && (self.chat_format.trims_content(&text)
+                    || (self.engine_off(req) && close_space())),
         };
         // A template that writes the BOS token itself (NemoChonk) gets no second one.
         let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
@@ -9157,9 +9238,10 @@ impl LmEngine {
                 // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
                 kwargs.remove(super::CONTROL_VECTOR_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
+                think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
                     .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
@@ -9184,13 +9266,25 @@ impl LmEngine {
         }
     }
 
-    /// The request's thinking budget ([`think_budget`]): the one it sent, else for a template
+    /// Whether the request says no thinking and the template has no off, so the engine ends
+    /// the reasoning (#1454). Never under a response format, which has none.
+    fn engine_off(&self, req: &GenerateRequest) -> bool {
+        req.template_kwargs.get(super::OFF_KWARG) == Some(&Value::Bool(true))
+            && req.response_format.is_none()
+            && !self.effort_switch.turns_off()
+    }
+
+    /// The request's thinking budget ([`think_budget`]): 0 for an off the template does not have
+    /// ([`Self::engine_off`]), else the one it sent, else for a template
     /// without a reasoning switch of its own the one its `reasoning_effort` stands for.
     /// `None` without one, for a response format (its grammar decides every token) or a
     /// format without reasoning markers.
     fn thinking_budget(&self, req: &GenerateRequest) -> Result<Option<u32>, EngineError> {
         if req.response_format.is_some() || self.chat_format.think_marks().is_none() {
             return Ok(None);
+        }
+        if self.engine_off(req) {
+            return Ok(Some(0));
         }
         if let Some(v) = req.template_kwargs.get(super::BUDGET_KWARG) {
             return match v.as_u64() {
@@ -9410,6 +9504,13 @@ impl Engine for LmEngine {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
     }
 
+    fn stopped(&self) -> Option<String> {
+        match self.pair.as_ref()?.upgrade() {
+            Some(sum) => sum.error(),
+            None => Some("rank 0's thread ended".into()),
+        }
+    }
+
     fn conv_disk_desc(&self) -> Option<String> {
         self.conv_tier.as_ref().and_then(|t| t.disk_desc())
     }
@@ -9476,9 +9577,9 @@ struct Worker {
     /// [`Executor::conv_block_template`], taken once at load: where a block id's bytes
     /// live in every pool, block by block.
     conv_tmpl: Vec<crate::model::core::ConvBlockBase>,
-    /// Saved-state stores whose copies the step has still to make: (saved slot, chain of
-    /// its block-aligned prefix, prefix tokens); flushed after [`Executor::copy_states`].
-    conv_saves: Vec<(usize, String, u64)>,
+    /// Saved-state stores whose copies the step has still to make; flushed after
+    /// [`Executor::copy_states`].
+    conv_saves: Vec<ConvSave>,
     /// [`LmConfig::prefix_cache_interval`].
     prefix_interval: usize,
     /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`].
@@ -9705,6 +9806,16 @@ struct Warm {
     seq: SeqId,
     request: u64,
     finished: Instant,
+}
+
+/// A saved state the cold tier snapshots once the step's copies ran.
+struct ConvSave {
+    slot: usize,
+    /// The slot's entry it is ([`SavedStates::holds`]).
+    id: u64,
+    /// The chain of its block-aligned prefix, and that prefix's tokens.
+    chain: String,
+    tokens: u64,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -10130,9 +10241,9 @@ impl Worker {
                 prefilling.sort_by_key(|s| s.ticket.order());
             }
             if decoding.is_empty() && prefilling.is_empty() && !pipe.is_active() {
-                // Nothing admissible: the KV pool is short (which an idle engine never is)
-                // or a cold-tier hydration waits on its producer. Spin-free sleep in both cases:
-                // the second wakes on a short timeout, the first on the next request.
+                // Nothing admissible: the KV pool is short (for an idle engine, only while a
+                // cold-tier dump still holds blocks) or a cold-tier hydration waits on its
+                // producer. Neither ends with a new request, so the sleep is short in both cases.
                 // The rows wait here too (a cold-tier window, or a short pool): refresh
                 // the queue gauges, which the step path's block further down never reaches
                 // while this branch loops. Outside the non-empty test: when the last row
@@ -10159,23 +10270,14 @@ impl Worker {
                 }
                 if !waiting.is_empty() {
                     self.outbox.flush();
-                    if waiting.any(|w| w.awaits_hydrate()) {
-                        // A hydration in flight advances between steps (the producer has
-                        // or has not delivered a window), not when a new request arrives.
-                        // Retry admission shortly instead of sleeping on `rx` forever - the
-                        // boot warmup's first revive has no next request to wake this up.
-                        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
-                            Ok(job) if self.gather.is_some() => held.push(job),
-                            Ok(job) => queue(&mut waiting, job),
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        }
-                    } else {
-                        match rx.recv() {
-                            Ok(job) if self.gather.is_some() => held.push(job),
-                            Ok(job) => queue(&mut waiting, job),
-                            Err(_) => open = false,
-                        }
+                    // Retry admission shortly instead of sleeping on `rx` until the next request:
+                    // the boot warmup's first revive has none to wake this up, and a chat that
+                    // waited for blocks here got no answer until someone else asked (#1451).
+                    match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                        Ok(job) if self.gather.is_some() => held.push(job),
+                        Ok(job) => queue(&mut waiting, job),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
                 continue;
@@ -10570,6 +10672,9 @@ impl Worker {
         let mut tail_from = None;
         let mut table = BlockTable::new();
         let stateless = self.stateless();
+        // The cached entries this prompt resumes, locked until its blocks are reserved: making
+        // room for them never drops them (#1451).
+        let mut own = None;
         if let Some(radix) = &mut self.radix {
             let m = radix.match_prefix(prompt);
             matched = m.num_tokens as usize;
@@ -10598,6 +10703,9 @@ impl Worker {
                 };
             }
             radix.unlock(&m);
+            if resumed >= KV_BLOCK {
+                own = Some(radix.match_prefix(&prompt[..resumed / KV_BLOCK * KV_BLOCK]));
+            }
         }
         // A warm sequence's cache: its blocks, ring (as it is, or put back from its save) and
         // slot.
@@ -10669,42 +10777,56 @@ impl Worker {
         };
         let have = resumed / KV_BLOCK;
         let ext = p_end.saturating_sub(have.max(p_start));
-        let mut fresh = take.saturating_sub(have + ext);
+        // The table holds a resumed prefix's partly filled last block too: counted as still to
+        // take, a turn that fills the pool waited for a block that did not exist (#1451).
+        let held = table.blocks().len();
+        let mut fresh = take.saturating_sub(held + ext);
         // `on-demand` leaves the decoding sequences room to grow (0 under `reserve`).
         let mut want = fresh + self.kv_keep + ext;
         let available = |w: &Self| (w.pool.free_blocks() as usize).saturating_sub(w.reserved);
         if want > available(self) {
-            let short = want - available(self);
+            // Too few blocks even without every cached chat: the running requests hold the
+            // rest. Evict nothing until some of them end (#1451).
+            if want > available(self) + self.evictable() {
+                if hydrate.is_some() {
+                    self.hydrate_abort(hydrate, false);
+                    fresh = take.saturating_sub(held);
+                    want = fresh + self.kv_keep;
+                }
+                if want > available(self) + self.evictable() && self.reserved > 0 {
+                    self.unlock_prefix(own);
+                    self.put_back(warm, table, resumed);
+                    return Placement::Wait;
+                }
+            }
+            let short = want.saturating_sub(available(self));
+            let before = self.cached_blocks();
             if let Some(radix) = &mut self.radix {
                 radix.evict(&mut self.pool, short as u32);
             }
             while want > available(self) && self.evict_warm() {}
             if want > available(self) {
-                for b in self.saved.drop_tails() {
+                for b in self.saved.drop_tails(tail_from) {
                     self.pool.decref(b);
                 }
             }
+            self.log_evicted(before, "a new request's reservation");
             if want > available(self) {
                 if hydrate.is_some() {
                     // Nothing fits even with the disk part given back: retire this hydrate
                     // (its producer parked at most the window cap) and place on memory alone.
                     self.hydrate_abort(hydrate, false);
-                    fresh = take.saturating_sub(resumed / KV_BLOCK);
+                    fresh = take.saturating_sub(held);
                     want = fresh + self.kv_keep;
                 }
                 if want > available(self) {
-                    match warm {
-                        Some((mut w, _)) => {
-                            w.table = table;
-                            w.tokens.truncate(resumed);
-                            self.warm.push(w);
-                        }
-                        None => table.release(&mut self.pool),
-                    }
+                    self.unlock_prefix(own);
+                    self.put_back(warm, table, resumed);
                     return Placement::Wait;
                 }
             }
         }
+        self.unlock_prefix(own);
         // Fill the run: upload what the producer verified, in chain order, up to this
         // step's budget, and park the pool references for the next attempt - nothing waits
         // on the engine except the uploads themselves. A dead plan (a trim race, an
@@ -10798,14 +10920,7 @@ impl Worker {
                 if let Some((_, v)) = self.parked.get_mut(&key) {
                     v.extend(ids.into_iter().map(|b| b.0));
                 }
-                match warm {
-                    Some((mut w, _)) => {
-                        w.table = table;
-                        w.tokens.truncate(resumed);
-                        self.warm.push(w);
-                    }
-                    None => table.release(&mut self.pool),
-                }
+                self.put_back(warm, table, resumed);
                 return Placement::Wait;
             } else if have < p_start {
                 // Memory resumed *less* than the plan assumed (a warm sequence went away):
@@ -10819,7 +10934,7 @@ impl Worker {
                 *hydrate = None;
                 // Nothing of the run stands in the table now, so the prompt's whole tail is
                 // still to compute: the room booked against `ext` goes back to the reservation.
-                fresh = take.saturating_sub(have);
+                fresh = take.saturating_sub(held);
                 st.states_stale.fetch_add(1, Ordering::Relaxed);
             } else {
                 if d.state.is_some() {
@@ -10898,15 +11013,24 @@ impl Worker {
         } else if self.state_digests && from.is_some() {
             self.log_state_digest(Pool::Seq, slot, resumed, "resumed from");
         }
-        // Defense in depth: a resume standing at or past the prompt's last whole block would
-        // leave nothing to compute the reply's first logits from, and `step` slices
-        // `prompt[n_past..]` (lm.rs:8725's panic). Truncate the table to the cap instead of
-        // crashing the worker, and say so loudly.
-        let cap = (len - 1) / KV_BLOCK * KV_BLOCK;
-        if resumed > cap {
-            tracing::warn!(resumed, cap, "conv tier: resume past the prompt clamped");
+        // Defense in depth: a resume at or past the prompt's end would leave nothing to compute the
+        // reply's first logits from, and `step` slices `prompt[n_past..]`. Resume earlier instead
+        // of crashing the worker, and say so loudly: at the last whole block, or from the
+        // start where a recurrent state would have to go back too (it cannot: the tokens between
+        // would count twice). Inside the last block is fine: a saved reply's state (#1451).
+        if resumed >= len {
+            let cap = if stateless {
+                (len - 1) / KV_BLOCK * KV_BLOCK
+            } else {
+                self.exec.clear_slot(slot);
+                0
+            };
+            tracing::warn!(resumed, cap, "prefix cache: resume past the prompt clamped");
             table.truncate(&mut self.pool, cap as u32);
             resumed = cap;
+        }
+        if resumed == 0 {
+            self.log_nothing_reused(prompt, matched);
         }
         Placement::Placed(Placed {
             table,
@@ -10916,6 +11040,85 @@ impl Worker {
             ring,
             kv_slot,
         })
+    }
+
+    /// Undoes a [`Self::place`] that has to wait: the warm sequence it took over is warm again
+    /// (as far as its first `resumed` tokens), or the table gives its blocks back.
+    fn put_back(
+        &mut self,
+        warm: Option<(Warm, Option<(usize, usize)>)>,
+        table: BlockTable,
+        resumed: usize,
+    ) {
+        match warm {
+            Some((mut w, _)) => {
+                w.table = table;
+                w.tokens.truncate(resumed);
+                self.warm.push(w);
+            }
+            None => table.release(&mut self.pool),
+        }
+    }
+
+    fn unlock_prefix(&mut self, own: Option<PrefixMatch>) {
+        if let (Some(radix), Some(m)) = (&mut self.radix, own) {
+            radix.unlock(&m);
+        }
+    }
+
+    /// The blocks only cached chats hold: what evicting all of them frees.
+    fn evictable(&self) -> usize {
+        let sole = |b: &BlockId| self.pool.ref_count(*b) == 1;
+        let radix = (self.radix.as_ref()).map_or(0, |r| r.evictable_blocks(&self.pool) as usize);
+        let warm = (self.warm.iter())
+            .flat_map(|w| w.table.blocks())
+            .filter(|b| sole(b));
+        radix + warm.count() + self.saved.tails().filter(sole).count()
+    }
+
+    fn cached_blocks(&self) -> usize {
+        self.radix
+            .as_ref()
+            .map_or(0, |r| r.cached_blocks() as usize)
+    }
+
+    /// Logs an eviction of at least [`LONG_MISS`] cached tokens (`before`: the prefix cache's
+    /// blocks before it).
+    fn log_evicted(&self, before: usize, room_for: &str) {
+        let tokens = before.saturating_sub(self.cached_blocks()) * KV_BLOCK;
+        if tokens >= LONG_MISS {
+            tracing::info!(
+                tokens,
+                room_for,
+                "prefix cache: cached chats evicted, least recently used first"
+            );
+        }
+    }
+
+    /// Logs why a long prompt is read from its first token (#1451). `matched`: its tokens
+    /// whose K/V is cached.
+    fn log_nothing_reused(&self, prompt: &[u32], matched: usize) {
+        if prompt.len() < LONG_MISS || self.radix.is_none() || self.warming.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let state = self.saved.longest(prompt);
+        let why = if state == prompt.len() && matched >= state {
+            "the only saved state is after the whole prompt, which leaves no token to compute"
+        } else if state > 0 {
+            "a state of this chat is saved, but its K/V was evicted"
+        } else if matched > 0 {
+            "its start is cached, but no recurrent state is saved there"
+        } else {
+            "no cached prompt starts like it, or it was evicted"
+        };
+        tracing::info!(
+            prompt_tokens = prompt.len(),
+            cached_kv_tokens = matched,
+            saved_state_tokens = state,
+            why,
+            "prefix cache: a long prompt reuses nothing"
+        );
     }
 
     /// Ends every running sequence with error `e`: after a failed step (or `on-demand`'s
@@ -10928,6 +11131,11 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) {
         tracing::error!(error = %e, "batch step failed");
+        // Saved states the step booked but never copied, and the tier's snapshots of them.
+        self.conv_saves.clear();
+        for b in self.saved.drop_pending() {
+            self.pool.decref(b);
+        }
         if self.pipeline_groups > 1 {
             self.exec.pipe_abort();
         }
@@ -11468,7 +11676,11 @@ impl Worker {
             self.pool.incref(b);
             b
         });
-        match self.saved.store(tokens, SaveKind::Anchor, tail) {
+        let prompt_end = seq.prompt.len() / KV_BLOCK * KV_BLOCK;
+        match self
+            .saved
+            .store(tokens, SaveKind::Reply { prompt_end }, tail)
+        {
             Some(s) => {
                 if let Some(b) = s.dropped {
                     self.pool.decref(b);
@@ -11476,11 +11688,12 @@ impl Worker {
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
                 // The cold tier snapshots block-aligned saves once the step's copy lands.
                 if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
-                    self.conv_saves.push((
-                        s.slot,
-                        conv_tier::chain_of_salted(&salt, tokens),
-                        state_at as u64,
-                    ));
+                    self.conv_saves.push(ConvSave {
+                        slot: s.slot,
+                        id: s.id,
+                        chain: conv_tier::chain_of_salted(&salt, tokens),
+                        tokens: state_at as u64,
+                    });
                 }
             }
             None => {
@@ -11546,22 +11759,18 @@ impl Worker {
             });
         if !resume && evicts {
             // Everything they hold is a kept block while the tail is lent, but blocks the
-            // last shrink kept in host memory (#1196).
-            let host_held = self.kv_lend.as_ref().is_some_and(|l| l.host_held > 0);
+            // last shrink kept in host memory (#1196) or, with the bounded tier, past a
+            // partial grow's limit (#1232): evicting a chat that holds only those makes no
+            // room here, so it stays (#1451).
+            let before = self.cached_blocks();
             if let Some(radix) = &mut self.radix {
                 let n = need - self.pool.allocatable() as usize;
-                radix.evict(&mut self.pool, n as u32);
-                // Evicting an entry on the host-held tail (or, with the bounded tier, past a
-                // partial grow's limit, #1232) frees no kept block: go on, least recently used
-                // first, until enough kept blocks are free.
-                while (host_held || self.kv_tier)
-                    && need > self.pool.allocatable() as usize
-                    && radix.evict(&mut self.pool, 1) > 0
-                {}
+                radix.evict_allocatable(&mut self.pool, n as u32);
             }
+            self.log_evicted(before, "a sequence that needs blocks that keep their VRAM");
             while short(self) && self.evict_warm() {}
             if short(self) {
-                for b in self.saved.drop_tails() {
+                for b in self.saved.drop_tails(None) {
                     self.pool.decref(b);
                 }
             }
@@ -11703,7 +11912,7 @@ impl Worker {
             self.free_ring_and_slot(w.ring, w.kv_slot);
         }
         if self.pool.slow_in_use() > 0 {
-            for b in self.saved.drop_tails() {
+            for b in self.saved.drop_tails(None) {
                 self.pool.decref(b);
             }
         }
@@ -11737,6 +11946,60 @@ impl Worker {
             self.free_ring_and_slot(ring, slot);
         }
         evicted
+    }
+
+    /// Before the KV pools' tail goes back with cached chats on it (#1196): moves the rest of
+    /// those chats there too, off the kept blocks, as far as the tail's free blocks and the
+    /// host `budget` go. A long chat fills the kept blocks before it reaches the tail; left
+    /// there, the next short request evicted all of it for a few blocks, and the chat's next turn
+    /// read everything again (#1451). Resuming it maps the tail either way. Not under the
+    /// bounded host tier, which maps the tail rather than evict.
+    fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
+        let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {
+            return;
+        };
+        if self.kv_tier {
+            return;
+        }
+        let t = Instant::now();
+        let from = radix.movable_past(&self.pool, keep);
+        let to = self.pool.slow_free();
+        let used = self.pool.slow_used();
+        let n = kv_vmm::movable(from.len().min(to.len()), budget, |n| {
+            let mut held = [&used[..], &to[..n]].concat();
+            held.sort_unstable();
+            lend.host_plan(&held).bytes
+        });
+        if n == 0 {
+            return;
+        }
+        let pairs: Vec<(u32, u32)> = (from.iter().zip(&to))
+            .take(n)
+            .map(|(a, &b)| (a.0, b))
+            .collect();
+        match self.exec.copy_kv_blocks(&pairs) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not move a cached chat to the KV pools' tail");
+                return;
+            }
+        }
+        let map = (pairs.iter())
+            .map(|&(a, b)| (BlockId(a), BlockId(b)))
+            .collect();
+        radix.rename(&map);
+        for (a, b) in map {
+            let taken = self.pool.take_slow(b);
+            debug_assert!(taken, "a free block of the tail");
+            self.pool.decref(a);
+        }
+        tracing::info!(
+            ms = t.elapsed().as_secs_f64() * 1e3,
+            tokens = n * KV_BLOCK,
+            "KV pools: the rest of the cached long chats moved to the tail, off the blocks that \
+             keep their VRAM"
+        );
     }
 
     /// `--kv-vmm-keep` (#814): gives the KV pools' tail back to the expert cache once no
@@ -11780,6 +12043,7 @@ impl Worker {
         let mut host = None;
         if self.pool.slow_in_use() > 0 {
             if budget > 0 {
+                self.kv_move_to_tail(keep, budget);
                 host = kv_vmm::fit_host(
                     budget,
                     self,
@@ -13081,7 +13345,12 @@ impl Worker {
                             let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                             let chain =
                                 conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
-                            self.conv_saves.push((s.slot, chain, seq.n_past as u64));
+                            self.conv_saves.push(ConvSave {
+                                slot: s.slot,
+                                id: s.id,
+                                chain,
+                                tokens: seq.n_past as u64,
+                            });
                         }
                     }
                 }
@@ -13108,7 +13377,7 @@ impl Worker {
                 let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
                 let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
                 let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
-                if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
+                if !known && !self.conv_saves.iter().any(|c| c.chain == chain) {
                     let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
                     if let Some(tier) = &self.conv {
                         tier.queue_state(conv_tier::StateJob {
@@ -13732,7 +14001,23 @@ impl Worker {
         let copied = self.exec.copy_states(&copies).map_err(|e| e.to_string());
         // Block-aligned saved states the step just copied: snapshot and queue them.
         if copied.is_ok() {
-            for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
+            self.saved.settle();
+            for save in std::mem::take(&mut self.conv_saves) {
+                let ConvSave {
+                    slot,
+                    id,
+                    chain,
+                    tokens,
+                } = save;
+                // All of the step's copies ran: a slot booked twice holds the later state.
+                if !self.saved.holds(slot, id) {
+                    tracing::debug!(
+                        slot,
+                        tokens,
+                        "conv tier: a saved state's slot was taken again"
+                    );
+                    continue;
+                }
                 // Known to the tier already: no copy for `queue_state` to drop.
                 if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
                     continue;
@@ -14116,7 +14401,14 @@ impl<'t> Active<'t> {
                 } else {
                     &[]
                 };
-                chat_format.reasoning_parser(inside, tools, call_undeclared)
+                let parser = chat_format.reasoning_parser(inside, tools, call_undeclared);
+                // Trimmed content after reasoning the prompt left open: the engine's off, whose
+                // close starts with a newline.
+                if inside && job.start.trim_content {
+                    parser.with_first_newline_dropped()
+                } else {
+                    parser
+                }
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
@@ -14374,8 +14666,9 @@ impl<'t> Active<'t> {
             r.accept(token);
         }
 
-        // Stop strings are not checked until `min_tokens` tokens exist.
-        let checking = self.generated >= self.min_tokens;
+        // Stop strings are not checked until `min_tokens` tokens exist, nor on the thinking
+        // budget's close: its `\n\n` is the engine's text, not the model's.
+        let checking = self.generated >= self.min_tokens && forced.is_none();
         if let Some(stop) = self.text.token(outbox, token, raw, checking) {
             self.finish(outbox, FinishReason::StopSequence, Some(stop));
             return None;
