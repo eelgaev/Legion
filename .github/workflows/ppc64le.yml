@@ -4,7 +4,8 @@ name: ppc64le
 # runs it when it touches the build, ggml, the dependencies or CI, POWER CPU code, NUMA/host memory
 # and residency, or the ATS/NVLink paths (host tier, GPU pairs, peer experts: the list in `changes`
 # below), or when it carries the `ppc64le` label. CUDA kernels alone do not: the x86 job already
-# builds them for sm_70. Not a required check.
+# builds them for sm_70. The CPU integration tests also run without that build, for any other change in
+# src/, tests/ or docs/debug-env.md. Not a required check.
 on:
   push:
     branches: [main]
@@ -25,13 +26,15 @@ permissions:
   pull-requests: read
 jobs:
   changes:
-    # Decides whether a pull request needs the ppc64le build. Paths and the label are OR'd, which
+    # Decides whether a pull request needs the ppc64le build (`run`) and the CPU integration tests
+    # (`tests`: with every build, and for any change they could notice). Paths and the label are OR'd, which
     # `on.pull_request.paths` cannot express. Adding some other label never reruns the build.
     if: github.event.action != 'labeled' || github.event.label.name == 'ppc64le'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       run: ${{ steps.decide.outputs.run }}
+      tests: ${{ steps.decide.outputs.tests }}
     steps:
       - id: decide
         env:
@@ -41,6 +44,7 @@ jobs:
           LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'ppc64le') }}
         run: |
           run=false
+          tests=false
           if [ "$EVENT" != pull_request ] || [ "$LABELED" = true ]; then
             run=true
           else
@@ -55,10 +59,14 @@ jobs:
                 src/model/core/expert_mv/peer.rs|src/model/core/expert_mv/overlap.rs|\
                 src/bench/bandwidth.rs|src/engine/lm/ssd_tier/tests.rs|src/cli/report/tests.rs)
                   echo "ppc64le-relevant: $f"; run=true; break ;;
+                tests/*.test.mjs) ;; # the web UI's
+                src/*|tests/*|docs/debug-env.md)
+                  tests=true ;;
               esac
             done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
           fi
-          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+          [ "$run" = false ] || tests=true
+          printf 'run=%s\ntests=%s\n' "$run" "$tests" | tee -a "$GITHUB_OUTPUT"
   ppc64le-cuda12-sm70:
     name: ppc64le (AC922-like) CUDA12.4 ci
     needs: changes
@@ -214,7 +222,7 @@ jobs:
     name: ppc64le CPU integration tests
     needs: changes
     if: >-
-      needs.changes.outputs.run == 'true' && github.repository == 'eelgaev/Legion' &&
+      needs.changes.outputs.tests == 'true' && github.repository == 'eelgaev/Legion' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     concurrency:
       group: ppc64le-cpu-tests-${{ github.ref }}
