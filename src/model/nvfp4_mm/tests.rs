@@ -597,6 +597,11 @@ fn gemm_bench_times_each_default_on_its_exact_grid() {
         assert!(of_op[1].exact && !of_op[1].is_default());
         assert_eq!(of_op.iter().filter(|v| v.exact).count(), 1);
         assert!(of_op[1].name().ends_with("exact"));
+        // The prefetch on Ada (#1467): one run an op, never the reference.
+        let ada: Vec<_> = of_op.iter().filter(|v| v.ada).collect();
+        assert_eq!(ada.len(), 1);
+        assert!(!ada[0].is_default() && !ada[0].exact);
+        assert!(ada[0].name().ends_with("ada-pf"));
     }
     // The diagnostic GEMMs (#1176 r35) are never the reference, each named once.
     let diags: Vec<_> = variants.iter().filter(|v| v.diag != 0).collect();

@@ -161,7 +161,7 @@ const TUNES: [(i32, i32); 5] = [(3, 1), (2, 1), (2, 2), (3, 2), (4, 1)];
 
 /// The variants: each op's default first, then its tiles in every tune, then (#836) the GEMM's
 /// own choice and its small tiles at any size and the mv kernel at each widest token tile; each
-/// default's exact grid right after it.
+/// default's exact grid right after it, and its prefetch on Ada (#1467) further on.
 pub fn variants() -> Vec<Variant> {
     let tune = |(stages, ctas): (i32, i32)| {
         Some(GemmTune {
@@ -217,8 +217,8 @@ pub fn variants() -> Vec<Variant> {
     out.extend(PFS.map(|p| with_pf(Op::Glu, p)));
     out.extend(L1S.map(|l| with_l1(Op::Glu, l)));
     out.push(v(Op::Down, None, None, Family::Default));
-    out.push(ada(Op::Down));
     out.push(exact(Op::Down));
+    out.push(ada(Op::Down));
     out.extend(PFS.map(|p| with_pf(Op::Down, p)));
     out.extend(L1S.map(|l| with_l1(Op::Down, l)));
     for (mi, nt) in [(1, 8), (1, 16), (2, 8), (2, 16)] {
