@@ -31,6 +31,8 @@ pub struct InUse {
     /// What is read from or written to a disk now, and a path on it. The path itself never leaves
     /// the server. Empty: no look at any disk.
     pub disks: Vec<(&'static str, PathBuf)>,
+    /// Whether the GPUs in use can reach each other's memory; `None`: one GPU, or not known.
+    pub peer_access: Option<bool>,
     /// The link to the other machines.
     pub network: Option<network::InUse>,
 }
@@ -74,7 +76,7 @@ pub fn collect(root: &Path, gpus: &[GpuFacts], used: &InUse) -> Machine {
         ram_gb: ram.gb,
         ram_type: ram.kind,
         ram_mts: ram.mts,
-        gpu_link: gpus::link(gpus),
+        gpu_link: gpus::link(gpus, used.peer_access),
         network: (used.network.as_ref())
             .filter(|_| machines > 1)
             .map(|n| network::read(root, n)),
@@ -99,6 +101,7 @@ pub fn software(root: &Path, legion: &str, driver: &gpus::Driver) -> Software {
             a => a.into(),
         },
         container: os.container,
+        virtual_machine: os.virtual_machine,
         driver: version(&driver.version),
         cuda_driver: version(&driver.cuda),
         cuda_build: cuda_build(),

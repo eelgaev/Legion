@@ -119,6 +119,13 @@ class Checker(unittest.TestCase):
         self.assertIn("gpu_pairs", self.problems('addressing = "ats"', "gpu_pairs = [[false, true]]"))
         self.assertIn("users", self.problems("users = 1\n", "users = 0x" + "f" * 9000 + "\n"))
 
+    def test_a_virtual_machine_may_be_named(self):
+        more = "container = false\nvirtual_machine = "
+        self.assertEqual("", self.problems("container = false", more + "true"))
+        self.assertIn("virtual_machine", self.problems("container = false", more + "1"))
+        option = 'changes_output = ["--hc-fp8-mma=5"]'
+        self.assertEqual("", self.problems('changes_output = ["--dense-fp8"]', option))
+
     def test_a_gpu_is_needed(self):
         self.assertIn("machine.gpu: missing", self.problems('gpu = "NVIDIA GB10"\n'))
         self.assertIn("machine.gpus:", self.problems("gpus = 1\n", "gpus = 0\n"))

@@ -135,7 +135,7 @@ def flag(v):
 
 def options(v):
     ok = isinstance(v, list) and all(
-        isinstance(o, str) and re.fullmatch(r"--[a-z0-9-]+( [A-Za-z0-9_.,:%/-]+)?", o) for o in v
+        isinstance(o, str) and re.fullmatch(r"--[a-z0-9-]+([ =][A-Za-z0-9_.,:%/-]+)?", o) for o in v
     )
     return None if ok else "must be a list of options"
 
@@ -253,6 +253,7 @@ SOFTWARE = {
     "kernel": (SHORT, False),
     "arch": (one_of("x86_64", "aarch64", "ppc64le"), True),
     "container": (flag, True),
+    "virtual_machine": (flag, False),
     "driver": (SHORT, False),
     "cuda_driver": (SHORT, False),
     "cuda_build": (SHORT, False),

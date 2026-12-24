@@ -132,6 +132,25 @@ fn what_the_help_says_moves_replies_is_marked() {
     assert!(p.changes_output.is_empty(), "{:?}", p.changes_output);
 }
 
+/// The command can be pasted again: an option whose value may be left out takes it only with `=`.
+#[test]
+fn a_value_after_an_equals_sign_stays_there() {
+    let line = "legion serve --dense-fp8 --hc-fp8 --hc-fp8-mma=5 --verify-warmup on --tp 2";
+    let args: Vec<&str> = line.split(' ').skip(2).collect();
+    let p = of_line(&args);
+    assert_eq!(p.line, line);
+    assert_eq!(
+        p.changes_output,
+        ["--dense-fp8", "--hc-fp8", "--hc-fp8-mma=5"]
+    );
+    let again: Vec<&str> = p.line.split(' ').skip(2).collect();
+    assert_eq!(of_line(&again), p);
+    // Without a value it has one of its own.
+    let p = of_line(&["--dense-fp8", "--hc-fp8", "--hc-fp8-mma"]);
+    assert!(p.line.ends_with("--hc-fp8-mma=5"), "{}", p.line);
+    assert_eq!(of_line(&["--fp8-all"]).changes_output, ["--fp8-all"]);
+}
+
 #[test]
 fn weights_are_named_without_their_folder() {
     let commit = "0123456789abcdef0123456789abcdef01234567";

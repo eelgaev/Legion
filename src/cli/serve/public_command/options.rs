@@ -168,6 +168,8 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("pipeline-auto", &[]),
     ("ada-prompt-kernels", &[]),
     ("shexp-side", &[]),
+    ("fp8-all", &[]),
+    ("hc-fp8-mma", &[]),
 ];
 
 /// Switches, numbers and choices: nothing private fits in them, and the value is checked too.
@@ -199,6 +201,7 @@ pub const PLAIN: &[&str] = &[
     "dense-fp8-prompt",
     "head-fp8",
     "hc-fp8",
+    "fp8-all",
     "glm-hc-f32",
     "experts",
     "expert-cache-gib",
@@ -398,6 +401,9 @@ pub const PLAIN: &[&str] = &[
     "no-gdn-conv-fold",
     "no-gdn-pipe",
     "ada-prompt-kernels",
+    "hc-fp8-mma",
+    "verify-shared-buffer",
+    "verify-warmup",
     "nvfp4-ada-prefetch",
     "gdn-ggml",
     "gdn-decode-ggml",

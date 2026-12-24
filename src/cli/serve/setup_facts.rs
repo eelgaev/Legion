@@ -78,6 +78,7 @@ impl Given {
             0 => 0,
             n => n.max(self.tp) * self.replicas.max(1),
         };
+        facts.in_use.peer_access = peer_access(facts.in_use.gpus as usize);
         facts.ctx_size = load.kv.ctx_size as u32;
         let shared = facts.in_use.gpus > 0 && legion::engine::lm::integrated_gpu();
         facts.experts = experts(load, shared, self.replicas);
@@ -99,6 +100,19 @@ impl Given {
         }
         facts
     }
+}
+
+/// Whether each of the first `gpus` CUDA devices reaches every other one's memory.
+#[cfg(feature = "cuda")]
+fn peer_access(gpus: usize) -> Option<bool> {
+    use legion::model::core::pair::link::can_access;
+    let mut pairs = (0..gpus).flat_map(|a| (0..gpus).map(move |b| (a, b)));
+    (gpus > 1).then(|| pairs.all(|(a, b)| a == b || can_access(a, b)))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn peer_access(_gpus: usize) -> Option<bool> {
+    None
 }
 
 /// `shared`: the GPU has no memory of its own (GB10), so what is in memory is in its memory.

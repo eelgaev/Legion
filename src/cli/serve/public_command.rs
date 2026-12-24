@@ -95,14 +95,20 @@ fn rebuild(argv: Vec<std::ffi::OsString>) -> PublicCommand {
             left_out.push(format!("--{name}"));
             continue;
         };
+        // `--x 5` is not `--x=5` for an option whose value may be left out.
+        let joint = if arg.is_require_equals_set() {
+            "="
+        } else {
+            " "
+        };
         if changes(name, Some(&value)) {
             let shown = match special {
                 Some(_) => format!("--{name}"),
-                None => format!("--{name} {value}"),
+                None => format!("--{name}{joint}{value}"),
             };
             changes_output.push((at, shown));
         }
-        parts.push((at, format!("--{name} {value}")));
+        parts.push((at, format!("--{name}{joint}{value}")));
     }
     parts.sort_by_key(|p| p.0);
     changes_output.sort_by_key(|c| c.0);
@@ -128,7 +134,11 @@ fn changes(name: &str, value: Option<&str>) -> bool {
 /// `30%`. An address does not pass (`10.0.0.1` is no number).
 fn is_plain(v: &str) -> bool {
     let one = |p: &str| {
-        if ["auto", "all", "on", "off", "true", "false", "none"].contains(&p) {
+        if [
+            "auto", "all", "on", "off", "yes", "no", "true", "false", "none",
+        ]
+        .contains(&p)
+        {
             return true;
         }
         let digits = p.trim_start_matches('-');

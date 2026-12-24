@@ -1,4 +1,4 @@
-//! Distribution, kernel version and whether this is a container.
+//! Distribution, kernel version and whether this is a container or a virtual machine.
 
 use std::path::Path;
 
@@ -10,6 +10,8 @@ pub struct Os {
     pub distro: Option<String>,
     pub kernel: Option<String>,
     pub container: bool,
+    /// As far as it shows: not every hypervisor tells.
+    pub virtual_machine: bool,
 }
 
 pub fn read(root: &Path) -> Os {
@@ -39,7 +41,33 @@ pub fn read(root: &Path) -> Os {
         ]
         .iter()
         .any(|f| root.join(f).exists()),
+        virtual_machine: virtual_machine(root),
     }
+}
+
+/// x86 CPUs have a flag for it; otherwise the names hypervisors give the machine they make up.
+fn virtual_machine(root: &Path) -> bool {
+    let flag = file(root, "proc/cpuinfo").is_some_and(|c| {
+        c.lines()
+            .filter(|l| l.starts_with("flags"))
+            .any(|l| l.split_whitespace().any(|f| f == "hypervisor"))
+    });
+    let named = ["sys_vendor", "product_name"].iter().any(|f| {
+        let name = file(root, &format!("sys/class/dmi/id/{f}")).unwrap_or_default();
+        let name = name.to_ascii_lowercase();
+        [
+            "qemu",
+            "kvm",
+            "vmware",
+            "virtualbox",
+            "virtual machine",
+            "bochs",
+            "xen",
+        ]
+        .iter()
+        .any(|v| name.contains(v))
+    });
+    flag || named || file(root, "sys/hypervisor/type").is_some()
 }
 
 /// `6.17.0` of `6.17.0-1018-nvidia`: what follows is up to whoever built the kernel, and may be

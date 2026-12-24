@@ -133,7 +133,8 @@ pub struct Machine {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GpuLink {
-    /// `nvlink`, `pcie` or `none`; only with more than one GPU.
+    /// `nvlink`, `pcie`, or `none` where the cards cannot reach each other's memory and everything
+    /// goes through the host's; only with more than one GPU.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_to_gpu: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +240,9 @@ pub struct Software {
     pub kernel: Option<String>,
     pub arch: String,
     pub container: bool,
+    /// Only in the file when it is true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_machine: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
     /// The newest CUDA the driver supports.

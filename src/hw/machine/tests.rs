@@ -262,15 +262,20 @@ fn several_cards_without_nvlink() {
         gen_max: 4,
         lanes_max: 8,
     });
-    let l = link(&cards).unwrap();
+    let l = link(&cards, None).unwrap();
     assert_eq!(l.gpu_to_gpu, some("pcie"));
     assert_eq!((l.gpu_to_gpu_links, l.gpu_pairs.len()), (None, 0));
     assert_eq!((l.pcie_gen, l.pcie_lanes), (Some(1), Some(16)));
+    let how = |access| link(&cards, access).unwrap().gpu_to_gpu;
+    assert_eq!(
+        (how(Some(true)), how(Some(false))),
+        (some("pcie"), some("none"))
+    );
     // A card the server does not use does not count.
     cards[0].used = false;
-    let l = link(&cards).unwrap();
+    let l = link(&cards, None).unwrap();
     assert_eq!((l.pcie_gen, l.pcie_lanes), (Some(3), Some(8)));
-    assert_eq!(link(&[]), None);
+    assert_eq!(link(&[], None), None);
 }
 
 #[test]
@@ -296,6 +301,39 @@ fn disks_from_sysfs() {
     let used = [("chats", PathBuf::from("/nowhere/at/all"))];
     let d = disk::read(pc.root(), &used);
     assert_eq!((d.len(), d[0].used_for.as_str()), (1, "chats"));
+}
+
+/// Two cards in one machine under tensor parallelism: one machine, no network, no other machines.
+#[test]
+fn two_l40s_in_a_virtual_machine() {
+    let r = recorded("rtx4090-pc");
+    let mut card = r.gpus[0].clone();
+    card.name = "NVIDIA L40S".into();
+    let used = InUse {
+        peer_access: Some(false),
+        network: None,
+        ..alone(2)
+    };
+    let m = collect(r.root(), &[card.clone(), card], &used);
+    assert_eq!((m.name.as_str(), m.machines), ("2x L40S", 1));
+    assert_eq!((m.gpus, m.gpus_used), (2, 2));
+    assert_eq!(m.gpu_link.unwrap().gpu_to_gpu, some("none"));
+    assert_eq!((m.network, m.other.len()), (None, 0));
+
+    let vm = || software(r.root(), "x", &Driver::default()).virtual_machine;
+    assert!(!vm());
+    r.write(
+        "proc/cpuinfo",
+        "model name\t: AMD EPYC\nflags\t\t: fpu hypervisor sse\n",
+    );
+    assert!(vm());
+    r.write(
+        "proc/cpuinfo",
+        "model name\t: AMD EPYC\nflags\t\t: fpu sse\n",
+    );
+    assert!(!vm());
+    r.write("sys/class/dmi/id/sys_vendor", "QEMU");
+    assert!(vm());
 }
 
 #[test]
