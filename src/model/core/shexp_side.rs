@@ -35,8 +35,11 @@ pub(crate) fn on() -> bool {
 /// Most tokens of a step the op takes (`MAX_TOK` in `src/cuda/shexp.cu`).
 pub(crate) const MAX_TOKENS: i64 = 9;
 
+/// The op's name.
+pub(crate) const NAME: &str = "shexp_side";
+
 static SHEXP_SIDE: ExternalOp = ExternalOp {
-    name: "shexp_side",
+    name: NAME,
     cpu: cpu_shexp,
     #[cfg(feature = "cuda")]
     cuda: Some(cuda::launch),

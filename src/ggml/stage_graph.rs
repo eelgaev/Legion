@@ -157,6 +157,19 @@ fn safe_op(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
     SAFE.get().is_some_and(|f| f(op, node))
 }
 
+/// For a node that waits for work an earlier node put on a side stream: that earlier node
+/// ([`set_fork_of`]).
+pub type ForkOf = fn(op: &ExternalOp, node: &ffi::ggml_tensor) -> Option<*const ffi::ggml_tensor>;
+
+static FORK_OF: OnceLock<ForkOf> = OnceLock::new();
+
+/// Sets which nodes wait for which node's side stream (the first call wins). A capture holds
+/// such a pair only whole ([`bonded`]): CUDA refuses a capture that ends with a forked stream
+/// unjoined, and a graph with one refused capture runs without any from then on (#1456).
+pub fn set_fork_of(f: ForkOf) {
+    let _ = FORK_OF.set(f);
+}
+
 /// Called with the stream as each capture begins and before it ends ([`set_capture_edge`]).
 pub type CaptureEdge = fn(stream: *mut std::os::raw::c_void);
 
@@ -238,17 +251,23 @@ pub(crate) enum Piece {
 
 /// Groups `units` into pieces: each run of consecutive units that `capturable` allows becomes
 /// one capture, unless it is a single external op (a capture of one kernel saves nothing).
+#[cfg(test)]
 pub(crate) fn pieces(units: &[Unit], capturable: impl Fn(&Unit) -> bool) -> Vec<Piece> {
+    pieces_at(units, |i| capturable(&units[i]))
+}
+
+/// [`pieces`] with `capturable` by a unit's index.
+fn pieces_at(units: &[Unit], capturable: impl Fn(usize) -> bool) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < units.len() {
-        if !capturable(&units[i]) {
+        if !capturable(i) {
             out.push(Piece::Direct(i));
             i += 1;
             continue;
         }
         let start = i;
-        while i < units.len() && capturable(&units[i]) {
+        while i < units.len() && capturable(i) {
             i += 1;
         }
         if i - start == 1 && matches!(units[start], Unit::External(_)) {
@@ -613,12 +632,60 @@ unsafe fn unit_capturable(g: *mut ffi::ggml_cgraph, u: &Unit, mmq_ids: bool) -> 
 /// As for [`props`].
 pub(crate) unsafe fn plan(g: *mut ffi::ggml_cgraph, units: &[Unit], mmq_ids: bool) -> Vec<Piece> {
     // SAFETY: the caller's.
-    let p = pieces(units, |u| unsafe { unit_capturable(g, u, mmq_ids) });
+    let bonds = unsafe { bonds(g, units) };
+    // SAFETY: the caller's.
+    let ok = (units.iter())
+        .map(|u| unsafe { unit_capturable(g, u, mmq_ids) })
+        .collect();
+    let p = bonded_pieces(units, ok, &bonds);
     if split_enabled() {
-        split_heads(p, units)
+        split_heads(p, units, &bonds)
     } else {
         p
     }
+}
+
+/// The pairs of `units` of `g`, by index, whose second waits for the first's side stream
+/// ([`set_fork_of`]).
+///
+/// # Safety
+/// As for [`props`].
+unsafe fn bonds(g: *mut ffi::ggml_cgraph, units: &[Unit]) -> Vec<(usize, usize)> {
+    let Some(fork_of) = FORK_OF.get() else {
+        return Vec::new();
+    };
+    // SAFETY: the caller's; node indices in range.
+    let node = |u: &Unit| match *u {
+        Unit::External(i) => Some(unsafe { ffi::ggml_graph_node(g, i) }),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for (j, u) in units.iter().enumerate() {
+        let Some(n) = node(u) else { continue };
+        // SAFETY: a node of the caller's graph.
+        let fork = unsafe { op_of(n).and_then(|op| fork_of(op, &*n)) };
+        if let Some(f) = fork
+            && let Some(i) = (0..j).rfind(|&i| node(&units[i]).is_some_and(|m| m as *const _ == f))
+        {
+            out.push((i, j));
+        }
+    }
+    out
+}
+
+/// The pieces ([`pieces_at`]) of `units` with `ok` saying which may be captured, less both units of every pair
+/// of `bonds` that a unit in between keeps apart: these run directly, in every run.
+pub(crate) fn bonded_pieces(
+    units: &[Unit],
+    mut ok: Vec<bool>,
+    bonds: &[(usize, usize)],
+) -> Vec<Piece> {
+    while let Some(&(i, j)) =
+        (bonds.iter()).find(|&&(i, j)| (ok[i] || ok[j]) && !ok[i..=j].iter().all(|&c| c))
+    {
+        (ok[i], ok[j]) = (false, false);
+    }
+    pieces_at(units, |k| ok[k])
 }
 
 /// Whether big captures are launched as a short head and the rest ([`split_heads`]; on by
@@ -833,8 +900,13 @@ fn unit_nodes(u: &Unit) -> i32 {
 /// a Qwen3.8-Flash-Next decode step's capture after the late n-gram fill (~3,400 kernels) began
 /// 1.1-1.9 ms into its `cudaGraphLaunch` (#836), with the GPU idle. A short head starts at
 /// once, and the rest is launched while it runs. The same units in the same order on the same
-/// stream, so the same kernels with the same arguments: the same bits.
-pub(crate) fn split_heads(pieces: Vec<Piece>, units: &[Unit]) -> Vec<Piece> {
+/// stream, so the same kernels with the same arguments: the same bits. A head that would end
+/// between the two units of a pair of `bonds` ([`bonds`]) goes on to its end.
+pub(crate) fn split_heads(
+    pieces: Vec<Piece>,
+    units: &[Unit],
+    bonds: &[(usize, usize)],
+) -> Vec<Piece> {
     let mut out = Vec::with_capacity(pieces.len() + 2);
     for p in pieces {
         let Piece::Captured(r) = &p else {
@@ -852,6 +924,9 @@ pub(crate) fn split_heads(pieces: Vec<Piece>, units: &[Unit]) -> Vec<Piece> {
         while end < r.end && acc < want {
             acc += unit_nodes(&units[end]);
             end += 1;
+        }
+        while let Some(&(_, j)) = bonds.iter().find(|&&(i, j)| i < end && end <= j) {
+            end = j + 1;
         }
         if end < r.end {
             out.push(Piece::Captured(r.start..end));
