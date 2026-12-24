@@ -70,6 +70,7 @@ fn requests_round_trip() {
             },
             micro: 512,
             taper: 3,
+            riders: false,
             gather_budget: u64::MAX - 1,
             head: 2,
             rows_dev: 4_536,

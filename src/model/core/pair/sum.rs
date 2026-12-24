@@ -46,6 +46,11 @@
 //! message then holds what the other GPU needs, and one share may be longer than the other: both
 //! GPUs send as many messages as the longer one takes, the last ones possibly empty.
 //!
+//! **Two pairs.** With `--tp 2 --gpus 4` each rank has two GPUs, half of the layers on each, and every
+//! NVLink pair sums its own layers: one [`PairSum`] per pair, with counts of its own, since the
+//! pairs may be at different pieces of a prompt. The first pair's holds the other's
+//! ([`PairSum::with_later`]) and stops both when one stops.
+//!
 //! A wait that times out (a GPU that never sent) sets the error word: the step fails, and every
 //! later sum fails at once (the counts no longer pair up).
 
@@ -84,7 +89,8 @@ const DONE_AT: usize = 320;
 const COUNT_AT: usize = 384;
 /// How long a GPU waits for the other's part: the other has queued it, so it only runs what
 /// it queued before (a sublayer at most).
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// (Tests: past the limit at which [`watch`] says where the ranks wait.)
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 90 } else { 10 });
 /// How long a thread waits for the other GPU's thread to reach the same sum: it may be building
 /// a graph or allocating its compute buffer first.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -138,6 +144,11 @@ pub struct PairSum {
     queued: [AtomicU64; 2],
     /// Why the pair stopped, where a rank said so ([`Self::abort`]).
     why: OnceLock<String>,
+    /// The sums of the GPU pairs with the later layers ([`Self::with_later`]).
+    later: Vec<PairSum>,
+    /// Where the ranks are (tests).
+    #[cfg(test)]
+    pub(crate) trace: watch::Trace,
     /// Rank 0's next step fails (tests).
     #[cfg(test)]
     pub(crate) fail_step: std::sync::atomic::AtomicBool,
@@ -258,11 +269,31 @@ impl PairSum {
             arrived: Default::default(),
             queued: Default::default(),
             why: OnceLock::new(),
+            later: Vec::new(),
+            #[cfg(test)]
+            trace: Default::default(),
             #[cfg(test)]
             fail_step: Default::default(),
             #[cfg(test)]
             fail_copy: Default::default(),
         })
+    }
+
+    /// This sum for the first layers, `later` for the GPU pairs with the ones after them, in the
+    /// order of the layers.
+    pub fn with_later(mut self, later: Vec<PairSum>) -> Self {
+        self.later = later;
+        self
+    }
+
+    /// The GPU pairs the layers are split over.
+    pub fn pairs(&self) -> usize {
+        1 + self.later.len()
+    }
+
+    /// The sum of the `i`-th GPU pair.
+    pub fn pair(&self, i: usize) -> &PairSum {
+        if i == 0 { self } else { &self.later[i - 1] }
     }
 
     /// Whether the parts meet in pinned host memory instead of the GPUs' own.
@@ -281,33 +312,37 @@ impl PairSum {
         self.slot
     }
 
-    /// Whether a wait timed out or a rank gave up ([`Self::abort`]): every sum since has failed.
+    /// Whether a wait timed out or a rank gave up ([`Self::abort`]), here or on a later pair: every
+    /// sum since has failed.
     pub fn failed(&self) -> bool {
-        self.err_word().load(Ordering::Acquire) != 0
+        self.err_word().load(Ordering::Acquire) != 0 || self.later.iter().any(Self::failed)
     }
 
     /// A rank's step failed: the ranks' counts may no longer pair up, so every sum fails from
     /// here on, and whoever waits for that rank (thread or kernel) stops waiting. Without this
     /// the failed rank's next step could meet the other's old one, each adding the other's wrong
     /// sum with no error. The server then ends ([`crate::engine::Engine::stopped`]) with the
-    /// first `why`.
+    /// first `why`. The later pairs stop too.
     pub fn abort(&self, why: impl Into<String>) {
-        let _ = self.why.set(why.into());
+        let why = why.into();
+        for s in &self.later {
+            s.abort(&why[..]);
+        }
+        let _ = self.why.set(why);
         self.err_word().store(1, Ordering::Release);
     }
 
     /// The failure, if any, as an error message.
     pub fn error(&self) -> Option<String> {
         self.failed().then(|| {
-            let why = self
-                .why
-                .get()
+            let why = (std::iter::once(self).chain(&self.later))
+                .find_map(|s| s.why.get())
                 .map_or("a GPU stopped sending its partial sums", |w| w);
             format!("the GPUs' all-reduce stopped, the server has to restart: {why}")
         })
     }
 
-    /// The sums rank `rank` has queued (on the CPU: run) so far.
+    /// The sums rank `rank` has queued (on the CPU: run) so far on this pair.
     pub fn all_reduces(&self, rank: usize) -> u64 {
         self.queued[rank].load(Ordering::Acquire)
     }
@@ -594,14 +629,29 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
             s.flag(other, v).store(v, Ordering::Release);
             let t0 = Instant::now();
             let mut ready = true;
+            let mut spins = 0u32;
+            #[cfg(test)]
+            s.trace.waits[me].store(v, Ordering::Release);
             while s.flag(me, v).load(Ordering::Acquire) != v {
                 if s.failed() || t0.elapsed() > TIMEOUT {
-                    s.abort("a rank stopped sending its partial sums");
+                    s.abort(format!(
+                        "rank {me} waited {:?} for message {v}, in its sum {}",
+                        t0.elapsed(),
+                        s.queued[me].load(Ordering::Relaxed)
+                    ));
                     ready = false;
                     break;
                 }
-                std::hint::spin_loop();
+                // More ranks and stages than CPUs (tests): let the one waited for run.
+                spins += 1;
+                if spins < 4096 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
             }
+            #[cfg(test)]
+            s.trace.waits[me].store(0, Ordering::Release);
             let part = s.slot_of(me, v) as *const u8;
             let o = out.add(p.recv.start + to);
             if !ready {
@@ -828,3 +878,5 @@ pub mod ahead;
 pub mod bench;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod watch;

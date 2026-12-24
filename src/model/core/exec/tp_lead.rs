@@ -478,11 +478,11 @@ impl TpLead {
 
 impl Executor {
     /// Makes this executor rank 0 of tensor parallelism over machines: the other ranks run its
-    /// steps from now on.
+    /// steps from now on. Each rank has one stage, or over two GPU pairs (`--tp 2 --gpus 4`) the same
+    /// stages as this one.
     pub fn set_tp_lead(&mut self, lead: TpLead) {
-        assert_eq!(
-            self.stages.len(),
-            1,
+        assert!(
+            self.stages.len() == 1 || lead.comm.is_pair(),
             "tensor parallelism over machines: one stage per rank"
         );
         self.tp = Some(lead);
@@ -548,6 +548,7 @@ impl Executor {
             groups: wire,
             micro: self.pipeline_micro as u32,
             taper: self.micro_taper as u32,
+            riders: self.pipeline_riders,
             gather_budget: self.gather_budget as u64,
             head: if split { 2 } else { 0 },
             rows_dev,

@@ -134,7 +134,9 @@ impl Executor {
             self.commit_beside_draft,
             self.mtp_enabled,
             self.stages.len(),
-            self.tp.is_some()
+            // Rank 1 of a GPU pair has no lead of its own: both ranks commit alike.
+            self.model.tp_active()
+                || self.tp.is_some()
                 || self.remote.is_some()
                 || self.par.pool.is_some()
                 || self.par.every_step

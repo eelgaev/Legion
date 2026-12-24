@@ -598,13 +598,18 @@ pub(super) struct ModelArgs {
     #[arg(long)]
     pub no_prefill_learn: bool,
     /// With --device cuda: split the layers over this many GPUs (CUDA0, CUDA1, ...), one
-    /// pipeline stage each.
+    /// pipeline stage each. With --tp 2, --gpus 4 is two pairs of GPUs (Qwen3.8-Flash-Next): see --tp.
     #[arg(long, env = "LEGION_GPUS", default_value_t = 1)]
     pub gpus: usize,
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
     /// after the FFN (dense models; not with --gpus or --layer-split). A dense Qwen3.5+ model
     /// (Qwen3.8-27B), NemoChonk, Qwen4-35B-A3B and Muse Glimmer run --tp 2 as --tp-per-gpu does.
+    ///
+    /// --tp 2 --gpus 4 (a Qwen3.8-Flash-Next GGUF): GPUs 0,1 and 2,3 are two pairs with half of the
+    /// layers each, and the two GPUs of a pair share every layer of it. For machines whose GPUs are
+    /// linked in pairs. --layer-split N picks the first layer of the second pair. With --spec mtp,
+    /// prefix caching and --control-vector; not with --pipeline-groups.
     #[arg(long, env = "LEGION_TP", default_value_t = 1)]
     pub tp: usize,
     /// With --tp 2 (dense Gemma 4; always on for the other models --tp 2 runs): run CUDA0 and
