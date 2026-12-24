@@ -2067,13 +2067,15 @@ impl Executor {
     /// Allocates now, on each stage that keeps its prompt graphs' buffers with headroom (an
     /// integrated GPU's), one compute buffer per kept mixed graph (with fresh plans on one
     /// stage at most two, which the kept prompt graphs then share, #836), as big as a prompt step of
-    /// `tokens` tokens after `n_past` needs ([`Self::measure_prompt_step`]), and writes each
-    /// once ([`ready_buffers`]). Per stage: the buffers reserved and the bytes measured
-    /// (`(0, 0)` where none is wanted). A buffer that does not fit is skipped with a warning.
+    /// `tokens` tokens after `n_past` needs ([`Self::measure_prompt_step`]), or `room` bytes if
+    /// that is more and fits ([`ready_buffers::size`]), and writes each once
+    /// ([`ready_buffers`]). Per stage: the buffers reserved and their bytes (`(0, 0)` where none
+    /// is wanted). A buffer that does not fit is skipped with a warning.
     pub fn reserve_prompt_buffers(
         &mut self,
         tokens: usize,
         n_past: usize,
+        room: usize,
     ) -> Result<Vec<(usize, usize)>, ModelError> {
         let lent = self.cache_lent;
         let on = ready_buffers::enabled();
@@ -2101,7 +2103,9 @@ impl Executor {
         let sizes = sizes?;
         let mut out = Vec::with_capacity(self.stages.len());
         for (s, st) in self.stages.iter_mut().enumerate() {
-            let bytes = sizes.get(s).copied().unwrap_or(0);
+            let free = st.backend.device().memory().0;
+            let measured = sizes.get(s).copied().unwrap_or(0);
+            let bytes = ready_buffers::size(measured, room, wanted[s], free);
             let buft = st.backend.buffer_type();
             while st.ready.len() < wanted[s] && bytes > 0 {
                 let free = st.backend.device().memory().0;

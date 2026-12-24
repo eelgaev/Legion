@@ -17,7 +17,7 @@
 //!   rows hit most so far (the hot set, counted per row as the cache serves, whatever a row
 //!   index means: token n-grams or Engram hashes), and the rest replaces by CLOCK with a small
 //!   use counter, so rows read once cannot push out rows read again. A pool of I/O threads keeps up to
-//!   `--ngram-inflight` reads in flight, with each batch's pages deduplicated and sorted. Small
+//!   `--ngram-inflight` reads in flight, with each batch's pages deduplicated and sorted (a big one's: [`spread`]). Small
 //!   batches (a decode step's or a draft's rows, up to `--ngram-aio-max` pages) go out as Linux
 //!   AIO from the asking thread instead ([`aio`]): no thread to wake per read. With
 //!   `--ngram-keep-awake-ms`, a helper thread keeps the SSD out of its power-saving states while
@@ -420,9 +420,55 @@ pub struct LookupTable {
     /// table's are, on the calling thread, not on threads started to wait for page faults.
     resident: std::sync::atomic::AtomicBool,
     /// [`Self::prefetch`]es not yet taken into the direct tier's cache.
-    prefetched: Mutex<Vec<Ticket>>,
+    prefetched: Mutex<Vec<Arc<Ahead>>>,
     /// [`Self::prefetch_next`]es that the next [`Self::issue`] leaves for the one after.
-    next: Mutex<Vec<Ticket>>,
+    next: Mutex<Vec<Arc<Ahead>>>,
+    /// Every read-ahead and peer's read not in the direct tier's cache yet, whoever waits for it
+    /// now: another ask for its rows waits for it too instead of reading them again (#1456).
+    /// Taken before `prefetched` and `next`, never while waiting for reads.
+    flying: Mutex<Vec<Arc<Ahead>>>,
+}
+
+/// Rows being read into the direct tier's cache: a read-ahead, or a read for a peer.
+struct Ahead {
+    /// All rows asked for, also those cached or on their way already: ascending, each once.
+    rows: Vec<u32>,
+    state: Mutex<AheadState>,
+    done: Condvar,
+}
+
+enum AheadState {
+    /// Nobody waits for it yet: the first who needs its rows collects the ticket.
+    Out(Ticket),
+    /// Somebody collects it.
+    Taken,
+    /// Its rows are in the cache (or their read failed: whoever needs them reads them).
+    Done,
+}
+
+impl Ahead {
+    fn new(rows: Vec<u32>, state: AheadState) -> Arc<Self> {
+        Arc::new(Self {
+            rows,
+            state: Mutex::new(state),
+            done: Condvar::new(),
+        })
+    }
+
+    /// Whether it holds at least half of `rows`, by a sample of every 8th: an ask for the same
+    /// chunk's rows does, one of other text that shares a few common n-grams does not, and
+    /// must not wait for it.
+    fn holds_most(&self, rows: &[u32]) -> bool {
+        let (asked, held) = rows.iter().step_by(8).fold((0, 0), |(a, h), r| {
+            (a + 1, h + usize::from(self.rows.binary_search(r).is_ok()))
+        });
+        asked > 0 && 2 * held >= asked
+    }
+
+    fn set_done(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = AheadState::Done;
+        self.done.notify_all();
+    }
 }
 
 enum Tier {
@@ -675,6 +721,7 @@ impl LookupTable {
             resident: std::sync::atomic::AtomicBool::new(false),
             prefetched: Mutex::new(Vec::new()),
             next: Mutex::new(Vec::new()),
+            flying: Mutex::new(Vec::new()),
         })
     }
 
@@ -834,9 +881,9 @@ impl LookupTable {
     /// `rows`' bytes for another rank ([`PeerRows`]), row after row: the cached ones and reads
     /// of the others, which the cache keeps as read ahead of this rank's own ask (that ask, not
     /// this one, counts for the hot set). `urgent`: its step waits for them, so its reads go
-    /// before this rank's read-ahead; the read-ahead of this rank's that holds most of them
-    /// (the prompt's chunk it read ahead, the same chunk the other rank is at) is waited for
-    /// first, so its rows are not read twice.
+    /// before this rank's read-ahead. A read already out that holds most of them (the prompt's
+    /// chunk this rank read ahead, the same chunk the other rank is at) is waited for first,
+    /// also when this rank's step waits for it already, so its rows are not read twice.
     pub fn read_for_peer(&self, rows: &[u32], urgent: bool) -> io::Result<Vec<u8>> {
         if let Some(r) = rows.iter().find(|&&r| r as u64 >= self.n_rows) {
             return Err(io::Error::new(
@@ -852,36 +899,78 @@ impl LookupTable {
                 prefetch: false,
             }),
             Tier::Direct(d) => {
-                if urgent {
-                    self.take_prefetched_of(d, rows);
-                }
-                d.collect(
-                    d.issue(&self.parts, rows, Ask::Peer { urgent }),
-                    self.row_bytes,
-                )
+                let mut flying = self.flying_without(d, rows, urgent);
+                let t = d.issue(&self.parts, rows, Ask::Peer { urgent });
+                // The whole ask, its cached rows too, so that the same chunk's read-ahead knows it.
+                let mut all = rows.to_vec();
+                all.sort_unstable();
+                all.dedup();
+                let ahead = Ahead::new(all, AheadState::Taken);
+                flying.push(ahead.clone());
+                drop(flying);
+                let got = d.collect(t, self.row_bytes);
+                self.landed(&ahead);
+                got
             }
         }
     }
 
-    /// Waits for the [`Self::prefetch`]es still out that hold at least half of `rows` (by a
-    /// sample of every 8th) and puts their rows in the cache; the others stay for the next
-    /// issue, which waits for them as before.
-    fn take_prefetched_of(&self, d: &Direct, rows: &[u32]) {
-        let taken: Vec<Ticket> = {
-            let mut p = self.prefetched.lock().unwrap_or_else(|e| e.into_inner());
-            let (take, keep) = std::mem::take(&mut *p).into_iter().partition(|t: &Ticket| {
-                // A prefetch's rows are ascending and each once (`prefetch_into`).
-                let (asked, held) = rows.iter().step_by(8).fold((0, 0), |(a, h), r| {
-                    (a + 1, h + usize::from(t.rows.binary_search(r).is_ok()))
-                });
-                asked > 0 && 2 * held >= asked
-            });
-            *p = keep;
-            take
-        };
-        for t in taken {
-            let _ = d.collect(t, self.row_bytes);
+    /// Waits until no read out holds most of `rows` ([`Ahead::holds_most`]); the list of the
+    /// reads out, locked, so that what the caller reads now can be put on it before another ask
+    /// looks.
+    fn flying_without(
+        &self,
+        d: &Direct,
+        rows: &[u32],
+        urgent: bool,
+    ) -> std::sync::MutexGuard<'_, Vec<Arc<Ahead>>> {
+        loop {
+            let flying = self.flying.lock().unwrap_or_else(|e| e.into_inner());
+            let waits =
+                |a: &&Arc<Ahead>| (d.once || urgent && self.untaken(a)) && a.holds_most(rows);
+            let Some(a) = flying.iter().find(waits).cloned() else {
+                return flying;
+            };
+            drop(flying);
+            self.settle(d, &a);
         }
+    }
+
+    /// Whether `a` is a [`Self::prefetch`] nobody waits for yet ([`read_twice`]).
+    fn untaken(&self, a: &Arc<Ahead>) -> bool {
+        let p = self.prefetched.lock().unwrap_or_else(|e| e.into_inner());
+        p.iter().any(|b| Arc::ptr_eq(a, b))
+            && matches!(
+                *a.state.lock().unwrap_or_else(|e| e.into_inner()),
+                AheadState::Out(_)
+            )
+    }
+
+    /// Waits for `a`'s rows to be in the cache: collects its ticket, or waits for whoever does.
+    fn settle(&self, d: &Direct, a: &Arc<Ahead>) {
+        let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, AheadState::Out(_)) {
+            let AheadState::Out(t) = std::mem::replace(&mut *st, AheadState::Taken) else {
+                unreachable!("just matched");
+            };
+            drop(st);
+            // A failed read-ahead only leaves rows uncached: their own read reports the error.
+            let _ = d.collect(t, self.row_bytes);
+            self.landed(a);
+            return;
+        }
+        while !matches!(*st, AheadState::Done) {
+            st = a.done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// `a`'s rows are in the cache: nobody needs to wait for it any more.
+    fn landed(&self, a: &Arc<Ahead>) {
+        self.flying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|f| !Arc::ptr_eq(f, a));
+        a.set_done();
     }
 
     /// Starts reading rows a later [`Self::issue`] will ask for (the next prompt chunk's) into
@@ -901,7 +990,7 @@ impl LookupTable {
         self.prefetch_into(rows, &self.next);
     }
 
-    fn prefetch_into(&self, rows: &[u32], into: &Mutex<Vec<Ticket>>) {
+    fn prefetch_into(&self, rows: &[u32], into: &Mutex<Vec<Arc<Ahead>>>) {
         let Tier::Direct(d) = &self.tier else {
             return;
         };
@@ -915,8 +1004,24 @@ impl LookupTable {
             .collect();
         rows.sort_unstable();
         rows.dedup();
-        let t = d.issue(&self.parts, &rows, Ask::Prefetch);
-        into.lock().unwrap_or_else(|e| e.into_inner()).push(t);
+        let mut flying = self.flying.lock().unwrap_or_else(|e| e.into_inner());
+        // Rows a peer's read brings already: waited for with this read-ahead, not read again.
+        let out: Vec<Arc<Ahead>> = flying
+            .iter()
+            .filter(|a| d.once && a.holds_most(&rows))
+            .cloned()
+            .collect();
+        let left: Vec<u32> = rows
+            .iter()
+            .copied()
+            .filter(|r| out.iter().all(|a| a.rows.binary_search(r).is_err()))
+            .collect();
+        let t = d.issue(&self.parts, &left, Ask::Prefetch);
+        let a = Ahead::new(rows, AheadState::Out(t));
+        flying.push(a.clone());
+        let mut into = into.lock().unwrap_or_else(|e| e.into_inner());
+        into.extend(out);
+        into.push(a);
     }
 
     /// Waits for the [`Self::prefetch`]es still out and puts their rows in the cache, as the
@@ -928,11 +1033,9 @@ impl LookupTable {
         let Tier::Direct(d) = &self.tier else {
             return;
         };
-        let tickets =
-            std::mem::take(&mut *self.prefetched.lock().unwrap_or_else(|e| e.into_inner()));
-        for t in tickets {
-            // A failed prefetch only leaves rows uncached: their own read reports the error.
-            let _ = d.collect(t, self.row_bytes);
+        let out = std::mem::take(&mut *self.prefetched.lock().unwrap_or_else(|e| e.into_inner()));
+        for a in &out {
+            self.settle(d, a);
         }
     }
 
@@ -940,13 +1043,12 @@ impl LookupTable {
     /// [`Self::prefetch_next`]es become prefetches the next call waits for.
     fn take_prefetched(&self, d: &Direct) {
         let next = std::mem::take(&mut *self.next.lock().unwrap_or_else(|e| e.into_inner()));
-        let tickets = std::mem::replace(
+        let out = std::mem::replace(
             &mut *self.prefetched.lock().unwrap_or_else(|e| e.into_inner()),
             next,
         );
-        for t in tickets {
-            // A failed prefetch only leaves rows uncached: their own read reports the error.
-            let _ = d.collect(t, self.row_bytes);
+        for a in &out {
+            self.settle(d, a);
         }
     }
 
@@ -1556,6 +1658,30 @@ impl Jobs {
     }
 }
 
+/// `LEGION_DEBUG_NGRAM_TWICE=1`: another rank's ask waits only for a read-ahead this rank's step
+/// does not wait for yet, and else reads the rows again, the way before #1456 (for A/B runs
+/// only; the same bytes either way).
+fn read_twice() -> bool {
+    std::env::var_os("LEGION_DEBUG_NGRAM_TWICE").is_some_and(|v| v == "1")
+}
+
+/// `sorted` cut into `runs` stretches of one length (the last ones shorter or none), one item of
+/// each in turn. Reads in flight together then lie all over the table instead of side by side:
+/// on a DGX Spark's NVMe disk 97,000 random 4 KiB reads at depth 256 came at 310-540K/s in file
+/// order and at 580-700K/s this way or shuffled (#1456).
+fn spread<T>(sorted: Vec<T>, runs: usize) -> Vec<T> {
+    let len = sorted.len().div_ceil(runs.max(1)).max(1);
+    let mut items: Vec<(usize, T)> = sorted.into_iter().enumerate().collect();
+    items.sort_by_key(|&(i, _)| i % len);
+    items.into_iter().map(|(_, t)| t).collect()
+}
+
+/// `LEGION_DEBUG_NGRAM_FILE_ORDER=1`: big batches' reads go out in file order, the way before
+/// #1456's [`spread`] (for A/B runs only; the same bytes either way).
+fn file_order() -> bool {
+    std::env::var_os("LEGION_DEBUG_NGRAM_FILE_ORDER").is_some_and(|v| v == "1")
+}
+
 /// `LEGION_DEBUG_NGRAM_FIFO=1`: the direct tier's I/O threads take every read in asking order,
 /// prefetches' and fetches' alike (the old queue; for A/B runs only).
 fn fifo_queue() -> bool {
@@ -1574,6 +1700,11 @@ struct Direct {
     keep_awake: Option<keep_awake::KeepAwake>,
     /// [`fifo_queue`], read at open.
     fifo: bool,
+    /// Not [`read_twice`], read at open.
+    once: bool,
+    /// Big batches read all over the table at once ([`spread`]): not on a rotational disk, nor
+    /// with [`file_order`].
+    spread: bool,
     /// Asked for the rows the cache misses instead of reading them ([`LookupTable::set_peer`]).
     peer: std::sync::OnceLock<Arc<dyn PeerRows>>,
 }
@@ -1796,6 +1927,8 @@ impl Direct {
             aio_max: aio_max.min(aio::DEPTH),
             keep_awake,
             fifo: fifo_queue(),
+            once: !read_twice(),
+            spread: !file_order() && !parts.files.iter().any(|p| is_rotational(p) == Some(true)),
             peer: std::sync::OnceLock::new(),
         })
     }
@@ -1831,6 +1964,9 @@ impl Direct {
         }
         let mut pages: Vec<_> = by_page.into_iter().collect();
         pages.sort_unstable_by_key(|(p, _)| *p);
+        if self.spread && pages.len() > self.workers.len() {
+            pages = spread(pages, self.workers.len());
+        }
         // A peer reads the misses (never for another peer: that rank asked this one), a batch
         // AIO takes (a decode step's few pages) too unless `small_to_peer` is off.
         let small = self.aio.is_some() && pages.len() <= self.aio_max && !small_to_peer();
