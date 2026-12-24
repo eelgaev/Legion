@@ -416,8 +416,12 @@ impl Layout {
         }
         // Several GPUs read the embeddings: pinned host memory. So does the host tier's one
         // discrete GPU (#37, [`embd_on_host`]): a step reads only its tokens' rows, and the VRAM
-        // holds expert slots instead. And each rank of `--tp 2` over an expert cache (#1439).
-        let pair_cache = cfg.tp_pair.is_some() && mode == ExpertMode::Cache;
+        // holds expert slots instead. And each rank of `--tp 2` over an expert cache (#1439), or of
+        // qwen4exp on GPUs without peer access (two L40S), where Flash-Next's table is 1.27 GB a GPU
+        // that a drafter needs (#1467).
+        let pair_cache = cfg.tp_pair.as_ref().is_some_and(|p| {
+            mode == ExpertMode::Cache || (p.sum.over_host() && hp.arch.name() == "qwen4exp")
+        });
         let embd_host = embd_on_host(
             n_stages,
             pair_cache

@@ -1304,3 +1304,44 @@ fn locked_tables_gather_decode_rows_on_the_calling_thread() {
     assert_eq!(gather_threads(1 << 20, true), GATHER_THREADS);
     assert_eq!(gather_threads(0, true), 1);
 }
+
+/// What is dropped of a model file never holds a page of the table.
+#[test]
+fn others_leave_the_tables_pages() {
+    let p = PAGE;
+    assert_eq!(others(10 * p, vec![]), [(0, 10 * p)]);
+    assert_eq!(
+        others(10 * p + 7, vec![(2 * p + 5, 4 * p + 1), (6 * p, 7 * p)]),
+        [(0, 2 * p), (5 * p, 6 * p), (7 * p, 10 * p + 7)]
+    );
+    assert_eq!(others(3 * p, vec![(0, 3 * p)]), []);
+    assert_eq!(others(3 * p + 9, vec![(p, 3 * p + 9)]), [(0, p)]);
+}
+
+/// A refilled ram-tier table gives the same rows; a mapped or direct one has nothing to refill.
+#[test]
+fn refill_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, rows) = table(dir.path(), 4_000);
+    let rb = file.row_bytes;
+    for io in [TableIo::Ram, TableIo::Mmap] {
+        let opts = TableOptions {
+            io,
+            ..Default::default()
+        };
+        let t = LookupTable::open(file.clone(), &opts, None).unwrap();
+        t.release_others(&file.path);
+        let r = t.refill(|t| t.release_others(&file.path));
+        assert_eq!(
+            r.is_some(),
+            io == TableIo::Ram && !t.choice().locked,
+            "{io:?}"
+        );
+        let ids = [0u32, 3_999, 17, 2_048];
+        let want: Vec<u8> = ids
+            .iter()
+            .flat_map(|&r| rows[r as usize * rb..][..rb].to_vec())
+            .collect();
+        assert_eq!(t.fetch(&ids).unwrap(), want, "{io:?}");
+    }
+}

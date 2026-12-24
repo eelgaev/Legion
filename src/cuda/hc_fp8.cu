@@ -14,13 +14,27 @@
 //   scale * sum_c xn[t][c * e + i] * sigmoid(g_c).
 //
 // F32 activations and sums: the copies' rounding is the only one added to the BF16 path's.
+//
+// The tensor-core pair (`--hc-fp8-mma`, #1467; steps of up to MMA_MAX_TOK tokens, sm_80+), whose
+// activations are rounded to BF16 (as fp8_mm.cu's GEMMs round theirs) and whose sums round in another
+// order. On an L40S the down kernel above is 80 CTAs for 142 SMs and the up kernel dots every token
+// on its own: 12.6 + 16.6 us a mixer at 7 tokens, for 6.6 MB of weights.
+// - `hc_fp8_down_mma<NT>`: a CTA takes 16 rows x DM_K columns, its weights in registers by one
+//   round of loads, so all CTAs (200 for 320 rows of 10,240) hold the whole matrix in flight at once.
+//   Each warp runs m16n8k16 products over 64 columns; the CTA's sums go to the node's tail, and the
+//   last CTA of a row tile to finish adds the column pieces in order and writes lo.
+// - `hc_fp8_up_mma<NT>`: a CTA takes 16 values i, warp c the up rows c * e + i of stream c over the
+//   whole rank; the gates meet in shared memory and the CTA writes the mix.
+// The MMA fragments' layout is fp8_gemm_sliced's (sm80/fp8_sliced_k.cuh, after NInfer, Apache-2.0).
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
+#include "device_cache.cuh"
 #include "hc_lo_act.cuh"
 #include "launch_pdl.cuh"
 #include "warp_sums.cuh"
@@ -35,16 +49,22 @@ struct legion_hc_fp8 {
     const float *   xn;      // F32 [n][hc][e], the normed streams (k = hc * e values a token)
     float *         lo;      // F32 [n][rank], the activated low-rank gate (the node's tail)
     float *         dst;     // F32 [n][e]
+    float *         part;    // mma: F32 [k / DM_K][8 NT][rank], the down kernel's column pieces
     int32_t         k;       // hc * e, a multiple of 16
     int32_t         rank;    // a multiple of 8, at most UP_IT * 256
     int32_t         e;
-    int32_t         n;       // tokens, 1-8
+    int32_t         n;       // tokens, 1-8 (mma: 1-MMA_MAX_TOK)
+    int32_t         mma;     // nonzero: the tensor-core pair
     float           lo_scale;  // the SiLU's input scale (1 / hc)
     float           scale;     // the mix's scale (1 / hc)
 };
 
 // Launch both kernels on `stream`; return a cudaError_t.
 int legion_hc_fp8_mix_launch(const legion_hc_fp8 * p, void * stream);
+
+// Whether the current device runs the tensor-core pair: compute capability 8.0 or newer and a
+// binary with sm_80+ code.
+int legion_hc_fp8_mma_supported(void);
 
 }  // extern "C"
 
@@ -262,9 +282,283 @@ void launch(const legion_hc_fp8 & p, cudaStream_t st) {
     launch_pdl(hc_fp8_up_mix<N>, dim3((p.e + UP_WARPS - 1) / UP_WARPS), dim3(UP_WARPS * 32), 0, st, p);
 }
 
+// The tensor-core pair's shapes; src/model/qwen4/hc_fp8.rs holds the same.
+constexpr int MMA_MAX_TOK  = 16;
+constexpr int DM_K         = 1024;  // columns a down CTA takes
+constexpr int DM_WARPS     = 16;    // 64 columns each
+constexpr int DM_THREADS   = 32 * DM_WARPS;
+constexpr int UM_IT        = 16;    // 16-byte weight chunks a lane of the up kernel holds at most
+constexpr int UM_MAX_RANK  = UM_IT * 32;
+constexpr int DM_MAX_TILES = UM_MAX_RANK / 16;
+
+constexpr int down_mma_smem(int nt) {
+    return 16 * DM_K + DM_WARPS * 8 * nt * 64 * 2;
+}
+
+constexpr int up_mma_smem(int nt, int rank) {
+    return HC * 16 * rank + 8 * nt * rank * 2;
+}
+
+// Column pieces of a row tile that are done: the last one sums them and sets its counter back to 0
+// for the next mixer, which this device's stream runs after this one.
+__device__ unsigned int down_mma_done[DM_MAX_TILES];
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint32_t bf16x2(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *(const uint32_t *) &v;
+}
+
+// E4M3 pair -> BF16 pair, exact.
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint16_t two) {
+    const float2 f = e4m3x2(two);
+    return bf16x2(f.x, f.y);
+}
+
+// c += a (16 rows x 16 columns) . b (16 columns x 8 tokens), b from shared memory at `src`.
+__device__ __forceinline__ void mma16(float (&c)[4], const uint32_t (&a)[4], const uint16_t * src) {
+    const uint32_t addr = (uint32_t) __cvta_generic_to_shared(src);
+    uint32_t b0, b1;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(addr));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+
+// Grid (rank / 16, k / DM_K): 16 rows x DM_K columns x 8 NT tokens a CTA.
+template <int NT>
+__global__ void __launch_bounds__(DM_THREADS) hc_fp8_down_mma(const legion_hc_fp8 p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int TOK    = 8 * NT;
+    constexpr int CHUNKS = 16 * DM_K / 16 / DM_THREADS;
+    static_assert(CHUNKS * DM_THREADS * 16 == 16 * DM_K, "whole chunks a thread");
+    extern __shared__ __align__(16) unsigned char smem[];
+    // Codes [16][DM_K], 16-byte chunks XOR-swizzled by row; then a warp's activations [TOK][64] BF16,
+    // 16-byte chunks XOR-swizzled by token.
+    unsigned char * codes = smem;
+    uint16_t *      acts  = (uint16_t *) (smem + 16 * DM_K);
+
+    const int     tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int     gid = lane / 4, lid = lane % 4;
+    const int     r0  = blockIdx.x * 16;
+    const int64_t k0  = (int64_t) blockIdx.y * DM_K;
+
+    // The CTA's weights before anything else: no kernel writes them.
+    uint4 w[CHUNKS];
+#pragma unroll
+    for (int i = 0; i < CHUNKS; ++i) {
+        const int c = tid + i * DM_THREADS;
+        w[i] = __ldg((const uint4 *) (p.down + (int64_t) (r0 + c / (DM_K / 16)) * p.k + k0) + c % (DM_K / 16));
+    }
+    pdl_enter();
+    float4 x[TOK * DM_K / 4 / DM_THREADS];
+#pragma unroll
+    for (int i = 0; i < TOK * DM_K / 4 / DM_THREADS; ++i) {
+        const int c = tid + i * DM_THREADS, t = c / (DM_K / 4);
+        x[i] = t < p.n ? __ldg((const float4 *) (p.xn + (int64_t) t * p.k + k0) + c % (DM_K / 4)) :
+                         make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+#pragma unroll
+    for (int i = 0; i < CHUNKS; ++i) {
+        const int c = tid + i * DM_THREADS, r = c / (DM_K / 16), ch = c % (DM_K / 16);
+        *(uint4 *) (codes + r * DM_K + (ch ^ (r & 7)) * 16) = w[i];
+    }
+#pragma unroll
+    for (int i = 0; i < TOK * DM_K / 4 / DM_THREADS; ++i) {
+        const int c = tid + i * DM_THREADS, t = c / (DM_K / 4), kc = c % (DM_K / 4) * 4;
+        const int col = kc % 64;
+        uint32_t * d = (uint32_t *) (acts + ((kc / 64) * TOK + t) * 64 + ((col / 8) ^ (t & 7)) * 8 + col % 8);
+        d[0] = bf16x2(x[i].x, x[i].y);
+        d[1] = bf16x2(x[i].z, x[i].w);
+    }
+    __syncthreads();
+
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    }
+    const uint16_t * xs = acts + warp * TOK * 64;
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const auto pair = [&](int r, int col) {
+            const int kc = warp * 64 + col;
+            return e4m3x2_to_bf16x2(*(const uint16_t *) (codes + r * DM_K + ((kc / 16) ^ (r & 7)) * 16 + kc % 16));
+        };
+        const int      col  = ks * 16 + lid * 2;
+        const uint32_t a[4] = { pair(gid, col), pair(gid + 8, col), pair(gid, col + 8), pair(gid + 8, col + 8) };
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int t = j * 8 + lane % 8, c8 = ks * 2 + lane / 8 % 2;
+            mma16(acc[j], a, xs + t * 64 + (c8 ^ (t & 7)) * 8);
+        }
+    }
+    __syncthreads();
+    // Warp w's fragment j at [w][j][lane][4]. An m16 tile's: e 0, 1 at (row gid, tokens 2 lid + 0, 1),
+    // e 2, 3 at row gid + 8.
+    float * frag = (float *) smem;
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        *(float4 *) (frag + ((warp * NT + j) * 32 + lane) * 4) = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+    const int r = tid % 16, t = tid / 16;
+    if (t < TOK && t < p.n) {
+        const int ln = (r % 8) * 4 + (t % 8) / 2, e = (r / 8) * 2 + t % 2;
+        float     s  = 0.0f;
+#pragma unroll
+        for (int v = 0; v < DM_WARPS; ++v) {
+            s += frag[((v * NT + t / 8) * 32 + ln) * 4 + e];
+        }
+        p.part[((int64_t) blockIdx.y * TOK + t) * p.rank + r0 + r] = s;
+    }
+
+    // The last column piece of the row tile to get here sees all pieces' sums.
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        last = atomicAdd(&down_mma_done[blockIdx.x], 1u) == gridDim.y - 1;
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    if (tid == 0) {
+        down_mma_done[blockIdx.x] = 0;
+    }
+    __threadfence();
+    if (t < TOK && t < p.n) {
+        float s = 0.0f;
+        // Past this SM's L1: other blocks wrote the pieces, and a block here may have read their cache
+        // lines (a neighbouring row tile shares one) before they did.
+        for (unsigned y = 0; y < gridDim.y; ++y) {
+            s += __ldcg(p.part + ((int64_t) y * TOK + t) * p.rank + r0 + r);
+        }
+        p.lo[(int64_t) t * p.rank + r0 + r] = legion_hc_lo_act(s * p.down_s[r0 + r], p.lo_scale, 0.0f);
+    }
+#else
+    __trap();
+#endif
+}
+
+// Grid e / 16: the values i of 16, HC warps (one a stream) x 8 NT tokens a CTA.
+template <int NT>
+__global__ void __launch_bounds__(HC * 32) hc_fp8_up_mma(const legion_hc_fp8 p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int TOK = 8 * NT;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int gid = lane / 4, lid = lane % 4;
+    const int i0 = blockIdx.x * 16, rank = p.rank;
+    // Codes [HC][16][rank], 16-byte chunks XOR-swizzled by row within groups of 4 (a rank of 320 has 20
+    // chunks); then lo [TOK][rank] BF16, 16-byte chunks XOR-swizzled by token.
+    unsigned char * codes = smem + warp * 16 * rank;
+    uint16_t *      acts  = (uint16_t *) (smem + HC * 16 * rank);
+    const int       per   = rank / 16;  // chunks a row, and lanes' chunks 16 * per / 32
+
+    uint4 w[UM_IT];
+#pragma unroll
+    for (int i = 0; i < UM_IT; ++i) {
+        const int c = lane + i * 32;
+        w[i] = c < 16 * per ?
+                   __ldg((const uint4 *) (p.up + (int64_t) (warp * p.e + i0 + c / per) * rank) + c % per) :
+                   make_uint4(0, 0, 0, 0);
+    }
+    // The down kernel's lo only after it.
+    pdl_enter();
+#pragma unroll
+    for (int i = 0; i < UM_IT; ++i) {
+        const int c = lane + i * 32;
+        if (c < 16 * per) {
+            const int r = c / per, ch = c % per;
+            *(uint4 *) (codes + r * rank + (ch ^ (r & 3)) * 16) = w[i];
+        }
+    }
+    for (int c = tid; c < TOK * rank / 4; c += HC * 32) {
+        const int    t = c / (rank / 4), col = c % (rank / 4) * 4;
+        const float4 l = t < p.n ? __ldg((const float4 *) (p.lo + (int64_t) t * rank + col)) :
+                                   make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint32_t *   d = (uint32_t *) (acts + t * rank + ((col / 8) ^ (t & 7)) * 8 + col % 8);
+        d[0] = bf16x2(l.x, l.y);
+        d[1] = bf16x2(l.z, l.w);
+    }
+    __syncthreads();
+
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    }
+    for (int ks = 0; ks < per; ++ks) {
+        const auto pair = [&](int r, int col) {
+            return e4m3x2_to_bf16x2(*(const uint16_t *) (codes + r * rank + ((col / 16) ^ (r & 3)) * 16 + col % 16));
+        };
+        const int      col  = ks * 16 + lid * 2;
+        const uint32_t a[4] = { pair(gid, col), pair(gid + 8, col), pair(gid, col + 8), pair(gid + 8, col + 8) };
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int t = j * 8 + lane % 8, c8 = ks * 2 + lane / 8 % 2;
+            mma16(acc[j], a, acts + t * rank + (c8 ^ (t & 7)) * 8);
+        }
+    }
+    __syncthreads();
+    // Stream c's fragment j at [c][j][lane][4], laid out as the down kernel's.
+    float * frag = (float *) smem;
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        *(float4 *) (frag + ((warp * NT + j) * 32 + lane) * 4) = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+    for (int o = tid; o < 16 * TOK; o += HC * 32) {
+        const int r = o % 16, t = o / 16;
+        if (t >= p.n) {
+            continue;
+        }
+        const int     ln = (r % 8) * 4 + (t % 8) / 2, el = (r / 8) * 2 + t % 2, i = i0 + r;
+        const float * xn  = p.xn + (int64_t) t * p.k + i;
+        float         sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float gate = frag[((c * NT + t / 8) * 32 + ln) * 4 + el] * p.up_s[c * p.e + i];
+            sum += xn[c * p.e] * (1.0f / (1.0f + expf(-gate)));
+        }
+        p.dst[(int64_t) t * p.e + i] = p.scale * sum;
+    }
+#else
+    __trap();
+#endif
+}
+
+template <int NT>
+int launch_mma(const legion_hc_fp8 & p, cudaStream_t st) {
+    static std::atomic<int8_t> down_opt[GGML_CUDA_MAX_DEVICES], up_opt[GGML_CUDA_MAX_DEVICES];
+    if (!legion_device::smem_opt_in(down_opt, hc_fp8_down_mma<NT>, down_mma_smem(NT)) ||
+        !legion_device::smem_opt_in(up_opt, hc_fp8_up_mma<NT>, up_mma_smem(NT, UM_MAX_RANK))) {
+        return (int) cudaErrorInvalidValue;
+    }
+    launch_pdl(hc_fp8_down_mma<NT>, dim3(p.rank / 16, p.k / DM_K), dim3(DM_THREADS), down_mma_smem(NT), st, p);
+    launch_pdl(hc_fp8_up_mma<NT>, dim3(p.e / 16), dim3(HC * 32), up_mma_smem(NT, p.rank), st, p);
+    return (int) cudaGetLastError();
+}
+
 }  // namespace
 
+int legion_hc_fp8_mma_supported(void) {
+    return legion_device::compute_capability() >= 80 && legion_device::sm80_code(hc_fp8_down_mma<1>) ? 1 : 0;
+}
+
 extern "C" int legion_hc_fp8_mix_launch(const legion_hc_fp8 * p, void * stream) {
+    if (p->mma != 0) {
+        if (p->k != HC * p->e || p->k <= 0 || p->k % DM_K != 0 || p->e % 16 != 0 || p->rank < 64 ||
+            p->rank % 64 != 0 || p->rank > UM_MAX_RANK || p->n < 1 || p->n > MMA_MAX_TOK) {
+            return (int) cudaErrorInvalidValue;
+        }
+        return p->n <= 8 ? launch_mma<1>(*p, (cudaStream_t) stream) : launch_mma<2>(*p, (cudaStream_t) stream);
+    }
     if (p->k < 16 || p->k % 16 != 0 || p->k != HC * p->e || p->rank < 8 || p->rank % 8 != 0 ||
         p->rank > UP_IT * 256 || p->rank % DOWN_ROWS != 0 || p->n < 1 || p->n > MAX_TOK) {
         return (int) cudaErrorInvalidValue;

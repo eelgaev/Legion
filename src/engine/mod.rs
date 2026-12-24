@@ -415,6 +415,14 @@ impl EngineStats {
     }
 }
 
+/// What [`Engine::verify_warmup`] asks for: a prompt of each of these lengths, one after the other,
+/// each answered with `tokens` greedy tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyWarmup {
+    pub prompts: Vec<usize>,
+    pub tokens: u32,
+}
+
 pub trait Engine: Send + Sync + 'static {
     fn models(&self) -> Vec<ModelInfo>;
 
@@ -485,6 +493,15 @@ pub trait Engine: Send + Sync + 'static {
     fn refits_cache(&self) -> bool {
         false
     }
+
+    /// The requests that build one sequence's verify graphs before the server takes any
+    /// (`--verify-warmup`, #1467); `None`: the engine does not want them.
+    fn verify_warmup(&self) -> Option<VerifyWarmup> {
+        None
+    }
+
+    /// Those requests begin (`true`): the engine drafts at every depth in turn; or are over.
+    fn set_verify_warmup(&self, _on: bool) {}
 
     /// That full warmup ran: the engine builds its expert cache again once the warmup is over
     /// ([`Self::set_warming`] off). Without this call the cache stays as loaded.

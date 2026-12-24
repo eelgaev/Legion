@@ -4361,6 +4361,7 @@ impl Executor {
                         // compute, which reads them while the layers before their first reader
                         // run (see `Model::set_ple_late`).
                         self.model.set_ple_late(active.len() == 1);
+                        front.parts();
                         input_ms.push(self.load_inputs(s, &micros[k], &shapes[k], queued));
                         self.model.set_ple_late(false);
                         front.lap("fill");

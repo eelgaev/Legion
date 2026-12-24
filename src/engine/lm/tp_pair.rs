@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 pub(super) mod pool;
 
 use super::{DeviceChoice, LmConfig, LmEngine, LoadError};
-use crate::ggml::BufferType;
 use crate::model::core::pair::sum::{PairSum, SLOT_BYTES};
 use crate::model::core::{Attention, Executor};
 use crate::node::local::{LocalLink, LocalServe, local_link};
@@ -35,7 +34,15 @@ pub struct TpPairRank {
     /// Where the ranks agree on their KV pools' size.
     pub(super) pool: pool::PoolSize,
     ends: Arc<Mutex<Ends>>,
+    /// The n-gram table both ranks read, once one of them has opened it.
+    pub(super) table: Arc<Mutex<Option<SharedTable>>>,
 }
+
+/// A lookup table in host memory and what the load says of it: one copy serves both ranks.
+pub(super) type SharedTable = (
+    Arc<crate::residency::lookup_table::LookupTable>,
+    super::report::NgramPlacement,
+);
 
 /// Where each rank's halves of the routed experts are, told by each once it has loaded
 /// (`--tp-prefill experts`, [`crate::residency::whole`]). They stay there as long as steps run: the
@@ -102,6 +109,7 @@ impl TpPairRank {
         let halves = Halves::default();
         let pool = pool::PoolSize::default();
         let group = super::host_tier::new_group();
+        let table = Arc::new(Mutex::new(None));
         [0, 1].map(|rank| Self {
             rank,
             cuda: first + rank,
@@ -110,6 +118,7 @@ impl TpPairRank {
             halves: halves.clone(),
             pool: pool.clone(),
             ends: ends.clone(),
+            table: table.clone(),
         })
     }
 
@@ -149,9 +158,9 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
     if cfg.pair_tp || cfg.glm_parallel_decode {
         return Err(err("not with --pair-tp or --glm-parallel-decode"));
     }
-    // Each rank loads with --tp 1, where `--dense-fp8`'s own check would pass. Its shares are
-    // the ones `--tp-rank` copies (#1183), but untried on a GPU pair.
-    if cfg.dense_fp8 {
+    // Its shares are the ones `--tp-rank` copies (#1183), tried on a GPU pair with
+    // Qwen3.8-Flash-Next only (#1467).
+    if cfg.dense_fp8 && !flash_next_checkpoint(&cfg.model_path) {
         return Err(err(
             "not with --dense-fp8 (one GPU per layer, or one machine per rank with --tp-rank)",
         ));
@@ -166,13 +175,22 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
 }
 
 /// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a GGUF of an
-/// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163),
-/// `nemochonk` (#1439) and `qwen4exp` (Qwen4-35B-A3B, #1443).
+/// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163), `nemochonk`
+/// (#1439) and `qwen4exp` (Qwen4-35B-A3B, #1443), or on a Qwen3.8-Flash-Next safetensors checkpoint
+/// (#1467).
 pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
-        && is_arch(cfg, &["qwen35", crate::model::nemochonk::ARCH, "qwen4exp"])
+        && (is_arch(cfg, &["qwen35", crate::model::nemochonk::ARCH, "qwen4exp"])
+            || flash_next_checkpoint(&cfg.model_path))
+}
+
+/// Whether `path` is a safetensors checkpoint of Qwen3.8-Flash-Next (`qwen4exp`).
+pub fn flash_next_checkpoint(path: &std::path::Path) -> bool {
+    path.join("config.json").is_file()
+        && crate::gguf::GgufFile::open(path)
+            .is_ok_and(|g| g.architecture().as_deref() == Some("qwen4exp"))
 }
 
 /// Why `cfg`'s `--tp` cannot run its model: more than two GPUs of an architecture that sums
@@ -247,14 +265,14 @@ fn whole_prompts(mut cfg: LmConfig) -> LmConfig {
     cfg
 }
 
-/// The inboxes' memory on each GPU (host memory on the CPU) and the host memory both GPUs
-/// reach for the error word.
-fn memory(cfg: &LmConfig, first: usize) -> Result<([BufferType; 2], BufferType), LoadError> {
+/// The all-reduce of the GPUs `first` and `first + 1`: over NVLink or PCIe peer access where they
+/// have it, else through pinned host memory (#1467).
+fn pair_sum(cfg: &LmConfig, first: usize) -> Result<PairSum, LoadError> {
     if cfg.device == DeviceChoice::Cpu {
         let cpu = crate::ggml::device_by_kind(crate::ggml::DeviceKind::Cpu)
             .ok_or_else(|| err("no CPU device"))?
             .buffer_type();
-        return Ok(([cpu, cpu], cpu));
+        return Ok(PairSum::new([cpu, cpu], cpu, SLOT_BYTES)?);
     }
     #[cfg(feature = "cuda")]
     {
@@ -275,17 +293,52 @@ fn memory(cfg: &LmConfig, first: usize) -> Result<([BufferType; 2], BufferType),
         let (Some(a), Some(b)) = (ids[0], ids[1]) else {
             return Err(err("the pair's GPUs are not CUDA devices"));
         };
-        crate::model::core::pair::link::enable_peers(&[(a, b)]).map_err(err)?;
         let status = pair[0]
             .host_buffer_type()
             .ok_or_else(|| err("no pinned host memory"))?;
-        Ok((pair.map(|d| d.buffer_type()), status))
+        let own = pair.map(|d| d.buffer_type());
+        use crate::model::core::pair::link::{can_access, enable_peers};
+        if can_access(a, b) && can_access(b, a) {
+            enable_peers(&[(a, b)]).map_err(err)?;
+            Ok(PairSum::new(own, status, SLOT_BYTES)?)
+        } else {
+            Ok(PairSum::through_host(own, status, SLOT_BYTES)?)
+        }
     }
     #[cfg(not(feature = "cuda"))]
     {
         let _ = first;
         Err(err("needs a CUDA build (or --device cpu)"))
     }
+}
+
+/// Opens a rank's n-gram table with `open`, or takes the one the pair's other rank opened: in
+/// host memory one copy serves both (Flash-Next's is 48 GiB, #1467). A table read from the disk
+/// has a small cache and read-ahead of its own per rank.
+pub(super) fn one_table(
+    pair: Option<&Mutex<Option<SharedTable>>>,
+    model: &mut crate::model::core::Model,
+    open: impl FnOnce(
+        &mut crate::model::core::Model,
+    ) -> Result<Option<super::report::NgramPlacement>, LoadError>,
+) -> Result<Option<super::report::NgramPlacement>, LoadError> {
+    let Some(pair) = pair else {
+        return open(model);
+    };
+    // Held while the first rank reads the table, so the other waits for it.
+    let mut shared = pair.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((table, placement)) = &*shared {
+        model.set_ngram_table(table.clone());
+        tracing::info!("n-gram table: shared with the other rank");
+        return Ok(Some(placement.clone()));
+    }
+    let placement = open(model)?;
+    if let (Some(p), Some(table)) = (&placement, model.ngram_table_shared())
+        && !table.reads_disk()
+    {
+        *shared = Some((table, p.clone()));
+    }
+    Ok(placement)
 }
 
 /// On rank 1's thread: a panic there stops the sums, so that rank 0 fails its step at once
@@ -306,13 +359,18 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     check(&cfg)?;
     // A `--tp-replicas` replica's pair starts at its first GPU.
     let first = cfg.first_gpu;
-    let (inboxes, status) = memory(&cfg, first)?;
-    let sum = Arc::new(PairSum::new(inboxes, status, SLOT_BYTES)?);
+    let sum = Arc::new(pair_sum(&cfg, first)?);
+    let over = if sum.over_host() {
+        "pinned host memory (no peer access between the GPUs)"
+    } else {
+        "peer access"
+    };
     let [cfg0, cfg1] = rank_configs(&cfg, sum, first);
     tracing::info!(
         gpus = ?[first, first + 1],
         slot_mib = SLOT_BYTES >> 20,
-        "--tp-per-gpu: two ranks, one per GPU, summing over NVLink"
+        over,
+        "--tp-per-gpu: two ranks, one per GPU"
     );
     let rank0 = cfg0.tp_pair.clone().expect("rank 0");
     let guard = AbortOnPanic(rank0.sum.clone());
@@ -321,12 +379,16 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     let rank1 = std::thread::Builder::new()
         .name("legion-tp-rank1".into())
         .spawn(move || {
-            let _guard = guard;
+            let guard = guard;
             let _loading = loading1;
             // Returns once rank 0 stops (or rank 1 cannot load: rank 0's load then fails at
             // its hello).
             if let Err(e) = LmEngine::load(cfg1) {
-                tracing::warn!(error = %e, "--tp-per-gpu: rank 1 stopped");
+                if !guard.0.failed() && e.to_string().ends_with(super::tp_node::LEAD_STOPPED) {
+                    tracing::info!("--tp-per-gpu: rank 1 stopped with rank 0");
+                } else {
+                    tracing::warn!(error = %e, "--tp-per-gpu: rank 1 stopped");
+                }
             }
         })
         .map_err(err)?;
