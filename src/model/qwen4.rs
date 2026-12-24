@@ -93,6 +93,7 @@ use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
     Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
+    step_marks,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -596,6 +597,26 @@ pub(crate) fn step_pools_listed(g: &Group<'_>, kpool: usize, steps: usize) -> us
         .map(|s| (s.n_past + s.tokens.len()) / kpool)
         .sum();
     (real + 1).div_ceil(pad).max(1) * pad
+}
+
+/// Pools one sequence's decode and verify steps list a multiple of ([`set_one_seq_pool_pad`]); 0: as
+/// [`step_pools_listed`].
+static ONE_SEQ_POOL_PAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Pads the pools that decode and verify steps of one sequence list to a multiple of `pools` in graphs
+/// built from now on (#1467; 0: off), so that their graphs last longer as the context grows. The
+/// padding is masked ([`step_pools_listed`]): the same bits.
+pub fn set_one_seq_pool_pad(pools: usize) {
+    ONE_SEQ_POOL_PAD.store(pools, Ordering::Relaxed);
+}
+
+/// `listed` pools of `g` padded to a multiple of `pad` where `g` is one sequence's decode or verify step.
+pub(crate) fn one_seq_pools(g: &Group<'_>, listed: usize, pad: usize) -> usize {
+    let one = g.seqs.len() == 1 && (g.verify || g.seqs[0].tokens.len() == 1);
+    if pad == 0 || listed == 0 || !one {
+        return listed;
+    }
+    listed.next_multiple_of(pad)
 }
 
 /// [`Qwen4Params::group_depth`] for passes of `pass_r` positions: the passes of `pass_r` the
@@ -2466,8 +2487,11 @@ impl Model {
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
     /// [`Self::ngram_table_info`]) instead of the weights' host memory.
-    pub fn set_ngram_table(&mut self, table: crate::residency::lookup_table::LookupTable) {
-        self.ngram = Some(std::sync::Arc::new(table));
+    pub fn set_ngram_table(
+        &mut self,
+        table: impl Into<std::sync::Arc<crate::residency::lookup_table::LookupTable>>,
+    ) {
+        self.ngram = Some(table.into());
     }
 
     /// [`Self::ngram_table`], shared: tensor parallelism's rows connection reads it for the
@@ -2556,6 +2580,7 @@ impl Model {
         let (Some(ple), Some(t)) = (ple, inputs.ple) else {
             return;
         };
+        step_marks::mark("before the n-gram rows");
         let rows = ngram_rows(ple, groups, |g, slot, tokens| {
             if g.verify {
                 let spec = spec.expect("a verify group needs the replay pool");
@@ -2584,6 +2609,7 @@ impl Model {
             return;
         }
         drop(late);
+        step_marks::mark("n-gram hashes");
         // Gathered while the round before computed (`Self::gather_ple_ahead`).
         let ahead = self
             .ple_ahead
@@ -2591,7 +2617,9 @@ impl Model {
             .unwrap_or_else(|e| e.into_inner())
             .take(&rows);
         let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
+        step_marks::mark("n-gram dequantize");
         sink.f32(t, &values);
+        step_marks::mark("n-gram rows to pinned");
         // The sinks copy the values before they return: the buffer is the next gather's.
         self.ple_ahead
             .lock()
@@ -2748,6 +2776,7 @@ impl Model {
                 rows.iter().map(|&r| r as usize).collect(),
             ),
         };
+        step_marks::mark("n-gram table reads");
         // Big steps dequantize on several threads; with the weights' own memory they also wait
         // on page faults at once. Every value is written below: a big step's buffer is the one
         // the last big gather used (`PleAhead::buffer`, #1402).
@@ -3478,8 +3507,9 @@ impl Arch for Qwen4Params {
 
     fn group_pools(&self, g: &Group<'_>) -> (usize, usize) {
         let kpool = self.qsa.as_ref().map_or(0, |q| q.kpool);
+        let listed = step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed));
         (
-            step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed)),
+            one_seq_pools(g, listed, ONE_SEQ_POOL_PAD.load(Ordering::Relaxed)),
             step_pools_new(g, kpool),
         )
     }

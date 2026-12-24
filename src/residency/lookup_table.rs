@@ -416,6 +416,9 @@ pub struct LookupTable {
     tier: Tier,
     choice: TableChoice,
     cpus: Vec<u32>,
+    /// [`Self::refill`] brought the whole table in: a step's few rows are copied as a locked
+    /// table's are, on the calling thread, not on threads started to wait for page faults.
+    resident: std::sync::atomic::AtomicBool,
     /// [`Self::prefetch`]es not yet taken into the direct tier's cache.
     prefetched: Mutex<Vec<Ticket>>,
     /// [`Self::prefetch_next`]es that the next [`Self::issue`] leaves for the one after.
@@ -669,9 +672,85 @@ impl LookupTable {
             tier,
             choice,
             cpus,
+            resident: std::sync::atomic::AtomicBool::new(false),
             prefetched: Mutex::new(Vec::new()),
             next: Mutex::new(Vec::new()),
         })
+    }
+
+    /// After the load (#1467): brings the pages of a ram-tier table that could not be locked back
+    /// into memory and maps them all, where the kernel reclaimed them while the weights were read,
+    /// or every step would read some of its rows from the disk with the GPU idle. `release` drops
+    /// the model files' other page cache; it is called only when less memory is free than the pages
+    /// need, so that the kernel need not choose what goes. `None`: nothing to do (another tier, a
+    /// locked table). The same rows either way.
+    pub fn refill(&self, release: impl FnOnce(&Self)) -> Option<Refill> {
+        let Tier::Mapped(maps) = &self.tier else {
+            return None;
+        };
+        if self.choice.io != TableIo::Ram || self.choice.locked {
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let ranges: Vec<&[u8]> = (self.parts.ranges())
+            .map(|(f, offset, len)| {
+                let (map, base) = &maps[f];
+                &map[(offset - base) as usize..][..len as usize]
+            })
+            .collect();
+        let missing =
+            |r: &[&[u8]]| -> Option<u64> { r.iter().map(|r| super::resident::missing(r)).sum() };
+        let before = missing(&ranges);
+        let need = before.unwrap_or(0);
+        let mem = MemInfo::read();
+        // Clean page cache counts as available: the table's own pages are in it already.
+        if mem.available < need + margin(&mem) {
+            return Some(Refill {
+                missing_before: before,
+                missing_after: before,
+                released: false,
+                skipped: true,
+                seconds: t.elapsed().as_secs_f64(),
+            });
+        }
+        let released = free_memory().is_some_and(|free| free < need + (1 << 30)) && need > 0;
+        if released {
+            release(self);
+        }
+        for r in &ranges {
+            super::resident::populate(r, &self.cpus);
+        }
+        (self.resident).store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(Refill {
+            missing_before: before,
+            missing_after: missing(&ranges),
+            released,
+            skipped: false,
+            seconds: t.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Drops `path`'s page cache except the table's own pages (whole pages around its parts).
+    pub fn release_others(&self, path: &std::path::Path) {
+        let Ok(file) = File::open(path) else {
+            return;
+        };
+        let len = file.metadata().map_or(0, |m| m.len());
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let this = canon(path);
+        let mine: Vec<(u64, u64)> = (self.parts.ranges())
+            .filter(|&(f, _, _)| canon(&self.parts.files[f]) == this)
+            .map(|(_, offset, n)| (offset, offset + n))
+            .collect();
+        for (a, b) in others(len, mine) {
+            use std::os::fd::AsRawFd;
+            let _ = nix::fcntl::posix_fadvise(
+                file.as_raw_fd(),
+                a as i64,
+                (b - a) as i64,
+                nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+            );
+        }
     }
 
     pub fn choice(&self) -> &TableChoice {
@@ -880,7 +959,9 @@ impl LookupTable {
                 let mut out = vec![0u8; t.rows.len() * rb];
                 // Rows not resident (mmap) are page faults: several threads wait on them at
                 // once; for a few rows, or rows locked in RAM, starting threads costs more.
-                let threads = gather_threads(t.rows.len(), self.choice.locked);
+                let resident =
+                    self.choice.locked || self.resident.load(std::sync::atomic::Ordering::Relaxed);
+                let threads = gather_threads(t.rows.len(), resident);
                 let per = t.rows.len().div_ceil(threads).max(1);
                 let cpus = self.cpus.as_slice();
                 let copy = |rows: &[u32], out: &mut [u8]| {
@@ -941,6 +1022,43 @@ fn map_parts(parts: &Parts) -> io::Result<Vec<(memmap2::Mmap, u64)>> {
             Ok((map, start))
         })
         .collect()
+}
+
+/// What [`LookupTable::refill`] did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Refill {
+    /// The table's bytes out of the page cache before and after (`None`: the kernel does not say).
+    pub missing_before: Option<u64>,
+    pub missing_after: Option<u64>,
+    /// The model files' other page cache was dropped first.
+    pub released: bool,
+    /// Too little memory for them: left as they were.
+    pub skipped: bool,
+    pub seconds: f64,
+}
+
+/// The byte ranges of a file of `len` bytes outside `mine` (start, end), each cut inwards to whole
+/// pages so that no page of `mine` is in them.
+fn others(len: u64, mut mine: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    mine.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (a, b) in mine.into_iter().chain([(len, len)]) {
+        let end = if a == len { len } else { a - a % PAGE };
+        if end > at {
+            out.push((at, end));
+        }
+        at = at.max(b.next_multiple_of(PAGE));
+    }
+    out
+}
+
+/// `/proc/meminfo`'s MemFree in bytes: memory nothing uses, not even as page cache.
+fn free_memory() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let v = s.lines().find_map(|l| l.strip_prefix("MemFree:"))?;
+    let kib: u64 = v.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kib << 10)
 }
 
 /// The host memory this process may use, in bytes (zeros where unreadable): `/proc/meminfo`'s

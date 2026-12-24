@@ -13,6 +13,7 @@ pub(super) mod pool;
 
 use super::{Executor, Kind, MAX_STAGES, kept_in, mtp_window};
 use crate::ggml::model_bytes::DECODE_MAX_TOKENS;
+use crate::model::core::step_marks;
 use crate::model::core::{Group, GroupShape, Inputs, ModelError, StepOutput, batch_shape, with_kv};
 use crate::model::glm5next::par::MAX_TOKENS;
 
@@ -546,13 +547,16 @@ impl Executor {
         let kept = kept_in(&st.decode, &st.mixed, shape).expect("prepared");
         let inputs = Inputs::from_parts(shape, parts, |i| kept.tensor(i));
         // Held and copied by one kernel launch at the end (`pinned_io::pack`, #814).
+        step_marks::mark("find inputs");
         st.mtp_io
             .begin_packed(&mut st.backend, mtp_window::PINNED_MAX);
+        step_marks::mark("begin pinned");
         let mut sink = mtp_window::Queued {
             io: &mut st.mtp_io,
             backend: &mut st.backend,
         };
         inputs.fill_into(groups, shape, &mut sink);
+        step_marks::mark("tokens and tables");
         model.fill_extra(
             &inputs,
             groups,
@@ -562,7 +566,9 @@ impl Executor {
             st.spec.as_ref(),
             &mut sink,
         );
+        step_marks::mark("rest of the model's");
         st.mtp_io.flush(&mut st.backend);
+        step_marks::mark("launch the copies");
     }
 
     /// Waits for every stage's queued input copies ([`Self::fill_inputs_queued`]); after the

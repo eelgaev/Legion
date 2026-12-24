@@ -141,6 +141,10 @@ enum LeadComm {
 }
 
 impl LeadComm {
+    fn is_pair(&self) -> bool {
+        matches!(self, Self::Pair(_))
+    }
+
     fn error(&self) -> Option<String> {
         match self {
             Self::Net(c) => c.comm().error(),
@@ -759,12 +763,13 @@ impl Executor {
     /// Whether the next step leaves its captured rows on the device for the DFlash drafter as
     /// asked ([`Executor::set_hidden_on_device`] without [`Executor::set_hidden_on_device_from`],
     /// a decode or verify step's), every rank alike: with `--tp-draft-split`, where every
-    /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133). Without the
-    /// split they are read back, as before.
+    /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133), and on a pair
+    /// of GPUs, where the drafter sits on rank 0's and reads them there (#1467). Over machines
+    /// without the split they are read back, as before.
     pub(super) fn tp_keeps_draft_rows(&self) -> bool {
         self.hidden_on_device.is_some()
             && self.hidden_dev_from.is_none()
-            && self.tp.as_ref().is_some_and(|l| l.draft_split)
+            && (self.tp.as_ref()).is_some_and(|l| l.draft_split || l.comm.is_pair())
             && draft_device_rows()
     }
 

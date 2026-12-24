@@ -158,6 +158,8 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         queued: Default::default(),
         live: Default::default(),
         warming: Default::default(),
+        verify_warming: Default::default(),
+        verify_warmup: None,
         stats: Default::default(),
         refits_cache: false,
         refit_go: Default::default(),
