@@ -47,9 +47,6 @@ pub struct Switches {
     /// The NVFP4 prompt GEMMs' weight prefetch into L2 on Ada
     /// ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
     pub nvfp4_ada_prefetch: Option<bool>,
-    /// The same of the decode steps' matvecs ([`crate::model::nvfp4_mm::set_ada_mv_prefetch`];
-    /// off by default).
-    pub nvfp4_ada_mv_prefetch: Option<bool>,
     /// The MoE router of 4-16 tokens on Legion's kernel on compute capability 8.x too
     /// ([`crate::model::dense_mv::set_wide_ada`]; off by default).
     pub router_wide_mv: Option<bool>,
@@ -784,10 +781,6 @@ impl Switches {
         set(
             self.nvfp4_ada_prefetch,
             crate::model::nvfp4_mm::set_ada_prefetch,
-        );
-        set(
-            self.nvfp4_ada_mv_prefetch,
-            crate::model::nvfp4_mm::set_ada_mv_prefetch,
         );
         set(self.router_wide_mv, crate::model::dense_mv::set_wide_ada);
         if let Some(us) = self.tp_link_spin_us {

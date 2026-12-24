@@ -116,11 +116,6 @@ pub(in crate::cli) struct SwitchArgs {
     /// of 512 experts). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_nvfp4_ada_prefetch: bool,
-    /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 matvecs of decode and verify steps (9-32
-    /// tokens): prefetch their weights into L2 ahead of the copies, as from sm_90 on. The same
-    /// output. Off by default: not measured yet (`legion nvfp4-mv-bench`).
-    #[arg(long, help_heading = HEADING)]
-    nvfp4_ada_mv_prefetch: bool,
     /// CUDA, compute capability 8.x (RTX 40, L40S), MoE routers whose values are exact in BF16:
     /// steps of 4-16 tokens (verify steps, 4-16 users) get their router logits from Legion's
     /// kernel, which reads the BF16 copy, instead of ggml's F32 matmul, as from sm_90 on. The same
@@ -2046,7 +2041,6 @@ impl SwitchArgs {
             gdn_pipe: self.no_gdn_pipe.then_some(false),
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
-            nvfp4_ada_mv_prefetch: self.nvfp4_ada_mv_prefetch.then_some(true),
             router_wide_mv: self.router_wide_mv.then_some(true),
             tp_link_spin_us: self.tp_link_spin_us.map(u64::from),
             gdn: self.gdn_ggml.then_some(false),

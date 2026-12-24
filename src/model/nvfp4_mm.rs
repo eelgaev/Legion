@@ -1822,15 +1822,6 @@ pub fn set_ada_prefetch(on: bool) {
     ADA_PREFETCH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-static ADA_MV_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the matvecs of decode steps prefetch their weights into L2 on Ada as from sm_90 on
-/// ([`XPF_ADA`]). L2 hints only: the same bits either way. Off by default (`legion serve
-/// --nvfp4-ada-mv-prefetch`) until `legion nvfp4-mv-bench` has shown a gain on one.
-pub fn set_ada_mv_prefetch(on: bool) {
-    ADA_MV_PREFETCH.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// `xpf` with [`XPF_ADA`] where the prefetch is `on` and the GPU's compute capability is 8.9.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn with_ada(xpf: i32, on: bool, cc: Option<i32>) -> i32 {
@@ -2062,13 +2053,8 @@ mod cuda {
     }
 
     /// [`super::with_ada`] for the stream's GPU.
-    fn ada_xpf(xpf: i32, mv: bool) -> i32 {
-        let on = if mv {
-            &super::ADA_MV_PREFETCH
-        } else {
-            &super::ADA_PREFETCH
-        }
-        .load(Ordering::Relaxed);
+    fn ada_xpf(xpf: i32) -> i32 {
+        let on = super::ADA_PREFETCH.load(Ordering::Relaxed);
         super::with_ada(xpf, on, crate::model::dense_mv::compute_capability())
     }
 
@@ -2093,8 +2079,8 @@ mod cuda {
             }
             _ => 0,
         });
-        if !matches!(kernel, Kernel::Gemm { .. }) || !p.plan.is_null() {
-            p.xpf = ada_xpf(p.xpf, !matches!(kernel, Kernel::Gemm { .. }));
+        if matches!(kernel, Kernel::Gemm { .. }) && !p.plan.is_null() {
+            p.xpf = ada_xpf(p.xpf);
         }
         p.wst = forced_wst().unwrap_or(match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => {
@@ -2466,7 +2452,6 @@ mod cuda {
         let tile = if p.w2.is_null() { 16 * g.rtw } else { 8 };
         let rows = (tile * g.rpt) as i64;
         p.tiles_m = ((p.m + rows - 1) / rows) as i32;
-        p.xpf = ada_xpf(p.xpf, true);
         // SAFETY: parameters checked by the callers; the node's stream.
         match unsafe { legion_nvfp4_mvg_launch(p, nt, g.rtw, g.rpt, g.sb, g.pft, stream) } {
             0 => Ok(()),
@@ -2673,7 +2658,7 @@ mod cuda {
         stream: *mut c_void,
     ) -> Result<(), String> {
         p.wst = forced_wst().unwrap_or_else(|| grouped_glu_wst(nt, tune));
-        p.xpf = ada_xpf(p.xpf, false);
+        p.xpf = ada_xpf(p.xpf);
         let diag = match FORCED_DIAG.load(Ordering::Relaxed) as i32 {
             0 if forced_pf() != 0 => forced_pf(),
             0 if pf32() && matches!((nt, tune.code()), (16, 31) | (8, 31) | (8, 41)) => 2048,
