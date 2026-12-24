@@ -1,0 +1,138 @@
+format = 1
+title = "Qwen3.8-Flash-Next NVFP4 on 2x GB10"
+description = "The machines cooled down to 50 °C between rows."
+date = 2026-12-24
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+model_file = ""
+weights_link = "https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4/tree/fc694b54fb0174e0913e6adf86691ef85a4ead47"
+drafter = "incoai/Qwen3.8-Flash-Next-DFlash2"
+drafter_file = ""
+drafter_link = "https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2"
+command = 'legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda --max-seqs 16 --ctx-size 262144 --kv-cache-tokens 262144 --prefix-cache-states 0 --max-batch-tokens 8704 --prefill-even --warmup-prompt 26112 --tp-wire bf16 --tp-seq-par 1024 --tp-profile 1 --gdn-mma --spec dflash --spec-draft Qwen3.8-Flash-Next-DFlash2 --spec-draft-weights q8_0 --spec-draft-lm-head q4 --spec-gate-cost-model off --tp-draft-split --tp-moe-ep --prefill-slots 16 --tp-rails 2 --tp-head-split --tp-commit-in-verify-min-seqs 8 --dense-fp8 --dense-fp8-prompt --hc-fp8 --head-fp8 --fp8-sliced-k --nvfp4-mm legion --shexp-side --hc-bf16 --nvfp4-expert-rows-bf16 --hc-fp8-mma=5 --qsa-pool-pad-steps 64 --spec-block-window on --tp-rank 0 --tp-peers "<rank0>,<rank1>"'
+experts_on_gpu = 1.0
+changes_output = ["--max-batch-tokens 8704", "--tp-wire bf16", "--gdn-mma", "--tp-moe-ep", "--prefill-slots 16", "--dense-fp8", "--dense-fp8-prompt", "--hc-fp8", "--head-fp8", "--fp8-sliced-k", "--nvfp4-mm legion", "--shexp-side", "--hc-bf16", "--nvfp4-expert-rows-bf16", "--hc-fp8-mma=5"]
+
+[machine]
+name = "2x GB10"
+vendor = "GIGABYTE"
+product = "AI TOP ATOM"
+family = "DGX Spark"
+machines = 2
+gpu = "NVIDIA GB10"
+gpus = 1
+gpus_used = 1
+vram_gb = 128
+memory = "shared"
+cpu = "Cortex-X925 / Cortex-A725"
+sockets = 1
+cores = 20
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "LPDDR5"
+ram_mts = 8533
+
+[machine.gpu_link]
+gpu_to_cpu = "nvlink-c2c"
+gpu_to_cpu_links = 8
+gpu_to_cpu_gb_s = 345
+addressing = "ats"
+
+[machine.network]
+used = "rdma"
+type = "roce"
+card = "ConnectX-7"
+gbit = 200
+links = 1
+
+[[machine.disk]]
+used_for = "ngram-table"
+model = "ESL04TBTLCZ-27J4-TYN"
+size_gb = 4000
+link = "PCIe 4.0 x4"
+
+[[machine.other]]
+machine = 2
+driver = "580.173.02"
+
+[software]
+legion = "b3dc1e94"
+distro = "Ubuntu 24.04"
+kernel = "7.0.0"
+arch = "aarch64"
+container = false
+driver = "580.178.04"
+cuda_driver = "13.0"
+cuda_build = "13.0"
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 1847
+write_tok_s = 73.1
+first_token_s = 0.279
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 3413
+write_tok_s = 147
+first_token_s = 0.603
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 3898
+write_tok_s = 379
+first_token_s = 2.11
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 1771
+write_tok_s = 81.4
+first_token_s = 0.289
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 3372
+write_tok_s = 167
+first_token_s = 0.608
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 3869
+write_tok_s = 367
+first_token_s = 2.12
+cached_tokens = 0
+failed = 0
+runs = 3
