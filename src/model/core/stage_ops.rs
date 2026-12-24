@@ -308,6 +308,10 @@ pub fn capture_safe(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
         "expert_mv" | "expert_mv_glu" => unsafe { super::expert_mv::capture_safe(node) },
         // `LEGION_DEBUG_QSA_SEL` copies the selections to the host after the launch.
         "qsa_attn" if crate::model::qwen4::qsa_attn::sel_dump::enabled() => false,
+        // A GPU pair's all-reduce (#1439): its kernel counts its messages in device memory, and
+        // the launch of a capture with sums meets the other GPU's thread
+        // ([`stage_graph::set_meeting`](crate::ggml::stage_graph::set_meeting)).
+        "pair_sum" => true,
         name if COMMIT.contains(&name) => COMMIT_CAPTURE.load(Ordering::Relaxed),
         name => listed(name, crate::ggml::stage_graph::small_step()),
     }

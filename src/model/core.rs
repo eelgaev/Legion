@@ -2068,6 +2068,11 @@ impl Model {
         }
     }
 
+    /// This model's rank (0 or 1) in a pair of GPUs ([`Self::set_tp_pair`]); `None` without.
+    pub(crate) fn tp_rank(&self) -> Option<usize> {
+        self.tp_pair.as_ref().map(|(_, rank)| *rank)
+    }
+
     /// Whether this model is one rank's share and sums its partial outputs
     /// ([`Self::set_tp_comm`], [`Self::set_tp_pair`]).
     pub(crate) fn tp_active(&self) -> bool {

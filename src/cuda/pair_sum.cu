@@ -1,0 +1,146 @@
+// The all-reduce of tensor parallelism over the two GPUs of an NVLink pair (#691, #1439): one
+// kernel per message and GPU. The Rust side (src/model/core/pair/sum.rs) launches it and owns the
+// memory; the protocol is documented there.
+//
+// Every block writes its share of this GPU's part into the other GPU's inbox over NVLink; the
+// last one raises the other's flag. Then every block waits for this GPU's flag and adds the other
+// part to its own. A message's number comes from a counter in this GPU's memory, so a captured
+// launch replays right: nothing in the arguments changes from step to step.
+//
+// The grid is at most 80 blocks of 256 threads (pair/sum.rs), an eighth of what a V100 holds at
+// once: every block is resident while others wait, so no block still has to send for the wait to
+// end.
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+extern "C" {
+
+// Must match src/model/core/pair/sum.rs (`Kernel`).
+struct legion_pair_sum {
+    const float * x;    // this GPU's part
+    float * dst;        // the sum (may be x)
+    int64_t n;          // values
+    char * peer_slots;  // the other GPU's two slots, slot_bytes each
+    const char * slots;  // this GPU's
+    int64_t slot_bytes;
+    char * peer_flags;  // the other GPU's two flags, flag_stride apart
+    char * flags;       // this GPU's
+    int64_t flag_stride;
+    uint64_t * count;   // messages this GPU has finished (its own memory)
+    uint32_t * sent;    // blocks that have sent (0 between launches)
+    uint32_t * done;    // blocks that have added (0 between launches)
+    uint32_t * err;     // host memory both GPUs reach: set when a wait timed out
+    int64_t timeout_ns;
+};
+}
+
+namespace {
+
+constexpr int THREADS = 256;
+
+__device__ __forceinline__ uint64_t now_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+// Whether this is the last block of the grid to pass `counter` (thread 0 of each calls it once),
+// which it then sets back to 0.
+__device__ __forceinline__ bool last_block(uint32_t * counter) {
+    if (atomicAdd(counter, 1u) != gridDim.x - 1) {
+        return false;
+    }
+    *(volatile uint32_t *) counter = 0;
+    return true;
+}
+
+// Once one wait timed out (the error word), the rest give up at once: the step fails anyway.
+__device__ void await_flag(const legion_pair_sum & p, volatile uint64_t * flag, uint64_t v) {
+    const uint64_t t0       = now_ns();
+    volatile uint32_t * err = (volatile uint32_t *) p.err;
+    int polls               = 0;
+    while (*flag != v) {
+        // The error word is host memory: read now and then only.
+        if ((++polls & 255) == 0 && (*err != 0 || (int64_t) (now_ns() - t0) > p.timeout_ns)) {
+            *err = 1;
+            break;
+        }
+    }
+    __threadfence();
+}
+
+// T: float4 where the addresses and the length allow, else float. A thread sends and adds the
+// same values, so dst may be x.
+template <typename T>
+__device__ void send_part(const legion_pair_sum & p, char * to) {
+    const int64_t n = p.n * sizeof(float) / sizeof(T);
+    const T * x     = (const T *) p.x;
+    T * d           = (T *) to;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t) gridDim.x * blockDim.x) {
+        d[i] = x[i];
+    }
+}
+
+__device__ __forceinline__ float plus(float a, float b) {
+    return a + b;
+}
+
+__device__ __forceinline__ float4 plus(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+template <typename T>
+__device__ void add_part(const legion_pair_sum & p, const char * from) {
+    const int64_t n = p.n * sizeof(float) / sizeof(T);
+    const T * x     = (const T *) p.x;
+    const T * y     = (const T *) from;
+    T * d           = (T *) p.dst;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t) gridDim.x * blockDim.x) {
+        d[i] = plus(x[i], __ldcv(y + i));
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum p) {
+    const uint64_t v = *(volatile uint64_t *) p.count + 1;
+    const int slot   = (int) (v & 1);
+    char * to         = p.peer_slots + slot * p.slot_bytes;
+    const char * from = p.slots + slot * p.slot_bytes;
+    const bool wide =
+        (((uintptr_t) p.x | (uintptr_t) p.dst | (uintptr_t) to | (uintptr_t) from | (uintptr_t) (p.n * 4)) % 16) == 0;
+    if (wide) {
+        send_part<float4>(p, to);
+    } else {
+        send_part<float>(p, to);
+    }
+    // Every thread's writes reach the other GPU before its block counts itself done; the last
+    // block raises the flag once all of them have.
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (last_block(p.sent)) {
+            __threadfence_system();
+            *(volatile uint64_t *) (p.peer_flags + slot * p.flag_stride) = v;
+        }
+        await_flag(p, (volatile uint64_t *) (p.flags + slot * p.flag_stride), v);
+    }
+    __syncthreads();
+    if (wide) {
+        add_part<float4>(p, from);
+    } else {
+        add_part<float>(p, from);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0 && last_block(p.done)) {
+        *(volatile uint64_t *) p.count = v;
+    }
+}
+
+}  // namespace
+
+// The kernel as the CUDA runtime knows it, for Rust's cudaLaunchKernel (see gate_q8.cu).
+extern "C" const void * const legion_pair_sum_kernel = reinterpret_cast<const void *>(&pair_sum_kernel);

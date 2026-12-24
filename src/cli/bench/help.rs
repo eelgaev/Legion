@@ -62,6 +62,7 @@ Examples:
 What the numbers mean (workload bench, one row per number of users):
   conc       Users at once
   ok/fail    Requests that worked / failed. With failures, don't trust the row.
+  wall_s     Seconds from the row's first request until its last one ends
   out tok/s  Tokens written per second, all users together, including the time to read prompts
   user t/s   Tokens per second one user sees once the reply has started (median)
   TTFT       Time to first token: how long a user waits for the reply to start, in ms
