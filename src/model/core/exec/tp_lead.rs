@@ -739,6 +739,37 @@ impl Executor {
         }
     }
 
+    /// The other ranks' mirror of a change to the expert cache's state, queued before this rank
+    /// makes it: each rank's cache holds its share of the experts (#1439), and a step's graphs
+    /// must be the same kind on every rank.
+    pub(super) fn tp_mirror_experts(&mut self, op: crate::node::ExpertsOp) {
+        if let Some(lead) = self.tp.as_mut() {
+            lead.mirror(&Request::TpExperts(op));
+        }
+    }
+
+    /// Before this rank maps the KV pool's lent tail (`--kv-vmm-keep`): the other ranks map
+    /// theirs, waited for, since the next step writes blocks there. An error: one could not (and
+    /// mapped none of it); nothing without other ranks.
+    pub fn tp_kv_grow(&mut self, reserve: usize) -> Result<(), String> {
+        self.tp_call_all(&Request::TpKvGrow {
+            reserve: reserve as u64,
+        })
+    }
+
+    /// Before this rank gives that tail back: the other ranks do, their pieces with blocks
+    /// `held` kept in host memory.
+    pub fn tp_kv_shrink(&mut self, held: Vec<u32>) -> Result<(), String> {
+        self.tp_call_all(&Request::TpKvShrink { held })
+    }
+
+    fn tp_call_all(&mut self, req: &Request) -> Result<(), String> {
+        match self.tp.as_mut() {
+            Some(lead) => lead.call(req).map(|_| ()).map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
     /// Whether [`Self::mirror_commit`] sends: rank 0 of tensor parallelism over machines (not
     /// also a model split by layers) with recurrent states, unless
     /// `LEGION_DEBUG_TP_EARLY_COMMIT=0`.

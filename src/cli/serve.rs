@@ -1176,9 +1176,28 @@ impl ModelArgs {
     /// Whether graphs run as stage graphs (`--stage-graphs`, on by default since #849): not
     /// turned off with `--no-stage-graphs`, and on one GPU per model part. Tensor parallelism's
     /// meta backend runs ggml's graphs itself (they would run without CUDA graphs at all), and
-    /// the spinning exchanges must not wait behind a capture.
+    /// the spinning exchanges must not wait behind a capture. The two ranks of a NemoChonk model
+    /// ([`Self::pair_graphs`]) have them: each GPU runs an executor of its own, and a sum of
+    /// theirs only waits for work the other GPU has queued already.
     pub(super) fn stage_graphs(&self) -> bool {
-        self.switches.stage_graphs() && self.tp <= 1 && !self.glm_parallel_decode && !self.pair_tp
+        self.switches.stage_graphs()
+            && (self.tp <= 1 || self.pair_graphs())
+            && !self.glm_parallel_decode
+            && !self.pair_tp
+    }
+
+    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439). The
+    /// other architectures' ranks keep ggml's own CUDA graphs, as before.
+    fn pair_graphs(&self) -> bool {
+        self.tp == 2
+            && self
+                .resolve_model()
+                .ok()
+                .filter(|p| p.is_file())
+                .and_then(|p| legion::gguf::GgufFile::open(p).ok())
+                .is_some_and(|g| {
+                    g.architecture().as_deref() == Some(legion::model::nemochonk::ARCH)
+                })
     }
 
     /// The switches `legion serve` applies: the flags' ([`switches::SwitchArgs::switches`]),
@@ -2666,6 +2685,7 @@ pub async fn run(
                 conv_hydrate_budget: e.conv_disk_hydrate_budget,
                 conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
                 conv_hydrate_fan: e.conv_disk_hydrate_fan,
+                kv_lend_dry: None,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,

@@ -112,6 +112,21 @@ fn requests_round_trip() {
             spans: vec![],
             rows: vec![],
         },
+        Request::TpExperts(ExpertsOp::Lend {
+            tokens: 40_000,
+            longest: 33_000,
+            lean: true,
+        }),
+        Request::TpExperts(ExpertsOp::LendRest),
+        Request::TpExperts(ExpertsOp::ShortLend(true)),
+        Request::TpExperts(ExpertsOp::Restore),
+        Request::TpExperts(ExpertsOp::StepUnlent),
+        Request::TpExperts(ExpertsOp::Refill),
+        Request::TpKvGrow { reserve: 3 << 30 },
+        Request::TpKvShrink {
+            held: vec![128, 129, 4000],
+        },
+        Request::TpKvShrink { held: vec![] },
         Request::TpMediaDrop { ids: vec![7, 2] },
         Request::TpMediaDrop { ids: vec![] },
         Request::TpMtpChain {
