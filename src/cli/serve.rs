@@ -1623,6 +1623,17 @@ struct EngineArgs {
     /// --pipeline-micro micro-chunks so the GPUs work at once (0: steps of a chunk).
     #[arg(long, default_value_t = legion::engine::lm::PIPELINE_PROMPT)]
     pipeline_prompt: usize,
+    /// Model engine, several GPUs that hold every routed expert (no expert cache): size the
+    /// micro-chunks of a prompt read alone by its length (512 to 4096 tokens, as far as GPU
+    /// memory allows) and read up to 32768 tokens in one step, instead of --pipeline-micro and
+    /// --pipeline-prompt. Faster prompts: each micro-chunk reads nearly every expert once,
+    /// however many tokens it has. A request that arrives ends such a step between two micro-chunks (steps that cannot end
+    /// early, with --deterministic, --long-dataflow or states saved inside them, take at most
+    /// 16384 tokens).
+    /// Steps shared with other sequences keep their sizes. Other micro-chunk sizes sum in
+    /// another order, so greedy text can differ. Off by default.
+    #[arg(long)]
+    pipeline_auto: bool,
     /// Model engine with --prefill-staging: a prompt with at least this many tokens left
     /// borrows the expert cache's VRAM while it is read (0: never).
     #[arg(long, default_value_t = LongPrompts::default().min_tokens)]
@@ -2765,6 +2776,7 @@ pub async fn run(
                 grammar_threads: e.grammar_threads,
                 pipeline_micro: e.pipeline_micro,
                 pipeline_prompt: e.pipeline_prompt,
+                pipeline_auto: e.pipeline_auto,
                 layer_split: e.model.layer_split.clone(),
                 attention: e.model.attention,
                 moe_kernel: e.model.moe_kernel,

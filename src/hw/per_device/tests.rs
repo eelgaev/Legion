@@ -100,3 +100,17 @@ fn tu11x_names_have_no_tensor_cores() {
     assert!(!no_tensor_cores_name("Tesla T4"));
     assert!(!no_tensor_cores_name("NVIDIA GeForce RTX 4090"));
 }
+
+#[test]
+fn ada_takes_the_prompt_kernels_only_when_told() {
+    let all = [
+        None,
+        Some((7, 0)),
+        Some((8, 0)),
+        Some((8, 9)),
+        Some((12, 1)),
+    ];
+    assert!(all.iter().all(|&cc| !ada_prompt_by(cc, false)));
+    let on: Vec<bool> = all.iter().map(|&cc| ada_prompt_by(cc, true)).collect();
+    assert_eq!(on, [false, false, false, true, false]);
+}
