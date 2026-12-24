@@ -125,7 +125,8 @@ Machine 1:
 legion serve --model M --device cuda --tp-rank 1 --tp-peers IP0:PORT,IP1:PORT
 ```
 
-RDMA is used when both ends have it (`--tp-transport`). Tested commands for two DGX Sparks:
+RDMA is used when both ends have it (`--tp-transport`). For two DGX Sparks, [set up the cable](dgx-spark-cable.md) first.
+Tested commands:
 
 - [Qwen3.8-Flash-Next NVFP4](run/spark/qwen38-flash-next-nvfp4-2x-tp.md) and
   [UD-Q4_K_XL](run/spark/qwen38-flash-next-ud-q4-k-xl-2x-tp.md)
