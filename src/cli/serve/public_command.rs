@@ -46,7 +46,7 @@ fn rebuild(argv: Vec<std::ffi::OsString>) -> PublicCommand {
     // In the order they were typed; what came from the environment last.
     let mut parts: Vec<(usize, String)> = Vec::new();
     let mut left_out = Vec::new();
-    let mut changes_output = Vec::new();
+    let mut changes_output: Vec<(usize, String)> = Vec::new();
     for arg in serve.get_arguments() {
         let (id, Some(name)) = (arg.get_id().as_str(), arg.get_long()) else {
             continue;
@@ -74,7 +74,7 @@ fn rebuild(argv: Vec<std::ffi::OsString>) -> PublicCommand {
             }
             parts.push((at, format!("--{name}")));
             if changes(name, None) {
-                changes_output.push(format!("--{name}"));
+                changes_output.push((at, format!("--{name}")));
             }
             continue;
         }
@@ -96,14 +96,16 @@ fn rebuild(argv: Vec<std::ffi::OsString>) -> PublicCommand {
             continue;
         };
         if changes(name, Some(&value)) {
-            changes_output.push(match special {
+            let shown = match special {
                 Some(_) => format!("--{name}"),
                 None => format!("--{name} {value}"),
-            });
+            };
+            changes_output.push((at, shown));
         }
         parts.push((at, format!("--{name} {value}")));
     }
     parts.sort_by_key(|p| p.0);
+    changes_output.sort_by_key(|c| c.0);
     let mut line = "legion serve".to_string();
     for (_, p) in parts {
         line.push(' ');
@@ -112,7 +114,7 @@ fn rebuild(argv: Vec<std::ffi::OsString>) -> PublicCommand {
     PublicCommand {
         line,
         left_out,
-        changes_output,
+        changes_output: changes_output.into_iter().map(|c| c.1).collect(),
     }
 }
 

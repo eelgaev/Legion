@@ -43,7 +43,7 @@ fn asks_for_what_is_missing_and_keeps_it() {
     assert_eq!(known.cooling.as_deref(), Some(""));
     let mut again = file(&s);
     let out = answer(&mut again, &s, &mut known, "unsloth/A-GGUF\nMine\n\n");
-    assert_eq!(out.matches(": ").count(), 4, "{out}");
+    assert!(!out.contains("DDR4") && !out.contains("Cooling"), "{out}");
     assert_eq!(again.title, "Mine");
     assert_eq!(again.machine.ram_mts, Some(6000));
 }

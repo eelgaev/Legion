@@ -11,8 +11,8 @@ Legion and with any other OpenAI- or Anthropic-compatible server (vLLM, llama.cp
 Without flags it asks http://127.0.0.1:8090 with 1, 4 and 16 users at once, prompts of about
 512 tokens and replies of 256 tokens.
 
-With --submit it writes a small result file you can send in for the website's benchmark page. It
-sends nothing itself.
+With --submit it writes a small result file you can send in for the website's benchmark page.
+It sends nothing itself.
 
 Pick what to measure with --workload:
 
