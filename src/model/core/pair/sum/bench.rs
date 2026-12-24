@@ -154,13 +154,14 @@ pub fn run(cfg: &Config) -> Result<(bool, Vec<Row>), GgmlError> {
             stage_graph::set_enabled(captured);
             let (none, _) = both(None, n, cfg, &want)?;
             let (with, differing) = both(Some(&sum), n, cfg, &want)?;
-            let per = |a: f64, b: f64| (a - b) * 1e6 / cfg.sums as f64;
             let mid = cfg.rounds / 2;
+            // One baseline for both, or a quick round without sums makes the best look slow.
+            let per = |t: f64| (t - none[mid]) * 1e6 / cfg.sums as f64;
             rows.push(Row {
                 bytes,
                 captured,
-                median_us: per(with[mid], none[mid]),
-                best_us: per(with[0], none[0]),
+                median_us: per(with[mid]),
+                best_us: per(with[0]),
                 differing,
             });
         }

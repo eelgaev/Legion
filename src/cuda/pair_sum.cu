@@ -219,6 +219,70 @@ __device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, cha
     return true;
 }
 
+// Moves chunk c of T: this GPU's values to `to` (SEND), or the sum of them and `from` to dst,
+// zeros where the other's never came.
+template <typename T, bool SEND>
+__device__ void host_move(const legion_pair_sum & p, int64_t c, char * to, const char * from, bool ready) {
+    constexpr int PER = HOST_CHUNK / (sizeof(T) * THREADS);
+    const int64_t n   = p.n * sizeof(float) / sizeof(T);
+    const int64_t at  = c * (HOST_CHUNK / (int64_t) sizeof(T)) + threadIdx.x;
+    const T * x       = (const T *) p.x;
+    T own[PER];
+    T part[PER];
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            own[k] = x[i];
+            if (!SEND && ready) {
+                part[k] = __ldcv((const T *) from + i);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            if (SEND) {
+                ((T *) to)[i] = own[k];
+            } else {
+                ((T *) p.dst)[i] = ready ? plus(own[k], part[k]) : T{};
+            }
+        }
+    }
+}
+
+// A sum of more chunks than blocks. All blocks write at the same time and then all read, which
+// leaves one direction of the link idle; so a block's next chunk goes out while it reads this one.
+// The next chunk's flag follows once its writes have landed.
+template <typename T>
+__device__ void host_chunks(const legion_pair_sum & p, uint64_t v, int64_t chunks, char * to, const char * from,
+                            char * raise, const char * wait) {
+    const auto sent = [&](int64_t c) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            *(volatile uint64_t *) (raise + c * p.flag_stride) = v;
+        }
+    };
+    int64_t c = blockIdx.x;
+    host_move<T, true>(p, c, to, from, true);
+    sent(c);
+    for (; c < chunks; c += gridDim.x) {
+        const int64_t next = c + gridDim.x;
+        if (next < chunks) {
+            host_move<T, true>(p, next, to, from, true);
+        }
+        const bool ready =
+            threadIdx.x != 0 || await_flag(p, (volatile uint64_t *) (wait + c * p.flag_stride), v);
+        host_move<T, false>(p, c, to, from, __syncthreads_and(ready));
+        if (next < chunks) {
+            sent(next);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(THREADS) pair_sum_host_kernel(const legion_pair_sum p) {
     const uint64_t v     = *(volatile uint64_t *) p.count + 1;
     const int slot       = (int) (v & 1);
@@ -228,15 +292,19 @@ __global__ void __launch_bounds__(THREADS) pair_sum_host_kernel(const legion_pai
     const int64_t chunks = (p.n * (int64_t) sizeof(float) + HOST_CHUNK - 1) / HOST_CHUNK;
     const bool wide =
         (((uintptr_t) p.x | (uintptr_t) p.dst | (uintptr_t) to | (uintptr_t) from | (uintptr_t) (p.n * 4)) % 16) == 0;
-    for (int64_t c = blockIdx.x; c < chunks; c += gridDim.x) {
-        char * raise      = p.peer_flags + flags;
-        const char * wait = p.flags + flags;
-        // After a timeout the error word is set, so the chunks left give up at their next look.
+    char * raise         = p.peer_flags + flags;
+    const char * wait    = p.flags + flags;
+    // After a timeout the error word is set, so the chunks left give up at their next look.
+    if (chunks > gridDim.x) {
         if (wide) {
-            host_chunk<float4>(p, v, c, to, from, raise, wait);
+            host_chunks<float4>(p, v, chunks, to, from, raise, wait);
         } else {
-            host_chunk<float>(p, v, c, to, from, raise, wait);
+            host_chunks<float>(p, v, chunks, to, from, raise, wait);
         }
+    } else if (wide) {
+        host_chunk<float4>(p, v, blockIdx.x, to, from, raise, wait);
+    } else {
+        host_chunk<float>(p, v, blockIdx.x, to, from, raise, wait);
     }
     __threadfence();
     __syncthreads();
