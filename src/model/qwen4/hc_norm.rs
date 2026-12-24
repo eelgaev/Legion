@@ -357,8 +357,7 @@ fn rebuilt_xnb_node<'a>(
     );
     assert_eq!(down.ty(), types::BF16, "hc_post_norm: BF16 down");
     assert!(rebuild_fits(k, hc, n), "hc_post_norm: {n} tokens");
-    // (The BF16 streams' kernel adds no reduce-scatter's partials: no deferred `out` then.)
-    let defer = !bf16 && crate::tp_net::seq_par::deferrable(out);
+    let defer = crate::tp_net::seq_par::deferrable(out);
     let (node, at) = post_norm_node(
         ctx,
         res,
@@ -1733,7 +1732,12 @@ unsafe fn cuda_hc_post_norm(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
         });
         let code = if params[P_RS] != 0 && crate::tp_net::seq_par::deferred(out) {
             p.rs = crate::tp_net::seq_par::sum_slot(out)? as *const u64;
-            legion_hc_post_norm_rs_launch(&p, stream)
+            if streams16 {
+                crate::model::core::fused::stream_hints();
+                legion_hc_post_norm_b16_launch(&p, std::ptr::null(), i32::from(res16), stream)
+            } else {
+                legion_hc_post_norm_rs_launch(&p, stream)
+            }
         } else if streams16 && bf16 {
             // BF16 streams for BF16 mixers (#1183), with or without a folded tail.
             let f = fold

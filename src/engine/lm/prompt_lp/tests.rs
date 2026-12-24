@@ -1,6 +1,8 @@
-use super::{chunk_logits, rows, score, scored_rows};
+use super::{StepScores, chunk_logits, rows, score, scored_rows};
 use crate::engine::PromptLogprobs;
 use crate::model::core::Logits;
+
+mod engine;
 
 fn last(n: u32) -> PromptLogprobs {
     PromptLogprobs { last: n, top: 0 }
@@ -63,4 +65,35 @@ fn scores_are_log_softmax_with_ordered_top() {
         .map(|t| (t.1 as f64).exp())
         .sum();
     assert!((total - 1.0).abs() < 1e-6);
+}
+
+/// Two decoding rows, then a prompt's last chunk: the reader scores the tail's rows as `score`
+/// does and keeps the row the first output token is sampled from.
+#[test]
+fn step_scores_read_each_row_once() {
+    let prompt = [3u32, 1, 4, 1, 0, 2];
+    let row = |i: usize| -> Vec<f32> { (0..5).map(|v| ((v * 3 + i) % 7) as f32).collect() };
+    let p = PromptLogprobs { last: 3, top: 2 };
+    let mut s = StepScores::default();
+    s.skip(2);
+    assert!(!s.any());
+    s.chunk(p, 6, 6, &prompt);
+    assert!(s.any());
+    let (scores, read) = s.reader();
+    assert!(read(0, &row(0)) && read(1, &row(1)));
+    for at in [4, 2, 3] {
+        assert!(!read(at, &row(at)));
+    }
+    assert!(read(5, &row(5)), "the row to sample from");
+    assert!(read(9, &row(9)), "a row of no one's");
+    let got: Vec<_> = scores
+        .from(2)
+        .map(|s| s.map(|s| (s.pos, s.token, s.logprob)))
+        .collect();
+    let want = |at: usize| {
+        let pos = at + 1;
+        let s = score(&row(at), pos, prompt[pos], 2);
+        Some((s.pos, s.token, s.logprob))
+    };
+    assert_eq!(got, [want(2), want(3), want(4), None]);
 }
