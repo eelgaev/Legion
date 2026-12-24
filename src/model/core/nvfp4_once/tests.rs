@@ -550,15 +550,15 @@ fn planned_router_ids_are_marked_and_the_same_on_the_cpu() {
 #[test]
 fn each_gpu_of_a_mixed_box_answers_for_itself() {
     use crate::hw::per_device::test_cc;
-    // The GB10 and the 5090 (12.x) take the ops; the others keep ggml's MMVQ, whatever the
-    // engine's GPU is.
+    // The GB10 and the 5090 (12.x) take the ops, and the 4090 (8.9) where a flag asks for them
+    // (#1467); the others keep ggml's MMVQ, whatever the engine's GPU is.
     for engine in [false, true] {
         let picks: Vec<bool> = (0..6)
             .map(|d| gpu_for_by(Some(d), engine, test_cc))
             .collect();
         assert_eq!(
             picks,
-            [true, false, false, false, true, false],
+            [true, true, false, false, true, false],
             "engine {engine}"
         );
         assert_eq!(gpu_for_by(None, engine, test_cc), engine);
