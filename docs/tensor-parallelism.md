@@ -50,8 +50,7 @@ Two V100 SXM2 16 GB on one NVLink pair, one user, with MTP:
 | Qwen4-35B-A3B Q4_K_M, `--experts cache` | 114 tok/s | 134 tok/s |
 
 Qwen4-35B-A3B gains with more users too (4 users 205 to 237 tok/s, 16 users 241 to 293), but reads prompts
-slower than the layer split: 4,964 against 6,427 tok/s at 32K. [`--tp-prefill tokens`](#long-prompts---tp-prefill-tokens)
-is for that.
+slower than the layer split. [`--tp-prefill tokens`](#long-prompts---tp-prefill-tokens) makes up most of that.
 
 [NemoChonk-Nano-95B-A7B](run/ac922/nemochonk-nano-95b-a7b-2x.md) UD-Q4_K_XL on one pair, no drafting:
 
@@ -133,6 +132,16 @@ legion serve \
   work.
 - **Replies can differ** from `--tp 2` without it: some kernels round differently when a step has fewer columns. That's
   why it's off by default.
+
+Qwen4-35B-A3B Q4_K_M on one pair of V100 SXM2 16 GB, no drafting, tok/s:
+
+| | Layer split | `--tp 2` | `--tp 2 --tp-prefill tokens` |
+|---|--:|--:|--:|
+| Prefill, 8K prompt | 5,527 | 5,011 | 5,674 |
+| Prefill, 32K prompt | 6,471 | 5,232 | 6,025 |
+| Prefill, 250K prompt | 6,688 | 4,765 | 5,719 |
+| Decode, 1 user | 84 | 104 | 104 |
+| Decode, 4 users | 204 | 261 | 261 |
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 
