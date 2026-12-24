@@ -119,6 +119,7 @@ fn what_the_help_says_moves_replies_is_marked() {
         "4608",
         "--tp-overlap",
         "off",
+        "--no-stop-on-reasoning-close",
         "--spec",
         "mtp",
     ]);
@@ -126,6 +127,7 @@ fn what_the_help_says_moves_replies_is_marked() {
         "--long-micro-even",
         "--long-micro-taper 512",
         "--max-batch-tokens 4608",
+        "--no-stop-on-reasoning-close",
     ];
     assert_eq!(p.changes_output, want);
     let p = of_line(&["--long-micro-taper", "0"]);

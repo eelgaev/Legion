@@ -90,6 +90,7 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("glm-prune", &[]),
     ("glm-loop", &[]),
     ("control-vector", &[]),
+    ("no-stop-on-reasoning-close", &[]),
     ("attention", &["auto"]),
     ("moe-kernel", &["auto"]),
     ("expert-mv", &["legion"]),
