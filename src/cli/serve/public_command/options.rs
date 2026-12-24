@@ -170,6 +170,9 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("shexp-side", &[]),
     ("fp8-all", &[]),
     ("hc-fp8-mma", &[]),
+    ("hc-fp8-mma-max", &["16"]),
+    ("hc-fp8-inject", &[]),
+    ("tp-moe-ep-balance", &[]),
 ];
 
 /// Switches, numbers and choices: nothing private fits in them, and the value is checked too.
@@ -281,6 +284,7 @@ pub const PLAIN: &[&str] = &[
     "tp-head-split",
     "tp-draft-split",
     "tp-moe-ep",
+    "tp-moe-ep-balance",
     "tp-overlap",
     "glm-parallel-decode",
     "pair-tp",
@@ -402,6 +406,8 @@ pub const PLAIN: &[&str] = &[
     "no-gdn-pipe",
     "ada-prompt-kernels",
     "hc-fp8-mma",
+    "hc-fp8-mma-max",
+    "hc-fp8-inject",
     "verify-shared-buffer",
     "verify-warmup",
     "nvfp4-ada-prefetch",
@@ -673,6 +679,7 @@ pub const PLAIN: &[&str] = &[
     "spec-chain-stop",
     "spec-fast-climb",
     "spec-block-window",
+    "spec-calm-depth",
     "spec-max-rows",
     "spec-p-floor",
     "control-vector-layers",
