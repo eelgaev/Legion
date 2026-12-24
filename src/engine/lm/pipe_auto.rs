@@ -60,31 +60,32 @@ pub(crate) fn micro(tokens: usize, stages: usize, cap: usize) -> usize {
         .clamp(MIN, cap)
 }
 
+/// Whether `graphs` prompt graphs' buffers of `bytes` each (per stage) fit in the stages' `free`
+/// memory, with [`MARGIN`] left.
+pub(crate) fn fits(bytes: &[usize], free: &[usize], graphs: usize) -> bool {
+    bytes.len() == free.len()
+        && (bytes.iter().zip(free))
+            .all(|(&b, &f)| b.saturating_mul(graphs).saturating_add(MARGIN) <= f)
+}
+
 /// The largest micro-chunk up to [`MAX`] whose `graphs` kept graphs fit in the free memory of
-/// every stage, halving down to the default's size: `measure(tokens)` gives each stage's compute
-/// buffer, `free` each stage's free bytes. 0 when only the default's size fits (or nothing could
-/// be measured).
+/// every stage ([`fits`]), halving down to the default's size, and its bytes a stage:
+/// `measure(tokens)` gives each stage's compute buffer, `free` each stage's free bytes. `None` when
+/// only the default's size fits (or nothing could be measured).
 pub(crate) fn cap(
     free: &[usize],
     graphs: usize,
     mut measure: impl FnMut(usize) -> Option<Vec<usize>>,
-) -> usize {
+) -> Option<(usize, Vec<usize>)> {
     let mut tokens = MAX;
     while tokens > MIN {
-        let Some(bytes) = measure(tokens) else {
-            return 0;
-        };
-        let fits = bytes.len() == free.len()
-            && bytes
-                .iter()
-                .zip(free)
-                .all(|(&b, &f)| b.saturating_mul(graphs).saturating_add(MARGIN) <= f);
-        if fits {
-            return tokens;
+        let bytes = measure(tokens)?;
+        if fits(&bytes, free, graphs) {
+            return Some((tokens, bytes));
         }
         tokens /= 2;
     }
-    0
+    None
 }
 
 #[cfg(test)]

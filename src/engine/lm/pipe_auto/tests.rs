@@ -36,11 +36,15 @@ fn the_cap_is_what_fits_on_every_gpu() {
     let gib = 1usize << 30;
     // 1 GiB per 4096 tokens.
     let bytes = |t: usize| Some(vec![t * (gib / 4096); 2]);
-    assert_eq!(cap(&[7 * gib, 6 * gib], 3, bytes), 4096);
+    let tokens = |free: &[usize]| cap(free, 3, bytes).map(|c| c.0);
+    assert_eq!(
+        cap(&[7 * gib, 6 * gib], 3, bytes),
+        Some((4096, vec![gib, gib]))
+    );
     // Three graphs and the margin: 4 GiB for 4096 tokens, 2.5 for 2048.
-    assert_eq!(cap(&[7 * gib, 3 * gib], 3, bytes), 2048);
-    assert_eq!(cap(&[gib, gib], 3, bytes), 0);
-    assert_eq!(cap(&[7 * gib, 7 * gib], 3, |_| None), 0);
+    assert_eq!(tokens(&[7 * gib, 3 * gib]), Some(2048));
+    assert_eq!(tokens(&[gib, gib]), None);
+    assert_eq!(cap(&[7 * gib, 7 * gib], 3, |_| None), None);
 }
 
 #[test]

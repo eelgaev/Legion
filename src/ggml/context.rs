@@ -2475,6 +2475,13 @@ impl ComputeAllocator {
         Self::over(buft, super::padded::Pad::Light).with_unbacked_plans()
     }
 
+    /// [`Self::new`] whose buffer has `floor` bytes at least, where the device has the room: graphs
+    /// of different sizes that take each other's allocators then never make it grow (a `cudaFree`,
+    /// which waits for the device's running work, and a `cudaMalloc`; #1467).
+    pub fn at_least(buft: BufferType, floor: usize) -> Self {
+        Self::over(buft, super::padded::Pad::AtLeast(floor))
+    }
+
     /// This allocator planning the graphs a relayout rewrites as built in a [`Shadow`] (address
     /// space only), so its buffer is sized by the plans its graphs run in: as rewritten, or as
     /// built where the rewrite is not taken or undone. The layouts are the same as without it.

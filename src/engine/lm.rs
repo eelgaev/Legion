@@ -8663,40 +8663,51 @@ impl LmEngine {
             Vec::new()
         };
         let long_past = cfg.ctx_size.saturating_sub(long_micro).max(1);
-        // `--pipeline-auto` (#1467): the largest micro-chunk the memory left on each GPU holds.
-        let pipe_auto = if cfg.pipeline_auto
-            && pipeline_prompt > 0
+        // Prompts pipelined over several GPUs that hold every expert (#1467).
+        let resident = pipeline_prompt > 0
             && layout.node.is_none()
             && ring.is_none()
-            && exec.model().experts().is_none()
-        {
+            && layout.stages.iter().all(|(d, _)| d.is_some())
+            && exec.model().experts().is_none();
+        let mut pipe_auto = 0;
+        if resident {
             let free: Vec<usize> = (layout.stages.iter())
-                .map(|(d, _)| d.map_or(usize::MAX, |d| d.memory().0))
+                .map(|(d, _)| d.map_or(0, |d| d.memory().0))
                 .collect();
-            let ctx = cfg.ctx_size;
-            let cap = pipe_auto::cap(&free, exec.prompt_graphs(), |tokens| {
+            let (ctx, graphs) = (cfg.ctx_size, exec.prompt_graphs());
+            let mut measure = |tokens: usize| {
                 let tokens = tokens.min(ctx).max(1);
                 (exec.measure_prompt_step(tokens, ctx.saturating_sub(tokens)))
-                    .map_err(
-                        |e| tracing::warn!(error = %e, tokens, "--pipeline-auto: not measured"),
-                    )
+                    .map_err(|e| tracing::warn!(error = %e, tokens, "prompt step not measured"))
                     .ok()
-            });
-            tracing::info!(
-                max_micro = cap,
-                step = pipe_auto::STEP,
-                "--pipeline-auto: micro-chunks sized by the prompt (0: no room, the default's)"
-            );
-            cap
-        } else {
+            };
+            // `--pipeline-auto`: the largest micro-chunk the memory left on each GPU holds.
+            let mut floor = None;
             if cfg.pipeline_auto {
+                if let Some((tokens, bytes)) = pipe_auto::cap(&free, graphs, &mut measure) {
+                    pipe_auto = tokens;
+                    floor = Some(bytes);
+                }
                 tracing::info!(
-                    "--pipeline-auto: off (it needs several GPUs of this machine that hold every \
-                     expert, and no sliding-window rings)"
+                    max_micro = pipe_auto,
+                    step = pipe_auto::STEP,
+                    "--pipeline-auto: micro-chunks sized by the prompt (0: no room, the default's)"
                 );
             }
-            0
-        };
+            // Every kept prompt graph's buffer as big as the largest micro-chunk's, so that none
+            // is freed and allocated again while a GPU runs.
+            let floor =
+                floor.or_else(|| measure(micro).filter(|b| pipe_auto::fits(b, &free, graphs)));
+            if let Some(bytes) = floor {
+                tracing::debug!(?bytes, graphs, "prompt graphs' buffers: the least size");
+                exec.set_prompt_floor(bytes);
+            }
+        } else if cfg.pipeline_auto {
+            tracing::info!(
+                "--pipeline-auto: off (it needs several GPUs of this machine that hold every \
+                 expert, and no sliding-window rings)"
+            );
+        }
         // The bounded host tier (one GPU): the pass step measured at load, which caps a
         // lend's passes to the VRAM it left free.
         let tier_step = match (&measured_long[..], &layout.stages[..]) {

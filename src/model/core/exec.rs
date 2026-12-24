@@ -913,6 +913,8 @@ pub struct Executor {
     mtp_kv: Option<KvPool>,
     /// See [`Self::set_pipeline_micro`].
     pipeline_micro: usize,
+    /// See [`Self::set_prompt_floor`].
+    prompt_floor: Vec<usize>,
     /// See [`Self::set_prompt_stop`].
     prompt_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// See [`Self::take_prompt_ran`].
@@ -1290,6 +1292,7 @@ impl Executor {
             spare_rows: rows_out::Spare::default(),
             mtp_kv: None,
             pipeline_micro: 0,
+            prompt_floor: Vec::new(),
             prompt_stop: None,
             prompt_ran: None,
             pipeline_riders: false,
@@ -3744,6 +3747,16 @@ impl Executor {
         self.pipeline_micro = tokens;
     }
 
+    /// Per stage, the least bytes a prompt graph's own compute buffer gets from now on (#1467): the
+    /// biggest micro-chunk's. A new graph takes over the oldest kept one's buffer; where it needed
+    /// more, the buffer was freed and allocated again, and the free waits for the graph the stage's
+    /// GPU is running: a prompt of a new length lost ~60 ms on two L40S. Drops the kept prompt
+    /// graphs, whose buffers have no such floor.
+    pub fn set_prompt_floor(&mut self, bytes: Vec<usize>) {
+        self.prompt_floor = bytes;
+        self.drop_mixed();
+    }
+
     /// The next step, if it is one prompt chunk pipelined in rounds over this machine's stages,
     /// may end early (#1467): once `stop` is set, the first stage starts no further micro-chunk
     /// and the ones under way finish, as if the chunk had ended there. [`Self::take_prompt_ran`]
@@ -5070,6 +5083,10 @@ impl Executor {
             .flatten()
             .unwrap_or_else(|| stage.backend.buffer_type());
         let roomy = headroom::roomy(stage.backend.device().kind(), decode);
+        let floor = match self.prompt_floor.get(s) {
+            Some(&f) if !decode && !verify_kept::is_verify(shape) && !self.exact_steps => f,
+            _ => 0,
+        };
         let shared = meta.then(|| {
             stage.shared[usize::from(!decode)]
                 .get_or_insert_with(|| {
@@ -5123,7 +5140,9 @@ impl Executor {
                         Some(a)
                     })
                     // Long prompts' graphs grow a little with every chunk: headroom.
-                    .unwrap_or_else(|| headroom::step_allocator(buft, padded, roomy, passes)),
+                    .unwrap_or_else(|| {
+                        headroom::step_allocator(buft, padded, roomy, passes, floor)
+                    }),
             ),
         };
         let mut allocator = allocator;
@@ -5182,7 +5201,8 @@ impl Executor {
                                 "out of memory for a step's compute buffer: the lent slots' \
                                  VRAM released, allocating again"
                             );
-                            allocator = Some(headroom::step_allocator(buft, padded, roomy, passes));
+                            allocator =
+                                Some(headroom::step_allocator(buft, padded, roomy, passes, floor));
                             continue;
                         }
                         // The graphs a restore hands its thread may still hold the memory.
@@ -5196,7 +5216,8 @@ impl Executor {
                                 "out of memory for a step's compute buffer: waited for the \
                                  restore to free the prompt's graphs, allocating again"
                             );
-                            allocator = Some(headroom::step_allocator(buft, padded, roomy, passes));
+                            allocator =
+                                Some(headroom::step_allocator(buft, padded, roomy, passes, floor));
                             continue;
                         }
                         Err(GgmlError::Alloc { bytes, .. }) => {
@@ -5223,7 +5244,7 @@ impl Executor {
                                         a
                                     } else {
                                         drop(a);
-                                        headroom::step_allocator(buft, padded, roomy, passes)
+                                        headroom::step_allocator(buft, padded, roomy, passes, floor)
                                     };
                                     tracing::debug!(
                                         stage = s,
@@ -5250,8 +5271,9 @@ impl Executor {
                                 stage.decode.clear();
                                 stage.mixed.clear();
                                 retry = false;
-                                allocator =
-                                    Some(headroom::step_allocator(buft, padded, roomy, passes));
+                                allocator = Some(headroom::step_allocator(
+                                    buft, padded, roomy, passes, floor,
+                                ));
                                 continue;
                             }
                             // `--auto-recover-memory` (#1397): a step whose largest prompt
@@ -5316,8 +5338,9 @@ impl Executor {
                                      shared buffers dropped, built in a buffer of its own"
                                 );
                                 lane = None;
-                                allocator =
-                                    Some(headroom::step_allocator(buft, padded, roomy, passes));
+                                allocator = Some(headroom::step_allocator(
+                                    buft, padded, roomy, passes, floor,
+                                ));
                                 continue;
                             }
                             Err(e) => return Err(e.into()),
