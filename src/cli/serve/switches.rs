@@ -474,6 +474,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// than ggml's, so output can move. Off by default.
     #[arg(long, help_heading = HEADING)]
     shexp_side: bool,
+    /// With --shexp-side: steps of up to TOKENS tokens (9-32, default 9) run the shared expert beside
+    /// the routed ones. A verify step of 4 users has 24-32 rows. Past 9 tokens it runs the kernels it
+    /// runs without this, only at another time: the same output.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(9..=32))]
+    shexp_side_max: Option<u8>,
     /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
     /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
     /// compute stream reads the layer's output projection, mixers, router and shared expert and
@@ -2139,6 +2145,7 @@ impl SwitchArgs {
                 self.no_router_side.then_some(false)
             },
             shexp_side: self.shexp_side.then_some(true),
+            shexp_side_max: self.shexp_side_max.map(i64::from),
             read_ahead: if self.read_ahead {
                 Some(true)
             } else {

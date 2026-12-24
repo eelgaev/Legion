@@ -36,6 +36,10 @@ struct legion_shexp_act {
 // Launches the kernel on `stream`; returns a cudaError_t.
 int legion_shexp_act_launch(const legion_shexp_act * p, void * stream);
 
+// dst[i] = silu(gate[i]) * up[i] for `count` values (steps of 10-32 tokens, whose gate and up come
+// from fp8_mm.cu's GEMMs): ggml's swiglu, its bits. Returns a cudaError_t.
+int legion_shexp_swiglu_launch(const float * gate, const float * up, float * dst, int64_t count, void * stream);
+
 }  // extern "C"
 
 namespace {
@@ -139,6 +143,16 @@ __global__ void __launch_bounds__(WARPS * 32) shexp_act(const legion_shexp_act p
     }
 }
 
+constexpr int GLU_BLOCK = 256;
+
+__global__ void shexp_swiglu(const float * gate, const float * up, float * dst, int64_t count) {
+    const int64_t i = (int64_t) blockIdx.x * GLU_BLOCK + threadIdx.x;
+    if (i < count) {
+        const float g = gate[i];
+        dst[i] = g / (1.0f + expf(-g)) * up[i];
+    }
+}
+
 template <int N>
 void launch(const legion_shexp_act & p, cudaStream_t st) {
     shexp_act<N><<<(p.ff + WARPS - 1) / WARPS + 1, WARPS * 32, 0, st>>>(p);
@@ -163,5 +177,13 @@ extern "C" int legion_shexp_act_launch(const legion_shexp_act * p, void * stream
         case 9: launch<9>(*p, st); break;
         default: return (int) cudaErrorInvalidValue;
     }
+    return (int) cudaGetLastError();
+}
+
+extern "C" int legion_shexp_swiglu_launch(const float * gate, const float * up, float * dst, int64_t count, void * stream) {
+    if (count < 1) {
+        return (int) cudaErrorInvalidValue;
+    }
+    shexp_swiglu<<<(unsigned) ((count + GLU_BLOCK - 1) / GLU_BLOCK), GLU_BLOCK, 0, (cudaStream_t) stream>>>(gate, up, dst, count);
     return (int) cudaGetLastError();
 }
