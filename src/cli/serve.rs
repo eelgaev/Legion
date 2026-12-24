@@ -2913,6 +2913,9 @@ pub async fn run(
             .clone()
             .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
         warmup::shapes(engine.as_ref(), &sizes).await;
+        if let Some(w) = engine.verify_warmup() {
+            warmup::verify(engine.as_ref(), &w).await;
+        }
     }
     let warmed = if e.warmup_prompt > 0 {
         warmup::run(engine.as_ref(), e.warmup_prompt)

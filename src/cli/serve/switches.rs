@@ -1916,6 +1916,16 @@ pub(in crate::cli) struct SwitchArgs {
     /// N verify buffers of device or unified memory per stage. The same kernels (the same bits).
     #[arg(long, help_heading = HEADING, value_name = "GRAPHS", value_parser = clap::value_parser!(u16).range(0..=256))]
     verify_kept_graphs: Option<u16>,
+    /// Qwen3.8-Flash-Next with --spec mtp or dflash and kept verify graphs: before taking requests,
+    /// run verify steps of one sequence at every draft depth and at up to three context lengths (a
+    /// short one, one past the sparse attention's top-k, one past 8K tokens), so that a chat does not
+    /// wait for its graphs to be built and captured in its first seconds. One sequence's steps then
+    /// list the context's pools padded to 2,048, so the graphs last ~8K tokens instead of 256. A few
+    /// seconds at start, and at most --verify-kept-graphs graphs of memory; the log says how much.
+    /// The same output. Default: on for --tp 2 with one rank per GPU, off elsewhere.
+    #[arg(long, help_heading = HEADING, value_name = "on|off", action = clap::ArgAction::Set,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    verify_warmup: Option<bool>,
     /// MiB of compute buffers each pipeline stage's kept verify graphs (--verify-kept-graphs)
     /// may hold; past it the least recently run verify graphs go, the others stay kept. Default
     /// (not given): an eighth of the memory the stage's device has free after the load, at most
@@ -2366,6 +2376,7 @@ impl SwitchArgs {
             stage_graph_exec_steal_ms: self.stage_graph_exec_steal_ms.map(u64::from),
             mtp_kept_graphs: self.mtp_kept_graphs.map(usize::from),
             verify_kept_graphs: self.verify_kept_graphs.map(usize::from),
+            verify_warmup: self.verify_warmup,
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),
             mtp_take_in_now: if self.mtp_take_in_now {

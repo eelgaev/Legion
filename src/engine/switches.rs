@@ -711,6 +711,9 @@ pub struct Switches {
     /// Verify shapes each stage keeps apart from prompt shapes
     /// ([`crate::model::core::set_verify_kept_graphs`]; 0 by default: shared).
     pub verify_kept_graphs: Option<usize>,
+    /// One sequence's verify graphs built before the first request (`--verify-warmup`, #1467);
+    /// `None`: on two GPUs of one process (`--tp 2`) only.
+    pub verify_warmup: Option<bool>,
     /// MiB each stage's kept verify graphs may hold before the least recently run go
     /// ([`crate::model::core::Executor::set_verify_budget`]; `None`: an eighth of the free
     /// memory after the load, at most 2 GiB; 0: no limit).

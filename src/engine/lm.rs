@@ -65,6 +65,7 @@ mod take_in_later;
 mod think_budget;
 mod tp_node;
 pub mod tp_pair;
+mod verify_warmup;
 mod vision;
 mod vram;
 mod vram_trace;
@@ -2787,6 +2788,10 @@ pub struct LmEngine {
     _tier_plan: Option<host_tier::Reservation>,
     /// [`Engine::set_warming`], shared with the worker.
     warming: Arc<AtomicBool>,
+    /// [`Engine::set_verify_warmup`], shared with the worker, and what [`Engine::verify_warmup`]
+    /// asks for.
+    verify_warming: Arc<AtomicBool>,
+    verify_warmup: Option<super::VerifyWarmup>,
     /// [`Engine::refits_cache`]; [`Engine::refit_after_warmup`], shared with the worker.
     refits_cache: bool,
     refit_go: Arc<AtomicBool>,
@@ -6438,6 +6443,17 @@ impl LmEngine {
                 crate::model::core::set_verify_kept_graphs(v);
             }
         }
+        // `--verify-warmup` (#1467): one sequence's verify graphs before the first request, and its
+        // listed pools padded so that they last. Every rank alike: the shapes must agree.
+        let verify_warm = model.hp.arch.name() == "qwen4exp"
+            && (mtp || cfg.spec.kind == crate::spec::SpecKind::Dflash)
+            && crate::model::core::verify_kept_graphs() > 0
+            && cfg.switches.verify_warmup.unwrap_or(cfg.tp_pair.is_some());
+        crate::model::qwen4::set_one_seq_pool_pad(if verify_warm {
+            verify_warmup::POOL_PAD
+        } else {
+            0
+        });
         // `--spec-gate-cost-model` not given: the MTP head's cost model, not the gate, decides
         // its drafts at large batches where that is the default (#1374), before anything
         // below sizes for the drafting batch.
@@ -8693,20 +8709,51 @@ impl LmEngine {
         // A head with its own cache takes in every step's positions even when nothing is drafted;
         // a block drafter drafts any depth in one pass.
         let block = drafting.block_drafts().is_some();
-        let depth =
-            ((matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed).then(|| {
-                let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
-                if block && holds {
-                    crate::spec::depth::DepthModel::block_holding()
-                } else if block {
-                    crate::spec::depth::DepthModel::block()
-                } else {
-                    crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
-                        .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
-                        .steady_prices(exec.meta_co_init())
-                        .fast_climb(cfg.spec.fast_climb)
-                }
-            });
+        let make_depth = {
+            let policy = (matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed;
+            let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
+            let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
+            let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
+            let fast_climb = cfg.spec.fast_climb;
+            move || {
+                policy.then(|| {
+                    if block && holds {
+                        crate::spec::depth::DepthModel::block_holding()
+                    } else if block {
+                        crate::spec::depth::DepthModel::block()
+                    } else {
+                        crate::spec::depth::DepthModel::new(take_in)
+                            .pad_longest(pad_longest)
+                            .steady_prices(steady)
+                            .fast_climb(fast_climb)
+                    }
+                })
+            }
+        };
+        let depth = make_depth();
+        let (warm_depths, verify_warmup) = verify_warm
+            .then(|| {
+                let qsa = crate::model::qwen4::params(&hp).and_then(|p| p.qsa.as_ref());
+                verify_warmup::plan(
+                    spec_k.min(cfg.spec.k),
+                    block,
+                    crate::model::core::verify_kept_graphs(),
+                    qsa.map_or((0, 0), |q| (q.top_k, q.kpool)),
+                    cfg.ctx_size,
+                )
+            })
+            .flatten()
+            .map(|(combos, requests)| {
+                let worker = verify_warmup::WarmDepths {
+                    combos,
+                    now: None,
+                    on: false,
+                    fresh: Box::new(make_depth),
+                };
+                (worker, requests)
+            })
+            .unzip();
+        let verify_warming = Arc::new(AtomicBool::new(false));
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
         let slot_blocks = exec.kv_slot_blocks();
         // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
@@ -9194,6 +9241,8 @@ impl LmEngine {
             tier_fresh: false,
             warming: warming.clone(),
             warming_seen: false,
+            warm_depths,
+            verify_warming: verify_warming.clone(),
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
         };
@@ -9256,6 +9305,8 @@ impl LmEngine {
             conv_tier: conv_handle,
             _tier_plan: tier_plan,
             warming,
+            verify_warming,
+            verify_warmup,
             refits_cache,
             refit_go,
         })
@@ -9669,6 +9720,14 @@ impl Engine for LmEngine {
         self.warming.store(on, Ordering::Release);
     }
 
+    fn verify_warmup(&self) -> Option<super::VerifyWarmup> {
+        self.verify_warmup.clone()
+    }
+
+    fn set_verify_warmup(&self, on: bool) {
+        self.verify_warming.store(on, Ordering::Release);
+    }
+
     fn refits_cache(&self) -> bool {
         self.refits_cache
     }
@@ -9896,6 +9955,10 @@ struct Worker {
     /// ([`Self::warming_changed`]).
     warming: Arc<AtomicBool>,
     warming_seen: bool,
+    /// `--verify-warmup` ([`verify_warmup`]): the depths its requests draft at, and whether they run
+    /// ([`Engine::set_verify_warmup`]).
+    warm_depths: Option<verify_warmup::WarmDepths>,
+    verify_warming: Arc<AtomicBool>,
     /// `--kv-vmm-keep` (#814): the KV pools' tail, lent to the expert cache while no sequence
     /// needs it ([`kv_vmm::KvLend`]).
     kv_lend: Option<kv_vmm::KvLend>,
@@ -10261,6 +10324,7 @@ impl Worker {
                 }
             }
             self.warming_changed();
+            self.verify_warming_changed();
             // `on-demand`: room for the decoding sequences' next step, victims preempted.
             if self.on_demand()
                 && let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting)
@@ -11993,6 +12057,46 @@ impl Worker {
         }
     }
 
+    /// Drafts at every depth in turn while `--verify-warmup`'s requests run; over, the depth policy
+    /// starts as it was built (its steps were first runs, slower than any later one).
+    fn verify_warming_changed(&mut self) {
+        let on = self.verify_warming.load(Ordering::Acquire);
+        let Some(w) = self.warm_depths.as_mut().filter(|w| w.on != on) else {
+            return;
+        };
+        w.on = on;
+        w.now = None;
+        if !on {
+            self.depth = (w.fresh)();
+            if let Some(p) = &mut self.seq_prior {
+                *p = Default::default();
+            }
+        }
+    }
+
+    /// The (depth, drafts) the next step of `batch` drafting sequences takes for `--verify-warmup`:
+    /// one sequence's, while its requests run and the depth policy would choose.
+    fn warm_pair(&mut self, batch: usize) -> Option<(usize, usize)> {
+        let policy = self.depth.is_some();
+        let w = self.warm_depths.as_mut()?;
+        w.now = None;
+        if !w.on || batch != 1 || !policy {
+            return None;
+        }
+        let (pair, again) = w.combos.next();
+        w.now = Some(pair);
+        if again {
+            let (graphs, bytes, free) = self.exec.verify_kept_memory(0);
+            tracing::info!(
+                kept_verify_graphs = graphs,
+                buffers_mib = bytes >> 20,
+                free_vram_mib = free >> 20,
+                "--verify-warmup: every depth ran at this context length"
+            );
+        }
+        Some(pair)
+    }
+
     /// Tells the expert cache when the startup warmup begins or is over
     /// ([`Engine::set_warming`]): it does not learn from the warmup's prompts where a saved
     /// routing heat file filled its slots (the bounded host tier). Over: the last warmup
@@ -12781,6 +12885,10 @@ impl Worker {
                     d.propose(&seq.history, cap, &mut seq.draft.tokens);
                 }
                 seq.draft.tokens.truncate(cap);
+                // `--verify-warmup`: a head's early stop, as its graph differs.
+                if let Some((_, drafts)) = self.warm_depths.as_ref().and_then(|w| w.now) {
+                    seq.draft.tokens.truncate(drafts);
+                }
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
                 let mut n = seq.draft.tokens.len();
@@ -13709,7 +13817,12 @@ impl Worker {
             // The depth policy's choice for every sequence that drafts now (one verify shape).
             // Decoding groups in flight over two machines (#560): no drafts ([`groups_drafts`]).
             let piped_remote = self.exec.has_remote() && self.exec.pipe_in_flight() > 0;
+            let warm = self.warm_pair(draft_batch);
             let chosen = self.depth.as_mut().map(|d| {
+                // `--verify-warmup`'s depth, every draft made whatever its chance.
+                if let Some((depth, _)) = warm {
+                    return (depth, 0.0, 0.0, None);
+                }
                 // One sequence's whole cycle at the depth chosen last ([`DepthModel::tick`]).
                 d.tick(Instant::now());
                 if crate::spec::adaptive::cost_model_gated(draft_batch, &self.spec_config)

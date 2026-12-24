@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use futures::StreamExt as _;
-use legion::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
+use legion::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent, VerifyWarmup};
 
 /// A request for a prompt of `words` repeated words, greedy, `max_tokens` output tokens.
 fn request_for(model: &str, words: usize, max_tokens: u32) -> GenerateRequest {
@@ -125,6 +125,25 @@ pub(super) async fn shapes(engine: &dyn Engine, sizes: &[usize]) {
         sizes = ?plan,
         seconds = started.elapsed().as_secs_f64(),
         "warmup shapes done"
+    );
+}
+
+/// `--verify-warmup` (#1467): the requests that build one sequence's verify graphs, one after the
+/// other. A failure only logs a warning.
+pub(super) async fn verify(engine: &dyn Engine, w: &VerifyWarmup) {
+    let started = Instant::now();
+    engine.set_verify_warmup(true);
+    for &n in &w.prompts {
+        if let Err(e) = run_for(engine, n, w.tokens).await {
+            tracing::warn!(tokens = n, "verify warmup skipped: {e:#}");
+        }
+    }
+    engine.set_verify_warmup(false);
+    tracing::info!(
+        prompts = ?w.prompts,
+        output_tokens = w.tokens,
+        seconds = started.elapsed().as_secs_f64(),
+        "verify graphs warmed up (--verify-warmup off: not)"
     );
 }
 
