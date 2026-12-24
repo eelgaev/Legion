@@ -1006,3 +1006,100 @@ fn q8_0_draft_weights_copy_a_ranks_share() {
         assert!(e.contains(&past) && e.contains("block_count"), "{e}");
     }
 }
+
+/// Codebooks of `vocab` rows of `rank` values, as BF16 or F32 bytes.
+fn noise_book(vocab: usize, rank: usize, seed: u64, bf16: bool) -> Vec<u8> {
+    let mut rng = crate::engine::sampling::Rng::new(seed);
+    (0..vocab * rank)
+        .flat_map(|_| {
+            let v = (rng.next_f64() * 2.0 - 1.0) as f32;
+            if bf16 {
+                ((v.to_bits() >> 16) as u16).to_ne_bytes().to_vec()
+            } else {
+                v.to_ne_bytes().to_vec()
+            }
+        })
+        .collect()
+}
+
+/// The pairwise scores as the walk summed them before #1456: one candidate after the other.
+fn one_after_the_other(
+    (ty, rank): (crate::ggml::ffi::ggml_type, usize),
+    (pred, succ): (&[u8], &[u8]),
+    prev: u32,
+    proj: &[f32],
+    candidates: &[u32],
+) -> Vec<f32> {
+    let row = |book: &[u8], t: u32| {
+        let bytes = crate::ggml::row_size(ty, rank);
+        super::model::floats(ty, &book[t as usize * bytes..][..bytes], rank)
+    };
+    let gate: Vec<f32> = (row(pred, prev).iter().zip(proj))
+        .map(|(a, b)| a * b)
+        .collect();
+    (candidates.iter())
+        .map(|&c| gate.iter().zip(row(succ, c)).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+/// Side by side, every candidate's score keeps its bits: for as many candidates as a group holds,
+/// fewer and more, BF16 codebooks (the checkpoints') and F32.
+#[test]
+fn scores_side_by_side_are_the_scores_one_by_one() {
+    let (vocab, rank) = (400usize, 256usize);
+    let mut rng = crate::engine::sampling::Rng::new(9);
+    for (ty, bf16) in [(types::BF16, true), (types::F32, false)] {
+        let pred = noise_book(vocab, rank, 1, bf16);
+        let succ = noise_book(vocab, rank, 2, bf16);
+        for k in [1usize, 5, 16, 20, 32] {
+            let s = Selector::new(rank, k, ty, pred.clone(), succ.clone());
+            let mut scratch = Vec::new();
+            for _ in 0..20 {
+                let proj: Vec<f32> = (0..rank).map(|_| rng.next_f64() as f32 - 0.5).collect();
+                let mut token = || (rng.next_f64() * vocab as f64) as u32;
+                let (prev, cand) = (token(), (0..k).map(|_| token()).collect::<Vec<_>>());
+                let now = s.pair_scores(prev, &proj, &cand, &mut scratch);
+                let before = one_after_the_other((ty, rank), (&pred, &succ), prev, &proj, &cand);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&now), bits(&before), "{k} candidates");
+            }
+        }
+    }
+}
+
+/// A walk's time at DFlash 2's sizes (7 positions, 16 candidates, rank 256, 248,320 tokens) and that of
+/// its pairwise scores alone the way before #1456.
+#[test]
+#[ignore = "timing"]
+fn walk_time() {
+    let (vocab, rank, k, n) = (248_320usize, 256usize, 16usize, 7usize);
+    let (pred, succ) = (
+        noise_book(vocab, rank, 1, true),
+        noise_book(vocab, rank, 2, true),
+    );
+    let s = Selector::new(rank, k, types::BF16, pred.clone(), succ.clone());
+    let mut rng = crate::engine::sampling::Rng::new(3);
+    let rounds = 400;
+    let blocks: Vec<(u32, Vec<u32>, Vec<f32>, Vec<f32>)> = (0..2 * rounds)
+        .map(|_| {
+            let mut token = || (rng.next_f64() * vocab as f64) as u32;
+            let (last, cand) = (token(), (0..n * k).map(|_| token()).collect());
+            let mut noise = |m: usize| (0..m).map(|_| rng.next_f64() as f32).collect::<Vec<_>>();
+            (last, cand, noise(n * k), noise(n * rank))
+        })
+        .collect();
+    let us = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+    let t = std::time::Instant::now();
+    for (last, cand, unary, proj) in &blocks[..rounds] {
+        std::hint::black_box(s.walk(*last, cand, unary, proj, 0.0, &mut rng).tokens);
+    }
+    let now = us(t);
+    let t = std::time::Instant::now();
+    for (last, cand, _, proj) in &blocks[rounds..] {
+        for (cand, proj) in cand.chunks(k).zip(proj.chunks(rank)) {
+            let ty = (types::BF16, rank);
+            std::hint::black_box(one_after_the_other(ty, (&pred, &succ), *last, proj, cand));
+        }
+    }
+    println!("a walk {now:.1} us; its scores one by one {:.1} us", us(t));
+}
