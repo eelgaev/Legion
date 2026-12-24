@@ -178,3 +178,17 @@ async fn nemochonk_ranks_give_one_ranks_text() {
         assert_eq!(one, two, "mtp {mtp}");
     }
 }
+
+#[test]
+fn a_panic_on_rank_1_stops_the_pair() {
+    for panics in [false, true] {
+        let sum = cpu_sum();
+        let guard = AbortOnPanic(sum.clone());
+        let rank1 = std::thread::spawn(move || {
+            let _guard = guard;
+            assert!(!panics, "rank 1 stopped in a step");
+        });
+        assert_eq!(rank1.join().is_err(), panics);
+        assert_eq!(sum.failed(), panics);
+    }
+}

@@ -57,7 +57,8 @@ __device__ __forceinline__ bool last_block(uint32_t * counter) {
 }
 
 // Once one wait timed out (the error word), the rest give up at once: the step fails anyway.
-__device__ void await_flag(const legion_pair_sum & p, volatile uint64_t * flag, uint64_t v) {
+// Whether the flag came.
+__device__ bool await_flag(const legion_pair_sum & p, volatile uint64_t * flag, uint64_t v) {
     const uint64_t t0       = now_ns();
     volatile uint32_t * err = (volatile uint32_t *) p.err;
     int polls               = 0;
@@ -65,10 +66,13 @@ __device__ void await_flag(const legion_pair_sum & p, volatile uint64_t * flag, 
         // The error word is host memory: read now and then only.
         if ((++polls & 255) == 0 && (*err != 0 || (int64_t) (now_ns() - t0) > p.timeout_ns)) {
             *err = 1;
-            break;
+            return false;
         }
     }
-    __threadfence();
+    // Another GPU wrote the flag and the slot: a release and an acquire only pair up if the scope
+    // of each holds both threads (PTX ISA, 8.7 and 8.9.4).
+    __threadfence_system();
+    return true;
 }
 
 // T: float4 where the addresses and the length allow, else float. A thread sends and adds the
@@ -120,15 +124,24 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
     // block raises the flag once all of them have.
     __threadfence_system();
     __syncthreads();
+    bool ready = true;
     if (threadIdx.x == 0) {
+        // The writes of the block's other threads, which the barrier brought here, before the
+        // count: a release covers what comes before its own fence (PTX ISA, 8.8).
+        __threadfence_system();
         if (last_block(p.sent)) {
             __threadfence_system();
             *(volatile uint64_t *) (p.peer_flags + slot * p.flag_stride) = v;
         }
-        await_flag(p, (volatile uint64_t *) (p.flags + slot * p.flag_stride), v);
+        ready = await_flag(p, (volatile uint64_t *) (p.flags + slot * p.flag_stride), v);
     }
-    __syncthreads();
-    if (wide) {
+    if (!__syncthreads_and(ready)) {
+        // Never sent, or still being written: not added (the step fails).
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < p.n;
+             i += (int64_t) gridDim.x * blockDim.x) {
+            p.dst[i] = 0.0f;
+        }
+    } else if (wide) {
         add_part<float4>(p, from);
     } else {
         add_part<float>(p, from);

@@ -130,3 +130,33 @@ fn the_answers_left_unread_are_the_last_steps_and_after() {
     assert_eq!(settle_left(2, 1, false), Some(0));
     assert_eq!(settle_left(7, 7, false), Some(0));
 }
+
+/// Rank 0's step fails while rank 1 may still run it: the pair stops. Without it rank 1 took
+/// rank 0's next step for the rest of the old one, and both added the wrong parts from then on.
+#[test]
+fn a_failed_step_on_rank_0_stops_the_pair() {
+    use crate::ggml::Backend;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::nemochonk::tiny::write(&path, 11, 8).unwrap();
+    let g = crate::gguf::GgufFile::open(&path).unwrap();
+    let cpu = Backend::cpu().unwrap();
+    let buft = cpu.buffer_type();
+    let model = crate::model::core::Model::load(&g, |_| buft).unwrap();
+    let mut exec = Executor::new(model, cpu, 4, 1, 0).unwrap();
+    let sum = Arc::new(PairSum::new([buft, buft], buft, 64).unwrap());
+    let (link, serve) = crate::node::local::local_link();
+    let rank1 = std::thread::spawn(move || serve.serve(&mut |_| Reply::Done));
+    exec.set_tp_lead(TpLead::pair(link, sum.clone(), Some(rank1)));
+    let step = commit_wire(&[]);
+    exec.tp_run(&step, |_| Ok(())).unwrap();
+    assert!(!sum.failed());
+    let failed = exec.tp_run(&step, |_| Err::<(), _>(err("no memory".into())));
+    assert!(failed.unwrap_err().to_string().contains("no memory"));
+    assert!(sum.failed());
+    // Later steps fail before anything runs.
+    let ran = exec.tp_run(&step, |_| -> Result<(), _> {
+        panic!("a step after the failure")
+    });
+    assert!(ran.is_err());
+}
