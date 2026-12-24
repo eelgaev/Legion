@@ -704,7 +704,9 @@ pub(crate) fn default_mtp_ungated(
 /// `--spec-fixed`) to its cost model where `--spec-gate-cost-model` is not given: for a
 /// qwen4exp target on one integrated GPU (`single`: no tensor parallelism, no second stage or
 /// machine, #1373). There a verify step's rows cost little next to the weights it reads, so a
-/// few drafts still pay at 16 users; the depth policy drafts nothing where they do not. Other
+/// few drafts still pay at 16 users; the depth policy drafts nothing where they do not. Also
+/// for Muse Glimmer with `--tp 2` on two GPUs without peer access (`far_pair`): on two L40S the
+/// gate cut 6 users' 1,265 tok/s to 321 at 8 on text the drafter copies. Other
 /// targets' existing DFlash commands stay gated (`--spec-gate-cost-model off` ungates them).
 pub(crate) fn default_block_ungated(
     arch: &str,
@@ -712,8 +714,30 @@ pub(crate) fn default_block_ungated(
     fixed: bool,
     integrated: bool,
     single: bool,
+    far_pair: bool,
 ) -> bool {
-    block && !fixed && integrated && single && arch == "qwen4exp"
+    let one_integrated = integrated && single && arch == "qwen4exp";
+    block && !fixed && (one_integrated || far_pair && arch == crate::model::muse::ARCH)
+}
+
+/// `--spec-draft-hold-take-ins` where it is not given: for a qwen4exp target (#1373) and for Muse
+/// Glimmer without a fixed depth (`muse`, #1377), but not for a drafter split over two GPUs with
+/// peer access (`near_split`), where it was not measured (#1428).
+pub(crate) fn default_hold_take_ins(qwen4exp: bool, muse: bool, near_split: bool) -> bool {
+    qwen4exp || muse && !near_split
+}
+
+/// Batch size from which the depth policy times plain steps first and prices them by themselves
+/// ([`crate::spec::depth::DepthModel::time_plain_from`]), if at all: the batches
+/// `--spec-max-batch` would stop, for an ungated Muse Glimmer block drafter (`muse_ungated`) with
+/// `--tp 2` on two GPUs without peer access (`far_pair`, #1428). Other targets' block drafters
+/// (Flash-Next's DFlash 2) keep their policy.
+pub(crate) fn plain_steps_from(
+    muse_ungated: bool,
+    far_pair: bool,
+    max_batch: usize,
+) -> Option<usize> {
+    (muse_ungated && far_pair).then_some(max_batch)
 }
 
 /// `--spec-max-batch` where it is not given, if the model has a default of its own (#1377): a
@@ -6823,7 +6847,11 @@ impl LmEngine {
         // took each sequence's step in alone, 16 small graphs a step at 16 users. Not with a
         // fixed depth (--spec-fixed, --deterministic), whose rounds always draft.
         let muse = hp.arch.name() == crate::model::muse::ARCH && !cfg.spec.fixed;
-        cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp || muse);
+        // Nor by default where `--tp 2` splits it over two GPUs with peer access: not measured.
+        let near_split = tp_node::splits_drafter(&cfg)
+            && cfg.tp_pair.as_ref().is_some_and(|p| !p.sum.over_host());
+        let holds = default_hold_take_ins(qwen4exp, muse, near_split);
+        cfg.spec.draft_hold_take_ins.get_or_insert(holds);
         // And one draft pass for every drafting user (#1377): it drafted each one alone, a
         // read of the 202K-row head each.
         cfg.spec.draft_one_pass.get_or_insert(muse);
@@ -6936,7 +6964,8 @@ impl LmEngine {
             );
         }
         // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
-        // not the gate, decides its depth at many users on one integrated GPU (#1373).
+        // not the gate, decides its depth at many users on one integrated GPU (#1373), and
+        // Muse Glimmer's with `--tp 2` without peer access.
         if !cfg.spec.gate_cost_model_given
             && default_block_ungated(
                 hp.arch.name(),
@@ -6944,13 +6973,14 @@ impl LmEngine {
                 cfg.spec.fixed,
                 integrated,
                 one_gpu,
+                cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
             )
         {
             cfg.spec.gate_cost_model = false;
             tracing::info!(
                 max_batch = cfg.spec.max_batch,
                 "the block drafter drafts past --spec-max-batch where the depth policy finds \
-                 it pays, on this integrated GPU (--spec-gate-cost-model on: gated as elsewhere)"
+                 it pays (--spec-gate-cost-model on: gated as elsewhere)"
             );
         }
         let spec_k = if drafting.is_on() {
@@ -8880,12 +8910,25 @@ impl LmEngine {
             let fast_climb = cfg.spec.fast_climb;
             // Only where the problem was measured: `--tp 2` on two GPUs without peer access (#1467).
             let clean_prices = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
+            // Batches the gate would stop, there: weighed against a plain step timed steady.
+            let muse = hp.arch.name() == crate::model::muse::ARCH;
+            let plain_from = plain_steps_from(
+                muse && !cfg.spec.gate_cost_model,
+                clean_prices,
+                cfg.spec.max_batch,
+            );
             move || {
                 policy.then(|| {
-                    if block && holds {
-                        crate::spec::depth::DepthModel::block_holding()
-                    } else if block {
-                        crate::spec::depth::DepthModel::block()
+                    if block {
+                        let mut d = if holds {
+                            crate::spec::depth::DepthModel::block_holding()
+                        } else {
+                            crate::spec::depth::DepthModel::block()
+                        };
+                        if let Some(n) = plain_from {
+                            d.time_plain_from(n);
+                        }
+                        d
                     } else {
                         crate::spec::depth::DepthModel::new(take_in)
                             .pad_longest(pad_longest)
@@ -14172,8 +14215,13 @@ impl Worker {
                 if let [one] = drafting[..] {
                     d.one_sequence(one.id);
                 }
+                let gain = if d.large_batch(drafting.len()) {
+                    crate::spec::adaptive::AdaptiveState::early_gain
+                } else {
+                    crate::spec::adaptive::AdaptiveState::gain
+                };
                 let gains: Vec<Vec<f32>> = (drafting.iter())
-                    .map(|s| (0..=k_max).map(|j| s.adaptive.gain(j)).collect())
+                    .map(|s| (0..=k_max).map(|j| gain(&s.adaptive, j)).collect())
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);

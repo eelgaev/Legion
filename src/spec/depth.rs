@@ -112,6 +112,12 @@ const BLOCK_FIRST: [usize; 4] = [0, 0, FIRST_TIMED, FIRST_TIMED];
 /// (`--spec-min-confidence`), is tried again. After these the policy goes on without.
 const BLOCK_FIRST_TRIES: usize = 12;
 
+/// Plain steps of a large batch to time before drafting is weighed against them
+/// ([`DepthModel::time_plain_from`]): a lower second one replaces the first.
+const PLAIN_STEPS: u32 = 2;
+/// Rounds a batch size spends on them at most.
+const PLAIN_TRIES: usize = 6;
+
 /// The deepest of [`BLOCK_FIRST`]: a round whose sequences cannot all draft this many does not
 /// run them ([`DepthModel::set_runs_choice`]).
 pub const FIRST_TIMED: usize = 1;
@@ -486,6 +492,10 @@ struct Costs {
     /// ([`BLOCK_FIRST_TRIES`]).
     first: usize,
     tries: usize,
+    /// By sequences, a large batch's steps without drafts after one of as many rows, and the
+    /// rounds spent on timing them ([`DepthModel::time_plain_from`]).
+    plain: Vec<Mean>,
+    plain_tries: Vec<usize>,
     /// By verify shape (rows), step time over the rows that carry drafts.
     fill: Vec<Fill>,
 }
@@ -617,6 +627,11 @@ pub struct DepthModel {
     last_built: bool,
     /// Whether steps that build or capture a graph stay out of the prices ([`Self::clean_prices`]).
     clean: bool,
+    /// The fewest sequences of [`Self::time_plain_from`] (`usize::MAX`: off).
+    plain_from: usize,
+    /// The sequences of the last [`Self::choose`] where it said 0 to a batch of
+    /// [`Self::time_plain_from`]: the next step is a plain one.
+    plain_of: Option<usize>,
     /// The depth above the held one being tried, for a batch of how many sequences, and its steps so
     /// far ([`Self::clean_prices`]).
     trying: Option<(usize, usize, u32)>,
@@ -701,6 +716,8 @@ impl DepthModel {
             last_ms: 0.0,
             last_built: false,
             clean: false,
+            plain_from: usize::MAX,
+            plain_of: None,
             trying: None,
             choices: 0,
             times_first: true,
@@ -975,6 +992,39 @@ impl DepthModel {
         }
     }
 
+    /// A block drafter's batches of `n` sequences or more (at least two) price a plain step (no
+    /// drafts) by its own steps, and run it first until [`PLAIN_STEPS`] of them were timed, once
+    /// per batch size and context bucket. Steps are priced by their rows, so 16 sequences
+    /// without drafts had the price of 4 with three each: for Muse Glimmer on two L40S 45 ms,
+    /// where they take 29. The policy reaches depth 0 again only from depth 1, so text whose
+    /// drafts fail went on drafting for ~80 rounds. Never called: off.
+    pub fn time_plain_from(&mut self, n: usize) {
+        self.plain_from = n.max(2);
+    }
+
+    /// Whether a batch of `b` sequences is one of [`Self::time_plain_from`]'s: its gains are
+    /// [`crate::spec::adaptive::AdaptiveState::early_gain`]'s.
+    pub fn large_batch(&self, b: usize) -> bool {
+        self.block && b >= self.plain_from
+    }
+
+    /// Whether a batch of `b` sequences runs a plain step now to time it
+    /// ([`Self::time_plain_from`]), and counts it: at most [`PLAIN_TRIES`] (a step that took in
+    /// a prompt too is not timed).
+    fn times_plain(&mut self, b: usize) -> bool {
+        if !self.large_batch(b) {
+            return false;
+        }
+        let costs = &mut self.buckets[self.active];
+        if costs.plain_tries.len() <= b {
+            costs.plain_tries.resize(b + 1, 0);
+        }
+        let timed = costs.plain.get(b).map_or(0, |m| m.n);
+        let owed = timed < PLAIN_STEPS && costs.plain_tries[b] < PLAIN_TRIES;
+        costs.plain_tries[b] += usize::from(owed);
+        owed
+    }
+
     /// Under a cap of `cap` (0: not the head's drafts), the drafter made `drafted` drafts, with
     /// these probabilities when it reports them, and the first `accepted` were accepted: every
     /// draft up to the first rejected one is judged, and the drafts made tell how far the
@@ -1117,6 +1167,12 @@ impl DepthModel {
             costs.step.resize(rows + 1, Mean::default());
         }
         costs.step[rows].add(ms);
+        if !self.switched && self.plain_of == Some(rows) {
+            if costs.plain.len() <= rows {
+                costs.plain.resize(rows + 1, Mean::default());
+            }
+            costs.plain[rows].add(ms);
+        }
         if !self.steady {
             return true;
         }
@@ -1309,6 +1365,12 @@ impl DepthModel {
     /// its fit come from the same context bucket: a bucket without a fit keeps its step time.
     pub fn verify_ms(&self, b: usize, k: usize) -> Option<f64> {
         let rows = b * (1 + k);
+        if k == 0
+            && b >= self.plain_from
+            && let Some(ms) = self.nearest(|c| measured(&c.plain, b))
+        {
+            return Some(ms);
+        }
         let (step, fit) = self.nearest_bucket(|i| {
             let fit = self.buckets[i].fill.get(rows).and_then(Fill::fit);
             Some((self.price_in(i, rows)?, fit))
@@ -1502,6 +1564,8 @@ impl DepthModel {
         let same = solo && self.pure && self.solo_last == Some(k);
         self.cycle_of = same.then_some(k);
         self.solo_last = solo.then_some(k);
+        let plain = k == 0 && self.large_batch(gains.len());
+        self.plain_of = plain.then_some(gains.len());
         k
     }
 
@@ -1611,6 +1675,10 @@ impl DepthModel {
                 return k;
             }
         }
+        // A large batch's plain steps come first ([`Self::time_plain_from`]).
+        if self.times_plain(b) {
+            return 0;
+        }
         let known = if self.block {
             self.current
         } else {
@@ -1709,7 +1777,9 @@ impl DepthModel {
                 (_, d) if d > 0 => d - 1,
                 (_, d) => d + 1,
             };
-            if probe < best && b == 1 {
+            // Nor does a large batch that drafts nothing try one draft every time where it was far
+            // behind ([`Self::time_plain_from`]): 16 users' two rounds at 60 ms against 32.
+            if probe < best && b == 1 || best == 0 && self.large_batch(b) {
                 self.probe_down(b, best, probe, &scores)
             } else {
                 probe
@@ -1744,7 +1814,8 @@ impl DepthModel {
         k
     }
 
-    /// A probe slot's depth where it would probe `probe`, below `best` ([`PROBE_BACKOFF`]):
+    /// A probe slot's depth where it would probe `probe`, below `best` (or above a large batch's
+    /// depth 0, [`PROBE_BACKOFF`]):
     /// `best` until the next probe down is due, then `probe`, with the gap to the one after it
     /// doubled while `probe`'s shape is measured and `scores` puts it far below `best`. The
     /// condition is checked at every probe slot: a neighbour that comes close or is not measured

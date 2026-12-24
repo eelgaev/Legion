@@ -75,10 +75,11 @@ pub(super) struct DraftSettings {
     /// `--spec-max-batch`) holds the decoding sequences' rows on the host, and the next round
     /// that drafts (or the 64th held row) takes them in first, in one graph: an idle drafter
     /// costs nothing per step (Qwen4-35B-A3B NVFP4 with its DFlash 2 drafter on a GB10, gated
-    /// at 8+ users: 16 users 242 -> 262 tok/s). `off`: every step's rows go in at once. Default:
+    /// at 8+ users: 16 users 242 -> 262 tok/s), also where --tp 2 splits the drafter over two
+    /// GPUs. `off`: every step's rows go in at once. Default:
     /// `on` for a qwen4exp target and for a Muse Glimmer target without --spec-fixed or
     /// --deterministic (its DFlash drafter took each user's rows in alone, every step), `off`
-    /// for others. The same positions reach the drafter
+    /// for others and for a drafter that --tp 2 splits over two GPUs with peer access. The same positions reach the drafter
     /// either way; only rounding of its cache can differ, so drafts (never the verified tokens'
     /// rule) and with them acceptance and greedy text may move.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,

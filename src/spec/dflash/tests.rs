@@ -1182,6 +1182,77 @@ fn failed_round(pair: Option<DraftSums>) {
     }
 }
 
+/// A drafter split over the two GPUs of `--tp 2` holds the take-ins of rounds that draft nothing,
+/// and drafts what the whole drafter does that took every step in at once.
+#[test]
+fn a_pairs_split_drafter_holds_take_ins() {
+    use crate::model::core::pair::sum::PairSum;
+    let fx = Fixture::new();
+    let c = TinyDraft {
+        n_ff: 128,
+        ..TinyDraft::default()
+    };
+    let hf = fx.root.join("hf");
+    tiny::write_hf(&hf, &c, HfDtype::F32).unwrap();
+    let a = tokens_to(20);
+    // (tokens known, first row, rows, drafts asked for): two rounds that only take in.
+    let rounds = [
+        (10, 0, 10, 7),
+        (11, 10, 1, 0),
+        (12, 11, 1, 0),
+        (14, 12, 2, 7),
+    ];
+    let run = |d: &mut DflashDrafter| -> Vec<(Draft, bool)> {
+        (rounds.iter())
+            .map(|&(n, start, ran, max)| {
+                let out = step(d, 1, &a[..n], start, ran, max, 0);
+                (out, d.held.contains_key(&1))
+            })
+            .collect()
+    };
+    let whole = run(&mut fx.load(&hf, sampling(64)));
+    let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    let sums = DraftSums::Pair(Arc::new(PairSum::new([cpu, cpu], cpu, 4096).unwrap()));
+    let ranks: Vec<_> = (0..2)
+        .map(|rank| {
+            let (info, sums) = (fx.info(&hf), sums.clone());
+            std::thread::spawn(move || {
+                let tp = TpShare {
+                    sums,
+                    gpu: 0,
+                    rank,
+                    n_ranks: 2,
+                };
+                let opts = DflashOptions {
+                    tp: Some(tp),
+                    hold_take_ins: true,
+                    ..sampling(64)
+                };
+                let mut d = DflashDrafter::load(&info, opts).unwrap();
+                assert!(d.holds_take_ins(), "rank {rank}");
+                d
+            })
+        })
+        .map(|t| t.join().unwrap())
+        .collect();
+    let got: Vec<Vec<(Draft, bool)>> = std::thread::scope(|s| {
+        let threads: Vec<_> = (ranks.into_iter())
+            .map(|mut d| s.spawn(move || run(&mut d)))
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for rank in &got {
+        let held: Vec<bool> = rank.iter().map(|r| r.1).collect();
+        assert_eq!(held, [false, true, true, false]);
+    }
+    for (i, (g, w)) in got[0].iter().zip(&whole).enumerate() {
+        assert_eq!(g.0.probs.len(), w.0.probs.len(), "round {i}");
+        for (a, b) in g.0.probs.iter().zip(&w.0.probs) {
+            assert!(max_diff(a, b) < 1e-4, "round {i}");
+        }
+    }
+}
+
 /// `--tp-draft-split` over two ranks: when rank 0's round fails and so do the zero sums it
 /// owes (no graph for them, injected), its communicator fails and cuts the connections, so
 /// rank 1's round fails at once (not at the 30 s timeout) with a failed communicator too.

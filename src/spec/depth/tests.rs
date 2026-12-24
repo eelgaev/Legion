@@ -832,6 +832,91 @@ fn a_block_drafter_charges_the_switch_once_per_depth_change() {
     assert_eq!(free.choose(&gains, 6), 3);
 }
 
+/// 16 users whose drafts mostly fail, after 4 users drafted three each (16 rows too, but dearer):
+/// a plain step is timed first and priced by its own steps, so the policy stops drafting at once.
+#[test]
+fn a_block_drafters_large_batch_prices_plain_steps_by_their_own() {
+    let price = |k: usize| [28.5, 33.5, 41.7, 47.3, 51.5, 54.9, 58.1, 63.9][k];
+    let run = |from: Option<usize>, b: usize| {
+        let gains = vec![geo(0.2, 7).remove(0); b];
+        let mut m = past_first(DepthModel::block());
+        if let Some(n) = from {
+            m.time_plain_from(n);
+        }
+        steady(&mut m, b, 45.0);
+        for k in 1..=7 {
+            steady(&mut m, b * (1 + k), price(k));
+        }
+        m.record_passes(b, 1, 17.0);
+        m.record_take_in(b, 7.0);
+        let mut picks = Vec::new();
+        for _ in 0..PROBE_EVERY - 2 {
+            let k = m.choose(&gains, 7);
+            m.record_step(b * (1 + k), price(k));
+            picks.push(k);
+        }
+        (picks, m)
+    };
+    let drafts = |p: &[usize]| p.iter().filter(|&&k| k > 0).count();
+    let (timed, mut m) = run(Some(8), 16);
+    // The policy starts at its first depth, then drops.
+    assert!(
+        timed.starts_with(&[0, 0, 0]) && timed.ends_with(&[0; 8]),
+        "{timed:?}"
+    );
+    // 4 users at three drafts each do not move the price of 16 plain ones.
+    m.choose(&vec![geo(0.9, 7).remove(0); 4], 3);
+    steady(&mut m, 16, 45.0);
+    assert_eq!(m.verify_ms(16, 0), Some(28.5));
+    // Off, or below the batch it starts at: as before.
+    assert_eq!(drafts(&run(None, 16).0), PROBE_EVERY - 2);
+    assert_eq!(run(Some(8), 4).0, run(None, 4).0);
+}
+
+/// A large batch that drafts nothing, far ahead of one draft, probes it less and less often; as
+/// soon as drafts pay it climbs.
+#[test]
+fn a_large_batch_without_drafts_probes_less_often() {
+    let price = |k: usize| [28.5, 33.5, 41.7, 47.3, 51.5, 54.9, 58.1, 63.9][k];
+    let probes = |large: bool| {
+        let mut m = past_first(DepthModel::block());
+        if large {
+            m.time_plain_from(8);
+        }
+        for k in 0..=7 {
+            steady(&mut m, 16 * (1 + k), price(k));
+        }
+        m.record_passes(16, 1, 17.0);
+        m.record_take_in(16, 0.1);
+        let mut run = |p: f32, n: usize| -> Vec<usize> {
+            let gains = vec![geo(p, 7).remove(0); 16];
+            (0..n)
+                .map(|_| {
+                    let k = m.choose(&gains, 7);
+                    m.record_step(16 * (1 + k), price(k));
+                    k
+                })
+                .collect()
+        };
+        let idle = run(0.2, 20 * PROBE_EVERY);
+        let late = idle[4 * PROBE_EVERY..].iter().filter(|&&k| k > 0).count();
+        (late, run(0.9, PROBE_EVERY).iter().any(|&k| k > 2))
+    };
+    let (often, (seldom, climbs)) = (probes(false).0, probes(true));
+    assert!(seldom * 3 <= often, "{seldom} against {often}");
+    assert!(climbs);
+}
+
+/// A batch whose plain steps are never timed (each takes in a prompt too) gives up on them.
+#[test]
+fn a_plain_step_that_is_never_timed_is_not_tried_forever() {
+    let gains = vec![geo(0.9, 7).remove(0); 16];
+    let mut m = past_first(DepthModel::block());
+    m.time_plain_from(8);
+    let plain = (0..20).filter(|_| m.choose(&gains, 7) == 0).count();
+    assert_eq!(plain, 6);
+}
+
 #[test]
 fn a_block_drafters_probe_runs_two_steps() {
     // A flat verify step: the policy settles at 7, and its probes (6, every PROBE_EVERY

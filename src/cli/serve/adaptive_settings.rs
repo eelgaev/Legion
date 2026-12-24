@@ -51,7 +51,8 @@ pub(super) struct AdaptiveSettings {
     /// integrated GPU too), and `off` for a qwen4exp target's block drafter such as DFlash 2
     /// (without --spec-fixed) on one integrated GPU: one GB10 decoded Qwen4-35B-A3B NVFP4 with
     /// its DFlash 2 drafter (and #1373's other defaults) 167.1 -> 198.6 tok/s at 8 users and
-    /// 242.8 -> 287.6 at 16. Other targets' block drafters stay gated unless `off` is given:
+    /// 242.8 -> 287.6 at 16, and `off` for Muse Glimmer's DFlash 2 drafter with --tp 2 on two
+    /// GPUs without peer access. Other targets' block drafters stay gated unless `off` is given:
     /// one GB10 decoded 16 users of Qwen3.8-27B NVFP4 with DFlash 2 at 229 tok/s instead of
     /// 125. Greedy text where drafting changes moves, as with any depth change.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,

@@ -330,3 +330,22 @@ fn gated_depth_caps_past_the_gate() {
     assert_eq!(adaptive_k(1.0, 15, 11, &zero), 0);
     assert_eq!(gated_depth(&zero), 0);
 }
+
+/// A new sequence whose drafts fail: the early gain is down to what the steps gave after a few of
+/// them, where the decayed one still counts on the prior; later both agree.
+#[test]
+fn an_early_gain_leaves_its_prior_after_a_few_steps() {
+    let mut s = AdaptiveState::default();
+    assert_eq!(s.early_gain(7), s.gain(7));
+    for _ in 0..6 {
+        s.record_chain(7, 7, 0);
+    }
+    assert!(s.early_gain(7) < 1.6, "{}", s.early_gain(7));
+    assert!(s.gain(7) > 2.3, "{}", s.gain(7));
+    assert_eq!(s.early_gain(0), 1.0);
+    for _ in 0..200 {
+        s.record_chain(7, 7, 3);
+    }
+    assert!((s.early_gain(7) - 4.0).abs() < 0.01 && (s.gain(7) - 4.0).abs() < 0.01);
+    assert!((s.early_gain(2) - 3.0).abs() < 0.01);
+}

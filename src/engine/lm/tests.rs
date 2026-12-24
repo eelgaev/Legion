@@ -66,15 +66,51 @@ fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
 
 #[test]
 fn block_drafters_draft_ungated_on_one_integrated_gpu() {
-    assert!(default_block_ungated("qwen4exp", true, false, true, true));
+    let ungated = |arch, block, fixed, integrated, single| {
+        default_block_ungated(arch, block, fixed, integrated, single, false)
+    };
+    assert!(ungated("qwen4exp", true, false, true, true));
     // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
-    assert!(!default_block_ungated("qwen4exp", false, false, true, true));
-    assert!(!default_block_ungated("qwen4exp", true, true, true, true));
-    assert!(!default_block_ungated("qwen4exp", true, false, false, true));
-    assert!(!default_block_ungated("qwen4exp", true, false, true, false));
+    assert!(!ungated("qwen4exp", false, false, true, true));
+    assert!(!ungated("qwen4exp", true, true, true, true));
+    assert!(!ungated("qwen4exp", true, false, false, true));
+    assert!(!ungated("qwen4exp", true, false, true, false));
     // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
-    assert!(!default_block_ungated("gemma4", true, false, true, true));
-    assert!(!default_block_ungated("qwen35", true, false, true, true));
+    assert!(!ungated("gemma4", true, false, true, true));
+    assert!(!ungated("qwen35", true, false, true, true));
+    assert!(!ungated("muse-glimmer", true, false, true, true));
+}
+
+/// Held take-ins by default: not where a pair with peer access splits the drafter (#1428).
+#[test]
+fn split_drafters_hold_take_ins_by_default_without_peer_access_only() {
+    assert!(default_hold_take_ins(true, false, false));
+    assert!(default_hold_take_ins(false, true, false));
+    assert!(!default_hold_take_ins(false, true, true));
+    assert!(!default_hold_take_ins(false, false, false));
+}
+
+/// Plain steps are timed first for Muse Glimmer past the gate on such a pair only: not for
+/// Flash-Next's DFlash 2, one GPU, a pair with peer access or a gated drafter (#1428).
+#[test]
+fn plain_steps_are_timed_first_where_muse_is_ungated_on_a_far_pair() {
+    assert_eq!(plain_steps_from(true, true, 8), Some(8));
+    assert_eq!(plain_steps_from(false, true, 8), None);
+    assert_eq!(plain_steps_from(true, false, 8), None);
+}
+
+/// `--tp 2` on two GPUs without peer access: two discrete GPUs, two ranks.
+#[test]
+fn muse_block_drafter_drafts_ungated_on_a_pair_without_peer_access() {
+    let far = |arch, block, fixed| default_block_ungated(arch, block, fixed, false, false, true);
+    assert!(far("muse-glimmer", true, false));
+    assert!(!far("muse-glimmer", false, false), "not a block drafter");
+    assert!(!far("muse-glimmer", true, true), "a fixed depth");
+    assert!(!far("gemma4", true, false));
+    assert!(
+        !far("qwen4exp", true, false),
+        "its DFlash 2 is not measured on a pair"
+    );
 }
 
 #[test]

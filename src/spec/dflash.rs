@@ -1852,11 +1852,14 @@ impl ModelDrafter for DflashDrafter {
         self.model.cfg.v2.is_some().then(|| self.max_drafts())
     }
 
-    /// On one machine with [`DflashOptions::hold_take_ins`] ([`Self::hold`]): DFlash 2, and
-    /// DFlash (#1377), whose rounds take each sequence in alone, so a round of 16 gated
-    /// sequences ran 16 take-in graphs a step.
+    /// With [`DflashOptions::hold_take_ins`] ([`Self::hold`]): DFlash 2, and DFlash (#1377),
+    /// whose rounds take each sequence in alone, so a round of 16 gated sequences ran 16
+    /// take-in graphs a step. A drafter split over the two GPUs of `--tp 2` too: a take-in sums
+    /// nothing over the ranks ([`round_sums`]), and both ranks hold the same rows, as each gets
+    /// every round's requests. Not over machines, where it was not measured.
     fn holds_take_ins(&self) -> bool {
-        self.opts.hold_take_ins && self.opts.tp.is_none()
+        let pair = |t: &TpShare| matches!(t.sums, DraftSums::Pair(_));
+        self.opts.hold_take_ins && self.opts.tp.as_ref().is_none_or(pair)
     }
 
     /// A lone request takes in its rows from [`ingest_from`] on (`step` runs [`Self::ingest`]

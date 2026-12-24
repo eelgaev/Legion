@@ -97,6 +97,10 @@ pub struct AdaptiveState {
     /// `gains[k]`: tokens a step with a cap of `k` drafts would have gained, averaged (decayed)
     /// over the steps so far ([`Self::gain`]).
     gains: [f32; MAX_GAIN_DEPTH + 1],
+    /// `gains` with the prior worth [`PRIOR_TRIES`] steps, and the steps so far
+    /// ([`Self::early_gain`]).
+    early: [f32; MAX_GAIN_DEPTH + 1],
+    steps: f32,
 }
 
 impl Default for AdaptiveState {
@@ -108,6 +112,8 @@ impl Default for AdaptiveState {
             tries: [0.0; MAX_GAIN_DEPTH],
             prior: [PRIOR_TRIES; MAX_GAIN_DEPTH],
             gains: std::array::from_fn(|k| geometric_gain(PRIOR_RATE, k)),
+            early: std::array::from_fn(|k| geometric_gain(PRIOR_RATE, k)),
+            steps: 0.0,
         }
     }
 }
@@ -157,7 +163,9 @@ impl AdaptiveState {
             self.prior[j] *= CHAIN_DECAY;
         }
         let rates = self.rates();
-        for (k, g) in self.gains.iter_mut().enumerate() {
+        self.steps += 1.0;
+        let w = (1.0 / (PRIOR_TRIES + self.steps)).max(1.0 - CHAIN_DECAY);
+        for (k, (g, e)) in self.gains.iter_mut().zip(&mut self.early).enumerate() {
             let now = if k <= cap || accepted < cap {
                 (accepted.min(k) + 1) as f32
             } else {
@@ -170,6 +178,7 @@ impl AdaptiveState {
                 sum
             };
             *g = CHAIN_DECAY * *g + (1.0 - CHAIN_DECAY) * now;
+            *e += w * (now - *e);
         }
     }
 
@@ -177,6 +186,15 @@ impl AdaptiveState {
     /// most [`MAX_GAIN_DEPTH`]).
     pub fn gain(&self, k: usize) -> f32 {
         self.gains[k.min(MAX_GAIN_DEPTH)]
+    }
+
+    /// [`Self::gain`] from the plain average of the steps so far (decayed like it once there are
+    /// about twenty), the prior counting as [`PRIOR_TRIES`] of them. [`Self::gain`] forgets the
+    /// prior only over ~30 steps: 16 new users whose drafts fail drafted for 45 rounds, where
+    /// not drafting pays (two L40S, Muse Glimmer). One sequence's few first steps are noisy, a
+    /// large batch's sum is not.
+    pub fn early_gain(&self, k: usize) -> f32 {
+        self.early[k.min(MAX_GAIN_DEPTH)]
     }
 
     /// The probability that the `j`th draft (from 1) is accepted given the drafts before it
