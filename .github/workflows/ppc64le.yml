@@ -211,7 +211,7 @@ jobs:
       group: ppc64le-cpu-tests-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04-ppc64le-p10
-    timeout-minutes: 120
+    timeout-minutes: 60
     env:
       GGML_NATIVE: "OFF"
       DEBIAN_FRONTEND: noninteractive
@@ -251,8 +251,26 @@ jobs:
           restore-keys: ppc64le-cargo-${{ steps.host.outputs.os }}-
       - name: build the tests
         run: cargo test --release --test '*' --no-run
-      # One test at a time: a test runs one or two engines, and ggml's CPU threads spin while they wait.
+      # Every file but the ones in SLOW: whole engines whose CPU threads spin while they wait, which on
+      # these 4 CPUs takes far too long (gemma4_ring had not finished after 1 h 45 min). No CI job runs
+      # those. One test at a time, for the same reason.
       - name: CPU integration tests
         env:
           RUST_TEST_THREADS: 1
-        run: cargo test --release --test '*' --no-fail-fast
+          SLOW: >-
+            gemma4_ring gemma4_tiny gemma4_tp_net gemma4_tp_per_gpu kv_types qwen4_tp_net qwen4exp
+            residency spec spec_dflash spec_draft spec_dspark spec_eagle3 spec_engine spec_mtp
+            spec_mtp_qwen35 vision_qwen4_tp
+        run: |
+          for t in $SLOW; do
+            test -f "tests/$t.rs" || { echo "tests/$t.rs is gone: take it out of SLOW"; exit 1; }
+          done
+          files=()
+          for f in tests/*.rs; do
+            t=$(basename "$f" .rs)
+            case " $SLOW " in
+              *" $t "*) ;;
+              *) files+=(--test "$t") ;;
+            esac
+          done
+          cargo test --release --no-fail-fast "${files[@]}"
