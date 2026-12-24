@@ -592,7 +592,7 @@ pub(super) struct ModelArgs {
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
     /// after the FFN (dense models; not with --gpus or --layer-split). A dense Qwen3.5+ model
-    /// (Qwen3.8-27B) runs --tp 2 as --tp-per-gpu does.
+    /// (Qwen3.8-27B), NemoChonk and Qwen4-35B-A3B run --tp 2 as --tp-per-gpu does.
     #[arg(long, env = "LEGION_TP", default_value_t = 1)]
     pub tp: usize,
     /// With --tp 2 (dense Gemma 4; always on for dense Qwen3.5+): run CUDA0 and CUDA1 as two
@@ -1176,9 +1176,9 @@ impl ModelArgs {
     /// Whether graphs run as stage graphs (`--stage-graphs`, on by default since #849): not
     /// turned off with `--no-stage-graphs`, and on one GPU per model part. Tensor parallelism's
     /// meta backend runs ggml's graphs itself (they would run without CUDA graphs at all), and
-    /// the spinning exchanges must not wait behind a capture. The two ranks of a NemoChonk model
-    /// ([`Self::pair_graphs`]) have them: each GPU runs an executor of its own, and a sum of
-    /// theirs only waits for work the other GPU has queued already.
+    /// the spinning exchanges must not wait behind a capture. The two ranks of a NemoChonk or
+    /// qwen4exp model ([`Self::pair_graphs`]) have them: each GPU runs an executor of its own, and
+    /// a sum of theirs only waits for work the other GPU has queued already.
     pub(super) fn stage_graphs(&self) -> bool {
         self.switches.stage_graphs()
             && (self.tp <= 1 || self.pair_graphs())
@@ -1186,18 +1186,19 @@ impl ModelArgs {
             && !self.pair_tp
     }
 
-    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439). The
-    /// other architectures' ranks keep ggml's own CUDA graphs, as before.
+    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439) and
+    /// qwen4exp (#1443). The other architectures' ranks keep ggml's own CUDA graphs, as before.
     fn pair_graphs(&self) -> bool {
-        self.tp == 2
-            && self
-                .resolve_model()
-                .ok()
-                .filter(|p| p.is_file())
-                .and_then(|p| legion::gguf::GgufFile::open(p).ok())
-                .is_some_and(|g| {
-                    g.architecture().as_deref() == Some(legion::model::nemochonk::ARCH)
-                })
+        self.tp == 2 && self.is_arch(&[legion::model::nemochonk::ARCH, "qwen4exp"])
+    }
+
+    /// Whether the model is a GGUF file of one of `archs`.
+    fn is_arch(&self, archs: &[&str]) -> bool {
+        (self.resolve_model().ok())
+            .filter(|p| p.is_file())
+            .and_then(|p| legion::gguf::GgufFile::open(p).ok())
+            .and_then(|g| g.architecture())
+            .is_some_and(|a| archs.contains(&a.as_str()))
     }
 
     /// The switches `legion serve` applies: the flags' ([`switches::SwitchArgs::switches`]),
@@ -2616,6 +2617,11 @@ pub async fn run(
                     e.model.tp_rank.is_none() && e.model.node_rank.is_none(),
                     "--tp-replicas runs every replica in this process: not with --tp-rank or \
                      --node-rank"
+                );
+                anyhow::ensure!(
+                    !e.model.is_arch(&["qwen4exp"]),
+                    "--tp-replicas is not supported for qwen4exp (Qwen4-35B-A3B) yet: one \
+                     --tp 2 pair"
                 );
             }
             let device = e.model.device.choice();

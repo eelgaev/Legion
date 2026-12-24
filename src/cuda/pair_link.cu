@@ -91,12 +91,12 @@ __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_li
             }
         }
         // Every thread's writes reach the receiver before the block counts itself done; the
-        // last block raises the flag once all of them have.
-        __threadfence_system();
+        // last block raises the flag once all of them have. One fence a block is enough: the
+        // barrier synchronizes the other threads' writes with thread 0, and a release covers
+        // what comes before its fence in causality order, which is transitive (PTX ISA, 8.8,
+        // 8.9.4 and 8.9.5).
         __syncthreads();
         if (threadIdx.x == 0) {
-            // The writes of the block's other threads, which the barrier brought here, before
-            // the count: a release covers what comes before its own fence (PTX ISA, 8.8).
             __threadfence_system();
             const uint32_t before = atomicAdd(p.done, 1u);
             if (before == gridDim.x - 1) {
