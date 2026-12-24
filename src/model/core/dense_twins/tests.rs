@@ -33,6 +33,7 @@ fn only_small_steps_of_a_file_with_copies_read_them() {
         on: true,
         prompt: false,
         bare: false,
+        bare_head: false,
         active: Cell::new(false),
     };
     let w = "blk.0.attn_q.weight";
@@ -70,6 +71,7 @@ fn prompt_rows_keep_bf16_at_any_length() {
         on: true,
         prompt: false,
         bare: false,
+        bare_head: false,
         active: Cell::new(false),
     };
     let w = "blk.0.attn_q.weight";
@@ -95,6 +97,7 @@ fn prompt_mode_reads_the_copies_in_every_step() {
         on: true,
         prompt: false,
         bare: false,
+        bare_head: false,
         active: Cell::new(false),
     };
     assert!(on.set_prompt(true));
@@ -127,6 +130,7 @@ fn a_bare_load_reads_the_copies_everywhere() {
         on: true,
         prompt: false,
         bare: true,
+        bare_head: false,
         active: Cell::new(false),
     };
     assert!(bare.set_prompt(true));
@@ -271,6 +275,7 @@ fn the_head_reads_its_copy_in_copy_steps_only() {
         on: true,
         prompt: false,
         bare: true,
+        bare_head: false,
         active: Cell::new(false),
     };
     assert!(!t.reads_copies(), "outside a graph build, bare or not");
@@ -295,4 +300,39 @@ fn the_head_reads_its_copy_in_copy_steps_only() {
     let off = DenseTwins::default();
     let _g = off.step(1, false);
     assert!(!off.reads_copies(), "no copies in the file");
+}
+
+/// With the BF16 head left out (#1467) its name gives the copy, in a graph build or not; the
+/// projections' names do not follow.
+#[test]
+fn a_left_out_heads_name_gives_its_copy() {
+    let t = DenseTwins {
+        on: true,
+        prompt: true,
+        bare: false,
+        bare_head: true,
+        active: Cell::new(false),
+    };
+    assert_eq!(
+        t.copy_of("output.weight").as_deref(),
+        Some("output.fp8.weight")
+    );
+    assert_eq!(
+        t.copy_of("output.scale").as_deref(),
+        Some("output.fp8.scale")
+    );
+    assert_eq!(t.copy_of("output_norm.weight"), None);
+    assert_eq!(t.copy_of("blk.0.attn_q.weight"), None);
+    assert!(t.head_left_out() && !DenseTwins::default().head_left_out());
+    use dense_fp8::head_left_out;
+    assert!(head_left_out(true, true, false));
+    assert!(!head_left_out(false, true, false), "no copy");
+    assert!(
+        !head_left_out(true, false, false),
+        "prompt steps read the BF16 head"
+    );
+    assert!(
+        !head_left_out(true, true, true),
+        "an MTP head drafts with it"
+    );
 }

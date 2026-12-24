@@ -316,8 +316,9 @@ pub(super) struct ModelArgs {
     /// which the steps that read the dense copies multiply instead of the BF16 head (decode
     /// and verify steps; with --dense-fp8-prompt, the prompt steps' last rows too). Half the
     /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
-    /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
-    /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
+    /// loaded while something reads it (prompt steps without --dense-fp8-prompt, an MTP head
+    /// drafting with it), and the copy then takes ~0.5 GiB more memory; otherwise only the copy
+    /// is loaded. Faster decode; moves the decoded text.
     /// With --tp-rank every rank must pass it, and with --tp-head-split each reads its half of
     /// the copy. Not with a model split over machines. Other models ignore it.
     #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]

@@ -6183,6 +6183,32 @@ impl LmEngine {
             );
             skip.extend(dense_left);
         }
+        // The BF16 output head too, where only its FP8 copy is read (#1467): 1.27 GB of each GPU that
+        // holds Flash-Next's.
+        let head = crate::hf::dense_fp8::HEAD;
+        let head_mib = gguf.tensor(head).map_or(0, |t| t.size >> 20);
+        // An MTP head drafts with it, or gathers the conversation's rows from it.
+        let drafts_with_it = cfg.spec.kind == crate::spec::SpecKind::Mtp
+            && (cfg.draft_vocab_conv > 0
+                || mtp_lm_head(
+                    cfg.spec.draft_lm_head,
+                    gguf.architecture().as_deref().unwrap_or_default(),
+                    device.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::IntegratedGpu),
+                    gguf.tensor(head).is_some_and(|t| wide_float(t.ggml_type)),
+                ) != crate::spec::DraftLmHead::Q4);
+        if crate::hf::dense_fp8::head_left_out(
+            gguf.tensor(&crate::hf::dense_fp8::copy_names(head).0)
+                .is_some(),
+            cfg.dense_fp8_prompt && crate::model::fp8::fp8_mma(),
+            drafts_with_it,
+        ) && !skip.iter().any(|n| n == head)
+        {
+            tracing::info!(
+                mib = head_mib,
+                "--head-fp8: the BF16 output head is not loaded (every step reads its FP8 copy)"
+            );
+            skip.push(head.to_string());
+        }
         opts.skip = &skip;
         opts.extra = &glm_extra;
         opts.extra_recipes = glm_recipes;
@@ -7668,7 +7694,9 @@ impl LmEngine {
                 let wide_output = exec
                     .model()
                     .w("output.weight")
-                    .is_ok_and(|t| wide_float(t.ty()));
+                    .is_ok_and(|t| wide_float(t.ty()))
+                    // Left out for its FP8 copy: the choice made at the load.
+                    || exec.model().head_left_out();
                 match mtp_lm_head_unused(cfg.spec.draft_lm_head, hp.arch.name()) {
                     Some(why) => tracing::warn!("{why}"),
                     None => exec.set_mtp_lm_head(mtp_lm_head(

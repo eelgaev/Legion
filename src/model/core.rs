@@ -3555,8 +3555,16 @@ impl Model {
             && w.ne()[2] == 1
             && w.ne()[1] == self.hp.n_vocab
             && head_split::vocab_fits(w.ne()[1] as usize)
-            && linear::scale_name(name).is_none_or(|s| self.w(&s).is_err())
+            // (The FP8 copy's row scales, where it stands in for the head: its halves have theirs.)
+            && (self.dense_twins.head_left_out()
+                || linear::scale_name(name).is_none_or(|s| self.w(&s).is_err()))
             && self.w(input_scale).is_err()
+    }
+
+    /// Whether the output head's FP8 copy was loaded in its place
+    /// ([`crate::hf::dense_fp8::head_left_out`]).
+    pub fn head_left_out(&self) -> bool {
+        self.dense_twins.head_left_out()
     }
 
     /// Whether the LM head `name` (`w`) for `x` runs on [`head_mm`]: [`head_mm::takes`], and
